@@ -464,6 +464,27 @@ item_precheck() {
     return $pc_rc
 }
 
+# Item radio (patches/radio_select.py): besides its two script edits, CMU TUNE keeps in $RADIO the
+# selector the edited start_wifi.sh runs (car/radio-pick, as $RADIO/pick), the diagnostic module made
+# on the car and the admission record. item_on and item_off call these, so every caller (menu,
+# rollback in boot.sh) keeps the order: the record goes first (disarmed: every later boot is stock),
+# the folder only once both scripts are original again. The record survives an update (its debts
+# and a retirement stay); only REMOVE ends it.
+RADIO=$BASE/radio
+radio_disarm() {
+    [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
+    rm -f "$RADIO/state" "$RADIO/state.new"; sync
+}
+radio_on() {
+    { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
+      chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
+        { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+}
+radio_clean() {
+    [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
+    rm -rf "$RADIO"; sync
+}
+
 # All or nothing: after the precheck, every file is backed up (first install) and replaced by the
 # recipe's result; an update re-applies the new recipe to the original. If any step fails, every
 # file holding our content is put back from its backup. Callers read item_state after.
@@ -544,12 +565,14 @@ item_on() {
         return 1
     fi
     [ "$did" = 1 ] || say "$1: already on"
+    [ "$1" != radio ] || radio_on
 }
 
 # Towards the original files, the safe direction: after the precheck every file of ours is
 # restored from its backup; a failing file does not stop the others. Returns 1 unless all are
 # original.
 item_off() {
+    [ "$1" != radio ] || radio_disarm   # first, whatever else happens: every later boot is stock
     item_precheck "$1" off || return 1
     # no early return when already off: records and backups left by an interrupted run are
     # cleared too, so a later change by another tool is not mistaken for ours
@@ -593,6 +616,7 @@ item_off() {
     rm -f "$ROOT/tmp/cmutune.m.$$"
     [ "$off_rc" = 0 ] || { err "$1: not every file is original yet (state $(item_state "$1"))"; return 1; }
     [ "$restored" = 1 ] || say "$1: already off"
+    [ "$1" != radio ] || radio_clean
 }
 
 # syslog-ng serial console output (G1-4). The car's /data/log/syslog-ng.conf is not shipped, so

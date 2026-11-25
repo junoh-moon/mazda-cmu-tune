@@ -15,6 +15,7 @@ import uiasystem_no_radio as nr     # noqa: E402
 import carplay_idle_wait as cp      # noqa: E402
 import syslog_rules as sr           # noqa: E402
 import gui_log_quiet as gl          # noqa: E402
+import radio_select as rs           # noqa: E402
 
 
 def esc(s):
@@ -76,6 +77,10 @@ def guilog_recipe(name):
                     + ''.join(row('line', '-', '-', o, n) for o, n in gl.EDITS[name]))
 
 
+def radio_recipe(name, old, new):
+    return lambda: (f'# item radio: {name} (car/textedit.awk; patches/radio_select.py)\n' + row('line', '-', '-', old, new))
+
+
 def bin_recipe(title, edits, stock_md5, new_md5):
     """car/lib.sh bin_edit: one "<offset> <old hex> <new hex>" line per place, then the two md5s."""
     return (f'# {title} (car/lib.sh bin_edit)\n# offset, old bytes, new bytes; then md5 of the stock file and of the result\n'
@@ -94,7 +99,11 @@ def cpidle_recipe():
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
            'cpidle.bin': cpidle_recipe, 'rules.txt': rules_recipe,
-           'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js')}
+           'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js'),
+           'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
+                                         rs.WIFI_OLD, rs.WIFI_NEW),
+           'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
+                                           rs.CFG_OLD, rs.CFG_NEW)}
 
 if __name__ == '__main__':
     out = sys.argv[1]

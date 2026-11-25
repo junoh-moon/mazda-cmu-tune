@@ -39,6 +39,11 @@ for A in "$@"; do
     te "$A" "$T/rec/rules.txt" "$T/r.xml" "$T/out"; refused $? 'found 0 times' "[$tag] rules.xml of another shape refused"
     te "$A" "$T/rec/guilog.txt" "$ROOTFS/jci/gui/framework/js/Log.js" "$T/out" || bad "[$tag] guilog rc"; same "$T/out" "$PAY/Log.js" "[$tag] Log.js identical"
     te "$A" "$T/rec/logdefaults.txt" "$ROOTFS/jci/gui/common/js/logDefaults.js" "$T/out" || bad "[$tag] logdefaults rc"; same "$T/out" "$PAY/logDefaults.js" "[$tag] logDefaults.js identical"
+    te "$A" "$T/rec/startwifi.txt" "$ROOTFS/jci/scripts/start_wifi.sh" "$T/out" || bad "[$tag] startwifi rc"; same "$T/out" "$PAY/start_wifi.sh" "[$tag] start_wifi.sh identical"
+    te "$A" "$T/rec/checkconfig.txt" "$ROOTFS/jci/scripts/check-config.sh" "$T/out" || bad "[$tag] checkconfig rc"; same "$T/out" "$PAY/check-config.sh" "[$tag] check-config.sh identical"
+    te "$A" "$T/rec/startwifi.txt" "$PAY/start_wifi.sh" "$T/out"; refused $? 'found 0 times' "[$tag] start_wifi.sh already edited refused"
+    awk '{print} /^insmod .*\/wl12xx\.ko$/ {print}' "$ROOTFS/jci/scripts/start_wifi.sh" > "$T/w2.sh"
+    te "$A" "$T/rec/startwifi.txt" "$T/w2.sh" "$T/out"; refused $? 'found 2 times' "[$tag] start_wifi.sh with two wl12xx insertions refused"
 
     # another baseline: the stock rootfs sm.conf (no touch mod) against sm_optimize.py on it
     python3 -I "$REPO/tools/sm_optimize.py" "$ROOTFS/jci/sm/sm.conf" "$REPO/profiles/phase1.json" "$T/oracle" >/dev/null 2>&1

@@ -18,7 +18,7 @@ rollback() {
     (
         item_off phase1
         console_off || echo 'WARN: syslog console line left quiet'
-        for it in menus cache meters xmvoice noradio cpidle logquiet; do   # optional items (car/menu OPTIONAL)
+        for it in menus cache meters xmvoice noradio cpidle logquiet radio; do   # optional items (car/menu OPTIONAL)
             case "$(item_state "$it")" in   # off too: clears records an interrupted run left
                 on|mixed|off) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
             esac
@@ -27,7 +27,7 @@ rollback() {
         # done only when the services and every CMU-owned optional file are original again
         # (an optional file another tool changed is not ours to restore)
         opt_left=
-        for it in menus cache meters xmvoice noradio cpidle logquiet; do
+        for it in menus cache meters xmvoice noradio cpidle logquiet radio; do
             case "$(item_state "$it")" in on|mixed) opt_left="$opt_left $it";; esac
         done
         if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ]; then

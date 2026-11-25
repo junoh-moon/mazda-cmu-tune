@@ -10,14 +10,13 @@ The copy is the stock file, then a new .text (the stock .text followed by our co
 .rel.text (the stock records but one, then ours) appended at its end; the section headers point at
 the new two, six stock instructions branch to our code, and two instructions of .devinit.text
 allocate 176 more bytes of driver-private memory for it. What our code adds (patches/wl12xx_diag.s):
-  (a) testmode selectors 0xf0-0xf6 read one fixed firmware field each (gate word, device clock,
-      last clear, arm, beacon failure streak, pre-filter input, local request) with CMD_READ_MEMORY;
+  (a) testmode selectors 0xf0-0xf8 read one fixed firmware field each (gate word, device clock,
+      last clear, arm, beacon failure streak, pre-filter input, local request, two code words) with CMD_READ_MEMORY;
   (b) host-timed frame residence, the oldest outstanding frame's age and completion outcomes, and
   (c) the power-save bitmap with a status serial and its time, in the read-only debugfs node
       ieee80211/<phy>/wl12xx/txdiag_v2, with a witness of the firmware image the driver cached;
   (d) one kernel line per successful add-peer command (what the phone negotiated).
 The stock paths keep their state, calls and bus traffic (tests/wl12xx_diag_test.py runs both).
-Later, not here: the corrected firmware image (the 8-byte comparator) and any comparison with it.
 
 Usage: wl12xx_diag.py <stock wl12xx.ko> <our object (as -o)> <out dir>: writes wl12xx-diag.grow,
 wl12xx-diag.ours and (for the tests, never shipped) wl12xx-diag.ko next to them.
@@ -25,7 +24,7 @@ wl12xx-diag.ours and (for the tests, never shipped) wl12xx-diag.ko next to them.
 import hashlib, os, struct, sys
 
 STOCK_MD5 = '9fa74b60bff1dc197cfa41c61da10bee'   # NA 74.00.324A wl12xx.ko (246528 bytes)
-RESULT_MD5 = 'c6726d0f3d15de610e18e9c18721a765'   # the copy (pinned toolchain's assembler)
+RESULT_MD5 = '67cfe99d2e2ce76a81796497c8325810'   # the copy (pinned toolchain's assembler)
 TAIL = 176                                        # bytes of driver-private memory our code uses
 # (stock .text offset, the stock instruction there, our entry); each entry returns after it
 HOOKS = [(0xa498, 0xe1a00004, 'peer_success'), (0xd65c, 0xe7845103, 'submit'), (0xcb9c, 0xe2858018, 'fold'),

@@ -268,6 +268,11 @@ void switched_off() {
         for (unsigned k = 0; k < 6; ++k) { t += S; c.run(t); assert(c.fix(1, 5.0) == A::ORIGINAL); }
         // ... and no first mode-0 speed either.
         t += S; c.run(t); assert(c.fix(0, 5.0) == A::ORIGINAL);
+        // Off is the behaviour before the check, journal included (G11 replay
+        // identity with --stale-speed off, 2026-11-25: 19 private boots had a
+        // beta_loss row and a speed_check field [0,0,0,0,N] in the summaries).
+        c.run(t + 6 * S); t += 6 * S;
+        assert(!c.has("\"kind\":\"beta_loss\"") && !c.has("\"speed_check\""));
     }
     printf("PASS switched_off\n");
 }

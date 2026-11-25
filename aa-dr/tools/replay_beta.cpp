@@ -585,6 +585,10 @@ struct Options {
     // check's values (private output).
     bool stale_speed;
     std::string speed_out;
+    // --summary-names old: the beta_summary/beta_state field names before
+    // 2026-11-25 (BetaController::set_old_names), for the G11 comparison with
+    // 1.0.15; the values are the same.
+    bool old_names;
     // --low-gyro off: the owner marker low-gyro-off
     // (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md).
     bool low_gyro;
@@ -997,6 +1001,7 @@ bool start_product(uint64_t t) {
     // given stopped-accuracy constants (the pipeline does not read them).
     if ((opt.stopped_rule_set() || opt.acc_cap_off) && !controller.set_profile(bridge_profile())) return false;
     if (!controller.set_stale_speed(opt.stale_speed)) return false;
+    if (!controller.set_old_names(opt.old_names)) return false;
     g_now = t;
     if (!beta->enable(journal, t, 0) || A::mode() != A::BETA) return false;
     if (opt.g3 == "on" || opt.g3 == "slow") {
@@ -1480,7 +1485,7 @@ void usage() {
         "                   [--acc-cap on|off]\n"
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
-        "                   [--stale-speed on|off] [--speed-out FILE]\n"
+        "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1500,6 +1505,7 @@ int main(int argc, char** argv) {
     opt.acc_cap_off = false;
     opt.low_gyro = true;
     opt.stale_speed = true;
+    opt.old_names = false;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1603,6 +1609,11 @@ int main(int argc, char** argv) {
             opt.stale_speed = v == "on";
         }
         else if (a == "--speed-out" && more) opt.speed_out = argv[++i];
+        else if (a == "--summary-names" && more) {
+            const std::string v = argv[++i];
+            if (v != "old" && v != "new") { usage(); return 2; }
+            opt.old_names = v == "old";
+        }
         else if (a == "--map" && more) opt.map_file = argv[++i];
         else if (a == "--check") opt.check = true;
         else if (a == "--real-only") opt.real_only = true;

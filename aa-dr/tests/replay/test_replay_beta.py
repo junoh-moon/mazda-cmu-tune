@@ -211,6 +211,27 @@ class ReplayBetaSynthetic(unittest.TestCase):
             else:
                 self.assertEqual(a, b)
 
+    def test_g11_switches_give_the_1015_journal(self):
+        # G11 against 1.0.15 (2026-11-25): --stale-speed off writes no beta_loss
+        # row and no speed_check field; --summary-names old writes the summary
+        # and state names before d83128c. The values are those of the new names.
+        def journal(*flags):
+            out = os.path.join(self.tmp.name, "journal-%s.jsonl" % "-".join(flags))
+            self.run_tool("--real-only", "--journal", out, *flags)
+            with open(out) as f:
+                return f.read()
+        new = journal()
+        old = journal("--stale-speed", "off", "--summary-names", "old")
+        self.assertIn('"kind":"beta_loss"', new)
+        self.assertIn('"replaced_result_nonzero":', new)
+        self.assertNotIn('"kind":"beta_loss"', old)
+        self.assertNotIn('"speed_check":', old)
+        self.assertNotIn('_result_nonzero', old)
+        self.assertNotIn('"overlay_speed_mps"', old)
+        self.assertIn('"replaced_nonzero":', old)
+        self.assertIn('"speed_overlay_nonzero":', old)
+        self.assertIn(',"speed_mps":', old)
+
     def test_real_tunnel_follows_wheel_speed_and_stops_at_gps_return(self):
         r, sends, _ = self.run_tool("--real-only", "--check")
         self.assertEqual(r["check"], "pass")

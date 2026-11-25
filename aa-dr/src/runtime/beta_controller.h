@@ -168,7 +168,7 @@ public:
           last_position_ns_(0),last_send_ns_(0),position_gap_(false),send_gap_(false),
           position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0),
           cadence_hold_(false),cadence_reset_due_(false),cadence_gap_start_(0),cadence_fenced_at_(0),
-          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),
+          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),old_names_(false),
           loss_pending_(false),loss_t_(0),loss_stock_kmh_(NAN),loss_wheel_kmh_(NAN),loss_choice_(-1),
           loss_reason_(-1),last_fix_kmh_(NAN),first_bearing_(NAN),last_fix_ns_(0) {}
     BetaState state() const { return state_; }
@@ -186,6 +186,13 @@ public:
     bool set_stale_speed(bool on) {
         if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
         stale_speed_on_=on;return true;
+    }
+    // Replay/test hook (replay_beta --summary-names old, the G11 comparison
+    // with 1.0.15): the beta_summary/beta_state names before 2026-11-25
+    // (replaced_nonzero, speed_overlay_nonzero, speed_mps). Only before enable().
+    bool set_old_names(bool on) {
+        if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
+        old_names_=on;return true;
     }
     const Counters& counters() const { return counters_; }
     // The honest budget of the latest publication (-1: none in this
@@ -266,8 +273,9 @@ public:
         if(o.kind!=adapter::Observation::SEND || o.type!=1 || !o.has_payload)return;
         last_original_accuracy_=o.original[16]?double(uint32_t(o.original[20])|(uint32_t(o.original[21])<<8)|
             (uint32_t(o.original[22])<<16)|(uint32_t(o.original[23])<<24))/1000.0:-1;
-        if(o.loss_first) {
-            // The beta_loss row of this loss (written by the next tick).
+        if(o.loss_first && stale_speed_on_) {
+            // The beta_loss row of this loss (written by the next tick); with
+            // the check off (replay) the journal is the one before the check.
             loss_pending_=true;loss_t_=o.mono_ns;loss_choice_=int(o.choice);loss_reason_=int(o.reason);
             loss_stock_kmh_=last_fix_ns_ && o.mono_ns>=last_fix_ns_ ? last_fix_kmh_ : NAN;
             const int32_t sent=int32_t(uint32_t(o.outgoing[36])|(uint32_t(o.outgoing[37])<<8)|
@@ -443,7 +451,7 @@ private:
     // Stale speed check: switch (replay/test only), whether the slot holds
     // our candidate; the pending
     // beta_loss row (first mode-0 send of a loss) and the newest FIX speed.
-    bool stale_speed_on_,check_published_;
+    bool stale_speed_on_,check_published_,old_names_;
     bool loss_pending_;
     uint64_t loss_t_;
     double loss_stock_kmh_,loss_wheel_kmh_;
@@ -978,7 +986,7 @@ private:
             "\"generation\":%u,\"source_epoch\":%u,\"session_epoch\":%u,\"held\":%s,"
             "\"bridge\":\"%s\",\"accuracy_m\":%s,\"valid_until_ns\":%llu,"
             "\"position_class\":\"%s\",\"payload\":\"%s\",\"original_utc_s\":%llu,"
-            "\"original_accuracy_m\":%s,\"overlay_speed_mps\":%s,\"core_result\":\"%s\","
+            "\"original_accuracy_m\":%s,\"%s\":%s,\"core_result\":\"%s\","
             "\"accuracy_honest_m\":%s%s}",
             (unsigned long long)now,beta_state_name(from),beta_state_name(to),reason,
             unsigned(adapter::mode()),adapter::generation(),
@@ -986,8 +994,8 @@ private:
             shared_.storage_epoch.load(std::memory_order_acquire),
             adapter::beta_held()?"true":"false",core_bridge_result_name(last_bridge_),accuracy,
             (unsigned long long)last_valid_until_,adapter::position_class_name(position_class_),
-            payload_,(unsigned long long)last_original_utc_,original_accuracy,speed,
-            mx5_dr_result_name(last_core_),honest_acc,acc_rule);
+            payload_,(unsigned long long)last_original_utc_,original_accuracy,
+            old_names_?"speed_mps":"overlay_speed_mps",speed,mx5_dr_result_name(last_core_),honest_acc,acc_rule);
         if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
         // A new outage starts without the previous episode's honest budget.
         if(to==BETA_GPS_LOST) { last_honest_accuracy_=-1;last_acc_rule_=BETA_ACC_RULE_NORMAL;last_stop_=BetaStopLatch(); }
@@ -1011,27 +1019,29 @@ private:
             "{\"kind\":\"beta_summary\",\"mono_ns\":%llu,\"domain\":\"beta\",\"assist_ready\":false,"
             "\"state\":\"%s\",\"reason\":\"%s\",\"adapter_mode\":%u,\"held\":%s,"
             "\"publications\":%llu,\"publish_skipped\":%llu,\"last_skip\":\"%s\","
-            "\"withdrawals\":%llu,\"replaced_sends\":%llu,\"replaced_result_nonzero\":%llu,"
+            "\"withdrawals\":%llu,\"replaced_sends\":%llu,\"%s\":%llu,"
             "\"original_mode0_sends\":%llu,\"transitions\":%llu,\"bridge\":\"%s\","
             "\"accuracy_m\":%s,\"frontier_ns\":%llu,\"valid_until_ns\":%llu,"
             "\"source_epoch\":%u,\"session_epoch\":%u,\"generation\":%u,"
             "\"position_class\":\"%s\",\"payload\":\"%s\",\"original_utc_s\":%llu,"
-            "\"original_accuracy_m\":%s,\"overlay_speed_mps\":%s,\"speed_publications\":%llu,"
-            "\"speed_overlay_sends\":%llu,\"speed_overlay_result_nonzero\":%llu,\"original_nofix_sends\":%llu,"
+            "\"original_accuracy_m\":%s,\"%s\":%s,\"speed_publications\":%llu,"
+            "\"speed_overlay_sends\":%llu,\"%s\":%llu,\"original_nofix_sends\":%llu,"
             "\"accuracy_honest_m\":%s%s%s%s}",
             (unsigned long long)now,beta_state_name(state_),reason_,unsigned(adapter::mode()),
             adapter::beta_held()?"true":"false",
             (unsigned long long)counters_.publications,(unsigned long long)counters_.publish_skipped,
             last_skip_,(unsigned long long)counters_.withdrawals,
-            (unsigned long long)counters_.replaced_sends,(unsigned long long)counters_.replaced_nonzero,
+            (unsigned long long)counters_.replaced_sends,old_names_?"replaced_nonzero":"replaced_result_nonzero",
+            (unsigned long long)counters_.replaced_nonzero,
             (unsigned long long)counters_.original_mode0_sends,(unsigned long long)counters_.transitions,
             core_bridge_result_name(last_bridge_),accuracy,(unsigned long long)last_frontier_,
             (unsigned long long)last_valid_until_,
             shared_.source_epoch.load(std::memory_order_acquire),
             shared_.storage_epoch.load(std::memory_order_acquire),adapter::generation(),
             adapter::position_class_name(position_class_),payload_,(unsigned long long)last_original_utc_,
-            original_accuracy,speed,(unsigned long long)counters_.speed_publications,
-            (unsigned long long)counters_.speed_overlay_sends,
+            original_accuracy,old_names_?"speed_mps":"overlay_speed_mps",speed,
+            (unsigned long long)counters_.speed_publications,(unsigned long long)counters_.speed_overlay_sends,
+            old_names_?"speed_overlay_nonzero":"speed_overlay_result_nonzero",
             (unsigned long long)counters_.speed_overlay_nonzero,
             (unsigned long long)counters_.original_nofix_sends,honest_acc,acc_rule,rail,check);
         if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();

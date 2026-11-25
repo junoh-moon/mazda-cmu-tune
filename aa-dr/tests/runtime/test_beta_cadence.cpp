@@ -174,6 +174,30 @@ int main() {
         assert(row.find("\"replaced_nonzero\"") == std::string::npos && row.find("overlay_nonzero\"") == std::string::npos);
         for (size_t i = 0; i < j.lines.size(); ++i) assert(j.lines[i].find(",\"speed_mps\"") == std::string::npos);
     }
+    {
+        // Replay-only (replay_beta --summary-names old, G11 against 1.0.15):
+        // the summary and state rows with the names before 2026-11-25, byte
+        // for byte; only before enable().
+        R::BetaShared shared; shared.active.store(0); shared.storage.store(0); shared.storage_epoch.store(0);
+        shared.source_epoch.store(0);
+        R::BetaController c(shared);
+        Journal j;
+        assert(c.set_old_names(true));
+        assert(c.enable(j, S / 2, 0));
+        assert(!c.set_old_names(false));
+        A::Observation o = send(2 * S); o.type = 1; o.has_payload = true;
+        o.choice = A::BETA_REPLACEMENT; o.result = -5; c.send(o);
+        c.disable(j, 3 * S, "test_end");
+        std::string row, state;
+        for (size_t i = 0; i < j.lines.size(); ++i) {
+            if (j.lines[i].find("\"kind\":\"beta_summary\"") != std::string::npos) row = j.lines[i];
+            if (j.lines[i].find("\"kind\":\"beta_state\"") != std::string::npos) state = j.lines[i];
+        }
+        assert(row.find("\"replaced_sends\":1,\"replaced_nonzero\":1,") != std::string::npos);
+        assert(row.find("\"original_accuracy_m\":null,\"speed_mps\":null,") != std::string::npos);
+        assert(row.find(",\"speed_overlay_nonzero\":0,") != std::string::npos && row.find("_result_") == std::string::npos);
+        assert(state.find(",\"speed_mps\":null,") != std::string::npos && state.find("overlay_speed") == std::string::npos);
+    }
     puts("beta cadence resume tests passed");
     return 0;
 }

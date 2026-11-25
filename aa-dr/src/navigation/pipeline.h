@@ -130,6 +130,19 @@ struct SpeedPublication {
     double speed_mps;            // unscaled mean wheel speed (BETA uses no learned scale)
     uint64_t measured_ns, received_ns;
 };
+// Stale stock speed check (validation/STALE_SPEED_2026-11-25.md): the drained
+// wheel SPEED events of [from_ns, to_ns] (event time). ok: at least
+// SPEED_BAND_MIN_EVENTS events, none older than the window by more than
+// SPEED_BAND_MAX_GAP_NS at either end and no gap above it inside. lo/hi: the
+// least and greatest four-wheel mean speed (m/s, unscaled); slip_mps: the
+// greatest |rear mean - front mean| of [from_ns, newest event]. MODEL evidence.
+struct SpeedBand {
+    bool ok;
+    unsigned events;
+    double lo_mps, hi_mps, slip_mps;
+};
+static const unsigned SPEED_BAND_MIN_EVENTS=10;
+static const uint64_t SPEED_BAND_MAX_GAP_NS=500000000ULL;
 struct FaultCalibration {
     bool valid;
     GyroBiasStatus gyro;
@@ -317,6 +330,9 @@ public:
     // pipeline, a drained SPEED event no older than the BETA lease, finite and
     // non-negative, without the one-stopped-wheel contradiction.
     SpeedPublication speed_publication(uint64_t now_ns) const;
+    // Stale stock speed check input: the band of [from_ns, to_ns] (SpeedBand).
+    // Only with a BETA-enabled MODEL pipeline; a reset clears it.
+    SpeedBand speed_band(uint64_t from_ns, uint64_t to_ns) const;
     bool beta_enabled() const { return beta_enabled_; }
     BetaAnchorGate beta_gate() const { return beta_gate_; }
     mx5_dr_result beta_core_result() const { return beta_core_result_; }
@@ -419,6 +435,9 @@ private:
         // SPEED_EVENT: front (slot 0 - slot 1, left - right) difference and
         // the slower front wheel, m/s (v1.0.7 outage heading).
         double front_diff, front_low;
+        // SPEED_EVENT: front (slots 0, 1) and rear (slots 2, 3) mean, m/s
+        // (stale speed check: wheel slip).
+        double front_mean, rear_mean;
         bool wheel_zero_conflict;
         uint16_t raw, count;
         // Exact window mean (sum/count). raw is the truncated integer kept
@@ -442,6 +461,12 @@ private:
     FaultCalibration fault_calibration_;
     Event queue_[CAPACITY], speed_, yaw_, reverse_;
     SensorHistory wheel_history_,reverse_history_;
+    // Stale speed check: the drained SPEED events (256: 25 s at the car's
+    // 10 Hz, 5.1 s at 50 Hz; the band window needs 2.25 s).
+    static const size_t BAND_CAPACITY=256;
+    struct BandRecord { uint64_t time; double mean,front,rear; };
+    BandRecord band_[BAND_CAPACITY];
+    size_t band_size_,band_next_;
     size_t size_;
     uint64_t watermark_, raw_epoch_, raw_seq_[4], raw_time_[4];
     int raw_transport_[4];

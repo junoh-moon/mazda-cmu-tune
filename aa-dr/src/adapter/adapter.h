@@ -20,8 +20,24 @@ enum Mode { OFF = 0, OBSERVE = 1, SCRUB_STALE = 2, ASSIST = 3, BETA = 4 };
 // BETA_BEARING_OVERLAY (validation/G3_SEND_2026-10-13.md, FIX only, while the
 // worker armed it): the original 48 bytes with only hasBearing (40) and
 // bearing_e6 (44..47) replaced by the carried G3 heading.
+// BETA_STALE_SPEED (validation/STALE_SPEED_2026-11-25.md, FIX only, owner
+// approved 2026-11-25): the original 48 bytes with only hasSpeed (32) and
+// speed_e3 (36..39) replaced by the wheel speed, because the stock speed lies
+// outside what the wheels did during the receiver's lag (speed_check band).
 enum Choice { ORIGINAL = 0, SCRUBBED = 1, DR_REPLACEMENT = 2, BETA_REPLACEMENT = 3,
-              BETA_SPEED_OVERLAY = 4, DIAG_SATELLITE_RETIRED = 5, BETA_BEARING_OVERLAY = 6 };
+              BETA_SPEED_OVERLAY = 4, DIAG_SATELLITE_RETIRED = 5, BETA_BEARING_OVERLAY = 6,
+              BETA_STALE_SPEED = 7 };
+// The stale speed band margin: the stock speed is stale when it lies below
+// lo - (ABS + REL * lo) or above hi + (ABS + REL * hi) (m/s; lo/hi the
+// speed_check band) and also outside now +- (ABS + REL * now) of the wheel
+// speed at the publication (band_now_mps): a stock speed that agrees with
+// the wheels is never replaced. Decided by the replay of the stored drives.
+static const double STALE_SPEED_MARGIN_ABS_MPS = 3.0 / 3.6;
+static const double STALE_SPEED_MARGIN_REL = 0.03;
+// Outcome of the stale speed check of one FIX LOCATION (Observation.speed_check).
+// NO_STOCK: the original has no speed or a negative one (left alone).
+enum SpeedCheck { SPEED_CHECK_NONE = 0, SPEED_CHECK_IN_BAND = 1, SPEED_CHECK_STALE = 2,
+                  SPEED_CHECK_NO_STOCK = 3 };
 // Diagnostic arms (one per GPS-lost episode, runtime/diag_arms.h). NONE: the
 // diagnostic marker is absent or no episode is open. Values 2 (A20) and 3
 // (S5) were the beta.12 arms; retired, never assigned (journal names only).
@@ -108,6 +124,13 @@ struct DrSnapshot {
     // and the identity/lease fields are meaningful. Every other chooser
     // rejects it; the bearing overlay accepts nothing else.
     bool bearing_only;
+    // Stale speed check candidate (FIX class, and the first mode-0 send of a
+    // loss): speed_mps/stopped (the wheel speed to send), the band
+    // band_lo_mps..band_hi_mps (wheel mean over the receiver's lag window,
+    // scaled to GPS units) and the identity/lease fields. Every other chooser
+    // rejects it.
+    bool speed_check;
+    double band_lo_mps, band_hi_mps, band_now_mps;
 };
 
 struct Observation {
@@ -143,6 +166,15 @@ struct Observation {
     bool diag_sat, diag_sat_short;
     uint8_t diag_sat_outcome;
     uint32_t diag_sat_before, diag_sat_after, diag_sat_presence;
+    // Stale speed check (validation/STALE_SPEED_2026-11-25.md). SEND of a
+    // FIX LOCATION that read a speed_check candidate: speed_check is its
+    // SpeedCheck outcome (NONE: no candidate read), band_lo_e3/band_hi_e3 the
+    // band and wheel_e3 the wheel speed of that candidate (mm/s).
+    // loss_first: the first LOCATION of a loss (this POSITION was LOST after
+    // a non-LOST class), whatever was sent.
+    uint8_t speed_check;
+    bool loss_first;
+    int32_t band_lo_e3, band_hi_e3, wheel_e3;
 };
 
 // All callbacks run in an OEM call. They MUST be bounded, nonblocking,

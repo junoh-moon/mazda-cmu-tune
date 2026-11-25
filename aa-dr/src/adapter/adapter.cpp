@@ -37,6 +37,8 @@ struct Context {
     // Diagnostic build (set_diag(true)) only. diag_arm: the arm of the BETA
     // candidate that replaced this call's LOCATION.
     uint8_t diag_arm;
+    // First LOST POSITION after a non-LOST class (loss_first).
+    bool loss_first;
 };
 // Each active POSITION owns exactly one slot. A flat pool preserves the full
 // request trace across the OEM call without allocating it on a small OEM stack
@@ -168,10 +170,12 @@ PositionClass classify(bool decoded, const PositionInput& p, uint64_t time) {
     return result;
 }
 // Revoke on every class change and (as before) every raw mode change.
-void revoke_on_transition(int mode, PositionClass cls) {
+// Returns the class of the previous POSITION (-1: none).
+int revoke_on_transition(int mode, PositionClass cls) {
     const int before_mode = previous_mode.exchange(mode, std::memory_order_acq_rel);
     const int before_class = previous_class.exchange(int(cls), std::memory_order_acq_rel);
     if (before_mode != mode || before_class != int(cls)) invalidate();
+    return before_class;
 }
 void emit(const Observation& event) {
     if (options.sink) options.sink(&event, options.user);
@@ -252,7 +256,7 @@ Reason choose_dr(Context& ctx, uint64_t time,
         s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
     // A BETA (MODEL-domain) snapshot never satisfies the qualified gate.
     if (!s.ready || !s.profile_verified || !s.input_quality_verified || !s.limits_ok || s.beta ||
-        s.speed_only || s.bearing_only)
+        s.speed_only || s.bearing_only || s.speed_check)
         return NOT_READY;
     if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
         time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
@@ -291,7 +295,7 @@ Reason choose_beta(Context& ctx, uint64_t time,
     if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
         s.source_epoch != ctx.provenance.source_epoch ||
         s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
-    if (!s.ready || !s.beta || s.speed_only || s.bearing_only) return NOT_READY;
+    if (!s.ready || !s.beta || s.speed_only || s.bearing_only || s.speed_check) return NOT_READY;
     if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
         time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
     // Never clamp here: above the limit the original passes. Any reduced
@@ -329,7 +333,7 @@ Reason choose_beta_speed(Context& ctx, uint64_t time,
     if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
         s.source_epoch != ctx.provenance.source_epoch ||
         s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
-    if (!s.ready || !s.beta || !s.speed_only || s.bearing_only) return NOT_READY;
+    if (!s.ready || !s.beta || !s.speed_only || s.bearing_only || s.speed_check) return NOT_READY;
     if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
         time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
     // Nothing to correct: the original shows no speed and the wheels stand.
@@ -365,10 +369,67 @@ Reason choose_beta_bearing(Context& ctx, uint64_t time,
     if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
         s.source_epoch != ctx.provenance.source_epoch ||
         s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
-    if (!s.ready || !s.beta || !s.bearing_only || s.speed_only) return NOT_READY;
+    if (!s.ready || !s.beta || !s.bearing_only || s.speed_only || s.speed_check) return NOT_READY;
     if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
         time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
     if (!encode_bearing_overlay(s, original, bytes)) return BAD_ENCODING;
+    if (prediction_generation.load(std::memory_order_acquire) != live_generation)
+        return EPOCH_MISMATCH;
+    return PASS;
+}
+bool stock_speed_e3(const uint8_t original[48], int32_t* out) {
+    *out = int32_t(get32(original + 36));
+    return original[32] != 0 && *out >= 0;
+}
+int32_t e3(double mps) {
+    int32_t v;
+    return scaled(mps, 1000, &v) ? v : -1;
+}
+// Mode::BETA, class FIX, no G3 bearing window (validation/STALE_SPEED_2026-11-25.md,
+// owner approved 2026-11-25). The original position, accuracy, bearing and
+// timestamps stay; only hasSpeed/speed take the wheel speed, and only when
+// the stock speed lies outside the speed_check band by more than the margin
+// and this LOCATION carries this POSITION's coordinates.
+Reason choose_stale_speed(Context& ctx, uint64_t time,
+                          const runtime::session_trace::Snapshot& session,
+                          const uint8_t original[48], uint8_t bytes[48], Observation* event) {
+    if (beta_hold.load(std::memory_order_acquire)) return HELD;
+    if (!options.allow_beta || !options.clock ||
+        ctx.provenance.domain != Provenance::Domain::BETA) return BAD_PROVENANCE;
+    if (session.result != runtime::session_trace::OBSERVED &&
+        !(session.result == runtime::session_trace::UNOBSERVED && options.sessions_declined))
+        return EPOCH_MISMATCH;
+    if (!ctx.coordinates_e7) return OVERLAY_MISMATCH;
+    const int64_t dlat = int64_t(int32_t(get32(original + 8))) - ctx.latitude_e7;
+    const int64_t dlon = int64_t(int32_t(get32(original + 12))) - ctx.longitude_e7;
+    if (dlat < -1 || dlat > 1 || dlon < -1 || dlon > 1) return OVERLAY_MISMATCH;
+    if (pthread_mutex_trylock(&snapshot_mutex) != 0) return LOCK_BUSY;
+    const DrSnapshot s = candidate;
+    pthread_mutex_unlock(&snapshot_mutex);
+    const uint32_t live_generation = prediction_generation.load(std::memory_order_acquire);
+    if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
+        s.source_epoch != ctx.provenance.source_epoch ||
+        s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
+    if (!s.ready || !s.beta || !s.speed_check || s.speed_only || s.bearing_only) return NOT_READY;
+    if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
+        time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
+    if (!std::isfinite(s.band_lo_mps) || !std::isfinite(s.band_hi_mps) || s.band_lo_mps < 0 ||
+        s.band_hi_mps < s.band_lo_mps || !std::isfinite(s.band_now_mps) || s.band_now_mps < 0) return NOT_READY;
+    event->band_lo_e3 = e3(s.band_lo_mps); event->band_hi_e3 = e3(s.band_hi_mps);
+    event->wheel_e3 = e3(s.stopped ? 0.0 : s.speed_mps);
+    int32_t stock;
+    if (!stock_speed_e3(original, &stock)) {
+        event->speed_check = SPEED_CHECK_NO_STOCK; return OVERLAY_NOT_NEEDED;
+    }
+    const double v = stock / 1000.0;
+    const double low = s.band_lo_mps - (STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_lo_mps);
+    const double high = s.band_hi_mps + (STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_hi_mps);
+    const double now_margin = STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_now_mps;
+    if ((v >= low && v <= high) || std::fabs(v - s.band_now_mps) <= now_margin) {
+        event->speed_check = SPEED_CHECK_IN_BAND; return OVERLAY_NOT_NEEDED;
+    }
+    event->speed_check = SPEED_CHECK_STALE;
+    if (!encode_speed_overlay(s, original, bytes)) return BAD_ENCODING;
     if (prediction_generation.load(std::memory_order_acquire) != live_generation)
         return EPOCH_MISMATCH;
     return PASS;
@@ -607,8 +668,9 @@ void position_enter(void* manager, const void* input) {
     // Revoke before queuing the observation: async estimator cannot preserve an
     // old DR_ACTIVE candidate across GPS/native-DR return and another outage,
     // nor a speed overlay candidate across NO_FIX -> FIX (class change).
-    revoke_on_transition(ctx.original_mode, ctx.position_class);
+    const int before_class = revoke_on_transition(ctx.original_mode, ctx.position_class);
     ctx.generation = generation();
+    ctx.loss_first = ctx.position_class == POSITION_LOST && before_class != int(POSITION_LOST);
     if (ctx.decoded) {
         const PositionContext input_context={event.position,ctx.request_result,
             ctx.request_trace,ctx.sequence,ctx.generation,0};
@@ -694,6 +756,7 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
         event.prediction_generation = ctx->generation; event.provenance = ctx->provenance;
         event.request_result = ctx->request_result; event.request_trace = ctx->request_trace;
         event.lds_association = ctx->lds_association; event.position_class = ctx->position_class;
+        event.loss_first = ctx->loss_first && data && data->type == 1;
     }
     uint8_t replacement[48];
     VehicleData local = VehicleData();
@@ -746,6 +809,16 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                     if (event.reason == PASS) event.choice = BETA_BEARING_OVERLAY;
                 }
             }
+            else if (current == BETA && ctx->position_class == POSITION_FIX &&
+                     !fault.load(std::memory_order_acquire)) {
+                // An unchanged FIX keeps its reason (NOT_UNKNOWN); the check's
+                // outcome is in speed_check.
+                event.mono_ns = now();
+                if (choose_stale_speed(*ctx, event.mono_ns, event.send_session, event.original,
+                                       replacement, &event) == PASS) {
+                    event.choice = BETA_STALE_SPEED; event.reason = PASS;
+                } else event.reason = NOT_UNKNOWN;
+            }
             else if (ctx->original_mode != 0) event.reason = NOT_UNKNOWN;
             else if (fault.load(std::memory_order_acquire) || current < SCRUB_STALE)
                 event.reason = DISABLED;
@@ -789,7 +862,8 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
     // BETA hold (design S4): a failed replaced send withdraws BETA until the
     // OEM path itself is seen succeeding again with its own payload.
     if ((event.choice == BETA_REPLACEMENT || event.choice == BETA_SPEED_OVERLAY ||
-         event.choice == BETA_BEARING_OVERLAY) && result != 0) {
+         event.choice == BETA_BEARING_OVERLAY || event.choice == BETA_STALE_SPEED) &&
+        result != 0) {
         // Revoke first: the failed candidate is unselectable even after a
         // later ORIGINAL 0 clears the hold (BETA_DECISIONS 3.6).
         invalidate();

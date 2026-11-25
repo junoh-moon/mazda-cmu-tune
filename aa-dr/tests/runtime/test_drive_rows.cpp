@@ -85,7 +85,7 @@ struct Drive {
     DriveRecordLog log;uint64_t t,utc;uint32_t call;double lat,lon,heading,kmh,yaw_mean;double honest;bool yaw_on;
     int fd,rd;   // v1.0.7: half the front (slot 0 - 1) and rear (slot 2 - 3) differences, raw counts
     Drive():t(100*SEC),utc(1000),call(0),lat(37.5),lon(127.0),heading(90.0),kmh(36.0),yaw_mean(2048.0),honest(-1),
-            yaw_on(true),fd(0),rd(0) {
+            yaw_on(true),fd(0),rd(0),check(0),check_lo(0),check_hi(0),check_wheel(0) {
         log.set_model(model());log.set_zero_in_use(2048.0);
     }
     void motion(double seconds) {   // 10 Hz wheels and yaw windows of 5 samples
@@ -109,6 +109,8 @@ struct Drive {
         return o;
     }
     // A stock call: POSITION then its ORIGINAL LOCATION send (accuracy in mm).
+    // Stale speed check of the next fix's LOCATION (SpeedCheck, mm/s); 0: none.
+    uint8_t check;int32_t check_lo,check_hi,check_wheel;
     void fix(uint32_t accuracy_mm=4000,bool send=true) {
         A::Observation p=position(1,A::POSITION_FIX,++utc);
         log.observation(p,honest,t,sink,0);
@@ -117,6 +119,7 @@ struct Drive {
         s.call_sequence=p.call_sequence;s.mono_ns=t+2*MS;s.choice=A::ORIGINAL;
         put32(s.original+8,uint32_t(int32_t(lround(lat*1e7))));put32(s.original+12,uint32_t(int32_t(lround(lon*1e7))));
         s.original[16]=1;put32(s.original+20,accuracy_mm);memcpy(s.outgoing,s.original,48);
+        s.speed_check=check;s.band_lo_e3=check_lo;s.band_hi_e3=check_hi;s.wheel_e3=check_wheel;
         log.observation(s,honest,t+2*MS,sink,0);
     }
     // A GPS-lost call whose stock LOCATION goes out unchanged (BETA withdrawn):
@@ -296,7 +299,7 @@ static void fix1_rows() {
     // t_ms, mode, lat/lon e7, speed mm/s, bearing e6, accuracy mm, satellites,
     // window ms, yaw sum (10 windows x 5 samples x +1), samples, wheel km/h e1, wheel events.
     char want[256];
-    snprintf(want,sizeof want,"{\"kind\":\"fix1\",\"d\":[%llu,1,375123456,1270654321,10000,123456789,4321,-1,1000,50,50,360,10,0,0]}",
+    snprintf(want,sizeof want,"{\"kind\":\"fix1\",\"d\":[%llu,1,375123456,1270654321,10000,123456789,4321,-1,1000,50,50,360,10,0,0,-1,-1,-1]}",
              (unsigned long long)(d.t/MS));
     if(f[0]!=want)fprintf(stderr,"got  %s\nwant %s\n",f[0].c_str(),want);
     assert(f[0]==want);
@@ -307,11 +310,18 @@ static void fix1_rows() {
     d.log.observation(again,-1,d.t,sink,0);
     d.motion(1.0);d.fix(1000);
     f=rows("fix1");
-    assert(f.size()==2 && has(f[1],",2000,100,100,360,20,0,0]}"));
+    assert(f.size()==2 && has(f[1],",2000,100,100,360,20,0,0,-1,-1,-1]}"));
     // v1.0.7: front and rear difference sums over the same 10 wheel events
     // (slot 0 - 1 = +6 counts, slot 2 - 3 = -4 counts each); the mean stays.
     d.fd=3;d.rd=-2;d.motion(1.0);d.fix(1000);d.fd=d.rd=0;
-    assert(has(rows("fix1").back(),",1000,50,50,360,10,60,-40]}"));
+    assert(has(rows("fix1").back(),",1000,50,50,360,10,60,-40,-1,-1,-1]}"));
+    // Stale speed check (validation/STALE_SPEED_2026-11-25.md): the band and
+    // the wheel speed of the fix's check, km/h x 10 (mm/s x 0.036), at most 9999.
+    d.check=1;d.check_lo=9722;d.check_hi=10278;d.check_wheel=10000;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",0,0,350,370,360]}"));
+    d.check=2;d.check_lo=0;d.check_hi=400000;d.check_wheel=-1;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",0,0,0,9999,-1]}"));
+    d.check=0;
     // A bearing that rounds to 360 deg is 0 (as the adapter encodes it).
     d.motion(1.0);d.heading=359.9999996;d.fix();
     assert(has(rows("fix1").back(),",11111,0,4000,") || has(rows("fix1").back(),",10000,0,4000,"));
@@ -561,8 +571,10 @@ static void flapping_budget() {
     assert(n[1]<=63 && n[2]<=63+61 && n[1]+exit_rate==1799 && lost_rate>=1700);
     // v1.0.7: the wider fix1 (172 B) and exit_jump (660 B) rows raise the
     // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md);
-    // the tunnel steering keys (exit_jump 850 B) to 741 KB/h.
-    assert(bytes<=worst && worst<750000.0);
+    // the tunnel steering keys (exit_jump 850 B) to 741 KB/h; the stale
+    // speed check's three fix1 values (fix1 187 B, validation/STALE_SPEED_2026-11-25.md)
+    // to 795 KB/h.
+    assert(bytes<=worst && worst<800000.0);
 }
 
 int main() {

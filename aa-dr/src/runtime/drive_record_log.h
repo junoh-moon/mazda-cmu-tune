@@ -84,7 +84,9 @@ public:
     // v1.0.7: fix1 130 -> 172 (two int64 difference sums), exit_jump 640 ->
     // 660 (the outage headings; the buffer is ROW_CAPACITY). Tunnel steering:
     // exit_jump 660 -> 850 (the optional map keys).
-    static size_t max_row_bytes(unsigned r) { return r==FIX1?172:r==EXIT?850:360; }
+    // Stale speed check (validation/STALE_SPEED_2026-11-25.md): fix1 172 ->
+    // 187 (three values of at most 4 digits).
+    static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?850:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
         for(unsigned l=0;l<LIMITS;++l)rows[l]=3600.0*SEC/double(refill_ns(l))+burst(l);
@@ -175,6 +177,7 @@ public:
                                          o.position_class==adapter::POSITION_NATIVE_DR);
             if(!repoll || ends) {
                 pending_=Pending();pending_.have=true;pending_.call=o.call_sequence;pending_.t=t;
+                pending_.band_lo=pending_.band_hi=pending_.wheel_now=-1;
                 pending_.mode=p.mode;pending_.lat=p.latitude_deg;pending_.lon=p.longitude_deg;
                 pending_.heading=p.heading_deg;pending_.kmh=p.velocity_kmh;pending_.repoll=repoll;pending_.sat=-1;
                 pending_.acc=acc_;
@@ -283,12 +286,20 @@ private:
     struct Pending {
         bool have,paired,repoll,exit; uint32_t call; uint64_t t,send_t; int32_t mode; int64_t sat;
         double lat,lon,heading,kmh,acc_m; Acc acc; Episode ep; Sent anchor;
+        // Stale speed check of this fix's LOCATION (km/h x 10, -1 none).
+        long long band_lo,band_hi,wheel_now;
     };
     static double deg360(double rad) {
         double d=fmod(rad*180.0/3.14159265358979323846,360.0);if(d<0)d+=360.0;
         return d;
     }
     static bool is_finite(double v) { return v==v && v<1e300 && v>-1e300; }
+    // mm/s -> km/h x 10, -1 when negative, at most 9999 (row length bound).
+    static long long kmh_e1(int32_t mm_s) {
+        if(mm_s<0)return -1;
+        const long long v=llround(mm_s*0.036);
+        return v>9999?9999:v;
+    }
     static uint32_t get32(const uint8_t* p) {
         return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);
     }
@@ -307,6 +318,10 @@ private:
         if(pending_.have && o.call_sequence==pending_.call) {
             pending_.paired=true;pending_.send_t=o.mono_ns;
             pending_.acc_m=o.original[16]?get32(o.original+20)/1000.0:-1;
+            if(o.speed_check) {
+                pending_.band_lo=kmh_e1(o.band_lo_e3);pending_.band_hi=kmh_e1(o.band_hi_e3);
+                pending_.wheel_now=kmh_e1(o.wheel_e3);
+            }
         }
         // What left: the replacement or the original bytes.
         const uint8_t* b=o.outgoing;
@@ -443,7 +458,11 @@ private:
     // the sums below, ms), yaw_sum (sum of counts - 2048 per sample), yaw_n
     // (samples), wheel_kmh_e1 (mean, -1 none), wheel_n (events), front_diff
     // (sum of raw slot 0 - slot 1 over the wheel_n events, 0.01 km/h),
-    // rear_diff (the same for slot 2 - slot 3)].
+    // rear_diff (the same for slot 2 - slot 3), and since the stale speed
+    // check (validation/STALE_SPEED_2026-11-25.md) band_lo, band_hi (wheel
+    // mean over the receiver's lag window, scaled, km/h x 10) and wheel_now
+    // (wheel speed of the check, km/h x 10), each -1 when the fix's LOCATION
+    // read no speed_check candidate].
     void write_fix1(const Pending& p,Sink sink,void* context) {
         const int sat=p.sat>=0 && p.sat<=255?int(p.sat):-1;
         const double wheel=p.acc.wn?p.acc.wsum/double(p.acc.wn):-1;
@@ -453,13 +472,13 @@ private:
         if(brg_e6>=360000000LL)brg_e6-=360000000LL;   // 359.9999996 rounds to 360: 0 (as the adapter)
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
-            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld]}",
+            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld,%lld,%lld,%lld]}",
             (unsigned long long)(p.t/MS),int(p.mode),scaled(p.lat,1e7),scaled(p.lon,1e7),
             is_finite(p.kmh) && p.kmh>=0?scaled(p.kmh/3.6,1000.0):-1LL,brg_e6,
             p.paired && p.acc_m>=0?scaled(p.acc_m,1000.0):-1LL,sat,
             (unsigned long long)(p.acc.since && p.t>p.acc.since?(p.t-p.acc.since)/MS:0),
             (long long)p.acc.ysum,(unsigned long long)p.acc.yn,wheel>=0?scaled(wheel,10.0):-1LL,
-            (unsigned long long)p.acc.wn,(long long)p.acc.fdiff,(long long)p.acc.rdiff);
+            (unsigned long long)p.acc.wn,(long long)p.acc.fdiff,(long long)p.acc.rdiff,p.band_lo,p.band_hi,p.wheel_now);
         if(n>0 && size_t(n)<sizeof row)emit(FIX1,row,sink,context);
     }
     // dt_ms: POSITION hook time of the fix minus the hook time of the last

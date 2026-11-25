@@ -6,7 +6,8 @@
 // This filter sits in front of the journal writer and keeps:
 //  * always written: boot/shadow_boot/lifecycle rows, every beta_state,
 //    beta_anchor, beta_reverse_latch, beta_hold and beta_session_storage row,
-//    every SEND with choice != ORIGINAL, POSITION rows of the BETA candidate
+//    every SEND with choice != ORIGINAL and the first LOCATION of each loss
+//    (loss_first), POSITION rows of the BETA candidate
 //    classes (LOST, NO_FIX) and every POSITION whose class changed. Other
 //    POSITION rows (FIX) are RAW context (window/raw period below); while
 //    BETA is live (last beta_state not DISABLED/FAULT) and the journal lag
@@ -267,6 +268,9 @@ public:
             ++sends_;if(o.result)++send_nonzero_;
             ++send_types_[o.type<TYPE_SLOTS-1?o.type:TYPE_SLOTS-1];
             if(o.choice!=adapter::ORIGINAL) { ++send_changed_;keep(s,emit,context);return; }
+            // The first LOCATION of a loss is kept even when it left as stock
+            // (validation/STALE_SPEED_2026-11-25.md: once per loss).
+            if(o.loss_first) { keep(s,emit,context);return; }
             // Diagnostic BETA build only (adapter::set_diag(true), which no
             // v1.0.0 caller makes; diag_sat is never set otherwise): every GPS_SATELLITE send of a LOST call is
             // kept in every arm, so CONTROL/CAP episodes (version 2; beta.12:

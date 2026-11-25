@@ -4,17 +4,22 @@
  * and as the driver, which runs with alsa_pace.so preloaded. Then a pause of the writer (the whole qemu process
  * stopped for 150 ms, as the cushion cases met): by default the device catches up (the late write returns at once),
  * with WAA_PAUSE_MS=25 its clock stops for the pause instead (the late write takes its own 100 ms) and the pause is
- * reported. Prints "PACE PASS". */
+ * reported, and waa_pace_paused_ns() (what player.c follows) has grown by that pause, the media device's only.
+ * Prints "PACE PASS". */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef BACKEND
+const char *snd_pcm_name(void *h) { (void)h; return "androidautoMainAudio"; } /* the media device */
+long snd_pcm_frames_to_bytes(void *h, long n) { (void)h; return n * 4; }
 unsigned long snd_pcm_hw_params_sizeof(void) { return sizeof(unsigned); }
 int snd_pcm_hw_params_current(void *h, void *p) { *(unsigned *)p = *(unsigned *)h; return 0; }
 int snd_pcm_hw_params_get_rate(const void *p, unsigned *r, int *d) { *r = *(const unsigned *)p; *d = 0; return 0; }
 long snd_pcm_writei(void *h, const void *b, unsigned long n) { (void)h; (void)b; return (long)n; }
 #else
+#include <dlfcn.h>
 extern long snd_pcm_writei(void *, const void *, unsigned long);
 static double now(void)
 {
@@ -39,6 +44,8 @@ int main(void)
     printf("44100 Hz: %.0f ms, the same address at 48000 Hz: %.0f ms (want 1100)\n", a, b);
     int ok = a > 1080 && b > 1080 && b < 1150;
     double late[2];
+    long long (*paused)(void) = (long long (*)(void))dlsym(RTLD_DEFAULT, "waa_pace_paused_ns");
+    long long p0 = paused ? paused() : -1;
     for (int k = 0; k < 2; k++) { /* a 150 ms pause between two 100 ms writes: caught up, then (WAA_PAUSE_MS) not */
         if (k) setenv("WAA_PAUSE_MS", "25", 1);
         handle = 44100 + k; /* a new rate: a fresh clock */
@@ -49,9 +56,11 @@ int main(void)
         snd_pcm_writei(&handle, 0, 4410);
         late[k] = now() - t;
     }
+    long long p1 = paused ? paused() : -1;
     printf("a write 150 ms late: %.0f ms by default (want 0: caught up), %.0f ms with WAA_PAUSE_MS=25 (want 100: the "
-           "clock stopped)\n", late[0], late[1]);
-    ok = ok && late[0] < 20 && late[1] > 85 && late[1] < 130;
+           "clock stopped); the media device's stopped time %lld ms before, %lld ms after (want 0, about 150)\n",
+           late[0], late[1], p0 / 1000000, p1 / 1000000);
+    ok = ok && late[0] < 20 && late[1] > 85 && late[1] < 130 && p0 == 0 && p1 > 140000000 && p1 < 200000000;
     printf(ok ? "PACE PASS\n" : "PACE FAIL\n");
     return !ok;
 }

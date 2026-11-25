@@ -1390,7 +1390,7 @@ class Storage(unittest.TestCase):
         "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
-        "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u2": 2, "u7": 7, "l10": 10,
+        "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u1": 1, "u2": 2, "u3": 3, "u4": 4, "u7": 7, "u8": 8, "l10": 10,
         "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
         "guidance": 4,  # stream_setup: a codec number 0..999 or none (stream.c setup_line)
         "cov": 4,  # stream_setup: ok or lost
@@ -1451,6 +1451,9 @@ class Storage(unittest.TestCase):
         # the playout cushion (stream-cush, stream_stop cu=): levels and times L10, counts U7 (aacfix.c publish_locked)
         "max": "l10", "min": "l10", "drop": "u7", "rep": "u7", "sil": "u7", "sil_ms": "l10", "pre": "l10", "fb": "u7",
         # lvl (the FIFO's level at the first hand-off) and stream_stop's pre: clamped by stream.c itself to 2 and 7 digits
+        # the link-adaptive mode on stream-cush, clamped by stream.c: mode 1 digit, entries 3, WIDE seconds 8, drops 4,
+        # the mean delay 4 (ms)
+        "mode": "u1", "wide": "u3", "wide_s": "u8", "sdrop": "u4", "kdrop": "u4", "dly": "u4",
         "lvl": "u2", "ag": "u7", "zr": "u7", "cu": ("l10", "l10", "u7", "u7", "u7", "l10", "u7", "u7", "u2"),
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text

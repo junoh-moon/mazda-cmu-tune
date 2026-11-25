@@ -1365,9 +1365,9 @@ static void minute_rows(void)
     printf("ok the minute stream-aac row carries every SPEC2 key and does not judge the mode\n");
 }
 
-/* SPEC3: the v3 state line has 70 keys and is at most 2040 bytes at the envelope, read into 2048 in the
- * daemon. These two lines carry every key in the preload's order, with the longest words v3 can print.
- * pad_v3_line() grows them to exactly 2040 bytes (an ignored extra key) plus the newline. */
+/* SPEC3: the state line is at most 4088 bytes at the envelope (raised from 2040 for the playout cushion's modes), read
+ * into 4096 in the daemon. These two lines carry every key in the preload's order, with the longest words v3 can print.
+ * pad_line() grows them to exactly 4088 bytes (an ignored extra key) plus the newline. */
 #define V3_VERDICT_BASE \
     "aacfix=1 pid=4242 gen=4242 sess=1 starts=1 wrapped=235 errors=1 push_fail=0 oversize=0 no_config=0 " \
     "bad_config=0 pcm_media_players=0 pcm_media_pushes=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 " \
@@ -1410,7 +1410,7 @@ static void minute_rows(void)
 
 static void pad_line(const char *path, const char *base, size_t total)
 {
-    char line[2200];
+    char line[4200];
     size_t n = strlen(base), pad = total - n;
     if (n > total - 5 || pad < 6) { printf("FAIL pad_line: base is %zu bytes\n", n); fails++; return; }
     memcpy(line, base, n);
@@ -1422,7 +1422,7 @@ static void pad_line(const char *path, const char *base, size_t total)
     put(path, line);
 }
 
-/* Items 1 and 2: a whole 2040-byte v3 line must be read (a 1024-byte reader rejects it whole), and every
+/* Items 1 and 2: a whole 4088-byte line must be read (a shorter reader rejects it whole), and every
  * word copied from it must hold v3's longest value: aac-unknown-player (18), 2/16>other>fail (15),
  * 0xffffffff (10). A truncated verdict must not read as another verdict or as no verdict at all. */
 static void v3_state(void)
@@ -1436,10 +1436,10 @@ static void v3_state(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
-    pad_line(aac, V3_VERDICT_BASE, 2040);
+    pad_line(aac, V3_VERDICT_BASE, 4088);
     stream_verdict_check("wireless");
     CHECK(has_row("stream_verdict why=aac-unknown-player first_why=- strike=1 at=55555 session=wireless win_units=235 win_out=0"),
-          "the 2040-byte v3 verdict line was ignored (no full verdict word / no state at all): %s", mode_text());
+          "the 4088-byte v3 verdict line was ignored (no full verdict word / no state at all): %s", mode_text());
     stream_session_end(1, 1, "wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=pcm path=none own_units=235 own_pcm=0 own_skip=0 own_first_ms=-1 "
                   "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- "
@@ -1452,7 +1452,7 @@ static void v3_state(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
-    pad_line(aac, V3_HEALTHY_BASE, 2040);
+    pad_line(aac, V3_HEALTHY_BASE, 4088);
     stream_minute_row("wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 rescued=0 resc_ok=140 resc_wait=0 verdict=- "
@@ -1460,7 +1460,7 @@ static void v3_state(void)
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
                   "win_units=0 win_out=0 xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 "
                   "idle_err=0 session=wireless sample=minute"),
-          "a 2040-byte healthy v3 line produced no minute row with every key");
+          "a 4088-byte healthy v3 line produced no minute row with every key");
     /* Phase 4's decision stands in v3: aac-he is a strike like aac-dead/aac-unknown-player, recorded
      * under its own verdict_why, and one strike keeps the mode aac. */
     unlink(strike_path()); unlink(flag_path());
@@ -1473,11 +1473,11 @@ static void v3_state(void)
     CHECK(!strcmp(mode_text(), "aac\n") &&
           has_row("stream_verdict why=he-aac first_why=- strike=1 at=4321 session=wireless win_units=141 win_out=0"),
           "aac-he was not kept as one strike: %s", mode_text());
-    printf("ok the 2040-byte v3 line: every key read, the longest verdict and path words kept whole\n");
+    printf("ok the 4088-byte v3 line: every key read, the longest verdict and path words kept whole\n");
 }
 
 /* c242069's actual maximum-width state line: every value at U7/L10 width, every word at its longest,
- * 1293 bytes with the trailing x-pad. The 2048-byte reader and every word() buffer must still hold it,
+ * 1293 bytes with the trailing x-pad. The 4096-byte reader and every word() buffer must still hold it,
  * and the two not-routed counters (own_nz / own_nz0) must survive on the verdict row. */
 static void state_width_max(void)
 {
@@ -3260,9 +3260,10 @@ static void h23(void)
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "start_ms=1000 starts=1 stops=0 own_rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
              "own_fail=- verdict=- cu_max=40 cu_min=2 cu_drop=3 cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 "
-             "cu_lvl=31 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
+             "cu_lvl=31 cu_mode=1 cu_wide=2 cu_wide_ms=61234 cu_sdrop=22 cu_kdrop=3 cu_dly=345 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
     stream_early_sample("wireless");
-    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 "
+    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 mode=1 wide=2 "
+                  "wide_s=61 sdrop=22 kdrop=3 dly=345 "
                   "ag=5/4/3/2/1/0 zr=1/0/0/0/0/7 sample=early session=wireless"), "no early cushion row");
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }

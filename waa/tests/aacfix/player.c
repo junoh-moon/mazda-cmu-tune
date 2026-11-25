@@ -32,13 +32,15 @@
  *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
  *     deinits the data player as the stock receiver does at a session's end. deinitrace: the last unit keeps being
  *     pushed from another thread every 2 ms through the final Stop and the deinit.
- * With WAA_PAUSE_MS=<ms> set (the cushion cases, as alsa_pace.c), a push made more than that after it was due is taken
- * as a pause of the whole process: the schedule goes on from the push instead of catching up with a burst (the
- * phone did not pause; "TEST pusher pause us=<late>").
+ * With WAA_PAUSE_MS=<ms> set (the cushion cases), the schedule moves by every pause alsa_pace.c stopped the media
+ * device's clock for (waa_pace_paused_ns): the phone and the device keep the same time across a pause of the whole
+ * qemu process, so it neither catches up with a burst nor leaves the device behind the phone.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start (after a Stop and a
  * Start on the same player: "r <us>", the time the Stop was called). */
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -157,8 +159,8 @@ int main(int argc, char **argv)
     if (!f || !log) return 1;
     uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0, period = 21333;
     static uint8_t buf[65536];
-    const char *pz = getenv("WAA_PAUSE_MS");
-    long long pause_us = pz ? atoll(pz) * 1000 : 0;
+    long long (*paused_ns)(void) = getenv("WAA_PAUSE_MS") ? (long long (*)(void))dlsym(RTLD_DEFAULT, "waa_pace_paused_ns") : 0;
+    long long paused_seen = 0;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
@@ -215,9 +217,10 @@ int main(int argc, char **argv)
         if (rc) fails++;
         n++;
         static long long due; /* when the next push is due (0: from now) */
-        if (pause_us && due && before - due > pause_us) { /* the process paused: on from here, no catch-up burst */
-            printf("TEST pusher pause us=%lld\n", before - due);
-            due = before;
+        if (paused_ns) { /* the device's clock stopped: the phone's schedule moves with it */
+            long long p = paused_ns() / 1000;
+            if (due && p > paused_seen) due += p - paused_seen;
+            paused_seen = p;
         }
         if (burst) burst--, due = 0;
         else {
@@ -230,6 +233,9 @@ int main(int argc, char **argv)
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);
+    if (getenv("WAA_PAUSE_MS")) /* what the schedule followed of the device's stopped time (alsa_pace.c) */
+        printf("TEST pusher followed us=%lld of %lld (%s)\n", paused_seen, paused_ns ? paused_ns() / 1000 : -1LL,
+               paused_ns ? "found" : "waa_pace_paused_ns not found");
     int deinit_race = 0;
     for (int i = 5; i < argc; i++) deinit_race |= !strcmp(argv[i], "deinitrace");
     pthread_t pt;

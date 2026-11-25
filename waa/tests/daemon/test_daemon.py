@@ -631,7 +631,10 @@ class Trial(unittest.TestCase):
         state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
                          "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
         wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-        self.assertRegex(self.log()[mark:], r"stream_verdict why=own-noout first_why=own-noout strike=2 at=4321 session=wireless")
+        # stream.c strike_record writes the mode (finish_lowering) BEFORE its stream_verdict row: the row may come a
+        # moment after the mode is seen (the ARM gate under qemu-user, 133fc11: the log held only strike=1 then)
+        wait_for(lambda: "stream_verdict why=own-noout first_why=own-noout strike=2 at=4321 session=wireless"
+                 in self.log()[mark:], 3)
         print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 

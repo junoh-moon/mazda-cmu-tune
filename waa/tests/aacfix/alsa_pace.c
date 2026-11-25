@@ -12,7 +12,9 @@
  * WAA_PAUSE_MS=<ms> set (the cushion cases), a write called more than that late is taken as a pause of the whole
  * process (qemu-user stops every thread at times: 50..150 ms measured on the cushion cases, 2026-11-25): the device's
  * clock stops for it instead of catching up, so a pause that a real device would not see (its own buffer plays
- * on) is not turned into 150 ms of audio taken at once; each such pause prints "TEST device pause us=<late>". */
+ * on) is not turned into 150 ms of audio taken at once; each such pause prints "TEST device pause us=<late>". The
+ * media device's stopped time so far is waa_pace_paused_ns(): player.c moves the phone's schedule by the same amount,
+ * so both clocks stop together and a writer that was late alone (no whole-process pause) changes no level. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
@@ -45,6 +47,8 @@ static long long rate_of(void *pcm)
     free(p);
     return rate >= 8000 && rate <= 192000 ? rate : 48000;
 }
+static long long g_paused_ns; /* the media device's stopped time (atomic) */
+long long waa_pace_paused_ns(void) { return __sync_fetch_and_add(&g_paused_ns, 0); }
 long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
 {
     static wfn next;
@@ -85,6 +89,8 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         long long pause = pz ? atoll(pz) * 1000000LL : 0;
         if (pause > 0 && late > pause) { /* a pause of the process: the device's clock stops for it */
             h[k].t0 += late;
+            const char *nm = name ? name(pcm) : 0;
+            if (nm && !strcmp(nm, "androidautoMainAudio")) __sync_fetch_and_add(&g_paused_ns, late);
             char line[48];
             int n = snprintf(line, sizeof line, "TEST device pause us=%lld\n", late / 1000);
             if (write(1, line, (size_t)n) < 0) { /* best effort */ }

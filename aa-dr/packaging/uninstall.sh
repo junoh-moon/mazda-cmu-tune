@@ -86,7 +86,8 @@ done
 MODE=OFF; set_config
 # Clear the trial before committing REMOVE. Repair retains the decision.
 if [ "${MX5DR_REPAIR:-}" != 1 ]; then
-    rm -f "$persist/waa/radio-arm" "$persist/waa/radio-arm-retired" "$persist/cmu-tune/radio/want" 2>/dev/null || :
+    rm -f "$persist/waa/radio-arm" "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" \
+        "$persist/cmu-tune/radio/want" 2>/dev/null || :
 fi
 # Make the staged contents durable before replacing any OEM directory entry.
 sync

@@ -2,12 +2,16 @@
 #include "daemon.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <poll.h>
 #include <linux/rtnetlink.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* The shim publishes the last command only. Keep its endpoint and sequence
@@ -26,6 +30,10 @@ static struct {
 static int address, dial_present;
 static long long dial_until;
 int64_t listen_retry_due;
+static struct {
+    int watch, result, present, sync_needed, accept_result;
+    pid_t child;
+} addr = {.watch = -1, .result = -1};
 
 void listen_dial(int present)
 {
@@ -109,7 +117,7 @@ static int transient(const struct receiver *s)
            !strcmp(r, "update-info") || !strncmp(r, "update-info-", 12);
 }
 
-int address_watch(void)
+static int address_watch(void)
 {
     struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR};
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -124,44 +132,149 @@ static int has_address(void)
 {
     struct ifreq req = {.ifr_name = "wlan0"};
     struct in_addr want;
+    if (inet_pton(AF_INET, ip(), &want) != 1)
+        return 0;
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
-        return 0;
-    int present = inet_pton(AF_INET, ip(), &want) == 1 && !ioctl(fd, SIOCGIFADDR, &req) &&
-                  ((struct sockaddr_in *)&req.ifr_addr)->sin_addr.s_addr == want.s_addr;
+        return -1;
+    int present;
+    if (ioctl(fd, SIOCGIFADDR, &req))
+        present = errno == EADDRNOTAVAIL || errno == ENODEV ? 0 : -1;
+    else
+        present = ((struct sockaddr_in *)&req.ifr_addr)->sin_addr.s_addr == want.s_addr;
     close(fd);
     return present;
 }
 
-/* RTM_NEWADDR can follow RTM_DELADDR before we sample the interface. Preserve
-   the addition edge only for this endpoint, even in a coalesced burst. */
-void address_changed(int *fd)
+void address_health(void)
 {
-    union { struct nlmsghdr header; char bytes[8192]; } msg;
-    int n = recv(*fd, &msg, sizeof msg, 0);
-    if (n < 0 && errno != ENOBUFS && errno != EAGAIN && errno != EINTR) {
-        close(*fd);
-        *fd = -1;
+    if (addr.watch < 0) {
+        addr.watch = address_watch();
+        addr.sync_needed = 1;
     }
-    for (struct nlmsghdr *h = &msg.header; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-        if (h->nlmsg_type != RTM_NEWADDR || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+    if (addr.child && waitpid(addr.child, NULL, WNOHANG) == addr.child)
+        addr.child = 0;
+    if (!addr.sync_needed || addr.child || addr.result >= 0)
+        return;
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK))
+        return;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (!child) {
+        close_inherited(pipefd[1]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        /* Stock devinet_ioctl takes RTNL, also held by cfg80211 testmode.
+           Keep just one helper if a kernel wait delays even its exit. */
+        alarm(4);
+        int present = has_address();
+        _exit(write(pipefd[1], &present, sizeof present) == sizeof present ? 0 : 1);
+    }
+    close(pipefd[1]);
+    if (child < 0) {
+        close(pipefd[0]);
+        return;
+    }
+    addr.child = child;
+    addr.result = pipefd[0];
+    addr.sync_needed = 0;
+    addr.accept_result = 1;
+}
+
+int address_watch_fd(void) { return addr.watch; }
+int address_sync_fd(void) { return addr.result; }
+
+/* The watch is subscribed before the snapshot starts. A matching notification
+   after that point is authoritative, including a delete followed by an add. */
+static int address_events(void)
+{
+    union { struct nlmsghdr header; char bytes[8192]; } buf;
+    struct sockaddr_nl from = {0};
+    struct iovec iov = {.iov_base = buf.bytes, .iov_len = sizeof buf.bytes};
+    struct msghdr msg = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &iov, .msg_iovlen = 1};
+    int n = recvmsg(addr.watch, &msg, MSG_DONTWAIT);
+    if (n < 0)
+        return errno == EAGAIN || errno == EINTR ? 0 : -1;
+    if (from.nl_pid || from.nl_family != AF_NETLINK)
+        return 0;
+    if (msg.msg_flags & MSG_TRUNC)
+        return -1;
+    struct in_addr want;
+    if (inet_pton(AF_INET, ip(), &want) != 1)
+        return 0;
+    for (struct nlmsghdr *h = &buf.header; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+        if (h->nlmsg_type == NLMSG_OVERRUN)
+            return -1;
+        if ((h->nlmsg_type != RTM_NEWADDR && h->nlmsg_type != RTM_DELADDR) ||
+            h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
             continue;
         struct ifaddrmsg *a = NLMSG_DATA(h);
-        if (a->ifa_family != AF_INET || a->ifa_index != if_nametoindex("wlan0"))
+        if (a->ifa_family != AF_INET)
             continue;
-        struct in_addr want;
-        int len = IFA_PAYLOAD(h);
-        for (struct rtattr *r = IFA_RTA(a); RTA_OK(r, len); r = RTA_NEXT(r, len))
+        int local = 0, wlan = 0, len = IFA_PAYLOAD(h);
+        for (struct rtattr *r = IFA_RTA(a); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
             if (r->rta_type == IFA_LOCAL && RTA_PAYLOAD(r) == sizeof want &&
-                inet_pton(AF_INET, ip(), &want) == 1 && !memcmp(&want, RTA_DATA(r), sizeof want))
+                !memcmp(&want, RTA_DATA(r), sizeof want))
+                local = 1;
+            if (r->rta_type == IFA_LABEL && RTA_PAYLOAD(r) == sizeof "wlan0" &&
+                !memcmp("wlan0", RTA_DATA(r), sizeof "wlan0"))
+                wlan = 1;
+        }
+        if (local && wlan) {
+            addr.present = h->nlmsg_type == RTM_NEWADDR;
+            addr.accept_result = 0;
+            if (addr.present)
                 l.edge = 1;
+        }
+    }
+    return 0;
+}
+
+void address_update(int watch_ready, int sync_ready)
+{
+    int lost = watch_ready && address_events();
+    if (lost) {
+        /* Drop queued events from before the loss. Subscribe again, then
+           take a fresh snapshot to cover the gap between the two watches. */
+        close(addr.watch);
+        addr.watch = -1;
+        addr.present = addr.accept_result = 0;
+    }
+    if (sync_ready) {
+        int present;
+        ssize_t n = read(addr.result, &present, sizeof present);
+        if (n >= 0 || (errno != EINTR && errno != EAGAIN)) {
+            close(addr.result);
+            addr.result = -1;
+            if (addr.accept_result) {
+                if (n == sizeof present && present >= 0)
+                    addr.present = present;
+                else
+                    addr.sync_needed = 1;
+            }
+        }
+    }
+    if (lost)
+        address_health();
+}
+
+void address_stop(void)
+{
+    if (addr.watch >= 0)
+        close(addr.watch);
+    if (addr.result >= 0)
+        close(addr.result);
+    if (addr.child) {
+        kill(addr.child, SIGKILL);
+        waitpid(addr.child, NULL, WNOHANG);
     }
 }
 
 void listen_address(int worker)
 {
     listen_retry_due = 0; /* Only a still-eligible cooldown can rearm the poll. */
-    int present = worker && has_address();
+    int present = worker && addr.present;
     if (present != address) {
         address = present;
         note("listen_address present=%d ip=%s", address, ip());

@@ -33,6 +33,8 @@
 #include <unistd.h>
 
 static const char ARM_FILE[] = "radio-arm", RETIRED_FILE[] = "radio-arm-retired";
+/* Startup recovery writes these while the coordinator can checkpoint a dial. */
+static const char ARM_STAGE[] = ".radio-arm.new";
 /* The challengers, in order: name, firmware image (CMU TUNE's selector), channel 1, the U-APSD line. */
 const struct arm_set arm_list[] = {
 #ifndef ARM_WITHOUT_PSI /* the psi challengers: whether they ship is the owner's decision (delete this line pair) */
@@ -257,7 +259,7 @@ static int save(void)
 {
     char text[700];
     arm_format(&g, text, sizeof text);
-    int rc = atomic_file(ARM_FILE, text);
+    int rc = atomic_file_staged(ARM_STAGE, ARM_FILE, text);
     if (rc)
         note("radio_arm_save_failed errno=%d", errno);
     else
@@ -392,7 +394,7 @@ static void retired_read(void)
             retired_parse(tail + 1, (int)strlen(tail + 1));
             if (before != g_dropped) {
                 retired_format(text, sizeof text);
-                g_retire_pending = atomic_file(RETIRED_FILE, text) != 0;
+                g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
             }
         }
     }
@@ -421,7 +423,7 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
     char text[512];
     retired_format(text, sizeof text);
     int staged = !g_no_radio_dir && !want_write(text);
-    int failed = atomic_file(RETIRED_FILE, text) != 0;
+    int failed = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
     g_retire_pending = staged && failed;
     if (failed)
         g_ok = 0;
@@ -572,6 +574,51 @@ void arm_boot(const char *boot)
     running();
     want_write(NULL);
     trial_rows();
+}
+
+/* Private, same-build pipe from startup recovery. The parent can start the
+   AP only after recovery completes and the controller state is available. */
+struct arm_boot_result {
+    struct arm_trial trial;
+    unsigned dropped, blocked, fw;
+    int ok, dirty, retire_pending, no_radio_dir;
+    char why[ARM_MAX][24], want[8];
+};
+
+int arm_boot_send(const char *boot, int fd)
+{
+    arm_boot(boot);
+    struct arm_boot_result result = {
+        .trial = g, .dropped = g_dropped, .blocked = g_blocked, .fw = g_fw,
+        .ok = g_ok, .dirty = g_dirty, .retire_pending = g_retire_pending, .no_radio_dir = g_no_radio_dir,
+    };
+    memcpy(result.why, g_why, sizeof result.why);
+    memcpy(result.want, g_want, sizeof result.want);
+    return write(fd, &result, sizeof result) == sizeof result ? 0 : -1;
+}
+
+int arm_boot_take(int *fd)
+{
+    if (*fd < 0)
+        return 0;
+    struct arm_boot_result result;
+    ssize_t n = read(*fd, &result, sizeof result);
+    close(*fd);
+    *fd = -1;
+    if (n != sizeof result)
+        return -1;
+    g = result.trial;
+    g_dropped = result.dropped;
+    g_blocked = result.blocked;
+    g_fw = result.fw;
+    g_ok = result.ok;
+    g_dirty = result.dirty;
+    g_retire_pending = result.retire_pending;
+    g_no_radio_dir = result.no_radio_dir;
+    memcpy(g_why, result.why, sizeof g_why);
+    memcpy(g_want, result.want, sizeof g_want);
+    running();
+    return 0;
 }
 
 const char *arm_start(void)
@@ -747,6 +794,8 @@ int arm_restart_due(void)
 
 void arm_exit(void)
 {
+    if (!*g.boot)
+        return;
     arm_checkpoint();
     trial_rows();
 }

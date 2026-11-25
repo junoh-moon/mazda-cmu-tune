@@ -478,14 +478,14 @@ int mode_write_boot(const char *path, const char *mode, unsigned misses, const c
     return 0;
 }
 
-int atomic_file(const char *name, const char *data)
+int atomic_file_staged(const char *stage, const char *name, const char *data)
 {
-    int fd = open(".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open(stage, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -1;
     size_t len = strlen(data);
     int bad = write(fd, data, len) != (ssize_t)len || fsync(fd);
-    if (close(fd) || bad || rename(".new", name))
+    if (close(fd) || bad || rename(stage, name))
         return -1;
     fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
@@ -493,6 +493,11 @@ int atomic_file(const char *name, const char *data)
     bad = fsync(fd);
     close(fd);
     return bad;
+}
+
+int atomic_file(const char *name, const char *data)
+{
+    return atomic_file_staged(".new", name, data);
 }
 
 int save_record(const struct record *r)

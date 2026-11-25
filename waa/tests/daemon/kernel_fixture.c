@@ -19,14 +19,16 @@
 #ifdef TEST_PRELOAD
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <linux/rtnetlink.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 
 /* Aligned 32-bit words also work on the ARMv7 guest. Apply requests only
-   on return from the coordinator's five-descriptor poll. Acknowledge on its
+   on return from the coordinator's six-descriptor poll. Acknowledge on its
    next poll, after that pass has processed timers, I/O and helper results. */
 static volatile unsigned *clock_words;
 static unsigned offset_ms;
@@ -42,7 +44,7 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     static int (*real_poll)(struct pollfd *, nfds_t, int);
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
-    int main_loop = clock_words && count == 5 && getpid() == coordinator;
+    int main_loop = clock_words && count == 6 && getpid() == coordinator;
     if (main_loop)
         clock_words[1] = offset_ms;
     int rc = real_poll(fds, count, timeout);
@@ -144,12 +146,45 @@ pid_t waitpid(pid_t pid, int *status, int options)
     return real_wait(pid, status, options);
 }
 
+static void trial_sync_mark(const char *path, const char *file, const char *edge)
+{
+    struct timespec now;
+    FILE *f = fopen(path, "a");
+    if (!f || clock_gettime(CLOCK_MONOTONIC, &now))
+        abort();
+    fprintf(f, "%s %s %lld\n", file, edge, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
+    fclose(f);
+}
+
 int fsync(int fd)
 {
     static int (*real_sync)(int);
     if (!real_sync)
         real_sync = dlsym(RTLD_NEXT, "fsync");
+    /* Stall the first checkpoint and want data syncs, leaving unrelated
+       files and all subsequent writes at normal speed. */
+    const char *trial = getenv("WAA_TEST_ARM_START_DELAY");
+    const char *which = NULL;
+    if (trial) {
+        char proc[64], data[16];
+        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (in >= 0) {
+            ssize_t n = read(in, data, sizeof data);
+            close(in);
+            if (n >= 11 && !memcmp(data, "gen=3 boot=", 11) && access("radio-arm", F_OK))
+                which = "record";
+            else if (n >= 3 && !memcmp(data, "fw=", 3))
+                which = "want";
+        }
+    }
+    if (which) {
+        trial_sync_mark(trial, which, "begin");
+        poll(NULL, 0, 1500);
+    }
     int rc = real_sync(fd);
+    if (which)
+        trial_sync_mark(trial, which, "end");
     const char *path = getenv("WAA_TEST_LOG_SYNC");
     struct stat file, log;
     if (!rc && path && !fstat(fd, &file) && !stat("daemon.log", &log) &&
@@ -369,11 +404,92 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
 }
 #endif
 
+#ifdef TEST_PRELOAD
+/* The AP fixture changes a file instead of configuring wlan0. Convert its
+   ordered inotify edges to the IPv4 devinet notifications from Linux 3.0.35. */
+static int route_fd = -1;
+static char route_leaf[NAME_MAX + 1];
+
+int bind(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    int (*real)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "bind");
+    if (fd != route_fd || addr->sa_family != AF_NETLINK)
+        return real(fd, addr, len);
+    if (((const struct sockaddr_nl *)addr)->nl_groups != RTMGRP_IPV4_IFADDR)
+        abort();
+    char path[PATH_MAX];
+    const char *assigned = getenv("WAA_TEST_ROUTE_ADDR");
+    if (!assigned)
+        assigned = getenv("WAA_FIXTURE_ADDR");
+    if (snprintf(path, sizeof path, "%s", assigned) >= (int)sizeof path)
+        abort();
+    char *leaf = strrchr(path, '/');
+    if (!leaf || strlen(leaf + 1) >= sizeof route_leaf)
+        abort();
+    strcpy(route_leaf, leaf + 1);
+    *leaf = 0;
+    return inotify_add_watch(fd, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) < 0 ? -1 : 0;
+}
+
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    ssize_t (*real)(int, struct msghdr *, int) = dlsym(RTLD_NEXT, "recvmsg");
+    if (fd != route_fd)
+        return real(fd, msg, flags);
+    union { struct inotify_event event; char bytes[4096]; } events;
+    ssize_t n = read(fd, events.bytes, sizeof events.bytes);
+    if (n < 0)
+        return n;
+    *(struct sockaddr_nl *)msg->msg_name = (struct sockaddr_nl){.nl_family = AF_NETLINK};
+    msg->msg_namelen = sizeof(struct sockaddr_nl);
+    msg->msg_flags = 0;
+    size_t used = 0;
+    for (ssize_t pos = 0; pos < n;) {
+        struct inotify_event *e = (void *)(events.bytes + pos);
+        pos += sizeof *e + e->len;
+        if (e->mask & IN_Q_OVERFLOW || (e->len && !strcmp(e->name, ".address-loss"))) {
+            errno = ENOBUFS;
+            return -1;
+        }
+        if (!e->len || strcmp(e->name, route_leaf))
+            continue;
+        struct {
+            struct nlmsghdr header;
+            struct ifaddrmsg address;
+            struct rtattr local;
+            struct in_addr ip;
+            struct rtattr label;
+            char name[8];
+        } row = {
+            .header = {.nlmsg_type = e->mask & (IN_CREATE | IN_MOVED_TO) ? RTM_NEWADDR : RTM_DELADDR},
+            .address = {.ifa_family = AF_INET, .ifa_index = 2},
+            .local = {.rta_len = RTA_LENGTH(4), .rta_type = IFA_LOCAL},
+            .label = {.rta_len = RTA_LENGTH(sizeof "wlan0"), .rta_type = IFA_LABEL},
+            .name = "wlan0",
+        };
+        row.header.nlmsg_len = sizeof row;
+        const char *ip = getenv("WAA_AP_IP");
+        row.ip.s_addr = inet_addr(ip ? ip : "192.168.53.1");
+        if (used + sizeof row > msg->msg_iov->iov_len)
+            abort();
+        memcpy((char *)msg->msg_iov->iov_base + used, &row, sizeof row);
+        used += sizeof row;
+    }
+    if (!used) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return used;
+}
+#endif
+
 int __wrap_socket(int family, int type, int protocol)
 {
     if (family == AF_INET && protocol == IPPROTO_RAW)
         return __real_socket(family, SOCK_DGRAM, 0);
 #ifdef TEST_PRELOAD
+    if (family == AF_NETLINK && protocol == NETLINK_ROUTE && getenv("WAA_FIXTURE_ADDR"))
+        return route_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (family == AF_NETLINK && protocol == 4 && getenv("WAA_TEST_DIAG")) {
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, sv))
@@ -401,9 +517,22 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         return -1;
 #endif
     }
+#ifdef TEST_PRELOAD
+    const char *rtnl = getenv("WAA_TEST_RTNL_HELD");
+    /* Stock Linux 3.0.35 devinet_ioctl takes RTNL for SIOCGIFADDR.
+       Model it while stock cfg80211 testmode holds the same lock. */
+    if (request == SIOCGIFADDR && rtnl && !access(rtnl, F_OK))
+        poll(NULL, 0, 10000);
+#endif
     const char *assigned = getenv("WAA_FIXTURE_ADDR");
-    if (assigned && access(assigned, F_OK))
+#ifdef TEST_PRELOAD
+    if (request == SIOCGIFADDR && getenv("WAA_TEST_SNAPSHOT_ADDR"))
+        assigned = getenv("WAA_TEST_SNAPSHOT_ADDR");
+#endif
+    if (assigned && access(assigned, F_OK)) {
+        errno = EADDRNOTAVAIL;
         return -1;
+    }
     const char *ip = getenv("WAA_AP_IP");
     ((struct sockaddr_in *)&r->ifr_addr)->sin_addr.s_addr =
         inet_addr(request == SIOCGIFADDR ? (ip ? ip : "192.168.53.1") : "255.255.255.0");

@@ -57,6 +57,8 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
+int arm_boot_send(const char *boot, int fd);
+int arm_boot_take(int *fd);
 const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */
 const char *arm_word(void);
 unsigned arm_channel(void);    /* the AP start's channel */

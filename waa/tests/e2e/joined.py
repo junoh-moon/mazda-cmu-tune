@@ -990,8 +990,9 @@ def exercise(r, args, product, scenario):
                 (r.rig.tmp / "waa-aac/state").write_text(
                     V3_NOOUT.replace("sess=1", "sess=2").replace("verdict_ms=12345", "verdict_ms=12346"))
                 wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-                require("stream_verdict why=own-noout first_why=own-noout strike=2 at=12346 session=wireless" in r.logs_only()[second.dm:],
-                        "the second boot did not lower the mode:\n" + r.logs_only()[second.dm:][-1500:])
+                # The rename is visible while the daemon still syncs the
+                # directory. Wait for its separate verdict publication.
+                r.logged(r"stream_verdict why=own-noout first_why=own-noout strike=2 at=12346 session=wireless", second.dm)
                 print("STREAM E2-aac-noout: second boot, strike 2 -> stock why=aac-dead", flush=True)
             if r.variant == "E2-aac-pcm":
                 # Second wireless session with PCM at the AAC sink: two in a row settle on phone-pcm.

@@ -105,12 +105,15 @@ static struct {
     unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
 } fx;
 static unsigned diag_queries, fw_reads;
+static int direct_fw_files;
 /* the sampler's driver_state reads, counted where the coordinator asks for them (its worker makes the read) */
 int __real_fwr_read_file(const char *path, char *buf, size_t cap);
 int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
 {
     if (strstr(path, "/driver_state"))
         fw_reads++;
+    if (direct_fw_files)
+        return read_text(path, buf, cap);
     return __real_fwr_read_file(path, buf, cap);
 }
 static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
@@ -461,13 +464,21 @@ static void tcp_scenario(int64_t t, int stopped)
         }
     }
 }
+/* The simulated clock advances faster than the worker's real clock. Give
+   each pass the same fresh worker budget the coordinator would use. */
+static void fixture_link_tick(int64_t *until)
+{
+    fwr_begin_pass(0);
+    link_tick(until);
+}
+
 /* The coordinator's loop as main.c runs it: link_tick at each deadline it asks for, the scenario first. */
 static void tcp_run(int64_t start, int64_t end, int stopped)
 {
     while (now < start + end) {
         tcp_scenario(now - start, stopped);
         int64_t until = INT64_MAX;
-        link_tick(&until);
+        fixture_link_tick(&until);
         if (until <= now)
             until = now + 1;
         now = until < start + end ? until : start + end;
@@ -482,7 +493,7 @@ static void car_second(long long *rx)
     now += 1000;
     *rx += 400000;
     car_rx(*rx);
-    link_tick(&until);
+    fixture_link_tick(&until);
 }
 static void car_reconnect(int m, int seconds, long long *rx)
 {
@@ -551,6 +562,9 @@ int main(int argc, char **argv)
     if (argc != 3)
         return 2;
     if (!strcmp(argv[1], "retention")) {
+        /* The accelerated ten-hour writer test supplies readable files on
+           every simulated pass. Worker delays have their own fwread tests. */
+        direct_fw_files = 1;
         note("first_session_row");
         /* The stock Bluetooth manager's services as a car session has them (bus.c passes them on). */
         bca_state(1, 3);
@@ -563,7 +577,7 @@ int main(int argc, char **argv)
             for (int second = 0; second < 60; second++) {
                 int64_t until = INT64_MAX;
                 now += 1000;
-                link_tick(&until);
+                fixture_link_tick(&until);
             }
             video_state(0);
             resource_sample("wireless", SAMPLE_MINUTE);
@@ -601,7 +615,7 @@ int main(int argc, char **argv)
                 now += 1000;
                 rx += 400000 + (second % 9) * 70000;
                 car_rx(rx);
-                link_tick(&until);
+                fixture_link_tick(&until);
                 if (second == 20 || second == 50) /* the stock segments' keeper: receipt rows */
                     note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
                                  "total_bytes=580221 files=8");
@@ -637,7 +651,7 @@ int main(int argc, char **argv)
         for (int second = 0; second < 42; second++) {
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         car_row("ap", 51);
         car_row("shim=idle", 35);
@@ -694,7 +708,7 @@ int main(int argc, char **argv)
                 setenv("FIXTURE_DIAG_STATE", !strcmp(plan[i], "tw") ? "6" : "10", 1);
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             const char *c = strstr(video_gap_context(now), " rxq=");
             printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
         }
@@ -727,7 +741,7 @@ int main(int argc, char **argv)
                 unsetenv("FIXTURE_DIAG_FAIL");
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             const char *c = strstr(video_gap_context(now), " rxq=");
             printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
         }
@@ -747,7 +761,7 @@ int main(int argc, char **argv)
             fclose(f);
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             printf("[%s]\n", video_gap_context(now));
         }
         return 0;
@@ -771,7 +785,7 @@ int main(int argc, char **argv)
             now += 1000;
             rx += k * 100LL * 125;
             car_rx(rx);
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         static char text[4096];
         int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 vdrop=off sid=1 ended=0 starts=1 frames=1 "
@@ -806,7 +820,7 @@ int main(int argc, char **argv)
             now += 1000;
             rx += max ? 99999LL * 125 : k * 100LL * 125;
             car_rx(rx);
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         static char worst[2048], text[4096];
         int at = 0;
@@ -840,7 +854,7 @@ int main(int argc, char **argv)
                 now += 1000;
                 rx += 12500;
                 car_rx(rx);
-                link_tick(&until);
+                fixture_link_tick(&until);
             }
             for (int i = 0; i < 300; i++)
                 note("radio fill=%d", i);
@@ -857,7 +871,7 @@ int main(int argc, char **argv)
                     now += 1000;
                     rx += 12500;
                     car_rx(rx);
-                    link_tick(&until);
+                    fixture_link_tick(&until);
                 }
                 char *w = strstr(text, " worst=");
                 if (!w)

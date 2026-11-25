@@ -26,8 +26,6 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
-void fwr_begin_pass(int health);
-
 static int passed, failed;
 #define CHECK(name, cond) do { if (cond) { passed++; printf("ok   %s\n", name); } \
     else { failed++; printf("FAIL %s (line %d)\n", name, __LINE__); } } while (0)
@@ -150,9 +148,12 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
         return 0;
     unsigned sel = g32(q + 44) - 0xf0;
-    if (!strcmp(mode, "error")) {
+    if (sel > 8)
+        abort();
+    int no_id = sel >= 7 && !strcmp(mode, "no-fwid");
+    if (!strcmp(mode, "error") || no_id) {
         memset(out, 0, 36);
-        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)-ENODEV);
+        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)(no_id ? -EOPNOTSUPP : -ENODEV));
         memcpy(out + 20, q, 16);
         return 36;
     }
@@ -171,8 +172,12 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     p16(out + 20, 4 + 4 + 576), p16(out + 22, 69 | 0x8000);
     p16(out + 24, 4 + 576), p16(out + 26, 3);
     uint8_t *d = out + 28;
-    p16(d, 10), p16(d + 2, 1), p32(d + 4, fwr_addr[sel < 7 ? sel : 0] + !strcmp(mode, "echo")), p32(d + 8, fwr_width[sel < 7 ? sel : 0]);
-    p32(d + 12, field_values ? field_values[sel < 7 ? sel : 0] : value);
+    /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8, both words.
+       Use invented values so the fixture carries no stock firmware. */
+    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : fwr_addr[sel];
+    unsigned width = sel >= 7 ? 4 : fwr_width[sel];
+    p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
+    p32(d + 12, sel == 7 ? 0x01234567 : sel == 8 ? 0x89abcdef : field_values ? field_values[sel] : value);
     if (!strcmp(mode, "short"))
         return 40;
     return len;
@@ -340,6 +345,39 @@ static void session(const char *m)
     fwr_session_start(dbg, "phy0");
 }
 
+static int fwid_case(const char *m, const char *expected)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-fwid-%d", getpid());
+        char sys[300], pick[300], rm[300];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        snprintf(pick, sizeof pick, "%s/cmutune-radio", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", pick, 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        const char *line = "radio_pick driver=diag reason=armed out=1 fw=tim\n";
+        put_file("cmutune-radio", line, strlen(line));
+        node(0x203, 5, 10);
+        now_ms = 100000;
+        session(m);
+        run_for(1000);
+        int confirm_due = fwr_confirm_due();
+        fwr_session_end();
+        fwr_session_start(NULL, NULL);
+        const char *row = row_with("radio_pick ");
+        int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 && confirm_due;
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        _exit(ok ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static int rows_mode(void);
 static void blocked(int sig)
 {
@@ -354,6 +392,8 @@ int main(int argc, char **argv)
     signal(SIGALRM, blocked);
     if (argc > 1 && !strcmp(argv[1], "rows"))
         return rows_mode();
+    CHECK("fwid: both firmware words on the one radio_pick row", fwid_case("ok", " fwid=01234567/89abcdef"));
+    CHECK("fwid: older diagnostic modules still log the one radio_pick row", fwid_case("no-fwid", " fwid=-"));
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */
@@ -361,7 +401,7 @@ int main(int argc, char **argv)
     static const uint8_t want[48] = {0x30, 0, 0, 0, 0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, 8, 0, 1, 0,
                                      2, 0, 0, 0, 0x14, 0, 0x45, 0x80, 8, 0, 1, 0, 2, 0, 0, 0, 8, 0, 4, 0, 0xf0, 0, 0, 0};
     CHECK("request: 48 bytes, command 45, WIPHY, nested TESTDATA (interrogate, selector 0xf0)", n == 48 && !memcmp(buf, want, 48));
-    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 7) == 0);
+    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 9) == 0);
     uint8_t q[48], a[700];
     fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_GATE); /* phy0 */
     mode = "ok", value = 0x1800;
@@ -467,7 +507,7 @@ int main(int argc, char **argv)
     now_ms = 100000;
     session("ok");
     CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=-"));
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=- fwid=-"));
     CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];

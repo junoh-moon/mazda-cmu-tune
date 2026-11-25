@@ -1704,7 +1704,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                 sound = [d[2] / 1000 - t0 for d in sn["dev"] if d[3]]
                 nums = {"h300": hole(100), "h700": hole(240)}
                 for u, g in gap.items():  # what was queued when the phone went quiet: the device played unit u then
-                    d = dev_ms(sn, segs, (u + 1) * U - 1)
+                    d = dev_ms(sn, segs, u * U - 1)  # (the reference decode is one unit late: unit u ends at u * U)
                     nums[f"reserve{300 if u == 99 else 700}"] = None if d is None else d - g
                     nums[f"level{300 if u == 99 else 700}"] = at(sn, "P", tb[u + 1], 4)  # the FIFO as the gap began
                     nums[f"down{300 if u == 99 else 700}"] = at(sn, "T", tb[u + 1], 5)

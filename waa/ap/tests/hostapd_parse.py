@@ -18,10 +18,17 @@ with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
     d = Path(tmp)
     # lib.sh's own writer under the car's ash: the plain file, then the tuned one.
     subprocess.run(shell + ["-c", '. "$1" && s=$2 ssid=AA key=12345678 channel=6 && write_configs plain && '
-                            'cp "$s/hostapd.conf" "$s/plain.conf" && write_configs tuned', "sh", str(lib), tmp],
+                            'cp "$s/hostapd.conf" "$s/plain.conf" && write_configs tuned && '
+                            'cp "$s/hostapd.conf" "$s/tuned.conf" && arm=b && write_configs tuned && '
+                            'cp "$s/hostapd.conf" "$s/tuned-b.conf" && write_configs plain', "sh", str(lib), tmp],
                    check=True, timeout=25)
     plain = (d / "plain.conf").read_text()
-    tuned = (d / "hostapd.conf").read_text()
+    tuned = (d / "tuned.conf").read_text()
+    tuned_b = (d / "tuned-b.conf").read_text()
+    plain_b = (d / "hostapd.conf").read_text()
+    # The U-APSD arm B (README "U-APSD arm"): exactly one line more than A, at the end, on either profile.
+    assert tuned_b == tuned + "uapsd_advertisement_enabled=1\n", tuned_b
+    assert plain_b == plain + "uapsd_advertisement_enabled=1\n", plain_b
     # The phone's best-effort uplink (its video) gets a 3.008 ms transmit opportunity (94 x 32 us).
     assert tuned.endswith("\nwmm_ac_be_txop_limit=94\n"), tuned
 
@@ -34,6 +41,9 @@ with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
 
     assert reaches_driver(plain), "the stock hostapd refuses the plain file"
     assert reaches_driver(tuned), "the stock hostapd refuses the tuned file"
+    assert reaches_driver(tuned_b), "the stock hostapd refuses the tuned file with U-APSD (arm B)"
+    assert reaches_driver(plain_b), "the stock hostapd refuses the plain file with U-APSD (arm B)"
+    assert not reaches_driver(tuned_b.replace("uapsd_advertisement_enabled=1", "uapsd_advertisement_enabeld=1"))
     for bad in ("wmm_ac_be_txop_limit=70000", "wmm_ac_be_txop_limt=94"):
         assert not reaches_driver(tuned.replace("wmm_ac_be_txop_limit=94", bad)), bad
-print("PASS stock hostapd 2.6 reads the plain and tuned files and refuses a bad wmm_ac line")
+print("PASS stock hostapd 2.6 reads the plain and tuned files, each with the U-APSD line (arm B), and refuses a bad wmm_ac or uapsd line")

@@ -44,8 +44,8 @@ validate() {
 # instead of 1 Mbit/s (the driver's 2.4 GHz table has all eight). The stock
 # hostapd 2.6 parses these three lines (qemu-user, 2026-11-22). Left out:
 # beacon_int=50 (no stock profile uses it; it doubles the beacons the
-# Bluetooth coexistence protects) and U-APSD (a fault would stall the
-# downlink after the phone has joined, which no start check sees).
+# Bluetooth coexistence protects). U-APSD is the arm B below, never part of
+# this profile.
 # The fourth line is for the phone's uplink, its video: hostapd's WMM
 # parameter element (always sent, wmm_enabled=1; it carries all four access
 # classes, the other three keep hostapd 2.6's defaults) tells the phone a
@@ -59,8 +59,13 @@ tuned_config() {
         "wmm_ac_be_txop_limit=$txop_be"
 }
 
+# The U-APSD arm B (README "U-APSD arm"; the daemon picks the boot's arm, daemon/arm.c): the AP advertises
+# U-APSD, so a dozing phone's own QoS frames release what the firmware holds for it even while its beacons
+# carry an empty TIM. One line; the stock hostapd 2.6 reads it (tests/hostapd_parse.py).
+uapsd_config() { printf '%s\n' uapsd_advertisement_enabled=1; }
+
 # $1 plain: the configuration every car session ran up to c69c81f, byte for
-# byte; tuned: the same with tuned_config's lines at the end.
+# byte; tuned: the same with tuned_config's lines at the end. $arm b: one line more at the very end.
 write_configs() {
     case ${1:-} in tuned|plain) ;; *) return 1;; esac
     cat > "$s/hostapd.conf" <<CONFIG || return 1
@@ -82,6 +87,7 @@ wpa_pairwise=CCMP
 wpa_passphrase=$key
 CONFIG
     [ "$1" = plain ] || tuned_config >> "$s/hostapd.conf" || return 1
+    [ "${arm:-a}" != b ] || uapsd_config >> "$s/hostapd.conf" || return 1
     cat > "$s/dhcp.conf" <<CONFIG
 interface wlan0
 start $prefix.100
@@ -94,12 +100,15 @@ pidfile $s/udhcpd.pid
 CONFIG
 }
 
-# The plain file from the tuned one (the passphrase is no longer in memory):
-# drop exactly tuned_config's lines; ssid= and wpa_passphrase= never match.
-plain_config() {
-    tuned_config | awk 'NR == FNR {drop[$0] = 1; next} !($0 in drop)' - "$s/hostapd.conf" > "$s/hostapd.plain" &&
+# Drop exactly the lines on stdin from the file in force (the passphrase is no
+# longer in memory); ssid= and wpa_passphrase= never match.
+drop_config() {
+    awk 'NR == FNR {drop[$0] = 1; next} !($0 in drop)' - "$s/hostapd.conf" > "$s/hostapd.plain" &&
         mv "$s/hostapd.plain" "$s/hostapd.conf"
 }
+# The plain file from the tuned one; arm A from B.
+plain_config() { tuned_config | drop_config; }
+arm_off() { uapsd_config | drop_config; }
 
 tcp_rule() {
     iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport "$port" -m state --state NEW -j ACCEPT

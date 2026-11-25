@@ -847,7 +847,7 @@ def main():
                         "-ldl"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
+                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread", "-ldl",
                         # the libraries aap_service links for the player (its NEEDED list)
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
                                                  "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
@@ -1588,7 +1588,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         segs = content(cap, ref)
         hs = holes(cap, segs)
         dev = device_times(work)
-        paused = [int(x) // 1000 for x in re.findall(r"^TEST (?:device|pusher) pause us=(\d+)", text, re.M)]
+        paused = [int(x) // 1000 for x in re.findall(r"^TEST device pause us=(\d+)", text, re.M)]
         view = (f"pauses of the process (ms) {paused}; "
                 f"runs {[(q, p, n) for q, p, n in segs][:8]}{'...' if len(segs) > 8 else ''} ({len(segs)}); "
                 f"between them (zero, other, ref skipped) {hs[:8]}; "

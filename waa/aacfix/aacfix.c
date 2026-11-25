@@ -91,6 +91,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "gaps.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define PLAYER_CFG 0x6c
@@ -467,6 +468,74 @@ static void construct_locked(const void *p, int kind)
 }
 /* the class of a gap or a zero run in ms for the histograms ag and zr: 200, 300, 500, 700, 1000, 2000 ms and more; -1
  * shorter */
+/* every arrival gap of GAP_MIN_MS or more (gaps.c; README "Every arrival gap"): the ring under g_mx, its Play
+ * generation (each play of a media player), and the publisher thread (0 not started, 1 runs, -1 could not start) */
+static struct gap_ring g_gaps;
+static unsigned g_gap_gen;
+static int g_gap_thread;
+static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap_publish); g_mx only inside it */
+/* g_mx NOT held: the new events copied out under g_mx (a few; never an allocation, never I/O under it), folded into
+ * minute records; the file is written only when a record was finished. cut: the session's end (the deinit), 0 none */
+static void gap_publish(long long cut)
+{
+    static struct gap_ev buf[GAP_RING];
+    static struct gap_pub pub;
+    static char text[GAP_KEEP * GAP_LINE + 64];
+    static unsigned long long cursor;
+    int c;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c); /* the deinit runs on aap_service's thread (Fable F5) */
+    pthread_mutex_lock(&g_pub_mx);
+    unsigned long long lost;
+    pthread_mutex_lock(&g_mx);
+    unsigned n = gap_copy(&g_gaps, &cursor, buf, GAP_RING, &lost);
+    struct gap_play play = g_gaps.play;
+    pthread_mutex_unlock(&g_mx);
+    if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut)) {
+        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu\n", (int)getpid(), pub.rseq);
+        int m = gap_text(&pub, text + h, sizeof text - (size_t)h);
+        if (m >= 0) waa_state_write("gaps", text, (size_t)(h + m));
+    }
+    pthread_mutex_unlock(&g_pub_mx);
+    pthread_setcancelstate(c, 0);
+}
+/* the publisher: once a second, off the audio path */
+static void *gap_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct timespec t = {1, 0};
+        while (nanosleep(&t, &t) && errno == EINTR) {}
+        gap_publish(0);
+    }
+    return 0;
+}
+/* g_mx held: started once, at the process's first media arrival (SCHED_OTHER whatever thread asks, every signal
+ * blocked, as the cushion's feeder) */
+static void gap_thread_locked(void)
+{
+    if (g_gap_thread) return;
+    g_gap_thread = -1;
+    pthread_attr_t a;
+    if (pthread_attr_init(&a)) return;
+    struct sched_param sp = {0};
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 64 * 1024);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_OTHER);
+    pthread_attr_setschedparam(&a, &sp);
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t t;
+    int r = pthread_create(&t, &a, gap_main, 0);
+    if (r) {
+        pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED);
+        r = pthread_create(&t, &a, gap_main, 0);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, 0);
+    pthread_attr_destroy(&a);
+    if (!r) g_gap_thread = 1;
+}
 static int hist_class(long long ms)
 {
     return ms < 200 ? -1 : ms < 300 ? 0 : ms < 500 ? 1 : ms < 700 ? 2 : ms < 1000 ? 3 : ms < 2000 ? 4 : 5;
@@ -474,8 +543,8 @@ static int hist_class(long long ms)
 /* g_mx held: a media push of slot k at now */
 static void arrival_locked(int k, long long now)
 {
-    long long gap = g_p[k].last ? now - g_p[k].last : -1;
-    g_p[k].last = now;
+    long long gap = gap_push(&g_gaps, &g_p[k].last, now, g_gap_gen); /* every gap of 100 ms or more is recorded */
+    gap_thread_locked();
     if (!S.push_ms) S.push_ms = now; /* media is pushed in this session: the device evidence counts from here */
     if (gap < 0) return;
     int h = hist_class(gap);
@@ -1311,7 +1380,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     int activate = slot_take(p);
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p);
-    if (k >= 0) g_p[k].last = 0; /* a media player's arrivals are measured from its next push */
+    if (k >= 0) g_p[k].last = 0, g_gap_gen++; /* a media player's arrivals are measured from its next push */
     if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) {
         if (p != M.pcm[0]) S.dev_nz = 0; /* a Start of the stock PCM media player (not our rescue player's internal
                                           * play): the device evidence of this Start, as at an AAC Start (Codex F9) */
@@ -1669,6 +1738,7 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
      * after the stock stops (their time is part of it); a second Stop finishes nothing */
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p), aac = k >= 0 && g_p[k].kind == KIND_AAC, open = aac && S.st.play_ms;
+    if (k >= 0) gap_end(&g_gaps, &g_p[k].last, t0, g_gap_gen); /* playing ends: a silence before it, a lower bound */
     unsigned sess = S.sess;
     struct start_rec ls = S.st;
     if (aac) S.stops++, S.st.play_ms = 0, g_dirty = 1;
@@ -1713,6 +1783,8 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
     int e = errno;
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p), media = k >= 0 && g_p[k].kind != KIND_NONE;
+    long long cut = media ? mono_ms() : 0;
+    if (media) gap_end(&g_gaps, &g_p[k].last, cut, g_gap_gen); /* a gap still open: a lower bound */
     int mine = p && p == M.aac;
     void *pcm = mine ? M.pcm[0] : 0;
     int hp = (int)(intptr_t)M.pcm[1];
@@ -1733,6 +1805,7 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
         S.open = 0;
         publish_locked();
         pthread_mutex_unlock(&g_mx);
+        gap_publish(cut); /* the session's record ends here, in the file before the stock deinit returns */
     }
     errno = e;
     return n_deinit(p, hi);

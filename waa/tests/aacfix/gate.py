@@ -410,6 +410,19 @@ def gap_check(segs, st, config_first, n):
                  f"{lows[-2] if len(lows) > 1 else 0:.0f} ms, median {lows[len(lows) // 2]:.1f} ms; adapter {got}")
 
 
+def gap_records(work):
+    """The preload's arrival-gap file (waa/aacfix/gaps.c), each record decoded with the daemon rows' reader."""
+    sys.path.insert(0, str(HERE.parents[1] / "tests/daemon"))
+    import agap
+    p = work / "waa-aac/gaps"
+    out = []
+    for line in p.read_text().splitlines()[1:] if p.exists() else ():
+        w = line.split()
+        out.append(dict(start=int(w[1]), end=int(w[2]), ms=int(w[3]), n=tuple(int(x) for x in w[4:7]), l=int(w[7]),
+                        ov=int(w[8]), gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
+    return out
+
+
 def sent(segs, config_first, n):
     """Payload bytes of the first n arrivals."""
     return sum(x[2] for m in measured(segs, config_first, n) for x in m)
@@ -1197,6 +1210,20 @@ def main():
         wcase("W3_three_then_gap", [("u", raw[:3]), ("u", raw[3:4]), ("gap", 6000), ("u", raw[4:])],
               "libwaa-aacfix.so", "three units, 6 s without media, then the rest: nothing judged",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and num(st, "own_units") == len(raw))
+        # ... and its arrival gaps file (gaps.c, README "Every arrival gap"), finished by the deinit: the 6 s gap
+        # in the driver clock's bounds, counted, and the 2 s from the last unit to the driver's Stop as a lower bound
+        recs = gap_records(work)
+        segs = pushes(work)
+        flat = [x for seg in segs for x in seg]
+        ivs = [((b[0] - a[1]) / 1000 - 1, (b[1] - a[0]) / 1000 + 1) for a, b in zip(flat, flat[1:])]
+        six = [iv for iv in ivs if iv[1] >= 5000]
+        gaps = [g for r in recs for g in r["gaps"]]
+        closed = [g for g in gaps if not g[3] and g[1] - g[0] >= 5000]
+        need(len(recs) >= 1 and len(six) == 1 and len(closed) == 1 and six[0][0] <= closed[0][1] - closed[0][0] <= six[0][1]
+             and sum(r["n"][1] for r in recs) >= 1 and sum(r["n"][2] for r in recs) == 1
+             and any(g[3] and 1500 <= g[1] - g[0] <= 3500 for g in gaps),
+             f"W3 gaps file: the 6 s gap ({six}) recorded, counted at 200 and 1000 ms, the silence before the Stop a "
+             f"lower bound: {recs}")
         wcase("W4_five_stop_start", [("u", raw[:5]), ("restart",), ("u", raw)], "libwaa-aacfix.so",
               "5 units, a Stop, a Start, then the track", lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5)
               and st.get("starts") == "2")

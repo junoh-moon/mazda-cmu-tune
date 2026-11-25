@@ -3269,6 +3269,37 @@ static void h23(void)
  * after the end read of the state, so session 1's end rows missed it and session 2's early row showed it as its
  * own (gap_max=4062 gap_at=2300655). One re-read about 2.5 s after the end (main.c) names it for the ENDED
  * session and moves the base, also when the next offer has already started. */
+/* test_agap.py: the preload's gap file (gap_test's) read by the daemon twice (the second read prints nothing new);
+ * lost: only its first record, then only its third, then the first of another process */
+static void agap_case(const char *file, int lost)
+{
+    char path[512], text[16384], *line[16];
+    unsigned n = 0;
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    if (read_text(file, text, sizeof text) <= 0) { printf("FAIL agap: no %s\n", file); fails++; return; }
+    if (!lost) {
+        put(path, text);
+        stream_gap_rows();
+        int before = count_rows(" agap ");
+        stream_gap_rows();
+        CHECK(count_rows(" agap ") == before, "agap: a second read printed records again");
+        return;
+    }
+    for (char *save, *l = strtok_r(text, "\n", &save); l && n < 16; l = strtok_r(NULL, "\n", &save)) line[n++] = l;
+    CHECK(n >= 4, "agap lost: %u lines", n);
+    if (n < 4) return;
+    char out[4096];
+    snprintf(out, sizeof out, "gaps=1 pid=4242 rseq=1\n%s\n", line[1]);
+    put(path, out);
+    stream_gap_rows();
+    snprintf(out, sizeof out, "gaps=1 pid=4242 rseq=3\n%s\n", line[3]);
+    put(path, out);
+    stream_gap_rows();
+    snprintf(out, sizeof out, "gaps=1 pid=4243 rseq=1\n%s\n", line[1]);
+    put(path, out);
+    stream_gap_rows();
+}
+
 static void late_gap(void)
 {
     char aac[512], shim[512], mode[512], line[1024], want[256];
@@ -3511,6 +3542,8 @@ int main(int argc, char **argv)
         h4();
     else if (argc > 1 && !strcmp(argv[1], "h5"))
         h5();
+    else if (argc > 2 && !strcmp(argv[1], "agap"))
+        agap_case(argv[2], argc > 3 && !strcmp(argv[3], "lost"));
     else if (argc > 1 && !strcmp(argv[1], "lategap"))
         late_gap();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {

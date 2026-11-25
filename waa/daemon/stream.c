@@ -1447,6 +1447,7 @@ void stream_minute_row(const char *session)
     struct stream_in in;
     long long v[NKEYS];
     g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
+    stream_gap_rows();
     if (!gather(&in, v, 1, 1, session))
         return;
     stream_aac_rows(&in, "minute", session);
@@ -1504,6 +1505,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     struct stream_in in;
     struct stream_out out;
     long long v[NKEYS];
+    stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
@@ -1630,6 +1632,7 @@ void stream_end_reread(void)
     if (!g_late.armed)
         return;
     g_late.armed = 0;
+    stream_gap_rows(); /* the record the deinit finished (the preload's gap thread wakes at the deinit) */
     counters(v, &s, &p, &g, &at, &u, &w);
     long long now = wpp_now_ms();
     /* the ended session's player only (the preload's sess moves at the next session's open), a gap that
@@ -1976,4 +1979,44 @@ void stream_selftest_start(void)
         _exit(0);
     }
     selftest_child = p;
+}
+
+/* The preload's arrival-gap records (waa/aacfix/README.md "Every arrival gap"; gaps.c writes <WAA_AAC_DIR>/gaps: a
+ * header "gaps=1 pid=<pid> rseq=<newest>" and the newest GAP_KEEP finished records, one a line). Each record not
+ * printed yet (by its rseq within the preload's pid) becomes one agap row and, for a long list, continuation rows
+ * agap r=<rseq>.<i> (at most 240 characters of the list on the first, 330 on each next: every row under the writer's
+ * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
+ * file's records again (the reader drops a record seen twice). */
+static struct { int pid; unsigned long long rseq; } g_gap;
+void stream_gap_rows(void)
+{
+    static char text[16384];
+    char path[512];
+    snprintf(path, sizeof path, "%s/gaps", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    if (read_text(path, text, sizeof text) <= 0)
+        return;
+    int pid = 0;
+    char *save, *l = strtok_r(text, "\n", &save);
+    if (!l || sscanf(l, "gaps=1 pid=%d", &pid) != 1)
+        return;
+    if (pid != g_gap.pid)
+        g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
+    while ((l = strtok_r(NULL, "\n", &save))) {
+        unsigned long long r, ov;
+        long long from, to, ms;
+        unsigned n1, n2, n3, thr, g0, crc;
+        char list[1024];
+        if (sscanf(l, "%llu %lld %lld %lld %u %u %u %u %llu %u %x %1023s", &r, &from, &to, &ms, &n1, &n2, &n3, &thr,
+                   &ov, &g0, &crc, list) != 12 || r <= g_gap.rseq)
+            continue;
+        size_t len = strcmp(list, "-") ? strlen(list) : 0, first = len < 240 ? len : 240;
+        unsigned k = 1 + (unsigned)((len - first + 329) / 330);
+        note("agap r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u k=%u c=%08x d=%.*s", r, from, to,
+             ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, k, crc, len ? (int)first : 1, len ? list : "-");
+        for (unsigned i = 2; i <= k; i++) {
+            size_t at = first + (size_t)(i - 2) * 330;
+            note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
+        }
+        g_gap.rseq = r;
+    }
 }

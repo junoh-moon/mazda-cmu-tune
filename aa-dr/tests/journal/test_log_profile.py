@@ -43,6 +43,11 @@ def run(profile, directory, seconds=3600, every=600, extra=()):
         path = Path(directory) / 'logs' / ('trace.%d.jsonl' % index)
         if path.exists():
             rows += [json.loads(line) for line in path.read_text().splitlines()]
+    # The health row's "mem" (src/runtime/proc_mem.h) is the harness process's
+    # own memory, not a function of the drive: equal runs differ in it.
+    for row in rows:
+        if row.get('kind') == 'health':
+            row.pop('mem', None)
     return summary, rows
 
 
@@ -442,6 +447,8 @@ def without_g3_send(lines, overlaid=None):
         row = json.loads(line)
         if row['kind'] in G3_SEND_KINDS:
             continue
+        if row['kind'] == 'health':
+            row.pop('mem', None)   # the harness's own memory (see run())
         if row['kind'] == 'boot':
             row.pop('pid', None)
         if row['kind'] == 'send' and row.get('type') == 1 and row.get('class') == 2:
@@ -557,6 +564,8 @@ def raw_without_drive(directory):
                     continue
                 if line.startswith(b'{"kind":"boot"'):
                     line = re.sub(rb'"pid":[0-9]+', b'"pid":0', line)
+                if line.startswith(b'{"kind":"health"'):
+                    line = re.sub(rb',"mem":(\[[0-9]+,[0-9]+\]|null)', b'', line)   # see run()
                 lines.append(line)
     return lines
 

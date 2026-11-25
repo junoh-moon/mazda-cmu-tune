@@ -5,6 +5,7 @@
 #include "../adapter/request_hooks.h"
 #include "../adapter/session_hooks.h"
 #include "config.h"
+#include "proc_mem.h"
 #include "loader.h"
 #include "boot_id.h"
 #include "storage.h"
@@ -344,9 +345,11 @@ struct Journal {
   // log_profile=persistent: the RAW stream behind the filter (raw_hold.h),
   // owned by the worker; 0 when unavailable (the RAW window is used then).
   mx5::runtime::RawHold* raw;
+  // The health row's process memory (proc_mem.h): when it was last written.
+  unsigned long long mem_ns;
   explicit Journal(const char *directory = ROOT)
       : root(directory), f(0), written(0), total_bytes(0), failed(false), opened_once(false),
-        writer(0), filter(0), raw(0) {}
+        writer(0), filter(0), raw(0), mem_ns(0) {}
   ~Journal() {
     if (writer) { bool ignored; stop_journal_writer(writer,false,&ignored); writer=0; }
     if (f)
@@ -1331,6 +1334,10 @@ void journal_health(Journal& j,uint64_t now,bool capture,bool computation,
   const A::SessionHealth s=A::session_hook_health();
   const A::BusHealth b=A::bus_hook_health();
   const JournalLag lag=journal_writer_lag(j.writer,now);
+  // The host process's memory (proc_mem.h): one small /proc read a minute.
+  mx5::runtime::ProcMem mem;char mem_json[64]="";
+  if(mx5::runtime::proc_mem_due(now,&j.mem_ns))
+    mx5::runtime::proc_mem_json(mx5::runtime::proc_statm_kb("/proc/self/statm",&mem),mem,mem_json,sizeof mem_json);
   char line[1800],source_status[420]="";
   if(source) {
     const mx5::runtime::LdsRequestSource::Status& status=source->status();
@@ -1353,7 +1360,7 @@ void journal_health(Journal& j,uint64_t now,bool capture,bool computation,
       "\"bus_observer\":{\"prepared\":%s,\"contexts\":%u,\"capacity\":%u,\"faults\":%u},"
       "\"motion_late\":{\"accepted\":%llu,\"bursts\":%llu,\"max_late_ms\":%llu},"
       "\"journal\":{\"writer\":\"%s\",\"unwritten_rows\":%llu,\"oldest_unwritten_ms\":%llu,"
-      "\"high_water_bytes\":%llu,\"dropped_rows\":%llu}%s}",
+      "\"high_water_bytes\":%llu,\"dropped_rows\":%llu}%s%s}",
       (unsigned long long)now,(unsigned long long)queue.dropped(),hook_installed?"true":"false",
       unsigned(A::mode()),__sync_fetch_and_add(&audit_fault,0),capture?"true":"false",
       computation?"true":"false",h.prepared?"true":"false",h.abi_fault?"true":"false",
@@ -1365,7 +1372,7 @@ void journal_health(Journal& j,uint64_t now,bool capture,bool computation,
       (unsigned long long)(motion_late.max_ns/1000000ULL),
       lag.thread?"thread":"inline",(unsigned long long)lag.unwritten_rows,
       (unsigned long long)(lag.oldest_ns/1000000ULL),(unsigned long long)lag.high_water,
-      (unsigned long long)lag.dropped_rows,source_status);
+      (unsigned long long)lag.dropped_rows,mem_json,source_status);
   if(n<=0 || size_t(n)>=sizeof line)j.fail();else j.line(line);
 }
 // Fail closed: anything except a definitely absent marker counts as present.

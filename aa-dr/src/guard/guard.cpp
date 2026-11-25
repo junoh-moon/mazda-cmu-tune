@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <poll.h>
 #include <sys/times.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -164,7 +166,7 @@ bool owned_read(const char*name,std::string&s){int fd=openat(gd,name,O_RDONLY|O_
 bool last_boot_record(std::string&s){struct stat st;if(fstatat(gd,"last-boot",&st,AT_SYMLINK_NOFOLLOW)){return errno==ENOENT;}return owned_read("last-boot",s)&&valid_boot_record(s);}
 bool baseline_clean(){for(unsigned i=2;i<=4;i+=2){std::string s;if(!read_file(prefix+names[i],s,1024*1024)||s.find(token)!=std::string::npos||s.find(tap_token)!=std::string::npos||s.find(lds_token)!=std::string::npos){why=std::string("baseline_has_token:")+short_names[i];return false;}}return true;}
 // Temporary names of atomic_file() that a power cut can leave behind.
-const char*const temp_names[]={"arm","last-boot","persist","persist-state","last-decision","bt-last","bt-fail","waa-arm","waa-on","waa-last",0};
+const char*const temp_names[]={"arm","last-boot","persist","persist-state","last-decision","bt-last","bt-fail","waa-arm","waa-on","waa-last","timing",0};
 bool stale_temp_name(const char*n){
  if(n[0]!='.')return false;
  for(const char*const*k=temp_names;*k;k++){
@@ -744,6 +746,31 @@ long run_elapsed_ms(clock_t since){
  unsigned long d=(unsigned long)now-(unsigned long)since;
  return long(d/(unsigned long)hz*1000+d%(unsigned long)hz*1000/(unsigned long)hz);
 }
+// Guard timing (survey 2026-11-25, "rows still missing"): for `select`, when
+// the guard ran in the boot (CLOCK_MONOTONIC = uptime, read by the syscall:
+// no librt) and the milliseconds of each step, written best effort to
+// guard/timing after the selection (temp + rename, no fsync: about 1 ms,
+// never a reason to decline). -1: the step was not reached.
+long timing_now(){struct timespec t;if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&t))return -1;return long(t.tv_sec)*1000L+t.tv_nsec/1000000L;}
+long timing_entry=-1,timing_lock=-1,timing_claim=-1,timing_inputs=-1;bool timing_on=false;
+long timing_step(long from,long to){return from<0||to<0||to<from?-1:to-from;}
+void timing_write(int r){
+ if(!timing_on||gd<0)return;
+ const long end=timing_now();
+ std::string id;std::string boot=boot_id(id)?id.substr(0,36):"none";
+ char text[400];
+ const int n=snprintf(text,sizeof text,"mx5dr-guard-timing-v1\nboot_id=%s\ncommand=select\nresult=%d\nentry_uptime_ms=%ld\n"
+  "lock_ms=%ld\nclaim_ms=%ld\ninputs_ms=%ld\nselect_ms=%ld\ntotal_ms=%ld\n",boot.c_str(),r,timing_entry,
+  timing_step(timing_entry,timing_lock),timing_step(timing_lock,timing_claim),timing_step(timing_claim,timing_inputs),
+  timing_step(timing_inputs,end),timing_step(timing_entry,end));
+ if(n<=0||size_t(n)>=sizeof text)return;
+ char temp[64];snprintf(temp,sizeof temp,".timing.%ld",(long)getpid());
+ unlinkat(gd,temp,0);
+ int fd=openat(gd,temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(fd<0)return;
+ bool ok=write_all(fd,std::string(text,size_t(n)));
+ if(close(fd))ok=false;
+ if(!ok||renameat(gd,temp,gd,"timing"))unlinkat(gd,temp,0);
+}
 // Bounded, EINTR-safe reaping; false when the child did not end in `ms`.
 bool reap(pid_t pid,int*status,long ms){
  struct tms tb;clock_t t0=times(&tb);
@@ -1178,6 +1205,7 @@ int run(int argc,char**argv){
  const char*a=getenv("MX5DR_GUARD_ALARM");if(a&&atoi(a)>0&&atoi(a)<=60)deadline=unsigned(atoi(a));
 #endif
  signal(SIGALRM,SIG_DFL);alarm(deadline);
+ timing_entry=timing_now();
  {struct tms tb;run_t0=times(&tb);run_deadline_s=deadline;}
  if(geteuid()!=expected_owner()||argc<2)return 2;
 #ifdef MX5DR_GUARD_TESTING
@@ -1212,13 +1240,17 @@ int run(int argc,char**argv){
  // menu's `waa-off` may meet the background confirm: retry.
  bool confirm=!strcmp(argv[1],"confirm"),cancel=!strcmp(argv[1],"waa-cancel")||!strcmp(argv[1],"waa-off");
  for(unsigned tries=0;flock(lock,LOCK_EX|LOCK_NB);tries++){if((!confirm&&!cancel)||tries>=5)return 2;sleep(1);}
+ timing_lock=timing_now();
  // The wireless setting is read and this boot recorded before anything else
  // of a recognised selection (stale cleanup, pins, reports, IMU, any decline).
- if(!strcmp(argv[1],"select")&&argc==3&&(!strcmp(argv[2],"/jci/sm/sm.conf")||!strcmp(argv[2],"/jci/sm/sm_WCP.conf")))waa_claim();
+ if(!strcmp(argv[1],"select")&&argc==3&&(!strcmp(argv[2],"/jci/sm/sm.conf")||!strcmp(argv[2],"/jci/sm/sm_WCP.conf"))){
+  timing_on=true;waa_claim();timing_claim=timing_now();
+ }
  if(cancel)return argc==2?waa_off(strcmp(argv[1],"waa-off")!=0):2;
  clean_stale_temps();
  if(confirm)return argc==2?confirm_persistent():2;
  std::string expected;bool inputs=baseline_clean()&&manifest(expected);
+ timing_inputs=timing_now();
  bool persistent_select=!strcmp(argv[1],"select")&&!absent("persist");
  if(!inputs){if(persistent_select)record_decision(why);return 2;}
  if(!strcmp(argv[1],"check")){
@@ -1289,4 +1321,5 @@ int run(int argc,char**argv){
 int main(int argc,char**argv){int r=run(argc,argv);
  // A claimed request ends with a final record whatever the selection did.
  if(waa_state&&!waa_final)waa_finish(false,r?"product_declined":"not_eligible");
+ timing_write(r);
  if(r==3)fprintf(stderr,"mx5dr guard: unable to confirm durable rollback; inspect storage before reboot\n");else if(r)fprintf(stderr,"mx5dr guard: no trial path published\n");return r;}

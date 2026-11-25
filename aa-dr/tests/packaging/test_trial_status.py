@@ -999,10 +999,18 @@ exec "$MX5DR_REAL_OD" "$@"
         self.assertIn('beta_boot_enabled=true beta_boot_reason=adapter_opt_in beta_hook=installed '
                       'beta_install=ok beta_session_fence=declined', r.stdout)
         self.assertIn('beta_enable=armed beta_last_state=ARMED beta_last_reason=gps_returned', r.stdout)
-        self.assertIn('beta_engaged=2 beta_replaced_sends=3 beta_replaced_nonzero=1 beta_hold_set=1 '
+        self.assertIn('beta_engaged=2 beta_replaced_sends=3 beta_replaced_result_nonzero=1 beta_hold_set=1 '
                       'beta_withdrawals=1 beta_last_withdraw_reason=send_result_hold', r.stdout)
-        self.assertIn('BETA: engaged 2 times, replaced 3 sends, speed overlay sends 0, nonzero 0, hold 1, '
-                      'last state ARMED (gps_returned), scope current_boot', r.stdout)
+        # Car log 2026-11-24: this status runs before menu 3 finishes the capture, so its
+        # counts are the journal so far (156 replaced there, 168 in the finished journal).
+        self.assertIn('beta_counts=so_far capture_end_record=not_observed\n', r.stdout)
+        self.assertIn('BETA so far (capture still running): engaged 2 times, replaced 3 sends (rc!=0: 1), '
+                      'speed overlay sends 0 (rc!=0: 0), hold 1, last state ARMED (gps_returned), scope current_boot', r.stdout)
+
+    def test_beta_counts_after_the_capture_end_are_the_journal_totals(self):
+        r = self.run_status(self.beta_trace() + [dict(kind='capture_end', boot_id=BOOT, mono_ns=99900000000)])
+        self.assertIn('beta_counts=journal_end capture_end_record=observed\n', r.stdout)
+        self.assertIn('BETA: engaged 2 times, replaced 3 sends (rc!=0: 1)', r.stdout)
 
     def test_beta_counts_survive_the_drive_reboot_as_previous_boot(self):
         trace = self.beta_trace()
@@ -1010,15 +1018,16 @@ exec "$MX5DR_REAL_OD" "$@"
         (self.root / 'proc/uptime').write_text('2.00 1.00\n')
         r = self.run_status(trace)
         self.assertIn('beta_requested=true beta_scope=previous_boot', r.stdout)
-        self.assertIn('BETA: engaged 2 times, replaced 3 sends, speed overlay sends 0, nonzero 0, hold 1, '
+        self.assertIn('beta_counts=journal_end capture_end_record=not_observed\n', r.stdout)
+        self.assertIn('BETA: engaged 2 times, replaced 3 sends (rc!=0: 1), speed overlay sends 0 (rc!=0: 0), hold 1, '
                       'last state ARMED (gps_returned), scope previous_boot', r.stdout)
 
     def test_beta_disabled_reason_and_missing_hook_are_visible(self):
         r = self.run_status(self.beta_trace(install='symbol_missing', enabled=False))
         self.assertIn('beta_boot_enabled=false beta_boot_reason=hook_not_installed beta_hook=not_installed', r.stdout)
         self.assertIn('beta_enable=disabled:hook_not_installed', r.stdout)
-        self.assertIn('BETA: engaged 0 times, replaced 0 sends, speed overlay sends 0, nonzero 0, hold 0, '
-                      'last state DISABLED', r.stdout)
+        self.assertIn('BETA so far (capture still running): engaged 0 times, replaced 0 sends (rc!=0: 0), '
+                      'speed overlay sends 0 (rc!=0: 0), hold 0, last state DISABLED', r.stdout)
 
     def test_beta_mode5_boot_counts_as_shadow_capture_and_computation(self):
         r = self.run_status(self.beta_trace())
@@ -1043,10 +1052,11 @@ exec "$MX5DR_REAL_OD" "$@"
             trace.append(dict(kind='send', call=9, generation=1, mono_ns=50000000000, mode=1, type=1,
                               length=48, choice=4, reason=0, result=result))
         r = self.run_status(trace)
-        self.assertIn('beta_speed_engaged=1 beta_speed_overlay_sends=3 beta_speed_overlay_nonzero=1', r.stdout)
-        self.assertIn('beta_engaged=2 beta_replaced_sends=3 beta_replaced_nonzero=1', r.stdout)
-        self.assertIn('BETA: engaged 2 times, replaced 3 sends, speed overlay sends 3, nonzero 1, hold 1, '
-                      'last state SPEED_ENGAGED (speed_published), scope current_boot', r.stdout)
+        self.assertIn('beta_speed_engaged=1 beta_speed_overlay_sends=3 beta_speed_overlay_result_nonzero=1', r.stdout)
+        self.assertIn('beta_engaged=2 beta_replaced_sends=3 beta_replaced_result_nonzero=1', r.stdout)
+        self.assertIn('BETA so far (capture still running): engaged 2 times, replaced 3 sends (rc!=0: 1), '
+                      'speed overlay sends 3 (rc!=0: 1), hold 1, last state SPEED_ENGAGED (speed_published), '
+                      'scope current_boot', r.stdout)
 
     def test_optional_position_class_prints_the_no_fix_line(self):
         trace = self.beta_trace()

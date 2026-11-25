@@ -288,6 +288,9 @@ $timing "g3-test" env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-tes
 # hold/resume decisions with the vehicle's floating-point ABI. No wall-clock assertions.
 "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_tunnel_map.cpp -lm -o "$build/tunnel-map-test"
 env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/tunnel-map-test"
+# The health row's process memory (src/runtime/proc_mem.h): statm parse with the vehicle's ABI.
+"${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_proc_mem.cpp -o "$build/proc-mem-test"
+env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/proc-mem-test"
 for name in navigation/test_beta runtime/test_beta_cadence; do
     out=$build/$(basename "$name" | tr _ -)
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"

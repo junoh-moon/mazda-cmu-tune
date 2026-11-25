@@ -425,14 +425,16 @@ static void writer_idle_and_health(const char* root,const std::string& logs) {
     assert(lag.thread && lag.unwritten_rows>=11 && lag.oldest_ns>=250000000ULL);
   }
   const std::vector<std::string> rows=trace_rows(logs);
-  bool health=false;
+  bool health=false;unsigned mem_rows=0;
   for(size_t i=0;i<rows.size();++i)
     if(rows[i].find("{\"kind\":\"health\"")==0) {
       health=true;
       assert(rows[i].find("\"journal\":{\"writer\":\"thread\",\"unwritten_rows\":")!=std::string::npos);
       assert(row_number(rows[i],"unwritten_rows")>=11 && row_number(rows[i],"oldest_unwritten_ms")>=250);
+      // The host process's memory (proc_mem.h, survey 2026-11-25), every 60 s: the first health row of the run.
+      if(rows[i].find(",\"mem\":[")!=std::string::npos)++mem_rows;
     }
-  assert(health);
+  assert(health && mem_rows>=1);
   clear_traces(logs);
   puts("Writer idle wakeups and health backlog fields passed");
 }

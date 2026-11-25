@@ -113,13 +113,83 @@ class DebugExportTests(unittest.TestCase):
             self.assertTrue(self.member(tar, 'mx5-aa-dr/fifo').isfifo())
             self.assertFalse(any(m.name.endswith('/outside-secret') for m in tar))
 
+    def test_stock_last_source_and_resume_lines_are_kept_without_identifiers(self):
+        # Survey 2026-11-25 ("rows still missing"): after a SAVE LOGS stop the next
+        # boot begins on FM; the stock side's source and resume lines around our
+        # stop were not kept. stock-resume.txt: the uptime and the last 12 such
+        # lines of the live running log (read only), serial IDs and MACs removed.
+        # Line shapes from the stock running log of the 2026-11-24 upload.
+        log = self.root / 'var/log/running_log/log'
+        log.parent.mkdir(parents=True)
+        lines = ['00:00:35.007 BCA[2691] Info (bca_persist_interface.c:1449 bcaSetAllSerialIdInfo) SetAllSerialIdInfo '
+                 'SerialID_BufGet count=[%d], SerialId=[], lastVideo=[0], lastAudio=[0]' % n for n in range(14)]
+        lines += ['00:00:40.000 OTHER[1] Info (x.c:1 f) unrelated line %d' % n for n in range(50)]
+        lines += ['00:01:08.490 BLM_AAPA[3266] Info (AapConnectionManager.cpp:833 FindConnectedDeviceSettings) found '
+                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1',
+                  '00:01:24.692 MMUI_COMMON[1454] Info (uia_common_lookup_tables.c:753 UIA_COMMON_SetCurrentAudioSource) '
+                  'Current Audio Source is =43',
+                  '00:01:24.692 MMUI_AUDIOAGGREGATOR[1454] Info (uia_audioaggregator.c:413 '
+                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto',
+                  '01:01:09.100 BLM_AAPA[3266] Info (AapConnectionManager.cpp:900 DeactivateAapSession) '
+                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F',
+                  '01:01:09.200 MMUI_SYSTEM[1454] Info (uia_system_audio_source_manager.c:547 '
+                  'UIA_SYSTEM_AudioSourceManager_setLastModeStack) fmradio, NONE, fmradio']
+        log.write_text('\n'.join(lines) + '\n')
+        with self.archive(self.run_export()) as tar:
+            text = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode()
+        rows = text.splitlines()
+        self.assertEqual(rows[0], 'stock_resume.uptime=123.45')
+        self.assertEqual(rows[1], 'stock_resume.status=read lines=5')
+        self.assertEqual(rows[2:], [
+            'stock_resume.line=00:01:08.490 BLM_AAPA found registered device: Device[0]:serialId=-, strSize=8, '
+            'connectMode=1, lastVideo=1, lastAudio=1',
+            'stock_resume.line=00:01:24.692 MMUI_COMMON Current Audio Source is =43',
+            'stock_resume.line=00:01:24.692 MMUI_AUDIOAGGREGATOR Application name: androidauto',
+            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer MAC',
+            'stock_resume.line=01:01:09.200 MMUI_SYSTEM fmradio, NONE, fmradio'])
+        self.assertNotIn('PHONE-SERIAL', text)
+        # No running log: said so.
+        log.unlink()
+        self.dest = self.dest.parent / 'usb2'
+        self.dest.mkdir()
+        with self.archive(self.run_export()) as tar:
+            text = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode()
+        self.assertEqual(text, 'stock_resume.uptime=123.45\nstock_resume.status=no_log\n')
+
     def test_proc_capture_is_bounded_and_reports_truncation(self):
         (self.root / 'proc/meminfo').write_bytes(b'x' * (256 * 1024))
         with self.archive(self.run_export()) as tar:
             member = self.member(tar, 'proc/meminfo.txt')
             self.assertEqual(member.size, 128 * 1024)
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
-            self.assertIn('proc/meminfo=truncated', report)
+            self.assertIn('proc/meminfo=truncated cut=end kept_bytes=131072\n', report)
+
+    def test_kernel_log_keeps_its_newest_end(self):
+        # Car log 2026-11-24: the kernel log of a 62 min drive was cut to its first 128 KiB
+        # (it ended at 3122.7 s), the stock USB manager's recovery loop having filled the head.
+        # The export runs its commands only on the car (no fixture root), so the real
+        # bounded_file and bounded_command of export_logs.sh run here with a stand-in dmesg.
+        script = (self.fixture.bundle / 'export_logs.sh').read_text()
+        def body(name):
+            start = script.index('\n%s() {\n' % name) + 1
+            return script[start:script.index('\n}\n', start) + 3]
+        work = Path(self.fixture.tmp.name) / 'klog'
+        (work / 'stage').mkdir(parents=True)
+        lines = b''.join(b'[%9.3f] line %06d\n' % (i / 10.0, i) for i in range(20000))   # about 540 KB
+        (work / 'dmesg.txt').write_bytes(lines)
+        harness = ('stage=%s; report=%s; diagnostic_partial=0\n' % (work / 'stage', work / 'report') + body('bounded_file')
+                   + body('bounded_command') + 'bounded_command kernel-log cat %s\n'
+                   'bounded_command short-log printf "x\\n"\nprintf "partial=%%s\\n" "$diagnostic_partial" >> "$report"\n'
+                   % (work / 'dmesg.txt'))
+        result = subprocess.run(['sh', '-c', harness], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = (work / 'stage/kernel-log.txt').read_bytes()
+        self.assertEqual(len(kept), 128 * 1024)
+        self.assertTrue(lines.endswith(kept), kept[-80:])
+        report = (work / 'report').read_text()
+        self.assertIn('kernel-log=truncated cut=start kept_bytes=131072\n', report)
+        self.assertIn('short-log=captured bytes=2\n', report)
+        self.assertEqual((work / 'stage/kernel-log.exit').read_text(), '0\n')   # the producer was not cut off
 
     def test_diagnostic_helper_failure_keeps_partial_output_and_raw(self):
         (self.fixture.bundle / 'startup_diagnostics.sh').write_text(

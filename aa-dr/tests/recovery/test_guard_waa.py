@@ -1401,7 +1401,9 @@ class NoAuthorizationIsUnchanged(test_guard_persistent.Fixture):
         def snap(tag, r=None):
             files = {}
             for p in sorted((self.root / BASE / 'guard').iterdir()):
-                if p.name in ('lock', 'normal.waa.trial', 'waa-prepare') or not p.is_file():
+                # guard/timing (2026-11-25): the selection's own timing record,
+                # new after the reference and different on every run.
+                if p.name in ('lock', 'normal.waa.trial', 'waa-prepare', 'timing') or not p.is_file():
                     continue
                 files[p.name] = REPORTS_RE.sub('attempt_reports=R', TRIAL_RE.sub('TRIAL', p.read_text()))
             staged = None

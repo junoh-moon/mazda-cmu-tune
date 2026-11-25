@@ -374,7 +374,8 @@ private:
     const char* payload_;          // "dr", "speed_only" or "none": what the candidate is
     uint64_t last_original_utc_;   // utc_s of the newest POSITION
     double last_original_accuracy_; // original LOCATION accuracy (m), -1 when absent
-    double last_speed_;            // last published overlay speed (m/s), -1 none
+    double last_speed_;            // last published overlay speed (m/s), -1 none; journaled as
+                                   // overlay_speed_mps (not the speed a replacement sends)
     uint64_t seen_anchor_seq_,anchor_rows_dropped_,seen_latch_clears_,seen_assumptions_,seen_contradictions_;
     mx5_dr_result last_core_;      // BETA core failure behind the last publish attempt
     // NO_FIX withdrawal re-arm: pending, waiting for the adapter hold clear,
@@ -818,7 +819,7 @@ private:
             "\"generation\":%u,\"source_epoch\":%u,\"session_epoch\":%u,\"held\":%s,"
             "\"bridge\":\"%s\",\"accuracy_m\":%s,\"valid_until_ns\":%llu,"
             "\"position_class\":\"%s\",\"payload\":\"%s\",\"original_utc_s\":%llu,"
-            "\"original_accuracy_m\":%s,\"speed_mps\":%s,\"core_result\":\"%s\","
+            "\"original_accuracy_m\":%s,\"overlay_speed_mps\":%s,\"core_result\":\"%s\","
             "\"accuracy_honest_m\":%s%s}",
             (unsigned long long)now,beta_state_name(from),beta_state_name(to),reason,
             unsigned(adapter::mode()),adapter::generation(),
@@ -850,13 +851,13 @@ private:
             "{\"kind\":\"beta_summary\",\"mono_ns\":%llu,\"domain\":\"beta\",\"assist_ready\":false,"
             "\"state\":\"%s\",\"reason\":\"%s\",\"adapter_mode\":%u,\"held\":%s,"
             "\"publications\":%llu,\"publish_skipped\":%llu,\"last_skip\":\"%s\","
-            "\"withdrawals\":%llu,\"replaced_sends\":%llu,\"replaced_nonzero\":%llu,"
+            "\"withdrawals\":%llu,\"replaced_sends\":%llu,\"replaced_result_nonzero\":%llu,"
             "\"original_mode0_sends\":%llu,\"transitions\":%llu,\"bridge\":\"%s\","
             "\"accuracy_m\":%s,\"frontier_ns\":%llu,\"valid_until_ns\":%llu,"
             "\"source_epoch\":%u,\"session_epoch\":%u,\"generation\":%u,"
             "\"position_class\":\"%s\",\"payload\":\"%s\",\"original_utc_s\":%llu,"
-            "\"original_accuracy_m\":%s,\"speed_mps\":%s,\"speed_publications\":%llu,"
-            "\"speed_overlay_sends\":%llu,\"speed_overlay_nonzero\":%llu,\"original_nofix_sends\":%llu,"
+            "\"original_accuracy_m\":%s,\"overlay_speed_mps\":%s,\"speed_publications\":%llu,"
+            "\"speed_overlay_sends\":%llu,\"speed_overlay_result_nonzero\":%llu,\"original_nofix_sends\":%llu,"
             "\"accuracy_honest_m\":%s%s%s}",
             (unsigned long long)now,beta_state_name(state_),reason_,unsigned(adapter::mode()),
             adapter::beta_held()?"true":"false",

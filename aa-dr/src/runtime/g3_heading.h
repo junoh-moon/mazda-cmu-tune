@@ -1676,10 +1676,12 @@ private:
                 snprintf(errs,sizeof errs,",\"d_sp\":%ld",lround(g3_wrap180(stock_deg_-travel(s))*10));
             else strcpy(errs,",\"d_sp\":null");
         }
-        // The start row: the raw wheel distance before the first admitted
-        // wheel event (G3_PRE_SESSION_*), when the watch runs.
+        // The start and t30 rows: the raw wheel distance before the first
+        // admitted wheel event (G3_PRE_SESSION_*, fixed at the admission),
+        // when the watch runs (t30 too since 2026-11-25: the survey could
+        // not grade the moved_before_session veto from the start row alone).
         char pre[32]="";
-        if(s.pre_watch && !strcmp(event,"start"))snprintf(pre,sizeof pre,",\"m_pre\":%.1f",s.pre_m);
+        if(s.pre_watch && strcmp(event,"course"))snprintf(pre,sizeof pre,",\"m_pre\":%.1f",s.pre_m);
         row(j,",\"mono_ns\":%llu,\"event\":\"%s\",\"g3\":\"%s\",\"reason\":\"%s\",\"t_s\":%s,\"m_s\":%s,"
               "\"m_b\":%.1f%s,\"v\":%.2f,\"rev\":[%d,%d],\"carried\":%s,\"body\":%s,\"unc_d\":%s,\"travel\":%s,\"stock\":%s,"
               "\"stock_n\":%u,\"stock_zero\":%u,\"stock_none\":%u%s%s}",

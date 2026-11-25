@@ -151,6 +151,29 @@ int main() {
         assert(c.state() == R::BETA_WITHDRAWN && !c.take_cadence_reset(9 * S) && !has(j, "cadence_resumed"));
         c.disable(j, 40 * S, "test_end");
     }
+    {
+        // Summary field names (car log 2026-11-24): the nonzero counters count
+        // nonzero send RESULTS, and the speed field holds the last speed-only
+        // (NO_FIX overlay) publication, not the speed a replacement sends.
+        R::BetaShared shared; shared.active.store(0); shared.storage.store(0); shared.storage_epoch.store(0);
+        shared.source_epoch.store(0);
+        R::BetaController c(shared);
+        Journal j;
+        assert(c.enable(j, S / 2, 0));
+        A::Observation o = send(2 * S); o.type = 1; o.has_payload = true;
+        o.choice = A::BETA_REPLACEMENT; o.result = 0; c.send(o);
+        o.result = -5; c.send(o);
+        o.choice = A::BETA_SPEED_OVERLAY; o.result = 0; c.send(o);
+        c.disable(j, 3 * S, "test_end");   // writes the forced summary row
+        std::string row;
+        for (size_t i = 0; i < j.lines.size(); ++i)
+            if (j.lines[i].find("\"kind\":\"beta_summary\"") != std::string::npos) row = j.lines[i];
+        assert(row.find("\"replaced_sends\":2,\"replaced_result_nonzero\":1,") != std::string::npos);
+        assert(row.find("\"speed_overlay_sends\":1,\"speed_overlay_result_nonzero\":0,") != std::string::npos);
+        assert(row.find("\"overlay_speed_mps\":null,") != std::string::npos);
+        assert(row.find("\"replaced_nonzero\"") == std::string::npos && row.find("overlay_nonzero\"") == std::string::npos);
+        for (size_t i = 0; i < j.lines.size(); ++i) assert(j.lines[i].find(",\"speed_mps\"") == std::string::npos);
+    }
     puts("beta cadence resume tests passed");
     return 0;
 }

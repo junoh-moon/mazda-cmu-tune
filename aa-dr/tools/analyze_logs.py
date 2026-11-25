@@ -1219,8 +1219,12 @@ class Auditor:
         if any(k not in row or (row[k] is not None and type(row[k]) not in (int, float)) for k in fields):
             self.issue("partial_record", source, "Position numeric fields absent or invalid")
 
-    def collector_continuation(self, row, source):
-        """Only the current explicit boot boundary can own a subsequent row."""
+    def collector_continuation(self, row, source, advance=True):
+        """Only the current explicit boot boundary can own a subsequent row.
+
+        advance=False (archive bookkeeping rows): checked against the session's clock but not moving
+        it. The collector writes the collector_archive note ahead of the row that rotated the file,
+        with the time after the gzip, while that row was stamped before it (car log 2026-11-24)."""
         s = self.collector_session
         pid, observed = row["collector_pid"], row["observed_at_mono_ns"]
         if s is None:
@@ -1241,7 +1245,8 @@ class Auditor:
             self.issue("collector_clock_regressed", source,
                        "Collector receipt time regressed within a session")
             return False
-        s["last_ns"] = observed
+        if advance:
+            s["last_ns"] = observed
         return True
 
     def collector_record(self, row, source):
@@ -1298,7 +1303,7 @@ class Auditor:
             # Result of gzipping the previous collector.1 (LOG_COMPRESSION_2026-11-04).
             result = row.get("result")
             self.collector_archive_results[result if isinstance(result, str) else "invalid"] += 1
-            self.collector_continuation(row, source)
+            self.collector_continuation(row, source, advance=False)
             return False
         if kind not in ("poll", "position_poll", "position_poll_error", "owner_poll", "receiver_poll"):
             self.issue("unexpected_collector_record", source, "Collector cannot emit AA hook/health records", True)
@@ -2981,14 +2986,18 @@ class Auditor:
         elif kind == "beta_summary":
             if finite_number(row.get("accuracy_honest_m")) and row["accuracy_honest_m"] >= 0:
                 beta["honest_m"] = row["accuracy_honest_m"]
-            if self.validate(row, source, ("replaced_sends", "replaced_nonzero", "publications", "withdrawals"),
+            # replaced_result_nonzero / speed_overlay_result_nonzero / overlay_speed_mps
+            # (2026-11-25) are the older replaced_nonzero / speed_overlay_nonzero / speed_mps:
+            # nonzero send results and the last speed-only publication. Both are read.
+            nonzero = "replaced_result_nonzero" if "replaced_result_nonzero" in row else "replaced_nonzero"
+            if self.validate(row, source, ("replaced_sends", nonzero, "publications", "withdrawals"),
                              ("state", "reason")):
                 self.beta_last_summary = {k: row[k] for k in (
                     "mono_ns", "state", "reason", "publications", "publish_skipped", "last_skip",
-                    "withdrawals", "replaced_sends", "replaced_nonzero", "original_mode0_sends",
-                    "transitions", "bridge", "accuracy_m", "position_class", "payload",
+                    "withdrawals", "replaced_sends", "replaced_nonzero", "replaced_result_nonzero",
+                    "original_mode0_sends", "transitions", "bridge", "accuracy_m", "position_class", "payload",
                     "speed_publications", "speed_overlay_sends", "speed_overlay_nonzero",
-                    "original_nofix_sends") if k in row}
+                    "speed_overlay_result_nonzero", "original_nofix_sends") if k in row}
         elif kind == "beta_hold":
             if not self.validate(row, source, ("count",), ("event",)):
                 return

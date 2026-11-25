@@ -201,8 +201,9 @@ marker guard.consumed "$BASE/guard/consumed" manifest "$guard_ok"
 marker guard.normal_source "$BASE/guard/normal.source.sha256" sha "$guard_ok"
 marker guard.wcp_source "$BASE/guard/wcp.source.sha256" sha "$guard_ok"
 # Persistent BETA policy files: small root-owned text, recorded line by line
-# when every byte is in the guard's own alphabet.
-for persist_name in persist persist-state last-decision bt-last bt-fail; do
+# when every byte is in the guard's own alphabet (timing: when the
+# selection ran and its step times, guard.cpp timing_write).
+for persist_name in persist persist-state last-decision bt-last bt-fail timing; do
     persist_key=guard.$(printf '%s' "$persist_name" | tr '-' '_')
     if [ "$guard_ok" != 1 ]; then printf '%s.status=parent_unavailable\n' "$persist_key"; continue; fi
     path_info "$persist_key" "$BASE/guard/$persist_name"
@@ -211,7 +212,11 @@ for persist_name in persist persist-state last-decision bt-last bt-fail; do
     if [ "$kind" != file ] || ! read_small "$BASE/guard/$persist_name" 1024; then
         printf '%s.status=unreadable\n' "$persist_key"; partial=1; continue
     fi
-    if printf '%s' "$small" | awk '{if($0 !~ /^[A-Za-z0-9=_.-]*$/ || length($0)>80) exit 1} END{if(NR<1 || NR>16) exit 1}'; then
+    # One field holds a path: persist-state's attempt_trial, in the guard's
+    # own shape (guard.cpp trial_path: /tmp/mx5dr-trial-<6 alphanumerics>/sm.conf).
+    if printf '%s' "$small" | awk -v name="$persist_name" '
+        name=="persist-state" && /^attempt_trial=\/tmp\/mx5dr-trial-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\/sm\.conf$/ {next}
+        {if($0 !~ /^[A-Za-z0-9=_.-]*$/ || length($0)>80) exit 1} END{if(NR<1 || NR>16) exit 1}'; then
         printf '%s.status=valid\n' "$persist_key"
         printf '%s' "$small" | awk -v key="$persist_key" '{printf "%s.line_%d=%s\n", key, NR, $0}'
     else printf '%s.status=malformed\n' "$persist_key"; partial=1; fi
@@ -228,7 +233,7 @@ if [ "$guard_ok" = 1 ]; then
                 if find "$BASE/guard" -mindepth 1 -maxdepth 1 \
                     ! -name last-boot ! -name armed-boot ! -name armed-boot.previous \
                     ! -name arm ! -name consumed ! -name persist ! -name persist-state ! -name last-decision \
-                    ! -name bt-last ! -name bt-fail \
+                    ! -name bt-last ! -name bt-fail ! -name timing \
                     ! -name normal.source.sha256 ! -name wcp.source.sha256 \
                     ! -name normal.trial ! -name wcp.trial ! -name mx5dr-guard ! -name lock \
                     -print0 2>/dev/null; then scan_status=0; else scan_status=$?; fi

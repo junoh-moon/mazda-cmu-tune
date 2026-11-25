@@ -211,6 +211,21 @@ class BetaAnalyzeTests(unittest.TestCase):
     def codes(self, report, severity=None):
         return {i["code"] for i in report["issues"] if severity in (None, i["severity"])}
 
+    def test_summary_counter_names_old_and_new_are_both_read(self):
+        # Car log 2026-11-24: replaced_nonzero counted nonzero send results, read as nonzero
+        # speeds; the runtime now writes replaced_result_nonzero (and overlay_speed_mps for the
+        # last speed-only publication). Older journals keep the old names.
+        for new in (False, True):
+            with self.subTest(new_names=new):
+                rows = drive()
+                for r in rows:
+                    if new and r["kind"] == "beta_summary":
+                        r["replaced_result_nonzero"] = r.pop("replaced_nonzero")
+                report = self.audit(rows)
+                self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+                last = report["beta"]["last_summary"]
+                self.assertEqual(last["replaced_result_nonzero" if new else "replaced_nonzero"], 0)
+
     def test_clean_beta_drive_reports_engagement_and_gps_return_distance(self):
         report = self.audit(drive())
         self.assertEqual(report["status"], "local_checks_pass", report["issues"])

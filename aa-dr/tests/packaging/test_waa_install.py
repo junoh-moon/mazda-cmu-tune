@@ -360,7 +360,10 @@ class Install(unittest.TestCase):
         r_old = old.install()
         r_new = self.i.install()
         free = lambda text: re.sub(r'storage_available_kib=\d+', 'storage_available_kib=N', text)  # host disk
-        self.assertEqual(free(r_new.stdout), free(r_old.stdout))
+        # New in this packaging (validation/EVIDENCE_ROWS_2026-11-25.md): the stock
+        # resume lines at the INSTALL stop and the install record's end line.
+        added = lambda text: re.sub(r'(?m)^(stock_resume\.[a-z_]+=.*|\S+ install_end .*)\n', '', text)
+        self.assertEqual(free(added(r_new.stdout)), free(r_old.stdout))
         self.assertEqual(r_new.stderr, r_old.stderr)
         # Installed tools: every one is its bundle's file byte for byte, and
         # the ones this change did not touch are equal across both installs.
@@ -376,8 +379,12 @@ class Install(unittest.TestCase):
         # This unit's scripts plus unit 3a's export/stop wiring.
         self.assertEqual(changed, {'common.sh', 'edit_bds.awk', 'rebaseline.sh', 'uninstall.sh', 'trial_status.sh',
                                    'edit_autostart.awk', 'export_logs.sh', 'finish_capture.sh',
-                                   'edit_service.awk'})  # stream mode: the aap_service target
-        scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()}
+                                   'edit_service.awk',  # stream mode: the aap_service target
+                                   # the 2026-11-24 car-log fixes: the guard state check, the
+                                   # summary names and "so far", the guard timing lines
+                                   'startup_diagnostics.sh', 'trial_status.awk'})
+        scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()
+                             if k != 'data_persist/mx5-aa-dr/logs/install.log'}   # the new install record
         self.assertEqual(scripts(tree(self.root)), scripts(tree(old.root)))
         reference = scripts(self.aa_dr_tree(self.i))
         big = b'x' * (2 * 1024 * 1024 + 1)

@@ -898,7 +898,9 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         if (CU.xf) memcpy(from, CU.xf_buf, sizeof from);
         else memcpy(from, CU.q[h], CU.len[h] < sizeof from ? CU.len[h] : sizeof from);
         cu_fade(out, len, from);
-        *nz = 1;
+        unsigned i = 0;
+        while (i < len && !out[i]) i++;
+        *nz = i < len;
         CU.st.rep++;
         CU.rep_ms = now;
     } else {

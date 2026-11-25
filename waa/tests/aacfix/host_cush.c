@@ -552,6 +552,32 @@ static void realtime_start_steady(void)
     check(!missing && !repeated && !r.sil_n && !r.cu_drop && !r.mode, line);
 }
 
+/* The receiver gate's digital silence must not become routing evidence on a repeat. */
+static void repeated_silence_routing(void)
+{
+    int16_t silent[UNIT_PCM / 2] = {0}, next[UNIT_PCM / 2] = {0}, out[UNIT_PCM / 2];
+    for (int sound = 0; sound <= 1; sound++) {
+        long long now = mono_ms();
+        cu_flush(CU_COLLECT);
+        CU.state = CU_RUN;
+        CU.dev0 = CU.dev_last = 0;
+        CU.dev_ms = CU.rep_ms = now;
+        int nz;
+        cu_put((uint8_t *)silent, sizeof silent, now);
+        cu_next_locked((uint8_t *)out, now, 1, &nz);
+        now += CU_REP_MS;
+        cu_account_locked(UNIT_PCM / 4, now);
+        next[0] = sound ? 1000 : 0;
+        cu_put((uint8_t *)next, sizeof next, now);
+        unsigned len = cu_next_locked((uint8_t *)out, now, 1, &nz);
+        char line[180];
+        snprintf(line, sizeof line, "digital silence repeat: fade sample %d, repeats %u, routing evidence %d (want %d)",
+                 out[0], CU.st.rep, nz, sound);
+        check(len == sizeof out && CU.st.rep == 1 && out[0] == next[0] && nz == sound, line);
+    }
+    cu_flush(CU_IDLE);
+}
+
 static void trim_fades_from_played_tail(void)
 {
     int16_t played[UNIT_PCM / 2], dropped[UNIT_PCM / 2], next[UNIT_PCM / 2], out[UNIT_PCM / 2];
@@ -820,6 +846,7 @@ int main(int argc, char **argv)
     realtime_start_reserve();
     realtime_start_steady();
     trim_fades_from_played_tail();
+    repeated_silence_routing();
     adaptive(dev, line, sizeof line);
     decoder_bursts(dev, line, sizeof line);
     bursts_after_wide();

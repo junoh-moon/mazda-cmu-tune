@@ -281,9 +281,17 @@ fi
 # fourth fix): an installation may follow days in which this package did not
 # run, so a heading stored before it is never carried across it. Removing the
 # previous-product-boot token makes the next boot refuse every older record.
+# An upgrade over a standing chain keeps it (g3_chain_standing,
+# validation/G3_INSTALL_KEEP_2026-11-25.md): this boot's own worker read it
+# and saw the car stand, and it keeps observing until the restart (a move
+# then rewrites the token as in any boot).
 # A directory of that name is never read as a token (no carry either) and is
 # left for menu 6. The worker-boot file stays (menu 4 removes it).
-remove_entry "$BASE/logs/g3-last-start" || fail 'Cannot clear the garage heading chain token'
+if [ "$MODE" = BETA ] && g3_chain_standing; then
+    echo 'Kept the garage heading chain (the car has not moved since the stored heading).'
+else
+    remove_entry "$BASE/logs/g3-last-start" || fail 'Cannot clear the garage heading chain token'
+fi
 # The automatic phone channel fallback records (collector logs/bt-fail,
 # guard/bt-fail) are cleared as well; the channel itself stays OFF (bt-off).
 for item in "$BASE/logs/bt-fail" "$BASE/guard/bt-fail"; do

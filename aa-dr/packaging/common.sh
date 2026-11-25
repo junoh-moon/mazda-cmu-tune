@@ -425,6 +425,34 @@ OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelma
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).
 G3_TOKEN_FILES='g3-last-start g3-worker-boot'
+# The record format this bundle's runtime reads (g3_heading.h G3_STORE_VERSION).
+G3_RECORD_VERSION=1
+# Succeeds only for a standing garage chain that an upgrade INSTALL may keep
+# (validation/G3_INSTALL_KEEP_2026-11-25.md): an installation to upgrade, this
+# boot's own garage-on worker started (g3-worker-boot names this boot; it read
+# the token before), the token still names an earlier boot (this boot did not
+# move 2 m, was not blind and wanted no record of its own) and the record on
+# disk is that boot's parked S with a heading and the departure flag (no
+# departure mark since: no 0.5 m of motion in any boot after it) in this
+# bundle's record format. Regular files only; any doubt answers no.
+g3_chain_standing() {
+    [ -f "$BASE/installed.txt" ] && [ ! -L "$BASE/installed.txt" ] || return 1
+    g3_now=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id") || return 1
+    for g3_file in g3-worker-boot g3-last-start g3-heading.v1; do
+        [ -f "$BASE/logs/$g3_file" ] && [ ! -L "$BASE/logs/$g3_file" ] || return 1
+    done
+    [ "$(wc -c < "$BASE/logs/g3-worker-boot")" -eq 51 ] || return 1
+    [ "$(cat "$BASE/logs/g3-worker-boot")" = "mx5g3worker 1 $g3_now" ] || return 1
+    [ "$(wc -c < "$BASE/logs/g3-last-start")" -eq 50 ] || return 1
+    g3_prev=$(awk 'NR==1 && NF==3 && $1=="mx5g3start" && $2=="1" {p=$3} END {if(NR!=1 || p=="") exit 1; print p}' \
+        "$BASE/logs/g3-last-start") || return 1
+    valid_boot_id "$g3_prev" && [ "$g3_prev" != "$g3_now" ] || return 1
+    [ "$(wc -c < "$BASE/logs/g3-heading.v1")" -le 256 ] || return 1
+    awk -v v="$G3_RECORD_VERSION" -v b="$g3_prev" '
+        NR==1 && NF==16 && $1=="mx5g3" && $2==v && $4==b && $5=="S" && $6 ~ /^[0-9]+$/ &&
+            int($6/4)%2==1 && $6%2==1 {ok=1}
+        END {exit !(ok && NR==1)}' "$BASE/logs/g3-heading.v1"
+}
 # Writes an OFF marker (file content "off"). A symlink of that name is
 # removed first (mv would move into a linked directory); a real directory of
 # that name already counts as present (OFF) and is left for menu 6.

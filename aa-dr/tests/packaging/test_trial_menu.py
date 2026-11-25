@@ -486,6 +486,8 @@ class TrialMenuTests(unittest.TestCase):
         # Lazy previous-product-boot token (fourth fix): an idle boot no
         # longer swaps it, so an installation (possibly after days without
         # the package) removes it; the next boot refuses every older record.
+        # Here the token names the installing boot itself (not a standing
+        # chain, see the next test), and menu 1 installs OBSERVE.
         # The stored record itself stays; the worker-boot file stays on menu
         # 1 (a running worker may use it) and is removed by menu 4.
         self.fixture.run_script('install.sh')
@@ -514,6 +516,79 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('1\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(token.is_dir())
+
+    def test_upgrade_install_keeps_the_token_of_a_standing_garage_chain(self):
+        # validation/G3_INSTALL_KEEP_2026-11-25.md (car log 2026-11-24, boot 72):
+        # a BETA upgrade INSTALL keeps logs/g3-last-start only when this boot's
+        # own garage-on worker started (g3-worker-boot names this boot), the
+        # token still names an earlier boot (this boot did not move 2 m, was
+        # not blind and wrote no record of its own) and the record on disk is
+        # that boot's parked S with a heading and the departure flag (no
+        # departure mark since) in the record format this bundle reads.
+        # Every other case removes it, as before.
+        now = BOOT.strip()
+        prev = '00000000-0000-4000-8000-0000000000a1'
+        other = '00000000-0000-4000-8000-0000000000a2'
+        token, record = self.logs / 'g3-last-start', self.logs / 'g3-heading.v1'
+        worker = self.logs / 'g3-worker-boot'
+        (self.usb / 'bundle-default-mode').write_text('BETA\n')
+        self.fixture.run_script('install.sh', '--mode=BETA')
+
+        def record_line(boot=prev, state='S', flags='7', version='1'):
+            return 'mx5g3 %s 553 %s %s %s 25740 3730 0 0 0 0 0 41000 none 0badc0de\n' % (
+                version, boot, state, flags)
+
+        standing = dict(token='mx5g3start 1 %s\n' % prev, worker='mx5g3worker 1 %s\n' % now,
+                        record=record_line(), installed=True, mode='BETA')
+        cases = {
+            'standing chain': ({}, True),
+            'token names this boot (moved, blind or own record)': (dict(token='mx5g3start 1 %s\n' % now), False),
+            'no worker of this boot (product did not run)': (dict(worker='mx5g3worker 1 %s\n' % other), False),
+            'no worker-boot file': (dict(worker=None), False),
+            'departure mark since the record (moved)': (dict(record=record_line(state='M', flags='4')), False),
+            'record of another boot': (dict(record=record_line(boot=other)), False),
+            'token of another boot': (dict(token='mx5g3start 1 %s\n' % other), False),
+            'record without the departure flag': (dict(record=record_line(flags='3')), False),
+            'record without a heading': (dict(record=record_line(flags='6')), False),
+            'record format change': (dict(record=record_line(version='2')), False),
+            'observation-end token': (dict(token='mx5g3end 1 %s capture_stop\n' % prev), False),
+            'no record': (dict(record=None), False),
+            'first install': (dict(installed=False), False),
+            'not BETA': (dict(mode='SHADOW'), False),
+        }
+        for name, (change, kept) in cases.items():
+            with self.subTest(case=name):
+                state = dict(standing, **change)
+                for path, key in ((token, 'token'), (worker, 'worker'), (record, 'record')):
+                    if path.exists():
+                        path.unlink()
+                    if state[key] is not None:
+                        path.write_text(state[key])
+                installed = self.base / 'installed.txt'
+                saved = installed.read_text()
+                if not state['installed']:
+                    installed.unlink()
+                (self.usb / 'bundle-default-mode').write_text(state['mode'] + '\n')
+                result = self.menu('1\n0\n')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(token.exists(), kept)
+                if kept:
+                    self.assertEqual(token.read_text(), standing['token'])
+                    self.assertIn('Kept the garage heading chain', result.stdout)
+                else:
+                    self.assertNotIn('Kept the garage heading chain', result.stdout)
+                self.assertEqual(record.exists(), state['record'] is not None)
+                if not installed.exists():
+                    installed.write_text(saved)
+        # The shell's record format and file heads are the runtime's
+        # (src/runtime/g3_heading.h): a format change there must change both.
+        source =(Path(__file__).resolve().parents[2] / 'src/runtime/g3_heading.h').read_text()
+        common = (self.usb / 'common.sh').read_text()
+        version = [l for l in source.splitlines() if 'unsigned G3_STORE_VERSION=' in l]
+        self.assertEqual(len(version), 1)
+        self.assertIn("G3_RECORD_VERSION=%s\n" % version[0].split('=')[1].rstrip(';').strip(), common)
+        for head in ('mx5g3start 1 ', 'mx5g3worker 1 ', '"mx5g3 %u '):
+            self.assertIn(head, source)
 
     def test_install_uses_bundle_mode_without_more_typed_commands(self):
         (self.usb / 'bundle-default-mode').write_text('SHADOW\n')

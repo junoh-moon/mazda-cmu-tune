@@ -182,9 +182,34 @@ class ReplayBetaSynthetic(unittest.TestCase):
                 self.assertEqual(row["mode"], "0")
                 self.assertEqual(row["payload_ok"], "1")
                 self.assertTrue(0 < float(row["accuracy_m"]) <= 40.0)
-        # The first mode-0 send of every outage passes the original: the
-        # adapter revokes the generation at the mode change.
+        # The first DR replacement of every outage comes with the second
+        # mode-0 call: the adapter revokes the generation at the mode change
+        # (the first mode-0 send carries at most the wheel speed, choice 8).
         self.assertEqual(r["first_replacement_after_outage_start_s"]["max"], 1.0)
+
+    def test_stale_speed_off_and_on_differ_only_in_overlaid_speed(self):
+        # validation/STALE_SPEED_2026-11-25.md: with --stale-speed off every
+        # send is the pre-change product's; with it on only hasSpeed (32) and
+        # speed (36..39) of choice-7/8 sends may differ, and the first mode-0
+        # send of the recorded tunnel is choice 8.
+        def payloads(flag):
+            out = os.path.join(self.tmp.name, "payload-%s.txt" % flag)
+            self.run_tool("--real-only", "--check", "--stale-speed", flag, "--payload-out", out)
+            with open(out) as f:
+                return [line.split() for line in f]
+        on, off = payloads("on"), payloads("off")
+        self.assertEqual([r[:2] for r in on], [r[:2] for r in off])
+        self.assertFalse([r for r in off if r[2] in ("7", "8")])
+        first_lost = [i for i, r in enumerate(on) if r[1] == "0" and (i == 0 or on[i - 1][1] != "0")]
+        self.assertTrue(first_lost)
+        self.assertTrue(all(on[i][2] == "8" for i in first_lost), [on[i] for i in first_lost])
+        for a, b in zip(on, off):
+            x, y = bytes.fromhex(a[3]), bytes.fromhex(b[3])
+            if a[2] in ("7", "8"):
+                self.assertEqual(b[2], "0" if a[2] == "7" else b[2], (a, b))
+                self.assertFalse([i for i in range(48) if x[i] != y[i] and i != 32 and not 36 <= i <= 39], (a, b))
+            else:
+                self.assertEqual(a, b)
 
     def test_real_tunnel_follows_wheel_speed_and_stops_at_gps_return(self):
         r, sends, _ = self.run_tool("--real-only", "--check")

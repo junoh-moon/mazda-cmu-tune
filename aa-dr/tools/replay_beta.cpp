@@ -1137,20 +1137,32 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     s.change = !s.replaced ? CHANGE_NONE : speed_only ? CHANGE_SPEED : bearing_only ? CHANGE_BEARING :
                CHANGE_REPLACED;
     // Each change must report its own choice (BETA replacement / overlay).
+    // A speed-only change is the overlay of its class: NO_FIX choice 4, FIX
+    // choice 7 (stale stock speed), LOST choice 8 (the first mode-0 send of a
+    // loss; validation/STALE_SPEED_2026-11-25.md).
+    const int32_t speed_choice = s.cls == CLASS_NO_FIX ? int32_t(A::BETA_SPEED_OVERLAY) :
+                                 s.cls == CLASS_FIX ? int32_t(A::BETA_STALE_SPEED) :
+                                 s.cls == CLASS_LOST ? int32_t(A::BETA_LOSS_SPEED) : -1;
     s.contract_ok = r.one_call && (s.change != CHANGE_REPLACED || r.choice == int32_t(A::BETA_REPLACEMENT)) &&
-                    (s.change != CHANGE_SPEED || r.choice == int32_t(A::BETA_SPEED_OVERLAY)) &&
+                    (s.change != CHANGE_SPEED || r.choice == speed_choice) &&
                     (s.change != CHANGE_BEARING || r.choice == int32_t(A::BETA_BEARING_OVERLAY)) &&
-                    // A bearing overlay may equal the stock bearing byte for byte.
+                    // A bearing overlay may equal the stock bearing byte for byte,
+                    // and the first mode-0 speed the frozen stock speed (the
+                    // wheels did what the receiver last reported).
                     (s.change != CHANGE_NONE || r.choice == int32_t(A::ORIGINAL) ||
-                     r.choice == int32_t(A::BETA_BEARING_OVERLAY));
+                     r.choice == int32_t(A::BETA_BEARING_OVERLAY) ||
+                     (r.choice == int32_t(A::BETA_LOSS_SPEED) && s.cls == CLASS_LOST));
     s.payload_ok = 1;
     for (unsigned i = 0; i < 48; ++i) {
         if (out[i] == r.original[i]) continue;
-        // FIX: only the G3 bearing overlay may change hasBearing/bearing.
+        // FIX: only the G3 bearing overlay may change hasBearing/bearing and
+        // only the stale speed overlay hasSpeed/speed.
         const bool allowed = s.cls == CLASS_LOST ? allowed_byte(i) :
                              s.cls == CLASS_NO_FIX ? (i >= 32 && i <= 39) :
                              s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_BEARING_OVERLAY) ?
-                                 (i == 40 || (i >= 44 && i <= 47)) : false;
+                                 (i == 40 || (i >= 44 && i <= 47)) :
+                             s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_STALE_SPEED) ?
+                                 (i == 32 || (i >= 36 && i <= 39)) : false;
         if (!allowed) s.payload_ok = 0;
     }
     s.speed_ok = 1;

@@ -3013,7 +3013,7 @@ class Auditor:
                     "withdrawals", "replaced_sends", "replaced_nonzero", "replaced_result_nonzero",
                     "original_mode0_sends", "transitions", "bridge", "accuracy_m", "position_class", "payload",
                     "speed_publications", "speed_overlay_sends", "speed_overlay_nonzero",
-                    "speed_overlay_result_nonzero", "original_nofix_sends", "speed_check", "check_skip") if k in row}
+                    "speed_overlay_result_nonzero", "original_nofix_sends", "speed_check") if k in row}
         elif kind == "beta_loss":
             # One row per loss: what its first mode-0 send carried ([choice,
             # reason]: 8 the wheel speed, 0 stock), the stock and wheel speed,

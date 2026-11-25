@@ -262,14 +262,16 @@ int ap_worker_alive(void)
 int ap_release_journal(void)
 {
     char output[512];
-    /* ap.sh "down" waits 35 s for the supervisor's teardown (with the phone, both rules and the
+    /* ap.sh "down" waits 32 s for the supervisor's teardown (with the phone, both rules and the
        address about 23 bounded calls and 22 s); 5 s more for its start and its own cleanup. A teardown whose utilities hang
        outlasts that wait: "down" fails and ap_down waits for the cleanup while it holds its lock
        (AP_CLEANUP_WAIT_MS) before retiring it. stop_waa.sh waits 100 s for the stop entry and 120 s
        for the daemon; ap_down's worst case fits the first with a second to spare (adv14 B-2, adv14c
-       opus O3): down 40 s + its retirement 0.5 s + the worker's 0.5 s + the wait 16 s + 0.5 s after
-       it + the worker's retirement 0.5 s + down again 40 s + its retirement 0.5 s = 98.5 s. */
-    int rc = command("down", 40000, output, sizeof output);
+       opus O3): down 37 s + its retirement 0.5 s + the worker's 0.5 s + the wait 16 s + 0.5 s after
+       it + the worker's retirement 0.5 s + down again 37 s + its retirement 0.5 s = 92.5 s. With the
+       channel-switch probe in front (AP_CHSW_MS) and the 14 s offer retirement after it, the daemon's
+       stop leaves 6 s of stop_waa.sh's 120 s (tests/teardown.py). */
+    int rc = command("down", 37000, output, sizeof output);
     if (rc)
         note("ap_down_failed rc=%d", rc);
     return rc;
@@ -322,7 +324,7 @@ static int session_locked(void)
 }
 
 /* How long a failed "down" leaves the supervisor's cleanup to finish while it holds its lock:
-   with two downs and the five half-second steps around them, 98.5 s (ap_release_journal) */
+   with two downs and the five half-second steps around them, 92.5 s (ap_release_journal) */
 enum { AP_CLEANUP_WAIT_MS = 16000 };
 
 int ap_down(void)

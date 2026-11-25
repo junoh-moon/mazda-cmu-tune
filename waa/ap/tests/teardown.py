@@ -289,11 +289,13 @@ assert down_wait * 1000 + 3000 <= daemon_ms, (down_wait, daemon_ms)
 assert down_wait + 3 <= lone, (down_wait, lone)
 assert 2 * daemon_ms + cleanup_wait_ms + 1000 <= entry * 1000, (daemon_ms, cleanup_wait_ms, entry)
 # The channel-switch probe runs before the daemon's "down" at an owner's stop, bounded by the daemon:
-# it fits in front of the rest of the daemon's stop inside stop_waa.sh's wait for the daemon.
+# it fits in front of the rest of the daemon's stop inside stop_waa.sh's wait for the daemon, with at
+# least 5 s to spare (the margin the stop had before the probe; the daemon's process exit and the
+# shim's retirement come after it).
 chsw_ms = int(re.search(r"AP_CHSW_MS = (\d+)", ap_c)[1])
 budget = int(re.search(r"^chsw_budget=(\d+)$", ap.read_text(), re.M)[1])
 assert budget + 1000 <= chsw_ms, (budget, chsw_ms)
-assert chsw_ms + 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 <= limit * 1000, (chsw_ms, daemon_ms, limit)
+assert chsw_ms + 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 + 5000 <= limit * 1000, (chsw_ms, daemon_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
       " an owner's stop sends no bare channel switch; the probe (ap.sh chsw) runs once at an owner's stop of a"
       " ready AP with one phone, bounded, never otherwise; down waits for the slowest teardown; stop bounds ordered")

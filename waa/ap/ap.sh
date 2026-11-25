@@ -354,10 +354,13 @@ chsw_probe() {
 }
 
 # "down" waits this long for the supervisor's lock after its stop request (whose time it
-# writes into the stop file). The daemon bounds "down" at 40 s (waa/daemon/ap.c: this wait,
-# ap.sh's start and its own cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop
-# entry 100 s and the daemon's exit 120 s (tests/teardown.py checks the order).
-down_wait=35
+# writes into the stop file): the teardown at its documented worst (with the phone, both rules
+# and the address about 23 bounded calls and 22 s) and 10 s of margin. The channel-switch probe
+# no longer runs inside it (the daemon calls "chsw" before "down"); it was 35 s while it did.
+# The daemon bounds "down" at 37 s (waa/daemon/ap.c: this wait, ap.sh's start and its own
+# cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and the
+# daemon's exit 120 s (tests/teardown.py checks the order and the 5 s left of the 120 s).
+down_wait=32
 
 # $1: the supervisor's exit status, from its EXIT trap only ("down" and the
 # start of "up" give none). Nothing here asks for a channel switch (README

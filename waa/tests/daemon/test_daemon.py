@@ -2718,10 +2718,10 @@ class Trial(unittest.TestCase):
         self.logged("held_link_ms=")
 
     def test_down_bound_covers_the_supervisors_teardown(self):
-        # adv14 B-2: ap.sh "down" waits up to 35 s for the supervisor's teardown at an owner's
-        # stop (the channel-switch probe at its cap and the slowest teardown, 28 s). The daemon's
-        # bound on "down" must not end it first: a timeout kills the worker's group mid-stop.
-        # 30 s here: past the old 24 s bound, inside the new 40 s one.
+        # adv14 B-2: ap.sh "down" waits up to 32 s for the supervisor's teardown at an owner's
+        # stop (the slowest teardown, about 22 s; the channel-switch probe now runs before "down").
+        # The daemon's bound on "down" must not end it first: a timeout kills the worker's group
+        # mid-stop. 30 s here: past the old 24 s bound, inside the 37 s one.
         self.start()
         wait_for(lambda: (self.ap / "worker").exists())
         (self.ap / "down-delay").write_text("30")

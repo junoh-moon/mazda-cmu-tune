@@ -279,26 +279,35 @@ finish_and_export() {
     # Snapshot installed state before finish creates its stop markers. Missing
     # or partial diagnostics must never prevent recovery of retained raw logs.
     # The detailed report stays on this USB, not in accumulating CMU storage.
+    # each step's start uptime, one line at the end (where the minutes of a SAVE LOGS go)
+    step_up() { cut -d' ' -f1 "${ROOT:-}/proc/uptime" 2>/dev/null || echo -; }
+    up_diag=$(step_up)
     if diagnostics_output=$(sh "$HERE/startup_diagnostics.sh" 2>&1); then diagnostics_rc=0; else diagnostics_rc=$?; fi
     echo "diagnostics_exit=$diagnostics_rc (current recovery boot; details saved in trial-result.txt)"
+    up_status=$(step_up)
     if status_output=$(sh "$HERE/trial_status.sh" 2>&1); then status_rc=0; else status_rc=$?; fi
+    up_finish=$(step_up)
     if finish_output=$(sh "$HERE/finish_capture.sh" 2>&1); then finish_rc=0; else finish_rc=$?; fi
     printf 'status_scope=current_boot\n%s\nstatus_exit=%s\nfinish_scope=current_boot\n%s\nfinish_exit=%s\n' "$status_output" "$status_rc" "$finish_output" "$finish_rc"
     # An unavailable status or failed acknowledgement must not discard raw
     # evidence. Export it anyway, retaining the separate failure in the report.
     require_usb
+    up_export=$(step_up)
     if export_output=$(MX5DR_FINISH_RC=$finish_rc sh "$HERE/export_logs.sh" "$HERE" 2>&1); then export_rc=0; else export_rc=$?; fi
     printf 'export_scope=all_retained_boots\n%s\nexport_exit=%s\n' "$export_output" "$export_rc"
     # Delete the exported journals from the CMU only after this boot's freeze
     # was acknowledged and the export completed (prune_logs.sh checks again).
     prune_output='prune=skipped (capture finish or export incomplete; logs kept on the CMU)'
     prune_rc=skipped
+    up_prune=$(step_up)
     if [ "$finish_rc" = 0 ] && [ "$export_rc" = 0 ]; then
         archive=$(printf '%s\n' "$export_output" | awk '/^\// && /\.tar(\.gz)?$/ {a=$0} END{print a}')
         require_usb
         if prune_output=$(sh "$HERE/prune_logs.sh" "$archive" 2>&1); then prune_rc=0; else prune_rc=$?; fi
     fi
     printf 'prune_scope=exported_journals\n%s\nprune_exit=%s\n' "$prune_output" "$prune_rc"
+    printf 'step_uptimes diagnostics=%s status=%s finish=%s export=%s prune=%s end=%s\n' \
+        "$up_diag" "$up_status" "$up_finish" "$up_export" "$up_prune" "$(step_up)"
     require_usb
     # Fixed, small report on the USB, never an accumulating log on the CMU.
     # Acquire the remount lock only after child helpers release theirs.

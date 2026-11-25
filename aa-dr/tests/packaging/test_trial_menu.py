@@ -1016,6 +1016,18 @@ class TrialMenuTests(unittest.TestCase):
         self.assertIn('diagnostic_schema=1', report)
         self.assertIn('diagnostics_exit=', report)
 
+    def test_finish_reports_step_uptimes(self):
+        # SAVE LOGS of 2026-11-24 took 113 s in this menu; the split per step was read from file
+        # times. Each step's start uptime (and the end) is now one line of the menu's output.
+        self.prepare_logs()
+        (self.root / 'proc').mkdir(exist_ok=True)
+        (self.root / 'proc/uptime').write_text('3679.42 100.00\n')
+        result = self.menu('3\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'(?m)^step_uptimes diagnostics=3679\.42 status=3679\.42 finish=3679\.42 '
+                                        r'export=3679\.42 prune=3679\.42 end=3679\.42$')
+        self.assertEqual(result.stdout.count('step_uptimes '), 1)
+
     def test_diagnostic_failure_preserves_partial_facts_and_raw_export(self):
         self.prepare_logs()
         # Authored failure endpoint tests only menu error propagation, not the

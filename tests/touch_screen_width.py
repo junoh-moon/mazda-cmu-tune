@@ -31,6 +31,8 @@ LONGEST = {
     '$(basename "$dir")': ['logs-b0000-01234567-99'],      # logs_dir: b<boot>-<boot id>[-n]
     'ct': ['partial', 'skipped', 'failed', 'saved', 'saving'], 'dr': ['skipped', 'failed', 'saved'],
     'left': ['402'],                                       # the SAVE LOGS wait: 400 s + one step
+    'eta': ['Under a minute.', 'About 999 min.'],          # save_eta: 9 s per MB (999 min: 6.5 GB)
+    'dw': ['waiting', 'skipped'],
     '${fr_p%|*}': ['CMU TUNE', 'AA DR'],
     'fr_msg': [''],                                        # its pieces end in \n (checked where added)
     'head': [''],                                          # first-screen rows, each ending in \n (row test)

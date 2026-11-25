@@ -29,7 +29,7 @@ LONGEST = {
     '$(lbl "$1")': ['DRIVE TOUCH'],                        # the longest step name
     '$(car_version)': ['1.0.14'], 'u': ['1.0.14'],         # versions as long as 1.0.14 (first-screen row test)
     '$(basename "$dir")': ['logs-b0000-01234567-99'],      # logs_dir: b<boot>-<boot id>[-n]
-    'ct': ['partial', 'skipped', 'failed', 'saved', 'saving'], 'dr': ['skipped', 'failed', 'saved'],
+    'ct': ['partial', 'skipped', 'failed', 'saved', 'saving'], 'dr': ['skipped', 'failed', 'saved', 'unchecked'],
     'left': ['402'],                                       # the SAVE LOGS wait: 400 s + one step
     'eta': ['Under a minute.', 'About 999 min.'],          # save_eta: 9 s per MB (999 min: 6.5 GB)
     'dw': ['waiting', 'skipped'],

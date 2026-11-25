@@ -64,6 +64,8 @@ kind=\$1; text=''; l1=''; l2=''; l3=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; --ok-label=*) l1=\${a#--ok-label=};;
     --cancel-label=*) l2=\${a#--cancel-label=};; --button3-label=*) l3=\${a#--button3-label=};; esac; done
 echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
+# dialog.infofail: a progress window that cannot show and ends at once with an error
+[ "\$kind" = --info ] && [ -f "$F/dialog.infofail" ] && exit 3
 if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
 if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
@@ -573,7 +575,29 @@ mkdir -p "$U/cmutune-logs/save-002"; : > "$U/cmutune-logs/save-002/OLD"; : > "$U
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: the new cmu-tune folder moved, the old save-002 left' '[ -d "$LD/cmu-tune" ] && [ ! -f "$LD/cmu-tune/OLD" ] && [ -f "$U/cmutune-logs/save-002/OLD" ]'
 check 'save: a failed AA DR export is not filed or called saved' '! ls "$LD"/aa-dr/* >/dev/null 2>&1 && grep -qE "AA DR +failed" "$DLOG"'
+# (codex 2026-11-25: the screen said "Saved to" and "AA DR paused" after this)
+checkv 'save, AA DR export failed: "Incomplete", and its pause not claimed' 'dflat | grep -q "Incomplete: logs-" && ! grep -q "Saved to" "$DLOG" && dflat | grep -q "AA DR pause not confirmed. Restart now to be sure." && ! grep -q "AA DR paused until" "$DLOG"' 'dflat'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U/cmutune-logs/save-002" "$U/trial.savefail.dummy"; reset
+# 16h2. each outcome of AA DR's export on the screen: an archive whose capture stop failed (finish_exit=1)
+printf 'finish_exit=1\nexport_exit=0\nprune_exit=skipped\n' > "$F/trial3.extra"; touch_run 1 0
+checkv 'save, archive saved but the capture stop failed: saved, the pause not claimed, RESTART offered' 'dflat | grep -q "Saved to logs-.* AA DR     saved AA DR pause not confirmed." && ! grep -q "AA DR paused until" "$DLOG" && grep -q "^--confirm|LATER|RESTART|" "$F/dpress" && grep -q "^save: aa-dr finish=1 export=0 prune=skipped$" "$LOG_U"' 'dflat; grep "^save" "$LOG_U"'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# an archive came, but the export did not say it finished
+printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"; touch_run 1 0
+checkv 'save, archive without a finished export: unchecked, "Incomplete"' 'dflat | grep -q "Incomplete: logs-.* AA DR     unchecked AA DR paused until a restart" && ! grep -q "Saved to" "$DLOG"' 'dflat'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$F/trial3.extra"; reset
+# 16h3. the progress window is closed by its own PID: another dialog of the same name stays (the
+# window before was closed by name); a window that ends by itself with an error is logged
+: > "$F/dialog.linger"; "$DLG" --info --text=FOREIGN >/dev/null 2>&1 & FPID=$!
+touch_run 1 0
+check 'progress window: closed by its PID, another dialog of the same name left open' 'grep -q "^killed|Saving logs" "$DLOG" && ! grep -q "^killed|FOREIGN" "$DLOG"'
+wait "$FPID" 2>/dev/null; rm -f "$F/dialog.linger"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# (the stub window's own "sleep 5" outlives a closed window and holds touch.sh's lock until it ends:
+# the next start would be "already running")
+n=0; while ! flock -n "$F/tmp/cmutune-touch.lock" true 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+: > "$F/dialog.infofail"; touch_run 0 0; rm -f "$F/dialog.infofail"
+checkv 'progress window that ends by itself with an error: logged' 'grep -q "^progress: window ended by itself (exit 3): Checking the car..." "$LOG_U"' 'grep "^progress" "$LOG_U"'
+reset
 # 16i. REINSTALL never installs an older CMU TUNE than the car has
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
 touch_run 0 2 1 1
@@ -1178,7 +1202,7 @@ cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)
 # (also without the rows that came later: the screen rows, the environment row, step times)
-no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / {next} $0 == "----------------------------------------" {skip = 1; next}
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
     skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset

@@ -51,11 +51,24 @@ NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
 
 # Without dialogs (NO_DIALOG=1) a screen is only logged and every question gets the safe answer.
 no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
-dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q "${DIALOG##*/}" 2>/dev/null || :; }
+# The progress window is this script's own child: closed and reaped by its PID (a close by name
+# could close another tool's dialog). One that had already ended by itself with an error did not
+# show: logged. (kill also "succeeds" on a child that ended and is not reaped yet: its exit status
+# tells, 143 = closed here by TERM.)
+PROG_PID=; PROG_TEXT=
+dismiss() {
+    [ -n "$PROG_PID" ] || return 0
+    kill "$PROG_PID" 2>/dev/null
+    wait "$PROG_PID" 2>/dev/null; pg_rc=$?
+    pg_b='\'   # its first line: up to the first backslash (BusyBox 1.19 ash needs it quoted in the pattern)
+    case "$pg_rc" in 0|143) ;; *) log_line "progress: window ended by itself (exit $pg_rc): ${PROG_TEXT%%"$pg_b"*}";; esac
+    PROG_PID=
+}
 show_progress() {
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
+    PROG_PID=$!; PROG_TEXT=$1
 }
 ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
@@ -585,7 +598,7 @@ step_fail() {
     # five lines at most: the notes that fit below, the most urgent first
     fl=$(printf '%s' "$what" | awk '{n += gsub(/\\n/, "")} END {print n + 1}'); fl=$((fl + 2))   # lines so far
     for n in "$([ "$mixed" = no ] || echo 'CMU TUNE files mixed: use FIX.')" "$DR_NOTE" \
-             "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || echo 'AA DR paused until a restart.')"; do
+             "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || { if [ "${DR_FIN:-}" = 0 ]; then echo 'AA DR paused until a restart.'; else echo 'AA DR pause not confirmed.'; fi; })"; do
         [ -n "$n" ] && [ "$fl" -lt 5 ] || continue
         what="$what\n$n"; fl=$((fl + 1))
     done
@@ -995,9 +1008,15 @@ not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++
 
 # AA DR's own export (trial 3) into $1/aa-dr; 0 only when this run left a finished archive with its
 # .sha256 (its menu 3 ends with exit 0 whatever happened, so the archive is the proof).
+# Its separate outcomes (each its line's value when the line is there exactly once, else empty):
+# DR_FIN (finish_exit: 0 = the capture stopped, AA DR paused until a restart), DR_EXP (export_exit),
+# DR_PRUNE (prune_exit: 0 = the exported journals left the CMU; otherwise they stay there).
+dr_field() { awk -v k="$1=" 'index($0, k) == 1 {n++; v = substr($0, length(k) + 1)} END {if (n == 1) print v}' "$OUT"; }
 mx5dr_export() {
     before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null)
     run_trial 3 || :
+    DR_FIN=$(dr_field finish_exit); DR_EXP=$(dr_field export_exit); DR_PRUNE=$(dr_field prune_exit)
+    log_line "save: aa-dr finish=${DR_FIN:-none} export=${DR_EXP:-none} prune=${DR_PRUNE:-none}"
     # a wireless save is complete only when trial 3 reports all three (stop joined, exported, verified)
     if [ "${WAA_EV:-no}" = yes ]; then
         WAA_SAVE=incomplete
@@ -1086,11 +1105,18 @@ do_save_all() {
     if mx5dr_installed && mx5dr_present; then
         eta=$(save_eta)
         show_progress "Saving logs. $eta\nKeep the USB in.\n\nCMU TUNE  $ct\nAA DR     saving"
-        dr_ran=1; dr=failed; mx5dr_export "$dir" && dr=saved
+        # saved: its archive is here and its export said it finished; unchecked: an archive came,
+        # but the export did not say it finished
+        dr_ran=1; dr=failed; DR_FIN=
+        if mx5dr_export "$dir"; then if [ "$DR_EXP" = 0 ]; then dr=saved; else dr=unchecked; fi; fi
     fi
     sync
     log_line "save: $dir cmu-tune=$ct aa-dr=$dr"
-    msg="Saved to $(basename "$dir")\nCMU TUNE  $ct\nAA DR     $dr"
+    case "$ct:$dr" in
+        failed:*|*:failed|*:unchecked) msg="Incomplete: $(basename "$dir")";;
+        *) msg="Saved to $(basename "$dir")";;
+    esac
+    msg="$msg\nCMU TUNE  $ct\nAA DR     $dr"
     if [ "$WAA_EV" = yes ]; then
         log_line "save: wireless=${WAA_SAVE:-incomplete}"
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
@@ -1106,8 +1132,11 @@ do_save_all() {
         ask_two "$msg\nWireless logs saved.\nAA DR paused until a restart." LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
     elif [ "$dr_ran" = 1 ]; then
+        # paused only when its capture stopped (finish_exit=0); otherwise not said as done
         answer=0
-        ask_two "$msg\nAA DR paused until a restart (one\nthat had stopped needs REINSTALL)." LATER RESTART || answer=$?
+        if [ "$DR_FIN" = 0 ]; then w_text='AA DR paused until a restart (one\nthat had stopped needs REINSTALL).'
+        else w_text='AA DR pause not confirmed. Restart\nnow to be sure.'; fi
+        ask_two "$msg\n$w_text" LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
     else note "$msg"; fi
 }

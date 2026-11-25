@@ -119,7 +119,34 @@ class DebugExportTests(unittest.TestCase):
             member = self.member(tar, 'proc/meminfo.txt')
             self.assertEqual(member.size, 128 * 1024)
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
-            self.assertIn('proc/meminfo=truncated', report)
+            self.assertIn('proc/meminfo=truncated cut=end kept_bytes=131072\n', report)
+
+    def test_kernel_log_keeps_its_newest_end(self):
+        # Car log 2026-11-24: the kernel log of a 62 min drive was cut to its first 128 KiB
+        # (it ended at 3122.7 s), the stock USB manager's recovery loop having filled the head.
+        # The export runs its commands only on the car (no fixture root), so the real
+        # bounded_file and bounded_command of export_logs.sh run here with a stand-in dmesg.
+        script = (self.fixture.bundle / 'export_logs.sh').read_text()
+        def body(name):
+            start = script.index('\n%s() {\n' % name) + 1
+            return script[start:script.index('\n}\n', start) + 3]
+        work = Path(self.fixture.tmp.name) / 'klog'
+        (work / 'stage').mkdir(parents=True)
+        lines = b''.join(b'[%9.3f] line %06d\n' % (i / 10.0, i) for i in range(20000))   # about 540 KB
+        (work / 'dmesg.txt').write_bytes(lines)
+        harness = ('stage=%s; report=%s; diagnostic_partial=0\n' % (work / 'stage', work / 'report') + body('bounded_file')
+                   + body('bounded_command') + 'bounded_command kernel-log cat %s\n'
+                   'bounded_command short-log printf "x\\n"\nprintf "partial=%%s\\n" "$diagnostic_partial" >> "$report"\n'
+                   % (work / 'dmesg.txt'))
+        result = subprocess.run(['sh', '-c', harness], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = (work / 'stage/kernel-log.txt').read_bytes()
+        self.assertEqual(len(kept), 128 * 1024)
+        self.assertTrue(lines.endswith(kept), kept[-80:])
+        report = (work / 'report').read_text()
+        self.assertIn('kernel-log=truncated cut=start kept_bytes=131072\n', report)
+        self.assertIn('short-log=captured bytes=2\n', report)
+        self.assertEqual((work / 'stage/kernel-log.exit').read_text(), '0\n')   # the producer was not cut off
 
     def test_diagnostic_helper_failure_keeps_partial_output_and_raw(self):
         (self.fixture.bundle / 'startup_diagnostics.sh').write_text(

@@ -65,8 +65,11 @@ if [ -n "$export_helper" ]; then
     printf 'wireless_complete=%s\n' "$wireless_complete" >> "$report"
 fi
 
+# bounded_file KEY SOURCE [tail]: at most 128 KiB, the first bytes, or with
+# "tail" the last ones (a log whose newest end matters); the report says which
+# end a truncation cut.
 bounded_file() {
-    capture_key=$1; capture_source=$2
+    capture_key=$1; capture_source=$2; capture_end=${3:-head}
     mkdir -p "$stage/$(dirname -- "$capture_key")"
     if capture_stat=$(stat -c '%F uid=%u gid=%g mode=%a bytes=%s device=%d inode=%i' "$capture_source" 2>/dev/null); then
         printf '%s.metadata=%s\n' "$capture_key" "$capture_stat" >> "$report"
@@ -86,12 +89,13 @@ bounded_file() {
     fi
     # Kernel-owned proc aliases are intentionally readable. Ordinary source
     # links are checked separately; never read FIFO/device nodes here.
-    if head -c 131073 "$capture_source" > "$stage/$capture_key.part" 2>/dev/null; then
+    if "$capture_end" -c 131073 "$capture_source" > "$stage/$capture_key.part" 2>/dev/null; then
         capture_bytes=$(wc -c < "$stage/$capture_key.part")
         if [ "$capture_bytes" -gt 131072 ]; then
-            head -c 131072 "$stage/$capture_key.part" > "$stage/$capture_key.txt"
+            "$capture_end" -c 131072 "$stage/$capture_key.part" > "$stage/$capture_key.txt"
             rm -f "$stage/$capture_key.part"
-            printf '%s=truncated\n' "$capture_key" >> "$report"
+            if [ "$capture_end" = tail ]; then capture_cut=start; else capture_cut=end; fi
+            printf '%s=truncated cut=%s kept_bytes=131072\n' "$capture_key" "$capture_cut" >> "$report"
             diagnostic_partial=1
         else
             mv "$stage/$capture_key.part" "$stage/$capture_key.txt"
@@ -240,10 +244,14 @@ bounded_command() {
     capture_key=$1; shift
     # No OEM program, guard or service is executed. Limit output even if a
     # kernel log has grown. A producer's exit is recorded independently.
+    # The kernel log keeps its newest end (car log 2026-11-24: the stock USB
+    # recovery loop filled the first 128 KiB of a 62 min drive).
+    capture_end=head
+    [ "$capture_key" != kernel-log ] || capture_end=tail
     (if "$@"; then capture_rc=0; else capture_rc=$?; fi
      printf '%s\n' "$capture_rc" > "$stage/$capture_key.exit") 2>&1 |
-        head -c 131073 > "$stage/$capture_key.command"
-    bounded_file "$capture_key" "$stage/$capture_key.command"
+        "$capture_end" -c 131073 > "$stage/$capture_key.command"
+    bounded_file "$capture_key" "$stage/$capture_key.command" "$capture_end"
     rm -f "$stage/$capture_key.command"
 }
 if [ -z "$ROOT" ]; then

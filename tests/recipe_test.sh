@@ -102,6 +102,11 @@ for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.b
          usbquiet.bin:jci/usbmgr/svcjciusbmgr.so:svcjciusbmgr.so; do
     r=${b%%:*}; t=${b#*:}; o=${t#*:}; t=${t%:*}
     rm -rf "$T/bin"; mkdir -p "$T/bin"
+    # a tracked recipe carries no stock byte it does not change (bin_adopt reverses only changed bytes).
+    # noradio and cpidle (published 1.2.4) keep whole instruction words: 3 and 5 unchanged bytes
+    same_b=$(awk '/^[0-9]/ {for (i = 1; i < length($2); i += 2) if (substr($2, i, 2) == substr($3, i, 2)) n++} END {print n + 0}' "$T/rec/$r")
+    case "$r" in noradio.bin) want_b=3;; cpidle.bin) want_b=5;; *) want_b=0;; esac
+    if [ "$same_b" = "$want_b" ]; then ok "[bin] $r: carries $want_b old bytes it does not change"; else bad "[bin] $r: carries $same_b old bytes it does not change (want $want_b)"; fi
     be() { sh -c '. "$1" && bin_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$@" > "$T/err" 2>&1; }
     if be "$T/rec/$r" "$ROOTFS/$t" "$T/bin/out"; then same "$T/bin/out" "$PAY/$o" "[bin] $r: bin_edit gives the oracle's $o"
     else bad "[bin] $r: bin_edit failed ($(head -c 200 "$T/err"))"; fi

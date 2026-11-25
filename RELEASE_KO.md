@@ -57,7 +57,7 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    - `sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>`
    - `python3 -I tests/usbquiet_test.py <펌웨어 rootfs> <qemu-arm> <m3 툴체인 gcc>`: 항목 `usbquiet`의 순정·수정 USB 관리자를 qemu-user로 나란히 돌림(`release.sh unified`의 `usbquiet`)
    - `sh tests/touch_fixture_test.sh <같은 인자>`
-   - 항목 `radio`: `sh tests/radio_pick_test.sh <펌웨어 rootfs>`(차 BusyBox, `TEST_SHELL=sh`로 호스트 셸도), `python3 tests/wl12xx_diag_test.py <펌웨어 rootfs>`(unicorn: 포드 이미지에 없어 서버 시험), `python3 tests/radio_vm_test.py <펌웨어 rootfs> <새 출력 폴더>`(시스템 VM에서 순정 3.0.35 커널이 진단 사본을 올림. 포드 이미지에 시스템 에뮬레이터가 없어 **서버에서만**, heavy lock 안에서 돌립니다. `release.sh unified`는 실행 내내 그 잠금을 잡습니다)
+   - 항목 `radio`: `sh tests/radio_pick_test.sh <펌웨어 rootfs>`(차 BusyBox, `TEST_SHELL=sh`로 호스트 셸도), `python3 tests/wl12xx_diag_test.py <펌웨어 rootfs>`와 `python3 tests/wl128x_fw_test.py <펌웨어 rootfs>`(unicorn: 포드 이미지에 없어 서버 시험), `python3 tests/radio_vm_test.py <펌웨어 rootfs> <새 출력 폴더>`(시스템 VM에서 순정 3.0.35 커널이 진단 사본을 올림. 포드 이미지에 시스템 에뮬레이터가 없어 **서버에서만**, heavy lock 안에서 돌립니다. `release.sh unified`는 실행 내내 그 잠금을 잡습니다)
    - `sh tests/aatouch_test.sh <같은 인자> <third_party/oem-aa-mod 폴더>`
    - `python3 tests/meters_daemon_test.py`, `node tests/meters_gui_test.js`
    - `aa-dr/`에서 `make test`

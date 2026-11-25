@@ -17,6 +17,7 @@ import usbmgr_bounded_recovery as ub  # noqa: E402
 import syslog_rules as sr           # noqa: E402
 import gui_log_quiet as gl          # noqa: E402
 import radio_select as rs           # noqa: E402
+import wl128x_fw as wf              # noqa: E402
 
 
 def esc(s):
@@ -101,6 +102,12 @@ def usbquiet_recipe():
     return bin_recipe('bounded root-hub recovery: three tries, then one line, in svcjciusbmgr.so', ub.EDITS, ub.STOCK_MD5, ub.NEW_MD5)
 
 
+def fw_recipe(name):
+    edits, result = wf.IMAGES[name]
+    return lambda: bin_recipe(f'item radio: the Wi-Fi firmware image "{name}" from the stock wl128x-fw-4-sr.bin '
+                              '(patches/wl128x_fw.py)', [(o, a, b) for o, a, b in edits], wf.STOCK_MD5, result)
+
+
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
            'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
@@ -108,7 +115,8 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
            'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
-                                           rs.CFG_OLD, rs.CFG_NEW)}
+                                           rs.CFG_OLD, rs.CFG_NEW),
+           **{f'fw-{n}.bin': fw_recipe(n) for n in wf.IMAGES}}
 
 if __name__ == '__main__':
     out = sys.argv[1]

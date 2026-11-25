@@ -536,6 +536,8 @@ item_precheck() {
 # and a retirement stay); only REMOVE ends it.
 RADIO=$BASE/radio
 RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
+RADIO_UPDATES=/lib/firmware/updates
 radio_disarm() {
     [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
     rm -f "$RADIO/state" "$RADIO/state.new"; sync
@@ -558,6 +560,31 @@ radio_on() {
             { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
     fi
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
+    # the Wi-Fi firmware images (patches/wl128x_fw.py), made from this car's own stock image; their pins for the
+    # selector (fw.pins); the folder the stock firmware helper searches first, empty, which the selector binds
+    # an image onto for one boot (the marker first: a folder without it is not ours and never used or removed)
+    rf_pins=
+    for rf_n in tim psi; do
+        rf_rec=$HERE/recipes/fw-$rf_n.bin
+        [ -f "$rf_rec" ] || continue
+        rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
+        if [ "$(md5 "$RADIO/fw-$rf_n.bin")" != "$rf_want" ]; then
+            rm -f "$RADIO/fw-$rf_n.bin.new"
+            rf_why=$(bin_edit "$rf_rec" "$ROOT$RADIO_FW" "$RADIO/fw-$rf_n.bin.new" 2>&1) ||
+                { rm -f "$RADIO/fw-$rf_n.bin.new"; echo "WARN: radio: firmware image $rf_n not made ($rf_why)"; continue; }
+            { sync && mv -f "$RADIO/fw-$rf_n.bin.new" "$RADIO/fw-$rf_n.bin" && sync; } 2>/dev/null ||
+                { rm -f "$RADIO/fw-$rf_n.bin.new"; echo "WARN: radio: firmware image $rf_n not stored"; continue; }
+        fi
+        rf_pins="$rf_pins$rf_n $rf_want
+"
+    done
+    { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
+        { rm -f "$RADIO/fw.pins.new"; echo 'WARN: radio: firmware pins not written (every boot loads the stock image)'; }
+    if [ ! -e "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
+        root_rw
+        { : > "$RADIO/updates-ours" && sync && mkdir "$ROOT$RADIO_UPDATES" && sync; } 2>/dev/null ||
+            echo 'WARN: radio: no firmware search folder (every boot loads the stock image)'
+    fi
 }
 # Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
 # "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
@@ -596,6 +623,13 @@ opt_state() {
 }
 radio_clean() {
     [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
+    if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
+        # an image bound this boot: unbound (the driver keeps what it read), then the empty folder of ours goes
+        ! awk -v d="$ROOT$RADIO_UPDATES" '$2 == d {f=1} END {exit !f}' "$ROOT/proc/mounts" 2>/dev/null ||
+            umount "$ROOT$RADIO_UPDATES" 2>/dev/null
+        root_rw
+        rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null || echo 'WARN: radio: the firmware search folder is not empty: kept'
+    fi
     rm -rf "$RADIO"; sync
 }
 

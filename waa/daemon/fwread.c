@@ -479,7 +479,8 @@ void fwr_diag_sample(long long now)
         return;
     }
     fr.reads++;
-    fr.ready = (d.feat & 0x300) == 0x100; /* the pinned stock image cached: fixed reads allowed */
+    /* one of the two images the copy knows cached (0x100 the stock bytes, also the psi image; 0x200 tim): reads allowed */
+    fr.ready = (d.feat & 0x300) == 0x100 || (d.feat & 0x300) == 0x200;
     if (!fr.serial0_set) {
         fr.serial0 = d.serial;
         fr.serial0_set = 1;
@@ -636,7 +637,7 @@ void fwr_confirm(const char *station, const long long rxtx[2])
     snprintf(sta, sizeof sta, "%s", station);
     prev[0] = rxtx[0], prev[1] = rxtx[1];
     if (!same || was[0] < 0 || was[1] < 0 || rxtx[0] <= was[0] || rxtx[1] <= was[1] || !fr.have_last ||
-        (fr.last.feat & 0x300) != 0x100)
+        ((fr.last.feat & 0x300) != 0x100 && (fr.last.feat & 0x300) != 0x200))
         return;
     char boot[64], text[80], dir[PATH_MAX - 16], tmp[PATH_MAX], dst[PATH_MAX];
     if (read_text(setting("WAA_BOOT_ID", "/proc/sys/kernel/random/boot_id"), boot, sizeof boot) <= 0)

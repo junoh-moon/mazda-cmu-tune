@@ -25,6 +25,7 @@ MAIN = os.path.dirname(subprocess.run(['git', '-C', REPO, 'rev-parse', '--path-f
                                       capture_output=True, text=True, check=True).stdout.strip())
 sys.path.insert(0, os.path.join(REPO, 'patches'))
 import wl12xx_diag  # noqa: E402
+import wl128x_fw  # noqa: E402
 
 ROOTFS, OUT = sys.argv[1], os.path.abspath(sys.argv[2])
 KERNEL = os.environ.get('RADIO_VM_KERNEL', os.path.join(MAIN, 'private/research/wireless-aa-20261118/vm/fw/zImage'))
@@ -68,6 +69,8 @@ echo "START_WIFI rc=$?"
 echo "PICK_LINE $(cat /tmp/cmutune-radio)"
 echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
 echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
+echo "FW_MOUNT $(grep -c ' /lib/firmware/updates ' /proc/mounts)"
+echo "FW_LOADABLE $(md5sum /lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
 echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 /data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"
 echo "VM_END_RC=0"
@@ -117,9 +120,22 @@ put('data_persist/cmu-tune/radio/pick', open(os.path.join(PKG, 'radio-pick'), 'r
 put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
 put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
+# the psi firmware image as INSTALL makes it (bin_edit from the stock image), and the daemon's wish for it
+fwstock = os.path.join(ROOTFS, 'lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin')
+made = os.path.join(OUT, 'fw-psi.bin')
+r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4"', 'b', os.path.join(PKG, 'lib.sh'),
+                    os.path.join(PKG, 'recipes/fw-psi.bin'), fwstock, made], capture_output=True, text=True)
+psi = open(made, 'rb').read() if os.path.exists(made) else b''
+os.unlink(made) if os.path.exists(made) else None
+if r.returncode or md5(psi) != wl128x_fw.IMAGES['psi'][1]:
+    raise SystemExit(f'FAIL the psi image was not made: {r.stdout} {r.stderr}')
+put('data_persist/cmu-tune/radio/fw-psi.bin', psi, 0o644)
+put('data_persist/cmu-tune/radio/fw.pins', f'psi {md5(psi)}\n'.encode(), 0o644)
+put('data_persist/cmu-tune/radio/updates-ours', b'', 0o644)
+put('data_persist/cmu-tune/radio/want', b'fw=psi gen=1 seq=1\n', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
 def write_initrd(name, files):
-    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr', 'usr/bin', 'usr/sbin', 'sbin'}
+    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr', 'usr/bin', 'usr/sbin', 'sbin', 'lib/firmware', 'lib/firmware/updates'}
     for n in files:
         p = os.path.dirname(n)
         while p:
@@ -167,10 +183,12 @@ def check(name, cond):
 boot = (re.search(r'BOOT_ID=(\S+)', log) or [None, '?'])[1]
 check('the stock kernel reached the guest init (Linux version 3.0.35)', 'Linux version 3.0.35' in log and 'BOOT_ID=' in log)
 check('prerequisites loaded (mmc_core, rfkill)', 'PREREQ mmc_core rc=0' in log and 'PREREQ rfkill rc=0' in log)
-check('the selector chose the copy (PICK_LINE driver=diag reason=armed out=1)',
-      'PICK_LINE radio_pick driver=diag reason=armed out=1' in log)
-check('the attempt recorded with this boot before the insertion (state boot, out=1)',
-      f'STATE cmutune-radio 1 boot={boot} out=1 retired=-' in log)
+check('the selector chose the copy and the psi image the daemon asked for (driver=diag reason=armed out=1 fw=psi)',
+      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
+check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=psi)',
+      f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=psi bad=- ' in log)
+check('the psi image bound where the stock firmware helper looks first (/lib/firmware/updates), its pinned md5',
+      'FW_MOUNT 1' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))
@@ -193,7 +211,7 @@ check('no kernel oops or panic from the guest init on', clean(log))
 smods = stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')]
 sw = re.search(r'^wl12xx (\d+) \d+ \S+ Live', smods, re.M)
 check('stock control (selector absent): the stock module through the literal line (Live), no selector line, start_wifi rc 0',
-      bool(sw) and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log
+      bool(sw) and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log and 'FW_MOUNT 0' in stock_log
       and 'START_WIFI rc=0' in stock_log and clean(stock_log))
 print(f'(stock control: wl12xx core size {sw[1] if sw else "?"}; console: {os.path.join(OUT, "console-stock.log")})')
 print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')

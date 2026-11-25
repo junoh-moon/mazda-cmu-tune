@@ -99,6 +99,7 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 ### 단계별 확인 사항
 
 - **ARM 입력 고정**: ARM 로그 처음과 끝의 `ARM_TEST_INPUTS`에서 `release_verified=true`, 여섯 artifact 해시, 도구체인과 sysroot를 확인합니다. 릴리즈 검사는 `MX5DR_ARM_BUILD`가 필수입니다. 개발용 `make arm`이나 `MX5DR_ARM_LIBRARY` 검사는 릴리즈 검증으로 표시하지 않습니다. ARM runner는 명시한 compiler/sysroot/preload만 사용합니다.
+- **ARM 분할 실행**: 포드마다 별도의 WORK를 사용하고 `MX5DR_ARM_SHARD=1/4`부터 `4/4`까지 `sh tools/release/arm.sh WORK`에 넘기십시오. `sh tools/release/arm.sh --list-cases`는 같은 선택으로 실행할 목록을 출력합니다. libpatch 0.9.1 프로브는 첫 분할에서 실행합니다. 분할마다 `ARM_TIMING_RETRIES`와 `ARM_TIMING_FAILED`를 확인하십시오.
 - **ELF**: ELF32 little-endian ARM, softfp, TEXTREL 없음, GLIBC_2.4만, 동적 libstdc++ 없음. D-Bus는 collector에만 필요하며 AA preload로 돌아가면 안 됩니다. 과거 `elf.txt`를 새 바이너리의 결과로 재사용하지 않습니다.
 - **AA 설치 프로브(G4)**: 실제 BLM에 제품 preload와 서드파티 `libpatch`를 차량과 같은 순서로 올려 (1) 패치 없음: 설치 ok와 세션 관측, (2) 알려진 경로의 패치: 위치 후킹 설치와 세션 관측만 생략, (3) 알려지지 않은 경로: 안전 실패를 확인합니다. 0.10.0과 0.9.1 두 버전 모두 4/4여야 합니다. 순정 런처 대신 프로브를 쓰므로 차량 검증이 아닙니다.
 - **원본 `bds` 파싱 검사(휴대폰 IMU 채널)**: `pack.sh`가 돌리는 `tests/packaging/test_bds_parse_qemu.py`의 6개 시험이 모두 실행·통과해야 하며 SKIP은 통과가 아닙니다. `bds parse check: radio_open count=8 ids=5,8,9,10,11,12,14,15; exit 1`과 `bds parse check (wcp): …` 줄을 릴리즈 기록에 옮깁니다. 라디오·SDP·RFCOMM·페어링은 이 검사로 확인되지 않습니다. 근거: [휴대폰 IMU 채널 기록](../validation/PHONE_IMU_CHANNEL_2026-10-14.md).

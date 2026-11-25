@@ -16,7 +16,7 @@
 # shellcheck disable=SC1091,SC2015
 set -u
 # The caller's environment must not weaken or parallelise a run, nor replace the configured D-Bus flags.
-unset SOAK_HOST SOAK_SECONDS SOAK_BOOTS MAKEFLAGS MFLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS G11_BASE_ARGS G11_CAND_ARGS
+unset SOAK_HOST SOAK_SECONDS SOAK_BOOTS MAKEFLAGS MFLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS G11_BASE_ARGS G11_CAND_ARGS MX5DR_ARM_SHARD
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
 cd "$ROOT" || exit 1
 OUT=$ROOT/out

@@ -88,6 +88,39 @@ class ArmTestInputs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different toolchains'):
             self.identify(cross=cross)
 
+    def test_release_arm_shards_partition_the_cases(self):
+        stage = inputs.REPO / 'tools/release/arm.sh'
+
+        def cases(shard=None):
+            env = dict(os.environ)
+            env.pop('MX5DR_ARM_SHARD', None)
+            if shard is not None:
+                env['MX5DR_ARM_SHARD'] = shard
+            run = subprocess.run(['sh', str(stage), '--list-cases'], env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout.splitlines()
+
+        whole = cases()
+        shards = [cases(f'{i}/4') for i in range(1, 5)]
+        self.assertTrue(all(shards), shards)
+        union = [case for shard in shards for case in shard]
+        self.assertCountEqual(whole, union)
+        self.assertEqual(len(set(whole)), len(whole))
+        self.assertIn('worker-beta-test g3_park', whole)
+        self.assertIn('worker-beta-test g3_token_dir', whole)
+        self.assertIn('aa-install-probe-0.9.1', shards[0])
+
+    def test_release_arm_rejects_invalid_shards(self):
+        runner = inputs.REPO / 'tests/run_arm_all.sh'
+        for shard in ('0/4', '5/4', '1/0', '1/04', '1/2/3', '1'):
+            with self.subTest(shard=shard):
+                run = subprocess.run(['sh', str(runner), '--list-cases'],
+                                     env=dict(os.environ, MX5DR_ARM_SHARD=shard),
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn('invalid MX5DR_ARM_SHARD', run.stderr)
+
     def test_runner_does_not_pass_search_overrides_to_the_compiler(self):
         # Execute the real shell entry point in development mode and stop at
         # its first compiler call. Only authored fixture values enter the child.

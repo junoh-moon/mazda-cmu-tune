@@ -101,7 +101,7 @@ void link_end_reason(const char *reason);
    they may borrow like key rows. */
 void log_detail_key(int on);
 void radio_probe_stop(void);
-/* The U-APSD arm's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
+/* The radio challenger's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
    finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
    of 1 s or more) */
 extern void (*stall_hook)(long long ms);

@@ -17,12 +17,17 @@ if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
     signal.signal(signal.SIGTERM, lambda *_: (run / "stop").touch())
     (run / "worker").write_text(str(os.getpid()))
-    # the U-APSD arm the daemon passed (daemon/arm.c), one a start
+    # the challenger's AP-start parts the daemon passed (daemon/arm.c: b the U-APSD line, c channel 1) and the
+    # channel, one a start
     arm = os.environ.get("WAA_AP_ARM", "-")
     with (run / "arms").open("a") as f:
         print(arm, file=f)
-    if arm == "b" and (run / "abandon-b").exists():  # ap.sh's B start fell back to A within the start
-        print("waa-ap: radio_arm abandoned=b why=exited", flush=True)
+    with (run / "channels").open("a") as f:
+        print(sys.argv[2], file=f)
+    (run / "channel").write_text(sys.argv[2])
+    if arm != "a" and (run / "abandon").exists():  # ap.sh's challenger parts fell back to OLD within the start
+        (run / "channel").write_text("6")
+        print(f"waa-ap: radio_arm abandoned={arm} why=exited", flush=True)
     # as ap.sh: the supervisor holds the session lock for the radio session, including its cleanup
     lock = open(run / "session.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -84,7 +89,8 @@ elif action == "status":
         if (run / "different-bssid").exists()
         else "02:11:22:33:44:55"
     )
-    print(f"bssid={mac}\nip=192.168.53.1\nchannel=6\nfrequency_mhz=2437\ndhcp=up")
+    ch = int((run / "channel").read_text()) if (run / "channel").exists() else 6
+    print(f"bssid={mac}\nip=192.168.53.1\nchannel={ch}\nfrequency_mhz={2407 + 5 * ch}\ndhcp=up")
     sys.exit(0 if ready else 1)
 else:
     sys.exit(64)

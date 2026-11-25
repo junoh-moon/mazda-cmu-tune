@@ -66,8 +66,10 @@ static pid_t launch(const char *action, int out)
             self[n] = 0;
             if (setenv("WAA_GUARD", self, 1) || (up && setenv("WAA_AP_ARM", arm_word(), 1)))
                 _exit(126);
+            char channel[4];
+            snprintf(channel, sizeof channel, "%u", arm_channel()); /* arm.c: 6, or a channel arm's 1, 5, 9 */
             if (up)
-                execl(script, script, "up", "6", "5288", (char *)NULL);
+                execl(script, script, "up", channel, "5288", (char *)NULL);
             else
                 execl(script, script, action, (char *)NULL);
         } else
@@ -372,13 +374,15 @@ int ap_down(void)
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout)
 {
     char out[1024], extra;
+    unsigned channel, want = arm_channel(); /* the channel of the AP start in force (arm.c) */
     int rc = command("status", timeout, out, sizeof out);
     if (rc ||
         sscanf(out,
-               "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=6\n"
+               "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=%u\n"
                "frequency_mhz=%u\ndhcp=up %c",
-               mac, ip, freq, &extra) != 3 ||
-        strcmp(ip, setting("WAA_AP_IP", "192.168.53.1")) || *freq != 2437 || !strstr(out, "\ndhcp=up\n"))
+               mac, ip, &channel, freq, &extra) != 4 ||
+        strcmp(ip, setting("WAA_AP_IP", "192.168.53.1")) || channel != want || *freq != 2407 + 5 * want ||
+        !strstr(out, "\ndhcp=up\n"))
         return -1;
     return 0;
 }

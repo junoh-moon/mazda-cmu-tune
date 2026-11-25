@@ -59,7 +59,7 @@ tuned_config() {
         "wmm_ac_be_txop_limit=$txop_be"
 }
 
-# The U-APSD arm B (README "U-APSD arm"; the daemon picks the boot's arm, daemon/arm.c): the AP advertises
+# The U-APSD line, a radio challenger's part (README "Challenger parts in the AP start"; daemon/arm.c): the AP advertises
 # U-APSD, so a dozing phone's own QoS frames release what the firmware holds for it even while its beacons
 # carry an empty TIM. One line; the stock hostapd 2.6 reads it (tests/hostapd_parse.py).
 uapsd_config() { printf '%s\n' uapsd_advertisement_enabled=1; }
@@ -109,6 +109,11 @@ drop_config() {
 # The plain file from the tuned one; arm A from B.
 plain_config() { tuned_config | drop_config; }
 arm_off() { uapsd_config | drop_config; }
+# The start channel in force becomes $1 (a channel arm's fallback to 6)
+chan_config() {
+    awk -v c="$1" '/^channel=/ {$0 = "channel=" c} {print}' "$s/hostapd.conf" > "$s/hostapd.plain" &&
+        mv "$s/hostapd.plain" "$s/hostapd.conf"
+}
 
 tcp_rule() {
     iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport "$port" -m state --state NEW -j ACCEPT

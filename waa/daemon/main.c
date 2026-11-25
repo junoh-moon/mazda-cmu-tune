@@ -1521,7 +1521,7 @@ static int run(void)
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     stream_setup_joined(); /* G1: no session's offer: nothing is followed until one */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
-    arm_boot(d.record.boot); /* arm.c: this boot's U-APSD arm, on flash before the AP starts */
+    arm_boot(d.record.boot); /* arm.c: this boot's radio challenger or OLD, on flash before the AP starts */
     stall_hook = arm_stall;
     gap_hook = arm_gaps;
     if (!shim_state(&initial)) {

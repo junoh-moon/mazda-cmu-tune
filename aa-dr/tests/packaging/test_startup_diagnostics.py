@@ -238,6 +238,21 @@ class StartupDiagnosticsTests(unittest.TestCase):
         result, values = self.run_diagnostics()
         self.assertEqual(values['guard.last_decision.status'], 'malformed')
 
+    def test_guard_timing_record_is_reported_line_by_line(self):
+        # guard/timing (2026-11-25): when the guard's selection ran and its step
+        # times; a known guard file (not counted as unexpected), shown in full.
+        _, values = self.run_diagnostics()
+        self.assertEqual(values['guard.timing.status'], 'missing')
+        self.assertEqual(values['guard.inventory.unexpected_count'], '0')
+        (self.guard / 'timing').write_text(
+            'mx5dr-guard-timing-v1\nboot_id=%s\ncommand=select\nresult=0\nentry_uptime_ms=9512\nlock_ms=0\n'
+            'claim_ms=3\ninputs_ms=212\nselect_ms=41\ntotal_ms=256\n' % BOOT.strip())
+        result, values = self.run_diagnostics()
+        self.assertEqual(values['guard.timing.status'], 'valid', result.stdout)
+        self.assertEqual(values['guard.timing.line_5'], 'entry_uptime_ms=9512')
+        self.assertEqual(values['guard.timing.line_10'], 'total_ms=256')
+        self.assertEqual(values['guard.inventory.unexpected_count'], '0')
+
     def test_bad_boot_and_source_sha_do_not_echo_untrusted_values(self):
         (self.guard / 'last-boot').write_text('PRIVATE_BOOT\n')
         (self.guard / 'normal.source.sha256').write_text('PRIVATE_SHA\n')

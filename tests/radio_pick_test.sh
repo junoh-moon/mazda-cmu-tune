@@ -40,6 +40,11 @@ SH
     # /usr/bin/timeout and the selector by its #!/bin/sh.
     printf '#!/bin/sh\nexec "%s" -L "%s" "%s/bin/busybox" sh "$@"\n' "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$T/carsh-direct"
     chmod +x "$T/carsh-direct"; SH_DIRECT=$T/carsh-direct
+    # under plain qemu-user the shell runs an applet it does not keep in its own process by PATH, and the host
+    # has no fsync: the stock BusyBox's own fsync applet on PATH (on the car: /bin/fsync, the same applet)
+    # (inside PRoot the stock root's own /bin/fsync)
+    printf '#!/bin/sh\n[ ! -e /bin/fsync ] || exec /bin/fsync "$@"\nexec "%s" -L "%s" "%s/bin/busybox" fsync "$@"\n' "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$M/fsync"
+    chmod +x "$M/fsync"
     "$SH_RUN" -c 'grep -x a /dev/null' 2>&1 | grep -q 'invalid option' || { echo 'FAIL the shell does not use the stock grep'; exit 1; }
     echo 'ok   stock BusyBox 1.19.2 applets in use (grep has no -x)'
 else
@@ -176,6 +181,13 @@ check 'no copy: stock, unscored' 'grep -q "reason=no-candidate" "$T/out" && [ "$
 fresh; arm; ( flock 8; : > "$T/held"; sleep 6 ) 8> "$F/tmp/.mx5dr-mount.lock" &
 while [ ! -f "$T/held" ]; do sleep 0.1; done; pick; wait; rm -f "$T/held"
 check 'installer mount lock held: stock, unscored' 'grep -q "reason=busy" "$T/out" && [ "$(rec out)" = 0 ]' 'cat "$T/out"'
+fresh; arm; [ ! -f "$M/fsync" ] || mv "$M/fsync" "$M/fsync.real"; printf '#!/bin/sh\nexit 1\n' > "$M/fsync"; printf '#!/bin/sh\nexit 1\n' > "$M/sync"; chmod +x "$M/fsync" "$M/sync"
+pick; rm -f "$M/fsync" "$M/sync"
+check 'fsync and sync both failing: the attempt is not durable: stock, unscored, nothing inserted' 'grep -q "driver=stock reason=state-unwritable" "$T/out" && [ ! -d "$F/sys/module/wl12xx" ] && [ "$(rec out)" = 0 ] && ! grep -q insmod "$F/trace"' 'cat "$T/out" "$F/trace" "$ST"'
+[ ! -f "$M/fsync.real" ] || mv "$M/fsync.real" "$M/fsync"
+fresh; arm; [ ! -f "$M/fsync" ] || mv "$M/fsync" "$M/fsync.real"; printf '#!/bin/sh\nexit 1\n' > "$M/fsync"; chmod +x "$M/fsync"
+pick; rm -f "$M/fsync"; [ ! -f "$M/fsync.real" ] || mv "$M/fsync.real" "$M/fsync"
+check 'fsync failing (the applet there): stock, unscored, even though sync works' 'grep -q "driver=stock reason=state-unwritable" "$T/out" && [ ! -d "$F/sys/module/wl12xx" ] && [ "$(rec out)" = 0 ]' 'cat "$T/out" "$ST"'
 fresh; arm; echo 'garbage' > "$F/proc/sys/kernel/random/boot_id"; pick
 check 'unreadable boot id: stock' 'grep -q "reason=boot-id" "$T/out"' 'cat "$T/out"'
 

@@ -36,8 +36,11 @@ LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
 # Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
 cut_here() { [ -z "$ROOT" ] || [ "${CMUTUNE_RADIO_CUT:-}" != "$1" ] || exit 70; }
-# fsync of the named files/directories (stock BusyBox applet); a shell without it: a global sync
-jsync() { fsync "$@" 2>/dev/null || sync; }
+# fsync of the named files/directories (the stock BusyBox applet: its failure is a failure); only a shell
+# without the applet at all falls back to a global sync
+jsync() {
+    if command -v fsync > /dev/null 2>&1; then fsync "$@" 2>/dev/null; else sync; fi
+}
 
 # Sets j_boot j_out j_ret j_stock j_cand; 1 when the record is missing, torn or not ours.
 j_read() {
@@ -69,11 +72,11 @@ j_write() {
     js=$(md5sum < "$jt" | cut -c1-32)
     case "$js" in *[!0-9a-f]*|'') rm -f "$jt"; return 1;; esac
     [ "${#js}" = 32 ] && printf 'sum=%s\n' "$js" >> "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
-    jsync "$jt"
+    jsync "$jt" || { rm -f "$jt"; return 1; }
     cut_here 3
     mv -f "$jt" "$STATE" || { rm -f "$jt"; return 1; }
     cut_here 4
-    jsync "$D"
+    jsync "$D" || return 1   # renamed but maybe not durable: no insertion on it (an attempt spent, not tried)
     cut_here 5
 }
 

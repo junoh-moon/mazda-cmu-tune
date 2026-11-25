@@ -32,6 +32,10 @@ endif
 ifneq ($(NO_CUSHION),)
 CFLAGS += -DWAA_NO_CUSHION
 endif
+# ... and a playout cushion back from WIDE after CLEAN_MS ms clean, shrinking a unit every SHRINK_MS ms (W46)
+ifneq ($(CLEAN_MS),)
+CFLAGS += -DCU_CLEAN_MS=$(CLEAN_MS) -DCU_SHRINK_MS=$(SHRINK_MS)
+endif
 # ... and a playout cushion that appends its ticks, hand-offs and puts to the file $WAA_CU_TRACE (gate --trace)
 ifneq ($(CU_TRACE),)
 CFLAGS += -DWAA_CU_TRACE

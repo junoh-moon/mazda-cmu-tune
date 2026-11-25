@@ -197,7 +197,13 @@ static const char *const g_path_name[] = {"none", "own", "pcm"};
 /* the playout cushion of one Start (README "Playout cushion"): FIFO levels while feeding (units; min -1 before), units
  * dropped at the cap and repeated, silence at the device that ended with sound (runs, frames), activation to the first
  * hand-off (ms, -1 none), the fallback (0 none, 1 no device clock, 2 no feeder thread) */
-struct cu_stat { long long max, min, pre, lvl; unsigned drop, rep, sil; unsigned long long sil_frames; unsigned fb; };
+struct cu_stat {
+    long long max, min, pre, lvl; unsigned drop, rep, sil; unsigned long long sil_frames; unsigned fb;
+    int mode;                      /* 0 TIGHT, 1 WIDE, 2 WIDE shrinking back to TIGHT (README "Playout cushion") */
+    unsigned wide, sdrop, kdrop;   /* entries into WIDE; units dropped at the Start (above CU_TIGHT), by shrinking */
+    long long wide_ms;             /* time in WIDE that ended (the open stretch is added at a snapshot) */
+    unsigned long long dsum, dn;   /* FIFO + stock chain (frames) summed over the feeder's ticks while fed: the delay */
+};
 /* one Start of the session's AAC player (g_mx): the latest (S.st, reset at its play) and the finished one, latched at
  * its Stop (S.ls; README "Measurement keys") */
 struct start_rec {
@@ -375,11 +381,12 @@ static void cu_snapshot(struct cu_stat *st, unsigned *drops); /* the playout cus
 static void publish_locked(void)
 {
     g_published = mono_ms();
-    /* The daemon reads the whole state line into 2048 bytes (SPEC3). With every count saturated at 7 digits (U7) and
-     * every 64-bit value at 10 (L10) the line is at most 1519 bytes, every value at most 22 characters (gate.py
-     * state_width). switch=0 switch_why=- are constants: v3 has no second path (they stay for the daemon's parser). The
-     * measurement keys from pi= on come last (existing readers compare the line's prefix). */
-    char b[2048];
+    /* The daemon reads the whole state line into 4096 bytes (SPEC3, raised from 2048 for the cushion's modes). With every
+     * count saturated at 7 digits (U7) and every 64-bit value at 10 (L10) the line is at most 2104 bytes, every value at
+     * most 22 characters (gate.py state_width). switch=0 switch_why=- are constants: v3 has no second path (they stay for
+     * the daemon's parser). The measurement keys from pi= on come last (existing readers compare the line's prefix).
+     * g_mx held: one buffer, not on the calling stock thread's stack. */
+    static char b[4096];
 #define U7(x) ((unsigned)(x) > 9999999u ? 9999999u : (unsigned)(x))
 #define L10(x) ((long long)(x) > 9999999999LL ? 9999999999LL : (long long)(x) < -1 ? -1LL : (long long)(x))
     unsigned long long cpu = S.cpu_us / 1000;
@@ -401,7 +408,7 @@ static void publish_locked(void)
         "ls_wait=%u cu_max=%lld cu_min=%lld cu_drop=%u cu_rep=%u cu_sil=%u cu_sil_ms=%lld cu_pre=%lld cu_fb=%u "
         "ls_cmax=%lld ls_cmin=%lld ls_cdrop=%u ls_crep=%u ls_csil=%u ls_csil_ms=%lld ls_cpre=%lld ls_cfb=%u "
         "ag200=%u ag300=%u ag500=%u ag700=%u ag1000=%u ag2000=%u zr200=%u zr300=%u zr500=%u zr700=%u zr1000=%u "
-        "zr2000=%u cu_lvl=%lld ls_clvl=%lld\n",
+        "zr2000=%u cu_lvl=%lld ls_clvl=%lld cu_mode=%d cu_wide=%u cu_wide_ms=%lld cu_sdrop=%u cu_kdrop=%u cu_dly=%lld\n",
         pid, pid, U7(S.sess), U7(C.starts), U7(C.wrapped), U7(C.errors), U7(C.push_fail), U7(C.oversize),
         U7(C.no_config), U7(C.bad_config), U7(C.pcm_media_players), U7(C.pcm_media_pushes), L10(C.aac_bytes),
         L10(C.pcm_bytes), L10(C.audio_ms), U7(C.gap_short), U7(C.gap_long), U7(C.adts), U7(C.push_wait),
@@ -420,7 +427,8 @@ static void publish_locked(void)
         U7(cu.drop), U7(cu.rep), U7(cu.sil), L10(cu.sil_frames / 48), L10(cu.pre), U7(cu.fb), L10(S.ls.cu.max),
         L10(S.ls.cu.min), U7(S.ls.cu.drop), U7(S.ls.cu.rep), U7(S.ls.cu.sil), L10(S.ls.cu.sil_frames / 48),
         L10(S.ls.cu.pre), U7(S.ls.cu.fb), U7(S.ag[0]), U7(S.ag[1]), U7(S.ag[2]), U7(S.ag[3]), U7(S.ag[4]), U7(S.ag[5]),
-        U7(S.zr[0]), U7(S.zr[1]), U7(S.zr[2]), U7(S.zr[3]), U7(S.zr[4]), U7(S.zr[5]), L10(cu.lvl), L10(S.ls.cu.lvl));
+        U7(S.zr[0]), U7(S.zr[1]), U7(S.zr[2]), U7(S.zr[3]), U7(S.zr[4]), U7(S.zr[5]), L10(cu.lvl), L10(S.ls.cu.lvl),
+        cu.mode, U7(cu.wide), L10(cu.wide_ms), U7(cu.sdrop), U7(cu.kdrop), L10(cu.dn ? (long long)(cu.dsum / cu.dn / 48) : -1));
 #undef U7
 #undef L10
     if (n < 0 || n >= (int)sizeof b) return; /* never a cut line */
@@ -578,10 +586,24 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_D0 6          /* units kept downstream in the stock player (128 ms) */
 #define CU_PRIME 12      /* ... until the device takes its first frame: the stock sink starts its 200 ms ring
                           * only once it is full (gate: 6 units never started it), so up to 12 units (256 ms) go first */
-#define CU_START 24      /* feeding starts at this level once the rescue player is activated (512 ms) ... */
-#define CU_START_MS 300  /* ... or this long after the activation was seen */
-#define CU_CAP SKIP      /* above it the oldest units go (1 s) */
-#define CU_RESUME 12     /* after the device ran dry: resume at this level (256 ms) ... */
+/* Two modes (the lead's choice from the first drive, 2026-11-24: 758 arrival gaps of 200 ms or more in an hour,
+ * clustered at places, between them clean stretches of minutes; and the owner's lip-sync: video through the projection
+ * must not wait for a reserve kept for gaps that do not come). TIGHT at every Start: audio at most about 0.3 s behind
+ * its arrival. WIDE around real gaps: the 1 s reserve of the backlog. */
+#define CU_START 8       /* TIGHT: feeding starts at this level once the rescue player is activated (171 ms) ... */
+#define CU_START_MS 150  /* ... or this long after the activation was seen */
+#define CU_TIGHT 12      /* TIGHT's cap (256 ms; with the stock chain's CU_D0 about 0.3..0.4 s): also what a Start keeps of
+                          * the units that waited for the activation (the oldest go: the first few hundred ms of a Start) */
+#define CU_CAP SKIP      /* WIDE's cap (1 s), and the units kept before the activation */
+#define CU_GAP_MS 200    /* an arrival gap this long while fed, or the device running dry: WIDE (arrival jitter of up to
+                          * 150 ms is ordinary and stays TIGHT) */
+#ifndef CU_CLEAN_MS       /* (the gates' build CLEAN_MS= shortens both to reach TIGHT again within a case) */
+#define CU_CLEAN_MS 120000 /* WIDE this long without either: shrink back to TIGHT ... */
+#endif
+#ifndef CU_SHRINK_MS
+#define CU_SHRINK_MS 2000  /* ... one whole unit (crossfaded) this often, down to CU_TIGHT: 47 units in about 70 s */
+#endif
+#define CU_RESUME 12     /* after the device ran dry (WIDE): resume at this level (256 ms) ... */
 #define CU_RESUME_MS 150 /* ... or this long after the first new unit */
 #define CU_LOW 2         /* a level this low while units keep coming: one unit repeated ... */
 #define CU_LIVE_MS 50    /* ("keep coming": one arrived this recently) */
@@ -741,7 +763,8 @@ static struct {
     int16_t xf_buf[CU_XF * 2];
     uint8_t last[UNIT_PCM];         /* the last unit handed (a repeat hands it again) */
     unsigned last_len;
-    unsigned drops;                 /* the session's units dropped at the cap (own_skip) */
+    unsigned drops;                 /* the session's units dropped (own_skip) */
+    long long clean_ms, wide_at, shrink_ms; /* the last gap or underrun; WIDE entered; the last unit shrunk */
     struct cu_stat st;              /* this Start's */
 } CU;
 #ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
@@ -766,10 +789,20 @@ static void cu_trace(char kind, long long now, long long a, long long b, long lo
 /* g_mx held (g_cu_mx is taken inside it only): the latest Start's cushion and the session's drops at the cap */
 static void cu_snapshot(struct cu_stat *st, unsigned *drops)
 {
+    long long now = mono_ms();
     pthread_mutex_lock(&g_cu_mx);
     *st = CU.st;
+    if (st->mode) st->wide_ms += now - CU.wide_at; /* the open stretch */
     *drops = CU.drops;
     pthread_mutex_unlock(&g_cu_mx);
+}
+/* g_cu_mx held: a real gap (an arrival gap of CU_GAP_MS or more while fed, or the device ran dry): WIDE, its clean
+ * time from now (a gap while shrinking returns to plain WIDE) */
+static void cu_gap_locked(long long now)
+{
+    CU.clean_ms = now;
+    if (!CU.st.mode) CU.st.wide++, CU.wide_at = now;
+    CU.st.mode = 1;
 }
 /* g_cu_mx held: the level statistics after a change of the level while feeding */
 static void cu_level_locked(void)
@@ -780,7 +813,7 @@ static void cu_level_locked(void)
 }
 /* g_cu_mx held: drop the oldest units down to `keep`. While the device plays what was handed, the next unit handed is
  * crossfaded from the start of the first one dropped (the sound the last one led into) */
-static void cu_trim_locked(unsigned keep)
+static void cu_trim_locked(unsigned keep, unsigned *count)
 {
     while (CU.n > keep) {
         unsigned h = CU.head;
@@ -791,7 +824,7 @@ static void cu_trim_locked(unsigned keep)
         }
         CU.head = (h + 1) % CU_UNITS;
         CU.n--;
-        CU.st.drop++;
+        (*count)++;
         CU.drops++;
     }
     cu_level_locked();
@@ -816,9 +849,15 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         if (act && !CU.act_ms) CU.act_ms = now;
         if (!CU.act_ms || (CU.n < CU_START && now - CU.act_ms < CU_START_MS)) return 0;
         CU.state = CU_RUN;
-        CU.feed_ms = now;
+        CU.feed_ms = CU.rep_ms = now; /* no repeat in the start's first CU_REP_MS: the stock chain's prime, not a slow
+                                       * phone, empties the FIFO then */
         CU.st.pre = now - CU.act_ms;
         CU.st.lvl = CU.n; /* at least CU_START: the count began the feeding; fewer: CU_START_MS did (README "Start") */
+        if (!CU.st.mode && CU.n > CU_TIGHT) { /* the pile that waited for the activation: the newest CU_TIGHT stay */
+            cu_trim_locked(CU_TIGHT, &CU.st.sdrop);
+            memset(CU.xf_buf, 0, sizeof CU.xf_buf); /* the first unit kept fades in from silence */
+            CU.xf = 1;
+        }
         cu_level_locked();
     }
     if (CU.state == CU_EMPTY) {
@@ -873,12 +912,20 @@ static void cu_account_locked(unsigned long long dev, long long now)
             CU.st.fb = 1;
             return;
         }
-        if (CU.state == CU_RUN && !CU.down && CU.sil_run) CU.state = CU_EMPTY, CU.xf = 0; /* ran dry */
+        if (CU.state == CU_RUN && !CU.down && CU.sil_run) CU.state = CU_EMPTY, CU.xf = 0, cu_gap_locked(now); /* dry */
+        if (CU.state == CU_RUN) CU.st.dsum += (unsigned long long)CU.n * (UNIT_PCM / 4) + (unsigned long long)CU.down,
+                                CU.st.dn++;
     }
     /* the cap; not while the device has not taken a frame yet: if it never does (no clock), the fallback hands on all
      * of it in order (the FIFO's 96 units hold the 1 s wait) */
     if (CU.state == CU_COLLECT || ((CU.state == CU_RUN || CU.state == CU_EMPTY) && dev != CU.dev0))
-        cu_trim_locked(CU_CAP);
+        cu_trim_locked(CU.state == CU_COLLECT || CU.st.mode ? CU_CAP : CU_TIGHT, &CU.st.drop);
+    /* WIDE that stayed clean: shrink a unit at a time (crossfaded), then TIGHT */
+    if (CU.state == CU_RUN && CU.st.mode && now - CU.clean_ms >= CU_CLEAN_MS) {
+        if (CU.st.mode == 1) CU.st.mode = 2, CU.shrink_ms = now;
+        if (CU.n <= CU_TIGHT) CU.st.wide_ms += now - CU.wide_at, CU.st.mode = 0;
+        else if (now - CU.shrink_ms >= CU_SHRINK_MS) cu_trim_locked(CU.n - 1, &CU.st.kdrop), CU.shrink_ms = now;
+    }
 }
 /* the feeder's hand-off of one unit (g_feed_mx held, nothing else) */
 static void cu_hand(const uint8_t *d, unsigned len, int nz)
@@ -996,6 +1043,7 @@ static void cu_flush(int state)
     CU.head = CU.n = 0;
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.feed_ms = CU.last_in = CU.rep_ms = 0;
+    CU.clean_ms = CU.wide_at = CU.shrink_ms = 0;
     CU.state = state;
     if (state == CU_COLLECT) {
         memset(&CU.st, 0, sizeof CU.st);
@@ -1014,9 +1062,11 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now)
     pthread_mutex_lock(&g_cu_mx);
     int state = CU.state;
     if (state == CU_DIRECT && !CU.n) { pthread_mutex_unlock(&g_cu_mx); return 0; }
+    if ((state == CU_RUN || state == CU_EMPTY) && CU.dev_last != CU.dev0 && CU.last_in && now - CU.last_in >= CU_GAP_MS)
+        cu_gap_locked(now); /* an arrival gap while the device plays: WIDE before the backlog meets the cap */
     for (uint32_t o = 0; state != CU_IDLE && o < n; o += UNIT_PCM) { /* IDLE: after a Stop, nothing is kept */
         unsigned len = n - o < UNIT_PCM ? n - o : UNIT_PCM, i = 0;
-        if (CU.n == CU_UNITS) cu_trim_locked(CU_UNITS - 1);
+        if (CU.n == CU_UNITS) cu_trim_locked(CU_UNITS - 1, &CU.st.drop);
         unsigned k = (CU.head + CU.n) % CU_UNITS;
         memcpy(CU.q[k], d + o, len);
         CU.len[k] = len;
@@ -1028,7 +1078,7 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now)
     }
     CU.last_in = now;
     CU_TRACE('P', now, n, state, CU.n, CU.st.drop, 0);
-    if (state == CU_COLLECT) cu_trim_locked(CU_CAP); /* before the activation: the newest second waits */
+    if (state == CU_COLLECT) cu_trim_locked(CU_CAP, &CU.st.drop); /* before the activation: the newest second waits */
     if (CU.waiting && CU.n) pthread_cond_signal(&g_cu_cv);
     pthread_mutex_unlock(&g_cu_mx);
     return 1;
@@ -1568,8 +1618,8 @@ static void session_open(void *user, int kind)
         strcpy(S.own_sched, "-");
         pthread_mutex_lock(&g_cu_mx);
         CU.drops = 0;
-        CU.st.max = 0, CU.st.min = CU.st.pre = CU.st.lvl = -1, CU.st.drop = CU.st.rep = CU.st.sil = CU.st.fb = 0;
-        CU.st.sil_frames = 0;
+        memset(&CU.st, 0, sizeof CU.st);
+        CU.st.min = CU.st.pre = CU.st.lvl = -1;
         pthread_mutex_unlock(&g_cu_mx);
         publish_locked();
         pthread_mutex_unlock(&g_mx);

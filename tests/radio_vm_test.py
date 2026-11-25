@@ -68,17 +68,23 @@ mkdir -p /dp-files && cp -a /data_persist/. /dp-files/ && mount -t tmpfs tmpfs /
 echo "DATA_PERSIST $(grep -c ' /data_persist ' /proc/mounts)"
 echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
 for m in drivers/mmc/core/mmc_core net/rfkill/rfkill; do insmod /lib/modules/3.0.35/kernel/$m.ko; echo "PREREQ ${m##*/} rc=$?"; done
+if [ -x /data_persist/cmu-tune/radio/pick ]; then
+    /data_persist/cmu-tune/radio/pick seed
+    echo "FW_WANT $(cat /data_persist/cmu-tune/radio/want)"
+fi
 /jci/scripts/start_wifi.sh
 echo "START_WIFI rc=$?"
 echo "PICK_LINE $(cat /tmp/cmutune-radio)"
 echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
 echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
 echo "FW_MOUNT $(grep -c ' /lib/firmware/updates ' /proc/mounts)"
-echo "FW_ROOT $(ls -lR /data_persist/cmu-tune/radio/fwroot 2>&1 | tr '\\n' ' ')"
-echo "FW_UPDATES $(ls -ld /lib/firmware/updates 2>&1)"
+src=$(stat -c '%d:%i' /data_persist/cmu-tune/radio/fw-psi)
+dst=$(stat -c '%d:%i' /lib/firmware/updates)
+[ -n "$src" ] && [ "$src" = "$dst" ] && echo "FW_SOURCE prepared"
 echo "FW_LOADABLE $(md5sum /lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
 echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 /data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"
+echo "PICK_AGAIN_LINE $(cat /tmp/cmutune-radio)"
 echo "VM_END_RC=0"
 sync
 poweroff -f
@@ -135,10 +141,9 @@ psi = open(made, 'rb').read() if os.path.exists(made) else b''
 os.unlink(made) if os.path.exists(made) else None
 if r.returncode or md5(psi) != wl128x_fw.IMAGES['psi'][1]:
     raise SystemExit(f'FAIL the psi image was not made: {r.stdout} {r.stderr}')
-put('data_persist/cmu-tune/radio/fw-psi.bin', psi, 0o644)
+put('data_persist/cmu-tune/radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin', psi, 0o644)
 put('data_persist/cmu-tune/radio/fw.pins', f'psi {md5(psi)}\n'.encode(), 0o644)
 put('data_persist/cmu-tune/radio/updates-ours', b'', 0o644)
-put('data_persist/cmu-tune/radio/want', b'fw=psi gen=1 seq=1\n', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
 def write_initrd(name, files):
     dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr', 'usr/bin', 'usr/sbin', 'sbin', 'lib/firmware', 'lib/firmware/updates'}
@@ -189,12 +194,13 @@ def check(name, cond):
 boot = (re.search(r'BOOT_ID=(\S+)', log) or [None, '?'])[1]
 check('the stock kernel reached the guest init (Linux version 3.0.35)', 'Linux version 3.0.35' in log and 'BOOT_ID=' in log)
 check('prerequisites loaded (mmc_core, rfkill)', 'PREREQ mmc_core rc=0' in log and 'PREREQ rfkill rc=0' in log)
-check('the selector chose the copy and the psi image the daemon asked for (driver=diag reason=armed out=1 fw=psi)',
+check('the installer seed was published by the car BusyBox', 'FW_WANT fw=psi gen=0 seq=0\n' in log)
+check('the selector chose the copy and the psi image requested by the installer seed (driver=diag reason=armed out=1 fw=psi)',
       'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
 check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=psi)',
       f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=psi bad=- ' in log)
 check('the psi image bound where the stock firmware helper looks first (/lib/firmware/updates), its pinned md5',
-      'FW_MOUNT 1' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
+      'FW_MOUNT 1' in log and 'FW_SOURCE prepared' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))
@@ -206,8 +212,8 @@ check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 # no SDIO card: the driver never probes, so the ieee80211 debugfs directory exists and is EMPTY (no wiphy, so no
 # txdiag_v2 node either: that node and the fixed reads are checked by wl12xx_diag_test.py and fwread_test)
 check('no card in the VM: the ieee80211 debugfs directory is empty (no wiphy)', bool(re.search(r'^DEBUGFS $', log, re.M)))
-check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
-      and 'PICK_AGAIN rc=1' in log)
+check('a second selector run keeps the first admission witness',
+      'PICK_AGAIN rc=1' in log and 'PICK_AGAIN_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
 # an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the
 # display driver's ipu_task_thread at about 0.9 s, before any module (vm3 stock control, 2026-11-25): not ours
 def clean(text):

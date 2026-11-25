@@ -130,7 +130,7 @@ register_diag:
     b stock_init_return
 
 @ read(file, user, length, offset): one complete 132-byte record per open (offset 0 only), taken
-@ under the driver mutex, then the interval starts again. Short buffer: -EMSGSIZE, nothing lost.
+@ under the driver mutex. A successful user copy starts the next interval. Short buffer: -EMSGSIZE, nothing lost.
 @ Record (little-endian words): magic "WTR2", the AP power-save bitmap (wl+0xc68), now (jiffies),
 @ features|witness (bit 0-1 features; 0x100 the cached firmware is the pinned stock image, 0x200
 @ the comparator image), the private tail's first 80 bytes, residence sum lo/hi/max/max's status,
@@ -207,6 +207,8 @@ next_id:
     ldm r0,{r1,r2,r4,r7}
     add r0,sp,#124
     stm r0,{r1,r2,r4,r7}
+    mov r0,r5
+    bl mutex_unlock
     add r3,sp,#8
     mov r0,#132
     str r0,[sp]
@@ -214,10 +216,15 @@ next_id:
     mov r1,r9
     mov r2,r10
     bl simple_read_from_buffer
-    mov r7,r0
     cmp r0,#132
-    bne unlock
+    bne finish
+    mov r7,r0
+    mov r0,r5
+    bl mutex_lock
     ldr r0,[r6,#8]
+    ldr r1,[sp,#32]              @ epoch in the copied snapshot
+    cmp r0,r1
+    bne unlock                   @ a concurrent reader already reset this interval
     add r0,r0,#1
     str r0,[r6,#8]
     mov r1,#0
@@ -280,16 +287,16 @@ peer_format:
     .balign 4
 
 @ The testmode interrogate call (stock .text 0x1bc1c, a BL to wl1271_cmd_interrogate(wl, id, buf,
-@ len), mutex held, chip awake): ordinary ACX ids go to the stock function; selectors 0xf0-0xf6 read
+@ len), mutex held, chip awake): ordinary ACX ids go to the stock function; selectors 0xf0-0xf8 read
 @ one fixed firmware word (or byte) with CMD_READ_MEMORY (10) into the driver's own 0x240-byte
 @ buffer. The caller cannot name an address, a length or data. Only while the cached firmware is
-@ one of the two admitted single-role images; anything else: -EOPNOTSUPP before any bus access.
+@ an admitted image; anything else: -EOPNOTSUPP before any bus access.
 fixed_row:
-    cmp     r1, #72
+    cmp     r1, #0xf0
     blo     wl1271_cmd_interrogate
+    cmp     r1, #0xf8
+    bhi     wl1271_cmd_interrogate
     sub     r1, r1, #0xf0
-    cmp     r1, #6
-    bhi     invalid_fixed
     cmp     r3, #0x240
     bne     invalid_fixed
     push {r0-r3,ip,lr}
@@ -327,15 +334,12 @@ invalid_fixed:
 fields:     @ gate word, device clock, last clear, arm, beacon failure streak, pre-filter input, local request
     .word   0x2000991c, 0x80305560, 0x200079a0, 0x20009d14
     .word   0x20007f4c, 0x20007980, 0x20009904
+    .word   0x0000de5c, 0x00019318  @ first code word at the psi and tim edits
 
-@ Which firmware image the driver cached (r0 = wl; mutex held): r0 = 0x100 the pinned stock
-@ single-role image, 0x200 the comparator image (not shipped yet), 0 anything else (another role,
-@ length or content at the comparator's place).
+@ Which firmware image the driver cached (r0 = wl; mutex held): r0 = 0x100 stock or psi,
+@ 0x200 tim, 0 unexpected length or bytes at tim's edit. The on-chip code words are separate.
 cache_id:
     mov r1,#0
-    ldr r2,[r0,#0x30]
-    cmp r2,#1
-    bne cache_done
     ldr r2,[r0,#0xb8]
     ldr ip,=373172
     cmp r2,ip

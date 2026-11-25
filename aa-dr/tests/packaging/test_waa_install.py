@@ -257,14 +257,17 @@ class Install(unittest.TestCase):
         # none at all (the pattern matches nothing): no warning
         r = self.i.install()
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'ap-a-later-record', 'other'):
+        # (ap-arm: the daemon's U-APSD arm sequence, waa/daemon/arm.c, starts again; radio-arm-retired,
+        # a retired B, is kept: only REMOVE clears it)
+        for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'ap-arm', 'ap-a-later-record', 'other',
+                     'radio-arm-retired'):
             (state / name).write_text('x\n')
         (state / 'ap-dir').mkdir()
         r = self.i.install()
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other'))),
-                         ['ap-dir', 'other'])
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other', 'radio-'))),
+                         ['ap-dir', 'other', 'radio-arm-retired'])
         self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
         # an install that prepares no wireless leaves the state directory as it is
         for name in ('ap-tuned-try', 'ap-tuned-refused'):
@@ -626,6 +629,9 @@ class WithGuard(unittest.TestCase):
         it turns wireless on; the touch screen's repair keeps the choice."""
         self.menu1()
         self.owner_off()
+        # B of the U-APSD arm retired (waa/daemon/arm.c): kept by updates and the repair, cleared by REMOVE
+        retired = self.root / 'data_persist/waa/radio-arm-retired'
+        retired.write_text('gen=1 why=stall seq=1 boot=x\n')
         r = self.i.install(target=True)                      # an update
         self.assertIn('Wireless AA (optional) prepared; it stays off (turned off on the touch screen; TURN ON turns it on).', r.stdout)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
@@ -638,6 +644,7 @@ class WithGuard(unittest.TestCase):
             self.i.install(target=True)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        self.assertTrue(retired.is_file())
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         r = self.i.install(target=True)                      # an update with it on
         self.assertIn('Wireless AA (optional) prepared; it stays on', r.stdout)
@@ -647,6 +654,7 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
+        self.assertFalse(os.path.lexists(retired))
         r = self.i.install(target=True)                      # INSTALL after REMOVE
         self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
         self.assertTrue((self.base / 'guard/waa-on').is_file())

@@ -262,7 +262,11 @@ class Trial(unittest.TestCase):
             WAA_AP_RUN=str(self.ap),
             # Never the host's debugfs: a session mounts one here if none is listed.
             WAA_DEBUGFS=str(self.root / "no-debugfs"),
+            # Never the host's CMU TUNE radio files: the selector's result and the radio directory (want) are here
+            WAA_RADIO_PICK=str(self.root / "cmutune-radio"),
+            WAA_RADIO_DIR=str(self.root / "radio"),
         )
+        (self.root / "radio").mkdir(mode=0o700)
         self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
         (self.ap / "blm").touch()  # the car keeps only the BLM's boot file (radio_fixture.py)
         self.hmi_options = []
@@ -2891,73 +2895,99 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("rfcomm source=query"), 2)
         self.assertEqual(sum(l.startswith("arm ") for l in self.shim.lines), 2)
 
-    def arm_b_boot(self):
-        """The U-APSD arm (daemon/arm.c): an earlier boot was the passive one and its AP became ready, so this
-        boot is position 1, B."""
+    def challenger(self, name):
+        """The radio challenger (daemon/arm.c) in force at this boot: the drops of the ones before it, the image
+        CMU TUNE's selector loaded at the Wi-Fi start (/tmp/cmutune-radio fw=) and the want that asked for it."""
         self.state.mkdir(mode=0o700, exist_ok=True)
-        hist = ",".join(["0"] * 65)
-        (self.state / "ap-arm").write_text(
-            "v=1 boot=00000000-0000-4000-8000-000000000001 seq=0 arm=a pend=0 ready=1 ub=0 ba=1 bb=0 pa=0 pb=0 "
-            f"ga=0 gb=0 la=0 lb=0 sa=0 sb=0 dec=- gp=0 gr=0 h={hist} end\n")
-        (self.state / "ap-arm").chmod(0o600)
+        before = {"n1": [], "n3": ["n1", "n2"], "n4": ["n1", "n2", "n3"]}[name]
+        if before:
+            (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))
+            (self.state / "radio-arm-retired").chmod(0o600)
+        fw = {"n1": "psi", "n3": "tim", "n4": "stock"}[name]
+        (self.root / "radio/want").write_text(f"fw={fw} gen=3 seq=0\n")
+        (self.root / "cmutune-radio").write_text(f"radio_pick driver=diag reason=armed out=1 fw={fw}\n")
 
     def arms(self):
         p = self.ap / "arms"
         return p.read_text().split() if p.exists() else []
 
-    def test_radio_arm_passive_boot_is_on_flash_before_the_ap_starts(self):
-        self.start()
-        self.assertEqual(self.arms(), ["a"])
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        record = (self.state / "ap-arm").read_text()
-        self.assertTrue(record.startswith(f"v=1 boot={boot} seq=0 arm=a pend=0 "), record)
-        log = self.log()
-        self.assertLess(log.index("radio_arm arm=a seq=0 reason=passive"), log.index("ap_start bds="), log)
-        self.logged("radio_trial arm=a seq=0 boots_a=0 ")
-        wait_for(lambda: " ready=1 " in (self.state / "ap-arm").read_text())
+    def channels(self):
+        p = self.ap / "channels"
+        return p.read_text().split() if p.exists() else []
 
-    def test_radio_arm_b_end_restarts_the_ap_on_a_in_the_same_boot(self):
-        # B runs; a session that ends in a way nobody asked for (the phone's connection goes) retires B for
-        # good and the AP starts again on A at once: the phone's next dial is served by A.
-        self.arm_b_boot()
+    def test_radio_old_boot_is_on_flash_before_the_ap_starts(self):
+        # The boot after INSTALL: nothing asked yet, stock loaded: OLD; want then asks for N1's image.
+        self.start()
+        self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        record = (self.state / "radio-arm").read_text()
+        self.assertTrue(record.startswith(f"gen=3 boot={boot} c=0 dec=-1 ask=c side=o "), record)
+        log = self.log()
+        self.assertLess(log.index("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6 want=psi"),
+                        log.index("ap_start bds="), log)
+        self.logged("radio_trial pos=1 chal=n1 side=old fw=stock want=psi dropped=- decided=-")
+        wait_for(lambda: " ready=1 " in (self.state / "radio-arm").read_text())
+        self.assertEqual((self.root / "radio/want").read_text(), "fw=psi gen=3 seq=0\n")
+
+    def test_radio_n1_runs_psi_on_channel_1(self):
+        # N1: the selector loaded psi as want asked; the AP starts on channel 1 and the phone's session runs there.
+        self.challenger("n1")
+        self.start()
+        self.assertEqual((self.arms(), self.channels()), (["c"], ["1"]))
+        self.logged("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1 want=psi")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.logged("ap_ready ip=192.168.53.1 bssid=02:11:22:33:44:55 frequency=2412 dhcp=up")
+        wait_for(lambda: " ready=1 " in (self.state / "radio-arm").read_text())
+        # after N1's eligible boot it is OLD's turn: want asks for the stock image
+        wait_for(lambda: (self.root / "radio/want").read_text() == "fw=stock gen=3 seq=0\n")
+
+    def test_radio_n3_guard_trip_restarts_the_ap_on_old_in_the_same_boot(self):
+        # N3 (tim + the U-APSD line) runs; a session that ends in a way nobody asked for drops N3 for good: the
+        # AP starts again at once without the line (the image stays loaded: nothing more of the boot counts),
+        # want stops asking for tim; the phone's next dial is served.
+        self.challenger("n3")
         self.start()
         self.assertEqual(self.arms(), ["b"])
-        self.logged("radio_arm arm=b seq=1 reason=sequence")
+        self.logged("radio_arm arm=n3 pos=3 side=chal reason=trial fw=tim ch=6 want=tim")
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         tcp.close()
         self.logged("finish reason=disconnected")
-        self.logged("radio_arm_retired why=end seq=1 end=disconnected")
+        self.logged("radio_arm_retired arm=n3 why=end pos=3 end=disconnected restart=yes want=stock")
         self.logged("ap_restart why=radio-arm")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=a seq=1 reason=retired why=end")
-        self.assertIn("gen=1 why=end seq=1", (self.state / "radio-arm-retired").read_text())
+        self.logged("radio_arm arm=none pos=3 side=none reason=trial fw=tim ch=6 want=stock")
+        self.assertIn("gen=3 arm=n3 why=end\n", (self.state / "radio-arm-retired").read_text())
+        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=2\n")
         self.assertNotIn("offers_stopped", self.log())
         self.assertNotIn("ap_retry remaining=0", self.log())  # the retry budget is not spent
-        (self.ap / "ready").touch()  # the A start becomes ready
+        (self.ap / "ready").touch()  # the OLD start becomes ready
         m2, l2 = self.connect()
         self.addCleanup(os.close, m2)
         self.happy(l2)
         # never again in this boot, nor after a relaunch of the daemon
         self.stop_daemon()
         self.start(bus=False)
-        wait_for(lambda: self.arms()[-1:] == ["a"] and len(self.arms()) == 3, 20)
+        wait_for(lambda: len(self.arms()) == 3, 20)
+        self.assertEqual(self.arms()[-1], "a")
 
-    def test_radio_arm_b_start_fallback_retires_without_a_restart(self):
-        # ap.sh's own B fallback already runs A within the start: retired, no second start.
-        self.arm_b_boot()
-        (self.ap / "abandon-b").touch()
+    def test_radio_n4_start_fallback_drops_without_a_restart(self):
+        # ap.sh's own fallback already runs OLD's parts within the start: dropped, no second start.
+        self.challenger("n4")
+        (self.ap / "abandon").touch()
         self.start()
         self.logged("ap radio_arm abandoned=b why=exited")
-        self.logged("radio_arm_retired why=b-exited seq=1")
+        self.logged("radio_arm_retired arm=n4 why=start-exited pos=4 restart=no")
         time.sleep(1.5)
         self.assertEqual(self.arms(), ["b"])
         self.assertNotIn("ap_restart", self.log())
 
-    def test_radio_arm_b_no_media_after_credentials_retires(self):
-        # the phone got the credentials and never connected (TCP deadline): B is retired, the AP restarts on A
-        self.arm_b_boot()
+    def test_radio_n4_no_media_after_credentials_drops(self):
+        # the phone got the credentials and never connected (TCP deadline): N4 dropped, the AP restarts on OLD
+        self.challenger("n4")
         self.use_clock()
         self.start()
         master, link = self.connect()
@@ -2967,13 +2997,13 @@ class Trial(unittest.TestCase):
         link.expect(3, 2)
         self.advance(81)
         self.logged("finish reason=tcp-timeout")
-        self.logged("radio_arm_retired why=no-media seq=1 end=tcp-timeout")
+        self.logged("radio_arm_retired arm=n4 why=no-media pos=4 end=tcp-timeout restart=yes")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
 
-    def test_radio_arm_b_stall_restarts_the_ap_on_a(self):
-        # B runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
-        # inet_diag, then data again): resources.c's stall of 5 s or more retires B and the AP starts on A.
-        self.arm_b_boot()
+    def test_radio_n4_stall_restarts_the_ap_on_old(self):
+        # N4 runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
+        # inet_diag, then data again): resources.c's stall of 5 s or more drops N4 and the AP starts on OLD.
+        self.challenger("n4")
         self.radio_session_fixture()
         self.start()
         self.assertEqual(self.arms(), ["b"])
@@ -2989,13 +3019,13 @@ class Trial(unittest.TestCase):
         quiet(6000)
         time.sleep(1.5)
         quiet(0)
-        self.logged("radio_arm_retired why=stall seq=1 ms=", timeout=10)
-        ms = int(re.search(r"radio_arm_retired why=stall seq=1 ms=(\d+)", self.log()).group(1))
+        self.logged("radio_arm_retired arm=n4 why=stall pos=4 ms=", timeout=10)
+        ms = int(re.search(r"radio_arm_retired arm=n4 why=stall pos=4 ms=(\d+)", self.log()).group(1))
         self.assertGreaterEqual(ms, 6000)
         self.logged("ap_restart why=radio-arm")
         self.logged("finish reason=radio-arm")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=a seq=1 reason=retired why=stall")
+        self.logged("radio_arm arm=old pos=4 side=old reason=trial fw=stock ch=6")
 
     def test_active_resets_and_quiet_link_stays_serviced(self):
         self.start()

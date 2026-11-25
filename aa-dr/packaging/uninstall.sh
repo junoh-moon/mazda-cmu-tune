@@ -111,8 +111,9 @@ sync
 # touch screen's repair keeps it, as it keeps the setting.
 if [ "${MX5DR_REPAIR:-}" != 1 ]; then
     waa_owner_off_clear || echo 'Warning: cannot remove the wireless AA choice; the next INSTALL removes it.'
-    # A retired U-APSD arm (waa/daemon/arm.c) goes with REMOVE too; INSTALL and the repair keep it.
-    rm -f "$persist/waa/radio-arm-retired" 2>/dev/null || :
+    # The radio challenger (waa/daemon/arm.c) goes with REMOVE too: its record, its drops and its request to
+    # CMU TUNE's selector (want); INSTALL and the repair keep them (a decision survives updates).
+    rm -f "$persist/waa/radio-arm" "$persist/waa/radio-arm-retired" "$persist/cmu-tune/radio/want" 2>/dev/null || :
 fi
 [ "$STALE_LOCK_RECLAIMED" = no ] || echo 'Recovered an interrupted run: choose 5, or 1 to install again.'
 echo 'Removed owned one-boot autostart blocks, the persistent enablement, the owner switches and mx5dr preload tokens; OFF config staged. No restart/kill. Library/logs/backups retained for mapped-code lifetime and diagnosis. After a CMU reboot (menu 5), menu 6 deletes them all.'

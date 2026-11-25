@@ -1,44 +1,62 @@
 #ifndef WAA_ARM_H
 #define WAA_ARM_H
-/* The U-APSD arm (waa/ap/README.md "U-APSD arm", daemon/README.md "Radio arm"): per boot the access point runs
- * A (the tuned profile) or B (the same plus uapsd_advertisement_enabled=1), in the order of eligible boots
- * A (passive) B A A B, then the decided arm; a guard abandons B within the boot and retires it for good. */
+/* The radio challenger (daemon/README.md "Radio challenger"): OLD (channel 6, stock firmware, no U-APSD line)
+ * against one challenger at a time from a short ordered list of whole sets, challenger first, then OLD,
+ * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. The first challenger
+ * that is not worse stays for good; one that loses or trips the guard is dropped and the next one comes. */
 #include <stddef.h>
-enum { ARM_A, ARM_B };
-enum { ARM_SEQ_DECIDED = 5,       /* the sequence's positions 0..4, then the decision */
-       ARM_HIST = 65,             /* the A minutes' 200 ms gap rate, a minute: 0..63 each, 64 = 64 or more */
-       ARM_GEN = 1 };             /* a retirement of an older generation no longer counts (a later release's
-                                     new decision); a newer or unreadable one does */
-#define ARM_MIN_PLAY_MS 600000LL  /* a decision needs 10 playing minutes on each arm */
-#define ARM_MINUTE_MS 30000LL     /* a record with this much playing time is a playing minute */
+enum { N1, N2, N3, N4, ARM_LIST };       /* ARM_LIST: the list is exhausted (OLD for good) */
+enum { SIDE_OLD, SIDE_CHAL, SIDE_NONE }; /* SIDE_NONE: a loaded image this boot must not count */
+#define PART_U 1u   /* the U-APSD line (ap.sh) */
+#define PART_C1 2u  /* channel 1 (ap.sh) */
+#define PART_PSI 4u /* firmware image psi (CMU TUNE's selector) */
+#define PART_TIM 8u /* firmware image tim (CMU TUNE's selector) */
+#define PART_FW (PART_PSI | PART_TIM)
+#define PART_AP (PART_U | PART_C1)
+enum { ARM_HIST = 65, /* the OLD minutes' 200 ms gap rate, a minute: 0..63 each, 64 = 64 or more */
+       ARM_GEN = 3 }; /* the generation: a record or a drop of an older one is void (INSTALL of a new list) */
+extern const unsigned arm_parts[ARM_LIST];
+extern const char *const arm_name[ARM_LIST + 1]; /* "n1".."n4", "old" */
+#define ARM_MIN_PLAY_MS 600000LL   /* a decision needs 10 playing minutes on each side */
+#define ARM_MINUTE_MS 30000LL      /* a record with this much playing time is a playing minute */
 #define ARM_STALL_RETIRE_MS 5000LL
 #define ARM_STALL_DECIDE_MS 2000LL
-#define ARM_RATE_FLOOR 30u        /* gaps of 200 ms or more a minute: the guard's absolute floor */
-#define ARM_MEDIAN_MIN 5u         /* A minutes before their median takes part in the guard */
-#define ARM_SAVE_MS 300000LL      /* the totals reach flash at most this often while playing (and at every end) */
+#define ARM_RATE_FLOOR 30u         /* gaps of 200 ms or more a minute: the guard's absolute floor */
+#define ARM_MEDIAN_MIN 5u          /* OLD minutes before their median takes part in the guard */
+#define ARM_SAVE_MS 300000LL       /* totals reach flash at most this often while playing (and at every end) */
+#define ARM_UNAVAILABLE 2u         /* boots an image was asked and not loaded before the image challengers go */
+struct arm_stat { unsigned boots; long long play, g200, g1000, smax; };
 struct arm_trial {
     char boot[40];
-    unsigned seq, arm, pend, ready, ub, boots[2];
-    long long play[2], g200[2], g1000[2], smax[2];
+    unsigned c;      /* the challenger's list position (N1..N4; ARM_LIST exhausted) */
+    int dec;         /* -1 trying; else the challenger in force for good, or ARM_LIST: OLD for good */
+    unsigned ask;    /* the side this boot asked for (SIDE_OLD, SIDE_CHAL) */
+    unsigned side;   /* the side this boot really runs (SIDE_*) */
+    unsigned last;   /* the side of the trial's last eligible boot (SIDE_NONE: none yet) */
+    unsigned pend;   /* 1: a challenger's AP-start part (U, channel 1) was launched, not yet ready */
+    unsigned rd;     /* 1: this boot's AP became ready (its boot counted) */
+    unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
+    unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
+    struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
     unsigned hist[ARM_HIST];
-    char dec[16]; /* "-" not yet, "a", "b", "insufficient" */
     long long gp;
     unsigned long long gr;
 };
 int arm_parse(const char *text, struct arm_trial *t);
 void arm_format(const struct arm_trial *t, char *out, size_t cap);
-unsigned arm_for(unsigned seq, const char *dec);
-const char *arm_decide(const struct arm_trial *t);
-/* the A minutes' median 200 ms gap rate (lower median); *n: how many A minutes */
+/* OLD against the challenger: "a" (OLD), "b" (the challenger stays) or "insufficient" */
+const char *arm_decide_one(const struct arm_stat *a, const struct arm_stat *b);
+/* the next boot's side; decides and moves down the list on t as it goes. *dropped: mask of dropped challengers,
+   one that loses the decision is added */
+unsigned arm_plan(struct arm_trial *t, unsigned *dropped);
 unsigned arm_median(const struct arm_trial *t, unsigned *n);
-/* 1 when a playing minute of B (play_ms, n200) is above both the floor and twice A's median */
 int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
-/* 1 for a finish reason that says nothing about the radio (the owner's stop, a takeover, the daemon's own) */
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
-const char *arm_start(void);
+const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */
 const char *arm_word(void);
+unsigned arm_channel(void);    /* the AP start's channel */
 void arm_ap_row(const char *row);
 void arm_ready(void);
 void arm_ap_lost(void);

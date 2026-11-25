@@ -265,14 +265,21 @@ static bool ordered(const Rows& r,const std::vector<std::string>& expected) {
         if(r.transitions[i]==expected[at])++at;
     return at==expected.size();
 }
-static bool wait_rows(const std::string& logs,const char* const* needles,unsigned count) {
+static bool wait_worker_ready(const std::string& logs) {
+    // The worker records ARMED before its first MODEL session update.
     for(unsigned n=0;n<300;++n) {
-        std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;unsigned found=0;
-        std::vector<bool> seen(count,false);
-        while(std::getline(f,line))
-            for(unsigned i=0;i<count;++i)
-                if(!seen[i] && line.find(needles[i])!=std::string::npos) { seen[i]=true;++found; }
-        if(found==count)return true;
+        std::ifstream f((logs+"/trace.0.jsonl").c_str());
+        std::string line;
+        bool boot=false,armed=false,session=false;
+        while(std::getline(f,line)) {
+            if(has_text(line,"\"kind\":\"shadow_boot\",\"active\":true"))boot=true;
+            if(has_text(line,"\"kind\":\"beta_state\",\"mono_ns\"") &&
+               has_text(line,"\"to\":\"ARMED\",\"reason\":\"enabled\""))armed=true;
+            if(has_text(line,"\"kind\":\"shadow_session\"") &&
+               has_text(line,"\"input_available\":true") &&
+               has_text(line,"\"result\":\"unobserved\""))session=true;
+            if(boot && armed && session)return true;
+        }
         usleep(10000);
     }
     return false;
@@ -435,18 +442,10 @@ int main(int argc,char** argv) {
     bus_fixture::prepare();
     snprintf(motion_channel,sizeof motion_channel,"mx5dr.worker.beta.%ld",(long)getpid());
     pthread_t worker_thread;assert(!pthread_create(&worker_thread,0,run,root));
-    const char* ready[]={"\"kind\":\"shadow_boot\",\"active\":true",
-        "\"kind\":\"beta_state\",\"mono_ns\"","\"to\":\"ARMED\",\"reason\":\"enabled\""};
-    assert(wait_rows(logs,ready,3));
+    assert(wait_worker_ready(logs)); // The declined fence admits MODEL input.
     {
-        std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;bool session=false;
-        while(std::getline(f,line))
-            if(line.find("\"kind\":\"shadow_session\"")!=std::string::npos &&
-               line.find("\"input_available\":true")!=std::string::npos &&
-               line.find("\"result\":\"unobserved\"")!=std::string::npos)session=true;
-        assert(session); // The declined fence admits MODEL input.
         // The full profile binds no VIM side channel (log-only, persistent profile only).
-        std::ifstream g((logs+"/trace.0.jsonl").c_str());bool side=false,cap=false;
+        std::ifstream g((logs+"/trace.0.jsonl").c_str());std::string line;bool side=false,cap=false;
         while(std::getline(g,line))
             if(line.find("\"kind\":\"shadow_boot\"")!=std::string::npos) {
                 // (The g3_send scenarios run the persistent profile, which binds it.)

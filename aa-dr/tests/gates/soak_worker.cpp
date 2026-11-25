@@ -63,9 +63,7 @@ int main(int argc,char** argv) {
     bus_fixture::prepare();
     snprintf(motion_channel,sizeof motion_channel,"mx5dr.soak.%ld",(long)getpid());
     pthread_t worker_thread;assert(!pthread_create(&worker_thread,0,run,root));
-    const char* ready[]={"\"kind\":\"shadow_boot\",\"active\":true",
-        "\"kind\":\"beta_state\",\"mono_ns\"","\"to\":\"ARMED\",\"reason\":\"enabled\""};
-    assert(wait_rows(logs,ready,3));
+    assert(wait_worker_ready(logs));
     assert(A::mode()==A::BETA);
     N::MotionSender sender;assert(sender.open_channel(motion_channel));uint64_t sequence=0;
 

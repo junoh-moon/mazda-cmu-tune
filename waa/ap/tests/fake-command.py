@@ -46,10 +46,20 @@ def tuned():
     return conf.exists() and "dtim_period=1" in conf.read_text().splitlines()
 
 
+def uapsd():
+    """The configuration in force carries the U-APSD arm's line (lib.sh uapsd_config)."""
+    conf = d / "ap/hostapd.conf"
+    return conf.exists() and "uapsd_advertisement_enabled=1" in conf.read_text().splitlines()
+
+
 def refused():
-    """What a radio that refuses the tuned lines does: "exit", or the state it stays in."""
-    p = d / "refuse-tuned"
-    return p.read_text().strip() if p.exists() and tuned() else None
+    """What a radio that refuses the tuned lines (refuse-tuned) or the U-APSD line (refuse-uapsd) does:
+    "exit", or the state it stays in."""
+    for name, has in (("refuse-uapsd", uapsd), ("refuse-tuned", tuned)):
+        p = d / name
+        if p.exists() and has():
+            return p.read_text().strip()
+    return None
 
 
 if name == "busybox":
@@ -274,7 +284,7 @@ elif name == "hostapd":
     assert args == [str(d / "ap/hostapd.conf")]
     (d / "hostapd-stdin").write_text(os.readlink("/proc/self/fd/0"))
     with (d / "hostapd-configs").open("a") as out:
-        print("tuned" if tuned() else "plain", file=out)
+        print(("tuned" if tuned() else "plain") + ("+uapsd" if uapsd() else ""), file=out)
     if refused() == "exit":
         # The car's /usr/sbin/hostapd (2.6) under qemu-user, 2026-11-22: a start
         # that fails after the configuration is read exits 1 and prints nothing.

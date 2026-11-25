@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
     # The once-per-start ready row: the start's own duration, the mark's write and the
     # transmit opportunity the AP advertised for the phone's best-effort traffic (32 us units).
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0 uapsd=0\n", rows), rows
     assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
@@ -218,7 +218,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0 uapsd=0\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.
@@ -343,4 +343,63 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "fail-dhcp").unlink()
     hook.unlink()
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
-print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try")
+
+    # The U-APSD arm (README "U-APSD arm"): the daemon passes the boot's arm (daemon/arm.c). B is the same
+    # file and one line more; the ready row says which is in force.
+    benv = dict(env, WAA_AP_ARM="b")
+    uapsd = "uapsd_advertisement_enabled=1"
+    rows, config = session(d, benv)
+    assert config.splitlines()[-5:] == tuned_lines + [uapsd], config
+    assert (d / "hostapd-configs").read_text() == "tuned+uapsd\n"
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* txop_be=94 low_ack=0 uapsd=1\n", rows), rows
+    assert "radio_arm" not in rows and config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    # an arm word ap.sh does not know is A
+    rows, config = session(d, dict(env, WAA_AP_ARM="x"))
+    assert uapsd not in config and "uapsd=0\n" in rows, rows
+    # B refused (hostapd exits with the line, or never reports ENABLED): the same start runs A, the same
+    # profile without the line; one row tells the daemon, which retires B. Tuned is not blamed: no refusal
+    # record, no mark left.
+    for refusal, why in (("exit", "exited"), ("HT_SCAN", "not-enabled state=HT_SCAN")):
+        (d / "refuse-uapsd").write_text(refusal)
+        rows, config = session(d, benv)
+        assert (d / "hostapd-configs").read_text() == "tuned+uapsd\ntuned\n", rows
+        assert config.splitlines()[-4:] == tuned_lines and uapsd not in config, config
+        assert f"waa-ap: radio_arm abandoned=b why={why}\n" in rows, rows
+        assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+        assert "uapsd=0\n" in rows and not (d / MARK).exists() and not (d / TRY).exists(), rows
+        # B's evidence comes before A starts
+        assert rows.index("hostapd raw_state=") < rows.index("radio_arm abandoned=b"), rows
+    # B on a unit that remembers plain: plain plus the line; refused, plain without it
+    (d / MARK).write_text("tuned-exited\n")
+    (d / "refuse-uapsd").write_text("exit")
+    rows, config = session(d, benv)
+    assert (d / "hostapd-configs").read_text() == "plain+uapsd\nplain\n", rows
+    assert config == plain and "waa-ap: radio_arm abandoned=b why=exited\n" in rows, (config, rows)
+    (d / "refuse-uapsd").unlink()
+    rows, config = session(d, benv)
+    assert config == plain + uapsd + "\n" and "uapsd=1\n" in rows, config
+    (d / MARK).unlink()
+    # A recovery start (the last tuned start did not finish; or its mark cannot be written) runs the file
+    # the car has run, without the line, and says so; the daemon counts it as A.
+    (d / TRY).write_text("")
+    rows, config = session(d, benv)
+    assert config == plain and "waa-ap: radio_arm applied=a why=recovery\n" in rows, (config, rows)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    (d / TRY).unlink()
+    (d / TRY).mkdir()
+    rows, config = session(d, benv)
+    assert config == plain and "waa-ap: radio_arm applied=a why=no-try-record\n" in rows, (config, rows)
+    (d / TRY).rmdir()
+    # B whose A fails too: the tuned->plain fallback as before (here the tuned lines are refused as well)
+    (d / "refuse-uapsd").write_text("exit")
+    (d / "refuse-tuned").write_text("exit")
+    rows, config = session(d, benv)
+    assert (d / "hostapd-configs").read_text() == "tuned+uapsd\ntuned\nplain\n", rows
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice",
+                                 "hostapd_config profile=plain reason=tuned-exited",
+                                 "hostapd_config remembered=plain"], rows
+    (d / "refuse-uapsd").unlink()
+    (d / "refuse-tuned").unlink()
+    (d / MARK).unlink()
+print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try, the U-APSD arm and its same-start fallback to A")

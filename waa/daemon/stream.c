@@ -2034,6 +2034,7 @@ void stream_selftest_start(void)
  * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
 static struct { int pid; unsigned long long rseq; } g_gap;
+void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 void stream_gap_rows(void)
 {
     static char text[16384];
@@ -2064,5 +2065,7 @@ void stream_gap_rows(void)
             note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
         }
         g_gap.rseq = r;
+        if (gap_hook)
+            gap_hook(pid, r, ms, n2, n3);
     }
 }

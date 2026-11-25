@@ -239,7 +239,8 @@ int log_key_row(const char *message)
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
                                         "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
-                                        "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm"};
+                                        "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
+                                        "radio_arm", "radio_arm_retired", "radio_trial", "ap_restart"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

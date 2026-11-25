@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "arm.h"
 #include "chsw.h"
 #include "stream.h"
 #include "tune.h"
@@ -406,6 +407,8 @@ static void finish(const char *reason, int failed)
 {
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
+    /* arm.c: on B, no media after the phone got the credentials, or an end nobody asked for, retires B */
+    arm_session_end(reason, charged && (d.joined || d.creds_written), d.active);
     if (d.active) {
         link_end_reason(reason); /* resources.c: an end that is not an orderly stop gets its last 15 s */
         resource_sample("wireless", SAMPLE_END);
@@ -1231,6 +1234,7 @@ static void session_tick(int revents, int check_shim)
                 if (stream_offer_start()) /* stream.c: this session's counts start here; arm the 1 s verdict poll */
                     d.next_aac = now + 1000;
                 d.phase = OFFERED;
+                arm_transport(1); /* arm.c: this session's gap records count for the AP's arm */
                 int fd = open(d.session, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd >= 0)
                     close(fd);
@@ -1343,6 +1347,7 @@ static void observe_idle_shim(int worker)
         if (s.activated > 0)
             stream_setup_joined(); /* G1: found already projecting (this daemon started mid-session) */
         d.wired = d.wired_seen = 1;
+        arm_transport(0); /* arm.c: a wired session's gap records are not the radio's */
     }
 }
 
@@ -1514,6 +1519,9 @@ static int run(void)
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     stream_setup_joined(); /* G1: no session's offer: nothing is followed until one */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
+    arm_boot(d.record.boot); /* arm.c: this boot's U-APSD arm, on flash before the AP starts */
+    stall_hook = arm_stall;
+    gap_hook = arm_gaps;
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();
@@ -1626,6 +1634,7 @@ static int run(void)
                 ap_was_ready = d.ap_released = 0;
                 worker_started = 1;
                 ap_until = now + 180000;
+                arm_start(); /* arm.c: the radio_arm row; ap.c passes the arm to ap.sh */
                 if (ap_start())
                     note("ap_launch_failed");
                 else {
@@ -1637,7 +1646,33 @@ static int run(void)
         if (worker_started) {
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = !access(d.ready, F_OK);
-            if (!alive || d.record.stopped || (!ready && (ap_was_ready || now >= ap_until))) {
+            if (alive && !d.record.stopped && arm_restart_due()) {
+                /* arm.c retired B within this boot: the AP starts again on A (the phone reconnects once). Not
+                   the AP's failure: the retry budget stays, the start follows at once once the journal is
+                   released (d.ap_released stays 0). */
+                int waiting = d.phase == WAIT_AP ||
+                              (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
+                note("ap_restart why=radio-arm");
+                if (d.phase != IDLE && d.phase != WAIT_AP)
+                    finish("radio-arm", 0);
+                if (waiting && d.pty >= 0)
+                    d.phase = WAIT_AP;
+                worker_started = ap_was_ready = 0;
+                d.recovery = fork();
+                if (!d.recovery) {
+                    int reader = ap_log_fd();
+                    if (reader >= 0)
+                        close(reader);
+                    _exit(ap_release_journal() ? 1 : 0);
+                }
+                if (d.recovery < 0) {
+                    d.recovery = 0;
+                    d.fatal = 1;
+                    worker_started = 1; /* final synchronous cleanup */
+                    break;
+                }
+                cleaning_worker = 1;
+            } else if (!alive || d.record.stopped || (!ready && (ap_was_ready || now >= ap_until))) {
                 int waiting = d.phase == WAIT_AP ||
                               (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
                 note("ap-unavailable offers=suspended");
@@ -1647,6 +1682,8 @@ static int run(void)
                 d.ap_released = 1;
                 if (!d.record.stopped) {
                     int yielded = !alive && !ap_was_ready && ap_preflight_owner();
+                    if (!yielded)
+                        arm_ap_lost(); /* arm.c: on B, retired; the retry below starts A */
                     if (d.record.radio == AP_RETRY_USED && !yielded)
                         stop_offers("ap-retry-exhausted");
                     else {
@@ -1681,6 +1718,7 @@ static int run(void)
                 static int first_ready = 1;
                 if (first_ready) { /* idle AP cost and one durable checkpoint (opus-b F2/F10) */
                     first_ready = 0;
+                    arm_ready(); /* arm.c: an eligible boot */
                     resource_point("ap-ready");
                     snapshot("ap-ready");
                     no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
@@ -2080,6 +2118,7 @@ int main(int argc, char **argv)
     unlink(d.session);
     int rc = run();
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
+    arm_exit(); /* arm.c: the totals on flash and the radio_trial row */
     resource_point("exit");
     int written = note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                                          : d.record.stopped ? "offers-stopped"

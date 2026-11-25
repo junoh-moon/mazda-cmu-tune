@@ -17,6 +17,12 @@ if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
     signal.signal(signal.SIGTERM, lambda *_: (run / "stop").touch())
     (run / "worker").write_text(str(os.getpid()))
+    # the U-APSD arm the daemon passed (daemon/arm.c), one a start
+    arm = os.environ.get("WAA_AP_ARM", "-")
+    with (run / "arms").open("a") as f:
+        print(arm, file=f)
+    if arm == "b" and (run / "abandon-b").exists():  # ap.sh's B start fell back to A within the start
+        print("waa-ap: radio_arm abandoned=b why=exited", flush=True)
     # as ap.sh: the supervisor holds the session lock for the radio session, including its cleanup
     lock = open(run / "session.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)

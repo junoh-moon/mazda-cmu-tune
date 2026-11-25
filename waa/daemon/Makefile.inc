@@ -116,3 +116,13 @@ $(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.
 test-vwin: $(BUILD)/vwin_fixture
 	$(PYTHON) tests/daemon/test_vwin.py $(abspath $(BUILD))/vwin_fixture
 test: test-vwin
+
+# The U-APSD arm (daemon/arm.c): the boot's choice, the guard and the decision across simulated boots, with power
+# cuts at every write (--wrap=rename) and an hour between boots (--wrap=wpp_now_ms)
+$(BUILD)/arm_fixture: tests/daemon/arm_fixture.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms $(DBUS_LIBS) -lrt -o $@
+.PHONY: test-radio-arm
+test-radio-arm: $(BUILD)/arm_fixture
+	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture
+test: test-radio-arm

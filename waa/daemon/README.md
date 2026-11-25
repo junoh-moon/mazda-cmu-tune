@@ -106,6 +106,8 @@ The effective daemon UID owns a mode-0700 directory. The umask is 077. Atomic wr
 | `listen.state` | Daemon-owned receipt in the private state directory. Records shim generation, IP, port, phase (1 pending, 2 confirmed, 3 retry, 4 blocked, 5 worker-busy), attempt count, command sequence before the write and boot-relative request time in ms. Preserve across same-boot relaunch, including SAVE LOGS. The daemon ignores an earlier generation's valid receipt. |
 | `bt-fail` | Persistent first-incident latch. One ASCII line, e.g. `reason=bds-restarted boot=550e8400-e29b-41d4-a716-446655440000 count=1`. Count is the first observed configured-BDS identity loss since explicit recovery. Later starts preserve that incident. An unreadable identity, changed arguments, process loss or PID reuse trips the latch. |
 | `disable-next-start` | Durable first incident, `reason=pin-failed boot=<kernel UUID>` or `reason=credentials-unavailable boot=<kernel UUID>`. Invalid permissions, invalid contents or a failed credential read/generation also take this path. Overflow, retirement, the three-offer breaker and the radio retry budget retain their existing scope. |
+| `ap-arm` | The U-APSD arm's record (`arm.c`, "Radio arm"): one line, this boot, the sequence position, the boot's arm, the pending and ready bits, unfinished B starts in a row, eligible boots, playing ms and gap counts at 200 ms and 1 s and the longest stall per arm, the A minutes' gap-rate histogram, the decision, the last gap record counted; written whole (atomic) before the AP starts, at the first ready, at each session end and every 5 playing minutes. INSTALL forgets it with every `ap-*` file: the sequence starts again. An unreadable record: A, a fresh sequence, `radio_arm_invalid saved=fresh`. |
+| `radio-arm-retired` | `gen=<n> why=<reason> seq=<n> boot=<id>`: B is retired for good. INSTALL keeps it, REMOVE deletes it; absent means not retired; a file of an older generation (`gen` below `ARM_GEN`, a later release's new decision) is void; any other content, unreadable included, counts as retired. |
 | `daemon.stop` | Cooperative stop request. Any directory entry counts, including an empty file, directory or dangling link. It remains in place to fence a delayed launch. A launch refused by this marker preserves the frozen snapshot from the same boot. |
 | `volatile.snap`, `volatile.snap.1` | Current Linux boot and the preceding captured boot, each at most 64 KiB. Header identifies the boot and capture event. A complete file ends with `[end]`. |
 | `oem/` | The stock logger's archived segments (`log_NNNN.tar.gz`, 25-86 KiB), copied raw as `<seq>.<boot UUID>.log_NNNN.tar.gz` while the daemon runs: every segment not kept yet, oldest first, looked at every 30 s when the RAM ring has a new one, at the first failure, at no dial, at exit and by the guard after a death. One nice-19 child at a time (30 s limit, no added fsync), never the coordinator. At most 256 KiB a file and 32 MiB in all (oldest kept files go first); none below 8 MiB + 64 KiB free (`.floor` marks a stop). SAVE LOGS takes every final name whole into the private bundle and deletes exactly those after the verified, synced save. Dot names are copies in progress. |
@@ -571,6 +573,47 @@ are known:
   video fails every session of a start; short sessions days apart never add up); a `misses=` line an earlier
   build left in `video-window` is ignored.
 The running start never changes; the daemon never creates the file. Gate: `make -C waa test-vwin`.
+
+## Radio arm
+
+The U-APSD arm (`arm.c`; why and the hostapd side: `../ap/README.md` "U-APSD arm"). Each boot the access point runs A (the tuned profile, as before) or B (the same file plus `uapsd_advertisement_enabled=1`). The daemon passes the arm to `ap.sh up` as `WAA_AP_ARM`.
+
+**Selection.** At its start, before the AP starts, the daemon reads `ap-arm` and writes this boot's choice whole (atomic). Over eligible boots, boots whose AP became ready at least once, the positions are 0 A (passive), 1 B, 2 A, 3 A, 4 B, then 5 the decided arm for every later boot. A boot whose AP never became ready is not eligible: the next boot runs the same position. The arm holds for the whole boot: every AP start of the boot, every redial and a relaunch of the daemon in the same boot (the record names the boot). An unreadable record gives A and a fresh sequence; an unwritable one gives A for the boot (`reason=no-record`), and the next boot chooses again from what is on flash. A power cut at any write leaves the old or the new record (`tests/daemon/arm_fixture.c`: every write boundary of eight boots, landed or not). INSTALL forgets `ap-arm` (every `ap-*` file), so the sequence starts again; INSTALL of the same version does too. A retirement stays.
+
+**Guard.** It acts only while the running start is B. Each of these retires B at once and for good (`radio-arm-retired`, one `radio_arm_retired` row):
+
+| why | condition | then |
+|---|---|---|
+| `b-exited`, `b-not-enabled` | `ap.sh`'s B start: hostapd exited or never ENABLED (the tuned fallback's observables); `ap.sh` already restarted on A in the same start | nothing more |
+| `ap-lost` | the AP became unavailable (never ready within 180 s, the supervisor died, readiness lost), not the owner's stop and not a start that yielded to the stock side before ready (a release after ready because the stock side took wlan0 counts: a false positive) | the existing one retry starts A at the next eligible dial |
+| `no-media` | an offered session that ended before activation (the existing failure count's rule) after the phone got the credentials or reported its join; a Bluetooth drop before the credentials does not count | the AP restarts on A at once |
+| `end` | an activated session ended for a reason other than the owner's or the daemon's own (`vwin_excused`), the phone's orderly `session-stopped` or the arm's own `radio-arm` | the AP restarts on A at once |
+| `stall` | a stall of the receiver connection (resources.c) of 5,000 ms or more | the AP restarts on A at once |
+| `gaps` | two consecutive playing minutes (a record with 30 s or more of playing time) whose rate of gaps of 200 ms or more, `n200 * 60000 / play_ms`, is above 30 AND above twice the median of the A minutes recorded so far (lower median of a histogram of whole rates, 64 and more in one bin); with fewer than 5 A minutes recorded the median takes no part and 30 alone decides. A minute that is not above both, or not a playing minute, starts the count again | the AP restarts on A at once |
+| `unfinished` | two B boots in a row whose B start never became ready (the CMU died in it, or the ignition went off before ready); one does not (the same position runs again) | the boot runs A |
+
+"Restarts on A at once": the session, if any, ends with `finish reason=radio-arm` (not counted as a failure), `ap_restart why=radio-arm`, the AP's journal is released and `up` runs again with `WAA_AP_ARM=a`. The retry budget stays. The phone reconnects once. After a retirement every start is A and its row says why: `radio_arm arm=a seq=<n> reason=retired why=<why>`. A retirement is lifted only by REMOVE (`aa-dr/packaging/uninstall.sh` deletes the file; the touch screen's repair keeps it, as INSTALL does) or by a file of an older generation (a later release raising `ARM_GEN`).
+
+False positives the owner may meet, all of which cost the trial, never the wireless function: a phone walked away from a running car or switched off mid-projection on a B boot (`end ...=disconnected`); one failed join on a B boot that A would also have had now and then (`no-media`); a really bad place on a B boot when fewer than 5 A minutes exist yet (the floor of 30 alone decides), or when A's minutes so far were all at good places; two short B boots in a row that ended before the AP was ready (`unfinished`); the stock side taking wlan0 from a ready B AP (`ap-lost`).
+
+**Decision.** At position 5, once: with less than 10 playing minutes (600,000 ms) on either arm, `decided=insufficient` and A for good. Otherwise B stays only if, playing-time weighted, B's gaps of 200 ms and B's gaps of 1 s are each no more than 20 % and 2 gaps above A's (worse when `10 g_b p_a > 12 g_a p_b + 20 p_a`, p in seconds of playing time; the 2 gaps keep one or two rare 1 s gaps from deciding) and B's longest stall is under 2 s or no longer than A's longest; else A. The car has no place token: it never adopts B on a rate comparison alone (both arms see the same mix of places over the alternation, and the guard and the 20 % margin are deliberately on A's side). All numbers are on the `radio_trial` rows, so the next release can overrule the decision from the saved logs.
+
+**What the car can see of the negotiation.** `radio_sta` (once per association) prints hostapd 2.6's `flags` of the station: `WMM` means the phone associated with QoS, which U-APSD needs. hostapd 2.6's STA answer has no field for the phone's U-APSD request (the four delivery/trigger bits and the max service period of its WMM information element, stored as `qosinfo`) and nothing about triggers or service periods: no row claims that the phone negotiated U-APSD. The AP's own advertisement is the `ready` row's `uapsd=1`.
+
+Rows (key rows; numbers and words only):
+
+```
+radio_arm arm=b seq=1 reason=sequence                 (each AP start; reason passive|sequence|decided|insufficient|no-record|retired why=<why>)
+ap radio_arm abandoned=b why=exited                   (ap.sh: B fell back to A within the start)
+ap radio_arm applied=a why=recovery                   (ap.sh: a recovery start ran without the line)
+radio_arm_retired why=stall seq=1 ms=5400             (once; detail end=<reason> | ms=<n> | rate=<n> median=<n|->; write=failed when the file could not be written)
+ap_restart why=radio-arm
+radio_trial arm=b seq=1 boots_a=1 boots_b=0 play_ms_a=2160000 play_ms_b=0 gaps200_a=720 gaps200_b=0 gaps1000_a=36 gaps1000_b=0 stall_max_a=1500 stall_max_b=0 median_a=20/36 retired=- decided=-
+radio_arm_invalid saved=fresh                         (an unreadable record)
+radio_arm_save_failed errno=<n>
+```
+
+`radio_trial` is written at the daemon's start (the record as found: it carries the previous boots' totals even when a power cut ended the last boot) and at its exit (SAVE LOGS, TURN OFF, INSTALL, REMOVE). `boots_*` eligible boots by the arm that ran at the first ready; `play_ms_*`, `gaps200_*`, `gaps1000_*` the sums of the preload's finished arrival-gap records (`agap`) of wireless sessions, each record counted once by its process and number (a relaunched daemon reads the file again); `stall_max_*` the longest stall; `median_a=<median>/<A playing minutes>`; `retired=<why|->`; `decided=<a|b|insufficient|->`. Budget: about 230 bytes twice a boot, about 45 bytes per AP start, one retirement row once: under 600 bytes a boot, nothing per minute; within the key-row borrow and far inside the 56 B/s rate. Flash: one atomic write before the AP starts and one at the first ready each boot, one at each session end and at most one every 5 playing minutes; a power cut loses at most those 5 minutes of totals.
 
 ## Measurement completeness (phase 8): rows, scope and power-cut loss
 

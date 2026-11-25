@@ -376,7 +376,10 @@ class Install(unittest.TestCase):
         # This unit's scripts plus unit 3a's export/stop wiring.
         self.assertEqual(changed, {'common.sh', 'edit_bds.awk', 'rebaseline.sh', 'uninstall.sh', 'trial_status.sh',
                                    'edit_autostart.awk', 'export_logs.sh', 'finish_capture.sh',
-                                   'edit_service.awk'})  # stream mode: the aap_service target
+                                   'edit_service.awk',  # stream mode: the aap_service target
+                                   # the 2026-11-24 car-log fixes: the guard state check, the
+                                   # summary names and "so far", the guard timing lines
+                                   'startup_diagnostics.sh', 'trial_status.awk'})
         scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()}
         self.assertEqual(scripts(tree(self.root)), scripts(tree(old.root)))
         reference = scripts(self.aa_dr_tree(self.i))

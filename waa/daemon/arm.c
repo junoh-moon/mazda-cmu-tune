@@ -218,6 +218,7 @@ static int g_restart, g_wireless, g_streak, g_dirty;
 static int64_t g_saved;
 static unsigned g_fw;          /* the image the selector really loaded (PART_PSI, PART_TIM, 0 stock) */
 static unsigned g_asked;       /* the image want asked for at this boot's Wi-Fi start (as on flash at the boot) */
+static int g_no_radio_dir;     /* there is no selector directory to put a request in */
 static char g_want[8] = "n/a"; /* what want says now */
 
 static const char *fw_name(unsigned parts)
@@ -408,10 +409,14 @@ static void trial_rows(void)
 static void read_fw(void)
 {
     char line[200], path[PATH_MAX];
+    const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
     g_fw = g_asked = 0;
-    snprintf(path, sizeof path, "%s/want", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
+    g_no_radio_dir = 0;
+    snprintf(path, sizeof path, "%s/want", dir);
     if (read_text(path, line, sizeof line) > 0)
         g_asked = !strncmp(line, "fw=psi ", 7) ? PART_PSI : !strncmp(line, "fw=tim ", 7) ? PART_TIM : 0;
+    else
+        g_no_radio_dir = access(dir, F_OK) && errno == ENOENT;
     if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
         return;
     line[strcspn(line, "\n")] = 0;
@@ -474,9 +479,10 @@ void arm_boot(const char *boot)
     int asked_missing = 0;
     if (g_fw == want_fw)
         g.side = g.ask;
-    else if (!g_fw)
-        g.side = SIDE_OLD, asked_missing = g_asked == want_fw; /* image not loaded: an OLD boot; counted when asked */
-    else if (g.dec < 0 && current(&g) < ARM_LIST && g_fw == (arm_list[current(&g)].parts & PART_FW) &&
+    else if (!g_fw) {
+        g.side = SIDE_OLD; /* image not loaded: an OLD boot */
+        asked_missing = g_asked == want_fw || (have && g_no_radio_dir);
+    } else if (g.dec < 0 && current(&g) < ARM_LIST && g_fw == (arm_list[current(&g)].parts & PART_FW) &&
              !(g_dropped & (1u << current(&g))))
         g.side = SIDE_CHAL; /* the challenger's image loaded although OLD was asked (want of an older state) */
     else

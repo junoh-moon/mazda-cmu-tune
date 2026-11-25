@@ -233,6 +233,23 @@ static void unavailable(void)
     printf("ok asked but not loaded: an OLD boot that pools its minutes; the second time N1-N3 go (unavailable), N4 runs\n");
 }
 
+static void no_radio_item(void)
+{
+    wipe();
+    const char *radio = getenv("WAA_RADIO_DIR");
+    CHECK(!rmdir(radio), "could not remove the fixture's radio directory");
+    int ok = !strcmp(boot(0, 3, 20, 1), "old") &&
+             !strcmp(boot(0, 3, 20, 1), "old") &&
+             !dropped("n1") &&
+             !strcmp(boot(0, 3, 20, 1), "old") &&
+             dropped("n1") && dropped("n2") && dropped("n3") &&
+             !strcmp(boot(0, 3, 20, 1), "n4");
+    CHECK(!mkdir(radio, 0700), "could not restore the fixture's radio directory");
+    CHECK(ok, "no CMU TUNE radio directory: expected N4 after two unavailable image boots");
+    cases++;
+    printf("ok no CMU TUNE radio item: the two unavailable image boots give way to N4\n");
+}
+
 /* The guard drops the challenger in force; its AP-start parts restart the AP on OLD in the boot, an image does not */
 static void into_boot(const char *chal)
 {
@@ -613,6 +630,7 @@ int main(void)
     alternation();
     exhausted();
     unavailable();
+    no_radio_item();
     guard();
     unfinished();
     eligibility();

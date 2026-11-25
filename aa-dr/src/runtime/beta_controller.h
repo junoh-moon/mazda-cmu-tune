@@ -127,6 +127,20 @@ static const uint64_t BETA_CADENCE_RESUME_NS=10000000000ULL;
 // (Pipeline::fence_beta) now; or holds it until take_cadence_reset().
 enum BetaCadence { BETA_CADENCE_NONE=0, BETA_CADENCE_RESET, BETA_CADENCE_HOLD };
 
+// Stale stock speed check (validation/STALE_SPEED_2026-11-25.md, owner
+// approved 2026-11-25). While ARMED and the newest POSITION is a FIX of the
+// current generation, every worker tick publishes a speed_check candidate:
+// the wheel speed (as the NO_FIX overlay sends it) and the band of the
+// four-wheel mean over [now - LAG_FROM, now - LAG_TO] (the receiver's speed
+// lags the wheels by 1.2-1.4 s), scaled by the pipeline's wheel/GPS scale.
+// Not while the wheels slip (|rear - front| above SLIP over [now - LAG_FROM,
+// now]), the wheel stream is not fresh or a G3 bearing window holds the slot.
+// band_now_mps: the scaled wheel speed now (a stock speed within the margin
+// of it is never replaced).
+static const uint64_t STALE_SPEED_LAG_FROM_NS=2250000000ULL;
+static const uint64_t STALE_SPEED_LAG_TO_NS=250000000ULL;
+static const double STALE_SPEED_SLIP_MPS=3.0/3.6;
+
 // Worker-owned. J must provide line(const char*), fail() and a bool failed.
 class BetaController {
 public:
@@ -134,7 +148,12 @@ public:
         uint64_t publications, publish_skipped, withdrawals, replaced_sends,
                  replaced_nonzero, original_mode0_sends, transitions,
                  speed_publications, speed_overlay_sends, speed_overlay_nonzero,
-                 original_nofix_sends;
+                 original_nofix_sends,
+                 // Stale speed check: candidates published, FIX sends whose
+                 // speed was replaced, first mode-0 sends whose speed was
+                 // replaced, first mode-0 sends that left as stock.
+                 check_publications, stale_speed_sends, stale_speed_nonzero,
+                 loss_speed_sends, loss_speed_nonzero, loss_first_stock;
     };
     explicit BetaController(BetaShared& shared)
         : shared_(shared),profile_(beta_profile_tunnel()),state_(BETA_DISABLED),reason_("not_enabled"),
@@ -149,7 +168,9 @@ public:
           last_position_ns_(0),last_send_ns_(0),position_gap_(false),send_gap_(false),
           position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0),
           cadence_hold_(false),cadence_reset_due_(false),cadence_gap_start_(0),cadence_fenced_at_(0),
-          cadence_epoch_(0) {}
+          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),check_skip_("none"),
+          loss_pending_(false),loss_t_(0),loss_stock_kmh_(NAN),loss_wheel_kmh_(NAN),loss_choice_(-1),
+          loss_reason_(-1),last_fix_kmh_(NAN),first_bearing_(NAN),last_fix_ns_(0) {}
     BetaState state() const { return state_; }
     // Replay/test hook: the product keeps beta_profile_tunnel(). Only before
     // enable(); the pipeline's own profile is set by Pipeline::enable_beta.
@@ -159,6 +180,13 @@ public:
     }
     const BetaProfile& profile() const { return profile_; }
     const char* reason() const { return reason_; }
+    // Replay/test hook (replay_beta --stale-speed off): no speed_check
+    // candidate, so neither the FIX nor the first mode-0 speed is replaced.
+    // Only before enable().
+    bool set_stale_speed(bool on) {
+        if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
+        stale_speed_on_=on;return true;
+    }
     const Counters& counters() const { return counters_; }
     // The honest budget of the latest publication (-1: none in this
     // episode). Read only by the record-only drive data rows.
@@ -189,6 +217,7 @@ public:
         position_generation_=o.prediction_generation;
         const adapter::PositionClass cls=o.position_class;
         position_class_=cls;last_original_utc_=o.position.utc_seconds;
+        if(cls==adapter::POSITION_FIX) { last_fix_kmh_=o.position.velocity_kmh;last_fix_ns_=o.mono_ns; }
         // A withdrawal holds for the rest of its episode. Only a real fix
         // (FIX) or the stock dead reckoning (NATIVE_DR) ends the episode; an
         // UNDECODED (including a concurrent classification), UTC_STALL, LOST
@@ -237,10 +266,23 @@ public:
         if(o.kind!=adapter::Observation::SEND || o.type!=1 || !o.has_payload)return;
         last_original_accuracy_=o.original[16]?double(uint32_t(o.original[20])|(uint32_t(o.original[21])<<8)|
             (uint32_t(o.original[22])<<16)|(uint32_t(o.original[23])<<24))/1000.0:-1;
+        if(o.loss_first) {
+            // The beta_loss row of this loss (written by the next tick).
+            loss_pending_=true;loss_t_=o.mono_ns;loss_choice_=int(o.choice);loss_reason_=int(o.reason);
+            loss_stock_kmh_=last_fix_ns_ && o.mono_ns>=last_fix_ns_ ? last_fix_kmh_ : NAN;
+            const int32_t sent=int32_t(uint32_t(o.outgoing[36])|(uint32_t(o.outgoing[37])<<8)|
+                (uint32_t(o.outgoing[38])<<16)|(uint32_t(o.outgoing[39])<<24));
+            loss_wheel_kmh_=o.choice==adapter::BETA_LOSS_SPEED?sent*0.0036:NAN;
+            if(o.choice==adapter::ORIGINAL)++counters_.loss_first_stock;
+        }
         if(o.choice==adapter::BETA_REPLACEMENT) {
             ++counters_.replaced_sends;if(o.result)++counters_.replaced_nonzero;
         } else if(o.choice==adapter::BETA_SPEED_OVERLAY) {
             ++counters_.speed_overlay_sends;if(o.result)++counters_.speed_overlay_nonzero;
+        } else if(o.choice==adapter::BETA_STALE_SPEED) {
+            ++counters_.stale_speed_sends;if(o.result)++counters_.stale_speed_nonzero;
+        } else if(o.choice==adapter::BETA_LOSS_SPEED) {
+            ++counters_.loss_speed_sends;if(o.result)++counters_.loss_speed_nonzero;
         } else if(o.position_class==adapter::POSITION_NO_FIX_STALE)++counters_.original_nofix_sends;
         else if(o.original_mode==0)++counters_.original_mode0_sends;
     }
@@ -345,6 +387,10 @@ public:
             publish(j,now,nav,input_ready,last_motion_ns,source);
         else if(state_==BETA_NO_FIX || state_==BETA_SPEED_ENGAGED)
             publish_speed(j,now,nav,input_ready,last_motion_ns,source);
+        else if(state_==BETA_ARMED)
+            publish_check(now,nav,input_ready,last_motion_ns,source);
+        if(state_!=BETA_ARMED)check_published_=false;
+        loss_row(j,now,nav);
         summary(j,now,false);
     }
 private:
@@ -394,6 +440,17 @@ private:
     bool cadence_hold_,cadence_reset_due_;
     uint64_t cadence_gap_start_,cadence_fenced_at_;
     uint32_t cadence_epoch_;
+    // Stale speed check: switch (replay/test only), whether the slot holds
+    // our candidate, the last reason a tick published none; the pending
+    // beta_loss row (first mode-0 send of a loss) and the newest FIX speed.
+    bool stale_speed_on_,check_published_;
+    const char* check_skip_;
+    bool loss_pending_;
+    uint64_t loss_t_;
+    double loss_stock_kmh_,loss_wheel_kmh_;
+    int loss_choice_,loss_reason_;
+    double last_fix_kmh_,first_bearing_;
+    uint64_t last_fix_ns_;
     // An observation of one stream: a gap found at its arrival waits for
     // the next cadence_fence() unless this silence was already fenced while
     // it lasted. Hook times only grow per stream; an older one is ignored.
@@ -732,7 +789,10 @@ private:
         last_accuracy_=s.accuracy_m;last_valid_until_=s.valid_until_mono_ns;
         last_honest_accuracy_=honest;last_acc_rule_=rule;last_stop_=stop_latch_;
         last_frontier_=s.frontier_mono_ns;
-        if(state_==BETA_GPS_LOST)transition(j,now,BETA_ENGAGED,"published");
+        if(state_==BETA_GPS_LOST) {
+            first_bearing_=s.stopped?NAN:s.travel_bearing_deg;
+            transition(j,now,BETA_ENGAGED,"published");
+        }
     }
     // NO_FIX (BETA_DECISIONS 2): a speed-only candidate from the last wheel
     // SPEED event. No anchor, no core, no accuracy claim. A transient input
@@ -778,6 +838,90 @@ private:
         last_speed_=s.speed_mps;last_valid_until_=s.valid_until_mono_ns;last_frontier_=s.frontier_mono_ns;
         if(state_==BETA_NO_FIX)transition(j,now,BETA_SPEED_ENGAGED,"speed_published");
     }
+    // ARMED (validation/STALE_SPEED_2026-11-25.md): the speed_check
+    // candidate, or an empty slot when its inputs are missing. No state
+    // change and no row: the outcome of each FIX send is in its send row.
+    void publish_check(uint64_t now,const navigation::Pipeline& nav,bool input_ready,uint64_t last_motion_ns,
+                       uint32_t source) {
+        if(!stale_speed_on_)return;
+        // A G3 bearing window owns the slot while it is open.
+        if(adapter::bearing_overlay()) { check_published_=false;check_skip_="g3_window";return; }
+        const char* skip=0;
+        navigation::SpeedPublication sp=navigation::SpeedPublication();
+        navigation::SpeedBand band=navigation::SpeedBand();
+        const uint32_t generation=adapter::generation();
+        const uint32_t session=shared_.storage_epoch.load(std::memory_order_acquire);
+        if(!input_ready)skip="model_input_unavailable";
+        else if(!last_motion_ns || now<last_motion_ns || now-last_motion_ns>BETA_SENSOR_SILENCE_NS)
+            skip="sensor_silence";
+        else if(!(sp=nav.speed_publication(now)).ok)skip="speed_unavailable";
+        else if(now<STALE_SPEED_LAG_FROM_NS)skip="band_unavailable";
+        else {
+            band=nav.speed_band(now-STALE_SPEED_LAG_FROM_NS,now-STALE_SPEED_LAG_TO_NS);
+            if(!band.ok)skip="band_unavailable";
+            else if(band.slip_mps>STALE_SPEED_SLIP_MPS)skip="wheel_slip";
+        }
+        if(!skip) {
+            if(!source)skip="source_epoch_unavailable";
+            else if(!session || session==UINT32_MAX)skip="session_storage_unobserved";
+            else if(!have_position_ || position_class_!=adapter::POSITION_FIX || position_generation_!=generation)
+                skip="generation_unobserved";
+        }
+        const double scale=nav.wheel_calibration().active_scale;
+        if(!skip && !(std::isfinite(scale) && scale>0))skip="scale_unavailable";
+        adapter::DrSnapshot s=adapter::DrSnapshot();
+        s.prediction_generation=generation;
+        if(!skip) {
+            s.source_epoch=source;s.session_epoch=session;
+            s.frontier_mono_ns=sp.measured_ns;
+            s.valid_until_mono_ns=sp.measured_ns+profile_.lease_ns;
+            s.speed_mps=sp.speed_mps;s.stopped=sp.stopped;
+            s.band_lo_mps=band.lo_mps*scale;s.band_hi_mps=band.hi_mps*scale;
+            s.band_now_mps=(sp.stopped?0.0:sp.speed_mps)*scale;
+            // No position, bearing or accuracy claim; qualified flags stay false.
+            s.ready=true;s.beta=true;s.speed_check=true;
+            if(!adapter::publish_snapshot(s))skip="publish_rejected";
+            else { ++counters_.check_publications;check_published_=true;check_skip_="none";return; }
+        }
+        check_skip_=skip;
+        // Clear our own stale candidate at once (no revocation: the next FIX
+        // keeps its generation).
+        if(check_published_) { adapter::publish_snapshot(s);check_published_=false; }
+    }
+    // One beta_loss row per loss (the first mode-0 send after a FIX or
+    // another non-LOST class), written once the episode published its first
+    // dead-reckoned candidate, left GPS_LOST/ENGAGED, or after 5 s: what the
+    // first send carried (choice, reason; BETA_LOSS_SPEED = 8, 0 = stock),
+    // the newest stock FIX speed before it, the wheel speed sent, the age of
+    // the last accepted BETA anchor and the first published bearing.
+    template<class J> void loss_row(J& j,uint64_t now,const navigation::Pipeline& nav) {
+        if(!loss_pending_)return;
+        const bool published=state_==BETA_ENGAGED && payload_ && !strcmp(payload_,"dr");
+        const bool left=state_!=BETA_GPS_LOST && state_!=BETA_ENGAGED;
+        if(!published && !left && now<loss_t_+5000000000ULL)return;
+        loss_pending_=false;
+        char stock[48],wheel[48],age[48],bearing[48];
+        compact_or_null(loss_stock_kmh_,stock);compact_or_null(loss_wheel_kmh_,wheel);
+        const uint64_t anchor=nav.beta_anchor_sequence();
+        navigation::BetaAnchorRecord r;
+        double anchor_age=NAN;
+        // The ring keeps the newest 32 records; an older anchor gives null.
+        for(uint64_t k=0;k<32 && anchor>k;++k)
+            if(nav.beta_anchor_record(anchor-k,&r) && r.gate==navigation::BETA_GATE_ACCEPTED &&
+               r.mono_ns<=loss_t_) {
+                anchor_age=double(loss_t_-r.mono_ns)/1e9;
+                break;
+            }
+        compact_or_null(anchor_age,age);
+        compact_or_null(published?first_bearing_:NAN,bearing);
+        char line[400];
+        const int n=snprintf(line,sizeof line,
+            "{\"kind\":\"beta_loss\",\"mono_ns\":%llu,\"domain\":\"beta\",\"send_ns\":%llu,\"first\":[%d,%d],\"stock_kmh\":%s,"
+            "\"wheel_kmh\":%s,\"anchor_age_s\":%s,\"bearing\":%s,\"state\":\"%s\"}",
+            (unsigned long long)now,(unsigned long long)loss_t_,loss_choice_,loss_reason_,stock,wheel,age,bearing,
+            beta_state_name(state_));
+        if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
+    }
     // ",\"acc_rule\":N" while a stopped/crawl rule held at the last
     // publication, plus ",\"acc_h0\":H" (honest budget at the stop start)
     // while a stop episode was decided (also rule 0: a stop above H_max)
@@ -798,6 +942,26 @@ private:
             snprintf(out,160,",\"yaw_rail\":{\"moving\":%llu,\"parked\":%llu,\"reset\":%llu,\"rail_s\":%.1f}",
                      (unsigned long long)yaw_rail_.moving,(unsigned long long)yaw_rail_.parked,
                      (unsigned long long)yaw_rail_.reset,yaw_rail_.rail_s);
+    }
+    // Stale speed check counters (validation/STALE_SPEED_2026-11-25.md), only
+    // once one is nonzero: ",\"speed_check\":[FIX sends replaced (choice 7),
+    // their non-zero results, first mode-0 sends replaced (choice 8), their
+    // non-zero results, first mode-0 sends left as stock]"; and while ARMED
+    // the reason no candidate was published at the last tick, when there was
+    // one other than an open G3 window (its own rows say so). Rows stay
+    // byte-identical otherwise, also with the G3 send on or off.
+    void speed_check_field(char out[200]) const {
+        out[0]=0;
+        const Counters& c=counters_;
+        int n=0;
+        if(c.stale_speed_sends || c.loss_speed_sends || c.loss_first_stock)
+            n=snprintf(out,200,",\"speed_check\":[%llu,%llu,%llu,%llu,%llu]",
+                       (unsigned long long)c.stale_speed_sends,(unsigned long long)c.stale_speed_nonzero,
+                       (unsigned long long)c.loss_speed_sends,(unsigned long long)c.loss_speed_nonzero,
+                       (unsigned long long)c.loss_first_stock);
+        if(n<0 || n>=200) { out[0]=0;n=0; }
+        if(state_==BETA_ARMED && strcmp(check_skip_,"none") && strcmp(check_skip_,"g3_window"))
+            snprintf(out+n,200-size_t(n),",\"check_skip\":\"%s\"",check_skip_);
     }
     static void number_or_null(double v,char out[48]) {
         if(std::isfinite(v) && v>=0)snprintf(out,48,"%.17g",v);else strcpy(out,"null");
@@ -846,6 +1010,7 @@ private:
         number_or_null(last_honest_accuracy_,honest_acc);
         char acc_rule[48];acc_rule_field(acc_rule);
         char rail[160];yaw_rail_field(rail);
+        char check[200];speed_check_field(check);
         char line[1900];
         const int n=snprintf(line,sizeof line,
             "{\"kind\":\"beta_summary\",\"mono_ns\":%llu,\"domain\":\"beta\",\"assist_ready\":false,"
@@ -858,7 +1023,7 @@ private:
             "\"position_class\":\"%s\",\"payload\":\"%s\",\"original_utc_s\":%llu,"
             "\"original_accuracy_m\":%s,\"overlay_speed_mps\":%s,\"speed_publications\":%llu,"
             "\"speed_overlay_sends\":%llu,\"speed_overlay_result_nonzero\":%llu,\"original_nofix_sends\":%llu,"
-            "\"accuracy_honest_m\":%s%s%s}",
+            "\"accuracy_honest_m\":%s%s%s%s}",
             (unsigned long long)now,beta_state_name(state_),reason_,unsigned(adapter::mode()),
             adapter::beta_held()?"true":"false",
             (unsigned long long)counters_.publications,(unsigned long long)counters_.publish_skipped,
@@ -873,7 +1038,7 @@ private:
             original_accuracy,speed,(unsigned long long)counters_.speed_publications,
             (unsigned long long)counters_.speed_overlay_sends,
             (unsigned long long)counters_.speed_overlay_nonzero,
-            (unsigned long long)counters_.original_nofix_sends,honest_acc,acc_rule,rail);
+            (unsigned long long)counters_.original_nofix_sends,honest_acc,acc_rule,rail,check);
         if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
     }
 };

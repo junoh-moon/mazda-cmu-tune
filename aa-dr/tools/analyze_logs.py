@@ -25,7 +25,13 @@ STORAGE_FILES = ('trace.storage.json', 'collector.storage.json')
 CLEAR_BYTES = (32, 36, 37, 38, 39, 40, 44, 45, 46, 47)
 # src/adapter/adapter.h Choice/Reason (exact enum order).
 CHOICES = {0: "ORIGINAL", 1: "SCRUBBED", 2: "DR_REPLACEMENT", 3: "BETA_REPLACEMENT",
-           4: "BETA_SPEED_OVERLAY", 6: "BETA_BEARING_OVERLAY"}
+           4: "BETA_SPEED_OVERLAY", 6: "BETA_BEARING_OVERLAY", 7: "BETA_STALE_SPEED", 8: "BETA_LOSS_SPEED"}
+# Stale speed check (validation/STALE_SPEED_2026-11-25.md): choice 7 on a FIX
+# send whose stock speed lies outside the send row's "sc" band by more than
+# the margin (adapter STALE_SPEED_MARGIN_*); choice 8 on the first LOCATION of
+# a loss ("loss_first"). Both change only bytes 32 and 36..39.
+STALE_SPEED_MARGIN_ABS_E3, STALE_SPEED_MARGIN_REL = 3000.0 / 3.6, 0.03
+SPEED_CHECK_OUTCOMES = {0: "none", 1: "in_band", 2: "stale", 3: "no_stock"}
 REASONS = ("PASS", "NO_CONTEXT", "NESTED_CALL", "EXTRA_LOCATION", "BAD_LENGTH",
            "DISABLED", "LOCK_BUSY", "NOT_UNKNOWN", "NOT_READY", "EPOCH_MISMATCH",
            "EXPIRED", "BAD_ENCODING", "BAD_PROVENANCE", "CONTEXT_UNAVAILABLE", "HELD",
@@ -96,7 +102,7 @@ G3_SEND_END_REASONS = ("trusted", "conflict", "cap", "fault", "rejected", "sessi
 # Adapter PositionClass numbers carried as the send/position "class" field.
 POSITION_CLASS_NO_FIX, POSITION_CLASS_FIX, POSITION_CLASS_LOST = 1, 2, 3
 BETA_KINDS = ("beta_state", "beta_summary", "beta_hold", "beta_session_storage", "beta_anchor",
-              "beta_cadence_fence")
+              "beta_cadence_fence", "beta_loss")
 # beta_anchor "h"[0] codes (navigation::beta_heading_source_code).
 BETA_HEADING_SOURCES = {1: "seed", 2: "blend", 3: "yaw", 4: "reverse", 5: "resync", 9: "legacy", 0: "none"}
 # beta_reverse_latch is a MODEL-domain row (also written in SHADOW mode 4).
@@ -1121,6 +1127,12 @@ class Auditor:
         self.beta_speed_engaged_seconds = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlays = 0
         self.g3_bearing_overlays = 0            # choice-6 LOCATION sends (G3 bearing send)
+        # Stale speed check: choice-7/8 sends, the "sc" outcomes of FIX sends,
+        # beta_loss rows by what the first mode-0 send carried.
+        self.stale_speed_sends = 0
+        self.loss_speed_sends = 0
+        self.speed_check_outcomes = Counter()
+        self.loss_rows = Counter()
         self.beta_speed_overlay_nonzero = 0
         self.beta_speed_overlay_mps = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlay_wheel = Counter()  # checked / unverified (no wheel row in the lease)
@@ -2852,8 +2864,10 @@ class Auditor:
             payloads.append(bytes.fromhex(value))
         original, outgoing = payloads
         self.checked += 1
-        # A choice-4/6 overlay is checked (and rejected outside NO_FIX/FIX) below.
-        if row["mode"] in (1, 2, 3) and choice not in (4, 6) and (original != outgoing or choice != 0):
+        # A choice-4/6/7 overlay is checked (and rejected outside NO_FIX/FIX) below.
+        if isinstance(row.get("sc"), list) and row["sc"] and integer(row["sc"][0]):
+            self.speed_check_outcomes[SPEED_CHECK_OUTCOMES.get(row["sc"][0], "unknown")] += 1
+        if row["mode"] in (1, 2, 3) and choice not in (4, 6, 7) and (original != outgoing or choice != 0):
             self.issue("native_mode_mutation", source, "Native mode1/2/3 must remain ORIGINAL and identical", True)
         if choice == 0 and original != outgoing:
             self.issue("original_payload_changed", source, "ORIGINAL payload differs", True)
@@ -2875,6 +2889,8 @@ class Auditor:
             self.beta_overlay(row, original, outgoing, source)
         elif choice == 6:
             self.beta_bearing(row, original, outgoing, source)
+        elif choice in (7, 8):
+            self.beta_speed_check(row, original, outgoing, source)
 
     def beta_boot(self, row, source):
         beta = row.get("beta")
@@ -2997,7 +3013,19 @@ class Auditor:
                     "withdrawals", "replaced_sends", "replaced_nonzero", "replaced_result_nonzero",
                     "original_mode0_sends", "transitions", "bridge", "accuracy_m", "position_class", "payload",
                     "speed_publications", "speed_overlay_sends", "speed_overlay_nonzero",
-                    "speed_overlay_result_nonzero", "original_nofix_sends") if k in row}
+                    "speed_overlay_result_nonzero", "original_nofix_sends", "speed_check", "check_skip") if k in row}
+        elif kind == "beta_loss":
+            # One row per loss: what its first mode-0 send carried ([choice,
+            # reason]: 8 the wheel speed, 0 stock), the stock and wheel speed,
+            # the last accepted anchor's age and the first replaced bearing.
+            first = row.get("first")
+            if not (isinstance(first, list) and len(first) == 2 and all(integer(v) for v in first) and
+                    all(row.get(k) is None or finite_number(row.get(k))
+                        for k in ("stock_kmh", "wheel_kmh", "anchor_age_s", "bearing"))):
+                self.issue("partial_record", source, "Invalid beta_loss row")
+                return
+            self.loss_rows["speed" if first[0] == 8 else "dr" if first[0] == 3 else
+                           "stock" if first[0] == 0 else "other"] += 1
         elif kind == "beta_hold":
             if not self.validate(row, source, ("count",), ("event",)):
                 return
@@ -3213,6 +3241,56 @@ class Auditor:
         if not BETA_BEARING_MIN_E6 < bearing_e6 <= BETA_BEARING_MAX_E6:
             self.issue("g3_bearing_out_of_range", source,
                        "bearing_e6=%d outside (%d, %d]" % (bearing_e6, BETA_BEARING_MIN_E6, BETA_BEARING_MAX_E6), True)
+
+    def beta_speed_check(self, row, original, outgoing, source):
+        """BETA_STALE_SPEED (choice 7): a FIX send (mode 1/2, class FIX) whose
+        stock speed lies outside the "sc" band by more than the margin;
+        BETA_LOSS_SPEED (choice 8): the first LOCATION of a loss (mode 0,
+        class LOST, "loss_first"). Both: reason PASS, only bytes 32 and
+        36..39 changed, hasSpeed 1, a plausible speed
+        (validation/STALE_SPEED_2026-11-25.md)."""
+        s = self.session
+        name = "BETA_STALE_SPEED" if row["choice"] == 7 else "BETA_LOSS_SPEED"
+        self.lag_violation(row, source, name)
+        if row["choice"] == 7:
+            self.stale_speed_sends += 1
+        else:
+            self.loss_speed_sends += 1
+        if s["boot"] is not None and s["boot"].get("mode") != 5:
+            self.issue("beta_without_beta_config", source, name + " requires boot configuration BETA=5", True)
+        if row["reason"] != 0:
+            self.issue("beta_nonpass_reason", source, name + " must have reason PASS", True)
+        if row["choice"] == 7 and (row["mode"] not in (1, 2) or row.get("class", POSITION_CLASS_FIX) != POSITION_CLASS_FIX):
+            self.issue("stale_speed_wrong_class", source,
+                       "BETA_STALE_SPEED requires a FIX send (mode %d class %r)" % (row["mode"], row.get("class")), True)
+        if row["choice"] == 8 and (row["mode"] != 0 or row.get("class", POSITION_CLASS_LOST) != POSITION_CLASS_LOST or
+                                   row.get("loss_first") is not True):
+            self.issue("loss_speed_wrong_send", source,
+                       "BETA_LOSS_SPEED requires the first mode-0 LOCATION of a loss", True)
+        changed = [i for i in range(48) if original[i] != outgoing[i]]
+        if any(i not in BETA_OVERLAY_BYTES for i in changed) or outgoing[32] != 1:
+            self.issue("speed_check_payload_mismatch", source,
+                       "Only hasSpeed (byte32, set to 1) and speed (36..39) may differ (changed %s)" % changed, True)
+            return
+        speed_e3 = int.from_bytes(outgoing[36:40], 'little', signed=True)
+        if not 0 <= speed_e3 <= BETA_MAX_SPEED_E3:
+            self.issue("beta_overlay_speed_out_of_range", source,
+                       "speed_e3=%d outside 0..%d" % (speed_e3, BETA_MAX_SPEED_E3), True)
+            return
+        if row["choice"] != 7:
+            return
+        sc = row.get("sc")
+        if not (isinstance(sc, list) and len(sc) == 5 and all(integer(v) for v in sc)):
+            self.issue("partial_record", source, "BETA_STALE_SPEED without its sc values")
+            return
+        outcome, stock, lo, hi, wheel = sc
+        stock_now = int.from_bytes(original[36:40], 'little', signed=True) if original[32] else -1
+        low = lo - (STALE_SPEED_MARGIN_ABS_E3 + STALE_SPEED_MARGIN_REL * lo)
+        high = hi + (STALE_SPEED_MARGIN_ABS_E3 + STALE_SPEED_MARGIN_REL * hi)
+        if (outcome != 2 or stock != stock_now or stock < 0 or not 0 <= lo <= hi or
+                low - 1 <= stock <= high + 1 or abs(speed_e3 - wheel) > 1):
+            self.issue("stale_speed_inconsistent", source,
+                       "BETA_STALE_SPEED sc %r does not show a stock speed outside the band" % (sc,), True)
 
     def check_overlay_speeds(self, beta):
         """Each overlay speed must equal (+-1 mm/s rounding) the speed of a
@@ -3847,6 +3925,10 @@ class Auditor:
                               speed_engaged_periods=self.beta_speed_engaged_periods,
                               speed_engaged_seconds=dict(self.beta_speed_engaged_seconds),
                               speed_overlay_sends=self.beta_speed_overlays,
+                              stale_speed_sends=self.stale_speed_sends,
+                              loss_speed_sends=self.loss_speed_sends,
+                              speed_check_outcomes=dict(self.speed_check_outcomes),
+                              loss_first_sends=dict(self.loss_rows),
                               speed_overlay_nonzero_results=self.beta_speed_overlay_nonzero,
                               speed_overlay_mps=dict(self.beta_speed_overlay_mps),
                               speed_overlay_wheel_checks=dict(self.beta_speed_overlay_wheel),
@@ -4843,6 +4925,9 @@ FIX1_FIELDS = ("t_ms", "mode", "lat_e7", "lon_e7", "speed_mm_s", "bearing_e6", "
 # v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md) appends the front and
 # rear wheel difference sums (0.01 km/h); older rows have 13 elements.
 FIX1_FIELDS_V107 = FIX1_FIELDS + ("front_diff", "rear_diff")
+# The stale speed check (validation/STALE_SPEED_2026-11-25.md) appends the
+# band and the wheel speed of the fix's check (km/h x 10, -1 none).
+FIX1_FIELDS_STALE = FIX1_FIELDS_V107 + ("band_lo_kmh_e1", "band_hi_kmh_e1", "wheel_now_kmh_e1")
 EXIT_V107_NUMBERS = ("wheel_brg", "gyro_brg", "wheel_dbrg", "gyro_dbrg")
 EXIT_NUMBERS = ("along_m", "cross_m", "sent_brg", "fix_brg", "dbrg", "sent_kmh", "fix_kmh", "sent_acc", "fix_acc",
                 "honest", "r2_kmh")
@@ -4859,10 +4944,13 @@ def drive_row_valid(row):
     kind = row.get("kind")
     if kind == "fix1":
         d = row.get("d")
-        if (not isinstance(d, list) or len(d) not in (len(FIX1_FIELDS), len(FIX1_FIELDS_V107)) or
+        if (not isinstance(d, list) or len(d) not in (len(FIX1_FIELDS), len(FIX1_FIELDS_V107),
+                                                      len(FIX1_FIELDS_STALE)) or
                 not all(integer(v) for v in d)):
             return False
-        f = dict(zip(FIX1_FIELDS_V107, d))
+        f = dict(zip(FIX1_FIELDS_STALE, d))
+        if len(d) == len(FIX1_FIELDS_STALE) and not all(-1 <= f[k] <= 9999 for k in FIX1_FIELDS_STALE[-3:]):
+            return False
         return (0 <= f["t_ms"] < 2**63 and f["mode"] in (1, 2, 3) and abs(f["lat_e7"]) <= 900000000 and
                 abs(f["lon_e7"]) <= 1800000000 and -1 <= f["bearing_e6"] < 360000000 and
                 f["speed_mm_s"] >= -1 and f["accuracy_mm"] >= -1 and -1 <= f["satellites"] <= 255 and

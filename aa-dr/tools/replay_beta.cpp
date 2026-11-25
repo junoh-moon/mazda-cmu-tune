@@ -578,6 +578,13 @@ struct Options {
     // --acc-cap off: the owner marker acc-cap-off (beta.12 numbers: no tunnel
     // reporting ceiling). Default on: the product profile.
     bool acc_cap_off;
+    // --stale-speed off (validation/STALE_SPEED_2026-11-25.md): no
+    // speed_check candidate (neither the FIX nor the first mode-0 speed is
+    // replaced: the behaviour before the stale speed check). --speed-out
+    // FILE: one JSON line per LOCATION send of the recorded run with the
+    // check's values (private output).
+    bool stale_speed;
+    std::string speed_out;
     // --low-gyro off: the owner marker low-gyro-off
     // (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md).
     bool low_gyro;
@@ -659,6 +666,12 @@ struct SendRecord {
     int32_t mode, choice, reason, result;
     bool synthetic, one_call;
     uint8_t original[48], outgoing[48];
+    // Stale speed check of this send (adapter Observation).
+    int32_t position_class, speed_check, band_lo_e3, band_hi_e3, wheel_e3;
+    bool loss_first;
+    // The pipeline's wheel speed at the send (speed_publication, mm/s, -1 none):
+    // the reference of --speed-out, whatever the check decided.
+    int32_t ref_e3;
     // The POSITION of this call and the pipeline's newest outage when it
     // came (real_outage_list).
     double lat, lon, heading, kmh;
@@ -678,6 +691,7 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
     put32(position + 32, uint32_t(f.altitude));
     putd(position + 40, f.heading); putd(position + 48, f.kmh);
     putd(position + 56, f.horizontal); putd(position + 64, f.vertical);
+    const N::SpeedPublication ref = nav.speed_publication(t);
     A::position_enter(&manager_object, position);
     if (f.has_send) {
         uint8_t original[48];
@@ -698,10 +712,15 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
         memcpy(r.outgoing, fake_sent_valid ? fake_sent : original, 48);
         r.choice = -1; r.reason = -1;
         r.lat = f.lat; r.lon = f.lon; r.heading = f.heading; r.kmh = f.kmh;
+        r.ref_e3 = ref.ok ? int32_t(lround(ref.speed_mps * 1000)) : -1;
         r.episode = nav.wheel_episode();
         for (size_t i = before; i < pending.size(); ++i)
             if (pending[i].kind == A::Observation::SEND) {
                 r.choice = int32_t(pending[i].choice); r.reason = int32_t(pending[i].reason);
+                r.position_class = int32_t(pending[i].position_class);
+                r.speed_check = pending[i].speed_check; r.band_lo_e3 = pending[i].band_lo_e3;
+                r.band_hi_e3 = pending[i].band_hi_e3; r.wheel_e3 = pending[i].wheel_e3;
+                r.loss_first = pending[i].loss_first;
             }
         sends.push_back(r);
         if (!opt.g3_send_out.empty()) g3_send_record(f, t, r);
@@ -977,6 +996,7 @@ bool start_product(uint64_t t) {
     // Replay-only: the controller/bridge use the tunnel profile with the
     // given stopped-accuracy constants (the pipeline does not read them).
     if ((opt.stopped_rule_set() || opt.acc_cap_off) && !controller.set_profile(bridge_profile())) return false;
+    if (!controller.set_stale_speed(opt.stale_speed)) return false;
     g_now = t;
     if (!beta->enable(journal, t, 0) || A::mode() != A::BETA) return false;
     if (opt.g3 == "on" || opt.g3 == "slow") {
@@ -1448,6 +1468,7 @@ void usage() {
         "                   [--acc-cap on|off]\n"
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
+        "                   [--stale-speed on|off] [--speed-out FILE]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1466,6 +1487,7 @@ int main(int argc, char** argv) {
     opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false; opt.motion_fence = false;
     opt.acc_cap_off = false;
     opt.low_gyro = true;
+    opt.stale_speed = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1563,6 +1585,12 @@ int main(int argc, char** argv) {
             if (v != "on" && v != "off") { usage(); return 2; }
             opt.low_gyro = v == "on";
         }
+        else if (a == "--stale-speed" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.stale_speed = v == "on";
+        }
+        else if (a == "--speed-out" && more) opt.speed_out = argv[++i];
         else if (a == "--map" && more) opt.map_file = argv[++i];
         else if (a == "--check") opt.check = true;
         else if (a == "--real-only") opt.real_only = true;
@@ -1958,6 +1986,31 @@ int main(int argc, char** argv) {
             fprintf(f, "\n");
         }
         if (fclose(f)) { perror(opt.payload_out.c_str()); return 2; }
+    }
+    if (!opt.speed_out.empty()) {
+        // t_ns, mode, class, choice, reason, sc (adapter SpeedCheck), stock and
+        // sent speed (mm/s, -1 without hasSpeed), band and wheel (mm/s),
+        // loss_first, the POSITION km/h, ref (the pipeline's wheel speed at
+        // the send, mm/s, -1 none) and "other": the byte offsets outside 32 and 36..39
+        // that differ between the original and the outgoing bytes.
+        FILE* f = fopen(opt.speed_out.c_str(), "w");
+        if (!f) { perror(opt.speed_out.c_str()); return 2; }
+        for (size_t i = 0; i < sends.size(); ++i) {
+            const SendRecord& r = sends[i];
+            const long long stock = r.original[32] ? (long long)int32_t(get32(r.original + 36)) : -1;
+            const long long sent = r.outgoing[32] ? (long long)int32_t(get32(r.outgoing + 36)) : -1;
+            std::string other;
+            for (unsigned k = 0; k < 48; ++k)
+                if (k != 32 && !(k >= 36 && k < 40) && r.original[k] != r.outgoing[k])
+                    other += (other.empty() ? "" : ",") + std::to_string(k);
+            fprintf(f, "{\"t_ns\":%llu,\"mode\":%d,\"class\":%d,\"choice\":%d,\"reason\":%d,\"sc\":%d,"
+                    "\"stock\":%lld,\"sent\":%lld,\"lo\":%d,\"hi\":%d,\"wheel\":%d,\"loss_first\":%s,"
+                    "\"kmh\":%.3f,\"ref\":%d,\"other\":[%s]}\n",
+                    (unsigned long long)r.t, r.mode, r.position_class, r.choice, r.reason, r.speed_check, stock, sent,
+                    r.band_lo_e3, r.band_hi_e3, r.wheel_e3, r.loss_first ? "true" : "false", r.kmh, r.ref_e3,
+                    other.c_str());
+        }
+        if (fclose(f)) { perror(opt.speed_out.c_str()); return 2; }
     }
     if (!opt.record_out.empty()) {
         FILE* f = fopen(opt.record_out.c_str(), "w");

@@ -297,14 +297,27 @@ bool format_observation(char* line,size_t capacity,const A::Observation& o) {
       hex[2*o.small_length]=0;
       snprintf(small,sizeof small,",\"payload_hex\":\"%s\"",hex);
     }
+    // Stale speed check (validation/STALE_SPEED_2026-11-25.md): a FIX
+    // LOCATION judged stale carries "sc":[outcome, stock mm/s (-1 none),
+    // band low, band high, wheel mm/s] (every fix's band is in its fix1 row);
+    // the first LOCATION of a loss carries "loss_first":true. Other rows are
+    // unchanged.
+    char check[96]="";
+    if(o.speed_check==A::SPEED_CHECK_STALE) {
+      const int32_t stock=o.has_payload && o.original[32]?int32_t(uint32_t(o.original[36])|(uint32_t(o.original[37])<<8)|
+          (uint32_t(o.original[38])<<16)|(uint32_t(o.original[39])<<24)):-1;
+      snprintf(check,sizeof check,",\"sc\":[%u,%d,%d,%d,%d]",unsigned(o.speed_check),int(stock),
+               int(o.band_lo_e3),int(o.band_hi_e3),int(o.wheel_e3));
+    }
+    if(o.loss_first)strcat(check,",\"loss_first\":true");
     n=snprintf(line,capacity,
       "{\"kind\":\"send\",\"call\":%u,\"generation\":%u,\"mono_ns\":%llu,\"mode\":%d,"
       "\"type\":%u,\"length\":%u,\"choice\":%u,\"reason\":%u,\"result\":%d,"
       "\"original_hex\":\"%s\",\"outgoing_hex\":\"%s\",\"request\":%s,\"send_session\":%s,\"lds_association\":%s,"
-      "\"class\":%u%s}",
+      "\"class\":%u%s%s}",
       o.call_sequence,o.prediction_generation,(unsigned long long)o.mono_ns,o.original_mode,
       o.type,o.length,unsigned(o.choice),unsigned(o.reason),o.result,a,b,request,session,association,
-      unsigned(o.position_class),small);
+      unsigned(o.position_class),small,check);
   }
   return n>0 && size_t(n)<capacity;
 }

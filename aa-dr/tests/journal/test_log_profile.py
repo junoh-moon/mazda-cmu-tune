@@ -106,7 +106,18 @@ class PersistentProfile(unittest.TestCase):
         full, quiet = evidence(self.full_rows), evidence(self.quiet_rows)
         self.assertTrue(any('"choice": 3' in r for r in full), 'the drive must engage BETA')
         self.assertTrue(any('"choice": 4' in r for r in full), 'the drive must overlay NO_FIX')
+        # Stale speed check (validation/STALE_SPEED_2026-11-25.md): every
+        # outage after a fix starts with the wheel speed on its first mode-0
+        # send (choice 8), and the first LOCATION of every loss is kept in the
+        # quiet profile, also when it left as stock.
+        self.assertTrue(any('"choice": 8' in r for r in full), 'the first mode-0 send must carry the wheel speed')
         self.assertEqual(full, quiet)
+        first = lambda rows: [json.dumps(r, sort_keys=True) for r in rows if r['kind'] == 'send' and r.get('loss_first')]
+        self.assertTrue(first(self.full_rows))
+        self.assertEqual(first(self.full_rows), first(self.quiet_rows))
+        loss = lambda rows: [r for r in rows if r['kind'] == 'beta_loss']
+        self.assertEqual(len(loss(self.full_rows)), self.full['outages'])
+        self.assertEqual(loss(self.full_rows), loss(self.quiet_rows))
 
     def test_raw_rows_are_replaced_by_digests_and_windows(self):
         kinds = collections.Counter(r['kind'] for r in self.quiet_rows)

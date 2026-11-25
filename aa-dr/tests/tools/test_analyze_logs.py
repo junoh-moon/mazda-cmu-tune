@@ -486,6 +486,24 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(report["status"], "inconclusive")
                 self.assertIn("collector_open_session", self.codes(report))
 
+    def test_collector_archive_row_before_the_row_that_rotated_is_not_a_regression(self):
+        # Car log 2026-11-24 (collector.0.jsonl lines 1-2): the row that rotated the file was stamped
+        # before the rotation, the archive note written ahead of it after the gzip (later time).
+        archive = dict(collector("collector_archive", observed=35), result="ok", in_bytes=9, out_bytes=5,
+                       archives=1, archive_bytes=5)
+        report = self.audit_collector(
+            [archive, collector("position_poll_error", observed=31), collector("collector_stop", observed=40)],
+            older=[collector("collector_boot", observed=20), collector("position_poll_error", observed=30)])
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        # A real regression stays detected: of a poll, and of the archive row itself.
+        for rows in ([archive, collector("position_poll_error", observed=29), collector("collector_stop", observed=40)],
+                     [dict(archive, observed_at_mono_ns=25), collector("position_poll_error", observed=31),
+                      collector("collector_stop", observed=40)]):
+            with self.subTest(rows=[r["observed_at_mono_ns"] for r in rows]):
+                report = self.audit_collector(
+                    rows, older=[collector("collector_boot", observed=20), collector("position_poll_error", observed=30)])
+                self.assertIn("collector_clock_regressed", self.codes(report))
+
     def test_collector_records_after_stop_are_incomplete(self):
         report = self.audit_collector([
             collector("collector_boot", observed=20),

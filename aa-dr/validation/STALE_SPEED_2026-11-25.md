@@ -110,6 +110,7 @@
 - `tests/tools/test_analyze_beta.py` `test_stale_and_loss_speed_sends`, `test_analyze_drive.py` `test_stale_speed_fix1`. 옛 분석기: FAIL. 새: 45/6 OK.
 - `tests/runtime/test_worker_beta.cpp`: 속도만 바뀐 mode-0 송신을 choice 8로 분류하고 행 수와 맞추며, `main`에서 1건 이상이어야 합니다. 옛 코드: `main` `Assertion loss_total>=1` 실패. 새 코드로 첫 실행도 같은 자리에서 실패했고, 원인은 시험의 바퀴 50 Hz에서 범위 고리 64개(1.28 s)가 2.25 s 창을 못 덮은 것이었습니다(차는 10 Hz). 고리를 256개로 늘렸습니다. 전체 시나리오 재실행은 아직 하지 않았습니다(작업 노트 참조).
 - `tests/journal/test_log_profile.py`: 합성 주행에서 choice 8이 있어야 하고, `loss_first` 행과 `beta_loss`가 두 프로파일에서 같아야 합니다. 옛 코드: FAIL("the first mode-0 send must carry the wheel speed"). 새 코드 첫 실행: 4개 실패(그중 하나는 persistent 예산: 2,007 B/s > 1,986 B/s). 원인으로 보고 `sc`를 낡은 송신에만, 요약 필드를 0이 아닐 때만 붙이도록 줄였습니다. 재실행: 18개 중 17개 통과(합성 주행 persistent 1,982.5 B/s, 한도 1,986.6), 남은 1개는 G3 송신 켬/끔 비교에서 요약의 `check_skip:g3_window`와 공표 수가 달라서였고, 둘 다 요약에서 뺐습니다.
+- 1.6.5 통합(2026-11-25)에서 이 가지 그대로 빨갛던 두 시험을 고쳤습니다. `test_log_profile` `test_off_and_on_differ_only_in_bearing`: G3 방위 창이 열린 동안에는 검사가 돌지 않으므로(2.2) 창 안 `fix1` 행의 끝 세 값이 G3 송신 켬에서 −1, 끔에서 범위였습니다; 시험은 창 안 그 세 값만 빼고 비교하고, 켬에서 모두 −1인지 확인합니다. `test_analyze_diag` `test_legacy_reports_byte_identical_to_5763025`: 분석기 보고의 `stale_speed_sends`, `loss_speed_sends`, `speed_check_outcomes`, `loss_first_sends`는 이제 하나라도 0이 아닐 때만 `beta`에 붙습니다(옛 기록의 보고는 바이트 그대로).
 - 재생: 4절. ARM: 고정 도구체인(GCC 4.9.1, `-Werror`) `make arm` 통과.
 
 

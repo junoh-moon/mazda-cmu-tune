@@ -3925,10 +3925,6 @@ class Auditor:
                               speed_engaged_periods=self.beta_speed_engaged_periods,
                               speed_engaged_seconds=dict(self.beta_speed_engaged_seconds),
                               speed_overlay_sends=self.beta_speed_overlays,
-                              stale_speed_sends=self.stale_speed_sends,
-                              loss_speed_sends=self.loss_speed_sends,
-                              speed_check_outcomes=dict(self.speed_check_outcomes),
-                              loss_first_sends=dict(self.loss_rows),
                               speed_overlay_nonzero_results=self.beta_speed_overlay_nonzero,
                               speed_overlay_mps=dict(self.beta_speed_overlay_mps),
                               speed_overlay_wheel_checks=dict(self.beta_speed_overlay_wheel),
@@ -3984,6 +3980,12 @@ class Auditor:
                     omitted_issue_details=max(0, sum(self.issue_counts.values()) - len(self.issues)))
         if self.diagnostic.seen:
             report["diagnostic"] = self.diagnostic.report()
+        # The stale speed check and the first mode-0 speed (choices 7, 8; STALE_SPEED_2026-11-25.md): only when a
+        # log has them, so reports of earlier logs stay byte-identical.
+        speed_check = dict(stale_speed_sends=self.stale_speed_sends, loss_speed_sends=self.loss_speed_sends,
+                           speed_check_outcomes=dict(self.speed_check_outcomes), loss_first_sends=dict(self.loss_rows))
+        if any(speed_check.values()):
+            report["beta"].update(speed_check)
         # Only with drive data rows: reports of earlier logs stay byte-identical.
         if self.drive_rows:
             report["drive_data"] = drive_report(self.drive_rows)

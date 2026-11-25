@@ -446,18 +446,39 @@ def fold_digest(row):
     row['send_location_or_changed'] = total
 
 
-def without_g3_send(lines, overlaid=None):
+def g3_windows(lines):
+    """The [start, end] mono_ns spans of the bearing windows (g3_send rows)."""
+    spans, start = [], None
+    for line in lines:
+        row = json.loads(line)
+        if row['kind'] == 'g3_send' and row.get('event') == 'start':
+            start = row['mono_ns']
+        elif row['kind'] == 'g3_send' and row.get('event') == 'end' and start is not None:
+            spans.append((start, row['mono_ns']))
+            start = None
+    return spans
+
+
+def without_g3_send(lines, overlaid=None, windows=(), suspended=None):
     """The journal with the bearing send removed: no g3_send rows; every
     overlaid SEND row turned back into the stock row it replaced (choice 0,
     NOT_UNKNOWN, outgoing = original) after checking that only hasBearing (1)
     and bearing changed; a FIX send inside the window that the overlay did not
     take (candidate not yet published) back to NOT_UNKNOWN; the digest send
-    counters folded. overlaid: collects (call, generation, bearing_e6)."""
+    counters folded. overlaid: collects (call, generation, bearing_e6).
+    windows: the bearing windows' spans; a fix1 row inside one loses its stale
+    speed check fields (band_lo, band_hi, wheel_now): the open window owns the
+    candidate slot, so the check does not run there (STALE_SPEED_2026-11-25.md
+    2.2); suspended collects those fields as the row had them."""
     out = []
     for line in lines:
         row = json.loads(line)
         if row['kind'] in G3_SEND_KINDS:
             continue
+        if row['kind'] == 'fix1' and any(a <= row['d'][0] * 1000000 <= b for a, b in windows):
+            if suspended is not None:
+                suspended.append(row['d'][-3:])
+            row['d'][-3:] = [None] * 3
         if row['kind'] == 'health':
             row.pop('mem', None)   # the harness's own memory (see run())
         if row['kind'] == 'boot':
@@ -506,9 +527,13 @@ class G3SendRows(unittest.TestCase):
     def test_off_and_on_differ_only_in_bearing(self):
         for profile in ('full', 'persistent'):
             on, off = self.runs[(profile, 'on')], self.runs[(profile, 'off')]
-            overlaid = []
+            overlaid, suspended = [], []
             on_lines, off_lines = g3_lines(on[2]), g3_lines(off[2])
-            self.assertEqual(without_g3_send(on_lines, overlaid), without_g3_send(off_lines), profile)
+            windows = g3_windows(on_lines)
+            self.assertEqual(without_g3_send(on_lines, overlaid, windows, suspended),
+                             without_g3_send(off_lines, windows=windows), profile)
+            # Inside the window the stale speed check did not run (its fields -1 on every fix1 row there).
+            self.assertTrue(all(f == [-1, -1, -1] for f in suspended), (profile, suspended))
             # Off: no window, no row, no overlaid send (the stock bytes, byte for byte).
             self.assertFalse([l for l in off_lines if '"kind":"g3_send' in l or '"choice":6,' in l], profile)
             self.assertGreaterEqual(len(overlaid), 5, profile)

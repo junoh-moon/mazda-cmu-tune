@@ -19,6 +19,8 @@ CMU 쪽(Meters 첫 프레임·Back, 프로파일러 poll 간격, FuelPulse 시�
 
 측정(`build/log_rate`, 이 변경 포함, 2026-11-25, `tests/journal/test_log_profile.py` 23건 통과): 기록 행(drive rows)을 뺀 조용한 프로파일 1시간 `drive` 1981.5 B/s, `stopgo` 2001.9 B/s, `long` 1808.9 B/s(시험 조건은 `drive`의 `bytes_per_s − drive < 1986.6`; 여유 5.1 B/s). 1시간 기록에 `mem`이 든 health 행 61개 × 약 20바이트 = 약 1.2 KB = 0.34 B/s. 기록 행 포함 `drive` 2071.7 B/s, 상한 2048 + 166.7 = 2214.7. `log_rate`의 health 행 `mem`은 하니스 프로세스 자신의 메모리라 같은 두 실행에서도 달라지므로, 이 시험의 바이트 비교는 그 필드를 빼고 비교합니다.
 
+속도 덮어쓰기 작업(`STALE_SPEED_2026-11-25.md`)과 합친 1.6.5 통합 가지(2026-11-25, 같은 시험 23건 통과): 기록 행을 뺀 조용한 프로파일 `drive` 1985.1 B/s(한도 1986.6, 여유 1.5 B/s), `stopgo` 2005.5 B/s(한도 2048), `long` 1812.7 B/s(한도 1986.6); 기록 행 포함 `drive` 2085.8 B/s(상한 2214.7). 두 작업 각각의 측정(1981.5, 1982.5)보다 커졌지만 한도 안이라 줄인 필드는 없습니다(`mem` 주기, `sc`·`speed_check` 조건은 그대로).
+
 ## 시험 결과
 
 - 가드 시간: `test_guard` 37, `test_guard_persistent` 45, `test_guard_bt` 10, `test_guard_waa` 52, `test_startup_diagnostics` 23 통과(f3b591c).

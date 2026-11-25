@@ -203,10 +203,12 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   phone, empties the FIFO then). The first drive (2026-11-24, v1.6.4, three media Starts) had the phone's units
   flowing from the play on and the activation 342..723 ms later (the first sound 405..785 ms after the first push,
   62..139 ms after the activation): about 16..34 units waited at the activation, now 4..22 of them are dropped (gate
-  W44). A Start whose activation comes before its units (gate W40) starts as without the cushion (the device starts
-  when the stock ring is full; host case CU). The 47-unit ceiling drops the oldest whole units
+  W44). With at most 12 units waiting at the first hand-off, priming sends at most one unit per feeder tick until
+  the device clock starts. With continuous real-time PCM, pacing preserves the roughly 150 ms collected before
+  the first hand-off. The stock ring takes about the same time to fill from that hand-off as with direct push.
+  A larger activation backlog primes immediately. The 47-unit ceiling drops the oldest whole units
   (`cu_drop`, also in `own_skip`). While the device plays, the next hand-off is crossfaded over 256 frames from
-  the start of the first unit dropped.
+  the tail of the last unit handed to the player.
 - Empty: the FIFO and the stock chain's estimate are zero. Feeding resumes when 12 units wait or 150 ms
   after the first new one, with a 256-frame fade-in. `cu_sil` counts silence that ended with sound, and
   `cu_sil_ms` measures it in device frames.
@@ -252,7 +254,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   cushion full after a 1.2 s gap covering gaps of 300 and 700 ms; W38 a 1.2 s gap in TIGHT (one silence of the gap
   minus TIGHT's reserve), W39 a 4 s gap (the newest second, drops counted exactly), W40 a start in real time against
   the direct push at a real-time Start, W41 a Stop (silent within 350 ms), W42 +/-1.5 % phone clock (no silence; drops and
-  repeats counted), W43 no device clock (the fallback),
+  repeats counted across clip boundaries), W43 no device clock (the fallback),
   W47 76 s of clean audio matched through the final streamed unit in TIGHT. The qemu numbers of the earlier rule (24 units or 300 ms,
   cap 47) no longer apply and are in git history only (3fc35c3..133fc11). The cushion cases stop the
   test device's and the driver's clocks while the whole qemu process is paused (`WAA_PAUSE_MS=25`, reported as
@@ -264,7 +266,9 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   pusher must be longer than that to be heard. A pause of the whole process is heard from about 95 ms on the dmix
   with the cushion and 105 ms with today's push (the dmix runs dry either way). The link-adaptive cases: a clean
   Start of 16..34 waiting units drops 5..23 of them and plays about 369 ms behind in both models; a start in real
-  time plays as today's push (313 ms); 300 s with every unit up to 150 ms late stays TIGHT without silence; a source
+  time gains about 150 ms of reserve with continuous initial PCM. When a single initial PCM unit is followed by
+  a 200 ms pause, the clock starts with the same 313 ms of reserve as the direct push in the 100 ms sink-latency
+  model. A 300 s run with every unit up to 150 ms late stays TIGHT without silence. A source
   at 0.9 x real time (no interval near 200 ms) runs the FIFO dry and enters WIDE through that underrun alone; WIDE
   shrinks back 120 s after its last gap, at most one unit per 2 s, and a gap while shrinking returns to WIDE.
 

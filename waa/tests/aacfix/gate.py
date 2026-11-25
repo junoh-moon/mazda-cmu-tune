@@ -1522,6 +1522,23 @@ def dropped_at_joints(segs, hs):
     return total
 
 
+def drift_joints(hs, clip_frames):
+    # Unwrap the reference at each clip reset. Advancing one audio frame advances both the capture
+    # and the reference, including frames changed by a fade or by AAC overlap at the reset. A trim
+    # advances only the reference by a unit, and a repeat advances only the capture by a unit.
+    drops = repeats = junctions = 0
+    for zero, other, jump in hs:
+        if jump < -clip_frames // 2:
+            junctions += 1
+            jump += clip_frames
+        units, partial = divmod(jump - zero - other, CU_FRAMES)
+        if partial:
+            return None
+        drops += max(0, units)
+        repeats += max(0, -units)
+    return drops, repeats, junctions
+
+
 def media_pauses(text):
     return [(int(end) - int(duration), int(end)) for duration, end in
             re.findall(r"^TEST device pause us=(\d+) end_us=(\d+)", text, re.M)]
@@ -1533,7 +1550,7 @@ def device_elapsed(start, end, pauses):
 
 
 def cushion_checks(need):
-    """Negative controls for W38/W39 and W47, independent of qemu timing."""
+    """Capture and timing controls independent of qemu scheduling."""
     tight = {k: "0" for k in ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")}
     clip = 376 * 1024
     seam = 950
@@ -1554,6 +1571,12 @@ def cushion_checks(need):
          "CT W39 counts nine missing units across an EMPTY fade with a zero sample")
     need(dropped_at_joints(resumed, [(4801, 255, 9 * CU_FRAMES + CU_XF + 10)]) == -1,
          "CT W39 rejects an unexplained partial-unit skip")
+    reset = seam - clip
+    joints = [(0, seam, reset), (0, seam + CU_FRAMES, reset), (2, seam + CU_FRAMES - 2, reset),
+              (0, seam, reset + CU_FRAMES), (0, CU_XF, CU_XF - CU_FRAMES)]
+    counts = drift_joints(joints, clip)
+    need(counts == (1, 3, 4), f"CT W42 counts drops and repeats across clip resets: {counts} (want (1, 3, 4))")
+    need(drift_joints([(0, seam, reset + 1)], clip) is None, "CT W42 rejects an unexplained partial-unit splice")
     pauses = [(100, 250), (400, 500), (700, 1000)]
     elapsed = device_elapsed(200, 600, pauses)
     need(elapsed == 250, f"CT W38/W39 overlapping pause credit: {elapsed} us of device time (want 250)")
@@ -1784,17 +1807,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                  f"at most the units the upstream bound dropped, own_drop), the delay of {len(late)} later units {min(late or [0]):.0f}..{max(late or [0]):.0f} ms (at "
                  f"most cap + D0 = {(CU_CAP + CU_D0) * 21.33:.0f} ms and 100 ms): {view}")
     if not only or "W40" in only:
-        # (4) the same stream with today's direct push (the build without the cushion: every Start falls back, cu_fb=2)
-        # and with the cushion: a start in real time (the activation before the first unit), then gaps of 300 and 700
-        # ms with the backlog after each. Both lose nothing and reorder nothing, and the cushion is never worse than
-        # the direct push (within 30 ms: a feeder tick and a device write). Its start in TIGHT (8 units or 150 ms after
-        # the activation is seen) hands the first units while few wait and CU_PRIME hands every later one until the
-        # device starts, so the device starts when the stock ring is full, as without the cushion (host_cush): the
-        # reserve at the 300 ms gap is the direct push's or TIGHT's 12 units + the stock chain if that is less, and the
-        # 300 ms gap makes it WIDE. Measured before the link-adaptive rule (40eb303, MacBook, 21 runs): without the
-        # cushion 58..88 ms at the 300 ms gap and 373..443 at the 700 ms one, with it 0 and 0..291; that difference came
-        # from the qemu decoder's cold start delaying the start rule, not from the cushion. The first drive's Starts
-        # were all of W37's kind (README "Start"; W44); cu_lvl on the rows shows whether this kind happens on the car.
+        # (4) The phone streams in real time from activation. Start pacing keeps the initial
+        # reserve through stock-ring priming. It covers the full 300 ms gap and shortens the
+        # 700 ms gap. The catch-up arrivals must still play in order, without a drop or repeat.
         ops = [("u", nz[:100]), ("gap", 300), ("burst", 14), ("u", nz[100:240]), ("gap", 700), ("burst", 33),
                ("u", nz[240:])]
         res = {}
@@ -1804,6 +1819,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
             clean = (segs and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
                      and dropped_at_joints(segs, hs) == 0
+                     and all(z <= 2 or any(abs(e - u) <= 2 for u in (100, 240)) for (z, _, _), e in zip(hs, ends))
                      and (use != direct or all(k == 0 and o == 0 for _, o, k in hs)))
             res[name] = (hole(100), hole(240), clean, st, view)
             if rep is not None:
@@ -1826,7 +1842,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                 res[name] += (nums,)
         (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = \
             res["W40_no_cushion"][:5], res["W40_cushion"][:5]
-        ok40 = h700a >= 250 and h300b <= h300a + 30 and h700b <= h700a + 30 and cleana and cleanb \
+        ok40 = h700a >= 250 and h300b == 0 and h700b < h700a and cleana and cleanb \
             and num(sta, "cu_fb") == 2 and num(stb, "cu_fb") == 0
         if rep is not None and not ok40:  # the start (where the reserve is set) and the 700 ms gap, both builds
             for name in ("W40_no_cushion", "W40_cushion"):
@@ -1838,9 +1854,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                     print(f"CU W40 rep={rep} {name} gap700 " + cu_timeline(sn, t[239] - 50, t[240] + 300), flush=True)
         need(ok40,
              f"W40 a start in real time, gaps of 300 and 700 ms: without the cushion (today's push) the 300 ms gap is "
-             f"{h300a:.1f} ms of silence and the 700 ms one {h700a:.1f}; with it {h300b:.1f} and {h700b:.1f} (never "
-             f"30 ms worse; better by {h700a - h700b:.1f} at 700 ms); nothing "
-             f"lost or reordered in either: without: {viewa}; with: {viewb}")
+             f"{h300a:.1f} ms of silence and the 700 ms one {h700a:.1f}; with it {h300b:.1f} and {h700b:.1f} "
+             f"(target 0 ms at 300 ms and an improvement at 700 ms); ordered and complete captures: "
+             f"without: {viewa}; with: {viewb}")
     if not only or "W41" in only:
         # (5) Stop in mid-stream with the cushion full of the old Start: the device is silent within 350 ms of the Stop,
         # and nothing of the old Start comes after the new one's sound
@@ -1867,12 +1883,11 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         st, text, cap, segs, hs, dev, view = run("W42_cushion_drift", [
             ("u", long[:42]), ("activate",), ("period", 21013), ("u", long[42:746]), ("period", 21653),
             ("u", long[746:])], extra=("noactive",))
-        junction = [h for h in hs if h[2] < -100000]           # the clip starts again (12 repeats of 8 s)
-        drop = sum((k - o) // U for _, o, k in hs if k - o > 0)  # junctions skip backwards
-        reps = sum(1 for _, o, k in hs if k - o == -U)
+        drift = drift_joints(hs, len(nz) * U)
+        drop, reps, junctions = drift if drift is not None else (-1, -1, -1)
         ok42 = num(st, "cu_sil") == 0 and num(st, "cu_lvl") >= CU_START and num(st, "cu_max") <= CU_CAP and num(st, "cu_min") >= 0 \
             and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 60 and num(st, "cu_fb") == 0 \
-            and abs(drop - num(st, "cu_drop")) <= 2 and abs(reps - num(st, "cu_rep")) <= 1
+            and drop == num(st, "cu_drop") and reps == num(st, "cu_rep") and junctions == (len(long) - 1) // len(nz)
         if rep is not None:
             sn = snaps["W42_cushion_drift"]
             zh = [(round(frame_time(sn["dev"], q0 + n0) / 1000 - sn["t0"], 1), round(z / 48, 1))
@@ -1889,7 +1904,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         need(ok42,
              f"W42 phone clock +1.5 % for 15 s then -1.5 % for 80 s: no silence, the level within 0..cap, "
              f"drops {num(st, 'cu_drop')} (in the stream {drop}) and repeats {num(st, 'cu_rep')} (in the stream {reps}) "
-             f"counted, {len(junction)} clip junctions: {view}")
+             f"counted, {junctions} clip junctions: {view}")
     if not only or "W43" in only:
         # (7) a media device the adapter cannot see (no clock): after 1 s of feeding without a frame taken, the Start
         # falls back to the direct push: the sound plays (after that second), complete and in order, and the state says

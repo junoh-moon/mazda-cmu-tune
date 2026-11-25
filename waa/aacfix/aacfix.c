@@ -823,14 +823,15 @@ static void cu_level_locked(void)
     if (CU.st.min < 0 || (long long)CU.n < CU.st.min) CU.st.min = CU.n;
 }
 /* g_cu_mx held: drop the oldest units down to `keep`. While the device plays what was handed, the next unit handed is
- * crossfaded from the start of the first one dropped (the sound the last one led into) */
+ * crossfaded from the tail of the last hand-off */
 static void cu_trim_locked(unsigned keep, unsigned *count)
 {
     while (CU.n > keep) {
         unsigned h = CU.head;
         if (CU.state == CU_RUN && CU.last_len && !CU.xf) {
+            unsigned n = CU.last_len < sizeof CU.xf_buf ? CU.last_len : sizeof CU.xf_buf;
             memset(CU.xf_buf, 0, sizeof CU.xf_buf);
-            memcpy(CU.xf_buf, CU.q[h], CU.len[h] < sizeof CU.xf_buf ? CU.len[h] : sizeof CU.xf_buf);
+            memcpy(CU.xf_buf, CU.last + CU.last_len - n, n);
             CU.xf = 1;
         }
         CU.head = (h + 1) % CU_CAP;
@@ -991,6 +992,9 @@ static void cu_tick(uint8_t *buf)
             dev = __sync_fetch_and_add(&g_dev_frames, 0);
             if (dev != CU.dev_last) cu_account_locked(dev, mono_ms());
         }
+        /* For a Start without an activation backlog, prime at the media rate so the stock ring
+         * cannot absorb the whole Start wait at once. A late activation already has reserve. */
+        if (CU.state == CU_RUN && CU.dev_last == CU.dev0 && CU.st.lvl <= CU_TIGHT) break;
     }
     pthread_mutex_unlock(&g_cu_mx);
     long long c1 = waa_thread_cpu_us();

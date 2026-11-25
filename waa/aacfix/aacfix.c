@@ -792,7 +792,7 @@ static void cu_snapshot(struct cu_stat *st, unsigned *drops)
     long long now = mono_ms();
     pthread_mutex_lock(&g_cu_mx);
     *st = CU.st;
-    if (st->mode) st->wide_ms += now - CU.wide_at; /* the open stretch */
+    if (st->mode && CU.wide_at) st->wide_ms += now - CU.wide_at; /* the open stretch (closed at a Stop) */
     *drops = CU.drops;
     pthread_mutex_unlock(&g_cu_mx);
 }
@@ -1043,6 +1043,7 @@ static void cu_flush(int state)
     CU.head = CU.n = 0;
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.feed_ms = CU.last_in = CU.rep_ms = 0;
+    if (CU.st.mode && CU.wide_at) CU.st.wide_ms += mono_ms() - CU.wide_at; /* a Stop closes the stretch in WIDE */
     CU.clean_ms = CU.wide_at = CU.shrink_ms = 0;
     CU.state = state;
     if (state == CU_COLLECT) {

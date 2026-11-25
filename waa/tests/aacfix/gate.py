@@ -815,8 +815,8 @@ def main():
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--trace", action="store_true")
     args = ap.parse_args()
-    if args.only and not set(args.only) <= {f"W{i}" for i in range(37, 47)}:
-        ap.error(f"--only selects among the cushion cases W37..W46: {args.only}")
+    if args.only and not set(args.only) <= {f"W{i}" for i in range(37, 48)}:
+        ap.error(f"--only selects among the cushion cases W37..W47: {args.only}")
     args.stock = Path(args.stock).resolve()
     with tempfile.TemporaryDirectory(prefix="waa-aacfix-") as name:
         work = Path(name)
@@ -1854,6 +1854,17 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
              and num(st, "cu_sil") == 1 and drops_exact(st, hs) and len(late) >= 60 and min(late) >= 520,
              f"W45 TIGHT to WIDE at a 600 ms gap: one silence, then the backlog kept: later units "
              f"{min(late or [0]):.0f}..{max(late or [0]):.0f} ms late (at least 520), cu_wide=1 cu_mode=1: {view}")
+    if not only or "W47" in only:
+        # (11) a long clean stream started in real time (the activation 100 ms after the play, before the first unit),
+        # as W36's 76 s healthy track but on the noise fixture: TIGHT throughout, no unit dropped, no silence
+        # (da09494's W36: own_skip 60, cu_drop 60 with the level at most 24)
+        long = (nz * 10)[:3600]
+        st, text, cap, segs, hs, dev, view = run("W47_long_clean", [("u", long)])
+        jumps = [h for h in hs if h[2] > -100000]  # not the clip's junctions
+        need(num(st, "cu_drop") == 0 and num(st, "cu_sdrop") == 0 and num(st, "cu_sil") == 0
+             and all(z < 48 * 20 and k == 0 for z, _, k in jumps) and num(st, "cu_fb") == 0,
+             f"W47 76 s clean in real time: no unit dropped, no silence: cu_drop={st.get('cu_drop')} "
+             f"cu_sdrop={st.get('cu_sdrop')} cu_mode={st.get('cu_mode')}: {view}")
     if not only or "W46" in only:
         # (10) WIDE back to TIGHT, with the build that shortens CU_CLEAN_MS to 8 s and CU_SHRINK_MS to 0.4 s
         # (CLEAN_MS=8000 SHRINK_MS=400; the real 120 s and 2 s are host_cush (4)): after a 900 ms gap (WIDE, the

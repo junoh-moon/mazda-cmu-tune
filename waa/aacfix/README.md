@@ -191,11 +191,12 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   entry). The numbers are the lead's from the first drive (758 arrival gaps of 200 ms or more in an hour, clustered at
   places; clean stretches of minutes between them; jitter of up to 150 ms is ordinary and stays TIGHT: host case CU,
   300 s with every unit up to 150 ms late: no WIDE, no silence); the rows below carry what is needed to revisit them.
-  What the owner can notice: the first few hundred ms of a Start's sound are not played (the units that waited for
-  the activation, above TIGHT's 12: dropped and faded in, `cu_sdrop`); sound about 0.35 s behind the picture on a
-  clean link (before: 0.4..0.8 s, the units that waited for the activation); around gaps one silence and then up to
-  about 1 s behind for at least 2 minutes; the first gap longer than TIGHT's reserve is heard (host case CU: a 500 ms
-  gap after TIGHT, 138..183 ms), the next ones within the reserve are not.
+  What the owner will notice (in two lines): the first few hundred ms of a song or a video's sound at a Start are not
+  heard; on a clean link the sound is about 0.35..0.4 s behind the picture, after a stretch with gaps up to about 1 s
+  behind for about two minutes, with one very short skip every 2 s while it comes back.
+  In detail: the units that waited for the activation above TIGHT's 12 are dropped and faded in (`cu_sdrop`; before:
+  played, 0.4..0.8 s late); the first gap longer than TIGHT's reserve is heard once (host case CU: a 500 ms gap after
+  TIGHT, 138..183 ms of silence), the later ones within the rebuilt reserve are not.
 - Start: the units of a Start collect (before the activation the newest 47 are kept). Feeding begins when the rescue
   player's activation byte is set and 8 units wait, or 150 ms after the activation was seen (`cu_pre`: the
   activation to the first hand-off; `cu_lvl`: the FIFO's level at it, 8 or more when the count began the feeding,
@@ -251,25 +252,23 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   reference decode of the same units): W44 a TIGHT Start (34 units waiting: the oldest dropped, faded in, then every
   unit in order, at most 12 + 6 + 1 units late), W45 TIGHT to WIDE at a 600 ms gap (the backlog kept), W46 back to
   TIGHT with a build that shortens 120 s and 2 s to 8 s and 0.4 s (and a gap while shrinking), W37 WIDE with the
-  cushion full after a 1.2 s gap covering gaps of 300 and 700 ms. Measured before the link-adaptive rule (the cushion
-  starting at 24 units or 300 ms, cap 47): a full cushion covers gaps of 300 and 700 ms without a silent
-  frame (W37; so does today's push, which keeps the phone's backlog in the stock chain too); a 1.2 s gap with 957 ms
-  queued gives 285 ms of silence (W38); after a 4 s gap the delay settles at 1107..1118 ms (cap + D0 = 1131 ms, W39); on
-  a start in real time the cushion is never worse than today's push and, under qemu, better by 92..393 ms at the
-  700 ms gap (W40: the qemu decoder's cold start delays the start rule's 300 ms; on the car's own_first_ms of 54..85
-  ms the gain is about nil, see the host case); a Stop is silent within 350 ms (W41); +/-1.5 % phone clock with 42
-  units before the activation: drops and repeats counted, no silence in 95 s (W42). The cushion cases stop the
+  cushion full after a 1.2 s gap covering gaps of 300 and 700 ms; W38 a 1.2 s gap in TIGHT (one silence of the gap
+  minus TIGHT's reserve), W39 a 4 s gap (the newest second, drops counted exactly), W40 a start in real time against
+  today's push (never worse), W41 a Stop (silent within 350 ms), W42 +/-1.5 % phone clock (no silence; drops and
+  repeats counted), W43 no device clock (the fallback). The qemu numbers of the earlier rule (24 units or 300 ms,
+  cap 47) no longer apply and are in git history only (3fc35c3..133fc11). The cushion cases stop the
   test device's and the driver's clocks while the whole qemu process is paused (`WAA_PAUSE_MS=25`, reported as
-  `TEST device|pusher pause`): such pauses of 47..152 ms caused every W42 silence measured (the test device caught up
+  `TEST device pause`; the driver moves by the device's stopped time): such pauses of 47..152 ms caused every W42 silence measured (the test device caught up
   at once and took the stock chain's 5..6 units), and a real device does not catch up. Host case CU (`host_cush.c`):
   the state machine itself on a simulated clock, in front of a model of the stock chain and of the gate's device (no
   ring) or the car's dmix (128 ms / 32 ms). W42's drift is silent on both; the lowest reserve late in the slow part is
   143 ms (chain + FIFO; 79 ms in the chain) on the gate's device and 309 ms (235) on the dmix, so a stall of the
   pusher must be longer than that to be heard. A pause of the whole process is heard from about 95 ms on the dmix
-  with the cushion and 105 ms with today's push (the dmix runs dry either way). On W40's start (200 ms after the first
-  unit, then real time) the cushion holds the same reserve as the direct push at the same sink start latency: the
-  start rule hands the first units when only 300 ms of arrivals wait and CU_PRIME hands the rest until the device
-  starts.
+  with the cushion and 105 ms with today's push (the dmix runs dry either way). The link-adaptive cases: a clean
+  Start of 16..34 waiting units drops 5..23 of them and plays 348 ms (gate) / 370 ms (car) behind; a start in real
+  time plays as today's push (313 ms); 300 s with every unit up to 150 ms late stays TIGHT without silence; a source
+  at 0.9 x real time (no interval near 200 ms) runs the FIFO dry and enters WIDE through that underrun alone; WIDE
+  shrinks back 120 s after its last gap, at most one unit per 2 s, and a gap while shrinking returns to WIDE.
 
 Verdict (`verdict=aac-dead`, `verdict_why=` `own-error|own-noout|own-stall|own-build|not-routed`, `verdict_ms=`
 CLOCK_MONOTONIC, `win_units`/`win_out`: units offered and PCM bytes of the failing pipeline, or units of sound and

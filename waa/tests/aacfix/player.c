@@ -233,6 +233,9 @@ int main(int argc, char **argv)
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);
+    if (getenv("WAA_PAUSE_MS")) /* what the schedule followed of the device's stopped time (alsa_pace.c) */
+        printf("TEST pusher followed us=%lld of %lld (%s)\n", paused_seen, paused_ns ? paused_ns() / 1000 : -1LL,
+               paused_ns ? "found" : "waa_pace_paused_ns not found");
     int deinit_race = 0;
     for (int i = 5; i < argc; i++) deinit_race |= !strcmp(argv[i], "deinitrace");
     pthread_t pt;

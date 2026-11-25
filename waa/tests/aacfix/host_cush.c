@@ -147,7 +147,7 @@ static int g_units;
 static void schedule(const op_t *ops, int nops, int act_first, long long stall_at, long long stall_ns)
 {
     long long now = 0, due = 0, period = 21333000;
-    long long pause = 0, burst = 0, jitter = 0;
+    long long pause = 0, burst = 0, jitter = 0, hiccup = 0;
     unsigned rnd = 12345;
     int n = 0, act_pending = 0;
     memset(g_act_at, 0, sizeof g_act_at);
@@ -157,12 +157,15 @@ static void schedule(const op_t *ops, int nops, int act_first, long long stall_a
         if (ops[k].kind == 'p') { period = ops[k].v * 1000; continue; }
         if (ops[k].kind == 'a') { act_pending = 1; continue; }
         if (ops[k].kind == 'j') { jitter = ops[k].v * 1000000; continue; }
+        if (ops[k].kind == 'h') { hiccup = ops[k].v * 1000000; continue; } /* every 141st unit that late, then caught up */
         long long count = ops[k].v, gap = k + 1 < nops && ops[k + 1].kind == 'g' ? ops[k + 1].v : 0;
         for (long long j = 0; j < count; j++) {
             /* the gap marker stands before the LAST unit of the run before it (gate.py script) */
             int last = j == count - 1 && gap;
             if (n == stall_at) now += stall_ns; /* the pusher late by stall_ns (it catches up: due + period) */
             g_arr_ns[n] = now;
+            if (hiccup && n % 141 == 0) g_arr_ns[n] = now + hiccup; /* the units behind it wait for it */
+            if (n && g_arr_ns[n] < g_arr_ns[n - 1]) g_arr_ns[n] = g_arr_ns[n - 1];
             if (jitter) { /* a deterministic draw (an LCG), in order */
                 rnd = rnd * 1103515245u + 12345u;
                 g_arr_ns[n] = now + (long long)((rnd >> 8) % 1000) * jitter / 1000;
@@ -420,14 +423,48 @@ static void adaptive(const char *const dev[2], char *line, size_t size)
                      "cu_drop %u, mode %d", dev[k], r.sil_n, r.cu_rep, r.cu_drop, r.mode);
             check(r.sil_n == 1, line);
         }
+        /* (8) a WIDE entry through an underrun alone: the source slows to 0.9 x real time (23.7 ms between units, no
+         * gap near 200 ms): the repeat rule (one unit a second) cannot hold it, the FIFO and the stock chain run dry,
+         * the device plays silence: WIDE (cu_wide 1) without any arrival gap of CU_GAP_MS */
+        {
+            op_t ops[] = {{'u', 34}, {'a', 0}, {'u', 300}, {'p', 23703}, {'u', 400}, {'p', 21333}, {'u', 300}};
+            model_t m = {k, 100000000, 0, 0, 0, 0};
+            result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
+            long long gmax = 0;
+            for (int u = 1; u < g_units; u++)
+                if (u > 40 && g_arr_ns[u] - g_arr_ns[u - 1] > gmax) gmax = g_arr_ns[u] - g_arr_ns[u - 1];
+            char at[160] = "";
+            for (int i = 0; i < r.sil_n && i < 8; i++)
+                snprintf(at + strlen(at), sizeof at - strlen(at), " %lld ms at %.1f s", D.sil_len[i] / 48,
+                         (D.sil_ns[i] - 1000LL * 1000000000LL) / 1e9);
+            snprintf(line, size, "(8) %s, the source at 0.9 x real time for 9.5 s (the longest interval %lld ms): WIDE "
+                     "entries %u, mode %d, silences %lld:%s, cu_rep %u", dev[k], gmax / 1000000, r.wide, r.mode,
+                     r.sil_n, at, r.cu_rep);
+            check(gmax < CU_GAP_MS * 1000000LL && r.wide == 1 && r.mode == 1 && r.sil_n >= 1, line);
+        }
+        /* the time in WIDE after the Stop (cu_flush, as at the end of every run): the stretch closed there, not the
+         * monotonic clock since 0 (gate W36 on da09494: cu_wide_ms=1539016102 after its Stop) */
+        {
+            op_t ops[] = {{'u', 34}, {'a', 0}, {'u', 100}, {'g', 900}, {'b', 42}, {'u', 300}};
+            model_t m = {k, 100000000, 0, 0, 0, 0};
+            run(m, ops, N(ops), 0, -1, -1, -1, 0);
+            struct cu_stat st;
+            unsigned drops;
+            pthread_mutex_lock(&g_mx);
+            cu_snapshot(&st, &drops);
+            pthread_mutex_unlock(&g_mx);
+            snprintf(line, size, "%s, after the Stop of a Start that went WIDE at about 3.8 s and stopped at about 12.3 s: mode %d, "
+                     "time in WIDE %lld ms", dev[k], st.mode, st.wide_ms);
+            check(st.wide_ms >= 8000 && st.wide_ms <= 9000, line);
+        }
         /* (7) ordinary jitter (each unit up to 150 ms late) for 300 s: stays TIGHT, no silence */
         {
             op_t ops[] = {{'u', 34}, {'a', 0}, {'j', 150}, {'u', 14000}};
             model_t m = {k, 100000000, 0, 0, 0, 0};
             result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
             snprintf(line, size, "(7) %s, 300 s with every unit up to 150 ms late: WIDE entries %u, silences %lld, the "
-                     "delay mean %lld max %lld ms", dev[k], r.wide, r.sil_n, delay_ms(200, 14000, 1),
-                     delay_ms(200, 14000, 0));
+                     "delay mean %lld max %lld ms, cu_drop %u cu_rep %u", dev[k], r.wide, r.sil_n, delay_ms(200, 14000, 1),
+                     delay_ms(200, 14000, 0), r.cu_drop, r.cu_rep);
             check(r.wide == 0 && r.sil_n == 0, line);
         }
     }
@@ -506,6 +543,15 @@ int main(int argc, char **argv)
                   && c.cu_lvl < CU_START && c.reserve_ms[0] >= lo[0] && c.reserve_ms[1] >= lo[1], line);
         }
     adaptive(dev, line, sizeof line);
+    if (explore)
+        for (int k = 0; k < 2; k++)
+            for (long long h = 50; h <= 190; h += 20) {
+                op_t ops[] = {{'u', 34}, {'a', 0}, {'h', h}, {'u', 14000}};
+                model_t m = {k, 100000000, 0, 0, 0, 0};
+                result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
+                printf("explore hiccup %s: every 3 s the units %lld ms late, then their backlog at once (300 s): cu_drop %u, "
+                       "WIDE %u, silences %lld, delay mean %lld\n", dev[k], h, r.cu_drop, r.wide, r.sil_n, delay_ms(200, 14000, 1));
+            }
     if (explore) {
         /* W42 with one stall of the pusher in the slow part: the shortest stall that is heard, per device */
         for (int k = 0; k < 2; k++)

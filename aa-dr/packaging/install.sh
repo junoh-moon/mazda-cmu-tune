@@ -1,6 +1,22 @@
 #!/bin/sh
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/common.sh"
+# The install record (survey 2026-11-25: an INSTALL boot restarts before any
+# boot record): logs/install.log gets, per INSTALL, the uptime at its start
+# and end and what it applied, at most 4 KiB (oldest lines go). Best effort.
+install_uptime() { awk 'NR==1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ {u=$1} END {print (u==""?"unknown":u)}' "$ROOT/proc/uptime" 2>/dev/null || echo unknown; }
+INSTALL_T0=$(install_uptime)
+install_record() {
+    rec=$BASE/logs/install.log
+    [ -d "$BASE/logs" ] && [ ! -L "$BASE/logs" ] && [ ! -L "$rec" ] || return 0
+    if [ -e "$rec" ] && { [ ! -f "$rec" ] || ! rec_bytes=$(wc -c < "$rec"); }; then return 0; fi
+    if [ -f "$rec" ] && [ "$rec_bytes" -gt 3584 ]; then
+        tail -c 3072 "$rec" | awk 'NR>1' > "$rec.new.$$" && mv -f "$rec.new.$$" "$rec" || { rm -f "$rec.new.$$"; return 0; }
+    fi
+    printf '%s %s\n' "$1" "$2" >> "$rec" 2>/dev/null || :
+}
+install_boot=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null | cut -c1-8)
+[ -n "$install_boot" ] || install_boot=unknown
 # Any menu 1 first takes the menu serialization (the kernel mount lock, as
 # every installer, export and the wireless trial wrapper) and, with a guard
 # older than the standing setting, withdraws a pending one-boot wireless
@@ -177,8 +193,18 @@ require_trial_space "$payload_bytes"
 # next boot is the update's normal probation boot.
 if [ "$waa_ab" = 0 ]; then
     waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: nothing changed. Try again.'
+    [ -n "$ROOT" ] || sleep 1   # the stock log's session-end lines
 fi
+# The stock side's source and resume lines at this stop (read only; to the
+# INSTALL output, which the touch screen keeps on the stick).
+stock_resume_rows 2>/dev/null || :
 prepare_collector_storage
+install_previous=none
+if [ -f "$BASE/installed.txt" ] && [ ! -L "$BASE/installed.txt" ]; then
+    install_previous=$(awk -F= '$1=="version" && $2 ~ /^[0-9a-z.-]+$/ {v=$2} END {print (v==""?"none":v)}' "$BASE/installed.txt" 2>/dev/null) ||
+        install_previous=unknown
+fi
+install_record "$INSTALL_T0" "install_start boot=$install_boot bundle=${VERSION:-none} mode=$MODE policy=$POLICY previous=$install_previous"
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
 # The strikes of the previous build do not survive INSTALL (SPEC2 "Installer rules"): clear both
 # the durable counter and the per-boot tmpfs flag before the new daemon can read them.
@@ -287,7 +313,9 @@ fi
 # then rewrites the token as in any boot).
 # A directory of that name is never read as a token (no carry either) and is
 # left for menu 6. The worker-boot file stays (menu 4 removes it).
+G3_TOKEN=removed
 if [ "$MODE" = BETA ] && g3_chain_standing; then
+    G3_TOKEN=kept
     echo 'Kept the garage heading chain (the car has not moved since the stored heading).'
 else
     remove_entry "$BASE/logs/g3-last-start" || fail 'Cannot clear the garage heading chain token'
@@ -563,6 +591,10 @@ if [ "$POLICY" = persistent ]; then
     echo "Installed $MODE persistent: the guard starts it on every CMU boot. Persistent service configs retain existing touch only. No processes restarted."
     echo 'Automatic fallback: after 2 CMU resets since the last confirmed boot, the guard starts stock only and keeps the logs. Menu 1 re-enables, menu 4 removes.'
 fi
+if [ "$WAA" = 1 ]; then install_waa="yes:$WAA_CHECK"; else install_waa="no:$WAA_REASON"; fi
+install_end="install_end boot=$install_boot result=ok waa=$install_waa g3_token=$G3_TOKEN bt=$BT"
+install_record "$(install_uptime)" "$install_end"
+echo "$(install_uptime) $install_end"
 if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]; then
     echo 'Install steps finished. Remain parked with the engine running and this USB connected. Choose trial menu 5 once to start the first product boot; later boots start it automatically.'
     echo 'After CMU restart reopen trial menu 2: check PERSIST enabled, this boot selected yes, ok BETA armed, ok HOOK and ok FENCE.'

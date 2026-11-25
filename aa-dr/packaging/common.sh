@@ -425,6 +425,31 @@ OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelma
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).
 G3_TOKEN_FILES='g3-last-start g3-worker-boot'
+# The stock side's last audio source and AA resume lines when a SAVE LOGS or
+# INSTALL stop began (survey 2026-11-25: after such a stop the next boot
+# begins on FM; the stock erases its resume info at an ignition-on end).
+# Read only: the uptime, then the last 12 matching lines of the live running
+# log (its last 1 MiB), as time, process and message; serial IDs and MACs are
+# removed. One awk pass, once per stop.
+stock_resume_rows() {
+    printf 'stock_resume.uptime=%s\n' "$(awk 'NR==1 {print $1}' "$ROOT/proc/uptime" 2>/dev/null)"
+    sr_log=$ROOT/var/log/running_log/log
+    if [ ! -f "$sr_log" ] || [ -L "$sr_log" ]; then printf 'stock_resume.status=no_log\n'; return 0; fi
+    tail -c 1048576 "$sr_log" 2>/dev/null | awk '
+        /SaveResumeInfo|No Resume|ResumeLastMode|Current Audio Source is|Application name:|setLastModeStack|FindConnectedDeviceSettings/ &&
+        !/SetAllSerialIdInfo/ {
+            tag=$2; sub(/\[.*/, "", tag)
+            m=$0; p=index(m, ") "); if (p) m=substr(m, p+2); else m=""
+            gsub(/serialId=[^,]*/, "serialId=-", m); gsub(/SerialId=\[[^]]*\]/, "SerialId=-", m)
+            gsub(/[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]/, "MAC", m)
+            gsub(/[^[:print:]]/, "", m)
+            row[n % 12]=substr($1 " " tag " " m, 1, 200); n++
+        }
+        END {
+            k=(n > 12 ? 12 : n); print "stock_resume.status=read lines=" k
+            for (i=n-k; i<n; i++) print "stock_resume.line=" row[i % 12]
+        }'
+}
 # The record format this bundle's runtime reads (g3_heading.h G3_STORE_VERSION).
 G3_RECORD_VERSION=1
 # Succeeds only for a standing garage chain that an upgrade INSTALL may keep

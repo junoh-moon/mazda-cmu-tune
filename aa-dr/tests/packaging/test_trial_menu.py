@@ -590,6 +590,35 @@ class TrialMenuTests(unittest.TestCase):
         for head in ('mx5g3start 1 ', 'mx5g3worker 1 ', '"mx5g3 %u '):
             self.assertIn(head, source)
 
+    def test_install_leaves_a_record_with_its_uptimes_and_what_it_applied(self):
+        # Survey 2026-11-25 ("rows still missing"): the boot in which INSTALL ran
+        # restarts before any boot record. logs/install.log keeps, per INSTALL,
+        # the uptime at its start and end and what it applied; bounded (4 KiB).
+        (self.usb / 'bundle-default-mode').write_text('BETA\n')
+        (self.usb / 'bundle-version').write_text('1.0.16\n')
+        record = self.logs / 'install.log'
+        result = self.menu('1\n0\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = record.read_text().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(lines[0], '100.00 install_start boot=12345678 bundle=1.0.16 mode=BETA policy=persistent '
+                                   'previous=none')
+        self.assertRegex(lines[1], r'^100\.00 install_end boot=12345678 result=ok waa=no:\S+ g3_token=removed '
+                                   r'bt=[01]$')
+        self.assertIn(lines[1], result.stdout)
+        # The stock side's source/resume lines at the INSTALL stop (common.sh
+        # stock_resume_rows, covered in test_debug_export) go to the INSTALL output.
+        self.assertIn('stock_resume.uptime=100.00\nstock_resume.status=no_log\n', result.stdout)
+        # A second INSTALL names the installed version; the file stays bounded.
+        record.write_text('x' * 5000 + '\n' + record.read_text())
+        (self.root / 'proc/uptime').write_text('200.50 1.00\n')
+        self.assertEqual(self.menu('1\n0\n').returncode, 0)
+        text = record.read_text()
+        self.assertLessEqual(len(text), 4096)
+        self.assertTrue(text.endswith('\n') and text.splitlines()[-2].startswith(
+            '200.50 install_start boot=12345678 bundle=1.0.16 mode=BETA policy=persistent previous=1.0.16'), text[-400:])
+        self.assertTrue(text.splitlines()[-1].startswith('200.50 install_end '))
+
     def test_install_uses_bundle_mode_without_more_typed_commands(self):
         (self.usb / 'bundle-default-mode').write_text('SHADOW\n')
         result = self.menu('1\n')

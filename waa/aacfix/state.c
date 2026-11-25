@@ -1,5 +1,5 @@
 /* state: the one writer of the preload's state files (/tmp/waa-aac/<name>), part of libwaa-aacfix.so; used by
- * aacfix.c (state), vidmon.c (video), chswap.c (chswap), vwin.c (vwin) and ping.c (ping). Hidden (-fvisibility=hidden).
+ * aacfix.c (state, gaps), vidmon.c (video), chswap.c (chswap), vwin.c (vwin) and ping.c (ping). Hidden (-fvisibility=hidden).
  *
  * The directory must be a private directory of this uid (made 0700 when absent; never followed through a symlink);
  * the file is written as <name>.tmp (O_NOFOLLOW, 0600, truncated: a .tmp left by a process that ended during a

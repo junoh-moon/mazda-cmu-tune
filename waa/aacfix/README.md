@@ -3,7 +3,7 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
-Its five state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`, `ping`) have one writer, `state.c`
+Its six state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`, `ping`, `gaps`) have one writer, `state.c`
 (`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
 over `<name>`, removed on failure; cancellation off for the write).
 
@@ -210,8 +210,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   `zr200`..`zr2000` in the same classes (a run is classed when a write with sound ends it; one open at a Start is
   dropped). The daemon prints them on `stream-cush` (the early sample and the session's end) and, for each finished
   Start, on `stream_stop` (`cu=max/min/drop/rep/sil/sil_ms/pre/fb ag=... zr=...`, the histograms so far). No minute
-  row: the daemon's log budget has no room for one (`waa/tests/daemon/test_storage.py`
-  `test_car_session_fits_the_writer_budget`: the ordinary car minute is at 2349 of its 2352 bytes), so a drive cut by
+  row: the daemon's log budget keeps its room for the minute's `agap` row (`waa/tests/daemon/test_storage.py`
+  `test_car_session_fits_the_writer_budget`), so a drive cut by
   the power keeps the histograms up to its last pause.
 - Cost: the feeder wakes once per unit (at most about 47 times a second) while units wait, and sleeps otherwise; per
   wake three short mutex sections, two thread-clock reads and one 4 KiB copy out of the FIFO (one in, on the decode
@@ -397,6 +397,57 @@ the audio manager's activation, after it a run of 500 is the daemon's `aac-push-
 The timestamp aap_service passes with each push is not the phone's: `AudioDataWorkItem::run` replaces the
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
+
+### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)
+
+Why: the first drive (2026-11-24) had 758 media arrival gaps of 200 ms or more in an hour, but only the longest one
+was timed (`gap_max`/`gap_at`) and the daemon's TCP stall detector saw 0 of 1,000 stalls of 200-300 ms (private
+research stall-20261125, SYNTHESIS.md 5 A1). With every gap timed, the gaps of one drive can be compared by minute,
+by session, with the radio rows of the same moment and (later) by place: the score of every radio comparison.
+
+- What: every interval of 100 ms or more between consecutive media pushes of one playing media player (the same
+  pushes as `audio_ms`: AAC units, PCM media buffers), with its start, its end (CLOCK_MONOTONIC ms, the clock of the
+  daemon's rows) and the Play generation (a count of the plays of media players in this process). The first push
+  after a Play is not a gap. A Stop or the deinit closes the interval since the player's last push and ends its
+  playing time: when that silence is 100 ms or more it is kept as a LOWER BOUND (flag `lb`; the phone's next unit
+  never came), in the list but not in the counts; the pause between a Stop and the next Play is nothing. A new
+  player (a new session) never completes the previous one's gap.
+- Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: one subtraction, a store into a
+  fixed ring of 1,024 events and two additions (the closing minute's playing time); no allocation, no I/O, no new
+  lock on the audio path. Play bumps the generation; Stop and deinit call `gap_end`.
+- Publication: a thread of the library (`gap_main`: started at the process's first media push, SCHED_OTHER, every
+  signal blocked, 64 KiB stack) wakes once a second, copies the new events out under `g_mx` (a few events; a full
+  ring is 24 KiB, never reached at 10 gaps a second) and folds them into records of one CLOCK_MONOTONIC minute each
+  (a gap belongs to the minute it ENDED in). A record is finished 2.5 s after its minute, when a gap of a later
+  minute arrives, or at the deinit, which publishes on its own thread (aap_service's session end; cancellation off)
+  so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
+  record too (counts 0). The file holds the newest 8 finished records and is written (`waa_state_write`) only when a
+  record is finished: about once a minute.
+- File: `gaps=1 pid=<pid> rseq=<newest>`, then one line a record: `<rseq> <from> <to> <play_ms> <n100> <n200>
+  <n1000> <list threshold> <ov> <g0> <crc32> <list|->`. `play_ms`: the intervals between pushes that closed in it
+  (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
+  more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the
+  ring overwritten before the copy, or more than 1,200 in a record); `g0`: the first listed gap's generation.
+- List: per gap three values, each written as 5-bit groups least significant first, one character a group from
+  `0-9A-Za-z-_`, every group but the last + 32: the onset (the first relative to `from`, zigzag, since a gap can
+  start in the minute before; then from the previous onset), `(length - 100) * 2 + lb`, the generation (zigzag,
+  from the previous). About 6 characters a gap. At most 900 characters (three daemon rows): when the gaps of 100 ms
+  or more do not fit, the list keeps those of 200, then 500, 1000, 2000 or 5000 ms and more (the threshold is in
+  the record; the counts are always whole). 150 gaps of 100-300 ms fit; 600 gaps of 100 ms (a phone that sends
+  every 100 ms) keep only their counts. The research prototype kept all 600 in 1,210 bytes of binary; the daemon's
+  log budget is the reason for the cap.
+- Proof: `waa/tests/aacfix/gap_test.c` (host): pushes every 21.333 ms with a stall of L ms at 1,000 onset phases:
+  every stall of 200, 201, 300, 500, 1,000 and 4,062 ms is recorded once, its length L+1..L+22 ms (within one push
+  interval); 100 and 199 ms too; an interval of 99 ms between two pushes is never recorded, of 100 ms always (a
+  stall of 99 ms shows as an interval of 100-121 ms, the part of the push period before it included: it is
+  recorded as such). `waa/tests/daemon/test_agap.py`: gaps.c's file through the daemon's `agap` rows back through
+  the reader (`waa/tests/daemon/agap.py`): sparse, dense (150; then 600), a gap across a minute boundary, a
+  terminal gap at the deinit and the same minute in the next session, an overrun of 76, an empty playing minute, a
+  lost row part, missed records and a new process. Gate case W3 (qemu, the stock player): the 6 s gap within the
+  driver clock's bounds, counted, and the driver's 2 s from its last unit to its Stop as a lower bound.
+- Cost: on the audio path a few instructions per push under the existing lock; the thread's one wake a second, a
+  copy of a few events, a minute's fold (sorting at most 1,200 events) and one tmpfs write of at most 9 KB a
+  minute. Memory: 24 KiB ring, about 37 KiB of records.
 
 Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q in
 `gate.py`, and

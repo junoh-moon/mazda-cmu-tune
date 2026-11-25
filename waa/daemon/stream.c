@@ -1061,9 +1061,9 @@ static void stream_cush_row(const struct stream_in *in, const char *when, const 
         if (field(g_state_line, k[i], &v[i])) v[i] = -1;
     if (v[0] == -1 || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
         return;
-    if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) has no room for it each minute (the
-                                  * car fixture's ordinary minute is at 2349 of its 70 % cap of 2352 bytes): the finished
-                                  * Starts' stream_stop rows carry the histograms between the early and the end row */
+    if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) keeps its room for the minute's agap
+                                  * row (test_car_session_fits_the_writer_budget): the finished Starts' stream_stop rows
+                                  * carry the histograms between the early and the end row */
         return;
     note("stream-cush gen=%s sess=%lld max=%lld min=%lld drop=%lld rep=%lld sil=%lld sil_ms=%lld pre=%lld fb=%lld "
          "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",

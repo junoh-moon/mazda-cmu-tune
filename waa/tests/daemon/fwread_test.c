@@ -74,6 +74,34 @@ enum { FAMILY = 0x1c, MLME = 3 };
 static int nl_fd = -1, nl_peer = -1;
 static const char *mode = "ok"; /* set before fwr_session_start: the forked worker keeps it */
 static unsigned value = 0x1800;
+static pid_t fixture_pid, worker_pid;
+static long long read_cost_us;
+static int wait_budget_ms;
+
+/* Only the forked reader's measured netlink cost is synthetic. The parent's
+ * watchdog still runs against the real monotonic clock. */
+int clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    static int (*real)(clockid_t, struct timespec *);
+    if (clock == CLOCK_MONOTONIC && fixture_pid && getpid() != fixture_pid) {
+        ts->tv_sec = read_cost_us / 1000000;
+        ts->tv_nsec = read_cost_us % 1000000 * 1000;
+        return 0;
+    }
+    if (!real)
+        real = dlsym(RTLD_NEXT, "clock_gettime");
+    return real(clock, ts);
+}
+
+int poll(struct pollfd *fds, nfds_t count, int ms)
+{
+    static int (*real)(struct pollfd *, nfds_t, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "poll");
+    if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
+        wait_budget_ms += ms;
+    return real(fds, count, ms);
+}
 static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
 static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
@@ -120,16 +148,22 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
         return 0;
     unsigned sel = g32(q + 44) - 0xf0;
-    if (!strcmp(mode, "error")) {
+    if (sel > 8)
+        abort();
+    int no_id = sel >= 7 && !strcmp(mode, "no-fwid");
+    if (!strcmp(mode, "error") || no_id) {
         memset(out, 0, 36);
-        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)-ENODEV);
+        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)(no_id ? -EOPNOTSUPP : -ENODEV));
         memcpy(out + 20, q, 16);
         return 36;
     }
     if (!strcmp(mode, "silent"))
         return 0;
-    if (!strncmp(mode, "slow", 4))
-        usleep(6000);
+    read_cost_us += !strcmp(mode, "slow") ? 6000 : 100;
+    if (!strcmp(mode, "hold-field")) {
+        usleep(300000);
+        return 0;
+    }
     size_t len = 20 + 4 + 4 + 576;
     memset(out, 0, len + 8);
     p32(out, (uint32_t)len), p16(out + 4, !strcmp(mode, "family") ? FAMILY + 1 : FAMILY);
@@ -138,8 +172,12 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     p16(out + 20, 4 + 4 + 576), p16(out + 22, 69 | 0x8000);
     p16(out + 24, 4 + 576), p16(out + 26, 3);
     uint8_t *d = out + 28;
-    p16(d, 10), p16(d + 2, 1), p32(d + 4, fwr_addr[sel < 7 ? sel : 0] + !strcmp(mode, "echo")), p32(d + 8, fwr_width[sel < 7 ? sel : 0]);
-    p32(d + 12, field_values ? field_values[sel < 7 ? sel : 0] : value);
+    /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8, both words.
+       Use invented values so the fixture carries no stock firmware. */
+    uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : fwr_addr[sel];
+    unsigned width = sel >= 7 ? 4 : fwr_width[sel];
+    p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
+    p32(d + 12, sel == 7 ? 0x01234567 : sel == 8 ? 0x89abcdef : field_values ? field_values[sel] : value);
     if (!strcmp(mode, "short"))
         return 40;
     return len;
@@ -183,7 +221,10 @@ pid_t fork(void)
     if (!real)
         real = dlsym(RTLD_NEXT, "fork");
     pid_t p = real();
-    forks += p > 0;
+    if (p > 0) {
+        forks++;
+        worker_pid = p;
+    }
     return p;
 }
 pid_t waitpid(pid_t pid, int *status, int options)
@@ -232,6 +273,7 @@ static void run_for(long long ms)
 {
     for (long long end = now_ms + ms; now_ms < end; now_ms += 10) {
         int64_t until = now_ms + 1000;
+        fwr_begin_pass(0);
         fwr_tick(now_ms, &until);
         usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
     }
@@ -299,7 +341,41 @@ static void session(const char *m)
     snprintf(dbg, sizeof dbg, "%s/debug", root);
     mode = m;
     nrows = 0;
+    fwr_begin_pass(0);
     fwr_session_start(dbg, "phy0");
+}
+
+static int fwid_case(const char *m, const char *expected)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-fwid-%d", getpid());
+        char sys[300], pick[300], rm[300];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        snprintf(pick, sizeof pick, "%s/cmutune-radio", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", pick, 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        const char *line = "radio_pick driver=diag reason=armed out=1 fw=tim\n";
+        put_file("cmutune-radio", line, strlen(line));
+        node(0x203, 5, 10);
+        now_ms = 100000;
+        session(m);
+        run_for(1000);
+        int confirm_due = fwr_confirm_due();
+        fwr_session_end();
+        fwr_session_start(NULL, NULL);
+        const char *row = row_with("radio_pick ");
+        int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 && confirm_due;
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        _exit(ok ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 static int rows_mode(void);
@@ -312,9 +388,12 @@ static void blocked(int sig)
 }
 int main(int argc, char **argv)
 {
+    fixture_pid = getpid();
     signal(SIGALRM, blocked);
     if (argc > 1 && !strcmp(argv[1], "rows"))
         return rows_mode();
+    CHECK("fwid: both firmware words on the one radio_pick row", fwid_case("ok", " fwid=01234567/89abcdef"));
+    CHECK("fwid: older diagnostic modules still log the one radio_pick row", fwid_case("no-fwid", " fwid=-"));
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */
@@ -322,7 +401,7 @@ int main(int argc, char **argv)
     static const uint8_t want[48] = {0x30, 0, 0, 0, 0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, 8, 0, 1, 0,
                                      2, 0, 0, 0, 0x14, 0, 0x45, 0x80, 8, 0, 1, 0, 2, 0, 0, 0, 8, 0, 4, 0, 0xf0, 0, 0, 0};
     CHECK("request: 48 bytes, command 45, WIPHY, nested TESTDATA (interrogate, selector 0xf0)", n == 48 && !memcmp(buf, want, 48));
-    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 7) == 0);
+    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 9) == 0);
     uint8_t q[48], a[700];
     fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_GATE); /* phy0 */
     mode = "ok", value = 0x1800;
@@ -428,7 +507,7 @@ int main(int argc, char **argv)
     now_ms = 100000;
     session("ok");
     CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=-"));
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=- fwid=-"));
     CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];
@@ -539,6 +618,28 @@ int main(int argc, char **argv)
         fwr_session_end();
     }
     node(0x103, 5, 10);
+    settle();
+    session("hold-field");
+    int64_t until = now_ms + 500;
+    wait_budget_ms = 0;
+    fwr_begin_pass(0);
+    fwr_tick(now_ms, &until);
+    fwr_diag_sample(now_ms);
+    CHECK("one pass budgets at most 50 ms across field and node reads", wait_budget_ms <= FWR_WAIT_MS);
+    fwr_session_end();
+    settle();
+    session("ok");
+    int before_exit = forks;
+    if (kill(worker_pid, SIGKILL))
+        abort();
+    siginfo_t died = {0};
+    if (waitid(P_PID, worker_pid, &died, WEXITED | WNOWAIT))
+        abort();
+    fwr_diag_sample(now_ms);
+    run_for(500);
+    CHECK("a worker that hits EOF is replaced on the next tick", forks == before_exit + 1);
+    fwr_session_end();
+    settle();
     session("silent");
     run_for(1500);
     CHECK("no answer in 1 s: a breach row, once a minute from then on", count_rows("fwread breach=timeout mode=1min") == 1);
@@ -596,7 +697,7 @@ int main(int argc, char **argv)
         int none = 0, leaked = 0;
         for (int i = 0; i < 100 && !none && !leaked; i++) {
             usleep(10000);
-            fwr_minute_rows(); /* the daemon's next minute reaps a killed worker */
+            fwr_begin_pass(1); /* health pass with no session and no minute rows */
             siginfo_t si = {0};
             if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0) {
                 none = errno == ECHILD;
@@ -604,7 +705,7 @@ int main(int argc, char **argv)
             }
             if (!si.si_pid)
                 continue; /* still exiting */
-            fwr_minute_rows(); /* one that died just after the reap above: reaped now if fwread still knows it */
+            fwr_begin_pass(1); /* one that died just after the pass above */
             siginfo_t again = {0};
             leaked = !waitid(P_PID, (id_t)si.si_pid, &again, WEXITED | WNOHANG | WNOWAIT) && again.si_pid == si.si_pid;
         }

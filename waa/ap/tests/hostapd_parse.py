@@ -40,6 +40,12 @@ with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
     # The phone's best-effort uplink (its video) gets a 3.008 ms transmit opportunity (94 x 32 us).
     assert tuned.endswith("\nwmm_ac_be_txop_limit=94\n"), tuned
 
+    # Stock hostapd 2.6 defaults and low-ACK handler, verified against the car binary
+    # (fw-hy4-20261126/b/REPORT.md). The trial pins the policy on both AP profiles.
+    for profile in (plain, tuned, plain_b, tuned_b):
+        for line in ("disassoc_low_ack=0", "ap_max_inactivity=300", "skip_inactivity_poll=0"):
+            assert profile.splitlines().count(line) == 1, f"missing explicit stock setting: {line}"
+
     def reaches_driver(text):
         conf = d / "probe.conf"
         conf.write_text(text)

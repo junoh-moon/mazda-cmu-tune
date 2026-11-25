@@ -39,8 +39,9 @@
 #include <time.h>
 #include <unistd.h>
 
-const uint32_t fwr_addr[FWR_FIELDS] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904};
-const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4};
+const uint32_t fwr_addr[FWR_FIELDS] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904,
+                                      0x0000de5c, 0x00019318};
+const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4, 4, 4};
 
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -227,6 +228,7 @@ struct rep {
     uint32_t value, us;
 };
 enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
+enum { FWID_FIELDS = 1u << FWR_ID_PSI | 1u << FWR_ID_TIM };
 static struct {
     int on, fd, stuck, ready, want; /* want: a worker is due (it waits for the previous one to be reaped) */
     pid_t pid;
@@ -241,6 +243,7 @@ static struct {
     size_t file_cap;
     long long sent_at, next_gate, next_streak;
     unsigned queue;     /* bit per field due once (the minute's set) */
+    int fwid_queued;
     struct fwr_cost cost;
     struct fwr_gate gate;
     unsigned asked, timeouts, streak_max, streak_n;
@@ -257,14 +260,22 @@ static struct {
     uint32_t serial0;
     int serial0_set;
 } fr = {.fd = -1, .gate = {.last = -1}};
-static int pick_done, confirmed;
+static int pick_loaded, pick_diag, confirmed;
+static char pick_line[160];
+static const char *pick_retired = "-";
+static void pick_load(void);
+static void pick_log(void);
 /* the previous worker, killed: it waited in the kernel (mutex_lock is uninterruptible, so SIGKILL takes effect
    only when the driver lets it go). No new worker until it is reaped: one worker at a time, one PID to keep. */
 static pid_t unreaped;
+static long long pass_deadline;
 
 static void reap(void)
 {
-    if (unreaped > 0 && waitpid(unreaped, NULL, WNOHANG) != 0)
+    if (unreaped <= 0)
+        return;
+    pid_t p = waitpid(unreaped, NULL, WNOHANG);
+    if (p > 0 || (p < 0 && errno == ECHILD))
         unreaped = 0;
 }
 static unsigned pick_witness;
@@ -277,6 +288,15 @@ static long long mono_us(void)
 }
 
 /* The worker: the only process that waits in the kernel for the driver. netlink: the copy's testmode reads too. */
+/* The coordinator starts a fresh budget at each loop pass and reaps even
+   when it has no session. The separate worker clock measures driver cost. */
+void fwr_begin_pass(int health)
+{
+    pass_deadline = 0;
+    if (health)
+        reap();
+}
+
 static void worker(int fd, uint32_t phy, int netlink)
 {
     int nl = netlink ? socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /* NETLINK_GENERIC */) : -1;
@@ -351,7 +371,7 @@ static void ring_put(long long at, char c)
 
 /* Nothing of the daemon's stays open in the worker (a listener, the PTY, a pipe): a descriptor the daemon closes
    is closed for good even while the worker waits in the kernel. */
-static void close_inherited(int keep)
+void close_inherited(int keep)
 {
     long max = sysconf(_SC_OPEN_MAX);
     if (max < 0 || max > 4096)
@@ -391,9 +411,11 @@ static void worker_start(void)
 void fwr_session_start(const char *debugfs, const char *phy)
 {
     fwr_session_end();
-    fwr_pick_row();
-    if (!debugfs || !*debugfs || !phy)
+    pick_load();
+    if (!debugfs || !*debugfs || !phy) {
+        pick_log();
         return;
+    }
     snprintf(fr.node, sizeof fr.node, "%s/ieee80211/%s/wl12xx/txdiag_v2", debugfs, phy);
     char path[PATH_MAX], text[32];
     snprintf(path, sizeof path, "%s/%s/index", setting("WAA_IEEE80211_SYS", "/sys/class/ieee80211"), phy);
@@ -405,6 +427,8 @@ void fwr_session_start(const char *debugfs, const char *phy)
     }
     fr.want = 1;
     worker_start();
+    if (!fr.on || !pick_diag || fr.cost.mode == FWR_OFF)
+        pick_log();
     if (!fr.on)
         return;
     fr.next_gate = fr.next_streak = 0;
@@ -415,6 +439,7 @@ void fwr_session_start(const char *debugfs, const char *phy)
 static void txq_row(void);
 void fwr_session_end(void)
 {
+    pick_log();
     if (fr.on && (fr.reads || fr.bad))
         txq_row(); /* the minutes since the last txq row */
     if (fr.fd >= 0)
@@ -424,8 +449,8 @@ void fwr_session_end(void)
         kill(fr.pid, SIGKILL);
         /* never wait here: a worker blocked on the driver's mutex dies only when the kernel returns; no worker
            starts while one is unreaped, so this one is the only one */
-        if (waitpid(fr.pid, NULL, WNOHANG) == 0)
-            unreaped = fr.pid;
+        unreaped = fr.pid;
+        reap();
     }
     struct fwr_cost keep = fr.cost; /* the breaker holds for the boot */
     memset(&fr, 0, sizeof fr);
@@ -449,6 +474,8 @@ static void answer(long long now, const struct rep *r)
     fr.field_ok[f] = !r->rc;
     fr.field_v[f] = r->value;
     fr.field_at[f] = now;
+    if (f == FWR_ID_TIM || fr.cost.mode == FWR_OFF)
+        pick_log();
     if (f == FWR_GATE) {
         fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
         ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
@@ -466,14 +493,29 @@ static int take(long long now, int wait_ms)
 {
     static char msg[sizeof(struct rep) + FWR_FILE_MAX];
     struct pollfd p = {fr.fd, POLLIN, 0};
-    if (fr.fd < 0 || (wait_ms > 0 && poll(&p, 1, wait_ms) != 1))
-        return fr.fd < 0 ? -1 : 0;
-    ssize_t n = recv(fr.fd, msg, sizeof msg, 0);
+    if (fr.fd < 0)
+        return -1;
+    if (wait_ms > 0) {
+        long long now_us = mono_us();
+        if (!pass_deadline)
+            pass_deadline = now_us + FWR_WAIT_MS * 1000;
+        wait_ms = (int)((pass_deadline - now_us) / 1000);
+        if (wait_ms > 0 && poll(&p, 1, wait_ms) != 1)
+            return 0;
+    }
+    ssize_t n = recv(fr.fd, msg, sizeof msg, MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
-    if (n < (ssize_t)sizeof(struct rep)) { /* EOF: the worker is gone (it is reaped at the session's end) */
+    if (n < (ssize_t)sizeof(struct rep)) {
         close(fr.fd);
         fr.fd = -1;
+        unreaped = fr.pid;
+        fr.pid = 0;
+        fr.want = 1;
+        if (fr.out)
+            fr.queue |= 1u << fr.out_field;
+        fr.out = fr.stuck = 0;
+        fr.late = fr.file_seq = 0;
         return -1;
     }
     struct rep r;
@@ -499,7 +541,7 @@ int fwr_read_file(const char *path, char *buf, size_t cap)
     while ((fr.out || fr.late) && take(now, 0) > 0) {
     }
     size_t len = strlen(path) + 1;
-    if (fr.fd < 0 || fr.late || fr.stuck || cap < 2 || len > PATH_MAX)
+    if (fr.fd < 0 || fr.late || fr.out || cap < 2 || len > PATH_MAX)
         return -1; /* no worker, or it still waits in the kernel for a read the driver holds */
     static union {
         struct req q;
@@ -513,9 +555,7 @@ int fwr_read_file(const char *path, char *buf, size_t cap)
     fr.file_n = -2;
     fr.file_buf = buf;
     fr.file_cap = cap;
-    /* a netlink answer may come first (its request was ahead of this one) */
-    for (int i = 0; i < 2 && fr.file_n == -2 && take(now, FWR_WAIT_MS) > 0; i++) {
-    }
+    take(now, FWR_WAIT_MS);
     if (fr.file_n == -2)
         fr.late = fr.file_seq; /* missing: the worker is busy until its answer comes, and that is dropped */
     fr.file_seq = 0;
@@ -539,12 +579,12 @@ static void ask(long long now, unsigned field)
 
 void fwr_tick(int64_t now, int64_t *until)
 {
+    while (fr.fd >= 0 && take(now, 0) > 0) {
+    }
     if (fr.want) {
         worker_start();
         if (fr.on && fr.fd >= 0)
             fwr_diag_sample(now); /* the session's first node read was missing: no worker yet */
-    }
-    while ((fr.out || fr.late) && take(now, 0) > 0) {
     }
     if (!fr.on)
         return;
@@ -557,6 +597,8 @@ void fwr_tick(int64_t now, int64_t *until)
         }
         if (fwr_cost_read(&fr.cost, -1))
             note("fwread breach=%s mode=%s", fr.cost.why, fr.cost.mode == FWR_OFF ? "off" : "1min");
+        if (fr.out_field >= FWR_ID_PSI || fr.cost.mode == FWR_OFF)
+            pick_log();
     }
     if (fr.out) {
         if (!fr.stuck && until && fr.sent_at + FWR_TIMEOUT_MS < *until)
@@ -599,6 +641,10 @@ void fwr_diag_sample(long long now)
     fr.reads++;
     /* one of the two images the copy knows cached (0x100 the stock bytes, also the psi image; 0x200 tim): reads allowed */
     fr.ready = (d.feat & 0x300) == 0x100 || (d.feat & 0x300) == 0x200;
+    if (fr.ready && pick_line[0] && !fr.fwid_queued) {
+        fr.fwid_queued = 1;
+        fr.queue |= FWID_FIELDS;
+    }
     if (!fr.serial0_set) {
         fr.serial0 = d.serial;
         fr.serial0_set = 1;
@@ -717,18 +763,24 @@ void fwr_peer_row(void)
         note("peer none");
 }
 
-void fwr_pick_row(void)
+static void pick_load(void)
 {
-    if (pick_done)
+    if (pick_loaded)
         return;
-    pick_done = 1;
-    char line[160], state[512] = "", path[PATH_MAX];
-    if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
+    pick_loaded = 1;
+    char state[512] = "", path[PATH_MAX];
+    char *line = pick_line;
+    if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof pick_line) <= 0) {
+        *line = 0;
         return; /* CMU TUNE item radio not on */
+    }
     line[strcspn(line, "\n")] = 0;
-    if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- ") != strlen(line))
+    if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- ") != strlen(line)) {
+        *line = 0;
         return;
-    if (!strncmp(line + 18, "diag ", 5)) {
+    }
+    pick_diag = !strncmp(line + 18, "diag ", 5);
+    if (pick_diag) {
         const char *fw = strstr(line, " fw=");
         if (!fw) {
             pick_witness = 0x100; /* a selector from before the per-boot image field */
@@ -742,13 +794,23 @@ void fwr_pick_row(void)
         }
     }
     snprintf(path, sizeof path, "%s/state", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
-    const char *retired = "-";
     if (read_text(path, state, sizeof state) > 0) {
         char *r = strstr(state, "\nretired=");
         if (r && !strncmp(r + 9, "two-unconfirmed\n", 16))
-            retired = "two-unconfirmed";
+            pick_retired = "two-unconfirmed";
     }
-    note("%s retired=%s", line, retired);
+}
+
+static void pick_log(void)
+{
+    if (!pick_line[0])
+        return;
+    char fwid[18] = "-";
+    if (fr.field_ok[FWR_ID_PSI] && fr.field_ok[FWR_ID_TIM])
+        snprintf(fwid, sizeof fwid, "%08x/%08x", fr.field_v[FWR_ID_PSI], fr.field_v[FWR_ID_TIM]);
+    note("%s retired=%s fwid=%s", pick_line, pick_retired, fwid);
+    pick_line[0] = 0;
+    fr.queue &= ~FWID_FIELDS;
 }
 
 int fwr_confirm_due(void)

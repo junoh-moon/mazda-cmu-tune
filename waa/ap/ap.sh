@@ -999,7 +999,7 @@ be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP th
 # disassociate it ("disconnected due to excessive missing ACKs"), a liveness rule inside the receiver's
 # tolerance. The stock hostapd 2.6 accepts disassoc_low_ack and its default is 0 (off): its BSS defaults
 # leave the field of the zero-allocated configuration alone, and the low-ack handler tests that field
-# before it disassociates. Neither file sets it; the row names the value in force.
+# before it disassociates. Both profiles pin the stock default; the row names the value in force.
 low_ack=$(sed -n 's/^disassoc_low_ack=//p' "$s/hostapd.conf" 2>/dev/null); [ -n "$low_ack" ] || low_ack=0
 ua=0; [ "$arm" != b ] || ua=1   # the U-APSD line in force (arm B)
 log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=$ua"

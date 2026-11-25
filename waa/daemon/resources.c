@@ -1853,11 +1853,10 @@ void radio_probe_stop(void)
     probe_used = 0;
 }
 
-/* The power-save map at 2 Hz while a wireless session runs (README "Reading a parked trial": the driver's copy is
-   refreshed only when the chip interrupts, so each sample carries whether wl12xx interrupted since the one before).
-   driver_state takes the driver's mutex, no chip access. A stall's own reads (stall_fw, 500 ms apart) are these
-   samples while it reads; the 10 s figures of the link row take the sample of their pass. */
-enum { PS_TICK_MS = 500 }; /* 2 Hz; the cost estimate is in README "Reading a parked trial" (1000 for 1 Hz) */
+/* Sample the power-save map on existing loop wakes, at most twice a second.
+   A stall's own 500 ms reads also sample it. The 10 s link figures use the
+   same reads. The map is refreshed only when the chip interrupts. */
+enum { PS_TICK_MS = 500 };
 static void ps_tick(int64_t now)
 {
     if (now < wl.next_ps)
@@ -1893,8 +1892,6 @@ void link_tick(int64_t *until)
     ps_tick(now);
     if (wl.next < *until)
         *until = wl.next;
-    if (wl.next_ps < *until)
-        *until = wl.next_ps;
     if (st.on && st.next < *until)
         *until = st.next; /* every STALL_POLL_MS only while a stall runs */
 }

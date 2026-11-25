@@ -12,13 +12,13 @@ import tempfile
 STAT = r"\d+/\d+/\d+/\d+/\d+"
 ROWS = {
     "radio_arm": re.compile(r"radio_arm arm=(old|n[1-4]|none) pos=[0-4] side=(old|chal|none) "
-                            r"reason=(trial|decided|old-for-good|no-record) fw=(stock|psi|tim) ch=(1|6) "
+                            r"reason=(trial|decided|old-for-good|no-record) fw=(stock|psi|tim|unknown) ch=(1|6) "
                             r"want=(stock|psi|tim|n/a)$"),
     "radio_arm_retired": re.compile(r"radio_arm_retired arm=n[1-4] why=(lost|unavailable|unfinished|start-[a-z-]+|"
-                                    r"ap-lost|no-media|end|stall|gaps) pos=[1-4]( end=[a-z-]+| ms=\d+| rate=\d+ "
+                                    r"ap-lost|no-media|no-play|end|stall|gaps) pos=[1-4]( end=[a-z-]+| ms=\d+| rate=\d+ "
                                     r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=failed)?$"),
     "radio_arm_invalid": re.compile(r"radio_arm_invalid saved=fresh$"),
-    "radio_trial": re.compile(rf"radio_trial (pos=[0-4] chal=(n[1-4]|-) side=(old|chal|none) fw=(stock|psi|tim) "
+    "radio_trial": re.compile(rf"radio_trial (pos=[0-4] chal=(n[1-4]|-) side=(old|chal|none) fw=(stock|psi|tim|unknown) "
                               rf"want=(stock|psi|tim|n/a) dropped=(-|(n[1-4]:[a-z-]+,?)+) decided=(-|old|n[1-4])"
                               rf"|old={STAT} chal={STAT} median_old=(\d+|-)/\d+)$"),
 }

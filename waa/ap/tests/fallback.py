@@ -427,6 +427,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert r.returncode and "radio_arm" not in r.stderr, r.stderr
     (d / "refuse-ch1").unlink()
     (d / MARK).unlink(missing_ok=True)
+    (d / TRY).unlink(missing_ok=True)   # (that failed tuned try keeps its mark: the next start would be a recovery)
     # both parts (b and c) fall back together: abandoned=bc
     (d / "refuse-ch1").write_text("exit")
     rows, config = session(d, dict(env, WAA_AP_ARM="bc"), "1")

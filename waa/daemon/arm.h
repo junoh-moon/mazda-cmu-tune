@@ -26,7 +26,6 @@ enum { ARM_MAX = 8 };              /* rows at most (the masks of dropped challen
 #define ARM_STALL_DECIDE_MS 2000LL
 #define ARM_RATE_FLOOR 30u         /* gaps of 200 ms or more a minute: the guard's absolute floor */
 #define ARM_MEDIAN_MIN 5u          /* OLD minutes before their median takes part in the guard */
-#define ARM_SAVE_MS 300000LL       /* totals reach flash at most this often while playing (and at every end) */
 #define ARM_UNAVAILABLE 2u         /* boots an image was asked and not loaded before the image challengers go */
 struct arm_stat { unsigned boots; long long play, g200, g1000, smax; };
 struct arm_trial {
@@ -36,11 +35,12 @@ struct arm_trial {
     unsigned ask;    /* the side this boot asked for (SIDE_OLD, SIDE_CHAL) */
     unsigned side;   /* the side this boot really runs (SIDE_*) */
     unsigned last;   /* the side of the trial's last eligible boot (SIDE_NONE: none yet) */
-    unsigned pend;   /* 1: a challenger's AP-start part (U, channel 1) was launched, not yet ready */
+    unsigned pend;   /* 1: a challenger start was launched, not yet ready */
     unsigned rd;     /* 1: this boot's AP became ready (its boot counted) */
     unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
     struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
+    unsigned np;     /* playback requests with no play since the last successful session */
     unsigned hist[ARM_HIST];
     long long gp;
     unsigned long long gr;
@@ -57,12 +57,16 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
+int arm_boot_send(const char *boot, int fd);
+int arm_boot_take(int *fd);
 const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */
 const char *arm_word(void);
 unsigned arm_channel(void);    /* the AP start's channel */
 void arm_ap_row(const char *row);
 void arm_ready(void);
 void arm_ap_lost(void);
+void arm_checkpoint(void);
+void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);

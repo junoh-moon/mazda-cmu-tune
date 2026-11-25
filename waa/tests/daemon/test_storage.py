@@ -1215,6 +1215,13 @@ class Storage(unittest.TestCase):
         duration (at most 15 s), driver_state twice a second (at most 20 reads), and ends in ONE row: held
         and lost give different rows."""
         marks, who, rows = self.tcp_stall_session("disconnected")
+        lookups = lambda a, b: marks[b][0] - marks[a][0]
+        reads = lambda a, b: marks[b][1] - marks[a][1]
+        # Outside a stall, the map shares the one-second lookup. The
+        # fixture's observation at each first mark can serve one extra read.
+        self.assertEqual((lookups(500, 9500), lookups(56500, 59500)), (9, 3))
+        self.assertIn(reads(500, 9500), (9, 10), "a separate power-save wake between link samples")
+        self.assertIn(reads(56500, 59500), (3, 4), "a separate power-save wake after the stall")
         stalls = [r for r in rows if r.startswith("stall ")]
         self.assertEqual(len(stalls), 3, rows)
         held, lost, capped = (dict(f.split("=", 1) for f in r.split()[1:]) for r in stalls)
@@ -1245,12 +1252,6 @@ class Storage(unittest.TestCase):
         for row in stalls:
             self.assertNotIn("7a:11", row)
             self.assertNotIn("FIXTURE-NETWORK-NAME", row)
-        lookups = lambda a, b: marks[b][0] - marks[a][0]
-        reads = lambda a, b: marks[b][1] - marks[a][1]
-        # outside a stall: one lookup a second; driver_state twice a second (the power-save map at 2 Hz, which
-        # also serves the 10 s figures of the link row)
-        self.assertEqual((lookups(500, 9500), reads(500, 9500)), (9, 18))
-        self.assertEqual((lookups(56500, 59500), reads(56500, 59500)), (3, 6))
         # in a stall: every 100 ms; driver_state still twice a second (the stall's reads are the 2 Hz ones)
         self.assertEqual((lookups(10500, 12500), reads(10500, 12500)), (2 + 9, 4))
         self.assertEqual((lookups(20500, 23999), reads(20500, 23999)), (3 + 9 + 9 + 5, 7))
@@ -1260,11 +1261,11 @@ class Storage(unittest.TestCase):
         # head: spurious timeouts, DSACKs received, undone losses (present on the car's 3.0.35)
         link = next(r for r in rows if r.startswith("link "))
         self.assertIn(" stall=3/20900/16000 ", link)
-        # the 2 Hz power-save map: samples at 1 / samples / 0->1 edges (the held stall, the long silence) /
+        # the power-save map: samples at 1 / samples / 0->1 edges (the held stall, the long silence) /
         # samples with a wl12xx interrupt since the one before / samples with the host's map set
         ones, n, edges, fresh, host = map(int, re.search(r" ps2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) ", link).groups())
         self.assertEqual(edges, 2, link)
-        self.assertTrue(110 <= n <= 124 and 40 <= ones <= 48 and n - 6 <= fresh + 4 <= n and 36 <= host <= 42, link)
+        self.assertTrue(72 <= n <= 92 and 25 <= ones <= 43 and n - 6 <= fresh + 4 <= n and 24 <= host <= 38, link)
         # the chip's statistics per minute: 3 exchange expiries (in the held stall), the FCS errors of every fresh
         # read summed, the driver's retries; rd=<fw-statistics reads>/<the longest, ms>
         wlfw = next(r for r in rows if r.startswith("wlfw "))
@@ -1660,8 +1661,7 @@ class Storage(unittest.TestCase):
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
-        widest["radio_pick"] = 12 + len("radio_pick driver=existing reason=retired-two-unconfirmed out=- "
-                                        "retired=two-unconfirmed") + 1
+        widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

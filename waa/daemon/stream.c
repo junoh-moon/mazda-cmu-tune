@@ -1554,6 +1554,12 @@ void stream_session_check(const char *session)
     note("stream_lowered why=%s session=%s", bad, session);
 }
 
+static int end_requested_playback;
+int stream_end_requested_playback(void)
+{
+    return end_requested_playback;
+}
+
 void stream_session_end(int accepted, int connected, const char *session)
 {
     struct stream_in in;
@@ -1561,6 +1567,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     long long v[NKEYS];
     stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
+    end_requested_playback = in.wireless && connected && !in.audio_ms &&
+                             (in.starts || in.pcm_starts || in.rx || in.own_units || in.pcm_media_pushes);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         in.strike_n = record_in(&in, session);

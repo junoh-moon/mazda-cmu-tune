@@ -69,7 +69,7 @@ STOP = 0x30000000
 
 
 class Case:
-    def __init__(self, blob, aid=1):
+    def __init__(self, blob, aid=1, delivery=(), sp=0):
         m = self.m = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         m.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M3)
         for base, size in [(0, 0x50000), (0x20000000, 0x20000), (STOP, 0x10000), (0x80304000, 0x2000),
@@ -97,7 +97,9 @@ class Case:
         self.put(0x200087b6, 10)
         for tid in range(8):
             self.put(0x20007035 + 3 * (8 * 10 + tid), 0xff)
-        self.put(CMD + 0x11, 0)
+        for ac in delivery:                   # U-APSD: the access categories the phone negotiated
+            self.put(CMD + 8 + ac, 1)
+        self.put(CMD + 0x11, sp)
         self.call(0xe71e, SLOT, CMD)          # the station joins (add-peer)
         self.put(AP + 0x2a, 100, 2)
         self.put(AP + 0x36, 1)
@@ -151,6 +153,14 @@ class Case:
         self.call(0x1929c, BCN)
         return bytes(self.m.mem_read(IE, 2 + self.val(IE + 1)))
 
+    def prepare(self, tid=0):              # the release of one frame: its More Data and end-of-service-period bits
+        self.put(TX + 0x3e, tid)
+        self.put(TXBLOCK + 4, 0x88)
+        self.put(TXBLOCK + 5, 2)
+        self.put(TXBLOCK + 4 + 24, tid, 2)
+        self.call(0xdff8, TX, 5)
+        return (self.val(TXBLOCK + 5) >> 5) & 1, (self.val(TXBLOCK + 28) >> 4) & 1
+
     def asleep(self):                      # the station's sleep bit, the host-visible map bit, "awake" in the PS map
         return self.val(PEER + 4) & 1, self.val(STATUS + 0x2c, 4) >> HOST_LINK & 1, bool(self.val(PS, 4) & MASK)
 
@@ -182,6 +192,46 @@ for fc, kind in ((0x08, 'data'), (0x48, 'null'), (0x88, 'QoS data'), (0xc8, 'QoS
     for c in (s, p):
         c.enqueue(); c.receive(fc, 0)
     check(f'psi: {kind} PM=0: RAM byte-identical to stock', s.ram() == p.ram())
+# any received frame with PM=1, management frames too (association and re-association request, probe, action,
+# authentication, disassociation, deauthentication): stock puts the station to sleep, psi never
+asleep_s, asleep_p = [], []
+for fc in (0x00, 0x20, 0x40, 0xb0, 0xd0, 0xa0, 0xc0):
+    s, p = Case(STOCK_IMG), Case(PSI)
+    s.receive(fc, 1); p.receive(fc, 1)
+    asleep_s.append(s.asleep()[0]); asleep_p.append(p.asleep()[0])
+check('psi: a management frame with PM=1 (7 kinds): stock puts the station to sleep, psi leaves it awake',
+      asleep_s == [1] * 7 and asleep_p == [0] * 7, (asleep_s, asleep_p))
+# a station already asleep (the state stock enters on PM=1, put into the psi machine as it is): the wake-up by a
+# PM=0 frame is the stock one, byte for byte
+for fc, kind in ((0x08, 'data'), (0xc8, 'QoS null')):
+    s, p = Case(STOCK_IMG), Case(PSI)
+    s.receive(0x48, 1); s.enqueue(); s.enqueue()
+    p.m.mem_write(0x20000000, s.ram())
+    for c in (s, p):
+        c.receive(fc, 0)
+    check(f'psi: a station already asleep wakes on a PM=0 {kind} exactly as with stock (RAM byte-identical)',
+          s.ram() == p.ram() and s.asleep() == (0, 0, True))
+# under psi the station is always awake: a PS-Poll or a U-APSD trigger then is harmless: no service period opened,
+# no unit granted twice, nothing left pending; the same as stock for an awake station
+for name, delivery in (('legacy', ()), ('all ACs delivery-enabled', (0, 1, 2, 3))):
+    s, p = Case(STOCK_IMG, delivery=delivery, sp=1), Case(PSI, delivery=delivery, sp=1)
+    s.receive(0x48, 0); p.receive(0x48, 1)    # stock: awake by PM=0; psi: the same by PM=1
+    for c in (s, p):
+        for _ in range(3):
+            c.enqueue()
+    s.receive(0xc8, 0); p.receive(0xc8, 1)     # a QoS null: under psi with PM=1, the U-APSD trigger
+    outs = [[c.prepare() for _ in range(4)] for c in (s, p)]
+    check(f'psi ({name}): a U-APSD trigger from an awake station: no service period, every frame released once, '
+          'nothing pending, as stock (RAM byte-identical but the trigger frame\'s PM byte)',
+          outs[0] == outs[1] and p.val(PEER + 12) == 0 and p.val(PEER + 6) == 0 and
+          [0x20000000 + i for i, (x, y) in enumerate(zip(s.ram(), p.ram())) if x != y] == [RX + 0x15], outs)
+    s2, p2 = Case(STOCK_IMG, delivery=delivery, sp=1), Case(PSI, delivery=delivery, sp=1)
+    for c in (s2, p2):
+        c.enqueue()
+        c.receive(0xa4, 1)
+    a, b = [c.prepare() for c in (s2, p2)]
+    check(f'psi ({name}): a PS-Poll from an awake station: as stock (RAM byte-identical), nothing pending',
+          s2.ram() == p2.ram() and a == b and p2.val(PEER + 6) == 0)
 for seq, kind in (([(0xa4, 1)], 'PS-Poll from an awake station'),
                   ([(0x48, 0), (0xa4, 1), (0x08, 0)], 'PS-Poll between PM=0 frames')):
     s, p = Case(STOCK_IMG), Case(PSI)

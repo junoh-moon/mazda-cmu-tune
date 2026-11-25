@@ -257,7 +257,7 @@ check 'want psi, the search folder not made by us: the stock image' 'grep -q "fw
 fresh; arm; echo x > "$F/lib/firmware/updates/other"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 check 'want psi, something else in the search folder: the stock image' 'grep -q "fw=stock fwwhy=updates-not-ours$" "$T/out"' 'cat "$T/out"'
 fresh; arm; : > "$F/fail-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'want psi, the bind failing: the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind$" "$T/out" && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
+check 'want psi, the bind failing: the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind-mount$" "$T/out" && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
 fresh; arm; : > "$F/fail-wl12xx-diag.ko"; echo 'fw=tim gen=1 seq=1' > "$WANT"; pick
 check 'want tim, the copy failing to insert: the image unbound again (never the stock module with a patched image)' 'grep -q "driver=stock reason=insert-failed" "$T/out" && [ -z "$(loaded)" ] && grep -q "^umount updates$" "$F/trace"' 'cat "$T/out" "$F/trace"'
 # an image that did not come up once is not tried again (its debt): one Wi-Fi start, not two

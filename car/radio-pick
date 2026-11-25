@@ -59,8 +59,8 @@ j_read() {
             4:?:retired=-|4:?:retired=two-unconfirmed) j_ret=${jl#retired=};;
             5:?:stock=*) j_stock=${jl#stock=};;
             6:?:cand=*) j_cand=${jl#cand=};;
-            7:2:fw=stock|7:2:fw=psi|7:2:fw=tim) j_fw=${jl#fw=};;
-            8:2:bad=-|8:2:bad=psi|8:2:bad=tim|8:2:bad=psi,tim|8:2:bad=tim,psi) j_bad=${jl#bad=};;
+            7:2:fw=*) j_fw=${jl#fw=}; case "$j_fw" in ''|*[!a-z]*) return 1;; esac;;
+            8:2:bad=*) j_bad=${jl#bad=}; [ "$j_bad" = - ] || case "$j_bad" in ''|,*|*,|*,,*|*[!a-z,]*) return 1;; esac;;
             7:1:sum=*|9:2:sum=*) j_sum=${jl#sum=};;
             *) return 1;;
         esac
@@ -94,12 +94,12 @@ want_fw() {
     w_fw=stock; w_why=-
     [ -f "$D/want" ] && [ ! -L "$D/want" ] || return 0
     IFS= read -r wl < "$D/want" 2>/dev/null || { w_why=want-unreadable; return 0; }
-    case "$wl" in
-        fw=stock\ gen=*\ seq=*) return 0;;
-        fw=psi\ gen=*\ seq=*|fw=tim\ gen=*\ seq=*) ;;
-        *) w_why=want-unknown; return 0;;
-    esac
+    case "$wl" in fw=*\ gen=*\ seq=*) ;; *) w_why=want-unknown; return 0;; esac
     wn=${wl#fw=}; wn=${wn%% *}; wr=${wl#* gen=}
+    case "$wn" in ''|*[!a-z]*) w_why=want-unknown; return 0;; esac
+    [ "$wn" != stock ] || return 0
+    # an image is one INSTALL made: listed in fw.pins (the recipes fw-<name>.bin of the package)
+    awk -v n="$wn" '$1 == n {f=1} END {exit !f}' "$D/fw.pins" 2>/dev/null || { w_why=want-unknown; return 0; }
     case "${wr%% seq=*}${wr#* seq=}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
     case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
     wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
@@ -111,11 +111,14 @@ want_fw() {
 }
 # This boot only: the image in a folder of ours bound onto the helper's first search folder (a bind does not
 # outlive the boot: after a power cut the next boot loads the stock image unless it binds again). 1: not bound.
-fw_bind() {
+fw_bind() {   # w_why says which step failed
+    w_why=bind-copy
     rm -rf "$D/fwroot" && mkdir -p "$D/fwroot/ti-connectivity" &&
         cp "$D/fw-$w_fw.bin" "$D/fwroot/ti-connectivity/wl128x-fw-4-sr.bin" || return 1
-    mount -o bind "$D/fwroot" "$UPDATES" 2>/dev/null || return 1
-    [ "$(md5sum "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null | cut -c1-32)" = "$w_pin" ] && return 0
+    w_why=bind-mount
+    mount -o bind "$D/fwroot" "$UPDATES" || return 1
+    w_why=bind-md5
+    [ "$(md5sum "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null | cut -c1-32)" = "$w_pin" ] && { w_why=-; return 0; }
     umount "$UPDATES" 2>/dev/null
     return 1
 }
@@ -164,7 +167,7 @@ pick() {
     j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
     exec 9>&-
     cut_here 6
-    if [ "$w_fw" != stock ] && ! fw_bind; then w_why=bind; w_fw=stock; fi
+    if [ "$w_fw" != stock ] && ! fw_bind; then w_fw=stock; fi
     cut_here 7
     if ! insmod "$CAND"; then
         [ "$w_fw" = stock ] || umount "$UPDATES" 2>/dev/null   # never the stock module with a patched image

@@ -62,6 +62,10 @@ mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
 mount -t debugfs none /sys/kernel/debug
 mkdir -p /var/run
+# /data_persist is its own file system on the car (relfs on mmcblk0p2), as here: a tmpfs with the same files
+# (the kernel refuses a bind whose source lies on the initramfs root itself: EINVAL)
+mkdir -p /dp-files && cp -a /data_persist/. /dp-files/ && mount -t tmpfs tmpfs /data_persist && cp -a /dp-files/. /data_persist/
+echo "DATA_PERSIST $(grep -c ' /data_persist ' /proc/mounts)"
 echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
 for m in drivers/mmc/core/mmc_core net/rfkill/rfkill; do insmod /lib/modules/3.0.35/kernel/$m.ko; echo "PREREQ ${m##*/} rc=$?"; done
 /jci/scripts/start_wifi.sh
@@ -70,6 +74,8 @@ echo "PICK_LINE $(cat /tmp/cmutune-radio)"
 echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
 echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
 echo "FW_MOUNT $(grep -c ' /lib/firmware/updates ' /proc/mounts)"
+echo "FW_ROOT $(ls -lR /data_persist/cmu-tune/radio/fwroot 2>&1 | tr '\\n' ' ')"
+echo "FW_UPDATES $(ls -ld /lib/firmware/updates 2>&1)"
 echo "FW_LOADABLE $(md5sum /lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
 echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 /data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"

@@ -564,9 +564,10 @@ radio_on() {
     # selector (fw.pins); the folder the stock firmware helper searches first, empty, which the selector binds
     # an image onto for one boot (the marker first: a folder without it is not ours and never used or removed)
     rf_pins=
-    for rf_n in tim psi; do
-        rf_rec=$HERE/recipes/fw-$rf_n.bin
+    for rf_rec in "$HERE"/recipes/fw-*.bin; do   # each image is one recipe of the package (patches/wl128x_fw.py)
         [ -f "$rf_rec" ] || continue
+        rf_n=${rf_rec##*/fw-}; rf_n=${rf_n%.bin}
+        case "$rf_n" in ''|stock|*[!a-z]*) continue;; esac
         rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
         if [ "$(md5 "$RADIO/fw-$rf_n.bin")" != "$rf_want" ]; then
             rm -f "$RADIO/fw-$rf_n.bin.new"

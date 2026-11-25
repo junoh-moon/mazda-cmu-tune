@@ -226,7 +226,15 @@ int main(int argc, char **argv)
         else {
             long long now = mono_us();
             due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : period) : due + period;
-            if (due > now) usleep((useconds_t)(due - now));
+            while (due > now) {
+                usleep((useconds_t)(due - now));
+                now = mono_us();
+                if (paused_ns) {
+                    long long p = paused_ns() / 1000;
+                    if (p > paused_seen) due += p - paused_seen;
+                    paused_seen = p;
+                }
+            }
         }
         pause_ms = 0;
     }

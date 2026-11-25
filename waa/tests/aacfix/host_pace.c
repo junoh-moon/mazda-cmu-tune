@@ -18,9 +18,13 @@ unsigned long snd_pcm_hw_params_sizeof(void) { return sizeof(unsigned); }
 int snd_pcm_hw_params_current(void *h, void *p) { *(unsigned *)p = *(unsigned *)h; return 0; }
 int snd_pcm_hw_params_get_rate(const void *p, unsigned *r, int *d) { *r = *(const unsigned *)p; *d = 0; return 0; }
 long snd_pcm_writei(void *h, const void *b, unsigned long n) { (void)h; (void)b; return (long)n; }
+int snd_pcm_drop(void *h) { (void)h; return 0; }
+int snd_pcm_close(void *h) { (void)h; return 0; }
 #else
 #include <dlfcn.h>
 extern long snd_pcm_writei(void *, const void *, unsigned long);
+extern int snd_pcm_drop(void *);
+extern int snd_pcm_close(void *);
 static double now(void)
 {
     struct timespec t;
@@ -61,6 +65,21 @@ int main(void)
            "clock stopped); the media device's stopped time %lld ms before, %lld ms after (want 0, about 150)\n",
            late[0], late[1], p0 / 1000000, p1 / 1000000);
     ok = ok && late[0] < 20 && late[1] > 85 && late[1] < 130 && p0 == 0 && p1 > 140000000 && p1 < 200000000;
+    usleep(250000);
+    snd_pcm_writei(&handle, 0, 4410);
+    long long p2 = paused ? paused() - p1 : -1;
+    printf("same media handle 250 ms late: credited %lld ms (want about 250)\n", p2 / 1000000);
+    ok = ok && p2 >= 240000000 && p2 < 330000000;
+    long long paused_before = paused ? paused() : -1;
+    snd_pcm_drop(&handle);
+    usleep(250000);
+    snd_pcm_writei(&handle, 0, 4410);
+    snd_pcm_close(&handle);
+    usleep(250000);
+    snd_pcm_writei(&handle, 0, 4410);
+    long long idle = paused ? paused() - paused_before : -1;
+    printf("dropped and reopened media handle: credited %lld ms (want 0)\n", idle / 1000000);
+    ok = ok && idle == 0;
     printf(ok ? "PACE PASS\n" : "PACE FAIL\n");
     return !ok;
 }

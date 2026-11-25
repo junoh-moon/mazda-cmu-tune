@@ -211,7 +211,11 @@ for persist_name in persist persist-state last-decision bt-last bt-fail; do
     if [ "$kind" != file ] || ! read_small "$BASE/guard/$persist_name" 1024; then
         printf '%s.status=unreadable\n' "$persist_key"; partial=1; continue
     fi
-    if printf '%s' "$small" | awk '{if($0 !~ /^[A-Za-z0-9=_.-]*$/ || length($0)>80) exit 1} END{if(NR<1 || NR>16) exit 1}'; then
+    # One field holds a path: persist-state's attempt_trial, in the guard's
+    # own shape (guard.cpp trial_path: /tmp/mx5dr-trial-<6 alphanumerics>/sm.conf).
+    if printf '%s' "$small" | awk -v name="$persist_name" '
+        name=="persist-state" && /^attempt_trial=\/tmp\/mx5dr-trial-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\/sm\.conf$/ {next}
+        {if($0 !~ /^[A-Za-z0-9=_.-]*$/ || length($0)>80) exit 1} END{if(NR<1 || NR>16) exit 1}'; then
         printf '%s.status=valid\n' "$persist_key"
         printf '%s' "$small" | awk -v key="$persist_key" '{printf "%s.line_%d=%s\n", key, NR, $0}'
     else printf '%s.status=malformed\n' "$persist_key"; partial=1; fi

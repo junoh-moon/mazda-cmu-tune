@@ -205,6 +205,39 @@ class StartupDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn('guard.consumed.input_1', values)
                 self.assertNotIn('PRIVATE_SECRET', result.stdout + result.stderr)
 
+    def test_persist_state_with_the_guards_trial_path_is_valid(self):
+        # Car log 2026-11-24: the guard (v1.6.4) writes attempt_trial=<the
+        # trial sm.conf under /tmp> (guard.cpp trial_path); the diagnostics
+        # called that healthy file malformed and exited 1. The path is valid
+        # only in that field and only in the guard's own shape.
+        healthy, _ = self.run_diagnostics()
+        self.assertEqual(healthy.returncode, 0, healthy.stdout)
+        state = ('mx5dr-persist-state-v2\nenabled_boot=%s\nprobation=yes\nfail_count=0\n'
+                 'unconfirmed_count=0\nrecent=-\nattempts_since_healthy=1\nattempt_boot=%s\n'
+                 'attempt_reports=%s\nattempt_trial=%s\nconfirmed_boot=%s\nprevious=none\n'
+                 'healthy_previous=none\ntripped=no\n')
+        good = state % (BOOT.strip(), BOOT.strip(), 'ab' * 32, '/tmp/mx5dr-trial-Ab3xY9/sm.conf', BOOT.strip())
+        (self.guard / 'persist-state').write_text(good)
+        result, values = self.run_diagnostics()
+        self.assertEqual(values['guard.persist_state.status'], 'valid', result.stdout)
+        self.assertEqual(values['guard.persist_state.line_10'], 'attempt_trial=/tmp/mx5dr-trial-Ab3xY9/sm.conf')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for bad in ('/tmp/mx5dr-trial-Ab3xY9/../../etc/sm.conf', '/tmp/mx5dr-trial-Ab3xY/sm.conf',
+                    '/tmp/other-trial-Ab3xY9/sm.conf', '/tmp/mx5dr-trial-Ab3xY9/sm.conf/x'):
+            with self.subTest(trial=bad):
+                (self.guard / 'persist-state').write_text(
+                    state % (BOOT.strip(), BOOT.strip(), 'ab' * 32, bad, BOOT.strip()))
+                result, values = self.run_diagnostics()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(values['guard.persist_state.status'], 'malformed')
+        # A slash in any other field stays malformed.
+        (self.guard / 'persist-state').write_text(good.replace('previous=none', 'previous=/tmp/x'))
+        result, values = self.run_diagnostics()
+        self.assertEqual(values['guard.persist_state.status'], 'malformed')
+        (self.guard / 'last-decision').write_text('attempt_trial=/tmp/mx5dr-trial-Ab3xY9/sm.conf\n')
+        result, values = self.run_diagnostics()
+        self.assertEqual(values['guard.last_decision.status'], 'malformed')
+
     def test_bad_boot_and_source_sha_do_not_echo_untrusted_values(self):
         (self.guard / 'last-boot').write_text('PRIVATE_BOOT\n')
         (self.guard / 'normal.source.sha256').write_text('PRIVATE_SHA\n')

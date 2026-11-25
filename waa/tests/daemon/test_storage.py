@@ -620,7 +620,8 @@ class Storage(unittest.TestCase):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
         generated from the note()/note_detail()/note_receipt() format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
-        call = re.compile(r'\bnote(_detail|_receipt)?\(\s*"((?:[^"\\]|\\.)*)"')
+        # note_at(<time>, "...") is an event row stamped with the act's time
+        call = re.compile(r'\bnote(_detail|_receipt|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
         found = {"": set(), "_detail": set(), "_receipt": set()}
         sites = collections.Counter()
@@ -628,9 +629,9 @@ class Storage(unittest.TestCase):
             for m in call.finditer(text):
                 kind = re.split(r"[ \\]", m[2], 1)[0]
                 if kind.startswith("%s"):
-                    sites[name, m[1] or ""] += 1
+                    sites[name, "" if m[1] == "_at" else m[1] or ""] += 1
                     continue
-                found[m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
+                found["" if m[1] == "_at" else m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
         everything = "\n".join(source.values())
         for (name, how), (count, kinds) in self.DYNAMIC.items():
             self.assertEqual(sites[name, how], count, f"note{how}(\"%s\", ...) sites in {name}: classify the new one")

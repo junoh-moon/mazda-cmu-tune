@@ -476,6 +476,13 @@ int main(int argc, char **argv)
     CHECK("txq at the session end: its minutes, the node read (witness 0x103), only the statuses that occurred",
           r && !strcmp(r, "txq min=1 n=10 res_ms=30/70 old_ms=40 st=0:10 ps=1/0/100"));
     if (r) printf("     %s\n", r);
+    node(0x203, 5, 10); /* the tim image cached: the copy admits it */
+    session("ok");
+    run_for(5000);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("the tim image cached (witness 0x203): fixed reads as with the stock image", r && !strstr(r, "n=0/0") && !strstr(r, "ready=0"));
+    fwr_session_end();
     node(0x003, 5, 10); /* another image cached */
     session("ok");
     run_for(5000);

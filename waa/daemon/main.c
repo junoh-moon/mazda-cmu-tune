@@ -888,6 +888,7 @@ static void observe_activation(const struct receiver *s)
                                                   "BTPairingResult");
     dbus_bool_t paired = TRUE;
     int sent = 0;
+    int64_t sent_at = wpp_now_ms(); /* before the send: the shim may activate before we are back */
     if (m) {
         dbus_message_set_auto_start(m, FALSE);
         dbus_message_set_no_reply(m, TRUE);
@@ -896,8 +897,8 @@ static void observe_activation(const struct receiver *s)
         dbus_message_unref(m);
         dbus_connection_read_write(bus, 0);
     }
-    note("activation_fallback sent=%d connected_ms=%lld service=%d state=%d device=%d result=%d",
-         sent, (long long)(wpp_now_ms() - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
+    note_at(sent_at, "activation_fallback sent=%d connected_ms=%lld service=%d state=%d device=%d result=%d",
+            sent, (long long)(sent_at - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
 }
 
 static void receiver_tick(void)
@@ -1095,6 +1096,7 @@ static enum wpp_pty_status offer_io(int revents)
         d.frame_left = WPP_HDR_LEN + ((size_t)out[0] << 8) + out[1];
         d.writing_credentials = !out[2] && out[3] == WPP_INFO_RESPONSE;
     }
+    int64_t sent_at = wpp_now_ms(); /* the credentials leave with this write: the row's time (note_at) */
     ssize_t n = write(d.pty, out, d.frame_left);
     if (n > 0) {
         d.frame_left -= (size_t)n;
@@ -1102,8 +1104,8 @@ static enum wpp_pty_status offer_io(int revents)
         if (!d.frame_left && d.writing_credentials) {
             if (!d.creds_written && !d.joined)
                 d.no_accept_until = d.offered_at + CREDENTIAL_ACCEPT_MS;
-            note("credential_written n=%u since_offer_ms=%lld", ++d.creds_written,
-                 (long long)(wpp_now_ms() - d.offered_at));
+            note_at(sent_at, "credential_written n=%u since_offer_ms=%lld", ++d.creds_written,
+                    (long long)(sent_at - d.offered_at));
         }
     } else if (n < 0 && errno != EINTR && errno != EAGAIN)
         return errno == EIO ? WPP_PTY_CLOSED : WPP_PTY_ERROR;

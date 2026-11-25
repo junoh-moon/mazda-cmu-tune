@@ -255,10 +255,12 @@ int log_key_row(const char *message)
     return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
            strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
 }
+static int64_t row_at; /* note_at: the row's own time instead of now (0 none) */
 static int vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
-    int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
+    int n = snprintf(line, sizeof line, "%lld ", (long long)(row_at ? row_at : wpp_now_ms()));
+    row_at = 0;
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
@@ -292,6 +294,19 @@ static int vnote(int kind, const char *fmt, va_list ap)
 }
 
 /* 1 when the row was written (admitted), 0 when the budget refused it */
+/* A row stamped with the time of the act it reports, taken just before the act (credentials written,
+   activation sent): another process that reacts to the act stamps its reaction later than that, never earlier
+   (joined.py shim_evidence orders the two logs by these times). */
+int note_at(int64_t at, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    row_at = at;
+    int written = vnote(ROW_EVENT, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
 int note(const char *fmt, ...)
 {
     va_list ap;

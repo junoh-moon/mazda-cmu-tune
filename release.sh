@@ -590,6 +590,11 @@ cmd_unified() {
     t radio_pick-sh env TEST_SHELL=sh sh tests/radio_pick_test.sh "$RF"
     # item radio's diagnostic wl12xx.ko against the stock module, side by side on ARM (unicorn), made at test time
     t wl12xx_diag python3 tests/wl12xx_diag_test.py "$RF"   # unicorn: a user site package
+    # item radio's two Wi-Fi firmware images against the stock image, executed side by side (unicorn: a server test)
+    t wl128x_fw python3 tests/wl128x_fw_test.py "$RF"
+    # the diagnostic module loaded by the stock 3.0.35 kernel through the edited start_wifi.sh, and the stock
+    # control boot (system VM: a server test, the pod image has no system emulator; this run holds the heavy lock)
+    t radio_vm python3 tests/radio_vm_test.py "$RF" "$L/radio-vm"
     A=$U/third_party/oem-aa-mod
     t aatouch-sh sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"

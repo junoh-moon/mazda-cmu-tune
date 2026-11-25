@@ -181,7 +181,7 @@ public:
     const BetaProfile& profile() const { return profile_; }
     const char* reason() const { return reason_; }
     // Replay/test hook (replay_beta --stale-speed off): no speed_check
-    // candidate, so no FIX speed is replaced.
+    // candidate, so neither the FIX nor the first mode-0 speed is replaced.
     // Only before enable().
     bool set_stale_speed(bool on) {
         if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
@@ -272,7 +272,7 @@ public:
             loss_stock_kmh_=last_fix_ns_ && o.mono_ns>=last_fix_ns_ ? last_fix_kmh_ : NAN;
             const int32_t sent=int32_t(uint32_t(o.outgoing[36])|(uint32_t(o.outgoing[37])<<8)|
                 (uint32_t(o.outgoing[38])<<16)|(uint32_t(o.outgoing[39])<<24));
-            loss_wheel_kmh_=NAN;(void)sent;
+            loss_wheel_kmh_=o.choice==adapter::BETA_LOSS_SPEED?sent*0.0036:NAN;
             if(o.choice==adapter::ORIGINAL)++counters_.loss_first_stock;
         }
         if(o.choice==adapter::BETA_REPLACEMENT) {
@@ -281,6 +281,8 @@ public:
             ++counters_.speed_overlay_sends;if(o.result)++counters_.speed_overlay_nonzero;
         } else if(o.choice==adapter::BETA_STALE_SPEED) {
             ++counters_.stale_speed_sends;if(o.result)++counters_.stale_speed_nonzero;
+        } else if(o.choice==adapter::BETA_LOSS_SPEED) {
+            ++counters_.loss_speed_sends;if(o.result)++counters_.loss_speed_nonzero;
         } else if(o.position_class==adapter::POSITION_NO_FIX_STALE)++counters_.original_nofix_sends;
         else if(o.original_mode==0)++counters_.original_mode0_sends;
     }
@@ -888,7 +890,7 @@ private:
     // One beta_loss row per loss (the first mode-0 send after a FIX or
     // another non-LOST class), written once the episode published its first
     // dead-reckoned candidate, left GPS_LOST/ENGAGED, or after 5 s: what the
-    // first send carried (choice, reason; 0 = stock),
+    // first send carried (choice, reason; BETA_LOSS_SPEED = 8, 0 = stock),
     // the newest stock FIX speed before it, the wheel speed sent, the age of
     // the last accepted BETA anchor and the first published bearing.
     template<class J> void loss_row(J& j,uint64_t now,const navigation::Pipeline& nav) {

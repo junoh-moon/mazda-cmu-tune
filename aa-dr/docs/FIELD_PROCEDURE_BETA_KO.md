@@ -218,6 +218,7 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
 
 `python3 analyze_logs.py mx5dr-logs-….tar`가 BETA 행을 검사합니다. 위치를 바꾼 송신(choice 3)마다 원본 mode 0, 정확도 0 초과 40 m 이하(터널 모드에서는 40 m로 고정된 값이며 GPS 복귀 점프는 기록의 `accuracy_honest_m`과 비교합니다), 0~7·24~31바이트 원본 유지, `hasAccuracy=1`, 앞선 `ENGAGED`/`GPS_LOST` 상태, GPS 복귀 뒤 치환 없음을 확인합니다.
 속도만 바꾼 송신(choice 4)마다 원본 mode 1/2이고 위치 시각 utc 0(NO_FIX), 바뀐 바이트가 32와 36~39뿐, `hasSpeed=1`, 앞선 `NO_FIX`/`SPEED_ENGAGED` 상태, 속도가 송신 전 0.5초 안에 기록된 바퀴 속도 중 하나와 1 mm/s 안에서 같은지(바퀴 기록이 없으면 0~100 m/s 범위만)를 확인합니다. 다른 위치 상태에서 바꾼 송신은 모두 `violation`입니다.
+낡은 순정 속도 송신(choice 7, 2026-11-25 차주 승인, validation/STALE_SPEED_2026-11-25.md)마다 순정 GPS fix(mode 1/2, class FIX)이고 바뀐 바이트가 32와 36~39뿐, `hasSpeed=1`, 행의 `"sc":[결과, 순정 mm/s, 범위 아래, 범위 위, 바퀴 mm/s]`에서 순정 속도가 범위 밖으로 3 km/h + 3 %보다 벗어났고 보낸 속도가 바퀴 속도인지 확인합니다. GPS 상실 첫 송신(choice 8)마다 mode 0, class LOST, `"loss_first":true`, 바뀐 바이트가 32와 36~39뿐인지 확인합니다. 상실마다 `beta_loss` 행 하나(첫 송신이 무엇이었는지 `first`, 직전 순정 속도, 보낸 바퀴 속도, 마지막 앵커 나이, 첫 교체 방위)가 남고, 요약 행의 `"speed_check":[choice 7 송신, 그중 결과 0 아님, choice 8 송신, 그중 결과 0 아님, 첫 송신이 순정 그대로 나간 상실 수, 공표한 후보 수]`가 세 덮어쓰기를 따로 셉니다(하나라도 0이 아닐 때만 붙음).
 요약에는 `speed_overlay_sends`, 그중 결과가 0이 아닌 수, `NO_FIX`/`SPEED_ENGAGED` 상태별 시간이 나옵니다.
 핵심 측정은 다음 줄입니다. GPS 복귀 때 마지막으로 보낸 DR 위치와 첫 GPS 위치의 거리(시간 차를 속도·방위로 맞춘 값 포함)를 그때 보고한 정확도와 비교합니다.
 

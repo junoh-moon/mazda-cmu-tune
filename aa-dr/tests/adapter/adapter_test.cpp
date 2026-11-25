@@ -347,7 +347,11 @@ static void loss_send(Choice choice, Reason reason, bool first, int32_t stock_e3
     }
     assert(!std::memcmp(fix_payload,before,48)); // OEM memory untouched
     assert(last_position.position_class==POSITION_LOST && last_event.position_class==POSITION_LOST);
-    if (choice==ORIGINAL) assert(!std::memcmp(sent,fix_payload,48));
+    if (choice==BETA_LOSS_SPEED) {
+        for(unsigned i=0;i<48;++i)
+            if(i!=32 && !(i>=36 && i<40))assert(sent[i]==fix_payload[i]);
+        assert(sent[32]==1);
+    } else if (choice==ORIGINAL) assert(!std::memcmp(sent,fix_payload,48));
 }
 // encode_bearing_overlay alone: the e6 value sent, and what Android Auto
 // makes of it (int -> float * 1e-6f, then [0, 360) normalisation).
@@ -741,11 +745,11 @@ static int beta_main(const char* test) {
         beta_session_result=mx5::runtime::session_trace::UNOBSERVED;check_send(0,280,BETA_STALE_SPEED,SPEED_CHECK_STALE);
         beta_session_result=mx5::runtime::session_trace::OBSERVED;
         // A speed_check candidate never feeds the DR replacement, the NO_FIX
-        // overlay or the G3 bearing. The first LOST call after a FIX passes
-        // the original (the class change revoked the candidate); a second
-        // LOST call with a current speed_check candidate does too.
+        // overlay or the G3 bearing. After a FIX the LOST call takes the
+        // handed-over speed (choice 8), never the DR path; a second LOST call
+        // with a current speed_check candidate passes the original.
         publish_on_position=false;
-        loss_send(ORIGINAL,EPOCH_MISMATCH,true);
+        loss_send(BETA_LOSS_SPEED,PASS,true);
         { make_fix_payload();uint8_t position[72]={};
           putd(position+16,STORED_LAT);putd(position+24,STORED_LON);
           VehicleData data={1,fix_payload,48};
@@ -786,6 +790,72 @@ static int beta_main(const char* test) {
           position_enter(0,position);run_send(data,false);run_send(data,true);
           assert(last_event.reason==EXTRA_LOCATION);position_leave(); }
         publish_on_position=false;check_send(0,280,ORIGINAL,SPEED_CHECK_NONE);assert(faulted());
+    } else if (!std::strcmp(test,"beta_loss_speed")) {
+        // First mode-0 LOCATION of a loss (validation/STALE_SPEED_2026-11-25.md,
+        // owner approved 2026-11-25): the FIX -> LOST revocation leaves no
+        // selectable candidate, so the speed_check candidate current at the
+        // loss gives the wheel speed (bytes 32, 36..39 only).
+        beta_fixture=false;check_fixture=true;check_lo=12.0;check_hi=13.0;
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        loss_send(BETA_LOSS_SPEED,PASS,true);
+        assert(get32(sent+36)==12346 && sent[16]==0 && get32(sent+44)==0 && sent[40]==1);
+        // The second mode-0 call has nothing (the worker has not published yet).
+        loss_send(ORIGINAL,EPOCH_MISMATCH,false);
+        // A full DR candidate at the first mode-0 call wins over the speed.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        { check_fixture=false;beta_fixture=true;check_lost_publish=true;
+          loss_send(BETA_REPLACEMENT,PASS,true);
+          check_fixture=true;beta_fixture=false;check_lost_publish=false; }
+        // Stopped wheels and no stock speed: nothing to correct.
+        check_lo=check_hi=check_now=0;
+        check_send(m_stopped_speed,0,ORIGINAL,SPEED_CHECK_IN_BAND);
+        { mutate_snapshot=m_stopped_speed;publish_on_position=false;
+          loss_send(ORIGINAL,OVERLAY_NOT_NEEDED,true,0);mutate_snapshot=0;publish_on_position=true; }
+        // Stopped wheels and a frozen stock speed: 0 is sent.
+        check_send(m_stopped_speed,0,ORIGINAL,SPEED_CHECK_IN_BAND);
+        loss_send(BETA_LOSS_SPEED,PASS,true,3000);assert(get32(sent+36)==0);
+        check_lo=12.0;check_hi=13.0;check_now=12.3455;
+        // The handed-over lease ends as any candidate's: the stock leaves.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        clock_ns+=200000000;loss_send(ORIGINAL,EXPIRED,true);
+        // No speed_check candidate in the slot at the loss (sensor gap, G3).
+        check_send(m_not_check,12500,ORIGINAL,SPEED_CHECK_NONE);
+        loss_send(ORIGINAL,EPOCH_MISMATCH,true);
+        // A loss after a NO_FIX (not a FIX) has no handover.
+        { check_fixture=false;speed_fixture=true;beta_fixture=true;make_overlay_payload(1111);
+          overlay_send(0,PASS);
+          speed_fixture=false;beta_fixture=false;check_fixture=true;
+          loss_send(ORIGINAL,EPOCH_MISMATCH,true); }
+        // A revocation between the POSITION and its send (storage change,
+        // hold): the handed-over candidate is gone too.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        { make_fix_payload();uint8_t position[72]={};put32(position+8,uint32_t(fix_utc));
+          putd(position+16,STORED_LAT);putd(position+24,STORED_LON);
+          VehicleData data={1,fix_payload,48};
+          position_enter(0,position);invalidate();run_send(data,true);position_leave();
+          assert(last_event.loss_first && last_event.reason==EPOCH_MISMATCH && last_event.choice==ORIGINAL); }
+        // Frozen LOCATION coordinates other than the POSITION's (9 of 96
+        // stored first sends): the call context ties them, as for choice 3.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        { make_fix_payload();uint8_t position[72]={};put32(position+8,uint32_t(fix_utc));
+          putd(position+16,STORED_LAT+2e-4);putd(position+24,STORED_LON);
+          VehicleData data={1,fix_payload,48};
+          position_enter(0,position);run_send(data,false);position_leave();
+          assert(last_event.loss_first && last_event.reason==PASS && last_event.choice==BETA_LOSS_SPEED);
+          for(unsigned i=0;i<48;++i)if(i!=32 && !(i>=36 && i<40))assert(sent[i]==fix_payload[i]); }
+        // Hold: a failed send of the speed holds BETA like the other overlays.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        { const uint32_t g=generation();
+          next_result=-4;loss_send(BETA_LOSS_SPEED,PASS,true);
+          assert(beta_held() && hold_set_events==1 && generation()>g);
+          next_result=0;check_send(0,12500,ORIGINAL,SPEED_CHECK_NONE);
+          assert(!beta_held() && hold_cleared_events==1); }
+        // Outside Mode::BETA nothing is handed over.
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        assert(set_mode(OBSERVE));loss_send(ORIGINAL,DISABLED,true);
+        assert(set_mode(BETA));
+        check_send(0,12500,ORIGINAL,SPEED_CHECK_IN_BAND);
+        loss_send(BETA_LOSS_SPEED,PASS,true);
     } else if (!std::strcmp(test,"beta_undeclined")) {
         // Sessions were not declined by the installer: an UNOBSERVED send
         // session means the fence is missing, so the original passes.

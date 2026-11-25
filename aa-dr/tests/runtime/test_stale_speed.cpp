@@ -11,6 +11,8 @@
 //     coverage publish no candidate; slip (|rear - front| > 3 km/h) neither;
 //   * switched off with BETA (disable, fault), in a G3 bearing window and
 //     with set_stale_speed(false);
+//   * the first mode-0 send of a loss carries the wheel speed (choice 8) and
+//     the loss row records it.
 #include "runtime/beta_controller.h"
 #include "adapter/session_hooks.h"
 #include "navigation/pipeline.h"
@@ -267,6 +269,8 @@ void switched_off() {
         c.front_kmh = c.rear_kmh = 30;
         uint64_t t = S;
         for (unsigned k = 0; k < 6; ++k) { t += S; c.run(t); assert(c.fix(1, 5.0) == A::ORIGINAL); }
+        // ... and no first mode-0 speed either.
+        t += S; c.run(t); assert(c.fix(0, 5.0) == A::ORIGINAL);
     }
     printf("PASS switched_off\n");
 }
@@ -287,6 +291,37 @@ void hold() {
     printf("PASS hold\n");
 }
 
+// The first mode-0 send of a loss: the wheel speed, the loss row, and the
+// later sends (the worker publishes for LOST only after it saw that call).
+void loss_first() {
+    Car c;
+    c.front_kmh = c.rear_kmh = 40;
+    uint64_t t = S;
+    for (unsigned k = 0; k < 8; ++k) { t += S; c.run(t); c.fix(1, 40.0); }
+    // The receiver froze 52 km/h; the car brakes to 40 (already there).
+    t += S; c.run(t);
+    uint8_t out[48];
+    assert(c.fix(0, 52.0, out) == A::BETA_LOSS_SPEED && fabs(c.sent_kmh() - 40.0) < 0.05);
+    assert(out[32] == 1 && out[16] == 0);
+    c.run(t + 200 * MS);
+    t += S; c.run(t); const int second = c.fix(0, 52.0);
+    assert(second != A::BETA_LOSS_SPEED);                      // once per loss
+    c.run(t + 6 * S); t += 6 * S;
+    const std::string row = c.last("\"kind\":\"beta_loss\"");
+    assert(!row.empty() && row.find("\"first\":[8,0]") != std::string::npos);
+    assert(row.find("\"stock_kmh\":40") != std::string::npos && row.find("\"wheel_kmh\":40") != std::string::npos);
+    // The GPS returns; a later loss after a sensor gap (no candidate) leaves the
+    // first send as stock and says so.
+    t += S; c.run(t); c.fix(1, 40.0);
+    t += S; c.run(t); c.fix(1, 40.0);
+    c.wheels_on = false; t += S; c.run(t);
+    assert(c.fix(0, 40.0) == A::ORIGINAL);
+    c.wheels_on = true; c.run(t + 6 * S); t += 6 * S;
+    assert(c.last("\"kind\":\"beta_loss\"").find("\"first\":[0,") != std::string::npos);
+    assert(c.has(",1,0,1,") && c.last("\"kind\":\"beta_summary\"").find("\"speed_check\":[") != std::string::npos);
+    assert(!c.j.failed);
+    printf("PASS loss_first\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -301,5 +336,6 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "fresh") freshness_and_slip();
     if (only.empty() || only == "off") switched_off();
     if (only.empty() || only == "hold") hold();
+    if (only.empty() || only == "loss") loss_first();
     return 0;
 }

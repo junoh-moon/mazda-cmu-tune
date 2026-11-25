@@ -37,8 +37,11 @@ struct Context {
     // Diagnostic build (set_diag(true)) only. diag_arm: the arm of the BETA
     // candidate that replaced this call's LOCATION.
     uint8_t diag_arm;
-    // First LOST POSITION after a non-LOST class (loss_first).
-    bool loss_first;
+    // First LOST POSITION after a non-LOST class (loss_first), and for a
+    // FIX -> LOST transition the speed_check candidate that was current
+    // right before this POSITION revoked it (handover; BETA_LOSS_SPEED).
+    bool loss_first, handover_ok;
+    DrSnapshot handover;
 };
 // Each active POSITION owns exactly one slot. A flat pool preserves the full
 // request trace across the OEM call without allocating it on a small OEM stack
@@ -434,6 +437,39 @@ Reason choose_stale_speed(Context& ctx, uint64_t time,
         return EPOCH_MISMATCH;
     return PASS;
 }
+// Mode::BETA, the first LOST LOCATION of a loss when choose_beta cannot
+// replace it (validation/STALE_SPEED_2026-11-25.md, owner approved
+// 2026-11-25): the speed_check candidate handed over by this POSITION's
+// FIX -> LOST transition gives only hasSpeed/speed, as the NO_FIX overlay
+// does; position, accuracy, bearing and timestamps stay the stock's. Like
+// choose_beta (and unlike the FIX/NO_FIX overlays) the mode-0 LOCATION is
+// tied to its POSITION by the call context only: in 9 of 96 stored first
+// mode-0 sends its frozen coordinates were not the POSITION's.
+Reason choose_loss_speed(Context& ctx, uint64_t time,
+                         const runtime::session_trace::Snapshot& session,
+                         const uint8_t original[48], uint8_t bytes[48]) {
+    if (!ctx.handover_ok) return NOT_READY;
+    if (beta_hold.load(std::memory_order_acquire)) return HELD;
+    if (!options.allow_beta || !options.clock ||
+        ctx.provenance.domain != Provenance::Domain::BETA) return BAD_PROVENANCE;
+    if (session.result != runtime::session_trace::OBSERVED &&
+        !(session.result == runtime::session_trace::UNOBSERVED && options.sessions_declined))
+        return EPOCH_MISMATCH;
+    const DrSnapshot& s = ctx.handover;
+    // Nothing revoked since this POSITION (hold, storage change, fence).
+    const uint32_t live_generation = prediction_generation.load(std::memory_order_acquire);
+    if (ctx.generation != live_generation || s.source_epoch != ctx.provenance.source_epoch ||
+        s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
+    if (!s.ready || !s.beta || !s.speed_check || s.speed_only || s.bearing_only) return NOT_READY;
+    if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
+        time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
+    const bool original_speed = original[32] != 0 && int32_t(get32(original + 36)) > 0;
+    if (!original_speed && (s.stopped || !(s.speed_mps > 0))) return OVERLAY_NOT_NEEDED;
+    if (!encode_speed_overlay(s, original, bytes)) return BAD_ENCODING;
+    if (prediction_generation.load(std::memory_order_acquire) != live_generation)
+        return EPOCH_MISMATCH;
+    return PASS;
+}
 // Diagnostic observation of one type-21 send while set_diag(true): records
 // the original number_in_use, the presence word and the arm of this call's
 // BETA LOCATION replacement. Never changes the send (the beta.12 S5 rewrite
@@ -665,12 +701,26 @@ void position_enter(void* manager, const void* input) {
     ctx.coordinates_e7 = ctx.decoded &&
         scaled(event.position.latitude_deg, 1e7, &ctx.latitude_e7) &&
         scaled(event.position.longitude_deg, 1e7, &ctx.longitude_e7);
+    // A loss reported after a FIX: keep a copy of the speed_check candidate
+    // that is current right now, before the revocation below makes it
+    // unselectable (BETA_LOSS_SPEED; used only by this POSITION's send).
+    const uint32_t before_revoke = generation();
+    bool handover = false;
+    if (ctx.position_class == POSITION_LOST && mode() == BETA &&
+        previous_class.load(std::memory_order_acquire) == int(POSITION_FIX) &&
+        pthread_mutex_trylock(&snapshot_mutex) == 0) {
+        ctx.handover = candidate;
+        pthread_mutex_unlock(&snapshot_mutex);
+        handover = ctx.handover.speed_check && ctx.handover.prediction_generation == before_revoke;
+    }
     // Revoke before queuing the observation: async estimator cannot preserve an
     // old DR_ACTIVE candidate across GPS/native-DR return and another outage,
     // nor a speed overlay candidate across NO_FIX -> FIX (class change).
     const int before_class = revoke_on_transition(ctx.original_mode, ctx.position_class);
     ctx.generation = generation();
     ctx.loss_first = ctx.position_class == POSITION_LOST && before_class != int(POSITION_LOST);
+    // Exactly the revocation of this transition happened in between.
+    ctx.handover_ok = handover && before_class == int(POSITION_FIX) && ctx.generation == before_revoke + 1;
     if (ctx.decoded) {
         const PositionContext input_context={event.position,ctx.request_result,
             ctx.request_trace,ctx.sequence,ctx.generation,0};
@@ -831,6 +881,11 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                 if (event.reason == PASS) {
                     event.choice = BETA_REPLACEMENT;
                     if (diagnostic) { ctx->diag_arm = arm; event.diag_arm = arm; }
+                } else if (ctx->handover_ok) {
+                    // The reason now says why the speed was not replaced.
+                    event.reason = choose_loss_speed(*ctx, event.mono_ns, event.send_session,
+                                                     event.original, replacement);
+                    if (event.reason == PASS) event.choice = BETA_LOSS_SPEED;
                 }
             }
             else if (current == SCRUB_STALE) {
@@ -862,8 +917,8 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
     // BETA hold (design S4): a failed replaced send withdraws BETA until the
     // OEM path itself is seen succeeding again with its own payload.
     if ((event.choice == BETA_REPLACEMENT || event.choice == BETA_SPEED_OVERLAY ||
-         event.choice == BETA_BEARING_OVERLAY || event.choice == BETA_STALE_SPEED) &&
-        result != 0) {
+         event.choice == BETA_BEARING_OVERLAY || event.choice == BETA_STALE_SPEED ||
+         event.choice == BETA_LOSS_SPEED) && result != 0) {
         // Revoke first: the failed candidate is unselectable even after a
         // later ORIGINAL 0 clears the hold (BETA_DECISIONS 3.6).
         invalidate();

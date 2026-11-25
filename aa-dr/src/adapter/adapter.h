@@ -24,9 +24,13 @@ enum Mode { OFF = 0, OBSERVE = 1, SCRUB_STALE = 2, ASSIST = 3, BETA = 4 };
 // approved 2026-11-25): the original 48 bytes with only hasSpeed (32) and
 // speed_e3 (36..39) replaced by the wheel speed, because the stock speed lies
 // outside what the wheels did during the receiver's lag (speed_check band).
+// BETA_LOSS_SPEED (same record): the first mode-0 LOCATION of a loss (FIX ->
+// LOST), which no dead-reckoned candidate can reach yet; only hasSpeed (32)
+// and speed_e3 (36..39) take the wheel speed of the speed_check candidate
+// that was current when the loss was reported.
 enum Choice { ORIGINAL = 0, SCRUBBED = 1, DR_REPLACEMENT = 2, BETA_REPLACEMENT = 3,
               BETA_SPEED_OVERLAY = 4, DIAG_SATELLITE_RETIRED = 5, BETA_BEARING_OVERLAY = 6,
-              BETA_STALE_SPEED = 7 };
+              BETA_STALE_SPEED = 7, BETA_LOSS_SPEED = 8 };
 // The stale speed band margin: the stock speed is stale when it lies below
 // lo - (ABS + REL * lo) or above hi + (ABS + REL * hi) (m/s; lo/hi the
 // speed_check band) and also outside now +- (ABS + REL * now) of the wheel

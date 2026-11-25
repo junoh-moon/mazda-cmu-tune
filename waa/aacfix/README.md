@@ -222,7 +222,13 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   queued gives 285 ms of silence (W38); after a 4 s gap the delay settles at 1107..1118 ms (cap + D0 = 1131 ms, W39); on
   a start in real time the 700 ms gap leaves 91..191 ms of silence with the cushion and 393..401 ms with today's push,
   the 300 ms gap none with it and 0..88 ms without (W40, four runs); a Stop is silent within 350 ms (W41); +/-1.5 % phone clock: 1..3
-  drops, 11..12 repeats, no silence in 95 s (W42).
+  drops, 11..12 repeats, no silence in 95 s (W42). Host case CU (`host_cush.c`): the state machine itself on a
+  simulated clock, in front of a model of the stock chain and of the gate's device (no ring) or the car's dmix
+  (128 ms / 32 ms). W42's drift is silent on both; the lowest reserve late in the slow part is 143 ms (chain + FIFO;
+  79 ms in the chain) on the gate's device and 309 ms (235) on the dmix, so a stall of the pusher must be longer than
+  that to be heard. On W40's start (200 ms after the first unit, then real time) the cushion holds the same reserve
+  as the direct push at the same sink start latency: the improvement the qemu case measures comes from when the
+  stock sink starts after its first buffer, which the cushion delays by 320 ms.
 
 Verdict (`verdict=aac-dead`, `verdict_why=` `own-error|own-noout|own-stall|own-build|not-routed`, `verdict_ms=`
 CLOCK_MONOTONIC, `win_units`/`win_out`: units offered and PCM bytes of the failing pipeline, or units of sound and

@@ -577,6 +577,22 @@ def host_pace(work, report):
     return r.returncode == 0 and "PACE PASS" in r.stdout, r.stdout + r.stderr
 
 
+def host_cush(work, report):
+    """host_cush.c: the playout cushion's state machine (aacfix.c included) on a simulated clock, in front of a model of
+    the stock chain and of the gate's device (no ring) or the car's dmix (128 ms / 32 ms): W42's drift and W40's
+    start in real time, deterministically (the qemu cases' timing is the host's)."""
+    host = work / "hostcush"
+    (host / "state").mkdir(parents=True, exist_ok=True)
+    (host / "state").chmod(0o700)
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", f'-DWAA_AAC_DIR="{host / "state"}"',
+                    "-o", str(host / "host_cush"), str(HERE / "host_cush.c"),
+                    *[str(AACFIX / c) for c in AACFIX_SOURCES if c != "aacfix.c"], "-ldl", "-lpthread"], check=True)
+    r = subprocess.run([str(host / "host_cush")], capture_output=True, text=True, timeout=120,
+                       env={"PATH": "/usr/bin:/bin"})
+    (report / "CU_host_cush.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "CUSH PASS" in r.stdout, r.stdout + r.stderr
+
+
 def host_patch(work, report):
     """host_patch.c: the patch sequence chswap.c, vwin.c and ping.c share, with mprotect failing on request."""
     host = work / "hostp"
@@ -893,6 +909,8 @@ def main():
              + text.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
+        ok, text = host_cush(work, report)
+        need(ok, "CU the playout cushion's state machine on a simulated clock (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
@@ -1458,7 +1476,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W43 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH AP CU O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W43 V LQ", flush=True)
         return 0
 
 

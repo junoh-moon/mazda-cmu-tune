@@ -2212,6 +2212,16 @@ static void moved_before_session() {
       s=garage_sample(32*S,0,false,0);s.pre_watch=true;s.pre_m=1.4;t.tick(j,s,0,0);
       CHECK(has(j.last("\"event\":\"t30\""),"\"m_b\":0.0,\"m_pre\":1.4,\"v\""));
       adapter::set_bearing_overlay(false); }
+    // Replay-only (replay_beta --t30-pre off, G11 against 1.0.15): the t30 row
+    // as before 19cda0f; the start row keeps m_pre.
+    { G3Tracker t=started_garage(depart_record());t.set_t30_pre(false);Rows j;
+      t.send(location(1*S,true,0,0));
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=1.2;t.tick(j,s,0,0);
+      t.send(location(32*S,true,0,0));
+      s=garage_sample(32*S,0,false,0);s.pre_watch=true;s.pre_m=1.4;t.tick(j,s,0,0);
+      CHECK(has(j.last("\"event\":\"t30\""),"\"m_b\":0.0,\"v\"") &&
+            has(j.last("\"event\":\"start\""),"\"m_pre\":1.2"));
+      adapter::set_bearing_overlay(false); }
     // No watch (pre_watch false, e.g. the g3-garage-off marker): no rule, no field.
     { G3Tracker t=started_garage(depart_record());Rows j;t.send(location(1*S,true,0,0));
       G3Sample s=garage_sample(1*S,0,false,0);s.pre_m=100;t.tick(j,s,0,0);

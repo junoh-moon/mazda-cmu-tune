@@ -992,7 +992,10 @@ inline const char* g3_state_name(G3State s) {
 
 class G3Tracker {
 public:
-    G3Tracker() { clear(); }
+    G3Tracker() : t30_pre_(true) { clear(); }
+    // Replay/test hook (replay_beta --t30-pre off, the G11 comparison with
+    // 1.0.15): the t30 row without m_pre, as before 19cda0f. Kept by clear().
+    void set_t30_pre(bool on) { t30_pre_=on; }
     G3State state() const { return state_; }
     const char* reason() const { return reason_; }
     bool active() const { return state_!=G3_OFF; }
@@ -1466,6 +1469,7 @@ private:
     uint64_t session_ns_;
     double session_m0_;
     bool start_done_, t30_done_, course_done_;
+    bool t30_pre_;
     bool stock_valid_, stock_has_;
     double stock_deg_, stock_speed_;
     unsigned stock_n_, stock_zero_, stock_none_;
@@ -1681,7 +1685,8 @@ private:
         // when the watch runs (t30 too since 2026-11-25: the survey could
         // not grade the moved_before_session veto from the start row alone).
         char pre[32]="";
-        if(s.pre_watch && strcmp(event,"course"))snprintf(pre,sizeof pre,",\"m_pre\":%.1f",s.pre_m);
+        if(s.pre_watch && (!strcmp(event,"start") || (t30_pre_ && !strcmp(event,"t30"))))
+            snprintf(pre,sizeof pre,",\"m_pre\":%.1f",s.pre_m);
         row(j,",\"mono_ns\":%llu,\"event\":\"%s\",\"g3\":\"%s\",\"reason\":\"%s\",\"t_s\":%s,\"m_s\":%s,"
               "\"m_b\":%.1f%s,\"v\":%.2f,\"rev\":[%d,%d],\"carried\":%s,\"body\":%s,\"unc_d\":%s,\"travel\":%s,\"stock\":%s,"
               "\"stock_n\":%u,\"stock_zero\":%u,\"stock_none\":%u%s%s}",

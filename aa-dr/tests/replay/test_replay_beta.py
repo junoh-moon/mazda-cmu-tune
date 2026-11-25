@@ -232,6 +232,24 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertIn('"speed_overlay_nonzero":', old)
         self.assertIn(',"speed_mps":', old)
 
+    def test_t30_pre_off_gives_the_1015_t30_row(self):
+        # G11 with the garage carry on (2026-11-25): --t30-pre off leaves m_pre
+        # out of the g3_first t30 row (19cda0f); the start row keeps it.
+        def rows(*flags):
+            out = os.path.join(self.tmp.name, "g3-%s.jsonl" % "-".join(flags or ("default",)))
+            store = os.path.join(self.tmp.name, "store-%s" % "-".join(flags or ("default",)))
+            os.mkdir(store)
+            self.run_tool("--real-only", "--g3", "on", "--g3-garage", "on", "--g3-store", store, "--g3-out", out, *flags)
+            with open(out) as f:
+                return [json.loads(l) for l in f if '"kind":"g3_first"' in l]
+        new, old = rows(), rows("--t30-pre", "off")
+        pick = lambda rs, e: [r for r in rs if r["event"] == e]
+        self.assertEqual(len(pick(new, "t30")), 1)
+        self.assertIn("m_pre", pick(new, "t30")[0])
+        self.assertNotIn("m_pre", pick(old, "t30")[0])
+        self.assertIn("m_pre", pick(old, "start")[0])
+        self.assertEqual({k: v for k, v in pick(new, "t30")[0].items() if k != "m_pre"}, pick(old, "t30")[0])
+
     def test_real_tunnel_follows_wheel_speed_and_stops_at_gps_return(self):
         r, sends, _ = self.run_tool("--real-only", "--check")
         self.assertEqual(r["check"], "pass")

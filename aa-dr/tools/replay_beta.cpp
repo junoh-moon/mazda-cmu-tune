@@ -589,6 +589,9 @@ struct Options {
     // 2026-11-25 (BetaController::set_old_names), for the G11 comparison with
     // 1.0.15; the values are the same.
     bool old_names;
+    // --t30-pre off: the g3_first t30 row without m_pre (G3Tracker::set_t30_pre),
+    // for the G11 comparison with 1.0.15 with the garage carry on.
+    bool t30_pre;
     // --low-gyro off: the owner marker low-gyro-off
     // (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md).
     bool low_gyro;
@@ -1022,6 +1025,7 @@ bool start_product(uint64_t t) {
             if (w == R::G3_WORKER_RESTART) snprintf(prev_boot, sizeof prev_boot, "%s", boot.c_str());
         } else if (!opt.g3_store.empty()) R::g3_last_start_swap(opt.g3_store.c_str(), boot.c_str(), prev_boot);
         if (!opt.g3_store.empty()) load = R::g3_load(opt.g3_store.c_str(), &stored);
+        g3.set_t30_pre(opt.t30_pre);
         g3.start(t, true, "replay", boot.c_str(), "none", opt.g3_rt, load, stored, opt.g3_garage, prev_boot, swap);
         // runtime.cpp: the watch runs for the lazy token and for every
         // garage-on tracker (moved_before_session reads it).
@@ -1486,6 +1490,7 @@ void usage() {
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
+        "                   [--t30-pre on|off]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1506,6 +1511,7 @@ int main(int argc, char** argv) {
     opt.low_gyro = true;
     opt.stale_speed = true;
     opt.old_names = false;
+    opt.t30_pre = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1613,6 +1619,11 @@ int main(int argc, char** argv) {
             const std::string v = argv[++i];
             if (v != "old" && v != "new") { usage(); return 2; }
             opt.old_names = v == "old";
+        }
+        else if (a == "--t30-pre" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.t30_pre = v == "on";
         }
         else if (a == "--map" && more) opt.map_file = argv[++i];
         else if (a == "--check") opt.check = true;

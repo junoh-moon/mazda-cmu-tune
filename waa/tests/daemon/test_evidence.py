@@ -205,8 +205,9 @@ class Evidence(test_daemon.Trial):
 
     def test_a_stalled_flash_write_does_not_move_the_activation_gate(self):
         # Each keeper write stalls 4 s (flash on this unit can stall for
-        # seconds); the activation gate at +2 s and its 1 s rechecks keep
-        # their time while the copy is in flight.
+        # seconds); the activation check on the stock start (btstart is set
+        # at CONNECTED here) and its 1 s rechecks keep their time while the
+        # copy is in flight.
         keep = self.archives(count=3, size=10000)
         self.env["WAA_TEST_KEEP_STALL_MS"] = "4000"
         self.shim.activated = self.shim.pairreq = 0
@@ -222,7 +223,7 @@ class Evidence(test_daemon.Trial):
         rows = self.log().splitlines()
         gate = [int(r.split("connected_ms=")[1].split()[0]) for r in rows if "activation_fallback skipped=" in r]
         # A copy in this loop would put the first row at +4 s or later.
-        self.assertTrue(2000 <= gate[0] < 2500 and 3000 <= gate[1] < 3500, gate)
+        self.assertTrue(0 <= gate[0] < 500 and 1000 <= gate[1] < 1500, gate)
         self.assertNotIn(" oem_keep ", self.log(), "the copy is still stalled")
         self.logged("oem_keep why=tick kept=log_0001.tar.gz:10000,log_0002.tar.gz:10000,log_0003.tar.gz:10000", 20)
         self.assertEqual(self.kept(keep), ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])

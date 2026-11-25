@@ -1005,13 +1005,14 @@ class Trial(unittest.TestCase):
         self.advance(.074)
         self.bca_cmd("handsfree-count")
         self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
-        # One registration sample, one gate query and one immediate edge query.
-        self.assertEqual(self.bca.stdout.readline().strip(), "3", "early Handsfree requery")
+        # One registration sample, the query on the stock start (btstart is set at CONNECTED), the +2 s query
+        # and one immediate edge query.
+        self.assertEqual(self.bca.stdout.readline().strip(), "4", "early Handsfree requery")
         self.run_poll_timeouts()
         self.logged("skipped=not-connected connected_ms=2600")
         self.bca_cmd("handsfree-count")
         self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
-        self.assertEqual(self.bca.stdout.readline().strip(), "4")
+        self.assertEqual(self.bca.stdout.readline().strip(), "5")
         self.assertNotIn("activation_fallback sent=", self.log())
 
     def negative_handsfree_queries(self, intervals):
@@ -1104,8 +1105,8 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=activation-timeout failures=1")
         self.bca_cmd("handsfree-count")
         self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
-        # Registration, two ordinary queries, one exception.
-        self.assertEqual(self.bca.stdout.readline().strip(), "4", "extra pre-cutoff query")
+        # Registration, the query on the stock start (set at CONNECTED), two ordinary queries, one exception.
+        self.assertEqual(self.bca.stdout.readline().strip(), "5", "extra pre-cutoff query")
         self.assertNotIn("activation_fallback sent=", self.log())
 
     def test_handsfree_spacing_just_inside_cutoff(self):
@@ -1193,13 +1194,16 @@ class Trial(unittest.TestCase):
         self.assertNotIn("activation_fallback sent=", self.log())
 
     def test_handsfree_query_recovers(self):
-        self.shim.activated = self.shim.pairreq = 0
+        # the stock start comes after BCA stopped answering (at CONNECTED the query on it would succeed)
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
         self.bca.send_signal(signal.SIGSTOP)
         try:
+            self.shim.btstart = 1
+            self.shim.save()
             self.logged("skipped=query-failed", 4)
         finally:
             self.bca.send_signal(signal.SIGCONT)
@@ -1599,11 +1603,46 @@ class Trial(unittest.TestCase):
         self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
         self.logged("activation_fallback sent=1")
-        self.assertRegex(self.log(), r"activation_fallback sent=1 connected_ms=2\d{3} service=1 state=3 device=7 result=100")
-        self.advance(11)
+        # btstart was set before CONNECTED: the first look sends (no grace of 2 s)
+        self.assertRegex(self.log(), r"activation_fallback sent=1 connected_ms=\d{1,3} service=1 state=3 device=7 result=100")
+        self.advance(13)  # the send came within a second of CONNECTED: its +15 s cutoff is still ahead
         self.assertNotIn("finish reason=activation-timeout", self.log())
         self.advance(3)
         self.assertIn("finish reason=activation-timeout failures=1", self.log())
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
+    def test_fallback_follows_the_stock_start_without_a_grace(self):
+        """The fallback answers the BLM's StartBtConnection (btstart=1) as soon as it is seen and a Handsfree
+        answer for the offered device qualifies, not at CONNECTED + 2 s: a bonded phone at GAL >= 1.6 never
+        sends the in-session pairing request (every session of every car log), so those seconds only delayed
+        every start. A phone that does send it is answered by the BLM itself in any mode (an already-paired
+        phone's request: the BLM's own ready-to-pair reply), its later request is handed to BCA (blm L3 d late,
+        e2e), and one seen before the check owns the answer (test_pair_request_owns_activation)."""
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.advance(.8)
+        self.assertFalse(select.select([self.bca.stdout], [], [], .3)[0], "a result before the stock start")
+        self.shim.btstart = 1
+        self.shim.save()
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0], "no result on the stock start")
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("activation_fallback sent=1 connected_ms=800 service=1 state=3 device=7 result=100")
+
+    def test_fallback_upper_bound_without_the_stock_start(self):
+        """Without the stock start the first check still comes at CONNECTED + 2 s (skipped=btstart), then
+        every second, as before."""
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.advance(2)
+        self.logged("activation_fallback skipped=btstart connected_ms=2000 ")
         self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
 
     def test_activation_after_fallback(self):
@@ -2675,13 +2714,31 @@ class Trial(unittest.TestCase):
         written = int(dict(field.split("=", 1) for field in row.split()[1:])["pty_write_ms"])
         self.assertGreaterEqual(written, self.shim.arm_release_ms)
 
+    def test_fast_local_arm_checks_the_ap_once(self):
+        """A redial: the boot listen made the listener, so the shim answers the arm locally within milliseconds.
+        The AP facts the arm's own status read are then younger than a second status call would take (969 ms on
+        the first drive), which re-read them about 1 s later only to cost every start that second: one status
+        call per dial, the StartRequest right after the arm-ok."""
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        phone.check_start_request(link.expect(1, 4), dict(
+            ssid=(self.state / "credentials").read_text().splitlines()[0],
+            key=(self.state / "credentials").read_text().splitlines()[1],
+            ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"))
+        calls = (self.ap / "calls").read_text().split()
+        self.assertEqual(calls[calls.index("up") + 1:].count("status"), 1, calls)
+
     def test_live_facts_changed_at_ack(self):
+        """An arm answered after more than a second (a cold arm: jciAAPA's worker and the receiver's listener
+        setup): the AP facts are read again before the offer."""
         self.shim.hold = True
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         wait_for(lambda: self.shim.lines)
         (self.ap / "different-bssid").touch()
+        time.sleep(1.2)
         self.shim.hold = False
         self.logged("ap-lost-before-offer")
         self.expect_hold(link)

@@ -215,7 +215,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
 - Drift: a faster phone eventually raises the low point of the FIFO. In TIGHT the two-second window trims that
   sustained excess. In WIDE the 47-unit ceiling bounds growth until shrinking. While 2 units or fewer wait
   and a unit came in the last 50 ms, the last unit handed is repeated at most once a second (`cu_rep`).
-  Its first 256 frames are crossfaded. Host case CU measured 43..45 repeats during W42's 80 s at -1.5 %
+  An arrival gap restarts that one-second interval so the first unit of a catch-up burst can pass without a repeat.
+  The repeat's first 256 frames are crossfaded. Host case CU measured 43..45 repeats during W42's 80 s at -1.5 %
   with 100 ms sink startup latency.
 - Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
   before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock

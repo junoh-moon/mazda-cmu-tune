@@ -803,6 +803,7 @@ static void cu_gap_locked(long long now)
 {
     CU.clean_ms = now;
     CU.above_ms = 0;
+    CU.rep_ms = now; /* the first unit after a gap can arrive ahead of the decoder's catch-up burst */
     if (!CU.st.mode) CU.st.wide++, CU.wide_at = now;
     CU.st.mode = 1;
 }

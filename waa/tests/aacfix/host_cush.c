@@ -517,7 +517,9 @@ static void decoder_bursts(const char *const dev[2], char *line, size_t size)
  * The stock rings and device writes are the same as in the W40 sweep below. */
 static void realtime_start_reserve(void)
 {
-    const op_t ops[] = {{'i', 21333}, {'u', 100}, {'g', 300}, {'b', 14}, {'u', 160}};
+    /* The decoder delivers the first post-gap unit separately, then catches up. */
+    const op_t ops[] = {{'i', 21333}, {'u', 100}, {'g', 300}, {'p', 5000}, {'u', 1}, {'p', 21333},
+                        {'b', 13}, {'u', 159}};
     const model_t buffered = {0}, direct = {.direct = 1};
     result_t d = run(direct, ops, N(ops), 1, 99, -1, -1, 0);
     result_t c = run(buffered, ops, N(ops), 1, 99, -1, -1, 0);

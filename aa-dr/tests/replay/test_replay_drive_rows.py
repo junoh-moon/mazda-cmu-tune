@@ -81,8 +81,15 @@ class DriveRowsReplay(unittest.TestCase):
         self.assertEqual(len(fix1), int(base.END) - 30 - int(base.TUNNEL[1] - base.TUNNEL[0]))
         states = base.truth()
         for r in fix1:
-            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn, fdiff, rdiff = r["d"]
+            # The stale speed check (validation/STALE_SPEED_2026-11-25.md) appends the wheel band over
+            # the receiver's lag window and the wheel speed of the check, km/h x 10 (-1: no check).
+            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn, fdiff, rdiff, lo, hi, wnow = r["d"]
             s = states[int(round(tm / 1000.0 / 0.01))]
+            if lo != -1:
+                self.assertTrue(0 <= lo <= hi and wnow >= 0, r)
+                self.assertLess(abs(wnow / 10.0 - s[4]), 3.0, r)
+            else:
+                self.assertEqual((hi, wnow), (-1, -1), r)
             self.assertEqual((mode, acc, sat), (1, 5000, -1))
             self.assertLess(abs(lat / 1e7 - s[1]) * 111000, 0.5)
             self.assertLess(abs(lon / 1e7 - s[2]) * 91000, 0.5)

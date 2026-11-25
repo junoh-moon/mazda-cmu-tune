@@ -168,7 +168,7 @@ public:
           last_position_ns_(0),last_send_ns_(0),position_gap_(false),send_gap_(false),
           position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0),
           cadence_hold_(false),cadence_reset_due_(false),cadence_gap_start_(0),cadence_fenced_at_(0),
-          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),check_skip_("none"),
+          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),
           loss_pending_(false),loss_t_(0),loss_stock_kmh_(NAN),loss_wheel_kmh_(NAN),loss_choice_(-1),
           loss_reason_(-1),last_fix_kmh_(NAN),first_bearing_(NAN),last_fix_ns_(0) {}
     BetaState state() const { return state_; }
@@ -441,10 +441,9 @@ private:
     uint64_t cadence_gap_start_,cadence_fenced_at_;
     uint32_t cadence_epoch_;
     // Stale speed check: switch (replay/test only), whether the slot holds
-    // our candidate, the last reason a tick published none; the pending
+    // our candidate; the pending
     // beta_loss row (first mode-0 send of a loss) and the newest FIX speed.
     bool stale_speed_on_,check_published_;
-    const char* check_skip_;
     bool loss_pending_;
     uint64_t loss_t_;
     double loss_stock_kmh_,loss_wheel_kmh_;
@@ -845,7 +844,7 @@ private:
                        uint32_t source) {
         if(!stale_speed_on_)return;
         // A G3 bearing window owns the slot while it is open.
-        if(adapter::bearing_overlay()) { check_published_=false;check_skip_="g3_window";return; }
+        if(adapter::bearing_overlay()) { check_published_=false;return; }
         const char* skip=0;
         navigation::SpeedPublication sp=navigation::SpeedPublication();
         navigation::SpeedBand band=navigation::SpeedBand();
@@ -881,9 +880,8 @@ private:
             // No position, bearing or accuracy claim; qualified flags stay false.
             s.ready=true;s.beta=true;s.speed_check=true;
             if(!adapter::publish_snapshot(s))skip="publish_rejected";
-            else { ++counters_.check_publications;check_published_=true;check_skip_="none";return; }
+            else { ++counters_.check_publications;check_published_=true;return; }
         }
-        check_skip_=skip;
         // Clear our own stale candidate at once (no revocation: the next FIX
         // keeps its generation).
         if(check_published_) { adapter::publish_snapshot(s);check_published_=false; }
@@ -946,10 +944,9 @@ private:
     // Stale speed check counters (validation/STALE_SPEED_2026-11-25.md), only
     // once one is nonzero: ",\"speed_check\":[FIX sends replaced (choice 7),
     // their non-zero results, first mode-0 sends replaced (choice 8), their
-    // non-zero results, first mode-0 sends left as stock]"; and while ARMED
-    // the reason no candidate was published at the last tick, when there was
-    // one other than an open G3 window (its own rows say so). Rows stay
-    // byte-identical otherwise, also with the G3 send on or off.
+    // non-zero results, first mode-0 sends left as stock]". Rows stay
+    // byte-identical otherwise, also with the G3 send on or off (an open G3
+    // window suppresses the check; which fixes had it is in fix1).
     void speed_check_field(char out[200]) const {
         out[0]=0;
         const Counters& c=counters_;
@@ -959,9 +956,7 @@ private:
                        (unsigned long long)c.stale_speed_sends,(unsigned long long)c.stale_speed_nonzero,
                        (unsigned long long)c.loss_speed_sends,(unsigned long long)c.loss_speed_nonzero,
                        (unsigned long long)c.loss_first_stock);
-        if(n<0 || n>=200) { out[0]=0;n=0; }
-        if(state_==BETA_ARMED && strcmp(check_skip_,"none") && strcmp(check_skip_,"g3_window"))
-            snprintf(out+n,200-size_t(n),",\"check_skip\":\"%s\"",check_skip_);
+        if(n<0 || n>=200) out[0]=0;
     }
     static void number_or_null(double v,char out[48]) {
         if(std::isfinite(v) && v>=0)snprintf(out,48,"%.17g",v);else strcpy(out,"null");

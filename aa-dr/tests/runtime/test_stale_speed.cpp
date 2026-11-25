@@ -176,9 +176,8 @@ void band_and_release() {
     // The summary counts: no change yet, candidates published.
     c.run(t + 1100 * MS); t += 1100 * MS;
     const std::string sum = c.last("\"kind\":\"beta_summary\"");
-    if (sum.find("check_skip") != std::string::npos) fprintf(stderr, "%s\n", sum.c_str());
-    // Nothing replaced yet (no counters) and no skip reason: a candidate was published.
-    assert(sum.find("speed_check") == std::string::npos && sum.find("check_skip") == std::string::npos);
+    // Nothing replaced yet: no counters in the summary.
+    assert(sum.find("speed_check") == std::string::npos);
     // A stock speed that agrees with the wheels within the margin is never touched.
     t += S; c.run(t); assert(c.fix(1, 50.0 + 4.4) == A::ORIGINAL);   // 3 + 1.5 = 4.5 km/h margin
     t += S; c.run(t); assert(c.fix(1, 50.0 - 4.4) == A::ORIGINAL);
@@ -226,8 +225,6 @@ void freshness_and_slip() {
     // Rear 14 km/h faster than front (the 2026-10-11 slip): no candidate.
     c.rear_kmh = 44; t += S; c.run(t);
     assert(c.fix(1, 5.0) == A::ORIGINAL);
-    c.run(t + 1100 * MS); t += 1100 * MS;
-    assert(c.last("\"kind\":\"beta_summary\"").find("\"check_skip\":\"wheel_slip\"") != std::string::npos);
     // 2.9 km/h apart is not slip.
     c.rear_kmh = 32.9; t += 2500 * MS; c.run(t);
     assert(c.fix(1, 5.0) == A::BETA_STALE_SPEED);

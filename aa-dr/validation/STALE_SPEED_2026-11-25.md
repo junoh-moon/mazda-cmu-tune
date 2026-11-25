@@ -35,7 +35,7 @@
 - 송신 행: 낡다고 판정한 FIX 송신(결과 2)에 `"sc":[2, 순정 mm/s, 범위 아래, 범위 위, 바퀴 mm/s]`. 모든 fix의 범위와 바퀴 속도는 `fix1` 행에 있습니다(바뀌지 않은 FIX 송신 행에도 붙이면 원시 행이 초당 약 35 B 늘어 persistent 예산을 넘었습니다). 상실 첫 LOCATION에는 `"loss_first":true`. 다른 행은 바이트 그대로입니다.
 - persistent 프로파일: choice 7·8 행은 바뀐 송신이라 언제나 씁니다. 첫 송신이 순정 그대로 나가도 `loss_first` 행은 씁니다(상실당 1행).
 - `beta_loss`(새 행, 상실당 1행): `first`=[첫 송신의 choice, reason](8 바퀴 속도, 0 순정, 3 DR), `stock_kmh`(직전 순정 FIX 속도), `wheel_kmh`(보낸 바퀴 속도), `anchor_age_s`(마지막으로 받아들인 BETA 앵커 나이, 링 32행 안), `bearing`(첫 DR 공표 방위). 첫 공표, 상태 이탈, 5 s 중 먼저 오는 때 씁니다.
-- `beta_summary`: 하나라도 0이 아니면 `"speed_check":[choice 7 송신, 그중 결과 0 아님, choice 8 송신, 그중 결과 0 아님, 첫 송신이 순정 그대로 나간 상실]`, ARMED에서 마지막 틱에 후보를 내지 못했으면(G3 창 때문인 경우는 빼고) `"check_skip":"이유"`. choice 4는 기존 `speed_overlay_sends`. 세 덮어쓰기를 따로 셉니다.
+- `beta_summary`: 하나라도 0이 아니면 `"speed_check":[choice 7 송신, 그중 결과 0 아님, choice 8 송신, 그중 결과 0 아님, 첫 송신이 순정 그대로 나간 상실]`. 후보를 못 낸 이유는 요약에 두지 않습니다(G3 송신 켬/끔에서 요약이 같아야 함); 어느 fix에 검사가 있었는지는 `fix1`의 끝 세 값(−1 = 검사 없음)에 있습니다. choice 4는 기존 `speed_overlay_sends`. 세 덮어쓰기를 따로 셉니다.
 - `fix1`: 끝에 `band_lo`, `band_hi`, `wheel_now`(km/h × 10, 없으면 −1, 최대 9999). 최대 행 길이 172 → 187 B.
 - 비용(시간당, 바이트는 실제 송신 행 평균 약 2.2 KB 기준): choice 7 행은 GPS 정상 주행에서 시간당 약 48건 + 진입마다 몇 건 → 약 110~140 KB/h. 상실 첫 송신 행(choice 8 또는 `loss_first`)은 상실당 1행(약 2.2 KB) + `beta_loss` 약 0.25 KB → 터널 6개/h면 약 15 KB/h. `fix1` 세 값: 1 Hz 주행 행당 최대 15 B → 최대 54 KB/h(사전 상한 `worst_case_bytes_per_hour` 741 → 795 KB/h, 단위 시험 `test_drive_rows` 794,846 B/h). `beta_summary`의 `speed_check`: 행당 약 45 B, ARMED에서 10 s마다(약 16 KB/h), 단절 중 1 s마다. 합계 대략 200~230 KB/h, 실측 trace 평소 속도 약 6.2 MB/h(LOG_RETENTION_10H_2026-11-13)의 약 4 %입니다. persistent 합성 주행 예산 시험 결과는 6절.
 
@@ -96,7 +96,7 @@
 1. **첫 송신**: GPS를 잃은 시점에 바퀴가 신선했던 상실(`beta_loss`의 `first`가 [8,0] 또는 [0,9]·[0,8]·[0,10])의 90 % 이상이 [8,0]이어야 합니다. 못 미치면 원인을 찾아 고치기 전까지 이 경로를 실차 확인으로 올리지 않습니다.
 2. **잘못 바꾼 것**: choice 7 송신 가운데 `sc`의 순정 속도가 같은 행의 바퀴 속도와 3 km/h + 3 % 안인 것은 0건이어야 합니다(구조상 불가능; 1건이라도 있으면 결함). 그리고 `fix1`의 범위로 다시 계산했을 때 GPS 정상 주행 FIX의 3 % 넘게 바뀌면(재생 1.32 %의 두 배 남짓) 다음 빌드에서 여유를 4 km/h + 5 %로 넓힙니다.
 3. **결과 0 아님**: `speed_check` 배열의 둘째·넷째 값(실패한 바뀐 송신)이 0이 아니면 송신 실패로 보고 다음 빌드에서 두 경로를 끕니다(choice 4·6과 같은 기준).
-4. **미끄러짐**: `check_skip`이 `wheel_slip`인 시간과 그 순간 순정·바퀴를 기록에서 보고, 미끄러짐 중 choice 7이 1건이라도 있으면 결함입니다.
+4. **미끄러짐**: `fix1`의 앞·뒤 바퀴 차이 합(front_diff, rear_diff)으로 앞뒤 평균 차이가 3 km/h를 넘은 fix를 찾고, 그 fix나 그 뒤 2.25 s 안의 fix에 choice 7이 1건이라도 있으면 결함입니다.
 
 폰과 네이버가 위치 이동과 다른 속도를 어떻게 다루는지는 이 규칙으로 판정할 수 없습니다(7절).
 
@@ -109,7 +109,7 @@
 - `tests/runtime/test_drive_rows.cpp`: fix1 18칸, 최악 상한 795 KB/h(794,846 B/h). 옛 코드: 컴파일 실패. 새 코드: PASS.
 - `tests/tools/test_analyze_beta.py` `test_stale_and_loss_speed_sends`, `test_analyze_drive.py` `test_stale_speed_fix1`. 옛 분석기: FAIL. 새: 45/6 OK.
 - `tests/runtime/test_worker_beta.cpp`: 속도만 바뀐 mode-0 송신을 choice 8로 분류하고 행 수와 맞추며, `main`에서 1건 이상이어야 합니다. 옛 코드: `main` `Assertion loss_total>=1` 실패. 새 코드로 첫 실행도 같은 자리에서 실패했고, 원인은 시험의 바퀴 50 Hz에서 범위 고리 64개(1.28 s)가 2.25 s 창을 못 덮은 것이었습니다(차는 10 Hz). 고리를 256개로 늘렸습니다. 전체 시나리오 재실행은 아직 하지 않았습니다(작업 노트 참조).
-- `tests/journal/test_log_profile.py`: 합성 주행에서 choice 8이 있어야 하고, `loss_first` 행과 `beta_loss`가 두 프로파일에서 같아야 합니다. 옛 코드: FAIL("the first mode-0 send must carry the wheel speed"). 새 코드 첫 실행: 4개 실패(그중 하나는 persistent 예산: 2,007 B/s > 1,986 B/s). 원인으로 보고 `sc`를 낡은 송신에만, 요약 필드를 0이 아닐 때만 붙이도록 줄였습니다. 재실행: 18개 중 17개 통과(합성 주행 persistent 1,982.5 B/s, 한도 1,986.6), 남은 1개는 G3 송신 켬/끔 비교에서 요약의 `check_skip:g3_window`와 공표 수가 달라서였고, 둘 다 요약에서 뺐습니다.
+- `tests/journal/test_log_profile.py`: 합성 주행에서 choice 8이 있어야 하고, `loss_first` 행과 `beta_loss`가 두 프로파일에서 같아야 합니다. 옛 코드: FAIL("the first mode-0 send must carry the wheel speed"). 새 코드 첫 실행: 4개 실패(그중 하나는 persistent 예산: 2,007 B/s > 1,986 B/s). 원인으로 보고 `sc`를 낡은 송신에만, 요약 필드를 0이 아닐 때만 붙이도록 줄였습니다. 재실행: 18개 중 17개 통과(합성 주행 persistent 1,982.5 B/s, 한도 1,986.6), 남은 1개는 G3 송신 켬/끔 비교에서 요약의 `check_skip:g3_window`와 공표 수가 달라서였고, 둘 다 요약에서 뺐습니다. 통합 뒤 `make test-replay-beta`(47건)에서 14건 실패·1건 오류가 났습니다: 재생 도구의 송신 계약 검사가 속도만 바뀐 송신을 choice 4로만 알았고(choice 7·8을 '계약 위반'으로 셈), G3 재생 켬/끔 비교에서 요약의 `check_skip`이 달랐으며(`generation_unobserved` 대 G3 창), `test_replay_drive_rows`가 fix1을 15칸으로 풀었습니다. 도구는 클래스마다 자기 덮어쓰기만 허용하도록(NO_FIX 4, FIX 7, LOST 8; FIX의 7은 바이트 32·36~39만) 고쳤고, `check_skip`은 요약에서 뺐으며, 재생 시험은 18칸을 읽고 범위 값을 검사합니다.
 - 1.6.5 통합(2026-11-25)에서 이 가지 그대로 빨갛던 두 시험을 고쳤습니다. `test_log_profile` `test_off_and_on_differ_only_in_bearing`: G3 방위 창이 열린 동안에는 검사가 돌지 않으므로(2.2) 창 안 `fix1` 행의 끝 세 값이 G3 송신 켬에서 −1, 끔에서 범위였습니다; 시험은 창 안 그 세 값만 빼고 비교하고, 켬에서 모두 −1인지 확인합니다. `test_analyze_diag` `test_legacy_reports_byte_identical_to_5763025`: 분석기 보고의 `stale_speed_sends`, `loss_speed_sends`, `speed_check_outcomes`, `loss_first_sends`는 이제 하나라도 0이 아닐 때만 `beta`에 붙습니다(옛 기록의 보고는 바이트 그대로).
 - 재생: 4절. ARM: 고정 도구체인(GCC 4.9.1, `-Werror`) `make arm` 통과.
 

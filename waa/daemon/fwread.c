@@ -221,7 +221,7 @@ struct rep {
     int32_t rc;
     uint32_t value, us;
 };
-enum { RING_N = 64 };
+enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
 static struct {
     int on, fd, stuck, ready;
     pid_t pid;
@@ -240,7 +240,7 @@ static struct {
     struct { long long at; char c; } ring[RING_N];
     unsigned rh, rn;
     /* node: the minute's records */
-    unsigned means[8], nmeans, n, invalid, acks, buckets[10], res_max, old_max, reads, bad;
+    unsigned means[TXQ_MINUTES * 6 + 2], nmeans, n, buckets[10], res_max, old_max, reads, bad, minutes;
     struct fwr_diag last;
     int have_last;
     long long last_at;
@@ -363,8 +363,11 @@ void fwr_session_start(const char *debugfs, const char *phy)
     fwr_diag_sample(wpp_now_ms());
 }
 
+static void txq_row(void);
 void fwr_session_end(void)
 {
+    if (fr.on && (fr.reads || fr.bad))
+        txq_row(); /* the minutes since the last txq row */
     if (fr.fd >= 0)
         close(fr.fd); /* the worker reads EOF and ends (or is killed with us if it waits in the kernel) */
     reap();
@@ -481,11 +484,9 @@ void fwr_diag_sample(long long now)
         fr.serial0 = d.serial;
         fr.serial0_set = 1;
     }
-    if (d.n && fr.nmeans < 8)
+    if (d.n && fr.nmeans < sizeof fr.means / sizeof *fr.means)
         fr.means[fr.nmeans++] = (unsigned)(((unsigned long long)d.res_hi << 32 | d.res_lo) / d.n);
     fr.n += d.n;
-    fr.invalid += d.invalid;
-    fr.acks += d.acks;
     for (unsigned i = 0; i < 10; i++)
         fr.buckets[i] += d.bucket[i];
     if (d.res_max > fr.res_max)
@@ -500,11 +501,9 @@ void fwr_diag_sample(long long now)
 /* jiffies -> ms: CONFIG_HZ=100 on this kernel (the stock 3.0.35 in the system VM: 135 ticks in 1.35 s) */
 static unsigned ms_of(unsigned jiffies) { return jiffies > 42949672 ? 4294967295u : jiffies * 10; }
 
-void fwr_minute_rows(void)
+/* txq: the node's figures of the last TXQ_MINUTES minutes (or of a shorter session at its end) */
+static void txq_row(void)
 {
-    reap();
-    if (!fr.on)
-        return;
     char row[384];
     if (fr.reads) {
         unsigned p50 = 0;
@@ -512,25 +511,43 @@ void fwr_minute_rows(void)
             qsort(fr.means, fr.nmeans, sizeof *fr.means, by_us);
             p50 = fr.means[(fr.nmeans - 1) / 2];
         }
-        int at = snprintf(row, sizeof row, "txq n=%u res_ms=%u/%u old_ms=%u st=", fr.n, ms_of(p50), ms_of(fr.res_max),
-                          ms_of(fr.old_max));
+        int at = snprintf(row, sizeof row, "txq min=%u n=%u res_ms=%u/%u old_ms=%u st=", fr.minutes, fr.n, ms_of(p50),
+                          ms_of(fr.res_max), ms_of(fr.old_max));
+        int any = 0;
         for (unsigned i = 0; i < 10 && at < (int)sizeof row - 16; i++)
-            at += snprintf(row + at, sizeof row - (size_t)at, "%s%u", i ? "," : "", fr.buckets[i]);
-        if (fr.have_last && at < (int)sizeof row - 64)
-            snprintf(row + at, sizeof row - (size_t)at, " inv=%u acks=%u ps=%x/%u/%u reads=%u/%u", fr.invalid, fr.acks,
-                     fr.last.ps, fr.last.serial - fr.serial0, ms_of(fr.last.now - fr.last.serial_at), fr.reads,
-                     fr.reads + fr.bad);
+            if (fr.buckets[i]) /* only the statuses that occurred: <status>:<count>, 9 any other */
+                at += snprintf(row + at, sizeof row - (size_t)at, "%s%u:%u", any++ ? "," : "", i, fr.buckets[i]);
+        if (!any)
+            at += snprintf(row + at, sizeof row - (size_t)at, "-");
+        if (fr.have_last && at < (int)sizeof row - 40)
+            snprintf(row + at, sizeof row - (size_t)at, " ps=%x/%u/%u", fr.last.ps, fr.last.serial - fr.serial0,
+                     ms_of(fr.last.now - fr.last.serial_at));
         note("%s", row);
     } else if (fr.bad)
         note("txq reads=0/%u", fr.bad);
     fr.serial0 = fr.have_last ? fr.last.serial : fr.serial0;
-    fr.nmeans = fr.n = fr.invalid = fr.acks = fr.res_max = fr.old_max = fr.reads = fr.bad = 0;
+    fr.nmeans = fr.n = fr.res_max = fr.old_max = fr.reads = fr.bad = fr.minutes = 0;
     memset(fr.buckets, 0, sizeof fr.buckets);
+}
+
+void fwr_minute_rows(void)
+{
+    reap();
+    if (!fr.on)
+        return;
+    char row[384];
+    if (++fr.minutes >= TXQ_MINUTES)
+        txq_row();
     unsigned p99, max;
     int b = fwr_cost_minute(&fr.cost, &p99, &max);
     const struct fwr_gate *g = &fr.gate;
-    int at = snprintf(row, sizeof row, "fwgate n=%u/%u set=%u set_ms=%lld edges=%u bits=%u err=%u to=%u", g->n, fr.asked,
-                      g->set, g->set_ms, g->edges, g->bits, g->err, fr.timeouts);
+    int at = snprintf(row, sizeof row, "fwgate n=%u/%u set=%u", g->n, fr.asked, g->set);
+    if (g->set || g->edges) /* the gate's time and edges: only in a minute that saw it set */
+        at += snprintf(row + at, sizeof row - (size_t)at, " set_ms=%lld edges=%u bits=%u", g->set_ms, g->edges, g->bits);
+    if (g->err) /* failed answers and reads without an answer: only when there were any */
+        at += snprintf(row + at, sizeof row - (size_t)at, " err=%u", g->err);
+    if (fr.timeouts)
+        at += snprintf(row + at, sizeof row - (size_t)at, " to=%u", fr.timeouts);
     uint32_t clock = fr.field_v[FWR_CLOCK];
     if (fr.field_ok[FWR_CLOCK] && fr.field_ok[FWR_CLEAR])
         at += snprintf(row + at, sizeof row - (size_t)at, " clear_ms=%u", (clock - fr.field_v[FWR_CLEAR]) / 1000);
@@ -540,8 +557,7 @@ void fwr_minute_rows(void)
         at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%u", (clock - fr.field_v[FWR_ARM]) / 1000);
     else
         at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%s", fr.field_ok[FWR_ARM] ? "0" : "-");
-    snprintf(row + at, sizeof row - (size_t)at, " bfs=%u/%u cost_us=%u/%u mode=%s%s%s", fr.streak_max, fr.streak_n,
-             p99, max, fr.cost.mode == FWR_FAST ? "2hz" : fr.cost.mode == FWR_SLOW ? "1min" : "off",
+    snprintf(row + at, sizeof row - (size_t)at, " bfs=%u cost_us=%u/%u mode=%s%s%s", fr.streak_max, p99, max, fr.cost.mode == FWR_FAST ? "2hz" : fr.cost.mode == FWR_SLOW ? "1min" : "off",
              fr.ready ? "" : " ready=0", b ? " breach=p99" : "");
     note("%s", row);
     fr.gate.n = fr.gate.set = fr.gate.edges = fr.gate.bits = fr.gate.err = 0;

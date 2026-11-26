@@ -89,5 +89,6 @@ enum fwr_image_status fwr_image_check(enum fwr_image claim, unsigned seen, const
 void fwr_reject_firmware(void);
 int fwr_firmware_mismatch(void);
 int fwr_firmware_unverified(void);
+int fwr_firmware_claim(void); /* eligible evidence uses the selector, without a matching pair */
 int fwr_confirm_due(void); /* 1 while the copy runs this boot and nothing confirmed it yet */
 #endif

@@ -1,5 +1,5 @@
 # Sourced after common.sh. Keep the private sibling out of recursive tar.
-waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
+waa_members='radio-arm want daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
 # H13: the durable decision state is exported with the logs. It lives in the
 # installer directory $BASE/waa (stream.c, vwin.c, common.sh), not in the
 # daemon's log directory, and is not part of the pruning receipt. None of
@@ -55,10 +55,17 @@ waa_private_dir() {
     owner=$(id -u) || return 1
     case "$(stat -c '%u:%a' "$1")" in "$owner":700|"$owner":[1-7]700) return 0;; *) return 1;; esac
 }
+# The request lives outside the daemon directory. Its archive name is just
+# "want"; do not follow either parent through a link to unrelated evidence.
+waa_request_path() {
+    [ ! -L "$persist/cmu-tune" ] && [ ! -L "$persist/cmu-tune/radio" ] || return 1
+    printf '%s\n' "$persist/cmu-tune/radio/want"
+}
 waa_inventory() (
     for member in $waa_members decision-startup.txt; do
         file=$1/$member
         [ "$member" != decision-startup.txt ] || file=$2
+        [ "$member" != want ] || file=$3
         [ -e "$file" ] || [ -L "$file" ] || continue
         [ -f "$file" ] && [ ! -L "$file" ] || exit 1
         digest=$(hash "$file") || exit 1
@@ -74,7 +81,7 @@ waa_verified() (
         [ "$(stat -c '%u:%a' "$record")" = "$(id -u):600" ] || exit 1
     [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$1.sha256" ] && [ ! -L "$1.sha256" ] || exit 1
     digest=$(hash "$1") && [ "$digest" = "$(awk 'NR==1{print $1}' "$1.sha256")" ] || exit 1
-    rows=$(waa_inventory "$state" "$BASE/guard/waa-startup") || exit 1
+    want=$(waa_request_path) && rows=$(waa_inventory "$state" "$BASE/guard/waa-startup" "$want") || exit 1
     { printf 'mx5dr-wireless-export-v1\n%s\n%s\n' "${1##*/}" "$digest"
       [ -z "$rows" ] || printf '%s\n' "$rows"; } | cmp -s - "$record"
 )
@@ -85,6 +92,24 @@ waa_public_file() {
     [ -e "$credentials_file" ] || [ -L "$credentials_file" ] || return 0
     [ -f "$credentials_file" ] && [ ! -L "$credentials_file" ] || return 1
     if grep -F -i -q -f "$credentials_file" "$1"; then return 1; else [ "$?" = 1 ]; fi
+}
+waa_radio_file() {
+    case "$1" in
+        want)
+            awk 'NR==1 && /^fw=(stock|psi|tim) gen=[0-9]+ seq=[0-9]+$/ {next}
+                 NR>1 && NR<=5 && /^gen=[0-9]+ arm=n[1-4] why=(record|unreadable|lost|unavailable|unfinished|ap-lost|no-media|no-play|end|stall|gaps|start-exited|start-not-enabled)$/ {next}
+                 {bad=1} END {exit (bad || !NR)}' "$2";;
+        radio-arm)
+            awk 'NR!=1 {bad=1}
+                 {for(i=1;i<=NF;i++) {
+                     if ($i ~ /^(gen|pend|rd|ready|ub|na|gp|gr|np|fwbad|fwwait|bootclaim)=[0-9]+$/ ||
+                         $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||
+                         $i ~ /^(ask|side|last)=[ocx]$/ || $i ~ /^dropped=n[1-4](,n[1-4])*$/ ||
+                         $i ~ /^(s|h|claim|before|chipmax|peaks)=[0-9,\/]+$/ ||
+                         $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
+                     bad=1
+                 }} END {exit (bad || !NR)}' "$2";;
+    esac
 }
 waa_stage() {
     wireless=$stage/wireless
@@ -133,9 +158,11 @@ waa_stage() {
     # Five bounded tails (the shim's log and its rotated log.1 at up to
     # 136 KiB each, the AP children's at 32 KiB), argv, guard diagnostics and
     # tar overhead fit in the additional 512 KiB per copy.
+    request=$(waa_request_path) || return 1
     capture_bytes=524288
     for member in $waa_members; do
         file=$source_state/$member
+        [ "$member" != want ] || file=$request
         [ ! -e "$file" ] && [ ! -L "$file" ] && continue
         [ -f "$file" ] && [ ! -L "$file" ] || return 1
         size=$(stat -c %s "$file") || return 1
@@ -166,8 +193,10 @@ waa_stage() {
         { echo 'wireless_usb_space=insufficient_or_unknown' >> "$report"; return 1; }
     for member in $waa_members; do
         file=$source_state/$member
+        [ "$member" != want ] || file=$request
         [ -e "$file" ] || [ -L "$file" ] || continue
-        [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" && cp "$file" "$wireless/$member" || return 1
+        [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" &&
+            waa_radio_file "$member" "$file" && cp "$file" "$wireless/$member" || return 1
     done
     for member in $waa_durable; do
         file=$BASE/waa/$member
@@ -233,8 +262,8 @@ waa_verify_staged() (
     for file in "$wireless"/*; do
         cmp -s "$file" "$check_dir/$prefix/${file##*/}" || exit 1
     done
-    captured=$(waa_inventory "$wireless" "$wireless/decision-startup.txt") &&
-        current=$(waa_inventory "$source_state" "$BASE/guard/waa-startup") &&
+    request=$(waa_request_path) && captured=$(waa_inventory "$wireless" "$wireless/decision-startup.txt" "$wireless/want") &&
+        current=$(waa_inventory "$source_state" "$BASE/guard/waa-startup" "$request") &&
         [ "$captured" = "$current" ] || exit 1
     printf '%s' "$captured"
 )

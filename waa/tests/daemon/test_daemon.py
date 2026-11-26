@@ -3334,9 +3334,10 @@ class Trial(unittest.TestCase):
         (self.ap / "blm").unlink()
         marker = self.ap / "start_wifi_ready"
         marker.unlink()
+        late = self.root / "late-shim"
+        self.env["WAA_DIR"] = str(late)
         self.start(ready=False)
         self.addCleanup(self.resume_wall_clock)
-        self.advance(.5)
         self.assertEqual(self.arms(), [])
         # The stock service manager can remove the flag before the
         # coordinator sees the event. Queue both operations while it is stopped.
@@ -3345,6 +3346,7 @@ class Trial(unittest.TestCase):
             wait_for(lambda: os.waitid(os.P_PID, self.daemon.pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT))
             marker.touch()
             marker.unlink()
+            late.symlink_to(self.shim.path, target_is_directory=True)
         finally:
             self.daemon.send_signal(signal.SIGCONT)
         self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown")

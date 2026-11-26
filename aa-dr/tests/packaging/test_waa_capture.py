@@ -49,6 +49,12 @@ class WirelessEvidence(unittest.TestCase):
             'aac-strike': 'n=1 boot=boot-1 pcm=0 why=own-noout\n',
             'payload.sha256': 'a' * 32 + '  waa-daemon\n',
         }
+        trial = b'gen=3 boot=00000000-0000-4000-8000-000000000001 c=n1 dec=-\n'
+        request = b'fw=psi gen=3 seq=1\n'
+        (private / 'radio-arm').write_bytes(trial)
+        radio = private.parent / 'cmu-tune/radio'
+        radio.mkdir(parents=True, exist_ok=True)
+        (radio / 'want').write_bytes(request)
         for name, text in state_rows.items():
             (installed / name).write_text(text)
         (f.base / 'backups' / 'old').mkdir()
@@ -84,9 +90,24 @@ class WirelessEvidence(unittest.TestCase):
             self.assertGreater(len(rotated), 32768)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log.1')).read(), rotated)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-last.txt')).read(), b'decision')
+            for name, data in [('radio-arm', trial), ('want', request)]:
+                self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read(), data)
             for name, text in state_rows.items():
                 self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read().decode(), text, name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
+
+    def test_radio_request_with_foreign_text_does_not_reach_usb(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        (f.base.parent / 'waa').mkdir(mode=0o700)
+        radio = f.base.parent / 'cmu-tune/radio'
+        radio.mkdir(parents=True)
+        (radio / 'want').write_text('fw=stock gen=3 seq=1\nforeign-network-name\n')
+        result = f.run_export()
+        self.assertNotEqual(result.returncode, 0, "invalid radio request silently accepted")
+        archive, = f.dest.glob('*.partial')
+        with tarfile.open(archive) as tar:
+            self.assertFalse(any(b'foreign-network-name' in tar.extractfile(m).read()
+                                 for m in tar.getmembers() if m.isfile()))
 
     def test_child_log_export_masks_mac_and_ip(self):
         """H14: the AP child logs (hostapd, udhcpd) carry the peer's MAC and the

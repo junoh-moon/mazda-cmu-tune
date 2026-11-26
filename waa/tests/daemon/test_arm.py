@@ -11,17 +11,24 @@ import tempfile
 
 STAT = r"\d+/\d+/\d+/\d+/\d+"
 ROWS = {
+    "radio_verdict": re.compile(rf"radio_verdict arm=n[1-4] result=(pass|loss) next=(n[1-4]|old) "
+                                 rf"old={STAT} chal={STAT} ident=(chip|claim)$"),
     "radio_arm": re.compile(r"radio_arm arm=(old|n[1-4]|none) pos=[0-4] side=(old|chal|none) "
                             r"reason=(trial|decided|old-for-good|no-record) fw=(stock|psi|tim|unknown) ch=(1|6) "
-                            r"want=(stock|psi|tim|n/a)$"),
+                            r"want=(stock|psi|tim|n/a) ident=(claim|chip|pending|refuted)$"),
     "radio_arm_retired": re.compile(r"radio_arm_retired arm=n[1-4] why=(lost|unavailable|unfinished|start-[a-z-]+|"
                                     r"ap-lost|no-media|no-play|end|stall|gaps) pos=[1-4]( end=[a-z-]+| ms=\d+| rate=\d+ "
-                                    r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=failed)?$"),
+                                    r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=failed)? "
+                                    r"ident=(claim|chip|pending|refuted)$"),
     "radio_arm_invalid": re.compile(r"radio_arm_invalid saved=fresh$"),
     "radio_trial": re.compile(rf"radio_trial (pos=[0-4] chal=(n[1-4]|-) side=(old|chal|none) fw=(stock|psi|tim|unknown) "
                               rf"want=(stock|psi|tim|n/a) dropped=(-|(n[1-4]:[a-z-]+,?)+) decided=(-|old|n[1-4])"
-                              rf"|old={STAT} chal={STAT} median_old=(\d+|-)/\d+)$"),
+                              rf"|old={STAT} chal={STAT} median_old=(\d+|-)/\d+) ident=(claim|chip|pending|refuted)$"),
 }
+# The README's parked examples double as decoding fixtures. Keep its
+# decision and identity evidence in sync with the rows an upload can carry.
+README = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
+
 PRIVATE = re.compile(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}|\d+\.\d+\.\d+\.\d+|ssid|passphrase|wpa_|lat=|lon=", re.I)
 
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
@@ -44,17 +51,41 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             assert ROWS[kind].match(body), body
             seen[kind] += 1
         assert not PRIVATE.search(body), body
-    assert all(seen.values()), seen
+    assert all(n or k == "radio_verdict" and sys.argv[1].endswith("_n3")
+               for k, n in seen.items()), seen
     for f in ("state/radio-arm", "state/radio-arm-retired", "radio/want"):
         if (root / f).exists():
             assert not PRIVATE.search((root / f).read_text()), f
             assert oct((root / f).stat().st_mode & 0o777) == "0o600", f
     if not sys.argv[1].endswith("_n3") and ok:
+        assert "A missing word leaves the cached-image witness in use." not in README, (
+            "obsolete unconditional missing-word rule contradicts the bounded identity decision")
+        examples = re.findall(r"^radio_verdict .+$", README, re.M)
+        assert {row.split()[2] for row in examples} == {"result=pass", "result=loss"}, examples
+        journal = (root / "state/daemon.log").read_text()
+        for row in examples:
+            assert ROWS["radio_verdict"].fullmatch(row) and row in journal, row
         seeds = sys.argv[2] if len(sys.argv) > 2 else "256"
         first = sys.argv[3] if len(sys.argv) > 3 else "0"
         model = subprocess.run([sys.argv[1], "--model", seeds, first], env=env,
                                capture_output=True, text=True, timeout=600)
-        print(model.stdout + model.stderr, end="")
+        trips = 0
+        for line in model.stdout.splitlines():
+            if not line.startswith("TRIP "):
+                print(line)
+                continue
+            _, seed, old, chal, row = line.split(" ", 4)
+            assert ROWS["radio_verdict"].fullmatch(row), (seed, row)
+            a, b = ([int(x) for x in side.split("/")] for side in (old, chal))
+            loss = (any(10 * b[i] * a[0] > 12 * a[i] * b[0] + 20 * a[0] for i in (1, 2))
+                    or b[3] >= 2000 and b[3] > a[3])
+            verdict = "loss next=n2" if loss else "pass next=n1"
+            assert f"arm=n1 result={verdict} old=1/{old} chal=1/{chal} " in row, (seed, row)
+            trips += 1
+        print(model.stderr, end="")
+        if model.returncode == 0:
+            assert trips == int(seeds), trips
+            print(f"Exact verdict and input totals checked for {trips} return legs")
         ok = model.returncode == 0 and "MODEL PASS" in model.stdout
     print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + "; every field as documented, none private")
 sys.exit(0 if ok else 1)

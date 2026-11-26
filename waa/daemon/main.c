@@ -1301,18 +1301,13 @@ static void session_tick(int revents, int check_shim)
 
 /* Watch the directory because the shim publishes by rename. A missed watch
    (including a late directory) falls back to polling and is retried. */
-static int watch_shim(int *wd)
+static void watch_shim(int *fd, int *wd)
 {
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (fd >= 0) {
-        *wd = inotify_add_watch(fd, setting("WAA_DIR", "/tmp/waa"),
-                               IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF);
-        if (*wd < 0) {
-            close(fd);
-            return -1;
-        }
-    }
-    return fd;
+    if (*fd < 0)
+        *fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (*fd >= 0 && *wd < 0)
+        *wd = inotify_add_watch(*fd, setting("WAA_DIR", "/tmp/waa"),
+                                IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_MASK_ADD);
 }
 
 static int watch_trial_file(int fd, const char *path, const char **name, unsigned mask)
@@ -1603,7 +1598,7 @@ static int run(void)
     }
     int64_t next_memory = 0, next_trial = 0, trial_deadline = boot + 60000;
     int cleaning_worker = 0, start_prepared = 0;
-    watch = watch_shim(&shim_watch);
+    watch_shim(&watch, &shim_watch);
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
         stop_offers("ap-retry-exhausted");
@@ -1672,8 +1667,8 @@ static int run(void)
             if (stop_requested())
                 break;
             next_bds = now + QUERY_MS;
-            if (watch < 0)
-                watch = watch_shim(&shim_watch);
+            if (shim_watch < 0)
+                watch_shim(&watch, &shim_watch);
             address_health();
             observe_idle_shim(worker_started);
             if (*d.shim_gen && !d.shim_exit && shim_control_gone())
@@ -1931,7 +1926,7 @@ static int run(void)
         /* Log EOF can precede waitpid readiness and removes the worker's poll fd. */
         if ((worker_started && ap_log_fd() < 0) ||
             (!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released && !arm_boot_pending()))) ||
-            (watch < 0 && (d.phase != IDLE || d.retiring)))
+            (shim_watch < 0 && (d.phase != IDLE || d.retiring)))
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
@@ -1979,7 +1974,7 @@ static int run(void)
         if (d.next_reread) {
             if (now >= d.next_reread) {
                 stream_end_reread();
-                arm_checkpoint();
+                arm_finish_sample();
                 d.next_reread = 0;
             } else if (d.next_reread < until)
                 until = d.next_reread;
@@ -2071,11 +2066,9 @@ static int run(void)
             for (ssize_t pos = 0; pos < bytes;) {
                 struct inotify_event *e = (void *)(events.buf + pos);
                 if (e->wd == shim_watch && (e->mask & (IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF))) {
-                    close(watch);
-                    watch = -1;
-                    trial_watched = 0;
-                    pick_watch = wifi_watch = -1;
-                    break;
+                    if (e->mask & IN_MOVE_SELF)
+                        inotify_rm_watch(watch, shim_watch);
+                    shim_watch = -1; /* keep selector and stock Wi-Fi watches alive */
                 }
                 if (e->len && e->wd == pick_watch && !strcmp(e->name, pick_name))
                     next_trial = 0;
@@ -2091,7 +2084,7 @@ static int run(void)
         if (!stopping && (f[2].revents || f[3].revents || f[4].revents || f[5].revents))
             observe_idle_shim(worker_started);
         if (!stopping && !d.shim_exit)
-            session_tick(f[1].revents, watch < 0 || f[3].revents || !rc || health);
+            session_tick(f[1].revents, shim_watch < 0 || f[3].revents || !rc || health);
     }
     if (d.wired)
         resource_sample("wired", SAMPLE_END);
@@ -2264,6 +2257,8 @@ int main(int argc, char **argv)
     unlink(d.session);
     int rc = run();
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
+    if (d.next_reread)
+        stream_end_reread();
     arm_exit(); /* arm.c: the totals on flash and the radio_trial row */
     resource_point("exit");
     int written = note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"

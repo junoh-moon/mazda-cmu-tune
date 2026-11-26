@@ -1537,7 +1537,8 @@ class Trial(unittest.TestCase):
         run.parent.mkdir(parents=True)
         self.ap.rename(run)
         self.ap = run
-        self.env.update(WAA_AP_RUN=str(run), WAA_DIR=str(shim), WAA_STATE=str(self.state))
+        self.env.update(WAA_AP_RUN=str(run), WAA_DIR=str(shim), WAA_STATE=str(self.state),
+                        WAA_BLM_BOOT=str(run / "blm"))
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)

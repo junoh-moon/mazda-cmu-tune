@@ -189,10 +189,52 @@ check 'phase1 off: the images, want and the search folder gone; the stock image 
 o=$(menu 3)
 check 'reinstall after a failed detach regains both prepared images and updates ownership' \
     '[ -f "$RD/updates-ours" ] && [ -f "$RD/fw-psi/${WLFW#lib/firmware/}" ] && [ -f "$RD/fw-tim/${WLFW#lib/firmware/}" ]'
+# The previous selector could leave this disk-backed bind neutralized after a failed detach.
+# The stock helper uses a fixed file name. Reinstall must preserve the pin without making
+# that name visible through the live mount.
+fw_name=${WLFW#lib/firmware/}
+printf 'fw=stock gen=3 seq=0\n' > "$RD/want"
+psi_pin=$(m5 "$RD/fw-psi/$fw_name")
+mount_view "$RD/fw-psi"
+CMUTUNE_PATH=$F/radio-tools sh "$RD/pick" unbind
+o=$(radio_menu 3)
+checkv 'REINSTALL with a neutralized live bind keeps stock selected and the pinned psi bytes hidden' \
+    '[ ! -e "$F/lib/firmware/updates/$fw_name" ] && [ "$(cat "$RD/want")" = "fw=stock gen=3 seq=0" ] && [ -e "$F/tmp/cmutune-radio-bind" ] && [ "$(m5 "$RD/fw-psi/$fw_name.kept")" = "$psi_pin" ]' \
+    'printf "%s\n" "$o"; m5 "$F/lib/firmware/updates/$fw_name"; cat "$RD/want"'
+rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source" "$F/unmounts" "$F/tmp/cmutune-radio-bind"
+# The kept image is reusable without rebuilding it from the base file.
+mv "$F/$WLFW" "$F/$WLFW.stock"
+o=$(radio_menu 3)
+mv "$F/$WLFW.stock" "$F/$WLFW"
+check 'INSTALL after detach reuses the pinned image' '[ "$(m5 "$RD/fw-psi/$fw_name")" = "$psi_pin" ]'
+echo foreign > "$F/lib/firmware/updates/other"
+o=$(radio_menu 4)
+checkv 'REMOVE relinquishes an updates directory with an unrelated file and finishes rollback' \
+    '[ ! -e "$RD" ] && [ "$(cat "$F/lib/firmware/updates/other")" = foreign ] && menu | grep -q "^radio     : off" && [ ! -f "$F/data_persist/cmu-tune/probation" ]' \
+    'printf "%s\n" "$o"; cat "$F/data_persist/cmu-tune/probation"; ls -la "$F/lib/firmware/updates"'
+# Begin from a genuinely unowned directory even on the old candidate, whose failed
+# REMOVE leaves its own payload behind.
+rm -f "$F/lib/firmware/updates/other"; o=$(radio_menu 4)
+mkdir -p "$F/lib/firmware/updates"
+echo foreign > "$F/lib/firmware/updates/other"
+o=$(radio_menu 3)
+checkv 'INSTALL warns for an unowned nonempty updates directory and preserves its file' \
+    'echo "$o" | grep -q "WARN: radio: .*firmware search folder" && [ ! -e "$RD/updates-ours" ] && [ "$(cat "$F/lib/firmware/updates/other")" = foreign ]' \
+    'printf "%s\n" "$o"; ls -la "$F/lib/firmware/updates"'
+o=$(radio_menu 4); rm "$F/lib/firmware/updates/other"
+o=$(radio_menu 3)
+checkv 'INSTALL claims a pre-existing empty directory' \
+    '[ -f "$RD/updates-ours" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ]' 'printf "%s\n" "$o"; ls -la "$RD"'
 mkdir -p "$F/foreign/ti-connectivity"; printf 'foreign firmware\n' > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
 mount_view "$F/foreign"
 o=$(radio_menu 4)
 check 'phase1 off leaves a foreign firmware mount and its bytes alone, removes our payload' '[ ! -e "$F/unmounts" ] && [ ! -e "$RD" ] && grep -q "^foreign firmware$" "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin"'
+rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source"
+o=$(radio_menu 3)
+check 'INSTALL after a foreign mount disappears reclaims the empty directory and both images' \
+    '[ -f "$RD/updates-ours" ] && [ "$(m5 "$RD/fw-psi/$fw_name")" = "$psi_pin" ] && [ -f "$RD/fw-tim/$fw_name" ]'
+o=$(radio_menu 4)
+check 'REMOVE preserves a borrowed updates directory' '[ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ ! -e "$RD" ]'
 rm -rf "$F/radio-tools" "$F/foreign" "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts" "$F/mount-source"
 # a stock module that is not the pinned one (another firmware): no copy, no record, the item still on
 echo x >> "$F/$WLKO"

@@ -7,12 +7,10 @@ first load of wl12xx in a boot, and the only synchronous place for that is the s
 cannot order it). Two exact text edits, made on the car by car/textedit.awk from recipes
 (tools/make_recipes.py); this module is the host oracle for them:
 
-1. start_wifi.sh: replace the stock line that inserts wl12xx.ko. The replacement first runs
-   the selector (car/radio-pick, installed as /data_persist/cmu-tune/radio/pick) when it is there,
-   bounded by the stock BusyBox timeout; the second is the stock insertion, run whenever wl12xx is
-   not loaded after it. If the selector started a bind, the stock path checks its source and hides our image
-   before the literal stock insertion. A loaded module is never unloaded. compat, cfg80211 and mac80211 before
-   it and wl12xx_sdio and "ifconfig wlan0 up" after it are untouched.
+1. start_wifi.sh: replace the stock wl12xx.ko insertion line. Poll the selector in the
+   background against a /proc/uptime deadline. If wl12xx is still absent, revoke the
+   tmpfs firmware entry and run the stock insertion. Nobody waits on optional I/O.
+   A loaded module is never unloaded. The surrounding module and interface setup stays.
 2. check-config.sh: before its calibration test, one line leaves a witness of the boot's FIRST
    check in tmpfs: the directory /tmp/cmutune-radio-cfg, with a file "nvs" in it when the
    manufacturing calibration file existed then. A boot whose first check found no calibration file
@@ -27,32 +25,43 @@ from pathlib import Path
 
 PICK = '/data_persist/cmu-tune/radio/pick'
 MODULE = '/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko'
-BOUND = '/tmp/cmutune-radio-bind'
+SLOT = '/tmp/cmutune-radio-fw'
+REPORT = '/tmp/cmutune-radio'
 WIFI_OLD = 'insmod ' + MODULE
-# Embed the same ownership check as the selector, so a missing or broken pick cannot
-# stop stock Wi-Fi from recovering an image bind made earlier in this boot.
+# The launcher must be able to revoke the entry on its own, even if pick was killed.
 _PICK_SOURCE = (Path(__file__).resolve().parents[1] / 'car' / 'radio-pick').read_text()
-_FW_UNBIND = _PICK_SOURCE.split('# begin firmware mount checks\n', 1)[1].split('# end firmware mount checks', 1)[0]
-WIFI_NEW = (f'[ ! -x {PICK} ] || /usr/bin/timeout -t 20 -s TERM {PICK}   # cmu-tune: radio module choice\n'
-            'if [ ! -d /sys/module/wl12xx ]; then\n'
-            f'    if [ -f {BOUND} ]; then\n'
-            '        (\n'
-            'ROOT=${CMUTUNE_ROOT:-}\n'
-            'D=$ROOT/data_persist/cmu-tune/radio\n'
-            'UPDATES=$ROOT/lib/firmware/updates\n'
-            'FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin\n'
-            f'BOUND=$ROOT{BOUND}\n'
-            + _FW_UNBIND +
-            'if ! fw_unbind; then\n'
-            '    # If the owned source cannot be deleted, cover its image with the stock file.\n'
-            '    fw_mounted && fw_source >/dev/null && [ -f "$UPDATES/$FW_FILE" ] &&\n'
-            '        [ ! -L "$UPDATES/$FW_FILE" ] &&\n'
-            '        mount -o bind "$ROOT/lib/firmware/$FW_FILE" "$UPDATES/$FW_FILE"\n'
-            'fi\n'
-            '        ) || { echo "radio: firmware bind still exposed"; exit 1; }\n'
-            '    fi\n'
-            f'    insmod {MODULE}\n'
-            'fi')
+_FW_REVOKE = _PICK_SOURCE.split('# begin tmpfs firmware revocation\n', 1)[1].split('# end tmpfs firmware revocation', 1)[0]
+WIFI_NEW = (f'(\nFW_SLOT={SLOT}\nradio_pick={PICK}\nradio_module=/sys/module/wl12xx\nradio_report={REPORT}\n'
+            + _FW_REVOKE +
+            '''radio_clock() {
+    radio_uptime=
+    read -r radio_uptime _ < /proc/uptime
+    radio_uptime=${radio_uptime%%.*}
+    case "$radio_uptime" in ''|*[!0-9]*) return 1;; esac
+}
+if [ -d "$radio_module" ]; then
+    if [ ! -s "$radio_report" ]; then
+        printf '%s\\n' 'radio_pick driver=existing reason=loaded out=- fw=unknown' > "$radio_report"
+    fi
+else
+    # This directory is allocated once per boot. Leave it in place after revoking
+    # its child so restarting this script cannot authorize a late publisher again.
+    if radio_clock && (umask 077; mkdir "$FW_SLOT" && mkdir "$FW_SLOT/ti-connectivity") 2>/dev/null; then
+        radio_deadline=$((radio_uptime + 18))
+        ([ -x "$radio_pick" ] && exec "$radio_pick") >/dev/null 2>&1 &
+        radio_pid=$!
+        while kill -0 "$radio_pid" 2>/dev/null; do
+            # Leave time for the tmpfs rename and stock insertion. Never wait on
+            # the selector or a helper, even after sending a signal.
+            if ! radio_clock || [ "$radio_uptime" -ge "$radio_deadline" ] || ! sleep 0.2; then
+                kill -KILL "$radio_pid" 2>/dev/null || :
+                break
+            fi
+        done
+    fi
+    if [ ! -d "$radio_module" ]; then
+        fw_revoke
+''' + f'        {WIFI_OLD}\n    fi\nfi\n)')
 WITNESS = '/tmp/cmutune-radio-cfg'
 CFG_OLD = 'if [ ! -f "$WLAN_CAL" ]; then'
 CFG_NEW = (f'mkdir {WITNESS} 2>/dev/null && {{ [ ! -f "$WLAN_CAL" ] || : > {WITNESS}/nvs; }}   '

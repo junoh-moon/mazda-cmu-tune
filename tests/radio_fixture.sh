@@ -7,8 +7,12 @@ radio_fixture_prepare() {
         mkdir -p "$1/data_persist/cmu-tune/radio/fw-$n/ti-connectivity"
         echo "image-$n" > "$1/data_persist/cmu-tune/radio/fw-$n/ti-connectivity/wl128x-fw-4-sr.bin"
     done
-    printf 'tim %s\npsi %s\n' "$(echo image-tim | md5sum | cut -c1-32)" "$(echo image-psi | md5sum | cut -c1-32)" \
+    printf 'stock %s\ntim %s\npsi %s\n' "$(echo image-stock | md5sum | cut -c1-32)" \
+        "$(echo image-tim | md5sum | cut -c1-32)" "$(echo image-psi | md5sum | cut -c1-32)" \
         > "$1/data_persist/cmu-tune/radio/fw.pins"
+    # The stock start_wifi.sh makes the slot in tmpfs. The daemon fixture enters
+    # the real selector directly after that point (the VM runs the whole launcher).
+    mkdir -p "$1/tmp/cmutune-radio-fw/ti-connectivity"
     mkdir -p "$1/lib/firmware/updates"; : > "$1/data_persist/cmu-tune/radio/updates-ours"
     mkdir -p "$1/lib/firmware/ti-connectivity"
     echo image-stock > "$1/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin"
@@ -33,9 +37,9 @@ if [ "$3" = "$fw/$name" ] && [ "$4" = "$fw/updates/$name" ]; then
     printf '%s\n' "$3" > "$CMUTUNE_ROOT/stock-bind-source"
     exit
 fi
-if [ -f "$CMUTUNE_ROOT/delay-mount" ]; then
-    exec /usr/bin/python3 -c 'import os, sys, time; time.sleep(23); os.unlink(os.environ["CMUTUNE_ROOT"] + "/delay-mount"); os.execv(sys.argv[1], sys.argv[1:])' "$0" "$@"
-fi
+case "${RADIO_STALL:-}" in
+    mount|killed-mount) "$RADIO_STALL_HELPER" mount || exit 1;;
+esac
 src=$3
 [ ! -f "$CMUTUNE_ROOT/replace-mount" ] || src="$CMUTUNE_ROOT/foreign"
 printf '%s\n' "$src" > "$CMUTUNE_ROOT/mount-source"

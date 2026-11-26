@@ -915,12 +915,13 @@ static void cu_arrival(long long now, long long interval)
     } else CU.rate_ms = 0, CU.slow = 0;
     pthread_mutex_unlock(&g_cu_mx);
 }
-/* g_cu_mx held. Assistance can move reserve from the FIFO to the stock chain. */
+/* g_cu_mx held. During WIDE recovery, reserve moved into stock still counts.
+ * TIGHT uses the FIFO floor: the stock write phase can put it a unit ahead. */
 static long long cu_reserve_locked(void)
 {
     const unsigned unit = UNIT_PCM / 4;
     long long extra = CU.down - CU_D0 * unit;
-    return CU.n * unit + (extra > 0 ? extra : 0);
+    return CU.n * unit + (CU.st.mode && extra > 0 ? extra : 0);
 }
 /* g_cu_mx held: the level statistics after a change of the level while feeding. */
 static void cu_level_locked(long long now)
@@ -1146,8 +1147,10 @@ static void cu_service(uint8_t *buf, int assist)
     CU_TRACE('T', now, (long long)dev, CU.state, CU.n, CU.down, (long long)CU.sil_run);
     unsigned hands = 0;
     for (;;) {
+        /* The two callers can see the same due tick. Leave the next normal tick
+         * eligible even when the two monotonic timestamps round differently. */
         if (!hands && cu_paced_prime_locked() && !CU.start_refused && CU.prime_ms &&
-            now - CU.prime_ms < CU_TICK_US / 1000)
+            now - CU.prime_ms < CU_TICK_US / 2000)
             break;
         int nz = 0;
         unsigned len = cu_next_locked(buf, now, assist == CU_ASSIST_LATE, &nz);

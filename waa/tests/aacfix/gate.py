@@ -1610,6 +1610,15 @@ def device_elapsed(start, end, pauses):
     return end - start - sum(max(0, min(end, b) - max(start, a)) for a, b in pauses)
 
 
+def w40_unmatched_pause(direct_hole, cushion_hole, direct_pause, cushion_pause):
+    """An unmatched emulator pause can give the direct arm extra stock reserve."""
+    extra = direct_pause - cushion_pause
+    difference = (cushion_hole - direct_hole) * 1000
+    if extra * 48 > CU_FRAMES * 1000 and 0 <= difference <= extra:
+        return extra
+    return 0
+
+
 def cushion_checks(need):
     """Capture and timing controls independent of qemu scheduling."""
     from math import pi, sin
@@ -1635,6 +1644,11 @@ def cushion_checks(need):
          "CT W44 rejects a counted post-Start deletion")
     need(not clean_start_joints({"cu_drop": "0", "cu_kdrop": "0", "cu_rep": "1"}, [(0, 0, CU_FRAMES)], []),
          "CT W44 rejects a counted post-Start repeat")
+    need(w40_unmatched_pause(321.3, 341.4, 161322, 0) == 161322,
+         "CT W40 reacquires both captures after the unmatched 161 ms direct-arm pause")
+    need(w40_unmatched_pause(321.3, 341.4, 161322, 161322) == 0
+         and w40_unmatched_pause(321.3, 511.4, 161322, 0) == 0,
+         "CT W40 retains the failure for matched pauses or a deficit larger than the pause")
     tight = {k: "0" for k in ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")}
     clip = 376 * 1024
     seam = 950
@@ -1896,38 +1910,56 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         # 700 ms gap. The catch-up arrivals must still play in order, without a drop or repeat.
         ops = [("u", nz[:100]), ("gap", 300), ("burst", 14), ("u", nz[100:240]), ("gap", 700), ("burst", 33),
                ("u", nz[240:])]
-        res = {}
-        for name, use in (("W40_no_cushion", direct), ("W40_cushion", lib)):
-            st, text, cap, segs, hs, dev, view = run(name, ops, use=use)
-            ends = [(p0 + n0) // U for q0, p0, n0 in segs[:-1]]
-            hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
-            clean = (segs and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
-                     and dropped_at_joints(segs, hs) == 0
-                     and all(z <= 2 or any(abs(e - u) <= 2 for u in (100, 240)) for (z, _, _), e in zip(hs, ends))
-                     and (use != direct or all(k == 0 and o == 0 for _, o, k in hs)))
-            res[name] = (hole(100), hole(240), clean, st, view)
-            if rep is not None:
-                sn, t0 = snaps[name], snaps[name]["t0"]
-                t = [y / 1000 - t0 for _, y in sn["p"]]   # just after each push
-                tb = [x / 1000 - t0 for x, _ in sn["p"]]  # just before it
-                gap = {u: t[u] for u in (99, 239) if len(t) > u + 1}
-                hand = [x[1] - t0 for x in sn["tr"] if x[0] == "H"]
-                sound = [d[2] / 1000 - t0 for d in sn["dev"] if d[3]]
-                nums = {"h300": hole(100), "h700": hole(240)}
-                for u, g in gap.items():  # what was queued when the phone went quiet: the device played unit u then
-                    d = dev_ms(sn, segs, u * U - 1)  # (the reference decode is one unit late: unit u ends at u * U)
-                    nums[f"reserve{300 if u == 99 else 700}"] = None if d is None else d - g
-                    nums[f"level{300 if u == 99 else 700}"] = at(sn, "P", tb[u + 1], 4)  # the FIFO as the gap began
-                    nums[f"down{300 if u == 99 else 700}"] = at(sn, "T", tb[u + 1], 5)
-                nums.update(first_hand=hand[0] if hand else None, first_write=sn["dev"][0][2] / 1000 - t0
-                            if sn["dev"] else None, first_sound=sound[0] if sound else None)
-                print(f"CU W40 rep={rep} {name} " + " ".join(f"{k}={fmt(v)}" for k, v in nums.items()) + " "
-                      + " ".join(f"{k}={st.get(k)}" for k in CU_KEYS), flush=True)
-                res[name] += (nums,)
-        (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = \
-            res["W40_no_cushion"][:5], res["W40_cushion"][:5]
-        ok40 = h700a >= 250 and h300b == 0 and h700b < h700a and cleana and cleanb \
-            and num(sta, "cu_fb") == 2 and num(stb, "cu_fb") == 0
+
+        def measure_w40(again):
+            res, stopped = {}, {}
+            for name, use in (("W40_no_cushion", direct), ("W40_cushion", lib)):
+                label = f"{name}_remeasured" if again else name
+                st, text, cap, segs, hs, dev, view = run(label, ops, use=use)
+                ends = [(p0 + n0) // U for q0, p0, n0 in segs[:-1]]
+                hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
+                clean = (segs and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
+                         and dropped_at_joints(segs, hs) == 0
+                         and all(z <= 2 or any(abs(e - u) <= 2 for u in (100, 240)) for (z, _, _), e in zip(hs, ends))
+                         and (use != direct or all(k == 0 and o == 0 for _, o, k in hs)))
+                res[name] = (hole(100), hole(240), clean, st, view)
+                sn = snaps[name] = snaps[label]
+                pp = sn["p"]
+                stopped[name] = 0
+                if len(pp) > 239:
+                    begin, gap = pp[0][0], pp[239][1]
+                    stopped[name] = gap - begin - device_elapsed(begin, gap, media_pauses(text))
+                if rep is not None:
+                    t0 = sn["t0"]
+                    t = [y / 1000 - t0 for _, y in sn["p"]]   # just after each push
+                    tb = [x / 1000 - t0 for x, _ in sn["p"]]  # just before it
+                    gap = {u: t[u] for u in (99, 239) if len(t) > u + 1}
+                    hand = [x[1] - t0 for x in sn["tr"] if x[0] == "H"]
+                    sound = [d[2] / 1000 - t0 for d in sn["dev"] if d[3]]
+                    nums = {"h300": hole(100), "h700": hole(240)}
+                    for u, g in gap.items():  # what was queued when the phone went quiet: the device played unit u then
+                        d = dev_ms(sn, segs, u * U - 1)  # (the reference decode is one unit late: unit u ends at u * U)
+                        nums[f"reserve{300 if u == 99 else 700}"] = None if d is None else d - g
+                        nums[f"level{300 if u == 99 else 700}"] = at(sn, "P", tb[u + 1], 4)  # the FIFO as the gap began
+                        nums[f"down{300 if u == 99 else 700}"] = at(sn, "T", tb[u + 1], 5)
+                    nums.update(first_hand=hand[0] if hand else None, first_write=sn["dev"][0][2] / 1000 - t0
+                                if sn["dev"] else None, first_sound=sound[0] if sound else None)
+                    print(f"CU W40 rep={rep} {name} " + " ".join(f"{k}={fmt(v)}" for k, v in nums.items()) + " "
+                          + " ".join(f"{k}={st.get(k)}" for k in CU_KEYS), flush=True)
+                    res[name] += (nums,)
+            return res, stopped
+
+        for attempt in range(2):
+            res, stopped = measure_w40(attempt)
+            (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = \
+                res["W40_no_cushion"][:5], res["W40_cushion"][:5]
+            clean_pair = cleana and cleanb and h300b == 0 and num(sta, "cu_fb") == 2 and num(stb, "cu_fb") == 0
+            ok40 = clean_pair and h700a >= 250 and h700b < h700a
+            pause = w40_unmatched_pause(h700a, h700b, stopped["W40_no_cushion"], stopped["W40_cushion"])
+            if ok40 or attempt or not (clean_pair and pause):
+                break
+            print(f"W40 remeasure both arms: the direct arm had {pause / 1000:.1f} ms more stopped emulator time "
+                  f"before the 700 ms gap, which covers the measured {h700b - h700a:.1f} ms shortfall", flush=True)
         if rep is not None and not ok40:  # the start (where the reserve is set) and the 700 ms gap, both builds
             for name in ("W40_no_cushion", "W40_cushion"):
                 sn, nums = snaps[name], res[name][5]

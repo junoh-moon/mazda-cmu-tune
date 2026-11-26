@@ -189,8 +189,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   about 190 ms after the first hand-off.
 - Modes: every Start begins in TIGHT, which normally targets 12 units in the FIFO (256 ms) plus 5..6 units in the stock chain. The
   car's dmix can add up to 128 ms. The feeder allows 4 s after activation for the stock ring to settle. It
-  can then trim once per 2 s above the target. Reserve already moved into stock still counts toward the target
-  and the clean recovery window. Reaching the target or less restarts the trim window. In TIGHT it
+  can then trim once per 2 s above the target. During WIDE recovery, reserve already moved into stock counts
+  toward the target and the trim window. Reaching the target or less restarts the trim window. In TIGHT it
   also needs a lasting net surplus measured at AAC ingress. A balanced decoder catch-up can use the space
   above the target without a trim. If the floor stays above the target for two seconds with no net AAC surplus
   after priming, the feeder enters WIDE. For an activation that trimmed old audio, the standing delay must also
@@ -220,7 +220,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   62..139 ms after the activation): about 16..34 units waited at the activation, now 4..22 of them are dropped (gate
   W44). Priming a paced Start advances two units in the first two ticks, then paces to keep the rest of the
   Start reserve. A sparse Start with fewer than eight units ready paces one per tick. A larger activation backlog
-  primes immediately. The feeder and decoder share the same paced priming interval. When stock has already
+  primes immediately. Consecutive feeder and decoder calls share the pace of the priming batch. When stock has already
   refused a push, a late decoder can finish the bounded prime on its
   next callback. The 12-unit target applies after priming. A slow device start can leave extra delay until
   the WIDE trim window. The 47-unit ceiling drops the oldest whole units
@@ -280,7 +280,10 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   cap 47) no longer apply and are in git history only (3fc35c3..133fc11). The cushion cases stop the
   test device's and the driver's clocks while the whole qemu process is paused (`WAA_PAUSE_MS=25`, reported as
   `TEST device pause`; the driver moves by the device's stopped time): such pauses of 47..152 ms caused every W42 silence measured (the test device caught up
-  at once and took the stock chain's 5..6 units), and a real device does not catch up. Host case CU (`host_cush.c`):
+  at once and took the stock chain's 5..6 units), and a real device does not catch up. In W40 a 161 ms pause in
+  the direct arm added reserve ahead of the two planned gaps. If the measured unmatched pause exceeds one unit
+  and could cover a failed 700 ms improvement, W40 logs it and measures both arms again once.
+  Host case CU (`host_cush.c`):
   the state machine itself on a simulated clock in front of models of the stock chain, gate device, and car dmix.
   The normal gate compares 256 single-fault and 256 overlapping schedules with direct push. It also checks the
   end of shrinking in the overlap replay and 16 earlier WIDE cases. Standalone `host_cush random COUNT FIRST_SEED`

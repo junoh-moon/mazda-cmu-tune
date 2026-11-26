@@ -1584,6 +1584,19 @@ static void account_for_displaced_reserve(void)
             check(CU.st.mode == 0, line);
         }
     }
+    cu_flush(CU_COLLECT);
+    CU.tick_ms = now;
+    for (unsigned n = 0; n < CU_TIGHT; n++) cu_put(unit, sizeof unit, now, 1);
+    CU.state = CU_RUN;
+    CU.down = (CU_D0 + 1) * frames;
+    CU.dev_last = frames;
+    CU.dev_ms = now;
+    CU.act_ms = now - 8000;
+    CU.aac_ms = CU.aac0_ms = now;
+    CU.above_ms = now - CU_SHRINK_MS;
+    cu_account_locked(frames, now);
+    snprintf(line, sizeof line, "W47 clean FIFO on target with one extra stock unit: mode %u", CU.st.mode);
+    check(CU.st.mode == 0, line);
     cu_flush(CU_IDLE);
 }
 

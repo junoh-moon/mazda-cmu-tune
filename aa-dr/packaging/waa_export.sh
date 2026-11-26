@@ -97,10 +97,20 @@ waa_radio_file() {
     case "$1" in
         want)
             awk 'NR==1 && /^fw=(stock|psi|tim) gen=[0-9]+ seq=[0-9]+$/ {next}
-                 NR>1 && NR<=5 && /^gen=[0-9]+ arm=n[1-4] why=(record|unreadable|lost|unavailable|unfinished|ap-lost|no-media|no-play|end|stall|gaps|start-exited|start-not-enabled)$/ {next}
+                 NR>1 && NR<=5 && /^gen=[0-9]+ arm=n[1-4] why=[a-z-]+$/ && length($3)<=27 {next}
                  {bad=1} END {exit (bad || !NR)}' "$2";;
         radio-arm)
-            awk 'NR!=1 {bad=1}
+            awk 'NR>1 {
+                     if (NR>5 || length($0)>382 || NF!=9 || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
+                         seen[$2]++ || $3 !~ /^result=(pass|loss|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||
+                         $7 !~ /^ident=(chip|claim)$/ || $9 !~ /^final=[01]$/) bad=1
+                     hex=($8 ~ /^cx=/)
+                     num=hex ? "[0-9a-f]+" : "[0-9]+"
+                     stat=num "/" num "/" num "/" num "/" num
+                     if ($5 !~ ("^old=" stat "$") || $6 !~ ("^chal=" stat "$") ||
+                         $8 !~ ("^" (hex ? "cx" : "claim") "=" stat "," stat "$")) bad=1
+                     next
+                 }
                  {for(i=1;i<=NF;i++) {
                      if ($i ~ /^(gen|pend|rd|ready|ub|na|gp|gr|np|fwbad|fwwait|bootclaim)=[0-9]+$/ ||
                          $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||

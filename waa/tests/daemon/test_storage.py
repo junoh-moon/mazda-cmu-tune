@@ -607,11 +607,10 @@ class Storage(unittest.TestCase):
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
-    RECEIPT = {"radio_verdict", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "radio_sta", "clock"]),
-               ("arm.c", "_receipt"): (1, ["radio_verdict"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
                ("video.c", ""): (1, ["video"]),
@@ -1663,8 +1662,12 @@ class Storage(unittest.TestCase):
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
         widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
-        stat = "/".join(["9" * 10, *(["9" * 19] * 4)])
-        widest["radio_verdict"] = 21 + len(f"radio_verdict arm=n4 result=loss next=old old={stat} chal={stat} ident=claim")
+        # The checkpoint journal has no timestamp. For a record too wide for decimal,
+        # cx identifies hexadecimal counters in all four tuples.
+        stat = "/".join(["f" * 8, *(["f" * 16] * 4)])
+        compact = len(f"radio_verdict arm=n4 result=loss next=old old={stat} chal={stat}"
+                      f" ident=claim cx={stat},{stat} final=1\n")
+        widest["radio_verdict"] = max(383, compact)  # decimal through 383 bytes, then compact
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

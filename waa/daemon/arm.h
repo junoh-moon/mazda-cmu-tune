@@ -33,6 +33,12 @@ struct arm_totals {
     long long chip_max[2];          /* maxima cannot be recovered by subtraction */
     unsigned hist[ARM_HIST];
 };
+enum arm_result { ARM_OPEN, ARM_PASS, ARM_LOSS, ARM_INSUFFICIENT };
+struct arm_receipt {
+    struct arm_stat inputs[2], claim[2];
+    enum arm_result result;
+    unsigned next, used_claim;
+};
 struct arm_trial {
     char boot[40];
     unsigned c;      /* the challenger's list position (arm_count: exhausted) */
@@ -47,7 +53,9 @@ struct arm_trial {
     struct arm_totals totals, before; /* the same-boot rollback boundary */
     unsigned boot_claim; /* discount the whole boot if any score used a claim */
     long long boot_peak[2];
-    unsigned verdict, next; /* 0 open, 1 pass, 2 loss; next named position */
+    struct arm_receipt final[ARM_MAX]; /* one durable comparison per challenger in this generation */
+    enum arm_result verdict; /* current checkpoint's provisional outcome */
+    unsigned next;
     unsigned fw_bad;  /* this boot's read-back contradicted the selector */
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */

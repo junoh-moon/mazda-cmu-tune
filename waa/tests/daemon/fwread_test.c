@@ -172,7 +172,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
         abort();
     unsigned attempt = sel >= 7 ? (unsigned)++worker_clock[2 + sel - 7] : 0;
     int no_id = (attempt == 1 && !strcmp(mode, "transient")) ||
-                (sel == 7 && !strcmp(mode, "missing-first")) || (sel >= 7 && !strcmp(mode, "no-fwid")) ||
+                (sel == 7 && (!strcmp(mode, "missing-first") || !strcmp(mode, "psi-ambiguous"))) || (sel >= 7 && !strcmp(mode, "no-fwid")) ||
                 (sel == 8 && (!strcmp(mode, "only-psi") || !strcmp(mode, "late-psi"))) ||
                 (sel == 7 && !strcmp(mode, "only-tim"));
     if (sel == FWR_GATE && !strcmp(mode, "overdue")) {
@@ -213,7 +213,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (sel == 7)
         word = 0x80caf080; /* the published TIM image signature */
     if (sel == 8)
-        word = 0x800ea909;
+        word = !strcmp(mode, "psi-ambiguous") ? 0xd0582801 : 0x800ea909;
     p32(d + 12, word);
     if (!strcmp(mode, "short"))
         return 40;
@@ -420,7 +420,7 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
         put_file("radio/state", "", 0);
         put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
         put_file("sys/phy0/index", "0\n", 2);
-        const char *line = !strcmp(m, "only-psi") || !strcmp(m, "late-psi") || reconnect
+        const char *line = !strcmp(m, "only-psi") || !strcmp(m, "late-psi") || !strcmp(m, "psi-ambiguous") || reconnect
             ? "radio_pick driver=diag reason=armed out=1 fw=psi\n"
             : !strcmp(m, "only-tim") ? "radio_pick driver=diag reason=armed out=1 fw=stock\n"
             : "radio_pick driver=diag reason=armed out=1 fw=tim\n";
@@ -564,6 +564,8 @@ int main(int argc, char **argv)
           fwid_case("only-psi", " fwid=80caf080/-", 0, 1, 0));
     CHECK("fwid: a tim word vetoes stock even when psi is unreadable",
           fwid_case("only-tim", " fwid=-/800ea909", 0, 1, 0));
+    CHECK("fwid: psi-specific word unreadable and stock-compatible word observed is claim only",
+          fwid_case("psi-ambiguous", " fwid=-/d0582801 ident=claim", 0, 0, 1));
     CHECK("fwid: reconnect still reads the chip after the report was written",
           fwid_case("ok", " fwid=", 1, 1, 0));
     CHECK("fwid: a late contradictory reply still vetoes the selector",

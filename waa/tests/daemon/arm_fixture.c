@@ -10,6 +10,7 @@
 #include "arm.h"
 #include "fwread.h"
 #include <errno.h>
+#include "../../shim/sha256.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,30 @@ int __wrap_fwr_firmware_unverified(void) { return g_readback_pending; }
 static int model_fast;
 int __real_fsync(int fd);
 int __wrap_fsync(int fd);
-int __wrap_fsync(int fd) { return model_fast ? 0 : __real_fsync(fd); }
+static int g_fail_receipt_sync, synced_stage;
+int __wrap_fsync(int fd)
+{
+    struct stat st, stage;
+    if (g_fail_receipt_sync && !fstat(fd, &st)) {
+        if (!stat(".radio-arm.new", &stage) && stage.st_ino == st.st_ino) {
+            char buf[4096] = "";
+            FILE *f = fopen(".radio-arm.new", "r");
+            if (f) {
+                size_t n = fread(buf, 1, sizeof buf - 1, f);
+                buf[n] = 0;
+                fclose(f);
+            }
+            synced_stage = strstr(buf, " final=1\n") != NULL;
+        }
+        if ((g_fail_receipt_sync == 1 && synced_stage) ||
+            (g_fail_receipt_sync == 2 && synced_stage && S_ISDIR(st.st_mode))) {
+            g_fail_receipt_sync = synced_stage = 0;
+            errno = EIO;
+            return -1;
+        }
+    }
+    return model_fast ? 0 : __real_fsync(fd);
+}
 
 static int g_renames, g_cut_at, g_cut_after, g_dead, g_fail_checkpoint, g_fail_retirement;
 static int ours(const char *b)
@@ -172,8 +196,9 @@ static void first_trips(void)
     CHECK(!strcmp(want_fw(), "stock"), "want after the first drive: %s", want_fw());
     RUNS(boot(0, 12, 20, 1), "old");
     CHECK(!strcmp(want_fw(), "psi"), "want after N1 won: %s", want_fw());
-    CHECK(row_since("radio_verdict arm=n1 result=pass next=n1 old=1/720000/240/12/0 chal=1/720000/120/0/0"),
+    CHECK(strstr(slurp("radio-arm"), "radio_verdict arm=n1 result=pass next=n1 old=1/720000/240/12/0 chal=1/720000/120/0/0"),
           "return leg has no exact N1 pass: %s", rows());
+    printf("%s", strstr(slurp("radio-arm"), "radio_verdict "));
     for (unsigned i = 0; i < 3; i++) {
         RUNS(boot(0, 5, 10, 0), "n1");
         CHECK(row_since("reason=decided") && row_since("decided=n1"), "rows:\n%s", rows());
@@ -195,13 +220,57 @@ static void final_gap_verdict(void)
     arm_transport(1);
     arm_gaps(21, 1, 600000, 99, 0); /* limit 120.8, N1 passes */
     arm_session_end("session-stopped", 0, 1);
-    /* The preload's deinit record reaches the coordinator's end reread. */
-    arm_gaps(21, 2, 30000, 0, 0);   /* limit 115.14, N1 loses */
-    arm_exit();
-    CHECK(row_since("radio_verdict arm=n1 result=loss next=n2 old=1/630000/99/0/0 chal=1/600000/120/0/0")
-          && !row_since("radio_verdict arm=n1 result=pass"), "last gap missing from parked decision: %s", rows());
+    arm_finish_sample();
+    arm_transport(1);
+    arm_gaps(22, 1, 30000, 0, 0);
+    arm_exit(); /* SAVE LOGS stops the daemon even during projection */
+    char *rec = slurp("radio-arm");
+    CHECK(strstr(rec, " s=1/630000/99/0/0,1/600000/120/0/0"), "reconnect lost 30000 ms");
+    CHECK(strstr(rec, "result=loss next=n2") && strstr(rec, " final=0"), "parked return is provisional");
+    printf("stop %s", strstr(rec, "radio_verdict "));
+    selector();
+    arm_boot(boot_id(++g_boots));
+    rec = slurp("radio-arm");
+    CHECK(strstr(rec, " c=n2 ") && strstr(rec, " final=1"), "next boot finalized the wrong leg");
+    cases++;
+    puts("ok reconnect changes the whole-leg verdict");
+}
+
+static void late_gap_verdict(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    boot(0, 10, 12, 0);
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    arm_ready();
+    arm_transport(1);
+    arm_gaps(21, 1, 600000, 99, 0);
+    arm_session_end("session-stopped", 0, 1);
+    arm_gaps(21, 2, 30000, 0, 0); /* deinit record after the initial end sample */
+    arm_finish_sample();
+    CHECK(strstr(slurp("radio-arm"), "result=loss next=n2 old=1/630000/99/0/0"), "late deinit gap lost");
     cases++;
     puts("ok final preload record can change the verdict");
+}
+
+static void upgrade_parked(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    boot(0, 10, 12, 0);
+    boot(0, 10, 10, 0);
+    char *original = slurp("radio-arm");
+    char *end = strchr(original, '\n');
+    CHECK(end && strstr(original, " verdict=pass "), "no predecessor checkpoint");
+    end[1] = 0; /* predecessor retained the first line only */
+    put("radio-arm", original);
+    arm_boot(g_boot);
+    arm_exit();
+    CHECK(strstr(slurp("radio-arm"), " final=0"), "parked upgrade omitted the current receipt");
+    cases++;
+    puts("ok parked same-boot upgrade republishes the checkpoint");
 }
 
 static void parked_upload(int claim)
@@ -209,7 +278,6 @@ static void parked_upload(int claim)
     wipe();
     g_claim = claim;
     put(want_path, "fw=psi gen=0 seq=0\n");
-    mark();
     for (int old = 0; old <= 1; old++) {
         selector();
         arm_boot(boot_id(++g_boots));
@@ -218,26 +286,114 @@ static void parked_upload(int claim)
         arm_transport(1);
         arm_gaps(42, 1, old ? 1019917 : 1319385, old ? 226 : claim ? 352 : 353, 0);
         arm_session_end("session-stopped", 0, 1);
-        arm_finish_sample(); /* the production end reread */
+        arm_finish_sample();
     }
-    char *row = strstr(rows(), "radio_verdict ");
-    CHECK(row && strstr(row, claim ? "result=pass next=n1" : "result=loss next=n2"), "parked verdict: %s", rows());
-    printf("parked %.*s\n", (int)strcspn(row, "\n"), row);
-    printf("parked want: %s", slurp(want_path));
-    /* Power cut after the trial rename but before its journal append. */
-    char *log = slurp("daemon.log");
-    row = strstr(log + g_mark, "radio_verdict ");
-    while (row > log && row[-1] != '\n')
-        row--;
-    CHECK(!truncate("daemon.log", row - log), "could not simulate the cut before receipt");
-    arm_boot(g_boot);
-    arm_exit();
+    g_claim = 0;
+    char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(row && strstr(row, claim ? "ident=claim claim=1/1019917/226/0/0,1/1319385/352/0/0" :
+                                     "ident=chip claim=0/0/0/0/0,0/0/0/0/0"), "parked receipt lacks identity subtotals");
+    printf("parked %s", row);
+    cases++;
+}
+
+static void receipt_cut(int directory)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    boot(0, 10, 12, 0);
+    boot(0, 10, 9, 0);
+    char source[4096];
+    snprintf(source, sizeof source, "%s", slurp("radio-arm"));
+    selector();
+    g_fail_receipt_sync = directory ? 2 : 1;
+    arm_boot(boot_id(++g_boots));
+    CHECK(g_fail_receipt_sync == 0, "final receipt never synced %s", directory ? "directory" : "file");
+    CHECK(!dropped("n1") && !strcmp(want_fw(), "stock"), "sync failure consumed decision or armed a challenger");
+    CHECK(directory || !strcmp(slurp("radio-arm"), source), "file sync failure erased replay source");
+    /* After a failed directory sync, the pre-rename name can survive power loss. */
+    if (directory != 2)
+        put("radio-arm", source);
     selector();
     arm_boot(boot_id(++g_boots));
-    row = strstr(rows(), "radio_verdict ");
-    CHECK(row && !strstr(row + 1, "radio_verdict "), "cut recovered other than one receipt: %s", rows());
-    g_claim = 0;
+    char *rec = slurp("radio-arm");
+    CHECK(strstr(rec, " final=1") && strstr(rec, " c=n2 "), "second cut lost receipt or decision");
     cases++;
+    printf("ok receipt %s sync failure retained replay source\n", directory ? "directory" : "file");
+}
+
+static void refuted_verdict(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    boot(0, 10, 12, 0);
+    g_claim = 1;
+    boot(0, 10, 10, 0);
+    g_claim = 0;
+    arm_firmware_mismatch();
+    arm_exit();
+    CHECK(!strstr(slurp("radio-arm"), "radio_verdict ") && !row_since("radio_verdict "),
+          "refuted leg still has a live verdict");
+    cases++;
+    puts("ok refutation withdraws provisional receipt");
+}
+
+static void reclaimed_verdict(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    boot(0, 10, 12, 0);
+    boot(0, 10, 10, 0);
+    /* SAVE LOGS verified the sealed segment. Startup reclaims it. */
+    CHECK(!rename("daemon.log", "daemon.log.1"), "seal");
+    char digest[65], receipt[180];
+    CHECK(waa_sha256_file("daemon.log.1", digest), "hash sealed log");
+    snprintf(receipt, sizeof receipt, "mx5dr-wireless-export-v1\narchive\nhash\n%s  daemon.log.1\n", digest);
+    put("export.verified", receipt);
+    reclaim_exported_log();
+    CHECK(access("daemon.log.1", F_OK), "reclaim skipped");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_boot(g_boot);
+    CHECK(!strstr(slurp("daemon.log"), "radio_verdict "), "verified SAVE LOGS replayed a receipt");
+    char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(row && strstr(row, " final=1") && !strstr(row + 1, "radio_verdict "), "expected one final receipt");
+    cases++;
+    puts("ok verified reclaim and relaunch preserve exactly one final");
+}
+
+static void verified_preference(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    /* First a short ambiguous N1 ignition, then chip-identified OLD and N1.
+       The extra 200 gaps would reverse the verified comparison. */
+    g_claim = 1;
+    boot(0, 1, 200, 0);
+    g_claim = 0;
+    boot(0, 10, 10, 0);
+    boot(0, 10, 10, 0);
+    char *r = slurp("radio-arm");
+    CHECK(strstr(r, "result=pass next=n1 old=1/600000/100/0/0 chal=1/600000/100/0/0 ident=chip")
+          && strstr(r, "claim=0/0/0/0/0,1/60000/200/0/0"), "claim overrode sufficient verified samples");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "claim changed the durable choice");
+    cases++;
+    puts("ok verified evidence decides when both verified samples qualify");
+}
+
+static void retained_reason(void)
+{
+    wipe();
+    put("radio-arm-retired", "gen=3 arm=n1 why=image\ngen=3 arm=n2 why=bad=word\n");
+    put(want_path, "fw=tim gen=3 seq=2\n");
+    boot(0, 0, 0, 0);
+    arm_stall(6000); /* rewrite the retained reasons on a real guard transaction */
+    const char *r = slurp("radio-arm-retired");
+    CHECK(strstr(r, "arm=n1 why=image\n") && strstr(r, "arm=n2 why=unreadable\n"),
+          "retained retirement can publish a non-word: %s", r);
+    cases++;
+    puts("ok retained reasons have exportable word syntax");
 }
 
 static void failed_checkpoint(void)
@@ -288,14 +444,18 @@ static void alternation(void)
     RUNS(boot(0, 4, 25, 3), "n1");                    /* N1 8 */
     RUNS(boot(0, 4, 10, 1), "old");                   /* OLD 12 */
     RUNS(boot(0, 4, 25, 3), "n1");                    /* N1 12: both 10: N1 worse, dropped (lost) */
-    CHECK(row_since("radio_verdict arm=n1 result=loss next=n2 old=3/720000/120/12/0 chal=3/720000/300/36/0"),
+    CHECK(strstr(slurp("radio-arm"), "radio_verdict arm=n1 result=loss next=n2 old=3/720000/120/12/0 chal=3/720000/300/36/0"),
           "completing leg has no exact N1 loss: %s", rows());
+    printf("%s", strstr(slurp("radio-arm"), "radio_verdict "));
     RUNS(boot(0, 6, 25, 3), "n2");                    /* N2 first, OLD pooled: no OLD boot needed */
     CHECK(dropped("n1") && strstr(slurp("radio-arm-retired"), "arm=n1 why=lost"), "N1 not lost: %s", slurp("radio-arm-retired"));
     RUNS(boot(0, 6, 25, 3), "n2");                    /* N2 still under 10: N2 again */
     RUNS(boot(0, 12, 10, 1), "n3");                   /* N2 lost; N3 (tim + U-APSD) */
     CHECK(row_since("arm=n3") && row_since("fw=tim ch=6"), "N3's row:\n%s", rows());
     RUNS(boot(0, 12, 10, 1), "n3");                   /* N3 decided (not worse) */
+    const char *history = slurp("radio-arm");
+    CHECK(strstr(history, "radio_verdict arm=n1 result=loss") && strstr(history, "radio_verdict arm=n2 result=loss")
+          && strstr(history, "radio_verdict arm=n3 result=pass"), "later decisions erased an earlier receipt");
     CHECK(row_since("reason=decided"), "N3 not decided:\n%s", rows());
     cases++;
     printf("ok alternation: challenger and OLD alternate until both have 10 minutes; OLD pooled for the next one\n");
@@ -676,7 +836,7 @@ static void power_cuts(void)
                 boot(0, 12, 20, 1);
                 if (g_dead) g_cut_at = 0;
                 struct arm_trial t;
-                char r[1024];
+                char r[4096];
                 snprintf(r, sizeof r, "%s", slurp("radio-arm"));
                 CHECK(!*r || !arm_parse(r, &t), "cut %u/%d: a record that does not parse", at, after);
                 const char *w = want_fw(), *ret = slurp("radio-arm-retired");
@@ -953,6 +1113,27 @@ static struct arm_stat st(long long p, long long g2, long long g1, long long s)
     struct arm_stat x = {1, p, g2, g1, s};
     return x;
 }
+static void wide_receipt(void)
+{
+    wipe();
+    boot(0, 1, 10, 0);
+    struct arm_trial t;
+    CHECK(!arm_parse(slurp("radio-arm"), &t), "initial record");
+    for (unsigned i = 0; i < 2; i++) {
+        struct arm_stat all = {UINT32_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX};
+        t.totals.s[i] = t.totals.claim[i] = all;
+    }
+    char text[4096];
+    arm_format(&t, text, sizeof text);
+    put("radio-arm", text);
+    selector();
+    arm_boot(boot_id(++g_boots));
+    const char *r = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(r && strstr(r, " cx=") && strstr(r, " final=1\n") && strcspn(r, "\n") + 1 <= 383,
+          "full-width counters lost their final receipt");
+    puts("ok full-width counters fit and survive a checkpoint");
+    cases++;
+}
 static void decision(void)
 {
     const long long M = 60000;
@@ -1090,10 +1271,19 @@ static void model_request(const struct arm_trial *saved, unsigned retired, const
         while (next < arm_count && (retired & (1u << next)))
             next++;
     } else if (saved->dec < 0 && old_full && chal_full) {
-        /* Time and gaps here are generated independently of the implementation's planner. */
-        int worse = model_worse(old->g200, chal->g200, old->play, chal->play) ||
-                    model_worse(old->g1000, chal->g1000, old->play, chal->play) ||
-                    (chal->smax >= 2000 && chal->smax > old->smax);
+        /* An eligible verified pair excludes both claim subsets. */
+        long long play[2], g200[2], g1000[2], peak[2];
+        const struct arm_totals *t = &saved->totals;
+        int verified = old->play - t->claim[0].play >= 600000 && chal->play - t->claim[1].play >= 600000;
+        for (unsigned j = 0; j < 2; j++) {
+            play[j] = t->s[j].play - (verified ? t->claim[j].play : 0);
+            g200[j] = t->s[j].g200 - (verified ? t->claim[j].g200 : 0);
+            g1000[j] = t->s[j].g1000 - (verified ? t->claim[j].g1000 : 0);
+            peak[j] = verified ? t->chip_max[j] : t->s[j].smax;
+        }
+        int worse = model_worse(g200[0], g200[1], play[0], play[1]) ||
+                    model_worse(g1000[0], g1000[1], play[0], play[1]) ||
+                    (peak[1] >= 2000 && peak[1] > peak[0]);
         if (worse)
             do { next++; } while (next < arm_count && (retired & (1u << next)));
     } else if (saved->dec < 0) {
@@ -1131,6 +1321,13 @@ static struct model_chip model_chip_start(const char *fw)
         chip.failures[i] = choose(4); /* zero, transient, or all three reads fail */
         chip.arrival[i] = choose(3);  /* delay before the first attempt */
     }
+    if (fw && !strcmp(fw, "psi") && !choose(4)) {
+        chip.legacy = 0;
+        chip.worker = WORKER_READY;
+        chip.word[0] = WORD_UNREADABLE;
+        chip.word[1] = WORD_STOCK;
+        chip.failures[1] = 0;
+    }
     return chip;
 }
 
@@ -1140,6 +1337,7 @@ static void model_chip_step(struct model_chip *chip, unsigned step, const char *
         return;
     if (step == chip->reconnect) {
         arm_session_end("session-stopped", 0, 1);
+        arm_finish_sample();
         arm_transport(1);
         chip->worker = WORKER_READY;
     }
@@ -1399,12 +1597,26 @@ static void model_run(unsigned seed)
 
 /* Each seed also ends a complete two-leg trip at home. Print the independent
  * inputs and the actual journal row for Python's arbitrary-precision oracle. */
+/* Keep the files a parked save would see at a different stop or sample on
+ * each seed. Python sends the actual bytes through the exporter's field filter. */
+static void model_export(void)
+{
+    const char *dir = getenv("WAA_MODEL_EXPORT");
+    if (!dir)
+        return;
+    char path[640];
+    snprintf(path, sizeof path, "%s/%u.arm", dir, model_seed);
+    put(path, slurp("radio-arm"));
+    snprintf(path, sizeof path, "%s/%u.want", dir, model_seed);
+    put(path, slurp(want_path));
+}
+
 static void model_trip(void)
 {
     wipe();
     g_readback_pending = g_claim = 0;
     put(want_path, "fw=psi gen=0 seq=0\n");
-    unsigned claim = choose(4);
+    unsigned claim = choose(4), saves = 0;
     unsigned ms[2], gaps[2], second[2], stall[2];
     for (int i = 0; i < 2; i++) {
         ms[i] = 600000 + choose(900000);
@@ -1414,35 +1626,77 @@ static void model_trip(void)
     }
     /* Exercise both sides of the weighted gap boundary almost every trip. */
     gaps[1] = (unsigned)(12ULL * gaps[0] * ms[1] / (10ULL * ms[0])) + choose(5);
-    mark();
+    unsigned played[2] = {0}, g2[2] = {0}, g1[2] = {0}, peak[2] = {0};
     for (int i = 1; i >= 0; i--) {
         g_claim = (claim >> i) & 1;
         selector();
         arm_boot(boot_id(++g_boots));
         arm_start();
         arm_ready();
-        arm_transport(1);
-        arm_gaps(42, 1, ms[i], gaps[i], second[i]);
-        arm_stall(stall[i]);
-        arm_session_end("session-stopped", 0, 1);
-        arm_exit();
+        unsigned sessions = 2 + choose(3);
+        for (unsigned j = 0; j < sessions; j++) {
+            arm_transport(1);
+            if (!j && choose(2)) {
+                unsigned part = ms[i] / 4, part_gaps = gaps[i] / 4;
+                arm_gaps(70, 1, part, part_gaps, 0);
+                played[i] += part;
+                g2[i] += part_gaps;
+                ms[i] -= part;
+                gaps[i] -= part_gaps;
+                arm_exit();
+                if (!choose(++saves)) model_export();
+                char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+                model_expect(row && strstr(row, "result=insufficient next=-") && strstr(row, " final=0"),
+                             "SAVE LOGS before qualification lost the partial leg");
+                printf("TRIP %u %u %u/%u/%u/%u %u/%u/%u/%u %s", model_seed, claim,
+                       played[0], g2[0], g1[0], peak[0], played[1], g2[1], g1[1], peak[1], row);
+                arm_boot(g_boot);
+                arm_start();
+                arm_transport(1);
+            }
+            unsigned p = j ? 1 + choose(120000) : ms[i];
+            unsigned n = j ? choose(20) : gaps[i];
+            unsigned n1 = j ? choose(3) : second[i];
+            unsigned st = j ? choose(2500) : stall[i];
+            played[i] += p;
+            g2[i] += n;
+            g1[i] += n1;
+            if (st > peak[i]) peak[i] = st;
+            arm_gaps(42 + j, 1, p, n, n1);
+            arm_stall(st);
+            int stop = choose(2), save_now = !stop || choose(2);
+            if (stop) {
+                arm_session_end("session-stopped", 0, 1);
+                arm_finish_sample(); /* production end reread */
+            }
+            if (save_now)
+                arm_exit(); /* SAVE LOGS can also stop an active projection */
+            if (!choose(++saves)) model_export();
+            if (!i) {
+                char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+                model_expect(row && strstr(row, " final=0") && !strstr(row + 1, "radio_verdict "),
+                             "SAVE LOGS expected one provisional receipt");
+                printf("TRIP %u %u %u/%u/%u/%u %u/%u/%u/%u %s", model_seed, claim,
+                       played[0], g2[0], g1[0], peak[0], played[1], g2[1], g1[1], peak[1], row);
+            }
+            if (save_now) {
+                arm_boot(g_boot); /* same-ignition relaunch after export */
+                arm_start();
+            }
+        }
     }
-    const char *record = slurp("radio-arm");
-    unsigned op, cp;
-    const char *split = strstr(record, " claim=");
-    model_expect(split && sscanf(split, " claim=%*u/%u/%*u/%*u/%*u,%*u/%u/", &op, &cp) == 2 &&
-                 op == ((claim & 1) ? ms[0] : 0) && cp == ((claim & 2) ? ms[1] : 0),
-                 "claim-only totals disagree with the two boot identities");
-    arm_boot(g_boot);
-    arm_exit();
     selector();
     arm_boot(boot_id(++g_boots));
-    const char *v = strstr(rows(), "radio_verdict ");
-    model_expect(v && !strstr(v + 1, "radio_verdict "), "two-leg trip must write exactly one verdict");
-    model_expect(strstr(v, claim ? " ident=claim" : " ident=chip") != NULL, "verdict lost identity provenance");
-    printf("TRIP %u %u/%u/%u/%u %u/%u/%u/%u %.*s\n", model_seed,
-           ms[0], gaps[0], second[0], stall[0], ms[1], gaps[1], second[1], stall[1],
-           (int)strcspn(v, "\n"), v);
+    arm_boot(g_boot);
+    if (!choose(++saves)) model_export();
+    struct arm_trial decided = model_saved();
+    printf("DEC %u %d %u\n", model_seed, decided.dec, decided.c);
+    char *v = strstr(slurp("radio-arm"), "radio_verdict ");
+    model_expect(v && !strstr(v + 1, "radio_verdict ") && strstr(v, " final=1"),
+                 "expected exactly one final receipt for the complete ignition");
+    printf("TRIP %u %u %u/%u/%u/%u %u/%u/%u/%u %s", model_seed, claim,
+           played[0], g2[0], g1[0], peak[0], played[1], g2[1], g1[1], peak[1], v);
+
 }
 
 #ifdef ARM_WITHOUT_PSI
@@ -1527,10 +1781,41 @@ int main(int argc, char **argv)
     printf("ARM PASS (%d cases, the list without psi)\n", cases);
     return 0;
 #endif
+    if (argc == 3 && !strcmp(argv[1], "--upload")) {
+        wipe();
+        put(want_path, "fw=psi gen=0 seq=0\n");
+        boot(0, 10, 12, 0);
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        arm_gaps(21, 1, !strcmp(argv[2], "mid") ? 300000 : 600000, !strcmp(argv[2], "mid") ? 49 : 99, 0);
+        if (strcmp(argv[2], "mid")) {
+            arm_session_end("session-stopped", 0, 1);
+            arm_finish_sample();
+            if (!strcmp(argv[2], "stop")) {
+                arm_transport(1);
+                arm_gaps(22, 1, 30000, 0, 0);
+            }
+        }
+        arm_exit();
+        return 0;
+    }
     first_trips();
     final_gap_verdict();
+    late_gap_verdict();
+    upgrade_parked();
     parked_upload(0);
     parked_upload(1);
+    wide_receipt();
+    retained_reason();
+    verified_preference();
+    receipt_cut(0);
+    receipt_cut(1);
+    receipt_cut(2);
+    refuted_verdict();
+    reclaimed_verdict();
     failed_checkpoint();
     daemon_before_selector();
     put(getenv("WAA_BLM_BOOT"), "");

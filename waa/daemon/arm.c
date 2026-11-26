@@ -103,6 +103,58 @@ static int parse_identity_totals(const char *text, int *at, struct arm_totals *t
     return 0;
 }
 
+/* The first line is the replay source. Each following line is a verdict for one
+ * challenger. Only final rows need to be carried into a later ignition. */
+static int read_receipt_stat(const char *word, int base, struct arm_stat *s)
+{
+    unsigned long long v[5];
+    for (unsigned i = 0; i < 5; i++) {
+        char *end;
+        errno = 0;
+        v[i] = strtoull(word, &end, base);
+        if (end == word || errno || v[i] > (i ? (unsigned long long)LLONG_MAX : UINT_MAX) ||
+            *end != (i == 4 ? '\0' : '/'))
+            return -1;
+        word = end + 1;
+    }
+    *s = (struct arm_stat){v[0], v[1], v[2], v[3], v[4]};
+    return 0;
+}
+
+static int read_receipts(const char *line, struct arm_trial *t)
+{
+    while (*line) {
+        char arm[8], result[16], next[8], ident[8], key[8], stats[4][96];
+        unsigned final;
+        int n = 0;
+        if (sscanf(line, "radio_verdict arm=%7s result=%15s next=%7s old=%95s chal=%95s ident=%7s "
+                         "%7[a-z]=%95[0-9a-f/],%95[0-9a-f/] final=%1u%n",
+                   arm, result, next, stats[0], stats[1], ident, key, stats[2], stats[3], &final, &n) != 10 ||
+            n > 382 || line[n] != '\n' || final > 1)
+            return -1;
+        line += n + 1;
+        if (!final)
+            continue;
+        int pos = arm_find(arm), dest = !strcmp(next, "old") ? (int)arm_count : arm_find(next);
+        if (pos < 0) /* the new list no longer has this challenger */
+            continue;
+        struct arm_receipt *r = &t->final[pos];
+        int base = !strcmp(key, "cx") ? 16 : 10;
+        if (r->result || dest < 0 || (strcmp(key, "claim") && base != 16) ||
+            (strcmp(ident, "chip") && strcmp(ident, "claim")) ||
+            (strcmp(result, "pass") && strcmp(result, "loss")))
+            return -1;
+        r->result = !strcmp(result, "pass") ? ARM_PASS : ARM_LOSS;
+        r->next = (unsigned)dest;
+        r->used_claim = !strcmp(ident, "claim");
+        for (unsigned j = 0; j < 2; j++)
+            if (read_receipt_stat(stats[j], base, &r->inputs[j]) ||
+                read_receipt_stat(stats[j + 2], base, &r->claim[j]))
+                return -1;
+    }
+    return 0;
+}
+
 int arm_parse(const char *text, struct arm_trial *t)
 {
     memset(t, 0, sizeof *t);
@@ -172,7 +224,7 @@ int arm_parse(const char *text, struct arm_trial *t)
             char result[8], next[8];
             if (sscanf(text + at, " verdict=%7s next=%7s%n", result, next, &n) != 2)
                 return -1;
-            t->verdict = !strcmp(result, "pass") ? 1 : !strcmp(result, "loss") ? 2 : 0;
+            t->verdict = !strcmp(result, "pass") ? ARM_PASS : !strcmp(result, "loss") ? ARM_LOSS : ARM_OPEN;
             int pos = !strcmp(next, "old") ? (int)arm_count : arm_find(next);
             if (!t->verdict || pos < 0)
                 return -1;
@@ -191,7 +243,7 @@ int arm_parse(const char *text, struct arm_trial *t)
                 memset(t->before.hist, 0, sizeof t->before.hist);
         }
     }
-    if (strcmp(text + at, " end\n") || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
+    if (strncmp(text + at, " end\n", 5) || read_receipts(text + at + 5, t) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     t->ask = (unsigned)a, t->side = (unsigned)s, t->last = (unsigned)l;
     return 0;
@@ -222,6 +274,52 @@ static size_t format_identity_totals(char *out, size_t cap, size_t n, const stru
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " chipmax=%lld/%lld", t->chip_max[0], t->chip_max[1]);
     return n;
+}
+
+/* Use verified evidence when both verified samples qualify. Otherwise the
+ * fallback uses all eligible boots and keeps the claim subtotal visible. */
+static unsigned decision_inputs(const struct arm_totals *totals, struct arm_stat pair[2])
+{
+    unsigned used_claim = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        const struct arm_stat *s = &totals->s[i], *c = &totals->claim[i];
+        used_claim |= c->boots || c->play || c->g200 || c->g1000 || c->smax;
+        pair[i] = (struct arm_stat){s->boots - c->boots, s->play - c->play, s->g200 - c->g200,
+                                    s->g1000 - c->g1000, totals->chip_max[i]};
+    }
+    if (!used_claim || pair[0].play < ARM_MIN_PLAY_MS || pair[1].play < ARM_MIN_PLAY_MS) {
+        memcpy(pair, totals->s, sizeof totals->s);
+        return used_claim;
+    }
+    return 0;
+}
+
+static struct arm_receipt current_receipt(const struct arm_trial *t)
+{
+    struct arm_receipt r = {.result = t->verdict, .next = t->next};
+    r.used_claim = decision_inputs(&t->totals, r.inputs);
+    memcpy(r.claim, t->totals.claim, sizeof r.claim);
+    return r;
+}
+
+static size_t write_receipt(char *out, size_t cap, unsigned pos, const struct arm_receipt *r, int final)
+{
+    char stats[4][96];
+    const char *result = r->result == ARM_PASS ? "pass" : r->result == ARM_LOSS ? "loss" : "insufficient";
+    const char *next = r->result == ARM_INSUFFICIENT ? "-" : arm_nm(r->next);
+    for (int hex = 0; ; hex = 1) {
+        for (unsigned j = 0; j < 4; j++) {
+            const struct arm_stat *s = j < 2 ? &r->inputs[j] : &r->claim[j - 2];
+            snprintf(stats[j], sizeof stats[j], hex ? "%x/%llx/%llx/%llx/%llx" : "%u/%llu/%llu/%llu/%llu",
+                     s->boots, (unsigned long long)s->play, (unsigned long long)s->g200,
+                     (unsigned long long)s->g1000, (unsigned long long)s->smax);
+        }
+        int n = snprintf(out, cap, "radio_verdict arm=%s result=%s next=%s old=%s chal=%s ident=%s %s=%s,%s final=%d\n",
+                         arm_nm(pos), result, next, stats[0], stats[1], r->used_claim ? "claim" : "chip",
+                         hex ? "cx" : "claim", stats[2], stats[3], final);
+        if (n <= 383 || hex)
+            return (size_t)n;
+    }
 }
 
 void arm_format(const struct arm_trial *t, char *out, size_t cap)
@@ -257,11 +355,18 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " bootclaim=%u peaks=%lld/%lld", t->boot_claim,
                               t->boot_peak[0], t->boot_peak[1]);
-    if (t->verdict && n < cap)
+    if (t->verdict && t->verdict != ARM_INSUFFICIENT && n < cap)
         n += (size_t)snprintf(out + n, cap - n, " verdict=%s next=%s",
-                              t->verdict == 1 ? "pass" : "loss", arm_nm(t->next));
+                              t->verdict == ARM_PASS ? "pass" : "loss", arm_nm(t->next));
     if (n < cap)
-        snprintf(out + n, cap - n, " end\n");
+        n += (size_t)snprintf(out + n, cap - n, " end\n");
+    for (unsigned i = 0; i < arm_count && n < cap; i++)
+        if (t->final[i].result)
+            n += write_receipt(out + n, cap - n, i, &t->final[i], 1);
+    if (t->verdict && t->c < arm_count && !t->final[t->c].result && n < cap) {
+        struct arm_receipt r = current_receipt(t);
+        write_receipt(out + n, cap - n, t->c, &r, 0);
+    }
 }
 
 /* 32-bit ARM has no __int128. Three base-2^28 digits hold each counter.
@@ -337,7 +442,9 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
         }
         int cp = t->totals.s[SIDE_CHAL].play >= ARM_MIN_PLAY_MS, op = t->totals.s[SIDE_OLD].play >= ARM_MIN_PLAY_MS;
         if (cp && op) {
-            if (*arm_decide_one(&t->totals.s[SIDE_OLD], &t->totals.s[SIDE_CHAL]) == 'b') {
+            struct arm_stat inputs[2];
+            decision_inputs(&t->totals, inputs);
+            if (*arm_decide_one(&inputs[SIDE_OLD], &inputs[SIDE_CHAL]) == 'b') {
                 t->dec = (int)t->c;
                 return SIDE_CHAL;
             }
@@ -417,10 +524,29 @@ static unsigned image_mask(unsigned image)
     return m;
 }
 
+static void evaluate(struct arm_trial *t)
+{
+    t->verdict = ARM_OPEN;
+    if (t->fw_bad || t->dec >= 0 || t->c >= arm_count || t->final[t->c].result ||
+        ((g_dropped | g_blocked) & (1u << t->c)))
+        return;
+    if (t->totals.s[0].play < ARM_MIN_PLAY_MS || t->totals.s[1].play < ARM_MIN_PLAY_MS) {
+        if (t->side < SIDE_NONE && t->totals.s[t->side].play > t->before.s[t->side].play)
+            t->verdict = ARM_INSUFFICIENT;
+        return;
+    }
+    struct arm_trial next = *t;
+    unsigned d = g_dropped | g_blocked;
+    arm_plan(&next, &d);
+    t->verdict = (d & (1u << t->c)) ? ARM_LOSS : ARM_PASS;
+    t->next = current(&next);
+}
+
 static int save(void)
 {
-    char text[4096];
+    char text[8192];
     g.dropped = g_dropped;
+    evaluate(&g);
     arm_format(&g, text, sizeof text);
     int rc = atomic_file_staged(ARM_STAGE, ARM_FILE, text);
     if (rc)
@@ -502,6 +628,13 @@ static int want_write(const char *retirement)
     return bad ? -1 : 0;
 }
 
+/* Retain older reason words. A malformed token has no printable provenance. */
+static const char *reason_word(const char *why)
+{
+    size_t n = strspn(why, "abcdefghijklmnopqrstuvwxyz-");
+    return n && n < sizeof g_why[0] && !why[n] ? why : "unreadable";
+}
+
 /* absent: nothing dropped; a line of an older generation: void; anything unreadable: every challenger dropped */
 static void retired_parse(char *text, int n)
 {
@@ -520,7 +653,7 @@ static void retired_parse(char *text, int n)
             continue; /* a challenger the list no longer has */
         k = (unsigned)f;
         g_dropped |= 1u << k;
-        snprintf(g_why[k], sizeof g_why[k], "%s", why);
+        snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
     }
     if (bad)
         for (unsigned k = 0; k < ARM_LIST; k++)
@@ -578,7 +711,7 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
     g_dirty = 1;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
-            snprintf(g_why[k], sizeof g_why[k], "%s", why);
+            snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
     if (g.dec >= 0 && (unsigned)g.dec < ARM_LIST && (mask & (1u << g.dec)))
         g.dec = -1, g_dirty = 1;
     if (was) {
@@ -627,63 +760,6 @@ static const char *score_identity(const struct arm_trial *t)
             return "claim";
     }
     return "chip";
-}
-
-static int finish_verdict(struct arm_trial *t)
-{
-    if (t->verdict || t->fw_bad || t->dec >= 0 || t->c >= arm_count ||
-        ((g_dropped | g_blocked) & (1u << t->c)) || t->totals.s[SIDE_OLD].play < ARM_MIN_PLAY_MS ||
-        t->totals.s[SIDE_CHAL].play < ARM_MIN_PLAY_MS)
-        return 0;
-    struct arm_trial next = *t;
-    unsigned d = g_dropped | g_blocked;
-    arm_plan(&next, &d);
-    t->verdict = (d & (1u << t->c)) ? 2 : 1;
-    t->next = current(&next);
-    return 1;
-}
-
-/* A cut between the durable trial rename and the receipt can lose the row.
- * On startup only, check the two bounded journal segments before replaying
- * the committed verdict. Normal session ends never scan the journal. */
-static int journal_has(const char *file, const char *row)
-{
-    FILE *f = fopen(file, "r");
-    if (!f)
-        return 0;
-    char line[384];
-    int found = 0;
-    /* On the normal next boot the receipt is near the tail. Search older
-       bytes only after a long same-boot reconnect or a missing receipt. */
-    int tail = !fseek(f, -4096L, SEEK_END);
-    do {
-        if (!tail)
-            rewind(f);
-        while (!found && fgets(line, sizeof line, f)) {
-            char *body = strchr(line, ' ');
-            if (body) {
-                body[strcspn(body, "\n")] = 0;
-                found = !strcmp(body + 1, row);
-            }
-        }
-        if (!tail || found)
-            break;
-        tail = 0;
-    } while (1);
-    fclose(f);
-    return found;
-}
-
-static void verdict_row(const struct arm_trial *t, int recovering)
-{
-    const struct arm_stat *a = &t->totals.s[SIDE_OLD], *b = &t->totals.s[SIDE_CHAL];
-    char row[320];
-    snprintf(row, sizeof row,
-             "radio_verdict arm=%s result=%s next=%s old=%u/%lld/%lld/%lld/%lld chal=%u/%lld/%lld/%lld/%lld ident=%s",
-             arm_nm(t->c), t->verdict == 1 ? "pass" : "loss", arm_nm(t->next), a->boots, a->play, a->g200,
-             a->g1000, a->smax, b->boots, b->play, b->g200, b->g1000, b->smax, score_identity(t));
-    if (!recovering || (!journal_has("daemon.log", row) && !journal_has("daemon.log.1", row)))
-        note_receipt("%s", row);
 }
 
 static void trial_rows(void)
@@ -787,7 +863,7 @@ static void boot_trial(const char *boot, enum arm_action action)
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
         g_blocked = image_mask(PART_AP);
-    char text[4096];
+    char text[8192];
     struct arm_trial old;
     int n = read_text(ARM_FILE, text, sizeof text);
     int have = n > 0 && !arm_parse(text, &old);
@@ -799,10 +875,34 @@ static void boot_trial(const char *boot, enum arm_action action)
                 snprintf(g_why[i], sizeof g_why[i], "record");
         g_dropped |= old.dropped;
     }
-    if (have && (old.verdict || (strcmp(old.boot, boot) && finish_verdict(&old))))
-        verdict_row(&old, 1);
+    if (have && strcmp(old.boot, boot)) {
+        evaluate(&old);
+        if (old.verdict == ARM_PASS || old.verdict == ARM_LOSS) {
+            /* Keep the receipt AND its replay source in one fsynced checkpoint
+             * before retiring a loser or replacing this boot's counters. */
+            old.final[old.c] = current_receipt(&old);
+            g = old;
+            if (save()) {
+                g.boot[0] = 0;
+                g_booting = 0;
+                want_write(NULL);
+                return;
+            }
+        } else if (old.c < arm_count && old.final[old.c].result && old.dec < 0) {
+            /* A cut after rename can leave the receipt visible without a
+             * confirmed directory sync. Fence it again before advancing. */
+            if (sync_parent(ARM_FILE)) {
+                g_booting = 0;
+                want_write(NULL);
+                return;
+            }
+        }
+    }
     if (have && !strcmp(old.boot, boot)) { /* the daemon relaunched in the same boot */
         g = old;
+        evaluate(&g);
+        if (g.verdict && !strstr(text, " final=0\n"))
+            g_dirty = 1; /* upgrade a parked predecessor even without another sample */
         if (g.fw_bad)
             g_fw = FW_UNKNOWN;
         if (g.side == SIDE_CHAL &&
@@ -907,6 +1007,9 @@ struct arm_work_result {
     int ok, dirty, retire_pending, no_radio_dir, wait;
     char why[ARM_MAX][24], want[8];
 };
+
+/* The nonblocking pipe transfers one complete snapshot. */
+_Static_assert(sizeof(struct arm_work_result) <= PIPE_BUF, "arm work result exceeds PIPE_BUF");
 
 int arm_work_send(const char *boot, int fd, enum arm_action action)
 {
@@ -1138,22 +1241,14 @@ static void observe_playback(void)
     }
 }
 
-static void checkpoint(int final)
+void arm_checkpoint(void)
 {
     score_ready_boot();
     observe_playback();
-    int decided = final && g_ok && finish_verdict(&g);
-    if (g_ok && (g_dirty || decided)) {
+    if (g_ok && g_dirty) {
         g_ok = !save();
         want_write(NULL);
-        if (decided && g_ok)
-            verdict_row(&g, 0);
     }
-}
-
-void arm_checkpoint(void)
-{
-    checkpoint(0);
 }
 
 void arm_playback_request(void)
@@ -1177,7 +1272,7 @@ void arm_session_end(const char *reason, int no_media, int active)
 
 void arm_stall(long long ms)
 {
-    if (g.dec < 0 && !g.verdict && g_running >= 0 && !fwr_firmware_unverified()) {
+    if (g.dec < 0 && g_running >= 0 && !fwr_firmware_unverified()) {
         long long *max = scoring_claim() ? &g.totals.claim[g_running].smax : &g.totals.chip_max[g_running];
         if (ms > g.boot_peak[g_running])
             g.boot_peak[g_running] = ms, g_dirty = 1;
@@ -1203,7 +1298,7 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     g.gp = pid;
     g.gr = r;
     g_played |= play_ms > 0;
-    if (g.dec < 0 && !g.verdict) {
+    if (g.dec < 0) {
         g_dirty = 1;
         struct arm_stat *s = &g.totals.s[g_running];
         if (scoring_claim()) {
@@ -1218,7 +1313,7 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     }
     if (play_ms < ARM_MINUTE_MS) {
         g_streak = 0;
-    } else if (g_running == SIDE_OLD && g.dec < 0 && !g.verdict) {
+    } else if (g_running == SIDE_OLD && g.dec < 0) {
         unsigned rate = minute_rate(play_ms, n200);
         g.totals.hist[rate < ARM_HIST - 1 ? rate : ARM_HIST - 1]++;
     } else if (in_force_mask() && arm_minute_bad(&g, play_ms, n200)) {
@@ -1250,7 +1345,7 @@ int arm_restart_due(void)
 
 void arm_finish_sample(void)
 {
-    checkpoint(1);
+    arm_checkpoint();
 }
 
 void arm_exit(void)

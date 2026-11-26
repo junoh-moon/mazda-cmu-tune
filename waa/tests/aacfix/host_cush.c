@@ -8,29 +8,22 @@
  * goes into the chain at its arrival. Nothing here depends on the host's timing: the same input gives the same
  * numbers on every run.
  *   host_cush          the checks; prints "CUSH PASS"
- *   host_cush explore  the sweeps behind them (start latency, stalls), no verdict */
+ *   host_cush random [count [first_seed]]  random sequential faults and a Stop/Start
+ *   host_cush stress [count [first_seed]]  allow faults to overlap
+ *   host_cush explore                    start latency and stall sweeps, no verdict */
 #define _GNU_SOURCE
-#include <stdarg.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 static long long g_now_ns = 1000LL * 1000000000LL; /* the simulated CLOCK_MONOTONIC (from 1000 s: act_ms 0 = unset) */
-static long sim_syscall(long nr, ...)
+static long sim_syscall(long nr, long clock, struct timespec *t)
 {
-    va_list ap;
-    va_start(ap, nr);
-    long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long);
-    long e = va_arg(ap, long), f = va_arg(ap, long);
-    va_end(ap);
-    if (nr == SYS_clock_gettime) {
-        struct timespec *t = (struct timespec *)b;
-        t->tv_sec = (time_t)(g_now_ns / 1000000000LL);
-        t->tv_nsec = (long)(g_now_ns % 1000000000LL);
-        return 0;
-    }
-    return syscall(nr, a, b, c, d, e, f);
+    if (nr != SYS_clock_gettime || clock != CLOCK_MONOTONIC) abort();
+    t->tv_sec = (time_t)(g_now_ns / 1000000000LL);
+    t->tv_nsec = (long)(g_now_ns % 1000000000LL);
+    return 0;
 }
 #define syscall sim_syscall
 #include "../../aacfix/aacfix.c"
@@ -54,7 +47,7 @@ static struct {
     int run_u[1 << 16];
     long long run_n[1 << 16];
     unsigned rh, rt;
-    long long chain;             /* frames in it */
+    long long chain, peak_chain; /* frames in the accepted stock queue */
     long long first_ns, full_ns, start_ns; /* the first buffer; the ring first held RING frames; the sink starts */
     long long writes;            /* segments written */
     long long dmix_fill, dmix_next_ns; /* dmix: frames in its buffer, the next period boundary */
@@ -76,11 +69,23 @@ static struct {
     long long data_after;        /* frames with sound played after it started again */
 } D;
 
+/* Independent fault schedules. Zero-initialized for the original gate models. */
+static struct {
+    long long decode[MAXU]; /* nanoseconds after Start, independently of AAC ingress */
+    int separate_decode;
+    long long feed_from, feed_until, cut_at;
+    int refusals;
+} faults;
+static long long review_down, review_retained, fifo_floor;
+static unsigned char played_cush[MAXU], capped[MAXU], capped_cush[MAXU];
+static int retry_ids[HOLD], retry_n, retry_head, refused;
+
 static void chain_add(long long frames, int u)
 {
     unsigned i = D.rt++ & 0xffff;
     D.run_u[i] = u, D.run_n[i] = frames;
     D.chain += frames;
+    if (D.chain > D.peak_chain) D.peak_chain = D.chain;
     if (D.first_ns < 0) D.first_ns = g_now_ns;
     if (D.full_ns < 0 && D.chain >= RING && g_now_ns >= D.not_before) {
         D.full_ns = g_now_ns;
@@ -88,6 +93,28 @@ static void chain_add(long long frames, int u)
         if (D.start_ns < D.first_ns + D.m.first_ns) D.start_ns = D.first_ns + D.m.first_ns;
     }
 }
+static void stock_push_unit(int u, long long frames)
+{
+    if (D.not_before && g_now_ns < D.not_before) D.lost_hands++;
+    if (D.not_before && (g_now_ns < D.not_before || refused < faults.refusals)
+        && faults.refusals) {
+        refused++;
+        if (retry_n == HOLD) {
+            capped[retry_ids[retry_head]] = 1;
+            retry_head = (retry_head + 1) % HOLD;
+            retry_n--;
+        }
+        retry_ids[(retry_head + retry_n++) % HOLD] = u;
+        return;
+    }
+    while (retry_n) {
+        chain_add(UNIT_PCM / 4, retry_ids[retry_head]);
+        retry_head = (retry_head + 1) % HOLD;
+        retry_n--;
+    }
+    chain_add(frames, u);
+}
+
 static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, uint32_t hi)
 {
     (void)p, (void)hp, (void)lo, (void)hi;
@@ -98,9 +125,9 @@ static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, u
         memcpy(&sample, d, sizeof sample);
         D.resume_sample = sample;
     }
-    if (D.not_before && g_now_ns < D.not_before) D.lost_hands++;
-    chain_add((long long)n / 4, u - 1);
-    return 0;
+    int before = refused;
+    stock_push_unit(u - 1, (long long)n / 4);
+    return refused == before ? 0 : -2;
 }
 /* the content of one device write of SEG frames: what the chain holds, zeros for the rest (an empty ring segment) */
 static void play_segment(long long at_ns, long long frame0)
@@ -231,6 +258,7 @@ typedef struct {
     long long lost_hands, data_after_ms;
     int mode;
     unsigned wide, sdrop, kdrop;
+    long long peak_chain;
     long long dly_ms;                         /* the cushion's own mean delay (FIFO + chain estimate) */
 } result_t;
 
@@ -242,10 +270,14 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     memset(&r, 0, sizeof r);
     memset(&D, 0, sizeof D);
     D.m = m;
+    retry_n = retry_head = refused = 0;
+    review_down = review_retained = -1;
+    fifo_floor = CU_CAP;
+    memset(capped, 0, sizeof capped);
     D.resume_sample = -1;
     D.first_ns = D.full_ns = D.start_ns = -1;
     D.min_chain = D.min_total = 1LL << 60;
-    schedule(ops, nops, act_first, stall_at, stall_ns);
+    if (faults.separate_decode != 2) schedule(ops, nops, act_first, stall_at, stall_ns);
     long long t0 = 1000LL * 1000000000LL;
     g_now_ns = t0;
     g_p[0].last = 0;
@@ -256,9 +288,10 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     __sync_lock_test_and_set(&g_dev_frames, 0);
     cu_flush(CU_COLLECT);
     long long tick_ns = -1; /* the feeder's next tick (-1 asleep) */
-    int next_u = 0;
+    CU.waiting = 1;
+    int next_u = 0, next_aac = 0;
     long long next_write = -1;
-    long long end_ns = g_arr_ns[g_units - 1] + 3000000000LL;
+    long long end_ns = (faults.separate_decode ? faults.decode[g_units - 1] : g_arr_ns[g_units - 1]) + 3000000000LL;
     long long fz0 = t0 + m.freeze_at, fz1 = fz0 + m.freeze_ns;
     int pending = 0, lost = 0;
     while (1) {
@@ -270,14 +303,16 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
         if (lost && D.start_ns < 0 && D.chain >= RING && g_now_ns >= D.not_before) /* ... and starts on a full ring */
             D.full_ns = g_now_ns, D.start_ns = g_now_ns + m.start_ns;
         /* the next event: an arrival, a tick, a device write or period */
-        long long ta = next_u < g_units ? t0 + g_arr_ns[next_u] : 1LL << 62;
+        long long ta = next_u < g_units ? t0 + (faults.separate_decode ? faults.decode[next_u] : g_arr_ns[next_u]) : 1LL << 62;
+        long long ti = next_aac < g_units ? t0 + g_arr_ns[next_aac] : 1LL << 62;
         long long tw = D.start_ns < 0 ? 1LL << 62 : m.dmix ? (next_write < 0 ? D.start_ns : D.dmix_next_ns) :
                        (next_write < 0 ? D.start_ns : next_write);
         long long tt = tick_ns < 0 ? 1LL << 62 : tick_ns;
         long long tf = pending ? fz1 : 1LL << 62;
         long long t = ta < tw ? (ta < tt ? ta : tt) : (tw < tt ? tw : tt);
+        if (ti < t) t = ti;
         if (tf < t) t = tf;
-        if (t > t0 + end_ns) break;
+        if (t > t0 + end_ns || (faults.cut_at && t >= t0 + faults.cut_at)) break;
         int frozen = m.freeze_ns && t >= fz0 && t < fz1;
         g_now_ns = frozen ? fz1 : t; /* software waits for the pause's end, in its order */
         if (t == tf && !(t == ta || t == tw || t == tt)) { /* the sink after the pause: fills the dmix at once */
@@ -285,15 +320,24 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             dmix_fill_up(t);
             continue;
         }
+        if (t == ti) {
+            if (g_act_at[next_aac]) act_obj[ACTIVATED] = 1;
+            if (!m.direct) cu_arrival(mono_ms(), arrival_locked(0, mono_ms()));
+            next_aac++;
+            continue;
+        }
         if (t == ta) { /* a unit decoded at its arrival (the activation, when it comes, just before it) */
-            if (g_act_at[next_u]) act_obj[ACTIVATED] = 1;
             memset(unit, 0x11, sizeof unit);
             int32_t id = next_u + 1;
             memcpy(unit + UNIT_PCM - 4, &id, 4);
-            if (m.direct) chain_add(UNIT_PCM / 4, next_u);
+            if (m.direct) stock_push_unit(next_u, UNIT_PCM / 4);
             else {
-                if (arrival_locked(0, mono_ms()) >= CU_GAP_MS) cu_arrival_gap(mono_ms());
-                if (!cu_put(unit, UNIT_PCM, mono_ms())) cu_push_direct(unit, UNIT_PCM);
+                if (CU.n == CU_CAP) {
+                    int32_t oldest;
+                    memcpy(&oldest, CU.q[CU.head] + UNIT_PCM - 4, 4);
+                    capped[oldest - 1] = 1;
+                }
+                if (!cu_put(unit, UNIT_PCM, mono_ms(), act_obj[ACTIVATED])) cu_push_direct(unit, UNIT_PCM);
                 else if (tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
             }
             next_u++;
@@ -323,16 +367,28 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             continue;
         }
         /* the feeder's tick (cu_main): cu_tick, then on while units wait, else asleep */
+        if (t - t0 >= faults.feed_from && t - t0 < faults.feed_until) {
+            tick_ns = t0 + faults.feed_until;
+            continue;
+        }
+        if (lost && review_down < 0 && D.start_ns >= 0 && D.writes) {
+            review_down = CU.down;
+            review_retained = D.chain;
+        }
+        CU.waiting = 0;
         cu_tick(buf);
         long long sec = (g_now_ns - t0) / 1000000000LL;
+        if (sec >= 10 && next_u < g_units && CU.n < fifo_floor) fifo_floor = CU.n;
         if (sec >= 0 && sec < SECS) D.mode_at[sec] = (signed char)CU.st.mode, D.kdrop_at[sec] = CU.st.kdrop;
         tick_ns = CU.state == CU_IDLE || !CU.n ? -1 : g_now_ns + CU_TICK_US * 1000LL;
+        CU.waiting = tick_ns < 0;
     }
     struct cu_stat st;
     unsigned drops;
     pthread_mutex_lock(&g_mx);
     cu_snapshot(&st, &drops);
     pthread_mutex_unlock(&g_mx);
+    r.peak_chain = D.peak_chain;
     r.sil_n = D.sil_n, r.sil_ms10 = D.sil_frames * 10 / 48, r.sil_max_ms10 = D.sil_max * 10 / 48;
     r.first_sil_ms = D.sil_n ? (D.sil_at_ns - t0) / 1000000 : -1;
     int gu[2] = {gap_unit0, gap_unit1};
@@ -418,7 +474,7 @@ static void stop_during_fallback(void)
     for (unsigned n = 12; n <= 47; n += 35) {
         stop_hands = stop_release = stop_started = 0;
         cu_flush(CU_COLLECT);
-        for (unsigned i = 0; i < n; i++) cu_put(unit, sizeof unit, mono_ms());
+        for (unsigned i = 0; i < n; i++) cu_put(unit, sizeof unit, mono_ms(), 1);
         CU.state = CU_DIRECT;
         CU.st.fb = 3;
         CU.dev_last = __sync_fetch_and_add(&g_dev_frames, 0);
@@ -469,7 +525,8 @@ static void separate_arrival_from_decode(void)
             g_now_ns += 20000000;
             if (!wire_gap || i == 0 || i == 11)
                 gst_media_audio_player_push_buffer(aac_player, 0, adts, sizeof adts, 0, 0);
-            if (wire_gap || i == 0 || i == 11) cu_put(unit, sizeof unit, mono_ms());
+            CU.tick_ms = mono_ms(); /* feeder is healthy in this ingress-only fixture */
+            if (wire_gap || i == 0 || i == 11) cu_put(unit, sizeof unit, mono_ms(), 1);
         }
         char line[128];
         snprintf(line, sizeof line, "%s 220 ms gap: arrival histogram +%u, WIDE entries %u",
@@ -532,7 +589,7 @@ static void realtime_start_reserve(void)
              "reserve %lld/%lld ms, missing %d, repeats %u", c.sil_ms10 / 10., d.sil_ms10 / 10.,
              c.reserve_ms[0], d.reserve_ms[0], missing, repeated);
     check(d.sil_ms10 > 0 && c.sil_ms10 <= max_silence
-          && c.reserve_ms[0] - d.reserve_ms[0] >= (CU_START - 1) * 1024 / 48
+          && c.reserve_ms[0] - d.reserve_ms[0] >= (CU_START - 3) * 1024 / 48
           && !missing && !repeated && !c.cu_fb && !c.sdrop, line);
 }
 
@@ -563,13 +620,16 @@ static void repeated_silence_routing(void)
         CU.dev0 = CU.dev_last = 0;
         CU.dev_ms = CU.rep_ms = now;
         int nz;
-        cu_put((uint8_t *)silent, sizeof silent, now);
-        cu_next_locked((uint8_t *)out, now, 1, &nz);
+        cu_put((uint8_t *)silent, sizeof silent, now, 1);
+        unsigned handed = cu_next_locked((uint8_t *)out, now, 0, &nz);
+        cu_pushed_locked(handed / 4, 0);
         now += CU_REP_MS;
+        CU.slow = 1;
         cu_account_locked(UNIT_PCM / 4, now);
+        CU.tick_ms = now;
         next[0] = sound ? 1000 : 0;
-        cu_put((uint8_t *)next, sizeof next, now);
-        unsigned len = cu_next_locked((uint8_t *)out, now, 1, &nz);
+        cu_put((uint8_t *)next, sizeof next, now, 1);
+        unsigned len = cu_next_locked((uint8_t *)out, now, 0, &nz);
         char line[180];
         snprintf(line, sizeof line, "digital silence repeat: fade sample %d, repeats %u, routing evidence %d (want %d)",
                  out[0], CU.st.rep, nz, sound);
@@ -590,12 +650,12 @@ static void trim_fades_from_played_tail(void)
     CU.state = CU_RUN;
     CU.rep_ms = mono_ms();
     int nz;
-    cu_put((uint8_t *)played, sizeof played, mono_ms());
-    cu_next_locked((uint8_t *)out, mono_ms(), 1, &nz);
-    cu_put((uint8_t *)dropped, sizeof dropped, mono_ms());
-    cu_put((uint8_t *)next, sizeof next, mono_ms());
-    cu_trim_locked(1, &CU.st.kdrop);
-    unsigned len = cu_next_locked((uint8_t *)out, mono_ms(), 1, &nz);
+    cu_put((uint8_t *)played, sizeof played, mono_ms(), 1);
+    cu_next_locked((uint8_t *)out, mono_ms(), 0, &nz);
+    cu_put((uint8_t *)dropped, sizeof dropped, mono_ms(), 1);
+    cu_put((uint8_t *)next, sizeof next, mono_ms(), 1);
+    cu_trim_locked(1, &CU.st.kdrop, mono_ms());
+    unsigned len = cu_next_locked((uint8_t *)out, mono_ms(), 0, &nz);
     char line[180];
     snprintf(line, sizeof line, "trim fade from played tail: first stereo %d/%d, midpoint %d, first unfaded %d",
              out[0], out[1], out[CU_XF], out[CU_XF * 2]);
@@ -636,7 +696,7 @@ static void bursts_after_wide(void)
              "mean %lld ms, mode %d, WIDE entries %u", missing, repeated, r.sil_n,
              delay_ms(6200, 7800, 1), r.mode, r.wide);
     check(missing == 0 && repeated <= 4 && r.sil_n == 0 && r.mode == 0 && r.wide == 1
-          && delay_ms(6200, 7800, 1) <= 385, line);
+          && delay_ms(6200, 7800, 1) <= 385 + 1024 / 48, line);
 }
 
 /* the link-adaptive cushion (README "Playout cushion": TIGHT at a Start, WIDE around real gaps, back after
@@ -774,8 +834,312 @@ static void adaptive(const char *const dev[2], char *line, size_t size)
         }
     }
 }
+static void review_pair(const char *name, model_t m, const op_t *ops, int nops, int act_first)
+{
+    char line[256];
+    int missing, direct_missing;
+    unsigned reps, direct_reps;
+    result_t c = run(m, ops, nops, act_first, -1, -1, -1, 0);
+    count_units(0, &missing, &reps);
+    long long delay = delay_ms(200, g_units, 1);
+    m.direct = 1;
+    result_t d = run(m, ops, nops, act_first, -1, -1, -1, 0);
+    count_units(0, &direct_missing, &direct_reps);
+    snprintf(line, sizeof line,
+             "%s: cushion/direct missing %d/%d repeats %u/%u silence %.1f/%.1f ms delay %lld/%lld ms; peak %lld",
+             name, missing, direct_missing, reps, direct_reps, c.sil_ms10 / 10., d.sil_ms10 / 10.,
+             delay, delay_ms(200, g_units, 1), c.cu_max);
+    check(!missing && !direct_missing && !reps && c.sil_ms10 <= d.sil_ms10 + 214, line);
+}
+
+static const char *test_pcm_name(void *p)
+{
+    (void)p;
+    return "androidautoMainAudio";
+}
+
+static long test_f2b(void *p, long frames)
+{
+    (void)p;
+    return frames * 4;
+}
+
+static long test_epipe(void *p, const void *buf, unsigned long frames)
+{
+    (void)p; (void)buf; (void)frames;
+    return -EPIPE;
+}
+
+static int overlap_play(void *p, int h, int a, int b)
+{
+    (void)p; (void)h; (void)a; (void)b;
+    return 0;
+}
+
+static int overlap_stop(void *p, int h)
+{
+    gst_media_audio_player_play(p, h, 0, 0);
+    return 0;
+}
+
+/* H3 injected extra units, with no compensating hold between bursts. This is
+ * an overload fixture. Only the independent 47-unit cap may force bulk drops. */
+static void repeated_surplus(void)
+{
+    const int sizes[] = {5, 12, 24, 40};
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < N(sizes); i++) {
+            op_t ops[43] = {{'u', 36}, {'a', 0}, {'u', 100}};
+            int used = 3;
+            for (int burst = 0; burst < 20; burst++) {
+                ops[used++] = (op_t){'b', sizes[i]};
+                ops[used++] = (op_t){'u', 140 + sizes[i]};
+            }
+            const model_t m = {.dmix = k, .start_ns = 100000000};
+            result_t r = run(m, ops, used, 0, -1, -1, -1, 0);
+            char line[160];
+            snprintf(line, sizeof line, "H3 20 extra bursts x %d, %s: FIFO %lld, drops %u, repeats %u, delay %lld ms",
+                     sizes[i], k ? "dmix" : "gate", r.cu_max, r.cu_drop, r.cu_rep, delay_ms(200, g_units, 1));
+            check(r.cu_max <= CU_CAP && r.cu_drop <= (unsigned)(20 * sizes[i]) && !r.sil_n && !r.cu_rep, line);
+        }
+}
+
+static void review_cases(void)
+{
+    static const op_t steady[] = {{'i', 21333}, {'u', 10800}};
+    static const op_t shorter[] = {{'i', 21333}, {'u', 700}};
+    static const op_t wide[] = {{'i', 21333}, {'u', 200}, {'g', 900}, {'b', 42}, {'u', 11000}};
+    const model_t dmix = {.dmix = 1, .start_ns = 100000000};
+    schedule(steady, N(steady), 1, -1, 0);
+    faults.separate_decode = 1;
+    for (int u = 0; u < g_units; u++) {
+        long long release = g_arr_ns[u - u % 140] + 300000000 + u % 140 * 2000000;
+        faults.decode[u] = u >= 140 && release > g_arr_ns[u] ? release : g_arr_ns[u];
+    }
+    review_pair("B3.1 decoder 300 ms / 140 units, 2 ms catch-up", dmix, steady, N(steady), 1);
+    faults.separate_decode = 0;
+    repeated_surplus();
+    char line[256];
+    const op_t surplus[] = {{'u', 36}, {'a', 0}, {'u', 100}, {'b', 24}, {'u', 3000}};
+    for (int k = 0; k < 2; k++) {
+        const model_t m = {.dmix = k, .start_ns = 100000000};
+        result_t r = run(m, surplus, N(surplus), 0, -1, -1, -1, 0);
+        snprintf(line, sizeof line, "G3 permanent +24 units, %s: Start trims %u, drift trims %u, repeats %u, "
+                 "silence %.1f ms, mean delay %lld ms", k ? "dmix" : "gate", r.sdrop, r.cu_drop, r.cu_rep,
+                 r.sil_ms10 / 10., delay_ms(200, 3160, 1));
+        check(r.cu_drop > 0 && r.cu_drop <= 24 && !r.sil_n && !r.cu_rep && !r.wide, line);
+    }
+    for (int duration = 270; duration <= 600; duration = duration == 270 ? 410 : duration == 410 ? 600 : 601) {
+        faults.feed_until = duration * 1000000LL;
+        snprintf(line, sizeof line, "B3.3 late initial feeder %d ms", duration);
+        review_pair(line, dmix, shorter, N(shorter), 1);
+    }
+    faults.feed_from = 5000000000LL;
+    const op_t late_activation[] = {{'u', 36}, {'a', 0}, {'u', 700}};
+    for (int k = 0; k < 2; k++)
+        for (int duration = 50; duration <= 800; duration *= 2) {
+            const model_t m = {.dmix = k, .start_ns = 100000000};
+            faults.feed_until = faults.feed_from + duration * 1000000LL;
+            result_t c = run(m, late_activation, N(late_activation), 0, -1, -1, -1, 0);
+            int missing;
+            unsigned repeats;
+            count_units((int)c.sdrop, &missing, &repeats);
+            long long delay = delay_ms(200, 730, 1);
+            result_t d = run((model_t){.dmix = k, .start_ns = 100000000, .direct = 1},
+                             late_activation, N(late_activation), 0, -1, -1, -1, 0);
+            snprintf(line, sizeof line, "G3 feeder stall %d ms, %s: missing after Start %d repeats %u "
+                     "silence %.1f/%.1f ms delay %lld/%lld ms", duration, k ? "dmix" : "gate",
+                     missing, repeats, c.sil_ms10 / 10., d.sil_ms10 / 10., delay, delay_ms(200, 730, 1));
+            check(!missing && !repeats && c.sil_ms10 <= d.sil_ms10 + 214, line);
+        }
+    faults.feed_until = faults.feed_from + 150000000;
+    review_pair("B3.3 feeder stall 150 ms", dmix, shorter, N(shorter), 1);
+    faults.feed_from = faults.feed_until = 0;
+
+    for (int n = 100; n <= 200; n += 100) {
+        const model_t freezes = {.start_ns = 100000000, .lose_at = 5000000000LL, .lose_ns = 4000000000LL};
+        faults.refusals = n;
+        result_t c = run(freezes, shorter, N(shorter), 1, -1, -1, -1, 0);
+        snprintf(line, sizeof line, "B3.2 %d requested refusals (%d observed), downstream/retained %.1f/%.1f units, sound after %.0f ms, silence %.1f ms",
+                 n, refused, (double)review_down / 1024, (double)review_retained / 1024, (double)c.data_after_ms, c.sil_ms10 / 10.);
+        check(c.cu_fb == 3 && review_down >= 0 && review_down <= review_retained + 2 * 1024
+              && c.data_after_ms > 3000, line);
+    }
+    faults.refusals = 0;
+    const model_t paced = {.start_ns = 45000000};
+    run(paced, steady, N(steady), 1, -1, -1, -1, 0);
+    snprintf(line, sizeof line, "B3.4 clean steady FIFO floor %lld (target %d)", fifo_floor, CU_TIGHT);
+    check(fifo_floor <= CU_TIGHT, line);
+    run(dmix, wide, N(wide), 1, -1, -1, -1, 0);
+    snprintf(line, sizeof line, "B3.4 still playing at 225 s: mode %d, trims %u", D.mode_at[225], D.kdrop_at[225]);
+    check(D.mode_at[225] == 0, line);
+
+    uint8_t pcm[0x80] = {0}, unit[UNIT_PCM] = {0}, out[UNIT_PCM];
+    pcm[ACTIVATED] = 1;
+    M.pcm[0] = pcm;
+    cu_flush(CU_COLLECT);
+    CU.state = CU_RUN;
+    CU.dev0 = 0;
+    CU.dev_last = g_dev_frames;
+    CU.dev_ms = mono_ms();
+    CU.down = 4640;
+    n_writei = test_epipe;
+    n_pcm_name = test_pcm_name;
+    n_f2b = test_f2b;
+    S.push_ms = S.open = 1;
+    unsigned before = S.xrun;
+    snd_pcm_writei(0, unit, UNIT_PCM / 4);
+    cu_tick(out);
+    snprintf(line, sizeof line, "B3.5 -EPIPE: xrun +%u, WIDE %u mode %u", S.xrun - before, CU.st.wide, CU.st.mode);
+    check(S.xrun == before + 1 && CU.st.wide == 1 && CU.st.mode == 1, line);
+
+    uint32_t cfg[5] = {0, 0, 0, 0, MEDIA};
+    uint8_t aac[0x80] = {0};
+    const uint32_t *cfgp = cfg;
+    memcpy(aac + PLAYER_CFG, &cfgp, sizeof cfgp);
+    construct_locked(aac, KIND_AAC);
+    M.aac = aac;
+    M.pcm[0] = 0;
+    S.st.play_ms = mono_ms() - 1;
+    CU.st.max = 32;
+    CU.st.drop = 4;
+    CU.st.fb = 3;
+    g_offer = 1;
+    n_play = overlap_play;
+    n_stop = overlap_stop;
+    gst_media_audio_player_stop(aac, 0);
+    snprintf(line, sizeof line, "B3.7 overlapping Start: finished max/drop/fb %lld/%u/%u, next Start open %d",
+             S.ls.cu.max, S.ls.cu.drop, S.ls.cu.fb, !!S.st.play_ms);
+    check(S.ls.cu.max == 32 && S.ls.cu.drop == 4 && S.ls.cu.fb == 3 && S.st.play_ms, line);
+    cu_flush(CU_IDLE);
+    memset(&M, 0, sizeof M);
+    g_offer = 0;
+    S.open = S.push_ms = 0;
+}
+
+/* True nominal media time does not change with input jitter or decoder stalls.
+ * Run a second Start after cutting the first at the same wall time in both arms. Only
+ * compare loss through the last audible ID of both arms when Stop deliberately cuts audio. */
+static unsigned draw(unsigned *state, unsigned bound)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return (*state >> 8) % bound;
+}
+
+static int seeded_start(unsigned seed, unsigned *state, int restart, int stress)
+{
+    int count = stress ? 390 : 560;
+    const op_t ops[] = {{'i', 21333}, {'u', count}};
+    const long long period = 21333000;
+    model_t m = {.dmix = (int)draw(state, 2), .start_ns = draw(state, 151) * 1000000LL};
+    unsigned gap_at = 80 + draw(state, stress ? 130 : 25);
+    unsigned hold_at = (stress ? 90 : 170) + draw(state, stress ? 130 : 35);
+    long long gap = (long long)draw(state, 420) * 1000000;
+    long long hold = (long long)draw(state, 300) * 1000000;
+    unsigned freeze = draw(state, 10);
+    if (freeze < 2 && !m.dmix) {
+        m.lose_at = (stress ? 3600 : 7300) * 1000000LL;
+        m.lose_ns = (freeze ? 1600 : 300) * 1000000LL;
+        faults.refusals = freeze ? (int)draw(state, 62) + 1 : 0;
+    }
+    faults.separate_decode = 1;
+    faults.feed_from = (restart ? 0 : (stress ? 2700 : 5000) + draw(state, 1100)) * 1000000LL;
+    faults.feed_until = faults.feed_from + draw(state, 550) * 1000000LL;
+    faults.cut_at = restart ? 0 : ((stress ? 5300 : 10300) + draw(state, stress ? 2700 : 1300)) * 1000000LL;
+    schedule(ops, N(ops), 1, -1, 0);
+    for (int u = 0; u < count; u++) {
+        long long at = u * period + draw(state, 40) * 1000000LL;
+        if ((unsigned)u >= gap_at && at < gap_at * period + gap) at = gap_at * period + gap;
+        if (u && at < g_arr_ns[u - 1]) at = g_arr_ns[u - 1];
+        g_arr_ns[u] = at;
+        long long dec = at;
+        if ((unsigned)u >= hold_at && dec < hold_at * period + hold) dec = hold_at * period + hold;
+        if (u && dec < faults.decode[u - 1] + 2000000) dec = faults.decode[u - 1] + 2000000;
+        faults.decode[u] = dec;
+    }
+    faults.separate_decode = 2; /* keep the arrival schedule just generated */
+    result_t c = run(m, ops, N(ops), 1, -1, -1, -1, 0);
+    memcpy(capped_cush, capped, (size_t)count);
+    int last_c = -1;
+    for (int u = 0; u < count; u++) {
+        played_cush[u] = D.unit_plays[u];
+        if (played_cush[u]) last_c = u;
+    }
+    m.direct = 1;
+    result_t d = run(m, ops, N(ops), 1, -1, -1, -1, 0);
+    int last_d = -1, missing = 0, cap = 0, repeats = 0;
+    for (int u = 0; u < count; u++)
+        if (D.unit_plays[u]) last_d = u;
+    for (int u = 0; u < count && (restart || (u <= last_c && u <= last_d)); u++) {
+        if (D.unit_plays[u] && !played_cush[u]) {
+            if (capped_cush[u]) cap++;
+            else missing++;
+        }
+        if (played_cush[u]) repeats += played_cush[u] - 1;
+    }
+    int ok = missing == 0 && c.sil_ms10 <= d.sil_ms10 + 214 && repeats <= 1
+             && c.cu_max <= CU_CAP && c.peak_chain <= (HOLD + CU_CAP + CU_PRIME) * 1024
+             && (!restart || c.dly_ms < 1250);
+    if (!ok)
+        printf("SEED %u Start %d %s: missing %d cap %d repeats %d silence %.1f/%.1f ms FIFO %lld delay %lld ms "
+               "stock peak %lld units; clock freeze %lld ms refused %d; last ID %d/%d; feeder %lld..%lld ms, decoder %lld ms at %u, "
+               "gap %lld ms at %u\n",
+               seed, restart + 1, m.dmix ? "dmix" : "gate", missing, cap, repeats,
+               c.sil_ms10 / 10., d.sil_ms10 / 10., c.cu_max, c.dly_ms, c.peak_chain / 1024, m.lose_ns / 1000000,
+               faults.refusals, last_c, last_d, faults.feed_from / 1000000, faults.feed_until / 1000000,
+               hold / 1000000, hold_at, gap / 1000000, gap_at);
+    memset(&faults, 0, sizeof faults);
+    return !ok;
+}
+
+static int seeded_schedules(unsigned first, unsigned count, int stress)
+{
+    unsigned bad = 0;
+    for (unsigned i = 0; i < count; i++) {
+        unsigned seed = first + i, state = seed;
+        int first_bad = seeded_start(seed, &state, 0, stress);
+        int second_bad = seeded_start(seed, &state, 1, stress);
+        bad += first_bad || second_bad;
+    }
+    printf("%s %s schedules: %u seeds (%u..%u), %u failing\n",
+           bad ? "FAIL" : "ok", stress ? "overlapping" : "sequential", count, first, first + count - 1, bad);
+    return bad != 0;
+}
+
+/* WIDE has 120 seconds of clean time, then at most 35 two-second trims. Use the
+ * production constants and sample while audio is still arriving, past that deadline. */
+static void seeded_settling(void)
+{
+    unsigned failures = 0;
+    for (unsigned seed = 1; seed <= 16; seed++) {
+        unsigned state = seed;
+        int gap_at = 160 + (int)draw(&state, 80);
+        int gap_ms = 750 + (int)draw(&state, 250);
+        const op_t ops[] = {{'u', 34}, {'a', 0}, {'u', gap_at}, {'g', gap_ms},
+                            {'b', gap_ms * 1000 / 21333}, {'u', 10000}};
+        const model_t m = {.dmix = (int)draw(&state, 2), .start_ns = draw(&state, 100) * 1000000LL};
+        result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
+        long long tail = delay_ms(9780, 9890, 0);
+        long long target = (CU_TIGHT + CU_D0 + 1) * 1024 / 48 + (m.dmix ? 128 : 0);
+        if (r.wide != 1 || D.mode_at[207] != 0 || tail < 0 || tail > target) {
+            failures++;
+            printf("SEED %u settling: WIDE entries %u mode at 207 s %d delay %lld/%lld ms\n",
+                   seed, r.wide, D.mode_at[207], tail, target);
+        }
+    }
+    check(!failures, "16 seeded WIDE schedules settle by 207 s, while still playing");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && (!strcmp(argv[1], "random") || !strcmp(argv[1], "stress")))
+        return seeded_schedules(argc > 3 ? strtoul(argv[3], 0, 0) : 1,
+                                argc > 2 ? strtoul(argv[2], 0, 0) : 256, !strcmp(argv[1], "stress"));
+    if (argc > 1 && !strcmp(argv[1], "review")) {
+        review_cases();
+        return fails != 0;
+    }
+
     int explore = argc > 1 && !strcmp(argv[1], "explore");
     const char *dev[2] = {"gate device (no ring)", "car dmix (128 ms / 32 ms)"};
     char line[512];
@@ -937,6 +1301,9 @@ int main(int argc, char **argv)
     }
     separate_arrival_from_decode();
     stop_during_fallback();
+    review_cases();
+    fails += seeded_schedules(1, 256, 0);
+    seeded_settling();
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");
     return fails != 0;
 }

@@ -1511,7 +1511,7 @@ def main():
 
 
 
-CU_CAP, CU_D0, CU_RESUME_MS, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 150, 12, 8, 256, 1024  # aacfix.c
+CU_CAP, CU_D0, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 12, 8, 256, 1024  # aacfix.c
 CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl", "cu_mode",
            "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly")
 HIST = (200, 300, 500, 700, 1000, 2000)
@@ -1549,12 +1549,46 @@ def dropped_at_joints(segs, hs):
     return total
 
 
+def stop_capture(stop, dev, cap):
+    if len(stop) != 1:
+        return False, [], [], {}
+    before = [d for d in dev if stop[0] - 100000 < d[2] <= stop[0] and d[3]]
+    samples = array.array("h")
+    samples.frombytes(cap)
+    left = samples[0::2]
+    first_new = None
+    old = []
+    write = 0
+    # Two AAC units of old tone fit inside a single 100 ms bands() bin.
+    # Identify the actual fixture before calling sound part of the new Start.
+    window = 480
+    for start in range(0, len(left) - window + 1, window):
+        while write + 1 < len(dev) and dev[write + 1][0] <= start + window - 1:
+            write += 1
+        x = left[start:start + window]
+        hz = 50 * sum((a < 0) != (b < 0) for a, b in zip(x, x[1:]))
+        late = dev and dev[write][2] > stop[0] + 350000
+        if 1400 <= hz <= 1700 and first_new is None:
+            first_new = start
+        if 900 <= hz <= 1150 and (late or first_new is not None):
+            old.append(start)
+    tail = bands(cap[4 * first_new:]) if first_new is not None else {}
+    return bool(before and not old and tail.get("b", 0) >= 1.5), before, old, tail
+
+
+def clean_start_joints(st, segs, hs):
+    return all(int(st.get(key, "-1")) == 0 for key in ("cu_drop", "cu_kdrop", "cu_rep")) and \
+        dropped_at_joints(segs, hs) == 0
+
+
 def drift_joints(hs, clip_frames):
     # Unwrap the reference at each clip reset. Advancing one audio frame advances both the capture
     # and the reference, including frames changed by a fade or by AAC overlap at the reset. A trim
     # advances only the reference by a unit, and a repeat advances only the capture by a unit.
     drops = repeats = junctions = 0
     for zero, other, jump in hs:
+        if zero >= CU_FRAMES:  # a full silent unit advances both time axes and can look like healthy PCM
+            return None
         if jump < -clip_frames // 2:
             junctions += 1
             jump += clip_frames
@@ -1578,6 +1612,29 @@ def device_elapsed(start, end, pauses):
 
 def cushion_checks(need):
     """Capture and timing controls independent of qemu scheduling."""
+    from math import pi, sin
+
+    def tone(hz, frames):
+        return array.array("h", (int(12000 * sin(2 * pi * hz * (i // 2) / 48000))
+                                 for i in range(frames * 2))).tobytes()
+
+    old, new = tone(1000, 2 * CU_FRAMES), tone(1500, 2 * 48000)
+    dev = [(0, CU_FRAMES, 990000, True), (CU_FRAMES, 2 * CU_FRAMES, 1380000, True),
+           (3 * CU_FRAMES, 2 * 48000, 1430000, True)]
+    self_stop = [1000000]
+    clean = tone(1000, CU_FRAMES) + bytes(len(old)) + new
+    need(stop_capture(self_stop, [dev[0], (*dev[1][:3], False), dev[2]], clean)[0],
+         "CT W41 accepts the new tone after the old Start stops")
+    need(not stop_capture(self_stop, dev, tone(1000, CU_FRAMES) + old + new)[0],
+         "CT W41 rejects 42.7 ms of old tone after the Stop deadline")
+    need(drift_joints([(CU_FRAMES, 0, CU_FRAMES)], 376 * CU_FRAMES) is None,
+         "CT W42 rejects one unit replaced by zeros")
+    need(not clean_start_joints({"cu_drop": "1", "cu_kdrop": "0", "cu_rep": "0"},
+                                [(0, 0, CU_FRAMES), (CU_FRAMES, 2 * CU_FRAMES, CU_FRAMES)],
+                                [(0, 0, CU_FRAMES)]),
+         "CT W44 rejects a counted post-Start deletion")
+    need(not clean_start_joints({"cu_drop": "0", "cu_kdrop": "0", "cu_rep": "1"}, [(0, 0, CU_FRAMES)], []),
+         "CT W44 rejects a counted post-Start repeat")
     tight = {k: "0" for k in ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")}
     clip = 376 * 1024
     seam = 950
@@ -1782,7 +1839,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
 
     if not only or "W38" in only:
         # (2) a 1.2 s gap in TIGHT (36 units waited for the Start: the newest 12 kept): one silence of the gap minus the
-        # reserve (TIGHT's: its 12 units and the stock chain's, host_cush 348..362 ms; plus the resume rule), then
+        # reserve (TIGHT's: its 12 units and the stock chain's, host_cush 348..362 ms), then
         # everything in order; WIDE from the gap, its backlog over the cap: the oldest units above it go
         st, text, cap, segs, hs, dev, view = run("W38_cushion_gap_1200", [
             ("u", nz[:36]), ("activate",), ("u", nz[36:140]), ("gap", 1200), ("burst", 56), ("u", nz[140:])],
@@ -1801,13 +1858,13 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             device_gap = device_elapsed(t[139], t[140], pauses) / 1000
             silence = z / 48
             ok = (p0 + n0) // U >= 139 and reserve >= CU_TIGHT * U / 48 \
-                and -64 <= silence - (device_gap - reserve) <= CU_RESUME_MS + 64 and num(st, "cu_wide") == 1 \
+                and -64 <= silence - (device_gap - reserve) <= 64 and num(st, "cu_wide") == 1 \
                 and abs(num(st, "cu_sil_ms") - silence) <= 32 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
                 and abs(device_elapsed(ran_out, back, pauses) / 1000 - silence) <= 60
             view = (f"gap {gap:.0f} ms wall, {device_gap:.0f} ms device, reserve {reserve:.0f} ms, silence {silence:.1f} ms "
                     f"(device gap - reserve {device_gap - reserve:.0f}); " + view)
-        need(ok, f"W38 a 1.2 s gap in TIGHT: one silence of the gap minus the reserve (at most the resume "
-                 f"rule's {CU_RESUME_MS} ms and a period more), measured alike by the adapter (cu_sil_ms); then every unit "
+        need(ok, f"W38 a 1.2 s gap in TIGHT: one silence of the gap minus the reserve, within 64 ms, "
+                 f"measured alike by the adapter (cu_sil_ms); then every unit "
                  f"in order but those dropped at the cap, counted exactly: {view}")
     if not only or "W39" in only:
         # (3) a 4 s gap and the phone's 188-unit backlog: silence, then the newest: the oldest units dropped and
@@ -1890,16 +1947,11 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         st, text, cap, segs, hs, dev, view = run("W41_cushion_stop", [
             ("u", raw[:46]), ("activate",), ("u", raw[46:120]), ("restart",), ("u", raw_b[:100])], extra=("noactive",))
         stop = [int(x) for x in re.findall(r"^r (\d+)$", (work / "pushes.txt").read_text(), re.M)]
-        after = [d for d in dev if stop and d[2] > stop[0] + 350000]
-        first_b = next((d[0] for d in after if d[3]), None)
-        old = [d for d in dev if stop and stop[0] + 350000 < d[2] and d[3] and (first_b is None or d[0] < first_b)]
-        tail = bands(cap[4 * first_b:]) if first_b is not None else {}
-        before = [d for d in dev if stop and stop[0] - 100000 < d[2] <= stop[0] and d[3]]
-        need(len(stop) == 1 and before and not old and first_b is not None and tail.get("a", 9) == 0
-             and tail.get("b", 0) >= 1.5,
+        ok, before, old, tail = stop_capture(stop, dev, cap)
+        need(ok,
              f"W41 a Stop with the old Start's sound playing ({len(before)} writes with sound in the 100 ms before it): "
              f"nothing with sound from 350 ms after it until the new Start's; after that only the new tone "
-             f"{tail}: {len(old)} late writes; {view}")
+             f"{tail}: {len(old)} late old-tone windows; {view}")
     if not only or "W42" in only:
         # (6) a phone clock 1.5 % fast for 15 s, then 1.5 % slow for 80 s (0.22 s and 1.2 s of drift: 30 minutes at
         # +/- 500 ppm in compressed time; the slow part drains the full cushion to the repeat rule's 2 units): the
@@ -1950,7 +2002,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         t = unit_push_us(work)
         late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
                 for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 60 <= u < len(t)]
-        need(start_drop(st, segs, 34) and drops_exact(st, segs, hs) and all(z < 48 * 20 for z, _, _ in hs)
+        need(start_drop(st, segs, 34) and clean_start_joints(st, segs, hs) and all(z < 48 * 20 for z, _, _ in hs)
              and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and len(late) >= 200
              and max(late) <= (CU_TIGHT + CU_D0 + 1) * 21.34 + 60 and num(st, "cu_mode") == 0
              and num(st, "cu_wide") == 0 and num(st, "cu_sil") == 0 and num(st, "cu_fb") == 0,

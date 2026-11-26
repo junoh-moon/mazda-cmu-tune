@@ -38,6 +38,26 @@ static pid_t coordinator;
 enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS };
 static struct timespec clock_origin;
 static unsigned expired_ms;
+static const char *driver_sample_log;
+
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+{
+    static ssize_t (*real_send)(int, const void *, size_t, int);
+    if (!real_send)
+        real_send = dlsym(RTLD_NEXT, "send");
+    ssize_t n = real_send(fd, buf, len, flags);
+    if (n >= 0 && driver_sample_log) {
+        int saved_errno = errno;
+        FILE *log = fopen(driver_sample_log, "a");
+        driver_sample_log = NULL;
+        if (log) {
+            fputs("driver_state\n", log);
+            fclose(log);
+        }
+        errno = saved_errno;
+    }
+    return n;
+}
 
 int poll(struct pollfd *fds, nfds_t count, int timeout)
 {
@@ -105,6 +125,14 @@ int open(const char *path, int flags, ...)
         va_end(args);
     }
     note_open(path);
+    /* A stepped test can wait until the worker's next send has queued its
+       read result before changing the driver_state fixture or its clock. */
+    const char *samples = getenv("WAA_TEST_DRIVER_SAMPLES");
+    if (samples && coordinator && getpid() != coordinator) {
+        const char *leaf = strrchr(path, '/');
+        if (leaf && !strcmp(leaf, "/driver_state"))
+            driver_sample_log = samples;
+    }
     const char *boot = getenv("WAA_TEST_BOOT_ID");
     if (boot && !strcmp(path, "/proc/sys/kernel/random/boot_id"))
         return real_open(boot, flags, mode);

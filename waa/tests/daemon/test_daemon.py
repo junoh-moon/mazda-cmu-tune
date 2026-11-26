@@ -3719,11 +3719,15 @@ class Trial(unittest.TestCase):
         self.use_clock(stepped=True)
         self.radio_session_fixture()
         self.driver_state(8, 0x80a)  # first sample can be queued at activation
+        samples = self.root / "driver-samples"
+        samples.touch()
+        self.env["WAA_TEST_DRIVER_SAMPLES"] = str(samples)
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        wait_for(lambda: samples.read_text().count("\n") == 1)
         # Once per association, from debugfs: values only, never the address.
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")
         # The stock Bluetooth manager's service states (BCA signals): music and
@@ -3752,6 +3756,7 @@ class Trial(unittest.TestCase):
             self.tcp(rxq)
             self.driver_state(ps, flags)
             self.advance(1)
+            wait_for(lambda: samples.read_text().count("\n") == second + 1)
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),

@@ -19,7 +19,7 @@ import sys
 
 WIDTH = 36
 DIALOGS = ('show_progress', 'ask_two', 'ask_three', 'note', 'waa_ask', 'cannot')
-TEXT_VARS = ('W_TEXT', 'BLOCK', 'msg', 'w_text', 'l5', 'what', 'fr_msg', 'why')
+TEXT_VARS = ('W_TEXT', 'BLOCK', 'msg', 'w_text', 'l5', 'what', 'fr_msg', 'why', 'CT_RADIO_NOTE', 'install_done')
 TEXT_FUNCS = ('reg_msg', 'waa_reason_text', 'waa_latch_text')
 # variables that hold whole lines of a screen (checked where they are assigned)
 WHOLE = {'1', 'msg', 'W_TEXT', 'BLOCK', 'what', 'w_text', 'l5', 'why', 'n'}
@@ -34,6 +34,7 @@ LONGEST = {
     'eta': ['Under a minute.', 'About 999 min.'],          # save_eta: 9 s per MB (999 min: 6.5 GB)
     'dw': ['waiting', 'skipped'],
     '${fr_p%|*}': ['CMU TUNE', 'AA DR'],
+    'CT_RADIO_NOTE': [''],                                 # each piece starts with a newline and is checked at assignment
     'fr_msg': [''],                                        # its pieces end in \n (checked where added)
     'head': [''],                                          # first-screen rows, each ending in \n (row test)
     'list': ['\\n[>] DRIVE TOUCH (restarts by itself)'],   # step_begin: the longest step line

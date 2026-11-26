@@ -533,7 +533,7 @@ item_precheck() {
 # on the car and the admission record. item_on and item_off call these, so every caller (menu,
 # rollback in boot.sh) keeps the order: the record goes first (disarmed: every later boot is stock),
 # the payload is then removed independently of any foreign script. The record survives an update (its debts
-# and a retirement stay); only REMOVE ends it.
+# and a retirement stay). Explicit REINSTALL grants a fresh budget.
 RADIO=$BASE/radio
 RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
@@ -541,8 +541,10 @@ RADIO_UPDATES=/lib/firmware/updates
 RADIO_VERSION=/lib/firmware/3.0.35
 RADIO_ACTIVE=/var/run/cmutune-radio-fw/active
 radio_disarm() {
-    [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
-    rm -f "$RADIO/state" "$RADIO/state.new"; sync
+    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    # Remove rename sources first. A delayed worker cannot re-arm a
+    # partially removed installation after the last state is gone.
+    rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/state.new" "$RADIO/initializing" "$RADIO/state" && sync
 }
 radio_on() {
     { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
@@ -562,7 +564,9 @@ radio_on() {
         { chmod 0644 "$RADIO/wl12xx-diag.ko.new" && sync && mv -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko" && sync; } 2>/dev/null ||
             { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
     fi
-    "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
+    rm_action=
+    [ "${CMUTUNE_RADIO_REARM:-0}" != 1 ] || rm_action=rearm
+    "$RADIO/pick" install $rm_pins $rm_action || echo 'WARN: radio: admission record not written (every boot stays stock)'
     # A legacy live bind can still point into the persistent image tree. A neutralized
     # file in that tree must stay hidden until the mount has actually disappeared.
     rf_tmpfs=0
@@ -680,7 +684,19 @@ radio_clean() {
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
     if [ "$(readlink "$ROOT$RADIO_VERSION")" = "$ROOT$RADIO_ACTIVE" ]; then
         root_rw
-        rm -f "$ROOT$RADIO_ACTIVE" "$ROOT$RADIO_VERSION" && sync ||
+        rc_active=$ROOT$RADIO_ACTIVE
+        rc_dir=$rc_active/ti-connectivity
+        if [ -L "$rc_active" ]; then
+            rm -f "$rc_active" || return 1   # previous selector's link into flash
+        elif [ -d "$rc_dir" ] && [ ! -L "$rc_dir" ]; then
+            rm -f "$rc_dir/${RADIO_FW##*/}" || return 1
+            for rc_file in "$rc_dir"/.bytes.*; do
+                case "${rc_file##*.}" in ''|*[!0-9]*) continue;; esac
+                rm -f "$rc_file" || return 1
+            done
+            rmdir "$rc_dir" "$rc_active" 2>/dev/null || :   # preserve unrelated files
+        fi
+        rm -f "$ROOT$RADIO_VERSION" && sync ||
             { err 'radio: firmware search folder cleanup pending'; return 1; }
     fi
     if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then

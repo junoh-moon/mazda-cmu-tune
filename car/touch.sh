@@ -608,6 +608,13 @@ step_fail() {
     [ "$mixed" = no ] || do_fix
 }
 
+radio_pause_note() {
+    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
+}
+radio_saved_note() {
+    rd=$ROOT/data_persist/cmu-tune/radio
+    if [ -f "$rd/initializing" ] || grep -q '^retired=two-unconfirmed$' "$rd/state" 2>/dev/null; then radio_pause_note; fi
+}
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
 ct_apply() {
     prof_was=$(field "$(state 'profiler  :')")
@@ -615,9 +622,15 @@ ct_apply() {
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
         return 1
     fi
-    ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
+    radio_rearm=0; [ "${1:-}" != reinstall ] || radio_rearm=1
+    ok3=no; CMUTUNE_RADIO_REARM=$radio_rearm run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
         CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
+    fi
+    if grep -q '^WARN: radio: Wi-Fi changes paused' "$OUT"; then
+        radio_pause_note
+    elif grep -q '^WARN: radio: Wi-Fi changes resume next start' "$OUT"; then
+        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes resume next start."
     fi
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
@@ -677,7 +690,8 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     if [ "$TODO" = 0 ]; then
         DRH_REUSE=no
         log_line 'install: nothing left to do at the press'
-        note 'Nothing to install.\nEverything is up to date.\nNothing was changed.'; return 0
+        radio_saved_note
+        note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
@@ -706,7 +720,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     case " $STEPS " in *' CMU_TUNE '*)
         step_begin CMU_TUNE
         CT_RAN=yes
-        if ! ct_apply; then step_fail CMU_TUNE failed; return 0; fi
+        if ! ct_apply "${1:-}"; then step_fail CMU_TUNE failed; return 0; fi
         ! rollback_done || retire_rollbacks
         step_done CMU_TUNE;;
     esac
@@ -731,6 +745,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
+    case "$CT_RADIO_NOTE" in *"Wi-Fi changes"*) ;; *) radio_saved_note;; esac
     install_done="Done. Restarting...${CT_RADIO_NOTE}"
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH

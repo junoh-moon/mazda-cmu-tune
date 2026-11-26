@@ -3,9 +3,9 @@
 # Installed as /data_persist/cmu-tune/radio/pick. The stock /jci/scripts/start_wifi.sh, edited by the
 # item (patches/radio_select.py), starts the prepare worker. Its original shell owns the deadline,
 # the literal stock insertion and publication through the versioned firmware directory. If a
-# pending init still owns the name, the launcher stops before SDIO or the stock ready marker.
+# pending init still owns the name, the original shell follows it before SDIO.
 #
-#   pick prepare               boot worker: debit, insert and submit a proposal to the original shell
+#   pick prepare OWNER_PID     boot worker: stage, insert and submit a proposal to the original shell
 #   pick                       synchronous entry for earlier launchers
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
@@ -22,12 +22,13 @@
 #   in the record.
 # Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
-# staged under initializing with its directory fsynced BEFORE insertion. An interrupted initializer
-# leaves that name in place until REMOVE. A completed insert promotes the same row to state. The
+# staged under prepared with its directory fsynced before insertion. An unused
+# preparation is never a debit. The launcher retires an observed pending init.
+# A completed insertion promotes the prepared row to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
 # then clears the debt. Two attempts without confirmation: stock from then on (retired=two-unconfirmed),
-# until REMOVE deletes the record. A record that cannot be read: stock, until REMOVE.
+# until the owner chooses REINSTALL or REMOVE. An unreadable record stays stock until REINSTALL or REMOVE.
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 ROOT=${CMUTUNE_ROOT:-}
 [ -z "$ROOT" ] || PATH=${CMUTUNE_PATH:+$CMUTUNE_PATH:}$PATH   # host fixture: its stand-ins first
@@ -39,6 +40,7 @@ CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
 FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
 FW_SLOT=$ROOT/tmp/cmutune-radio-fw   # legacy tmpfs mount source, used during upgrade/removal
+FW_RAM=$ROOT/var/run/cmutune-radio-fw
 BOUND=$ROOT/tmp/cmutune-radio-bind   # an older install's neutralized disk-backed bind
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
@@ -77,7 +79,7 @@ j_read() {
 }
 # boot out retired stock cand fw bad: the next record (version 2), durable before this returns 0
 j_write() {
-    jt=${STATE%/*}/state.new
+    jt=$STATE.new
     cut_here 1
     rm -f "$jt"
     printf 'cmutune-radio 2\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\nfw=%s\nbad=%s\n' "$@" > "$jt" 2>/dev/null ||
@@ -90,7 +92,7 @@ j_write() {
     cut_here 3
     mv -f "$jt" "$STATE" || { rm -f "$jt"; return 1; }
     cut_here 4
-    jsync "${STATE%/*}" || return 1   # renamed but maybe not durable: no insertion on it (an attempt spent, not tried)
+    jsync "${STATE%/*}" || return 1   # do not insert on an unconfirmed write
     cut_here 5
 }
 
@@ -211,14 +213,44 @@ want_fw() {
     image=$D/images/$wp/$FW_FILE
     [ "$(readlink "$ROOT/lib/firmware/3.0.35")" = "$ROOT/var/run/cmutune-radio-fw/active" ] &&
         [ "$image" -ef "$wi" ] || { w_why=stage-failed; return 0; }
-    [ "$(md5sum "$image" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
+    # The pinned car image is 373172 bytes. Read it in one block so a
+    # stalled flash read cannot pin a partly written tmpfs file.
+    stat -f -c '%a %S' "$FW_RAM" | awk 'END {exit !($1 * $2 >= 393216)}' &&
+        mkdir "$FW_RAM/active" && mkdir "$radio_dir" ||
+        { w_why=stage-failed; return 0; }
+    if ! dd if="$image" bs=393216 count=1 > "$radio_bytes" 2>/dev/null; then
+        rm -f "$radio_bytes"; w_why=stage-failed; return 0
+    fi
+    [ "$(md5sum "$radio_bytes" 2>/dev/null | cut -c1-32)" = "$wp" ] ||
+        { rm -f "$radio_bytes"; w_why=$wn-md5; return 0; }
+    # This link is dormant until the original stock shell opens fd 6 on
+    # this directory. No worker can publish by resuming a delayed syscall.
+    ln -s "/proc/$radio_owner/fd/6/.bytes.$radio_owner" "$radio_file" ||
+        { rm -f "$radio_bytes"; w_why=stage-failed; return 0; }
     w_fw=$wn; w_pin=$wp
 }
 
 # Shared with the pinned start_wifi.sh recipe. Only the owner of the decision
 # calls this function. A worker can submit a digest and a row on stdout.
 # begin radio result
+radio_paths() {
+    radio_dir=$FW_RAM/active/ti-connectivity
+    radio_file=$radio_dir/wl128x-fw-4-sr.bin
+    radio_bytes=$radio_dir/.bytes.$radio_owner
+}
+radio_discard() {
+    if [ -d "$radio_dir" ] && [ ! -L "$FW_RAM/active" ]; then
+        # Release the pages even if an abandoned hash still has the inode open.
+        [ ! -f "$radio_bytes" ] || : > "$radio_bytes"
+        rm -f "$radio_bytes"
+        if [ "$(readlink "$radio_file" 2>/dev/null)" = "/proc/$radio_owner/fd/6/.bytes.$radio_owner" ]; then
+            rm -f "$radio_file"
+        fi
+        rmdir "$radio_dir" "$FW_RAM/active" 2>/dev/null || :
+    fi
+}
 radio_result() {
+    radio_trial=
     radio_pin=${radio_reply%% *}
     radio_line=${radio_reply#* }
     case "$radio_line" in
@@ -229,14 +261,15 @@ radio_result() {
     [ "$radio_rc" = 0 ] || { radio_line=; return; }
     case " $radio_line " in *' fw=psi '*|*' fw=tim '*) ;; *) return;; esac
     case "$radio_pin" in ''|*[!0-9a-f]*) radio_line=; return;; esac
-    if [ "${#radio_pin}" != 32 ] || ! ln -s "$radio_images/$radio_pin" "$FW_SLOT/active"; then
+    if [ "${#radio_pin}" != 32 ] || [ ! -f "$radio_bytes" ] || [ ! -L "$radio_file" ]; then
         radio_line='radio_pick driver=diag reason=publish-failed out=- fw=unknown'
+    else radio_trial=yes
     fi
 }
 radio_note() {
     [ -n "$radio_line" ] || return 0
     # A single short tmpfs write precedes SDIO. Never wait for a reporting helper.
-    printf '%s\n' "$radio_line" 2>/dev/null > "$radio_report" || :
+    printf '%s\n' "$radio_line" 2>/dev/null > "$radio_report"
 }
 # end radio result
 
@@ -286,12 +319,12 @@ pick() {
     [ "$(md5sum "$CAND" 2>/dev/null | cut -c1-32)" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
     want_fw
     j_out=$((j_out + 1))
-    # One admission row. Its name distinguishes an interrupted initializer
-    # from a completed insertion whose AP has not yet confirmed.
-    STATE=./initializing
+    # Durable preparation is harmless until the kernel has seen an attempt.
+    STATE=./prepared
     j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
     cut_here 6
     cut_here 7
+    : > "$FW_RAM/enter.$radio_owner" || { said stock state-unwritable; return 1; }
     insmod "$CAND"; inserted=$?
     if [ "$inserted" != 0 ]; then
         if [ "$inserted" -gt 128 ] || [ -d "$ROOT/sys/module/wl12xx" ]; then
@@ -317,8 +350,7 @@ pick() {
 # A killed caller leaves only a prepare process, which cannot publish.
 direct_pick() {
     radio_report=$ROOT/tmp/cmutune-radio
-    FW_SLOT=$ROOT/var/run/cmutune-radio-fw
-    radio_images=$D/images
+    radio_owner=$$; radio_paths
     if [ -d "$ROOT/sys/module/wl12xx" ]; then
         if [ ! -s "$radio_report" ]; then
             radio_line='radio_pick driver=existing reason=loaded out=- fw=unknown'
@@ -330,9 +362,14 @@ direct_pick() {
         radio_line='radio_pick driver=stock reason=busy out=- fw=unknown'
         radio_note; echo "$radio_line"; return 1
     fi
-    (umask 077; mkdir -p "$FW_SLOT") && rm -f "$FW_SLOT/active" || return 1
+    (umask 077; mkdir -p "$FW_RAM") || return 1
     radio_reply=$(exec 9>&-; pick); radio_rc=$?
     radio_result
+    if [ "$radio_trial" = yes ]; then
+        mv -f "$radio_bytes" "$radio_file" || radio_line='radio_pick driver=diag reason=publish-failed out=- fw=unknown'
+    else radio_discard
+    fi
+    rm -f "$FW_RAM/enter.$$"
     radio_note
     [ -z "$radio_line" ] || echo "$radio_line"
     return "$radio_rc"
@@ -340,7 +377,11 @@ direct_pick() {
 
 case "${1:-}" in
     '') [ ! -L "$LOCK" ] && direct_pick 9>> "$LOCK";;
-    prepare) pick prepare;;
+    prepare)
+        # An older launcher omits the owner and cannot publish this proposal.
+        case "${2:-}" in ''|*[!0-9]*) exit 1;; esac
+        radio_owner=$2; radio_paths
+        pick prepare;;
     tmpfs-bound) [ "$(fw_source)" = "$FW_SLOT" ];;
     unbind) fw_unbind;;
     unbind-remove) fw_unbind remove;;
@@ -348,11 +389,19 @@ case "${1:-}" in
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
+        if [ "${4:-}" = rearm ]; then
+            rm -f "$D/prepared.new" "$D/prepared" &&
+                j_write - 0 - "$2" "$3" stock - &&
+                rm -f "$D/initializing" && jsync "$D" ||
+                { echo 'WARN: radio: Wi-Fi changes paused'; exit 1; }
+            echo 'WARN: radio: Wi-Fi changes resume next start'; exit 0
+        fi
         if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" stock - || { echo 'radio: cannot write the admission record'; exit 1; }
         elif j_read; then
             [ "$j_stock $j_cand" = "$2 $3" ] || j_write "$j_boot" "$j_out" "$j_ret" "$2" "$3" "$j_fw" "$j_bad" ||
                 { echo 'radio: cannot update the admission record'; exit 1; }
-        else echo 'radio: admission record unreadable: kept (stock until REMOVE)'; exit 1
-        fi;;
+        else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
+        fi
+        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
     *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind-remove]'; exit 2;;
 esac

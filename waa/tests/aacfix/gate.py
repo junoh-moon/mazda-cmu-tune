@@ -2000,7 +2000,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         st, text, cap, segs, hs, dev, view = run("W44_tight_start", [("u", nz[:34]), ("activate",), ("u", nz[34:])],
                                                  extra=("noactive",))
         t = unit_push_us(work)
-        late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
+        # The player and device both pause when QEMU is descheduled.
+        pauses = media_pauses(text)
+        late = [device_elapsed(t[u], frame_time(dev, q + u * U - p), pauses) / 1000
                 for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 60 <= u < len(t)]
         need(start_drop(st, segs, 34) and clean_start_joints(st, segs, hs) and all(z < 48 * 20 for z, _, _ in hs)
              and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and len(late) >= 200

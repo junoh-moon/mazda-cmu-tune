@@ -622,8 +622,18 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 #endif
     const char *assigned = getenv("WAA_FIXTURE_ADDR");
 #ifdef TEST_PRELOAD
-    if (request == SIOCGIFADDR && getenv("WAA_TEST_SNAPSHOT_ADDR"))
+    if (request == SIOCGIFADDR && getenv("WAA_TEST_SNAPSHOT_ADDR")) {
         assigned = getenv("WAA_TEST_SNAPSHOT_ADDR");
+        /* Keep this snapshot's exit pending in the waitpid fixture until the test releases it. */
+        const char *delay = getenv("WAA_TEST_DELAY_WAITPID");
+        if (delay) {
+            FILE *f = fopen(delay, "w");
+            if (!f)
+                abort();
+            fprintf(f, "%ld\n", (long)getpid());
+            fclose(f);
+        }
+    }
 #endif
     if (assigned && access(assigned, F_OK)) {
         errno = EADDRNOTAVAIL;

@@ -1577,7 +1577,7 @@ class Trial(unittest.TestCase):
         self.ap.rename(run)
         self.ap = run
         self.env.update(WAA_AP_RUN=str(run), WAA_DIR=str(shim), WAA_STATE=str(self.state),
-                        WAA_BLM_BOOT=str(run / "blm"))
+                        WAA_BLM_BOOT=str(run / "blm"), WAA_WIFI_READY=str(run / "start_wifi_ready"))
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)

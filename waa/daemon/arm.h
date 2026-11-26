@@ -41,6 +41,7 @@ struct arm_trial {
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
     struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
     unsigned fw_bad;  /* this boot's read-back contradicted the selector */
+    unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned np;     /* playback requests with no play since the last successful session */
     unsigned hist[ARM_HIST];

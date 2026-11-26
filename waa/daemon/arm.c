@@ -105,9 +105,12 @@ int arm_parse(const char *text, struct arm_trial *t)
     if (sscanf(text + at, " np=%u%n", &t->np, &n) == 1)
         at += n;
     n = 0;
+    if (sscanf(text + at, " fwwait=%u%n", &t->fw_wait, &n) == 1)
+        at += n;
+    n = 0;
     if (sscanf(text + at, " fwbad=%u%n", &t->fw_bad, &n) == 1)
         at += n;
-    if (t->fw_bad > 1)
+    if (t->fw_bad > 1 || t->fw_wait > 1)
         return -1;
     if (!strncmp(text + at, " dropped=", 9)) {
         at += 9;
@@ -148,6 +151,8 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
         n += (size_t)snprintf(out + n, cap - n, i ? ",%u" : " h=%u", t->hist[i]);
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " np=%u", t->np);
+    if (t->fw_wait && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " fwwait=1");
     if (t->fw_bad && n < cap)
         n += (size_t)snprintf(out + n, cap - n, " fwbad=1");
     if (t->dropped && n < cap) {
@@ -602,11 +607,11 @@ static void boot_trial(const char *boot, enum arm_action action)
             if (g.ready)
                 g.last = g.side;
             g.side = g_fw ? SIDE_NONE : SIDE_OLD;
-            g.ready = g.pend = 0;
+            g.ready = g.pend = g.fw_wait = 0;
             g_dirty = 1;
         } else if (g.side == SIDE_OLD && g_fw) {
             g.side = SIDE_NONE;
-            g.ready = 0;
+            g.ready = g.fw_wait = 0;
             g_dirty = 1;
         }
         g_ok = !g_retire_pending && (!g_dirty || !save());
@@ -653,7 +658,7 @@ static void boot_trial(const char *boot, enum arm_action action)
     else
         g.side = SIDE_NONE;
     snprintf(g.boot, sizeof g.boot, "%s", boot);
-    g.pend = g.rd = g.ready = g.fw_bad = 0;
+    g.pend = g.rd = g.ready = g.fw_bad = g.fw_wait = 0;
     g.gp = 0;
     g.gr = 0;
     if (missing)
@@ -835,9 +840,10 @@ void arm_ap_row(const char *row)
 
 static void score_ready_boot(void)
 {
-    if (g_ok && g.rd && !g.ready && g.dec != (int)ARM_LIST && g_running >= 0 && !fwr_firmware_unverified()) {
+    if (g_ok && g.fw_wait && g_running >= 0 && !fwr_firmware_unverified()) {
         g.s[g_running].boots++;
         g.ready = 1;
+        g.fw_wait = 0;
         g_dirty = 1;
     }
 }
@@ -850,6 +856,7 @@ void arm_ready(void)
         g.ub = 0;
     g.pend = 0;
     g.rd = 1;
+    g.fw_wait = g_running >= 0;
     score_ready_boot();
     g_ok = !save();
     want_write(NULL);
@@ -866,7 +873,7 @@ void arm_firmware_mismatch(void)
     g_fw = FW_UNKNOWN;
     g.fw_bad = 1;
     g.side = SIDE_NONE;
-    g.ready = g.pend = 0;
+    g.ready = g.pend = g.fw_wait = 0;
     g_dirty = 1;
     running();
     arm_checkpoint();

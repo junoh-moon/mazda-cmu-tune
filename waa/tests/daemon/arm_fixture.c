@@ -750,9 +750,12 @@ static void pending_image_does_not_count_boot(void)
     arm_ready();
     struct arm_trial pending;
     int parsed = arm_parse(slurp("radio-arm"), &pending);
-    g_readback_pending = 0;
     CHECK(!parsed && pending.rd && !pending.ready && !pending.s[SIDE_CHAL].boots,
           "unresolved image counted a boot: %s", slurp("radio-arm"));
+    arm_boot(g_boot);
+    arm_start();
+    arm_ready();
+    g_readback_pending = 0;
     arm_checkpoint();
     CHECK(!arm_parse(slurp("radio-arm"), &pending) && pending.ready && pending.s[SIDE_CHAL].boots == 1,
           "verified image did not count its boot: %s", slurp("radio-arm"));

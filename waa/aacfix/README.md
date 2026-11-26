@@ -171,8 +171,9 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   (`SCHED_OTHER`, every signal blocked, started at the first AAC Start of an AAC offer). It takes the same
   online-CPU affinity as the decoder. When the stock reserve has room for a complete unit, the decoder can
   try the feeder's lock on that callback and refill to the usual downstream target. After a missed
-  tick it can move more of the FIFO into stock while the clock advances. With a stopped clock it uses the priming
-  limit until fallback takes over. One stock push can still delay a Stop. If both threads are unavailable at once,
+  tick it can move more of the FIFO into stock while the clock advances. Stock frames above the normal downstream
+  reserve then count against space in the FIFO. With a stopped clock the decoder uses the priming limit until
+  fallback takes over. One stock push can still delay a Stop. If both threads are unavailable at once,
   only sound already in stock and the hardware can play.
 - Clock: the `snd_pcm_writei` hook adds every frame the media device accepted (zero or not, short writes as
   accepted, -EPIPE nothing; `xrun` as before) to an atomic count; nothing else happens on the device thread. The
@@ -216,7 +217,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   62..139 ms after the activation): about 16..34 units waited at the activation, now 4..22 of them are dropped (gate
   W44). Priming a paced Start advances two units in the first two ticks, then paces to keep the rest of the
   Start reserve. A sparse Start with fewer than eight units ready paces one per tick. A larger activation backlog
-  primes immediately. The 12-unit target applies after priming. A slow device start can leave extra delay until
+  primes immediately. When stock has already refused a push, a late decoder can finish the bounded prime on its
+  next callback. The 12-unit target applies after priming. A slow device start can leave extra delay until
   the WIDE trim window. The 47-unit ceiling drops the oldest whole units
   (`cu_drop`, also in `own_skip`). While the device plays, the next hand-off is crossfaded over 256 frames from
   the tail of the last unit handed to the player.

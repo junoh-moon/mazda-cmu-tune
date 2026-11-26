@@ -442,9 +442,10 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             D.decoding = 1;
             if (m.direct) stock_push_unit(next_u, UNIT_PCM / 4);
             else {
-                if (CU.n == CU_CAP) {
+                unsigned cap = cu_capacity_locked();
+                for (unsigned n = 0; n < CU.n && CU.n - n >= cap; n++) {
                     int32_t oldest;
-                    memcpy(&oldest, CU.q[CU.head] + UNIT_PCM - 4, 4);
+                    memcpy(&oldest, CU.q[(CU.head + n) % CU_CAP] + UNIT_PCM - 4, 4);
                     capped[oldest - 1] = 1;
                 }
                 if (!cu_put(unit, UNIT_PCM, mono_ms(), act_obj[ACTIVATED])) cu_push_direct(unit, UNIT_PCM);
@@ -1506,10 +1507,54 @@ static void late_assist_at_frozen_clock(void)
     cu_flush(CU_IDLE);
 }
 
+static void assist_keeps_gate_limits(void)
+{
+    static uint8_t unit[UNIT_PCM], pcm[0x80], out[UNIT_PCM];
+    const unsigned frames = UNIT_PCM / 4;
+    long long now = mono_ms();
+    int32_t id = 1;
+    memcpy(unit + UNIT_PCM - 4, &id, sizeof id);
+    n_push = test_push;
+    M.pcm[0] = pcm;
+    pcm[ACTIVATED] = 1;
+
+    memset(&D, 0, sizeof D);
+    cu_flush(CU_COLLECT);
+    for (unsigned n = 0; n < CU_START; n++) cu_put(unit, sizeof unit, now, 1);
+    CU.dev_last = CU.dev0 = 0;
+    CU.tick_ms = now - CU_TICK_US / 1000;
+    __sync_lock_test_and_set(&g_dev_frames, 0);
+    cu_service(out, CU_ASSIST_LATE);
+    char line[140];
+    snprintf(line, sizeof line, "W40 assistance one tick late: %lld units in the first prime", D.chain / frames);
+    check(D.chain == 2 * frames, line);
+    cu_flush(CU_IDLE);
+
+    memset(&D, 0, sizeof D);
+    cu_flush(CU_COLLECT);
+    CU.waiting = 0;
+    for (unsigned n = 0; n < CU_CAP; n++) cu_put(unit, sizeof unit, now, 1);
+    CU.state = CU_RUN;
+    CU.dev0 = 0;
+    CU.dev_last = frames;
+    CU.down = CU_D0 * frames;
+    CU.tick_ms = now - CU_ASSIST_MS;
+    __sync_lock_test_and_set(&g_dev_frames, frames);
+    cu_service(out, CU_ASSIST_LATE);
+    CU.tick_ms = now;
+    for (unsigned n = 0; n < CU_CAP; n++) cu_put(unit, sizeof unit, now, 1);
+    long long retained = CU.down / frames + CU.n;
+    snprintf(line, sizeof line, "W39 burst after decoder assistance: %lld retained units (limit %d)",
+             retained, CU_CAP + CU_D0);
+    check(retained <= CU_CAP + CU_D0, line);
+    cu_flush(CU_IDLE);
+}
+
 static void overlap_regressions(void)
 {
     decoder_at_dry_tick();
     late_assist_at_frozen_clock();
+    assist_keeps_gate_limits();
     const seed_plan gap = {.gap_at = 158, .gap = 149, .feed_from = 3393, .feed_until = 3519, .cut_at = 7765};
     const seed_plan hold = {.m = {.dmix = 1, .start_ns = 149000000}, .hold_at = 175, .hold = 139,
                             .feed_from = 3729, .feed_until = 3872, .cut_at = 6991};

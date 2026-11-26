@@ -1528,7 +1528,12 @@ static void assist_keeps_gate_limits(void)
     char line[140];
     snprintf(line, sizeof line, "W40 assistance one tick late: %lld units in the first prime", D.chain / frames);
     check(D.chain == 2 * frames, line);
+    g_now_ns += 1000000;
+    cu_tick(out);
+    snprintf(line, sizeof line, "W40 decoder and feeder share a priming interval: %lld units", D.chain / frames);
+    check(D.chain == 2 * frames, line);
     cu_flush(CU_IDLE);
+    g_now_ns -= 1000000;
 
     memset(&D, 0, sizeof D);
     cu_flush(CU_COLLECT);
@@ -1550,14 +1555,51 @@ static void assist_keeps_gate_limits(void)
     cu_flush(CU_IDLE);
 }
 
+static void account_for_displaced_reserve(void)
+{
+    static uint8_t unit[UNIT_PCM];
+    const unsigned frames = UNIT_PCM / 4;
+    long long now = mono_ms();
+    char line[140];
+    for (int shrinking = 0; shrinking <= 1; shrinking++) {
+        cu_flush(CU_COLLECT);
+        CU.tick_ms = now;
+        for (unsigned n = 0; n < CU_TIGHT + !shrinking; n++) cu_put(unit, sizeof unit, now, 1);
+        CU.state = CU_RUN;
+        CU.st.sdrop = shrinking ? 0 : 21;
+        CU.st.mode = shrinking ? 2 : 0;
+        CU.down = (CU_D0 + (shrinking ? 6 : 0)) * frames;
+        CU.dev0 = 0;
+        CU.dev_last = frames;
+        CU.dev_ms = now;
+        CU.act_ms = now - 8000;
+        CU.aac_ms = CU.aac0_ms = now;
+        CU.above_ms = now - CU_SHRINK_MS;
+        cu_account_locked(frames, now);
+        if (shrinking) {
+            snprintf(line, sizeof line, "W46 displaced reserve: recovery trim count %u", CU.st.kdrop);
+            check(CU.st.kdrop == 1 && CU.st.mode == 2, line);
+        } else {
+            snprintf(line, sizeof line, "W44 paced after an activation trim: mode %u", CU.st.mode);
+            check(CU.st.mode == 0, line);
+        }
+    }
+    cu_flush(CU_IDLE);
+}
+
 static void overlap_regressions(void)
 {
     decoder_at_dry_tick();
     late_assist_at_frozen_clock();
     assist_keeps_gate_limits();
+    account_for_displaced_reserve();
     const seed_plan gap = {.gap_at = 158, .gap = 149, .feed_from = 3393, .feed_until = 3519, .cut_at = 7765};
     const seed_plan hold = {.m = {.dmix = 1, .start_ns = 149000000}, .hold_at = 175, .hold = 139,
                             .feed_from = 3729, .feed_until = 3872, .cut_at = 6991};
+    const seed_plan both = {.m = {.dmix = 1}, .gap_at = 152, .gap = 161, .hold_at = 136, .hold = 279,
+                            .feed_from = 3190, .feed_until = 3403, .cut_at = 6345};
+    const seed_plan either = {.hold_at = 176, .hold = 105, .feed_from = 3741, .feed_until = 3859,
+                              .cut_at = 5916};
     unsigned state = 311;
     const seed_plan before_gap = make_seed_plan(&state, 0, OVERLAP);
     const seed_plan refusal = {.m = {.lose_at = 3600000000LL, .lose_ns = 1600000000LL},
@@ -1565,6 +1607,8 @@ static void overlap_regressions(void)
     const seed_plan boot = {.m = {.dmix = 1, .start_ns = 80000000}, .boot = 2400, .boot_refuse = 2900};
     check(!run_seed_plan(gap, 17, 0, OVERLAP, 2), "arrival gap overlaps feeder starvation");
     check(!run_seed_plan(hold, 231, 0, OVERLAP, 2), "decoder hold overlaps feeder starvation");
+    check(!run_seed_plan(both, 519, 0, OVERLAP, 2), "arrival gap and decoder hold both overlap feeder starvation");
+    check(!run_seed_plan(either, 2589, 0, OVERLAP, 2), "either secondary fault can expose feeder starvation");
     check(!run_seed_plan(before_gap, 311, 0, OVERLAP, 2), "last decoder callback before an overlapping gap");
     check(!run_seed_plan(refusal, 2892, 0, OVERLAP, 2), "feeder pause precedes clock loss and timed stock refusals");
     state = 1937;

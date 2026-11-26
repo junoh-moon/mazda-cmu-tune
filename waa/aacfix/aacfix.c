@@ -671,7 +671,7 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_CLEAN_MS 120000 /* WIDE this long without either: shrink back to TIGHT ... */
 #endif
 #ifndef CU_SHRINK_MS
-#define CU_SHRINK_MS 2000  /* trim one unit after this long with the FIFO always above its target */
+#define CU_SHRINK_MS 2000  /* trim one unit after this long with the reserve always above its target */
 #endif
 #define CU_RATE_MS 6000  /* AAC ingress compared with the running device, across many writes */
 #define CU_LOW 2         /* a level this low while units keep coming: one unit repeated ... */
@@ -832,7 +832,7 @@ static struct {
     long long aac0_ms, aac_ms, rate_ms, tick_ms, due_ms;
     int slow, start_refused;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
-    long long act_ms, last_in, rep_ms; /* activation seen, newest PCM, last repeat */
+    long long act_ms, last_in, rep_ms, prime_ms; /* activation, newest PCM, last repeat and paced priming batch */
     long long dev_ms;               /* the device's counter last advanced (from the first hand-off) */
     unsigned long long dev0, dev_last, sil_run; /* device frames at the first hand-off / last tick; silent ones */
     long long down;                 /* frames handed and not yet taken by the device (estimate, never below 0) */
@@ -915,15 +915,22 @@ static void cu_arrival(long long now, long long interval)
     } else CU.rate_ms = 0, CU.slow = 0;
     pthread_mutex_unlock(&g_cu_mx);
 }
+/* g_cu_mx held. Assistance can move reserve from the FIFO to the stock chain. */
+static long long cu_reserve_locked(void)
+{
+    const unsigned unit = UNIT_PCM / 4;
+    long long extra = CU.down - CU_D0 * unit;
+    return CU.n * unit + (extra > 0 ? extra : 0);
+}
 /* g_cu_mx held: the level statistics after a change of the level while feeding. */
 static void cu_level_locked(long long now)
 {
     if (CU.state != CU_RUN && CU.state != CU_EMPTY) return;
-    if (CU.n <= CU_TIGHT) {
+    if (cu_reserve_locked() <= CU_TIGHT * (UNIT_PCM / 4)) {
         CU.above_ms = 0;
         /* During a gap the FIFO can pass the target on its way to empty.
          * Keep shrinking open until live ingress confirms the lower level. */
-        if (CU.st.mode == 2 && CU.down <= CU_D0 * (UNIT_PCM / 4) && now - CU.aac_ms <= CU_LIVE_MS) {
+        if (CU.st.mode == 2 && now - CU.aac_ms <= CU_LIVE_MS) {
             CU.st.wide_ms += now - CU.wide_at;
             CU.st.mode = 0;
         }
@@ -1087,20 +1094,22 @@ static void cu_account_locked(unsigned long long dev, long long now)
         if (now - CU.clean_ms < CU_CLEAN_MS) return;
         CU.st.mode = 2;
     }
-    unsigned target = CU_TIGHT;
-    if (CU.n <= target) {
+    const unsigned unit = UNIT_PCM / 4;
+    long long reserve = cu_reserve_locked();
+    if (reserve <= CU_TIGHT * unit) {
         cu_level_locked(now);
     } else if (!CU.above_ms) {
         CU.above_ms = now;
-    } else if (now - CU.above_ms >= CU_SHRINK_MS) {
+    } else if (CU.n && now - CU.above_ms >= CU_SHRINK_MS) {
         long long surplus = (long long)CU.aac_frames - (CU.aac_ms - CU.aac0_ms) * 48;
-        if (CU.st.mode || surplus >= ((long long)CU.st.drop + 2) * (UNIT_PCM / 4)) {
+        if (CU.st.mode || surplus >= ((long long)CU.st.drop + 2) * unit) {
             cu_trim_locked(CU.n - 1, CU.st.mode ? &CU.st.kdrop : &CU.st.drop, now);
-            CU.above_ms = CU.n > target ? now : 0;
+            CU.above_ms = cu_reserve_locked() > CU_TIGHT * unit ? now : 0;
         } else if (!CU.st.wide && now - CU.act_ms >= CU_START_SETTLE_MS &&
-                   surplus < 2 * (UNIT_PCM / 4)) {
+                   (!CU.st.sdrop || reserve > (CU_TIGHT + 3) * unit) && surplus < 2 * unit) {
             /* A late device or decoder can leave delay without a surplus at AAC ingress.
-             * Start the normal WIDE clean-time window before trimming that standing backlog. */
+             * Start that WIDE window for a sustained backlog. A warm activation can
+             * still gain up to three units from priming and a device write boundary. */
             cu_gap_locked(now);
         }
     }
@@ -1112,6 +1121,10 @@ static int cu_hand(const uint8_t *d, unsigned len, int nz)
     if (nz && S.act) S.nz_act += len; /* rule (a): sound handed over since the activation */
     pthread_mutex_unlock(&g_mx);
     return rescue_push(d, len);
+}
+static int cu_paced_prime_locked(void)
+{
+    return CU.state == CU_RUN && CU.dev_last == CU.dev0 && CU.st.lvl <= CU_TIGHT;
 }
 /* one tick of the feeder: hand what is due (g_feed_mx across it, so a flush never runs beside a hand-off) */
 static void cu_service(uint8_t *buf, int assist)
@@ -1133,6 +1146,9 @@ static void cu_service(uint8_t *buf, int assist)
     CU_TRACE('T', now, (long long)dev, CU.state, CU.n, CU.down, (long long)CU.sil_run);
     unsigned hands = 0;
     for (;;) {
+        if (!hands && cu_paced_prime_locked() && !CU.start_refused && CU.prime_ms &&
+            now - CU.prime_ms < CU_TICK_US / 1000)
+            break;
         int nz = 0;
         unsigned len = cu_next_locked(buf, now, assist == CU_ASSIST_LATE, &nz);
         if (!len) break;
@@ -1156,10 +1172,10 @@ static void cu_service(uint8_t *buf, int assist)
             }
             break; /* Stop can run between refusals, each of which can sleep 40 ms */
         }
-        if (CU.state == CU_RUN && CU.dev_last == CU.dev0 && CU.st.lvl <= CU_TIGHT &&
-            (assist != CU_ASSIST_LATE || !CU.start_refused)) {
+        if (cu_paced_prime_locked() && (assist != CU_ASSIST_LATE || !CU.start_refused)) {
             unsigned forwarded = CU.down / (UNIT_PCM / 4);
-            if (CU.st.lvl < CU_START || ++hands >= 2 || forwarded >= 4) break;
+            CU.prime_ms = now;
+            if (++hands >= 2 || CU.st.lvl < CU_START || forwarded >= 4) break;
         }
     }
     pthread_mutex_unlock(&g_cu_mx);
@@ -1263,6 +1279,7 @@ static void cu_flush_snapshot(int state, struct cu_stat *finished)
     pthread_mutex_lock(&g_cu_mx);
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.last_in = CU.rep_ms = CU.tick_ms = CU.due_ms = 0;
+    CU.prime_ms = 0;
     CU.preactive = CU.retry_n = CU.retry_head = CU.retry_frames = 0;
     CU.start_refused = 0;
     CU.aac0_ms = CU.aac_ms = CU.rate_ms = CU.slow = 0;

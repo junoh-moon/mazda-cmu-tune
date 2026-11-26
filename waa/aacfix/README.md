@@ -188,11 +188,14 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   took its first frame of the Start up to 12 units (256 ms) are handed (`CU_PRIME`); the gate's device then starts
   about 190 ms after the first hand-off.
 - Modes: every Start begins in TIGHT, which normally targets 12 units in the FIFO (256 ms) plus 5..6 units in the stock chain. The
-  car's dmix can add up to 128 ms. The feeder allows 4 s after activation for the stock ring to settle. It then
-  can then trim once per 2 s above the target. Reaching the target or less restarts the window. In TIGHT it
+  car's dmix can add up to 128 ms. The feeder allows 4 s after activation for the stock ring to settle. It
+  can then trim once per 2 s above the target. Reserve already moved into stock still counts toward the target
+  and the clean recovery window. Reaching the target or less restarts the trim window. In TIGHT it
   also needs a lasting net surplus measured at AAC ingress. A balanced decoder catch-up can use the space
   above the target without a trim. If the floor stays above the target for two seconds with no net AAC surplus
-  after priming, the feeder enters WIDE. A late device or decoder can leave that standing delay even on a link
+  after priming, the feeder enters WIDE. For an activation that trimmed old audio, the standing delay must also
+  exceed the target by more than three units to allow for the stock prime and device write phase.
+  A late device or decoder can leave standing delay even on a link
   sending at the nominal rate. A one-off burst of genuinely extra units can qualify for a TIGHT trim. The owner may hear a brief skip of one 21.33 ms unit every two seconds,
   blended across the 256-frame splice, until the excess clears.
   An AAC ingress gap of at least 200 ms during clocked playback, a dry device, or an ALSA `-EPIPE` enters WIDE. The 47-unit
@@ -217,7 +220,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   62..139 ms after the activation): about 16..34 units waited at the activation, now 4..22 of them are dropped (gate
   W44). Priming a paced Start advances two units in the first two ticks, then paces to keep the rest of the
   Start reserve. A sparse Start with fewer than eight units ready paces one per tick. A larger activation backlog
-  primes immediately. When stock has already refused a push, a late decoder can finish the bounded prime on its
+  primes immediately. The feeder and decoder share the same paced priming interval. When stock has already
+  refused a push, a late decoder can finish the bounded prime on its
   next callback. The 12-unit target applies after priming. A slow device start can leave extra delay until
   the WIDE trim window. The 47-unit ceiling drops the oldest whole units
   (`cu_drop`, also in `own_skip`). While the device plays, the next hand-off is crossfaded over 256 frames from
@@ -297,7 +301,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   to recovery trims and that the target is reached while audio is still arriving.
   W42 has no silence in either model. The lowest reserve late in the slow part is
   about 143 ms (chain + FIFO; 79 ms in the chain) on the gate's device and 309 ms (235 ms in the chain) on dmix, so a stall of the
-  pusher must be longer than that to be heard. A pause of the whole process is heard from about 95 ms on the dmix
+  pusher must be longer than that to be heard. A pause of the whole process is heard from about 120 ms on the dmix
   with the cushion and 105 ms with today's push (the dmix runs dry either way). The link-adaptive cases: a clean
   Start of 16..34 waiting units drops 5..23 of them and plays about 369 ms behind in both models; a start in real
   time gained 107 ms of reserve with continuous initial PCM in the zero-latency host fixture. When a single initial PCM unit is followed by

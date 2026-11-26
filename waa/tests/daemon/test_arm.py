@@ -29,7 +29,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     for d in ("state", "radio"):
         (root / d).mkdir(mode=0o700)
     (root / "blm").touch()
-    env = dict(os.environ, WAA_BLM_BOOT=str(root / "blm"), WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
+    (root / "wifi-ready").touch()
+    env = dict(os.environ, WAA_WIFI_READY=str(root / "wifi-ready"), WAA_BLM_BOOT=str(root / "blm"), WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
                WAA_RADIO_PICK=str(root / "cmutune-radio"))
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
     print(r.stdout + r.stderr, end="")

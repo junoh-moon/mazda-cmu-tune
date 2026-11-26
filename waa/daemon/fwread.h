@@ -83,6 +83,10 @@ int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
 /* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the
    station both rose since its previous call for the same station (rxtx: its counters, -1 unread) */
 void fwr_confirm(const char *station, const long long rxtx[2]);
+enum fwr_image { PICK_UNKNOWN, PICK_STOCK, PICK_PSI, PICK_TIM };
+enum fwr_image_status { IMAGE_PENDING, IMAGE_VERIFIED, IMAGE_MISMATCH };
+enum fwr_image_status fwr_image_check(enum fwr_image claim, unsigned seen, const uint32_t words[2]);
+void fwr_reject_firmware(void);
 int fwr_firmware_mismatch(void);
 int fwr_firmware_unverified(void);
 int fwr_confirm_due(void); /* 1 while the copy runs this boot and nothing confirmed it yet */

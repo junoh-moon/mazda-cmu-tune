@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
+#include "fwread.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -674,21 +675,20 @@ static void lifecycle(void)
 static void daemon_before_selector(void)
 {
     wipe();
-    const char *marker = getenv("WAA_BLM_BOOT");
+    const char *marker = getenv("WAA_WIFI_READY");
     unlink(marker);
+    unlink(getenv("WAA_BLM_BOOT"));
     put(want_path, "fw=psi gen=0 seq=0\n");
     put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=stock boot=00000000-0000-4000-8000-000000000000\n");
     const char *id = boot_id(++g_boots);
     arm_boot(id);
     CHECK(!strcmp(slurp(want_path), "fw=psi gen=0 seq=0\n"), "daemon overwrote seed before this boot's report: %s", slurp(want_path));
-    char report[160];
-    snprintf(report, sizeof report, "radio_pick driver=diag reason=armed out=1 fw=psi boot=%s\n", id);
-    put(pick_path, report);
+    put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=psi\n");
     mark();
     arm_boot(id);
     arm_start();
     arm_ready();
-    CHECK(row_since("arm=n1 ") && !strcmp(want_fw(), "stock"), "late selector did not start N1: %s", rows());
+    CHECK(row_since("arm=n1 ") && !strcmp(want_fw(), "stock"), "untagged selector did not start N1: %s", rows());
     unlink(pick_path);
     put(want_path, "fw=psi gen=3 seq=0\n");
     arm_boot(boot_id(++g_boots));
@@ -737,6 +737,30 @@ static void mismatch_does_not_credit_stall(void)
     CHECK(!strcmp(want_fw(), "stock"), "mismatched firmware requested %s", want_fw());
     cases++;
     puts("ok a stall before contradictory chip read-back cannot change the trial score");
+}
+
+static void pending_image_does_not_count_boot(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    g_readback_pending = 1;
+    arm_ready();
+    struct arm_trial pending;
+    int parsed = arm_parse(slurp("radio-arm"), &pending);
+    CHECK(!parsed && pending.rd && !pending.ready && !pending.s[SIDE_CHAL].boots,
+          "unresolved image counted a boot: %s", slurp("radio-arm"));
+    arm_boot(g_boot);
+    arm_start();
+    arm_ready();
+    g_readback_pending = 0;
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &pending) && pending.ready && pending.s[SIDE_CHAL].boots == 1,
+          "verified image did not count its boot: %s", slurp("radio-arm"));
+    cases++;
+    puts("ok unresolved image defers the boot count until verification");
 }
 
 static void no_play_checkpoint(void)
@@ -914,13 +938,12 @@ static unsigned model_drops(void)
     return mask;
 }
 
-static const char *model_report(const char *fw, const char *why, const char *id)
+static void model_report(const char *fw, const char *why, const char *id)
 {
     char row[160];
-    snprintf(row, sizeof row, "radio_pick driver=diag reason=armed out=1 fw=%s fwwhy=%s boot=%s\n",
-             fw, why, id);
+    snprintf(row, sizeof row, "radio_pick driver=diag reason=armed out=1 fw=%s fwwhy=%s%s%s\n",
+             fw, why, id ? " boot=" : "", id ? id : "");
     put(pick_path, row);
-    return fw;
 }
 
 static const char *model_firmware(unsigned pos)
@@ -964,19 +987,109 @@ static void model_request(const struct arm_trial *saved, unsigned retired, const
                  "flash request disagrees with the next eligible side");
 }
 
+enum model_word { WORD_STOCK, WORD_EDIT, WORD_UNREADABLE, WORD_WRONG };
+enum model_worker { WORKER_READY, WORKER_SLOW, WORKER_STUCK };
+
+struct model_chip {
+    unsigned word[2], arrival[2];
+    unsigned seen;
+    uint32_t words[2];
+    int wrong, legacy;
+    enum model_worker worker;
+    unsigned reconnect;
+};
+
+/* The two public signatures are documented in PHASE1_KO.md. A worker that
+ * stays stuck has no answers. Reconnect reopens the unread selectors. */
+static struct model_chip model_chip_start(const char *fw)
+{
+    struct model_chip chip = {
+        .worker = choose(3), .reconnect = 1 + choose(3), .legacy = choose(5) == 0,
+    };
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned correct = fw && !strcmp(fw, i ? "tim" : "psi") ? WORD_EDIT : WORD_STOCK;
+        chip.word[i] = choose(3) ? correct : choose(4);
+        chip.arrival[i] = choose(3);  /* early, late, never */
+    }
+    return chip;
+}
+
+static void model_chip_step(struct model_chip *chip, unsigned step, const char **fw)
+{
+    if (!*fw || !strcmp(*fw, "unknown"))
+        return;
+    if (step == chip->reconnect) {
+        arm_session_end("session-stopped", 0, 1);
+        arm_transport(1);
+        chip->worker = WORKER_READY;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (chip->legacy || chip->worker == WORKER_STUCK || chip->arrival[i] == 2 ||
+            step < chip->arrival[i] + (chip->worker == WORKER_SLOW) ||
+            chip->word[i] == WORD_UNREADABLE)
+            continue;
+        static const uint32_t chip_words[2][4] = {
+            {0x80caf080u, 0xb8caf000u, 0, 1}, {0xd0582801u, 0x800ea909u, 0, 1},
+        };
+        chip->seen |= 1u << i;
+        chip->words[i] = chip_words[i][chip->word[i]];
+        unsigned correct = !strcmp(*fw, i ? "tim" : "psi") ? WORD_EDIT : WORD_STOCK;
+        chip->wrong |= chip->word[i] != correct;
+    }
+    enum fwr_image claim = !strcmp(*fw, "psi") ? PICK_PSI : !strcmp(*fw, "tim") ? PICK_TIM : PICK_STOCK;
+    enum fwr_image_status verdict = fwr_image_check(claim, chip->seen, chip->words);
+    model_expect(verdict == (chip->wrong ? IMAGE_MISMATCH : chip->seen == 3 ? IMAGE_VERIFIED : IMAGE_PENDING),
+                 "chip word verdict disagreed with the hardware model");
+    g_readback_pending = !chip->legacy && verdict != IMAGE_VERIFIED;
+    if (verdict == IMAGE_MISMATCH) {
+        arm_firmware_mismatch();
+        *fw = "unknown";
+    }
+}
+
+/* Stages 0 and 1 are before the startup deadline. Stage 2 is past it.
+ * Markers at stage 3 never arrive. Wi-Fi completion can precede a late row. */
+static int model_startup(const char *id, const char *request, const char *why, const char **fw)
+{
+    const char *blm = getenv("WAA_BLM_BOOT"), *wifi = getenv("WAA_WIFI_READY");
+    unsigned report_at = *fw ? choose(3) : 3;
+    unsigned blm_at = choose(4), wifi_at = choose(4);
+    int untagged = choose(2);
+    unlink(blm);
+    unlink(wifi);
+    unlink(pick_path);
+    for (unsigned stage = 0; stage < 2; stage++) {
+        if (stage == blm_at)
+            put(blm, "");
+        if (stage == wifi_at)
+            put(wifi, "");
+        if (stage == report_at)
+            model_report(*fw, why, untagged ? NULL : id);
+        if (stage == report_at || stage == wifi_at) {
+            if (report_at > stage)
+                *fw = NULL;
+            model_expect(arm_boot_available(id), "selector or stock Wi-Fi completion did not release startup");
+            return 1;
+        }
+        arm_boot(id);
+        model_expect(arm_boot_pending(), "BLM alone released startup");
+        model_expect(!strcmp(slurp(want_path), request), "startup rewrote the selector's unconsumed request");
+    }
+    return 0;
+}
+
 static void model_run(unsigned seed)
 {
     model_seed = seed;
     random_state = seed == UINT32_MAX ? 1u : seed + 1u;
     model_expect(!truncate("daemon.log", 0) || errno == ENOENT, "cannot clear the model journal");
-    const char *marker = getenv("WAA_BLM_BOOT");
     unsigned retired = 0, unavailable = 0, playing_boots[ARM_MAX] = {0};
     int permanent_old = 0;
     wipe();
     put(want_path, "fw=psi gen=0 seq=0\n");
     for (model_step = 0; model_step < 28; model_step++) {
         g_clock += 3600000;
-        g_dead = g_cut_at = 0;
+        g_dead = g_cut_at = g_readback_pending = 0;
         unsigned lifecycle = choose(16);
         if (model_step && lifecycle == 0) {
             wipe(); /* committed REMOVE, then a fresh INSTALL */
@@ -1005,28 +1118,50 @@ static void model_run(unsigned seed)
         if (strchr(request, '\n') && strchr(request, '\n')[1])
             strcpy(asked, "stock"); /* the strict selector refuses the stock transaction */
         unsigned result = choose(12);
-        unlink(marker);
-        unlink(pick_path);
-        if (choose(2)) {
-            arm_boot(id); /* daemon first */
-            model_expect(!strcmp(slurp(want_path), request), "startup rewrote the selector's unconsumed request");
-        }
         unsigned image = !strcmp(asked, "psi") ? PART_PSI : !strcmp(asked, "tim") ? PART_TIM : 0;
         if (result == 7)
             unavailable |= image;
         const char *fw = result < 6 ? (unavailable & image ? "stock" : asked) : result <= 7 ? "stock" :
                          result == 8 ? "unknown" : result == 9 ? "psi" : result == 10 ? "tim" : NULL;
-        if (fw)
-            model_report(fw, result == 6 ? "image-refused" : unavailable & image ? "failed-once" : "-", id);
-        put(marker, "");
+        const char *why = result == 6 ? "image-refused" : unavailable & image ? "failed-once" : "-";
+        int completed = model_startup(id, request, why, &fw);
         if (choose(4) == 0) {
             g_cut_at = g_renames + 1 + (int)choose(8);
             g_cut_after = (int)choose(2);
         }
-        arm_boot(id);
+        if (completed) {
+            arm_boot(id);
+        } else {
+            fw = NULL;
+            arm_boot_timeout(id);
+            model_expect(!arm_boot_pending(), "startup deadline left the trial waiting");
+        }
         model_saved();
         if (g_dead)
             continue;
+        if (arm_start_needs_save() && choose(5) == 0) {
+            unsigned withdraw = choose(4); /* before, during, after prepare, or after launch */
+            if (!withdraw) {
+                model_expect(!model_saved().pend, "withdrawal before prepare charged the challenger");
+                continue;
+            }
+            int result_pipe[2];
+            model_expect(!pipe(result_pipe), "cannot open launch checkpoint pipe");
+            int sent = arm_work_send(id, result_pipe[1], ARM_START);
+            close(result_pipe[1]);
+            model_expect(!sent && !arm_work_take(&result_pipe[0]), "cannot collect launch checkpoint");
+            if (g_dead)
+                continue;
+            if (withdraw < 3) {
+                model_expect(!arm_cancel_start() || g_dead, "cannot cancel withdrawn launch");
+                if (!g_dead)
+                    model_expect(!model_saved().pend, "withdrawal after prepare charged the challenger");
+                continue;
+            }
+            arm_start();
+            model_expect(model_saved().pend, "withdrawal after launch erased the real attempt");
+            continue;
+        }
         mark();
         const char *word = arm_start();
         unsigned ran = arm_count;
@@ -1048,9 +1183,12 @@ static void model_run(unsigned seed)
             arm_ap_row("radio_arm applied=a why=recovery");
         if (ap == 2)
             continue; /* stock-owner yield or recovery before ready */
+        struct model_chip chip = model_chip_start(fw);
+        g_readback_pending = fw && strcmp(fw, "unknown");
         arm_ready();
         if (g_dead)
             continue;
+        model_expect(!g_readback_pending || !model_saved().ready, "unresolved image counted as an eligible boot");
         if (choose(4) == 0) {
             arm_boot(id);
             arm_start();
@@ -1059,6 +1197,7 @@ static void model_run(unsigned seed)
         if (g_dead)
             continue;
         arm_transport(1);
+        model_chip_step(&chip, 0, &fw);
         struct arm_trial before = model_saved();
         unsigned session = choose(7);
         int counted_boot = 0;
@@ -1066,17 +1205,26 @@ static void model_run(unsigned seed)
             arm_playback_request();
             arm_checkpoint();
         } else if (session == 1) {
+            arm_stall(2500);
+            arm_checkpoint();
+            struct arm_trial after = model_saved();
+            if (after.c == before.c && after.s[SIDE_CHAL].smax > before.s[SIDE_CHAL].smax)
+                model_expect(chip.legacy || (!chip.wrong && chip.seen == 3), "unresolved image scored a stall");
             arm_stall(6000);
         } else if (session > 2) {
             unsigned minutes = 1 + choose(12), rate = choose(140);
             for (unsigned i = 0; i < minutes && !g_dead; i++) {
                 g_clock += 60000;
+                if (i)
+                    model_chip_step(&chip, i, &fw);
                 arm_gaps(1 + (int)g_boots, i + 1, 60000, rate, rate / 30);
                 arm_checkpoint();
                 struct arm_trial after = model_saved();
                 if (after.c == before.c && after.s[SIDE_CHAL].play > before.s[SIDE_CHAL].play) {
                     model_expect(ran < arm_count && ap > 2 && fw && !strcmp(fw, model_firmware(ran)),
                                  "credited time to a challenger that was not in force");
+                    model_expect(chip.legacy || (!chip.wrong && chip.seen == 3),
+                                 "unresolved image scored playing time");
                     if (!counted_boot && after.ask == SIDE_CHAL) {
                         model_expect(++playing_boots[ran] <= 10, "an eligible challenger exceeded ten playing boots");
                         counted_boot = 1;
@@ -1094,6 +1242,8 @@ static void model_run(unsigned seed)
         }
         if (!g_dead && choose(2))
             arm_session_end("session-stopped", 0, 1);
+        if (!g_dead)
+            arm_checkpoint();
         struct arm_trial saved = model_saved();
         unsigned post = model_drops();
         model_expect((retired & post) == retired, "a durable retirement disappeared");
@@ -1197,6 +1347,7 @@ int main(int argc, char **argv)
     put(getenv("WAA_BLM_BOOT"), "");
     relaunch_with_stock();
     mismatch_does_not_credit_stall();
+    pending_image_does_not_count_boot();
     no_play_checkpoint();
     median_overflow();
     recovery_before_ready();

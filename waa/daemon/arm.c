@@ -105,9 +105,12 @@ int arm_parse(const char *text, struct arm_trial *t)
     if (sscanf(text + at, " np=%u%n", &t->np, &n) == 1)
         at += n;
     n = 0;
+    if (sscanf(text + at, " fwwait=%u%n", &t->fw_wait, &n) == 1)
+        at += n;
+    n = 0;
     if (sscanf(text + at, " fwbad=%u%n", &t->fw_bad, &n) == 1)
         at += n;
-    if (t->fw_bad > 1)
+    if (t->fw_bad > 1 || t->fw_wait > 1)
         return -1;
     if (!strncmp(text + at, " dropped=", 9)) {
         at += 9;
@@ -148,6 +151,8 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
         n += (size_t)snprintf(out + n, cap - n, i ? ",%u" : " h=%u", t->hist[i]);
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " np=%u", t->np);
+    if (t->fw_wait && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " fwwait=1");
     if (t->fw_bad && n < cap)
         n += (size_t)snprintf(out + n, cap - n, " fwbad=1");
     if (t->dropped && n < cap) {
@@ -508,10 +513,8 @@ static int fw_report(const char *boot, unsigned *image)
     const char *tag = strstr(line, " boot=");
     if (tag && (strcspn(tag + 6, " \n") != 36 || strncmp(tag + 6, boot, 36)))
         return 0;
-    /* The v2 selector shipped an untagged report in /tmp, which is cleared
-       each ignition. Accept it after BLM, whose service depends on start_wifi. */
-    if (!tag && access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK))
-        return 0;
+    /* Stock init_cmu mounts a fresh /tmp tmpfs. The packaged selector's
+       untagged report therefore belongs to this Linux boot. */
     const char *p = strstr(line, " fw=");
     if (strncmp(line, "radio_pick ", 11))
         return 0;
@@ -533,7 +536,7 @@ int arm_boot_available(const char *boot)
     unsigned image;
     const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
     return (access(dir, F_OK) && errno == ENOENT) ||
-           fw_report(boot, &image) || !access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK);
+           fw_report(boot, &image) || !access(setting("WAA_WIFI_READY", "/var/run/start_wifi_ready"), F_OK);
 }
 
 int arm_boot_pending(void)
@@ -541,14 +544,15 @@ int arm_boot_pending(void)
     return g_wait;
 }
 
-static void read_fw(const char *boot)
+static void read_fw(const char *boot, int timed_out)
 {
     char line[200], path[PATH_MAX];
     const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
     g_asked = 0;
     g_asked_pos = ARM_LIST;
     g_no_radio_dir = access(dir, F_OK) && errno == ENOENT;
-    if (!fw_report(boot, &g_fw) && g_no_radio_dir)
+    g_fw = FW_UNKNOWN;
+    if (!timed_out && !fw_report(boot, &g_fw) && g_no_radio_dir)
         g_fw = 0;
     snprintf(path, sizeof path, "%s/want", dir);
     char image[8];
@@ -561,7 +565,7 @@ static void read_fw(const char *boot)
     }
 }
 
-void arm_boot(const char *boot)
+static void boot_trial(const char *boot, enum arm_action action)
 {
     memset(&g, 0, sizeof g);
     memset(g_why, 0, sizeof g_why);
@@ -571,10 +575,13 @@ void arm_boot(const char *boot)
     g_force = g_blocked = 0;
     g_running = -1;
     snprintf(g_want, sizeof g_want, "n/a");
-    g_wait = !arm_boot_available(boot);
+    g_wait = action == ARM_BOOT && !arm_boot_available(boot);
     if (g_wait)
         return;
-    read_fw(boot);
+    int timed_out = action == ARM_BOOT_TIMEOUT;
+    if (timed_out)
+        note("radio_arm_selector_timeout fw=unknown");
+    read_fw(boot, timed_out);
     retired_read();
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
@@ -600,11 +607,11 @@ void arm_boot(const char *boot)
             if (g.ready)
                 g.last = g.side;
             g.side = g_fw ? SIDE_NONE : SIDE_OLD;
-            g.ready = g.pend = 0;
+            g.ready = g.pend = g.fw_wait = 0;
             g_dirty = 1;
         } else if (g.side == SIDE_OLD && g_fw) {
             g.side = SIDE_NONE;
-            g.ready = 0;
+            g.ready = g.fw_wait = 0;
             g_dirty = 1;
         }
         g_ok = !g_retire_pending && (!g_dirty || !save());
@@ -651,7 +658,7 @@ void arm_boot(const char *boot)
     else
         g.side = SIDE_NONE;
     snprintf(g.boot, sizeof g.boot, "%s", boot);
-    g.pend = g.rd = g.ready = g.fw_bad = 0;
+    g.pend = g.rd = g.ready = g.fw_bad = g.fw_wait = 0;
     g.gp = 0;
     g.gr = 0;
     if (missing)
@@ -674,6 +681,18 @@ void arm_boot(const char *boot)
     trial_rows();
 }
 
+void arm_boot(const char *boot)
+{
+    boot_trial(boot, ARM_BOOT);
+}
+
+void arm_boot_timeout(const char *boot)
+{
+    boot_trial(boot, ARM_BOOT_TIMEOUT);
+}
+
+static void prepare_start(void);
+
 /* The coordinator gets the committed controller snapshot from the child
    before using the choice to launch the AP or admit a dial. */
 struct arm_work_result {
@@ -685,11 +704,14 @@ struct arm_work_result {
 
 int arm_work_send(const char *boot, int fd, enum arm_action action)
 {
-    if (action == ARM_BOOT)
-        arm_boot(boot);
+    if (action == ARM_BOOT || action == ARM_BOOT_READY || action == ARM_BOOT_TIMEOUT)
+        boot_trial(boot, action);
     else if (action == ARM_START)
-        arm_start();
-    else
+        prepare_start();
+    else if (action == ARM_CANCEL) {
+        if (arm_cancel_start())
+            return -1;
+    } else
         arm_ready();
     struct arm_work_result result = {
         .trial = g, .dropped = g_dropped, .blocked = g_blocked, .fw = g_fw, .force = g_force,
@@ -711,6 +733,8 @@ int arm_work_take(int *fd)
     if (n != sizeof result)
         return -1;
     g = result.trial;
+    if (g.fw_bad)
+        fwr_reject_firmware();
     g_dropped = result.dropped;
     g_blocked = result.blocked;
     g_fw = result.fw;
@@ -736,9 +760,8 @@ int arm_ready_needs_save(void)
     return g_ok && !g.rd && g.dec != (int)ARM_LIST;
 }
 
-const char *arm_start(void)
+static void prepare_start(void)
 {
-    const char *reason = !g_ok ? "no-record" : g.dec == (int)ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
     g_force = g_ok && chal_in_force() ? arm_list[current(&g)].parts & PART_AP : 0;
     if (arm_start_needs_save()) {
         /* on flash just before the launch: an unfinished boot is one whose challenger parts really started */
@@ -748,9 +771,22 @@ const char *arm_start(void)
             g_force = 0;
             g_ok = 0;
             want_write(NULL);
-            reason = "no-record";
         }
     }
+}
+
+int arm_cancel_start(void)
+{
+    if (!g.pend || g.rd)
+        return 0;
+    g.pend = 0;
+    return save();
+}
+
+const char *arm_start(void)
+{
+    prepare_start();
+    const char *reason = !g_ok ? "no-record" : g.dec == (int)ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
     g_streak = 0;
     g_restart = 0; /* a new start runs what is in force: a request the old one left is spent */
     running();
@@ -802,17 +838,26 @@ void arm_ap_row(const char *row)
     }
 }
 
+static void score_ready_boot(void)
+{
+    if (g_ok && g.fw_wait && g_running >= 0 && !fwr_firmware_unverified()) {
+        g.s[g_running].boots++;
+        g.ready = 1;
+        g.fw_wait = 0;
+        g_dirty = 1;
+    }
+}
+
 void arm_ready(void)
 {
     if (!arm_ready_needs_save())
         return;
-    if (g_running >= 0)
-        g.s[g_running].boots++;
     if (g_running == SIDE_CHAL)
         g.ub = 0;
     g.pend = 0;
     g.rd = 1;
-    g.ready = g_running >= 0;
+    g.fw_wait = g_running >= 0;
+    score_ready_boot();
     g_ok = !save();
     want_write(NULL);
 }
@@ -828,7 +873,7 @@ void arm_firmware_mismatch(void)
     g_fw = FW_UNKNOWN;
     g.fw_bad = 1;
     g.side = SIDE_NONE;
-    g.ready = g.pend = 0;
+    g.ready = g.pend = g.fw_wait = 0;
     g_dirty = 1;
     running();
     arm_checkpoint();
@@ -862,6 +907,7 @@ static void observe_playback(void)
 
 void arm_checkpoint(void)
 {
+    score_ready_boot();
     observe_playback();
     if (g_ok && g_dirty) {
         g_ok = !save();

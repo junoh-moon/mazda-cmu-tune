@@ -41,6 +41,7 @@ struct arm_trial {
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
     struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
     unsigned fw_bad;  /* this boot's read-back contradicted the selector */
+    unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned np;     /* playback requests with no play since the last successful session */
     unsigned hist[ARM_HIST];
@@ -59,11 +60,13 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
+void arm_boot_timeout(const char *boot);
 int arm_boot_available(const char *boot);
 int arm_boot_pending(void);
-enum arm_action { ARM_BOOT, ARM_START, ARM_READY };
+enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY };
 int arm_work_send(const char *boot, int fd, enum arm_action action);
 int arm_start_needs_save(void);
+int arm_cancel_start(void);
 int arm_ready_needs_save(void);
 int arm_work_take(int *fd);
 const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */

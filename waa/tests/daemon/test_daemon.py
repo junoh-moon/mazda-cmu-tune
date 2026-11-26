@@ -1860,19 +1860,37 @@ class Trial(unittest.TestCase):
             tcp.close()
 
     def test_address_snapshot_recovers_a_missed_notification(self):
+        self.use_clock(stepped=True)
         assigned = self.root / "snapshot-address"
+        delayed = self.root / "snapshot-pid"
+        loss = self.ap / ".address-loss"
         self.env["WAA_TEST_SNAPSHOT_ADDR"] = str(assigned)
+        self.env["WAA_TEST_DELAY_WAITPID"] = str(delayed)
+
+        def release_snapshot():
+            pid = int(delayed.read_text())
+            stat = Path(f"/proc/{pid}/stat")
+            wait_for(lambda: stat.read_text().rsplit(") ", 1)[1].startswith("Z "), timeout=2)
+            delayed.unlink()
+
         assigned.touch()
         self.start(ready=False)
+        self.addCleanup(self.resume_wall_clock)
         self.logged("reply=listen-ok")
-        # The snapshot's file is outside the simulated route socket's watch.
-        # The only observable event for this deletion is ENOBUFS.
-        assigned.unlink()
-        (self.ap / ".address-loss").touch()
-        self.logged("listen_address present=0", timeout=2)
-        assigned.touch()
-        (self.ap / ".address-loss").unlink()
+        release_snapshot()
+        loss.touch()
         wait_for(lambda: self.log().count("listen_address present=1") == 2, timeout=2)
+
+        # The next ENOBUFS arrives while waitpid still reports that helper
+        # running. present=0 acknowledges the loss before we release the child.
+        assigned.unlink()
+        loss.unlink()
+        wait_for(lambda: self.log().count("listen_address present=0") == 2, timeout=2)
+        # Restore the address outside the route watch: only a fresh snapshot can see it.
+        assigned.touch()
+        release_snapshot()
+        self.advance(5)  # The health tick reaps the helper and starts the pending snapshot.
+        wait_for(lambda: self.log().count("listen_address present=1") == 3, timeout=2)
 
     def test_boot_listen_address_then_ready_and_new_gen(self):
         self.shim.registered = False

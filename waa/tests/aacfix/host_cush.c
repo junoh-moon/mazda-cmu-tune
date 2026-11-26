@@ -9,15 +9,19 @@
  * numbers on every run.
  *   host_cush          the checks; prints "CUSH PASS"
  *   host_cush random [count [first_seed]]  random sequential faults and a Stop/Start
- *   host_cush stress [count [first_seed]]  allow faults to overlap
+ *   host_cush stress [count [first_seed]]  overlapping faults and steady recovery
+ *   host_cush legacy [count [first_seed]]  replay the previous round's overlap generator
+ *   host_cush shrink seed                reduce a failing legacy seed
  *   host_cush explore                    start latency and stall sweeps, no verdict */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 static long long g_now_ns = 1000LL * 1000000000LL; /* the simulated CLOCK_MONOTONIC (from 1000 s: act_ms 0 = unset) */
+static int sim_trylock(pthread_mutex_t *mutex);
 static long sim_syscall(long nr, long clock, struct timespec *t)
 {
     if (nr != SYS_clock_gettime || clock != CLOCK_MONOTONIC) abort();
@@ -26,11 +30,15 @@ static long sim_syscall(long nr, long clock, struct timespec *t)
     return 0;
 }
 #define syscall sim_syscall
+#define pthread_mutex_trylock sim_trylock
 #include "../../aacfix/aacfix.c"
+#undef pthread_mutex_trylock
 #undef syscall
 
 /* ---- the model of what lies below the rescue player's push ---- */
-enum { RING = 9600, SEG = 480, DMIX_BUF = 6144, DMIX_PERIOD = 1536, MAXU = 16384, SECS = 1024 };
+static const long long sim_start_ns = 1000LL * 1000000000LL;
+enum { RING = 9600, SEG = 480, DMIX_BUF = 6144, DMIX_PERIOD = 1536, MAXU = 16384, SECS = 1024,
+       DECODE_NS = 2000000 };
 typedef struct {
     int dmix;            /* 0 the gate's device (alsa_pace.c), 1 the car's dmix chain */
     long long start_ns;  /* the sink's start latency after its ring first held RING frames */
@@ -57,7 +65,7 @@ static struct {
     unsigned unit_plays[MAXU];
     int resume_sample;
     int data_seen;
-    long long zero_open;         /* zero frames since the last data frame (a silence when data follows) */
+    long long zero_open, zero_from_ns; /* zero frames since the last data frame, and their start */
     long long sil_n, sil_frames, sil_max;
     long long sil_at_ns;         /* the first silence's start */
     long long sil_ns[8], sil_len[8]; /* the first eight silences: when they began, frames */
@@ -67,6 +75,14 @@ static struct {
     long long not_before;        /* the sink starts no earlier (lose_ns: until the stop ends) */
     long long lost_hands;        /* units handed while the sink was stopped */
     long long data_after;        /* frames with sound played after it started again */
+    long long first_sound_ns, resume_sound_ns, pre_freeze_stock;
+    long long release_busy_until, tick_at_freeze;
+    long long feed_busy_until, decode_busy_until; /* time occupied by a stock refusal */
+    int decoding;
+    long long shadow_stock, shadow_fifo, shadow_retry; /* reserves at the start of a feeder blackout */
+    long long shadow_due;
+    int shadow_u, shadow_active;
+    long long forced_open, forced_frames;
 } D;
 
 /* Independent fault schedules. Zero-initialized for the original gate models. */
@@ -74,11 +90,24 @@ static struct {
     long long decode[MAXU]; /* nanoseconds after Start, independently of AAC ingress */
     int separate_decode;
     long long feed_from, feed_until, cut_at;
-    int refusals;
+    int refusals; /* old review controls: hold until this many calls have failed */
+    int timed;
+    long long boot_until, boot_refuse_until, refuse_from, refuse_until;
 } faults;
 static long long review_down, review_retained, fifo_floor;
 static unsigned char played_cush[MAXU], capped[MAXU], capped_cush[MAXU];
 static int retry_ids[HOLD], retry_n, retry_head, refused;
+
+static int sim_trylock(pthread_mutex_t *mutex)
+{
+    if (mutex == &g_feed_mx && g_now_ns < D.feed_busy_until) return EBUSY;
+    return pthread_mutex_trylock(mutex);
+}
+
+static int stock_unavailable(long long at)
+{
+    return at < faults.boot_refuse_until || (at >= faults.refuse_from && at < faults.refuse_until);
+}
 
 static void chain_add(long long frames, int u)
 {
@@ -96,8 +125,15 @@ static void chain_add(long long frames, int u)
 static void stock_push_unit(int u, long long frames)
 {
     if (D.not_before && g_now_ns < D.not_before) D.lost_hands++;
-    if (D.not_before && (g_now_ns < D.not_before || refused < faults.refusals)
-        && faults.refusals) {
+    if (stock_unavailable(g_now_ns - sim_start_ns) ||
+        (faults.refusals && D.not_before && (g_now_ns < D.not_before || refused < faults.refusals))) {
+        if (faults.timed) {
+            /* libaap_adplayer.so push_buffer 0x3e18: 200 ms on the first
+             * refusal, 40 ms thereafter. Only the caller is asleep. */
+            long long wake = g_now_ns + (refused ? 40 : 200) * 1000000LL;
+            if (D.decoding) D.decode_busy_until = wake + DECODE_NS;
+            if (!D.m.direct) D.feed_busy_until = wake;
+        }
         refused++;
         if (retry_n == HOLD) {
             capped[retry_ids[retry_head]] = 1;
@@ -132,24 +168,39 @@ static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, u
 /* the content of one device write of SEG frames: what the chain holds, zeros for the rest (an empty ring segment) */
 static void play_segment(long long at_ns, long long frame0)
 {
-    long long left = SEG, f = frame0;
+    long long left = SEG, f = frame0, forced = 0;
+    if (D.shadow_active) {
+        long long usable = D.shadow_stock < SEG ? D.shadow_stock : SEG;
+        D.shadow_stock -= usable;
+        forced = SEG - usable;
+    }
     while (left) {
         if (D.rh == D.rt) { /* underrun: zeros */
-            if (D.data_seen) D.zero_open += left;
+            if (D.data_seen) {
+                if (!D.zero_open) D.zero_from_ns = at_ns + (f - frame0) * 1000000000LL / 48000;
+                D.zero_open += left;
+                D.forced_open += forced < left ? forced : left;
+            }
             break;
         }
         unsigned i = D.rh & 0xffff;
         long long k = D.run_n[i] < left ? D.run_n[i] : left;
         D.run_n[i] -= k, left -= k, D.chain -= k, f += k;
         if (D.run_u[i] >= 0) {
-            if (D.not_before && at_ns >= D.not_before) D.data_after += k;
+            if (D.not_before && at_ns >= D.not_before) {
+                if (!D.data_after)
+                    D.resume_sound_ns = at_ns + (f - frame0 - k) * 1000000000LL / 48000;
+                D.data_after += k;
+            }
             if (D.zero_open && D.data_seen) {
                 if (!D.sil_n) D.sil_at_ns = at_ns;
                 if (D.sil_n < 8) D.sil_ns[D.sil_n] = at_ns - D.zero_open * 1000000000LL / 48000, D.sil_len[D.sil_n] = D.zero_open;
                 D.sil_n++, D.sil_frames += D.zero_open;
+                D.forced_frames += D.forced_open;
                 if (D.zero_open > D.sil_max) D.sil_max = D.zero_open;
             }
-            D.zero_open = 0, D.data_seen = 1;
+            if (!D.data_seen) D.first_sound_ns = at_ns + (f - frame0 - k) * 1000000000LL / 48000;
+            D.zero_open = D.forced_open = 0, D.data_seen = 1;
             if (!D.run_n[i] && D.run_u[i] < MAXU) {
                 int u = D.run_u[i];
                 D.unit_end_ns[u] = at_ns + f * 1000000000LL / 48000 - frame0 * 1000000000LL / 48000;
@@ -248,6 +299,7 @@ static long long delay_ms(int a, int b, int mean)
 
 /* ---- one run ---- */
 typedef struct {
+    long long sil_frames, forced_frames, resume_frames, frozen_shortage, first_sound_ms;
     long long sil_n, sil_ms10, sil_max_ms10;  /* silences at the device (ms x 10) */
     long long first_sil_ms;
     long long reserve_ms[2];                  /* at the starts of the two gaps (W40): last unit's play end - arrival */
@@ -287,6 +339,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     g_cu_thread = 1; /* the feeder "runs": this loop is it */
     __sync_lock_test_and_set(&g_dev_frames, 0);
     cu_flush(CU_COLLECT);
+    long long tick_due = -1;
     long long tick_ns = -1; /* the feeder's next tick (-1 asleep) */
     CU.waiting = 1;
     int next_u = 0, next_aac = 0;
@@ -297,6 +350,8 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     while (1) {
         if (m.lose_ns && !lost && g_now_ns >= t0 + m.lose_at) { /* the sink stops: no write, the counter frozen */
             lost = 1;
+            D.pre_freeze_stock = D.chain;
+            D.tick_at_freeze = tick_ns < 0 ? 0 : tick_ns - t0;
             D.not_before = t0 + m.lose_at + m.lose_ns;
             D.start_ns = D.full_ns = -1, next_write = -1, D.writes = 0;
         }
@@ -304,17 +359,70 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             D.full_ns = g_now_ns, D.start_ns = g_now_ns + m.start_ns;
         /* the next event: an arrival, a tick, a device write or period */
         long long ta = next_u < g_units ? t0 + (faults.separate_decode ? faults.decode[next_u] : g_arr_ns[next_u]) : 1LL << 62;
+        if (ta < D.decode_busy_until) ta = D.decode_busy_until;
         long long ti = next_aac < g_units ? t0 + g_arr_ns[next_aac] : 1LL << 62;
         long long tw = D.start_ns < 0 ? 1LL << 62 : m.dmix ? (next_write < 0 ? D.start_ns : D.dmix_next_ns) :
                        (next_write < 0 ? D.start_ns : next_write);
         long long tt = tick_ns < 0 ? 1LL << 62 : tick_ns;
+        if (tt < D.feed_busy_until) tt = D.feed_busy_until;
+        long long tl = faults.timed && m.lose_ns && !lost ? t0 + m.lose_at : 1LL << 62;
+        long long tr = faults.timed && lost && D.start_ns < 0 && D.chain >= RING && g_now_ns < D.not_before ?
+                       D.not_before : 1LL << 62;
+        long long at_release = t0 + faults.refuse_until;
+        long long ts = faults.timed && faults.refuse_until && g_now_ns < at_release ? at_release : 1LL << 62;
         long long tf = pending ? fz1 : 1LL << 62;
         long long t = ta < tw ? (ta < tt ? ta : tt) : (tw < tt ? tw : tt);
         if (ti < t) t = ti;
         if (tf < t) t = tf;
+        if (tl < t) t = tl;
+        if (tr < t) t = tr;
+        if (ts < t) t = ts;
         if (t > t0 + end_ns || (faults.cut_at && t >= t0 + faults.cut_at)) break;
         int frozen = m.freeze_ns && t >= fz0 && t < fz1;
         g_now_ns = frozen ? fz1 : t; /* software waits for the pause's end, in its order */
+        if (t == ts) D.release_busy_until = m.direct ? D.decode_busy_until : D.feed_busy_until;
+        if (t == tl || t == tr || t == ts) continue;
+        /* At the start of the forced feeder pause, stock owns D.chain and only
+         * the decoder can transfer the FIFO, at its next PCM callback. Give
+         * it instantaneous transfers up to the applicable stock limit, with
+         * no sleep cost or retry eviction. */
+        long long since_start = t - t0;
+        int shadow = faults.timed && since_start >= faults.feed_from && since_start < faults.feed_until;
+        if (shadow) {
+            if (!D.shadow_active) {
+                D.shadow_stock = D.chain;
+                D.shadow_fifo = m.direct ? 0 : (long long)CU.n * (UNIT_PCM / 4);
+                D.shadow_retry = (long long)retry_n * (UNIT_PCM / 4);
+                D.shadow_u = next_u;
+                /* A callback before the first due tick cannot distinguish
+                 * this schedule from an ordinary short-stock schedule. */
+                D.shadow_due = m.direct || tt == (1LL << 62) ? since_start :
+                               (tt + 999999) / 1000000 * 1000000 - t0;
+            }
+            while (D.shadow_u < g_units && faults.decode[D.shadow_u] <= since_start) {
+                D.shadow_fifo += UNIT_PCM / 4;
+                if (!stock_unavailable(faults.decode[D.shadow_u])) {
+                    /* Stock delivers its retries ahead of the new hand-off. */
+                    D.shadow_stock += D.shadow_retry;
+                    D.shadow_retry = 0;
+                    long long room = D.shadow_fifo;
+                    if (!m.direct) {
+                        unsigned limit = CU_D0;
+                        if (!D.writes) limit = CU_PRIME;
+                        else if (faults.decode[D.shadow_u] >= D.shadow_due) limit = CU_CAP;
+                        room = (long long)limit * (UNIT_PCM / 4) - D.shadow_stock;
+                        if (room < 0) room = 0;
+                        /* Only complete decoded PCM units can be handed off. */
+                        room = room / (UNIT_PCM / 4) * (UNIT_PCM / 4);
+                    }
+                    long long added = D.shadow_fifo < room ? D.shadow_fifo : room;
+                    D.shadow_stock += added;
+                    D.shadow_fifo -= added;
+                }
+                D.shadow_u++;
+            }
+        }
+        D.shadow_active = shadow;
         if (t == tf && !(t == ta || t == tw || t == tt)) { /* the sink after the pause: fills the dmix at once */
             pending = 0;
             dmix_fill_up(t);
@@ -330,6 +438,8 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             memset(unit, 0x11, sizeof unit);
             int32_t id = next_u + 1;
             memcpy(unit + UNIT_PCM - 4, &id, 4);
+            if (faults.timed) D.decode_busy_until = g_now_ns + DECODE_NS;
+            D.decoding = 1;
             if (m.direct) stock_push_unit(next_u, UNIT_PCM / 4);
             else {
                 if (CU.n == CU_CAP) {
@@ -340,6 +450,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                 if (!cu_put(unit, UNIT_PCM, mono_ms(), act_obj[ACTIVATED])) cu_push_direct(unit, UNIT_PCM);
                 else if (tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
             }
+            D.decoding = 0;
             next_u++;
             continue;
         }
@@ -367,7 +478,11 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             continue;
         }
         /* the feeder's tick (cu_main): cu_tick, then on while units wait, else asleep */
-        if (t - t0 >= faults.feed_from && t - t0 < faults.feed_until) {
+        if (since_start < faults.boot_until) {
+            tick_ns = t0 + faults.boot_until;
+            continue;
+        }
+        if (since_start >= faults.feed_from && since_start < faults.feed_until) {
             tick_ns = t0 + faults.feed_until;
             continue;
         }
@@ -375,12 +490,26 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             review_down = CU.down;
             review_retained = D.chain;
         }
+        if (faults.timed) {
+            /* cu_main sets its deadline to now when woken. On timed ticks
+             * it advances the prior deadline, clamped to now when late. */
+            if (CU.waiting) tick_due = g_now_ns;
+            else {
+                tick_due += CU_TICK_US * 1000LL;
+                if (tick_due < g_now_ns) tick_due = g_now_ns;
+            }
+            CU.due_ms = (tick_due + 999999) / 1000000;
+        }
         CU.waiting = 0;
         cu_tick(buf);
         long long sec = (g_now_ns - t0) / 1000000000LL;
         if (sec >= 10 && next_u < g_units && CU.n < fifo_floor) fifo_floor = CU.n;
         if (sec >= 0 && sec < SECS) D.mode_at[sec] = (signed char)CU.st.mode, D.kdrop_at[sec] = CU.st.kdrop;
-        tick_ns = CU.state == CU_IDLE || !CU.n ? -1 : g_now_ns + CU_TICK_US * 1000LL;
+        long long wake = faults.timed ? tick_due : g_now_ns + CU_TICK_US * 1000LL;
+        /* cu_main's next deadline is already set when stock sleeps. It can
+         * retry as soon as the call returns if that deadline has passed. */
+        if (wake < D.feed_busy_until) wake = D.feed_busy_until;
+        tick_ns = CU.state == CU_IDLE || !CU.n ? -1 : wake;
         CU.waiting = tick_ns < 0;
     }
     struct cu_stat st;
@@ -389,7 +518,71 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     cu_snapshot(&st, &drops);
     pthread_mutex_unlock(&g_mx);
     r.peak_chain = D.peak_chain;
-    r.sil_n = D.sil_n, r.sil_ms10 = D.sil_frames * 10 / 48, r.sil_max_ms10 = D.sil_max * 10 / 48;
+    r.sil_frames = D.sil_frames, r.forced_frames = D.forced_frames;
+    if (faults.timed && faults.cut_at && D.zero_open && D.zero_from_ns < t0 + faults.cut_at) {
+        /* A Stop ends an ongoing silence even if sound never came back.
+         * Count only the part that played by the Stop on the same clock. */
+        long long heard = (t0 + faults.cut_at - D.zero_from_ns) * 48000 / 1000000000LL;
+        if (heard > D.zero_open) heard = D.zero_open;
+        r.sil_frames += heard;
+        /* Forced zeros can be interleaved with other zeros. Only count
+         * those that had to have played before the Stop. */
+        long long forced = D.forced_open - (D.zero_open - heard);
+        if (forced > 0) r.forced_frames += forced;
+    }
+    if (faults.timed && lost) {
+        long long end = (faults.cut_at && faults.cut_at < end_ns ? faults.cut_at : end_ns) + t0;
+        long long first = D.resume_sound_ns && D.resume_sound_ns < end ? D.resume_sound_ns : end;
+        if (first > D.not_before) r.resume_frames = (first - D.not_before) * 48000 / 1000000000LL;
+
+        /* Stock refused throughout the freeze. A ring that was already full
+         * can play at the device-ready time plus the start latency. Otherwise
+         * the first possible fill is after acceptance and any in-flight call. */
+        if (faults.refuse_until && end > D.not_before) {
+            long long release = t0 + faults.refuse_until;
+            if (release < D.release_busy_until) release = D.release_busy_until;
+            long long audible = D.not_before + m.start_ns;
+            if (D.pre_freeze_stock < RING) {
+                long long earliest = release + m.start_ns;
+                if (earliest > end) earliest = end;
+                if (earliest > D.not_before)
+                    r.frozen_shortage = (earliest - D.not_before) * 48000 / 1000000000LL;
+            } else {
+                if (release > end) release = end;
+                if (audible > release) audible = release;
+                long long available = (release - audible) * 48000 / 1000000000LL;
+                if (available > D.pre_freeze_stock) available = D.pre_freeze_stock;
+                r.frozen_shortage = (release - D.not_before) * 48000 / 1000000000LL - available;
+            }
+        } else if (end > D.not_before) {
+            /* While the clock can still be between writes, ordinary pacing
+             * holds less than a startup ring. If both senders are absent
+             * once priming can begin, even instant priming has to wait. */
+            long long eligible = m.lose_at + CU_CLOCK_GRACE_MS * 1000000LL;
+            long long ready = D.not_before;
+            if (!m.direct && D.pre_freeze_stock < RING) {
+                long long refill = eligible;
+                if (D.tick_at_freeze > 0) {
+                    long long period = CU_TICK_US * 1000LL;
+                    refill = D.tick_at_freeze;
+                    if (refill < eligible) refill += (eligible - refill + period - 1) / period * period;
+                }
+                if (refill >= faults.feed_from && refill < faults.feed_until) refill = faults.feed_until;
+                for (int u = 0; u < g_units && faults.decode[u] < refill; u++) {
+                    if (faults.decode[u] >= eligible) {
+                        refill = faults.decode[u];
+                        break;
+                    }
+                }
+                if (t0 + refill > ready) ready = t0 + refill;
+            }
+            long long earliest = ready + m.start_ns;
+            if (earliest > end) earliest = end;
+            r.frozen_shortage = (earliest - D.not_before) * 48000 / 1000000000LL;
+        }
+    }
+    r.first_sound_ms = D.data_seen ? (D.first_sound_ns - t0) / 1000000 : -1;
+    r.sil_n = D.sil_n, r.sil_ms10 = r.sil_frames * 10 / 48, r.sil_max_ms10 = D.sil_max * 10 / 48;
     r.first_sil_ms = D.sil_n ? (D.sil_at_ns - t0) / 1000000 : -1;
     int gu[2] = {gap_unit0, gap_unit1};
     for (int k = 0; k < 2; k++)
@@ -519,6 +712,8 @@ static void separate_arrival_from_decode(void)
         CU.state = CU_RUN;
         CU.dev0 = 0;
         CU.dev_last = SEG;
+        CU.down = CU_D0 * (UNIT_PCM / 4);
+        __sync_lock_test_and_set(&g_dev_frames, SEG);
         unsigned ag = S.ag[0];
         g_p[find_locked(aac_player)].last = 0;
         for (int i = 0; i <= 11; i++) {
@@ -628,7 +823,11 @@ static void repeated_silence_routing(void)
         cu_account_locked(UNIT_PCM / 4, now);
         CU.tick_ms = now;
         next[0] = sound ? 1000 : 0;
+        /* The feeder owns this hand-off. Sample its actual repeat decision
+         * below, even if the decoder tries to assist while enqueuing. */
+        pthread_mutex_lock(&g_feed_mx);
         cu_put((uint8_t *)next, sizeof next, now, 1);
+        pthread_mutex_unlock(&g_feed_mx);
         unsigned len = cu_next_locked((uint8_t *)out, now, 0, &nz);
         char line[180];
         snprintf(line, sizeof line, "digital silence repeat: fade sample %d, repeats %u, routing evidence %d (want %d)",
@@ -648,6 +847,7 @@ static void trim_fades_from_played_tail(void)
     }
     cu_flush(CU_COLLECT);
     CU.state = CU_RUN;
+    CU.dev_last = CU.dev0 = 0; /* exercise the splice before installing a device clock */
     CU.rep_ms = mono_ms();
     int nz;
     cu_put((uint8_t *)played, sizeof played, mono_ms(), 1);
@@ -911,6 +1111,7 @@ static void wide_target_during_gap(void)
     long long now = mono_ms();
     cu_flush(CU_COLLECT);
     CU.state = CU_RUN;
+    CU.dev_last = CU.dev0 = 0; /* fill the FIFO before installing the device clock below */
     CU.tick_ms = now;
     for (int i = 0; i <= CU_TIGHT; i++) cu_put(unit, sizeof unit, now, 1);
     CU.dev0 = 0;
@@ -1055,39 +1256,81 @@ static unsigned draw(unsigned *state, unsigned bound)
     return (*state >> 8) % bound;
 }
 
-static int seeded_start(unsigned seed, unsigned *state, int restart, int stress)
+enum { SEQUENTIAL, LEGACY_OVERLAP, OVERLAP };
+
+typedef struct {
+    model_t m;
+    unsigned gap_at, hold_at, jitter_state;
+    int gap, hold, jitter, feed_from, feed_until, cut_at, refusals;
+    int boot, boot_refuse;
+} seed_plan;
+
+static seed_plan make_seed_plan(unsigned *state, int restart, int stress)
 {
-    int count = stress ? 390 : 560;
-    const op_t ops[] = {{'i', 21333}, {'u', count}};
-    const long long period = 21333000;
-    model_t m = {.dmix = (int)draw(state, 2), .start_ns = draw(state, 151) * 1000000LL};
-    unsigned gap_at = 80 + draw(state, stress ? 130 : 25);
-    unsigned hold_at = (stress ? 90 : 170) + draw(state, stress ? 130 : 35);
-    long long gap = (long long)draw(state, 420) * 1000000;
-    long long hold = (long long)draw(state, 300) * 1000000;
+    seed_plan p = {0};
+    p.m.dmix = draw(state, 2);
+    p.m.start_ns = draw(state, 151) * 1000000LL;
+    p.gap_at = 80 + draw(state, stress ? 130 : 25);
+    p.hold_at = (stress ? 90 : 170) + draw(state, stress ? 130 : 35);
+    p.gap = draw(state, 420);
+    p.hold = draw(state, 300);
     unsigned freeze = draw(state, 10);
-    if (freeze < 2 && !m.dmix) {
-        m.lose_at = (stress ? 3600 : 7300) * 1000000LL;
-        m.lose_ns = (freeze ? 1600 : 300) * 1000000LL;
-        faults.refusals = freeze ? (int)draw(state, 62) + 1 : 0;
+    if (freeze < 2 && !p.m.dmix) {
+        p.m.lose_at = (stress ? 3600 : 7300) * 1000000LL;
+        p.m.lose_ns = (freeze ? 1600 : 300) * 1000000LL;
+        p.refusals = freeze ? (int)draw(state, 62) + 1 : 0;
     }
-    faults.separate_decode = 1;
-    faults.feed_from = (restart ? 0 : (stress ? 2700 : 5000) + draw(state, 1100)) * 1000000LL;
-    faults.feed_until = faults.feed_from + draw(state, 550) * 1000000LL;
-    faults.cut_at = restart ? 0 : ((stress ? 5300 : 10300) + draw(state, stress ? 2700 : 1300)) * 1000000LL;
-    schedule(ops, N(ops), 1, -1, 0);
+    p.feed_from = restart ? 0 : (stress ? 2700 : 5000) + draw(state, 1100);
+    p.feed_until = p.feed_from + draw(state, 550);
+    p.cut_at = restart ? 0 : (stress ? 5300 : 10300) + draw(state, stress ? 2700 : 1300);
+    p.jitter_state = *state;
+    p.jitter = 1;
+    for (int u = 0; u < (stress ? 390 : 560); u++) draw(state, 40);
+    return p;
+}
+
+static void prepare_seed_plan(seed_plan p, const op_t *ops, int nops, int count, int timed)
+{
+    const long long period = 21333000;
+    unsigned state = p.jitter_state;
+    faults.timed = timed;
+    faults.boot_until = p.boot * 1000000LL;
+    faults.boot_refuse_until = p.boot_refuse * 1000000LL;
+    if (timed && p.refusals) {
+        faults.refuse_from = p.m.lose_at;
+        long long refusal_ms = 200 + (p.refusals - 1) * 40;
+        long long stall = refusal_ms * 1000000LL;
+        faults.refuse_until = p.m.lose_at + (stall > p.m.lose_ns ? stall : p.m.lose_ns);
+    } else faults.refusals = p.refusals;
+    faults.feed_from = p.feed_from * 1000000LL;
+    faults.feed_until = p.feed_until * 1000000LL;
+    faults.cut_at = p.cut_at * 1000000LL;
+    schedule(ops, nops, 1, -1, 0);
     for (int u = 0; u < count; u++) {
-        long long at = u * period + draw(state, 40) * 1000000LL;
-        if ((unsigned)u >= gap_at && at < gap_at * period + gap) at = gap_at * period + gap;
+        long long at = timed ? (long long)u * (UNIT_PCM / 4) * 1000000000LL / 48000 : u * period;
+        if (u < 560) at += p.jitter * draw(&state, 40) * 1000000LL;
+        if ((unsigned)u >= p.gap_at && at < p.gap_at * period + p.gap * 1000000LL)
+            at = p.gap_at * period + p.gap * 1000000LL;
         if (u && at < g_arr_ns[u - 1]) at = g_arr_ns[u - 1];
         g_arr_ns[u] = at;
         long long dec = at;
-        if ((unsigned)u >= hold_at && dec < hold_at * period + hold) dec = hold_at * period + hold;
-        if (u && dec < faults.decode[u - 1] + 2000000) dec = faults.decode[u - 1] + 2000000;
+        if ((unsigned)u >= p.hold_at && dec < p.hold_at * period + p.hold * 1000000LL)
+            dec = p.hold_at * period + p.hold * 1000000LL;
+        if (dec < faults.boot_until) dec = faults.boot_until;
+        if (u && dec < faults.decode[u - 1] + DECODE_NS) dec = faults.decode[u - 1] + DECODE_NS;
         faults.decode[u] = dec;
     }
-    faults.separate_decode = 2; /* keep the arrival schedule just generated */
+    faults.separate_decode = 2; /* keep the generated AAC arrivals */
+}
+
+static int run_seed_plan(seed_plan p, unsigned seed, int restart, int stress, int verbose)
+{
+    const int count = stress ? 390 : 560;
+    const op_t ops[] = {{'i', 21333}, {'u', count}};
+    model_t m = p.m;
+    prepare_seed_plan(p, ops, N(ops), count, stress == OVERLAP);
     result_t c = run(m, ops, N(ops), 1, -1, -1, -1, 0);
+    int cushion_refusals = refused;
     memcpy(capped_cush, capped, (size_t)count);
     int last_c = -1;
     for (int u = 0; u < count; u++) {
@@ -1106,32 +1349,219 @@ static int seeded_start(unsigned seed, unsigned *state, int restart, int stress)
         }
         if (played_cush[u]) repeats += played_cush[u] - 1;
     }
-    int ok = missing == 0 && c.sil_ms10 <= d.sil_ms10 + 214 && repeats <= 1
+    long long pause_extra = c.forced_frames - d.forced_frames;
+    long long restart_extra = c.frozen_shortage - d.frozen_shortage;
+    long long forced = (pause_extra > 0 ? pause_extra : 0) + (restart_extra > 0 ? restart_extra : 0);
+    int ok = missing == 0 && c.sil_frames + c.resume_frames <= d.sil_frames + d.resume_frames + forced + UNIT_PCM / 4 &&
+             repeats <= 1
              && c.cu_max <= CU_CAP && c.peak_chain <= (HOLD + CU_CAP + CU_PRIME) * 1024
              && (!restart || c.dly_ms < 1250);
-    if (!ok)
+    if (verbose > 1 || (verbose && !ok))
         printf("SEED %u Start %d %s: missing %d cap %d repeats %d silence %.1f/%.1f ms FIFO %lld delay %lld ms "
-               "stock peak %lld units; clock freeze %lld ms refused %d; last ID %d/%d; feeder %lld..%lld ms, decoder %lld ms at %u, "
-               "gap %lld ms at %u\n",
+               "stock peak %lld units; clock freeze %lld ms, refusals %d/%d; last ID %d/%d; "
+               "feeder %lld..%lld ms, decoder %lld ms at %u, "
+               "gap %d ms at %u; forced %.1f/%.1f ms; first sound %lld/%lld ms, boot %d/%d ms; "
+               "waiting for restart %.1f/%.1f ms (forced %.1f/%.1f)\n",
                seed, restart + 1, m.dmix ? "dmix" : "gate", missing, cap, repeats,
                c.sil_ms10 / 10., d.sil_ms10 / 10., c.cu_max, c.dly_ms, c.peak_chain / 1024, m.lose_ns / 1000000,
-               faults.refusals, last_c, last_d, faults.feed_from / 1000000, faults.feed_until / 1000000,
-               hold / 1000000, hold_at, gap / 1000000, gap_at);
+               cushion_refusals, refused, last_c, last_d, faults.feed_from / 1000000, faults.feed_until / 1000000,
+               (long long)p.hold, p.hold_at, p.gap, p.gap_at, c.forced_frames / 48., d.forced_frames / 48.,
+               c.first_sound_ms, d.first_sound_ms, p.boot, p.boot_refuse, c.resume_frames / 48., d.resume_frames / 48.,
+               c.frozen_shortage / 48., d.frozen_shortage / 48.);
     memset(&faults, 0, sizeof faults);
     return !ok;
 }
 
-static int seeded_schedules(unsigned first, unsigned count, int stress)
+static int shrink_seed(unsigned seed)
+{
+    unsigned state = seed;
+    seed_plan p = make_seed_plan(&state, 0, 1);
+    if (!run_seed_plan(p, seed, 0, 1, 1)) return 1;
+    /* Preserve the clock/refusal regime while deleting unrelated faults, then
+     * shorten the remaining faults one millisecond at a time. */
+    int changed;
+    do {
+        changed = 0;
+        seed_plan q = p;
+#define REDUCE(field, value) do { \
+    q = p; q.field = (value); \
+    if (q.field != p.field && run_seed_plan(q, seed, 0, 1, 0)) p = q, changed = 1; \
+} while (0)
+        REDUCE(gap, 0);
+        REDUCE(hold, 0);
+        REDUCE(feed_until, p.feed_from);
+        REDUCE(jitter, 0);
+        REDUCE(m.start_ns, 0);
+        if (p.gap) REDUCE(gap, p.gap - 1);
+        if (p.hold) REDUCE(hold, p.hold - 1);
+        if (p.feed_until > p.feed_from) REDUCE(feed_until, p.feed_until - 1);
+#undef REDUCE
+    } while (changed);
+    printf("Reduced seed %u (%s, start latency %lld ms, jitter %s, Stop %d ms):\n",
+           seed, p.m.dmix ? "dmix" : "gate", p.m.start_ns / 1000000, p.jitter ? "on" : "off", p.cut_at);
+    run_seed_plan(p, seed, 0, 1, 2);
+    return 0;
+}
+
+/* After a joint stall the decoder can get its first callback before the
+ * second missed tick. If the hardware has used the last accepted unit, this
+ * callback is the first chance to put sound back in the stock chain. */
+static void decoder_at_dry_tick(void)
+{
+    static uint8_t pcm[0x80], unit[UNIT_PCM], buf[UNIT_PCM];
+    g_now_ns = 1000LL * 1000000000LL;
+    g_cu_thread = 1;
+    M.pcm[0] = pcm;
+    pcm[ACTIVATED] = 1;
+    n_push = test_push;
+    memset(&D, 0, sizeof D);
+    retry_n = retry_head = refused = 0;
+    cu_flush(CU_COLLECT);
+    int32_t id = 1;
+    memcpy(unit + UNIT_PCM - 4, &id, sizeof id);
+    CU.waiting = 0;
+    cu_put(unit, sizeof unit, mono_ms(), 1);
+    CU.dev0 = 0;
+    CU.dev_last = 1024;
+    CU.down = 1024;
+    CU.dev_ms = CU.tick_ms = mono_ms();
+    CU.state = CU_RUN;
+    g_now_ns += (CU_TICK_US + 1) * 1000LL;
+    __sync_lock_test_and_set(&g_dev_frames, 2048);
+    id++;
+    memcpy(unit + UNIT_PCM - 4, &id, sizeof id);
+    cu_put(unit, sizeof unit, mono_ms(), 1);
+    char line[128];
+    snprintf(line, sizeof line, "decoder at first dry tick: %lld stock frames before the next feeder tick", D.chain);
+    check(D.chain >= 1024, line);
+    cu_tick(buf);
+    CU.state = CU_EMPTY;
+    CU.waiting = 1;
+    CU.down = 0;
+    long long before = D.chain;
+    id++;
+    memcpy(unit + UNIT_PCM - 4, &id, sizeof id);
+    cu_put(unit, sizeof unit, mono_ms(), 1);
+    snprintf(line, sizeof line, "decoder wakes an empty FIFO during a feeder pause: %lld stock frames",
+             D.chain - before);
+    check(D.chain == before + UNIT_PCM / 4, line);
+    cu_flush(CU_IDLE);
+}
+
+/* Every synthetic fault ends by unit 560. Leave at most CU_CLEAN_MS for
+ * WIDE, one initial above-target window, then one window per possible trim.
+ * The stock queue can take up to one retry list, one full FIFO and priming
+ * to drain before ordinary pacing resumes. The check samples live output. */
+static int overlap_settles(seed_plan p, unsigned seed)
+{
+    enum { PERIOD_US = 21333, LAST_FAULT_UNIT = 560,
+           RECOVERY_MS = CU_CLEAN_MS + (CU_CAP - CU_TIGHT + 1) * CU_SHRINK_MS +
+                         ((HOLD + CU_CAP + CU_PRIME) * 1024 + 47) / 48,
+           CHECK_UNIT = LAST_FAULT_UNIT + (RECOVERY_MS * 1000LL + PERIOD_US - 1) / PERIOD_US,
+           COUNT = CHECK_UNIT + 160 };
+    const op_t ops[] = {{'i', PERIOD_US}, {'u', COUNT}};
+    p.cut_at = 0;
+    prepare_seed_plan(p, ops, N(ops), COUNT, 1);
+    result_t c = run(p.m, ops, N(ops), 1, -1, -1, -1, 0);
+    long long delay = delay_ms(CHECK_UNIT, CHECK_UNIT + 80, 0);
+    /* The unit can arrive after a feeder tick and its final frame after
+     * a segment boundary. dmix can already have its whole hardware buffer. */
+    long long limit = ((CU_TIGHT + CU_D0 + 1) * (UNIT_PCM / 4) + SEG +
+                       (p.m.dmix ? DMIX_BUF : 0)) / 48;
+    int sample_sec = (CHECK_UNIT + 40) * PERIOD_US / 1000000;
+    int mode = D.mode_at[sample_sec];
+    unsigned missing = 0;
+    for (int u = 0; u < COUNT; u++)
+        missing += !D.unit_plays[u] && !capped[u];
+    /* A balanced stream can shed standing delay only by skipping the excess.
+     * The short comparison ends before WIDE can trim. Here every uncapped
+     * deletion must be one of those scheduled recovery trims. */
+    int ok = delay >= 0 && delay <= limit && c.cu_max <= CU_CAP && c.cu_rep <= 1 &&
+             missing == c.kdrop && c.peak_chain <= (HOLD + CU_CAP + CU_PRIME) * (UNIT_PCM / 4);
+    if (!ok)
+        printf("SEED %u settle: delay %lld/%lld ms %d ms after last fault; mode %d, FIFO %lld, stock %lld; "
+               "uncapped missing %u, WIDE trims %u, repeats %u\n",
+               seed, delay, limit, RECOVERY_MS, mode, c.cu_max, c.peak_chain / (UNIT_PCM / 4),
+               missing, c.kdrop, c.cu_rep);
+    memset(&faults, 0, sizeof faults);
+    return !ok;
+}
+
+static void late_assist_at_frozen_clock(void)
+{
+    static uint8_t unit[UNIT_PCM], out[UNIT_PCM];
+    cu_flush(CU_COLLECT);
+    CU.tick_ms = mono_ms();
+    cu_put(unit, sizeof unit, mono_ms(), 1);
+    CU.state = CU_RUN;
+    CU.dev0 = 0;
+    CU.dev_last = 1024;
+    CU.dev_ms = mono_ms() - CU_CLOCK_GRACE_MS;
+    CU.down = CU_PRIME * (UNIT_PCM / 4);
+    int nz;
+    unsigned handed = cu_next_locked(out, mono_ms(), 1, &nz);
+    char line[128];
+    snprintf(line, sizeof line, "late assistant with frozen clock and full stock prime: %u more frames", handed / 4);
+    check(!handed && CU.n == 1, line);
+    cu_flush(CU_IDLE);
+}
+
+static void overlap_regressions(void)
+{
+    decoder_at_dry_tick();
+    late_assist_at_frozen_clock();
+    const seed_plan gap = {.gap_at = 158, .gap = 149, .feed_from = 3393, .feed_until = 3519, .cut_at = 7765};
+    const seed_plan hold = {.m = {.dmix = 1, .start_ns = 149000000}, .hold_at = 175, .hold = 139,
+                            .feed_from = 3729, .feed_until = 3872, .cut_at = 6991};
+    unsigned state = 311;
+    const seed_plan before_gap = make_seed_plan(&state, 0, OVERLAP);
+    const seed_plan refusal = {.m = {.lose_at = 3600000000LL, .lose_ns = 1600000000LL},
+                               .refusals = 61, .feed_from = 3337, .feed_until = 3520, .cut_at = 6518};
+    const seed_plan boot = {.m = {.dmix = 1, .start_ns = 80000000}, .boot = 2400, .boot_refuse = 2900};
+    check(!run_seed_plan(gap, 17, 0, OVERLAP, 2), "arrival gap overlaps feeder starvation");
+    check(!run_seed_plan(hold, 231, 0, OVERLAP, 2), "decoder hold overlaps feeder starvation");
+    check(!run_seed_plan(before_gap, 311, 0, OVERLAP, 2), "last decoder callback before an overlapping gap");
+    check(!run_seed_plan(refusal, 2892, 0, OVERLAP, 2), "feeder pause precedes clock loss and timed stock refusals");
+    state = 1937;
+    const seed_plan deadline = make_seed_plan(&state, 0, OVERLAP);
+    check(!run_seed_plan(deadline, 1937, 0, OVERLAP, 2), "decoder sees the missed feeder deadline before the last callback");
+    state = 2355;
+    const seed_plan refill = make_seed_plan(&state, 0, OVERLAP);
+    check(!run_seed_plan(refill, 2355, 0, OVERLAP, 2), "decoder tops up stock before the last callback goes quiet");
+    state = 3696;
+    seed_plan priming = make_seed_plan(&state, 0, OVERLAP);
+    priming.boot = 2939, priming.boot_refuse = 3390;
+    check(!run_seed_plan(priming, 3696, 0, OVERLAP, 2), "late decoder finishes the bounded stock prime");
+    state = 2061;
+    const seed_plan ring = make_seed_plan(&state, 0, OVERLAP);
+    check(!run_seed_plan(ring, 2061, 0, OVERLAP, 2), "stock ring cannot re-prime while both senders are absent");
+    state = 256;
+    seed_plan refilled = make_seed_plan(&state, 0, OVERLAP);
+    refilled.boot = 1767, refilled.boot_refuse = 2323;
+    check(!run_seed_plan(refilled, 256, 0, OVERLAP, 2), "stock fallback paces again after delivering the retry list");
+    check(!run_seed_plan(boot, 0, 1, OVERLAP, 2), "boot overlaps decoder/feeder starvation and stock refusals");
+    check(!overlap_settles(boot, 0), "boot backlog returns to TIGHT within the recovery deadline");
+}
+
+static int seeded_schedules(unsigned first, unsigned count, int stress, int settle)
 {
     unsigned bad = 0;
     for (unsigned i = 0; i < count; i++) {
         unsigned seed = first + i, state = seed;
-        int first_bad = seeded_start(seed, &state, 0, stress);
-        int second_bad = seeded_start(seed, &state, 1, stress);
-        bad += first_bad || second_bad;
+        seed_plan first_plan = make_seed_plan(&state, 0, stress);
+        seed_plan second_plan = make_seed_plan(&state, 1, stress);
+        if (stress == OVERLAP && seed % 8 == 0) {
+            first_plan.boot = 1600 + (int)draw(&state, 1401);
+            first_plan.boot_refuse = first_plan.boot + 250 + (int)draw(&state, 651);
+        }
+        int first_bad = run_seed_plan(first_plan, seed, 0, stress, 1);
+        int second_bad = run_seed_plan(second_plan, seed, 1, stress, 1);
+        int settle_bad = settle && overlap_settles(first_plan, seed);
+        bad += first_bad || second_bad || settle_bad;
     }
-    printf("%s %s schedules: %u seeds (%u..%u), %u failing\n",
-           bad ? "FAIL" : "ok", stress ? "overlapping" : "sequential", count, first, first + count - 1, bad);
+    printf("%s %s schedules: %u seeds (%u..%u), %u failing%s\n",
+           bad ? "FAIL" : "ok", stress ? "overlapping" : "sequential", count, first, first + count - 1, bad,
+           settle ? " (including steady recovery)" : "");
     return bad != 0;
 }
 
@@ -1161,9 +1591,18 @@ static void seeded_settling(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && (!strcmp(argv[1], "random") || !strcmp(argv[1], "stress")))
+    if (argc > 2 && !strcmp(argv[1], "shrink"))
+        return shrink_seed(strtoul(argv[2], 0, 0));
+    if (argc > 1 && !strcmp(argv[1], "overlap-review")) {
+        overlap_regressions();
+        return fails != 0;
+    }
+    if (argc > 1 && (!strcmp(argv[1], "random") || !strcmp(argv[1], "stress") || !strcmp(argv[1], "legacy")))
         return seeded_schedules(argc > 3 ? strtoul(argv[3], 0, 0) : 1,
-                                argc > 2 ? strtoul(argv[2], 0, 0) : 256, !strcmp(argv[1], "stress"));
+                                argc > 2 ? strtoul(argv[2], 0, 0) : 256,
+                                !strcmp(argv[1], "stress") ? OVERLAP :
+                                !strcmp(argv[1], "legacy") ? LEGACY_OVERLAP : SEQUENTIAL,
+                                !strcmp(argv[1], "stress"));
     if (argc > 1 && !strcmp(argv[1], "review")) {
         review_cases();
         return fails != 0;
@@ -1204,9 +1643,10 @@ int main(int argc, char **argv)
     }
     /* a pause of the whole process (qemu-user stops every thread; on the car a starved aap_service), 10 s into a
      * steady stream: on the car's dmix the shortest pause that is heard is about the same with the cushion as with the
-     * direct push (its buffer runs dry either way); on the gate's device, which catches up after a pause, the direct
-     * push is never heard (its chain holds the whole reserve) and the cushion from about 100 ms: why the cushion cases
-     * stop the device's clock during such pauses (alsa_pace.c WAA_PAUSE_MS) */
+     * direct push (its buffer runs dry either way). The synthetic gate device
+     * replays the suspended writes after the workers resume. Decoder refill
+     * now supplies those writes, like direct push. The real-time gate freezes
+     * that simulated clock during a process pause (alsa_pace.c WAA_PAUSE_MS). */
     for (int k = 0; k < 2; k++) {
         long long sc = -1, sd = -1;
         for (long long S = 0; S <= 400 && (sc < 0 || sd < 0); S += 5) {
@@ -1217,7 +1657,7 @@ int main(int argc, char **argv)
         }
         snprintf(line, sizeof line, "a pause of the whole process, %s: heard from %lld ms with the cushion, from %lld ms "
                  "with the direct push (-1: not up to 400 ms)", dev[k], sc, sd);
-        check(k ? sc >= 80 && sd >= 80 && llabs(sc - sd) <= 20 : sc >= 80 && sd < 0, line);
+        check(k ? sc >= 80 && sd >= 80 && llabs(sc - sd) <= 20 : sc < 0 && sd < 0, line);
     }
     /* W40 (a start in real time: the activation, the first unit, 200 ms, then units in real time; gaps of 300 and
      * 700 ms with the backlog after each). This variant supplies one PCM unit before the initial 200 ms pause.
@@ -1331,7 +1771,9 @@ int main(int argc, char **argv)
     separate_arrival_from_decode();
     stop_during_fallback();
     review_cases();
-    fails += seeded_schedules(1, 256, 0);
+    overlap_regressions();
+    fails += seeded_schedules(1, 256, SEQUENTIAL, 0);
+    fails += seeded_schedules(1, 256, OVERLAP, 1);
     seeded_settling();
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");
     return fails != 0;

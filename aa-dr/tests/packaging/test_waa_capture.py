@@ -50,7 +50,7 @@ class WirelessEvidence(unittest.TestCase):
             'payload.sha256': 'a' * 32 + '  waa-daemon\n',
         }
         trial = b'gen=3 boot=00000000-0000-4000-8000-000000000001 c=n1 dec=-\n'
-        request = b'fw=psi gen=3 seq=1\n'
+        request = b'fw=stock gen=3 seq=1\ngen=3 arm=n1 why=image\n'
         (private / 'radio-arm').write_bytes(trial)
         radio = private.parent / 'cmu-tune/radio'
         radio.mkdir(parents=True, exist_ok=True)
@@ -95,6 +95,32 @@ class WirelessEvidence(unittest.TestCase):
             for name, text in state_rows.items():
                 self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read().decode(), text, name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
+
+    def test_trip_receipts_in_verified_archive(self):
+        # Same entry points as the two-leg C controller fixture. SAVE LOGS
+        # stages the exact checkpoint the stopped daemon left behind.
+        fixture = Path(__file__).resolve().parents[3] / 'waa/build/arm_fixture'
+        subprocess.run(['make', '-s', '-C', str(fixture.parents[1]), 'build/arm_fixture'], check=True)
+        for scenario, old, verdict in [('plain', 600000, 'pass next=n1'), ('stop', 630000, 'loss next=n2'),
+                                       ('mid', 300000, 'insufficient next=-')]:
+            with self.subTest(scenario=scenario):
+                f = self.fixture(test_debug_export.DebugExportTests)
+                state = f.base.parent / 'waa'
+                state.mkdir(mode=0o700)
+                radio = f.base.parent / 'cmu-tune/radio'
+                radio.mkdir(parents=True, exist_ok=True)
+                ready = f.root / 'ready'
+                ready.touch()
+                env = dict(os.environ, WAA_STATE=str(state), WAA_RADIO_DIR=str(radio),
+                           WAA_RADIO_PICK=str(f.root / 'pick'), WAA_WIFI_READY=str(ready))
+                subprocess.run([fixture, '--upload', scenario], env=env, check=True)
+                with f.archive(f.run_export()) as tar:
+                    record = tar.extractfile(f.member(tar, 'wireless/radio-arm')).read()
+                    self.assertEqual(record, (state / 'radio-arm').read_bytes())
+                    rows = [line for line in record.decode().splitlines() if line.startswith('radio_verdict ')]
+                    self.assertEqual(rows, [f'radio_verdict arm=n1 result={verdict} old=1/{old}/{49 if scenario == "mid" else 99}/0/0 '
+                                            'chal=1/600000/120/0/0 ident=chip claim=0/0/0/0/0,0/0/0/0/0 final=0'])
+                    print(scenario, rows[0])
 
     def test_radio_request_with_foreign_text_does_not_reach_usb(self):
         f = self.fixture(test_debug_export.DebugExportTests)

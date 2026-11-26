@@ -108,9 +108,16 @@ fi
 if [ "${MX5DR_REPAIR:-}" = 1 ]; then
     rm -f "$BASE/pending" "$BASE/installed.txt" || fail 'Cannot commit repair'
 else
-    rm -f "$BASE/pending" "$BASE/installed.txt" "$persist/waa/radio-arm" \
+    # Keep INSTALL fenced until the trial cleanup is durable.
+    [ -e "$BASE/pending" ] || printf '%s\n' 'remove: wireless trial cleanup' > "$BASE/pending"
+    sync
+    rm -f "$BASE/installed.txt" || fail 'Cannot commit REMOVE. Retry menu 4.'
+    sync
+    rm -f "$persist/waa/radio-arm" \
         "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" "$persist/cmu-tune/radio/want" ||
         fail 'Cannot clear the wireless trial during REMOVE. Retry menu 4.'
+    sync
+    rm -f "$BASE/pending"
 fi
 sync
 # The owner's TURN OFF (guard/waa-owner-off) goes with REMOVE, after

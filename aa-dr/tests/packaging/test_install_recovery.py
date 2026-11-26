@@ -160,7 +160,7 @@ class InstallRecoveryTests(unittest.TestCase):
                     self.assertEqual(self.script('install.sh', '--mode=BETA', shell=shell).returncode, 0, context)
             self.assertGreater(stages, 15, shell)
 
-    def test_remove_clears_radio_trial_before_installed_marker(self):
+    def test_remove_clears_radio_trial_at_installed_marker(self):
         self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
         persist = self.root / 'data_persist'
         record = persist / 'waa/radio-arm'
@@ -175,7 +175,7 @@ class InstallRecoveryTests(unittest.TestCase):
             path.write_text('trial evidence\n')
         # Lose power on entry to the first durability boundary after unlinking installed.txt.
         lines = self.uninstall_text.splitlines()
-        marker = next(i for i, line in enumerate(lines) if line == 'rm -f "$BASE/pending" "$BASE/installed.txt"')
+        marker = next(i for i, line in enumerate(lines) if line.startswith('    rm -f "$BASE/pending" "$BASE/installed.txt" "$persist/waa/radio-arm"'))
         cut = next(i for i in range(marker + 1, len(lines)) if lines[i] == 'sync')
         self.assertTrue(self.killed_copy('uninstall.sh', self.uninstall_text, cut + 1))
         removed = self.script('uninstall.sh')
@@ -183,6 +183,26 @@ class InstallRecoveryTests(unittest.TestCase):
         self.assertFalse((self.base / 'installed.txt').exists())
         for path in (record, retired, staged, want):
             self.assertFalse(path.exists(), f'{path.name} survived the removal commit')
+
+    def test_aborted_remove_keeps_the_installed_radio_trial(self):
+        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+        persist = self.root / 'data_persist'
+        files = (persist / 'waa/radio-arm', persist / 'waa/radio-arm-retired',
+                 persist / 'cmu-tune/radio/want')
+        for path in files:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text('trial evidence\n')
+        guard = '[ "$(hash "$ROOT/usr/bin/autostart")" = "$autostart_before" ]'
+        self.assertIn(guard, self.uninstall_text)
+        script = self.uninstall_text.replace(guard, 'false', 1)
+        (self.bundle / 'uninstall.sh').write_text(script)
+        result = self.script('uninstall.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Concurrent autostart edit', result.stderr + result.stdout)
+        self.assertTrue((self.base / 'installed.txt').exists())
+        for path in files:
+            self.assertTrue(path.exists(), f'aborted REMOVE erased {path.name}')
+            self.assertEqual(path.read_text(), 'trial evidence\n')
 
     def leave_lock(self, pid=True):
         self.lock.mkdir()

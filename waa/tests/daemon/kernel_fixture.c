@@ -164,23 +164,31 @@ int fsync(int fd)
     /* Stall the first checkpoint and want data syncs, leaving unrelated
        files and all subsequent writes at normal speed. */
     const char *trial = getenv("WAA_TEST_ARM_START_DELAY");
+    const char *phases = getenv("WAA_TEST_ARM_AP_DELAY");
     const char *which = NULL;
-    if (trial) {
-        char proc[64], data[16];
+    if (trial || phases) {
+        char proc[64], data[240];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
         int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (in >= 0) {
-            ssize_t n = read(in, data, sizeof data);
+            ssize_t n = read(in, data, sizeof data - 1);
             close(in);
-            if (n >= 11 && !memcmp(data, "gen=3 boot=", 11) && access("radio-arm", F_OK))
+            data[n > 0 ? n : 0] = 0;
+            if (phases && n >= 11 && !memcmp(data, "gen=3 boot=", 11)) {
+                if (strstr(data, " pend=1 "))
+                    which = "launch";
+                else if (strstr(data, " side=c ") && strstr(data, " rd=1 "))
+                    which = "ready";
+                trial = phases;
+            } else if (trial && n >= 11 && !memcmp(data, "gen=3 boot=", 11) && access("radio-arm", F_OK))
                 which = "record";
-            else if (n >= 3 && !memcmp(data, "fw=", 3))
+            else if (trial && n >= 3 && !memcmp(data, "fw=", 3))
                 which = "want";
         }
     }
     if (which) {
         trial_sync_mark(trial, which, "begin");
-        poll(NULL, 0, 1500);
+        poll(NULL, 0, phases ? 3200 : 1500);
     }
     int rc = real_sync(fd);
     if (which)
@@ -343,11 +351,61 @@ static const char *fixture_file(const char *name, const char *sub)
    The reply goes through a Unix datagram pair standing for the netlink socket. */
 static int diag_fd = -1, diag_peer = -1;
 
+static int nl_fd = -1, nl_peer = -1;
+static void nl_p16(unsigned char *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
+static void nl_p32(unsigned char *p, uint32_t v) { nl_p16(p, v & 0xffff); nl_p16(p + 2, v >> 16); }
+static uint32_t nl_g32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static ssize_t nl80211(const unsigned char *q, size_t n)
+{
+    static const uint32_t addr[] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c,
+                                    0x20007980, 0x20009904, 0x0000de5c, 0x00019318};
+    unsigned char out[640] = {0};
+    size_t len = 0;
+    uint32_t seq = nl_g32(q + 8);
+    if (n >= 20 && (q[4] | q[5] << 8) == 0x10) { /* CTRL_CMD_GETFAMILY */
+        nl_p16(out + 4, 0x10), nl_p32(out + 8, seq), out[16] = 1 /* NEWFAMILY */, out[17] = 2;
+        nl_p16(out + 20, 6), nl_p16(out + 22, 1), nl_p16(out + 24, 0x1c);   /* CTRL_ATTR_FAMILY_ID */
+        nl_p16(out + 28, 28), nl_p16(out + 30, 7 | 0x8000);                 /* CTRL_ATTR_MCAST_GROUPS */
+        nl_p16(out + 32, 24), nl_p16(out + 34, 1);                          /* group 1 */
+        nl_p16(out + 36, 9), nl_p16(out + 38, 1), memcpy(out + 40, "mlme", 5);
+        nl_p16(out + 48, 8), nl_p16(out + 50, 2), nl_p32(out + 52, 3);
+        len = 56;
+    } else if (n == 48 && q[16] == 45) {
+        unsigned sel = nl_g32(q + 44) - 0xf0;
+        len = 20 + 4 + 4 + 576;
+        nl_p16(out + 4, 0x1c), nl_p32(out + 8, seq), out[16] = 45;
+        nl_p16(out + 20, 4 + 4 + 576), nl_p16(out + 22, 69 | 0x8000);
+        nl_p16(out + 24, 4 + 576), nl_p16(out + 26, 3);
+        nl_p16(out + 28, 10), nl_p16(out + 30, 1);
+        if (sel >= sizeof(addr) / sizeof(addr[0]))
+            abort();
+        nl_p32(out + 32, addr[sel]), nl_p32(out + 36, sel == 4 ? 1 : 4);
+        /* The identity signatures are documented in PHASE1_KO.md. */
+        nl_p32(out + 40, sel == 7 ? 0x80caf080 : sel == 8 ? 0xd0582801 : 0);
+    } else
+        return (ssize_t)n; /* no answer */
+    nl_p32(out, (uint32_t)len);
+    return write(nl_peer, out, len) == (ssize_t)len ? (ssize_t)n : -1;
+}
+ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *len)
+{
+    ssize_t (*real)(int, void *, size_t, int, struct sockaddr *, socklen_t *) = dlsym(RTLD_NEXT, "recvfrom");
+    if (fd != nl_fd)
+        return real(fd, buf, n, flags, from, len);
+    if (from && len && *len >= sizeof(struct sockaddr_nl)) {
+        *(struct sockaddr_nl *)from = (struct sockaddr_nl){.nl_family = AF_NETLINK};
+        *len = sizeof(struct sockaddr_nl);
+    }
+    return real(fd, buf, n, flags, NULL, NULL);
+}
+
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
     static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
     if (!real)
         real = dlsym(RTLD_NEXT, "sendto");
+    if (fd >= 0 && fd == nl_fd)
+        return nl80211(buf, n);
     if (fd < 0 || fd != diag_fd)
         return real(fd, buf, n, flags, to, len);
     const unsigned char *q = buf;
@@ -413,6 +471,8 @@ static char route_leaf[NAME_MAX + 1];
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     int (*real)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "bind");
+    if (fd >= 0 && fd == nl_fd)
+        return 0;
     if (fd != route_fd || addr->sa_family != AF_NETLINK)
         return real(fd, addr, len);
     if (((const struct sockaddr_nl *)addr)->nl_groups != RTMGRP_IPV4_IFADDR)
@@ -490,6 +550,14 @@ int __wrap_socket(int family, int type, int protocol)
 #ifdef TEST_PRELOAD
     if (family == AF_NETLINK && protocol == NETLINK_ROUTE && getenv("WAA_FIXTURE_ADDR"))
         return route_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (family == AF_NETLINK && protocol == NETLINK_GENERIC && getenv("WAA_TEST_NL80211")) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, sv))
+            return -1;
+        nl_fd = sv[0];
+        nl_peer = sv[1];
+        return nl_fd;
+    }
     if (family == AF_NETLINK && protocol == 4 && getenv("WAA_TEST_DIAG")) {
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, sv))

@@ -84,11 +84,6 @@ for name in sm.conf sm_WCP.conf; do
     TARGETS="$TARGETS $name"
 done
 MODE=OFF; set_config
-# Clear the trial before committing REMOVE. Repair retains the decision.
-if [ "${MX5DR_REPAIR:-}" != 1 ]; then
-    rm -f "$persist/waa/radio-arm" "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" \
-        "$persist/cmu-tune/radio/want" 2>/dev/null || :
-fi
 # Make the staged contents durable before replacing any OEM directory entry.
 sync
 for name in $TARGETS; do
@@ -108,7 +103,15 @@ if [ "$(hash "$ROOT/usr/bin/autostart.mx5dr-remove.$$")" = "$autostart_before" ]
 else
     mv -f "$ROOT/usr/bin/autostart.mx5dr-remove.$$" "$ROOT/usr/bin/autostart"
 fi
-rm -f "$BASE/pending" "$BASE/installed.txt"
+# Commit only after all checks and replacements that can abort REMOVE.
+# Repair retains the installed trial across the following INSTALL.
+if [ "${MX5DR_REPAIR:-}" = 1 ]; then
+    rm -f "$BASE/pending" "$BASE/installed.txt" || fail 'Cannot commit repair'
+else
+    rm -f "$BASE/pending" "$BASE/installed.txt" "$persist/waa/radio-arm" \
+        "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" "$persist/cmu-tune/radio/want" ||
+        fail 'Cannot clear the wireless trial during REMOVE. Retry menu 4.'
+fi
 sync
 # The owner's TURN OFF (guard/waa-owner-off) goes with REMOVE, after
 # installed.txt: cut before, the car is still installed and off stays off; a

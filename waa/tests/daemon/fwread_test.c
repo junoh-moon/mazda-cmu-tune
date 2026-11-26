@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <linux/netlink.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -60,7 +61,12 @@ int read_text(const char *path, char *buf, size_t cap)
     return (int)n;
 }
 static long long now_ms;
-int64_t wpp_now_ms(void) { return now_ms; }
+static volatile long long *worker_clock;
+static pid_t fixture_pid;
+int64_t wpp_now_ms(void)
+{
+    return getpid() == fixture_pid || !worker_clock ? now_ms : *worker_clock;
+}
 static const char *row_with(const char *prefix)
 {
     for (int i = nrows - 1; i >= 0; i--)
@@ -74,9 +80,9 @@ enum { FAMILY = 0x1c, MLME = 3 };
 static int nl_fd = -1, nl_peer = -1;
 static const char *mode = "ok"; /* set before fwr_session_start: the forked worker keeps it */
 static unsigned value = 0x1800;
-static pid_t fixture_pid, worker_pid;
+static pid_t worker_pid;
 static long long read_cost_us;
-static int wait_budget_ms;
+static int wait_budget_ms, fail_socketpair;
 
 /* Only the forked reader's measured netlink cost is synthetic. The parent's
  * watchdog still runs against the real monotonic clock. */
@@ -98,6 +104,8 @@ int poll(struct pollfd *fds, nfds_t count, int ms)
     static int (*real)(struct pollfd *, nfds_t, int);
     if (!real)
         real = dlsym(RTLD_NEXT, "poll");
+    if (getpid() != fixture_pid && worker_clock && count == 1 && ms > 0)
+        ms = 1; /* poll the fixture's virtual clock without real half-second waits */
     if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
         wait_budget_ms += ms;
     return real(fds, count, ms);
@@ -107,6 +115,17 @@ static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+int socketpair(int family, int type, int protocol, int pair[2])
+{
+    int (*real)(int, int, int, int[2]) = dlsym(RTLD_NEXT, "socketpair");
+    if (fail_socketpair) {
+        fail_socketpair = 0;
+        errno = EMFILE;
+        return -1;
+    }
+    return real(family, type, protocol, pair);
+}
 
 int socket(int family, int type, int protocol)
 {
@@ -172,12 +191,17 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     p16(out + 20, 4 + 4 + 576), p16(out + 22, 69 | 0x8000);
     p16(out + 24, 4 + 576), p16(out + 26, 3);
     uint8_t *d = out + 28;
-    /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8, both words.
-       Use invented values so the fixture carries no stock firmware. */
+    /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8. The public
+       PHASE1_KO.md signatures identify the simulated image. */
     uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : fwr_addr[sel];
     unsigned width = sel >= 7 ? 4 : fwr_width[sel];
     p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
-    p32(d + 12, sel == 7 ? 0x01234567 : sel == 8 ? 0x89abcdef : field_values ? field_values[sel] : value);
+    uint32_t word = field_values ? field_values[sel] : value;
+    if (sel == 7)
+        word = 0x80caf080; /* the published TIM image signature */
+    if (sel == 8)
+        word = 0x800ea909;
+    p32(d + 12, word);
     if (!strcmp(mode, "short"))
         return 40;
     return len;
@@ -214,12 +238,17 @@ ssize_t recv(int fd, void *buf, size_t n, int flags) { return recvfrom(fd, buf, 
 /* the workers forked, and a worker that does not die at once: SIGKILL reaches a process waiting in the kernel
    for the driver's mutex (mutex_lock: uninterruptible) only when the kernel returns, so waitpid keeps
    answering 0 while held is set */
-static int forks, held;
+static int forks, held, fail_fork;
 pid_t fork(void)
 {
     static pid_t (*real)(void);
     if (!real)
         real = dlsym(RTLD_NEXT, "fork");
+    if (fail_fork) {
+        fail_fork = 0;
+        errno = EAGAIN;
+        return -1;
+    }
     pid_t p = real();
     if (p > 0) {
         forks++;
@@ -273,6 +302,7 @@ static void run_for(long long ms)
 {
     for (long long end = now_ms + ms; now_ms < end; now_ms += 10) {
         int64_t until = now_ms + 1000;
+        *worker_clock = now_ms;
         fwr_begin_pass(0);
         fwr_tick(now_ms, &until);
         usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
@@ -284,7 +314,7 @@ static void run_for(long long ms)
 static void session(const char *m);
 static int rows_mode(void)
 {
-    static const unsigned car[7] = {0, 3000000000u, 2900000000u, 0, 2, 0x18400000, 0x10000000};
+    static const unsigned car[FWR_FIELDS] = {0, 3000000000u, 2900000000u, 0, 2, 0x18400000, 0x10000000};
     snprintf(root, sizeof root, "/tmp/fwread-rows-%d", getpid());
     char sys[300];
     snprintf(sys, sizeof sys, "%s/sys", root);
@@ -304,7 +334,17 @@ static int rows_mode(void)
     session("ok");
     for (int minute = 0; minute < 10; minute++) {
         for (int k = 0; k < 6; k++) {
-            run_for(10000);
+            /* The writer test needs representative rows and their widths.
+               Advance at the gate interval, without 60,000 real sleeps. */
+            for (int tick = 0; tick < 20; tick++) {
+                int64_t until = now_ms + 1000;
+                *worker_clock = now_ms;
+                fwr_begin_pass(0);
+                fwr_tick(now_ms, &until);
+                now_ms += 500;
+                usleep(2500);
+            }
+            fwr_begin_pass(0);
             fwr_diag_sample(now_ms);
         }
         fwr_minute_rows();
@@ -340,6 +380,7 @@ static void session(const char *m)
     static char dbg[300];
     snprintf(dbg, sizeof dbg, "%s/debug", root);
     mode = m;
+    *worker_clock = now_ms;
     nrows = 0;
     fwr_begin_pass(0);
     fwr_session_start(dbg, "phy0");
@@ -389,10 +430,13 @@ static void blocked(int sig)
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
+    worker_clock = mmap(NULL, sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (worker_clock == MAP_FAILED)
+        abort();
     signal(SIGALRM, blocked);
     if (argc > 1 && !strcmp(argv[1], "rows"))
         return rows_mode();
-    CHECK("fwid: both firmware words on the one radio_pick row", fwid_case("ok", " fwid=01234567/89abcdef"));
+    CHECK("fwid: both firmware words on the one radio_pick row", fwid_case("ok", " fwid=80caf080/800ea909"));
     CHECK("fwid: older diagnostic modules still log the one radio_pick row", fwid_case("no-fwid", " fwid=-"));
     uint8_t buf[2048];
     uint32_t v = 0;
@@ -638,6 +682,26 @@ int main(int argc, char **argv)
     fwr_diag_sample(now_ms);
     run_for(500);
     CHECK("a worker that hits EOF is replaced on the next tick", forks == before_exit + 1);
+    fwr_session_end();
+    settle();
+    int before_retry = forks;
+    fail_fork = 1;
+    session("ok");
+    CHECK("failed fork did not create a worker", forks == before_retry && !fail_fork);
+    fwr_begin_pass(1);
+    fwr_tick(now_ms, NULL);
+    CHECK("health retries a failed worker fork", forks == before_retry + 1);
+    fwr_session_end();
+    settle();
+    before_retry = forks;
+    fail_socketpair = 1;
+    session("ok");
+    CHECK("failed socketpair did not create a worker", forks == before_retry && !fail_socketpair);
+    fwr_tick(now_ms, NULL);
+    CHECK("worker creation waits for a health tick after a resource failure", forks == before_retry);
+    fwr_begin_pass(1);
+    fwr_tick(now_ms, NULL);
+    CHECK("health retries a failed worker socketpair", forks == before_retry + 1);
     fwr_session_end();
     settle();
     session("silent");

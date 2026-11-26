@@ -6,6 +6,7 @@
 #include "../../daemon/fwread.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <linux/netlink.h>
@@ -14,12 +15,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
 static int64_t now = 1000000000;
-int64_t wpp_now_ms(void) { return now; }
+static volatile int64_t *worker_time;
+static pid_t fixture_pid;
+
+int64_t wpp_now_ms(void)
+{
+    return worker_time && getpid() != fixture_pid ? *worker_time : now;
+}
+
+int __real_poll(struct pollfd *fds, nfds_t count, int timeout);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    if (worker_time && getpid() != fixture_pid && timeout > 1)
+        timeout = 1;
+    return __real_poll(fds, count, timeout);
+}
 static const char *cut;
 static void boundary(const char *name)
 {
@@ -115,6 +131,13 @@ int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
     if (direct_fw_files)
         return read_text(path, buf, cap);
     return __real_fwr_read_file(path, buf, cap);
+}
+int __real_fwr_read_state(const char *path, char *buf, size_t cap);
+int __wrap_fwr_read_state(const char *path, char *buf, size_t cap)
+{
+    if (direct_fw_files)
+        return read_text(path, buf, cap);
+    return __real_fwr_read_state(path, buf, cap);
 }
 static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
 /* FIXTURE_NL80211: the stock 3.0.35 nl80211 with the diagnostic wl12xx.ko's testmode, as fwread_test.c's peer
@@ -468,8 +491,14 @@ static void tcp_scenario(int64_t t, int stopped)
    each pass the same fresh worker budget the coordinator would use. */
 static void fixture_link_tick(int64_t *until)
 {
+    if (worker_time) {
+        *worker_time = now;
+        usleep(2500);
+    }
     fwr_begin_pass(0);
     link_tick(until);
+    if (worker_time && *until > now + 500)
+        *until = now + 500; /* the worker's virtual sample steps in this fixture */
 }
 
 /* The coordinator's loop as main.c runs it: link_tick at each deadline it asks for, the scenario first. */
@@ -561,6 +590,14 @@ int main(int argc, char **argv)
 {
     if (argc != 3)
         return 2;
+    if (getenv("FIXTURE_NL80211")) {
+        fixture_pid = getpid();
+        worker_time = mmap(NULL, sizeof *worker_time, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (worker_time == MAP_FAILED)
+            return 2;
+        *worker_time = now;
+    }
     if (!strcmp(argv[1], "retention")) {
         /* The accelerated ten-hour writer test supplies readable files on
            every simulated pass. Worker delays have their own fwread tests. */
@@ -591,6 +628,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "car")) {
+        direct_fw_files = 1;
         /* A car session of argv[2] minutes with the car's row mix (the v1.6.3 session of cmu-20261123-f7c4:
            per minute 10 task, 7 irq, 6 memory and 3 cpu rows; its event rows at their lengths) and every
            row of this build, the worst ordinary minute for the event rows: three long video gaps a minute. */

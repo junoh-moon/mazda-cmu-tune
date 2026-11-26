@@ -527,6 +527,62 @@ class Trial(unittest.TestCase):
         self.assert_cpu(self.cpu_ms, "active session")
         tcp.close()
 
+    def diagnostic_radio(self):
+        self.env.update(WAA_TEST_NL80211="1", WAA_IEEE80211_SYS=str(self.root))
+        (self.root / "phy0/index").write_text("0\n")
+        node = self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2"
+        # Radio copy's WTR2 node from fwread_test.c.
+        node.write_bytes(struct.pack("<4s32I", b"WTR2", 1, 1000, 0x103, *([0] * 29)))
+
+    def test_session_sleeps_with_stock_radio_debugfs(self):
+        self.check_radio_wakeups(diagnostic=False)
+
+    def test_session_sleeps_with_diagnostic_radio_replies(self):
+        self.check_radio_wakeups(diagnostic=True)
+
+    def check_radio_wakeups(self, diagnostic):
+        self.radio_session_fixture()
+        if diagnostic:
+            self.diagnostic_radio()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        time.sleep(2)
+        rate = self.wakeups(6)
+        print(f"radio diagnostic={diagnostic} active wakeups/s {rate:.2f} cpu_ms/s {self.cpu_ms}", flush=True)
+        self.assertLessEqual(rate, 1.5, "active session with radio debugfs")
+        self.assert_cpu(self.cpu_ms, "radio active session")
+        if diagnostic:
+            tcp.close()
+            self.logged("fwgate n=")
+            row = re.search(r"fwgate n=(\d+)/", self.log())
+            self.assertGreaterEqual(int(row[1]), 12, "worker did not sample the gate at 2 Hz")
+
+    def test_radio_stock_chip_never_confirms_psi(self):
+        self.radio_session_fixture()
+        self.diagnostic_radio()
+        self.challenger("n1")
+        self.use_clock()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        sta = self.root / "debug/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
+        for n in range(3):
+            for counter in ("rx_bytes", "tx_bytes"):
+                (sta / counter).write_text(f"{100 * n}\n")
+            self.advance(11)
+            time.sleep(.3)
+        self.logged("fwid=80caf080/d0582801")
+        self.assertFalse((self.root / "radio/confirm").exists(), "the stock chip confirmed psi")
+        self.logged("radio_arm_image_mismatch")
+        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
+
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""
         d = self.root / "dp/mx5-aa-dr/waa"
@@ -2994,6 +3050,12 @@ class Trial(unittest.TestCase):
         return p.read_text().split() if p.exists() else []
 
     def test_radio_install_seed_through_the_packaged_selector(self):
+        self.check_packaged_selector(daemon_first=False)
+
+    def test_daemon_before_the_packaged_selector_preserves_install_seed(self):
+        self.check_packaged_selector(daemon_first=True)
+
+    def check_packaged_selector(self, daemon_first):
         # tools/build_package.py copies car/radio-pick verbatim into the package.
         # Run the same script with its fixture root and fake hardware only.
         root = self.root / "selector"
@@ -3007,37 +3069,63 @@ class Trial(unittest.TestCase):
         boot = root / "proc/sys/kernel/random/boot_id"
         first, second = [f"00000000-0000-4000-8000-{n:012d}\n" for n in (1, 2)]
         self.env.update(WAA_RADIO_DIR=str(radio), WAA_RADIO_PICK=str(pick), WAA_TEST_BOOT_ID=str(boot))
-        image = "fixture image\n"
-        for name, content in {
+        fixtures = {
             "data_persist/mx5-aa-dr/guard/waa-on": "",
             "config-mfg/wl1271-nvs.bin": "",
             str(boot.relative_to(root)): first,
             "lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko": "stock\n",
             "data_persist/cmu-tune/radio/wl12xx-diag.ko": "copy\n",
-            "data_persist/cmu-tune/radio/fw-psi.bin": image,
-            "data_persist/cmu-tune/radio/updates-ours": "",
-        }.items():
+        }
+        standins = root / "bin"
+        standins.mkdir()
+        env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(standins))
+        shared = repo / "tests/radio_fixture.sh"
+        if shared.is_file():
+            subprocess.run(["sh", "-ec", '. "$1"; radio_fixture_prepare "$2"; radio_fixture_mount_tools "$3"',
+                            "radio-fixture", str(shared), str(root), str(standins)], env=env, check=True, timeout=10)
+        else:
+            # Same prepared tree and inode-preserving bind as the installer fixture.
+            image = "image-psi\n"
+            fixtures["data_persist/cmu-tune/radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin"] = image
+            fixtures["data_persist/cmu-tune/radio/fw.pins"] = "psi " + hashlib.md5(image.encode()).hexdigest() + "\n"
+            fixtures["data_persist/cmu-tune/radio/updates-ours"] = ""
+            (root / "lib/firmware/updates").mkdir(parents=True)
+            for name, body in {
+                "mount": ('[ "$#" = 4 ] && [ "$1 $2" = "-o bind" ] && '
+                          'printf "%s\\n" "$3" > "$CMUTUNE_ROOT/mount-source" && '
+                          'printf "tmpfs %s none rw,bind 0 0\\n" "$4" > "$CMUTUNE_ROOT/proc/mounts" && '
+                          'exec ln -s "$3/ti-connectivity" "$4/ti-connectivity"'),
+                "stat": ('[ "$#" = 3 ] && [ "$1 $2" = "-c %d:%i" ] || exit 99\n'
+                         'path=$3; if [ "$path" = "$CMUTUNE_ROOT/lib/firmware/updates" ] && '
+                         '[ -s "$CMUTUNE_ROOT/mount-source" ]; then path=$(cat "$CMUTUNE_ROOT/mount-source"); fi\n'
+                         'exec /usr/bin/stat "$1" "$2" "$path"'),
+                "umount": ('[ "$#" = 2 ] && [ "$1" = -l ] && '
+                           'exec rm -f "$2/ti-connectivity" "$CMUTUNE_ROOT/mount-source" "$CMUTUNE_ROOT/proc/mounts"'),
+            }.items():
+                path = standins / name
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o700)
+        for name, content in fixtures.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        (root / "lib/firmware/updates").mkdir(parents=True)
-        (radio / "fw.pins").write_text(f"psi {hashlib.md5(image.encode()).hexdigest()}\n")
-        (radio / "want").write_text("fw=psi gen=0 seq=0\n")
-        standins = root / "bin"
-        standins.mkdir()
-        for name, body in {
-            "mount": '[ "$#" = 4 ] && [ "$1 $2" = "-o bind" ] && exec cp -R "$3/." "$4/"',
-            "umount": '[ "$#" = 2 ] && [ "$1" = -l ] && exec rm -r "$2/ti-connectivity"',
-            "insmod": '[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]',
-        }.items():
-            path = standins / name
-            path.write_text("#!/bin/sh\n" + body + "\n")
-            path.chmod(0o700)
-        env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(standins))
+        insmod = standins / "insmod"
+        insmod.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]\n')
+        insmod.chmod(0o700)
         pins = [hashlib.md5(data).hexdigest() for data in (b"stock\n", b"copy\n")]
         subprocess.run(["sh", str(selector), "install", *pins], env=env, check=True, timeout=10)
+        subprocess.run(["sh", str(selector), "seed"], env=env, check=True, timeout=10)
+        if daemon_first:
+            (self.ap / "blm").unlink()
+            self.start(ready=False)
+            time.sleep(0.4)
+            self.assertEqual((radio / "want").read_text(), "fw=psi gen=0 seq=0\n")
+            self.assertEqual(self.arms(), [])
+            (self.ap / "ready-on-up").touch()
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
-        self.start()
+        (self.ap / "blm").touch()
+        if not daemon_first:
+            self.start()
         self.logged("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1")
         wait_for(lambda: (radio / "want").read_text() == "fw=stock gen=3 seq=0\n")
         self.assertEqual((self.arms(), self.channels()), (["c"], ["1"]))
@@ -3046,13 +3134,52 @@ class Trial(unittest.TestCase):
         boot.write_text(second)
         # A new boot loses the mount. Exercise the selector after the first
         # session's separate firmware-confirmation contract has succeeded.
-        shutil.rmtree(root / "lib/firmware/updates/ti-connectivity")
+        for rel in ("lib/firmware/updates/ti-connectivity", "mount-source", "proc/mounts",
+                    "tmp/cmutune-radio", "tmp/cmutune-radio-bind"):
+            (root / rel).unlink(missing_ok=True)
         (radio / "confirm").write_text("boot=" + first)
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
         self.shim.restart("fixture-2")
         self.start(bus=False)
         self.logged("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6")
         wait_for(lambda: self.arms() == ["c", "a"] and self.channels() == ["1", "6"])
+
+    def test_radio_slow_launch_checkpoint_leaves_dial_responsive(self):
+        self.check_slow_ap_checkpoint("launch")
+
+    def test_radio_slow_ready_checkpoint_leaves_dial_responsive(self):
+        self.check_slow_ap_checkpoint("ready")
+
+    def check_slow_ap_checkpoint(self, stage):
+        self.challenger("n1")
+        syncs = self.root / "ap-phase-syncs"
+        self.env["WAA_TEST_ARM_AP_DELAY"] = str(syncs)
+        self.start(ready=False)
+        if stage == "ready":
+            self.logged("ap_start bds=", 10)
+            (self.ap / "ready").touch()
+        wait_for(lambda: syncs.exists() and f"{stage} begin" in syncs.read_text(), 10)
+        since = time.monotonic()
+        master, link = self.connect()
+        try:
+            self.assertEqual(link.recv(2.5, f"hold during {stage} checkpoint"), (9, b""))
+            self.assertLess(time.monotonic() - since, 2.5)
+        finally:
+            os.close(master)
+        self.stop_daemon()
+
+    def test_radio_channel_one_survives_native_guard_status(self):
+        self.prepare_guard()
+        self.challenger("n1")
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        self.logged("radio_arm arm=n1")
+        self.logged("ap ready at uptime ", 25)
+        self.assertIn("channel=1", next(row for row in self.log().splitlines() if "ap ready at uptime " in row))
+        # The guard checks status before its first NMS sample. Channel 1
+        # cannot need three retries and then lose its healthy AP.
+        wait_for(lambda: (self.root / "guard-samples").exists(), 12)
+        self.assertNotIn("initial AP facts unavailable", self.log())
 
     def test_radio_unknown_boot_requests_stock_without_scoring(self):
         self.start()
@@ -3083,20 +3210,40 @@ class Trial(unittest.TestCase):
         self.challenger("n4")
         _, state = self.aac_state()
         self.start()
-        for starts in (0, 1, 2):
+        state.write_text("pid=4242 gen=4242 sess=1 advert=aac path=own own_rx=47 verdict=-\n")
+        for starts in (0, 0, 1, 2):
             mark = len(self.log())
             master, link = self.connect()
             self.addCleanup(os.close, master)
             tcp = self.happy(link)
             self.addCleanup(tcp.close)
             state.write_text(f"pid=4242 gen=4242 sess={starts + 1} advert=aac path=own "
-                             f"starts={starts} start_ms={starts * 1000} verdict=-\n")
+                             f"starts={starts} own_rx=47 start_ms={starts * 1000} verdict=-\n")
             self.shim.save("idle", "session-stopped")
             wait_for(lambda: "finish reason=session-stopped" in self.log()[mark:])
             tcp.close()
             if starts < 2:
                 self.assertNotIn("why=no-play", self.log())
         self.logged("radio_arm_retired arm=n4 why=no-play")
+
+    def test_radio_minute_checkpoint_survives_cut_after_playback_request(self):
+        self.challenger("n1")
+        self.use_clock()
+        _, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        state.write_text("pid=4242 gen=4242 sess=1 advert=aac path=own starts=1 own_rx=1 verdict=-\n")
+        self.advance(62)
+        record = self.state / "radio-arm"
+        wait_for(lambda: " np=1 " in record.read_text())
+        self.daemon.kill()
+        self.daemon.wait(3)
+        self.assertIn(" np=1 ", record.read_text())
+        self.assertNotIn("finish reason=", self.log())
 
     def test_radio_n1_runs_psi_on_channel_1(self):
         # N1: the selector loaded psi as want asked; the AP starts on channel 1 and the phone's session runs there.
@@ -3555,6 +3702,7 @@ class Trial(unittest.TestCase):
         # tell a link ceiling from a latency-bound sender or a slow reader.
         self.use_clock(stepped=True)
         self.radio_session_fixture()
+        self.driver_state(8, 0x80a)  # first sample can be queued at activation
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)

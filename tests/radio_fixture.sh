@@ -6,13 +6,19 @@ radio_fixture_prepare() {
     for n in psi tim; do
         mkdir -p "$1/data_persist/cmu-tune/radio/fw-$n/ti-connectivity"
         echo "image-$n" > "$1/data_persist/cmu-tune/radio/fw-$n/ti-connectivity/wl128x-fw-4-sr.bin"
+        rf_tree=$1/data_persist/cmu-tune/radio
+        rf_pin=$(echo "image-$n" | md5sum | cut -c1-32)
+        mkdir -p "$rf_tree/images/$rf_pin/ti-connectivity"
+        ln "$rf_tree/fw-$n/ti-connectivity/wl128x-fw-4-sr.bin" "$rf_tree/images/$rf_pin/ti-connectivity/"
+
     done
     printf 'stock %s\ntim %s\npsi %s\n' "$(echo image-stock | md5sum | cut -c1-32)" \
         "$(echo image-tim | md5sum | cut -c1-32)" "$(echo image-psi | md5sum | cut -c1-32)" \
         > "$1/data_persist/cmu-tune/radio/fw.pins"
-    # The stock start_wifi.sh makes the slot in tmpfs. The daemon fixture enters
-    # the real selector directly after that point (the VM runs the whole launcher).
-    mkdir -p "$1/tmp/cmutune-radio-fw/ti-connectivity"
+    # INSTALL puts this link in the stock helper's versioned base lookup.
+    # The previous two updates locations retain their stock priority.
+    mkdir -p "$1/var/run" "$1/lib/firmware"
+    ln -s "$1/var/run/cmutune-radio-fw/active" "$1/lib/firmware/3.0.35"
     mkdir -p "$1/lib/firmware/updates"; : > "$1/data_persist/cmu-tune/radio/updates-ours"
     mkdir -p "$1/lib/firmware/ti-connectivity"
     echo image-stock > "$1/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin"
@@ -37,9 +43,6 @@ if [ "$3" = "$fw/$name" ] && [ "$4" = "$fw/updates/$name" ]; then
     printf '%s\n' "$3" > "$CMUTUNE_ROOT/stock-bind-source"
     exit
 fi
-case "${RADIO_STALL:-}" in
-    mount|killed-mount) "$RADIO_STALL_HELPER" mount || exit 1;;
-esac
 src=$3
 [ ! -f "$CMUTUNE_ROOT/replace-mount" ] || src="$CMUTUNE_ROOT/foreign"
 printf '%s\n' "$src" > "$CMUTUNE_ROOT/mount-source"

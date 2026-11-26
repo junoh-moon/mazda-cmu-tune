@@ -112,8 +112,12 @@ check 'phase1 on: the admission record armed (out 0, not retired, both pins)' '[
 for n in tim psi; do
     FPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-$n.bin")
     check "phase1 on: the firmware image $n made from the car's stock image (pinned md5), its pin for the selector" '[ -n "$FPIN" ] && [ "$(m5 "$RD/fw-'"$n"'/ti-connectivity/wl128x-fw-4-sr.bin")" = "$FPIN" ] && grep -qx "'"$n"' $FPIN" "$RD/fw.pins"'
+    check "INSTALL stages $n by inode under its digest" \
+        '[ "$RD/images/$FPIN/${WLFW#lib/firmware/}" -ef "$RD/fw-$n/${WLFW#lib/firmware/}" ]'
 done
 check 'phase1 on: the stock image untouched; the helper'"'"'s first search folder made, empty, ours' 'cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ -f "$RD/updates-ours" ]'
+check 'INSTALL prepares a dormant versioned helper link for this boot' \
+    '[ "$(readlink "$F/lib/firmware/3.0.35")" = "$F/var/run/cmutune-radio-fw/active" ] && [ ! -e "$F/lib/firmware/3.0.35/${WLFW#lib/firmware/}" ]'
 printf 'fw=psi gen=0 seq=0\n' > "$F.seed"
 check 'fresh INSTALL seeds exactly one psi request' 'cmp -s "$F.seed" "$RD/want"'
 printf 'fw=tim gen=5 seq=7\n' > "$F.seed"; cp "$F.seed" "$RD/want"
@@ -154,6 +158,26 @@ radio_menu() (
     export CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH
     menu "$@"
 )
+# A normal challenger boot pins a file on flash and owns no mount.
+fw_name=${WLFW#lib/firmware/}
+mkdir -p "$F/var/run/cmutune-radio-fw"
+pin=$(m5 "$RD/fw-psi/$fw_name")
+ln -s "$RD/images/$pin" "$F/var/run/cmutune-radio-fw/active"
+rm "$RD/fw-tim/$fw_name"
+o=$(radio_menu 3)
+checkv 'd1-6 current REINSTALL repairs tim and keeps the live pinned psi' \
+    '[ -f "$RD/fw-tim/$fw_name" ] && [ "$(m5 "$F/lib/firmware/3.0.35/$fw_name")" = "$pin" ] && ! echo "$o" | grep -q "firmware search folder unavailable"' 'echo "$o"'
+rm "$F/var/run/cmutune-radio-fw/active"
+# The previous release’s tmpfs bind cannot expose a repair to the persistent image.
+fw_name=${WLFW#lib/firmware/}
+mkdir -p "$F/tmp/cmutune-radio-fw/ti-connectivity"
+cp "$RD/fw-psi/$fw_name" "$F/tmp/cmutune-radio-fw/$fw_name"
+mount_view "$F/tmp/cmutune-radio-fw"
+rm "$RD/fw-tim/$fw_name"
+o=$(radio_menu 3)
+checkv 'd1-6 REINSTALL repairs persistent tim while the current tmpfs psi is live' \
+    '[ -f "$RD/fw-tim/$fw_name" ] && ! echo "$o" | grep -q "firmware search folder unavailable" && cmp -s "$RD/fw-psi/$fw_name" "$F/lib/firmware/updates/$fw_name"' 'echo "$o"'
+rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source"
 # Also cover an older selector's bind still live during REMOVE.
 mkdir -p "$RD/fwroot/ti-connectivity"; echo patched > "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
 mount_view "$RD/fwroot"
@@ -161,6 +185,8 @@ o=$(radio_menu 4)
 checkv 'phase1 off with a live bind that does not unmount: tried detaching ours, no patched byte reachable' \
     '[ -s "$F/unmounts" ] && [ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ]' \
     'printf "%s\n" "$o"; ls -la "$RD" "$F/lib/firmware/updates"; cat "$F/proc/mounts"'
+check 'R4 REMOVE reclaims the previous tmpfs image even when detach stays pending' \
+    '[ ! -e "$F/tmp/cmutune-radio-fw/$fw_name" ] && [ ! -e "$F/tmp/cmutune-radio-fw.revoked/${fw_name##*/}" ]'
 checkv 'live bind keeps updates ownership, disarms selection and leaves rollback pending' \
     '[ -f "$RD/updates-ours" ] && [ ! -e "$RD/state" ] && [ -s "$F/proc/mounts" ] && [ "$(cat "$F/data_persist/cmu-tune/probation")" = 3 ]' \
     'printf "%s\n" "$o"; ls -la "$RD"; cat "$F/data_persist/cmu-tune/probation"'
@@ -207,8 +233,12 @@ mv "$F/$WLFW" "$F/$WLFW.stock"
 o=$(radio_menu 3)
 mv "$F/$WLFW.stock" "$F/$WLFW"
 check 'INSTALL after detach reuses the pinned image' '[ "$(m5 "$RD/fw-psi/$fw_name")" = "$psi_pin" ]'
+mkdir -p "$F/tmp/cmutune-radio-fw/ti-connectivity"
+printf partial > "$F/tmp/cmutune-radio-fw/$fw_name"
 echo foreign > "$F/lib/firmware/updates/other"
 o=$(radio_menu 4)
+check 'R4 REMOVE unlinks an unmounted partial image from the previous release' \
+    '[ ! -e "$F/tmp/cmutune-radio-fw/$fw_name" ]'
 checkv 'REMOVE relinquishes an updates directory with an unrelated file and finishes rollback' \
     '[ ! -e "$RD" ] && [ "$(cat "$F/lib/firmware/updates/other")" = foreign ] && menu | grep -q "^radio     : off" && [ ! -f "$F/data_persist/cmu-tune/probation" ]' \
     'printf "%s\n" "$o"; cat "$F/data_persist/cmu-tune/probation"; ls -la "$F/lib/firmware/updates"'
@@ -236,6 +266,15 @@ check 'INSTALL after a foreign mount disappears reclaims the empty directory and
 o=$(radio_menu 4)
 check 'REMOVE preserves a borrowed updates directory' '[ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ ! -e "$RD" ]'
 rm -rf "$F/radio-tools" "$F/foreign" "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts" "$F/mount-source"
+mkdir -p "$F/lib/firmware/3.0.35"
+echo owned-elsewhere > "$F/lib/firmware/3.0.35/foreign"
+o=$(menu 3)
+check 'foreign versioned firmware directory is preserved and INSTALL explains the skipped trial' \
+    'echo "$o" | grep -q "WARN: radio: .*firmware search folder" && [ "$(cat "$F/lib/firmware/3.0.35/foreign")" = owned-elsewhere ]'
+o=$(menu 4)
+check 'REMOVE preserves the foreign versioned firmware directory' \
+    '[ "$(cat "$F/lib/firmware/3.0.35/foreign")" = owned-elsewhere ]'
+rm "$F/lib/firmware/3.0.35/foreign"; rmdir "$F/lib/firmware/3.0.35"
 # a stock module that is not the pinned one (another firmware): no copy, no record, the item still on
 echo x >> "$F/$WLKO"
 o=$(menu 3)

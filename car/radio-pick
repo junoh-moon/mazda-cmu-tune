@@ -1,11 +1,12 @@
 #!/bin/sh
 # CMU TUNE item radio: which wl12xx module this boot loads (BusyBox 1.19.2 ash on the CMU).
 # Installed as /data_persist/cmu-tune/radio/pick. The stock /jci/scripts/start_wifi.sh, edited by the
-# item (patches/radio_select.py), runs it in place of its wl12xx insertion and then inserts the stock
-# module itself whenever wl12xx is still not loaded. The launcher owns the deadline and the
-# tmpfs directory entry that lets the firmware helper see a challenger.
+# item (patches/radio_select.py), starts the prepare worker. Its original shell owns the deadline,
+# the literal stock insertion and publication through the versioned firmware directory. If a
+# pending init still owns the name, the launcher stops before SDIO or the stock ready marker.
 #
-#   pick                       at boot: insert the diagnostic copy, or nothing (exit 0: ours is loaded)
+#   pick prepare               boot worker: debit, insert and submit a proposal to the original shell
+#   pick                       synchronous entry for earlier launchers
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
 #   pick seed                  at INSTALL: publish the first request only if absent
@@ -21,7 +22,8 @@
 #   in the record.
 # Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
-# written there, fsynced and renamed with its directory fsynced BEFORE the copy is inserted. The
+# staged under initializing with its directory fsynced BEFORE insertion. An interrupted initializer
+# leaves that name in place until REMOVE. A completed insert promotes the same row to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
 # then clears the debt. Two attempts without confirmation: stock from then on (retired=two-unconfirmed),
@@ -36,7 +38,7 @@ MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
 FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
-FW_SLOT=$ROOT/tmp/cmutune-radio-fw   # created once in this boot by start_wifi.sh
+FW_SLOT=$ROOT/tmp/cmutune-radio-fw   # legacy tmpfs mount source, used during upgrade/removal
 BOUND=$ROOT/tmp/cmutune-radio-bind   # an older install's neutralized disk-backed bind
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
@@ -75,7 +77,7 @@ j_read() {
 }
 # boot out retired stock cand fw bad: the next record (version 2), durable before this returns 0
 j_write() {
-    jt=$D/state.new
+    jt=${STATE%/*}/state.new
     cut_here 1
     rm -f "$jt"
     printf 'cmutune-radio 2\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\nfw=%s\nbad=%s\n' "$@" > "$jt" 2>/dev/null ||
@@ -88,7 +90,7 @@ j_write() {
     cut_here 3
     mv -f "$jt" "$STATE" || { rm -f "$jt"; return 1; }
     cut_here 4
-    jsync "$D" || return 1   # renamed but maybe not durable: no insertion on it (an attempt spent, not tried)
+    jsync "${STATE%/*}" || return 1   # renamed but maybe not durable: no insertion on it (an attempt spent, not tried)
     cut_here 5
 }
 
@@ -110,15 +112,16 @@ seed_want() {
     fi
 }
 
-# begin tmpfs firmware revocation
 fw_revoke() {
-    # A bind of FW_SLOT shares its directory inode, even if the syscall took its
-    # reference before this rename. The selector never creates ti-connectivity.
-    [ ! -d "$FW_SLOT/ti-connectivity" ] ||
+    # Hide the previous package’s tmpfs image before detaching its bind.
+    if [ -d "$FW_SLOT/ti-connectivity" ]; then
         mv "$FW_SLOT/ti-connectivity" "$FW_SLOT.revoked" 2>/dev/null ||
-        rm -rf "$FW_SLOT/ti-connectivity"
+            rm -rf "$FW_SLOT/ti-connectivity" || return 1
+    fi
+    # An older release could leave a full or partial image under this name.
+    # Keep the one-use slot itself; discard the retired bytes before detach.
+    rm -rf "$FW_SLOT.revoked"
 }
-# end tmpfs firmware revocation
 
 fw_mounted() {
     awk -v path="$UPDATES" '$2 == path {mounted=1} END {exit !mounted}' "$ROOT/proc/mounts" 2>/dev/null
@@ -203,39 +206,50 @@ want_fw() {
     [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && ! fw_mounted &&
         fw_entries=$(ls -A "$UPDATES" 2>/dev/null) && [ -z "$fw_entries" ] ||
         { w_why=updates-not-ours; return 0; }
-    # Use only the slot the launcher made. A late copy can write to an already open
-    # inode after revocation, but it cannot recreate the helper-visible directory.
-    [ -d "$FW_SLOT/ti-connectivity" ] && cp "$wi" "$FW_SLOT/$FW_FILE" ||
-        { w_why=stage-failed; return 0; }
-    [ "$(md5sum "$FW_SLOT/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
+    # INSTALL hard-linked these bytes into the digest directory. A repair
+    # that replaces fw-$wn cannot redirect an already selected digest.
+    image=$D/images/$wp/$FW_FILE
+    [ "$(readlink "$ROOT/lib/firmware/3.0.35")" = "$ROOT/var/run/cmutune-radio-fw/active" ] &&
+        [ "$image" -ef "$wi" ] || { w_why=stage-failed; return 0; }
+    [ "$(md5sum "$image" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
     w_fw=$wn; w_pin=$wp
 }
 
-# Only the revocable tmpfs tree may be bound at boot.
-fw_bind() {
-    w_why=bind-mount
-    mount -o bind "$FW_SLOT" "$UPDATES" || return 1
-    w_why=bind-md5
-    [ "$(fw_source)" = "$FW_SLOT" ] && [ ! -f "$UPDATES/3.0.35/$FW_FILE" ] &&
-        [ "$(md5sum "$UPDATES/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$w_pin" ] || return 1
-    w_why=-
+# Shared with the pinned start_wifi.sh recipe. Only the owner of the decision
+# calls this function. A worker can submit a digest and a row on stdout.
+# begin radio result
+radio_result() {
+    radio_pin=${radio_reply%% *}
+    radio_line=${radio_reply#* }
+    case "$radio_line" in
+        'radio_pick driver=stock '*|'radio_pick driver=existing '*) return;;
+        'radio_pick driver=diag reason=armed '*) ;;
+        *) radio_line=; return;;
+    esac
+    [ "$radio_rc" = 0 ] || { radio_line=; return; }
+    case " $radio_line " in *' fw=psi '*|*' fw=tim '*) ;; *) return;; esac
+    case "$radio_pin" in ''|*[!0-9a-f]*) radio_line=; return;; esac
+    if [ "${#radio_pin}" != 32 ] || ! ln -s "$radio_images/$radio_pin" "$FW_SLOT/active"; then
+        radio_line='radio_pick driver=diag reason=publish-failed out=- fw=unknown'
+    fi
 }
+radio_note() {
+    [ -n "$radio_line" ] || return 0
+    # A single short tmpfs write precedes SDIO. Never wait for a reporting helper.
+    printf '%s\n' "$radio_line" 2>/dev/null > "$radio_report" || :
+}
+# end radio result
 
-# One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
 said() {
     reported_fw=${3:-stock}
     if [ "$reported_fw" = stock ] && ! fw_stock; then reported_fw=unknown; fi
     sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=$reported_fw"
-    [ "${4:--}" = - ] || sl="$sl fwwhy=$4"   # why the image asked for (radio/want) is not the one loaded
-    echo "$sl"
-    { echo "$sl" > "$ROOT/tmp/cmutune-radio.new" && mv -f "$ROOT/tmp/cmutune-radio.new" "$ROOT/tmp/cmutune-radio"; } 2>/dev/null
+    [ "${4:--}" = - ] || sl="$sl fwwhy=$4"
+    printf '%s %s\n' "${w_pin:--}" "$sl"
 }
 
 pick() {
-    if [ -d "$ROOT/sys/module/wl12xx" ]; then
-        [ -s "$ROOT/tmp/cmutune-radio" ] || said existing loaded unknown
-        return 1
-    fi
+    [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded unknown; return 1; }
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
         [ -f "$ROOT/tmp/cmutune-radio-cfg/nvs" ] || { said stock calibration; return 1; }
@@ -245,8 +259,13 @@ pick() {
     bid=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
     case "$bid" in ????????-????-????-????-????????????) ;; *) said stock boot-id; return 1;; esac
     case "$bid" in *[!0-9a-f-]*) said stock boot-id; return 1;; esac
-    if [ ! -e "$LOCK" ]; then (umask 077; : > "$LOCK") 2>/dev/null || :; fi
-    { [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && exec 9<> "$LOCK" && flock -n 9; } 2>/dev/null || { said stock busy; return 1; }
+    # A helper returning after REMOVE must still address the old directory
+    # inode. In particular it cannot rename a new install's state.new.
+    cd "$D" || { said stock not-armed; return 1; }
+    STATE=./state
+    if [ -e ./initializing ] || [ -L ./initializing ]; then
+        said stock retired-init; return 1
+    fi
     j_read || { said stock state-unreadable; return 1; }
     [ "$j_ret" = - ] || { said stock "retired-$j_ret"; return 1; }
     [ "$j_boot" != "$bid" ] || { said stock repeat; return 1; }
@@ -267,38 +286,62 @@ pick() {
     [ "$(md5sum "$CAND" 2>/dev/null | cut -c1-32)" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
     want_fw
     j_out=$((j_out + 1))
+    # One admission row. Its name distinguishes an interrupted initializer
+    # from a completed insertion whose AP has not yet confirmed.
+    STATE=./initializing
     j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
     cut_here 6
-    # a bind that failed here never reached the chip: unbound, and the record says stock again so the image is not
-    # charged (a power cut before this rewrite still charges it: an attempt is an attempt). If the unbind fails
-    # too, other bytes may load: kept charged and said.
-    if [ "$w_fw" != stock ] && ! fw_bind; then
-        if fw_unbind; then
-            w_fw=stock
-            j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || :
-        else
-            said stock bind-unresolved unknown "$w_why-unbind-failed"
-            return 1
-        fi
-    fi
     cut_here 7
-    if ! insmod "$CAND"; then
-        # The attempt still counts. When cleanup is confirmed, the challenger was never delivered.
-        if [ "$w_fw" != stock ]; then
-            if fw_unbind; then
-                w_fw=stock; w_why=-
-                j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || w_why=state-unwritable
-            else
-                w_fw=unknown; w_why=unbind-failed
-            fi
+    insmod "$CAND"; inserted=$?
+    if [ "$inserted" != 0 ]; then
+        if [ "$inserted" -gt 128 ] || [ -d "$ROOT/sys/module/wl12xx" ]; then
+            said existing init-unavailable unknown; return 1
         fi
-        said stock insert-failed "$w_fw" "$w_why"; return 1
+        if [ "$w_fw" != stock ]; then
+            w_why=-
+            j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || w_why=state-unwritable
+        fi
+    elif [ "${1:-}" = prepare ]; then
+        IFS= read -r state 2>/dev/null < "$ROOT/sys/module/wl12xx/initstate" && [ "$state" = live ] ||
+            { said existing init-unavailable unknown; return 1; }
     fi
+    # Relative names pin this rename to our installation even if REMOVE and a
+    # new INSTALL finish before an abandoned rename syscall returns.
+    mv -f "$STATE" ./state && jsync . || { said existing state-unwritable unknown; return 1; }
+    [ "$inserted" = 0 ] || { said stock insert-failed stock "$w_why"; return 1; }
     said diag armed "$w_fw" "$w_why"
 }
 
+# Older launchers call pick synchronously with no arguments. Keep that entry
+# point: it owns the lock and can publish only after insmod returns success.
+# A killed caller leaves only a prepare process, which cannot publish.
+direct_pick() {
+    radio_report=$ROOT/tmp/cmutune-radio
+    FW_SLOT=$ROOT/var/run/cmutune-radio-fw
+    radio_images=$D/images
+    if [ -d "$ROOT/sys/module/wl12xx" ]; then
+        if [ ! -s "$radio_report" ]; then
+            radio_line='radio_pick driver=existing reason=loaded out=- fw=unknown'
+            radio_note
+        fi
+        return 1
+    fi
+    if ! flock -n 9; then
+        radio_line='radio_pick driver=stock reason=busy out=- fw=unknown'
+        radio_note; echo "$radio_line"; return 1
+    fi
+    (umask 077; mkdir -p "$FW_SLOT") && rm -f "$FW_SLOT/active" || return 1
+    radio_reply=$(exec 9>&-; pick); radio_rc=$?
+    radio_result
+    radio_note
+    [ -z "$radio_line" ] || echo "$radio_line"
+    return "$radio_rc"
+}
+
 case "${1:-}" in
-    '') pick;;
+    '') [ ! -L "$LOCK" ] && direct_pick 9>> "$LOCK";;
+    prepare) pick prepare;;
+    tmpfs-bound) [ "$(fw_source)" = "$FW_SLOT" ];;
     unbind) fw_unbind;;
     unbind-remove) fw_unbind remove;;
     seed) seed_want;;

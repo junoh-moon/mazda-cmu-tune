@@ -63,11 +63,7 @@ echo "insmod $b" >> "$CMUTUNE_ROOT/trace"
 if [ "$b" = wl12xx-diag.ko ] && [ -f "$CMUTUNE_ROOT/fail-correction" ]; then
     /bin/mkdir "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/state.new"
 fi
-if [ "$b" = wl12xx-diag.ko ] && [ "${RADIO_STALL:-}" = insmod ]; then
-    "$RADIO_STALL_HELPER" insmod
-fi
-if [ "$b" = wl12xx.ko ]; then
-    /bin/date +%s%N > "$CMUTUNE_ROOT/stock-ns"
+sample_image() {
     fw=$CMUTUNE_ROOT/lib/firmware; name=ti-connectivity/wl128x-fw-4-sr.bin
     for dir in "$fw/updates/3.0.35" "$fw/updates" "$fw/3.0.35" "$fw"; do
         [ -f "$dir/$name" ] || continue
@@ -75,9 +71,25 @@ if [ "$b" = wl12xx.ko ]; then
         if [ "$dir" = "$fw/updates" ] && [ -f "$CMUTUNE_ROOT/stock-bind-source" ]; then
             image=$(/bin/cat "$CMUTUNE_ROOT/stock-bind-source")
         fi
-        /bin/cat "$image" > "$CMUTUNE_ROOT/stock-image"
+        /bin/cat "$image" > "$1"
         break
     done
+}
+if [ "$b" = wl12xx_sdio.ko ]; then
+    /bin/cat "$CMUTUNE_ROOT/sys/module/wl12xx/initstate" > "$CMUTUNE_ROOT/sdio-state" 2>/dev/null
+    /bin/cat "$CMUTUNE_ROOT/tmp/cmutune-radio" > "$CMUTUNE_ROOT/sdio-row" 2>/dev/null
+    sample_image "$CMUTUNE_ROOT/sdio-image"
+fi
+if [ "$b" = wl12xx.ko ] && [ -e "$CMUTUNE_ROOT/name-taken" ]; then
+    # The name can already be reserved before sysfs publishes initstate.
+    /bin/mkdir -p "$CMUTUNE_ROOT/sys/module/wl12xx"
+    /bin/cat "$CMUTUNE_ROOT/name-taken" > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+    echo duplicate >> "$CMUTUNE_ROOT/trace"
+    exit 1
+fi
+if [ "$b" = wl12xx.ko ]; then
+    /bin/date +%s%N > "$CMUTUNE_ROOT/stock-ns"
+    sample_image "$CMUTUNE_ROOT/stock-image"
 fi
 if [ "$b" = wl12xx-diag.ko ]; then
     /usr/bin/flock -n "$CMUTUNE_ROOT/tmp/.mx5dr-mount.lock" true && echo insert-unlocked >> "$CMUTUNE_ROOT/lock-free"
@@ -87,33 +99,16 @@ if ! /bin/mkdir "$CMUTUNE_ROOT/sys/module/$n" 2>/dev/null; then
     echo "duplicate $b" >> "$CMUTUNE_ROOT/trace"
     exit 1
 fi
+echo live > "$CMUTUNE_ROOT/sys/module/$n/initstate"
 [ "$n" != wl12xx ] || echo "$b" > "$CMUTUNE_ROOT/module-choice"
 # Host tools in the stand-ins: $M holds the stock BusyBox applets.
 SH
 printf '#!/bin/sh\necho "ifconfig $*" >> "$CMUTUNE_ROOT/trace"\n' > "$M/ifconfig"
 . "$REPO/tests/radio_fixture.sh"
 radio_fixture_mount_tools "$M"
-export RADIO_STALL_HELPER=$M/stall-radio-operation
-cat > "$RADIO_STALL_HELPER" <<'SH'
-#!/bin/sh
-f=$CMUTUNE_ROOT
-case "$1:${RADIO_STALL:-}" in
-    fsync:fsync) /bin/sleep 60;;
-    mount:mount|insmod:insmod) /bin/sleep 24;;
-    mount:killed-mount)
-        /bin/kill -KILL "$(/bin/cat "$f/selector-pid")"
-        /bin/sleep 4;;
-    *) exit 99;;
-esac
-: > "$f/stall-done"
-SH
-chmod +x "$RADIO_STALL_HELPER"
 if [ -x "$M/fsync" ]; then mv "$M/fsync" "$M/fsync.stock"; fi
 cat > "$M/fsync" <<'SH'
 #!/bin/sh
-case "${RADIO_STALL:-}:${1:-}" in
-    fsync:*/state.new) "$RADIO_STALL_HELPER" fsync;;
-esac
 if [ -x "${0}.stock" ]; then exec "${0}.stock" "$@"; fi
 exec /usr/bin/sync "$@"
 SH
@@ -146,7 +141,8 @@ map() {   # file from to expected-count
 W=$T/start_wifi.sh
 map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
 map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
-map "$W" 'FW_SLOT=/tmp/cmutune-radio-fw' "FW_SLOT=$F/tmp/cmutune-radio-fw" 1
+map "$W" 'FW_SLOT=/var/run/cmutune-radio-fw' "FW_SLOT=$F/var/run/cmutune-radio-fw" 1
+map "$W" 'radio_lock=/tmp/.mx5dr-mount.lock' "radio_lock=$F/tmp/.mx5dr-mount.lock" 1
 map "$W" 'radio_report=/tmp/cmutune-radio' "radio_report=$F/tmp/cmutune-radio" 1
 map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
 map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
@@ -156,7 +152,6 @@ chmod +x "$W"
 ST=$F/data_persist/cmu-tune/radio/state
 PICK=$F/data_persist/cmu-tune/radio/pick
 PICK_SCRIPT=$PICK.script
-SLOT=$F/tmp/cmutune-radio-fw
 fresh() {   # a car between boots: stock module, our copy, wireless on, calibrated, no record
     rm -rf "$F"; mkdir -p "$F/sys/module" "$F/tmp" "$F/var/run" "$F/proc/sys/kernel/random" \
         "$F/proc/sys/net/ipv6/conf/wlan0" "$F/config-mfg" "$F/data_persist/mx5-aa-dr/guard" \
@@ -181,8 +176,6 @@ boot() {   # a new boot: new boot id, tmpfs, loaded modules and binds gone
 }
 wifi() { PATH=$M:$PATH CMUTUNE_ROOT=$F CMUTUNE_RADIO_CUT=${CUT:-} "$SH_RUN" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"; }
 pick() {
-    # Direct selector cases enter after start_wifi.sh's one-time tmpfs setup.
-    [ -d "$SLOT" ] || mkdir -p "$SLOT/ti-connectivity"
     CMUTUNE_ROOT=$F CMUTUNE_PATH=$M CMUTUNE_RADIO_CUT=${CUT:-} "$SH_DIRECT" "$PICK_SCRIPT" > "$T/out" 2>&1
 }
 trace() { awk '{n = $NF; sub(/^.*\//, "", n); print ($1 == "insmod" ? n : $0)}' "$F/trace" | tr '\n' ' '; }
@@ -192,6 +185,148 @@ STOCK_SEQ='compat.ko cfg80211.ko mac80211.ko wl12xx.ko wl12xx_sdio.ko ifconfig w
 DIAG_SEQ='compat.ko cfg80211.ko mac80211.ko wl12xx-diag.ko wl12xx_sdio.ko ifconfig wlan0 up '
 ready() { [ -f "$F/var/run/start_wifi_ready" ] && [ "$(cat "$T/rc")" = 0 ]; }
 export CMUTUNE_PATH=$M   # the edited script runs the selector with the host environment
+
+matrix() {
+    fresh; arm || return 1
+    printf '#!/bin/sh\nexec "%s" -L "%s" "%s/bin/busybox" "$@"\n' "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$T/fault-bb"
+    chmod +x "$T/fault-bb"
+    python3 -I "$REPO/tests/radio_fault_matrix.py" "$F" "$SH_DIRECT" "$M" "$T/fault-bb" "$@"
+}
+if [ -n "${RADIO_HISTORY:-}" ]; then matrix --history "$RADIO_HISTORY"; exit $?; fi
+if [ "${RADIO_MATRIX_ONLY:-0}" = 1 ]; then matrix; exit $?; fi
+
+# The shipped kernel publishes sysfs at 0x800b0364 before calling init at
+# 0x800b0910. A failed init removes the object. Model each later outcome.
+for late in coming fail live; do
+    fresh; arm
+    cat > "$PICK" <<'SH'
+#!/bin/sh
+dir=$CMUTUNE_ROOT/sys/module/wl12xx
+/bin/mkdir "$dir" && echo coming > "$dir/initstate"
+SH
+    wifi
+    case $late in
+        fail) rm -rf "$F/sys/module/wl12xx";;
+        live) echo live > "$F/sys/module/wl12xx/initstate";;
+    esac
+    check "d1-1 init coming then $late: no false ready or SDIO, reports unscored" \
+        '[ ! -e "$F/var/run/start_wifi_ready" ] && ! grep -q "wl12xx_sdio" "$F/trace" && said | grep -q "fw=unknown"' 'trace; said'
+done
+for race in coming live; do
+    fresh; arm
+    printf '#!/bin/sh\necho %s > "$CMUTUNE_ROOT/name-taken"\n' "$race" > "$PICK"
+    wifi
+    case $race in
+        coming) expected='[ ! -e "$F/var/run/start_wifi_ready" ] && ! grep -q wl12xx_sdio "$F/trace"';;
+        live) expected='ready && grep -q wl12xx_sdio "$F/trace"';;
+    esac
+    check "d1-1/m1-2 duplicate stock insertion with $race initstate: consistent continuation" \
+        "$expected && said | grep -q 'fw=unknown' && grep -q duplicate \"\$F/trace\"" 'trace; said'
+done
+fresh; arm
+cat > "$PICK" <<'SH'
+#!/bin/sh
+read -r launcher < "$CMUTUNE_ROOT/launcher-pid"
+if [ "$PPID" != "$launcher" ]; then /bin/kill -KILL "$PPID"; fi
+/bin/kill -KILL "$$"
+SH
+sed '2i echo $$ > "$CMUTUNE_ROOT/launcher-pid"' "$W" > "$T/observed-start"
+CMUTUNE_ROOT=$F PATH=$M:$PATH "$SH_RUN" "$T/observed-start" > "$T/out" 2>&1
+check 'd1-2 killing the launcher child retains the literal stock insertion' \
+    '[ "$(cat "$F/module-choice")" = wl12xx.ko ] && [ -e "$F/var/run/start_wifi_ready" ]' 'trace'
+fresh; arm
+cat > "$PICK" <<'SH'
+#!/bin/sh
+dir=$CMUTUNE_ROOT/sys/module/wl12xx
+/bin/mkdir "$dir" && echo live > "$dir/initstate"
+exit 137
+SH
+wifi
+check 'm1-2 late live diagnostic without a result is explicitly unscored' \
+    'ready && said | grep -q "driver=existing reason=late .*fw=unknown"' 'trace; said'
+check 'm1-1 documents an 18 second Wi-Fi decision in both release documents' \
+    'grep -q "R1.*18초" "$REPO/PHASE1_KO.md" && grep -q "radio.*18초" "$REPO/RELEASE_KO.md" && ! grep -Eq "Wi-Fi 시작 지연 상한 20초|순정 삽입이 20초" "$REPO/PHASE1_KO.md" "$REPO/RELEASE_KO.md"'
+fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
+# Fail both old revocation applets even on a tmpfs with space remaining.
+for a in mv rm; do
+    if [ -x "$M/$a" ]; then mv "$M/$a" "$M/$a.real"; else ln -s "/bin/$a" "$M/$a.real"; fi
+    cat > "$M/$a" <<'SH'
+#!/bin/sh
+case " $* " in *cmutune-radio-fw/ti-connectivity\ *) exit 1;; esac
+exec "$0.real" "$@"
+SH
+    chmod +x "$M/$a"
+done
+CUT=7; wifi; CUT=
+check 'd1-3 revocation fails after selector death: stock insertion reads stock' \
+    '[ "$(cat "$F/stock-image")" = image-stock ]' 'trace; cat "$F/stock-image"'
+for a in mv rm; do mv "$M/$a.real" "$M/$a"; done
+fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
+if [ -x "$M/cp" ]; then mv "$M/cp" "$M/cp.real"; else ln -s /bin/cp "$M/cp.real"; fi
+cat > "$M/cp" <<'SH'
+#!/bin/sh
+case "$2" in *cmutune-radio-fw/*) printf partial > "$2"; exit 1;; esac
+exec "$0.real" "$@"
+SH
+chmod +x "$M/cp"; wifi; mv "$M/cp.real" "$M/cp"
+check 'd1-4 ENOSPC halfway through image staging leaves no partial tmpfs file' \
+    '! grep -rlx partial "$F/tmp" | grep -q .' 'trace'
+fresh; arm
+if [ -x "$M/fsync" ]; then mv "$M/fsync" "$M/fsync.saved"; fi
+cat > "$M/fsync" <<'SH'
+#!/bin/sh
+case "$1" in */state.new)
+    echo "$$" > "$CMUTUNE_ROOT/helper-pid"
+    /bin/kill -KILL "$(/bin/cat "$CMUTUNE_ROOT/selector-pid")"
+    while [ ! -e "$CMUTUNE_ROOT/release" ]; do /bin/sleep .05; done
+    : > "$CMUTUNE_ROOT/helper-released";;
+esac
+SH
+chmod +x "$M/fsync"
+sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
+wifi
+check 'd1-5 surviving flash fsync leaves installer lock available at fallback' \
+    '[ -f "$F/helper-pid" ] && flock -n "$F/tmp/.mx5dr-mount.lock" true' 'trace'
+: > "$F/release"
+if [ -e "$F/helper-pid" ]; then
+    for i in $(seq 1 100); do [ ! -f "$F/helper-released" ] || break; sleep .05; done
+fi
+rm "$M/fsync"; [ ! -e "$M/fsync.saved" ] || mv "$M/fsync.saved" "$M/fsync"
+fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
+sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
+mv "$M/insmod" "$M/insmod.ready"
+cat > "$M/insmod" <<'SH'
+#!/bin/sh
+case "$1" in */wl12xx-diag.ko)
+    /bin/mkdir "$CMUTUNE_ROOT/sys/module/wl12xx"
+    echo coming > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+    /bin/kill -KILL "$(/bin/cat "$CMUTUNE_ROOT/selector-pid")"
+    exit 1;;
+esac
+exec "$0.ready" "$@"
+SH
+chmod +x "$M/insmod"; wifi; mv "$M/insmod.ready" "$M/insmod"
+check 'R3 interrupted init leaves a durable pending admission before any publication' \
+    '[ -f "$F/data_persist/cmu-tune/radio/initializing" ] && ! ready' 'trace; said'
+for b in 2 3; do
+    boot "$b"; wifi
+    check "R3 following boot $b uses the stock driver immediately" \
+        'ready && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && ! grep -q wl12xx-diag "$F/trace"' 'trace; said'
+done
+# A verdict must not put another optional helper between the decision and SDIO.
+fresh; arm
+if [ -x "$M/mv" ]; then mv "$M/mv" "$M/mv.saved"; else ln -s /bin/mv "$M/mv.saved"; fi
+cat > "$M/mv" <<'SH'
+#!/bin/sh
+case "$*" in *cmutune-radio.*.new*) /bin/sleep 19;; esac
+exec "$0.saved" "$@"
+SH
+chmod +x "$M/mv"
+start=$(date +%s%N); wifi; end=$(date +%s%N)
+mv "$M/mv.saved" "$M/mv"
+check 'R1 a stalled report rename cannot delay the continuation' \
+    'ready && awk -v a="$start" -v b="$end" "BEGIN {exit !(b-a <= 18e9)}"' 'trace; said'
+if [ "${RADIO_REVIEW_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
 
 # ---- 1. start_wifi.sh
 fresh; rm -f "$F/data_persist/cmu-tune/radio/pick"; wifi
@@ -203,7 +338,7 @@ check 'selector answering 0 without loading anything: the stock insertion still'
 fresh; arm; wifi
 check 'candidate chosen: our copy instead of the stock module, the rest as stock' '[ "$(trace)" = "$DIAG_SEQ" ] && ready && said | grep -q "^radio_pick driver=diag reason=armed out=1 fw=stock$"' 'trace; said; cat "$T/out"'
 check 'candidate chosen: the attempt is recorded (boot, out=1) before the insertion' '[ "$(rec boot)" = "$(cat "$F/proc/sys/kernel/random/boot_id")" ] && [ "$(rec out)" = 1 ] && [ "$(rec retired)" = - ]' 'cat "$ST"'
-fresh; arm; mkdir "$F/sys/module/wl12xx"; wifi
+fresh; arm; mkdir "$F/sys/module/wl12xx"; echo live > "$F/sys/module/wl12xx/initstate"; wifi
 check 'module already loaded (calibration earlier this boot): nothing unloaded or inserted, unscored' '[ "$(trace)" = "compat.ko cfg80211.ko mac80211.ko wl12xx_sdio.ko ifconfig wlan0 up " ] && ready && said | grep -q "driver=existing reason=loaded" && [ "$(rec out)" = 0 ]' 'trace; said'
 fresh; arm; mkdir "$F/tmp/cmutune-radio-cfg"; wifi
 check 'calibration boot (first check found no calibration file): stock, unscored' '[ "$(trace)" = "$STOCK_SEQ" ] && ready && said | grep -q "driver=stock reason=calibration" && [ "$(rec out)" = 0 ]' 'trace; said'
@@ -280,13 +415,13 @@ for c in 1 2 3 4 5 6; do
         if grep -q 'driver=diag' "$T/out"; then seq="${seq}diag,"; n=$((n + 1)); else seq="$seq$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; fi
     done
     case $c in 1|2|3) want='diag,diag,retired-two-unconfirmed,retired-two-unconfirmed,';;
-               *) want='diag,retired-two-unconfirmed,retired-two-unconfirmed,retired-two-unconfirmed,';; esac
+               *) want='retired-init,retired-init,retired-init,retired-init,';; esac
     check "cut $c of the first attempt (exit $rc, no copy inserted): later boots $seq" '[ "$rc" = 70 ] && [ "$seq" = "$want" ]' 'echo "want=$want"; cat "$T/cutlog" "$ST"'
 done
 
 # ---- 3b. the firmware image the daemon asks for (radio/want), for this boot only
-WANT=$F/data_persist/cmu-tune/radio/want; UPD=$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin
-loaded() { cat "$UPD" 2>/dev/null; }
+WANT=$F/data_persist/cmu-tune/radio/want; UPD=$F/lib/firmware/3.0.35/ti-connectivity/wl128x-fw-4-sr.bin
+loaded() { cat "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null || cat "$UPD" 2>/dev/null; }
 helper_image() {
     fw=$F/lib/firmware; name=ti-connectivity/wl128x-fw-4-sr.bin
     for dir in "$fw/updates/3.0.35" "$fw/updates" "$fw/3.0.35" "$fw"; do
@@ -295,21 +430,21 @@ helper_image() {
 }
 fwline() { sed -n 's/.* fw=\([a-z]*\).*/\1/p' "$T/out"; }
 fresh; arm; pick
-check 'want absent: the copy, the stock image (nothing bound)' 'grep -q "driver=diag reason=armed out=1 fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec fw)" = stock ]' 'cat "$T/out" "$ST"'
+check 'want absent: the copy, the stock image (no published link)' 'grep -q "driver=diag reason=armed out=1 fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec fw)" = stock ]' 'cat "$T/out" "$ST"'
 for w in psi tim; do
     fresh; arm; echo "fw=$w gen=3 seq=7" > "$WANT"; pick
-    check "want $w: the image bound where the helper looks first, recorded before the insertion, reported fw=$w" '[ "$(fwline)" = '"$w"' ] && [ "$(loaded)" = image-'"$w"' ] && [ "$(rec fw)" = '"$w"' ] && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out" "$F/trace" "$ST"'
-    check "want $w: binds only the revocable tmpfs copy" '[ "$(cat "$F/mount-source")" = "$SLOT" ] && [ ! -e "$F/data_persist/cmu-tune/radio/fwroot" ]' 'cat "$F/trace"'
-    check "want $w: installer lock held during bind and insertion" '[ ! -e "$F/lock-free" ]' 'cat "$F/lock-free"'
+    check "want $w: the image visible to the helper, recorded before the insertion, reported fw=$w" '[ "$(fwline)" = '"$w"' ] && [ "$(loaded)" = image-'"$w"' ] && [ "$(rec fw)" = '"$w"' ] && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out" "$F/trace" "$ST"'
+    check "want $w: publishes through the volatile link without a mount" '[ ! -e "$F/mount-source" ] && [ -L "$F/var/run/cmutune-radio-fw/active" ] && [ ! -e "$F/data_persist/cmu-tune/radio/fwroot" ]' 'cat "$F/trace"'
+    check "want $w: installer lock held during the diagnostic insertion" '[ ! -e "$F/lock-free" ]' 'cat "$F/lock-free"'
     boot 2; rm -f "$WANT"; echo "boot=$(cat "$F/data_persist/cmu-tune/radio/../radio/state" | sed -n 2p | cut -d= -f2)" > "$F/data_persist/cmu-tune/radio/confirm"; pick
-    check "want $w, confirmed, then a boot without want: the stock image again (the bind did not outlive its boot)" 'grep -q "fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
+    check "want $w, confirmed, then a boot without want: the stock image again (the link did not outlive its boot)" 'grep -q "fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
 done
 fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"; wifi; wifi
 check 'rerunning Wi-Fi start keeps the loaded diagnostic image and its admission witness' '[ "$(loaded)" = image-psi ] && said | grep -q "driver=diag reason=armed out=1 fw=psi$" && [ "$(rec out)" = 1 ]' 'trace; said'
 fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"
 CUT=7; wifi; CUT=
 check 'selector cut 7 before insertion: stock module and stock helper bytes' \
-    'ready && grep -q "^mount .* updates$" "$F/trace" && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && [ "$(cat "$F/stock-image")" = image-stock ] && [ ! -e "$UPD" ]' \
+    'ready && ! grep -q "^mount .* updates$" "$F/trace" && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && [ "$(cat "$F/stock-image")" = image-stock ] && [ ! -e "$UPD" ]' \
     'trace; cat "$F/stock-image" "$T/out"'
 for fallback in missing failing; do
     fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"
@@ -319,52 +454,21 @@ for fallback in missing failing; do
         failing) printf '#!/bin/sh\nexit 1\n' > "$F/data_persist/cmu-tune/radio/pick";;
     esac
     : > "$F/trace"; wifi
-    check "surviving bind, $fallback selector: stock insertion and stock helper bytes" \
+    check "abandoned admission, $fallback selector: stock insertion and stock helper bytes" \
         'ready && [ "$(cat "$F/stock-image")" = image-stock ] && [ ! -e "$UPD" ] && grep -q "^insmod wl12xx.ko$" "$F/trace"' \
         'trace; cat "$F/stock-image" "$T/out"'
 done
-# Model kernel calls that stay blocked after the selector is gone and can still
-# complete. Stock readiness comes from the last line of the real start script.
 if [ -z "${TEST_SHELL:-}" ]; then
-    for stall in fsync mount insmod killed-mount; do
-        fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"
-        export RADIO_STALL=$stall
-        awk 'NR == 2 {print "echo $$ > \"$CMUTUNE_ROOT/selector-pid\""} {print}' \
-            "$PICK_SCRIPT" > "$T/stalling-pick"
-        mv "$T/stalling-pick" "$PICK_SCRIPT"
-        date +%s%N > "$F/start-ns"
-        wifi
-        before=$(helper_image)
-        sleep 3
-        # A helper that has outlived Wi-Fi readiness must finish before checking the late view.
-        for i in $(seq 1 65); do
-            [ -e "$F/stall-done" ] && break
-            sleep 1
-        done
-        sleep 3
-        after=$(helper_image)
-        delay=none
-        if [ -s "$F/stock-ns" ]; then
-            delay=$(awk 'NR==1 {start=$1} NR==2 {printf "%.3f", ($1-start)/1e9}' "$F/start-ns" "$F/stock-ns")
-        fi
-        printf 'stall=%s stock_delay_s=%s module=%s helper_before=%s helper_after=%s\n' \
-            "$stall" "$delay" "$(cat "$F/module-choice")" "$before" "$after"
-        check "$stall: stock inserted within 20 s and reaches ready" \
-            'ready && [ "$delay" != none ] && awk -v s="$delay" "BEGIN {exit !(s <= 20)}" && [ "$(cat "$F/module-choice")" = wl12xx.ko ]' \
-            'trace; cat "$T/out"'
-        check "$stall: stock bytes at insertion, at readiness and after the helper returns" \
-            '[ -f "$F/stall-done" ] && [ "$(cat "$F/stock-image")" = image-stock ] && [ "$before" = image-stock ] && [ "$after" = image-stock ] && [ "$(cat "$F/module-choice")" = wl12xx.ko ]' \
-            'trace; cat "$T/out"'
-        if [ "$stall" = insmod ]; then
-            check 'late diagnostic insertion lost to the stock module already in the kernel' \
-                'grep -q "^duplicate wl12xx-diag.ko$" "$F/trace"' 'trace'
-        fi
-        unset RADIO_STALL
-    done
+    # A symlink stores its target as text. Verify the shipped applet checks
+    # the destination in RAM and does not dereference the flash image.
+    "$QEMU_ARM" -strace -L "$ROOTFS" "$ROOTFS/bin/busybox" ln -s /data_persist/radio-test-absent "$T/active" 2>"$T/link.trace"
+    check 'publication touches only the tmpfs destination' \
+        '[ -L "$T/active" ] && grep -F /data_persist/radio-test-absent "$T/link.trace" | grep -q " symlink(" && ! grep -F /data_persist/radio-test-absent "$T/link.trace" | grep -v " symlink(" | grep -q .' 'cat "$T/link.trace"'
+    if matrix; then ok 'R1-R4 boundary matrix'; else bad 'R1-R4 boundary matrix'; fi
 fi
 fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 rm "$F/tmp/cmutune-radio"; wifi
-check 'existing module without a report, with psi still bound: firmware unknown' \
+check 'existing module without a report, with psi still published: firmware unknown' \
     '[ "$(loaded)" = image-psi ] && said | grep -q "driver=existing reason=loaded out=- fw=unknown$"' 'trace; said'
 fresh; arm
 mkdir -p "$F/foreign/ti-connectivity"; echo foreign > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
@@ -433,10 +537,8 @@ fresh; arm; rm "$F/data_persist/cmu-tune/radio/updates-ours"; echo 'fw=psi gen=1
 check 'want psi, the search folder not made by us: the stock image' 'grep -q "fw=stock fwwhy=updates-not-ours$" "$T/out"' 'cat "$T/out"'
 fresh; arm; echo x > "$F/lib/firmware/updates/other"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 check 'want psi, something else in the search folder: the stock image' 'grep -q "fw=stock fwwhy=updates-not-ours$" "$T/out"' 'cat "$T/out"'
-fresh; arm; : > "$F/fail-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'want psi, the bind failing: the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind-mount$" "$T/out" && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
 fresh; arm; : > "$F/fail-wl12xx-diag.ko"; echo 'fw=tim gen=1 seq=1' > "$WANT"; wifi
-check 'failed diagnostic insert after bind: stock helper bytes and debit retained without charging tim' \
+check 'failed diagnostic insert before publication: stock helper bytes and debit retained without charging tim' \
     'ready && [ "$(cat "$F/stock-image")" = image-stock ] && [ -z "$(loaded)" ] && [ "$(rec fw)" = stock ] && [ "$(rec out)" = 1 ]' \
     'cat "$T/out" "$F/trace" "$ST"'
 boot 2; rm "$F/fail-wl12xx-diag.ko"; pick
@@ -448,33 +550,14 @@ check 'failed insertion and failed record correction: stock insertion and one ro
     'cat "$T/out" "$ST"'
 fresh; arm; : > "$F/fail-wl12xx-diag.ko"; : > "$F/fail-umount"; echo 'fw=tim gen=1 seq=1' > "$WANT"; pick
 check 'want tim, the copy failing to insert and the unmount failing too: the image out of reach all the same (the stock module loads the stock image), said fw=stock' 'grep -q "driver=stock reason=insert-failed out=1 fw=stock$" "$T/out" && [ ! -e "$UPD" ]' 'cat "$T/out" "$F/trace"; ls -lR "$F/lib/firmware"'
-fresh; arm; : > "$F/corrupt-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'want psi, the bound bytes not the pin: unbound, the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind-md5$" "$T/out" && [ ! -e "$UPD" ]' 'cat "$T/out" "$F/trace"'
-fresh; arm; : > "$F/corrupt-mount"; : > "$F/fail-umount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'want psi, bound verification failing and unmount failing: image hidden, stock image and no psi charge' 'grep -q "driver=diag.*fw=stock fwwhy=bind-md5$" "$T/out" && [ "$(rec fw)" = stock ] && [ ! -e "$UPD" ]' 'cat "$T/out" "$ST"'
-fresh; arm
-mkdir -p "$F/foreign/ti-connectivity"; echo foreign > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
-: > "$F/replace-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'a foreign replacement during bind verification is never unmounted by the selector' '[ "$(loaded)" = foreign ] && ! grep -q "^umount" "$F/trace" && grep -q "fw=unknown" "$T/out"' 'trace; cat "$T/out"'
+fresh; arm; : > "$F/fail-mount"; : > "$F/fail-umount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; wifi
+check 'the launcher can publish a pinned image with both mount syscalls disabled' \
+    '[ "$(loaded)" = image-psi ] && ! grep -Eq "^(u?mount) " "$F/trace" && ready' 'trace; said'
 fresh; arm
 mkdir -p "$F/foreign"
 CMUTUNE_ROOT=$F "$M/mount" -o bind "$F/foreign" "$F/lib/firmware/updates"
 : > "$F/trace"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 check 'empty foreign mount: selector leaves it alone' 'grep -q "fwwhy=updates-not-ours" "$T/out" && ! grep -q "^mount" "$F/trace"' 'trace; cat "$T/out"'
-# a bind that failed before the insertion: the image never reached the chip, so it is not charged
-fresh; arm
-mkdir -p "$F/foreign/ti-connectivity"; echo foreign > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
-CMUTUNE_ROOT=$F "$M/mount" -o bind "$F/foreign" "$F/lib/firmware/updates"
-: > "$F/trace"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-check 'foreign firmware visible at the helper path: report unknown and leave the bytes alone' \
-    '[ "$(loaded)" = foreign ] && grep -q "fw=unknown fwwhy=updates-not-ours$" "$T/out" && ! grep -q "^umount" "$F/trace"' \
-    'trace; cat "$T/out"'
-
-for f in fail-mount corrupt-mount; do
-    fresh; arm; : > "$F/$f"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
-    r1=$(rec fw); rm -f "$F/$f"; boot 2; pick
-    check "want psi, $f: recorded as a stock attempt; next boot (unconfirmed) psi still allowed" '[ "$r1" = stock ] && grep -q "out=2 fw=psi$" "$T/out" && [ "$(rec bad)" = - ]' 'echo "first record fw=$r1"; cat "$T/out" "$ST"'
-done
 # an image that did not come up once is not tried again (its debt): one Wi-Fi start, not two
 fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 boot 2; pick
@@ -486,6 +569,20 @@ boot 4; echo 'fw=psi gen=1 seq=3' > "$WANT"; pick
 check 'tim unconfirmed too: the stock image, both marked' 'grep -q "out=2 fw=stock fwwhy=psi-failed-once$" "$T/out" && [ "$(rec bad)" = psi,tim ]' 'cat "$T/out" "$ST"'
 boot 5; pick
 check 'two unconfirmed: retired: the stock module and the stock image for good' 'grep -q "driver=stock reason=retired-two-unconfirmed out=2 fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec retired)" = two-unconfirmed ]' 'cat "$T/out" "$ST"'
+# A full tmpfs can reject the single publication link after the live driver
+# was accepted. SDIO must then see stock and the daemon must not score tim.
+fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"
+if [ -x "$M/ln" ]; then mv "$M/ln" "$M/ln.real"; else ln -s /bin/ln "$M/ln.real"; fi
+cat > "$M/ln" <<'SH'
+#!/bin/sh
+case "$*" in *cmutune-radio-fw/active) exit 1;; esac
+exec "$0.real" "$@"
+SH
+chmod +x "$M/ln"
+wifi
+check 'failed publication after LIVE keeps stock helper bytes and reports an unscored image' \
+    'ready && [ "$(helper_image)" = image-stock ] && said | grep -q "fw=unknown" && [ "$(rec out)" = 1 ]' 'trace; said'
+mv "$M/ln.real" "$M/ln"
 # a version 1 record (before the images) still reads
 fresh; printf 'cmutune-radio 1\nboot=-\nout=0\nretired=-\nstock=%s\ncand=%s\n' "$SMD5" "$CMD5" > "$ST"
 printf 'sum=%s\n' "$(md5sum < "$ST" | cut -c1-32)" >> "$ST"; echo 'fw=tim gen=1 seq=1' > "$WANT"; pick
@@ -493,9 +590,9 @@ check 'a version 1 record: read (fw=stock, nothing failed), written back as vers
 # a power cut at every write boundary of an image attempt, then ordinary boots without the image wanted
 for c in 1 2 3 4 5 6 7; do
     fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"; CUT=$c; pick; rc=$?; CUT=
-    bound=$(loaded); rm -f "$WANT"; seq=''
+    published=$(loaded); rm -f "$WANT"; seq=''
     for b in 21 22 23; do boot "$b"; pick; seq="$seq$(fwline)/$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; done
-    check "image attempt cut $c (bound in the cut boot: ${bound:-no}): later boots $seq never the image" '[ "$rc" = 70 ] && case "$seq" in *tim*) false;; *) true;; esac && [ -z "$(loaded)" ]' 'cat "$ST"'
+    check "image attempt cut $c (published in the cut boot: ${published:-no}): later boots $seq never the image" '[ "$rc" = 70 ] && case "$seq" in *tim*) false;; *) true;; esac && [ -z "$(loaded)" ]' 'cat "$ST"'
 done
 
 # ---- 4. the diagnostic module as INSTALL makes it: car/lib.sh grow_edit in this shell, from the stock module

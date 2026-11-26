@@ -10,7 +10,8 @@ Everything the guest runs is made at test time from the stock root and this repo
 The guest's PID 1 mounts proc/sys/tmpfs/debugfs, loads mmc_core and rfkill (on the car loaded before),
 runs the edited start_wifi.sh as the Service Manager would, then reports. Checked: the selector chose the
 copy and recorded the attempt before inserting it, the kernel loaded it (Live, mac80211 and cfg80211 used by
-it, wl12xx_sdio after it), the script went on to its end, a second selector run in the same boot does nothing.
+it, wl12xx_sdio after it), the script went on to its end, and the stock firmware helper delivered the selected bytes.
+A second selector run in the same boot does nothing. The full-tmpfs boot checks stock delivery on ENOSPC.
 Not provable without the chip: no SDIO card is present, so the driver never probes, no wiphy, no wlan0
 and no debugfs node (the node and the fixed reads are checked by tests/wl12xx_diag_test.py and
 waa/tests/daemon/fwread_test.c instead).
@@ -59,12 +60,16 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 /bin/busybox --install -s
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t tmpfs tmpfs /tmp
+mount -t tmpfs -o size=1m tmpfs /tmp
 mount -t debugfs none /sys/kernel/debug
-mkdir -p /var/run
+mkdir -p /tmp/var/run
 # /data_persist is its own file system on the car (relfs on mmcblk0p2), as here: a tmpfs with the same files
 # (the kernel refuses a bind whose source lies on the initramfs root itself: EINVAL)
 mkdir -p /dp-files && cp -a /data_persist/. /dp-files/ && mount -t tmpfs tmpfs /data_persist && cp -a /dp-files/. /data_persist/
+radio=/data_persist/cmu-tune/radio
+pin=$(awk '$1 == "psi" {print $2}' "$radio/fw.pins")
+mkdir -p "$radio/images/$pin/ti-connectivity"
+ln "$radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin" "$radio/images/$pin/ti-connectivity/"
 echo "DATA_PERSIST $(grep -c ' /data_persist ' /proc/mounts)"
 echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
 for m in drivers/mmc/core/mmc_core net/rfkill/rfkill; do insmod /lib/modules/3.0.35/kernel/$m.ko; echo "PREREQ ${m##*/} rc=$?"; done
@@ -72,19 +77,26 @@ if [ -x /data_persist/cmu-tune/radio/pick ]; then
     /data_persist/cmu-tune/radio/pick seed
     echo "FW_WANT $(cat /data_persist/cmu-tune/radio/want)"
 fi
+if [ -e /full-tmp ]; then
+    dd if=/dev/zero of=/tmp/fill bs=4096 count=512 2>/dev/null || echo TMP_ENOSPC
+fi
 /jci/scripts/start_wifi.sh
 echo "START_WIFI rc=$?"
 echo "PICK_LINE $(cat /tmp/cmutune-radio)"
 echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
 echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
 echo "FW_MOUNT $(grep -c ' /lib/firmware/updates ' /proc/mounts)"
-src=$(stat -c '%d:%i' /tmp/cmutune-radio-fw)
-dst=$(stat -c '%d:%i' /lib/firmware/updates)
-[ -n "$src" ] && [ "$src" = "$dst" ] && echo "FW_SOURCE tmpfs"
-echo "FW_LOADABLE $(md5sum /lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
+echo "INITSTATE $(cat /sys/module/wl12xx/initstate)"
+echo "FW_LOADABLE $(md5sum /lib/firmware/3.0.35/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
 echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 /data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"
 echo "PICK_AGAIN_LINE $(cat /tmp/cmutune-radio)"
+# The stock udev helper accepts SYSFS_PATH. Capture its real bytes at a
+# synthetic firmware endpoint; this VM has no SDIO card to make that request.
+ep=/fw-request/class/firmware/dev/fw
+mkdir -p "$ep"; : > "$ep/data"; : > "$ep/loading"
+SYSFS_PATH=/fw-request /usr/libexec/firmware --firmware=ti-connectivity/wl128x-fw-4-sr.bin --devpath=/class/firmware/dev/fw
+echo "HANDOFF $(cat "$ep/loading") $(md5sum "$ep/data")"
 echo "VM_END_RC=0"
 sync
 poweroff -f
@@ -121,7 +133,9 @@ def stock_file(name, mode=0o755):
     put(name, open(os.path.join(ROOTFS, name), 'rb').read(), mode)
 put('init', INIT.encode())
 stock_file('bin/busybox')
-for lib in ('ld-linux.so.3', 'libc.so.6', 'libm.so.6'):
+stock_file('usr/libexec/firmware')
+stock_file('lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin', 0o644)
+for lib in ('ld-linux.so.3', 'libc.so.6', 'libm.so.6', 'librt.so.1', 'libpthread.so.0'):
     put('lib/' + lib, open(os.path.realpath(os.path.join(ROOTFS, 'lib', lib)), 'rb').read())
 for m in ('compat/compat.ko', 'net/wireless/cfg80211.ko', 'net/mac80211/mac80211.ko', 'net/rfkill/rfkill.ko',
           'drivers/mmc/core/mmc_core.ko', 'drivers/net/wireless/wl12xx/wl12xx.ko',
@@ -146,7 +160,7 @@ put('data_persist/cmu-tune/radio/fw.pins', f'psi {md5(psi)}\n'.encode(), 0o644)
 put('data_persist/cmu-tune/radio/updates-ours', b'', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
 def write_initrd(name, files):
-    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr', 'usr/bin', 'usr/sbin', 'sbin', 'lib/firmware', 'lib/firmware/updates'}
+    dirs = {'proc', 'sys', 'dev', 'tmp', 'usr', 'usr/bin', 'usr/sbin', 'sbin', 'lib/firmware', 'lib/firmware/updates'}
     for n in files:
         p = os.path.dirname(n)
         while p:
@@ -163,18 +177,25 @@ def write_initrd(name, files):
             emit(n, stat.S_IFDIR | 0o755)
         for n, (mode, data) in sorted(files.items()):
             emit(n, mode, data)
+        emit('lib/firmware/3.0.35', stat.S_IFLNK | 0o777, b'/var/run/cmutune-radio-fw/active')
+        emit('var', stat.S_IFLNK | 0o777, b'/tmp/var')
         emit('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
         emit('dev/console', stat.S_IFCHR | 0o600, major=5, minor=1)
+        emit('dev/zero', stat.S_IFCHR | 0o666, major=1, minor=5)
         emit('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
         emit('TRAILER!!!', 0)
 write_initrd('initrd.gz', files)
+os.makedirs(os.path.join(OUT, 'full'))
+write_initrd('full/initrd.gz', {**files, 'full-tmp': (stat.S_IFREG | 0o600, b'')})
 # the stock control: the same initrd without the selector (an INSTALL interrupted, or REMOVE's first step)
 write_initrd('initrd-stock.gz', {k: v for k, v in files.items() if k != 'data_persist/cmu-tune/radio/pick'})
-open(os.path.join(OUT, 'boot.py'), 'w').write(BOOT)
+for folder in (OUT, os.path.join(OUT, 'full')):
+    with open(os.path.join(folder, 'boot.py'), 'w') as script_file:
+        script_file.write(BOOT)
 pack = os.path.join(REPO, 'aa-dr/tests/packaging')
-def boot(initrd, console):
+def boot(initrd, console, folder=OUT):
     return subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--memory', '890m', '--cpus', '1',
-                           '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{OUT}:/out', '-v', f'{pack}:/pack:ro',
+                           '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{folder}:/out', '-v', f'{pack}:/pack:ro',
                            '-v', f'{KERNEL}:/zImage:ro', '--env', 'PYTHONDONTWRITEBYTECODE=1', 'cmutune-qemu:7.2.22',
                            'python3', '/out/boot.py', '/out/' + initrd, '/out/' + console], capture_output=True, text=True,
                           timeout=400)
@@ -185,6 +206,8 @@ r = boot('initrd.gz', 'console.log')
 log = console_of('console.log')
 r2 = boot('initrd-stock.gz', 'console-stock.log')
 stock_log = console_of('console-stock.log')
+full_boot = boot('initrd.gz', 'console.log', os.path.join(OUT, 'full'))
+full_log = console_of('full/console.log')
 stock_wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')], re.M)
 passed = failed = 0
 def check(name, cond):
@@ -193,14 +216,24 @@ def check(name, cond):
     passed, failed = passed + bool(cond), failed + (not cond)
 boot = (re.search(r'BOOT_ID=(\S+)', log) or [None, '?'])[1]
 check('the stock kernel reached the guest init (Linux version 3.0.35)', 'Linux version 3.0.35' in log and 'BOOT_ID=' in log)
+if full_boot.returncode:
+    print(full_boot.stderr.strip())
+check('actual tmpfs ENOSPC: no override or mount, live core and SDIO, startup finished',
+      full_boot.returncode == 0 and 'TMP_ENOSPC' in full_log and 'FW_MOUNT 0' in full_log
+      and 'INITSTATE live' in full_log and 'START_WIFI rc=0' in full_log
+      and 'FW_LOADABLE md5sum:' in full_log and re.search(r'^wl12xx_sdio .* Live', full_log, re.M))
 check('prerequisites loaded (mmc_core, rfkill)', 'PREREQ mmc_core rc=0' in log and 'PREREQ rfkill rc=0' in log)
 check('the installer seed was published by the car BusyBox', 'FW_WANT fw=psi gen=0 seq=0\n' in log)
 check('the selector chose the copy and the psi image requested by the installer seed (driver=diag reason=armed out=1 fw=psi)',
       'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
 check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=psi)',
       f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=psi bad=- ' in log)
-check('the psi image bound where the stock firmware helper looks first (/lib/firmware/updates), its pinned md5',
-      'FW_MOUNT 1' in log and 'FW_SOURCE tmpfs' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
+check('live sysfs state and pinned psi at the helper path with no boot-time mount',
+      'INITSTATE live' in log and 'FW_MOUNT 0' in log and
+      f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/3.0.35/' in log)
+check('stock firmware helper delivers pinned psi on acceptance, stock on fallback and ENOSPC',
+      f'HANDOFF 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
+      all(f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))

@@ -3338,10 +3338,15 @@ class Trial(unittest.TestCase):
         self.addCleanup(self.resume_wall_clock)
         self.advance(.5)
         self.assertEqual(self.arms(), [])
-        # The stock service manager removes the ready flag when the script exits.
-        # Keep the clock frozen below the next periodic readiness poll.
-        marker.touch()
-        marker.unlink()
+        # The stock service manager can remove the flag before the
+        # coordinator sees the event. Queue both operations while it is stopped.
+        self.daemon.send_signal(signal.SIGSTOP)
+        try:
+            wait_for(lambda: os.waitid(os.P_PID, self.daemon.pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT))
+            marker.touch()
+            marker.unlink()
+        finally:
+            self.daemon.send_signal(signal.SIGCONT)
         self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown")
         self.logged("ap_start bds=")
 

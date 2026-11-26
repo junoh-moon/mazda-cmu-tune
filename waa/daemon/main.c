@@ -21,7 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int stream_end_requested_playback(void);
+int stream_requested_playback(void);
 
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
@@ -427,7 +427,7 @@ static void finish(const char *reason, int failed)
         vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0,
                          known ? &v : NULL, reason);
     }
-    if (offered && stream_end_requested_playback())
+    if (offered && stream_requested_playback())
         arm_playback_request();
     arm_session_end(reason, charged && (d.joined || d.creds_written), d.active);
     if (charged) {
@@ -691,7 +691,7 @@ static void arm(void)
         d.blocked = "boot-listen";
         return;
     }
-    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS)) {
+    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, 2407 + 5 * arm_channel())) {
         defer_admission("ap-facts");
         return;
     }
@@ -996,7 +996,7 @@ static int prepare_start(void)
     char ip[16], mac[18];
     unsigned freq;
     int recheck = wpp_now_ms() - d.ap_facts_at > AP_FACTS_FRESH_MS;
-    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
+    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, 2407 + 5 * arm_channel()) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
                      freq != d.freq)) ||
         access(d.ready, F_OK)) {
         defer_admission("ap-lost-before-offer");
@@ -1376,8 +1376,11 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
                                           * judged for a wired session too, with its own row label */
         stream_minute_row(transport); /* Fable S4: the path evidence of a drive that never reaches its finish */
-        if (!strcmp(transport, "wireless"))
+        if (!strcmp(transport, "wireless")) {
+            if (stream_requested_playback())
+                arm_playback_request();
             arm_checkpoint();
+        }
         /* H1: one sync for the whole minute, AFTER every row. Before this the
          * stream rows were written after the sync and a cut in that minute
          * lost them; their logw= is timed by log_sync into the next row. */
@@ -1513,6 +1516,27 @@ static int radio_boot_ready(void)
 
 static int frozen_exit(void);
 
+static pid_t trial_work(int *reader, enum arm_action action)
+{
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK))
+        return -1;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (!child) {
+        close(fds[0]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        _exit(arm_work_send(d.record.boot, fds[1], action) ? 1 : 0);
+    }
+    close(fds[1]);
+    if (child < 0)
+        close(fds[0]);
+    else
+        *reader = fds[0];
+    return child;
+}
+
 static int run(void)
 {
     int busfd = -1, worker_started = 0, ap_was_ready = 0, bus_attempts = 0;
@@ -1542,7 +1566,7 @@ static int run(void)
     d.recovery = fork();
     if (!d.recovery) {
         close(trial_pipe[0]);
-        int trial_failed = arm_boot_send(d.record.boot, trial_pipe[1]);
+        int trial_failed = arm_work_send(d.record.boot, trial_pipe[1], ARM_BOOT);
         close(trial_pipe[1]);
         struct receiver s;
         int down_failed = ap_down_needed() ? ap_down() : 0;
@@ -1561,8 +1585,8 @@ static int run(void)
         close(trial);
         return -1;
     }
-    int64_t next_memory = 0;
-    int cleaning_worker = 0;
+    int64_t next_memory = 0, next_trial = 0;
+    int cleaning_worker = 0, start_prepared = 0;
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
         stop_offers("ap-retry-exhausted");
@@ -1575,11 +1599,15 @@ static int run(void)
                 d.recovery = 0;
                 if (cleaning_worker)
                     ap_until = now + 500;
-                if (!WIFEXITED(status) || WEXITSTATUS(status) || arm_boot_take(&trial)) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status) || arm_work_take(&trial)) {
                     note("ap_or_shim_cleanup_failed");
                     d.fatal = 1;
                     break;
                 }
+                /* The AP address notification can arrive during the ready
+                   checkpoint while listen admission is deferred. */
+                if (worker_started)
+                    observe_idle_shim(worker_started);
             }
         }
         if (cleaning_worker && !d.recovery) {
@@ -1589,6 +1617,17 @@ static int run(void)
                 note("ap_supervisor_still_live");
                 worker_started = d.fatal = 1;
                 break;
+            }
+        }
+        if (!d.recovery && !d.record.stopped && arm_boot_pending() && now >= next_trial) {
+            next_trial = now + (now - boot < 60000 ? 1000 : QUERY_MS);
+            if (arm_boot_available(d.record.boot)) {
+                d.recovery = trial_work(&trial, ARM_BOOT);
+                if (d.recovery < 0) {
+                    d.recovery = 0;
+                    d.fatal = 1;
+                    break;
+                }
             }
         }
         int health = now >= next_bds;
@@ -1628,7 +1667,7 @@ static int run(void)
         if (d.record.stopped) {
             if (d.phase != IDLE)
                 finish("quiesce", 0);
-        } else if (!d.recovery && !cleaning_worker && !worker_started && d.record.pid &&
+        } else if (!d.recovery && !arm_boot_pending() && !cleaning_worker && !worker_started && d.record.pid &&
                    (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
                    now >= next_memory && stock_retry_ready(health, now)) {
             long memory = available_kib();
@@ -1641,6 +1680,16 @@ static int run(void)
             } else if (!bds_same(&d.record)) {
                 stop_offers("bds-restarted");
             } else {
+                if (!start_prepared && arm_start_needs_save()) {
+                    d.recovery = trial_work(&trial, ARM_START);
+                    if (d.recovery < 0) {
+                        d.recovery = 0;
+                        d.fatal = 1;
+                        break;
+                    }
+                    start_prepared = 1;
+                    continue; /* release the launch only after the pending write completed */
+                }
                 next_memory = 0;
                 if (d.ap_released) {
                     d.record.radio = AP_RETRY_USED;
@@ -1652,7 +1701,9 @@ static int run(void)
                 ap_was_ready = d.ap_released = 0;
                 worker_started = 1;
                 ap_until = now + 180000;
-                arm_start(); /* arm.c: the radio_arm row; ap.c passes the arm to ap.sh */
+                if (!start_prepared)
+                    arm_start(); /* no pending checkpoint needed */
+                start_prepared = 0;
                 if (ap_start())
                     note("ap_launch_failed");
                 else {
@@ -1661,7 +1712,7 @@ static int run(void)
                 }
             }
         }
-        if (worker_started) {
+        if (worker_started && !d.recovery) {
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = !access(d.ready, F_OK);
             if (alive && !d.record.stopped && arm_restart_due()) {
@@ -1700,7 +1751,9 @@ static int run(void)
                 d.ap_released = 1;
                 if (!d.record.stopped) {
                     int yielded = !alive && !ap_was_ready && ap_preflight_owner();
-                    if (!yielded)
+                    if (yielded)
+                        arm_ap_stock();
+                    else
                         arm_ap_lost(); /* arm.c: on B, retired; the retry below starts A */
                     if (d.record.radio == AP_RETRY_USED && !yielded)
                         stop_offers("ap-retry-exhausted");
@@ -1733,11 +1786,16 @@ static int run(void)
                 }
                 cleaning_worker = 1;
             } else if (ready) {
-                static int first_ready = 1;
-                if (first_ready) { /* idle AP cost and one durable checkpoint (opus-b F2/F10) */
-                    first_ready = 0;
+                if (!ap_was_ready) {
                     ap_logs(); /* fallback and recovery rows precede readiness */
-                    arm_ready(); /* arm.c: an eligible boot */
+                    if (arm_ready_needs_save()) {
+                        d.recovery = trial_work(&trial, ARM_READY);
+                        if (d.recovery < 0) {
+                            d.recovery = 0;
+                            d.fatal = 1;
+                            break;
+                        }
+                    }
                     resource_point("ap-ready");
                     snapshot("ap-ready");
                     no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
@@ -1829,11 +1887,15 @@ static int run(void)
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
+        if (!d.recovery && arm_boot_pending() && next_trial > now && next_trial < until)
+            until = next_trial;
         if (listen_retry_due && listen_retry_due < until)
             until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
         link_tick(d.active ? &until : NULL);
+        if (fwr_firmware_mismatch())
+            arm_firmware_mismatch();
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active)
@@ -2005,7 +2067,7 @@ static int run(void)
         do {
             child = waitpid(d.recovery, &status, 0);
         } while (child < 0 && errno == EINTR);
-        if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || arm_boot_take(&trial))
+        if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || arm_work_take(&trial))
             d.fatal = 1;
     }
     if (trial >= 0)

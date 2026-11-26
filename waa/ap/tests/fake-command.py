@@ -339,8 +339,10 @@ elif name == "hostapd":
                     if (d / "stations").exists()
                     else "0"
                 )
+                channel = 1 if channel1() else 6
                 s.sendto(
-                    f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
+                    f"num_sta[0]={stations}\nstate=ENABLED\nfreq={2407 + 5 * channel}\n"
+                    f"channel={channel}\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
 elif name == "ping":

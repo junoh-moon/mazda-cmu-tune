@@ -83,6 +83,8 @@ static char g_state_line[4096]; /* H2/H3: this session's state line, for the add
 static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
 static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
+static long long base_rx, base_rx_pid;
+static char base_rx_gen[40];
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
@@ -746,6 +748,10 @@ int stream_offer_start(void)
 {
     long long s, p, g, u, w;
     counters(base, &s, &p, &g, &base_gap_at, &u, &w);
+    base_rx = 0;
+    base_rx_pid = base[0];
+    field(g_state_line, "own_rx", &base_rx);
+    snprintf(base_rx_gen, sizeof base_rx_gen, "%s", g_words[W_GEN]);
     if (s > base_start) base_start = s;
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
@@ -1496,14 +1502,30 @@ void stream_early_sample(const char *session)
     miss_clear(0); /* H5 */
 }
 
+static int requested_playback;
+
+static int playback_requested(const struct stream_in *in, long long pid)
+{
+    long long rx_base = pid == base_rx_pid && !strcmp(in->gen, base_rx_gen) ? base_rx : 0;
+    return in->wireless && !in->audio_ms &&
+           (in->starts || in->pcm_starts || in->rx > rx_base || in->own_units || in->pcm_media_pushes);
+}
+
+int stream_requested_playback(void)
+{
+    return requested_playback;
+}
+
 void stream_minute_row(const char *session)
 {
     struct stream_in in;
     long long v[NKEYS];
+    requested_playback = 0;
     g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
     stream_gap_rows();
     if (!gather(&in, v, 1, 1, session))
         return;
+    requested_playback = playback_requested(&in, v[0]);
     stream_aac_rows(&in, "minute", session);
     stream_aac3_row(&in, "minute", session);
     stream_setup_check(&in, session, 1);
@@ -1554,12 +1576,6 @@ void stream_session_check(const char *session)
     note("stream_lowered why=%s session=%s", bad, session);
 }
 
-static int end_requested_playback;
-int stream_end_requested_playback(void)
-{
-    return end_requested_playback;
-}
-
 void stream_session_end(int accepted, int connected, const char *session)
 {
     struct stream_in in;
@@ -1567,8 +1583,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     long long v[NKEYS];
     stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
-    end_requested_playback = in.wireless && connected && !in.audio_ms &&
-                             (in.starts || in.pcm_starts || in.rx || in.own_units || in.pcm_media_pushes);
+    requested_playback = have && connected && playback_requested(&in, v[0]);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         in.strike_n = record_in(&in, session);

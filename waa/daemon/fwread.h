@@ -67,6 +67,7 @@ void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word);
 void fwr_begin_pass(int health);
 void fwr_session_start(const char *debugfs, const char *phy);
 void fwr_session_end(void);
+void fwr_collect(int64_t now);
 void fwr_tick(int64_t now, int64_t *until);
 void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
 /* A debugfs file the driver serves under its mutex (driver_state, txdiag_v2, fw-statistics), read by the session's
@@ -75,11 +76,14 @@ void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
    (its late answer is dropped). The loop never waits longer for the driver. */
 enum { FWR_FILE_MAX = 4096 };
 int fwr_read_file(const char *path, char *buf, size_t cap);
+int fwr_read_state(const char *path, char *buf, size_t cap);
 void fwr_minute_rows(void);
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
 /* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the
    station both rose since its previous call for the same station (rxtx: its counters, -1 unread) */
 void fwr_confirm(const char *station, const long long rxtx[2]);
+int fwr_firmware_mismatch(void);
+int fwr_firmware_unverified(void);
 int fwr_confirm_due(void); /* 1 while the copy runs this boot and nothing confirmed it yet */
 #endif

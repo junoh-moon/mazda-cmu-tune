@@ -1970,11 +1970,11 @@ class Storage(unittest.TestCase):
         # session (waa/tests/daemon/fwread_test.c "rows": the real worker and formatting against its fake
         # nl80211 peer), each with this writer's timestamp, a space and the newline, added per minute
         diag = subprocess.run([str(FIXTURE.with_name("test_fwread")), "rows"], capture_output=True, text=True,
-                              timeout=120)
+                              timeout=20)
         self.assertEqual(diag.returncode, 0, diag.stderr)
         diag_rows = [r for r in diag.stdout.splitlines() if r]
-        self.assertTrue(any(r.startswith("fwgate ") for r in diag_rows) and any(r.startswith("txq ") for r in diag_rows),
-                        diag.stdout)
+        self.assertEqual(sum(r.startswith("fwgate ") for r in diag_rows), 10, diag.stdout)
+        self.assertEqual(sum(r.startswith("txq ") for r in diag_rows), 2, diag.stdout)
         diag_minute = sum(len(r) + len(rows[-1].split()[0]) + 2 for r in diag_rows) // 10
         print(f"with the diagnostic driver: +{diag_minute} B a minute ({len(diag_rows)} rows in 10 minutes), "
               f"ordinary {sum(ordinary.values()) + diag_minute}", flush=True)

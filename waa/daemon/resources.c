@@ -687,7 +687,7 @@ struct fw {
     int ps, bt, hps; /* hps: the host's ap_ps_map (-1 no such line) */
     unsigned txq, alloc;
 };
-static int fw_read(struct fw *f)
+static int fw_read(struct fw *f, int periodic)
 {
     char path[PATH_MAX], text[4096];
     f->ps = f->bt = f->hps = -1;
@@ -695,7 +695,7 @@ static int fw_read(struct fw *f)
     if (!*wl.debugfs)
         return 0;
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
-    if (fwr_read_file(path, text, sizeof text) <= 0)
+    if ((periodic ? fwr_read_state(path, text, sizeof text) : fwr_read_file(path, text, sizeof text)) <= 0)
         return 0; /* also a read the driver holds (a recovery): this sample is missing */
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
@@ -1220,7 +1220,7 @@ static void stall_fw(int64_t now)
         return;
     }
     struct fw f;
-    int ok = fw_read(&f);
+    int ok = fw_read(&f, 0);
     if (ok && st.fw_due)
         fw_minute(&f, now);
     st.fw_due = 0;
@@ -1866,7 +1866,7 @@ static void ps_tick(int64_t now)
         return; /* stall_fw reads at this rate itself */
     struct fw f;
     char fresh;
-    if (!fw_read(&f))
+    if (!fw_read(&f, 1))
         return;
     ps_account(&f, &fresh);
     if (wl.minute_due)
@@ -1881,7 +1881,7 @@ void link_tick(int64_t *until)
     if (!wl.on || !until)
         return;
     int64_t now = wpp_now_ms();
-    fwr_tick(now, until);
+    fwr_collect(now);
     if (now >= wl.next) {
         link_second(now);
         wl.next = now + 1000;
@@ -1890,6 +1890,7 @@ void link_tick(int64_t *until)
     } else if (st.on && now >= st.next)
         stall_poll(now);
     ps_tick(now);
+    fwr_tick(now, until);
     if (wl.next < *until)
         *until = wl.next;
     if (st.on && st.next < *until)

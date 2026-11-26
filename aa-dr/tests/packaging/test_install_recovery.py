@@ -160,7 +160,7 @@ class InstallRecoveryTests(unittest.TestCase):
                     self.assertEqual(self.script('install.sh', '--mode=BETA', shell=shell).returncode, 0, context)
             self.assertGreater(stages, 15, shell)
 
-    def test_remove_clears_radio_trial_before_installed_marker(self):
+    def test_remove_clears_radio_trial_at_installed_marker(self):
         self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
         persist = self.root / 'data_persist'
         record = persist / 'waa/radio-arm'
@@ -173,9 +173,9 @@ class InstallRecoveryTests(unittest.TestCase):
         for path in (record, retired, staged, want):
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.write_text('trial evidence\n')
-        # Lose power on entry to the first durability boundary after unlinking installed.txt.
+        # Lose power at the final sync, after both the installed marker and the trial files are gone.
         lines = self.uninstall_text.splitlines()
-        marker = next(i for i, line in enumerate(lines) if line == 'rm -f "$BASE/pending" "$BASE/installed.txt"')
+        marker = next(i for i, line in enumerate(lines) if line.startswith('    rm -f "$persist/waa/radio-arm"'))
         cut = next(i for i in range(marker + 1, len(lines)) if lines[i] == 'sync')
         self.assertTrue(self.killed_copy('uninstall.sh', self.uninstall_text, cut + 1))
         removed = self.script('uninstall.sh')
@@ -183,6 +183,105 @@ class InstallRecoveryTests(unittest.TestCase):
         self.assertFalse((self.base / 'installed.txt').exists())
         for path in (record, retired, staged, want):
             self.assertFalse(path.exists(), f'{path.name} survived the removal commit')
+
+    def test_aborted_remove_keeps_the_installed_radio_trial(self):
+        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+        persist = self.root / 'data_persist'
+        files = (persist / 'waa/radio-arm', persist / 'waa/radio-arm-retired',
+                 persist / 'cmu-tune/radio/want')
+        for path in files:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text('trial evidence\n')
+        guard = '[ "$(hash "$ROOT/usr/bin/autostart")" = "$autostart_before" ]'
+        self.assertIn(guard, self.uninstall_text)
+        script = self.uninstall_text.replace(guard, 'false', 1)
+        (self.bundle / 'uninstall.sh').write_text(script)
+        result = self.script('uninstall.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Concurrent autostart edit', result.stderr + result.stdout)
+        self.assertTrue((self.base / 'installed.txt').exists())
+        for path in files:
+            self.assertTrue(path.exists(), f'aborted REMOVE erased {path.name}')
+            self.assertEqual(path.read_text(), 'trial evidence\n')
+
+    def test_remove_unlink_failure_preserves_trial_or_requires_recovery(self):
+        common = '. "$HERE/common.sh"\n'
+        hook = """
+rm() {
+    for target do
+        [ "$target" = "$FAIL_REMOVE_PATH" ] || continue
+        # Stock BusyBox under QEMU: rm -f a_directory a_file exits 1 and removes a_file.
+        for path do
+            case "$path" in -f|"$FAIL_REMOVE_PATH") ;; *) command rm -f "$path";; esac
+        done
+        return 1
+    done
+    command rm "$@"
+}
+"""
+        self.assertIn(common, self.uninstall_text)
+        persist = self.root / 'data_persist'
+        installed = self.base / 'installed.txt'
+        record = persist / 'waa/radio-arm'
+        files = (record, persist / 'waa/radio-arm-retired', persist / 'cmu-tune/radio/want')
+        for fail_path in (installed, record):
+            with self.subTest(unlink=fail_path.name):
+                self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+                for path in files:
+                    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    path.write_text('trial evidence\n')
+                (self.bundle / 'uninstall.sh').write_text(self.uninstall_text.replace(common, common + hook, 1))
+                removed = self.script('uninstall.sh', env=dict(self.env, FAIL_REMOVE_PATH=str(fail_path)))
+                self.restore()
+                self.assertNotEqual(removed.returncode, 0)
+                if fail_path == installed:
+                    self.assertTrue(installed.exists())
+                    for path in files:
+                        self.assertTrue(path.exists(), f'failed REMOVE commit erased {path.name}')
+                else:
+                    self.assertFalse(installed.exists())
+                    self.assertTrue(record.exists(), 'the injected cleanup failure did not leave a stale trial')
+                    install = self.script('install.sh', '--mode=BETA')
+                    self.assertNotEqual(install.returncode, 0, 'INSTALL accepted a failed trial cleanup')
+                    self.assertIn('choose 4, then 1 again', install.stderr)
+                self.assertEqual(self.script('uninstall.sh').returncode, 0)
+                for path in files:
+                    self.assertFalse(path.exists(), f'{path.name} survived recovery')
+
+    def test_interrupted_remove_cannot_reinstall_stale_radio_trial(self):
+        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+        record = self.root / 'data_persist/waa/radio-arm'
+        record.parent.mkdir(mode=0o700, exist_ok=True)
+        record.write_text('trial evidence\n')
+        # Cut after unlinking the installed marker but before unlinking the
+        # decision, regardless of whether the shell uses the same rm call.
+        hook = """
+rm() {
+    for target do
+        [ "$target" = "$BASE/installed.txt" ] || continue
+        while [ "$1" != "$target" ]; do
+            case "$1" in -*) ;; *) command rm -f "$1";; esac
+            shift
+        done
+        command rm -f "$target" && kill -KILL $$
+    done
+    command rm "$@"
+}
+"""
+        common = '. "$HERE/common.sh"\n'
+        self.assertIn(common, self.uninstall_text)
+        (self.bundle / 'uninstall.sh').write_text(self.uninstall_text.replace(common, common + hook, 1))
+        removed = self.script('uninstall.sh')
+        self.assertEqual(removed.returncode, -9, removed.stderr)
+        self.assertFalse((self.base / 'installed.txt').exists())
+        self.assertTrue(record.exists(), "the cut occurred after trial cleanup")
+        self.restore()
+        install = self.script('install.sh', '--mode=BETA')
+        self.assertNotEqual(install.returncode, 0, 'INSTALL accepted the interrupted REMOVE')
+        self.assertIn('choose 4, then 1 again', install.stderr)
+        self.assertEqual(self.script('uninstall.sh').returncode, 0)
+        self.assertFalse(record.exists())
+        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
 
     def leave_lock(self, pid=True):
         self.lock.mkdir()

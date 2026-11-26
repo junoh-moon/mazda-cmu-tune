@@ -520,7 +520,7 @@ int ap_guard(int argc, char **argv)
     const char *dir = argv[2], *owner = argv[3], *mac = argv[4], *freq = argv[5], *pid = argv[6];
     char stop[512], session[512], ip[16], actual[18];
     prune_died();
-    unsigned mhz;
+    unsigned mhz, expected_mhz = (unsigned)atoi(freq);
     if (snprintf(stop, sizeof stop, "%s/stop", dir) >= (int)sizeof stop ||
         snprintf(session, sizeof session, "%s/session", dir) >= (int)sizeof session)
         return 1;
@@ -552,7 +552,7 @@ int ap_guard(int argc, char **argv)
     memcpy(baseline, table.bytes, size);
     unsigned initial = 0;
     int counted = 0;
-    while (ap_status(ip, actual, &mhz, AP_STATUS_GUARD_MS)) {
+    while (ap_status(ip, actual, &mhz, AP_STATUS_GUARD_MS, expected_mhz)) {
         if (++initial >= 3) {
             why = "initial AP facts unavailable";
             goto done;
@@ -568,7 +568,7 @@ int ap_guard(int argc, char **argv)
         }
     }
     receiver_ip = inet_addr(ip);
-    if (strcmp(actual, mac) || mhz != (unsigned)atoi(freq)) {
+    if (strcmp(actual, mac) || mhz != expected_mhz) {
         why = "initial AP facts mismatch";
         goto done;
     }

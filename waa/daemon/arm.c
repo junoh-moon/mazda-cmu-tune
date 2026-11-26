@@ -10,7 +10,7 @@
  * pooled for good. Then the challenger stays for good if it is not worse (arm_decide_one), else it is dropped and
  * the next one comes; an exhausted list is OLD for good.
  *
- * The firmware is chosen at the Wi-Fi start, before the daemon runs: want (CMU TUNE's radio directory) always says
+ * The firmware is chosen by the stock Wi-Fi start, which can follow daemon startup: want (CMU TUNE's radio directory) always says
  * what the next eligible boot needs, and the selector's result line (fw=) says what was really loaded; a boot
  * counts for what really ran (asked for an image, got stock: an OLD boot; twice: the image challengers go).
  *
@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
+#include "fwread.h"
 #include "vwin.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -103,6 +104,27 @@ int arm_parse(const char *text, struct arm_trial *t)
     n = 0;
     if (sscanf(text + at, " np=%u%n", &t->np, &n) == 1)
         at += n;
+    n = 0;
+    if (sscanf(text + at, " fwbad=%u%n", &t->fw_bad, &n) == 1)
+        at += n;
+    if (t->fw_bad > 1)
+        return -1;
+    if (!strncmp(text + at, " dropped=", 9)) {
+        at += 9;
+        while (text[at] && text[at] != ' ') {
+            size_t len = strcspn(text + at, ", ");
+            if (!len || len >= 8 || !text[at + len])
+                return -1;
+            char name[8];
+            snprintf(name, sizeof name, "%.*s", (int)len, text + at);
+            int d = arm_find(name);
+            if (d >= 0)
+                t->dropped |= 1u << d;
+            at += len;
+            if (text[at] == ',')
+                at++;
+        }
+    }
     if (strcmp(text + at, " end\n") || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     t->ask = (unsigned)a, t->side = (unsigned)s, t->last = (unsigned)l;
@@ -125,7 +147,19 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
     for (unsigned i = 0; i < ARM_HIST && n < cap; i++)
         n += (size_t)snprintf(out + n, cap - n, i ? ",%u" : " h=%u", t->hist[i]);
     if (n < cap)
-        snprintf(out + n, cap - n, " np=%u end\n", t->np);
+        n += (size_t)snprintf(out + n, cap - n, " np=%u", t->np);
+    if (t->fw_bad && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " fwbad=1");
+    if (t->dropped && n < cap) {
+        const char *prefix = " dropped=";
+        for (unsigned i = 0; i < ARM_LIST && n < cap; i++)
+            if (t->dropped & (1u << i)) {
+                n += (size_t)snprintf(out + n, cap - n, "%s%s", prefix, arm_nm(i));
+                prefix = ",";
+            }
+    }
+    if (n < cap)
+        snprintf(out + n, cap - n, " end\n");
 }
 
 /* the challenger's playing-time-weighted rate g_b/p_b against OLD's g_a/p_a: worse when it is more than 20 % higher
@@ -210,7 +244,7 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200)
     if (play_ms < ARM_MINUTE_MS)
         return 0;
     unsigned n, m = arm_median(t, &n), rate = minute_rate(play_ms, n200);
-    return n >= ARM_MEDIAN_MIN && rate > ARM_RATE_FLOOR && rate > 2 * m;
+    return n >= ARM_MEDIAN_MIN && m < ARM_HIST - 1 && rate > ARM_RATE_FLOOR && rate > 2 * m;
 }
 
 int arm_orderly(const char *reason)
@@ -227,7 +261,7 @@ static char g_why[ARM_MAX][24];
 static unsigned g_force;      /* the challenger's AP-start parts in the AP start in force */
 static int g_running = -1;    /* the side whose totals this boot's data feed; -1 none */
 static int g_restart, g_wireless, g_streak, g_dirty;
-static int g_played, g_play_requested, g_booting, g_retire_pending;
+static int g_played, g_play_requested, g_play_observed, g_booting, g_retire_pending, g_wait;
 enum { FW_UNKNOWN = PART_FW + 1 };
 static unsigned g_fw;          /* the image the selector really loaded (PART_PSI, PART_TIM, 0 stock) */
 static unsigned g_asked, g_asked_pos;       /* the image want asked for at this boot's Wi-Fi start (as on flash at the boot) */
@@ -258,6 +292,7 @@ static unsigned image_mask(unsigned image)
 static int save(void)
 {
     char text[700];
+    g.dropped = g_dropped;
     arm_format(&g, text, sizeof text);
     int rc = atomic_file_staged(ARM_STAGE, ARM_FILE, text);
     if (rc)
@@ -400,8 +435,8 @@ static void retired_read(void)
     }
 }
 
-/* Publish stock and the retirement together, before publishing any new
-   request. The installed selector reads only the first line of want. */
+/* A stock request and its retirement rows form one transaction. The
+   selector refuses a multi-line request and loads stock. */
 static void drop(unsigned mask, const char *why, const char *detail, int restart)
 {
     mask &= ~g_dropped & ((1u << ARM_LIST) - 1);
@@ -410,6 +445,7 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
     unsigned cur = current(&g);
     int was = g_running == SIDE_CHAL && (mask & (1u << cur));
     g_dropped |= mask;
+    g_dirty = 1;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
             snprintf(g_why[k], sizeof g_why[k], "%s", why);
@@ -424,12 +460,14 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
     retired_format(text, sizeof text);
     int staged = !g_no_radio_dir && !want_write(text);
     int failed = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
-    g_retire_pending = staged && failed;
-    if (failed)
-        g_ok = 0;
+    g_retire_pending = failed;
+    if (failed && !staged && !g_no_radio_dir)
+        want_write(text); /* make a second attempt at the stock transaction */
     if (!g_booting) {
-        if (g_ok && g_dirty)
-            g_ok = !save();
+        if (save())
+            g_ok = 0;
+        else if (!staged)
+            g_retire_pending = 0; /* the trial record is the durable copy */
         want_write(NULL);
     }
     int ap = restart && was && g_force;
@@ -460,14 +498,58 @@ static void trial_rows(void)
          o->g200, o->g1000, o->smax, c->boots, c->play, c->g200, c->g1000, c->smax, med, n);
 }
 
-static void read_fw(void)
+static int fw_report(const char *boot, unsigned *image)
+{
+    char line[256];
+    *image = FW_UNKNOWN;
+    if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
+        return 0;
+    line[strcspn(line, "\n")] = 0;
+    const char *tag = strstr(line, " boot=");
+    if (tag && (strcspn(tag + 6, " \n") != 36 || strncmp(tag + 6, boot, 36)))
+        return 0;
+    /* The v2 selector shipped an untagged report in /tmp, which is cleared
+       each ignition. Accept it after BLM, whose service depends on start_wifi. */
+    if (!tag && access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK))
+        return 0;
+    const char *p = strstr(line, " fw=");
+    if (strncmp(line, "radio_pick ", 11))
+        return 0;
+    if (!p)
+        return 1;
+    p += 4;
+    size_t k = strcspn(p, " \n");
+    if (k == 3 && !strncmp(p, "psi", 3))
+        *image = PART_PSI;
+    else if (k == 3 && !strncmp(p, "tim", 3))
+        *image = PART_TIM;
+    else if (k == 5 && !strncmp(p, "stock", 5))
+        *image = 0;
+    return 1;
+}
+
+int arm_boot_available(const char *boot)
+{
+    unsigned image;
+    const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
+    return (access(dir, F_OK) && errno == ENOENT) ||
+           fw_report(boot, &image) || !access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK);
+}
+
+int arm_boot_pending(void)
+{
+    return g_wait;
+}
+
+static void read_fw(const char *boot)
 {
     char line[200], path[PATH_MAX];
     const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
     g_asked = 0;
     g_asked_pos = ARM_LIST;
     g_no_radio_dir = access(dir, F_OK) && errno == ENOENT;
-    g_fw = g_no_radio_dir ? 0 : FW_UNKNOWN;
+    if (!fw_report(boot, &g_fw) && g_no_radio_dir)
+        g_fw = 0;
     snprintf(path, sizeof path, "%s/want", dir);
     char image[8];
     unsigned gen, pos;
@@ -477,20 +559,6 @@ static void read_fw(void)
         g_asked = !strcmp(image, "psi") ? PART_PSI : !strcmp(image, "tim") ? PART_TIM : 0;
         g_asked_pos = pos;
     }
-    if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
-        return;
-    line[strcspn(line, "\n")] = 0;
-    const char *p = strstr(line, " fw=");
-    if (!p || strncmp(line, "radio_pick ", 11))
-        return;
-    p += 4;
-    size_t k = strcspn(p, " ");
-    if (k == 3 && !strncmp(p, "psi", 3))
-        g_fw = PART_PSI;
-    else if (k == 3 && !strncmp(p, "tim", 3))
-        g_fw = PART_TIM;
-    else if (k == 5 && !strncmp(p, "stock", 5))
-        g_fw = 0;
 }
 
 void arm_boot(const char *boot)
@@ -498,12 +566,15 @@ void arm_boot(const char *boot)
     memset(&g, 0, sizeof g);
     memset(g_why, 0, sizeof g_why);
     g_ok = g_restart = g_wireless = g_streak = g_dirty = 0;
-    g_played = g_play_requested = g_retire_pending = 0;
+    g_played = g_play_requested = g_play_observed = g_retire_pending = 0;
     g_booting = 1;
     g_force = g_blocked = 0;
     g_running = -1;
     snprintf(g_want, sizeof g_want, "n/a");
-    read_fw();
+    g_wait = !arm_boot_available(boot);
+    if (g_wait)
+        return;
+    read_fw(boot);
     retired_read();
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
@@ -514,9 +585,29 @@ void arm_boot(const char *boot)
     int have = n > 0 && !arm_parse(text, &old);
     if (!have && (n >= 0 || errno != ENOENT))
         note("radio_arm_invalid saved=fresh");
+    if (have) {
+        for (unsigned i = 0; i < ARM_LIST; i++)
+            if ((old.dropped & ~g_dropped) & (1u << i))
+                snprintf(g_why[i], sizeof g_why[i], "record");
+        g_dropped |= old.dropped;
+    }
     if (have && !strcmp(old.boot, boot)) { /* the daemon relaunched in the same boot */
         g = old;
-        g_ok = !g_retire_pending;
+        if (g.fw_bad)
+            g_fw = FW_UNKNOWN;
+        if (g.side == SIDE_CHAL &&
+            (current(&g) >= ARM_LIST || (arm_list[current(&g)].parts & PART_FW) != g_fw)) {
+            if (g.ready)
+                g.last = g.side;
+            g.side = g_fw ? SIDE_NONE : SIDE_OLD;
+            g.ready = g.pend = 0;
+            g_dirty = 1;
+        } else if (g.side == SIDE_OLD && g_fw) {
+            g.side = SIDE_NONE;
+            g.ready = 0;
+            g_dirty = 1;
+        }
+        g_ok = !g_retire_pending && (!g_dirty || !save());
         g_booting = 0;
         running();
         want_write(NULL);
@@ -560,7 +651,7 @@ void arm_boot(const char *boot)
     else
         g.side = SIDE_NONE;
     snprintf(g.boot, sizeof g.boot, "%s", boot);
-    g.pend = g.rd = g.ready = 0;
+    g.pend = g.rd = g.ready = g.fw_bad = 0;
     g.gp = 0;
     g.gr = 0;
     if (missing)
@@ -569,39 +660,51 @@ void arm_boot(const char *boot)
         g.na = 0;
     if (missing && g.na >= ARM_UNAVAILABLE)
         drop(image_mask(missing), "unavailable", "", 0);
-    g_ok = !g_retire_pending && !save();
+    g_ok = !save();
+    if (g_ok && g_retire_pending) {
+        /* Checkpoint contains the recovered retirements. Leave any existing
+           stock transaction in place until the canonical copy can land. */
+        char retired[512];
+        retired_format(retired, sizeof retired);
+        g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, retired) != 0;
+    }
     g_booting = 0;
     running();
     want_write(NULL);
     trial_rows();
 }
 
-/* Private, same-build pipe from startup recovery. The parent can start the
-   AP only after recovery completes and the controller state is available. */
-struct arm_boot_result {
+/* The coordinator gets the committed controller snapshot from the child
+   before using the choice to launch the AP or admit a dial. */
+struct arm_work_result {
     struct arm_trial trial;
-    unsigned dropped, blocked, fw;
-    int ok, dirty, retire_pending, no_radio_dir;
+    unsigned dropped, blocked, fw, force;
+    int ok, dirty, retire_pending, no_radio_dir, wait;
     char why[ARM_MAX][24], want[8];
 };
 
-int arm_boot_send(const char *boot, int fd)
+int arm_work_send(const char *boot, int fd, enum arm_action action)
 {
-    arm_boot(boot);
-    struct arm_boot_result result = {
-        .trial = g, .dropped = g_dropped, .blocked = g_blocked, .fw = g_fw,
-        .ok = g_ok, .dirty = g_dirty, .retire_pending = g_retire_pending, .no_radio_dir = g_no_radio_dir,
+    if (action == ARM_BOOT)
+        arm_boot(boot);
+    else if (action == ARM_START)
+        arm_start();
+    else
+        arm_ready();
+    struct arm_work_result result = {
+        .trial = g, .dropped = g_dropped, .blocked = g_blocked, .fw = g_fw, .force = g_force,
+        .ok = g_ok, .dirty = g_dirty, .retire_pending = g_retire_pending, .no_radio_dir = g_no_radio_dir, .wait = g_wait,
     };
     memcpy(result.why, g_why, sizeof result.why);
     memcpy(result.want, g_want, sizeof result.want);
     return write(fd, &result, sizeof result) == sizeof result ? 0 : -1;
 }
 
-int arm_boot_take(int *fd)
+int arm_work_take(int *fd)
 {
     if (*fd < 0)
         return 0;
-    struct arm_boot_result result;
+    struct arm_work_result result;
     ssize_t n = read(*fd, &result, sizeof result);
     close(*fd);
     *fd = -1;
@@ -611,7 +714,9 @@ int arm_boot_take(int *fd)
     g_dropped = result.dropped;
     g_blocked = result.blocked;
     g_fw = result.fw;
+    g_force = result.force;
     g_ok = result.ok;
+    g_wait = result.wait;
     g_dirty = result.dirty;
     g_retire_pending = result.retire_pending;
     g_no_radio_dir = result.no_radio_dir;
@@ -621,11 +726,21 @@ int arm_boot_take(int *fd)
     return 0;
 }
 
+int arm_start_needs_save(void)
+{
+    return g_ok && chal_in_force() && !g.rd && !g.pend;
+}
+
+int arm_ready_needs_save(void)
+{
+    return g_ok && !g.rd && g.dec != (int)ARM_LIST;
+}
+
 const char *arm_start(void)
 {
     const char *reason = !g_ok ? "no-record" : g.dec == (int)ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
     g_force = g_ok && chal_in_force() ? arm_list[current(&g)].parts & PART_AP : 0;
-    if (g_ok && chal_in_force() && !g.rd && !g.pend) {
+    if (arm_start_needs_save()) {
         /* on flash just before the launch: an unfinished boot is one whose challenger parts really started */
         g.pend = 1;
         if (save()) {
@@ -659,15 +774,25 @@ unsigned arm_channel(void)
     return g_force & PART_C1 ? 1 : 6;
 }
 
+void arm_ap_stock(void)
+{
+    g_force = 0;
+    g.side = g_fw ? SIDE_NONE : SIDE_OLD;
+    if (g.pend) {
+        g.pend = 0;
+        g_dirty = 1;
+        arm_checkpoint();
+    }
+    running();
+}
+
 /* ap.sh's own rows (forwarded by ap.c): "radio_arm abandoned=<b|c|bc> why=<exited|not-enabled ...>" (the
    challenger's parts fell back to OLD within the same start) or "radio_arm applied=a why=<...>" (a recovery start
    ran OLD) */
 void arm_ap_row(const char *row)
 {
     if (!strncmp(row, "radio_arm applied=a ", 20)) {
-        g_force = 0;
-        g.side = g_fw ? SIDE_NONE : SIDE_OLD;
-        running();
+        arm_ap_stock();
     } else if (!strncmp(row, "radio_arm abandoned=", 20) && chal_in_force()) {
         const char *why = strstr(row, " why=");
         char name[32];
@@ -679,7 +804,7 @@ void arm_ap_row(const char *row)
 
 void arm_ready(void)
 {
-    if (!g_ok || g.rd || g.dec == (int)ARM_LIST)
+    if (!arm_ready_needs_save())
         return;
     if (g_running >= 0)
         g.s[g_running].boots++;
@@ -692,9 +817,26 @@ void arm_ready(void)
     want_write(NULL);
 }
 
+void arm_firmware_mismatch(void)
+{
+    if (g_fw == FW_UNKNOWN)
+        return;
+    note("radio_arm_image_mismatch fw=%s want=stock", fw_name(g_fw));
+    g_restart = g_force != 0;
+    if (g.ready && g.side <= SIDE_CHAL && g.s[g.side].boots)
+        g.s[g.side].boots--;
+    g_fw = FW_UNKNOWN;
+    g.fw_bad = 1;
+    g.side = SIDE_NONE;
+    g.ready = g.pend = 0;
+    g_dirty = 1;
+    running();
+    arm_checkpoint();
+}
+
 static unsigned in_force_mask(void)
 {
-    return g_running == SIDE_CHAL ? 1u << current(&g) : 0;
+    return g_running == SIDE_CHAL && !fwr_firmware_unverified() ? 1u << current(&g) : 0;
 }
 
 void arm_ap_lost(void)
@@ -702,8 +844,25 @@ void arm_ap_lost(void)
     drop(in_force_mask(), "ap-lost", "", 0);
 }
 
+static void observe_playback(void)
+{
+    unsigned mask = in_force_mask();
+    if (!mask)
+        return;
+    if (g_played && g.np) {
+        g.np = 0;
+        g_dirty = 1;
+    } else if (g_play_requested && !g_played && !g_play_observed) {
+        g_play_observed = 1;
+        g_dirty = 1;
+        if (++g.np >= 2)
+            drop(mask, "no-play", "", 1);
+    }
+}
+
 void arm_checkpoint(void)
 {
+    observe_playback();
     if (g_ok && g_dirty) {
         g_ok = !save();
         want_write(NULL);
@@ -722,22 +881,16 @@ void arm_session_end(const char *reason, int no_media, int active)
         char detail[48];
         snprintf(detail, sizeof detail, " end=%.32s", reason);
         drop(mask, no_media ? "no-media" : "end", detail, 1);
-    } else if (mask && active) {
-        if (g_played && g.np) {
-            g.np = 0;
-            g_dirty = 1;
-        } else if (g_play_requested && !g_played) {
-            g_dirty = 1;
-            if (++g.np >= 2)
-                drop(mask, "no-play", "", 1);
-        }
     }
+    if (!active)
+        g_play_requested = 0;
     arm_checkpoint();
+    g_played = g_play_requested = g_play_observed = 0;
 }
 
 void arm_stall(long long ms)
 {
-    if (g.dec != (int)ARM_LIST && g_running >= 0 && ms > g.s[g_running].smax)
+    if (g.dec < 0 && g_running >= 0 && !fwr_firmware_unverified() && ms > g.s[g_running].smax)
         g.s[g_running].smax = ms, g_dirty = 1;
     if (in_force_mask() && ms >= ARM_STALL_RETIRE_MS) {
         char detail[32];
@@ -748,21 +901,24 @@ void arm_stall(long long ms)
 
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000)
 {
-    if (!g_wireless || play_ms < 0 || !g_ok || g_running < 0 || g.dec == (int)ARM_LIST)
+    if (!g_wireless || play_ms < 0 || !g_ok || g_running < 0 || g.dec == (int)ARM_LIST ||
+        fwr_firmware_unverified())
         return;
     if (pid == g.gp && r <= g.gr)
         return; /* counted already (a relaunched daemon reads the file again) */
     g.gp = pid;
     g.gr = r;
-    g_dirty = 1;
     g_played |= play_ms > 0;
-    struct arm_stat *s = &g.s[g_running];
-    s->play += play_ms;
-    s->g200 += n200;
-    s->g1000 += n1000;
+    if (g.dec < 0) {
+        g_dirty = 1;
+        struct arm_stat *s = &g.s[g_running];
+        s->play += play_ms;
+        s->g200 += n200;
+        s->g1000 += n1000;
+    }
     if (play_ms < ARM_MINUTE_MS) {
         g_streak = 0;
-    } else if (g_running == SIDE_OLD) {
+    } else if (g_running == SIDE_OLD && g.dec < 0) {
         unsigned rate = minute_rate(play_ms, n200);
         g.hist[rate < ARM_HIST - 1 ? rate : ARM_HIST - 1]++;
     } else if (in_force_mask() && arm_minute_bad(&g, play_ms, n200)) {
@@ -782,7 +938,7 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
 void arm_transport(int wireless)
 {
     g_wireless = wireless;
-    g_played = g_play_requested = 0;
+    g_played = g_play_requested = g_play_observed = 0;
 }
 
 int arm_restart_due(void)

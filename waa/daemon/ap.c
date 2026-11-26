@@ -67,7 +67,7 @@ static pid_t launch(const char *action, int out)
             if (setenv("WAA_GUARD", self, 1) || (up && setenv("WAA_AP_ARM", arm_word(), 1)))
                 _exit(126);
             char channel[4];
-            snprintf(channel, sizeof channel, "%u", arm_channel()); /* arm.c: 6, or a channel arm's 1, 5, 9 */
+            snprintf(channel, sizeof channel, "%u", arm_channel()); /* OLD channel 6 or N1 channel 1 */
             if (up)
                 execl(script, script, "up", channel, "5288", (char *)NULL);
             else
@@ -371,17 +371,17 @@ int ap_down(void)
    on the car a spawned command costs about 60 ms of wall time at 70 s of
    uptime (v1.6.1's own rows), so about 2 s, not the few hundred ms the old
    2.5 s limit assumed. */
-int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout)
+int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout, unsigned expected_mhz)
 {
     char out[1024], extra;
-    unsigned channel, want = arm_channel(); /* the channel of the AP start in force (arm.c) */
+    unsigned channel;
     int rc = command("status", timeout, out, sizeof out);
     if (rc ||
         sscanf(out,
                "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=%u\n"
                "frequency_mhz=%u\ndhcp=up %c",
                mac, ip, &channel, freq, &extra) != 4 ||
-        strcmp(ip, setting("WAA_AP_IP", "192.168.53.1")) || channel != want || *freq != 2407 + 5 * want ||
+        strcmp(ip, setting("WAA_AP_IP", "192.168.53.1")) || *freq != expected_mhz || *freq != 2407 + 5 * channel ||
         !strstr(out, "\ndhcp=up\n"))
         return -1;
     return 0;

@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
     for d in ("state", "radio"):
         (root / d).mkdir(mode=0o700)
-    env = dict(os.environ, WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
+    (root / "blm").touch()
+    env = dict(os.environ, WAA_BLM_BOOT=str(root / "blm"), WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
                WAA_RADIO_PICK=str(root / "cmutune-radio"))
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
     print(r.stdout + r.stderr, end="")
@@ -47,5 +48,12 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         if (root / f).exists():
             assert not PRIVATE.search((root / f).read_text()), f
             assert oct((root / f).stat().st_mode & 0o777) == "0o600", f
+    if not sys.argv[1].endswith("_n3") and ok:
+        seeds = sys.argv[2] if len(sys.argv) > 2 else "256"
+        first = sys.argv[3] if len(sys.argv) > 3 else "0"
+        model = subprocess.run([sys.argv[1], "--model", seeds, first], env=env,
+                               capture_output=True, text=True, timeout=600)
+        print(model.stdout + model.stderr, end="")
+        ok = model.returncode == 0 and "MODEL PASS" in model.stdout
     print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + "; every field as documented, none private")
 sys.exit(0 if ok else 1)

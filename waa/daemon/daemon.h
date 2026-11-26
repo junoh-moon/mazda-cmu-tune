@@ -149,7 +149,7 @@ int nms_radio_idle(void);
 int ap_start(void);
 #define AP_STATUS_DIAL_MS 5000   /* the daemon's loop waits for it at a dial */
 #define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
-int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout);
+int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout, unsigned expected_mhz);
 int ap_down(void);
 int ap_down_needed(void);
 void ap_chsw(void);

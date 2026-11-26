@@ -40,6 +40,8 @@ struct arm_trial {
     unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
     struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
+    unsigned fw_bad;  /* this boot's read-back contradicted the selector */
+    unsigned dropped; /* durable backup of the named retirement records */
     unsigned np;     /* playback requests with no play since the last successful session */
     unsigned hist[ARM_HIST];
     long long gp;
@@ -57,14 +59,21 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
-int arm_boot_send(const char *boot, int fd);
-int arm_boot_take(int *fd);
+int arm_boot_available(const char *boot);
+int arm_boot_pending(void);
+enum arm_action { ARM_BOOT, ARM_START, ARM_READY };
+int arm_work_send(const char *boot, int fd, enum arm_action action);
+int arm_start_needs_save(void);
+int arm_ready_needs_save(void);
+int arm_work_take(int *fd);
 const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */
 const char *arm_word(void);
 unsigned arm_channel(void);    /* the AP start's channel */
 void arm_ap_row(const char *row);
 void arm_ready(void);
 void arm_ap_lost(void);
+void arm_ap_stock(void);
+void arm_firmware_mismatch(void);
 void arm_checkpoint(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);

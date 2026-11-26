@@ -904,8 +904,37 @@ static void repeated_surplus(void)
         }
 }
 
+/* A gap can drain the FIFO to target before the next AAC unit reveals its length. */
+static void wide_target_during_gap(void)
+{
+    uint8_t unit[UNIT_PCM] = {0};
+    long long now = mono_ms();
+    cu_flush(CU_COLLECT);
+    CU.state = CU_RUN;
+    CU.tick_ms = now;
+    for (int i = 0; i <= CU_TIGHT; i++) cu_put(unit, sizeof unit, now, 1);
+    CU.dev0 = 0;
+    CU.dev_last = SEG;
+    CU.down = (CU_D0 - 1) * (UNIT_PCM / 4);
+    CU.dev_ms = now;
+    CU.st.wide = 1;
+    CU.st.mode = 2;
+    CU.wide_at = now - CU_CLEAN_MS - 2000;
+    CU.aac_ms = now - 150;
+    int nz;
+    unsigned handed = cu_next_locked(unit, now, 0, &nz);
+    unsigned before = CU.st.mode;
+    cu_arrival(now + 90, 240);
+    char line[170];
+    snprintf(line, sizeof line, "W46 FIFO reached 12 during an open AAC gap: mode before next input %u, "
+             "mode after %u, WIDE entries %u", before, CU.st.mode, CU.st.wide);
+    check(handed == UNIT_PCM && CU.n == CU_TIGHT && before == 2 && CU.st.mode == 1 && CU.st.wide == 1, line);
+    cu_flush(CU_IDLE);
+}
+
 static void review_cases(void)
 {
+    wide_target_during_gap();
     static const op_t steady[] = {{'i', 21333}, {'u', 10800}};
     static const op_t shorter[] = {{'i', 21333}, {'u', 700}};
     static const op_t wide[] = {{'i', 21333}, {'u', 200}, {'g', 900}, {'b', 42}, {'u', 11000}};

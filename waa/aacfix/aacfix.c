@@ -918,7 +918,12 @@ static void cu_level_locked(long long now)
     if (CU.state != CU_RUN && CU.state != CU_EMPTY) return;
     if (CU.n <= CU_TIGHT) {
         CU.above_ms = 0;
-        if (CU.st.mode == 2 && CU.down <= CU_D0 * (UNIT_PCM / 4)) CU.st.wide_ms += now - CU.wide_at, CU.st.mode = 0;
+        /* During a gap the FIFO can pass the target on its way to empty.
+         * Keep shrinking open until live ingress confirms the lower level. */
+        if (CU.st.mode == 2 && CU.down <= CU_D0 * (UNIT_PCM / 4) && now - CU.aac_ms <= CU_LIVE_MS) {
+            CU.st.wide_ms += now - CU.wide_at;
+            CU.st.mode = 0;
+        }
     }
     if ((long long)CU.n > CU.st.max) CU.st.max = CU.n;
     if (CU.st.min < 0 || (long long)CU.n < CU.st.min) CU.st.min = CU.n;

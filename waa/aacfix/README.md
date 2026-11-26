@@ -195,7 +195,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   An AAC ingress gap of at least 200 ms during clocked playback, a dry device, or an ALSA `-EPIPE` enters WIDE. The 47-unit
   ceiling applies in both modes. The arrival-gap histogram and the mode use the same AAC ingress timing.
   WIDE keeps the backlog from later gaps within the ceiling. After 120 s clean, the same window rule reduces
-  the reserve. Removing 35 units takes at least 70 s. A hand-off that brings the level to 12 or lower returns to TIGHT. A gap while
+  the reserve. Removing 35 units takes at least 70 s. At 12 or below, with live AAC ingress and the normal downstream reserve, the mode returns to TIGHT. A gap while
   shrinking returns to WIDE and restarts the clean time.
   A Start with audio waiting for activation can skip its first few hundred ms. With a clean link, the real-time
   burst models measured mean delay of about 300..371 ms on the gate device and 364..376 ms on dmix, with zero lost units

@@ -538,6 +538,8 @@ RADIO=$BASE/radio
 RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
 RADIO_UPDATES=/lib/firmware/updates
+RADIO_VERSION=/lib/firmware/3.0.35
+RADIO_ACTIVE=/var/run/cmutune-radio-fw/active
 radio_disarm() {
     [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
     rm -f "$RADIO/state" "$RADIO/state.new"; sync
@@ -563,12 +565,13 @@ radio_on() {
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
     # A legacy live bind can still point into the persistent image tree. A neutralized
     # file in that tree must stay hidden until the mount has actually disappeared.
+    rf_tmpfs=0
     if radio_updates_mounted; then
-        echo 'WARN: radio: firmware search folder unavailable (mounted)'
-        return 0
+        if [ -f "$RADIO/updates-ours" ] && "$RADIO/pick" tmpfs-bound; then rf_tmpfs=1
+        else echo 'WARN: radio: firmware search folder unavailable (mounted)'; return 0; fi
     fi
-    # Prepare the pinned images on flash. The selector copies only the requested image
-    # into the revocable tmpfs tree for this boot.
+    # Stage by inode at INSTALL. The digest name keeps this boot's image
+    # stable when a later package atomically replaces fw-psi or fw-tim.
     rf_pins=
     rf_stock=$(awk '$1 == "md5" {print $2}' "$HERE/recipes/fw-psi.bin" 2>/dev/null)
     if [ "${#rf_stock}" = 32 ]; then rf_pins="stock $rf_stock
@@ -591,14 +594,33 @@ radio_on() {
             { sync && mv -f "$rf_file.new" "$rf_file" && sync; } 2>/dev/null ||
                 { rm -f "$rf_file.new"; echo "WARN: radio: firmware image $rf_n not stored"; continue; }
         fi
+        rf_stage=$RADIO/images/$rf_want/${RADIO_FW#/lib/firmware/}
+        if [ ! "$rf_file" -ef "$rf_stage" ]; then
+            { mkdir -p "${rf_stage%/*}" && rm -f "$rf_stage.new" && ln "$rf_file" "$rf_stage.new" &&
+              mv -f "$rf_stage.new" "$rf_stage" && sync; } ||
+                { rm -f "$rf_stage.new"; echo "WARN: radio: firmware image $rf_n could not be staged"; continue; }
+        fi
         rm -f "$RADIO/fw-$rf_n.bin"   # the unused flat copy from an older install
         rf_pins="$rf_pins$rf_n $rf_want
 "
     done
     { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/fw.pins.new"; echo 'WARN: radio: firmware pins not written (every boot loads the stock image)'; }
-    radio_claim_updates ||
+    if [ "$rf_tmpfs" = 0 ] && ! radio_claim_updates; then
         echo 'WARN: radio: firmware search folder unavailable (trial skipped)'
+        return 0
+    fi
+    # The stock udev helper searches this versioned base before the base
+    # image. With no volatile active link it falls through to stock.
+    if [ "$(readlink "$ROOT$RADIO_VERSION")" != "$ROOT$RADIO_ACTIVE" ]; then
+        if [ -e "$ROOT$RADIO_VERSION" ] || [ -L "$ROOT$RADIO_VERSION" ]; then
+            echo 'WARN: radio: firmware search folder unavailable (version directory)'
+        else
+            root_rw
+            ln -s "$ROOT$RADIO_ACTIVE" "$ROOT$RADIO_VERSION" && sync ||
+                echo 'WARN: radio: firmware search folder unavailable (version link)'
+        fi
+    fi
 }
 # Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
 # "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
@@ -656,8 +678,15 @@ radio_claim_updates() {
 }
 radio_clean() {
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    if [ "$(readlink "$ROOT$RADIO_VERSION")" = "$ROOT$RADIO_ACTIVE" ]; then
+        root_rw
+        rm -f "$ROOT$RADIO_ACTIVE" "$ROOT$RADIO_VERSION" && sync ||
+            { err 'radio: firmware search folder cleanup pending'; return 1; }
+    fi
     if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
-        if radio_updates_mounted; then
+        # Previous packages could leave a partial tmpfs copy before a mount.
+        if radio_updates_mounted || [ -d "$ROOT/tmp/cmutune-radio-fw/ti-connectivity" ] ||
+            [ -d "$ROOT/tmp/cmutune-radio-fw.revoked" ]; then
             rc_pick=$HERE/radio-pick
             [ -f "$rc_pick" ] || rc_pick=$RADIO/pick
             /bin/sh "$rc_pick" unbind-remove || { err 'radio: firmware mount cleanup pending'; return 1; }

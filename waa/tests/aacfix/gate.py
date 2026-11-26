@@ -604,7 +604,7 @@ def host_cush(work, report, case=None):
     cmd = [str(host / "host_cush")]
     if case:
         cmd.append(case)
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env={"PATH": "/usr/bin:/bin"})
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120 if case else 360, env={"PATH": "/usr/bin:/bin"})
     (report / "CU_host_cush.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and (case is not None or "CUSH PASS" in r.stdout), r.stdout + r.stderr
 
@@ -1513,7 +1513,7 @@ def main():
 
 
 
-CU_CAP, CU_D0, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 12, 8, 256, 1024  # aacfix.c
+CU_CAP, CU_D0, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 12, 6, 256, 1024  # aacfix.c
 CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl", "cu_mode",
            "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly")
 HIST = (200, 300, 500, 700, 1000, 2000)

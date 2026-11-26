@@ -211,8 +211,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   played, 0.4..0.8 s late); the first gap longer than TIGHT's reserve is heard once (host case CU: a 500 ms gap after
   TIGHT, 138..183 ms of silence), the later ones within the rebuilt reserve are not.
 - Start: the units of a Start collect (before the activation the newest 47 are kept). Feeding begins when the rescue
-  player's activation byte is set and 8 units wait, or 150 ms after the activation was seen (`cu_pre`: the
-  activation to the first hand-off; `cu_lvl`: the FIFO's level at it, 8 or more when the count began the feeding,
+  player's activation byte is set and 6 units wait, or 150 ms after the activation was seen (`cu_pre`: the
+  activation to the first hand-off; `cu_lvl`: the FIFO's level at it, 6 or more when the count began the feeding,
   fewer when the 150 ms did). Of the units queued when activation is first seen, the newest 12 are kept
   (`cu_sdrop` the oldest dropped), and the first kept fades in over 256 frames. PCM enqueue records the activation
   even if the feeder has not begun to run. Drift repeats start only after a measured rate window. The first drive (2026-11-24, v1.6.4, three media Starts) had the phone's units
@@ -227,14 +227,20 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
 - Empty: the FIFO and the stock chain's estimate are zero. Feeding resumes with the first available unit
   and a 256-frame fade-in. `cu_sil` counts silence that ended with sound, and
   `cu_sil_ms` measures it in device frames.
-- Drift: a faster phone eventually raises the low point of the FIFO. In TIGHT the two-second window trims that
-  sustained excess. In WIDE the 47-unit ceiling bounds growth until shrinking. While 2 units or fewer wait
-  and a unit came in the last 50 ms, the last unit handed is repeated at most once a second (`cu_rep`),
-  once the deficit reaches two units against both the device and nominal sample rates. The least-late AAC
-  arrivals in successive six-second windows carry slow drift forward. Catch-up arrivals and repeated units
-  pay down the deficit. A real gap resets it. The repeat's first 256 frames are crossfaded. Host case CU checks
-  500 ppm slow for 30 minutes, 485 ppm fast after WIDE recovery, and a balanced arrival hold during a decoder
-  hold. W42 exercises the same hand-offs at ±1.5 % in compressed time.
+- Drift is measured between AAC ingress and the device's accepted frames. Each two-second window
+  records the least-late arrival phase. A quarter-unit movement marks one step. The first step sets
+  the reference and earns no correction. Three steps in a direction qualify a rate difference.
+  A repeat consumes one unit of the measured deficit. Corrections are spaced by at least three
+  quarters of the measured time for one unit of drift. Slow differences can be corrected before
+  the FIFO runs down to two units. Each correction is one 1,024-frame unit with a 256-frame crossfade.
+  A gap resets the rate measurement. The device thread continues to count accepted frames.
+- During a regular Start, the feeder observes the FIFO floor while the stock ring is running.
+  Recovery can use that lower floor plus one unit, up to the twelve-unit target. A Start with
+  uneven arrival or decoder timing uses twelve. In TIGHT, a standing excess at nominal rate can
+  be worked off without dropping a decoded unit. At most 16 of its 1,024 frames are removed per
+  hand-off by linear interpolation between the stereo samples, retaining both endpoints. One
+  unit of standing delay takes 64 hand-offs at about 1.6% faster playback. WIDE can skip sound after
+  a finite gap even when direct push has kept every unit.
 - Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
   before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock
   hand-off, including during fallback. Stock Stop discards its own queued sound. A Start flushes the old FIFO too.
@@ -291,7 +297,12 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   Host case CU (`host_cush.c`):
   the state machine itself on a simulated clock in front of models of the stock chain, gate device, and car dmix.
   The normal gate compares 256 single-fault and 256 overlapping schedules with direct push. It also checks the
-  end of shrinking in the overlap replay and 16 earlier WIDE cases. Standalone `host_cush random COUNT FIRST_SEED`
+  end of shrinking in the overlap replay and 16 earlier WIDE cases. Each seed also runs through a
+  finite transport ramp and recovery with a persistent relative clock offset of up to 100 ppm.
+  At 200 seconds after the final fault every remaining live endpoint must be within one unit of
+  the matched clean Start and below the independent device ceiling. The test counts played IDs,
+  including cap and recovery losses when the direct arm plays every unit. The clocks test compares
+  both oscillators at 20, 50 and 100 ppm over two hours and records splice spacing. Standalone `host_cush random COUNT FIRST_SEED`
   and `host_cush stress COUNT FIRST_SEED` expand those runs. The overlap test varies the stock refusal deadline
   independently of how often each arm pushes, and charges the refusal sleep to the caller. Some Starts delay both
   workers for seconds and keep stock unready after the workers resume. After a clock freeze, each path is also

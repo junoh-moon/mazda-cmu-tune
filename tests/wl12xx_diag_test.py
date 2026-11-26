@@ -7,8 +7,8 @@ own routines executed side by side on ARM (unicorn) with the same inputs:
   - the read-only node: registration (its file operations), one complete 132-byte record per open,
     host residence across the jiffies wrap, the oldest outstanding id's age, short buffer and fault
     keep the interval, the next read starts a new one; the cached-image witness (0x103 stock image);
-  - the seven fixed-field selectors: the request (CMD_READ_MEMORY, address, width) in the driver's
-    own buffer, the reply's value kept; ordinary ACX ids and unknown selectors as stock; a role or
+  - the nine fixed-field selectors: the request (CMD_READ_MEMORY, address, width) in the driver's
+    own buffer, the reply's value kept; ACX ids outside the diagnostic range as stock; a role or
     image that is not admitted is refused before any bus access;
   - add-peer: all 256 WME/mask/max-SP/result cases build the same command bytes as stock; only a
     successful command reports HLID, AID, the four AC bytes, max SP and WME.
@@ -122,8 +122,14 @@ def tx_run(e, ours):
     bus, calls, ok_read, steps = [], [], [True], [0]
     reg = u.reg_write
     rd = u.reg_read
+    complete_during_copy = False
+    copy_pc = None
 
     def hook(u, pc, size, _):
+        nonlocal complete_during_copy, copy_pc
+        if copy_pc is not None and pc == wd.RETURNS['stock_fold_return']:
+            u.emu_stop()
+            return
         if ours and LOC['fold'] <= pc < LOC['submit']:
             steps[0] += 1
         n = stubs.get(pc)
@@ -143,6 +149,12 @@ def tx_run(e, ours):
         elif n == '__gnu_mcount_nc':
             reg(UC_ARM_REG_SP, rd(UC_ARM_REG_SP) + 4)
         elif n == 'simple_read_from_buffer':
+            if complete_during_copy:
+                assert calls[-1] == 'mutex_unlock'
+                complete_during_copy = False
+                copy_pc = pc
+                u.emu_stop()
+                return
             calls.append(n)
             a, c, o, b = (rd(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))
             size = get(u, rd(UC_ARM_REG_SP))
@@ -168,11 +180,25 @@ def tx_run(e, ours):
     u.hook_add(UC_HOOK_CODE, hook)
 
     def call(begin, *args, end=DONE):
+        nonlocal copy_pc
         reg(UC_ARM_REG_SP, W + 0x3f000)
         reg(UC_ARM_REG_LR, DONE)
         for k, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
             reg(k, v)
         u.emu_start(begin, end, count=50000)
+        if copy_pc is not None:
+            # Run the actual completion fold between unlock and copy return.
+            context = u.context_save()
+            result = R + 512
+            u.mem_write(result, struct.pack('<BBHIIBBBB', 2, 0, 27, 53, 0, 0, 3, 1, 0))
+            for key, value in ((UC_ARM_REG_R3, result - 8), (UC_ARM_REG_R4, W), (UC_ARM_REG_R5, result)):
+                reg(key, value)
+            reg(UC_ARM_REG_SP, W + 0x3e000)
+            u.emu_start(LOC['fold'], DONE, count=200)
+            assert rd(UC_ARM_REG_PC) == wd.RETURNS['stock_fold_return']
+            u.context_restore(context)
+            pc, copy_pc = copy_pc, None
+            u.emu_start(pc, end, count=50000)
         assert rd(UC_ARM_REG_PC) == end, (hex(begin), hex(rd(UC_ARM_REG_PC)))
         return rd(UC_ARM_REG_R0)
     put(u, W + 0x354, R); put(u, W + 0x108, H); put(u, W + 0x344, H + 0x80)
@@ -206,6 +232,7 @@ def tx_run(e, ours):
         return call(LOC['reader'], FIL, USER, size, POS)
     out['short'] = read(131) == 0xffffffa6
     ok_read[0] = False
+    complete_during_copy = True
     calls.clear()
     out['fault'] = read() == 0xfffffff2
     out['fault_calls'] = calls.copy()
@@ -249,7 +276,9 @@ check('node: host residence across the jiffies wrap (sum, max) and the oldest ou
       w[24:29] == (sum(range(13, 29)), 0, 28, 0, 135), w[24:29])
 check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) == [[0, 1, 3, 8, 9, 4, 2, 5, 6, 7, 0, 3, 0, 0, 0, 0].count(i) for i in range(9)] + [1]
       and w[10:14] == (0x40000003, 1, 120, 8 + 3 * 256), w[10:24])
-check('node: the next read starts a new interval', r['next'] and r['w2'][6] == 1 and not any(r['w2'][7:28]))
+check('node: TX completion during a faulting copy is in the next interval', r['next'] and
+      r['w2'][6:14] == (1, 1, 53, 0, 53, 0, 3, 3 << 8) and
+      r['w2'][14:24] == (1,) + (0,) * 9 and r['w2'][29:32] == (27, 0, 27), r['w2'])
 check('node: witness 0x103 for the pinned stock image cached, 0x203 for the comparator bytes',
       r['witness_stock'] == 0x103 and r['witness_cmp'] == 0x203, (hex(r['witness_stock']), hex(r['witness_cmp'])))
 print(f'     (completion fold: {r["steps"]} instruction visits for 16 records)')

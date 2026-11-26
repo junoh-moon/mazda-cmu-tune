@@ -7,7 +7,7 @@ first load of wl12xx in a boot, and the only synchronous place for that is the s
 cannot order it). Two exact text edits, made on the car by car/textedit.awk from recipes
 (tools/make_recipes.py); this module is the host oracle for them:
 
-1. start_wifi.sh: exactly the stock line that inserts wl12xx.ko becomes two lines. The first runs
+1. start_wifi.sh: replace the stock line that inserts wl12xx.ko. The replacement first runs
    the selector (car/radio-pick, installed as /data_persist/cmu-tune/radio/pick) when it is there,
    bounded by the stock BusyBox timeout; the second is the stock insertion, run whenever wl12xx is
    not loaded after it. If the selector started a bind, the stock path checks its source and hides our image
@@ -23,15 +23,36 @@ Fail-closed: both inputs must be the pinned stock scripts (NA 74.00.324A).
 Usage: radio_select.py <start_wifi.sh in> <start_wifi.sh out> <check-config.sh in> <check-config.sh out>
 """
 import hashlib, sys
+from pathlib import Path
 
 PICK = '/data_persist/cmu-tune/radio/pick'
 MODULE = '/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko'
 BOUND = '/tmp/cmutune-radio-bind'
 WIFI_OLD = 'insmod ' + MODULE
-WIFI_NEW = (f'[ ! -x {PICK} ] || /usr/bin/timeout -t 20 -s KILL {PICK}   # cmu-tune: radio module choice\n'
-            'if [ ! -d /sys/module/wl12xx ]; then '
-            f'if [ ! -f {BOUND} ] || {{ [ -x {PICK} ] && {PICK} unbind; }}; then '
-            f'insmod {MODULE}; fi; fi')
+# Embed the same ownership check as the selector, so a missing or broken pick cannot
+# stop stock Wi-Fi from recovering an image bind made earlier in this boot.
+_PICK_SOURCE = (Path(__file__).resolve().parents[1] / 'car' / 'radio-pick').read_text()
+_FW_UNBIND = _PICK_SOURCE.split('# begin firmware mount checks\n', 1)[1].split('# end firmware mount checks', 1)[0]
+WIFI_NEW = (f'[ ! -x {PICK} ] || /usr/bin/timeout -t 20 -s TERM {PICK}   # cmu-tune: radio module choice\n'
+            'if [ ! -d /sys/module/wl12xx ]; then\n'
+            f'    if [ -f {BOUND} ]; then\n'
+            '        (\n'
+            'ROOT=${CMUTUNE_ROOT:-}\n'
+            'D=$ROOT/data_persist/cmu-tune/radio\n'
+            'UPDATES=$ROOT/lib/firmware/updates\n'
+            'FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin\n'
+            f'BOUND=$ROOT{BOUND}\n'
+            + _FW_UNBIND +
+            'if ! fw_unbind; then\n'
+            '    # If the owned source cannot be deleted, cover its image with the stock file.\n'
+            '    fw_mounted && fw_source >/dev/null && [ -f "$UPDATES/$FW_FILE" ] &&\n'
+            '        [ ! -L "$UPDATES/$FW_FILE" ] &&\n'
+            '        mount -o bind "$ROOT/lib/firmware/$FW_FILE" "$UPDATES/$FW_FILE"\n'
+            'fi\n'
+            '        ) || { echo "radio: firmware bind still exposed"; exit 1; }\n'
+            '    fi\n'
+            f'    insmod {MODULE}\n'
+            'fi')
 WITNESS = '/tmp/cmutune-radio-cfg'
 CFG_OLD = 'if [ ! -f "$WLAN_CAL" ]; then'
 CFG_NEW = (f'mkdir {WITNESS} 2>/dev/null && {{ [ ! -f "$WLAN_CAL" ] || : > {WITNESS}/nvs; }}   '

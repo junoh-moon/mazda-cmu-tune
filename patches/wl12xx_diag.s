@@ -4,15 +4,16 @@
 @ stock instruction after the one it displaced; the stock path's state, calls and bus traffic stay
 @ as they were (tests/wl12xx_diag_test.py runs stock and copy side by side).
 @
-@ Private tail: the driver's private area grows by 176 bytes (wl+3312; .devinit puts in the plan):
+@ Private tail: the driver's private area grows by 312 bytes (wl+3312; .devinit puts in the plan):
 @   +0   status serial (one per AP status snapshot)   +4  jiffies of the latest snapshot
-@   +8   epoch (reads completed)
+@   +8   epoch (snapshots delivered)
 @   +12  interval: completions, +16/+20 completion value sum lo/hi, +24 its max, +28 invalid,
 @        +32 attempts (failed ACKs), +36 the max's status|attempts<<8, +40..+79 ten status buckets
 @        (0..8 and other)
 @   +80  jiffies at allocation, one per TX id (16)
 @   +144 host residence sum lo/hi, +152 max, +156 the max's status|attempts<<8
 @   +160 airtime sum lo/hi, +168 max, +172 the longest frame's rate word
+@   +176 pending snapshot flag, +180..+311 pending 132-byte record
 @ Read-only debugfs node ieee80211/<phy>/wl12xx/txdiag_v2: 132 bytes per open (see reader).
 .syntax unified
 .arm
@@ -130,7 +131,8 @@ register_diag:
     b stock_init_return
 
 @ read(file, user, length, offset): one complete 132-byte record per open (offset 0 only), taken
-@ under the driver mutex. A successful user copy starts the next interval. Short buffer: -EMSGSIZE, nothing lost.
+@ and rotated under the driver mutex. A failed user copy leaves that snapshot pending while
+@ completions accumulate in the new interval. Short buffer: -EMSGSIZE, nothing lost.
 @ Record (little-endian words): magic "WTR2", the AP power-save bitmap (wl+0xc68), now (jiffies),
 @ features|witness (bit 0-1 features; 0x100 the cached firmware is the pinned stock image, 0x200
 @ the comparator image), the private tail's first 80 bytes, residence sum lo/hi/max/max's status,
@@ -154,6 +156,14 @@ reader:
     add r6,r4,#3312
     mov r0,r5
     bl mutex_lock
+    ldr r0,[r6,#176]
+    cmp r0,#0
+    beq take_snapshot
+    add r0,r6,#180
+    add r1,sp,#8
+    bl copy_snapshot
+    b to_user
+take_snapshot:
     add r3,sp,#8
     ldr r1,magic
     str r1,[r3]
@@ -207,6 +217,27 @@ next_id:
     ldm r0,{r1,r2,r4,r7}
     add r0,sp,#124
     stm r0,{r1,r2,r4,r7}
+    add r0,sp,#8
+    add r1,r6,#180
+    bl copy_snapshot
+    mov r0,#1
+    str r0,[r6,#176]
+    mov r1,#0
+    mov r2,#12
+clear_interval:
+    str r1,[r6,r2]
+    add r2,r2,#4
+    cmp r2,#80
+    blo clear_interval
+    str r1,[r6,#144]
+    str r1,[r6,#148]
+    str r1,[r6,#152]
+    str r1,[r6,#156]
+    str r1,[r6,#160]
+    str r1,[r6,#164]
+    str r1,[r6,#168]
+    str r1,[r6,#172]
+to_user:
     mov r0,r5
     bl mutex_unlock
     add r3,sp,#8
@@ -224,24 +255,11 @@ next_id:
     ldr r0,[r6,#8]
     ldr r1,[sp,#32]              @ epoch in the copied snapshot
     cmp r0,r1
-    bne unlock                   @ a concurrent reader already reset this interval
+    bne unlock                   @ a concurrent reader already delivered this snapshot
     add r0,r0,#1
     str r0,[r6,#8]
     mov r1,#0
-    mov r2,#12
-clear_interval:
-    str r1,[r6,r2]
-    add r2,r2,#4
-    cmp r2,#80
-    blo clear_interval
-    str r1,[r6,#144]
-    str r1,[r6,#148]
-    str r1,[r6,#152]
-    str r1,[r6,#156]
-    str r1,[r6,#160]
-    str r1,[r6,#164]
-    str r1,[r6,#168]
-    str r1,[r6,#172]
+    str r1,[r6,#176]
 unlock:
     mov r0,r5
     bl mutex_unlock
@@ -249,6 +267,16 @@ unlock:
 finish:
     add sp,sp,#144
     pop {r4-r10,pc}
+
+@ r0 = source, r1 = destination. Both are private or on the kernel stack.
+copy_snapshot:
+    mov r2,#33
+snapshot_word:
+    ldr r3,[r0],#4
+    str r3,[r1],#4
+    subs r2,r2,#1
+    bne snapshot_word
+    bx lr
 .balign 4
 jiffies_ptr: .word jiffies
 magic: .ascii "WTR2"

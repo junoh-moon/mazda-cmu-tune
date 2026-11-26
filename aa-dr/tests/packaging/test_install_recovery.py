@@ -253,6 +253,8 @@ rm() {
         record = self.root / 'data_persist/waa/radio-arm'
         record.parent.mkdir(mode=0o700, exist_ok=True)
         record.write_text('trial evidence\n')
+        retired = record.with_name('radio-arm-retired')
+        retired.write_text('gen=3 arm=n1 why=stall\n')
         # Cut after unlinking the installed marker but before unlinking the
         # decision, regardless of whether the shell uses the same rm call.
         hook = """
@@ -279,9 +281,15 @@ rm() {
         install = self.script('install.sh', '--mode=BETA')
         self.assertNotEqual(install.returncode, 0, 'INSTALL accepted the interrupted REMOVE')
         self.assertIn('choose 4, then 1 again', install.stderr)
-        self.assertEqual(self.script('uninstall.sh').returncode, 0)
-        self.assertFalse(record.exists())
-        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+        self.assertEqual((self.base / 'pending').read_text(), 'remove: wireless trial cleanup\n')
+        # car/touch.sh dispatches these exact two calls on interrupted INSTALL.
+        repair = dict(self.env, MX5DR_REPAIR='1')
+        recovered = self.script('uninstall.sh', env=repair)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse((self.base / 'pending').exists())
+        self.assertEqual(self.script('install.sh', '--mode=BETA', env=repair).returncode, 0)
+        self.assertFalse(retired.exists(), 'touch INSTALL repair retained the interrupted REMOVE retirement')
+        self.assertFalse(record.exists(), 'touch INSTALL repair retained the interrupted REMOVE trial')
 
     def leave_lock(self, pid=True):
         self.lock.mkdir()

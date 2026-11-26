@@ -14,6 +14,13 @@ validate_persist
 mount_rw "$persist"
 reclaim_stale_lock
 prepare_storage
+repair=${MX5DR_REPAIR:-}
+pending_remove=no
+# Touch INSTALL uses repair mode to recover either kind of transaction.
+# A pending REMOVE still owns the trial cleanup and the wireless choice.
+case "$(cat "$BASE/pending" 2>/dev/null)" in
+    'remove: '*) repair=0; pending_remove=yes;;
+esac
 mount_rw "$ROOT/jci/sm"
 mount_rw "$ROOT/usr/bin"
 # A running wireless trial is stopped first (menu/mount lock held, before any
@@ -27,7 +34,7 @@ fi
 # checked); unresolved stops menu 4 before anything else changes. The touch
 # screen's repair of an interrupted update (menu 4, then 1: MX5DR_REPAIR=1)
 # keeps it, as an update does (round 8 S2); an explicit REMOVE does not.
-if [ "${MX5DR_REPAIR:-}" = 1 ]; then waa_update_disarm; else waa_disarm; fi ||
+if [ "$repair" = 1 ]; then waa_update_disarm; else waa_disarm; fi ||
     fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-prepare"
 # The product loaded in this boot keeps running until the reboot (menu 5): ask
@@ -105,11 +112,12 @@ else
 fi
 # Commit only after all checks and replacements that can abort REMOVE.
 # Repair retains the installed trial across the following INSTALL.
-if [ "${MX5DR_REPAIR:-}" = 1 ]; then
+if [ "$repair" = 1 ]; then
     rm -f "$BASE/pending" "$BASE/installed.txt" || fail 'Cannot commit repair'
 else
     # Keep INSTALL fenced until the trial cleanup is durable.
-    [ -e "$BASE/pending" ] || printf '%s\n' 'remove: wireless trial cleanup' > "$BASE/pending"
+    [ "$pending_remove" = yes ] || printf '%s\n' 'remove: wireless trial cleanup' > "$BASE/pending" ||
+        fail 'Cannot record REMOVE. Retry menu 4.'
     sync
     rm -f "$BASE/installed.txt" || fail 'Cannot commit REMOVE. Retry menu 4.'
     sync
@@ -117,14 +125,14 @@ else
         "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" "$persist/cmu-tune/radio/want" ||
         fail 'Cannot clear the wireless trial during REMOVE. Retry menu 4.'
     sync
-    rm -f "$BASE/pending"
+    rm -f "$BASE/pending" || fail 'Cannot clear pending REMOVE. Retry menu 4.'
 fi
 sync
 # The owner's TURN OFF (guard/waa-owner-off) goes with REMOVE, after
 # installed.txt: cut before, the car is still installed and off stays off; a
 # later INSTALL of a removed car is a fresh one and turns wireless on. The
 # touch screen's repair keeps it, as it keeps the setting.
-if [ "${MX5DR_REPAIR:-}" != 1 ]; then
+if [ "$repair" != 1 ]; then
     waa_owner_off_clear || echo 'Warning: cannot remove the wireless AA choice; the next INSTALL removes it.'
 fi
 [ "$STALE_LOCK_RECLAIMED" = no ] || echo 'Recovered an interrupted run: choose 5, or 1 to install again.'

@@ -3759,9 +3759,10 @@ class Trial(unittest.TestCase):
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        # ps2: the map (one sample a step here): 4 of 5 at 1, one 0->1 edge, no interrupt count seen yet
+        # The first power-save read is queued at activation. Its result and
+        # the next three are consumed on later wakes. Three have the bit set.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
-                    "ps2=4/5/1/0/0 ofo=3 dack=60 "
+                    "ps2=3/4/1/0/0 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")

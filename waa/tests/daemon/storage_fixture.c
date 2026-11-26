@@ -121,7 +121,7 @@ static struct {
     unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
 } fx;
 static unsigned diag_queries, fw_reads;
-static int direct_fw_files;
+static int direct_fw_files, direct_ps_samples;
 /* the sampler's driver_state reads, counted where the coordinator asks for them (its worker makes the read) */
 int __real_fwr_read_file(const char *path, char *buf, size_t cap);
 int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
@@ -135,7 +135,9 @@ int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
 int __real_fwr_read_state(const char *path, char *buf, size_t cap);
 int __wrap_fwr_read_state(const char *path, char *buf, size_t cap)
 {
-    if (direct_fw_files)
+    if (strstr(path, "/driver_state"))
+        fw_reads++;
+    if (direct_fw_files || direct_ps_samples)
         return read_text(path, buf, cap);
     return __real_fwr_read_state(path, buf, cap);
 }
@@ -846,6 +848,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "context")) {
+        direct_ps_samples = 1; /* keep the input timestamp on the synthetic session clock */
         /* Seventy seconds of a session's per-second samples (wlan0 rx k*100 kbit/s in second k, the
            FIXTURE_DIAG answers), then the video state's gaps (argv[2]: the worst= list, at times relative to
            the session's start) written at the minute sample and the end. */
@@ -943,6 +946,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "tcpstall")) {
+        /* The capture clock jumps to its next event as fast as possible.
+           Supply the scheduled periodic samples on that clock. Stall reads
+           and diagnostic fields still go to the real worker. */
+        direct_ps_samples = 1;
         /* A wireless session of 70 s through tcp_scenario (argv[2]: "disconnected" or "stopped": the end's
            reason, and the stopped one in a silence), the sampler's lookups and driver_state reads printed
            at moments around each stall, the end's fields, then the minute and end rows in daemon.log. */

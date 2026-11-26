@@ -622,8 +622,11 @@ ct_apply() {
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
         return 1
     fi
-    radio_rearm=0; [ "${1:-}" != reinstall ] || radio_rearm=1
-    ok3=no; CMUTUNE_RADIO_REARM=$radio_rearm run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
+    # BusyBox 1.19 ash needs an explicit export across run_menu's child sh.
+    CMUTUNE_RADIO_REARM=0; [ "${1:-}" != reinstall ] || CMUTUNE_RADIO_REARM=1
+    export CMUTUNE_RADIO_REARM
+    ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
+    unset CMUTUNE_RADIO_REARM
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
         CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
     fi

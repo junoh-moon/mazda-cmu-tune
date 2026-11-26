@@ -466,8 +466,8 @@ for radio_file in jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
 done
 mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 touch_run 0 2 1 1
-check 'TOOLS REINSTALL resumes the Wi-Fi trial and says so at restart' \
-    '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes resume next start"'
+checkv 'TOOLS REINSTALL resumes the Wi-Fi trial and says so at restart' \
+    '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes resume next start"' 'tails "$DLOG" "$LOG_U"'
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 

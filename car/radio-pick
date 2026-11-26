@@ -363,6 +363,14 @@ direct_pick() {
         radio_note; echo "$radio_line"; return 1
     fi
     (umask 077; mkdir -p "$FW_RAM") || return 1
+    # No core is loaded. The previous synchronous caller could have left
+    # its completed publication here; remove it before classifying stock.
+    if [ -L "$FW_RAM/active" ]; then
+        rm -f "$FW_RAM/active" || return 1
+    elif [ -d "$radio_dir" ] && [ ! -L "$radio_dir" ]; then
+        rm -f "$radio_file" || return 1
+        radio_discard
+    fi
     radio_reply=$(exec 9>&-; pick); radio_rc=$?
     radio_result
     if [ "$radio_trial" = yes ]; then

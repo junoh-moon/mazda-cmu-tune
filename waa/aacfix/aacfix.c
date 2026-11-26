@@ -383,7 +383,7 @@ static void publish_locked(void)
 {
     g_published = mono_ms();
     /* The daemon reads the whole state line into 4096 bytes (SPEC3, raised from 2048 for the cushion's modes). With every
-     * count saturated at 7 digits (U7) and every 64-bit value at 10 (L10) the line is at most 2104 bytes, every value at
+     * count saturated at 7 digits (U7) and every 64-bit value at 10 (L10) the line is at most 2106 bytes, every value at
      * most 22 characters (gate.py state_width). switch=0 switch_why=- are constants: v3 has no second path (they stay for
      * the daemon's parser). The measurement keys from pi= on come last (existing readers compare the line's prefix).
      * g_mx held: one buffer, not on the calling stock thread's stack. */
@@ -672,8 +672,7 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #ifndef CU_SHRINK_MS
 #define CU_SHRINK_MS 2000  /* trim one unit after this long with the FIFO always above its target */
 #endif
-#define CU_RESUME 12     /* after the device ran dry (WIDE): resume at this level (256 ms) ... */
-#define CU_RESUME_MS 150 /* ... or this long after the first new unit */
+#define CU_RATE_MS 6000  /* AAC ingress compared with the running device, across many writes */
 #define CU_LOW 2         /* a level this low while units keep coming: one unit repeated ... */
 #define CU_LIVE_MS 50    /* ("keep coming": one arrived this recently) */
 #define CU_REP_MS 1000   /* ... at most once in this time */
@@ -681,6 +680,8 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_NOCLOCK_MS 1000 /* fed this long and the media device took no frame: no clock, direct push for the Start
                             * (the gate's stock sink starts about 190 ms after the first hand-off) */
 #define CU_TICK_US 21333 /* the feeder's period while it has units (one unit of 48 kHz) */
+#define CU_ASSIST_MS 42  /* the decoder takes over after two missed feeder ticks */
+#define CU_CLOCK_GRACE_MS 64 /* longer than a dmix period: refill the stock ring if writes stop */
 #define GST_STATE_NULL 1
 #define GST_STATE_PLAYING_ 4
 #define GST_MESSAGE_ERROR_MASK 2
@@ -807,8 +808,8 @@ static void cpu_locked(void)
  * rescue player, paced by the frames the media device accepted (the snd_pcm_writei hook only adds them up, atomically:
  * g_dev_frames), so the stock chain holds about CU_D0 units and the rest of the reserve stays here, where a Stop drops it
  * at once and the cap bounds the delay. States of a Start: COLLECT (units collect until the rescue player is activated
- * and CU_START units wait, or CU_START_MS after the activation), RUN (fed), EMPTY (the device ran dry: fed again at
- * CU_RESUME units or CU_RESUME_MS after the first new one), DIRECT (no device clock, or no feeder thread: today's direct
+ * and CU_START units wait, or CU_START_MS after the activation), RUN (fed), EMPTY (the device ran dry: resume at
+ * the first new unit), DIRECT (no device clock, or no feeder thread: today's direct
  * push, the FIFO handed over first, in order; a clock that returns can pace the same Start again). IDLE between Starts.
  * Locks, in this order only: g_stop_mx, g_feed_mx (held by the feeder across a hand-off, by a flush to exclude it),
  * g_mx, g_cu_mx (the FIFO and the cushion's state: a leaf, nothing is taken while it is held). */
@@ -822,8 +823,12 @@ static struct {
     uint8_t q[CU_CAP][UNIT_PCM];  /* the FIFO: decoded units (at most UNIT_PCM bytes each) */
     unsigned len[CU_CAP];
     uint8_t nz[CU_CAP];           /* the unit has a non-zero sample (own_nz at its hand-off) */
-    long long in[CU_CAP];         /* when it came (ms) */
-    unsigned head, n;
+    unsigned head, n, preactive;
+    unsigned retry_head, retry_n, retry_frames, retry[HOLD]; /* stock's retained, as yet unaccepted buffers */
+    unsigned xrun;
+    unsigned long long aac_frames, rate_frames, rate_dev;
+    long long aac0_ms, aac_ms, rate_ms, tick_ms;
+    int slow;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
     long long act_ms, last_in, rep_ms; /* activation seen, newest PCM, last repeat */
     long long dev_ms;               /* the device's counter last advanced (from the first hand-off) */
@@ -873,35 +878,59 @@ static void cu_gap_locked(long long now)
     CU.clean_ms = now;
     CU.above_ms = 0;
     CU.rep_ms = now; /* the first unit after a gap can arrive ahead of the decoder's catch-up burst */
+    CU.rate_ms = 0;
+    CU.slow = 0;
     if (!CU.st.mode) CU.st.wide++, CU.wide_at = now;
     CU.st.mode = 1;
 }
-/* Only AAC ingress calls this, using the same interval as the arrival histogram. */
-static void cu_arrival_gap(long long now)
+/* Only AAC ingress calls this. Count input even while the decoder is stalled. Rate windows
+ * use the nominal format as a second check against a device period or a fast ALSA restart. */
+static void cu_arrival(long long now, long long interval)
 {
     pthread_mutex_lock(&g_cu_mx);
-    if ((CU.state == CU_RUN || CU.state == CU_EMPTY) && CU.dev_last != CU.dev0)
-        cu_gap_locked(now);
+    int clocked = (CU.state == CU_RUN || CU.state == CU_EMPTY) && CU.dev_last != CU.dev0;
+    if (interval >= CU_GAP_MS && clocked) cu_gap_locked(now);
+    if (!CU.aac0_ms || interval >= CU_GAP_MS) {
+        CU.aac0_ms = now;
+        CU.aac_frames = 0;
+        CU.rate_ms = 0;
+        CU.slow = 0;
+    } else CU.aac_frames += UNIT_PCM / 4;
+    CU.aac_ms = now;
+    if (clocked) {
+        long long elapsed = now - CU.rate_ms;
+        if (elapsed >= CU_RATE_MS) {
+            long long input = (long long)CU.aac_frames - (long long)CU.rate_frames;
+            long long device = (long long)(CU.dev_last - CU.rate_dev);
+            long long margin = 2 * (UNIT_PCM / 4);
+            CU.slow = CU.rate_ms && elapsed <= CU_RATE_MS + CU_GAP_MS &&
+                      input + margin <= elapsed * 48 && input + margin <= device;
+            CU.rate_frames = CU.aac_frames;
+            CU.rate_dev = CU.dev_last;
+            CU.rate_ms = now;
+        }
+    } else CU.rate_ms = 0, CU.slow = 0;
     pthread_mutex_unlock(&g_cu_mx);
 }
-/* A paced Start can leave CU_START - 1 in the FIFO while CU_PRIME go to the stock chain.
- * When the clock settles with CU_D0 - 1 downstream, that reserve can occupy 14 FIFO units.
- * Keep it in TIGHT. WIDE still shrinks to the usual target. */
-static unsigned cu_trim_target_locked(void)
-{
-    return !CU.st.mode && CU.st.lvl <= CU_TIGHT ? CU_PRIME + CU_START - CU_D0 : CU_TIGHT;
-}
-/* g_cu_mx held: the level statistics after a change of the level while feeding */
-static void cu_level_locked(void)
+/* g_cu_mx held: the level statistics after a change of the level while feeding. */
+static void cu_level_locked(long long now)
 {
     if (CU.state != CU_RUN && CU.state != CU_EMPTY) return;
-    if (CU.n <= cu_trim_target_locked()) CU.above_ms = 0;
+    if (CU.n <= CU_TIGHT) {
+        CU.above_ms = 0;
+        /* During a gap the FIFO can pass the target on its way to empty.
+         * Keep shrinking open until live ingress confirms the lower level. */
+        if (CU.st.mode == 2 && CU.down <= CU_D0 * (UNIT_PCM / 4) && now - CU.aac_ms <= CU_LIVE_MS) {
+            CU.st.wide_ms += now - CU.wide_at;
+            CU.st.mode = 0;
+        }
+    }
     if ((long long)CU.n > CU.st.max) CU.st.max = CU.n;
     if (CU.st.min < 0 || (long long)CU.n < CU.st.min) CU.st.min = CU.n;
 }
 /* g_cu_mx held: drop the oldest units down to `keep`. While the device plays what was handed, the next unit handed is
  * crossfaded from the tail of the last hand-off */
-static void cu_trim_locked(unsigned keep, unsigned *count)
+static void cu_trim_locked(unsigned keep, unsigned *count, long long now)
 {
     while (CU.n > keep) {
         unsigned h = CU.head;
@@ -916,7 +945,7 @@ static void cu_trim_locked(unsigned keep, unsigned *count)
         (*count)++;
         CU.drops++;
     }
-    cu_level_locked();
+    cu_level_locked(now);
 }
 /* out[0..CU_XF) from `from` into out (S16 stereo, linear) */
 static void cu_fade(uint8_t *out, unsigned len, const int16_t *from)
@@ -931,33 +960,33 @@ static void cu_fade(uint8_t *out, unsigned len, const int16_t *from)
     }
 }
 /* g_cu_mx held: the next unit to hand now into out (its length, 0 none), nz: it has sound. Decides the state. */
-static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
+static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
 {
     if (!CU.n) return 0;
     if (CU.state == CU_COLLECT) {
-        if (act && !CU.act_ms) CU.act_ms = now;
         if (!CU.act_ms || (CU.n < CU_START && now - CU.act_ms < CU_START_MS)) return 0;
         CU.state = CU_RUN;
         CU.rep_ms = CU.dev_ms = now; /* priming the stock chain can empty the FIFO during the first second */
         CU.st.pre = now - CU.act_ms;
         CU.st.lvl = CU.n; /* at least CU_START: the count began the feeding; fewer: CU_START_MS did (README "Start") */
-        if (!CU.st.mode && CU.n > CU_TIGHT) { /* the pile that waited for the activation: the newest CU_TIGHT stay */
-            cu_trim_locked(CU_TIGHT, &CU.st.sdrop);
+        if (CU.preactive > CU_TIGHT) { /* only units already waiting when activation was seen */
+            cu_trim_locked(CU.n - (CU.preactive - CU_TIGHT), &CU.st.sdrop, now);
             memset(CU.xf_buf, 0, sizeof CU.xf_buf); /* the first unit kept fades in from silence */
             CU.xf = 1;
         }
-        cu_level_locked();
+        cu_level_locked(now);
     }
     if (CU.state == CU_EMPTY) {
-        if (CU.n < CU_RESUME && now - CU.in[CU.head] < CU_RESUME_MS) return 0;
         CU.state = CU_RUN;
         CU.rep_ms = now;
         memset(CU.xf_buf, 0, sizeof CU.xf_buf);
         CU.xf = 1;
     }
-    if (CU.state == CU_RUN && CU.down > ((CU.dev_last == CU.dev0 ? CU_PRIME : CU_D0) - 1) * (UNIT_PCM / 4)) return 0;
+    int clocked = CU.dev_last != CU.dev0;
+    unsigned limit = !clocked || now - CU.dev_ms >= CU_CLOCK_GRACE_MS ? CU_PRIME : CU_D0;
+    if (CU.state == CU_RUN && !(assist && clocked) && CU.down > (limit - 1) * (UNIT_PCM / 4)) return 0;
     unsigned h = CU.head, len;
-    if (CU.state == CU_RUN && CU.n <= CU_LOW && CU.last_len && now - CU.last_in <= CU_LIVE_MS &&
+    if (CU.state == CU_RUN && CU.slow && CU.n <= CU_LOW && CU.last_len && now - CU.last_in <= CU_LIVE_MS &&
         now - CU.rep_ms >= CU_REP_MS) {
         /* the phone's clock is slower than the device's: the last unit again, faded in from what it led into */
         len = CU.last_len;
@@ -982,26 +1011,45 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         CU.xf = 0;
         memcpy(CU.last, out, len);
         CU.last_len = len;
-        cu_level_locked();
+        cu_level_locked(now);
     }
-    if (CU.state == CU_RUN) {
-        CU.down += len / 4;
-        if (CU.sil_run) CU.st.sil++, CU.st.sil_frames += CU.sil_run; /* silence that ended with sound */
-        CU.sil_run = 0;
-    }
-    if (CU.state == CU_DIRECT && CU.st.fb == 3) CU.down += len / 4;
     return len;
+}
+/* A refusal adds to the stock player's bounded retry list. A successful push drains
+ * that list before accepting the new buffer. Only then can its frames be downstream. */
+static void cu_pushed_locked(unsigned frames, int result)
+{
+    if (CU.state == CU_IDLE) return;
+    if (result) {
+        if (result != -2) return;
+        if (CU.retry_n == HOLD) {
+            CU.retry_frames -= CU.retry[CU.retry_head];
+            CU.retry_head = (CU.retry_head + 1) % HOLD;
+            CU.retry_n--;
+        }
+        CU.retry[(CU.retry_head + CU.retry_n++) % HOLD] = frames;
+        CU.retry_frames += frames;
+        CU.last_len = 0;
+        return;
+    }
+    CU.down += frames + CU.retry_frames;
+    CU.retry_n = CU.retry_head = CU.retry_frames = 0;
+    if (CU.sil_run && CU.state == CU_RUN) CU.st.sil++, CU.st.sil_frames += CU.sil_run;
+    CU.sil_run = 0;
 }
 /* g_cu_mx held: one tick's bookkeeping before any hand-off: what the device took since the last tick, the no-clock
  * fallback, the cap */
 static void cu_account_locked(unsigned long long dev, long long now)
 {
-    if (CU.state == CU_DIRECT && CU.st.fb == 3 && dev != CU.dev_last) {
+    if (CU.state == CU_DIRECT && (CU.st.fb == 1 || CU.st.fb == 3) && dev != CU.dev_last) {
         CU.state = CU_RUN;
         CU.last_len = 0; /* direct pushes were newer than the feeder's last repeat candidate */
         CU.rep_ms = now;
+        if (CU.st.fb == 3) cu_gap_locked(now);
     }
     if (CU.state == CU_RUN || CU.state == CU_EMPTY) {
+        unsigned xrun = __sync_fetch_and_add(&S.xrun, 0);
+        if (xrun != CU.xrun) CU.xrun = xrun, cu_gap_locked(now);
         unsigned long long c = dev - CU.dev_last;
         CU.dev_last = dev;
         if ((long long)c > CU.down) CU.sil_run += c - (unsigned long long)CU.down, CU.down = 0;
@@ -1012,6 +1060,7 @@ static void cu_account_locked(unsigned long long dev, long long now)
         if (now - CU.dev_ms >= CU_NOCLOCK_MS && (dev == CU.dev0 || CU.n)) {
             CU.state = CU_DIRECT;
             CU.st.fb = dev == CU.dev0 ? 1 : 3;
+            if (CU.st.fb == 3) cu_gap_locked(now);
             CU.above_ms = 0;
             return;
         }
@@ -1026,67 +1075,95 @@ static void cu_account_locked(unsigned long long dev, long long now)
         if (now - CU.clean_ms < CU_CLEAN_MS) return;
         CU.st.mode = 2;
     }
-    unsigned target = cu_trim_target_locked();
+    unsigned target = CU_TIGHT;
     if (CU.n <= target) {
-        if (CU.st.mode == 2) CU.st.wide_ms += now - CU.wide_at, CU.st.mode = 0;
+        cu_level_locked(now);
     } else if (!CU.above_ms) {
         CU.above_ms = now;
-    } else if (now - CU.above_ms >= CU_SHRINK_MS) {
+    } else if (now - CU.above_ms >= CU_SHRINK_MS &&
+               (CU.st.mode || (long long)CU.aac_frames - (CU.aac_ms - CU.aac0_ms) * 48 >=
+                              ((long long)CU.st.drop + 2) * (UNIT_PCM / 4))) {
         /* Every level change at or below target resets the window, including the last hand-off before sleep. */
-        cu_trim_locked(CU.n - 1, CU.st.mode ? &CU.st.kdrop : &CU.st.drop);
+        cu_trim_locked(CU.n - 1, CU.st.mode ? &CU.st.kdrop : &CU.st.drop, now);
         CU.above_ms = CU.n > target ? now : 0;
     }
 }
 /* the feeder's hand-off of one unit (g_feed_mx held, nothing else) */
-static void cu_hand(const uint8_t *d, unsigned len, int nz)
+static int cu_hand(const uint8_t *d, unsigned len, int nz)
 {
     pthread_mutex_lock(&g_mx);
     if (nz && S.act) S.nz_act += len; /* rule (a): sound handed over since the activation */
     pthread_mutex_unlock(&g_mx);
-    rescue_push(d, len);
+    return rescue_push(d, len);
 }
 /* one tick of the feeder: hand what is due (g_feed_mx across it, so a flush never runs beside a hand-off) */
-static void cu_tick(uint8_t *buf)
+static void cu_service(uint8_t *buf, int assist)
 {
-    pthread_mutex_lock(&g_feed_mx);
-    long long c0 = waa_thread_cpu_us();
+    if (assist) {
+        if (pthread_mutex_trylock(&g_feed_mx)) return;
+    } else pthread_mutex_lock(&g_feed_mx);
+    long long c0 = assist ? 0 : waa_thread_cpu_us();
     pthread_mutex_lock(&g_mx);
     int act = M.pcm[0] && ((const volatile uint8_t *)M.pcm[0])[ACTIVATED];
     pthread_mutex_unlock(&g_mx);
     long long now = mono_ms();
     pthread_mutex_lock(&g_cu_mx);
     unsigned long long dev = __sync_fetch_and_add(&g_dev_frames, 0);
-    if (CU.state == CU_COLLECT && CU.act_ms == 0 && act) CU.act_ms = now;
+    if (!assist) CU.tick_ms = now;
+    if (CU.state == CU_COLLECT && CU.act_ms == 0 && act) CU.act_ms = now, CU.preactive = CU.n;
     if (CU.state == CU_COLLECT) CU.dev_last = CU.dev0 = dev;
     cu_account_locked(dev, now);
     CU_TRACE('T', now, (long long)dev, CU.state, CU.n, CU.down, (long long)CU.sil_run);
+    unsigned hands = 0;
     for (;;) {
         int nz = 0;
-        unsigned len = cu_next_locked(buf, now, act, &nz);
+        unsigned len = cu_next_locked(buf, now, assist, &nz);
         if (!len) break;
         CU_TRACE('H', now, len, CU.state, CU.n, CU.st.rep, CU.act_ms);
         pthread_mutex_unlock(&g_cu_mx);
-        cu_hand(buf, len, nz);
+        int result = cu_hand(buf, len, nz);
         pthread_mutex_lock(&g_cu_mx);
-        if (CU.state == CU_DIRECT && CU.st.fb == 3) {
+        cu_pushed_locked(len / 4, result);
+        if (CU.state == CU_DIRECT && (CU.st.fb == 1 || CU.st.fb == 3)) {
             dev = __sync_fetch_and_add(&g_dev_frames, 0);
             if (dev != CU.dev_last) cu_account_locked(dev, mono_ms());
         }
-        /* For a Start without an activation backlog, prime at the media rate so the stock ring
-         * cannot absorb the whole Start wait at once. A late activation already has reserve. */
-        if (CU.state == CU_RUN && CU.dev_last == CU.dev0 && CU.st.lvl <= CU_TIGHT) break;
+        /* A paced Start advances two units during priming. The ordinary tick cadence
+         * then preserves the rest of the Start reserve without raising the TIGHT target. */
+        if (result) {
+            if (result == -2 && CU.state == CU_RUN && CU.dev_last != CU.dev0 &&
+                now - CU.dev_ms >= CU_CLOCK_GRACE_MS) {
+                CU.state = CU_DIRECT;
+                CU.st.fb = 3;
+                cu_gap_locked(now);
+            }
+            break; /* Stop can run between refusals, each of which can sleep 40 ms */
+        }
+        if (CU.state == CU_RUN && CU.dev_last == CU.dev0 && CU.st.lvl <= CU_TIGHT) {
+            unsigned forwarded = CU.down / (UNIT_PCM / 4);
+            if (CU.st.lvl < CU_START || ++hands >= 2 || forwarded >= 4) break;
+        }
     }
     pthread_mutex_unlock(&g_cu_mx);
-    long long c1 = waa_thread_cpu_us();
-    pthread_mutex_lock(&g_mx);
-    S.cpu_us += (unsigned long long)(c1 > c0 ? c1 - c0 : 0);
-    pthread_mutex_unlock(&g_mx);
+    if (c0) {
+        long long c1 = waa_thread_cpu_us();
+        pthread_mutex_lock(&g_mx);
+        S.cpu_us += (unsigned long long)(c1 > c0 ? c1 - c0 : 0);
+        pthread_mutex_unlock(&g_mx);
+    }
     pthread_mutex_unlock(&g_feed_mx);
+}
+static void cu_tick(uint8_t *buf)
+{
+    cu_service(buf, 0);
 }
 /* the feeder: sleeps while the FIFO is empty (or between Starts), else ticks every CU_TICK_US */
 static void *cu_main(void *arg)
 {
     (void)arg;
+    char sched[24];
+    unsigned aff;
+    waa_own_sched(sched, sizeof sched, &aff);
     static uint8_t buf[UNIT_PCM];
     struct timespec next;
     syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &next);
@@ -1151,11 +1228,14 @@ static int cu_thread_locked(void)
     return r ? -1 : 0;
 }
 /* The FIFO emptied and the cushion set to `state` (IDLE at a Stop, a deinit, a retired session; COLLECT at a Start:
- * its statistics begin). Mark IDLE and discard the queue before waiting on g_feed_mx, so only a hand-off already
- * in progress can delay the flush. g_mx NOT held. */
-static void cu_flush(int state)
+ * its statistics begin). Latch the finishing Start while marking IDLE and discarding the queue, before
+ * waiting on g_feed_mx. Only the hand-off already in progress can delay the flush. g_mx NOT held. */
+static void cu_flush_snapshot(int state, struct cu_stat *finished)
 {
     pthread_mutex_lock(&g_cu_mx);
+    if (CU.st.mode && CU.wide_at) CU.st.wide_ms += mono_ms() - CU.wide_at;
+    CU.wide_at = 0;
+    if (finished) *finished = CU.st;
     CU.state = CU_IDLE;
     CU.head = CU.n = 0;
     pthread_mutex_unlock(&g_cu_mx);
@@ -1163,8 +1243,11 @@ static void cu_flush(int state)
     pthread_mutex_lock(&g_feed_mx);
     pthread_mutex_lock(&g_cu_mx);
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
-    CU.act_ms = CU.last_in = CU.rep_ms = 0;
-    if (CU.st.mode && CU.wide_at) CU.st.wide_ms += mono_ms() - CU.wide_at; /* a Stop closes the stretch in WIDE */
+    CU.act_ms = CU.last_in = CU.rep_ms = CU.tick_ms = 0;
+    CU.preactive = CU.retry_n = CU.retry_head = CU.retry_frames = 0;
+    CU.aac0_ms = CU.aac_ms = CU.rate_ms = CU.slow = 0;
+    CU.aac_frames = 0;
+    CU.xrun = __sync_fetch_and_add(&S.xrun, 0);
     CU.clean_ms = CU.wide_at = CU.above_ms = 0;
     CU.state = state;
     if (state == CU_COLLECT) {
@@ -1177,40 +1260,56 @@ static void cu_flush(int state)
     pthread_mutex_unlock(&g_cu_mx);
     pthread_mutex_unlock(&g_feed_mx);
 }
+static void cu_flush(int state)
+{
+    cu_flush_snapshot(state, 0);
+}
 /* own_buffer's PCM into the FIFO (in units of at most UNIT_PCM bytes). 1 taken (or dropped: no Start), 0 the Start
  * pushes directly (DIRECT). g_mx NOT held. */
-static int cu_put(const uint8_t *d, uint32_t n, long long now)
+static int cu_put(const uint8_t *d, uint32_t n, long long now, int act)
 {
     pthread_mutex_lock(&g_cu_mx);
-    if (CU.state == CU_DIRECT && CU.st.fb == 3 && !CU.n)
+    if (CU.state == CU_DIRECT && (CU.st.fb == 1 || CU.st.fb == 3) && !CU.n)
         cu_account_locked(__sync_fetch_and_add(&g_dev_frames, 0), mono_ms());
     int state = CU.state;
+    if (state == CU_COLLECT && act && !CU.act_ms) CU.act_ms = now, CU.preactive = CU.n;
+    if (!CU.tick_ms || (!CU.n && CU.waiting)) CU.tick_ms = now;
     if (state == CU_DIRECT && !CU.n) { pthread_mutex_unlock(&g_cu_mx); return 0; }
     for (uint32_t o = 0; state != CU_IDLE && o < n; o += UNIT_PCM) { /* IDLE: after a Stop, nothing is kept */
         unsigned len = n - o < UNIT_PCM ? n - o : UNIT_PCM, i = 0;
-        if (CU.n == CU_CAP) cu_trim_locked(CU_CAP - 1, &CU.st.drop);
+        if (CU.n == CU_CAP) {
+            cu_trim_locked(CU_CAP - 1, &CU.st.drop, now);
+            if (CU.preactive) CU.preactive--;
+        }
         unsigned k = (CU.head + CU.n) % CU_CAP;
         memcpy(CU.q[k], d + o, len);
         CU.len[k] = len;
         while (i < len && !d[o + i]) i++;
         CU.nz[k] = i < len;
-        CU.in[k] = now;
         CU.n++;
-        cu_level_locked();
+        cu_level_locked(now);
     }
     CU.last_in = now;
     CU_TRACE('P', now, n, state, CU.n, CU.st.drop, 0);
     if (CU.waiting && CU.n) pthread_cond_signal(&g_cu_cv);
+    /* The decoder can hand off due units if the feeder missed two ticks. It uses the
+     * same pacing and FIFO and never waits for the feeder's lock. */
+    int assist = CU.n && state != CU_IDLE && now - CU.tick_ms >= CU_ASSIST_MS;
     pthread_mutex_unlock(&g_cu_mx);
+    if (assist) {
+        uint8_t buf[UNIT_PCM];
+        cu_service(buf, 1);
+    }
     return 1;
 }
-/* g_feed_mx held: while the clock is lost, keep counting offered frames so a returning clock can drain the chain. */
+/* g_feed_mx held: once the FIFO drained, the decoder makes the same accounted stock push. */
 static int cu_push_direct(const uint8_t *d, size_t n)
 {
+    int result = rescue_push(d, n);
     pthread_mutex_lock(&g_cu_mx);
-    if (CU.state == CU_DIRECT && CU.st.fb == 3) CU.down += (long long)(n / 4);
+    if (CU.st.fb == 1 || CU.st.fb == 3) cu_pushed_locked(n / 4, result);
     pthread_mutex_unlock(&g_cu_mx);
-    return rescue_push(d, n);
+    return result;
 }
 /* appsrc's src pad: on the pipeline's streaming thread, before any element works on the buffer (the task waits for its
  * first buffer before anything decodes). The first buffer of a pipeline: SCHED_OTHER and every online CPU for the
@@ -1265,13 +1364,13 @@ static int own_buffer(void *sink, void *user)
     cpu_locked();
     pthread_mutex_unlock(&g_mx);
     /* into the playout cushion; the feeder hands it on (its cap keeps the newest second) */
-    if (!n || cu_put(d, n, now)) {
+    if (!n || cu_put(d, n, now, act)) {
         G.mini_unref(buf);
         return 0;
     }
     /* Direct fallback after the FIFO's last hand-off. Recheck after taking the feed lock in case the clock returned. */
     pthread_mutex_lock(&g_feed_mx);
-    if (cu_put(d, n, now)) {
+    if (cu_put(d, n, now, act)) {
         pthread_mutex_unlock(&g_feed_mx);
         G.mini_unref(buf);
         return 0;
@@ -1614,7 +1713,8 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         g_p[k].bad = 1;
         g_p[k].cfg = 0;
     } else { /* every access unit is an arrival, wrapped, ADTS or passed raw */
-        if (arrival_locked(k, now) >= CU_GAP_MS && g_offer == 1) cu_arrival_gap(now);
+        long long interval = arrival_locked(k, now);
+        if (g_offer == 1) cu_arrival(now, interval);
         if (!C.unit_ms) C.unit_ms = now; /* the daemon owes PLAYING only after audio of this Start */
     }
     int have = g_p[k].cfg, bad = g_p[k].bad, dflt = 0;
@@ -1862,7 +1962,8 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     int hp = (int)(intptr_t)M.pcm[1];
     if (mine) M.live = 0, M.o_off = 1; /* no pipeline until the next Start (a unit queued behind the Stop) */
     pthread_mutex_unlock(&g_mx);
-    if (mine) cu_flush(CU_IDLE); /* the cushion goes at once: only what the stock player holds (CU_D0) is left */
+    struct cu_stat finished = {0};
+    if (mine) cu_flush_snapshot(CU_IDLE, &finished); /* only what stock holds is left */
     if (mine) own_destroy();
     /* a Stop of the session's AAC player; the Start it finishes is taken (test and clear of S.st.play_ms under g_mx: by
      * exactly one Stop) once its pipeline is gone (nothing more is handed over; the next play resets S.st) and latched
@@ -1890,9 +1991,7 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
         g_dirty = 1;
         if (open && S.sess == sess) { /* published now: a drive ends with a power cut, maybe in this pause */
             ls.stop = ms;
-            pthread_mutex_lock(&g_cu_mx);
-            ls.cu = CU.st; /* its cushion (kept by the flush; the next Start's flush begins a new one) */
-            pthread_mutex_unlock(&g_cu_mx);
+            ls.cu = finished;
             /* its device frames once the stock stops returned (their drain included; Codex F9); a Start that began
              * meanwhile (another thread) reset them: then those taken before the stock stops */
             if (!S.st.play_ms) ls.dev = __sync_fetch_and_add(&S.dev_nz, 0);

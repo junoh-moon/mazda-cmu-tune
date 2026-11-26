@@ -150,19 +150,45 @@ mount_view() {
     ln -s "$1/ti-connectivity" "$F/lib/firmware/updates/ti-connectivity"
     printf '/dev/x %s none rw,bind 0 0\n' "$F/lib/firmware/updates" > "$F/proc/mounts"
 }
-radio_menu() { CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH menu "$@"; }
+radio_menu() (
+    export CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH
+    menu "$@"
+)
 # Also cover an older selector's bind still live during REMOVE.
 mkdir -p "$RD/fwroot/ti-connectivity"; echo patched > "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
 mount_view "$RD/fwroot"
 o=$(radio_menu 4)
-check 'phase1 off with a live bind that does not unmount: tried detaching ours, no patched byte reachable' '[ -s "$F/unmounts" ] && [ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ]'
-rm -rf "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts"
+checkv 'phase1 off with a live bind that does not unmount: tried detaching ours, no patched byte reachable' \
+    '[ -s "$F/unmounts" ] && [ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ]' \
+    'printf "%s\n" "$o"; ls -la "$RD" "$F/lib/firmware/updates"; cat "$F/proc/mounts"'
+checkv 'live bind keeps updates ownership, disarms selection and leaves rollback pending' \
+    '[ -f "$RD/updates-ours" ] && [ ! -e "$RD/state" ] && [ -s "$F/proc/mounts" ] && [ "$(cat "$F/data_persist/cmu-tune/probation")" = 3 ]' \
+    'printf "%s\n" "$o"; ls -la "$RD"; cat "$F/data_persist/cmu-tune/probation"'
+radio_boot() {
+    (
+        export CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH
+        CMUTUNE_POLL_END=0 CMUTUNE_CONFIRM_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh"
+    ) >/dev/null 2>&1
+}
+radio_boot
+checkv 'rollback with both radio scripts already stock counts the remaining mount' \
+    'same jci/scripts/start_wifi.sh && same jci/scripts/check-config.sh && [ -f "$F/data_persist/cmu-tune/probation" ] && grep -q "optional_left=radio" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' \
+    'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+# Reboot drops only the live view. It leaves the underlying updates directory on flash.
+rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source"
+radio_boot
+checkv 'next boot finishes the pending cleanup and removes the underlying directory' \
+    '[ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ] && [ ! -f "$F/data_persist/cmu-tune/probation" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' \
+    'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt; ls -la "$F/lib/firmware"'
+rm -f "$F/unmounts" "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
 check 'phase1 off: the images, want and the search folder gone; the stock image as it was' '[ ! -e "$F/lib/firmware/updates" ] && cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ "$(ls "$F/lib/firmware")" = ti-connectivity ]'
 o=$(menu 3)
+check 'reinstall after a failed detach regains both prepared images and updates ownership' \
+    '[ -f "$RD/updates-ours" ] && [ -f "$RD/fw-psi/${WLFW#lib/firmware/}" ] && [ -f "$RD/fw-tim/${WLFW#lib/firmware/}" ]'
 mkdir -p "$F/foreign/ti-connectivity"; printf 'foreign firmware\n' > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
 mount_view "$F/foreign"
 o=$(radio_menu 4)

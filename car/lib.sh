@@ -620,10 +620,12 @@ radio_owned_off() {
     return $ro_rc
 }
 # The state an item's callers act on (menu optional_off/optional_left, boot.sh rollback): item_state, but radio
-# with something of ours left behind a foreign file reads "mixed" (item_off puts ours back).
+# with a script or payload still ours reads "mixed" once the scripts alone say off or foreign.
 opt_state() {
     os_s=$(item_state "$1")
-    [ "$1" = radio ] && [ "$os_s" = foreign ] && radio_left && os_s=mixed
+    if [ "$1" = radio ]; then
+        case "$os_s" in off|foreign) if radio_left; then os_s=mixed; fi;; esac
+    fi
     echo "$os_s"
 }
 radio_updates_mounted() {
@@ -635,11 +637,12 @@ radio_clean() {
         if radio_updates_mounted; then
             rc_pick=$HERE/radio-pick
             [ -f "$rc_pick" ] || rc_pick=$RADIO/pick
-            sh "$rc_pick" unbind || { err 'radio: could not hide the firmware image'; return 1; }
+            /bin/sh "$rc_pick" unbind-remove || { err 'radio: firmware mount cleanup pending'; return 1; }
         fi
         if ! radio_updates_mounted; then
             root_rw
-            rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null || echo 'WARN: radio: the firmware search folder is not empty: kept'
+            rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null ||
+                { err 'radio: firmware search folder cleanup pending'; return 1; }
         fi
     fi
     rm -rf "$RADIO" && sync

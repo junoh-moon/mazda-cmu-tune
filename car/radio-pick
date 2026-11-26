@@ -9,7 +9,7 @@
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
 #   pick seed                  at INSTALL: publish the first request only if absent
-#   pick unbind                before stock fallback or on REMOVE: hide any image bind we own
+#   pick unbind-remove         on REMOVE: hide our image; fail while our mount is still attached
 #
 # The diagnostic copy ($D/wl12xx-diag.ko, made on the car at INSTALL from the car's own stock module)
 # is chosen only when everything below holds; otherwise this boot is stock and unscored (nothing
@@ -109,6 +109,7 @@ seed_want() {
     fi
 }
 
+# begin firmware mount checks
 fw_mounted() {
     awk -v path="$UPDATES" '$2 == path {mounted=1} END {exit !mounted}' "$ROOT/proc/mounts" 2>/dev/null
 }
@@ -127,6 +128,49 @@ fw_source() {
     return 1
 }
 
+fw_unbind() {
+    if fw_mounted && src=$(fw_source); then
+        # Detach first so the prepared image can be used again. If the kernel refuses,
+        # take the verified source file out of the helper's reach inside the live bind.
+        if ! umount -l "$UPDATES" 2>/dev/null; then
+            rm -f "$src/$FW_FILE" &&
+                [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ] || return 1
+            [ "${1:-}" != remove ] || return 1
+        fi
+    fi
+    rm -f "$BOUND"
+}
+
+# end firmware mount checks
+
+# The stock helper checks versioned updates first, then updates, then the versioned base.
+# A file at any of those paths makes the effective stock bytes unknown.
+fw_override() {
+    [ -f "$UPDATES/3.0.35/$FW_FILE" ] || [ -f "$UPDATES/$FW_FILE" ] ||
+        [ -f "$ROOT/lib/firmware/3.0.35/$FW_FILE" ]
+}
+
+# The start script's timeout sends TERM here. Kill and reap the actual mount/insmod applet
+# before returning to start_wifi.sh. The flag also covers TERM racing publication of $!.
+stopped=0; helper=
+stop_selector() {
+    stopped=1
+    [ -z "$helper" ] || kill -KILL "$helper" 2>/dev/null || :
+}
+run_helper() {
+    [ "$stopped" = 0 ] || exit 124
+    (exec "$@") &
+    helper=$!
+    [ "$stopped" = 0 ] || stop_selector
+    wait "$helper"; helper_status=$?
+    if [ "$stopped" != 0 ]; then
+        wait "$helper" 2>/dev/null
+        exit 124
+    fi
+    helper=
+    return "$helper_status"
+}
+
 # The firmware image the daemon asks for (radio/want, one line "fw=stock|psi|tim gen=<n> seq=<n>"): stock unless
 # the line is exactly that, the image is there with the md5 INSTALL pinned (radio/fw.pins), it never failed to
 # come up (bad) and the helper's first search folder is ours and empty. Sets w_fw and w_why.
@@ -139,8 +183,10 @@ want_fw() {
     [ "$want_len" -eq "$((${#wl} + 1))" ] || { w_why=want-unknown; return 0; }
     case "$wl" in fw=*\ gen=*\ seq=*) ;; *) w_why=want-unknown; return 0;; esac
     wn=${wl#fw=}; wn=${wn%% *}; wr=${wl#* gen=}
-    case "${wr%% seq=*}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
-    case "${wr#* seq=}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    wg=${wr%% seq=*}; ws=${wr#* seq=}
+    case "$wg" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "$ws" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    [ "$wl" = "fw=$wn gen=$wg seq=$ws" ] || { w_why=want-unknown; return 0; }
     case "$wn" in stock) return 0;; psi|tim) ;; *) w_why=want-unknown; return 0;; esac
     case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
     wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
@@ -155,27 +201,18 @@ want_fw() {
 # INSTALL prepared the whole source tree. Publish only the mount and the tmpfs fallback marker.
 fw_bind() {
     w_why=bind-mount
-    : > "$BOUND" && mount -o bind "$D/fw-$w_fw" "$UPDATES" || return 1
+    : > "$BOUND" && run_helper mount -o bind "$D/fw-$w_fw" "$UPDATES" || return 1
     w_why=bind-md5
-    [ "$(fw_source)" = "$D/fw-$w_fw" ] &&
+    [ "$(fw_source)" = "$D/fw-$w_fw" ] && [ ! -f "$UPDATES/3.0.35/$FW_FILE" ] &&
         [ "$(md5sum "$UPDATES/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$w_pin" ] || return 1
     w_why=-
 }
 
-fw_unbind() {
-    if fw_mounted && src=$(fw_source); then
-        # Detach first so the prepared image can be used again. If the kernel refuses,
-        # take the verified source file out of the helper's reach inside the live bind.
-        umount -l "$UPDATES" 2>/dev/null ||
-            { rm -f "$src/$FW_FILE" && [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ]; } ||
-            return 1
-    fi
-    rm -f "$BOUND"
-}
-
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
 said() {
-    sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=${3:-stock}"
+    reported_fw=${3:-stock}
+    if [ "$reported_fw" = stock ] && fw_override; then reported_fw=unknown; fi
+    sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=$reported_fw"
     [ "${4:--}" = - ] || sl="$sl fwwhy=$4"   # why the image asked for (radio/want) is not the one loaded
     echo "$sl"
     { echo "$sl" > "$ROOT/tmp/cmutune-radio.new" && mv -f "$ROOT/tmp/cmutune-radio.new" "$ROOT/tmp/cmutune-radio"; } 2>/dev/null
@@ -183,7 +220,7 @@ said() {
 
 pick() {
     if [ -d "$ROOT/sys/module/wl12xx" ]; then
-        [ -s "$ROOT/tmp/cmutune-radio" ] || said existing loaded
+        [ -s "$ROOT/tmp/cmutune-radio" ] || said existing loaded unknown
         return 1
     fi
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
@@ -227,22 +264,30 @@ pick() {
             w_fw=stock
             j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || :
         else
-            said stock bind-unresolved "$w_fw" "$w_why-unbind-failed"
+            said stock bind-unresolved unknown "$w_why-unbind-failed"
             return 1
         fi
     fi
     cut_here 7
-    if ! insmod "$CAND"; then
-        # start_wifi.sh then inserts the stock module: never with a patched image
-        [ "$w_fw" = stock ] || if fw_unbind; then w_fw=stock w_why=-; else w_why=unbind-failed; fi
+    if ! run_helper insmod "$CAND"; then
+        # The attempt still counts. When cleanup is confirmed, the challenger was never delivered.
+        if [ "$w_fw" != stock ]; then
+            if fw_unbind; then
+                w_fw=stock; w_why=-
+                j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || w_why=state-unwritable
+            else
+                w_fw=unknown; w_why=unbind-failed
+            fi
+        fi
         said stock insert-failed "$w_fw" "$w_why"; return 1
     fi
     said diag armed "$w_fw" "$w_why"
 }
 
 case "${1:-}" in
-    '') pick;;
+    '') trap stop_selector TERM; pick;;
     unbind) fw_unbind;;
+    unbind-remove) fw_unbind remove;;
     seed) seed_want;;
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac

@@ -9,7 +9,7 @@ On the car, INSTALL produces the copy from the car's own file with car/lib.sh gr
 The copy is the stock file, then a new .text (the stock .text followed by our code) and a new
 .rel.text (the stock records but one, then ours) appended at its end; the section headers point at
 the new two, six stock instructions branch to our code, and two instructions of .devinit.text
-allocate 176 more bytes of driver-private memory for it. What our code adds (patches/wl12xx_diag.s):
+allocate 312 more bytes of driver-private memory for it. What our code adds (patches/wl12xx_diag.s):
   (a) testmode selectors 0xf0-0xf8 read one fixed firmware field each (gate word, device clock,
       last clear, arm, beacon failure streak, pre-filter input, local request, two code words) with CMD_READ_MEMORY;
   (b) host-timed frame residence, the oldest outstanding frame's age and completion outcomes, and
@@ -24,16 +24,16 @@ wl12xx-diag.ours and (for the tests, never shipped) wl12xx-diag.ko next to them.
 import hashlib, os, struct, sys
 
 STOCK_MD5 = '9fa74b60bff1dc197cfa41c61da10bee'   # NA 74.00.324A wl12xx.ko (246528 bytes)
-RESULT_MD5 = '67cfe99d2e2ce76a81796497c8325810'   # the copy (pinned toolchain's assembler)
-TAIL = 176                                        # bytes of driver-private memory our code uses
+RESULT_MD5 = '34e789281412994e2a86326d4ef405fe'   # the copy (pinned toolchain's assembler)
+TAIL = 312                                        # bytes of driver-private memory our code uses
 # (stock .text offset, the stock instruction there, our entry); each entry returns after it
 HOOKS = [(0xa498, 0xe1a00004, 'peer_success'), (0xd65c, 0xe7845103, 'submit'), (0xcb9c, 0xe2858018, 'fold'),
          (0x3aac, 0xe287801c, 'stamp'), (0x1a1ac, 0xe3a04000, 'register_diag')]
 RETURNS = {'stock_peer_return': 0xa49c, 'stock_submit_return': 0xd660, 'stock_fold_return': 0xcba0,
            'stock_stamp_return': 0x3ab0, 'stock_init_return': 0x1a1b0}
 CALL_SITE = 0x1bc1c   # testmode's BL wl1271_cmd_interrogate: now BL fixed_row (its relocation removed)
-# .devinit.text: the private size 3312 (mov rN,#0xcf0) of the allocation and of the clearing -> 3488
-DEVINIT = [(0x1c, 0xe3a00ecf, 0xe3000da0), (0x3c, 0xe3a01ecf, 0xe3001da0)]
+# .devinit.text: the private size 3312 (mov rN,#0xcf0) of the allocation and of the clearing -> 3624
+DEVINIT = [(0x1c, 0xe3a00ecf, 0xe3000e28), (0x3c, 0xe3a01ecf, 0xe3001e28)]
 R_ARM_ABS32, R_ARM_CALL, R_ARM_JUMP24 = 2, 28, 29
 U32 = struct.Struct('<I')
 

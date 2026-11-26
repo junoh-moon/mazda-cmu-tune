@@ -274,7 +274,8 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
 - Gate: `waa/tests/aacfix` W37..W47 (a pink-noise fixture, so the device capture is matched sample for sample with a
   reference decode of the same units): W44 a TIGHT Start (34 units waiting: the oldest dropped, faded in, then every
   unit in order, at most 12 + 6 + 1 units late), W45 TIGHT to WIDE at a 600 ms gap (the backlog kept), W46 back to
-  TIGHT with a build that shortens 120 s and 2 s to 8 s and 0.4 s (and a gap while shrinking), W37 WIDE with the
+  TIGHT with a build that shortens gap recovery and the trim interval to 8 s and 0.4 s (and a gap while
+  shrinking). The standing-delay timer stays at 120 s. W37 tests WIDE with the
   cushion full after a 1.2 s gap covering gaps of 300 and 700 ms; W38 a 1.2 s gap in TIGHT (one silence of the gap
   minus TIGHT's reserve), W39 a 4 s gap (the newest second, drops counted exactly), W40 a start in real time against
   the direct push at a real-time Start, W41 a Stop (silent within 350 ms), W42 +/-1.5 % phone clock (no silence; drops and

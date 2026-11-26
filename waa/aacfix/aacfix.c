@@ -667,8 +667,9 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_CAP SKIP      /* the FIFO's hard cap (1 s) */
 #define CU_GAP_MS 200    /* an arrival gap this long while fed, or the device running dry: WIDE (arrival jitter of up to
                           * 150 ms is ordinary and stays TIGHT) */
-#ifndef CU_CLEAN_MS       /* (the gates' build CLEAN_MS= shortens both to reach TIGHT again within a case) */
-#define CU_CLEAN_MS 120000 /* WIDE this long without either: shrink back to TIGHT ... */
+#define CU_STANDING_MS 120000 /* nominal ingress that long above target before trimming standing delay */
+#ifndef CU_CLEAN_MS          /* the gate shortens gap recovery to reach TIGHT within W46 */
+#define CU_CLEAN_MS CU_STANDING_MS /* WIDE this long clean: shrink back to TIGHT ... */
 #endif
 #ifndef CU_SHRINK_MS
 #define CU_SHRINK_MS 2000  /* trim one unit after this long with the reserve always above its target */
@@ -1146,7 +1147,7 @@ static void cu_account_locked(unsigned long long dev, long long now)
                 cu_trim_locked(CU.n - 1, &CU.st.drop, now);
             }
             CU.above_ms = cu_reserve_locked() > CU_TIGHT * unit ? now : 0;
-        } else if (now - CU.act_ms >= CU_START_SETTLE_MS && now - CU.above_ms >= CU_CLEAN_MS) {
+        } else if (now - CU.act_ms >= CU_START_SETTLE_MS && now - CU.above_ms >= CU_STANDING_MS) {
             /* A late prime can leave standing delay at nominal ingress.
              * After a whole clean window above target, begin recovery. */
             cu_gap_locked(now);

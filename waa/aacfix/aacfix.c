@@ -840,7 +840,7 @@ static struct {
     unsigned paid;                /* single-unit corrections on the current slope */
     long long deficit, drift_base;
     unsigned drift_trims;        /* excludes losses at the FIFO ceiling */
-    int start_refused, cold_direct, uneven_start;
+    int start_refused, cold_direct, uneven_start, standing_paid;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
     long long act_ms, last_in, rep_ms, prime_ms; /* activation, newest PCM, last repeat and paced priming hand-off */
     long long dev_ms;               /* the device's counter last advanced (from the first hand-off) */
@@ -889,7 +889,7 @@ static void cu_gap_locked(long long now)
 {
     CU.clean_ms = now;
     CU.above_ms = 0;
-    CU.repay = 0;
+    CU.repay = CU.standing_paid = 0;
     CU.rep_ms = now; /* the first unit after a gap can arrive ahead of the decoder's catch-up burst */
     CU.rate_ms = 0;
     CU.deficit = 0;
@@ -1197,7 +1197,8 @@ static void cu_account_locked(unsigned long long dev, long long now)
     unsigned target = cu_target_locked();
     /* A tick can sample the FIFO a unit ahead while stock is a unit
      * behind. Use the combined floor across the whole standing window. */
-    if (CU.st.mode || CU.n * (long long)unit + CU.down <= (CU_TIGHT + CU_D0) * unit)
+    long long excess = CU.n * (long long)unit + CU.down - (CU_TIGHT + CU_D0) * unit;
+    if (CU.st.mode || excess <= 0)
         CU.standing_ms = 0;
     else if (!CU.standing_ms)
         CU.standing_ms = now;
@@ -1219,15 +1220,15 @@ static void cu_account_locked(unsigned long long dev, long long now)
                 cu_trim_locked(CU.n - 1, &CU.st.drop, now);
             }
             CU.above_ms = cu_reserve_locked() > target * unit ? now : 0;
-        } else if ((!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
-                   now - CU.rate_step_ms >= CU_STANDING_MS &&
-                   CU.standing_ms && now - CU.standing_ms >= CU_STANDING_MS) {
-            if (!CU.repay && CU.n * (long long)unit + CU.down > (CU_TIGHT + CU_D0 + 1) * unit) {
-                CU.repay = unit;
-                /* Keep the existing two-second minimum between units of
-                 * standing-delay correction while the FIFO stays high. */
-                CU.standing_ms = now - CU_STANDING_MS + CU_SHRINK_MS;
-            }
+        } else if (!CU.standing_paid && (!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
+                   now - CU.rate_step_ms >= CU_STANDING_MS && CU.standing_ms &&
+                   now - CU.standing_ms >= CU_STANDING_MS && excess >= unit) {
+            /* In a continuous nominal stream no new delay can accumulate
+             * after this debt is paid. Stock's write and the feeder tick
+             * move in and out of phase; sampling their high point again
+             * much later must not charge the same standing delay twice. */
+            CU.repay = (unsigned)(excess / unit) * unit;
+            CU.standing_paid = 1;
         }
     }
 }
@@ -1396,7 +1397,7 @@ static void cu_flush_snapshot(int state, struct cu_stat *finished)
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.last_in = CU.rep_ms = CU.tick_ms = CU.due_ms = 0;
     CU.clean_floor = CU_TIGHT;
-    CU.repay = 0;
+    CU.repay = CU.standing_paid = 0;
     CU.prime_ms = CU.splice_ms = CU.splice_interval = 0;
     CU.preactive = CU.retry_n = CU.retry_head = CU.retry_frames = 0;
     CU.start_refused = CU.cold_direct = CU.uneven_start = 0;

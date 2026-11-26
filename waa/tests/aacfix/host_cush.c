@@ -1598,7 +1598,7 @@ static long long clean_start_ns(seed_plan p)
  * The relative-rate allowance is one 1024-frame splice per unit of drift. */
 static int finite_episode(seed_plan p, unsigned seed)
 {
-    enum { COUNT = 13500, TAIL = 12000 };
+    enum { COUNT = 13500, TAIL = 9000 };
     op_t ops[] = {{'u', COUNT}};
     unsigned state = seed;
     p.cut_at = 0;
@@ -1608,6 +1608,12 @@ static int finite_episode(seed_plan p, unsigned seed)
     p.rise_ms = 500 + (int)draw(&state, 1501);
     p.plateau_ms = 12000 + (int)draw(&state, 4001);
     p.fall_ms = 500 + (int)draw(&state, 1501);
+    if ((seed / 2) % 4 == 0) {
+        /* A finite ramp can outlast several clock-estimation windows. */
+        p.ramp_from_ms = 16000;
+        p.rise_ms = 8000 + (int)draw(&state, 12001);
+        p.fall_ms = 8000 + (int)draw(&state, 12001);
+    }
     int device_ppm = seed & 1 ? 0 : -p.phone_ppm;
     if (device_ppm) p.phone_ppm = 0;
     seed_plan clean = {.m = {.dmix = p.m.dmix, .start_ns = p.m.start_ns}, .phone_ppm = p.phone_ppm};
@@ -1896,7 +1902,11 @@ static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, i
         g_act_at[0] = pile == 0;
         g_act_at[pile] = 1;
     }
-    long long tail[2], early[2], holes[2], max_error = 0;
+    long long tail[2], early[2], holes[2], max_error = 0, fixed_error = 0;
+    const int clean_ms = dmix && !pile ? 441 : 398;
+    long long end_ns = gap ? g_arr_ns[p.gap_at] :
+                       ramp ? (from_ms + p.rise_ms + p.plateau_ms + p.fall_ms) * 1000000LL : 0;
+    long long deadline = end_ns + 200000000000LL;
     unsigned lost = 0, dup = 0, max_plays = 0, hourly[2][2] = {{0}};
     int missing[2] = {0};
     unsigned repeats[2] = {0};
@@ -1914,7 +1924,12 @@ static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, i
         for (int u = pile; u < count - 100; u++) {
             if (g_arr_ns[u] >= 7200000000000LL) break;
             int hour = g_arr_ns[u] >= 3600000000000LL;
-            if ((gap || ramp) && g_arr_ns[u] >= (from_ms + 220000LL) * 1000000 && clean_end[u] && D.unit_end_ns[u]) {
+            if (!phone && !device && D.unit_end_ns[u] &&
+                g_arr_ns[u] >= deadline) {
+                long long err = llabs(D.unit_end_ns[u] - sim_start_ns - g_arr_ns[u] - clean_ms * 1000000LL);
+                if (err > fixed_error) fixed_error = err;
+            }
+            if ((gap || ramp) && g_arr_ns[u] >= deadline && clean_end[u] && D.unit_end_ns[u]) {
                 long long err = llabs(D.unit_end_ns[u] - clean_end[u]);
                 if (err > max_error) max_error = err;
             }
@@ -1943,9 +1958,11 @@ static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, i
         /* At 100 ms sink startup, delay to the last frame is 398 ms at
          * the twelve-unit target on the gate device and for a waiting
          * dmix Start. The six-unit paced dmix prime gives 441 ms. */
-        int clean_ms = dmix && !pile ? 441 : 398;
+        ok &= fixed_error <= (gap ? 22000000 : 1000000);
         ok &= llabs(tail[0] - clean_ms) <= (gap ? 22 : 1) && !dup && !lost;
     } else {
+        long long clock_target = !pile && dmix && phone >= 16 ? clean_ms - 21 : clean_ms;
+        ok &= llabs(tail[0] - clock_target) <= 22;
         for (int h = 0; h < 2; h++)
             ok &= hourly[h][net > 0 ? 0 : 1] <= budget + (h ? 0 : 1);
         ok &= net > 0 ? !dup : !lost;
@@ -2005,6 +2022,8 @@ static void clock_matrix(void)
         clock_case(k, 0, 0, 0, 0, 900);
         clock_case(k, 25, 0, 0, 0, 900);
         for (int j = 0; j < N(ppm); j++) {
+            clock_case(k, 0, ppm[j], 0, 0, 0);
+            clock_case(k, 0, 0, ppm[j], 0, 0);
             clock_case(k, 25, ppm[j], 0, 0, 0);
             clock_case(k, 25, 0, ppm[j], 0, 0);
         }

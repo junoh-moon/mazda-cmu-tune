@@ -1081,6 +1081,15 @@ def main():
              f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
              f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
              f"(one media player): {st1}")
+        # The standing-delay correction hands 1008 stereo frames for 64
+        # units. Verify that stock plays those hand-offs without padding.
+        blocks = [pcm[u * 4096:(u + 1) * 4096] for u in range(90)]
+        for u in range(12, 76):
+            blocks[u] = blocks[u][:-16 * 4]
+        shortened = records(work / "pcm_short.frames", blocks)
+        capture, _, _ = run_case(args, work, report, "P_short_pcm_stock", shortened, 3, False)
+        need(b"".join(blocks[11:77]) in capture,
+             "P stock PCM preserves all 64 shorter hand-offs and their adjoining full units")
         # P2 (Codex F9): the stock PCM media player resumed (Stop, Start) and sent silence: dev_nz belongs to the latest
         # Start (reset at its play), so the earlier tone's device frames are not credited to it
         f_pres = work / "pcm_resume.frames"

@@ -233,13 +233,16 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   A repeat consumes one unit of the measured deficit. Corrections are spaced by at least three
   quarters of the measured time for one unit of drift. Slow differences can be corrected before
   the FIFO runs down to two units. Each correction is one 1,024-frame unit with a 256-frame crossfade.
+  At 48 kHz, a steady difference of 20, 50 or 100 ppm amounts to 3.375, 8.4375 or 16.875
+  units per hour. Whole-unit corrections leave up to one unit (21.33 ms) of relative phase.
   A gap resets the rate measurement. The device thread continues to count accepted frames.
 - During a regular Start, the feeder observes the FIFO floor while the stock ring is running.
   Recovery can use that lower floor plus one unit, up to the twelve-unit target. A Start with
   uneven arrival or decoder timing uses twelve. In TIGHT, a standing excess at nominal rate can
   be worked off without dropping a decoded unit. At most 16 of its 1,024 frames are removed per
   hand-off by linear interpolation between the stereo samples, retaining both endpoints. One
-  unit of standing delay takes 64 hand-offs at about 1.6% faster playback. WIDE can skip sound after
+  unit of standing delay takes 64 hand-offs at about 1.6% faster playback. The measured debt
+  is charged once per continuous nominal stretch. WIDE can skip sound after
   a finite gap even when direct push has kept every unit.
 - Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
   before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock
@@ -300,7 +303,10 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   end of shrinking in the overlap replay and 16 earlier WIDE cases. Each seed also runs through a
   finite transport ramp and recovery with a persistent relative clock offset of up to 100 ppm.
   At 200 seconds after the final fault every remaining live endpoint must be within one unit of
-  the matched clean Start and below the independent device ceiling. The test counts played IDs,
+  the matched clean Start and below the independent device ceiling. Each endpoint must also
+  stay within one unit of a fixed reference derived from startup timing and the required FIFO
+  and stock reserves. A persistent clock difference allows one further unit at that reference.
+  The test counts played IDs,
   including cap and recovery losses when the direct arm plays every unit. The clocks test compares
   both oscillators at 20, 50 and 100 ppm over two hours and records splice spacing. Standalone `host_cush random COUNT FIRST_SEED`
   and `host_cush stress COUNT FIRST_SEED` expand those runs. The overlap test varies the stock refusal deadline

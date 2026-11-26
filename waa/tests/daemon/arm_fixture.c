@@ -23,6 +23,11 @@ static int64_t g_clock = 1000;
 int64_t __wrap_wpp_now_ms(void);
 int64_t __wrap_wpp_now_ms(void) { return g_clock; }
 
+/* The controller's input while the real read worker still awaits the chip words. */
+static int g_readback_pending;
+int __wrap_fwr_firmware_unverified(void);
+int __wrap_fwr_firmware_unverified(void) { return g_readback_pending; }
+
 /* power cuts: the n-th rename (1-based) of the controller's files is the cut; before: it does not land; after:
  * it lands. From the cut on nothing more of that boot lands (dead). */
 static int model_fast;
@@ -718,6 +723,22 @@ static void relaunch_with_stock(void)
     puts("ok same-boot fallback keeps the cursor and credits only fresh stock play");
 }
 
+static void mismatch_does_not_credit_stall(void)
+{
+    into_boot("arm=n1 ");
+    g_readback_pending = 1;
+    arm_stall(2500);
+    arm_firmware_mismatch();
+    g_readback_pending = 0;
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved), "bad trial record");
+    CHECK(saved.s[SIDE_CHAL].smax == 0, "chip contradicted N1 but its unverified stall scored %lld ms",
+          saved.s[SIDE_CHAL].smax);
+    CHECK(!strcmp(want_fw(), "stock"), "mismatched firmware requested %s", want_fw());
+    cases++;
+    puts("ok a stall before contradictory chip read-back cannot change the trial score");
+}
+
 static void no_play_checkpoint(void)
 {
     wipe();
@@ -1175,6 +1196,7 @@ int main(int argc, char **argv)
     daemon_before_selector();
     put(getenv("WAA_BLM_BOOT"), "");
     relaunch_with_stock();
+    mismatch_does_not_credit_stall();
     no_play_checkpoint();
     median_overflow();
     recovery_before_ready();

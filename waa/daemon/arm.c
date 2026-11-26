@@ -890,7 +890,7 @@ void arm_session_end(const char *reason, int no_media, int active)
 
 void arm_stall(long long ms)
 {
-    if (g.dec < 0 && g_running >= 0 && ms > g.s[g_running].smax)
+    if (g.dec < 0 && g_running >= 0 && !fwr_firmware_unverified() && ms > g.s[g_running].smax)
         g.s[g_running].smax = ms, g_dirty = 1;
     if (in_force_mask() && ms >= ARM_STALL_RETIRE_MS) {
         char detail[32];

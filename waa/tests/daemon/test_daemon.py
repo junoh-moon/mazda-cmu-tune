@@ -572,13 +572,15 @@ class Trial(unittest.TestCase):
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
         self.logged("shim=active")
+        # Let the real worker finish both replies before stepping time.
+        # An 11 s jump while a field is outstanding expires its 1 s watchdog.
+        self.logged("fwid=80caf080/d0582801", 12)
         sta = self.root / "debug/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
         for n in range(3):
             for counter in ("rx_bytes", "tx_bytes"):
                 (sta / counter).write_text(f"{100 * n}\n")
             self.advance(11)
             time.sleep(.3)
-        self.logged("fwid=80caf080/d0582801")
         self.assertFalse((self.root / "radio/confirm").exists(), "the stock chip confirmed psi")
         self.logged("radio_arm_image_mismatch")
         self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
@@ -1968,6 +1970,16 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_boot_listen_restart_while_pending(self):
+        def expect_start(link):
+            # A dial can arrive while the recovered AP's ready checkpoint
+            # is in flight. Its one WPP hold is valid before the offer.
+            deadline = time.monotonic() + 7
+            first = link.recv(7, "StartRequest after the listener handoff")
+            if first == (9, b""):
+                link.expect(1, deadline - time.monotonic())
+            else:
+                self.assertEqual(first[0], 1)
+
         self.shim.hold_listen = True
         self.start()
         wait_for(lambda: self.shim.listens)
@@ -1981,13 +1993,13 @@ class Trial(unittest.TestCase):
         wait_for(lambda: self.log().count("ap_start bds=") == 2)
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        link.expect(1, 7)
+        expect_start(link)
         self.stop_daemon()
         self.start(bus=False)
         wait_for(lambda: self.log().count("ap_start bds=") == 3)
         m, link = self.connect(8)
         self.addCleanup(os.close, m)
-        link.expect(1, 7)
+        expect_start(link)
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_stop_fences_pending_boot_listen(self):

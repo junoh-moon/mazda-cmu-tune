@@ -616,6 +616,9 @@ ct_apply() {
         return 1
     fi
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
+    if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
+        CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
+    fi
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
 # Contract 1: an AA DR that cannot rule out a stop has its logs saved before it is armed again.
@@ -660,6 +663,7 @@ dr_apply() {
 aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) finished
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
+    CT_RADIO_NOTE=
     # at once on the press: the checks below take 10-20 s at boot (nothing changes before the plan)
     show_progress 'Checking the car before\ninstalling...'
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
@@ -727,6 +731,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
+    install_done="Done. Restarting...${CT_RADIO_NOTE}"
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
         log_line 'drivetouch: TouchTune starts; when done it restarts the unit itself'; sync
@@ -734,18 +739,18 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         log_block "drivetouch install exit=$dt_rc" "$OUT"; note_ro
         case "$dt_rc" in
             0)  # TouchTune's SafeReboot was accepted: no second request, but watch that it happens
-                RESTARTED=1; show_progress 'Done. Restarting...'
+                RESTARTED=1; show_progress "$install_done"
                 log_line 'touchtune: it requested the restart; watcher armed'
                 reboot_watch "$LOG"; return 0;;
             3)  # its SafeReboot reply was lost or refused: a shutdown may already be under way, so
                 # give it time before asking again (a second request could cut it short)
-                step_done DRIVE_TOUCH; show_progress 'Done. Restarting...'
+                step_done DRIVE_TOUCH; show_progress "$install_done"
                 sleep "${CMUTUNE_TT_SETTLE:-45}"; do_restart; return 0;;
             *)  step_fail DRIVE_TOUCH failed;;   # the screen shows what TouchTune left, checked again
         esac
         return 0
     fi
-    show_progress 'Done. Restarting...'
+    show_progress "$install_done"
     do_restart
 }
 

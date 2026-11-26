@@ -2,8 +2,8 @@
 # CMU TUNE item radio: which wl12xx module this boot loads (BusyBox 1.19.2 ash on the CMU).
 # Installed as /data_persist/cmu-tune/radio/pick. The stock /jci/scripts/start_wifi.sh, edited by the
 # item (patches/radio_select.py), runs it in place of its wl12xx insertion and then inserts the stock
-# module itself whenever wl12xx is still not loaded: whatever happens here (missing, failing, killed
-# by the 20 s bound), the boot ends with the stock module or with ours, never with none we could load.
+# module itself whenever wl12xx is still not loaded. The launcher owns the deadline and the
+# tmpfs directory entry that lets the firmware helper see a challenger.
 #
 #   pick                       at boot: insert the diagnostic copy, or nothing (exit 0: ours is loaded)
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
@@ -36,7 +36,8 @@ MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
 FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
-BOUND=$ROOT/tmp/cmutune-radio-bind   # ask the stock fallback to check for our bind if this process dies
+FW_SLOT=$ROOT/tmp/cmutune-radio-fw   # created once in this boot by start_wifi.sh
+BOUND=$ROOT/tmp/cmutune-radio-bind   # an older install's neutralized disk-backed bind
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
 # Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
@@ -109,7 +110,16 @@ seed_want() {
     fi
 }
 
-# begin firmware mount checks
+# begin tmpfs firmware revocation
+fw_revoke() {
+    # A bind of FW_SLOT shares its directory inode, even if the syscall took its
+    # reference before this rename. The selector never creates ti-connectivity.
+    [ ! -d "$FW_SLOT/ti-connectivity" ] ||
+        mv "$FW_SLOT/ti-connectivity" "$FW_SLOT.revoked" 2>/dev/null ||
+        rm -rf "$FW_SLOT/ti-connectivity"
+}
+# end tmpfs firmware revocation
+
 fw_mounted() {
     awk -v path="$UPDATES" '$2 == path {mounted=1} END {exit !mounted}' "$ROOT/proc/mounts" 2>/dev/null
 }
@@ -117,10 +127,11 @@ fw_mounted() {
 # Bind mounts show the same device and directory inode at both paths. Include the source
 # used by older installs during REMOVE.
 fw_source() {
-    fs_target=$(stat -c '%d:%i' "$UPDATES" 2>/dev/null) || return 1
-    for fs_dir in "$D/fw-psi" "$D/fw-tim" "$D/fwroot"; do
+    fs_target=$(stat -c '%d:%i' "$UPDATES" 2>/dev/null) || return 2
+    for fs_dir in "$FW_SLOT" "$D/fw-psi" "$D/fw-tim" "$D/fwroot"; do
         [ -d "$fs_dir" ] && [ ! -L "$fs_dir" ] || continue
-        if [ "$(stat -c '%d:%i' "$fs_dir" 2>/dev/null)" = "$fs_target" ]; then
+        fs_source=$(stat -c '%d:%i' "$fs_dir" 2>/dev/null) || return 2
+        if [ "$fs_source" = "$fs_target" ]; then
             printf '%s\n' "$fs_dir"
             return 0
         fi
@@ -129,19 +140,27 @@ fw_source() {
 }
 
 fw_unbind() {
-    if fw_mounted && src=$(fw_source); then
-        # Detach first so the prepared image can be used again. If the kernel refuses,
-        # take the verified source file out of the helper's reach inside the live bind.
-        if ! umount -l "$UPDATES" 2>/dev/null; then
-            rm -f "$src/$FW_FILE" &&
-                [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ] || return 1
-            [ "${1:-}" != remove ] || return 1
-        fi
+    fw_revoke || return 1
+    if fw_mounted; then
+        src=$(fw_source); src_rc=$?
+        case "$src_rc" in
+            0)
+                if ! umount -l "$UPDATES" 2>/dev/null; then
+                    # Legacy mounts expose the persistent tree. Keep its image under a
+                    # helper-invisible name and keep ownership until the mount is gone.
+                    if [ "$src" != "$FW_SLOT" ] && { [ -e "$src/$FW_FILE" ] || [ -L "$src/$FW_FILE" ]; }; then
+                        mv -f "$src/$FW_FILE" "$src/$FW_FILE.kept" || return 1
+                    fi
+                    [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ] &&
+                        : > "$BOUND" && [ "${1:-}" != remove ]
+                    return
+                fi;;
+            1) ;;   # foreign mount
+            *) return 1;;
+        esac
     fi
     rm -f "$BOUND"
 }
-
-# end firmware mount checks
 
 # The stock helper checks versioned updates first, then updates, then the versioned base.
 # A file at any of those paths makes the effective stock bytes unknown.
@@ -150,25 +169,13 @@ fw_override() {
         [ -f "$ROOT/lib/firmware/3.0.35/$FW_FILE" ]
 }
 
-# The start script's timeout sends TERM here. Kill and reap the actual mount/insmod applet
-# before returning to start_wifi.sh. The flag also covers TERM racing publication of $!.
-stopped=0; helper=
-stop_selector() {
-    stopped=1
-    [ -z "$helper" ] || kill -KILL "$helper" 2>/dev/null || :
-}
-run_helper() {
-    [ "$stopped" = 0 ] || exit 124
-    (exec "$@") &
-    helper=$!
-    [ "$stopped" = 0 ] || stop_selector
-    wait "$helper"; helper_status=$?
-    if [ "$stopped" != 0 ]; then
-        wait "$helper" 2>/dev/null
-        exit 124
-    fi
-    helper=
-    return "$helper_status"
+fw_stock() {
+    ! fw_override || return 1
+    # Older installs did not record the stock pin alongside the two image pins.
+    stock_pin=$(awk '$1 == "stock" {print $2}' "$D/fw.pins" 2>/dev/null)
+    stock_pin=${stock_pin:-033a38e798f903769f281f516d932c20}
+    stock_sum=$(md5sum "$ROOT/lib/firmware/$FW_FILE" 2>/dev/null) || return 1
+    [ "${stock_sum%% *}" = "$stock_pin" ]
 }
 
 # The firmware image the daemon asks for (radio/want, one line "fw=stock|psi|tim gen=<n> seq=<n>"): stock unless
@@ -191,19 +198,25 @@ want_fw() {
     case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
     wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
     wi=$D/fw-$wn/$FW_FILE
+    [ -f "$wi" ] || wi=$wi.kept
     [ -f "$wi" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
-    [ "$(md5sum "$wi" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
     [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && ! fw_mounted &&
-        [ -z "$(ls -A "$UPDATES" 2>/dev/null)" ] || { w_why=updates-not-ours; return 0; }
+        fw_entries=$(ls -A "$UPDATES" 2>/dev/null) && [ -z "$fw_entries" ] ||
+        { w_why=updates-not-ours; return 0; }
+    # Use only the slot the launcher made. A late copy can write to an already open
+    # inode after revocation, but it cannot recreate the helper-visible directory.
+    [ -d "$FW_SLOT/ti-connectivity" ] && cp "$wi" "$FW_SLOT/$FW_FILE" ||
+        { w_why=stage-failed; return 0; }
+    [ "$(md5sum "$FW_SLOT/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
     w_fw=$wn; w_pin=$wp
 }
 
-# INSTALL prepared the whole source tree. Publish only the mount and the tmpfs fallback marker.
+# Only the revocable tmpfs tree may be bound at boot.
 fw_bind() {
     w_why=bind-mount
-    : > "$BOUND" && run_helper mount -o bind "$D/fw-$w_fw" "$UPDATES" || return 1
+    mount -o bind "$FW_SLOT" "$UPDATES" || return 1
     w_why=bind-md5
-    [ "$(fw_source)" = "$D/fw-$w_fw" ] && [ ! -f "$UPDATES/3.0.35/$FW_FILE" ] &&
+    [ "$(fw_source)" = "$FW_SLOT" ] && [ ! -f "$UPDATES/3.0.35/$FW_FILE" ] &&
         [ "$(md5sum "$UPDATES/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$w_pin" ] || return 1
     w_why=-
 }
@@ -211,7 +224,7 @@ fw_bind() {
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
 said() {
     reported_fw=${3:-stock}
-    if [ "$reported_fw" = stock ] && fw_override; then reported_fw=unknown; fi
+    if [ "$reported_fw" = stock ] && ! fw_stock; then reported_fw=unknown; fi
     sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=$reported_fw"
     [ "${4:--}" = - ] || sl="$sl fwwhy=$4"   # why the image asked for (radio/want) is not the one loaded
     echo "$sl"
@@ -269,7 +282,7 @@ pick() {
         fi
     fi
     cut_here 7
-    if ! run_helper insmod "$CAND"; then
+    if ! insmod "$CAND"; then
         # The attempt still counts. When cleanup is confirmed, the challenger was never delivered.
         if [ "$w_fw" != stock ]; then
             if fw_unbind; then
@@ -285,7 +298,7 @@ pick() {
 }
 
 case "${1:-}" in
-    '') trap stop_selector TERM; pick;;
+    '') pick;;
     unbind) fw_unbind;;
     unbind-remove) fw_unbind remove;;
     seed) seed_want;;
@@ -298,5 +311,5 @@ case "${1:-}" in
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REMOVE)'; exit 1
         fi;;
-    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind]'; exit 2;;
+    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind-remove]'; exit 2;;
 esac

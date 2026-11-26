@@ -78,9 +78,9 @@ echo "PICK_LINE $(cat /tmp/cmutune-radio)"
 echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
 echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
 echo "FW_MOUNT $(grep -c ' /lib/firmware/updates ' /proc/mounts)"
-src=$(stat -c '%d:%i' /data_persist/cmu-tune/radio/fw-psi)
+src=$(stat -c '%d:%i' /tmp/cmutune-radio-fw)
 dst=$(stat -c '%d:%i' /lib/firmware/updates)
-[ -n "$src" ] && [ "$src" = "$dst" ] && echo "FW_SOURCE prepared"
+[ -n "$src" ] && [ "$src" = "$dst" ] && echo "FW_SOURCE tmpfs"
 echo "FW_LOADABLE $(md5sum /lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin 2>&1)"
 echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 /data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"
@@ -200,7 +200,7 @@ check('the selector chose the copy and the psi image requested by the installer 
 check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=psi)',
       f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=psi bad=- ' in log)
 check('the psi image bound where the stock firmware helper looks first (/lib/firmware/updates), its pinned md5',
-      'FW_MOUNT 1' in log and 'FW_SOURCE prepared' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
+      'FW_MOUNT 1' in log and 'FW_SOURCE tmpfs' in log and f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/updates/' in log)
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))

@@ -300,7 +300,17 @@ checkv 'touch: runs on both cores (core 0 alone is busy at boot)' 'grep -q "^tou
 reset
 
 # 2. INSTALL: CMU TUNE on, AA DR registered, TouchTune last; its SafeReboot is the only restart
+for radio_file in jci/scripts/start_wifi.sh jci/scripts/check-config.sh \
+    lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko \
+    lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin; do
+    mkdir -p "$F/${radio_file%/*}"; cp -p "$ROOTFS/$radio_file" "$F/$radio_file"
+done
+mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
+checkv 'install with a foreign firmware search folder: warning in existing restart window' \
+    'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware setup skipped" && left' 'tails "$DLOG"'
+# Other cases start with the original fixture, which has no radio target scripts.
+rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
 # the INSTALL press plans again from the car (the car can change while the first screen is open)
 # with one status run, and the start snapshot right after it uses that same reading
 press_runs() { awk '/^plan: / {p++} p >= 1 && /^== menu  exit=/ {n++} /^== install: start/ {exit} END {print n + 0}' "$LOG_U"; }

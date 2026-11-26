@@ -561,16 +561,28 @@ radio_on() {
             { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
     fi
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
-    # the Wi-Fi firmware images (patches/wl128x_fw.py), made from this car's own stock image; their pins for the
-    # selector (fw.pins); the folder the stock firmware helper searches first, empty, which the selector binds
-    # an image onto for one boot (the marker first: a folder without it is not ours and never used or removed)
+    # A legacy live bind can still point into the persistent image tree. A neutralized
+    # file in that tree must stay hidden until the mount has actually disappeared.
+    if radio_updates_mounted; then
+        echo 'WARN: radio: firmware search folder unavailable (mounted)'
+        return 0
+    fi
+    # Prepare the pinned images on flash. The selector copies only the requested image
+    # into the revocable tmpfs tree for this boot.
     rf_pins=
+    rf_stock=$(awk '$1 == "md5" {print $2}' "$HERE/recipes/fw-psi.bin" 2>/dev/null)
+    if [ "${#rf_stock}" = 32 ]; then rf_pins="stock $rf_stock
+"; fi
     for rf_rec in "$HERE"/recipes/fw-*.bin; do   # each image is one recipe of the package (patches/wl128x_fw.py)
         [ -f "$rf_rec" ] || continue
         rf_n=${rf_rec##*/fw-}; rf_n=${rf_n%.bin}
         case "$rf_n" in ''|stock|*[!a-z]*) continue;; esac
         rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
         rf_file=$RADIO/fw-$rf_n/${RADIO_FW#/lib/firmware/}
+        if [ ! -e "$rf_file" ] && [ "$(md5 "$rf_file.kept")" = "$rf_want" ]; then
+            mv -f "$rf_file.kept" "$rf_file" && sync ||
+                { echo "WARN: radio: firmware image $rf_n could not be restored"; continue; }
+        fi
         if [ "$(md5 "$rf_file")" != "$rf_want" ]; then
             mkdir -p "${rf_file%/*}" || { echo "WARN: radio: cannot prepare image folder $rf_n"; continue; }
             rm -f "$rf_file.new"
@@ -585,11 +597,8 @@ radio_on() {
     done
     { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/fw.pins.new"; echo 'WARN: radio: firmware pins not written (every boot loads the stock image)'; }
-    if [ ! -e "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
-        root_rw
-        { : > "$RADIO/updates-ours" && sync && mkdir "$ROOT$RADIO_UPDATES" && sync; } 2>/dev/null ||
-            echo 'WARN: radio: no firmware search folder (every boot loads the stock image)'
-    fi
+    radio_claim_updates ||
+        echo 'WARN: radio: firmware search folder unavailable (trial skipped)'
 }
 # Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
 # "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
@@ -631,6 +640,20 @@ opt_state() {
 radio_updates_mounted() {
     awk -v d="$ROOT$RADIO_UPDATES" '$2 == d {found=1} END {exit !found}' "$ROOT/proc/mounts" 2>/dev/null
 }
+radio_claim_updates() {
+    ru_dir=$ROOT$RADIO_UPDATES
+    if [ ! -e "$ru_dir" ] && [ ! -L "$ru_dir" ]; then
+        root_rw
+        # Write ownership before creating the directory so REMOVE also handles a cut here.
+        { : > "$RADIO/updates-ours" && sync && mkdir "$ru_dir" && sync; } 2>/dev/null
+    else
+        [ -d "$ru_dir" ] && [ ! -L "$ru_dir" ] &&
+            ru_entries=$(ls -A "$ru_dir" 2>/dev/null) && [ -z "$ru_entries" ] || return 1
+        [ -f "$RADIO/updates-ours" ] ||
+            { printf 'borrowed\n' > "$RADIO/updates-ours.new" && sync &&
+              mv -f "$RADIO/updates-ours.new" "$RADIO/updates-ours" && sync; } 2>/dev/null
+    fi
+}
 radio_clean() {
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
     if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
@@ -640,9 +663,18 @@ radio_clean() {
             /bin/sh "$rc_pick" unbind-remove || { err 'radio: firmware mount cleanup pending'; return 1; }
         fi
         if ! radio_updates_mounted; then
-            root_rw
-            rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null ||
+            rc_ownership=$(cat "$RADIO/updates-ours") ||
                 { err 'radio: firmware search folder cleanup pending'; return 1; }
+            if [ "$rc_ownership" != borrowed ]; then
+                rc_entries=$(ls -A "$ROOT$RADIO_UPDATES" 2>/dev/null) ||
+                    { err 'radio: firmware search folder cleanup pending'; return 1; }
+                # An unrelated file stays with its directory. There is no owned firmware here.
+                if [ -z "$rc_entries" ]; then
+                    root_rw
+                    rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null ||
+                        { err 'radio: firmware search folder cleanup pending'; return 1; }
+                fi
+            fi
         fi
     fi
     rm -rf "$RADIO" && sync

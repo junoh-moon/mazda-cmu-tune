@@ -1604,6 +1604,10 @@ static int run(void)
                     d.fatal = 1;
                     break;
                 }
+                /* The AP address notification can arrive during the ready
+                   checkpoint while listen admission is deferred. */
+                if (worker_started)
+                    observe_idle_shim(worker_started);
             }
         }
         if (cleaning_worker && !d.recovery) {

@@ -2532,6 +2532,7 @@ class Trial(unittest.TestCase):
     def test_stock_radio_owner_releases_held_dial(self):
         self.use_clock()
         self.prepare_guard()
+        self.challenger("n4")
         (self.root / "guard-error").unlink()
         for mode in ("mode", "guard-mode"):
             (self.root / mode).write_text("1")
@@ -2543,6 +2544,8 @@ class Trial(unittest.TestCase):
         self.logged("ap NMS is using wlan0")
         self.logged("ap_retry requires=eligible-dial")
         self.logged("ap_retry waiting=stock-owner")
+        record = self.state / "radio-arm"
+        self.assertIn(" pend=0 ", record.read_text(), "stock ownership left an unfinished challenger charge")
         self.advance(15)
         self.assertEqual(self.log().count("ap_start bds="), 1)
         self.assertEqual((self.root / "rules").read_text(), "")

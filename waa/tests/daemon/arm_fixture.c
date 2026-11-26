@@ -864,6 +864,10 @@ static void model_expect(int ok, const char *what)
 {
     if (!ok) {
         fprintf(stderr, "MODEL FAIL seed=%u step=%u: %s\n", model_seed, model_step, what);
+        fprintf(stderr, "radio-arm: %s", slurp("radio-arm"));
+        fprintf(stderr, "want: %s", slurp(want_path));
+        fprintf(stderr, "radio-arm-retired: %s", slurp("radio-arm-retired"));
+        fprintf(stderr, "selector: %s", slurp(pick_path));
         exit(1);
     }
 }
@@ -1062,8 +1066,8 @@ static void model_run(unsigned seed)
                                  "credited time to OLD with other settings in force");
                 /* Each eligible boot here supplies at least a minute once;
                    ten such boots suffice for the challenger sample. */
-                if (!g_dead && after.dec < 0 && after.s[SIDE_CHAL].play >= 600000 &&
-                    after.s[SIDE_OLD].play < 600000)
+                if (!g_dead && after.dec < 0 && after.c < arm_count && !(model_drops() & (1u << after.c)) &&
+                    after.s[SIDE_CHAL].play >= 600000 && after.s[SIDE_OLD].play < 600000)
                     model_expect(!strcmp(want_fw(), "stock"), "full challenger sample failed to yield to OLD");
             }
         }

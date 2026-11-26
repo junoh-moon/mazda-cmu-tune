@@ -296,6 +296,13 @@ class Trial(unittest.TestCase):
             f.seek(8)
             f.write(struct.pack("=I", 2))
 
+    def resume_wall_clock(self):
+        # Shutdown has its own poll loops and real deadlines outside the
+        # event loop that advances the stepped startup clock.
+        with self.clock.open("r+b") as f:
+            f.seek(8)
+            f.write(struct.pack("=I", 0))
+
     def memory(self, kib):
         (self.proc.parent / "meminfo").write_text(
             f"MemFree: {kib - 50} kB\nBuffers: 20 kB\nSwapCached: 999 kB\nCached: 30 kB\n"
@@ -3286,6 +3293,7 @@ class Trial(unittest.TestCase):
         (self.ap / "blm").unlink()
         (self.ap / "start_wifi_ready").unlink()
         self.start(ready=False)
+        self.addCleanup(self.resume_wall_clock)
         if os.environ.get("WAA_TEST_AP_TIMELINE_BASELINE"):
             self.logged("ap_start bds=")
             print(f"published v1.6.4 AP start +{self.ap_start_ms()} ms", flush=True)
@@ -3312,6 +3320,7 @@ class Trial(unittest.TestCase):
         (self.ap / "blm").unlink()
         (self.ap / "start_wifi_ready").unlink()
         self.start(ready=False)
+        self.addCleanup(self.resume_wall_clock)
         self.advance(2)
         self.assertEqual(self.arms(), [])
         (self.ap / "start_wifi_ready").touch()
@@ -3326,6 +3335,7 @@ class Trial(unittest.TestCase):
         marker = self.ap / "start_wifi_ready"
         marker.unlink()
         self.start(ready=False)
+        self.addCleanup(self.resume_wall_clock)
         self.advance(.5)
         self.assertEqual(self.arms(), [])
         # The stock service manager removes the ready flag when the script exits.
@@ -3340,6 +3350,7 @@ class Trial(unittest.TestCase):
         (self.ap / "blm").unlink()
         (self.ap / "start_wifi_ready").unlink()
         self.start(ready=False)
+        self.addCleanup(self.resume_wall_clock)
         self.advance(59)
         self.assertEqual(self.arms(), [])
         self.advance(2)

@@ -308,7 +308,7 @@ done
 mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
 checkv 'install with a foreign firmware search folder: warning in existing restart window' \
-    'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware trial skipped" && left' 'tails "$DLOG"'
+    'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware setup skipped" && left' 'tails "$DLOG"'
 # Other cases start with the original fixture, which has no radio target scripts.
 rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
 # the INSTALL press plans again from the car (the car can change while the first screen is open)

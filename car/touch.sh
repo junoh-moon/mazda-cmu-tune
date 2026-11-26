@@ -617,7 +617,7 @@ ct_apply() {
     fi
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
-        CT_RADIO_NOTE='\nWi-Fi firmware trial skipped.'
+        CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
     fi
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }

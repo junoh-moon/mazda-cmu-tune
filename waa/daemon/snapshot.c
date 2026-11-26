@@ -20,6 +20,12 @@ enum { SHIM_TAIL = 16384, CHILD_TAIL = 4096, OEM_TAIL = 16384, KERNEL_TAIL = 819
        OEM_SCAN = 1024 * 1024, CHUNK = 16384, DECISIONS = 4096, SNAP_LIMIT = 65536 };
 static char decisions[DECISIONS];
 static size_t used;
+static int stale_radio_checkpoint;
+
+void snapshot_radio_stale(void)
+{
+    stale_radio_checkpoint = 1;
+}
 
 void remember_decision(const char *line, const char *message)
 {
@@ -1020,6 +1026,8 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
     if (sensitive(event, ssid, key))
         event = "redacted";
     size_t n = snprintf(text, sizeof text, "waa-snapshot-v1 boot=%s\nevent=%s\n", boot, event);
+    if (stale_radio_checkpoint)
+        n += snprintf(text + n, sizeof text - n, "radio_checkpoint=stale\n");
     /* The clock row changes every write; compare snapshots without it. */
     size_t clock_at = n;
     n += clock_row(text + n, 128);

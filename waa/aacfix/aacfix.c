@@ -146,7 +146,7 @@ static struct {
 /* per AAC player (g_mx): cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
  * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
  * cleared when the stock player registers a new AAC player's bus watch) */
-static struct { const void *player; int kind, cfg, bad, dflt; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
+static struct { const void *player; int kind, cfg, bad, dflt; unsigned prof, sfi, ch, session; unsigned long age; long long last; } g_p[SLOTS];
 /* bad: the phone's configuration named an AAC other than LC (HE-AAC object type 5 or 29): its units are never
  * framed as LC; kept like cfg until a valid configuration comes. dflt: this Start's units are framed with the
  * advertised default (counted once per Start). */
@@ -472,6 +472,7 @@ static void construct_locked(const void *p, int kind)
     memset(&g_p[k], 0, sizeof g_p[k]);
     g_p[k].player = p;
     g_p[k].kind = kind;
+    g_p[k].session = S.sess;
     g_p[k].age = ++g_age;
 }
 /* the class of a gap or a zero run in ms for the histograms ag and zr: 200, 300, 500, 700, 1000, 2000 ms and more; -1
@@ -484,7 +485,7 @@ static int g_gap_thread;
 static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap_publish); g_mx only inside it */
 /* g_mx NOT held: the new events copied out under g_mx (a few; never an allocation, never I/O under it), folded into
  * minute records; the file is written only when a record was finished. cut: the session's end (the deinit), 0 none */
-static void gap_publish(long long cut)
+static void gap_publish(long long cut, unsigned session)
 {
     static struct gap_ev buf[GAP_RING];
     static struct gap_pub pub;
@@ -497,9 +498,12 @@ static void gap_publish(long long cut)
     pthread_mutex_lock(&g_mx);
     unsigned n = gap_copy(&g_gaps, &cursor, buf, GAP_RING, &lost);
     struct gap_play play = g_gaps.play;
+    unsigned closed = cut && session == S.sess && !S.open ? session : 0;
+    for (unsigned i = 0; closed && i < SLOTS; i++)
+        if (g_p[i].last) closed = 0;
     pthread_mutex_unlock(&g_mx);
-    if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut)) {
-        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu\n", (int)getpid(), pub.rseq);
+    if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut) || cut) {
+        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu closed=%u\n", (int)getpid(), pub.rseq, closed);
         int m = gap_text(&pub, text + h, sizeof text - (size_t)h);
         if (m >= 0) waa_state_write("gaps", text, (size_t)(h + m));
     }
@@ -513,7 +517,7 @@ static void *gap_main(void *arg)
     for (;;) {
         struct timespec t = {1, 0};
         while (nanosleep(&t, &t) && errno == EINTR) {}
-        gap_publish(0);
+        gap_publish(0, 0);
     }
     return 0;
 }
@@ -2158,6 +2162,7 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
     int e = errno;
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p), media = k >= 0 && g_p[k].kind != KIND_NONE;
+    unsigned session = media ? g_p[k].session : 0;
     long long cut = media ? mono_ms() : 0;
     if (media) gap_end(&g_gaps, &g_p[k].last, cut, g_gap_gen); /* a gap still open: a lower bound */
     int mine = p && p == M.aac;
@@ -2177,10 +2182,10 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
     }
     if (media) {
         pthread_mutex_lock(&g_mx);
-        S.open = 0;
+        if (session == S.sess) S.open = 0;
         publish_locked();
         pthread_mutex_unlock(&g_mx);
-        gap_publish(cut); /* the session's record ends here, in the file before the stock deinit returns */
+        gap_publish(cut, session); /* the session's record ends here, in the file before the stock deinit returns */
     }
     errno = e;
     return n_deinit(p, hi);

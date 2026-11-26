@@ -1875,14 +1875,15 @@ static void ps_tick(int64_t now)
 }
 
 /* Every loop pass (main.c). until: NULL outside a wireless session. */
-void link_tick(int64_t *until)
+int link_tick(int64_t *until)
 {
     probe_read();
     if (!wl.on || !until)
-        return;
+        return 0;
     int64_t now = wpp_now_ms();
     fwr_collect(now);
-    if (now >= wl.next) {
+    int second = now >= wl.next;
+    if (second) {
         link_second(now);
         wl.next = now + 1000;
         if (st.on && st.next <= now)
@@ -1895,6 +1896,7 @@ void link_tick(int64_t *until)
         *until = wl.next;
     if (st.on && st.next < *until)
         *until = st.next; /* every STALL_POLL_MS only while a stall runs */
+    return second;
 }
 
 /* Each CPU line's delta since the previous sample, one row: name=user,nice,system,idle,iowait,irq,

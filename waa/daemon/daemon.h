@@ -61,6 +61,7 @@ void sync_due_retry(void);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);
+void snapshot_radio_stale(void);
 int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key);
 void snapshot_first_next(void);
 int keep_oem_archives(const char *why, const char *boot);
@@ -77,7 +78,7 @@ long available_kib(void);
 enum sample_point { SAMPLE_ACTIVE, SAMPLE_MINUTE, SAMPLE_END };
 void resource_sample(const char *transport, enum sample_point point);
 void resource_point(const char *label);
-void link_tick(int64_t *until);
+int link_tick(int64_t *until); /* one when this pass sampled the wireless second */
 void radio_probe_start(void);
 /* BCA's latest status of a Bluetooth service (bus.c), for the minute link row. */
 void bca_state(unsigned service, unsigned status);

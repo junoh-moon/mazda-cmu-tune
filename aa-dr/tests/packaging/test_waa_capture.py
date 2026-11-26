@@ -101,8 +101,14 @@ class WirelessEvidence(unittest.TestCase):
         # stages the exact checkpoint the stopped daemon left behind.
         fixture = Path(__file__).resolve().parents[3] / 'waa/build/arm_fixture'
         subprocess.run(['make', '-s', '-C', str(fixture.parents[1]), 'build/arm_fixture'], check=True)
-        for scenario, old, verdict in [('plain', 600000, 'pass next=n1'), ('stop', 630000, 'loss next=n2'),
-                                       ('mid', 300000, 'insufficient next=-')]:
+        for scenario, old, chal, outcome, reason in [
+                ('clear-win', '720000/240', '720000/120', 'pass next=n1', ''),
+                ('clear-loss', '720000/120', '720000/300', 'loss next=n2', ''),
+                ('plain', '600000/99', '600000/120', 'pass next=n1', ''),
+                ('stop', '630000/99', '600000/120', 'loss next=n2', ''),
+                ('mid', '300000/49', '600000/120', 'inconclusive next=-', ' why=minutes'),
+                ('outbound-cut', '660000/100', '660000/125', 'inconclusive next=-', ' why=tail'),
+                ('claim', '660000/100', '660000/70', 'inconclusive next=-', ' why=identity')]:
             with self.subTest(scenario=scenario):
                 f = self.fixture(test_debug_export.DebugExportTests)
                 state = f.base.parent / 'waa'
@@ -118,9 +124,23 @@ class WirelessEvidence(unittest.TestCase):
                     record = tar.extractfile(f.member(tar, 'wireless/radio-arm')).read()
                     self.assertEqual(record, (state / 'radio-arm').read_bytes())
                     rows = [line for line in record.decode().splitlines() if line.startswith('radio_verdict ')]
-                    self.assertEqual(rows, [f'radio_verdict arm=n1 result={verdict} old=1/{old}/{49 if scenario == "mid" else 99}/0/0 '
-                                            'chal=1/600000/120/0/0 ident=chip claim=0/0/0/0/0,0/0/0/0/0 final=0'])
+                    ident = 'claim' if scenario == 'claim' else 'chip'
+                    claim = '1/660000/70/0/0' if scenario == 'claim' else '0/0/0/0/0'
+                    self.assertEqual(rows, [f'radio_verdict arm=n1 result={outcome} old=1/{old}/0/0 '
+                                            f'chal=1/{chal}/0/0 ident={ident} claim=0/0/0/0/0,{claim}{reason} '
+                                            f'legs={"Co" if scenario in ("outbound-cut", "clear-loss") else "co"} final=0'])
                     print(scenario, rows[0])
+
+    def test_archive_labels_stale_radio_checkpoint(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (state / 'volatile.snap').write_text(f'waa-snapshot-v1 boot={boot}\nevent=exit\nradio_checkpoint=stale\n[end]\n')
+        (state / 'radio-arm').write_text('gen=3 c=n1 dec=-\n')
+        with f.archive(f.run_export()) as tar:
+            report = tar.extractfile(f.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('wireless_radio_checkpoint=stale\n', report)
 
     def test_radio_request_with_foreign_text_does_not_reach_usb(self):
         f = self.fixture(test_debug_export.DebugExportTests)

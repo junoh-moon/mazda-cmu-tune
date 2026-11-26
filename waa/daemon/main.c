@@ -1388,7 +1388,7 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         if (!strcmp(transport, "wireless")) {
             if (stream_requested_playback())
                 arm_playback_request();
-            arm_checkpoint();
+            arm_quiet_checkpoint();
         }
         /* H1: one sync for the whole minute, AFTER every row. Before this the
          * stream rows were written after the sync and a cut in that minute
@@ -1940,13 +1940,15 @@ static int run(void)
             until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
-        link_tick(d.active ? &until : NULL);
+        int link_second = link_tick(d.active ? &until : NULL);
         if (fwr_firmware_mismatch())
             arm_firmware_mismatch();
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
-        if (d.active)
+        if (d.active) {
+            if (link_second && arm_comparing() && stream_radio_published()) arm_checkpoint();
             minute_sample("wireless", &d.next_wireless, &until);
+        }
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
          * It costs one small file read a second; in a stock start or while idle it is absent from the deadlines. */
         const char *session = d.wired && !d.active ? "wired" : "wireless";
@@ -2259,7 +2261,7 @@ int main(int argc, char **argv)
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
     if (d.next_reread)
         stream_end_reread();
-    arm_exit(); /* arm.c: the totals on flash and the radio_trial row */
+    arm_exit(!rc && stream_radio_flushed()); /* arm.c: the totals on flash and the radio_trial row */
     resource_point("exit");
     int written = note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                                          : d.record.stopped ? "offers-stopped"

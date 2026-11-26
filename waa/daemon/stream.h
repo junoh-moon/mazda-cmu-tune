@@ -76,6 +76,8 @@ void stream_end_reread(void);
 /* the preload's arrival-gap records (waa/aacfix/gaps.c, <WAA_AAC_DIR>/gaps) not printed yet: agap rows; at each
    minute sample, a session's end and its re-read */
 void stream_gap_rows(void);
+int stream_radio_flushed(void);
+int stream_radio_published(void);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */
 void stream_minute_row(const char *session);

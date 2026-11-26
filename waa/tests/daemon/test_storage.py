@@ -1662,12 +1662,7 @@ class Storage(unittest.TestCase):
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
         widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
-        # The checkpoint journal has no timestamp. For a record too wide for decimal,
-        # cx identifies hexadecimal counters in all four tuples.
-        stat = "/".join(["f" * 8, *(["f" * 16] * 4)])
-        compact = len(f"radio_verdict arm=n4 result=loss next=old old={stat} chal={stat}"
-                      f" ident=claim cx={stat},{stat} final=1\n")
-        widest["radio_verdict"] = max(383, compact)  # decimal through 383 bytes, then compact
+        # arm_fixture.wide_receipt exercises the actual checkpoint writer and parser at full width.
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

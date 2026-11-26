@@ -170,7 +170,9 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     unsigned sel = g32(q + 44) - 0xf0;
     if (sel > 8)
         abort();
-    int no_id = (sel >= 7 && !strcmp(mode, "no-fwid")) ||
+    unsigned attempt = sel >= 7 ? (unsigned)++worker_clock[2 + sel - 7] : 0;
+    int no_id = (attempt == 1 && !strcmp(mode, "transient")) ||
+                (sel == 7 && !strcmp(mode, "missing-first")) || (sel >= 7 && !strcmp(mode, "no-fwid")) ||
                 (sel == 8 && (!strcmp(mode, "only-psi") || !strcmp(mode, "late-psi"))) ||
                 (sel == 7 && !strcmp(mode, "only-tim"));
     if (sel == FWR_GATE && !strcmp(mode, "overdue")) {
@@ -424,7 +426,10 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
             : "radio_pick driver=diag reason=armed out=1 fw=tim\n";
         put_file("cmutune-radio", line, strlen(line));
         node(strstr(line, "fw=tim") ? 0x203 : 0x103, 5, 10);
+        if (mismatch)
+            put_file("radio/confirm", "boot=0123abcd-0000-4000-8000-000000000001\n", 42);
         now_ms = 100000;
+        worker_clock[2] = worker_clock[3] = 0;
         session(m);
         if (reconnect) {
             /* Disconnect before sending either ID command. The first session
@@ -435,17 +440,42 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
             snprintf(dbg, sizeof dbg, "%s/debug", root);
             fwr_session_start(dbg, "phy0");
         }
-        run_for(!strcmp(m, "late-psi") ? 5000 : 1000);
+        for (int i = 0; i < 5; i++) {
+            run_for(!strcmp(m, "late-psi") ? 3000 : 600);
+            now_ms += 10000;
+            fwr_begin_pass(0);
+            fwr_diag_sample(now_ms);
+        }
         int confirm_due = fwr_confirm_due();
         int contradicted = fwr_firmware_mismatch();
         fwr_confirm("sta1", (long long[2]){100, 100});
         fwr_confirm("sta1", (long long[2]){200, 200});
+        int eligible = !fwr_firmware_unverified();
         int confirmed = !access(confirm, F_OK);
+        int stale_credit = 0;
+        if (!strcmp(m, "no-fwid")) {
+            node(3, 5, 10); /* diagnostic class no longer admitted */
+            fwr_begin_pass(0);
+            fwr_diag_sample(now_ms);
+            stale_credit = !fwr_firmware_unverified();
+        }
+        if (mismatch) {
+            /* A previous daemon in this same boot may already have confirmed
+               a selector-only leg. The selector reads the file on next boot. */
+            stale_credit |= !access(confirm, F_OK);
+        }
         fwr_session_end();
         fwr_session_start(NULL, NULL);
         const char *row = row_with("radio_pick ");
         int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 &&
-                 confirm_due == due && confirmed == due && contradicted == mismatch;
+                 confirm_due == due && confirmed == due && eligible == due && contradicted == mismatch && !stale_credit;
+        for (unsigned i = 0; i < 2; i++) {
+            long long calls = worker_clock[2 + i];
+            if (!strcmp(m, "transient"))
+                ok &= calls == 2;
+            if (!strcmp(m, "no-fwid") || !strcmp(m, "missing-first"))
+                ok &= calls == ((!strcmp(m, "missing-first") && i == 1) ? 1 : 3);
+        }
         if (!ok)
             fprintf(stderr, "fwid %s reconnect=%d: %s due=%d contradicted=%d confirmed=%d\n",
                     m, reconnect, row ? row : "(no row)", confirm_due, contradicted, confirmed);
@@ -515,7 +545,7 @@ static void blocked(int sig)
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
-    worker_clock = mmap(NULL, 2 * sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    worker_clock = mmap(NULL, 4 * sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (worker_clock == MAP_FAILED)
         abort();
     gate_reads = worker_clock + 1;
@@ -524,8 +554,12 @@ int main(int argc, char **argv)
         return rows_mode();
     CHECK("fwid: both firmware words on the one radio_pick row",
           fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));
-    CHECK("fwid: an older diagnostic module leaves the image unresolved",
-          fwid_case("no-fwid", " fwid=-", 0, 0, 0));
+    CHECK("fwid: transient errors recover without reconnect",
+          fwid_case("transient", " fwid=80caf080/800ea909 ident=chip", 0, 0, 1));
+    CHECK("fwid: two exhausted reads on a working node credit the marked claim",
+          fwid_case("no-fwid", " fwid=- ident=claim", 0, 0, 1));
+    CHECK("fwid: one matching word and one exhausted read credit the marked claim",
+          fwid_case("missing-first", " fwid=-/800ea909 ident=claim", 0, 0, 1));
     CHECK("fwid: a stock psi word vetoes psi even when tim is unreadable",
           fwid_case("only-psi", " fwid=80caf080/-", 0, 1, 0));
     CHECK("fwid: a tim word vetoes stock even when psi is unreadable",
@@ -648,7 +682,14 @@ int main(int argc, char **argv)
     now_ms = 100000;
     session("ok");
     CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=- fwid=-"));
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=- fwid=- ident=pending"));
+    CHECK("a missing driver directory cannot authorize legacy credit", fwr_firmware_unverified());
+    fwr_session_end();
+    settle();
+    put_file("debug/ieee80211/phy0/wl12xx/driver_state", "", 0);
+    session("ok");
+    CHECK("only a missing leaf in the driver directory accepts the selector claim",
+          !fwr_firmware_unverified() && !fwr_confirm_due());
     CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];

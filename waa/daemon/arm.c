@@ -65,6 +65,44 @@ static int side_of(char c)
     return p ? (int)(p - side_name) : -1;
 }
 
+static int parse_stats(const char *text, int *at, struct arm_stat pair[2])
+{
+    for (unsigned k = 0; k < 2; k++) {
+        struct arm_stat *s = &pair[k];
+        int n = 0;
+        if (sscanf(text + *at, k ? ",%u/%lld/%lld/%lld/%lld%n" : "%u/%lld/%lld/%lld/%lld%n",
+                   &s->boots, &s->play, &s->g200, &s->g1000, &s->smax, &n) != 5 ||
+            s->play < 0 || s->g200 < 0 || s->g1000 < 0 || s->smax < 0)
+            return -1;
+        *at += n;
+    }
+    return 0;
+}
+
+static int parse_hist(const char *text, int *at, unsigned hist[ARM_HIST])
+{
+    for (unsigned i = 0; i < ARM_HIST; i++) {
+        int n = 0;
+        if (sscanf(text + *at, i ? ",%u%n" : "%u%n", &hist[i], &n) != 1)
+            return -1;
+        *at += n;
+    }
+    return 0;
+}
+
+static int parse_identity_totals(const char *text, int *at, struct arm_totals *t)
+{
+    int n = 0;
+    if (strncmp(text + *at, " claim=", 7))
+        return -1;
+    *at += 7;
+    if (parse_stats(text, at, t->claim) ||
+        sscanf(text + *at, " chipmax=%lld/%lld%n", &t->chip_max[0], &t->chip_max[1], &n) != 2)
+        return -1;
+    *at += n;
+    return 0;
+}
+
 int arm_parse(const char *text, struct arm_trial *t)
 {
     memset(t, 0, sizeof *t);
@@ -83,23 +121,11 @@ int arm_parse(const char *text, struct arm_trial *t)
         return -1;
     t->c = (unsigned)ci;
     t->dec = di;
-    for (unsigned k = 0; k < 2; k++) {
-        struct arm_stat *s = &t->s[k];
-        if (sscanf(text + at, k ? ",%u/%lld/%lld/%lld/%lld%n" : "%u/%lld/%lld/%lld/%lld%n", &s->boots, &s->play,
-                   &s->g200, &s->g1000, &s->smax, &n) != 5 || !n || s->play < 0 || s->g200 < 0 || s->g1000 < 0 ||
-            s->smax < 0)
-            return -1;
-        at += n;
-    }
-    if (strncmp(text + at, " h=", 3))
+    if (parse_stats(text, &at, t->totals.s) || strncmp(text + at, " h=", 3))
         return -1;
     at += 3;
-    for (unsigned i = 0; i < ARM_HIST; i++) {
-        n = 0;
-        if (sscanf(text + at, i ? ",%u%n" : "%u%n", &t->hist[i], &n) != 1 || !n)
-            return -1;
-        at += n;
-    }
+    if (parse_hist(text, &at, t->totals.hist))
+        return -1;
     int a = side_of(ask), s = side_of(side), l = side_of(last);
     n = 0;
     if (sscanf(text + at, " np=%u%n", &t->np, &n) == 1)
@@ -128,10 +154,74 @@ int arm_parse(const char *text, struct arm_trial *t)
                 at++;
         }
     }
+    if (!strncmp(text + at, " claim=", 7)) {
+        if (parse_identity_totals(text, &at, &t->totals) || strncmp(text + at, " before=", 8))
+            return -1;
+        at += 8;
+        if (parse_stats(text, &at, t->before.s) || parse_identity_totals(text, &at, &t->before) ||
+            strncmp(text + at, " h=", 3))
+            return -1;
+        at += 3;
+        if (parse_hist(text, &at, t->before.hist))
+            return -1;
+        if (sscanf(text + at, " bootclaim=%u peaks=%lld/%lld%n", &t->boot_claim, &t->boot_peak[0],
+                   &t->boot_peak[1], &n) != 3 || t->boot_claim > 1)
+            return -1;
+        at += n;
+        if (!strncmp(text + at, " verdict=", 9)) {
+            char result[8], next[8];
+            if (sscanf(text + at, " verdict=%7s next=%7s%n", result, next, &n) != 2)
+                return -1;
+            t->verdict = !strcmp(result, "pass") ? 1 : !strcmp(result, "loss") ? 2 : 0;
+            int pos = !strcmp(next, "old") ? (int)arm_count : arm_find(next);
+            if (!t->verdict || pos < 0)
+                return -1;
+            t->next = (unsigned)pos;
+            at += n;
+        }
+    } else {
+        /* Earlier records have no chip provenance or per-boot split. */
+        memcpy(t->totals.claim, t->totals.s, sizeof t->totals.s);
+        t->boot_claim = 1;
+        t->before = t->totals;
+        if (s == SIDE_CHAL || s == SIDE_OLD) {
+            memset(&t->before.s[s], 0, sizeof t->before.s[s]);
+            memset(&t->before.claim[s], 0, sizeof t->before.claim[s]);
+            if (s == SIDE_OLD)
+                memset(t->before.hist, 0, sizeof t->before.hist);
+        }
+    }
     if (strcmp(text + at, " end\n") || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     t->ask = (unsigned)a, t->side = (unsigned)s, t->last = (unsigned)l;
     return 0;
+}
+
+static size_t format_stats(char *out, size_t cap, size_t n, const struct arm_stat pair[2])
+{
+    for (unsigned k = 0; k < 2 && n < cap; k++) {
+        const struct arm_stat *s = &pair[k];
+        n += (size_t)snprintf(out + n, cap - n, "%s%u/%lld/%lld/%lld/%lld", k ? "," : "",
+                              s->boots, s->play, s->g200, s->g1000, s->smax);
+    }
+    return n;
+}
+
+static size_t format_hist(char *out, size_t cap, size_t n, const unsigned hist[ARM_HIST])
+{
+    for (unsigned i = 0; i < ARM_HIST && n < cap; i++)
+        n += (size_t)snprintf(out + n, cap - n, i ? ",%u" : " h=%u", hist[i]);
+    return n;
+}
+
+static size_t format_identity_totals(char *out, size_t cap, size_t n, const struct arm_totals *t)
+{
+    if (n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " claim=");
+    n = format_stats(out, cap, n, t->claim);
+    if (n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " chipmax=%lld/%lld", t->chip_max[0], t->chip_max[1]);
+    return n;
 }
 
 void arm_format(const struct arm_trial *t, char *out, size_t cap)
@@ -142,13 +232,8 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
                                 ARM_GEN, t->boot, t->c < ARM_LIST ? arm_nm(t->c) : "-",
                                 t->dec < 0 ? "-" : arm_nm((unsigned)t->dec), side_name[t->ask], side_name[t->side],
                                 side_name[t->last], t->pend, t->rd, t->ready, t->ub, t->na, t->gp, t->gr);
-    for (unsigned k = 0; k < 2 && n < cap; k++) {
-        const struct arm_stat *s = &t->s[k];
-        n += (size_t)snprintf(out + n, cap - n, k ? ",%u/%lld/%lld/%lld/%lld" : "%u/%lld/%lld/%lld/%lld", s->boots,
-                              s->play, s->g200, s->g1000, s->smax);
-    }
-    for (unsigned i = 0; i < ARM_HIST && n < cap; i++)
-        n += (size_t)snprintf(out + n, cap - n, i ? ",%u" : " h=%u", t->hist[i]);
+    n = format_stats(out, cap, n, t->totals.s);
+    n = format_hist(out, cap, n, t->totals.hist);
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " np=%u", t->np);
     if (t->fw_wait && n < cap)
@@ -163,24 +248,60 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
                 prefix = ",";
             }
     }
+    n = format_identity_totals(out, cap, n, &t->totals);
+    if (n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " before=");
+    n = format_stats(out, cap, n, t->before.s);
+    n = format_identity_totals(out, cap, n, &t->before);
+    n = format_hist(out, cap, n, t->before.hist);
+    if (n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " bootclaim=%u peaks=%lld/%lld", t->boot_claim,
+                              t->boot_peak[0], t->boot_peak[1]);
+    if (t->verdict && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " verdict=%s next=%s",
+                              t->verdict == 1 ? "pass" : "loss", arm_nm(t->next));
     if (n < cap)
         snprintf(out + n, cap - n, " end\n");
 }
 
-/* the challenger's playing-time-weighted rate g_b/p_b against OLD's g_a/p_a: worse when it is more than 20 % higher
- * and more than 2 gaps over (10 g_b p_a > 12 g_a p_b + 20 p_a; the 2 gaps keep one or two rare 1 s gaps from
- * deciding) */
+/* 32-bit ARM has no __int128. Three base-2^28 digits hold each counter.
+ * Even three full digit products times six fit in a uint64_t. */
+static void scaled_product(uint64_t x, uint64_t y, unsigned scale, uint32_t out[5])
+{
+    const uint32_t mask = (1u << 28) - 1;
+    uint64_t columns[5] = {0};
+    for (unsigned i = 0; i < 3; i++, x >>= 28) {
+        uint64_t v = y;
+        for (unsigned j = 0; j < 3; j++, v >>= 28)
+            columns[i + j] += (x & mask) * (v & mask);
+    }
+    uint64_t carry = 0;
+    for (unsigned i = 0; i < 5; i++) {
+        uint64_t n = columns[i] * scale + carry;
+        out[i] = n & mask;
+        carry = n >> 28;
+    }
+}
+
+/* 5 * (gb - 2) * pa > 6 * ga * pb, with both playing times in ms. */
 static int worse(long long ga, long long gb, long long pa, long long pb)
 {
-    return 10 * gb * pa > 12 * ga * pb + 20 * pa;
+    if (gb <= 2)
+        return 0;
+    uint32_t left[5], right[5];
+    scaled_product(gb - 2, pa, 5, left);
+    scaled_product(ga, pb, 6, right);
+    for (int i = 4; i >= 0; i--)
+        if (left[i] != right[i])
+            return left[i] > right[i];
+    return 0;
 }
 
 const char *arm_decide_one(const struct arm_stat *a, const struct arm_stat *b)
 {
     if (a->play < ARM_MIN_PLAY_MS || b->play < ARM_MIN_PLAY_MS)
         return "insufficient";
-    long long pa = a->play / 1000, pb = b->play / 1000; /* seconds: the products stay far inside 64 bits */
-    if (worse(a->g200, b->g200, pa, pb) || worse(a->g1000, b->g1000, pa, pb))
+    if (worse(a->g200, b->g200, a->play, b->play) || worse(a->g1000, b->g1000, a->play, b->play))
         return "a";
     if (b->smax >= ARM_STALL_DECIDE_MS && b->smax > a->smax)
         return "a";
@@ -190,7 +311,9 @@ const char *arm_decide_one(const struct arm_stat *a, const struct arm_stat *b)
 static void next_challenger(struct arm_trial *t)
 {
     t->c++;
-    memset(&t->s[SIDE_CHAL], 0, sizeof t->s[SIDE_CHAL]);
+    memset(&t->totals.s[SIDE_CHAL], 0, sizeof t->totals.s[SIDE_CHAL]);
+    memset(&t->totals.claim[SIDE_CHAL], 0, sizeof t->totals.claim[SIDE_CHAL]);
+    t->totals.chip_max[SIDE_CHAL] = 0;
     t->last = SIDE_NONE;
     t->ub = t->na = t->np = 0;
 }
@@ -212,9 +335,9 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
             t->dec = (int)ARM_LIST; /* the list is exhausted: OLD for good */
             return SIDE_OLD;
         }
-        int cp = t->s[SIDE_CHAL].play >= ARM_MIN_PLAY_MS, op = t->s[SIDE_OLD].play >= ARM_MIN_PLAY_MS;
+        int cp = t->totals.s[SIDE_CHAL].play >= ARM_MIN_PLAY_MS, op = t->totals.s[SIDE_OLD].play >= ARM_MIN_PLAY_MS;
         if (cp && op) {
-            if (*arm_decide_one(&t->s[SIDE_OLD], &t->s[SIDE_CHAL]) == 'b') {
+            if (*arm_decide_one(&t->totals.s[SIDE_OLD], &t->totals.s[SIDE_CHAL]) == 'b') {
                 t->dec = (int)t->c;
                 return SIDE_CHAL;
             }
@@ -231,10 +354,10 @@ unsigned arm_median(const struct arm_trial *t, unsigned *n)
 {
     unsigned total = 0, run = 0;
     for (unsigned i = 0; i < ARM_HIST; i++)
-        total += t->hist[i];
+        total += t->totals.hist[i];
     *n = total;
     for (unsigned i = 0; i < ARM_HIST; i++)
-        if ((run += t->hist[i]) * 2 >= total && total)
+        if ((run += t->totals.hist[i]) * 2 >= total && total)
             return i;
     return 0;
 }
@@ -296,7 +419,7 @@ static unsigned image_mask(unsigned image)
 
 static int save(void)
 {
-    char text[700];
+    char text[4096];
     g.dropped = g_dropped;
     arm_format(&g, text, sizeof text);
     int rc = atomic_file_staged(ARM_STAGE, ARM_FILE, text);
@@ -442,6 +565,8 @@ static void retired_read(void)
 
 /* A stock request and its retirement rows form one transaction. The
    selector refuses a multi-line request and loads stock. */
+static const char *boot_identity(void);
+
 static void drop(unsigned mask, const char *why, const char *detail, int restart)
 {
     mask &= ~g_dropped & ((1u << ARM_LIST) - 1);
@@ -480,9 +605,85 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
         g_restart = 1;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
-            note("radio_arm_retired arm=%s why=%s pos=%u%s restart=%s want=%s%s", arm_nm(k), why, k + 1, detail,
-                 ap && k == cur ? "yes" : "no", g_want, failed ? " write=failed" : "");
+            note("radio_arm_retired arm=%s why=%s pos=%u%s restart=%s want=%s%s ident=%s", arm_nm(k), why, k + 1, detail,
+                 ap && k == cur ? "yes" : "no", g_want, failed ? " write=failed" : "", boot_identity());
     running();
+}
+
+static const char *boot_identity(void)
+{
+    if (g.fw_bad)
+        return "refuted";
+    if (g_fw == FW_UNKNOWN || fwr_firmware_unverified())
+        return "pending";
+    return g.boot_claim || fwr_firmware_claim() ? "claim" : "chip";
+}
+
+static const char *score_identity(const struct arm_trial *t)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const struct arm_stat *s = &t->totals.claim[i];
+        if (s->boots || s->play || s->g200 || s->g1000 || s->smax)
+            return "claim";
+    }
+    return "chip";
+}
+
+static int finish_verdict(struct arm_trial *t)
+{
+    if (t->verdict || t->fw_bad || t->dec >= 0 || t->c >= arm_count ||
+        ((g_dropped | g_blocked) & (1u << t->c)) || t->totals.s[SIDE_OLD].play < ARM_MIN_PLAY_MS ||
+        t->totals.s[SIDE_CHAL].play < ARM_MIN_PLAY_MS)
+        return 0;
+    struct arm_trial next = *t;
+    unsigned d = g_dropped | g_blocked;
+    arm_plan(&next, &d);
+    t->verdict = (d & (1u << t->c)) ? 2 : 1;
+    t->next = current(&next);
+    return 1;
+}
+
+/* A cut between the durable trial rename and the receipt can lose the row.
+ * On startup only, check the two bounded journal segments before replaying
+ * the committed verdict. Normal session ends never scan the journal. */
+static int journal_has(const char *file, const char *row)
+{
+    FILE *f = fopen(file, "r");
+    if (!f)
+        return 0;
+    char line[384];
+    int found = 0;
+    /* On the normal next boot the receipt is near the tail. Search older
+       bytes only after a long same-boot reconnect or a missing receipt. */
+    int tail = !fseek(f, -4096L, SEEK_END);
+    do {
+        if (!tail)
+            rewind(f);
+        while (!found && fgets(line, sizeof line, f)) {
+            char *body = strchr(line, ' ');
+            if (body) {
+                body[strcspn(body, "\n")] = 0;
+                found = !strcmp(body + 1, row);
+            }
+        }
+        if (!tail || found)
+            break;
+        tail = 0;
+    } while (1);
+    fclose(f);
+    return found;
+}
+
+static void verdict_row(const struct arm_trial *t, int recovering)
+{
+    const struct arm_stat *a = &t->totals.s[SIDE_OLD], *b = &t->totals.s[SIDE_CHAL];
+    char row[320];
+    snprintf(row, sizeof row,
+             "radio_verdict arm=%s result=%s next=%s old=%u/%lld/%lld/%lld/%lld chal=%u/%lld/%lld/%lld/%lld ident=%s",
+             arm_nm(t->c), t->verdict == 1 ? "pass" : "loss", arm_nm(t->next), a->boots, a->play, a->g200,
+             a->g1000, a->smax, b->boots, b->play, b->g200, b->g1000, b->smax, score_identity(t));
+    if (!recovering || (!journal_has("daemon.log", row) && !journal_has("daemon.log.1", row)))
+        note_receipt("%s", row);
 }
 
 static void trial_rows(void)
@@ -495,12 +696,12 @@ static void trial_rows(void)
         if (g_dropped & (1u << i))
             k += (unsigned)snprintf(ret + k, sizeof ret - k, "%s%s:%s", k ? "," : "", arm_nm(i), g_why[i]);
     const char *dec = g.dec < 0 ? "-" : arm_nm((unsigned)g.dec);
-    note("radio_trial pos=%u chal=%s side=%s fw=%s want=%s dropped=%s decided=%s", g.c < ARM_LIST ? g.c + 1 : 0,
+    note("radio_trial pos=%u chal=%s side=%s fw=%s want=%s dropped=%s decided=%s ident=%s", g.c < ARM_LIST ? g.c + 1 : 0,
          g.c < ARM_LIST ? arm_nm(g.c) : "-", g.side == SIDE_OLD ? "old" : g.side == SIDE_CHAL ? "chal" : "none",
-         fw_name(g_fw), g_want, ret, dec);
-    const struct arm_stat *o = &g.s[SIDE_OLD], *c = &g.s[SIDE_CHAL];
-    note("radio_trial old=%u/%lld/%lld/%lld/%lld chal=%u/%lld/%lld/%lld/%lld median_old=%s/%u", o->boots, o->play,
-         o->g200, o->g1000, o->smax, c->boots, c->play, c->g200, c->g1000, c->smax, med, n);
+         fw_name(g_fw), g_want, ret, dec, boot_identity());
+    const struct arm_stat *o = &g.totals.s[SIDE_OLD], *c = &g.totals.s[SIDE_CHAL];
+    note("radio_trial old=%u/%lld/%lld/%lld/%lld chal=%u/%lld/%lld/%lld/%lld median_old=%s/%u ident=%s", o->boots, o->play,
+         o->g200, o->g1000, o->smax, c->boots, c->play, c->g200, c->g1000, c->smax, med, n, score_identity(&g));
 }
 
 static int fw_report(const char *boot, unsigned *image)
@@ -586,7 +787,7 @@ static void boot_trial(const char *boot, enum arm_action action)
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
         g_blocked = image_mask(PART_AP);
-    char text[700];
+    char text[4096];
     struct arm_trial old;
     int n = read_text(ARM_FILE, text, sizeof text);
     int have = n > 0 && !arm_parse(text, &old);
@@ -598,6 +799,8 @@ static void boot_trial(const char *boot, enum arm_action action)
                 snprintf(g_why[i], sizeof g_why[i], "record");
         g_dropped |= old.dropped;
     }
+    if (have && (old.verdict || (strcmp(old.boot, boot) && finish_verdict(&old))))
+        verdict_row(&old, 1);
     if (have && !strcmp(old.boot, boot)) { /* the daemon relaunched in the same boot */
         g = old;
         if (g.fw_bad)
@@ -657,6 +860,9 @@ static void boot_trial(const char *boot, enum arm_action action)
         g.side = SIDE_CHAL;
     else
         g.side = SIDE_NONE;
+    g.before = g.totals;
+    g.boot_peak[0] = g.boot_peak[1] = 0;
+    g.boot_claim = g.verdict = 0;
     snprintf(g.boot, sizeof g.boot, "%s", boot);
     g.pend = g.rd = g.ready = g.fw_bad = g.fw_wait = 0;
     g.gp = 0;
@@ -791,11 +997,11 @@ const char *arm_start(void)
     g_restart = 0; /* a new start runs what is in force: a request the old one left is spent */
     running();
     /* arm: what really runs (a loaded image with its challenger dropped or its parts off: none) */
-    note("radio_arm arm=%s pos=%u side=%s reason=%s fw=%s ch=%u want=%s",
+    note("radio_arm arm=%s pos=%u side=%s reason=%s fw=%s ch=%u want=%s ident=%s",
          g_running == SIDE_CHAL ? arm_nm(current(&g)) : g_running == SIDE_OLD ? "old" : "none",
          current(&g) < ARM_LIST ? current(&g) + 1 : 0,
          g.side == SIDE_OLD ? "old" : g.side == SIDE_CHAL ? "chal" : "none", reason, fw_name(g_fw), arm_channel(),
-         g_want);
+         g_want, boot_identity());
     return arm_word();
 }
 
@@ -838,10 +1044,35 @@ void arm_ap_row(const char *row)
     }
 }
 
+/* Once any sample needs the fallback, put the whole ignition in the
+ * discountable subset, including samples before a same-boot relaunch. */
+static int scoring_claim(void)
+{
+    if (!g.boot_claim && fwr_firmware_claim()) {
+        g.boot_claim = 1;
+        for (unsigned i = 0; i < 2; i++) {
+            struct arm_stat *claim = &g.totals.claim[i];
+            const struct arm_stat *s = &g.totals.s[i], *before = &g.before.s[i];
+            *claim = g.before.claim[i];
+            claim->boots += s->boots - before->boots;
+            claim->play += s->play - before->play;
+            claim->g200 += s->g200 - before->g200;
+            claim->g1000 += s->g1000 - before->g1000;
+            if (g.boot_peak[i] > claim->smax)
+                claim->smax = g.boot_peak[i];
+            g.totals.chip_max[i] = g.before.chip_max[i];
+        }
+        g_dirty = 1;
+    }
+    return g.boot_claim;
+}
+
 static void score_ready_boot(void)
 {
     if (g_ok && g.fw_wait && g_running >= 0 && !fwr_firmware_unverified()) {
-        g.s[g_running].boots++;
+        if (scoring_claim())
+            g.totals.claim[g_running].boots++;
+        g.totals.s[g_running].boots++;
         g.ready = 1;
         g.fw_wait = 0;
         g_dirty = 1;
@@ -866,10 +1097,12 @@ void arm_firmware_mismatch(void)
 {
     if (g_fw == FW_UNKNOWN)
         return;
-    note("radio_arm_image_mismatch fw=%s want=stock", fw_name(g_fw));
+    note("radio_arm_image_mismatch fw=%s want=stock ident=refuted%s", fw_name(g_fw),
+         g.verdict ? " verdict=void" : "");
     g_restart = g_force != 0;
-    if (g.ready && g.side <= SIDE_CHAL && g.s[g.side].boots)
-        g.s[g.side].boots--;
+    g.totals = g.before;
+    g.boot_claim = g.verdict = 0;
+    g.boot_peak[0] = g.boot_peak[1] = 0;
     g_fw = FW_UNKNOWN;
     g.fw_bad = 1;
     g.side = SIDE_NONE;
@@ -905,14 +1138,22 @@ static void observe_playback(void)
     }
 }
 
-void arm_checkpoint(void)
+static void checkpoint(int final)
 {
     score_ready_boot();
     observe_playback();
-    if (g_ok && g_dirty) {
+    int decided = final && g_ok && finish_verdict(&g);
+    if (g_ok && (g_dirty || decided)) {
         g_ok = !save();
         want_write(NULL);
+        if (decided && g_ok)
+            verdict_row(&g, 0);
     }
+}
+
+void arm_checkpoint(void)
+{
+    checkpoint(0);
 }
 
 void arm_playback_request(void)
@@ -936,8 +1177,15 @@ void arm_session_end(const char *reason, int no_media, int active)
 
 void arm_stall(long long ms)
 {
-    if (g.dec < 0 && g_running >= 0 && !fwr_firmware_unverified() && ms > g.s[g_running].smax)
-        g.s[g_running].smax = ms, g_dirty = 1;
+    if (g.dec < 0 && !g.verdict && g_running >= 0 && !fwr_firmware_unverified()) {
+        long long *max = scoring_claim() ? &g.totals.claim[g_running].smax : &g.totals.chip_max[g_running];
+        if (ms > g.boot_peak[g_running])
+            g.boot_peak[g_running] = ms, g_dirty = 1;
+        if (ms > *max)
+            *max = ms, g_dirty = 1;
+        if (ms > g.totals.s[g_running].smax)
+            g.totals.s[g_running].smax = ms;
+    }
     if (in_force_mask() && ms >= ARM_STALL_RETIRE_MS) {
         char detail[32];
         snprintf(detail, sizeof detail, " ms=%lld", ms);
@@ -955,18 +1203,24 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     g.gp = pid;
     g.gr = r;
     g_played |= play_ms > 0;
-    if (g.dec < 0) {
+    if (g.dec < 0 && !g.verdict) {
         g_dirty = 1;
-        struct arm_stat *s = &g.s[g_running];
+        struct arm_stat *s = &g.totals.s[g_running];
+        if (scoring_claim()) {
+            struct arm_stat *claim = &g.totals.claim[g_running];
+            claim->play += play_ms;
+            claim->g200 += n200;
+            claim->g1000 += n1000;
+        }
         s->play += play_ms;
         s->g200 += n200;
         s->g1000 += n1000;
     }
     if (play_ms < ARM_MINUTE_MS) {
         g_streak = 0;
-    } else if (g_running == SIDE_OLD && g.dec < 0) {
+    } else if (g_running == SIDE_OLD && g.dec < 0 && !g.verdict) {
         unsigned rate = minute_rate(play_ms, n200);
-        g.hist[rate < ARM_HIST - 1 ? rate : ARM_HIST - 1]++;
+        g.totals.hist[rate < ARM_HIST - 1 ? rate : ARM_HIST - 1]++;
     } else if (in_force_mask() && arm_minute_bad(&g, play_ms, n200)) {
         if (++g_streak >= 2) {
             char detail[48], med[16] = "-";
@@ -994,10 +1248,15 @@ int arm_restart_due(void)
     return due;
 }
 
+void arm_finish_sample(void)
+{
+    checkpoint(1);
+}
+
 void arm_exit(void)
 {
     if (!*g.boot)
         return;
-    arm_checkpoint();
+    arm_finish_sample();
     trial_rows();
 }

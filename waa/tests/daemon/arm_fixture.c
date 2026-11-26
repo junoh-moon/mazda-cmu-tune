@@ -25,7 +25,9 @@ int64_t __wrap_wpp_now_ms(void);
 int64_t __wrap_wpp_now_ms(void) { return g_clock; }
 
 /* The controller's input while the real read worker still awaits the chip words. */
-static int g_readback_pending;
+static int g_readback_pending, g_claim;
+int __wrap_fwr_firmware_claim(void);
+int __wrap_fwr_firmware_claim(void) { return g_claim; }
 int __wrap_fwr_firmware_unverified(void);
 int __wrap_fwr_firmware_unverified(void) { return g_readback_pending; }
 
@@ -170,6 +172,8 @@ static void first_trips(void)
     CHECK(!strcmp(want_fw(), "stock"), "want after the first drive: %s", want_fw());
     RUNS(boot(0, 12, 20, 1), "old");
     CHECK(!strcmp(want_fw(), "psi"), "want after N1 won: %s", want_fw());
+    CHECK(row_since("radio_verdict arm=n1 result=pass next=n1 old=1/720000/240/12/0 chal=1/720000/120/0/0"),
+          "return leg has no exact N1 pass: %s", rows());
     for (unsigned i = 0; i < 3; i++) {
         RUNS(boot(0, 5, 10, 0), "n1");
         CHECK(row_since("reason=decided") && row_since("decided=n1"), "rows:\n%s", rows());
@@ -177,6 +181,63 @@ static void first_trips(void)
     CHECK(!dropped("n1") && !*slurp("radio-arm-retired"), "something dropped: %s", slurp("radio-arm-retired"));
     cases++;
     printf("ok first trips: INSTALL seed -> N1 with a checkpoint, OLD, then the winner N1\n");
+}
+
+static void final_gap_verdict(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    RUNS(boot(0, 10, 12, 0), "n1");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    arm_ready();
+    arm_transport(1);
+    arm_gaps(21, 1, 600000, 99, 0); /* limit 120.8, N1 passes */
+    arm_session_end("session-stopped", 0, 1);
+    /* The preload's deinit record reaches the coordinator's end reread. */
+    arm_gaps(21, 2, 30000, 0, 0);   /* limit 115.14, N1 loses */
+    arm_exit();
+    CHECK(row_since("radio_verdict arm=n1 result=loss next=n2 old=1/630000/99/0/0 chal=1/600000/120/0/0")
+          && !row_since("radio_verdict arm=n1 result=pass"), "last gap missing from parked decision: %s", rows());
+    cases++;
+    puts("ok final preload record can change the verdict");
+}
+
+static void parked_upload(int claim)
+{
+    wipe();
+    g_claim = claim;
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    mark();
+    for (int old = 0; old <= 1; old++) {
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        arm_gaps(42, 1, old ? 1019917 : 1319385, old ? 226 : claim ? 352 : 353, 0);
+        arm_session_end("session-stopped", 0, 1);
+        arm_finish_sample(); /* the production end reread */
+    }
+    char *row = strstr(rows(), "radio_verdict ");
+    CHECK(row && strstr(row, claim ? "result=pass next=n1" : "result=loss next=n2"), "parked verdict: %s", rows());
+    printf("parked %.*s\n", (int)strcspn(row, "\n"), row);
+    printf("parked want: %s", slurp(want_path));
+    /* Power cut after the trial rename but before its journal append. */
+    char *log = slurp("daemon.log");
+    row = strstr(log + g_mark, "radio_verdict ");
+    while (row > log && row[-1] != '\n')
+        row--;
+    CHECK(!truncate("daemon.log", row - log), "could not simulate the cut before receipt");
+    arm_boot(g_boot);
+    arm_exit();
+    selector();
+    arm_boot(boot_id(++g_boots));
+    row = strstr(rows(), "radio_verdict ");
+    CHECK(row && !strstr(row + 1, "radio_verdict "), "cut recovered other than one receipt: %s", rows());
+    g_claim = 0;
+    cases++;
 }
 
 static void failed_checkpoint(void)
@@ -227,6 +288,8 @@ static void alternation(void)
     RUNS(boot(0, 4, 25, 3), "n1");                    /* N1 8 */
     RUNS(boot(0, 4, 10, 1), "old");                   /* OLD 12 */
     RUNS(boot(0, 4, 25, 3), "n1");                    /* N1 12: both 10: N1 worse, dropped (lost) */
+    CHECK(row_since("radio_verdict arm=n1 result=loss next=n2 old=3/720000/120/12/0 chal=3/720000/300/36/0"),
+          "completing leg has no exact N1 loss: %s", rows());
     RUNS(boot(0, 6, 25, 3), "n2");                    /* N2 first, OLD pooled: no OLD boot needed */
     CHECK(dropped("n1") && strstr(slurp("radio-arm-retired"), "arm=n1 why=lost"), "N1 not lost: %s", slurp("radio-arm-retired"));
     RUNS(boot(0, 6, 25, 3), "n2");                    /* N2 still under 10: N2 again */
@@ -453,8 +516,8 @@ static void short_drives(void)
     }
     struct arm_trial saved;
     CHECK(!arm_parse(slurp("radio-arm"), &saved), "record did not survive");
-    CHECK(saved.s[SIDE_OLD].play + saved.s[SIDE_CHAL].play == 1440000,
-          "six eligible 4-minute drives saved %lld ms at decision", saved.s[SIDE_OLD].play + saved.s[SIDE_CHAL].play);
+    CHECK(saved.totals.s[SIDE_OLD].play + saved.totals.s[SIDE_CHAL].play == 1440000,
+          "six eligible 4-minute drives saved %lld ms at decision", saved.totals.s[SIDE_OLD].play + saved.totals.s[SIDE_CHAL].play);
     cases++;
     printf("ok the six drives needed to decide kept all 24 minutes across power cuts\n");
 }
@@ -732,11 +795,58 @@ static void mismatch_does_not_credit_stall(void)
     g_readback_pending = 0;
     struct arm_trial saved;
     CHECK(!arm_parse(slurp("radio-arm"), &saved), "bad trial record");
-    CHECK(saved.s[SIDE_CHAL].smax == 0, "chip contradicted N1 but its unverified stall scored %lld ms",
-          saved.s[SIDE_CHAL].smax);
+    CHECK(saved.totals.s[SIDE_CHAL].smax == 0, "chip contradicted N1 but its unverified stall scored %lld ms",
+          saved.totals.s[SIDE_CHAL].smax);
     CHECK(!strcmp(want_fw(), "stock"), "mismatched firmware requested %s", want_fw());
     cases++;
     puts("ok a stall before contradictory chip read-back cannot change the trial score");
+}
+
+static void refuted_boot(void)
+{
+    into_boot("arm=n1 ");
+    g_claim = 1;
+    arm_gaps(5, 1, 60000, 12, 1);
+    arm_stall(2300);
+    arm_checkpoint();
+    arm_boot(g_boot); /* a daemon relaunch must not lose the rollback boundary */
+    arm_start();
+    arm_firmware_mismatch();
+    struct arm_trial t;
+    g_claim = 0;
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && !t.totals.claim[SIDE_CHAL].play &&
+          !t.totals.claim[SIDE_CHAL].smax && !t.totals.s[SIDE_CHAL].play && !t.totals.s[SIDE_CHAL].g200 &&
+          !t.totals.s[SIDE_CHAL].g1000 && !t.totals.s[SIDE_CHAL].smax && !t.totals.s[SIDE_CHAL].boots &&
+          t.totals.s[SIDE_OLD].play == 720000 && !strcmp(want_fw(), "stock"),
+          "refuted boot left credited totals: %s", slurp("radio-arm"));
+    cases++;
+    puts("ok refutation after relaunch removes this boot and preserves OLD");
+}
+
+static void mixed_identity_boot(void)
+{
+    into_boot("arm=n1 ");
+    arm_gaps(42, 1, 60000, 5, 1);
+    arm_stall(2300);
+    arm_checkpoint();
+    arm_boot(g_boot);
+    arm_start();
+    arm_transport(1);
+    g_claim = 1;
+    arm_gaps(42, 2, 60000, 6, 1);
+    arm_stall(900);
+    g_claim = 0;
+    arm_gaps(42, 3, 60000, 7, 0);
+    arm_checkpoint();
+    struct arm_trial t;
+    CHECK(!arm_parse(slurp("radio-arm"), &t), "invalid mixed-identity trial");
+    struct arm_stat s = t.totals.claim[SIDE_CHAL];
+    CHECK(s.boots == 1 && s.play == 180000 && s.g200 == 18 && s.g1000 == 2 && s.smax == 2300 &&
+          t.totals.chip_max[SIDE_CHAL] == 0 && !t.totals.claim[SIDE_OLD].play,
+          "mixed boot claim subtotal %u/%lld/%lld/%lld/%lld, chip peak %lld", s.boots, s.play, s.g200,
+          s.g1000, s.smax, t.totals.chip_max[SIDE_CHAL]);
+    cases++;
+    puts("ok a claim-identified boot can be discounted whole across relaunch");
 }
 
 static void pending_image_does_not_count_boot(void)
@@ -750,14 +860,14 @@ static void pending_image_does_not_count_boot(void)
     arm_ready();
     struct arm_trial pending;
     int parsed = arm_parse(slurp("radio-arm"), &pending);
-    CHECK(!parsed && pending.rd && !pending.ready && !pending.s[SIDE_CHAL].boots,
+    CHECK(!parsed && pending.rd && !pending.ready && !pending.totals.s[SIDE_CHAL].boots,
           "unresolved image counted a boot: %s", slurp("radio-arm"));
     arm_boot(g_boot);
     arm_start();
     arm_ready();
     g_readback_pending = 0;
     arm_checkpoint();
-    CHECK(!arm_parse(slurp("radio-arm"), &pending) && pending.ready && pending.s[SIDE_CHAL].boots == 1,
+    CHECK(!arm_parse(slurp("radio-arm"), &pending) && pending.ready && pending.totals.s[SIDE_CHAL].boots == 1,
           "verified image did not count its boot: %s", slurp("radio-arm"));
     cases++;
     puts("ok unresolved image defers the boot count until verification");
@@ -847,6 +957,14 @@ static void decision(void)
 {
     const long long M = 60000;
     struct { const char *what; struct arm_stat a, b; const char *want; } c[] = {
+        {"November 24 intervals", st(1019917, 226, 0, 0), st(1319385, 353, 0, 0), "a"},
+        {"one fewer gap", st(1019917, 226, 0, 0), st(1319385, 352, 0, 0), "b"},
+        {"one ms above equality", st(600001, 100, 0, 0), st(600000, 122, 0, 0), "a"},
+        {"one ms below equality", st(600000, 100, 0, 0), st(600001, 122, 0, 0), "b"},
+        {"large exact boundary", st(INT64_MAX, 5000000000000000000LL, 0, 0),
+                                 st(INT64_MAX, 6000000000000000002LL, 0, 0), "b"},
+        {"large boundary plus one", st(INT64_MAX, 5000000000000000000LL, 0, 0),
+                                    st(INT64_MAX, 6000000000000000003LL, 0, 0), "a"},
         {"better", st(30 * M, 600, 20, 1500), st(30 * M, 300, 10, 800), "b"},
         {"the same", st(30 * M, 600, 20, 1500), st(30 * M, 600, 20, 1500), "b"},
         {"20 % and 2 gaps worse at 200 ms", st(30 * M, 600, 20, 1500), st(30 * M, 722, 20, 1500), "b"},
@@ -875,15 +993,15 @@ static void decision(void)
     CHECK(arm_plan(&t, &d) == SIDE_CHAL, "fresh: not the challenger first");
     t.last = SIDE_CHAL;
     CHECK(arm_plan(&t, &d) == SIDE_OLD, "after the challenger: not OLD");
-    t.s[SIDE_OLD] = st(12 * M, 0, 0, 0);
+    t.totals.s[SIDE_OLD] = st(12 * M, 0, 0, 0);
     CHECK(arm_plan(&t, &d) == SIDE_CHAL, "OLD has 10: not the challenger");
-    t.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
+    t.totals.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
     CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.dec == 0, "not decided the first");
     memset(&t, 0, sizeof t);
-    t.dec = -1, t.last = SIDE_OLD, t.s[SIDE_OLD] = st(5 * M, 0, 0, 0), t.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
+    t.dec = -1, t.last = SIDE_OLD, t.totals.s[SIDE_OLD] = st(5 * M, 0, 0, 0), t.totals.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
     CHECK(arm_plan(&t, &d) == SIDE_OLD, "challenger has 10, OLD not: not OLD");
-    t.s[SIDE_OLD] = st(12 * M, 10, 0, 0), t.s[SIDE_CHAL] = st(12 * M, 900, 0, 0);
-    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.c == 1 && (d & 1u) && t.s[SIDE_CHAL].play == 0 &&
+    t.totals.s[SIDE_OLD] = st(12 * M, 10, 0, 0), t.totals.s[SIDE_CHAL] = st(12 * M, 900, 0, 0);
+    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.c == 1 && (d & 1u) && t.totals.s[SIDE_CHAL].play == 0 &&
               t.dec == -1, "a lost first challenger does not give way to the second");
     d = (1u << arm_count) - 1;
     CHECK(arm_plan(&t, &d) == SIDE_OLD && t.dec == (int)arm_count, "exhausted list not OLD for good");
@@ -963,7 +1081,7 @@ static void model_request(const struct arm_trial *saved, unsigned retired, const
     char image[8];
     model_expect(sscanf(want, "fw=%7s gen=%u seq=%u", image, &gen, &pos) == 3, "request is unparseable");
     unsigned next = saved->c;
-    const struct arm_stat *old = &saved->s[SIDE_OLD], *chal = &saved->s[SIDE_CHAL];
+    const struct arm_stat *old = &saved->totals.s[SIDE_OLD], *chal = &saved->totals.s[SIDE_CHAL];
     int old_full = old->play >= 600000, chal_full = chal->play >= 600000;
     int old_turn = 0;
     if (saved->dec == (int)arm_count || !fw || !strcmp(fw, "unknown"))
@@ -994,7 +1112,8 @@ struct model_chip {
     unsigned word[2], arrival[2];
     unsigned seen;
     uint32_t words[2];
-    int wrong, legacy;
+    unsigned failures[2], attempts[2];
+    int wrong, legacy, fallback;
     enum model_worker worker;
     unsigned reconnect;
 };
@@ -1004,12 +1123,13 @@ struct model_chip {
 static struct model_chip model_chip_start(const char *fw)
 {
     struct model_chip chip = {
-        .worker = choose(3), .reconnect = 1 + choose(3), .legacy = choose(5) == 0,
+        .worker = choose(3), .reconnect = choose(4) ? 1 + choose(3) : UINT32_MAX, .legacy = choose(5) == 0,
     };
     for (unsigned i = 0; i < 2; i++) {
         unsigned correct = fw && !strcmp(fw, i ? "tim" : "psi") ? WORD_EDIT : WORD_STOCK;
         chip.word[i] = choose(3) ? correct : choose(4);
-        chip.arrival[i] = choose(3);  /* early, late, never */
+        chip.failures[i] = choose(4); /* zero, transient, or all three reads fail */
+        chip.arrival[i] = choose(3);  /* delay before the first attempt */
     }
     return chip;
 }
@@ -1023,10 +1143,13 @@ static void model_chip_step(struct model_chip *chip, unsigned step, const char *
         arm_transport(1);
         chip->worker = WORKER_READY;
     }
+    if (chip->legacy && step == chip->reconnect && (model_seed & 1))
+        chip->legacy = 0; /* a later session can discover the diagnostic node */
     for (unsigned i = 0; i < 2; i++) {
-        if (chip->legacy || chip->worker == WORKER_STUCK || chip->arrival[i] == 2 ||
-            step < chip->arrival[i] + (chip->worker == WORKER_SLOW) ||
-            chip->word[i] == WORD_UNREADABLE)
+        if ((chip->seen & (1u << i)) || chip->legacy || chip->worker == WORKER_STUCK ||
+            step < chip->arrival[i] + (chip->worker == WORKER_SLOW) || chip->attempts[i] == 3)
+            continue;
+        if (++chip->attempts[i] <= chip->failures[i] || chip->word[i] == WORD_UNREADABLE)
             continue;
         static const uint32_t chip_words[2][4] = {
             {0x80caf080u, 0xb8caf000u, 0, 1}, {0xd0582801u, 0x800ea909u, 0, 1},
@@ -1040,7 +1163,11 @@ static void model_chip_step(struct model_chip *chip, unsigned step, const char *
     enum fwr_image_status verdict = fwr_image_check(claim, chip->seen, chip->words);
     model_expect(verdict == (chip->wrong ? IMAGE_MISMATCH : chip->seen == 3 ? IMAGE_VERIFIED : IMAGE_PENDING),
                  "chip word verdict disagreed with the hardware model");
-    g_readback_pending = !chip->legacy && verdict != IMAGE_VERIFIED;
+    chip->fallback = !chip->wrong && chip->seen != 3 &&
+                     ((chip->seen & 1) || chip->attempts[0] == 3) &&
+                     ((chip->seen & 2) || chip->attempts[1] == 3);
+    g_claim = chip->legacy || chip->fallback;
+    g_readback_pending = !g_claim && verdict != IMAGE_VERIFIED;
     if (verdict == IMAGE_MISMATCH) {
         arm_firmware_mismatch();
         *fw = "unknown";
@@ -1089,7 +1216,7 @@ static void model_run(unsigned seed)
     put(want_path, "fw=psi gen=0 seq=0\n");
     for (model_step = 0; model_step < 28; model_step++) {
         g_clock += 3600000;
-        g_dead = g_cut_at = g_readback_pending = 0;
+        g_dead = g_cut_at = g_readback_pending = g_claim = 0;
         unsigned lifecycle = choose(16);
         if (model_step && lifecycle == 0) {
             wipe(); /* committed REMOVE, then a fresh INSTALL */
@@ -1185,6 +1312,7 @@ static void model_run(unsigned seed)
             continue; /* stock-owner yield or recovery before ready */
         struct model_chip chip = model_chip_start(fw);
         g_readback_pending = fw && strcmp(fw, "unknown");
+        struct arm_trial boot_base = model_saved();
         arm_ready();
         if (g_dead)
             continue;
@@ -1208,35 +1336,43 @@ static void model_run(unsigned seed)
             arm_stall(2500);
             arm_checkpoint();
             struct arm_trial after = model_saved();
-            if (after.c == before.c && after.s[SIDE_CHAL].smax > before.s[SIDE_CHAL].smax)
-                model_expect(chip.legacy || (!chip.wrong && chip.seen == 3), "unresolved image scored a stall");
+            if (after.c == before.c && after.totals.s[SIDE_CHAL].smax > before.totals.s[SIDE_CHAL].smax)
+                model_expect(!chip.wrong && (chip.legacy || chip.fallback || chip.seen == 3), "unresolved image scored a stall");
             arm_stall(6000);
         } else if (session > 2) {
             unsigned minutes = 1 + choose(12), rate = choose(140);
             for (unsigned i = 0; i < minutes && !g_dead; i++) {
+                before = model_saved(); /* check this interval, including transitions out of legacy */
                 g_clock += 60000;
                 if (i)
                     model_chip_step(&chip, i, &fw);
                 arm_gaps(1 + (int)g_boots, i + 1, 60000, rate, rate / 30);
                 arm_checkpoint();
                 struct arm_trial after = model_saved();
-                if (after.c == before.c && after.s[SIDE_CHAL].play > before.s[SIDE_CHAL].play) {
+                if (chip.wrong && !g_dead)
+                    for (unsigned side = 0; side < 2; side++) {
+                        const struct arm_stat *base = &boot_base.totals.s[side], *now = &after.totals.s[side];
+                        model_expect(now->play == base->play && now->g200 == base->g200 &&
+                                     now->g1000 == base->g1000 && now->smax == base->smax,
+                                     "refuted boot retained trial credit");
+                    }
+                if (after.c == before.c && after.totals.s[SIDE_CHAL].play > before.totals.s[SIDE_CHAL].play) {
                     model_expect(ran < arm_count && ap > 2 && fw && !strcmp(fw, model_firmware(ran)),
                                  "credited time to a challenger that was not in force");
-                    model_expect(chip.legacy || (!chip.wrong && chip.seen == 3),
+                    model_expect(!chip.wrong && (chip.legacy || chip.fallback || chip.seen == 3),
                                  "unresolved image scored playing time");
                     if (!counted_boot && after.ask == SIDE_CHAL) {
                         model_expect(++playing_boots[ran] <= 10, "an eligible challenger exceeded ten playing boots");
                         counted_boot = 1;
                     }
                 }
-                if (after.s[SIDE_OLD].play > before.s[SIDE_OLD].play)
+                if (after.totals.s[SIDE_OLD].play > before.totals.s[SIDE_OLD].play)
                     model_expect(fw && !strcmp(fw, "stock") && (ran == arm_count || ap == 1),
                                  "credited time to OLD with other settings in force");
                 /* Each eligible boot here supplies at least a minute once;
                    ten such boots suffice for the challenger sample. */
                 if (!g_dead && after.dec < 0 && after.c < arm_count && !(model_drops() & (1u << after.c)) &&
-                    after.s[SIDE_CHAL].play >= 600000 && after.s[SIDE_OLD].play < 600000)
+                    after.totals.s[SIDE_CHAL].play >= 600000 && after.totals.s[SIDE_OLD].play < 600000)
                     model_expect(!strcmp(want_fw(), "stock"), "full challenger sample failed to yield to OLD");
             }
         }
@@ -1259,6 +1395,54 @@ static void model_run(unsigned seed)
         if (!g_dead && sscanf(want, "fw=%7s gen=%u seq=%u", next, &gen, &pos) == 3 && gen && strcmp(next, "stock"))
             model_expect(pos < arm_count && !(retired & (1u << pos)), "request named a dropped challenger");
     }
+}
+
+/* Each seed also ends a complete two-leg trip at home. Print the independent
+ * inputs and the actual journal row for Python's arbitrary-precision oracle. */
+static void model_trip(void)
+{
+    wipe();
+    g_readback_pending = g_claim = 0;
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    unsigned claim = choose(4);
+    unsigned ms[2], gaps[2], second[2], stall[2];
+    for (int i = 0; i < 2; i++) {
+        ms[i] = 600000 + choose(900000);
+        gaps[i] = choose(420);
+        second[i] = choose(5);
+        stall[i] = choose(2500);
+    }
+    /* Exercise both sides of the weighted gap boundary almost every trip. */
+    gaps[1] = (unsigned)(12ULL * gaps[0] * ms[1] / (10ULL * ms[0])) + choose(5);
+    mark();
+    for (int i = 1; i >= 0; i--) {
+        g_claim = (claim >> i) & 1;
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        arm_gaps(42, 1, ms[i], gaps[i], second[i]);
+        arm_stall(stall[i]);
+        arm_session_end("session-stopped", 0, 1);
+        arm_exit();
+    }
+    const char *record = slurp("radio-arm");
+    unsigned op, cp;
+    const char *split = strstr(record, " claim=");
+    model_expect(split && sscanf(split, " claim=%*u/%u/%*u/%*u/%*u,%*u/%u/", &op, &cp) == 2 &&
+                 op == ((claim & 1) ? ms[0] : 0) && cp == ((claim & 2) ? ms[1] : 0),
+                 "claim-only totals disagree with the two boot identities");
+    arm_boot(g_boot);
+    arm_exit();
+    selector();
+    arm_boot(boot_id(++g_boots));
+    const char *v = strstr(rows(), "radio_verdict ");
+    model_expect(v && !strstr(v + 1, "radio_verdict "), "two-leg trip must write exactly one verdict");
+    model_expect(strstr(v, claim ? " ident=claim" : " ident=chip") != NULL, "verdict lost identity provenance");
+    printf("TRIP %u %u/%u/%u/%u %u/%u/%u/%u %.*s\n", model_seed,
+           ms[0], gaps[0], second[0], stall[0], ms[1], gaps[1], second[1], stall[1],
+           (int)strcspn(v, "\n"), v);
 }
 
 #ifdef ARM_WITHOUT_PSI
@@ -1328,8 +1512,10 @@ int main(int argc, char **argv)
         unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 256;
         unsigned seed = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 10) : 0;
         model_fast = 1;
-        for (unsigned i = 0; i < count; i++)
+        for (unsigned i = 0; i < count; i++) {
             model_run(seed + i);
+            model_trip();
+        }
         printf("MODEL PASS (%u seeds, first=%u, 28 steps each)\n", count, seed);
         return 0;
     }
@@ -1342,11 +1528,16 @@ int main(int argc, char **argv)
     return 0;
 #endif
     first_trips();
+    final_gap_verdict();
+    parked_upload(0);
+    parked_upload(1);
     failed_checkpoint();
     daemon_before_selector();
     put(getenv("WAA_BLM_BOOT"), "");
     relaunch_with_stock();
     mismatch_does_not_credit_stall();
+    refuted_boot();
+    mixed_identity_boot();
     pending_image_does_not_count_boot();
     no_play_checkpoint();
     median_overflow();

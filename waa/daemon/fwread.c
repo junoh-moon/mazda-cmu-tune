@@ -229,7 +229,7 @@ struct rep {
     int64_t at;
 };
 enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
-enum { FWID_FIELDS = 1u << FWR_ID_PSI | 1u << FWR_ID_TIM };
+enum { ID_ATTEMPTS = 3 };
 static struct {
     int on, fd, stuck, ready, want, gate_on, retry_on_health; /* want: a worker is due (it waits for the previous one to be reaped) */
     pid_t pid;
@@ -247,7 +247,6 @@ static struct {
     int state_n;
     char state[FWR_FILE_MAX];
     unsigned queue;     /* bit per field due once (the minute's set) */
-    int fwid_queued;
     struct fwr_cost cost;
     struct fwr_gate gate;
     unsigned asked, timeouts, streak_max, streak_n;
@@ -266,7 +265,10 @@ static struct {
 } fr = {.fd = -1, .gate = {.last = -1}};
 static int pick_loaded, pick_logged, pick_diag, confirmed, image_legacy, image_mismatch;
 static enum fwr_image image_claim;
-static unsigned image_seen;
+static unsigned image_seen, image_failed, id_attempts[2];
+static int image_admitted; /* latest node sample matched the selector; retained for the end reread */
+static unsigned pick_reported;
+static unsigned pick_witness;
 static uint32_t image_words[2];
 static char confirm_sta[64];
 static long long confirm_prev[2];
@@ -287,15 +289,26 @@ enum fwr_image_status fwr_image_check(enum fwr_image claim, unsigned seen, const
     return seen == 3 ? IMAGE_VERIFIED : IMAGE_PENDING;
 }
 
+static int fallback_ready(void)
+{
+    return image_failed && (image_seen | image_failed) == 3 && image_admitted;
+}
+
 static void pick_answer(const struct rep *r)
 {
-    if (r->field < FWR_ID_PSI || r->field > FWR_ID_TIM || r->rc)
+    if (r->field < FWR_ID_PSI || r->field > FWR_ID_TIM)
         return;
     unsigned i = r->field - FWR_ID_PSI;
-    image_words[i] = r->value;
-    image_seen |= 1u << i;
-    if (fwr_image_check(image_claim, image_seen, image_words) == IMAGE_MISMATCH)
-        fwr_reject_firmware();
+    if (!r->rc) {
+        image_words[i] = r->value;
+        image_seen |= 1u << i;
+        if (fwr_image_check(image_claim, image_seen, image_words) == IMAGE_MISMATCH)
+            fwr_reject_firmware();
+    } else if (id_attempts[i] >= ID_ATTEMPTS) {
+        image_failed |= 1u << i;
+    }
+    if (image_mismatch || (image_seen | image_failed) == 3)
+        pick_log();
 }
 /* the previous worker, killed: it waited in the kernel (mutex_lock is uninterruptible, so SIGKILL takes effect
    only when the driver lets it go). No new worker until it is reaped: one worker at a time, one PID to keep. */
@@ -311,7 +324,6 @@ static void reap(void)
     if (p > 0 || (p < 0 && errno == ECHILD))
         unreaped = 0;
 }
-static unsigned pick_witness;
 
 static long long mono_us(void)
 {
@@ -480,6 +492,7 @@ void fwr_session_start(const char *debugfs, const char *phy)
 {
     fwr_session_end();
     pick_load();
+    image_admitted = image_legacy = 0;
     if (!debugfs || !*debugfs || !phy) {
         pick_log();
         return;
@@ -489,8 +502,15 @@ void fwr_session_start(const char *debugfs, const char *phy)
     snprintf(path, sizeof path, "%s/%s/index", setting("WAA_IEEE80211_SYS", "/sys/class/ieee80211"), phy);
     /* the copy's own reads and rows only with its node (the stock driver has none) and the phy's index; the
        worker serves every wireless session with debugfs (the driver's files: fwr_read_file) */
-    int node = access(fr.node, R_OK);
-    image_legacy = node && errno == ENOENT && !image_seen && !image_mismatch;
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof parent, "%s/ieee80211/%s/wl12xx", debugfs, phy);
+    int dir = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int node = -1;
+    if (dir >= 0) {
+        node = faccessat(dir, "txdiag_v2", R_OK, 0);
+        image_legacy = node && errno == ENOENT && !image_seen && !image_mismatch;
+        close(dir);
+    }
     if (!node && read_text(path, text, sizeof text) > 0) {
         fr.phy = (uint32_t)strtoul(text, NULL, 10);
         fr.on = 1;
@@ -557,8 +577,6 @@ static void answer(long long now, const struct rep *r)
     fr.field_ok[f] = !r->rc;
     fr.field_v[f] = r->value;
     fr.field_at[f] = now;
-    if (f == FWR_ID_TIM)
-        pick_log();
     if (f == FWR_GATE) {
         fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
         ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
@@ -595,7 +613,7 @@ static int take(long long now, int wait_ms)
         unreaped = fr.pid;
         fr.pid = 0;
         fr.want = 1;
-        if (fr.out)
+        if (fr.out && fr.out_field < FWR_ID_PSI)
             fr.queue |= 1u << fr.out_field;
         fr.out = fr.stuck = 0;
         fr.late = fr.file_seq = fr.state_seq = 0;
@@ -684,6 +702,8 @@ static void ask(long long now, unsigned field)
     struct req q = {field, ++fr.seq, 0};
     if (send(fr.fd, &q, sizeof q, MSG_NOSIGNAL) != sizeof q)
         return;
+    if (field >= FWR_ID_PSI && field <= FWR_ID_TIM)
+        id_attempts[field - FWR_ID_PSI]++;
     fr.out = 1;
     fr.out_field = field;
     fr.out_seq = q.seq;
@@ -723,8 +743,6 @@ void fwr_tick(int64_t now, int64_t *until)
         }
         if (fwr_cost_read(&fr.cost, -1))
             note("fwread breach=%s mode=%s", fr.cost.why, fr.cost.mode == FWR_OFF ? "off" : "1min");
-        if (fr.out_field == FWR_ID_TIM)
-            pick_log();
     }
     if (fr.out || fr.late || !fr.ready)
         return;
@@ -756,15 +774,26 @@ void fwr_diag_sample(long long now)
     int n = fwr_read_file(fr.node, (char *)b, sizeof b);
     if (n != FWR_DIAG_LEN || fwr_diag_parse(b, (size_t)n, &d)) {
         fr.bad++;
-        fr.ready = 0;
+        image_admitted = fr.ready = 0;
         return;
     }
     fr.reads++;
+    image_admitted = pick_witness && (d.feat & 0x300) == pick_witness;
     /* one of the two images the copy knows cached (0x100 the stock bytes, also the psi image; 0x200 tim): reads allowed */
     fr.ready = (d.feat & 0x300) == 0x100 || (d.feat & 0x300) == 0x200;
-    if (fr.ready && image_claim != PICK_UNKNOWN && !fr.fwid_queued) {
-        fr.fwid_queued = 1;
-        fr.queue |= FWID_FIELDS & ~(image_seen << FWR_ID_PSI);
+    /* The existing 10 s node sample is the retry clock. Each word has a
+       boot-wide budget, including commands interrupted by a disconnect. */
+    if (fr.ready && image_claim != PICK_UNKNOWN && !image_mismatch) {
+        for (unsigned i = 0; i < 2; i++) {
+            if (image_seen & (1u << i))
+                continue;
+            if (id_attempts[i] < ID_ATTEMPTS)
+                fr.queue |= 1u << (FWR_ID_PSI + i);
+            else if (!fr.out || fr.out_field != FWR_ID_PSI + i)
+                image_failed |= 1u << i;
+        }
+        if (fallback_ready())
+            pick_log();
     }
     if (!fr.serial0_set) {
         fr.serial0 = d.serial;
@@ -936,7 +965,8 @@ static void pick_load(void)
 
 static void pick_log(void)
 {
-    if (!pick_line[0] || pick_logged)
+    unsigned state = image_seen | (image_mismatch << 2) | ((fallback_ready() || image_legacy) << 3);
+    if (!pick_line[0] || (pick_logged && state == pick_reported))
         return;
     char fwid[18] = "-";
     if (image_seen) {
@@ -946,12 +976,26 @@ static void pick_log(void)
                 snprintf(word[i], sizeof word[i], "%08x", image_words[i]);
         snprintf(fwid, sizeof fwid, "%s/%s", word[0], word[1]);
     }
-    note("%s retired=%s fwid=%s", pick_line, pick_retired, fwid);
+    const char *ident = image_mismatch ? "refuted" : fwr_firmware_unverified() ? "pending" :
+                        fwr_firmware_claim() ? "claim" : "chip";
+    if (pick_logged)
+        note("radio_identity fwid=%s ident=%s", fwid, ident);
+    else
+        note("%s retired=%s fwid=%s ident=%s", pick_line, pick_retired, fwid, ident);
+    pick_reported = state;
     pick_logged = 1;
 }
 
 void fwr_reject_firmware(void)
 {
+    if (!image_mismatch) {
+        /* An earlier daemon in this boot could have acknowledged the claim.
+           A refuted boot must never clear the selector's confirmation debt. */
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/confirm", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
+        if (unlink(path) && errno != ENOENT)
+            note("radio_confirm failed errno=%d", errno);
+    }
     image_mismatch = 1;
 }
 
@@ -963,14 +1007,19 @@ int fwr_firmware_mismatch(void)
 int fwr_firmware_unverified(void)
 {
     pick_load();
-    return image_mismatch || (pick_diag && !image_legacy &&
+    return image_mismatch || (pick_diag && !image_legacy && !fallback_ready() &&
            fwr_image_check(image_claim, image_seen, image_words) != IMAGE_VERIFIED);
+}
+
+int fwr_firmware_claim(void)
+{
+    return !pick_diag || image_legacy || fallback_ready();
 }
 
 int fwr_confirm_due(void)
 {
     return !confirmed && !image_mismatch && fr.on && pick_witness &&
-           fwr_image_check(image_claim, image_seen, image_words) == IMAGE_VERIFIED;
+           (fallback_ready() || fwr_image_check(image_claim, image_seen, image_words) == IMAGE_VERIFIED);
 }
 
 void fwr_confirm(const char *station, const long long rxtx[2])
@@ -1008,5 +1057,5 @@ void fwr_confirm(const char *station, const long long rxtx[2])
         close(fd);
     }
     confirmed = 1;
-    note("radio_confirm witness=%x", fr.last.feat & 0x300);
+    note("radio_confirm witness=%x ident=%s", fr.last.feat & 0x300, fallback_ready() ? "claim" : "chip");
 }

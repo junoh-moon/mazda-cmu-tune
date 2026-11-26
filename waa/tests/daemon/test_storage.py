@@ -607,10 +607,11 @@ class Storage(unittest.TestCase):
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
-    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    RECEIPT = {"radio_verdict", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "radio_sta", "clock"]),
+               ("arm.c", "_receipt"): (1, ["radio_verdict"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
                ("video.c", ""): (1, ["video"]),
@@ -1402,7 +1403,7 @@ class Storage(unittest.TestCase):
         # stall gate= (fwread.c fwr_stall_gate): one character per 2 Hz gate sample, at most 33
         "gatebits": 33,
         # peer (fwread.c): bytes of the add-peer command; radio_confirm: the witness bits; fwread: its why
-        "u8": 3, "witness": 3, "breach": 7, "fwmode": 4,
+        "u8": 3, "identity": 7, "witness": 3, "breach": 7, "fwmode": 4,
         # tcp_end (resources.c tcp_end_row): 15 seconds, one character each, or a number of at most 3 digits
         # and its comma
         "s15": 15, "s59": 59,
@@ -1433,7 +1434,7 @@ class Storage(unittest.TestCase):
         "una": ("l10", "l10"), "ps": "psbits", "fw": ("fw", "fw", "fw"), "bt": ("n2", "n2"), "sta": ("ms", "ms"),
         "ina": ("l10", "l10"), "psi": "psbits", "aps": "n2", "fx": "fx", "gate": "gatebits",
         "hlid": "u8", "aid": "u8", "ac": ("u8", "u8", "u8", "u8"), "sp": "u8", "wmm": "u8", "errno": "u3",
-        "read_us": "l10", "radio_confirm": "witness",
+        "ident": "identity", "read_us": "l10", "radio_confirm": "witness",
         "secs": "n2", "backoff": "s15", "tmo": "s15", "retx": "s15", "data_ds": "s59", "ack_ds": "s59",
         "unacked": "s59",
     }
@@ -1661,7 +1662,9 @@ class Storage(unittest.TestCase):
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
-        widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef") + 1
+        widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
+        stat = "/".join(["9" * 10, *(["9" * 19] * 4)])
+        widest["radio_verdict"] = 21 + len(f"radio_verdict arm=n4 result=loss next=old old={stat} chal={stat} ident=claim")
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

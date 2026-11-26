@@ -28,6 +28,11 @@ enum { ARM_MAX = 8 };              /* rows at most (the masks of dropped challen
 #define ARM_MEDIAN_MIN 5u          /* OLD minutes before their median takes part in the guard */
 #define ARM_UNAVAILABLE 2u         /* boots an image was asked and not loaded before the image challengers go */
 struct arm_stat { unsigned boots; long long play, g200, g1000, smax; };
+struct arm_totals {
+    struct arm_stat s[2], claim[2]; /* all samples, and the selector-only subset */
+    long long chip_max[2];          /* maxima cannot be recovered by subtraction */
+    unsigned hist[ARM_HIST];
+};
 struct arm_trial {
     char boot[40];
     unsigned c;      /* the challenger's list position (arm_count: exhausted) */
@@ -39,12 +44,14 @@ struct arm_trial {
     unsigned rd;     /* 1: this boot's AP became ready (its boot counted) */
     unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
-    struct arm_stat s[2]; /* SIDE_OLD (pooled for good), SIDE_CHAL (the current challenger) */
+    struct arm_totals totals, before; /* the same-boot rollback boundary */
+    unsigned boot_claim; /* discount the whole boot if any score used a claim */
+    long long boot_peak[2];
+    unsigned verdict, next; /* 0 open, 1 pass, 2 loss; next named position */
     unsigned fw_bad;  /* this boot's read-back contradicted the selector */
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned np;     /* playback requests with no play since the last successful session */
-    unsigned hist[ARM_HIST];
     long long gp;
     unsigned long long gr;
 };
@@ -84,5 +91,6 @@ void arm_stall(long long ms);
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 void arm_transport(int wireless);
 int arm_restart_due(void);
+void arm_finish_sample(void);
 void arm_exit(void);
 #endif

@@ -59,11 +59,13 @@ int arm_minute_bad(const struct arm_trial *t, long long play_ms, unsigned n200);
 int arm_orderly(const char *reason);
 
 void arm_boot(const char *boot);
+void arm_boot_timeout(const char *boot);
 int arm_boot_available(const char *boot);
 int arm_boot_pending(void);
-enum arm_action { ARM_BOOT, ARM_START, ARM_READY };
+enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY };
 int arm_work_send(const char *boot, int fd, enum arm_action action);
 int arm_start_needs_save(void);
+int arm_cancel_start(void);
 int arm_ready_needs_save(void);
 int arm_work_take(int *fd);
 const char *arm_start(void);   /* the AP start's word for ap.sh (WAA_AP_ARM: "a", "b", "c", "bc") */

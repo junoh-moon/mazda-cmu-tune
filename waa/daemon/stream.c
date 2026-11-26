@@ -83,7 +83,7 @@ static char g_state_line[4096]; /* H2/H3: this session's state line, for the add
 static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
 static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
-static long long base_rx, base_rx_pid;
+static long long base_rx, base_rx_pid, base_rx_sess;
 static char base_rx_gen[40];
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
@@ -750,6 +750,7 @@ int stream_offer_start(void)
     counters(base, &s, &p, &g, &base_gap_at, &u, &w);
     base_rx = 0;
     base_rx_pid = base[0];
+    base_rx_sess = base[K_SESS];
     field(g_state_line, "own_rx", &base_rx);
     snprintf(base_rx_gen, sizeof base_rx_gen, "%s", g_words[W_GEN]);
     if (s > base_start) base_start = s;
@@ -1506,7 +1507,7 @@ static int requested_playback;
 
 static int playback_requested(const struct stream_in *in, long long pid)
 {
-    long long rx_base = pid == base_rx_pid && !strcmp(in->gen, base_rx_gen) ? base_rx : 0;
+    long long rx_base = pid == base_rx_pid && in->sess == base_rx_sess && !strcmp(in->gen, base_rx_gen) ? base_rx : 0;
     return in->wireless && !in->audio_ms &&
            (in->starts || in->pcm_starts || in->rx > rx_base || in->own_units || in->pcm_media_pushes);
 }

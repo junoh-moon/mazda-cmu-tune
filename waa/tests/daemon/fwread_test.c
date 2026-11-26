@@ -62,6 +62,7 @@ int read_text(const char *path, char *buf, size_t cap)
 }
 static long long now_ms;
 static volatile long long *worker_clock;
+static volatile long long *gate_reads;
 static pid_t fixture_pid;
 int64_t wpp_now_ms(void)
 {
@@ -169,7 +170,15 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     unsigned sel = g32(q + 44) - 0xf0;
     if (sel > 8)
         abort();
-    int no_id = sel >= 7 && !strcmp(mode, "no-fwid");
+    int no_id = (sel >= 7 && !strcmp(mode, "no-fwid")) ||
+                (sel == 8 && (!strcmp(mode, "only-psi") || !strcmp(mode, "late-psi"))) ||
+                (sel == 7 && !strcmp(mode, "only-tim"));
+    if (sel == FWR_GATE && !strcmp(mode, "overdue")) {
+        ++*gate_reads;
+        usleep(100000);
+        *worker_clock += 650;
+        read_cost_us += 650000;
+    }
     if (!strcmp(mode, "error") || no_id) {
         memset(out, 0, 36);
         p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)(no_id ? -EOPNOTSUPP : -ENODEV));
@@ -178,6 +187,8 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     }
     if (!strcmp(mode, "silent"))
         return 0;
+    if (sel == FWR_ID_PSI && !strcmp(mode, "late-psi"))
+        usleep(240000); /* beyond the coordinator's stepped 1 s deadline */
     read_cost_us += !strcmp(mode, "slow") ? 6000 : 100;
     if (!strcmp(mode, "hold-field")) {
         usleep(300000);
@@ -386,7 +397,7 @@ static void session(const char *m)
     fwr_session_start(dbg, "phy0");
 }
 
-static int fwid_case(const char *m, const char *expected)
+static int fwid_case(const char *m, const char *expected, int reconnect, int mismatch, int due)
 {
     pid_t child = fork();
     if (child < 0)
@@ -394,26 +405,100 @@ static int fwid_case(const char *m, const char *expected)
     if (!child) {
         fixture_pid = getpid();
         snprintf(root, sizeof root, "/tmp/fwread-fwid-%d", getpid());
-        char sys[300], pick[300], rm[300];
+        char sys[300], pick[300], radio[300], boot[300], confirm[300], rm[300];
         snprintf(sys, sizeof sys, "%s/sys", root);
         snprintf(pick, sizeof pick, "%s/cmutune-radio", root);
         setenv("WAA_IEEE80211_SYS", sys, 1);
         setenv("WAA_RADIO_PICK", pick, 1);
+        snprintf(radio, sizeof radio, "%s/radio", root);
+        snprintf(boot, sizeof boot, "%s/boot_id", root);
+        snprintf(confirm, sizeof confirm, "%s/radio/confirm", root);
+        setenv("WAA_RADIO_DIR", radio, 1);
+        setenv("WAA_BOOT_ID", boot, 1);
+        put_file("radio/state", "", 0);
+        put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
         put_file("sys/phy0/index", "0\n", 2);
-        const char *line = "radio_pick driver=diag reason=armed out=1 fw=tim\n";
+        const char *line = !strcmp(m, "only-psi") || !strcmp(m, "late-psi") || reconnect
+            ? "radio_pick driver=diag reason=armed out=1 fw=psi\n"
+            : !strcmp(m, "only-tim") ? "radio_pick driver=diag reason=armed out=1 fw=stock\n"
+            : "radio_pick driver=diag reason=armed out=1 fw=tim\n";
         put_file("cmutune-radio", line, strlen(line));
-        node(0x203, 5, 10);
+        node(strstr(line, "fw=tim") ? 0x203 : 0x103, 5, 10);
         now_ms = 100000;
         session(m);
-        run_for(1000);
+        if (reconnect) {
+            /* Disconnect before sending either ID command. The first session
+               can publish the report, but cannot consume the verification. */
+            fwr_session_end();
+            settle();
+            char dbg[300];
+            snprintf(dbg, sizeof dbg, "%s/debug", root);
+            fwr_session_start(dbg, "phy0");
+        }
+        run_for(!strcmp(m, "late-psi") ? 5000 : 1000);
         int confirm_due = fwr_confirm_due();
+        int contradicted = fwr_firmware_mismatch();
+        fwr_confirm("sta1", (long long[2]){100, 100});
+        fwr_confirm("sta1", (long long[2]){200, 200});
+        int confirmed = !access(confirm, F_OK);
         fwr_session_end();
         fwr_session_start(NULL, NULL);
         const char *row = row_with("radio_pick ");
-        int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 && confirm_due;
+        int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 &&
+                 confirm_due == due && confirmed == due && contradicted == mismatch;
+        if (!ok)
+            fprintf(stderr, "fwid %s reconnect=%d: %s due=%d contradicted=%d confirmed=%d\n",
+                    m, reconnect, row ? row : "(no row)", confirm_due, contradicted, confirmed);
         snprintf(rm, sizeof rm, "rm -rf '%s'", root);
         if (system(rm)) {}
         _exit(ok ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int overdue_gate_case(void)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-overdue-%d", getpid());
+        char sys[300], path[300], rm[300], got[32];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        snprintf(path, sizeof path, "%s/data", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", "/nonexistent", 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        put_file("data", "ready\n", 6);
+        node(0x103, 5, 10);
+        now_ms = 100000;
+        *gate_reads = 0;
+        session("overdue");
+        fwr_tick(now_ms, NULL);
+        /* Don't advance the parent clock while the slow gate is in flight.
+           The worker's clock advances by more than its 500 ms interval. */
+        for (int i = 0; i < 300 && !count_rows("fwread breach=slow"); i++) {
+            usleep(5000);
+            fwr_tick(now_ms, NULL);
+        }
+        int stopped = count_rows("fwread breach=slow read_us=");
+        int n = -1;
+        if (stopped)
+            for (int i = 0; i < 5 && n < 0; i++) {
+                fwr_begin_pass(1);
+                n = fwr_read_file(path, got, sizeof got);
+                fwr_tick(now_ms, NULL);
+                usleep(100000);
+            }
+        long long reads = *gate_reads;
+        fwr_session_end();
+        settle();
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        fprintf(stderr, "overdue sampler: mode-change=%d reads=%lld file=%d\n", stopped, reads, n);
+        _exit(stopped && n > 0 && reads <= 2 ? 0 : 1);
     }
     int status;
     return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -430,14 +515,26 @@ static void blocked(int sig)
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
-    worker_clock = mmap(NULL, sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    worker_clock = mmap(NULL, 2 * sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (worker_clock == MAP_FAILED)
         abort();
+    gate_reads = worker_clock + 1;
     signal(SIGALRM, blocked);
     if (argc > 1 && !strcmp(argv[1], "rows"))
         return rows_mode();
-    CHECK("fwid: both firmware words on the one radio_pick row", fwid_case("ok", " fwid=80caf080/800ea909"));
-    CHECK("fwid: older diagnostic modules still log the one radio_pick row", fwid_case("no-fwid", " fwid=-"));
+    CHECK("fwid: both firmware words on the one radio_pick row",
+          fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));
+    CHECK("fwid: an older diagnostic module leaves the image unresolved",
+          fwid_case("no-fwid", " fwid=-", 0, 0, 0));
+    CHECK("fwid: a stock psi word vetoes psi even when tim is unreadable",
+          fwid_case("only-psi", " fwid=80caf080/-", 0, 1, 0));
+    CHECK("fwid: a tim word vetoes stock even when psi is unreadable",
+          fwid_case("only-tim", " fwid=-/800ea909", 0, 1, 0));
+    CHECK("fwid: reconnect still reads the chip after the report was written",
+          fwid_case("ok", " fwid=", 1, 1, 0));
+    CHECK("fwid: a late contradictory reply still vetoes the selector",
+          fwid_case("late-psi", " fwid=", 0, 1, 0));
+    CHECK("worker checks queued commands before another overdue gate sample", overdue_gate_case());
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */

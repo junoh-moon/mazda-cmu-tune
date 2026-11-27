@@ -468,6 +468,8 @@ mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/i
 touch_run 0 2 1 1
 checkv 'TOOLS REINSTALL resumes the Wi-Fi trial and says so at restart' \
     '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes resume next start"' 'tails "$DLOG" "$LOG_U"'
+check 'REINSTALL confirmation gives the possible two-start wireless AA interruption' \
+    'grep -A4 "^--confirm|Reinstall CMU TUNE and AA DR?" "$DLOG" | tr "\n" " " | grep -q "Wireless AA may be unavailable.*for up to two starts"'
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 
@@ -514,15 +516,41 @@ reset
 # 8. AA TOUCH missing while CMU TUNE is on: CMU TUNE off first, AA TOUCH, CMU TUNE on again
 ct_stock_on() {   # CMU TUNE applied to stock sm files (no AA touch lines)
     printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1
+    cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"
     cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; rm -rf "$F/data_persist/cmu-tune/aatouch-backup"
     cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"
     printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; repin
 }
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
 check 'setup: CMU TUNE on over stock files' 'prof_on && ! sm_is "$CAR_SUM" && [ ! -d "$OA" ]'
+rd=$F/data_persist/cmu-tune/radio
+sed -e '/^sum=/d' -e 's/^out=.*/out=2/' -e 's/^retired=.*/retired=two-unconfirmed/' "$rd/state" > "$F/retired"
+printf 'sum=%s\n' "$(md5sum < "$F/retired" | cut -c1-32)" >> "$F/retired"
+cp "$F/retired" "$rd/state"
 touch_run 1
+check 'AA TOUCH added by INSTALL preserves retirement and shows the paused notice' \
+    'cmp -s "$F/retired" "$rd/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 check 'aa touch with CMU TUNE on: ends as CMU TUNE over the car export, AA DR follows, restarted' 'ct_on && [ -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && restarted'
 reset
+
+# Force the later AA DR update to fail after AA TOUCH and CMU TUNE succeeded.
+# The rollback must take sm.conf back to its stock form for AA TOUCH removal.
+ct_stock_on
+cp "$rd/state" "$F/before-touch"
+cp "$F/retired" "$rd/initializing"
+echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+touch_run 1 0
+check 'AA TOUCH rollback preserves the pending insertion and its previous admission' \
+    'cmp -s "$rd/initializing" "$F/retired" && cmp -s "$rd/state" "$F/before-touch" && grep -q "Stopped: AA DR" "$DLOG" && ! restarted && [ ! -d "$OA" ] && sm_is "$CT_STOCK" && prof_on'
+echo "$(car_v)" > "$U/bundle-version"; reset
+
+# A foreign radio script is preserved by both halves of the AA TOUCH install.
+# The radio item cannot be reapplied, so the retirement is still in saved history.
+ct_stock_on; cp "$F/retired" "$rd/state"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
+touch_run 1
+check 'AA TOUCH with a foreign radio script still shows the saved retirement' \
+    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
+cp -p "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/check-config.sh"; reset
 
 # 9. AA TOUCH fails (package incomplete): CMU TUNE put back on, failure screen, no restart
 ct_stock_on; mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"

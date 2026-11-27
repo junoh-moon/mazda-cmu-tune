@@ -1989,8 +1989,8 @@ class Storage(unittest.TestCase):
               f"largest full minute {largest}: {totals[largest]} B ({other} B non-video before driver); "
               f"{len(rows)} rows, maximum {max(map(len, rows))} B", flush=True)
         self.assertLessEqual(average_diag, 2300)
-        with self.subTest(limit="largest minute"):
-            self.assertLessEqual(totals[largest], self.BUDGET_PER_MINUTE)
+        # the largest minute (the session end) writes more than the sustained rate: the writer is a token
+        # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield

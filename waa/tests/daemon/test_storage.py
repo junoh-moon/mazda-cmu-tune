@@ -1309,8 +1309,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(wlfw.split("fx=")[1].split("/")[1], "0")
 
     def test_a_counter_reset_invalidates_the_baseline(self):
-        """A read in the long stall sees rx_fcs_err below the minute baseline; by the minute end it grew
-        past the old value. The reset must print -, and the minute's own baseline must be rebased."""
+        """The counter dips within the minute but stays above the opening boundary."""
         marks, who, rows = self.tcp_stall_session("disconnected", {"FIXTURE_FCS_RESET": "1"})
         wlfw = next(r for r in rows if r.startswith("wlfw "))
         self.assertRegex(wlfw, r"^wlfw fx=\d+/-/\d+/\d+/\d+ rd=\d+/\d+$")
@@ -1350,13 +1349,40 @@ class Storage(unittest.TestCase):
         self.assertTrue(7 <= len(lost) <= 10 and set(lost) == {"0"}, stalls[1])
         self.assertTrue(30 <= len(capped) <= 33 and set(capped) == {"0"}, stalls[2])
 
-    def test_stall_fx_requires_a_fresh_start_and_distinct_snapshots(self):
-        """The cap, the detection read, the distinct end snapshot and a reset baseline are all guards in
-        resources.c: a stall may not subtract two copies of the same old counter reading."""
-        source = (Path(__file__).resolve().parents[2] / "daemon/resources.c").read_text()
-        for guard in ("fws.stall_reads < FWS_STALL_READS", "s->fx_at", "fws.at != s->fx_at",
-                      "fws.stall_base", "fws.base[i] = -1"):
-            self.assertIn(guard, source, guard)
+    def test_boundary_reuses_the_fresh_stall_read(self):
+        self.env["FIXTURE_BOUNDARY_STALL"] = "1"
+        _, rows = self.car_session(3)
+        fx = [r.split(b" fx=")[1].split()[0] for r in rows if b" wlfw " in r]
+        # Stall end at 59 s, then every 60 s. The partial end at 222 s covers 43 s.
+        self.assertEqual([v.split(b"/")[1] for v in fx], [b"11800", b"12000", b"12000", b"8600"])
+
+    def test_missing_boundary_costs_two_minute_deltas(self):
+        self.env["FIXTURE_MISSING_BOUNDARY"] = "1"
+        _, rows = self.car_session(4)
+        fx = [r.split(b" fx=")[1].split()[0] for r in rows if b" wlfw " in r]
+        minute = b"2220/12000/60/3000/660"
+        self.assertEqual(fx[:4], [minute, b"-/-/-/-/-", b"-/-/-/-/-", minute])
+
+    def test_stall_counter_dips_after_a_boundary_read(self):
+        self.env.update(FIXTURE_BOUNDARY_STALL="1", FIXTURE_STALL_DIP="1")
+        _, rows = self.car_session(2)
+        stall, = [r for r in rows if b" stall " in r]
+        self.assertEqual(stall.split(b" fx=")[1].split(b"/")[1], b"-", stall)
+
+    def test_stall_start_skipped_at_cap(self):
+        self.env["FIXTURE_CAP_CROSSING"] = "1"
+        _, rows = self.car_session(2)
+        start = int(rows[0].split()[0])
+        stall, = [r for r in per_minute_rows(rows, start, 2) if b" stall " in r]
+        self.assertIn(b" fx=- gate=", stall)
+
+    def test_writer_saturates_all_five_deltas(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_SATURATE": "1"})
+        saturated = "/".join(["999999+"] * 5)
+        for kind in ("stall", "wlfw"):
+            with self.subTest(kind=kind):
+                fx = [r.split(" fx=")[1].split()[0] for r in rows if r.startswith(kind + " ")]
+                self.assertIn(saturated, fx)
 
     def test_chip_statistics_missing(self):
         """A driver without fw-statistics: n/a, the stall rows as before."""
@@ -1652,8 +1678,6 @@ class Storage(unittest.TestCase):
         sizes). The single-format rows come from their note() format strings; video and link are built
         piece by piece and are computed from the same widths below."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
-        self.assertIn("999999+", (daemon / "resources.c").read_text(),
-                      "fx deltas must saturate at seven characters, not hold a full 32-bit value")
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
                            ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream-cush"),
@@ -1696,6 +1720,8 @@ class Storage(unittest.TestCase):
             f" stall=99/999999/99999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} bca=1.99,2.99,4.99,6.99,16.99"
             f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+        # Five saturated deltas, ten stall reads plus the boundary read, and a uint32 millisecond cost.
+        widest["wlfw"] = 12 + len("wlfw fx=" + "/".join(["999999+"] * 5) + " rd=11/4294967295") + 1
         # fwgate, txq, radio_pick (fwread.c, built piece by piece): counts of a minute 3 digits (2 Hz), ms and
         # firmware microsecond ages 10, the streak byte 3, read cost 10; completions a minute 7, 10 buckets;
         # radio_pick: CMU TUNE's line (car/radio-pick: driver, reason, out) and the record's retirement
@@ -2024,36 +2050,37 @@ class Storage(unittest.TestCase):
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
         self.assertLessEqual(average, self.BUDGET_PER_MINUTE * 70 // 100)
-        # with the diagnostic wl12xx.ko (CMU TUNE item radio): the rows fwread.c writes in a car-like 10-minute
+        # with the diagnostic wl12xx.ko (CMU TUNE item radio): the rows fwread.c writes in a car-like 30-minute
         # session (waa/tests/daemon/fwread_test.c "rows": the real worker and formatting against its fake
         # nl80211 peer), each with this writer's timestamp, a space and the newline, added per minute
-        diag = subprocess.run([str(FIXTURE.with_name("test_fwread")), "rows"], capture_output=True, text=True,
-                              timeout=20)
-        self.assertEqual(diag.returncode, 0, diag.stderr)
-        diag_rows = [r for r in diag.stdout.splitlines() if r]
-        self.assertEqual(sum(r.startswith("fwgate ") for r in diag_rows), 10, diag.stdout)
-        self.assertEqual(sum(r.startswith("txq ") for r in diag_rows), 2, diag.stdout)
-        diagnostic = collections.Counter()
-        minute = 1
-        for r in diag_rows:
-            # fwr_minute_rows emits the optional txq before this minute's fwgate.
-            diagnostic[minute] += len(r) + len(rows[-1].split()[0]) + 2
-            minute += r.startswith("fwgate ")
-        totals = {m: sum(sizes.values()) + (diagnostic[(m - 1) % 10 + 1] if 1 <= m <= 30 else 0)
-                  for m, sizes in per_minute.items()}
-        with_driver = [size + diagnostic[(m - 1) % 10 + 1] for m, size in ordinary.items()]
-        average_diag = sum(with_driver) / len(with_driver)
-        largest = max(totals, key=totals.get)
-        other = sum(size for kind, size in per_minute[largest].items() if not kind.startswith("video"))
-        print(f"ordinary with driver {average_diag:.1f} B, largest ordinary {max(with_driver)} B; "
-              f"largest full minute {largest}: {totals[largest]} B ({other} B non-video before driver); "
-              f"{len(rows)} rows, maximum {max(map(len, rows))} B", flush=True)
-        gates = [r for r in diag_rows if r.startswith("fwgate ")]
-        self.assertTrue(all("mode=1min" in r for r in gates), gates)  # the driver in sustained SLOW
-        self.assertTrue(any("breach=" in r for r in diag_rows), diag.stdout)  # one transition notice
-        wlfw = [r.split(b" ", 1)[1].decode() for r in rows if b" wlfw " in r]
-        self.assertTrue(any(re.match(r"wlfw fx=\d{4,}/\d{5,}/", r) for r in wlfw), wlfw)
-        self.assertLessEqual(average_diag, self.BUDGET_PER_MINUTE * 70 // 100)
+        for m in ordinary:
+            fw, = [r for r in per_minute_rows(rows, start, m) if b" wlfw " in r]
+            self.assertIn(b" fx=2220/12000/60/3000/660 ", fw)
+        for command, mode, cost in (("rows-slow", "1min", 9000), ("rows", "2hz", 6364)):
+            with self.subTest(mode=mode):
+                diag = subprocess.check_output([str(FIXTURE.with_name("test_fwread")), command],
+                                               text=True, timeout=30).splitlines()
+                gates = [r for r in diag if r.startswith("fwgate ")]
+                self.assertEqual(len(gates), 30)
+                self.assertEqual(sum(r.startswith("txq ") for r in diag), 6)
+                self.assertTrue(all(f"mode={mode}" in r and f"cost_us={cost}/{cost}" in r for r in gates), gates)
+                for m in ordinary:
+                    n = int(gates[m - 1].split(" n=")[1].split("/")[0])
+                    if mode == "1min":
+                        self.assertEqual(n, 1, gates[m - 1])
+                    else:
+                        self.assertEqual(n, 120, gates[m - 1])
+                # The optional txq precedes its fwgate in the same minute. Price the same 27
+                # windows for all row kinds, including the timestamp, space and newline.
+                diagnostic = collections.Counter()
+                minute = 1
+                for r in diag:
+                    diagnostic[minute] += len(r.encode()) + len(rows[-1].split()[0]) + 2
+                    minute += r.startswith("fwgate ")
+                total = sum(size + diagnostic[m] for m, size in ordinary.items())
+                print(f"ordinary with driver {mode}: {total}/{len(ordinary)} = {total / len(ordinary):.1f} B",
+                      flush=True)
+                self.assertLessEqual(total, len(ordinary) * (self.BUDGET_PER_MINUTE * 70 // 100))
         # the largest minute (the session end) writes more than the sustained rate: the writer is a token
         # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)

@@ -500,17 +500,19 @@ static const char *const fws_file[FWS_N] = {"fw-statistics/isr_pci_pm", "fw-stat
                                             "fw-statistics/event_tx_stuck", "retry_count", "excessive_retries"};
 static struct {
     long long v[FWS_N], base[FWS_N]; /* the latest fresh read (-1 unread); at the last minute row */
-    long long *stall_base;           /* the running stall's baseline, when one is active */
+    long long last[FWS_N];           /* last readable value per field, across missing intermediate reads */
+    long long stall_base[FWS_N];     /* start of the current stall, used only with a valid start timestamp */
     int64_t at;                      /* the latest fresh read (0 none) */
     unsigned reads, max_ms, stall_reads;
 } fws;
 /* Every fx delta saturates at seven characters, so five fields fit the row budget whatever the counter
    holds. 999999+ means "at least a million", not a measurement of the excess. */
-static int fx_append(char *o, size_t cap, long long d, unsigned i)
+static int fx_append(char *o, size_t cap, long long start, long long end, unsigned i)
 {
     const char *sep = i ? "/" : "";
-    if (d < 0)
+    if (start < 0 || end < start)
         return snprintf(o, cap, "%s-", sep);
+    long long d = end - start;
     if (d >= 1000000)
         return snprintf(o, cap, "%s999999+", sep);
     return snprintf(o, cap, "%s%lld", sep, d);
@@ -792,11 +794,13 @@ static int64_t real_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-/* the statistics now, when FWS_FRESH_MS have passed since the last fresh read (stall: within its cap); 1 read */
+/* Use a fresh snapshot at this boundary or take one. A capped stall cannot claim a cached endpoint. */
 static int fws_read(int64_t now, int stall)
 {
-    if (!*wl.debugfs || (fws.at && now - fws.at < FWS_FRESH_MS) || (stall && fws.stall_reads >= FWS_STALL_READS))
+    if (!*wl.debugfs || (stall && fws.stall_reads >= FWS_STALL_READS))
         return 0;
+    if (fws.at && now - fws.at <= FWS_FRESH_MS)
+        return 1;
     char path[PATH_MAX], text[32];
     int64_t t0 = real_ms();
     int any = 0;
@@ -805,16 +809,13 @@ static int fws_read(int64_t now, int stall)
         if (snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/%s", wl.debugfs, wl.phy, fws_file[i]) <
                 (int)sizeof path && fwr_read_file(path, text, sizeof text) > 0)
             fws.v[i] = strtoll(text, NULL, 10), any = 1;
-    }
-    /* A counter seen below a baseline invalidates THAT baseline at the moment it is seen: a later
-       climb past the old value must not print a false positive delta on either row type. */
-    for (unsigned i = 0; i < FWS_N; i++) {
         if (fws.v[i] < 0)
             continue;
-        if (fws.base[i] >= 0 && fws.v[i] < fws.base[i])
+        if (fws.v[i] < fws.last[i]) {
             fws.base[i] = -1;
-        if (fws.stall_base && fws.stall_base[i] >= 0 && fws.v[i] < fws.stall_base[i])
             fws.stall_base[i] = -1;
+        }
+        fws.last[i] = fws.v[i];
     }
     if (!any)
         return 0; /* no such files: n/a, never retried faster than the minute */
@@ -1088,7 +1089,6 @@ struct stall {
     char ps[STALL_FW_READS + 1];
     char psi[STALL_FW_READS + 1]; /* beside each read: wl12xx interrupted since the sample before (1/0/-) */
     unsigned aps;                 /* reads with the host's ap_ps_map set */
-    long long fx0[FWS_N];         /* the chip's statistics at the start (-1 unread) */
     int64_t fx_at;                /* the start read's snapshot (0 none): the end must be a different one */
     char fx[48];                  /* end minus start, "-" when an endpoint is missing */
     /* the gate word's samples from 1 s before the stall to its end (diagnostic driver; fwread.c), taken when it
@@ -1159,15 +1159,9 @@ static void stall_begin(int64_t now, const struct tcp_now *t)
     stall_track(t);
     /* The start read is taken at detection; at= can be backdated to the silence. A read the ten-read cap
        skipped, or an unreadable one, is no start at all: the row prints - instead of an old snapshot. */
-    st.s.fx_at = 0;
-    for (unsigned i = 0; i < FWS_N; i++)
-        st.s.fx0[i] = -1;
-    fws.stall_base = st.s.fx0;
-    int room = fws.stall_reads < FWS_STALL_READS; /* the tenth read is still a start sample */
-    int got = fws_read(now, 1);
-    if (room && (got || (fws.at && now - fws.at <= FWS_FRESH_MS))) {
+    if (fws_read(now, 1)) {
         st.s.fx_at = fws.at;
-        memcpy(st.s.fx0, fws.v, sizeof fws.v);
+        memcpy(fws.stall_base, fws.v, sizeof fws.v);
     }
 }
 
@@ -1175,7 +1169,6 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
 {
     struct stall *s = &st.s;
     st.on = st.fw_due = 0;
-    fws.stall_base = NULL; /* the active stall's baseline is gone with it */
     long long end = t && !strcmp(why, "data") ? now - t->last_data_recv : now;
     s->ms = end > s->at ? end - s->at : 0;
     s->end = why;
@@ -1192,10 +1185,7 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     if (s->ms >= STALL_QUIET_MS && s->fx_at && fws_read(now, 1) && fws.at != s->fx_at) {
         char *o = s->fx;
         for (unsigned i = 0; i < FWS_N; i++) {
-            /* every field is a cumulative counter on this image: the change from this stall's detection
-               read to its end read, never a snapshot subtracted from itself */
-            long long d = fws.v[i] >= 0 && s->fx0[i] >= 0 && fws.v[i] >= s->fx0[i] ? fws.v[i] - s->fx0[i] : -1;
-            o += fx_append(o, sizeof s->fx - (size_t)(o - s->fx), d, i);
+            o += fx_append(o, sizeof s->fx - (size_t)(o - s->fx), fws.stall_base[i], fws.v[i], i);
         }
     }
     st.count++;
@@ -1550,19 +1540,15 @@ static int by_value(const void *a, const void *b)
    rd=<fw-statistics reads in the minute>/<the longest, ms>. */
 static void fws_minute(void)
 {
-    int got = fws_read(wpp_now_ms(), 0);
+    int got = fws_read(wpp_now_ms(), 0) && fws.reads; /* a distinct snapshot since the previous row */
     char fx[48];
     int at = 0;
     for (unsigned i = 0; i < FWS_N; i++) {
-        /* No fresh read (an end within the driver's 1 s copy) means no interval was measured: print -,
-           never the same snapshot subtracted from itself as five zeroes. */
-        long long d = got && fws.v[i] >= 0 && fws.base[i] >= 0 && fws.v[i] >= fws.base[i]
-                      ? fws.v[i] - fws.base[i] : -1;
-        at += fx_append(fx + at, sizeof fx - (size_t)at, d, i);
+        long long end = got ? fws.v[i] : -1;
+        at += fx_append(fx + at, sizeof fx - (size_t)at, fws.base[i], end, i);
+        fws.base[i] = end;
     }
     note("wlfw fx=%s rd=%u/%u", fx, fws.reads, fws.max_ms);
-    if (got)
-        memcpy(fws.base, fws.v, sizeof fws.v);
     fws.reads = fws.max_ms = fws.stall_reads = 0;
 }
 
@@ -1662,7 +1648,6 @@ static void link_start(void)
     wl.ps_last = -1;
     wl.irq_last = -1;
     memset(&fws, 0, sizeof fws);
-    fws.stall_base = NULL;
     for (unsigned i = 0; i < FWS_N; i++)
         fws.v[i] = fws.base[i] = -1;
     wl.on = 1;

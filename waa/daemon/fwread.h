@@ -39,7 +39,7 @@ int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
    FWR_RECOVER_MINUTES FULL streaming minutes that each had a successful timed gate read below the soft
    limits. An empty or partial minute and a session-end row neither advance nor reset that count; a breach
    resets it. A hard breach (a read of FWR_HARD_US or more, which holds the driver mutex the receive thread
-   needs, or no answer in FWR_TIMEOUT_MS, including the autonomous 2 Hz read) stops reading for the boot.
+   needs, a worker receive timeout, or an explicit request unanswered for FWR_TIMEOUT_MS) stops sampling for the boot.
    The car's own reads were 5.960 ms and 6.364 ms under two saturated cores: the 12 ms read / 8 ms p99
    limits leave about twice that cost while keeping a read clearly cheaper than the receive stall it causes. */
 enum { FWR_FAST, FWR_SLOW, FWR_OFF };
@@ -49,20 +49,19 @@ enum { FWR_P99_US = 8000, FWR_MAX_US = 12000, FWR_HARD_US = 100000, FWR_TIMEOUT_
    at a later pass */
 enum { FWR_WAIT_MS = 50 };
 struct fwr_cost {
-    int mode, breaches;
+    int mode;
     char why[24];        /* the latest breach: slow, p99, timeout */
     unsigned n;          /* the minute's reads with an answer */
     unsigned us[FWR_KEEP];
     unsigned max_us;
     unsigned quiet;      /* full SLOW minutes with a successful quiet gate read */
-    unsigned gate_ok;    /* this minute's successful timed gate reads */
     int minute_breach;   /* a breach in this minute already (its p99 then does not count again) */
 };
-/* one read's answer (us: its time) or a timeout (us < 0); 1 when this read breached */
-int fwr_cost_read(struct fwr_cost *c, long us);
+/* us: measured reply cost, or -1 for the explicit watchdog with no reply. Either timeout latches OFF. */
+int fwr_cost_read(struct fwr_cost *c, int64_t us, int timeout);
 /* the minute's end: p99 and max into p99 and max (us; 0 none), the p99 breach applied; 1 on a breach.
-   full: a streaming minute (0 for a session-end row, which advances no recovery count) */
-int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max, int full);
+   full_with_gate: a full streaming minute containing a successful gate read */
+int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max, int full_with_gate);
 
 /* The gate word's minute (bits 11-12: the coexistence gate). */
 struct fwr_gate {

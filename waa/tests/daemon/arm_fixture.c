@@ -1586,6 +1586,43 @@ static void guard_reread(const char *boundary)
     printf("ok poll + timer counted record 1 once, cut=%s\n", boundary ? boundary : "-");
 }
 
+static void guard_pending_identity(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    comparison_leg(12, 24, 1);
+    comparison_leg(12, 144, 1);
+    g_readback_pending = 1;
+    start_play();
+    setenv("WAA_AAC_DIR", getenv("WAA_STATE"), 1);
+    gap_hook = arm_gaps;
+    gap_preview_hook = arm_gap_preview;
+
+    /* The first 15 s of play finish at the producer's minute boundary. */
+    struct gap_pub pub = {.cut_at = 45000};
+    struct gap_play play = {1, 0, 3000, 15000};
+    struct gap_ev gaps[] = {{50000, 51000, 0, 0}, {54000, 55100, 0, 0}};
+    char text[GAP_LINE + 128] = "gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n";
+    size_t header = strlen(text);
+    CHECK(gap_fold(&pub, gaps, 2, 0, &play, 63000, 0) && pub.rseq == 1 &&
+          gap_text(&pub, text + header, sizeof text - header) > 0, "missing first guard record");
+    put("gaps", text);
+    arm_poll_sample(stream_radio_published);
+    arm_poll_sample(stream_radio_published);
+    g_readback_pending = 0;
+    stream_gap_rows(); /* daemon minute timer, after chip verification */
+    arm_quiet_checkpoint();
+    stream_gap_rows(); /* session end rereads the same file */
+    arm_session_end("session-stopped", 0, 1);
+
+    struct arm_trial t;
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "missing N1 decision");
+    CHECK(t.gp == 4242 && t.gr == 1 && t.guard_play == 15000 && t.guard_long == 2,
+          "first record: guard=%lld/%lld, expected 15000/2", t.guard_play, t.guard_long);
+    puts("ok minute timer counted 15000 ms and two startup gaps once after chip verification");
+    cases++;
+}
+
 static void guard_trip(int degraded, const char *boundary)
 {
     wipe();
@@ -2803,6 +2840,7 @@ int main(int argc, char **argv)
     saved_window(EMPIRICAL_SAVE, 80, "result=pass");
     saved_window(PREVIEW_SAVE, 80, "why=tail");
     saved_window(PREVIEW_RESUME, 20, "why=tail");
+    guard_pending_identity();
     guard_poll_schedule(1);
     guard_poll_schedule(0);
     guard_reread(NULL);

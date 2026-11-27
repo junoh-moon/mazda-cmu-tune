@@ -1627,7 +1627,7 @@ static int arm_comparing(void)
 
 static int arm_polling_enabled(void)
 {
-    return g_ok && (g.dec < 0 || g_running == SIDE_CHAL);
+    return g_ok && (g.dec < 0 || (g_running == SIDE_CHAL && score_identified()));
 }
 
 /* Observe new tmpfs records on the link tick. Its gap callback can retire

@@ -96,12 +96,9 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
             struct gap_ev x = p->ev[j];
             p->ev[j] = p->ev[j - 1], p->ev[j - 1] = x;
         }
-    unsigned cnt[3] = {0, 0, 0};
-    for (unsigned i = 0; i < p->n; i++) {
-        long long len = p->ev[i].until - p->ev[i].from;
-        if (p->ev[i].lb) continue; /* a silence a Stop or the deinit ended: in the list (flagged), not counted */
-        cnt[0]++, cnt[1] += len >= 200, cnt[2] += len >= 1000;
-    }
+    unsigned n100 = 0;
+    for (unsigned i = 0; i < p->n; i++)
+        n100 += !p->ev[i].lb;
     long long ms = -1;
     if (play->cur_b == p->bucket) ms = (long long)play->cur_ms;
     else if (play->prev_b == p->bucket) ms = (long long)play->prev_ms;
@@ -119,8 +116,8 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         p->keep_n--;
     }
     snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s", ++p->rseq, p->from, to,
-             ms_rec, cnt[0], cnt[1], cnt[2], thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-");
-    p->open = 0, p->n = 0, p->ov = 0;
+             ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-");
+    p->open = 0, p->n = p->n200 = p->n1000 = 0, p->ov = 0;
 }
 
 static void begin(struct gap_pub *p, long long b)
@@ -133,6 +130,7 @@ int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned lon
              const struct gap_play *play, long long now, long long cut)
 {
     unsigned long long done = p->rseq;
+    unsigned previous = p->n200;
     /* the minute before the newest closed playing time too (the publisher wakes after a minute's end) */
     if (!p->open && play->prev_b < play->cur_b && play->prev_b >= p->rep_b &&
         play->prev_ms > (p->rep_b == play->prev_b ? p->rep_ms : 0))
@@ -141,8 +139,12 @@ int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned lon
         long long b = e[i].until / 60000;
         if (p->open && b > p->bucket) finish(p, (p->bucket + 1) * 60000, play);
         if (!p->open) begin(p, b);
-        if (p->n < GAP_REC_MAX) p->ev[p->n++] = e[i];
-        else p->ov++;
+        if (p->n < GAP_REC_MAX) {
+            p->ev[p->n++] = e[i];
+            long long ms = e[i].until - e[i].from;
+            p->n200 += !e[i].lb && ms >= 200;
+            p->n1000 += !e[i].lb && ms >= 1000;
+        } else p->ov++;
     }
     if (lost) {
         if (!p->open) begin(p, now / 60000);
@@ -155,7 +157,7 @@ int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned lon
     if (p->open && (cut || now >= (p->bucket + 1) * 60000 + GAP_GRACE_MS))
         finish(p, cut && cut < (p->bucket + 1) * 60000 ? cut : (p->bucket + 1) * 60000, play);
     if (cut) p->cut_at = cut;
-    return p->rseq != done;
+    return p->rseq != done || p->n200 != previous;
 }
 
 int gap_text(const struct gap_pub *p, char *buf, size_t cap)

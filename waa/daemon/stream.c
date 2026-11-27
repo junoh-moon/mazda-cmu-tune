@@ -2043,6 +2043,7 @@ void stream_selftest_start(void)
  * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
 static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
+void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 static void read_gap_rows(int changed_only)
 {
@@ -2064,6 +2065,9 @@ static void read_gap_rows(int changed_only)
     unsigned long long published = 0;
     unsigned closed = 0;
     sscanf(l, "gaps=1 pid=%*d rseq=%llu closed=%u", &published, &closed);
+    unsigned partial2, partial1;
+    char *live = strstr(l, " live=");
+    int preview = live && sscanf(live, " live=%u/%u", &partial2, &partial1) == 2;
     if (changed_only) seen = file;
     if (pid != g_gap.pid)
         g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
@@ -2088,7 +2092,10 @@ static void read_gap_rows(int changed_only)
         if (gap_hook)
             gap_hook(pid, r, ms, n2, n3);
     }
-    if (g_gap.rseq == published) g_gap.closed = closed;
+    if (g_gap.rseq == published) {
+        g_gap.closed = closed;
+        if (preview && gap_preview_hook) gap_preview_hook(pid, published, partial2, partial1);
+    }
 }
 
 void stream_gap_rows(void)
@@ -2097,7 +2104,7 @@ void stream_gap_rows(void)
 }
 
 /* The preload publishes by atomic rename in tmpfs. Observe it on the
- * existing link tick. Only a newly completed minute earns a periodic write. */
+ * existing link tick. Open counts go to the preview hook; report minute completion separately. */
 int stream_radio_published(void)
 {
     static long long consumed;

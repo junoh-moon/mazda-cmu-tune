@@ -122,6 +122,13 @@ static void push(long long *last, long long t, unsigned gen)
 static void scenarios(const char *dir)
 {
     long long last;
+    /* The same publisher pass aacfix runs each second, before any completed minute. */
+    reset();
+    last = 0;
+    gap_push(&R, &last, 6000000, 1);
+    gap_push(&R, &last, 6001100, 1);
+    CHECK(pass(6002000, 0) && !P.rseq, "1.1 s gap did not publish before the minute");
+    CHECK(!pass(6003000, 0), "unchanged partial requested another publication");
     /* sparse: three gaps in a minute, one a Play later */
     reset(), NALL = 0, last = 0;
     unsigned gen = 1;

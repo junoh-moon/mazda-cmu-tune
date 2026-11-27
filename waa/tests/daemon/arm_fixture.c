@@ -387,8 +387,10 @@ static void adverse_trip(int late_stall, int complete)
     selector();
     arm_boot(boot_id(++g_boots));
     char *row = strstr(slurp("radio-arm"), "radio_verdict ");
-    CHECK(row && !strstr(row, "result=pass"), "unsafe cut decision: %s", row ? row : "-");
-    if (complete) CHECK(strstr(row, "result=loss next=n2") && strstr(row, "final=1"), "%s", row);
+    const char *expected = late_stall ? "result=inconclusive next=-" :
+                           complete ? "result=loss next=n2" : "result=pass next=n1";
+    CHECK(row && strstr(row, expected), "observed stall or three-gap burst: %s", row ? row : "-");
+    if (!late_stall) CHECK(strstr(row, "final=1"), "%s", row);
     printf("ok adverse trip stall=%d complete=%d %s", late_stall, complete, row);
     cases++;
 }
@@ -1406,6 +1408,192 @@ static void winner_no_checkpoints(void)
     puts("ok decided winners skip totals checkpoints and keep their guard");
 }
 
+/* Gap counts and playing durations from the EQA7 reviewer replay. No identifiers.
+ * The challenger divides the short-gap count by four and has no long gaps. */
+static const unsigned route[][3] = {
+    {1, 0, 46561}, {2, 0, 59393}, {6, 0, 60680}, {3, 0, 59451}, {9, 0, 59788},
+    {12, 0, 60018}, {14, 0, 59971}, {1, 0, 60312}, {4, 0, 59778}, {1, 0, 60704},
+    {3, 0, 59507}, {20, 1, 60450}, {4, 0, 59542}, {5, 0, 60262}, {8, 1, 60187},
+    {6, 0, 59625}, {9, 0, 60037}, {48, 2, 59657}, {20, 0, 60084}, {0, 0, 59835},
+    {9, 0, 60678}, {7, 0, 59710}, {3, 0, 59721}, {31, 0, 60544}, {39, 0, 59959},
+    {15, 2, 59762}, {6, 0, 60492}, {2, 0, 59763}, {12, 0, 60094}, {14, 0, 59786},
+    {0, 0, 59483}, {16, 0, 59976}, {16, 0, 60102}, {35, 0, 59784}, {28, 0, 60488},
+    {13, 0, 60181}, {24, 0, 59624}, {7, 0, 5687}, {44, 2, 30194}, {18, 0, 16087},
+    {15, 0, 59781}, {27, 0, 60211}, {30, 0, 60382}, {11, 0, 59326}, {29, 0, 60550},
+    {27, 0, 59739}, {5, 1, 60606}, {8, 0, 59208}, {15, 0, 59979}, {3, 0, 60726},
+    {6, 0, 60216}, {13, 0, 59344}, {10, 0, 59936}, {9, 0, 60640}, {4, 0, 59432},
+    {3, 0, 60670}, {11, 1, 59171}, {9, 0, 60311}, {3, 0, 60527}, {3, 0, 59796},
+    {2, 0, 59434}, {0, 0, 17500},
+};
+
+static void start_play(void)
+{
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    arm_ready();
+    arm_transport(1);
+}
+
+static void owner_trip(unsigned minutes, int capture, int mirror)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    for (unsigned leg = 0; leg < 2; leg++) {
+        start_play();
+        int noisy = leg != (unsigned)mirror;
+        printf("OWNER %u %d %d %u", minutes, capture, mirror, leg);
+        for (unsigned i = 0; i < minutes; i++) {
+            unsigned ms = capture ? route[i][2] : 60000;
+            unsigned n = capture ? route[i][0] : 12;
+            unsigned h = capture ? route[i][1] : i % 6 == 0;
+            if (!noisy) {
+                n = capture ? n / 4 : minutes == 12 ? 3 : 2;
+                h = 0;
+            }
+            printf(" %u/%u/%u", ms, n, h);
+            gap_record(31, i+1, ms, n, h);
+            arm_checkpoint();
+        }
+        char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+        CHECK(row, "missing owner-rate receipt");
+        printf(" %s", row);
+        if (leg) CHECK(strstr(row, mirror ? "result=loss next=n2" : "result=pass next=n1"),
+                       "%u min capture=%d mirrored=%d ignition 2: %s", minutes, capture, mirror, row);
+    }
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(strstr(slurp("radio-arm"), "legs=CO final=1") && dropped("n1") == mirror,
+          "owner-rate verdict did not survive reboot");
+    cases++;
+}
+
+static void replace_saved_tail(const char *replacement)
+{
+    char *save = slurp("radio-arm");
+    char *tail = strstr(save, " tail="), *legs = strstr(save, " legs=");
+    CHECK(tail && legs && legs > tail, "checkpoint has no tail");
+    char edited[4096];
+    *tail = 0;
+    int n = snprintf(edited, sizeof edited, "%s tail=%s%s", save, replacement, legs);
+    CHECK(n > 0 && (size_t)n < sizeof edited, "predecessor fixture truncated");
+    put("radio-arm", edited);
+}
+
+/* The 65 s predecessor saved its rate estimate in the two slots later
+ * used for open counts. The next version saved cursors, but no rates. */
+enum saved_version { CURRENT, NO_PREVIEW, EMPIRICAL_SAVE, PREVIEW_SAVE };
+static void saved_window(enum saved_version version, unsigned total, const char *expected)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    start_play();
+    for (unsigned m = 0; m < 11; m++) {
+        unsigned n = total / 11 + (m < total % 11);
+        arm_gaps(31, m+1, 60000, n, 0);
+        if (version != NO_PREVIEW) arm_gap_preview(31, m+1, 0, 0);
+    }
+    arm_checkpoint();
+    if (version == EMPIRICAL_SAVE) {
+        /* b830474e stored the busiest rate scaled to 65 seconds. */
+        unsigned peak = ((total + 10) / 11 * 65 + 59) / 60;
+        char tail[96];
+        snprintf(tail, sizeof tail, "0/0/%u/0,0/0/0,0/0/0,0/0/0,0/0/0", peak);
+        replace_saved_tail(tail);
+    } else if (version == PREVIEW_SAVE) {
+        replace_saved_tail("0/0/0/0/1,0/0/0,0/0/0,0/0/0,0/0/0");
+    }
+    comparison_leg(11, 100, 1);
+    char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(row && strstr(row, expected), "saved window version %u gaps %u: %s", version, total, row ? row : "-");
+    cases++;
+}
+
+static void prior_cut_without_long_gaps(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    comparison_leg(12, 36, 0);
+    comparison_leg(12, 800, 1);
+    /* 0fd69057 stored 12 hypothetical long gaps even for zero observed. */
+    replace_saved_tail("1/1/0/0/1,0/0/0,0/0/0,1/52/12,0/0/0");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(strstr(slurp("radio-arm"), "result=pass next=n1") && strstr(slurp("radio-arm"), "legs=Co final=1"),
+          "older save charged long gaps to a verified zero-gap class");
+    cases++;
+}
+
+static void route_guard(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    unsigned count = sizeof route / sizeof route[0];
+    for (unsigned leg = 0; leg < 2; leg++) {
+        start_play();
+        for (unsigned i = 0; i < count; i++)
+            gap_record(31, i+1, route[i][2], leg ? route[i][0] : route[i][0]/4, leg ? route[i][1] : 0);
+        arm_exit(1);
+    }
+    start_play();
+    CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "winner missing before route replay");
+    for (unsigned i = 0; i < count; i++) {
+        unsigned j = (14 + i) % count, h = route[j][1], n = route[j][0]/4;
+        gap_record(51, i+1, route[j][2], n < h ? h : n, h);
+        CHECK(!dropped("n1"), "record-15 replay retired a healthy winner at row %u", i+1);
+    }
+    cases++;
+    puts("ok record-15 route retains the winner through equal full-drive long-gap rates");
+}
+
+/* Withhold the last 40 seconds on both sides, then replay them to completion.
+ * One omitted burst flips the pass, its mirror flips the loss. */
+static void delayed_trip(int false_loss, int complete)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    for (int leg = 0; leg < 2; leg++) {
+        start_play();
+        int burst = leg == false_loss;
+        for (unsigned m = 1; m <= 45; m++)
+            gap_record(31, m, 60000, burst ? 8 : 12, m == 9);
+        arm_checkpoint();
+        arm_gap_preview(31, 45, burst ? 370 : 0, burst ? 5 : 0);
+        if (complete) {
+            gap_record(31, 46, 40000, burst ? 370 : 0, burst ? 5 : 0);
+            arm_exit(1);
+        } else {
+            cut_after_name = "radio-arm";
+            int fd = sample_result();
+            CHECK(!arm_work_take(&fd), "withheld worker result");
+            cut_after_name = NULL;
+            g_dead = 0;
+        }
+    }
+    start_play();
+    int loss = complete != false_loss;
+    char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(row && strstr(row, loss ? "result=loss next=n2" : "result=pass next=n1") &&
+          strstr(row, complete ? "legs=co final=1" : "legs=CO final=1"), "unexpected fault receipt: %s", row);
+    CHECK(dropped("n1") == loss, "retirement disagreed with final receipt");
+    if (!complete && !false_loss) {
+        for (unsigned drive = 0; drive < 3; drive++) {
+            for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, 15, 0);
+            arm_exit(1);
+            start_play();
+            CHECK(!dropped("n1"), "short gaps below the guard floor retired the winner");
+        }
+        for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, 8, m > 37);
+        CHECK(strstr(slurp("radio-arm-retired"), "arm=n1 why=gaps"), "eight long gaps left the false pass in force");
+    }
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(dropped("n1") == (loss || !complete), "retirement lost across reboot");
+    cases++;
+    printf("ok storage fault false_%s complete=%d, final receipt and retirement across reboot\n",
+           false_loss ? "loss" : "pass", complete);
+}
+
 static void winner_long_gaps(void)
 {
     wipe();
@@ -1439,7 +1627,10 @@ static void winner_long_gaps(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, 8, m > 37);
+    for (unsigned m = 1; m <= 45; m++) {
+        gap_record(51, m, 60000, 8, m <= 8);
+        CHECK(m == 45 || !dropped("n1"), "rate retirement at %u/45 minutes", m);
+    }
     CHECK(dropped("n1"), "eight long gaps on the selected challenger left it in force");
     cases++;
     puts("ok selected challenger retires on long gaps relative to its verified OLD sample");
@@ -1995,6 +2186,7 @@ static void model_trip(void)
             arm_transport(1);
             if (!j && choose(2)) {
                 unsigned part = ms[i] / 4, part_gaps = gaps[i] / 4;
+                printf("MIN %u %d %u %u 0\n", model_seed, i, part, part_gaps);
                 gap_record(70, 1, part, part_gaps, 0);
                 played[i] += part;
                 g2[i] += part_gaps;
@@ -2020,6 +2212,7 @@ static void model_trip(void)
             g2[i] += n;
             g1[i] += n1;
             if (st > peak[i]) peak[i] = st;
+            printf("MIN %u %d %u %u %u\n", model_seed, i, p, n, n1);
             gap_record(42 + j, 1, p, n, n1);
             arm_stall(st);
             int stop = choose(2), save_now = choose(2);
@@ -2076,7 +2269,8 @@ static void model_series(enum protocol protocol)
         unsigned cut = protocol == MIXED ? choose(2) : 1;
         unsigned peak = choose(protocol == MIXED ? 2500 : 2000);
         unsigned minutes = 10 + choose(5), spike = choose(minutes), reconnect = 1 + choose(minutes - 1);
-        printf("LEG %u %u %u %u %d %u %u", model_seed, protocol, leg, side, g_claim, cut, peak);
+        int live = protocol != MIXED || (model_seed + leg) % 3;
+        printf("LEG %u %u %u %u %d %u %u %d", model_seed, protocol, leg, side, g_claim, cut, peak, !!live);
         for (unsigned i = 0; i < minutes; i++) {
             unsigned n, h;
             if (protocol == MIXED) {
@@ -2096,7 +2290,10 @@ static void model_series(enum protocol protocol)
                 arm_transport(1);
             }
             printf(" %u/%u", n, h);
-            gap_record(i < reconnect ? 76 : 77, i < reconnect ? i+1 : i-reconnect+1, 60000, n, h);
+            int pid = i < reconnect ? 76 : 77;
+            unsigned record = i < reconnect ? i+1 : i-reconnect+1;
+            arm_gaps(pid, record, 60000, n, h);
+            if (live) arm_gap_preview(pid, record, 0, 0);
         }
         arm_stall(peak);
         arm_checkpoint();
@@ -2115,7 +2312,7 @@ static void model_series(enum protocol protocol)
     g_claim = 0;
 }
 
-/* Replay the same 40 seconds twice. Only the preview visible at the last
+/* Replay the same final 40 seconds at four durability boundaries. Only the preview at the last
  * worker snapshot survives the cut; a completed trip also has the minute.
  * Each lane closes at most one 1 s gap or five 200 ms gaps per second. */
 static void model_pair(void)
@@ -2146,7 +2343,7 @@ static void model_pair(void)
             }
         }
     }
-    for (unsigned replay = 0; replay < 3; replay++) {
+    for (unsigned replay = 0; replay < 4; replay++) {
         wipe();
         put(want_path, "fw=psi gen=0 seq=0\n");
         for (int side = 1; side >= 0; side--) {
@@ -2163,6 +2360,14 @@ static void model_pair(void)
             /* Third run: no new radio-arm rename reaches flash during the
              * final 40 seconds, even though the coordinator keeps scoring. */
             unsigned last = replay == 2 ? 40 : 40 - lag[side];
+            if (replay == 0) {
+                /* Timely checkpoints within the measured envelope. The fourth
+                 * replay retains the original lag even during packed bursts. */
+                unsigned h = minutes == 12 ? rate/5 : 1;
+                while (short_gap[side][40]-short_gap[side][last] > 1 + (rate+11)/12 ||
+                       long_gap[side][40]-long_gap[side][last] > 1 + (h+11)/12)
+                    last++;
+            }
             arm_gap_preview(31, minutes, short_gap[side][last], long_gap[side][last]);
             if (side) arm_stall(stall);
             if (arm_sample_due()) {
@@ -2351,6 +2556,24 @@ int main(int argc, char **argv)
     median_overflow();
     recovery_before_ready();
     winner_no_checkpoints();
+    for (int mirror = 0; mirror <= 1; mirror++) {
+        owner_trip(12, 0, mirror);
+        owner_trip(30, 0, mirror);
+        owner_trip(45, 0, mirror);
+        owner_trip(30, 1, mirror);
+    }
+    for (int complete = 0; complete <= 1; complete++) {
+        delayed_trip(0, complete);
+        delayed_trip(1, complete);
+    }
+    prior_cut_without_long_gaps();
+    saved_window(CURRENT, 115, "result=pass");
+    saved_window(NO_PREVIEW, 115, "why=tail");
+    saved_window(EMPIRICAL_SAVE, 115, "why=tail");
+    saved_window(NO_PREVIEW, 80, "result=pass");
+    saved_window(EMPIRICAL_SAVE, 80, "result=pass");
+    saved_window(PREVIEW_SAVE, 80, "why=tail");
+    route_guard();
     winner_long_gaps();
     failed_retirement_writes();
     unknown_image();

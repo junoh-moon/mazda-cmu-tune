@@ -290,22 +290,54 @@ int arm_parse(const char *text, struct arm_trial *t)
             return -1;
         at += n;
         int preview_format = text[at] == '/';
+        int rate_format = 0;
         if (preview_format) {
             if (sscanf(text + at, "/%u%n", &t->live, &n) != 1 || t->live > 1) return -1;
             at += n;
+            rate_format = text[at] == '/';
+            if (rate_format) {
+                for (unsigned i = 0; i < 2; i++) {
+                    struct arm_gap_rate *r = &t->boot_rate[i];
+                    if (sscanf(text + at, "/%u/%u%n", &r->short_gaps, &r->long_gaps, &n) != 2) return -1;
+                    at += n;
+                }
+            } else {
+                /* This predecessor saved totals without minute maxima. Zero is
+                 * exact. A nonempty class keeps a conservative allowance for
+                 * this old cut only, without inventing a rate for later legs. */
+                for (unsigned i = 0; i < 2; i++) {
+                    t->boot_rate[i].short_gaps = t->totals.s[i].g200 > t->before.s[i].g200 ? UINT_MAX : 0;
+                    t->boot_rate[i].long_gaps = t->totals.s[i].g1000 > t->before.s[i].g1000 ? UINT_MAX : 0;
+                }
+                t->live = 0;
+            }
         } else {
-            /* Earlier versions stored an empirical allowance in these slots. */
+            /* This predecessor saved its 65 s empirical estimates here. */
+            if (s == SIDE_OLD || s == SIDE_CHAL) t->boot_rate[s] = (struct arm_gap_rate){t->open200, t->open1000};
             t->open200 = t->open1000 = 0;
         }
         for (unsigned i = 0; i < 2; i++)
             for (unsigned j = 0; j < 2; j++) {
                 struct arm_tail *u = &t->past[i][j];
                 if (sscanf(text + at, ",%u/%u/%u%n", &u->cuts, &u->g200, &u->g1000, &n) != 3) return -1;
-                if (!preview_format) {
-                    u->g200 = u->cuts * (2 * ARM_TAIL_MS / 200 + 2);
-                    u->g1000 = u->cuts * (2 * ARM_TAIL_MS / 1000 + 2);
-                }
                 at += n;
+                if (rate_format) {
+                    if (sscanf(text + at, "/%u/%u/%u/%u%n", &u->fast, &u->slow, &u->peak.short_gaps,
+                               &u->peak.long_gaps, &n) != 4 || u->fast > u->cuts || u->slow > u->cuts - u->fast)
+                        return -1;
+                    at += n;
+                } else {
+                    const struct arm_stat *all = &t->before.s[i], *claim = &t->before.claim[i];
+                    if (!preview_format) {
+                        /* The former estimate had no carry-in gap. */
+                        u->g200 += u->cuts;
+                        u->g1000 += u->cuts;
+                    }
+                    /* The older subtotal proves a zero peak for this identity
+                     * group, even when the save kept no per-minute rates. */
+                    if (j ? !claim->g200 : all->g200 == claim->g200) u->g200 = u->cuts;
+                    if (j ? !claim->g1000 : all->g1000 == claim->g1000) u->g1000 = u->cuts;
+                }
             }
         if (read_history(text, &at, t->history)) return -1;
     } else if (t->dec < 0) {
@@ -466,10 +498,13 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
                               t->verdict == ARM_PASS ? "pass" : "loss", arm_nm(t->next));
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " tail=%u/%u/%u/%u/%u", t->legs, t->flushed, t->open200, t->open1000, t->live);
+    for (unsigned i = 0; i < 2 && n < cap; i++)
+        n += (size_t)snprintf(out + n, cap - n, "/%u/%u", t->boot_rate[i].short_gaps, t->boot_rate[i].long_gaps);
     for (unsigned i = 0; i < 2; i++)
         for (unsigned j = 0; j < 2 && n < cap; j++) {
             const struct arm_tail *u = &t->past[i][j];
-            n += (size_t)snprintf(out + n, cap - n, ",%u/%u/%u", u->cuts, u->g200, u->g1000);
+            n += (size_t)snprintf(out + n, cap - n, ",%u/%u/%u/%u/%u/%u/%u", u->cuts, u->g200, u->g1000,
+                                  u->fast, u->slow, u->peak.short_gaps, u->peak.long_gaps);
         }
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " legs=%s end\n", *t->history ? t->history : "-");
@@ -531,6 +566,29 @@ static long long plus(long long value, long long extra)
     return value > LLONG_MAX - extra ? LLONG_MAX : value + extra;
 }
 
+/* Store ceil(65 s * rate). Since 65 is a multiple of five, rescaling
+ * this integer gives exactly ceil(5 s * rate), even for a partial minute. */
+static unsigned scaled_rate(unsigned count, long long ms, unsigned threshold)
+{
+    unsigned long long product = (unsigned long long)count * ARM_TAIL_MS;
+    unsigned long long rate = product / ms + (product % ms != 0);
+    unsigned cap = 2 * (1 + ARM_TAIL_MS / threshold);
+    return rate < cap ? (unsigned)rate : cap;
+}
+
+static void keep_peak(unsigned *peak, unsigned value)
+{
+    if (value > *peak) *peak = value;
+}
+
+static unsigned cut_allowance(unsigned rate, unsigned window, unsigned threshold)
+{
+    unsigned cap = 2 * (1 + window / threshold);
+    unsigned divisor = ARM_TAIL_MS / window;
+    unsigned gaps = rate / divisor + (rate % divisor != 0);
+    return gaps < cap ? gaps + 1 : cap;
+}
+
 /* Fold the cut allowance into the identity group for this leg only. */
 static void close_leg(struct arm_trial *t)
 {
@@ -540,14 +598,20 @@ static void close_leg(struct arm_trial *t)
     for (unsigned i = 0; i < 2; i++) {
         int sampled = t->totals.s[i].play > t->before.s[i].play;
         if (!sampled && !(t->ready && t->side == i)) continue;
+        struct arm_tail *u = &t->past[i][t->boot_claim];
+        struct arm_gap_rate r = t->boot_rate[i];
+        if (r.short_gaps != UINT_MAX) keep_peak(&u->peak.short_gaps, r.short_gaps);
+        if (r.long_gaps != UINT_MAX) keep_peak(&u->peak.long_gaps, r.long_gaps);
         if (!t->flushed) {
-            struct arm_tail *u = &t->past[i][t->boot_claim];
             u->cuts++;
-            /* The stock service constructs two media players. Each can close
-             * one interval that was already open at the last publication. */
-            unsigned tail_ms = t->live ? ARM_PREVIEW_MS : ARM_TAIL_MS;
-            u->g200 += 2 * (1 + tail_ms / 200);
-            u->g1000 += 2 * (1 + tail_ms / 1000);
+            if (r.short_gaps == UINT_MAX || r.long_gaps == UINT_MAX) {
+                u->g200 += cut_allowance(r.short_gaps, ARM_TAIL_MS, 200);
+                u->g1000 += cut_allowance(r.long_gaps, ARM_TAIL_MS, 1000);
+            } else if (t->live) {
+                u->fast++;
+            } else {
+                u->slow++;
+            }
         }
     }
     memcpy(t->history, history, sizeof history);
@@ -567,14 +631,23 @@ static enum arm_result comparison(const struct arm_trial *t)
     struct arm_stat best[2], worst[2];
     for (unsigned i = 0; i < 2; i++) {
         struct arm_stat quiet = r.inputs[i], noisy = quiet;
-        unsigned long long cuts = 0;
+        unsigned long long cuts = 0, fast = 0, slow = 0;
+        struct arm_gap_rate peak = {0};
         for (unsigned j = 0; j <= (unsigned)(r.ident == IDENT_AP); j++) {
             const struct arm_tail *u = &t->past[i][j];
             cuts += u->cuts;
+            fast += u->fast;
+            slow += u->slow;
+            keep_peak(&peak.short_gaps, u->peak.short_gaps);
+            keep_peak(&peak.long_gaps, u->peak.long_gaps);
             noisy.g200 = plus(noisy.g200, u->g200);
             noisy.g1000 = plus(noisy.g1000, u->g1000);
         }
         if (cuts) {
+            noisy.g200 = plus(noisy.g200, fast * cut_allowance(peak.short_gaps, ARM_PREVIEW_MS, 200) +
+                              slow * cut_allowance(peak.short_gaps, ARM_TAIL_MS, 200));
+            noisy.g1000 = plus(noisy.g1000, fast * cut_allowance(peak.long_gaps, ARM_PREVIEW_MS, 1000) +
+                               slow * cut_allowance(peak.long_gaps, ARM_TAIL_MS, 1000));
             quiet.play = plus(quiet.play, cuts * ARM_TAIL_MS);
             if (i == SIDE_OLD)
                 noisy.smax = plus(noisy.smax, ARM_TAIL_MS); /* one contiguous stall, even across many ignitions */
@@ -1185,6 +1258,7 @@ static void boot_trial(const char *boot, enum arm_action action)
         g.side = SIDE_CHAL;
     else
         g.side = SIDE_NONE;
+    memset(g.boot_rate, 0, sizeof g.boot_rate);
     g.flushed = g.live = g.open200 = g.open1000 = 0;
     g.before = g.totals;
     g.boot_peak[0] = g.boot_peak[1] = 0;
@@ -1493,6 +1567,7 @@ void arm_firmware_mismatch(void)
          g.verdict ? " verdict=void" : "");
     g_restart = g_force != 0;
     g.totals = g.before;
+    memset(g.boot_rate, 0, sizeof g.boot_rate);
     g.boot_claim = g.verdict = 0;
     g.boot_peak[0] = g.boot_peak[1] = 0;
     g_fw = FW_UNKNOWN;
@@ -1622,6 +1697,14 @@ void arm_stall(long long ms)
     }
 }
 
+static void observe_gap_rate(long long play, unsigned n200, unsigned n1000)
+{
+    if (play <= 0) return;
+    struct arm_gap_rate *r = &g.boot_rate[g_running];
+    keep_peak(&r->short_gaps, scaled_rate(n200, play, 200));
+    keep_peak(&r->long_gaps, scaled_rate(n1000, play, 1000));
+}
+
 /* The next finished record supersedes its preview. Keep the credited
  * counts with the durable record cursor so a same-boot relaunch is exact. */
 static void credit(long long play, unsigned n200, unsigned n1000)
@@ -1652,6 +1735,7 @@ void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n100
     if (n200 < g.open200 || n1000 < g.open1000) return;
     if (!g.live || n200 != g.open200 || n1000 != g.open1000) {
         credit(0, n200 - g.open200, n1000 - g.open1000);
+        observe_gap_rate(60000, n200, n1000);
         g.open200 = n200;
         g.open1000 = n1000;
         g.live = g_adverse = 1;
@@ -1668,6 +1752,7 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     if (g.dec < 0) {
         int continued = pid == g.gp && r == g.gr + 1;
         unsigned seen2 = continued ? g.open200 : 0, seen1 = continued ? g.open1000 : 0;
+        observe_gap_rate(play_ms, n200, n1000);
         credit(play_ms, n200 >= seen2 ? n200 - seen2 : 0, n1000 >= seen1 ? n1000 - seen1 : 0);
         if (n200 > seen2 || n1000 > seen1) g_adverse = 1;
     }
@@ -1681,7 +1766,7 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
         if (win->result == ARM_PASS && (win->ident == IDENT_AP || !fwr_firmware_claim())) {
             g_guard_play = plus(g_guard_play, play_ms);
             g_guard_long = plus(g_guard_long, n1000);
-            if (g_guard_play >= ARM_MIN_PLAY_MS && old->play >= ARM_MIN_PLAY_MS &&
+            if (g_guard_play >= old->play && old->play >= ARM_MIN_PLAY_MS &&
                 worse(old->g1000, g_guard_long, old->play, g_guard_play)) {
                 drop(in_force_mask(), "gaps", "", 1);
                 return;

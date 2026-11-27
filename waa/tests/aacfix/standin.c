@@ -15,6 +15,8 @@ static int g_ret, g_play_ret;
 static uint8_t g_first, g_head[8];
 
 int gst_media_audio_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return g_play_ret; }
+/* The stock deinit returns zero after releasing a constructed player (gate W3). */
+int gst_media_audio_player_deinit(void *p, int hi) { (void)p; (void)hi; return 0; }
 int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th)
 {
     (void)p; (void)hi; (void)lo; (void)th;

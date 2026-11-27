@@ -2065,19 +2065,29 @@ void stream_selftest_start(void)
  * agap r=<rseq>.<i> (at most 240 characters of the list on the first, 330 on each next: every row under the writer's
  * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
-static struct { int pid; unsigned long long rseq; } g_gap;
+static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
 void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
-void stream_gap_rows(void)
+static void read_gap_rows(int changed_only)
 {
     static char text[16384];
+    static struct stat seen;
     char path[512];
     snprintf(path, sizeof path, "%s/gaps", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    struct stat file;
+    if (changed_only && (stat(path, &file) ||
+        (file.st_ino == seen.st_ino && file.st_mtim.tv_sec == seen.st_mtim.tv_sec &&
+         file.st_mtim.tv_nsec == seen.st_mtim.tv_nsec))) return;
+    g_gap.closed = 0;
     if (read_text(path, text, sizeof text) <= 0)
         return;
     int pid = 0;
     char *save, *l = strtok_r(text, "\n", &save);
     if (!l || sscanf(l, "gaps=1 pid=%d", &pid) != 1)
         return;
+    unsigned long long published = 0;
+    unsigned closed = 0;
+    sscanf(l, "gaps=1 pid=%*d rseq=%llu closed=%u", &published, &closed);
+    if (changed_only) seen = file;
     if (pid != g_gap.pid)
         g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
     while ((l = strtok_r(NULL, "\n", &save))) {
@@ -2097,7 +2107,35 @@ void stream_gap_rows(void)
             note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
         }
         g_gap.rseq = r;
+        if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;
         if (gap_hook)
             gap_hook(pid, r, ms, n2, n3);
     }
+    if (g_gap.rseq == published) g_gap.closed = closed;
+}
+
+void stream_gap_rows(void)
+{
+    read_gap_rows(0);
+}
+
+/* The preload publishes by atomic rename in tmpfs. Observe it on the
+ * existing link tick. Only a newly completed minute earns a periodic write. */
+int stream_radio_published(void)
+{
+    static long long consumed;
+    read_gap_rows(1);
+    if (g_gap.minute_end <= consumed) return 0;
+    consumed = g_gap.minute_end;
+    return 1;
+}
+
+/* A stop alone cannot prove that the audio producer published its partial minute. */
+int stream_radio_flushed(void)
+{
+    stream_gap_rows();
+    char pid[16];
+    snprintf(pid, sizeof pid, "%d", g_gap.pid);
+    return g_gap.closed && g_late.sess == g_gap.closed && !strcmp(g_late.gen, pid) &&
+           !strcmp(g_late.session, "wireless");
 }

@@ -101,22 +101,26 @@ waa_radio_file() {
                  {bad=1} END {exit (bad || !NR)}' "$2";;
         radio-arm)
             awk 'NR>1 {
-                     if (NR>5 || length($0)>382 || NF!=9 || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
-                         seen[$2]++ || $3 !~ /^result=(pass|loss|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||
-                         $7 !~ /^ident=(chip|claim)$/ || $9 !~ /^final=[01]$/) bad=1
-                     hex=($8 ~ /^cx=/)
-                     num=hex ? "[0-9a-f]+" : "[0-9]+"
+                     if (NR>5 || length($0)>382 || (NF<9 || NF>11) || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
+                         seen[$2]++ || $3 !~ /^result=(pass|loss|inconclusive|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||
+                         $7 !~ /^ident=(chip|claim|ap)$/ || $NF !~ /^final=[01]$/ ||
+                         ($3=="result=inconclusive" && $9 !~ /^why=(identity|minutes|tail)$/)) bad=1
+                     k=9+($3=="result=inconclusive")
+                     if ($k ~ /^legs=(-|[coCOxX]+)$/ && length($k)<=13) k++
+                     if (k!=NF) bad=1
+                     key=($8 ~ /^cz=/ ? "cz" : ($8 ~ /^cx=/ ? "cx" : "claim"))
+                     num=key=="cz" ? "[0-9a-v]+" : (key=="cx" ? "[0-9a-f]+" : "[0-9]+")
                      stat=num "/" num "/" num "/" num "/" num
                      if ($5 !~ ("^old=" stat "$") || $6 !~ ("^chal=" stat "$") ||
-                         $8 !~ ("^" (hex ? "cx" : "claim") "=" stat "," stat "$")) bad=1
+                         $8 !~ ("^" key "=" stat "," stat "$")) bad=1
                      next
                  }
                  {for(i=1;i<=NF;i++) {
                      if ($i ~ /^(gen|pend|rd|ready|ub|na|gp|gr|np|fwbad|fwwait|bootclaim)=[0-9]+$/ ||
                          $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||
                          $i ~ /^(ask|side|last)=[ocx]$/ || $i ~ /^dropped=n[1-4](,n[1-4])*$/ ||
-                         $i ~ /^(s|h|claim|before|chipmax|peaks)=[0-9,\/]+$/ ||
-                         $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
+                         $i ~ /^(s|h|claim|before|chipmax|peaks|tail)=[0-9,\/]+$/ ||
+                         ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
                      bad=1
                  }} END {exit (bad || !NR)}' "$2";;
     esac
@@ -208,6 +212,12 @@ waa_stage() {
         [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" &&
             waa_radio_file "$member" "$file" && cp "$file" "$wireless/$member" || return 1
     done
+    if [ -f "$wireless/radio-arm" ] && [ -f "$wireless/volatile.snap" ] &&
+        awk 'NR==2{done=($0=="event=exit" || $0=="event=stop-error")}
+             NR==3{stale=($0=="radio_checkpoint=stale"); exit}
+             END{exit !(done && stale)}' "$wireless/volatile.snap"; then
+        echo 'wireless_radio_checkpoint=stale' >> "$report" || return 1
+    fi
     for member in $waa_durable; do
         file=$BASE/waa/$member
         [ -e "$file" ] || [ -L "$file" ] || continue

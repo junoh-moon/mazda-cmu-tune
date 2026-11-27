@@ -33,11 +33,16 @@ struct arm_totals {
     long long chip_max[2];          /* maxima cannot be recovered by subtraction */
     unsigned hist[ARM_HIST];
 };
-enum arm_result { ARM_OPEN, ARM_PASS, ARM_LOSS, ARM_INSUFFICIENT };
+enum arm_result { ARM_OPEN, ARM_PASS, ARM_LOSS, ARM_MINUTES, ARM_IDENTITY, ARM_TAIL };
+enum { ARM_TAIL_MS = 65000, ARM_LEGS = 8, ARM_CONTINUE = ARM_MAX + 1 };
+struct arm_tail { unsigned cuts, g200, g1000; };
+enum arm_ident { IDENT_CHIP, IDENT_CLAIM, IDENT_AP };
 struct arm_receipt {
     struct arm_stat inputs[2], claim[2];
     enum arm_result result;
-    unsigned next, used_claim;
+    unsigned next;
+    enum arm_ident ident;
+    char history[ARM_LEGS + 1];
 };
 struct arm_trial {
     char boot[40];
@@ -51,6 +56,9 @@ struct arm_trial {
     unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
     unsigned ub, na; /* unfinished challenger starts in a row; image boots asked and not loaded */
     struct arm_totals totals, before; /* the same-boot rollback boundary */
+    struct arm_tail past[2][2]; /* completed boots, by OLD/challenger and chip/claim */
+    char history[ARM_LEGS + 1];
+    unsigned legs, flushed, tail200, tail1000; /* past eligible legs, current boot and its gap ceilings */
     unsigned boot_claim; /* discount the whole boot if any score used a claim */
     long long boot_peak[2];
     struct arm_receipt final[ARM_MAX]; /* one durable comparison per challenger in this generation */
@@ -78,7 +86,7 @@ void arm_boot(const char *boot);
 void arm_boot_timeout(const char *boot);
 int arm_boot_available(const char *boot);
 int arm_boot_pending(void);
-enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY };
+enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY, ARM_SAMPLE };
 int arm_work_send(const char *boot, int fd, enum arm_action action);
 int arm_start_needs_save(void);
 int arm_cancel_start(void);
@@ -93,6 +101,11 @@ void arm_ap_lost(void);
 void arm_ap_stock(void);
 void arm_firmware_mismatch(void);
 void arm_checkpoint(void);
+void arm_quiet_checkpoint(void);
+void arm_poll_sample(int (*published)(void));
+int arm_sample_due(void);
+int arm_sample_writing(void);
+void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
@@ -100,5 +113,5 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
 void arm_transport(int wireless);
 int arm_restart_due(void);
 void arm_finish_sample(void);
-void arm_exit(void);
+void arm_exit(int flushed);
 #endif

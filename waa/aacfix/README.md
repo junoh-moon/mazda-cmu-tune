@@ -522,9 +522,11 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   (a gap belongs to the minute it ENDED in). A record is finished 2.5 s after its minute, when a gap of a later
   minute arrives, or at the deinit, which publishes on its own thread (aap_service's session end; cancellation off)
   so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
-  record too (counts 0). The file holds the newest 8 finished records and is written (`waa_state_write`) only when a
-  record is finished: about once a minute.
-- File: `gaps=1 pid=<pid> rseq=<newest>`, then one line a record: `<rseq> <from> <to> <play_ms> <n100> <n200>
+  record too (counts 0). The file holds the newest 8 finished records. The publisher replaces it in
+  tmpfs when a record finishes and once at media deinit, including a deinit with no additional record.
+- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session>`. A positive `closed` names the deinitialized
+  session within this PID after all media arrivals have ended. Other publications carry zero. The daemon
+  matches this witness to the wireless session at SAVE LOGS. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
   <n1000> <list threshold> <ov> <g0> <crc32> <list|->`. `play_ms`: the intervals between pushes that closed in it
   (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
   more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the

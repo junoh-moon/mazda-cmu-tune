@@ -193,8 +193,9 @@ int fsync(int fd)
        files and all subsequent writes at normal speed. */
     const char *trial = getenv("WAA_TEST_ARM_START_DELAY");
     const char *phases = getenv("WAA_TEST_ARM_AP_DELAY");
+    const char *sample = getenv("WAA_TEST_ARM_SAMPLE_DELAY");
     const char *which = NULL;
-    if (trial || phases) {
+    if (trial || phases || sample) {
         char proc[64], data[240];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
         int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -202,7 +203,10 @@ int fsync(int fd)
             ssize_t n = read(in, data, sizeof data - 1);
             close(in);
             data[n > 0 ? n : 0] = 0;
-            if (phases && n >= 11 && !memcmp(data, "gen=3 boot=", 11)) {
+            if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) && strstr(data, " gr=1 ")) {
+                which = getpid() == coordinator ? "coordinator" : "worker";
+                trial = sample;
+            } else if (phases && n >= 11 && !memcmp(data, "gen=3 boot=", 11)) {
                 if (strstr(data, " pend=1 "))
                     which = "launch";
                 else if (strstr(data, " side=c ") && strstr(data, " rd=1 "))
@@ -216,7 +220,7 @@ int fsync(int fd)
     }
     if (which) {
         trial_sync_mark(trial, which, "begin");
-        poll(NULL, 0, phases ? 3200 : 1500);
+        poll(NULL, 0, phases || sample ? 3200 : 1500);
     }
     int rc = real_sync(fd);
     if (which)

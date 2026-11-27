@@ -1246,6 +1246,10 @@ def main():
         # ... and its arrival gaps file (gaps.c, README "Every arrival gap"), finished by the deinit: the 6 s gap
         # in the driver clock's bounds, counted, and the 2 s from the last unit to the driver's Stop as a lower bound
         recs = gap_records(work)
+        header = (work / "waa-aac/gaps").read_text().splitlines()[0]
+        finished = state(work)
+        need(header.endswith(f" closed={finished['sess']}") and f" pid={finished['pid']} " in header,
+             "W3 final gap bucket identifies the deinitialized player session")
         segs = pushes(work)
         flat = [x for seg in segs for x in seg]
         ivs = [((b[0] - a[1]) / 1000 - 1, (b[1] - a[0]) / 1000 + 1) for a, b in zip(flat, flat[1:])]

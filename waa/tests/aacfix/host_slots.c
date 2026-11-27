@@ -17,6 +17,7 @@
 
 extern int gst_media_audio_player_play(void *p, int hi, int a, int b);
 extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th);
+extern int gst_media_audio_player_deinit(void *p, int hi);
 extern void standin_construct(void *player);
 extern size_t standin_last(void);
 extern unsigned standin_pushes(void);
@@ -79,6 +80,32 @@ static size_t push(const uint8_t *d, size_t n)
 {
     gst_media_audio_player_push_buffer(obj, 0, d, n, 0, 0);
     return standin_last();
+}
+
+/* An old player can finish after a replacement was constructed. Its deinit
+ * must never certify that replacement's partial minute. No playback is needed. */
+static void delayed_deinit(void)
+{
+    memcpy(sh_aac + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
+    standin_construct(sh_aac);
+    standin_construct(obj);
+    long long current = state("sess");
+    CHECK(current > 0, "replacement session missing");
+    char path[512], header[128];
+    snprintf(path, sizeof path, "%s/gaps", dir);
+    CHECK(!gst_media_audio_player_deinit(sh_aac, 0), "first deinit failed");
+    FILE *f = fopen(path, "r");
+    CHECK(f && fgets(header, sizeof header, f), "deinit did not publish its closure witness");
+    fclose(f);
+    CHECK(strstr(header, " closed=0\n"), "previous player's deinit closed the current session: %s", header);
+    CHECK(!gst_media_audio_player_deinit(obj, 0), "second deinit failed");
+    f = fopen(path, "r");
+    CHECK(f && fgets(header, sizeof header, f), "second deinit did not publish");
+    fclose(f);
+    char expected[48];
+    snprintf(expected, sizeof expected, " closed=%lld\n", current);
+    CHECK(strstr(header, expected), "current player's deinit did not close its session: %s", header);
+    puts("ok a late deinit only closes its own media session");
 }
 
 /* a replacement player at the same address starts without the old one's configuration: the old player's 44.1 kHz
@@ -308,6 +335,7 @@ int main(int argc, char **argv)
     memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
     memset(unit, 0x21, sizeof unit);
     memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
+    delayed_deinit();
     replacement();
     late_config();
     shared_block();

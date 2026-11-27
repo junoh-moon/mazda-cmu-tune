@@ -872,6 +872,15 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
  * strike helpers above: a verdict now sets them only after the canonical mode write succeeded. */
 static int g_check_failed;
 
+/* Six duration bins each for media arrival gaps and all-zero runs at the device. */
+static void stream_histograms(const char *buf, long long v[12])
+{
+    static const char *const keys[] = {"ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
+                                       "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000"};
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++)
+        if (field(buf, keys[i], &v[i])) v[i] = -1;
+}
+
 /* H4: the 1 s poll keeps reading the state after this boot's strike; only the
  * freshness check's /proc walk is skipped. A finished Start is latched in the
  * preload's ls_* keys; a jump of n folds several Starts into one row. */
@@ -897,24 +906,13 @@ static void stream_stop_rows(const char *buf, const char *session)
     field(buf, "ls_nz", &nz);
     field(buf, "ls_dev", &dev);
     field(buf, "ls_wait", &wait);
-    /* the finished Start's playout cushion (README "Playout cushion"; -1: a preload without it) */
-    /* ... and the session's arrival gaps and device zero runs so far (no minute row has room for them) */
-    long long cu[21];
-    static const char *const ck[] = {"ls_cmax", "ls_cmin", "ls_cdrop", "ls_crep", "ls_csil", "ls_csil_ms", "ls_cpre",
-                                     "ls_cfb", "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
-                                     "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "ls_clvl"};
-    for (unsigned i = 0; i < 21; i++)
-        if (field(buf, ck[i], &cu[i])) cu[i] = -1;
-    /* the row's 383 bytes: the activation to the first hand-off at most 7 digits, the FIFO's level at it 2 (the FIFO
-     * holds at most 47 units in this preload) */
-    cu[6] = cu[6] > 9999999 ? 9999999 : cu[6] < -1 ? -1 : cu[6];
-    cu[20] = cu[20] > 99 ? 99 : cu[20] < -1 ? -1 : cu[20];
+    long long h[12];
+    stream_histograms(buf, h);
     if (!note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
-              "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld cu=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld "
+              "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld "
               "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld session=%s",
-              gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, cu[0], cu[1], cu[2], cu[3], cu[4], cu[5], cu[6],
-              cu[7], cu[20], cu[8], cu[9], cu[10], cu[11], cu[12], cu[13], cu[14], cu[15], cu[16], cu[17], cu[18], cu[19],
-              session))
+              gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, h[0], h[1], h[2], h[3], h[4], h[5],
+              h[6], h[7], h[8], h[9], h[10], h[11], session))
         return; /* C7: refused by the writer: the next poll tries again, the credit of six is not spent */
     g_last_ls_n = n;
     g_stop_rows++;
@@ -1058,38 +1056,17 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
         *base_key = 0; /* a session's end: the next session's first minute row prints every field */
 }
 
-/* The preload's playout cushion (waa/aacfix/README.md "Playout cushion") beside the third row, early and at the end: the latest Start's FIFO levels, units dropped at the cap and repeated, silences that ended with sound
- * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder, 3 the
- * clock lost in mid-Start), the
- * FIFO's level at the first hand-off (lvl: 8 or more the count began the feeding, fewer the 150 ms; -1 not fed), the
- * link-adaptive mode (mode 0 TIGHT, 1 WIDE, 2 shrinking; wide: entries into WIDE, wide_s: seconds in it; sdrop: units
- * dropped at the Start, kdrop: by shrinking; dly: the mean delay of the FIFO and the stock chain while fed, ms), and the
- * session's media arrival gaps and the media device's zero runs in the classes 200/300/500/700/1000/2000+ ms. Only for
- * a state with the cushion's keys and a media path. */
-static void stream_cush_row(const struct stream_in *in, const char *when, const char *session)
+/* Keep the journal row name recognized by SAVE LOGS. The minute is reserved for agap. */
+static void stream_histogram_row(const struct stream_in *in, const char *when, const char *session)
 {
-    static const char *const k[] = {"cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil", "cu_sil_ms", "cu_pre", "cu_fb",
-                                    "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
-                                    "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "cu_lvl", "cu_mode",
-                                    "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly"};
-    long long v[sizeof k / sizeof *k];
-    for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
-        if (field(g_state_line, k[i], &v[i])) v[i] = -1;
-    if (v[0] == -1 || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
+    if (!strcmp(when, "minute") || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
         return;
-    /* The row's 383 bytes bound the width of each new field. */
-    static const long long top[] = {99, 9, 999, 99999999, 9999, 9999, 9999};
-    v[23] /= v[23] > 0 ? 1000 : 1; /* WIDE in seconds */
-    for (unsigned i = 20; i < 27; i++)
-        v[i] = v[i] > top[i - 20] ? top[i - 20] : v[i] < -1 ? -1 : v[i];
-    if (!strcmp(when, "minute")) /* Leave room for agap. Finished Starts carry the histograms in stream_stop. */
-        return;
-    note("stream-cush gen=%s sess=%lld max=%lld min=%lld drop=%lld rep=%lld sil=%lld sil_ms=%lld pre=%lld fb=%lld "
-         "lvl=%lld mode=%lld wide=%lld wide_s=%lld sdrop=%lld kdrop=%lld dly=%lld "
-         "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
-         in->gen, in->sess, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[20], v[21], v[22], v[23], v[24], v[25],
-         v[26], v[8], v[9], v[10], v[11], v[12], v[13],
-         v[14], v[15], v[16], v[17], v[18], v[19], when, session);
+    long long h[12];
+    stream_histograms(g_state_line, h);
+    if (h[0] < 0) return; /* older producer without the session histograms */
+    note("stream-cush gen=%s sess=%lld ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld "
+         "sample=%s session=%s", in->gen, in->sess, h[0], h[1], h[2], h[3], h[4], h[5],
+         h[6], h[7], h[8], h[9], h[10], h[11], when, session);
 }
 
 /* H3: the arrival evidence that today only the end row carries, on a third
@@ -1098,7 +1075,7 @@ static void stream_cush_row(const struct stream_in *in, const char *when, const 
  * file). A short drive ending in a power cut still has these numbers. */
 static void stream_aac3_row(const struct stream_in *in, const char *when, const char *session)
 {
-    stream_cush_row(in, when, session); /* the playout cushion beside it, early, each minute and at the end */
+    stream_histogram_row(in, when, session);
     if (!strcmp(when, "minute")) {
         /* H3/C4: only the session constants (gen, sess, pi) go in the early and end rows; every changing
          * field is here, so a drive ended by a power cut keeps them to its last minute */

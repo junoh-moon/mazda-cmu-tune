@@ -60,8 +60,11 @@ echo "umount ${1##*/}" >> "$CMUTUNE_ROOT/trace"
 /usr/bin/find "$1" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} +
 /bin/rm -f "$CMUTUNE_ROOT/mount-source" "$CMUTUNE_ROOT/proc/mounts" "$CMUTUNE_ROOT/stock-bind-source"
 SH
+# Preserve the actual filesystem-stat applet for the tmpfs space check.
+if [ -x "$1/stat" ]; then mv "$1/stat" "$1/stat.fs"; else ln -s /usr/bin/stat "$1/stat.fs"; fi
 cat > "$1/stat" <<'SH'
 #!/bin/sh
+if [ "$#" = 4 ] && [ "$1 $2 $3" = "-f -c %a %S" ]; then exec "$0.fs" "$@"; fi
 [ "$#" = 3 ] && [ "$1 $2" = "-c %d:%i" ] || exit 99
 path=$3
 if [ "$path" = "$CMUTUNE_ROOT/lib/firmware/updates" ] && [ -s "$CMUTUNE_ROOT/mount-source" ]; then

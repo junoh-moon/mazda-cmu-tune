@@ -25,8 +25,8 @@ MODULE = "sys/module/wl12xx"
 MODES = ("stall", "release", "kill-selector", "kill-helper", "kill-child",
          "fail", "full-tmp", "failed-revocation")
 
-# The current stage consists of checking a pinned image in place. Older versions
-# also copied it, bound it, verified the bind and detached on error.
+# The current worker stages one bounded RAM copy. Historical versions used
+# a bind mount, verified the bind and detached it on error.
 # Identify the actual operands, including the record fed to md5sum on stdin.
 WRAPPER = r'''#!/bin/sh
 name=${0##*/}
@@ -40,7 +40,7 @@ case "$name:$1" in
     awk:-v) case "$2" in path=*) point=check-mount;; n=*) point=lookup-pin;; esac;;
     ls:-A) point=check-updates;;
     readlink:*/3.0.35) point=check-version-link;;
-    rm:-f) case "$2" in */state.new) point=clear-record-temp;; esac;;
+    rm:-f) case "$2" in */state.new|*/prepared.new) point=clear-record-temp;; esac;;
     printf:cmutune-radio*) point=record-write;;
     printf:sum=*) point=record-checksum-write;;
     printf:%s*) case "$*" in *"radio_pick driver="*) point=result-row;; esac;;
@@ -48,12 +48,18 @@ case "$name:$1" in
     md5sum:*/wl12xx-diag.ko) point=diag-hash;;
     md5sum:*/lib/firmware/ti-connectivity/*bin) point=stock-image-hash;;
     md5sum:*/updates/*bin) point=bound-hash;;
-    md5sum:*/wl128x-fw-4-sr.bin*) point=stage-hash;;
+    md5sum:*/.bytes.*|md5sum:*/wl128x-fw-4-sr.bin*) point=stage-hash;;
     md5sum:) case "$(/usr/bin/readlink /proc/$$/fd/0)" in
-        */state.new*) point=record-checksum;; pipe:*) point=record-read-hash;; esac;;
-    fsync:*/state.new*) point=record-fsync;;
-    fsync:*) if [ -e "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/initializing" ]; then point=admission-fsync; else point=directory-fsync; fi;;
-    mv:-f) case "$2" in */state.new*) point=record-rename;; */initializing) point=finish-rename;; *cmutune-radio.new) point=result-rename;; esac;;
+        */state.new*|*/prepared.new*) point=record-checksum;; pipe:*) point=record-read-hash;; esac;;
+    fsync:*/state.new*|fsync:*/prepared.new*) point=record-fsync;;
+    fsync:*) if [ -e "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/initializing" ] || [ -e "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/prepared" ]; then point=admission-fsync; else point=directory-fsync; fi;;
+    mv:-f) case "$2" in */state.new*|*/prepared.new*) point=record-rename;; */initializing|*/prepared) point=finish-rename;; *cmutune-radio.new) point=result-rename;; esac;;
+    stat:-f) point=ram-space;;
+    awk:END*) point=ram-available;;
+    mkdir:*/active) point=ram-directory;;
+    mkdir:*/active/ti-connectivity) point=ram-image-directory;;
+    dd:if=*/images/*) point=stage-copy;;
+    ln:-s) point=prepare-link;;
     cp:*/fw-*) point=stage-copy;;
     mount:-o) point=mount;;
     umount:-l) point=unbind;;
@@ -65,13 +71,24 @@ if [ -e "$CASE_DIR/correcting" ]; then
         clear-record-temp|record-*|checksum-field|admission-fsync) point=correction-$point;;
     esac
 fi
-[ "${FAULT_WORKER:-}" = 1 ] || point=
+if [ "${FAULT_WORKER:-}" != 1 ]; then
+    point=
+    case "$name:$1:$2:$FAULT_POINT" in
+        rm:-f:*/.bytes.*:launcher-unlink/*) point=launcher-unlink;;
+        mv:-f:/proc/*/fd/6/.bytes.*:launcher-keep/*) point=launcher-keep;;
+        insmod:*/wl12xx.ko:*:stock-insert/*) point=stock-insert;;
+        flock:-n:9:launcher-lock/*) point=launcher-lock;;
+        mkdir:*/cmutune-radio-fw:*:launcher-mkdir/*) point=launcher-mkdir;;
+    esac
+fi
 real=$CAR_TOOLS/$name
 if [ ! -x "$real" ]; then real=$FAULT_BB; set -- "$name" "$@"; fi
 full_output() {
     [ -e "$CASE_DIR/full" ] || return 1
     case "$name" in
-        ln) return 0;;
+        ln)
+            for dest do :; done
+            case "$dest" in "$CMUTUNE_ROOT"/tmp/*|"$CMUTUNE_ROOT"/var/run/*) return 0;; esac;;
         echo|printf)
             case "$(/usr/bin/readlink /proc/$$/fd/1)" in
                 "$CMUTUNE_ROOT"/tmp/*|"$CMUTUNE_ROOT"/var/run/*) return 0;; esac;;
@@ -133,7 +150,8 @@ def snapshot(root):
             free = False
     partials = [str(p.relative_to(root)) for folder in ("tmp", "var/run")
                 for p in (root / folder).rglob("*") if p.is_file() and
-                (p.name.endswith((".new", ".bin")) or p.name in ("pending", "proposal"))]
+                (p.name.endswith(".new") or p.name.startswith(".bytes.") or p.name in ("pending", "proposal") or
+                 (p.name.endswith(".bin") and not (p == root / "var/run/cmutune-radio-fw/active" / IMAGE and image == "image-tim")))]
     radio = root / "data_persist/cmu-tune/radio"
     for tree in (radio / "images", radio / "fw-psi", radio / "fw-tim"):
         partials.extend(str(p.relative_to(root)) for p in tree.rglob("*")
@@ -170,7 +188,7 @@ def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="
             version.symlink_to(root / "var/run/cmutune-radio-fw/active")
         mock = case / "tools"
         mock.mkdir()
-        for cmd in ("printf", "echo", "md5sum", "fsync", "cp", "mount", "umount", "mv", "insmod", "ln", "rm", "wc", "awk", "ls", "cat", "head", "cut", "readlink"):
+        for cmd in ("flock", "stat", "mkdir", "dd", "printf", "echo", "md5sum", "fsync", "cp", "mount", "umount", "mv", "insmod", "ln", "rm", "wc", "awk", "ls", "cat", "head", "cut", "readlink"):
             write(mock / cmd, WRAPPER)
         # Block the old revocation calls without changing the status of normal rm/mv.
         for cmd in ("rm", "mv"):
@@ -188,7 +206,7 @@ fi\n'''
         # label each distinct digest (the old recipes use the same pipelines).
         labels = (('head -n', 'record-field'), ('md5sum < "$jt"', 'checksum-field'),
                   ('"$MODULE"', 'stock-field'), ('"$CAND"', 'diag-field'),
-                  ('"$image"', 'stage-field'))
+                  ('"$image"', 'stage-field'), ('"$radio_bytes"', 'stage-field'))
         source_lines = []
         for line in selector.splitlines(keepends=True):
             if ' | cut -c1-32' in line:
@@ -203,10 +221,11 @@ fi\n'''
         # Absolute stock paths only, never the selector's already-rooted variables.
         launcher = re.sub(r'(?<![a-zA-Z0-9_$/])/(data_persist|sys/module|lib/modules|lib/firmware|var/run|tmp|proc/sys)(?=/)',
                           lambda m: str(root) + m[0], launcher)
+        launcher = launcher.replace("< /proc/modules", f"< {root}/proc/modules")
         launcher = launcher.replace("/usr/bin/timeout", str(args.tools / "timeout"))
         if "radio_pid=$!" in launcher:
             launcher = launcher.replace("radio_pid=$!", 'radio_pid=$!\n        echo "$radio_pid" > "$CASE_DIR/child"')
-        if clock == "jump":
+        if clock in ("jump", "forward", "backward"):
             launcher = launcher.replace("/proc/uptime", str(case / "uptime"))
         (case / "uptime").write_text("100.00 0\n")
         # Exclude the stock prerequisites and stock's own insertion time.
@@ -231,6 +250,48 @@ fi\n'''
     command kill "$@"
 }
 """
+        if mode == "held-read":
+            watch += """
+read() {
+    if [ "${2:-}" = radio_state ] && [ -d "$CMUTUNE_ROOT/sys/module/wl12xx" ] &&
+        [ -s "$CASE_DIR/child" ]; then
+        # The same Live field is captured from the stock kernel in radio_vm_test.
+        # Keep every sysfs reader blocked, including the fallback's second read.
+        if [ "$(/bin/cat "$CMUTUNE_ROOT/sys/module/wl12xx/initstate")" = live ]; then
+            echo 'wl12xx 1 0 - Live 0x0' > "$CMUTUNE_ROOT/proc/modules"
+        fi
+        : > "$CASE_DIR/hit"
+        while [ ! -e "$CASE_DIR/release" ]; do /bin/sleep .03; done
+    fi
+    command read "$@"
+}
+"""
+        if clock in ("forward", "backward"):
+            # The injected instruction runs in the original ash, on the side of
+            # its read/decision under test. No race with Python clock polling.
+            hook = """
+launcher_tick() {
+    [ "$1" = "$FAULT_POINT" ] && [ -d "$CMUTUNE_ROOT/sys/module/wl12xx" ] || return 0
+    echo "$CLOCK_TICK 0" > "$CASE_DIR/uptime"
+    : > "$CASE_DIR/hit"
+}
+read() {
+    case "$*" in *radio_state*) launcher_tick launcher-live/before;; *radio_reply*) launcher_tick launcher-reply/before;; esac
+    command read "$@"; read_rc=$?
+    case "$*" in *radio_state*) launcher_tick launcher-live/after;; *radio_reply*) launcher_tick launcher-reply/after;; esac
+    return "$read_rc"
+}
+"""
+            watch += hook
+            launcher = launcher.replace("exec 6<&5", """launcher_tick launcher-publish/before
+    exec 6<&5
+    launcher_tick launcher-publish/after""", 1)
+            launcher = launcher.replace("radio_result() {", """radio_result() {
+    launcher_tick launcher-result/before
+    radio_result_body
+    launcher_tick launcher-result/after
+}
+radio_result_body() {""", 1)
         watch += 'printf() { "$FAULT_TOOLS/printf" "$@"; }\n'
         launcher = launcher.replace("#!/bin/sh\n", "#!/bin/sh\n" + watch, 1)
         write(case / "start", launcher)
@@ -260,6 +321,7 @@ fi\n''' + marker)
             write(mock / "insmod", ins)
         env = dict(os.environ, PATH=f"{mock}:{args.tools}:{os.environ['PATH']}",
                    CMUTUNE_ROOT=str(root), CMUTUNE_PATH=f"{mock}:{args.tools}", CASE_DIR=tmp,
+                   CLOCK_TICK="99.00" if clock == "backward" else "119.00",
                    FAULT_POINT=point, FAULT_MODE=mode, FAULT_TOOLS=str(mock), INIT=init, CASE_SCENARIO=scenario,
                    FAULT_BB=str(args.bb), CAR_TOOLS=str(args.tools))
         # Historical timeout, before there was a launcher-child pid assignment.
@@ -276,22 +338,44 @@ fi\n''' + marker)
                 while proc.poll() is None:
                     if (case / "hit").exists() and hit_at is None:
                         hit_at = time.monotonic()
-                        if init != "absent" or mode not in ("fail", "kill-helper", "full-tmp"):
+                        if clock == "jump" and (init != "absent" or mode not in ("fail", "kill-helper", "full-tmp")):
                             # Rename, so read never observes a truncated clock.
                             (case / "tick").write_text("119.00 0\n")
                             (case / "tick").replace(case / "uptime")
-                    if time.monotonic() - start > 22.0:
+                    if mode == "held-stock" and hit_at and time.monotonic() - hit_at >= .4:
+                        if not (case / "release").exists():
+                            assert read(case / "decision-ns") and not (root / "var/run/start_wifi_ready").exists()
+                            assert "wl12xx_sdio.ko" not in read(root / "trace")
+                            pending = root / "var/run/cmutune-radio-fw/active/ti-connectivity"
+                            assert all(p.stat().st_size == 0 for p in pending.glob(".bytes.*")), "R4: stock insert holds rejected RAM bytes"
+                            (case / "release").touch()
+                    if mode == "held-cleanup" and hit_at and not (case / "release").exists():
+                        view = snapshot(root)
+                        expected_image = "image-stock" if scenario == "insert-failed" else "image-tim"
+                        assert view["ready"] and view["lock"] and view["image"] == expected_image, ("cleanup delayed tail", view)
+                        if scenario == "insert-failed":
+                            folder = root / "var/run/cmutune-radio-fw/active/ti-connectivity"
+                            assert all(p.stat().st_size == 0 for p in folder.glob(".bytes.*")), "abandoned RAM pages still allocated"
+                        (case / "release").touch()
+                    # A held kernel name alone earns the second window. Accelerate
+                    # its final tick separately from the original deadline.
+                    if init != "absent" and clock == "jump" and hit_at and time.monotonic() > hit_at + .55:
+                        (case / "tick").write_text("135.00 0\n")
+                        (case / "tick").replace(case / "uptime")
+                    if time.monotonic() - start > (39 if init != "absent" and not args.history else 22):
                         raise AssertionError(f"R1: no decision in 22 s; last events={read(case / 'events').splitlines()[-4:]}")
                     time.sleep(.015)
                 end = int(read(case / "decision-ns") or time.time_ns())
                 delay = (end - int(read(case / "start-ns"))) / 1e9
-                assert 0 <= delay <= 18, f"R1: decision took {delay:.3f} s"
+                assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
                 if not args.history and not point:
                     control = ("wl12xx-diag.ko", "image-tim") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
                     assert before["image"] == "image-stock", ("R2: abandoned request published", before)
+                if mode == "held-read" or clock in ("forward", "backward"):
+                    assert before["ready"] and before["image"] == "image-stock" and "fw=unknown" in before["row"], ("late foreground handoff", before)
                 replace_install = (point, mode) == ("record-rename/before", "kill-selector")
                 if replace_install:
                     # REMOVE and REINSTALL acquired the lock. A late rename must
@@ -314,7 +398,7 @@ fi\n''' + marker)
                     os.kill(int(read(case / "endpoint")), signal.SIGKILL)
                 (case / "release").touch()
                 if (case / "hit").exists():
-                    if mode not in ("stall", "kill-helper"):
+                    if mode not in ("stall", "kill-helper", "clock-jump", "held-read"):
                         until = time.monotonic() + 5
                         while not (case / "returned").exists() and time.monotonic() < until:
                             time.sleep(.02)
@@ -365,6 +449,78 @@ fi\n''' + marker)
                     pass
                 proc.wait()
 
+def follower_matrix(args, recipe):
+    """Drive the stock shell one kernel second at a time, including both bounds."""
+    passed = 0
+    with tempfile.TemporaryDirectory(prefix="radio-follower-") as scratch:
+        case = Path(scratch)
+        root = case / "car"
+        tools = case / "tools"
+        tools.mkdir()
+        stock = (Path(os.environ["MX5DR_STOCK_ROOT"]) / "jci/scripts/start_wifi.sh").read_text()
+        launcher = stock.replace(recipe["WIFI_OLD"], recipe["WIFI_NEW"])
+        launcher = re.sub(r'(?<![a-zA-Z0-9_$/])/(data_persist|sys/module|lib/modules|var/run|tmp|proc/sys)(?=/)',
+                          lambda m: str(root) + m[0], launcher)
+        launcher = launcher.replace("< /proc/modules", f"< {root}/proc/modules")
+        write(case / "start", launcher.replace("/proc/uptime", str(case / "uptime")))
+        # No external clock process races the shell. Each one-second poll
+        # advances the kernel, then supplies the corresponding uptime sample.
+        write(tools / "sleep", """#!/bin/sh
+case "$1" in 0.2|0.05) exec /bin/sleep .02;; esac
+[ "$1" = 1 ] || exit 99
+if [ "$INIT" = frozen ]; then
+    echo '119.00 0' > "$CASE_DIR/uptime"
+    echo poll >> "$CASE_DIR/polls"
+    exit 0
+fi
+read tick idle < "$CASE_DIR/uptime"
+sec=$((${tick%.*} + 1))
+echo "$sec.00 0" > "$CASE_DIR/uptime"
+if [ "$sec" = "$END_AT" ]; then
+    case "$INIT" in
+        fail|hidden-fail) /bin/rm -rf "$CMUTUNE_ROOT/sys/module/wl12xx" "$CMUTUNE_ROOT/name-taken";;
+        live) echo live > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate";;
+    esac
+fi
+""")
+        for outcome in ("frozen", "fail", "live", "hidden-fail"):
+            seconds = (36,) if outcome == "frozen" else (19, 35, 36) if outcome == "hidden-fail" else range(1, 38)
+            for second in seconds:
+                shutil.copytree(args.root, root, symlinks=True)
+                core = root / MODULE
+                if outcome == "hidden-fail":
+                    # load_module reserves the name before publishing sysfs.
+                    write(root / "data_persist/cmu-tune/radio/pick", "#!/bin/sh\nexit 1\n")
+                    (root / "name-taken").write_text("coming\n")
+                else:
+                    core.mkdir()
+                    (core / "initstate").write_text("coming\n")
+                (case / "uptime").write_text("100.00 0\n")
+                env = dict(os.environ, PATH=f"{tools}:{args.tools}:{os.environ['PATH']}",
+                           CMUTUNE_ROOT=str(root), CASE_DIR=scratch, INIT=outcome, END_AT=str(100 + second))
+                proc = subprocess.run([str(args.shell), str(case / "start")], env=env,
+                                      capture_output=True, timeout=10)
+                trace = read(root / "trace").splitlines()
+                ready = (root / "var/run/start_wifi_ready").exists()
+                recovered = second <= 35
+                assert ready == recovered and (proc.returncode == 0) == recovered, (outcome, second, trace)
+                assert trace.count("insmod wl12xx_sdio.ko") == trace.count("ifconfig wlan0 up") == int(recovered)
+                assert trace.count("insmod wl12xx.ko") == int(outcome == "hidden-fail") + int(recovered and outcome != "live")
+                if recovered:
+                    assert read(root / "sdio-image") == "image-stock" and read(root / "sdio-state") == "live"
+                    driver = "existing" if outcome == "live" else "stock"
+                    row = read(root / "sdio-row")
+                    assert f"driver={driver} reason=late" in row and "fw=unknown" in row, (outcome, second, row)
+                elif outcome == "frozen":
+                    polls = read(case / "polls").splitlines()
+                    assert len(polls) == 17, ("frozen clock extended the second bound", len(polls))
+                else:
+                    assert read(case / "uptime") == "135.00 0", (outcome, second, read(case / "uptime"))
+                passed += 1
+                shutil.rmtree(root)
+    print(f"radio follower: {passed} cases, live/free at seconds 1..37, cutoff 35", flush=True)
+    return passed
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("root", "shell", "tools", "bb"):
@@ -377,6 +533,8 @@ def main():
             for name in ("car/radio-pick", "patches/radio_select.py"):
                 write(source / name, subprocess.check_output(["git", "show", f"{args.history}:{name}"], text=True))
         sources = runpy.run_path(str(source / "patches/radio_select.py")), (source / "car/radio-pick").read_text()
+        selected = os.environ.get("RADIO_FAULT_CASE", "")
+        follower_cases = follower_matrix(args, sources[0]) if not (args.history or selected) else 0
         if args.history:
             cases = {"c13c37bb": [("", "old-cut", "real", "absent")],
                      "60c075c5": [("mount/before", "kill-selector", "real", "absent")],
@@ -388,6 +546,7 @@ def main():
                      "record-checksum", "record-checksum-write", "record-fsync", "record-rename",
                      "boot-id", "read-record-body", "record-field", "checksum-field", "stock-field",
                      "diag-field", "stage-field", "request-length", "check-mount", "lookup-pin",
+                     "ram-space", "ram-available", "ram-directory", "ram-image-directory", "stage-copy", "prepare-link",
                      "check-updates", "check-version-link", "clear-record-temp", "admission-fsync", "finish-rename", "directory-fsync", "insmod", "result-row"}
             expected = {f"{step}/{side}" for step in steps for side in ("before", "after")}
             if events != expected:
@@ -409,27 +568,41 @@ def main():
             cases += [(event, mode, "jump", "absent", "insert-failed") for event in sorted(extra) for mode in MODES]
             cases += [("insmod/before", mode, "jump", state)
                       for mode in MODES for state in ("coming", "fail", "live")]
+            cases += [("launcher-initstate/before", "held-read", "real", "absent")]
+            cases += [(step + "/" + side, "held-cleanup", "jump", "absent", scenario)
+                      for step, scenario in (("launcher-unlink", "insert-failed"), ("launcher-keep", "accepted"))
+                      for side in ("before", "after")]
+            cases += [("stock-insert/" + side, "held-stock", "jump", "absent", "insert-failed")
+                      for side in ("before", "after")]
+            cases += [(step + "/" + side, mode, "jump", "absent")
+                      for step in ("launcher-mkdir", "launcher-lock")
+                      for side in ("before", "after") for mode in ("release", "fail")]
+            cases += [(point + "/" + side, "clock-jump", clock, "absent")
+                      for point in ("launcher-live", "launcher-reply", "launcher-result", "launcher-publish") for side in ("before", "after")
+                      for clock in ("forward", "backward")]
             cases += [("record-fsync/before", "release", "real", "absent"),
                       ("insmod/before", "release", "real", "coming"),
                       ("stage-hash/before", "stall", "real", "absent"),
                       ("result-row/after", "stall", "real", "absent")]
-        selected = os.environ.get("RADIO_FAULT_CASE")
         if selected:
             cases = [c for c in cases if ",".join(c) == selected]
             if not cases:
                 raise SystemExit(f"unknown fault case {selected}")
         failures = 0
-        worst = 0
+        worst = pending_worst = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             jobs = {pool.submit(run_case, args, sources, *c): c for c in cases}
             for job in concurrent.futures.as_completed(jobs):
                 try:
                     delay, _ = job.result()
-                    worst = max(worst, delay)
+                    if jobs[job][3] == "absent":
+                        worst = max(worst, delay)
+                    else:
+                        pending_worst = max(pending_worst, delay)
                 except (OSError, AssertionError) as exc:
                     failures += 1
                     print("FAIL", args.history or "current", *jobs[job], exc, flush=True)
-        print(f"radio faults: {len(cases)} cases, {failures} failed, worst continuation {worst:.3f} s", flush=True)
+        print(f"radio faults: {len(cases) + follower_cases} cases, {failures} failed, worst R1 decision {worst:.3f} s, pending {pending_worst:.3f} s", flush=True)
         return bool(failures)
 
 if __name__ == "__main__":

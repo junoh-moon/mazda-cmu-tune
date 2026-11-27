@@ -305,10 +305,13 @@ for radio_file in jci/scripts/start_wifi.sh jci/scripts/check-config.sh \
     lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin; do
     mkdir -p "$F/${radio_file%/*}"; cp -p "$ROOTFS/$radio_file" "$F/$radio_file"
 done
+mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
 checkv 'install with a foreign firmware search folder: warning in existing restart window' \
     'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware setup skipped" && left' 'tails "$DLOG"'
+checkv 'paused Wi-Fi trial appears in the existing restart window' \
+    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused" && left' 'tails "$DLOG"'
 # Other cases start with the original fixture, which has no radio target scripts.
 rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
 # the INSTALL press plans again from the car (the car can change while the first screen is open)
@@ -448,14 +451,23 @@ rm -rf "$D2"
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"
+mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 touch_run 0 0
 check 'update: AA DR row says UPDATE' 'grep -qE "AA DR +1\.0\.4 > 1\.0\.6 +UPDATE" "$DLOG"'
 touch_run 1
+check 'AA DR-only update shows the existing paused Wi-Fi trial in its result' \
+    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kinds)" = "1 0 |" ] && [ "$(car_v)" = 1.0.6 ] && pin_ok && restarted && [ ! -f "$F/tt.calls" ]'
 reset
 
 # 5. TOOLS, REINSTALL: CMU TUNE and AA DR again although current
+for radio_file in jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
+    cp -p "$ROOTFS/$radio_file" "$F/$radio_file"
+done
+mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 touch_run 0 2 1 1
+checkv 'TOOLS REINSTALL resumes the Wi-Fi trial and says so at restart' \
+    '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes resume next start"' 'tails "$DLOG" "$LOG_U"'
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 

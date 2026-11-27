@@ -1,4 +1,4 @@
-FW_SLOT=/var/run/cmutune-radio-fw
+FW_RAM=/var/run/cmutune-radio-fw
 radio_pick=/data_persist/cmu-tune/radio/pick
 radio_module=/sys/module/wl12xx
 radio_report=/tmp/cmutune-radio
@@ -8,68 +8,174 @@ radio_clock() {
     case "$radio_s" in ''|*[!0-9]*) return 1;; esac
     case "$radio_cs" in [0-9][0-9]) radio_cs=$((1$radio_cs - 100));; *) return 1;; esac
 }
-radio_in_time() {
+radio_elapsed_time() {
     radio_clock || return 1
     radio_elapsed=$(((radio_s - radio_start_s) * 100 + radio_cs - radio_start_cs))
-    # Reserve two polls and a tmpfs operation before the 18 s decision bound.
-    [ "$radio_elapsed" -ge 0 ] && [ "$radio_elapsed" -lt "$((18 * 100 - 50))" ]
+    [ "$radio_elapsed" -ge "$radio_last" ] || return 1
+    radio_last=$radio_elapsed
+}
+radio_in_time() {
+    radio_elapsed_time && [ "$radio_elapsed" -lt 1750 ]
+}
+radio_sys_live() {
+    IFS= read -r radio_state 2>/dev/null < "$radio_module/initstate" || return 2
+    [ "$radio_state" = live ]
+}
+radio_proc_live() {
+    # /proc/modules has the same kernel state when the sysfs read is stuck.
+    while read -r module size refs deps state rest; do
+        [ "$module" != wl12xx ] || { [ "$state" = Live ]; return; }
+    done < /proc/modules
+    return 1
+}
+radio_probe() {
+    "$1" 9>&- &
+    radio_reader=$!
+    for radio_tick in 1 2 3 4; do
+        kill -0 "$radio_reader" 2>/dev/null || { wait "$radio_reader"; return; }
+        sleep 0.05 || break
+    done
+    if kill -0 "$radio_reader" 2>/dev/null; then
+        kill -KILL "$radio_reader" 2>/dev/null || :
+        return 2
+    fi
+    wait "$radio_reader"
 }
 radio_live() {
-    radio_state=
-    IFS= read -r radio_state 2>/dev/null < "$radio_module/initstate" && [ "$radio_state" = live ]
+    [ -d "$radio_module" ] || return 1
+    radio_probe radio_sys_live; radio_status=$?
+    if [ "$radio_status" = 2 ] && [ "${1:-}" != accept ]; then radio_probe radio_proc_live; return; fi
+    return "$radio_status"
 }
-radio_poll() {
-    # Independent open descriptions keep the reader at offset zero. Unlink
-    # before starting any worker; nothing needs revoking after a deadline.
-    rm -f "$FW_SLOT/proposal" || return
-    "$radio_pick" prepare 9>&- 1>&8 8>&- 7<&- 2>/dev/null &
-    radio_pid=$!
-    radio_rc=1
-    while kill -0 "$radio_pid" 2>/dev/null && radio_in_time; do sleep 0.2 || break; done
-    if ! kill -0 "$radio_pid" 2>/dev/null && radio_in_time; then
-        wait "$radio_pid"; radio_rc=$?
-        IFS= read -r radio_reply <&7 || radio_reply=
-        radio_live || radio_rc=1
-        radio_result
+radio_work() {
+    # Acquire on the original shell's open file description. Nothing that
+    # touches flash inherits it, including the selector executable itself.
+    flock -n 9 || return 75
+    exec 9>&-
+    umask 077
+    mkdir "$FW_RAM" && cd "$FW_RAM" || return 1
+    exec "$radio_pick" prepare "$radio_owner" > "reply.$radio_owner"
+}
+radio_enable() {
+    # fd 5 is already open on the verified tmpfs directory. Only this
+    # builtin can make the prepared proc link resolve in the helper.
+    radio_in_time || return 1
+    exec 6<&5
+    if radio_in_time && radio_note; then return 0; fi
+    exec 6<&-
+    return 1
+}
+radio_finish() {
+    [ -e "$FW_RAM/reply.$$" ] || return 0
+    if [ "$radio_enabled" = yes ]; then
+        # The stock tail has used the pinned RAM file through fd 6. Rename
+        # at the same directory inode for later requests and release the fd.
+        mv -f "/proc/$$/fd/6/.bytes.$$" "/proc/$$/fd/6/wl128x-fw-4-sr.bin"
     else
-        kill -KILL "$radio_pid" 2>/dev/null || :
+        radio_discard
     fi
+    rm -f "$FW_RAM/reply.$$" "$FW_RAM/enter.$$"
+    rmdir "$FW_RAM" 2>/dev/null || :
 }
 radio_attempt() {
-    if ! flock -n 9; then
+    radio_work 2>/dev/null &
+    radio_pid=$!
+    trap 'radio_finish' EXIT
+    radio_polls=0
+    while kill -0 "$radio_pid" 2>/dev/null && radio_in_time && [ "$radio_polls" -lt 80 ]; do
+        sleep 0.2 || break
+        radio_polls=$((radio_polls + 1))
+    done
+    if kill -0 "$radio_pid" 2>/dev/null; then
+        kill -KILL "$radio_pid" 2>/dev/null || :
+        # An abandoned acquisition may still hold fd 9. Unlock its shared
+        # description explicitly. Every later applet already closed fd 9.
+        [ -e "$FW_RAM/reply.$$" ] || flock -u 9
+        return
+    fi
+    radio_in_time || return
+    wait "$radio_pid"; radio_rc=$?
+    if [ "$radio_rc" = 75 ]; then
         radio_line='radio_pick driver=stock reason=busy out=- fw=unknown'
         return
     fi
-    (umask 077; mkdir "$FW_SLOT") || return
-    radio_poll 8> "$FW_SLOT/proposal" 7< "$FW_SLOT/proposal"
+    IFS= read -r radio_reply 2>/dev/null < "$FW_RAM/reply.$$" || radio_reply=
+    radio_live accept || radio_rc=1
+    radio_result
+    if ! radio_in_time; then radio_line=; return; fi
+    if [ "$radio_trial" = yes ]; then
+        if radio_enable 5< "$radio_dir"; then radio_enabled=yes
+        else radio_line='radio_pick driver=existing reason=late out=- fw=unknown'; fi
+    fi
 }
-radio_images=${radio_pick%/*}/images
+radio_stock() { @STOCK_INSERT@; }
+radio_follow() {
+    # SM allows 45 s from service start. Leave 10 s for the stock modules
+    # and tail; the wireless daemon stops waiting at its own 60 s deadline.
+    radio_elapsed_time || return 1
+    radio_left=$((3500 - radio_elapsed))
+    while [ "$radio_left" -ge 0 ]; do
+        radio_live && return 0
+        if [ ! -d "$radio_module" ]; then
+            radio_stock && radio_live || return 1
+            radio_line='radio_pick driver=stock reason=late out=- fw=unknown'
+            return 0
+        fi
+        [ "$radio_left" -gt 0 ] || break
+        if [ "$radio_left" -ge 100 ]; then
+            sleep 1 || break
+            radio_left=$((radio_left - 100))
+        else
+            case "$radio_left" in ?) sleep "0.0$radio_left";; *) sleep "0.$radio_left";; esac || break
+            radio_left=0
+        fi
+        radio_elapsed_time || break
+        # A frozen clock cannot give us extra polls. Check once at the end
+        # of the last scheduled sleep even if its wakeup was a little late.
+        radio_remaining=$((3500 - radio_elapsed))
+        [ "$radio_left" -le "$radio_remaining" ] || [ "$radio_left" = 0 ] || radio_left=$radio_remaining
+    done
+    return 1
+}
 radio_lock=/tmp/.mx5dr-mount.lock
-radio_line=
+radio_owner=$$; radio_paths
+radio_enabled=; radio_line=; radio_last=0; radio_started=
+exec 6<&-
+if radio_clock; then
+    radio_start_s=$radio_s; radio_start_cs=$radio_cs; radio_started=yes
+fi
 if radio_live; then
     [ -s "$radio_report" ] || radio_line='radio_pick driver=existing reason=loaded out=- fw=unknown'
 else
-    if [ ! -d "$radio_module" ] && radio_clock; then
-        radio_start_s=$radio_s; radio_start_cs=$radio_cs
+    if [ ! -d "$radio_module" ] && [ "$radio_started" = yes ]; then
         if [ ! -e "$radio_lock" ]; then (umask 077; : >> "$radio_lock") 2>/dev/null || :; fi
         if [ -f "$radio_lock" ] && [ ! -L "$radio_lock" ]; then radio_attempt 9>> "$radio_lock"; fi
     fi
-    if radio_live; then
+    # Stock insmod can wait in the kernel. Give rejected pages back before
+    # entering it, even if an abandoned hash still has the inode open.
+    if [ "$radio_enabled" != yes ] && [ -f "$FW_RAM/reply.$$" ] && [ -f "$radio_bytes" ]; then
+        : > "$radio_bytes"
+    fi
+    if [ "$radio_enabled" = yes ] || radio_live; then
         case "$radio_line" in 'radio_pick driver=diag '*) ;; *)
             radio_line='radio_pick driver=existing reason=late out=- fw=unknown';; esac
     else
-        # Only this shell can publish. Withholding its link revokes the trial
-        # even if every cleanup fails or an abandoned helper returns later.
         if [ ! -d "$radio_module" ]; then
-            if ! @STOCK_INSERT@; then
-                radio_line='radio_pick driver=existing reason=late out=- fw=unknown'
-            fi
+            radio_stock || radio_line='radio_pick driver=existing reason=late out=- fw=unknown'
         fi
         if ! radio_live; then
-            radio_line='radio_pick driver=existing reason=init-unavailable out=- fw=unknown'
-            radio_note
-            exit 1
+            radio_line='radio_pick driver=existing reason=late out=- fw=unknown'
+            if [ -d "$radio_module" ] && [ -f "$FW_RAM/enter.$$" ]; then
+                # The durable preparation belongs to this actual insertion.
+                # Keep flash I/O off the stock continuation even if pick died.
+                (cd "${radio_pick%/*}" && mv -f ./prepared ./initializing && fsync .) </dev/null >/dev/null 2>&1 &
+            fi
+            if [ ! -d "$radio_module" ] || [ -z "$radio_started" ] || ! radio_follow; then
+                radio_line='radio_pick driver=existing reason=init-unavailable out=- fw=unknown'
+                radio_note
+                exit 1
+            fi
         fi
     fi
 fi
-radio_note
+[ "$radio_enabled" = yes ] || radio_note

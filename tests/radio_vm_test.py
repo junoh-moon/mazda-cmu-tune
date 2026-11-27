@@ -93,6 +93,9 @@ echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
 echo "PICK_AGAIN_LINE $(cat /tmp/cmutune-radio)"
 # The stock udev helper accepts SYSFS_PATH. Capture its real bytes at a
 # synthetic firmware endpoint; this VM has no SDIO card to make that request.
+# Hide the entire persistent filesystem before the stock helper opens its input.
+mount -t tmpfs -o size=4k tmpfs /data_persist
+echo "PERSIST_HIDDEN $?"
 ep=/fw-request/class/firmware/dev/fw
 mkdir -p "$ep"; : > "$ep/data"; : > "$ep/loading"
 SYSFS_PATH=/fw-request /usr/libexec/firmware --firmware=ti-connectivity/wl128x-fw-4-sr.bin --devpath=/class/firmware/dev/fw
@@ -131,6 +134,18 @@ def put(name, data, mode=0o755):
     files[name] = (stat.S_IFREG | mode, data)
 def stock_file(name, mode=0o755):
     put(name, open(os.path.join(ROOTFS, name), 'rb').read(), mode)
+# No SDIO card is emulated. Exercise the real udev helper precisely at
+# interface-up as well as after the service exits. The former still has the
+# original ash's fd open; the latter can use only the persistent RAM name.
+put('sbin/ifconfig', b"""#!/bin/sh
+mount -t tmpfs -o size=4k tmpfs /data_persist || exit 1
+ep=/interface/class/firmware/dev/fw
+mkdir -p "$ep"; : > "$ep/data"; : > "$ep/loading"
+SYSFS_PATH=/interface /usr/libexec/firmware --firmware=ti-connectivity/wl128x-fw-4-sr.bin --devpath=/class/firmware/dev/fw
+echo "AT_INTERFACE $(cat "$ep/loading") $(md5sum "$ep/data")"
+umount /data_persist
+exec /bin/busybox ifconfig "$@"
+""")
 put('init', INIT.encode())
 stock_file('bin/busybox')
 stock_file('usr/libexec/firmware')
@@ -232,8 +247,11 @@ check('live sysfs state and pinned psi at the helper path with no boot-time moun
       'INITSTATE live' in log and 'FW_MOUNT 0' in log and
       f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/3.0.35/' in log)
 check('stock firmware helper delivers pinned psi on acceptance, stock on fallback and ENOSPC',
-      f'HANDOFF 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
+      'PERSIST_HIDDEN 0' in log and f'HANDOFF 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
       all(f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
+check('stock helper at interface-up with all flash sources hidden',
+      f'AT_INTERFACE 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
+      all(f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))

@@ -181,6 +181,18 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
         *worker_clock += 650;
         read_cost_us += 650000;
     }
+    if (sel == FWR_GATE && !strcmp(mode, "two-replies")) {
+        /* Two autonomous gate answers queued on one coordinator wake: the first is a soft breach, the
+           second is hard. The worker's virtual clock jumps a gate interval between them. */
+        ++*gate_reads;
+        if (*gate_reads == 1) {
+            read_cost_us += 25000;
+            *worker_clock += 500;
+        } else if (*gate_reads == 2)
+            read_cost_us += 150000;
+        else
+            return 0; /* no further answers while the coordinator is still busy */
+    }
     if (!strcmp(mode, "error") || no_id) {
         memset(out, 0, 36);
         p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)(no_id ? -EOPNOTSUPP : -ENODEV));
@@ -191,7 +203,9 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
         return 0;
     if (sel == FWR_ID_PSI && !strcmp(mode, "late-psi"))
         usleep(240000); /* beyond the coordinator's stepped 1 s deadline */
-    read_cost_us += !strcmp(mode, "slow") ? 6000 : 100;
+    read_cost_us += !strcmp(mode, "slow") ? 6000 : !strcmp(mode, "slow-soft") ? 15000 :
+                    !strcmp(mode, "rows-slow") ? 9000 : !strcmp(mode, "rows") ? 6364 :
+                    !strcmp(mode, "two-replies") ? 0 : 100;
     if (!strcmp(mode, "hold-field")) {
         usleep(300000);
         return 0;
@@ -226,6 +240,15 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
         real = dlsym(RTLD_NEXT, "sendto");
     if (fd != nl_fd)
         return real(fd, buf, n, flags, to, tl);
+    const unsigned char *gate_q = buf;
+    if (!strcmp(mode, "hold-gate") && n >= 48 && gate_q[16] == 45) {
+        unsigned sel = g32(gate_q + 44) - 0xf0;
+        if (sel == FWR_GATE) { /* a driver holding the chip inside sendto: no answer at all */
+            ++*gate_reads;
+            usleep(2200000);
+            return (ssize_t)n;
+        }
+    }
     uint8_t out[1024];
     size_t m = answer(buf, n, out);
     if (m && write(nl_peer, out, m) != (ssize_t)m)
@@ -344,7 +367,7 @@ static int rows_mode(void)
         p32(b + 96, 300 * 4), p32(b + 104, 25), p32(b + 112, 6);
         put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
     }
-    session("ok");
+    session("rows-slow"); /* sustained SLOW: 11 ms reads, a four-digit cost, one gate read a minute */
     for (int minute = 0; minute < 10; minute++) {
         for (int k = 0; k < 6; k++) {
             /* The writer test needs representative rows and their widths.
@@ -360,7 +383,7 @@ static int rows_mode(void)
             fwr_begin_pass(0);
             fwr_diag_sample(now_ms);
         }
-        fwr_minute_rows();
+        fwr_minute_rows(1);
     }
     fwr_session_end();
     for (int i = 0; i < nrows; i++)
@@ -378,7 +401,7 @@ static void settle(void)
         if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD)
             return;
         usleep(5000);
-        fwr_minute_rows();
+        fwr_minute_rows(1);
     }
 }
 static int count_rows(const char *prefix)
@@ -534,6 +557,95 @@ static int overdue_gate_case(void)
     return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+/* F1a: the coordinator can collect two autonomous replies on one wake. The first (25 ms) switches to
+   SLOW; the second (150 ms) must still reach the hard breaker before any mode filter drops it. */
+static int two_replies_case(void)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-two-%d", getpid());
+        char sys[300], rm[300];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", "/nonexistent", 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        node(0x103, 5, 10);
+        now_ms = 100000;
+        *gate_reads = 0;
+        session("two-replies");
+        for (int i = 0; i < 200 && *gate_reads < 1; i++) {
+            fwr_tick(now_ms, NULL);
+            usleep(2000);
+        }
+        while (*gate_reads < 2)
+            usleep(5000);
+        fwr_collect(now_ms); /* one wake collects both */
+        int off = count_rows("fwread breach=slow read_us=150000 mode=off") == 1;
+        fwr_minute_rows(1);
+        const char *r = row_with("fwgate ");
+        unsigned p99 = 0, max = 0;
+        if (r && strstr(r, "cost_us="))
+            sscanf(strstr(r, "cost_us="), "cost_us=%u/%u", &p99, &max);
+        int row_off = r && strstr(r, "mode=off") && max >= 150000;
+        fwr_session_end();
+        settle();
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        fprintf(stderr, "two replies on one wake: notice=%d row=%d max=%u\n", off, !!row_off, max);
+        _exit(off && row_off ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* F1b: with no explicit request outstanding the autonomous 2 Hz read is held inside sendto. Its start
+   must be on the same 1 s watchdog, latched OFF for the boot and the next session. */
+static int hold_gate_case(void)
+{
+    pid_t child = fork();
+    if (child < 0)
+        abort();
+    if (!child) {
+        fixture_pid = getpid();
+        snprintf(root, sizeof root, "/tmp/fwread-holdgate-%d", getpid());
+        char sys[300], rm[300];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", "/nonexistent", 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        node(0x103, 5, 10);
+        now_ms = 100000;
+        *gate_reads = 0;
+        session("hold-gate");
+        run_for(800); /* the clock/clear/arm requests answer; only the gate read is held */
+        int early = count_rows("fwread breach=");
+        run_for(1200);
+        int off = count_rows("fwread breach=timeout mode=off") == 1;
+        fwr_minute_rows(1);
+        const char *r = row_with("fwgate ");
+        int row_off = r && strstr(r, "mode=off");
+        fwr_session_end();
+        settle();
+        session("ok");
+        run_for(1000);
+        fwr_minute_rows(1);
+        r = row_with("fwgate ");
+        int next_off = r && strstr(r, "n=0/0") && strstr(r, "mode=off");
+        fwr_session_end();
+        settle();
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        fprintf(stderr, "held autonomous gate: early=%d off=%d row=%d next=%d reads=%lld\n", early, off,
+                !!row_off, !!next_off, *gate_reads);
+        _exit(early == 0 && off && row_off && next_off && *gate_reads >= 1 ? 0 : 1);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static int rows_mode(void);
 static void blocked(int sig)
 {
@@ -571,6 +683,8 @@ int main(int argc, char **argv)
     CHECK("fwid: a late contradictory reply still vetoes the selector",
           fwid_case("late-psi", " fwid=", 0, 1, 0));
     CHECK("worker checks queued commands before another overdue gate sample", overdue_gate_case());
+    CHECK("two replies on one wake: the second's hard cost latches OFF", two_replies_case());
+    CHECK("an autonomous gate read held with no explicit request times out for the boot", hold_gate_case());
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */
@@ -639,33 +753,67 @@ int main(int argc, char **argv)
     CHECK("peer: none, or a broken line", fwr_peer_parse("abc", 3, &p) && fwr_peer_parse("waa_peer hlid=x", 15, &p));
 
     /* ---- the cost breaker. The car's own gate reads: 5.960 ms at 81.821 s and 6.364 ms at 189.880 s,
-       the second while both cores were saturated by the CMU TUNE profiler snapshot at 181 s. The old
-       5 ms / 2 ms p99 limits threw away every gate sample after 190 s (fwgate n=0/0, stall gate=-). */
+       the second while both cores were saturated by the CMU TUNE profiler snapshot at 181 s. The new
+       12 ms read / 8 ms p99 limits keep both with about twice their cost as headroom. */
     struct fwr_cost k = {0};
     unsigned p99, max;
     int b = 0;
     for (int i = 0; i < 120; i++)
         b |= fwr_cost_read(&k, 800 + i);
-    CHECK("cost: 120 reads under 1 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_FAST && p99 == 918 && max == 919);
+    CHECK("cost: 120 reads under 1 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max, 1) && k.mode == FWR_FAST && p99 == 918 && max == 919);
     CHECK("cost: the car's 5.960 ms read is no breach", !fwr_cost_read(&k, 5960) && k.mode == FWR_FAST);
     CHECK("cost: the car's 6.364 ms read under load is no breach", !fwr_cost_read(&k, 6364) && k.mode == FWR_FAST);
-    CHECK("cost: a read over 20 ms backs off to once a minute", fwr_cost_read(&k, 25000) && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
-    (void)fwr_cost_minute(&k, &p99, &max);
-    CHECK("cost: a second slow read repeats the back-off, not off", fwr_cost_read(&k, 25000) && k.mode == FWR_SLOW);
-    (void)fwr_cost_minute(&k, &p99, &max);
-    for (int m = 0; m < FWR_RECOVER_MINUTES; m++) {
-        for (int i = 0; i < 120; i++)
-            b |= fwr_cost_read(&k, 1000);
-        b |= fwr_cost_minute(&k, &p99, &max);
+    CHECK("cost: a read over 12 ms backs off to once a minute", fwr_cost_read(&k, 12500) && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
+    (void)fwr_cost_minute(&k, &p99, &max, 1);
+    CHECK("cost: a second slow read repeats the back-off, not off", fwr_cost_read(&k, 12500) && k.mode == FWR_SLOW);
+    (void)fwr_cost_minute(&k, &p99, &max, 1);
+    /* F4: empty, partial and session-end rows do not advance recovery. */
+    (void)fwr_cost_minute(&k, &p99, &max, 1); /* n=0 */
+    (void)fwr_cost_minute(&k, &p99, &max, 0); /* partial end row */
+    CHECK("cost: an empty, partial or session-end minute does not recover", k.mode == FWR_SLOW && k.quiet == 0);
+    k.gate_ok = 1;
+    fwr_cost_read(&k, 8000);
+    (void)fwr_cost_minute(&k, &p99, &max, 1);
+    CHECK("cost: one full quiet minute with a gate read is not enough", k.mode == FWR_SLOW && k.quiet == 1);
+    k.gate_ok = 1;
+    fwr_cost_read(&k, 8000);
+    (void)fwr_cost_minute(&k, &p99, &max, 1);
+    CHECK("cost: two full quiet minutes with gate reads recover the 2 Hz reads", k.mode == FWR_FAST && k.quiet == 0 && p99 == 8000);
+    {   /* a breach resets the count, and a minute without a gate read does not advance it */
+        struct fwr_cost r = {0};
+        fwr_cost_read(&r, 12500);
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        fwr_cost_read(&r, 1000); /* no gate read this minute */
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        CHECK("cost: a minute without a gate read does not count", r.mode == FWR_SLOW && r.quiet == 0);
+        r.gate_ok = 1;
+        fwr_cost_read(&r, 1000);
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        CHECK("cost: one good minute leaves SLOW", r.mode == FWR_SLOW && r.quiet == 1);
+        fwr_cost_read(&r, 12500);
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        CHECK("cost: a breach resets the recovery count", r.mode == FWR_SLOW && r.quiet == 0);
+        r.gate_ok = 1;
+        fwr_cost_read(&r, 1000);
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        r.gate_ok = 1;
+        fwr_cost_read(&r, 1000);
+        (void)fwr_cost_minute(&r, &p99, &max, 1);
+        CHECK("cost: two good minutes after a breach recover", r.mode == FWR_FAST);
     }
-    CHECK("cost: quiet minutes recover the 2 Hz reads", !b && k.mode == FWR_FAST && p99 == 1000);
     struct fwr_cost costp = {0};
     for (int i = 0; i < 120; i++)
         fwr_cost_read(&costp, 5960 + i % 4);
-    CHECK("cost: a minute p99 like the car's 6 ms is no breach", !fwr_cost_minute(&costp, &p99, &max) && costp.mode == FWR_FAST && p99 == 5963);
+    CHECK("cost: a minute p99 like the car's 6 ms is no breach", !fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_FAST && p99 == 5963);
     for (int i = 0; i < 120; i++)
-        fwr_cost_read(&costp, 11000);
-    CHECK("cost: a p99 over 10 ms backs off but keeps reading", fwr_cost_minute(&costp, &p99, &max) && costp.mode == FWR_SLOW && !strcmp(costp.why, "p99"));
+        fwr_cost_read(&costp, 7000);
+    CHECK("cost: a p99 under 8 ms leaves 2 Hz", !fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_FAST && p99 == 7000);
+    for (int i = 0; i < 120; i++)
+        fwr_cost_read(&costp, 9000);
+    CHECK("cost: a p99 over 8 ms backs off but keeps reading", fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_SLOW && !strcmp(costp.why, "p99"));
+    struct fwr_cost lim = {0};
+    CHECK("cost: a 12 ms read is no soft breach, 100 ms latches OFF",
+          !fwr_cost_read(&lim, 12000) && fwr_cost_read(&lim, 100000) && lim.mode == FWR_OFF && !strcmp(lim.why, "slow"));
     struct fwr_cost h = {0};
     CHECK("cost: a read over 100 ms stops the reads for the boot", fwr_cost_read(&h, 150000) && h.mode == FWR_OFF && !strcmp(h.why, "slow"));
     CHECK("cost: an OFF breaker takes no more reads", !fwr_cost_read(&h, 1000000));
@@ -711,7 +859,7 @@ int main(int argc, char **argv)
     session("ok");
     CHECK("only a missing leaf in the driver directory accepts the selector claim",
           !fwr_firmware_unverified() && !fwr_confirm_due());
-    CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
+    CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(1), !count_rows("fwgate")));
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];
         put_file("debug/ieee80211/phy0/wl12xx/driver_state", "ap_fw_ps_map = 0x8\n", 19);
@@ -725,7 +873,7 @@ int main(int argc, char **argv)
     value = 0x800;
     session("ok");
     run_for(60000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     const char *r = row_with("fwgate ");
     CHECK("2 Hz gate reads for a minute: about 120 answered, all set, cost measured", r && strstr(r, " set=") &&
           strstr(r, "mode=2hz") && !strstr(r, " to=") && !strstr(r, " err=") && strstr(r, " bfs=0 cost_us="));
@@ -774,14 +922,14 @@ int main(int argc, char **argv)
     node(0x203, 5, 10); /* the tim image cached: the copy admits it */
     session("ok");
     run_for(5000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
     CHECK("the tim image cached (witness 0x203): fixed reads as with the stock image", r && !strstr(r, "n=0/0") && !strstr(r, "ready=0"));
     fwr_session_end();
     node(0x003, 5, 10); /* another image cached */
     session("ok");
     run_for(5000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
     CHECK("an image that is not the pinned one: no fixed read at all (and no gate time fields without a set gate)",
           r && strstr(r, "n=0/0 set=0 clear_ms=") && strstr(r, "ready=0"));
@@ -812,7 +960,7 @@ int main(int argc, char **argv)
         session("ok");
         held = 0;
         run_for(3000);
-        fwr_minute_rows();
+        fwr_minute_rows(1);
         r = row_with("fwgate ");
         int n_ok = 0;
         if (r)
@@ -865,19 +1013,64 @@ int main(int argc, char **argv)
     settle();
     session("slow");
     run_for(70000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
-    CHECK("the car's 6 ms gate reads survive 70 s: 2 Hz, no breach", r && strstr(r, "mode=2hz") &&
-          !strstr(r, "n=0/0") && !count_rows("fwread breach="));
+    int n_ok = -1, asked = -1;
+    if (r && strstr(r, "n="))
+        sscanf(strstr(r, "n="), "n=%d/%d", &n_ok, &asked);
+    CHECK("the car's 6 ms gate reads survive 70 s: about 140 of 150 answered, 2 Hz, no breach",
+          r && strstr(r, "mode=2hz") && n_ok >= 135 && n_ok <= 145 && asked >= 145 && asked <= 155 &&
+          !count_rows("fwread breach="));
     if (r) printf("     %s\n", r);
     fwr_session_end();
     settle();
     session("ok");
     run_for(5000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
     CHECK("the 6 ms reads latched no breaker for the next session", r && strstr(r, "mode=2hz") && !strstr(r, "n=0/0"));
     fwr_session_end();
+    /* F3/F4: five soft diagnostics a minute in SLOW write one transition notice; slow minutes at the real
+       one-gate-read-a-minute cadence do not recover on empty or partial rows. */
+    session("slow-soft");
+    run_for(1000);
+    fwr_minute_rows(1);
+    for (int m = 0; m < 2; m++) {
+        run_for(60000);
+        fwr_minute_rows(1);
+    }
+    r = row_with("fwgate ");
+    CHECK("a sustained SLOW minute writes one transition notice, not one per slow read",
+          count_rows("fwread breach=") == 1 && r && strstr(r, "mode=1min") && strstr(r, "cost_us=15000/15000"));
+    if (r) printf("     %s\n", r);
+    fwr_session_end();
+    settle();
+    /* A reconnect while SLOW must queue the first slow probe, not wait for the minute row. */
+    session("slow-soft");
+    run_for(1000);
+    fwr_session_end();
+    settle();
+    session("ok"); /* the breaker is boot-wide; the queued probe is still sent */
+    run_for(2000);
+    fwr_minute_rows(1);
+    r = row_with("fwgate ");
+    n_ok = -1;
+    if (r && strstr(r, "n="))
+        sscanf(strstr(r, "n="), "n=%d", &n_ok);
+    CHECK("a reconnect in SLOW queues the first slow probe", r && strstr(r, "mode=1min") && n_ok >= 1);
+    fwr_session_end();
+    settle();
+    {   /* a session-end row must not count toward recovery: the boot-wide breaker stays SLOW */
+        struct fwr_cost end = {0};
+        fwr_cost_read(&end, 12500);
+        (void)fwr_cost_minute(&end, &p99, &max, 1);
+        end.gate_ok = 1;
+        fwr_cost_read(&end, 1000);
+        (void)fwr_cost_minute(&end, &p99, &max, 1);
+        fwr_cost_read(&end, 1000); /* the session-end row */
+        (void)fwr_cost_minute(&end, &p99, &max, 0);
+        CHECK("a session-end row neither advances nor resets the recovery count", end.mode == FWR_SLOW && end.quiet == 1);
+    }
     session("silent");
     run_for(1500);
     CHECK("no answer in 1 s: the reads stop for the boot", count_rows("fwread breach=timeout mode=off") == 1);
@@ -886,13 +1079,13 @@ int main(int argc, char **argv)
         fwr_tick(now_ms, &until);
         CHECK("a read without an answer does not wake the loop every 20 ms", until == now_ms + 1000);
     }
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
     CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=off"));
     fwr_session_end();
     session("ok");
     run_for(5000);
-    fwr_minute_rows();
+    fwr_minute_rows(1);
     r = row_with("fwgate ");
     CHECK("a new session keeps the boot's breaker: nothing asked", r && strstr(r, "n=0/0") && strstr(r, "mode=off"));
     fwr_session_end();

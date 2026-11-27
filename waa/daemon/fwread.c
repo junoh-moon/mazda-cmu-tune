@@ -9,9 +9,11 @@
      recovery, a wedged chip) can stall only the worker, never this loop. One request
      at a time. 2 Hz for the gate word while a session streams; the beacon failure streak every 10 s;
      the device clock, last clear and arm once a minute. Each read is timed (send to answer); a read
-     over 20 ms or a minute whose p99 is over 10 ms drops the gate to once a minute and two quiet minutes
-     bring it back, while a read over 100 ms or one without an answer in 1 s ends the reads for the boot
-     (row "fwread breach=..."). The car's gate reads were 5.960 ms at 81.8 s and 6.364 ms at 189.9 s
+     over 12 ms or a minute whose p99 is over 8 ms drops the gate to once a minute, and two full streaming
+     minutes with a successful timed gate read bring it back. A read of 100 ms or more, or no answer in
+     1 s (including the autonomous gate read, whose start is reported to the watchdog before netlink),
+     ends the reads for the boot (row "fwread breach=..."), even if two replies arrive on one wake.
+     The car's gate reads were 5.960 ms at 81.8 s and 6.364 ms at 189.9 s
      (the latter while both cores were saturated by the CMU TUNE profiler snapshot): under the old 5 ms
      limit those two breaches ended the reads and every later stall row had gate=-. Reads only while the
      latest node record says the driver has the pinned stock image cached (witness 0x103): no firmware,
@@ -182,7 +184,7 @@ int fwr_cost_read(struct fwr_cost *c, long us)
     c->n++;
     if ((unsigned long)us > c->max_us)
         c->max_us = (unsigned)us;
-    if ((unsigned long)us > FWR_HARD_US)
+    if ((unsigned long)us >= FWR_HARD_US)
         return breach(c, "slow", 1);
     return us > FWR_MAX_US ? breach(c, "slow", 0) : 0;
 }
@@ -193,7 +195,7 @@ static int by_us(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max)
+int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max, int full)
 {
     unsigned k = c->n < FWR_KEEP ? c->n : FWR_KEEP;
     *p99 = 0;
@@ -203,9 +205,12 @@ int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max)
         *p99 = c->us[(k * 99 + 99) / 100 - 1];
     }
     int b = c->mode != FWR_OFF && *p99 > FWR_P99_US && !c->minute_breach ? breach(c, "p99", 0) : 0;
-    if (!b && !c->minute_breach && c->mode == FWR_SLOW && ++c->quiet >= FWR_RECOVER_MINUTES)
+    /* Recovery needs two FULL streaming minutes with a successful timed gate read: an empty minute, a
+       partial one, a session-end row or a minute without a gate read neither advances nor resets it. */
+    if (!b && !c->minute_breach && full && c->mode == FWR_SLOW && c->n && c->gate_ok &&
+        ++c->quiet >= FWR_RECOVER_MINUTES)
         c->mode = FWR_FAST, c->quiet = 0;
-    c->n = c->max_us = 0;
+    c->n = c->max_us = c->gate_ok = 0;
     c->minute_breach = 0;
     return b;
 }
@@ -233,7 +238,7 @@ void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word)
 /* ---------------------------------------------------------------- the daemon side */
 /* A request: a field (netlink), or FWR_FILE followed by a path (a debugfs file the driver serves under its mutex:
    driver_state, txdiag_v2, fw-statistics); the answer of a file carries its bytes after it (rc of them). */
-enum { FWR_FILE = 0xff, FWR_GATE_MODE, FWR_STATE };
+enum { FWR_FILE = 0xff, FWR_GATE_MODE, FWR_STATE, FWR_GATE_START };
 struct req {
     uint32_t field, seq, cap;
 };
@@ -258,6 +263,10 @@ static struct {
     char *file_buf;
     size_t file_cap;
     long long sent_at, next_streak;
+    /* The autonomous 2 Hz read is started by the worker, not by ask(): it reports its start so the same
+       1 s watchdog covers a read blocked in sendto, even with no explicit request outstanding. */
+    int gate_out, gate_stuck;
+    long long gate_sent_at;
     uint32_t state_seq;
     int state_n;
     char state[FWR_FILE_MAX];
@@ -420,6 +429,12 @@ static void worker(int fd, uint32_t phy, int netlink)
             r.rc = n;
             extra = n > 0 ? (size_t)n : 0;
         } else if (family) {
+            if (!q.seq && q.field == FWR_GATE) {
+                /* The worker is about to enter netlink; the coordinator's socket receive timeout has not
+                   started yet. Report the start on the existing watchdog before sendto can block. */
+                struct rep start = {.field = FWR_GATE_START, .seq = 0};
+                send(fd, &start, sizeof start, MSG_DONTWAIT | MSG_NOSIGNAL);
+            }
             size_t n = fwr_request(buf, sizeof buf, family, ++seq, phy, q.field);
             long long t0 = mono_us();
             r.rc = -EIO;
@@ -537,7 +552,9 @@ void fwr_session_start(const char *debugfs, const char *phy)
     if (!fr.on)
         return;
     fr.next_streak = 0;
-    fr.queue = 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM;
+    /* A reconnect in SLOW must take its first slow probe at once, not wait for the next minute row. */
+    fr.queue = 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM |
+               (fr.cost.mode == FWR_SLOW ? 1u << FWR_GATE : 0);
     fwr_diag_sample(wpp_now_ms());
 }
 
@@ -564,7 +581,23 @@ void fwr_session_end(void)
     fr.cost = keep;
     fr.fd = -1;
     fr.gate.last = -1;
+    fr.gate_out = fr.gate_stuck = 0;
     fr.state_n = -1;
+}
+
+/* One reply's cost. Hard replies were already accounted for in take(), before any filtering could drop
+   them. A soft notice marks a mode TRANSITION only: five slow diagnostics in SLOW cost journal bytes but
+   do not change the mode, so their cost stays in the fwgate row. */
+static void cost_answer(unsigned us, int timeout)
+{
+    int before = fr.cost.mode;
+    if (fwr_cost_read(&fr.cost, timeout ? -1 : (long)us) && fr.cost.mode != before) {
+        const char *mode = fr.cost.mode == FWR_OFF ? "off" : fr.cost.mode == FWR_SLOW ? "1min" : "2hz";
+        if (timeout)
+            note("fwread breach=%s mode=%s", fr.cost.why, mode);
+        else
+            note("fwread breach=%s read_us=%u mode=%s", fr.cost.why, us, mode);
+    }
 }
 
 static void answer(long long now, const struct rep *r)
@@ -579,6 +612,11 @@ static void answer(long long now, const struct rep *r)
             return; /* the timeout was already counted */
         }
     } else {
+        fr.gate_out = 0;
+        if (fr.gate_stuck) {
+            fr.gate_stuck = 0;
+            return; /* the autonomous timeout was already counted */
+        }
         if (!fr.gate_on || fr.cost.mode != FWR_FAST)
             return;
         fr.asked++;
@@ -586,8 +624,8 @@ static void answer(long long now, const struct rep *r)
     }
     if (r->rc == -ETIMEDOUT)
         fr.timeouts++;
-    if (fwr_cost_read(&fr.cost, r->rc == -ETIMEDOUT ? -1 : (long)r->us))
-        note("fwread breach=%s read_us=%u mode=%s", fr.cost.why, r->us, fr.cost.mode == FWR_OFF ? "off" : "1min");
+    if ((long long)r->us < FWR_HARD_US)
+        cost_answer(r->us, r->rc == -ETIMEDOUT);
     unsigned f = r->field < FWR_FIELDS ? r->field : FWR_GATE;
     fr.field_ok[f] = !r->rc;
     fr.field_v[f] = r->value;
@@ -595,6 +633,8 @@ static void answer(long long now, const struct rep *r)
     if (f == FWR_GATE) {
         fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
         ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
+        if (!r->rc && (long long)r->us <= FWR_MAX_US)
+            fr.cost.gate_ok++; /* recovery evidence: a successful timely gate read */
     } else if (f == FWR_STREAK && !r->rc) {
         fr.streak_n++;
         if (r->value > fr.streak_max)
@@ -637,6 +677,22 @@ static int take(long long now, int wait_ms)
     }
     struct rep r;
     memcpy(&r, msg, sizeof r);
+    if (r.field == FWR_GATE_START) {
+        if (!r.seq) {
+            fr.gate_out = 1;
+            fr.gate_stuck = 0;
+            fr.gate_sent_at = now;
+        }
+        return 1;
+    }
+    if (r.field < FWR_FIELDS) {
+        if (r.seq == 0 && r.field == FWR_GATE)
+            fr.gate_out = 0;
+        /* A hard reply must latch OFF for the boot even when answer() would filter it (mode already
+           SLOW, gate off, stale sequence or a late answer): check every collected reply first. */
+        if (r.rc != -ETIMEDOUT && (long long)r.us >= FWR_HARD_US)
+            cost_answer(r.us, 0);
+    }
     if (r.field == FWR_STATE) {
         if (r.seq == fr.state_seq) {
             fr.state_seq = 0;
@@ -756,8 +812,16 @@ void fwr_tick(int64_t now, int64_t *until)
             fwr_gate_sample(&fr.gate, now, 0, 0);
             ring_put(now, '-');
         }
-        if (fwr_cost_read(&fr.cost, -1))
-            note("fwread breach=%s mode=%s", fr.cost.why, fr.cost.mode == FWR_OFF ? "off" : "1min");
+        cost_answer(0, 1);
+    }
+    /* The worker's autonomous gate read also has a watchdog: its start was reported before netlink,
+       so a sendto the driver holds cannot be discarded at disconnect without latching OFF. */
+    if (fr.gate_out && !fr.gate_stuck && now - fr.gate_sent_at >= FWR_TIMEOUT_MS) {
+        fr.gate_stuck = 1;
+        fr.timeouts++;
+        fwr_gate_sample(&fr.gate, now, 0, 0);
+        ring_put(now, '-');
+        cost_answer(0, 1);
     }
     if (fr.out || fr.late || !fr.ready)
         return;
@@ -860,7 +924,7 @@ static void txq_row(void)
     memset(fr.buckets, 0, sizeof fr.buckets);
 }
 
-void fwr_minute_rows(void)
+void fwr_minute_rows(int full)
 {
     reap();
     if (!fr.on)
@@ -870,7 +934,7 @@ void fwr_minute_rows(void)
     if (++fr.minutes >= TXQ_MINUTES)
         txq_row();
     unsigned p99, max;
-    int b = fwr_cost_minute(&fr.cost, &p99, &max);
+    int b = fwr_cost_minute(&fr.cost, &p99, &max, full);
     const struct fwr_gate *g = &fr.gate;
     int at = snprintf(row, sizeof row, "fwgate n=%u/%u set=%u", g->n, fr.asked, g->set);
     if (g->set || g->edges) /* the gate's time and edges: only in a minute that saw it set */

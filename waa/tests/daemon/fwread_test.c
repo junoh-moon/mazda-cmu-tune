@@ -61,12 +61,17 @@ int read_text(const char *path, char *buf, size_t cap)
     return (int)n;
 }
 static long long now_ms;
-static volatile long long *worker_clock;
-static volatile long long *gate_reads;
+/* The worker is forked. Only the fixture clock and observations of its real socket traffic are shared. */
+static volatile struct {
+    long long now, last_gate, gate_reads, gate_messages, id_attempts[2];
+    uint32_t reply_seq;
+    int release_error;
+} *worker;
+static long long gate_at;
 static pid_t fixture_pid;
 int64_t wpp_now_ms(void)
 {
-    return getpid() == fixture_pid || !worker_clock ? now_ms : *worker_clock;
+    return getpid() == fixture_pid || !worker ? now_ms : worker->now;
 }
 static const char *row_with(const char *prefix)
 {
@@ -83,7 +88,8 @@ static const char *mode = "ok"; /* set before fwr_session_start: the forked work
 static unsigned value = 0x1800;
 static pid_t worker_pid;
 static long long read_cost_us;
-static int wait_budget_ms, fail_socketpair;
+static int wait_budget_ms, fail_socketpair, recv_timeout;
+static uint32_t sent_seq;
 
 /* Only the forked reader's measured netlink cost is synthetic. The parent's
  * watchdog still runs against the real monotonic clock. */
@@ -105,7 +111,7 @@ int poll(struct pollfd *fds, nfds_t count, int ms)
     static int (*real)(struct pollfd *, nfds_t, int);
     if (!real)
         real = dlsym(RTLD_NEXT, "poll");
-    if (getpid() != fixture_pid && worker_clock && count == 1 && ms > 0)
+    if (getpid() != fixture_pid && worker && count == 1 && ms > 0)
         ms = 1; /* poll the fixture's virtual clock without real half-second waits */
     if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
         wait_budget_ms += ms;
@@ -116,6 +122,30 @@ static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* Observe the worker socket after the real send. Two autonomous reads must write just two replies. */
+ssize_t send(int fd, const void *buf, size_t n, int flags)
+{
+    static ssize_t (*real)(int, const void *, size_t, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "send");
+    ssize_t sent = real(fd, buf, n, flags);
+    const unsigned char *msg = buf;
+    if (sent >= 8) {
+        uint32_t seq = g32(msg + 4);
+        if (getpid() == fixture_pid) {
+            if (seq)
+                sent_seq = seq;
+        } else if (seq) {
+            worker->reply_seq = seq;
+        } else {
+            ++worker->gate_messages;
+            if (g32(msg) == FWR_GATE)
+                worker->last_gate = gate_at;
+        }
+    }
+    return sent;
+}
 
 int socketpair(int family, int type, int protocol, int pair[2])
 {
@@ -170,42 +200,50 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     unsigned sel = g32(q + 44) - 0xf0;
     if (sel > 8)
         abort();
-    unsigned attempt = sel >= 7 ? (unsigned)++worker_clock[2 + sel - 7] : 0;
+    unsigned attempt = sel >= 7 ? (unsigned)++worker->id_attempts[sel - 7] : 0;
     int no_id = (attempt == 1 && !strcmp(mode, "transient")) ||
                 (sel == 7 && (!strcmp(mode, "missing-first") || !strcmp(mode, "psi-ambiguous"))) || (sel >= 7 && !strcmp(mode, "no-fwid")) ||
                 (sel == 8 && (!strcmp(mode, "only-psi") || !strcmp(mode, "late-psi"))) ||
                 (sel == 7 && !strcmp(mode, "only-tim"));
     if (sel == FWR_GATE && !strcmp(mode, "overdue")) {
-        ++*gate_reads;
+        ++worker->gate_reads;
         usleep(100000);
-        *worker_clock += 650;
+        worker->now += 650;
         read_cost_us += 650000;
     }
-    if (sel == FWR_GATE && !strcmp(mode, "two-replies")) {
+    if (sel == FWR_GATE)
+        gate_at = worker->now;
+    int delayed_error = !strcmp(mode, "delayed-error");
+    if ((sel == FWR_GATE && !strcmp(mode, "timeout-gate")) ||
+        (sel == FWR_CLOCK && !strcmp(mode, "late-timeout"))) {
+        recv_timeout = 1;
+        return 0;
+    }
+    if (sel == FWR_GATE && (delayed_error || !strcmp(mode, "two-replies"))) {
         /* Two autonomous gate answers queued on one coordinator wake: the first is a soft breach, the
            second is hard. The worker's virtual clock jumps a gate interval between them. */
-        ++*gate_reads;
-        if (*gate_reads == 1) {
+        ++worker->gate_reads;
+        if (worker->gate_reads == 1) {
             read_cost_us += 25000;
-            *worker_clock += 500;
-        } else if (*gate_reads == 2)
+            worker->now += 500;
+        } else if (worker->gate_reads == 2) {
+            while (delayed_error && !worker->release_error)
+                usleep(1000);
             read_cost_us += 150000;
-        else
+        } else
             return 0; /* no further answers while the coordinator is still busy */
     }
-    if (!strcmp(mode, "error") || no_id) {
+    if (!strcmp(mode, "error") || no_id || (delayed_error && sel == FWR_GATE && worker->gate_reads == 2)) {
         memset(out, 0, 36);
         p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)(no_id ? -EOPNOTSUPP : -ENODEV));
         memcpy(out + 20, q, 16);
         return 36;
     }
-    if (!strcmp(mode, "silent"))
-        return 0;
     if (sel == FWR_ID_PSI && !strcmp(mode, "late-psi"))
         usleep(240000); /* beyond the coordinator's stepped 1 s deadline */
     read_cost_us += !strcmp(mode, "slow") ? 6000 : !strcmp(mode, "slow-soft") ? 15000 :
                     !strcmp(mode, "rows-slow") ? 9000 : !strcmp(mode, "rows") ? 6364 :
-                    !strcmp(mode, "two-replies") ? 0 : 100;
+                    (delayed_error || !strcmp(mode, "two-replies")) ? 0 : 100;
     if (!strcmp(mode, "hold-field")) {
         usleep(300000);
         return 0;
@@ -240,15 +278,6 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
         real = dlsym(RTLD_NEXT, "sendto");
     if (fd != nl_fd)
         return real(fd, buf, n, flags, to, tl);
-    const unsigned char *gate_q = buf;
-    if (!strcmp(mode, "hold-gate") && n >= 48 && gate_q[16] == 45) {
-        unsigned sel = g32(gate_q + 44) - 0xf0;
-        if (sel == FWR_GATE) { /* a driver holding the chip inside sendto: no answer at all */
-            ++*gate_reads;
-            usleep(2200000);
-            return (ssize_t)n;
-        }
-    }
     uint8_t out[1024];
     size_t m = answer(buf, n, out);
     if (m && write(nl_peer, out, m) != (ssize_t)m)
@@ -262,6 +291,17 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, 
         real = dlsym(RTLD_NEXT, "recvfrom");
     if (fd != nl_fd)
         return real(fd, buf, n, flags, from, fl);
+    if (recv_timeout) {
+        recv_timeout = 0;
+        if (!strcmp(mode, "late-timeout")) {
+            long long release = worker->now + FWR_TIMEOUT_MS + 100;
+            while (worker->now < release)
+                usleep(1000);
+        }
+        read_cost_us += 1010000;
+        errno = EAGAIN; /* worker SO_RCVTIMEO */
+        return -1;
+    }
     ssize_t got = real(fd, buf, n, flags, NULL, NULL);
     if (from && fl && *fl >= sizeof(struct sockaddr_nl)) {
         struct sockaddr_nl k = {.nl_family = AF_NETLINK, .nl_pid = !strcmp(mode, "sender") ? 4242 : 0};
@@ -338,17 +378,44 @@ static void run_for(long long ms)
 {
     for (long long end = now_ms + ms; now_ms < end; now_ms += 10) {
         int64_t until = now_ms + 1000;
-        *worker_clock = now_ms;
+        worker->now = now_ms;
         fwr_begin_pass(0);
         fwr_tick(now_ms, &until);
         usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
     }
 }
-/* "rows": the rows a car-like 10-minute session writes with the diagnostic copy (every gate read answered, the
+static void session(const char *m);
+/* Advance the real worker one minute at its normal 500 ms gate cadence. */
+static void worker_minute(int fast)
+{
+    for (int k = 0; k < 6; k++) {
+        for (int tick = 0; tick < 20; tick++) {
+            int64_t until = now_ms + 1000;
+            worker->now = now_ms;
+            fwr_begin_pass(0);
+            fwr_tick(now_ms, &until);
+            /* A half-second step is instantaneous here. Give queued requests and the due
+               FAST gate time to finish before advancing the worker's clock again. */
+            for (int i = 0; worker->reply_seq != sent_seq || (fast && worker->last_gate != now_ms); i++) {
+                if (i == 2000) {
+                    fprintf(stderr, "worker did not finish tick %lld: seq=%u/%u gate=%lld fast=%d\n",
+                            now_ms, worker->reply_seq, sent_seq, worker->last_gate, fast);
+                    exit(1);
+                }
+                usleep(500);
+            }
+            now_ms += 500;
+        }
+        fwr_begin_pass(0);
+        fwr_diag_sample(now_ms);
+    }
+    fwr_minute_rows(1);
+}
+
+/* "rows": the rows a car-like 30-minute session writes with the diagnostic copy (every gate read answered, the
    gate clear, a 4-byte device clock in microseconds, a beacon failure streak of 2, about 300 completions per
    10 s), one a line, for test_storage's writer budget (test_car_session_fits_the_writer_budget). */
-static void session(const char *m);
-static int rows_mode(void)
+static int rows_mode(const char *m)
 {
     static const unsigned car[FWR_FIELDS] = {0, 3000000000u, 2900000000u, 0, 2, 0x18400000, 0x10000000};
     snprintf(root, sizeof root, "/tmp/fwread-rows-%d", getpid());
@@ -359,32 +426,15 @@ static int rows_mode(void)
     put_file("sys/phy0/index", "0\n", 2);
     field_values = car;
     now_ms = 100000;
-    for (int i = 0; i < 1; i++) {
-        uint8_t b[132] = {0};
-        memcpy(b, "WTR2", 4);
-        p32(b + 4, 0), p32(b + 8, 1000), p32(b + 12, 0x103), p32(b + 16, 12345), p32(b + 20, 990);
-        p32(b + 28, 300), p32(b + 56, 297), p32(b + 92, 3); /* n; status 0 and "other" */
-        p32(b + 96, 300 * 4), p32(b + 104, 25), p32(b + 112, 6);
-        put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
-    }
-    session("rows-slow"); /* sustained SLOW: 11 ms reads, a four-digit cost, one gate read a minute */
-    for (int minute = 0; minute < 10; minute++) {
-        for (int k = 0; k < 6; k++) {
-            /* The writer test needs representative rows and their widths.
-               Advance at the gate interval, without 60,000 real sleeps. */
-            for (int tick = 0; tick < 20; tick++) {
-                int64_t until = now_ms + 1000;
-                *worker_clock = now_ms;
-                fwr_begin_pass(0);
-                fwr_tick(now_ms, &until);
-                now_ms += 500;
-                usleep(2500);
-            }
-            fwr_begin_pass(0);
-            fwr_diag_sample(now_ms);
-        }
-        fwr_minute_rows(1);
-    }
+    uint8_t b[132] = {0};
+    memcpy(b, "WTR2", 4);
+    p32(b + 4, 0), p32(b + 8, 1000), p32(b + 12, 0x103), p32(b + 16, 12345), p32(b + 20, 990);
+    p32(b + 28, 300), p32(b + 56, 297), p32(b + 92, 3); /* n; status 0 and "other" */
+    p32(b + 96, 300 * 4), p32(b + 104, 25), p32(b + 112, 6);
+    put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
+    session(m);
+    for (int minute = 0; minute < 30; minute++)
+        worker_minute(!minute || !strcmp(m, "rows"));
     fwr_session_end();
     for (int i = 0; i < nrows; i++)
         printf("%s\n", rows[i]);
@@ -416,7 +466,7 @@ static void session(const char *m)
     static char dbg[300];
     snprintf(dbg, sizeof dbg, "%s/debug", root);
     mode = m;
-    *worker_clock = now_ms;
+    worker->now = now_ms;
     nrows = 0;
     fwr_begin_pass(0);
     fwr_session_start(dbg, "phy0");
@@ -452,7 +502,7 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
         if (mismatch)
             put_file("radio/confirm", "boot=0123abcd-0000-4000-8000-000000000001\n", 42);
         now_ms = 100000;
-        worker_clock[2] = worker_clock[3] = 0;
+        worker->id_attempts[0] = worker->id_attempts[1] = 0;
         session(m);
         if (reconnect) {
             /* Disconnect before sending either ID command. The first session
@@ -493,7 +543,7 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
         int ok = row && strstr(row, expected) && count_rows("radio_pick ") == 1 &&
                  confirm_due == due && confirmed == due && eligible == due && contradicted == mismatch && !stale_credit;
         for (unsigned i = 0; i < 2; i++) {
-            long long calls = worker_clock[2 + i];
+            long long calls = worker->id_attempts[i];
             if (!strcmp(m, "transient"))
                 ok &= calls == 2;
             if (!strcmp(m, "no-fwid") || !strcmp(m, "missing-first"))
@@ -527,7 +577,7 @@ static int overdue_gate_case(void)
         put_file("data", "ready\n", 6);
         node(0x103, 5, 10);
         now_ms = 100000;
-        *gate_reads = 0;
+        worker->gate_reads = 0;
         session("overdue");
         fwr_tick(now_ms, NULL);
         /* Don't advance the parent clock while the slow gate is in flight.
@@ -545,7 +595,7 @@ static int overdue_gate_case(void)
                 fwr_tick(now_ms, NULL);
                 usleep(100000);
             }
-        long long reads = *gate_reads;
+        long long reads = worker->gate_reads;
         fwr_session_end();
         settle();
         snprintf(rm, sizeof rm, "rm -rf '%s'", root);
@@ -559,7 +609,7 @@ static int overdue_gate_case(void)
 
 /* F1a: the coordinator can collect two autonomous replies on one wake. The first (25 ms) switches to
    SLOW; the second (150 ms) must still reach the hard breaker before any mode filter drops it. */
-static int two_replies_case(void)
+static int two_replies_case(int delayed_error)
 {
     pid_t child = fork();
     if (child < 0)
@@ -574,43 +624,46 @@ static int two_replies_case(void)
         put_file("sys/phy0/index", "0\n", 2);
         node(0x103, 5, 10);
         now_ms = 100000;
-        *gate_reads = 0;
-        session("two-replies");
-        for (int i = 0; i < 200 && *gate_reads < 1; i++) {
-            fwr_tick(now_ms, NULL);
-            usleep(2000);
+        worker->gate_reads = 0;
+        worker->release_error = worker->gate_messages = worker->last_gate = 0;
+        session(delayed_error ? "delayed-error" : "two-replies");
+        fwr_tick(now_ms, NULL); /* enable 2 Hz once, then let the worker finish both reads */
+        for (int i = 0; i < 2000 && worker->gate_reads < 2; i++)
+            usleep(1000);
+        if (delayed_error) {
+            fwr_tick(now_ms, NULL); /* the 25 ms reply disables the sampler while the second read is in flight */
+            worker->release_error = 1;
         }
-        while (*gate_reads < 2)
-            usleep(5000);
-        fwr_collect(now_ms); /* one wake collects both */
+        for (int i = 0; i < 2000 && worker->last_gate != now_ms + 500; i++)
+            usleep(1000);
+        fwr_collect(now_ms);
         int off = count_rows("fwread breach=slow read_us=150000 mode=off") == 1;
         fwr_minute_rows(1);
         const char *r = row_with("fwgate ");
-        unsigned p99 = 0, max = 0;
-        if (r && strstr(r, "cost_us="))
-            sscanf(strstr(r, "cost_us="), "cost_us=%u/%u", &p99, &max);
-        int row_off = r && strstr(r, "mode=off") && max >= 150000;
+        char gate[8];
+        fwr_stall_gate(gate, sizeof gate, now_ms, now_ms + 500);
+        int ok = worker->gate_messages == 2 && off && r && strstr(r, "cost_us=150000/150000 mode=off") &&
+                 !strcmp(gate, delayed_error ? "3" : "33") && !strstr(r, " err=");
+        fprintf(stderr, "%s: messages=%lld gate=%s %s\n", mode, worker->gate_messages, gate, r ? r : "missing row");
         fwr_session_end();
         settle();
         snprintf(rm, sizeof rm, "rm -rf '%s'", root);
         if (system(rm)) {}
-        fprintf(stderr, "two replies on one wake: notice=%d row=%d max=%u\n", off, !!row_off, max);
-        _exit(off && row_off ? 0 : 1);
+        _exit(ok ? 0 : 1);
     }
     int status;
     return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* F1b: with no explicit request outstanding the autonomous 2 Hz read is held inside sendto. Its start
-   must be on the same 1 s watchdog, latched OFF for the boot and the next session. */
-static int hold_gate_case(void)
+/* Freeze the parent clock so its explicit-request watchdog cannot claim the worker's timeout. */
+static int timeout_reply_case(void)
 {
     pid_t child = fork();
     if (child < 0)
         abort();
     if (!child) {
         fixture_pid = getpid();
-        snprintf(root, sizeof root, "/tmp/fwread-holdgate-%d", getpid());
+        snprintf(root, sizeof root, "/tmp/fwread-timeout-%d", getpid());
         char sys[300], rm[300];
         snprintf(sys, sizeof sys, "%s/sys", root);
         setenv("WAA_IEEE80211_SYS", sys, 1);
@@ -618,15 +671,17 @@ static int hold_gate_case(void)
         put_file("sys/phy0/index", "0\n", 2);
         node(0x103, 5, 10);
         now_ms = 100000;
-        *gate_reads = 0;
-        session("hold-gate");
-        run_for(800); /* the clock/clear/arm requests answer; only the gate read is held */
-        int early = count_rows("fwread breach=");
-        run_for(1200);
+        worker->gate_reads = 0;
+        session("timeout-gate");
+        for (int i = 0; i < 100 && !count_rows("fwread breach="); i++) {
+            fwr_tick(now_ms, NULL);
+            usleep(1000);
+        }
         int off = count_rows("fwread breach=timeout mode=off") == 1;
         fwr_minute_rows(1);
         const char *r = row_with("fwgate ");
-        int row_off = r && strstr(r, "mode=off");
+        int row_off = r && strstr(r, "err=1 to=1") && strstr(r, "cost_us=1010000/1010000 mode=off");
+        fprintf(stderr, "completed receive: %s\n", r ? r : "missing row");
         fwr_session_end();
         settle();
         session("ok");
@@ -638,15 +693,13 @@ static int hold_gate_case(void)
         settle();
         snprintf(rm, sizeof rm, "rm -rf '%s'", root);
         if (system(rm)) {}
-        fprintf(stderr, "held autonomous gate: early=%d off=%d row=%d next=%d reads=%lld\n", early, off,
-                !!row_off, !!next_off, *gate_reads);
-        _exit(early == 0 && off && row_off && next_off && *gate_reads >= 1 ? 0 : 1);
+        fprintf(stderr, "completed timeout: notice=%d row=%d reconnect=%d\n", off, !!row_off, !!next_off);
+        _exit(off && row_off && next_off ? 0 : 1);
     }
     int status;
     return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int rows_mode(void);
 static void blocked(int sig)
 {
     (void)sig;
@@ -657,13 +710,12 @@ static void blocked(int sig)
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
-    worker_clock = mmap(NULL, 4 * sizeof *worker_clock, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (worker_clock == MAP_FAILED)
+    worker = mmap(NULL, sizeof *worker, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (worker == MAP_FAILED)
         abort();
-    gate_reads = worker_clock + 1;
     signal(SIGALRM, blocked);
-    if (argc > 1 && !strcmp(argv[1], "rows"))
-        return rows_mode();
+    if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow")))
+        return rows_mode(argv[1]);
     CHECK("fwid: both firmware words on the one radio_pick row",
           fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));
     CHECK("fwid: transient errors recover without reconnect",
@@ -683,8 +735,9 @@ int main(int argc, char **argv)
     CHECK("fwid: a late contradictory reply still vetoes the selector",
           fwid_case("late-psi", " fwid=", 0, 1, 0));
     CHECK("worker checks queued commands before another overdue gate sample", overdue_gate_case());
-    CHECK("two replies on one wake: the second's hard cost latches OFF", two_replies_case());
-    CHECK("an autonomous gate read held with no explicit request times out for the boot", hold_gate_case());
+    CHECK("one wake counts both gate values and latches OFF", two_replies_case(0));
+    CHECK("a filtered gate error still latches OFF", two_replies_case(1));
+    CHECK("a completed worker timeout latches OFF across reconnect", timeout_reply_case());
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */
@@ -759,66 +812,43 @@ int main(int argc, char **argv)
     unsigned p99, max;
     int b = 0;
     for (int i = 0; i < 120; i++)
-        b |= fwr_cost_read(&k, 800 + i);
+        b |= fwr_cost_read(&k, 800 + i, 0);
     CHECK("cost: 120 reads under 1 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max, 1) && k.mode == FWR_FAST && p99 == 918 && max == 919);
-    CHECK("cost: the car's 5.960 ms read is no breach", !fwr_cost_read(&k, 5960) && k.mode == FWR_FAST);
-    CHECK("cost: the car's 6.364 ms read under load is no breach", !fwr_cost_read(&k, 6364) && k.mode == FWR_FAST);
-    CHECK("cost: a read over 12 ms backs off to once a minute", fwr_cost_read(&k, 12500) && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
+    CHECK("cost: the car's 5.960 ms read is no breach", !fwr_cost_read(&k, 5960, 0) && k.mode == FWR_FAST);
+    CHECK("cost: the car's 6.364 ms read under load is no breach", !fwr_cost_read(&k, 6364, 0) && k.mode == FWR_FAST);
+    CHECK("cost: a read over 12 ms backs off to once a minute", fwr_cost_read(&k, 12500, 0) && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
     (void)fwr_cost_minute(&k, &p99, &max, 1);
-    CHECK("cost: a second slow read repeats the back-off, not off", fwr_cost_read(&k, 12500) && k.mode == FWR_SLOW);
+    CHECK("cost: a second slow read repeats the back-off, not off", fwr_cost_read(&k, 12500, 0) && k.mode == FWR_SLOW);
     (void)fwr_cost_minute(&k, &p99, &max, 1);
     /* F4: empty, partial and session-end rows do not advance recovery. */
-    (void)fwr_cost_minute(&k, &p99, &max, 1); /* n=0 */
+    (void)fwr_cost_minute(&k, &p99, &max, 0); /* n=0 */
     (void)fwr_cost_minute(&k, &p99, &max, 0); /* partial end row */
     CHECK("cost: an empty, partial or session-end minute does not recover", k.mode == FWR_SLOW && k.quiet == 0);
-    k.gate_ok = 1;
-    fwr_cost_read(&k, 8000);
-    (void)fwr_cost_minute(&k, &p99, &max, 1);
-    CHECK("cost: one full quiet minute with a gate read is not enough", k.mode == FWR_SLOW && k.quiet == 1);
-    k.gate_ok = 1;
-    fwr_cost_read(&k, 8000);
-    (void)fwr_cost_minute(&k, &p99, &max, 1);
-    CHECK("cost: two full quiet minutes with gate reads recover the 2 Hz reads", k.mode == FWR_FAST && k.quiet == 0 && p99 == 8000);
-    {   /* a breach resets the count, and a minute without a gate read does not advance it */
-        struct fwr_cost r = {0};
-        fwr_cost_read(&r, 12500);
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        fwr_cost_read(&r, 1000); /* no gate read this minute */
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        CHECK("cost: a minute without a gate read does not count", r.mode == FWR_SLOW && r.quiet == 0);
-        r.gate_ok = 1;
-        fwr_cost_read(&r, 1000);
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        CHECK("cost: one good minute leaves SLOW", r.mode == FWR_SLOW && r.quiet == 1);
-        fwr_cost_read(&r, 12500);
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        CHECK("cost: a breach resets the recovery count", r.mode == FWR_SLOW && r.quiet == 0);
-        r.gate_ok = 1;
-        fwr_cost_read(&r, 1000);
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        r.gate_ok = 1;
-        fwr_cost_read(&r, 1000);
-        (void)fwr_cost_minute(&r, &p99, &max, 1);
-        CHECK("cost: two good minutes after a breach recover", r.mode == FWR_FAST);
-    }
+    fwr_cost_read(&k, 1000, 0); /* no gate read this minute */
+    (void)fwr_cost_minute(&k, &p99, &max, 0);
+    CHECK("cost: a minute without a gate read does not count", k.mode == FWR_SLOW && k.quiet == 0);
+    k.quiet = 1;
+    fwr_cost_read(&k, 12500, 0);
+    CHECK("cost: a breach resets the recovery count", k.quiet == 0);
     struct fwr_cost costp = {0};
     for (int i = 0; i < 120; i++)
-        fwr_cost_read(&costp, 5960 + i % 4);
+        fwr_cost_read(&costp, 5960 + i % 4, 0);
     CHECK("cost: a minute p99 like the car's 6 ms is no breach", !fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_FAST && p99 == 5963);
     for (int i = 0; i < 120; i++)
-        fwr_cost_read(&costp, 7000);
+        fwr_cost_read(&costp, 7000, 0);
     CHECK("cost: a p99 under 8 ms leaves 2 Hz", !fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_FAST && p99 == 7000);
     for (int i = 0; i < 120; i++)
-        fwr_cost_read(&costp, 9000);
+        fwr_cost_read(&costp, 9000, 0);
     CHECK("cost: a p99 over 8 ms backs off but keeps reading", fwr_cost_minute(&costp, &p99, &max, 1) && costp.mode == FWR_SLOW && !strcmp(costp.why, "p99"));
     struct fwr_cost lim = {0};
     CHECK("cost: a 12 ms read is no soft breach, 100 ms latches OFF",
-          !fwr_cost_read(&lim, 12000) && fwr_cost_read(&lim, 100000) && lim.mode == FWR_OFF && !strcmp(lim.why, "slow"));
+          !fwr_cost_read(&lim, 12000, 0) && fwr_cost_read(&lim, 100000, 0) && lim.mode == FWR_OFF && !strcmp(lim.why, "slow"));
     struct fwr_cost h = {0};
-    CHECK("cost: a read over 100 ms stops the reads for the boot", fwr_cost_read(&h, 150000) && h.mode == FWR_OFF && !strcmp(h.why, "slow"));
-    CHECK("cost: an OFF breaker takes no more reads", !fwr_cost_read(&h, 1000000));
+    CHECK("cost: a read over 100 ms stops the reads for the boot", fwr_cost_read(&h, 150000, 0) && h.mode == FWR_OFF && !strcmp(h.why, "slow"));
+    CHECK("cost: an OFF breaker takes no more reads", !fwr_cost_read(&h, 1000000, 0));
     struct fwr_cost t = {0};
-    CHECK("cost: a read without an answer stops the reads for the boot", fwr_cost_read(&t, -1) && t.mode == FWR_OFF && !strcmp(t.why, "timeout"));
+    CHECK("cost: even a short timeout reply latches OFF and keeps its cost",
+          fwr_cost_read(&t, 6000, 1) && t.mode == FWR_OFF && t.n == 1 && t.max_us == 6000 && !strcmp(t.why, "timeout"));
 
     /* ---- the gate's minute */
     struct fwr_gate g = {.last = -1};
@@ -1045,33 +1075,30 @@ int main(int argc, char **argv)
     if (r) printf("     %s\n", r);
     fwr_session_end();
     settle();
-    /* A reconnect while SLOW must queue the first slow probe, not wait for the minute row. */
-    session("slow-soft");
-    run_for(1000);
-    fwr_session_end();
-    settle();
-    session("ok"); /* the breaker is boot-wide; the queued probe is still sent */
-    run_for(2000);
-    fwr_minute_rows(1);
+    session("ok"); /* reconnect in SLOW queues its first gate probe */
+    worker_minute(0);
     r = row_with("fwgate ");
-    n_ok = -1;
-    if (r && strstr(r, "n="))
-        sscanf(strstr(r, "n="), "n=%d", &n_ok);
-    CHECK("a reconnect in SLOW queues the first slow probe", r && strstr(r, "mode=1min") && n_ok >= 1);
+    CHECK("the first quiet one-probe minute stays SLOW", r && strstr(r, " n=1/") && strstr(r, "mode=1min"));
+    if (r) printf("     %s\n", r);
+    run_for(3000);
+    fwr_minute_rows(0); /* a successful probe in a partial session-end row is neutral */
+    r = row_with("fwgate ");
+    CHECK("a partial one-probe minute stays SLOW", r && strstr(r, " n=1/") && strstr(r, "mode=1min"));
     fwr_session_end();
     settle();
-    {   /* a session-end row must not count toward recovery: the boot-wide breaker stays SLOW */
-        struct fwr_cost end = {0};
-        fwr_cost_read(&end, 12500);
-        (void)fwr_cost_minute(&end, &p99, &max, 1);
-        end.gate_ok = 1;
-        fwr_cost_read(&end, 1000);
-        (void)fwr_cost_minute(&end, &p99, &max, 1);
-        fwr_cost_read(&end, 1000); /* the session-end row */
-        (void)fwr_cost_minute(&end, &p99, &max, 0);
-        CHECK("a session-end row neither advances nor resets the recovery count", end.mode == FWR_SLOW && end.quiet == 1);
-    }
-    session("silent");
+    session("ok");
+    worker_minute(0);
+    r = row_with("fwgate ");
+    CHECK("the second quiet one-probe minute restores 2 Hz", r && strstr(r, " n=1/") && strstr(r, "mode=2hz"));
+    if (r) printf("     %s\n", r);
+    run_for(3000);
+    fwr_minute_rows(0);
+    r = row_with("fwgate ");
+    if (r) printf("     %s\n", r);
+    CHECK("the recovered worker samples at 2 Hz", r && sscanf(r, "fwgate n=%d/", &n_ok) == 1 && n_ok >= 5 && n_ok <= 7);
+    fwr_session_end();
+    settle();
+    session("late-timeout");
     run_for(1500);
     CHECK("no answer in 1 s: the reads stop for the boot", count_rows("fwread breach=timeout mode=off") == 1);
     {
@@ -1081,7 +1108,8 @@ int main(int argc, char **argv)
     }
     fwr_minute_rows(1);
     r = row_with("fwgate ");
-    CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=off"));
+    CHECK("the explicit watchdog and its late timeout reply count once",
+          worker->reply_seq == sent_seq && r && strstr(r, " to=1 ") && strstr(r, "mode=off"));
     fwr_session_end();
     session("ok");
     run_for(5000);

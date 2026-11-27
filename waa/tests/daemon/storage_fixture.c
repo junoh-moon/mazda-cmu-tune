@@ -20,6 +20,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#define CAR_START_MS 9000000000LL
 static int64_t now = 1000000000;
 static volatile int64_t *worker_time;
 static pid_t fixture_pid;
@@ -263,11 +264,28 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     info[25] = max ? sec * 999 : sec / 3;                  /* tcpi_total_retrans */
     if (car) { /* a bad car minute: two stalls, the phone silent in its seconds 10-11 (a hold) and three
                   timeouts in its seconds 40-41 (a loss); otherwise data within the second */
-        unsigned s = sec % 60, retx = s == 40 || s == 41 ? s - 38 : 0;
+        unsigned elapsed = (unsigned)((now - CAR_START_MS) / 1000);
+        unsigned s = (elapsed + 5) % 60, retx = s == 40 || s == 41 ? s - 38 : 0;
         info[0] = 1 | retx << 16;
         info[1] = retx;
         info[13] = info[14] = s == 10 || s == 11 ? (s - 9) * 1000 : 0;
-        info[25] = sec / 60 * 5 + (s > 41 ? 3 : s > 40 ? 2 : s > 39 ? 1 : 0);
+        info[25] = (elapsed + 5) / 60 * 5 + (s > 41 ? 3 : s > 40 ? 2 : s > 39 ? 1 : 0);
+        if (getenv("FIXTURE_CAP_CROSSING")) {
+            /* Five three-second stalls consume ten reads. The sixth ends in the next minute. */
+            int quiet = (elapsed < 50 && elapsed % 10 >= 3 && elapsed % 10 <= 5) ||
+                        (elapsed >= 58 && elapsed <= 63);
+            info[0] = 1;
+            info[1] = 0;
+            info[13] = info[14] = quiet ? 1000 : 0;
+        } else if (getenv("FIXTURE_BOUNDARY_STALL")) {
+            /* One end a second before each boundary, or a stall across the first boundary. */
+            unsigned phase = elapsed % 60;
+            int quiet = getenv("FIXTURE_STALL_DIP") ? elapsed >= 54 && elapsed < 66 :
+                                                      phase >= 56 && phase < 59;
+            info[0] = 1;
+            info[1] = 0;
+            info[13] = info[14] = quiet ? 1000 : 0;
+        }
     }
     if (fx.on) { /* struct tcp_info of 3.0: state, ca_state, retransmits, probes, backoff, options, ... */
         diag_reply[17] = (unsigned char)fx.state;
@@ -335,7 +353,6 @@ static void video_state(int last)
 }
 /* The car's worst ordinary minute for the video rows: three new long arrival gaps (written the next
    minute, at most three) and display gaps, in a 25 fps session. */
-#define CAR_START_MS 9000000000LL
 static void car_video_state(int minute, int last)
 {
     static char text[4096];
@@ -483,15 +500,13 @@ static void tcp_scenario(int64_t t, int stopped)
         if (getenv("FIXTURE_FCS_CONSTANT"))
             fcs = 100; /* a constant counter: every delta must be zero, so a real delta cannot pass by chance */
         if (getenv("FIXTURE_FCS_RESET"))
-            /* A reset in the long stall: the reads at 10/20 s are above 5,000, the one at 40 s is 150,
-               and by the minute end it climbed to 12,100, past the old baseline. That must not print a
-               positive delta: the 40 s read invalidated the baseline when it saw the drop. */
-            fcs = t < 35000 ? 5000 + t / 2 : 100 + (t - 35000) / 2;
+            /* The dip at 35 s stays above the starting 5,000 and climbs again before the boundary. */
+            fcs = t < 35000 ? 5000 + t / 2 : 6500 + (t - 35000) / 2;
         long long fv[] = {40 + held_ms / 500, fcs, 0, retry, failed};
         for (int i = 0; i < 5; i++) {
             snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
             if ((f = fopen(path, "w"))) {
-                fprintf(f, "%lld\n", fv[i]);
+                fprintf(f, "%lld\n", getenv("FIXTURE_SATURATE") ? t * 10000 : fv[i]);
                 fclose(f);
             }
         }
@@ -530,12 +545,18 @@ static void car_fwstats(void)
     char path[600], text[32];
     long long sec = now % 100000000 / 1000; /* fixture clock starts at a large boot-relative value */
     long long v[5] = {12345 + sec * 37, 12656 + sec * 200, 12 + sec, 54321 + sec * 50, 6789 + sec * 11};
+    if (getenv("FIXTURE_STALL_DIP") && sec >= 64)
+        v[1] -= 1400; /* below the minute read at second 60 but above stall detection at 54 */
     static const char *const fs[] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err",
                                      "fw-statistics/event_tx_stuck", "retry_count", "excessive_retries"};
     snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/fw-statistics", dbg);
     mkdir(path, 0700);
     for (unsigned i = 0; i < 5; i++) {
         snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
+        if (getenv("FIXTURE_MISSING_BOUNDARY") && sec == 120) {
+            unlink(path);
+            continue;
+        }
         FILE *f = fopen(path, "w");
         if (f) {
             snprintf(text, sizeof text, "%lld\n", v[i]);
@@ -703,6 +724,7 @@ int main(int argc, char **argv)
         bca_state(16, 3);
         car_proc(0);
         car_rx(rx);
+        car_fwstats();
         resource_sample("wireless", SAMPLE_ACTIVE);
         for (int minute = 1; minute <= minutes; minute++) {
             for (int second = 0; second < 60; second++) {

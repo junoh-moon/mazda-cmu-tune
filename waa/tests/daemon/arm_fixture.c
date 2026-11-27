@@ -197,6 +197,21 @@ static const char *boot(int no_ready, unsigned minutes, unsigned n200, unsigned 
 }
 #define RUNS(w, ...) do { const char *want_[] = {__VA_ARGS__}; for (unsigned i_ = 0; i_ < sizeof want_ / sizeof *want_; i_++) { const char *got_ = w; CHECK(!strcmp(got_, want_[i_]), "boot %u ran %s, want %s\n%s", i_, got_, want_[i_], rows()); } } while (0)
 
+/* The first challenger of the fixture's list: N1 on the psi study build,
+ * N3 (image tim) on the shipped build. The guard cases name the winner, so
+ * run the same replays against whichever list this binary compiles. */
+#ifdef ARM_WITH_PSI
+static const char *const winner_name = "n1", *const winner_image = "psi";
+#else
+static const char *const winner_name = "n3", *const winner_image = "tim";
+#endif
+static char needle[128];
+static const char *with_winner(const char *fmt)
+{
+    snprintf(needle, sizeof needle, fmt, winner_name);
+    return needle;
+}
+
 /* A continuing v1.6.5 ignition can still have its first challenger pending.
  * Use this saved state for the challenger-first guard and cut regressions. */
 static void pending_challenger(void)
@@ -206,7 +221,9 @@ static void pending_challenger(void)
     char text[4096];
     arm_format(&saved, text, sizeof text);
     put("radio-arm", text);
-    put(want_path, "fw=psi gen=3 seq=0\n");
+    char want[64];
+    snprintf(want, sizeof want, "fw=%s gen=3 seq=0\n", winner_image);
+    put(want_path, want);
 }
 
 static void first_trips(void)
@@ -1492,7 +1509,7 @@ static void guard_poll_schedule(int degraded)
     for (unsigned m = 1; m <= 25; m++) saved_record(m, 60000, 2, 0);
     start_play();
     for (unsigned m = 1; m <= 70; m++) saved_record(m, 60000, 12, m == 6);
-    CHECK(strstr(slurp("radio-arm"), "result=pass next=n1"), "missing initial N1 win");
+    CHECK(strstr(slurp("radio-arm"), with_winner("result=pass next=%s")), "missing initial %s win", winner_name);
     setenv("WAA_AAC_DIR", getenv("WAA_STATE"), 1);
     gap_hook = arm_gaps;
     gap_preview_hook = arm_gap_preview;
@@ -1533,22 +1550,22 @@ static void guard_poll_schedule(int degraded)
                     arm_quiet_checkpoint();
                 }
             }
-            if (dropped("n1")) {
+            if (dropped(winner_name)) {
                 CHECK(degraded && drive == 3 && record == 23 &&
-                      strstr(slurp("radio-arm-retired"), "arm=n1 why=gaps"),
+                      strstr(slurp("radio-arm-retired"), with_winner("arm=%s why=gaps")),
                       "unexpected retirement on drive %u record %u", drive, record);
-                puts("ok guard poll retired degraded N1 on drive 3 record 23");
+                printf("ok guard poll retired degraded %s on drive 3 record 23\n", winner_name);
                 cases++;
                 return;
             }
         }
         struct arm_trial t;
-        CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "N1 decision lost");
-        CHECK(!degraded || drive < 3, "N1 still selected on drive %u: cursor=%llu guard=%lld/%lld",
-              drive, t.gr, t.guard_play, t.guard_long);
+        CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "%s decision lost", winner_name);
+        CHECK(!degraded || drive < 3, "%s still selected on drive %u: cursor=%llu guard=%lld/%lld",
+              winner_name, drive, t.gr, t.guard_play, t.guard_long);
         if (!degraded) CHECK(t.gr == 25, "healthy drive %u missed record 25", drive);
     }
-    puts("ok guard poll kept healthy N1 through twelve drives");
+    printf("ok guard poll kept healthy %s through twelve drives\n", winner_name);
     cases++;
 }
 
@@ -1567,11 +1584,13 @@ static void guard_reread(const char *boundary)
     comparison_leg(12, 24, 1);
     comparison_leg(12, 144, 1);
     start_play();
-    CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "N1 not selected before reread");
+    CHECK(strstr(slurp("radio-arm"), with_winner(" dec=%s ")), "%s not selected before reread", winner_name);
     arm_poll_sample(guard_record);
     CHECK(arm_sample_due(), "guard poll did not queue record 1");
     if (boundary) {
-        put(want_path, "fw=psi gen=0 seq=0\n"); /* force the worker to repair want */
+        char stale[64];
+        snprintf(stale, sizeof stale, "fw=%s gen=0 seq=0\n", winner_image);
+        put(want_path, stale); /* force the worker to repair want */
         cut_after_name = !strcmp(boundary, "want") ? want_path : "radio-arm";
         g_cut_after = 1;
     }
@@ -1632,7 +1651,7 @@ static void guard_pending_identity(void)
     arm_session_end("session-stopped", 0, 1);
 
     struct arm_trial t;
-    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "missing N1 decision");
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "missing %s decision", winner_name);
     CHECK(t.gp == 4242 && t.gr == 1 && t.guard_play == 15000 && t.guard_long == 2,
           "first record: guard=%lld/%lld, expected 15000/2", t.guard_play, t.guard_long);
     puts("ok minute timer counted 15000 ms and two startup gaps once after chip verification");
@@ -2891,6 +2910,12 @@ int main(int argc, char **argv)
     boot(0, 0, 0, 0);
     power_cuts();
     decision();
+    guard_pending_identity();
+    guard_poll_schedule(1);
+    guard_poll_schedule(0);
+    guard_reread(NULL);
+    guard_reread("want");
+    guard_reread("radio-arm");
     if (fails) return 1;
     printf("ARM PASS (%d cases, the list without psi)\n", cases);
     return 0;

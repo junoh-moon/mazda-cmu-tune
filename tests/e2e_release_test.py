@@ -399,7 +399,10 @@ if WIRELESS:
     SM_W, AUTO_W = md5(F / 'jci/sm/sm.conf'), md5(F / 'usr/bin/autostart')
     with readable_guard():
         r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
-    st = d.split('\n--', 2)[1] if d.count('\n--') >= 1 else ''
+    # the screen after the first screen (CMU TUNE 1.2.10 shows a progress line before the first screen)
+    dl = [x.lstrip('-') for x in d.split('\n--')]
+    fi = next((k for k, x in enumerate(dl) if x.startswith('3-button-dialog|CMU TUNE')), len(dl))
+    st = dl[fi + 1] if fi + 1 < len(dl) else ''
     print(f'     wireless status screen: {st[:200]!r}', flush=True)
     check('wireless stick: the first screen offers WIRELESS AA (pressed by its label)', 'NO_LABEL' not in d and 'NO_ANSWER' not in d, d)
     check('wireless stick: the first screen has the row WIRELESS AA on (five rows, no info line)',

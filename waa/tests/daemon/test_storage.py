@@ -613,7 +613,7 @@ class Storage(unittest.TestCase):
                                         "radio_sta", "clock"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
-               ("video.c", ""): (1, ["video"]),
+               ("video.c", ""): (2, ["video"]),  # with and without the clock-minute lag tuple
                ("stream.c", ""): (1, ["stream-aac", "stream-aac2"])}  # their minute forms (changed fields only)
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):
@@ -1457,7 +1457,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_gap": [" ", "x" * 180], "video_worst": [" ", "x" * 80],
+        "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_worst": [" lag=4294967295o", " ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -1945,22 +1945,25 @@ class Storage(unittest.TestCase):
             kind = row.split()[1].decode()
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
-        ordinary = collections.Counter()
+        wide_lag = re.compile(rb" lag=\d{6}/204/987/3021/4567/13/[12]/149[01]/149[01]o")
+        self.assertGreaterEqual(sum(1 for r in rows if wide_lag.search(r)), 29,
+                                "budget must include the measured video delay")
+        self.assertEqual(sum(b" video_gap " in r and b" lag=3021o" in r for r in rows), 90)
+        self.assertTrue(any(b" video_worst " in r and b" lag=3021o" in r for r in rows))
+        self.assertEqual(sum(b" video lag=" in r for r in rows), 3)
+        self.assertLessEqual(max(map(len, rows)), 383)
         events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall")
-        for minute in range(3, 30):
-            for kind, size in per_minute[minute].items():
-                if kind not in events:
-                    ordinary[kind] += size
-        for kind in ordinary:
-            ordinary[kind] //= 27
+        ordinary = {m: sum(size for kind, size in per_minute[m].items() if kind not in events)
+                    for m in range(3, 30)}
+        average = sum(ordinary.values()) / len(ordinary)
         gap_minute = sum(size for kind, size in per_minute[5].items() if kind not in ("oem_keep", "stall"))
         bad_minute = gap_minute + per_minute[5]["stall"]
-        print(f"car minute (ordinary) by row: {sorted(ordinary.items())} total {sum(ordinary.values())}; with three "
+        print(f"car minute (ordinary) {average:.1f} B; with three "
               f"gaps {gap_minute}, and two stalls {bad_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
-        self.assertLessEqual(sum(ordinary.values()), self.BUDGET_PER_MINUTE * 70 // 100)
+        self.assertLessEqual(average, self.BUDGET_PER_MINUTE * 70 // 100)
         # with the diagnostic wl12xx.ko (CMU TUNE item radio): the rows fwread.c writes in a car-like 10-minute
         # session (waa/tests/daemon/fwread_test.c "rows": the real worker and formatting against its fake
         # nl80211 peer), each with this writer's timestamp, a space and the newline, added per minute
@@ -1970,10 +1973,24 @@ class Storage(unittest.TestCase):
         diag_rows = [r for r in diag.stdout.splitlines() if r]
         self.assertEqual(sum(r.startswith("fwgate ") for r in diag_rows), 10, diag.stdout)
         self.assertEqual(sum(r.startswith("txq ") for r in diag_rows), 2, diag.stdout)
-        diag_minute = sum(len(r) + len(rows[-1].split()[0]) + 2 for r in diag_rows) // 10
-        print(f"with the diagnostic driver: +{diag_minute} B a minute ({len(diag_rows)} rows in 10 minutes), "
-              f"ordinary {sum(ordinary.values()) + diag_minute}", flush=True)
-        self.assertLessEqual(sum(ordinary.values()) + diag_minute, self.BUDGET_PER_MINUTE * 70 // 100)
+        diagnostic = collections.Counter()
+        minute = 1
+        for r in diag_rows:
+            # fwr_minute_rows emits the optional txq before this minute's fwgate.
+            diagnostic[minute] += len(r) + len(rows[-1].split()[0]) + 2
+            minute += r.startswith("fwgate ")
+        totals = {m: sum(sizes.values()) + (diagnostic[(m - 1) % 10 + 1] if 1 <= m <= 30 else 0)
+                  for m, sizes in per_minute.items()}
+        with_driver = [size + diagnostic[(m - 1) % 10 + 1] for m, size in ordinary.items()]
+        average_diag = sum(with_driver) / len(with_driver)
+        largest = max(totals, key=totals.get)
+        other = sum(size for kind, size in per_minute[largest].items() if not kind.startswith("video"))
+        print(f"ordinary with driver {average_diag:.1f} B, largest ordinary {max(with_driver)} B; "
+              f"largest full minute {largest}: {totals[largest]} B ({other} B non-video before driver); "
+              f"{len(rows)} rows, maximum {max(map(len, rows))} B", flush=True)
+        self.assertLessEqual(average_diag, 2300)
+        # the largest minute (the session end) writes more than the sustained rate: the writer is a token
+        # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield

@@ -508,7 +508,12 @@ def host_video(work, report):
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-fno-omit-frame-pointer"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
-    ok, text = True, ""
+    latency = host / "vidmon_latency"
+    subprocess.run(["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(latency),
+                    str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
+    measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
+    ok, text = measured.returncode == 0, measured.stdout + measured.stderr
+    (report / "VH_latency.log").write_text(text)
     # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
     # without the publisher thread (its creation fails)
     for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),

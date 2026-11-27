@@ -164,7 +164,7 @@ exit "$rc"
 state=/data_persist/waa
 ( exec 7>>"$state/lock"; flock 7 || exit; touch /tmp/fake-running
   while [ ! -f "$state/daemon.stop" ]; do sleep 1; done
-  echo final-fake-row > "$state/daemon.log"
+  cat /tmp/video-rows > "$state/daemon.log"
   printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$state/volatile.snap"
 ) &
 child=$!
@@ -175,12 +175,16 @@ kill "$child" 2>/dev/null || :
 wait "$child" || :
 exit "$rc"
 """
+        video = (b'161500 video lag=150000/204/987/3021/4567/13/1/1500/1499o\n'
+                 b'161500 video_gap sid=1 at=130070 ms=1000 lag=3021o\n'
+                 b'161500 video_worst sid=1 at=130000 in=2 out=2 kib=10 lag=12o\n')
+        (self.r.root / 'tmp/video-rows').write_bytes(video)
         rc, screen = self.r.sh(script, 'export joins fake daemon')
         self.assertEqual(rc, 0, screen)
         archive, = usb.glob('*.tar')
         with tarfile.open(archive) as tar:
             member, = [m for m in tar if m.name.endswith('/wireless/daemon.log')]
-            self.assertEqual(tar.extractfile(member).read(), b'final-fake-row\n')
+            self.assertEqual(tar.extractfile(member).read(), video)
             # SM and bds argv found by exe although comm is "[SM]MainThread" / "BdsMainThread"
             argv = {m.name.rsplit('/', 1)[-1]: tar.extractfile(m).read() for m in tar if m.name.endswith('.argv')}
             self.assertEqual(sorted(argv), ['bds-311.argv', 'sm-266.argv'])

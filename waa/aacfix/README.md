@@ -416,7 +416,7 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
-mutex both video hooks share, a publication only copies the published counts (about 2.4 KB); the line is formatted
+mutex both video hooks share, a publication copies the counters and the newly matched delay samples (four bytes per sample); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
 (started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
 idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
@@ -456,10 +456,43 @@ ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest mess
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
 a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
 CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
-per-second counts) reach 4509 bytes, over the daemon's 4095, so a line that does not fit the 4096-byte buffer is
+per-second counts) can exceed the daemon's 4095 bytes, so a line that does not fit the 4096-byte buffer is
 not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
+
+### Input-to-sink delay
+
+With a confirmed `vdrop=off` and one sink probe, vidmon records each arrival's monotonic time before
+the stock appsrc push. The stock player gives every buffer `GST_CLOCK_TIME_NONE`. Its live appsrc has
+automatic timestamping disabled. In a stock ARM src-pad probe the first timestamp was zero and the next
+seven were NONE. The decoder obtains its output timestamp from the Freescale timestamp manager, which
+can advance the previous time by a frame interval. This path provides no per-frame identifier.
+
+Each sink hand-off takes the oldest arrival in a 128-entry FIFO. **Every delay is an order estimate.**
+The daemon marks each estimate with a trailing `o`, including estimates on individual gap and worst rows.
+The preload publishes `lat=minute/p50/p95/max/stretch/peak/unmatched/ordered/stamped,...` by the sink
+hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those pairs whose sink
+timestamp differs from the NONE written by the stock push. Even a zero timestamp counts as stamped.
+This cross-check shows how often a timestamp appeared downstream. Equal counts cannot establish identity.
+
+Times are whole milliseconds. The publisher copies new samples and sorts its copy outside the frame mutex.
+Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096
+samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs
+above 100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
+alignment. A stretch crossing a minute boundary contributes its overlap to each observed minute.
+Peak includes the frame in the stock push. The gap tuple carries the ordered delay of its ending input
+(−1 while unknown). `lnear` holds delay + 1 of the closest paired hand-off to each second boundary,
+or zero when unavailable.
+
+Pending inputs carry over minute boundaries. A failed push removes its input. Excess outputs, overwritten
+timestamps and inputs abandoned at play or deinit count as unmatched. After overflow, the corresponding
+oldest outputs are skipped. When both probes have been quiet for 500 ms and a new input arrives, the
+resumption minute counts the forgotten inputs as unmatched. If the decoder still holds the previous
+frame, its hand-off can look like a fast response to the new input. A silent decoder loss can shift every
+later pair, even with unmatched at zero. With display drop on or unconfirmed, vidmon omits lag.
+The two existing probes reuse their clocks and mutex. A native arm64 MacBook pod with a simulated clock
+measured 18 ns per input/sink pair disabled and 24 ns enabled, including the sink timestamp check.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs

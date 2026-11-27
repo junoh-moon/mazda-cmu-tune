@@ -980,14 +980,23 @@ int main(int argc,char** argv) {
             }
             // Real send times: every overlaid send happened before the end row
             // (the worker writes it after the deciding call returned), and the
-            // first call that started after the end row is not overlaid.
-            unsigned before=0,after=0;
+            // first call that started after the end row is not overlaid. One
+            // exception, as g3_send.h states it: after a TICK decision the call
+            // in progress read the gate open just before it closed and may be
+            // overlaid once; its send can then be stamped after the end row
+            // (the abort scenario, when the tick wins the race with the call
+            // at 3 s). Only the first call after the row, and only once.
+            const bool by_tick=end_row.find("\"by\":\"tick\"")!=std::string::npos;
+            unsigned before=0,after=0,in_progress=0;
             for(size_t i=0;i<calls.size();++i) {
-                if(calls[i].bearing) { assert(calls[i].sent_ns<=end_ns);++before; }
-                if(calls[i].sent_ns>end_ns) { ++after;assert(!calls[i].bearing); }
+                if(calls[i].sent_ns<=end_ns) { before+=calls[i].bearing;continue; }
+                if(calls[i].bearing) { assert(by_tick && !after);++in_progress; }
+                ++after;
             }
-            printf("  overlaid before the end row %u, calls after it %u (none overlaid)\n",before,after);
-            assert(before>=(scenario=="g3_send_abort" || scenario=="g3_send_fence"?3u:5u) && after>=3);
+            printf("  overlaid before the end row %u, calls after it %u (%s)\n",before,after,
+                   in_progress?"the call in progress at the tick's end overlaid":"none overlaid");
+            assert(in_progress<=1);
+            assert(before+in_progress>=(scenario=="g3_send_abort" || scenario=="g3_send_fence"?3u:5u) && after>=3);
         }
         // Feature on/off identity (with g3_send_off): every OEM-bound payload,
         // in call order, for tests/runtime/g3_send_identity.py.

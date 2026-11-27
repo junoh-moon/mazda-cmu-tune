@@ -663,9 +663,8 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
  * clustered at places, between them clean stretches of minutes; and the owner's lip-sync: video through the projection
  * must not wait for a reserve kept for gaps that do not come). TIGHT at every Start: audio at most about 0.3 s behind
  * its arrival. WIDE around real gaps: the 1 s reserve of the backlog. */
-#define CU_START 8       /* TIGHT: feeding starts at this level once the rescue player is activated (171 ms) ... */
+#define CU_START 6       /* TIGHT: feeding starts at this level once the rescue player is activated (128 ms) ... */
 #define CU_START_MS 150  /* ... or this long after the activation was seen */
-#define CU_START_SETTLE_MS 4000 /* let priming settle before interpreting a standing backlog */
 #define CU_TIGHT 12      /* TIGHT's target (256 ms; with the stock chain's CU_D0 about 0.3..0.4 s): also what a Start keeps of
                           * the units that waited for the activation (the oldest go: the first few hundred ms of a Start) */
 #define CU_CAP SKIP      /* the FIFO's hard cap (1 s) */
@@ -678,7 +677,10 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #ifndef CU_SHRINK_MS
 #define CU_SHRINK_MS 2000  /* trim one unit after this long with the reserve always above its target */
 #endif
-#define CU_RATE_MS 6000  /* AAC ingress compared with the running device, across many writes */
+#define CU_FLOOR_FROM_MS 600     /* sample the FIFO after the stock ring starts */
+#define CU_FLOOR_END_MS 2000
+#define CU_SLOW_SPLICE_MS 30000 /* at these rates the FIFO need not drain to two units before correction */
+#define CU_RATE_MS 2000  /* AAC ingress compared with the running device, across many writes */
 #define CU_LOW 2         /* a level this low while units keep coming: one unit repeated ... */
 #define CU_LIVE_MS 50    /* ("keep coming": one arrived this recently) */
 #define CU_REP_MS 1000   /* ... at most once in this time */
@@ -827,22 +829,22 @@ static pthread_cond_t g_cu_cv;
 static unsigned long long g_dev_frames; /* frames the media device accepted (snd_pcm_writei hook, atomic) */
 static unsigned long g_zrun;            /* frames of the media device's open all-zero run (its hook; a Start clears it) */
 static int g_cu_thread;                 /* g_cu_mx: 1 the feeder runs, -1 it could not be started */
-struct cu_rate_axis {
-    long long best, peak;         /* least-late phase this window and the best confirmed phase */
-};
+
 static struct {
     uint8_t q[CU_CAP][UNIT_PCM];  /* the FIFO: decoded units (at most UNIT_PCM bytes each) */
     unsigned len[CU_CAP];
     uint8_t nz[CU_CAP];           /* the unit has a non-zero sample (own_nz at its hand-off) */
-    unsigned head, n, preactive;
+    unsigned head, n, preactive, clean_floor, repay;
     unsigned retry_head, retry_n, retry_frames, retry[HOLD]; /* stock's retained, as yet unaccepted buffers */
     unsigned xrun;
     unsigned long long aac_frames;
     long long aac0_ms, aac_ms, rate_ms, tick_ms, due_ms;
-    struct cu_rate_axis rate[2];  /* against nominal 48 kHz and the device's accepted frames */
+    long long rate_best, rate_mark, rate_origin, rate_at, rate_step_ms, splice_ms, splice_interval;
+    int trend;                    /* signed count of distinct steps, saturated at three */
+    unsigned paid;                /* single-unit corrections on the current slope */
     long long deficit, drift_base;
     unsigned drift_trims;        /* excludes losses at the FIFO ceiling */
-    int start_refused, cold_direct;
+    int start_refused, cold_direct, uneven_start, standing_paid;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
     long long act_ms, last_in, rep_ms, prime_ms; /* activation, newest PCM, last repeat and paced priming hand-off */
     long long dev_ms;               /* the device's counter last advanced (from the first hand-off) */
@@ -853,7 +855,7 @@ static struct {
     uint8_t last[UNIT_PCM];         /* the last unit handed (a repeat hands it again) */
     unsigned last_len;
     unsigned drops;                 /* the session's units dropped (own_skip) */
-    long long clean_ms, wide_at, above_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above its target */
+    long long clean_ms, wide_at, above_ms, standing_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above its target */
     struct cu_stat st;              /* this Start's */
 } CU;
 #ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
@@ -891,6 +893,7 @@ static void cu_gap_locked(long long now)
 {
     CU.clean_ms = now;
     CU.above_ms = 0;
+    CU.repay = CU.standing_paid = 0;
     CU.rep_ms = now; /* the first unit after a gap can arrive ahead of the decoder's catch-up burst */
     CU.rate_ms = 0;
     CU.deficit = 0;
@@ -902,36 +905,54 @@ static long long cu_aac_balance_locked(void)
     return (long long)CU.aac_frames - (CU.aac_ms - CU.aac0_ms) * 48;
 }
 
-/* Compare the least-late arrivals across windows. A hold near a window
- * boundary can end late, but its catch-up restores the phase. A slow
- * clock keeps losing phase across clean windows. Both clocks must agree. */
+/* Compare ingress with the device itself. A delayed burst can move the
+ * phase by several units in one step. Require three distinct falls in the
+ * least-late phase before treating it as a running rate difference. */
 static void cu_rate_locked(long long now)
 {
-    const long long phase[] = {cu_aac_balance_locked(),
-                              (long long)CU.aac_frames - (long long)(CU.dev_last - CU.dev0)};
-    int complete = CU.rate_ms && now - CU.rate_ms >= CU_RATE_MS;
-    long long deficit = CU.deficit;
-    for (unsigned i = 0; i < 2; i++) {
-        struct cu_rate_axis *axis = &CU.rate[i];
-        if (!CU.rate_ms) axis->best = axis->peak = phase[i];
-        if (phase[i] > axis->best) axis->best = phase[i];
-        long long shortfall = axis->peak - phase[i];
-        if (complete) {
-            if (axis->best > axis->peak) axis->peak = axis->best;
-            shortfall = axis->peak - axis->best;
-            axis->best = phase[i];
-        }
-        if ((complete && !i) || shortfall < deficit) deficit = shortfall;
+    const long long unit = UNIT_PCM / 4;
+    long long phase = (long long)CU.aac_frames -
+                      (long long)(__sync_fetch_and_add(&g_dev_frames, 0) - CU.dev0);
+    if (!CU.rate_ms) {
+        CU.rate_ms = CU.rate_at = CU.rate_step_ms = now;
+        CU.rate_best = CU.rate_mark = CU.rate_origin = phase;
+        CU.trend = CU.paid = CU.splice_interval = 0;
     }
-    if (complete || !CU.rate_ms) CU.rate_ms = now;
-    CU.deficit = deficit > 0 ? deficit : 0;
+    if (phase > CU.rate_best) CU.rate_best = phase;
+    if (now - CU.rate_ms >= CU_RATE_MS) {
+        long long step = CU.rate_best - CU.rate_mark;
+        if (llabs(step) >= unit / 4) {
+            int sign = step > 0 ? 1 : -1;
+            if (sign * CU.trend <= 0) {
+                /* Discard the first step: a changed transport offset may
+                 * be many units, even though the rates still agree. */
+                CU.trend = 0;
+                CU.rate_origin = CU.rate_best;
+                CU.rate_at = now;
+                CU.paid = 0;
+            }
+            if (sign * CU.trend < 3) CU.trend += sign;
+            CU.rate_mark = CU.rate_best;
+            CU.rate_step_ms = now;
+        }
+        long long change = CU.rate_best - CU.rate_origin;
+        CU.splice_interval = (now - CU.rate_at) * unit / (llabs(change) + unit / 2);
+        if (CU.splice_interval < CU_REP_MS) CU.splice_interval = CU_REP_MS;
+        int recent = now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2;
+        CU.deficit = CU.trend == -3 && recent ? -change - (long long)CU.paid * unit : 0;
+        CU.rate_best = phase;
+        CU.rate_ms = now;
+    }
+    long long live = CU.rate_origin - phase - (long long)CU.paid * unit;
+    if (CU.deficit > live) CU.deficit = live;
 }
-/* Only AAC ingress calls this. Count input even while the decoder is stalled. Rate windows
- * use the nominal format as a second check against a device period or a fast ALSA restart. */
 static void cu_arrival(long long now, long long interval)
 {
     pthread_mutex_lock(&g_cu_mx);
     int clocked = (CU.state == CU_RUN || CU.state == CU_EMPTY) && CU.dev_last != CU.dev0;
+    if (clocked && now - CU.act_ms >= CU_FLOOR_FROM_MS && now - CU.act_ms < CU_FLOOR_END_MS &&
+        (interval < 20 || interval > 23 || now - CU.last_in > CU_LIVE_MS))
+        CU.uneven_start = 1;
     if (interval >= CU_GAP_MS && clocked) cu_gap_locked(now);
     /* The first isolated AAC buffer can precede paced ingress. Later gaps
      * keep their elapsed time so their catch-up is not counted as new audio. */
@@ -952,11 +973,24 @@ static long long cu_reserve_locked(void)
     long long extra = CU.down - CU_D0 * unit;
     return CU.n * unit + (CU.st.mode && extra > 0 ? extra : 0);
 }
-/* g_cu_mx held: the level statistics after a change of the level while feeding. */
+/* A steady paced Start can play below twelve. Keep its measured floor within
+ * a unit when working off a backlog. An irregular Start uses the fixed target. */
+static unsigned cu_target_locked(void)
+{
+    if ((CU.st.mode || (CU.trend == 3 && CU.splice_interval >= CU_SLOW_SPLICE_MS)) &&
+        !CU.uneven_start && CU.clean_floor >= CU_LOW && CU.clean_floor < CU_TIGHT)
+        return CU.clean_floor + (CU.st.mode != 0);
+    return CU_TIGHT;
+}
 static void cu_level_locked(long long now)
 {
     if (CU.state != CU_RUN && CU.state != CU_EMPTY) return;
-    if (cu_reserve_locked() <= CU_TIGHT * (UNIT_PCM / 4)) {
+    if (!CU.st.mode && CU.dev_last != CU.dev0 && now - CU.act_ms >= CU_FLOOR_FROM_MS &&
+        now - CU.act_ms < CU_FLOOR_END_MS && now - CU.last_in <= CU_LIVE_MS &&
+        now - CU.aac_ms <= CU_LIVE_MS &&
+        CU.n < CU.clean_floor)
+        CU.clean_floor = CU.n;
+    if (cu_reserve_locked() <= cu_target_locked() * (UNIT_PCM / 4)) {
         CU.above_ms = 0;
         /* During a gap the FIFO can pass the target on its way to empty.
          * Keep shrinking open until live ingress confirms the lower level. */
@@ -965,6 +999,7 @@ static void cu_level_locked(long long now)
             CU.st.mode = 0;
             CU.drift_base = cu_aac_balance_locked();
             CU.drift_trims = 0;
+            CU.rate_ms = CU.deficit = 0;
         }
     }
     if ((long long)CU.n > CU.st.max) CU.st.max = CU.n;
@@ -1001,6 +1036,35 @@ static void cu_fade(uint8_t *out, unsigned len, const int16_t *from)
         memcpy(out + 2 * i, &v, 2);
     }
 }
+/* Shorten a decoded stereo unit in place, retaining its first and last
+ * frames. Only standing-delay recovery pays this cost. A full unit of
+ * delay is repaid in small pieces while every unit is still handed on. */
+static unsigned cu_repay_locked(uint8_t *out, unsigned len)
+{
+    if (!CU.repay || len != UNIT_PCM) return len;
+    unsigned cut = CU.repay < 16 ? CU.repay : 16;
+    const unsigned frames = UNIT_PCM / 4, count = frames - cut;
+    unsigned step = ((frames - 1) << 16) / (count - 1);
+    for (unsigned i = 1, pos = step; i < count - 1; i++, pos += step) {
+        unsigned src = pos >> 16, frac = (pos >> 8) & 255;
+        int16_t a[2], b[2];
+        memcpy(a, out + 4 * src, 4);
+        memcpy(b, out + 4 * (src + 1), 4);
+        for (unsigned ch = 0; ch < 2; ch++)
+            a[ch] = (int16_t)((a[ch] * (256 - (int)frac) + b[ch] * (int)frac) / 256);
+        memcpy(out + 4 * i, a, 4);
+    }
+    memcpy(out + 4 * (count - 1), out + len - 4, 4);
+    CU.repay -= cut;
+    return count * 4;
+}
+/* A slow clock splice should remain isolated even when a device period
+ * makes the most recent estimate temporarily too short. */
+static int cu_splice_due_locked(long long now)
+{
+    long long interval = CU.splice_interval;
+    return now - CU.splice_ms >= interval - interval / (interval >= CU_SLOW_SPLICE_MS ? 8 : 4);
+}
 /* g_cu_mx held: the next unit to hand now into out (its length, 0 none), nz: it has sound. Decides the state. */
 static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
 {
@@ -1030,7 +1094,9 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
     unsigned limit = !clocked || now - CU.dev_ms >= CU_CLOCK_GRACE_MS ? CU_PRIME : assist ? CU_CAP : CU_D0;
     if (CU.state == CU_RUN && CU.down > (limit - 1) * (UNIT_PCM / 4)) return 0;
     unsigned h = CU.head, len;
-    if (CU.state == CU_RUN && CU.deficit >= 2 * (UNIT_PCM / 4) && CU.n <= CU_LOW && CU.last_len &&
+    unsigned low = CU.splice_interval >= CU_SLOW_SPLICE_MS ? CU_TIGHT : CU_LOW;
+    if (CU.state == CU_RUN && CU.deficit >= (low == CU_LOW ? 2 : 1) * (UNIT_PCM / 4) && CU.n <= low && CU.last_len &&
+        cu_splice_due_locked(now) &&
         now - CU.last_in <= CU_LIVE_MS && now - CU.rep_ms >= CU_REP_MS) {
         /* the phone's clock is slower than the device's: the last unit again, faded in from what it led into */
         len = CU.last_len;
@@ -1046,8 +1112,8 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
         CU.st.rep++;
         CU.rep_ms = now;
         CU.deficit -= len / 4;
-        CU.rate[0].peak -= len / 4;
-        CU.rate[1].peak -= len / 4;
+        CU.paid++;
+        CU.splice_ms = now;
     } else {
         len = CU.len[h];
         memcpy(out, CU.q[h], len);
@@ -1056,6 +1122,7 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
         CU.n--;
         if (CU.xf && CU.state == CU_RUN) cu_fade(out, len, CU.xf_buf);
         CU.xf = 0;
+        len = cu_repay_locked(out, len);
         memcpy(CU.last, out, len);
         CU.last_len = len;
         cu_level_locked(now);
@@ -1138,24 +1205,49 @@ static void cu_account_locked(unsigned long long dev, long long now)
     }
     const unsigned unit = UNIT_PCM / 4;
     long long reserve = cu_reserve_locked();
-    if (reserve <= CU_TIGHT * unit) {
+    unsigned target = cu_target_locked();
+    /* A tick can sample the FIFO a unit ahead while stock is a unit
+     * behind. Use the combined floor across the whole standing window. */
+    long long excess = CU.n * (long long)unit + CU.down - (CU_TIGHT + CU_D0) * unit;
+    int regular = !CU.uneven_start && !CU.st.wide && !CU.st.fb;
+    if (CU.st.mode || excess <= 0)
+        CU.standing_ms = 0;
+    else if (!CU.standing_ms)
+        CU.standing_ms = now;
+    if (reserve <= target * unit) {
         cu_level_locked(now);
     } else if (!CU.above_ms) {
         CU.above_ms = now;
     } else if (CU.n && now - CU.above_ms >= CU_SHRINK_MS) {
         long long surplus = cu_aac_balance_locked() - CU.drift_base - (long long)CU.drift_trims * unit;
-        if (CU.st.mode || surplus >= 2 * unit) {
+        long long relative = CU.rate_mark - CU.rate_origin - CU.paid * (long long)unit;
+        if (CU.st.mode || surplus >= 2 * unit || (CU.trend == 3 && now - CU.rate_at >= CU_SLOW_SPLICE_MS &&
+             now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2 && relative >= 0)) {
+            if (!CU.st.mode && !cu_splice_due_locked(now)) return;
             if (CU.st.mode) cu_trim_locked(CU.n - 1, &CU.st.kdrop, now);
             else {
                 CU.drift_trims++;
+                if (CU.trend > 0) CU.paid++;
+                CU.splice_ms = now;
                 cu_trim_locked(CU.n - 1, &CU.st.drop, now);
             }
-            CU.above_ms = cu_reserve_locked() > CU_TIGHT * unit ? now : 0;
-        } else if (now - CU.act_ms >= CU_START_SETTLE_MS && now - CU.above_ms >= CU_STANDING_MS) {
-            /* A late prime can leave standing delay at nominal ingress.
-             * After a whole clean window above target, begin recovery. */
-            cu_gap_locked(now);
-            CU.st.mode = 2;
+            CU.above_ms = cu_reserve_locked() > target * unit ? now : 0;
+        } else if (!CU.repay && !CU.standing_paid && (!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
+                   (regular || now - CU.rate_step_ms >= CU_STANDING_MS) && CU.standing_ms &&
+                   now - CU.standing_ms >= CU_STANDING_MS && excess >= unit) {
+            /* In a continuous nominal stream no new delay can accumulate
+             * after this debt is paid. Stock's write and the feeder tick
+             * move in and out of phase; sampling their high point again
+             * much later must not charge the same standing delay twice. */
+            if (regular) {
+                CU.repay = (unsigned)(excess / unit) * unit;
+                CU.standing_paid = 1;
+            } else {
+                /* A stalled Start or a gap can leave data in stock as
+                 * well. Re-evaluate after each unit has played through. */
+                CU.repay = unit;
+                CU.standing_ms = now - CU_STANDING_MS + CU_SHRINK_MS;
+            }
         }
     }
 }
@@ -1323,13 +1415,15 @@ static void cu_flush_snapshot(int state, struct cu_stat *finished)
     pthread_mutex_lock(&g_cu_mx);
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.last_in = CU.rep_ms = CU.tick_ms = CU.due_ms = 0;
-    CU.prime_ms = 0;
+    CU.clean_floor = CU_TIGHT;
+    CU.repay = CU.standing_paid = 0;
+    CU.prime_ms = CU.splice_ms = CU.splice_interval = 0;
     CU.preactive = CU.retry_n = CU.retry_head = CU.retry_frames = 0;
-    CU.start_refused = CU.cold_direct = 0;
+    CU.start_refused = CU.cold_direct = CU.uneven_start = 0;
     CU.aac0_ms = CU.aac_ms = CU.rate_ms = CU.deficit = CU.drift_base = 0;
     CU.aac_frames = CU.drift_trims = 0;
     CU.xrun = __sync_fetch_and_add(&S.xrun, 0);
-    CU.clean_ms = CU.wide_at = CU.above_ms = 0;
+    CU.clean_ms = CU.wide_at = CU.above_ms = CU.standing_ms = 0;
     CU.state = state;
     if (state == CU_COLLECT) {
         memset(&CU.st, 0, sizeof CU.st);

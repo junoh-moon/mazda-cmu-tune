@@ -23,6 +23,7 @@
 
 static long long g_now_ns = 1000LL * 1000000000LL; /* the simulated CLOCK_MONOTONIC (from 1000 s: act_ms 0 = unset) */
 static int sim_trylock(pthread_mutex_t *mutex);
+static int sim_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static long sim_syscall(long nr, long clock, struct timespec *t)
 {
     if (nr != SYS_clock_gettime || clock != CLOCK_MONOTONIC) abort();
@@ -32,14 +33,27 @@ static long sim_syscall(long nr, long clock, struct timespec *t)
 }
 #define syscall sim_syscall
 #define pthread_mutex_trylock sim_trylock
+#define pthread_create sim_create
 #include "../../aacfix/aacfix.c"
+#undef pthread_create
 #undef pthread_mutex_trylock
 #undef syscall
 
+/* A real feeder alongside the simulated one makes the same schedule depend
+ * on host scheduling. Fail at its creation, even if the two happen to agree. */
+static int sim_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
+{
+    if (start == cu_main) {
+        fputs("FAIL attempted to start a real feeder on the simulated clock\n", stderr);
+        exit(1);
+    }
+    return pthread_create(id, attr, start, arg);
+}
+
 /* ---- the model of what lies below the rescue player's push ---- */
 static const long long sim_start_ns = 1000LL * 1000000000LL;
-enum { RING = 9600, SEG = 480, DMIX_BUF = 6144, DMIX_PERIOD = 1536, MAXU = 90000, SECS = 2048,
-       DECODE_NS = 2000000 };
+enum { RING = 9600, SEG = 480, DMIX_BUF = 6144, DMIX_PERIOD = 1536, MAXU = 339000, SECS = 2048,
+       REQUIRED_FIFO = 12, REQUIRED_STOCK = 6, DECODE_NS = 2000000 };
 typedef struct {
     int dmix;            /* 0 the gate's device (alsa_pace.c), 1 the car's dmix chain */
     long long start_ns;  /* the sink's start latency after its ring first held RING frames */
@@ -59,7 +73,9 @@ static struct {
     long long chain, peak_chain; /* frames in the accepted stock queue */
     long long first_ns, full_ns, start_ns; /* the first buffer; the ring first held RING frames; the sink starts */
     long long writes;            /* segments written */
-    long long dmix_fill, dmix_next_ns; /* dmix: frames in its buffer, the next period boundary */
+    long long dmix_fill, dmix_next_ns, dmix_periods; /* dmix: frames in its buffer, the next period boundary */
+    unsigned short_hands, wrong_stereo;
+    long long shortened_frames;
     long long played;            /* frames the device played (dmix: consumed) */
     /* what the device played: per unit the time its last frame played; silences */
     long long unit_end_ns[MAXU];
@@ -92,12 +108,14 @@ static struct {
     int separate_decode;
     long long feed_from, feed_until, cut_at;
     int refusals; /* old review controls: hold until this many calls have failed */
+    int device_ppm;
     int timed;
     long long boot_until, boot_refuse_until, refuse_from, refuse_until;
 } faults;
 static long long review_down, review_retained, fifo_floor;
+static int stereo_ramp;
 static unsigned char played_cush[MAXU], capped[MAXU], capped_cush[MAXU], skipped[MAXU];
-static int retry_ids[HOLD], retry_n, retry_head, refused;
+static int retry_ids[HOLD], retry_frames[HOLD], retry_n, retry_head, refused;
 
 static int sim_trylock(pthread_mutex_t *mutex)
 {
@@ -141,11 +159,13 @@ static void stock_push_unit(int u, long long frames)
             retry_head = (retry_head + 1) % HOLD;
             retry_n--;
         }
-        retry_ids[(retry_head + retry_n++) % HOLD] = u;
+        int slot = (retry_head + retry_n++) % HOLD;
+        retry_ids[slot] = u;
+        retry_frames[slot] = (int)frames;
         return;
     }
     while (retry_n) {
-        chain_add(UNIT_PCM / 4, retry_ids[retry_head]);
+        chain_add(retry_frames[retry_head], retry_ids[retry_head]);
         retry_head = (retry_head + 1) % HOLD;
         retry_n--;
     }
@@ -161,6 +181,20 @@ static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, u
         int16_t sample;
         memcpy(&sample, d, sizeof sample);
         D.resume_sample = sample;
+    }
+    if (n < UNIT_PCM) {
+        D.short_hands++;
+        D.shortened_frames += (UNIT_PCM - n) / 4;
+        if (stereo_ramp) {
+            /* Frame 1023 carries the unit ID. All earlier frames carry
+             * opposite ramps in the two channels. Check their time axis. */
+            for (unsigned i = 0; i + 1 < n / 4; i++) {
+                int16_t lr[2];
+                memcpy(lr, d + 4 * i, sizeof lr);
+                int want = (int)(40 * i * 1023 / (n / 4 - 1)) - 20460;
+                if (abs(lr[0] - want) > 2 || abs(lr[1] + want) > 2) D.wrong_stereo++;
+            }
+        }
     }
     int before = refused;
     stock_push_unit(u - 1, (long long)n / 4);
@@ -184,6 +218,14 @@ static void shadow_refill(long long at, unsigned limit)
     D.shadow_retry = 0;
 }
 
+/* Exact sample time at either oscillator. Split the division before the ppm
+ * adjustment so even a two-hour stream fits in a signed 64-bit count. */
+static long long sample_time(long long frames, int ppm)
+{
+    long long ns = frames * 1000000000LL / 48000;
+    return ns - ns * ppm / (1000000 + ppm);
+}
+
 /* the content of one device write of SEG frames: what the chain holds, zeros for the rest (an empty ring segment) */
 static void play_segment(long long at_ns, long long frame0)
 {
@@ -196,7 +238,7 @@ static void play_segment(long long at_ns, long long frame0)
     while (left) {
         if (D.rh == D.rt) { /* underrun: zeros */
             if (D.data_seen) {
-                if (!D.zero_open) D.zero_from_ns = at_ns + (f - frame0) * 1000000000LL / 48000;
+                if (!D.zero_open) D.zero_from_ns = at_ns + sample_time(f - frame0, faults.device_ppm);
                 D.zero_open += left;
                 D.forced_open += forced < left ? forced : left;
             }
@@ -208,7 +250,7 @@ static void play_segment(long long at_ns, long long frame0)
         if (D.run_u[i] >= 0) {
             if (D.not_before && at_ns >= D.not_before) {
                 if (!D.data_after)
-                    D.resume_sound_ns = at_ns + (f - frame0 - k) * 1000000000LL / 48000;
+                    D.resume_sound_ns = at_ns + sample_time(f - frame0 - k, faults.device_ppm);
                 D.data_after += k;
             }
             if (D.zero_open && D.data_seen) {
@@ -218,11 +260,11 @@ static void play_segment(long long at_ns, long long frame0)
                 D.forced_frames += D.forced_open;
                 if (D.zero_open > D.sil_max) D.sil_max = D.zero_open;
             }
-            if (!D.data_seen) D.first_sound_ns = at_ns + (f - frame0 - k) * 1000000000LL / 48000;
+            if (!D.data_seen) D.first_sound_ns = at_ns + sample_time(f - frame0 - k, faults.device_ppm);
             D.zero_open = D.forced_open = 0, D.data_seen = 1;
             if (!D.run_n[i] && D.run_u[i] < MAXU) {
                 int u = D.run_u[i];
-                D.unit_end_ns[u] = at_ns + f * 1000000000LL / 48000 - frame0 * 1000000000LL / 48000;
+                D.unit_end_ns[u] = at_ns + sample_time(f - frame0, faults.device_ppm);
                 D.unit_plays[u]++;
             }
         }
@@ -245,7 +287,7 @@ static void margin(int coming)
 static void dmix_fill_up(long long t)
 {
     while (D.dmix_fill + SEG <= DMIX_BUF) {
-        play_segment(t + D.dmix_fill * 1000000000LL / 48000, D.writes * SEG);
+        play_segment(t + sample_time(D.dmix_fill, faults.device_ppm), D.writes * SEG);
         D.writes++;
         D.dmix_fill += SEG;
         __sync_fetch_and_add(&g_dev_frames, SEG);
@@ -358,7 +400,6 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     memset(act_obj, 0, sizeof act_obj);
     M.pcm[0] = act_obj, M.pcm[1] = 0;
     n_push = test_push;
-    g_cu_thread = 1; /* the feeder "runs": this loop is it */
     __sync_lock_test_and_set(&g_dev_frames, 0);
     cu_flush(CU_COLLECT);
     long long tick_due = -1;
@@ -414,7 +455,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             /* While clocked, a whole normal stock reserve can play before
              * the blackout. Start before the last refills that could have
              * supplied those frames, so their omission earns no credit. */
-            long long lead = (long long)CU_D0 * (UNIT_PCM / 4) * 1000000000LL / 48000;
+            long long lead = (long long)REQUIRED_STOCK * (UNIT_PCM / 4) * 1000000000LL / 48000;
             long long begin = faults.feed_from - (m.direct ? 0 : lead);
             int blackout = since_start >= faults.feed_from && since_start < faults.feed_until;
             if (since_start >= begin && since_start < faults.feed_until) {
@@ -433,11 +474,11 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                     long long callback = faults.decode[D.shadow_u++];
                     D.shadow_fifo += UNIT_PCM / 4;
                     unsigned limit = !D.writes ? CU_PRIME :
-                                     blackout && callback >= D.shadow_due ? CU_CAP : CU_D0;
+                                     blackout && callback >= D.shadow_due ? CU_CAP : REQUIRED_STOCK;
                     shadow_refill(callback, limit);
                 }
                 if (!blackout && !m.direct && t == tt)
-                    shadow_refill(since_start, D.writes ? CU_D0 : CU_PRIME);
+                    shadow_refill(since_start, D.writes ? REQUIRED_STOCK : CU_PRIME);
             } else D.shadow_tracking = 0;
             D.shadow_blackout = blackout;
         }
@@ -454,6 +495,13 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
         }
         if (t == ta) { /* a unit decoded at its arrival (the activation, when it comes, just before it) */
             memset(unit, 0x11, sizeof unit);
+            if (stereo_ramp) {
+                for (int i = 0; i < UNIT_PCM / 4 - 1; i++) {
+                    int16_t v = 40 * i - 20460;
+                    int16_t lr[] = {v, -v};
+                    memcpy(unit + 4 * i, lr, sizeof lr);
+                }
+            }
             int32_t id = next_u + 1;
             memcpy(unit + UNIT_PCM - 4, &id, 4);
             if (faults.timed) D.decode_busy_until = g_now_ns + DECODE_NS;
@@ -493,9 +541,9 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                 if (D.writes) __sync_fetch_and_add(&g_dev_frames, SEG);
                 play_segment(t, D.writes * SEG);
                 D.writes++;
-                next_write = D.start_ns + D.writes * SEG * 1000000000LL / 48000;
+                next_write = D.start_ns + sample_time(D.writes * SEG, faults.device_ppm);
             } else { /* dmix: the sink fills the buffer whenever a segment fits; the device frees a period at a time */
-                if (next_write < 0) next_write = 0, D.dmix_next_ns = D.start_ns;
+                if (next_write < 0) next_write = 0, D.dmix_next_ns = D.start_ns, D.dmix_periods = 0;
                 if (t == D.dmix_next_ns && D.writes) {
                     D.dmix_fill -= DMIX_PERIOD;
                     if (D.dmix_fill < 0) { /* the hardware ran dry: it played silence */
@@ -503,7 +551,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                         D.dmix_fill = 0;
                     }
                 }
-                D.dmix_next_ns = t + DMIX_PERIOD * 1000000000LL / 48000;
+                D.dmix_next_ns = D.start_ns + sample_time(++D.dmix_periods * DMIX_PERIOD, faults.device_ppm);
                 if (frozen) pending = 1; /* the sink thread is paused too */
                 else dmix_fill_up(t);
             }
@@ -697,7 +745,6 @@ static void stop_during_fallback(void)
     static uint8_t pcm[0x80], unit[UNIT_PCM], out[UNIT_PCM];
     M.pcm[0] = pcm;
     n_push = stop_push;
-    g_cu_thread = 1;
     for (unsigned n = 12; n <= 47; n += 35) {
         stop_hands = stop_release = stop_started = 0;
         cu_flush(CU_COLLECT);
@@ -952,8 +999,8 @@ static void adaptive(const char *const dev[2], char *line, size_t size)
                      "mean %lld ms (the cushion's own estimate %lld), silences %lld, mode %d, WIDE entries %u", dev[k],
                      pile, r.sdrop, dmax, dmean, r.dly_ms, r.sil_n, r.mode, r.wide);
             /* at most TIGHT's cap + the stock chain's CU_D0 + one unit late (+ the dmix's 128 ms ahead) */
-            check(r.sil_n == 0 && r.mode == 0 && r.wide == 0 && (int)r.sdrop >= pile - CU_TIGHT
-                  && (int)r.sdrop <= pile + 2 - CU_TIGHT && dmax <= (CU_TIGHT + CU_D0 + 1) * 1024 * 1000 / 48000 + (k ? 128 : 0),
+            check(r.sil_n == 0 && r.mode == 0 && r.wide == 0 && (int)r.sdrop >= pile - REQUIRED_FIFO
+                  && (int)r.sdrop <= pile + 2 - REQUIRED_FIFO && dmax <= (REQUIRED_FIFO + REQUIRED_STOCK + 1) * 1024 * 1000 / 48000 + (k ? 128 : 0),
                   line);
         }
         /* (2) a clean Start in real time (the activation first, the first unit, 200 ms, then real time): no silence and
@@ -1235,8 +1282,8 @@ static void review_cases(void)
     faults.refusals = 0;
     const model_t paced = {.start_ns = 45000000};
     run(paced, steady, N(steady), 1, -1, -1, -1, 0);
-    snprintf(line, sizeof line, "B3.4 clean steady FIFO floor %lld (target %d)", fifo_floor, CU_TIGHT);
-    check(fifo_floor <= CU_TIGHT, line);
+    snprintf(line, sizeof line, "B3.4 clean steady FIFO floor %lld (target %d)", fifo_floor, REQUIRED_FIFO);
+    check(fifo_floor <= REQUIRED_FIFO, line);
     run(dmix, wide, N(wide), 1, -1, -1, -1, 0);
     snprintf(line, sizeof line, "B3.4 still playing at 225 s: mode %d, trims %u", D.mode_at[225], D.kdrop_at[225]);
     check(D.mode_at[225] == 0, line);
@@ -1298,6 +1345,7 @@ enum { SEQUENTIAL, LEGACY_OVERLAP, OVERLAP };
 typedef struct {
     model_t m;
     unsigned gap_at, hold_at, jitter_state;
+    int phone_ppm, ramp_ms, ramp_from_ms, rise_ms, plateau_ms, fall_ms;
     int gap, hold, jitter, feed_from, feed_until, cut_at, refusals;
     int boot, boot_refuse;
 } seed_plan;
@@ -1344,7 +1392,17 @@ static void prepare_seed_plan(seed_plan p, const op_t *ops, int nops, int count,
     faults.cut_at = p.cut_at * 1000000LL;
     schedule(ops, nops, 1, -1, 0);
     for (int u = 0; u < count; u++) {
-        long long at = timed ? (long long)u * (UNIT_PCM / 4) * 1000000000LL / 48000 : u * period;
+        long long at = timed ? sample_time((long long)u * 1024, p.phone_ppm) : u * period;
+        if (p.ramp_ms) {
+            long long elapsed = at / 1000000 - p.ramp_from_ms;
+            long long fall = elapsed - p.rise_ms - p.plateau_ms;
+            if (elapsed >= 0 && fall < p.fall_ms) {
+                long long offset = p.ramp_ms * 1000000LL;
+                if (elapsed < p.rise_ms) offset = offset * elapsed / p.rise_ms;
+                else if (fall >= 0) offset = offset * (p.fall_ms - fall) / p.fall_ms;
+                at += offset;
+            }
+        }
         if (u < 560) at += p.jitter * draw(&state, 40) * 1000000LL;
         if ((unsigned)u >= p.gap_at && at < p.gap_at * period + p.gap * 1000000LL)
             at = p.gap_at * period + p.gap * 1000000LL;
@@ -1514,6 +1572,109 @@ static void decoder_at_dry_tick(void)
     cu_flush(CU_IDLE);
 }
 
+/* Allow one unit of phase quantisation after a discontinuity. Also enforce
+ * an absolute ceiling independent of the implementation under test. */
+static long long playout_ceiling_ms(int dmix)
+{
+    return ((REQUIRED_FIFO + REQUIRED_STOCK + 1) * 1024 + SEG + (dmix ? DMIX_BUF : 0)) / 48;
+}
+
+static long long clean_start_ns(seed_plan p)
+{
+    /* Immediate activation, six paced hand-offs of lead over direct push.
+     * Direct's first ring fill takes ten units including the sounding unit.
+     * The 21.333 ms feeder samples an exact 48 kHz source one tick late.
+     * A source faster than the feeder makes the preceding tick instead. */
+    const long long unit_ns = 1024000000000LL / 48000;
+    long long fixed = p.m.start_ns + (16 - (p.phone_ppm >= 16)) * unit_ns;
+    long long cap = (REQUIRED_FIFO + REQUIRED_STOCK + 1) * unit_ns +
+                    (p.m.dmix ? 128000000 : 0);
+    if (fixed > cap) fixed -= ((fixed - cap + unit_ns - 1) / unit_ns) * unit_ns;
+    return fixed;
+}
+
+/* Replay each episode against the same unperturbed Start, then direct push.
+ * Compare every ID and every sounding endpoint through five live seconds.
+ * The relative-rate allowance is one 1024-frame splice per unit of drift. */
+static int finite_episode(seed_plan p, unsigned seed)
+{
+    enum { COUNT = 13500, TAIL = 9000 };
+    op_t ops[] = {{'u', COUNT}};
+    unsigned state = seed;
+    p.cut_at = 0;
+    p.phone_ppm = (int)draw(&state, 201) - 100;
+    p.ramp_ms = 100 + (int)draw(&state, 71);
+    p.ramp_from_ms = 54000 + (int)draw(&state, 6001);
+    p.rise_ms = 500 + (int)draw(&state, 1501);
+    p.plateau_ms = 12000 + (int)draw(&state, 4001);
+    p.fall_ms = 500 + (int)draw(&state, 1501);
+    if ((seed / 2) % 4 == 0) {
+        /* A finite ramp can outlast several clock-estimation windows. */
+        p.ramp_from_ms = 16000;
+        p.rise_ms = 8000 + (int)draw(&state, 12001);
+        p.fall_ms = 8000 + (int)draw(&state, 12001);
+    }
+    int device_ppm = seed & 1 ? 0 : -p.phone_ppm;
+    if (device_ppm) p.phone_ppm = 0;
+    seed_plan clean = {.m = {.dmix = p.m.dmix, .start_ns = p.m.start_ns}, .phone_ppm = p.phone_ppm};
+    prepare_seed_plan(clean, ops, N(ops), COUNT, 1);
+    faults.device_ppm = device_ppm;
+    run(clean.m, ops, N(ops), 1, -1, -1, -1, 0);
+    long long target[COUNT - TAIL];
+    for (int u = TAIL; u < COUNT; u++)
+        target[u - TAIL] = D.unit_plays[u] ? D.unit_end_ns[u] - g_arr_ns[u] : 0;
+    prepare_seed_plan(p, ops, N(ops), COUNT, 1);
+    model_t direct = p.m;
+    direct.direct = 1;
+    run(direct, ops, N(ops), 1, -1, -1, -1, 0);
+    int direct_lost;
+    unsigned direct_rep;
+    count_units(0, &direct_lost, &direct_rep);
+    result_t c = run(p.m, ops, N(ops), 1, -1, -1, -1, 0);
+    const long long unit_ns = 1024000000000LL / 48000;
+    long long fixed = clean_start_ns(p);
+    long long max_err = 0, max_delay = 0, fixed_err = 0;
+    unsigned samples = 0;
+    long long deadline = (p.ramp_from_ms + p.rise_ms + p.plateau_ms + p.fall_ms + 200000LL) * 1000000;
+    for (int u = TAIL; u < COUNT - 50; u++) {
+        if (g_arr_ns[u] < deadline) continue;
+        if (!D.unit_plays[u] || !target[u - TAIL]) continue;
+        samples++;
+        long long end = D.unit_end_ns[u] - g_arr_ns[u];
+        long long err = llabs(end - target[u - TAIL]);
+        if (err > max_err) max_err = err;
+        if (end - sim_start_ns > max_delay) max_delay = end - sim_start_ns;
+        err = llabs(end - sim_start_ns - fixed);
+        if (err > fixed_err) fixed_err = err;
+    }
+    int lost;
+    unsigned rep;
+    count_units(0, &lost, &rep);
+    int ppm = p.phone_ppm - device_ppm;
+    unsigned drift_units = (abs(ppm) * (long long)COUNT + 999999) / 1000000;
+    int isolated = 1;
+    long long previous = -1;
+    for (int u = 0; !direct_lost && u < COUNT; u++) {
+        if (D.unit_plays[u] == 1) continue;
+        if (!ppm || D.unit_plays[u] > 2 ||
+            (previous >= 0 && g_arr_ns[u] - previous < unit_ns * 500000 / abs(ppm)))
+            isolated = 0;
+        previous = g_arr_ns[u];
+    }
+    int ok = samples >= 235 && max_delay / 1000000 <= playout_ceiling_ms(p.m.dmix) &&
+             fixed_err <= unit_ns * (ppm ? 2 : 1) && max_err <= 21333334 &&
+             (direct_lost || (isolated && !c.cap_units && !c.direct_skips && !c.kdrop && !c.sdrop &&
+              lost == (int)c.cu_drop && lost <= (ppm > 0 ? (int)drift_units : 0) &&
+              rep <= (ppm < 0 ? drift_units : 0)));
+    if (!ok)
+        printf("FAIL finite seed %u %s: after 200 s, max %lld ms (ceiling %lld), clean error %.1f ms, fixed %.1f ms (error %.1f); "
+               "missing %d/%d direct, repeats %u, clock %+d ppm budget %u, recovery trims %u\n",
+               seed, p.m.dmix ? "dmix" : "gate", max_delay / 1000000, playout_ceiling_ms(p.m.dmix),
+               max_err / 1e6, fixed / 1e6, fixed_err / 1e6, lost, direct_lost, rep, ppm, drift_units, c.kdrop);
+    memset(&faults, 0, sizeof faults);
+    return !ok;
+}
+
 /* Every synthetic fault ends by unit 560. Leave at most CU_CLEAN_MS for
  * WIDE, one initial above-target window, then one window per possible trim.
  * The stock queue can take up to one retry list, one full FIFO and priming
@@ -1532,16 +1693,15 @@ static int overlap_settles(seed_plan p, unsigned seed, unsigned loss_limit)
     long long delay = delay_ms(CHECK_UNIT, CHECK_UNIT + 80, 0);
     /* The unit can arrive after a feeder tick and its final frame after
      * a segment boundary. dmix can already have its whole hardware buffer. */
-    long long limit = ((CU_TIGHT + CU_D0 + 1) * (UNIT_PCM / 4) + SEG +
+    long long limit = ((REQUIRED_FIFO + REQUIRED_STOCK + 1) * (UNIT_PCM / 4) + SEG +
                        (p.m.dmix ? DMIX_BUF : 0)) / 48;
     int sample_sec = (CHECK_UNIT + 40) * PERIOD_US / 1000000;
     int mode = D.mode_at[sample_sec];
     unsigned missing = 0;
     for (int u = 0; u < COUNT; u++)
         missing += !D.unit_plays[u] && !capped[u] && !skipped[u];
-    /* A balanced stream can shed standing delay only by skipping the excess.
-     * The short comparison ends before WIDE can trim. Here every uncapped
-     * deletion must be one of those scheduled recovery trims. */
+    /* The short comparison ends before WIDE can trim. Every uncapped
+     * deletion on this older schedule must be a recorded WIDE trim. */
     printf("CAP seed %u settling: cap %u, catch-up %u, cushion loss budget %u\n",
            seed, c.cap_units, c.direct_skips, loss_limit);
     int ok = delay >= 0 && delay <= limit && c.cu_max <= CU_CAP && c.cu_rep <= 1 &&
@@ -1702,7 +1862,7 @@ static void realistic_clock_drift(void)
     snprintf(line, sizeof line, "485 ppm fast after a gap: clean %lld ms, after gap %lld ms, settled %lld ms, "
              "mode %d/%d, drops %u, WIDE trims %u",
              clean, gap, settled, D.mode_at[240], D.mode_at[1080], c.cu_drop, c.kdrop);
-    long long limit = ((CU_TIGHT + CU_D0 + 1) * (UNIT_PCM / 4) + SEG + DMIX_BUF) / 48;
+    long long limit = ((REQUIRED_FIFO + REQUIRED_STOCK + 1) * (UNIT_PCM / 4) + SEG + DMIX_BUF) / 48;
     check(gap >= 0 && settled >= 0 && settled <= gap + 2 * CU_TICK_MS && settled <= limit
           && D.mode_at[240] == 0 && D.mode_at[1080] == 0, line);
 
@@ -1714,6 +1874,160 @@ static void realistic_clock_drift(void)
              c.cu_rep, c.cu_drop, c.sil_frames / 48.);
     check(!c.cu_rep && !c.cu_drop && !c.sil_n, line);
     memset(&faults, 0, sizeof faults);
+}
+
+/* Independently clock the source and sink. Count the IDs that reached the
+ * device while the stream was live, including every ordinary clock edit. */
+static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, int gap, int from_ms)
+{
+    const int count = 338000; /* includes the complete second hour at either rate */
+    const op_t ops[] = {{'u', count}};
+    seed_plan p = {.m = {.dmix = dmix, .start_ns = 100000000},
+                   .phone_ppm = phone, .gap_at = 2813, .gap = gap, .ramp_ms = ramp, .ramp_from_ms = from_ms,
+                   .rise_ms = 1000, .plateau_ms = 19000};
+    prepare_seed_plan(p, ops, N(ops), count, 1);
+    faults.device_ppm = device;
+    g_act_at[0] = pile == 0;
+    g_act_at[pile] = 1;
+    static long long clean_end[MAXU];
+    if (ramp || gap) {
+        seed_plan clean = p;
+        clean.gap = clean.ramp_ms = 0;
+        prepare_seed_plan(clean, ops, N(ops), count, 1);
+        g_act_at[0] = pile == 0;
+        g_act_at[pile] = 1;
+        run(clean.m, ops, N(ops), 1, -1, -1, -1, 0);
+        memcpy(clean_end, D.unit_end_ns, count * sizeof *clean_end);
+        prepare_seed_plan(p, ops, N(ops), count, 1);
+        g_act_at[0] = pile == 0;
+        g_act_at[pile] = 1;
+    }
+    long long tail[2], early[2], holes[2], max_error = 0, fixed_error = 0;
+    const int clean_ms = dmix && !pile ? 441 : 398;
+    long long end_ns = gap ? g_arr_ns[p.gap_at] :
+                       ramp ? (from_ms + p.rise_ms + p.plateau_ms + p.fall_ms) * 1000000LL : 0;
+    long long deadline = end_ns + 200000000000LL;
+    unsigned lost = 0, dup = 0, max_plays = 0, hourly[2][2] = {{0}};
+    int missing[2] = {0};
+    unsigned repeats[2] = {0};
+    long long last_edit = 0, min_spacing = (1LL << 62);
+    result_t c = {0};
+    for (int direct = 0; direct <= 1; direct++) {
+        p.m.direct = direct;
+        result_t r = run(p.m, ops, N(ops), 1, -1, -1, -1, 0);
+        holes[direct] = r.sil_n;
+        if (!phone && !device) count_units(0, &missing[direct], &repeats[direct]);
+        early[direct] = delay_ms(1800, 2200, 1);
+        tail[direct] = delay_ms(count - 220, count - 120, 1);
+        if (direct) continue;
+        c = r;
+        for (int u = pile; u < count - 100; u++) {
+            if (g_arr_ns[u] >= 7200000000000LL) break;
+            int hour = g_arr_ns[u] >= 3600000000000LL;
+            if (!phone && !device && D.unit_end_ns[u] &&
+                g_arr_ns[u] >= deadline) {
+                long long err = llabs(D.unit_end_ns[u] - sim_start_ns - g_arr_ns[u] - clean_ms * 1000000LL);
+                if (err > fixed_error) fixed_error = err;
+            }
+            if ((gap || ramp) && g_arr_ns[u] >= deadline && clean_end[u] && D.unit_end_ns[u]) {
+                long long err = llabs(D.unit_end_ns[u] - clean_end[u]);
+                if (err > max_error) max_error = err;
+            }
+            if (D.unit_plays[u] > max_plays) max_plays = D.unit_plays[u];
+            if (D.unit_plays[u] != 1) {
+                if (last_edit && g_arr_ns[u] - last_edit < min_spacing)
+                    min_spacing = g_arr_ns[u] - last_edit;
+                last_edit = g_arr_ns[u];
+            }
+            if (D.unit_plays[u] == 0) lost++, hourly[hour][0]++;
+            if (D.unit_plays[u] > 1) dup += D.unit_plays[u] - 1, hourly[hour][1] += D.unit_plays[u] - 1;
+        }
+    }
+    int net = phone - device;
+    unsigned budget = (abs(net) * 3600LL * 48000 + 1024000000 - 1) / 1024000000;
+    char line[350];
+    snprintf(line, sizeof line, "%s pile=%d phone=%+d device=%+d ramp=%d gap=%d: before %lld/%lld settled %lld/%lld ms, "
+             "holes %lld/%lld, trims/repeats %u/%u + %u/%u, closest %.1f s, delay error %.1f ms",
+             dmix ? "dmix" : "gate", pile, phone, device, ramp, gap, early[0], early[1], tail[0], tail[1],
+             holes[0], holes[1], hourly[0][0], hourly[0][1], hourly[1][0], hourly[1][1],
+             min_spacing == (1LL << 62) ? 0.0 : min_spacing / 1e9, max_error / 1e6);
+    int ok = max_plays <= 2 && (!c.sil_n || gap) && tail[0] > 0 && tail[0] <= playout_ceiling_ms(dmix) + (net ? 1024 / 48 : 0) &&
+             c.sdrop == (unsigned)(pile > REQUIRED_FIFO ? pile - REQUIRED_FIFO : 0);
+    if (ramp || gap) ok &= max_error <= (net || gap ? 21333334 : 1000000);
+    if (!net) {
+        /* At 100 ms sink startup, delay to the last frame is 398 ms at
+         * the twelve-unit target on the gate device and for a waiting
+         * dmix Start. The six-unit paced dmix prime gives 441 ms. */
+        ok &= fixed_error <= (gap ? 22000000 : 1000000);
+        ok &= llabs(tail[0] - clean_ms) <= (gap ? 22 : 1) && !dup && !lost;
+    } else {
+        long long clock_target = !pile && dmix && phone >= 16 ? clean_ms - 21 : clean_ms;
+        ok &= llabs(tail[0] - clock_target) <= 22;
+        for (int h = 0; h < 2; h++)
+            ok &= hourly[h][net > 0 ? 0 : 1] <= budget + (h ? 0 : 1);
+        ok &= net > 0 ? !dup : !lost;
+        /* Half the ideal interval still distinguishes slow corrections
+         * from two consecutive splices or a one-second repeat train. */
+        ok &= min_spacing >= 1024LL * 1000000000 / 48 * 500 / abs(net);
+    }
+    check(ok, line);
+    if (!net && !ramp && !missing[1] && !repeats[1] && (pile || gap)) {
+        snprintf(line, sizeof line, "%s pile=%d ramp=%d gap=%d all IDs: %d missing, %u repeated, "
+                 "direct %d/%u; startup %u, recovery %u",
+                 dmix ? "dmix" : "gate", pile, ramp, gap, missing[0], repeats[0],
+                 missing[1], repeats[1], c.sdrop, c.kdrop);
+        check(!missing[0] && !repeats[0], line);
+    }
+    memset(&faults, 0, sizeof faults);
+}
+
+static void clock_case(int dmix, int pile, int phone, int device, int ramp, int gap)
+{
+    clock_case_at(dmix, pile, phone, device, ramp, gap, 60000);
+}
+
+static void standing_audio(void)
+{
+    const int count = 20000;
+    const op_t ops[] = {{'u', count}};
+    seed_plan p = {.m = {.start_ns = 100000000}};
+    prepare_seed_plan(p, ops, N(ops), count, 1);
+    stereo_ramp = 1;
+    result_t c = run(p.m, ops, N(ops), 1, -1, -1, -1, 0);
+    stereo_ramp = 0;
+    int lost;
+    unsigned dup;
+    count_units(0, &lost, &dup);
+    char line[220];
+    snprintf(line, sizeof line, "clean gate Start: %d missing IDs, %u repeats, %u shorter hand-offs, "
+             "%lld frames recovered, final delay %lld ms", lost, dup, D.short_hands,
+             D.shortened_frames, delay_ms(count - 200, count - 100, 1));
+    check(!lost && !dup && !c.sil_n && D.shortened_frames >= 1024 &&
+          D.shortened_frames % 1024 == 0 && D.shortened_frames <= 16LL * D.short_hands &&
+          delay_ms(count - 200, count - 100, 1) <= playout_ceiling_ms(0), line);
+    check(!D.wrong_stereo && D.short_hands, "shorter hand-offs preserve both stereo ramps and the last-frame ID");
+    memset(&faults, 0, sizeof faults);
+}
+
+static void clock_matrix(void)
+{
+    const int ppm[] = {-100, -50, -20, 20, 50, 100};
+    for (int k = 0; k <= 1; k++) {
+        clock_case(k, 0, 0, 0, 0, 0);
+        clock_case(k, 25, 0, 0, 0, 0);
+        clock_case(k, 25, 0, 0, 150, 0);
+        clock_case(k, 25, -20, 0, 150, 0);
+        clock_case(k, 25, 20, 0, 150, 0);
+        clock_case_at(k, 25, -100, 0, 150, 0, 2400000);
+        clock_case(k, 0, 0, 0, 0, 900);
+        clock_case(k, 25, 0, 0, 0, 900);
+        for (int j = 0; j < N(ppm); j++) {
+            clock_case(k, 0, ppm[j], 0, 0, 0);
+            clock_case(k, 0, 0, ppm[j], 0, 0);
+            clock_case(k, 25, ppm[j], 0, 0, 0);
+            clock_case(k, 25, 0, ppm[j], 0, 0);
+        }
+    }
 }
 
 static void cold_boot_playback(void)
@@ -1790,7 +2104,7 @@ static void overlap_regressions(void)
 
 static int seeded_schedules(unsigned first, unsigned count, int stress, int settle)
 {
-    unsigned bad = 0;
+    unsigned bad = 0, prior_bad = 0, recovery_bad = 0;
     for (unsigned i = 0; i < count; i++) {
         unsigned seed = first + i, state = seed;
         seed_plan first_plan = make_seed_plan(&state, 0, stress);
@@ -1803,8 +2117,13 @@ static int seeded_schedules(unsigned first, unsigned count, int stress, int sett
         int first_bad = run_seed_plan(first_plan, seed, 0, stress, 1, &loss_limit);
         int second_bad = run_seed_plan(second_plan, seed, 1, stress, 1, 0);
         int settle_bad = settle && overlap_settles(first_plan, seed, loss_limit);
-        bad += first_bad || second_bad || settle_bad;
+        int first_recovery = stress != LEGACY_OVERLAP && finite_episode(first_plan, seed);
+        int next_recovery = stress != LEGACY_OVERLAP && finite_episode(second_plan, seed);
+        prior_bad += first_bad || second_bad || settle_bad;
+        recovery_bad += first_recovery || next_recovery;
+        bad += first_bad || second_bad || settle_bad || first_recovery || next_recovery;
     }
+    printf("seed checks: %u prior failures, %u finite recovery failures\n", prior_bad, recovery_bad);
     printf("%s %s schedules: %u seeds (%u..%u), %u failing%s\n",
            bad ? "FAIL" : "ok", stress ? "overlapping" : "sequential", count, first, first + count - 1, bad,
            settle ? " (including steady recovery)" : "");
@@ -1825,7 +2144,7 @@ static void seeded_settling(void)
         const model_t m = {.dmix = (int)draw(&state, 2), .start_ns = draw(&state, 100) * 1000000LL};
         result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
         long long tail = delay_ms(9780, 9890, 0);
-        long long target = (CU_TIGHT + CU_D0 + 1) * 1024 / 48 + (m.dmix ? 128 : 0);
+        long long target = (REQUIRED_FIFO + REQUIRED_STOCK + 1) * 1024 / 48 + (m.dmix ? 128 : 0);
         printf("CAP WIDE seed %u: cap %u, catch-up %u, cushion loss budget 0\n",
                seed, r.cap_units, r.direct_skips);
         if (r.wide != 1 || D.mode_at[207] != 0 || tail < 0 || tail > target || r.cap_units || r.direct_skips) {
@@ -1839,6 +2158,36 @@ static void seeded_settling(void)
 
 int main(int argc, char **argv)
 {
+    /* cu_flush(CU_COLLECT) may be the first action of any named case. */
+    g_cu_thread = 1;
+    if (pthread_cond_init(&g_cu_cv, NULL)) abort();
+    if (argc > 1 && !strcmp(argv[1], "late-offset")) {
+        clock_case_at(1, 25, -100, 0, 150, 0, 2400000);
+        return fails != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "standing")) {
+        standing_audio();
+        return fails != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "offset")) {
+        clock_case(1, 25, 0, 0, 150, 0);
+        return fails != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "finite")) {
+        unsigned count = argc > 2 ? strtoul(argv[2], 0, 0) : 16;
+        unsigned first = argc > 3 ? strtoul(argv[3], 0, 0) : 1;
+        unsigned bad = 0;
+        for (unsigned seed = first; seed - first < count; seed++) {
+            unsigned state = seed;
+            bad += finite_episode(make_seed_plan(&state, 0, OVERLAP), seed);
+        }
+        printf("finite: %u seeds, %u failing\n", count, bad);
+        return bad != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "clocks")) {
+        clock_matrix();
+        return fails != 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "shrink"))
         return shrink_seed(strtoul(argv[2], 0, 0));
     if (argc > 1 && !strcmp(argv[1], "w40")) {
@@ -2034,9 +2383,13 @@ int main(int argc, char **argv)
     overlap_regressions();
     realistic_clock_drift();
     cold_boot_playback();
-    fails += seeded_schedules(1, 256, SEQUENTIAL, 0);
-    fails += seeded_schedules(1, 256, OVERLAP, 1);
     seeded_settling();
+    standing_audio();
+    if (argc == 1 || strcmp(argv[1], "named")) {
+        fails += seeded_schedules(1, 256, SEQUENTIAL, 0);
+        fails += seeded_schedules(1, 256, OVERLAP, 1);
+        clock_matrix();
+    }
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");
     return fails != 0;
 }

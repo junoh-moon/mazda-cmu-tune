@@ -1099,7 +1099,12 @@ int main(int argc, char **argv)
     fwr_session_end();
     settle();
     session("late-timeout");
-    run_for(1500);
+    /* the fake driver holds this reply for 1,100 ms: at 1,050 ms only the daemon's own 1 s deadline can have
+       stopped the reads (the worker's late timeout reply would latch OFF too, but not before 1,100 ms) */
+    run_for(1050);
+    CHECK("no answer in 1 s: the watchdog stops the reads before the late reply",
+          count_rows("fwread breach=timeout mode=off") == 1 && worker->reply_seq != sent_seq);
+    run_for(450);
     CHECK("no answer in 1 s: the reads stop for the boot", count_rows("fwread breach=timeout mode=off") == 1);
     {
         int64_t until = now_ms + 1000;

@@ -613,7 +613,7 @@ class Storage(unittest.TestCase):
                                         "radio_sta", "clock"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
-               ("video.c", ""): (1, ["video"]),
+               ("video.c", ""): (2, ["video"]),  # with and without the clock-minute lag tuple
                ("stream.c", ""): (1, ["stream-aac", "stream-aac2"])}  # their minute forms (changed fields only)
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):

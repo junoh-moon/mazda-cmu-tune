@@ -1390,24 +1390,6 @@ static void recovery_before_ready(void)
     puts("ok an OLD-only recovery cancels the unfinished charge before ready");
 }
 
-static void winner_no_checkpoints(void)
-{
-    wipe();
-    RUNS(boot(0, 12, 20, 0), "old");
-    RUNS(boot(0, 12, 10, 0), "n1");
-    RUNS(boot(0, 0, 0, 0), "n1");
-    int before = g_renames;
-    for (unsigned m = 1; m <= 20; m++) {
-        gap_record(5, m, 60000, 10, 0);
-        arm_checkpoint();
-    }
-    CHECK(g_renames == before, "decided winner wrote %d additional trial checkpoints", g_renames - before);
-    arm_stall(6000);
-    CHECK(dropped("n1"), "the decided winner's retirement was not durable");
-    cases++;
-    puts("ok decided winners skip totals checkpoints and keep their guard");
-}
-
 /* Gap counts and playing durations from the EQA7 reviewer replay. No identifiers.
  * The challenger divides the short-gap count by four and has no long gaps. */
 static const unsigned route[][3] = {
@@ -1433,6 +1415,98 @@ static void start_play(void)
     arm_start();
     arm_ready();
     arm_transport(1);
+}
+
+/* n15 used the completed records followed by the producer's empty preview.
+ * A power cut leaves the last ordinary checkpoint, without arm_exit. */
+static void saved_record(unsigned minute, unsigned ms, unsigned short_gaps, unsigned long_gaps)
+{
+    g_clock += ms;
+    gap_record(31, minute, ms, short_gaps, long_gaps);
+    arm_quiet_checkpoint();
+    arm_checkpoint();
+}
+
+static void one_burst(unsigned duration, int mirror)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    const char *expected = mirror ? "result=loss next=n2" : "result=pass next=n1";
+    for (unsigned leg = 0; leg < 4; leg++) {
+        start_play();
+        int noisy = (int)(leg % 2) != mirror;
+        unsigned occurrence = leg / 2;
+        for (unsigned m = 0; m < 12; m++) {
+            unsigned h = noisy && (m == 1 || (m == 7 && (duration == 7000 || occurrence % 2)));
+            saved_record(m + 1, 60000, noisy ? 12 : 3, h);
+        }
+        if (!noisy && !occurrence)
+            saved_record(13, duration, duration == 7000 ? 2 : 44, 2);
+        char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+        CHECK(row, "missing burst receipt");
+        if (strstr(row, expected)) {
+            printf("ok %u ms burst mirror=%d ignition=%u %s", duration, mirror, leg + 1, row);
+            start_play();
+            CHECK(dropped("n1") == mirror && strstr(slurp("radio-arm"), " final=1"), "lost burst verdict");
+            cases++;
+            return;
+        }
+        CHECK(strstr(row, "result=inconclusive next=-"), "wrong burst verdict: %s", row);
+    }
+    CHECK(0, "%u ms burst mirror=%d still inconclusive after ignition 4", duration, mirror);
+}
+
+static void guard_trip(int degraded, const char *boundary)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    start_play();
+    for (unsigned m = 1; m <= 25; m++) saved_record(m, 60000, 2, 0);
+    start_play();
+    for (unsigned m = 1; m <= 70; m++) saved_record(m, 60000, 12, m % 6 == 0);
+    CHECK(strstr(slurp("radio-arm"), "result=pass next=n1"), "initial 25/70 win missing");
+    for (unsigned drive = 1; drive <= 12; drive++) {
+        start_play();
+        for (unsigned m = 1; m <= 25; m++) {
+            unsigned h = degraded ? m % 2 : m % 7 == 0;
+            if (boundary && drive == 2 && m == 25) {
+                /* The installer's fresh seed requests the same image and makes
+                 * the worker republish want. Power off just after either rename. */
+                put(want_path, "fw=psi gen=0 seq=0\n");
+                cut_after_name = !strcmp(boundary, "want") ? want_path : "radio-arm";
+                g_cut_after = 1;
+            }
+            saved_record(m, 60000, 10, h);
+            if (cut_after_name) {
+                cut_after_name = NULL;
+                CHECK(g_dead, "guard checkpoint did not reach %s rename", boundary);
+                g_dead = 0;
+            } else if (drive == 2 && m == 10) {
+                arm_boot(g_boot);
+                arm_start();
+                arm_ready();
+                arm_transport(1);
+                saved_record(m, 60000, 10, h); /* same-boot replay of the saved cursor */
+            }
+            int expected = degraded && drive == 3 && m == 20;
+            CHECK(dropped("n1") == expected, "drive %u minute %u retired=%d expected=%d cut=%s",
+                  drive, m, dropped("n1"), expected, boundary ? boundary : "-");
+            if (expected) {
+                CHECK(strstr(slurp("radio-arm-retired"), "arm=n1 why=gaps"), "wrong guard reason");
+                printf("ok guard retired at drive 3 minute 20, cut=%s\n", boundary ? boundary : "-");
+                cases++;
+                return;
+            }
+        }
+    }
+    CHECK(!degraded, "degraded winner survived twelve drives");
+    const char *export = getenv("WAA_GUARD_EXPORT");
+    if (export) put(export, slurp("radio-arm"));
+    int writes = g_renames;
+    saved_record(25, 60000, 10, 0);
+    CHECK(g_renames == writes, "a reread of a guarded minute wrote another checkpoint");
+    puts("ok healthy guard retained N1 through twelve drives");
+    cases++;
 }
 
 static void owner_trip(unsigned minutes, int capture, int mirror)
@@ -1482,7 +1556,7 @@ static void replace_saved_tail(const char *replacement)
 
 /* The 65 s predecessor saved its rate estimate in the two slots later
  * used for open counts. The next version saved cursors, but no rates. */
-enum saved_version { CURRENT, NO_PREVIEW, EMPIRICAL_SAVE, PREVIEW_SAVE };
+enum saved_version { CURRENT, NO_PREVIEW, EMPIRICAL_SAVE, PREVIEW_SAVE, PREVIEW_RESUME };
 static void saved_window(enum saved_version version, unsigned total, const char *expected)
 {
     wipe();
@@ -1500,12 +1574,35 @@ static void saved_window(enum saved_version version, unsigned total, const char 
         char tail[96];
         snprintf(tail, sizeof tail, "0/0/%u/0,0/0/0,0/0/0,0/0/0,0/0/0", peak);
         replace_saved_tail(tail);
-    } else if (version == PREVIEW_SAVE) {
+    } else if (version == PREVIEW_SAVE || version == PREVIEW_RESUME) {
         replace_saved_tail("0/0/0/0/1,0/0/0,0/0/0,0/0/0,0/0/0");
+        if (version == PREVIEW_RESUME) {
+            arm_boot(g_boot);
+            arm_start();
+            arm_ready();
+            arm_transport(1);
+            arm_gap_preview(31, 11, 0, 0); /* resumed previews cannot recover the missing maxima */
+            arm_checkpoint();
+        }
     }
     comparison_leg(11, 100, 1);
     char *row = strstr(slurp("radio-arm"), "radio_verdict ");
     CHECK(row && strstr(row, expected), "saved window version %u gaps %u: %s", version, total, row ? row : "-");
+    cases++;
+}
+
+static void round9_cut(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    comparison_leg(12, 36, 0);
+    comparison_leg(12, 144, 0);
+    /* fe05b152: previous CHAL cut at the five-second window,
+     * busiest short rate 4 per 65 seconds, no long gaps. */
+    replace_saved_tail("1/0/0/0/1/13/0/0/0,0/0/0/0/0/0/0,0/0/0/0/0/0/0,1/0/0/1/0/4/0,0/0/0/0/0/0/0");
+    start_play();
+    CHECK(strstr(slurp("radio-arm"), "result=pass next=n1") && strstr(slurp("radio-arm"), "legs=CO final=1"),
+          "round-9 cut did not survive upgrade");
     cases++;
 }
 
@@ -2555,8 +2652,9 @@ int main(int argc, char **argv)
     no_play_checkpoint();
     median_overflow();
     recovery_before_ready();
-    winner_no_checkpoints();
     for (int mirror = 0; mirror <= 1; mirror++) {
+        one_burst(7000, mirror);
+        one_burst(30194, mirror);
         owner_trip(12, 0, mirror);
         owner_trip(30, 0, mirror);
         owner_trip(45, 0, mirror);
@@ -2566,6 +2664,7 @@ int main(int argc, char **argv)
         delayed_trip(0, complete);
         delayed_trip(1, complete);
     }
+    round9_cut();
     prior_cut_without_long_gaps();
     saved_window(CURRENT, 115, "result=pass");
     saved_window(NO_PREVIEW, 115, "why=tail");
@@ -2573,6 +2672,11 @@ int main(int argc, char **argv)
     saved_window(NO_PREVIEW, 80, "result=pass");
     saved_window(EMPIRICAL_SAVE, 80, "result=pass");
     saved_window(PREVIEW_SAVE, 80, "why=tail");
+    saved_window(PREVIEW_RESUME, 20, "why=tail");
+    guard_trip(1, NULL);
+    guard_trip(1, "want");
+    guard_trip(1, "radio-arm");
+    guard_trip(0, NULL);
     route_guard();
     winner_long_gaps();
     failed_retirement_writes();

@@ -38,9 +38,7 @@ enum { ARM_TAIL_MS = 65000, ARM_PREVIEW_MS = 5000, ARM_LEGS = 8, ARM_CONTINUE = 
 /* Busiest saved record, scaled to the 65 s window and rounded up. */
 struct arm_gap_rate { unsigned short_gaps, long_gaps; };
 struct arm_tail {
-    unsigned cuts, g200, g1000; /* total cuts and fixed allowances from older saves */
-    unsigned fast, slow;        /* cuts with empirical 5 s and 65 s windows */
-    struct arm_gap_rate peak;
+    unsigned cuts, g200, g1000; /* sums of the allowances fixed when each leg closed */
 };
 enum arm_ident { IDENT_CHIP, IDENT_CLAIM, IDENT_AP };
 struct arm_receipt {
@@ -76,6 +74,7 @@ struct arm_trial {
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned np;     /* playback requests with no play since the last successful session */
+    long long guard_play, guard_long; /* verified winner exposure since the last rate decision */
     long long gp;
     unsigned long long gr;
 };

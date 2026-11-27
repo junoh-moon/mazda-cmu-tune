@@ -139,10 +139,10 @@ def check_series(line, legs, rng):
         claim_tuple = [len(claimed), *summed(claimed)]
         claims.append("/".join(map(str, claim_tuple)))
         evidence.append("/".join(map(str, [len(samples), *a])))
-        records = [r for x in samples for r in x[4]]
-        limits = {w: cut_budget(records, w) for w in {x[6] for x in samples if x[2]}}
-        dp, dg, dh = [sum(limits[x[6]][k] for x in samples if x[2]) for k in range(3)]
-        inside &= all(all(x[5][k]-x[3][k] <= limits[x[6]][k] for k in (1, 2)) for x in samples if x[2])
+        cuts = [x for x in samples if x[2]]
+        budgets = [cut_budget(x[4], x[6]) for x in cuts]
+        dp, dg, dh = [sum(b[k] for b in budgets) for k in range(3)]
+        inside &= all(all(x[5][k]-x[3][k] <= b[k] for k in (1, 2)) for x, b in zip(cuts, budgets))
         # A hidden stall cannot supply a witness. A cut OLD could, however,
         # match the challenger's witnessed stall during any one of its tails.
         ceiling = a[3] + (65000 if i == 0 and dp else 0)
@@ -218,6 +218,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     (root / "wifi-ready").touch()
     env = dict(os.environ, WAA_WIFI_READY=str(root / "wifi-ready"), WAA_BLM_BOOT=str(root / "blm"), WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
                WAA_RADIO_PICK=str(root / "cmutune-radio"))
+    env["WAA_GUARD_EXPORT"] = str(root / "winner.arm")
     env["WAA_WIDE_EXPORT"] = str(root / "wide.arm")
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
     print("\n".join(line for line in r.stdout.splitlines() if not line.startswith("OWNER ")))
@@ -409,12 +410,16 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             assert len(list(samples.glob("*.arm"))) == trips
             subprocess.run(["sh", "-ec", """
                 . "$1"
-                waa_radio_file radio-arm "$3" || exit 1
+                waa_radio_file radio-arm "$3" && waa_radio_file radio-arm "$4" || exit 1
                 for file in "$2"/*.arm; do
                     waa_radio_file radio-arm "$file" && waa_radio_file want "${file%.arm}.want" ||
                         { echo "export rejected seed ${file##*/}" >&2; exit 1; }
                 done
-            """, "export-check", str(exporter), str(samples), str(root / "wide.arm")], check=True)
+            """, "export-check", str(exporter), str(samples), str(root / "wide.arm"), str(root / "winner.arm")], check=True)
+            # Twelve 25-minute drives leave twenty minutes after four 70-minute samples.
+            tail = re.search(r" tail=([^ ]+)", (root / "winner.arm").read_text())[1].split(",")
+            assert tail[0].split("/")[-3:] == ["1", "1200000", "3"], tail
+            assert tail[1:] == ["1/2/2", "0/0/0", "1/2/1", "0/0/0"], tail
             print(f"Exporter accepted checkpoint and request for {trips} sampled saves")
             print(f"Exact verdict and input totals checked for {trips} next-boot and {snapshots} provisional receipts")
         ok = ok and model.returncode == 0 and "MODEL PASS" in model.stdout

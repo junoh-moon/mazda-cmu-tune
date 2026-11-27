@@ -486,17 +486,20 @@ static struct {
 } wl;
 /* The chip's and the driver's statistics (wl12xx debugfs; README "Reading a parked trial"): fw-statistics/
    isr_pci_pm (in this firmware the aggregate count of transmit exchanges that EXPIRED, beacons that missed their
-   20 ms budget among them: the stock name is misleading), fw-statistics/rx_fcs_err (the chip clears it at each
-   read: the answer is the delta), fw-statistics/event_tx_stuck, and the driver's retry_count and
-   excessive_retries. A fw-statistics read makes the driver send one command to the chip under its mutex
-   (wl1271_debugfs_update_stats), and it answers from its copy for 1 s after that: read once a minute and at a
-   stall's start and end, never twice within FWS_FRESH_MS (a read sooner would be its copy). */
+   20 ms budget among them: the stock name is misleading), fw-statistics/rx_fcs_err, fw-statistics/event_tx_stuck,
+   and the driver's retry_count and excessive_retries. All five are cumulative counters on this image: the
+   debugfs reader copies the chip's statistics word (stock wl12xx.ko's rx_fcs_err_read calls
+   wl1271_debugfs_update_stats under wl->mutex and does not clear it; the car's wlfw fcs divided by rd rose
+   3.2k -> 90.6k), and the driver's two counters are its own running totals. Every fx field is therefore the
+   change between two fresh reads, never the value one read answered. A fw-statistics read makes the driver send
+   one command to the chip under its mutex (wl1271_debugfs_update_stats), and it answers from its copy for 1 s
+   after that: read once a minute and at a stall's start and end, never twice within FWS_FRESH_MS (a read sooner
+   would be its copy). */
 enum { FWS_N = 5, FWS_FRESH_MS = 1050, FWS_STALL_READS = 10 };
 static const char *const fws_file[FWS_N] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err",
                                             "fw-statistics/event_tx_stuck", "retry_count", "excessive_retries"};
 static struct {
     long long v[FWS_N], base[FWS_N]; /* the latest fresh read (-1 unread); at the last minute row */
-    long long fcs;                   /* rx_fcs_err summed over the minute's fresh reads (-1 none) */
     int64_t at;                      /* the latest fresh read (0 none) */
     unsigned reads, max_ms, stall_reads;
 } fws;
@@ -799,8 +802,6 @@ static int fws_read(int64_t now, int stall)
     fws.stall_reads += stall != 0;
     if (ms > fws.max_ms)
         fws.max_ms = ms;
-    if (fws.v[1] >= 0)
-        fws.fcs = (fws.fcs < 0 ? 0 : fws.fcs) + fws.v[1];
     return 1;
 }
 
@@ -1157,8 +1158,8 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     if (s->ms >= STALL_QUIET_MS && fws_read(now, 1)) {
         char *o = s->fx;
         for (unsigned i = 0; i < FWS_N; i++) {
-            /* rx_fcs_err: what the end read answered (cleared at the read before) */
-            long long d = i == 1 ? fws.v[1] : fws.v[i] >= 0 && s->fx0[i] >= 0 ? fws.v[i] - s->fx0[i] : -1;
+            /* every field is a cumulative counter on this image: the change from the stall's start read */
+            long long d = fws.v[i] >= 0 && s->fx0[i] >= 0 && fws.v[i] >= s->fx0[i] ? fws.v[i] - s->fx0[i] : -1;
             o += d < 0 ? sprintf(o, "%s-", i ? "/" : "") : sprintf(o, "%s%lld", i ? "/" : "", d);
         }
     }
@@ -1510,7 +1511,7 @@ static int by_value(const void *a, const void *b)
 }
 
 /* The minute's chip statistics, one row: wlfw fx=<exchange expiries>/<FCS errors>/<tx stuck events>/<driver
-   retries>/<excessive retries> since the previous minute row (FCS: the fresh reads' answers summed; - unreadable)
+   retries>/<excessive retries> since the previous minute row, each a delta of cumulative counters (- unreadable),
    rd=<fw-statistics reads in the minute>/<the longest, ms>. */
 static void fws_minute(void)
 {
@@ -1518,14 +1519,12 @@ static void fws_minute(void)
     char fx[80];
     int at = 0;
     for (unsigned i = 0; i < FWS_N; i++) {
-        long long d = i == 1 ? fws.fcs : fws.v[i] >= 0 && fws.base[i] >= 0 && fws.v[i] >= fws.base[i]
-                                             ? fws.v[i] - fws.base[i] : -1;
+        long long d = fws.v[i] >= 0 && fws.base[i] >= 0 && fws.v[i] >= fws.base[i] ? fws.v[i] - fws.base[i] : -1;
         at += d < 0 ? snprintf(fx + at, sizeof fx - (size_t)at, "%s-", i ? "/" : "")
                     : snprintf(fx + at, sizeof fx - (size_t)at, "%s%lld", i ? "/" : "", d);
     }
     note("wlfw fx=%s rd=%u/%u", fx, fws.reads, fws.max_ms);
     memcpy(fws.base, fws.v, sizeof fws.v);
-    fws.fcs = -1;
     fws.reads = fws.max_ms = fws.stall_reads = 0;
 }
 
@@ -1627,7 +1626,6 @@ static void link_start(void)
     memset(&fws, 0, sizeof fws);
     for (unsigned i = 0; i < FWS_N; i++)
         fws.v[i] = fws.base[i] = -1;
-    fws.fcs = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
@@ -1648,9 +1646,8 @@ static void link_start(void)
     debugfs_start();
     fwr_session_start(wl.debugfs, wl.phy); /* before station_rows: its first association's peer row */
     station_rows(0);
-    fws_read(wl.last_ms, 0); /* the session's baseline (its rx_fcs_err clears what came before) */
+    fws_read(wl.last_ms, 0); /* the session's baseline: all five counters are cumulative, so every fx is a delta */
     memcpy(fws.base, fws.v, sizeof fws.v);
-    fws.fcs = -1;
     fws.reads = fws.max_ms = 0;
     wl.next_ps = wl.last_ms;
 }

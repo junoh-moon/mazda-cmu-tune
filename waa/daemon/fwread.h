@@ -34,11 +34,15 @@ struct fwr_peer {
 };
 int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
 
-/* The read cost breaker: 2 Hz (the gate word) while a session streams; a breach (any read over
-   FWR_MAX_US, a read without an answer in FWR_TIMEOUT_MS, the minute's p99 over FWR_P99_US) drops
-   to one read a minute, a second breach stops reading for the boot. */
+/* The read cost breaker: 2 Hz (the gate word) while a session streams; a soft breach (a read over
+   FWR_MAX_US or the minute's p99 over FWR_P99_US) drops to one read a minute and recovers after
+   FWR_RECOVER_MINUTES quiet minutes. A hard breach (a read over FWR_HARD_US, which holds the driver
+   mutex the receive thread needs, or no answer in FWR_TIMEOUT_MS) stops reading for the boot.
+   The car's own gate reads reached 6.364 ms under two saturated cores: below the soft limit, so one
+   drive keeps its gate samples instead of losing them all to a second 5 ms breach. */
 enum { FWR_FAST, FWR_SLOW, FWR_OFF };
-enum { FWR_P99_US = 2000, FWR_MAX_US = 5000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128 };
+enum { FWR_P99_US = 10000, FWR_MAX_US = 20000, FWR_HARD_US = 100000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128,
+       FWR_RECOVER_MINUTES = 2 };
 /* how long the loop waits on the worker's socket for an answer it has just asked for; a later answer is taken
    at a later pass */
 enum { FWR_WAIT_MS = 50 };
@@ -48,6 +52,7 @@ struct fwr_cost {
     unsigned n;          /* the minute's reads with an answer */
     unsigned us[FWR_KEEP];
     unsigned max_us;
+    unsigned quiet;      /* consecutive quiet minutes in SLOW mode */
     int minute_breach;   /* a breach in this minute already (its p99 then does not count again) */
 };
 /* one read's answer (us: its time) or a timeout (us < 0); 1 when this read breached */

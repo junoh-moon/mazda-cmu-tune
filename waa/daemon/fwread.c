@@ -9,8 +9,11 @@
      recovery, a wedged chip) can stall only the worker, never this loop. One request
      at a time. 2 Hz for the gate word while a session streams; the beacon failure streak every 10 s;
      the device clock, last clear and arm once a minute. Each read is timed (send to answer); a read
-     over 5 ms, one without an answer in 1 s, or a minute whose p99 is over 2 ms drops the reads to once
-     a minute, a second breach ends them for the boot (row "fwread breach=..."). Reads only while the
+     over 20 ms or a minute whose p99 is over 10 ms drops the gate to once a minute and two quiet minutes
+     bring it back, while a read over 100 ms or one without an answer in 1 s ends the reads for the boot
+     (row "fwread breach=..."). The car's gate reads were 5.960 ms at 81.8 s and 6.364 ms at 189.9 s
+     (the latter while both cores were saturated by the CMU TUNE profiler snapshot): under the old 5 ms
+     limit those two breaches ended the reads and every later stall row had gate=-. Reads only while the
      latest node record says the driver has the pinned stock image cached (witness 0x103): no firmware,
      another role or image, no read.
    - The node (every 10 s with driver_state): host residence of frames, the oldest outstanding frame's
@@ -151,10 +154,18 @@ int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p)
     return 0;
 }
 
-static int breach(struct fwr_cost *c, const char *why)
+/* A soft breach (a slow read or a slow minute) backs off to one read a minute and recovers after quiet
+   minutes; only a hard breach (a read the driver held for FWR_HARD_US, or no answer in FWR_TIMEOUT_MS)
+   stops the reads for the boot. A slow read under a saturated core must not cost the rest of the drive
+   its gate samples. */
+static int breach(struct fwr_cost *c, const char *why, int hard)
 {
     c->breaches++;
-    c->mode = c->breaches >= 2 ? FWR_OFF : FWR_SLOW;
+    if (hard)
+        c->mode = FWR_OFF;
+    else if (c->mode == FWR_FAST)
+        c->mode = FWR_SLOW;
+    c->quiet = 0;
     c->minute_breach = 1;
     snprintf(c->why, sizeof c->why, "%s", why);
     return 1;
@@ -165,13 +176,15 @@ int fwr_cost_read(struct fwr_cost *c, long us)
     if (c->mode == FWR_OFF)
         return 0;
     if (us < 0)
-        return breach(c, "timeout");
+        return breach(c, "timeout", 1);
     if (c->n < FWR_KEEP)
         c->us[c->n] = (unsigned)us;
     c->n++;
     if ((unsigned long)us > c->max_us)
         c->max_us = (unsigned)us;
-    return us > FWR_MAX_US ? breach(c, "slow") : 0;
+    if ((unsigned long)us > FWR_HARD_US)
+        return breach(c, "slow", 1);
+    return us > FWR_MAX_US ? breach(c, "slow", 0) : 0;
 }
 
 static int by_us(const void *a, const void *b)
@@ -189,7 +202,9 @@ int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max)
         qsort(c->us, k, sizeof *c->us, by_us);
         *p99 = c->us[(k * 99 + 99) / 100 - 1];
     }
-    int b = c->mode != FWR_OFF && *p99 > FWR_P99_US && !c->minute_breach ? breach(c, "p99") : 0;
+    int b = c->mode != FWR_OFF && *p99 > FWR_P99_US && !c->minute_breach ? breach(c, "p99", 0) : 0;
+    if (!b && !c->minute_breach && c->mode == FWR_SLOW && ++c->quiet >= FWR_RECOVER_MINUTES)
+        c->mode = FWR_FAST, c->quiet = 0;
     c->n = c->max_us = 0;
     c->minute_breach = 0;
     return b;

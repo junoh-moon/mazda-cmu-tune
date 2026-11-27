@@ -638,20 +638,39 @@ int main(int argc, char **argv)
           p.aid == 3 && p.ac[0] == 0 && p.ac[1] == 0 && p.ac[2] == 1 && p.ac[3] == 1 && p.sp == 2 && p.wmm == 1);
     CHECK("peer: none, or a broken line", fwr_peer_parse("abc", 3, &p) && fwr_peer_parse("waa_peer hlid=x", 15, &p));
 
-    /* ---- the cost breaker */
+    /* ---- the cost breaker. The car's own gate reads: 5.960 ms at 81.821 s and 6.364 ms at 189.880 s,
+       the second while both cores were saturated by the CMU TUNE profiler snapshot at 181 s. The old
+       5 ms / 2 ms p99 limits threw away every gate sample after 190 s (fwgate n=0/0, stall gate=-). */
     struct fwr_cost k = {0};
     unsigned p99, max;
     int b = 0;
     for (int i = 0; i < 120; i++)
         b |= fwr_cost_read(&k, 800 + i);
-    CHECK("cost: 120 reads under 2 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_FAST && p99 == 918 && max == 919);
-    b = fwr_cost_read(&k, 5200);
-    CHECK("cost: one read over 5 ms: once a minute", b && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
-    CHECK("cost: that minute's p99 is not a second breach", !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_SLOW && p99 == 5200);
-    fwr_cost_read(&k, 2500);
-    CHECK("cost: a minute whose p99 is over 2 ms: the second breach stops the reads", fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_OFF);
+    CHECK("cost: 120 reads under 1 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_FAST && p99 == 918 && max == 919);
+    CHECK("cost: the car's 5.960 ms read is no breach", !fwr_cost_read(&k, 5960) && k.mode == FWR_FAST);
+    CHECK("cost: the car's 6.364 ms read under load is no breach", !fwr_cost_read(&k, 6364) && k.mode == FWR_FAST);
+    CHECK("cost: a read over 20 ms backs off to once a minute", fwr_cost_read(&k, 25000) && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
+    (void)fwr_cost_minute(&k, &p99, &max);
+    CHECK("cost: a second slow read repeats the back-off, not off", fwr_cost_read(&k, 25000) && k.mode == FWR_SLOW);
+    (void)fwr_cost_minute(&k, &p99, &max);
+    for (int m = 0; m < FWR_RECOVER_MINUTES; m++) {
+        for (int i = 0; i < 120; i++)
+            b |= fwr_cost_read(&k, 1000);
+        b |= fwr_cost_minute(&k, &p99, &max);
+    }
+    CHECK("cost: quiet minutes recover the 2 Hz reads", !b && k.mode == FWR_FAST && p99 == 1000);
+    struct fwr_cost costp = {0};
+    for (int i = 0; i < 120; i++)
+        fwr_cost_read(&costp, 5960 + i % 4);
+    CHECK("cost: a minute p99 like the car's 6 ms is no breach", !fwr_cost_minute(&costp, &p99, &max) && costp.mode == FWR_FAST && p99 == 5963);
+    for (int i = 0; i < 120; i++)
+        fwr_cost_read(&costp, 11000);
+    CHECK("cost: a p99 over 10 ms backs off but keeps reading", fwr_cost_minute(&costp, &p99, &max) && costp.mode == FWR_SLOW && !strcmp(costp.why, "p99"));
+    struct fwr_cost h = {0};
+    CHECK("cost: a read over 100 ms stops the reads for the boot", fwr_cost_read(&h, 150000) && h.mode == FWR_OFF && !strcmp(h.why, "slow"));
+    CHECK("cost: an OFF breaker takes no more reads", !fwr_cost_read(&h, 1000000));
     struct fwr_cost t = {0};
-    CHECK("cost: a read without an answer breaches", fwr_cost_read(&t, -1) && t.mode == FWR_SLOW && !strcmp(t.why, "timeout"));
+    CHECK("cost: a read without an answer stops the reads for the boot", fwr_cost_read(&t, -1) && t.mode == FWR_OFF && !strcmp(t.why, "timeout"));
 
     /* ---- the gate's minute */
     struct fwr_gate g = {.last = -1};
@@ -844,9 +863,24 @@ int main(int argc, char **argv)
     CHECK("health retries a failed worker socketpair", forks == before_retry + 1);
     fwr_session_end();
     settle();
+    session("slow");
+    run_for(70000);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("the car's 6 ms gate reads survive 70 s: 2 Hz, no breach", r && strstr(r, "mode=2hz") &&
+          !strstr(r, "n=0/0") && !count_rows("fwread breach="));
+    if (r) printf("     %s\n", r);
+    fwr_session_end();
+    settle();
+    session("ok");
+    run_for(5000);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("the 6 ms reads latched no breaker for the next session", r && strstr(r, "mode=2hz") && !strstr(r, "n=0/0"));
+    fwr_session_end();
     session("silent");
     run_for(1500);
-    CHECK("no answer in 1 s: a breach row, once a minute from then on", count_rows("fwread breach=timeout mode=1min") == 1);
+    CHECK("no answer in 1 s: the reads stop for the boot", count_rows("fwread breach=timeout mode=off") == 1);
     {
         int64_t until = now_ms + 1000;
         fwr_tick(now_ms, &until);
@@ -854,14 +888,7 @@ int main(int argc, char **argv)
     }
     fwr_minute_rows();
     r = row_with("fwgate ");
-    CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=1min"));
-    fwr_session_end();
-    session("slow");
-    run_for(70000);
-    CHECK("a read over 5 ms: the second breach ends the reads for the boot", count_rows("fwread breach=slow") == 1);
-    fwr_minute_rows();
-    r = row_with("fwgate ");
-    CHECK("reads off for the boot", r && strstr(r, "mode=off"));
+    CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=off"));
     fwr_session_end();
     session("ok");
     run_for(5000);

@@ -454,15 +454,18 @@ static void tcp_scenario(int64_t t, int stopped)
     }
     /* the chip's statistics (stock wl12xx.ko: DEBUGFS_FWSTATS_FILE "%u\n" under fw-statistics/, the driver's own
        retry_count and excessive_retries "%u\n" beside driver_state): exchange expiries (isr_pci_pm) grow 2 a second
-       in the held stall's seconds (beacons that missed their budget), rx_fcs_err answers 7 at every read (the chip
-       clears it), the driver's retries follow the station's */
+       in the held stall's seconds (beacons that missed their budget). rx_fcs_err is CUMULATIVE on this image: the
+       debugfs reader copies the chip's statistics word under wl->mutex and does not clear it (stock wl12xx.ko's
+       rx_fcs_err_read -> wl1271_debugfs_update_stats; the car's wlfw fcs divided by rd rose 3.2k -> 90.6k). It grows
+       7 a second here, so a row must report the change between reads, not what a read answered. The driver's
+       retry_count and excessive_retries are its own cumulative counters and follow the station's. */
     if (!getenv("FIXTURE_NO_FWSTATS")) {
         snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/fw-statistics", dbg);
         mkdir(path, 0700);
         long long held_ms = t < 10200 ? 0 : t < 12000 ? t - 10200 : 1800;
         const char *fs[] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err", "fw-statistics/event_tx_stuck",
                             "retry_count", "excessive_retries"};
-        long long fv[] = {40 + held_ms / 500, 7, 0, retry, failed};
+        long long fv[] = {40 + held_ms / 500, 7 * t / 1000, 0, retry, failed};
         for (int i = 0; i < 5; i++) {
             snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
             if ((f = fopen(path, "w"))) {

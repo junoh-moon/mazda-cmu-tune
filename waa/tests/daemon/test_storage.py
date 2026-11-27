@@ -1239,16 +1239,25 @@ class Storage(unittest.TestCase):
         # phone never in power save, nothing held in the firmware
         self.assertEqual({k: lost[k] for k in ("ms", "end", "tcp", "ps", "fw")},
                          dict(ms="3100", end="data", tcp="3/3/3", ps="00000", fw="0/0/5"), stalls[1])
-        # fresh reads; the statistics from the stall's start to its end: no exchange expiry, 7 FCS errors (the
-        # end read's answer: the chip clears it at each read), no stuck event, 17 retries, 5 excessive ones
-        self.assertEqual((lost["psi"], lost["aps"], lost["fx"]), ("11111", "0", "0/7/0/17/5"), stalls[1])
+        # fresh reads; the statistics from the stall's start to its end: no exchange expiry, the FCS errors
+        # that arrived in the stall (rx_fcs_err is cumulative on this image: the difference of two reads,
+        # not the end read's answer), no stuck event, 17 retries, 5 excessive ones
+        self.assertEqual((lost["psi"], lost["aps"]), ("11111", "0"), stalls[1])
+        exp, fcs, stuck, retry, xretry = map(int, lost["fx"].split("/"))
+        self.assertEqual((exp, stuck, retry, xretry), (0, 0, 17, 5), stalls[1])
+        self.assertGreater(fcs, 0)  # 7 a second over a 3.1 s stall; the raw counter is ~160 here
+        self.assertLessEqual(fcs, 28)
         retried, failed = map(int, lost["sta"].split("/"))
         self.assertGreaterEqual(failed, 4)
         self.assertGreater(retried, int(held["sta"].split("/")[0]))
         # the silence longer than the cap: 15 s of sampling, then nothing until data flows again
         self.assertEqual((capped["end"], capped["ms"], len(capped["ps"])), ("cap", "16000", 20), stalls[2])
         self.assertEqual(capped["bt"], "20/20")
-        self.assertEqual((capped["aps"], capped["fx"]), ("20", "0/7/0/0/0"), stalls[2])
+        self.assertEqual(capped["aps"], "20", stalls[2])
+        _, cfcs, cstuck, cretry, cxretry = map(int, capped["fx"].split("/"))
+        self.assertEqual((cstuck, cretry, cxretry), (0, 0, 0), stalls[2])
+        self.assertGreater(cfcs, 0)  # the 16 s cap, 7 errors a second; the raw counter is ~390 here
+        self.assertLessEqual(cfcs, 119)
         for row in stalls:
             self.assertNotIn("7a:11", row)
             self.assertNotIn("FIXTURE-NETWORK-NAME", row)
@@ -1266,13 +1275,17 @@ class Storage(unittest.TestCase):
         ones, n, edges, fresh, host = map(int, re.search(r" ps2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) ", link).groups())
         self.assertEqual(edges, 2, link)
         self.assertTrue(72 <= n <= 92 and 25 <= ones <= 43 and n - 6 <= fresh + 4 <= n and 24 <= host <= 38, link)
-        # the chip's statistics per minute: 3 exchange expiries (in the held stall), the FCS errors of every fresh
-        # read summed, the driver's retries; rd=<fw-statistics reads>/<the longest, ms>
+        # the chip's statistics per minute: 3 exchange expiries (in the held stall), the FCS errors that arrived
+        # in the minute (rx_fcs_err is cumulative: a difference between reads, not a sum of raw answers, which
+        # grew with the counter), the driver's retries; rd=<fw-statistics reads>/<the longest, ms>
         wlfw = next(r for r in rows if r.startswith("wlfw "))
         fx = re.fullmatch(r"wlfw fx=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) rd=(\d+)/(\d+)", wlfw)
         self.assertTrue(fx, wlfw)
         self.assertEqual((fx[1], fx[3], fx[4], fx[5]), ("3", "0", "20", "6"), link)
-        self.assertEqual(int(fx[2]) % 7, 0)
+        mcs = int(fx[2])
+        self.assertGreater(mcs, 0)
+        self.assertLessEqual(mcs, 420)  # 7 a second; a sum of the cumulative answers is thousands here
+        self.assertEqual(mcs % 7, 0)
         self.assertRegex(link, r" srto=\d+ dsack=\d+ lundo=\d+ ")
         # the end as the connection saw it: the phone's FIN (CLOSE_WAIT) 1.5 s after its last data
         self.assertEqual(who, " quiet_ms=1500 tcp=close_wait")

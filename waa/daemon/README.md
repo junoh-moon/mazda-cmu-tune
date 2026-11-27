@@ -173,7 +173,8 @@ same `o` marker and have no ordered/stamped counts.
 
 A daemon sample writes the completed clock minutes. The end sample includes the last available partial
 minute. A later tuple for the same clock minute supersedes the previous publication. A second due tuple
-or one too wide for the 383-byte row uses a separate `video lag=...` row.
+or one too wide for the 383-byte row uses a separate `video lag=...` row (`video transport=wired lag=...`
+in a wired session).
 
 On measured rows, omitted `transport` means wireless. Omitted `idle`, `lost` and `zero` mean zero.
 Omitted `out_lt` repeats `in_lt` when the output floor is present. When all rated seconds are active,

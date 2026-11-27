@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 import fcntl
 import os
+from itertools import product
 from pathlib import Path
 import re
 import runpy
@@ -449,6 +450,96 @@ fi\n''' + marker)
                     pass
                 proc.wait()
 
+def follower_pairs(args, launcher, case, root, tools):
+    """Change the kernel between consecutive name tests, initstate reads and stock insertion."""
+    # Start before the first probe. Change the kernel endpoint just before
+    # the selected shell operation, never after stock successfully loaded.
+    src = launcher.replace('[ -d "$radio_module" ]', 'name_exists')
+    src = src.replace('[ ! -d "$radio_module" ]', '! name_exists')
+    src = src.replace('radio_probe() {', 'radio_probe() {\n    probe_edge "$1"')
+    src = src.replace('radio_stock() {', 'radio_stock() { probe_edge stock;')
+    src = src.replace('#!/bin/sh\n', '''#!/bin/sh
+name_exists() { probe_edge name; [ -d "$radio_module" ]; }
+probe_edge() {
+    [ ! -s "$CMUTUNE_ROOT/module-choice" ] || return 0
+    edge=$((${edge:-0} + 1))
+    echo "$1" >> "$CASE_DIR/edges"
+    case "$edge" in
+        "$FROM") value=$FIRST;;
+        "$TO") value=$SECOND;;
+        *) return 0;;
+    esac
+    /bin/rm -f "$CMUTUNE_ROOT/name-taken"
+    if [ "$value" = free ]; then
+        /bin/rm -rf "$radio_module"; : > "$CMUTUNE_ROOT/proc/modules"
+    else
+        /bin/mkdir -p "$radio_module"; echo "$value" > "$radio_module/initstate"
+        proc_state=Loading; [ "$value" != live ] || proc_state=Live
+        echo "wl12xx 1 0 - $proc_state 0x0" > "$CMUTUNE_ROOT/proc/modules"
+    fi
+}
+''', 1)
+    write(case / "pair-start", src)
+    pick = """#!/bin/sh
+if [ "$ENTRY" = hidden ]; then echo coming > "$CMUTUNE_ROOT/name-taken"; exit 1; fi
+/bin/mkdir "$CMUTUNE_ROOT/sys/module/wl12xx" || exit 1
+echo coming > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+exit 1
+"""
+    def run(entry, start, first, second):
+        shutil.copytree(args.root, root, symlinks=True)
+        write(root / "data_persist/cmu-tune/radio/pick", pick)
+        (case / "edges").unlink(missing_ok=True)
+        (case / "uptime").write_text("133.00 0\n")
+        env = dict(os.environ, PATH=f"{tools}:{args.tools}:{os.environ['PATH']}", CMUTUNE_ROOT=str(root),
+                   CASE_DIR=str(case), INIT="pair", END_AT="", FROM=str(start), TO=str(start+1),
+                   FIRST=first, SECOND=second, ENTRY=entry)
+        proc = subprocess.run([str(args.shell), str(case / "pair-start")], env=env, capture_output=True, timeout=10)
+        edges = read(case / "edges").splitlines()
+        state = read(root / MODULE / "initstate") or "free"
+        trace = read(root / "trace").splitlines()
+        ready = (root / "var/run/start_wifi_ready").exists()
+        recovered = state == "live"
+        detail = (f"{entry} {first}->{second} at {start} ({edges[start-1:start+1]}): "
+                  f"state={state}, rc={proc.returncode}, stock={trace.count('insmod wl12xx.ko')}, "
+                  f"SDIO={trace.count('insmod wl12xx_sdio.ko')}, ready={ready}")
+        assert state != "free" and ready == recovered and (proc.returncode == 0) == recovered, detail
+        assert trace.count("insmod wl12xx_sdio.ko") == trace.count("ifconfig wlan0 up") == int(recovered), detail
+        if recovered:
+            assert read(root / "sdio-image") == "image-stock" and read(root / "sdio-state") == "live", detail
+        else:
+            assert read(case / "uptime") == "168.00 0", detail
+        shutil.rmtree(root)
+        return edges
+
+    # The held-name trace visits entry, a second poll and the final poll.
+    # Also visit the branch in which stock sees a newly occupied name.
+    pairs = set(product(("free", "coming", "live"), repeat=2))
+    passed = 0
+    failures = []
+    for entry in ("visible", "hidden"):
+        edges = run(entry, -2, "coming", "coming")
+        covered = set()
+        endpoints = set(edges)
+        for pos in range(1, len(edges) + 1):
+            for first, second in sorted(pairs):
+                try:
+                    visited = run(entry, pos, first, second)
+                except AssertionError as error:
+                    failures.append(str(error))
+                    shutil.rmtree(root)
+                else:
+                    endpoints.update(visited)
+                    # A live result can end the follower before a second
+                    # observation. Count only pairs the shell actually visited.
+                    if len(visited) > pos:
+                        covered.add((first, second))
+                        passed += 1
+        assert covered == pairs, (entry, "untested probe pairs", pairs - covered)
+        assert {"name", "radio_sys_live", "stock"} <= endpoints, (entry, endpoints)
+    assert not failures, "\n" + "\n".join(failures)
+    return passed
+
 def follower_matrix(args, recipe):
     """Drive the stock shell one kernel second at a time, including both bounds."""
     passed = 0
@@ -473,6 +564,11 @@ if [ "$INIT" = frozen ]; then
     echo poll >> "$CASE_DIR/polls"
     exit 0
 fi
+if [ "$INIT" = pair ]; then
+    read tick idle < "$CASE_DIR/uptime"
+    case "$tick" in 133.00) echo '167.00 0';; *) echo '168.00 0';; esac > "$CASE_DIR/uptime"
+    exit 0
+fi
 read tick idle < "$CASE_DIR/uptime"
 sec=$((${tick%.*} + 1))
 echo "$sec.00 0" > "$CASE_DIR/uptime"
@@ -483,15 +579,18 @@ if [ "$sec" = "$END_AT" ]; then
     esac
 fi
 """)
-        for outcome in ("frozen", "fail", "live", "hidden-fail"):
+        pairs = follower_pairs(args, launcher.replace("/proc/uptime", str(case / "uptime")), case, root, tools)
+        for outcome in ("frozen", "fail", "live", "hidden-fail", "collision-free"):
             seconds = (36,) if outcome == "frozen" else (19, 35, 36) if outcome == "hidden-fail" else range(1, 38)
+            if outcome == "collision-free":
+                seconds = (0,)
             for second in seconds:
                 shutil.copytree(args.root, root, symlinks=True)
                 core = root / MODULE
-                if outcome == "hidden-fail":
+                if outcome in ("hidden-fail", "collision-free"):
                     # load_module reserves the name before publishing sysfs.
                     write(root / "data_persist/cmu-tune/radio/pick", "#!/bin/sh\nexit 1\n")
-                    (root / "name-taken").write_text("coming\n")
+                    (root / "name-taken").write_text("released\n" if outcome == "collision-free" else "coming\n")
                 else:
                     core.mkdir()
                     (core / "initstate").write_text("coming\n")
@@ -505,7 +604,7 @@ fi
                 recovered = second <= 35
                 assert ready == recovered and (proc.returncode == 0) == recovered, (outcome, second, trace)
                 assert trace.count("insmod wl12xx_sdio.ko") == trace.count("ifconfig wlan0 up") == int(recovered)
-                assert trace.count("insmod wl12xx.ko") == int(outcome == "hidden-fail") + int(recovered and outcome != "live")
+                assert trace.count("insmod wl12xx.ko") == int(outcome in ("hidden-fail", "collision-free")) + int(recovered and outcome != "live")
                 if recovered:
                     assert read(root / "sdio-image") == "image-stock" and read(root / "sdio-state") == "live"
                     driver = "existing" if outcome == "live" else "stock"
@@ -518,8 +617,8 @@ fi
                     assert read(case / "uptime") == "135.00 0", (outcome, second, read(case / "uptime"))
                 passed += 1
                 shutil.rmtree(root)
-    print(f"radio follower: {passed} cases, live/free at seconds 1..37, cutoff 35", flush=True)
-    return passed
+    print(f"radio follower: {passed} timed cases, {pairs} adjacent probe cases, cutoff 35", flush=True)
+    return passed + pairs
 
 def main():
     parser = argparse.ArgumentParser()
@@ -534,6 +633,9 @@ def main():
                 write(source / name, subprocess.check_output(["git", "show", f"{args.history}:{name}"], text=True))
         sources = runpy.run_path(str(source / "patches/radio_select.py")), (source / "car/radio-pick").read_text()
         selected = os.environ.get("RADIO_FAULT_CASE", "")
+        if selected == "follower" and not args.history:
+            follower_matrix(args, sources[0])
+            return 0
         follower_cases = follower_matrix(args, sources[0]) if not (args.history or selected) else 0
         if args.history:
             cases = {"c13c37bb": [("", "old-cut", "real", "absent")],

@@ -540,16 +540,42 @@ RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
 RADIO_UPDATES=/lib/firmware/updates
 RADIO_VERSION=/lib/firmware/3.0.35
 RADIO_ACTIVE=/var/run/cmutune-radio-fw/active
+# Only the temporary off/on during INSTALL carries these four files across
+# radio_clean. Rename on the same filesystem so a cut can resume either move.
+RADIO_SAVED=$BASE/radio-before-touch
+radio_move_history() {
+    rh_from=$1; rh_to=$2; shift 2
+    [ ! -L "$rh_from" ] && [ ! -L "$rh_to" ] && mkdir -p "$rh_to" || return 1
+    for rh_name do
+        [ -e "$rh_from/$rh_name" ] || [ -L "$rh_from/$rh_name" ] || continue
+        mv -f "$rh_from/$rh_name" "$rh_to/$rh_name" || return 1
+    done
+}
 radio_disarm() {
+    if [ "${radio_keep_history:-}" != yes ] && [ -d "$RADIO_SAVED" ]; then
+        rm -rf "$RADIO_SAVED" && sync || return 1
+    fi
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
     # Remove rename sources first. A delayed worker cannot re-arm a
     # partially removed installation after the last state is gone.
-    rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/state.new" "$RADIO/initializing" "$RADIO/state" && sync
+    rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/state.new" || return 1
+    if [ "${radio_keep_history:-}" = yes ]; then
+        radio_move_history "$RADIO" "$RADIO_SAVED" state initializing confirm want || return 1
+    else
+        rm -f "$RADIO/initializing" "$RADIO/state" || return 1
+    fi
+    sync
 }
 radio_on() {
     { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+    if [ -d "$RADIO_SAVED" ]; then
+        # Publish state last: the selector must see its pending marker first.
+        radio_move_history "$RADIO_SAVED" "$RADIO" initializing confirm want state &&
+            rmdir "$RADIO_SAVED" && sync ||
+            { echo 'WARN: radio: cannot restore Wi-Fi trial history'; return 0; }
+    fi
     "$RADIO/pick" seed || echo 'WARN: radio: first firmware request not saved'
     # the diagnostic module, made here from this car's own stock module; then the admission record
     # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
@@ -813,7 +839,7 @@ item_on() {
 # original.
 item_off() {
     if [ "$1" = radio ]; then   # first, whatever else happens, under the shared lock: every later boot is stock
-        lock_mounts; radio_disarm
+        lock_mounts; radio_disarm || return 1
         if [ "$(item_state radio)" = foreign ]; then
             radio_owned_off; ro_status=$?
             radio_clean || return 1

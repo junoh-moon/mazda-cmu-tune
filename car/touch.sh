@@ -301,11 +301,12 @@ ro_report() {
 # Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
 # records exported and archived). $1=always: align mazda-aa-dr even when the files did not change;
 # $1=noalign: never (REMOVE uninstalls mazda-aa-dr right after).
+# INSTALL passes its temporary menu choice as $2 when it will put CMU TUNE back.
 # 0 = done; 1 = not all back (files mixed or profiler still on); 2 = files back but mazda-aa-dr
 # not following (REG_WHY).
 to_original() {
     before=$(sm_sum)
-    run_menu 4 || :
+    run_menu "${2:-4}" || :
     p1=$(state 'phase1    :')
     if [ "$p1" != off ]; then log_line "original: phase1 '$p1'"; return 1; fi
     if optional_left_screen; then log_line 'original: optional files not original yet'; return 1; fi
@@ -578,13 +579,13 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        if [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; then to_original noalign >/dev/null; [ $? = 1 ] && mixed=yes; fi
+        if [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; then to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes; fi
         if [ "$AT_RAN" = yes ]; then
             sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"; note_ro
         fi
         if [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$p1" != on ] && ! ct_apply; then   # p1: to_original's
             # it failed again: all the way off (profiler too), or FIX when even that leaves it mixed
-            to_original noalign >/dev/null; [ $? = 1 ] && mixed=yes
+            to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes
         fi
     fi
     # AA DR follows whatever files are in place now, if this run changed them (a failed AA DR
@@ -609,11 +610,15 @@ step_fail() {
 }
 
 radio_pause_note() {
-    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
+    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi trial paused. To retry,\nchoose TOOLS, REINSTALL."
 }
 radio_saved_note() {
-    rd=$ROOT/data_persist/cmu-tune/radio
-    if [ -f "$rd/initializing" ] || grep -q '^retired=two-unconfirmed$' "$rd/state" 2>/dev/null; then radio_pause_note; fi
+    for rd in "$RADIO" "$RADIO_SAVED"; do
+        [ -d "$rd" ] || continue
+        if [ -f "$rd/initializing" ] || grep -q '^retired=two-unconfirmed$' "$rd/state" 2>/dev/null; then
+            radio_pause_note; return
+        fi
+    done
 }
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
 ct_apply() {
@@ -630,10 +635,10 @@ ct_apply() {
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
         CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
     fi
-    if grep -q '^WARN: radio: Wi-Fi changes paused' "$OUT"; then
+    if grep -q '^WARN: radio: Wi-Fi trial paused' "$OUT"; then
         radio_pause_note
-    elif grep -q '^WARN: radio: Wi-Fi changes resume next start' "$OUT"; then
-        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes resume next start."
+    elif grep -q '^WARN: radio: Wi-Fi trial resumes next start' "$OUT"; then
+        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi trial resumes next start."
     fi
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
@@ -698,6 +703,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
+    ct_off_choice=4; [ "$ct_was" != on ] || ct_off_choice=touch-phase1-off
     snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
     case "$DR_DO" in update|repair) dr_save_first || { DRH_REUSE=no; step_fail AA_DR logs_not_saved; return 0; };; esac
@@ -713,7 +719,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         step_begin AA_TOUCH
         # (plan added it only after aatouch.sh check passed; its install checks again under the lock)
         if [ "$ct_was" = on ]; then   # CMU TUNE refuses sm files another tool changed: off first
-            CT_RAN=yes; to_original noalign >/dev/null
+            CT_RAN=yes; to_original noalign "$ct_off_choice" >/dev/null
             [ "$p1" = off ] || { step_fail AA_TOUCH 'CMU TUNE not off'; return 0; }   # p1: to_original's
         fi
         sh "$HERE/aatouch.sh" install > "$OUT" 2>&1; log_block 'aatouch install' "$OUT"
@@ -748,7 +754,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
-    case "$CT_RADIO_NOTE" in *"Wi-Fi changes"*) ;; *) radio_saved_note;; esac
+    case "$CT_RADIO_NOTE" in *"Wi-Fi trial"*) ;; *) radio_saved_note;; esac
     install_done="Done. Restarting...${CT_RADIO_NOTE}"
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
@@ -1186,7 +1192,7 @@ do_tools() {   # return 1 = BACK to More
         1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
            p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
            answer=0
-           ask_two 'Reinstall CMU TUNE and AA DR?\n\nAA DR options go back to their\ndefaults. The unit restarts once.' CANCEL REINSTALL || answer=$?
+           ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nThe Wi-Fi trial could interrupt\nwireless AA for up to two starts.' CANCEL REINSTALL || answer=$?
            [ "$answer" = 1 ] || return 0
            plan reinstall
            if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi

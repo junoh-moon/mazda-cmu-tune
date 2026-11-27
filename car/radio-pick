@@ -23,7 +23,8 @@
 # Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # staged under prepared with its directory fsynced before insertion. An unused
-# preparation is never a debit. The launcher retires an observed pending init.
+# preparation is never a debit. If the worker cannot commit an observed
+# insertion, the launcher links the prepared row as initializing and retires it.
 # A completed insertion promotes the prepared row to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
@@ -401,8 +402,8 @@ case "${1:-}" in
             rm -f "$D/prepared.new" "$D/prepared" &&
                 j_write - 0 - "$2" "$3" stock - &&
                 rm -f "$D/initializing" && jsync "$D" ||
-                { echo 'WARN: radio: Wi-Fi changes paused'; exit 1; }
-            echo 'WARN: radio: Wi-Fi changes resume next start'; exit 0
+                { echo 'WARN: radio: Wi-Fi trial paused'; exit 1; }
+            echo 'WARN: radio: Wi-Fi trial resumes next start'; exit 0
         fi
         if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" stock - || { echo 'radio: cannot write the admission record'; exit 1; }
         elif j_read; then
@@ -410,6 +411,6 @@ case "${1:-}" in
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
         fi
-        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
+        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi trial paused'; fi;;
     *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind-remove]'; exit 2;;
 esac

@@ -81,7 +81,13 @@ if [ "$b" = wl12xx_sdio.ko ]; then
     sample_image "$CMUTUNE_ROOT/sdio-image"
 fi
 if [ "$b" = wl12xx.ko ] && [ -e "$CMUTUNE_ROOT/name-taken" ]; then
-    # The name can already be reserved before sysfs publishes initstate.
+    # load_module can reserve the name before sysfs publishes initstate.
+    # The initializer may also fail before the stock caller observes EEXIST.
+    if [ "$(/bin/cat "$CMUTUNE_ROOT/name-taken")" = released ]; then
+        /bin/rm "$CMUTUNE_ROOT/name-taken"
+        echo duplicate >> "$CMUTUNE_ROOT/trace"
+        exit 1
+    fi
     /bin/mkdir -p "$CMUTUNE_ROOT/sys/module/wl12xx"
     /bin/cat "$CMUTUNE_ROOT/name-taken" > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
     echo duplicate >> "$CMUTUNE_ROOT/trace"
@@ -236,6 +242,12 @@ bounded_wifi() {
     echo '100.00 0' > "$F/uptime"
     CMUTUNE_ROOT=$F PATH=$M:$PATH "$SH_RUN" "$T/bounded-start" > "$T/out" 2>&1; echo $? > "$T/rc"
 }
+# Sysfs is published in stages in load_module. A failed initstate read
+# and an unavailable /proc/modules give no proof that a visible name is free.
+fresh; arm; mkdir "$F/sys/module/wl12xx"
+bounded_wifi
+check 'unreadable module state: follow a visible name to 35 without stock insertion' \
+    '! ready && ! grep -q "^insmod wl12xx.ko$" "$F/trace" && grep -q "^135.00 " "$F/uptime"' 'trace; cat "$F/uptime"'
 for race in coming live; do
     fresh; arm
     printf '#!/bin/sh\necho %s > "$CMUTUNE_ROOT/name-taken"\n' "$race" > "$PICK"
@@ -343,6 +355,41 @@ for b in 2 3; do
     check "R3 following boot $b uses the stock driver immediately" \
         'ready && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && ! grep -q wl12xx-diag "$F/trace"' 'trace; said'
 done
+# Kill the worker or refuse its post-insert rename, including after a
+# rejected insert. Keep the fault active on every simulated boot.
+if [ -x "$M/mv" ]; then mv "$M/mv" "$M/mv.real"; else ln -s /bin/mv "$M/mv.real"; fi
+cat > "$M/mv" <<'SH'
+#!/bin/sh
+if [ "${2:-}" = ./prepared ] && [ -f "$CMUTUNE_ROOT/finish-fault" ]; then
+    case "$(/bin/cat "$CMUTUNE_ROOT/finish-fault")" in
+        kill) /bin/kill -KILL "$(/bin/cat "$CMUTUNE_ROOT/selector-pid")";;
+        rename|rejected) exit 1;;
+    esac
+    exit 1
+fi
+exec "$0.real" "$@"
+SH
+chmod +x "$M/mv"
+for fault in kill rename rejected; do
+    fresh; arm
+    [ "$fault" != rejected ] || : > "$F/fail-wl12xx-diag.ko"
+    echo "$fault" > "$F/finish-fault"
+    sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
+    attempts=0
+    for b in 1 2 3 4; do
+        boot "$b"; wifi
+        grep -q '^insmod wl12xx-diag.ko$' "$F/trace" && attempts=$((attempts + 1))
+        check "post-insert $fault boot $b delivers stock firmware and one ready tail" \
+            'ready && [ "$(grep -c "^insmod wl12xx_sdio.ko$" "$F/trace")" = 1 ] && [ "$(cat "$F/sdio-image")" = image-stock ]' 'trace; said'
+        if [ "$b" = 1 ] && [ "$fault" != rejected ]; then
+            check "post-insert $fault reaches live fallback on the diagnostic core" \
+                '[ "$attempts" = 1 ] && said | grep -q "driver=existing reason=late .*fw=unknown"' 'trace; said'
+        fi
+    done
+    check "post-insert $fault respects the two-attempt budget across four boots" \
+        '[ "$attempts" -le 2 ] && [ "$(cat "$F/module-choice")" = wl12xx.ko ]' 'echo "diagnostic inserts=$attempts"; said'
+done
+mv "$M/mv.real" "$M/mv"
 for jump in 119.00 99.00; do
     fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
     # Move the clock on return from the launcher's successful initstate read.
@@ -498,6 +545,9 @@ CUT=7; wifi; CUT=
 check 'selector cut 7 before insertion: stock module and stock helper bytes' \
     'ready && ! grep -q "^mount .* updates$" "$F/trace" && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && [ "$(cat "$F/stock-image")" = image-stock ] && [ ! -e "$UPD" ]' \
     'trace; cat "$F/stock-image" "$T/out"'
+boot 2; wifi
+check 'launcher fallback before insmod preserves both attempts for the next boot' \
+    'ready && said | grep -q "driver=diag reason=armed out=1"' 'trace; said'
 for fallback in missing failing; do
     fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"
     CUT=7; pick; CUT=

@@ -435,6 +435,7 @@ choose() {
         2) profiler_off;;
         3) phase1_on;;
         4) phase1_off;;
+        touch-phase1-off) radio_keep_history=yes; phase1_off; radio_keep_history=;;
         5) export_logs;;
         6) do_reboot;;
         7) ui_confirm;;

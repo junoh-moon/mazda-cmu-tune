@@ -125,13 +125,20 @@ printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretir
 printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
 o=$(menu 3)
 check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
-check 'ordinary phase1 update reports retired Wi-Fi trial' 'echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
-: > "$RD/initializing"
+check 'ordinary phase1 update reports retired Wi-Fi trial' 'echo "$o" | grep -q "^WARN: radio: Wi-Fi trial paused"'
+cp "$F.rs" "$RD/initializing"
+sed -n '/^boot=/p' "$F.rs" > "$F.confirm"; cp "$F.confirm" "$RD/confirm"
+menu touch-phase1-off >/dev/null
+check 'temporary AA TOUCH step supplies both original sm files' \
+    'same jci/sm/sm.conf && same jci/sm/sm_WCP.conf'
+o=$(menu 3)
+check 'ordinary activation after AA TOUCH preserves the admission, pending record, confirmation and request' \
+    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && cmp -s "$F.seed" "$RD/want" && echo "$o" | grep -q "^WARN: radio: Wi-Fi trial paused"'
 o=$(CMUTUNE_RADIO_REARM=1 menu 3)
 check 'explicit reinstall grants a fresh budget and clears the pending initializer' \
-    '[ ! -e "$RD/initializing" ] && grep -q "^out=0$" "$RD/state" && grep -q "^retired=-$" "$RD/state" && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes resume next start"'
+    '[ ! -e "$RD/initializing" ] && grep -q "^out=0$" "$RD/state" && grep -q "^retired=-$" "$RD/state" && echo "$o" | grep -q "^WARN: radio: Wi-Fi trial resumes next start"'
 check 'INSTALL update leaves the existing want file untouched' 'cmp -s "$F.seed" "$RD/want"'
-rm -f "$F.rs" "$F.seed"
+rm -f "$F.rs" "$F.seed" "$F.confirm"
 check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'

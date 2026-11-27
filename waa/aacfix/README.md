@@ -231,18 +231,21 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   records the least-late arrival phase. A quarter-unit movement marks one step. The first step sets
   the reference and earns no correction. Three steps in a direction qualify a rate difference.
   A repeat consumes one unit of the measured deficit. Corrections are spaced by at least three
-  quarters of the measured time for one unit of drift. Slow differences can be corrected before
+  quarters of the measured time for one unit of drift, or seven eighths for intervals of at
+  least 30 seconds. Slow differences can be corrected before
   the FIFO runs down to two units. Each correction is one 1,024-frame unit with a 256-frame crossfade.
   At 48 kHz, a steady difference of 20, 50 or 100 ppm amounts to 3.375, 8.4375 or 16.875
   units per hour. Whole-unit corrections leave up to one unit (21.33 ms) of relative phase.
   A gap resets the rate measurement. The device thread continues to count accepted frames.
 - During a regular Start, the feeder observes the FIFO floor while the stock ring is running.
-  Recovery can use that lower floor plus one unit, up to the twelve-unit target. A Start with
+  WIDE recovery can use that lower floor plus one unit, up to the twelve-unit target. A sustained
+  slow buildup in TIGHT uses the measured floor so that drift does not add a permanent unit. A Start with
   uneven arrival or decoder timing uses twelve. In TIGHT, a standing excess at nominal rate can
   be worked off without dropping a decoded unit. At most 16 of its 1,024 frames are removed per
   hand-off by linear interpolation between the stereo samples, retaining both endpoints. One
   unit of standing delay takes 64 hand-offs at about 1.6% faster playback. The measured debt
-  is charged once per continuous nominal stretch. WIDE can skip sound after
+  is charged once after a regular Start. After a stalled Start or a gap the feeder remeasures
+  after each unit of delay has played through. WIDE can skip sound after
   a finite gap even when direct push has kept every unit.
 - Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
   before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock

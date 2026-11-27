@@ -975,7 +975,7 @@ static unsigned cu_target_locked(void)
 {
     if ((CU.st.mode || (CU.trend == 3 && CU.splice_interval >= CU_SLOW_SPLICE_MS)) &&
         !CU.uneven_start && CU.clean_floor >= CU_LOW && CU.clean_floor < CU_TIGHT)
-        return CU.clean_floor + 1;
+        return CU.clean_floor + (CU.st.mode != 0);
     return CU_TIGHT;
 }
 static void cu_level_locked(long long now)
@@ -1054,6 +1054,13 @@ static unsigned cu_repay_locked(uint8_t *out, unsigned len)
     CU.repay -= cut;
     return count * 4;
 }
+/* A slow clock splice should remain isolated even when a device period
+ * makes the most recent estimate temporarily too short. */
+static int cu_splice_due_locked(long long now)
+{
+    long long interval = CU.splice_interval;
+    return now - CU.splice_ms >= interval - interval / (interval >= CU_SLOW_SPLICE_MS ? 8 : 4);
+}
 /* g_cu_mx held: the next unit to hand now into out (its length, 0 none), nz: it has sound. Decides the state. */
 static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
 {
@@ -1085,7 +1092,7 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
     unsigned h = CU.head, len;
     unsigned low = CU.splice_interval >= CU_SLOW_SPLICE_MS ? CU_TIGHT : CU_LOW;
     if (CU.state == CU_RUN && CU.deficit >= (low == CU_LOW ? 2 : 1) * (UNIT_PCM / 4) && CU.n <= low && CU.last_len &&
-        now - CU.splice_ms >= CU.splice_interval * 3 / 4 &&
+        cu_splice_due_locked(now) &&
         now - CU.last_in <= CU_LIVE_MS && now - CU.rep_ms >= CU_REP_MS) {
         /* the phone's clock is slower than the device's: the last unit again, faded in from what it led into */
         len = CU.last_len;
@@ -1198,6 +1205,7 @@ static void cu_account_locked(unsigned long long dev, long long now)
     /* A tick can sample the FIFO a unit ahead while stock is a unit
      * behind. Use the combined floor across the whole standing window. */
     long long excess = CU.n * (long long)unit + CU.down - (CU_TIGHT + CU_D0) * unit;
+    int regular = !CU.uneven_start && !CU.st.wide && !CU.st.fb;
     if (CU.st.mode || excess <= 0)
         CU.standing_ms = 0;
     else if (!CU.standing_ms)
@@ -1210,8 +1218,8 @@ static void cu_account_locked(unsigned long long dev, long long now)
         long long surplus = cu_aac_balance_locked() - CU.drift_base - (long long)CU.drift_trims * unit;
         long long relative = CU.rate_mark - CU.rate_origin - CU.paid * (long long)unit;
         if (CU.st.mode || surplus >= 2 * unit || (CU.trend == 3 && now - CU.rate_at >= CU_SLOW_SPLICE_MS &&
-             now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2 && relative >= unit)) {
-            if (!CU.st.mode && now - CU.splice_ms < CU.splice_interval * 3 / 4) return;
+             now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2 && relative >= 0)) {
+            if (!CU.st.mode && !cu_splice_due_locked(now)) return;
             if (CU.st.mode) cu_trim_locked(CU.n - 1, &CU.st.kdrop, now);
             else {
                 CU.drift_trims++;
@@ -1220,15 +1228,22 @@ static void cu_account_locked(unsigned long long dev, long long now)
                 cu_trim_locked(CU.n - 1, &CU.st.drop, now);
             }
             CU.above_ms = cu_reserve_locked() > target * unit ? now : 0;
-        } else if (!CU.standing_paid && (!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
-                   now - CU.rate_step_ms >= CU_STANDING_MS && CU.standing_ms &&
+        } else if (!CU.repay && !CU.standing_paid && (!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
+                   (regular || now - CU.rate_step_ms >= CU_STANDING_MS) && CU.standing_ms &&
                    now - CU.standing_ms >= CU_STANDING_MS && excess >= unit) {
             /* In a continuous nominal stream no new delay can accumulate
              * after this debt is paid. Stock's write and the feeder tick
              * move in and out of phase; sampling their high point again
              * much later must not charge the same standing delay twice. */
-            CU.repay = (unsigned)(excess / unit) * unit;
-            CU.standing_paid = 1;
+            if (regular) {
+                CU.repay = (unsigned)(excess / unit) * unit;
+                CU.standing_paid = 1;
+            } else {
+                /* A stalled Start or a gap can leave data in stock as
+                 * well. Re-evaluate after each unit has played through. */
+                CU.repay = unit;
+                CU.standing_ms = now - CU_STANDING_MS + CU_SHRINK_MS;
+            }
         }
     }
 }

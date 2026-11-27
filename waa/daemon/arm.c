@@ -541,9 +541,9 @@ static void close_leg(struct arm_trial *t)
     t->ready = 0;
 }
 
-/* A rectangle includes every placement of the omitted gaps, even a burst
- * right beside the cut. A TCP stall is a separate observation: a cut can
- * hide a new maximum on either side, regardless of the audio gap counts. */
+/* Assign the omitted play and estimated gaps against each side in turn.
+ * Only a witnessed challenger stall can veto a pass. To retire it for
+ * that stall, even OLD's longest possible completion must be shorter. */
 static enum arm_result comparison(const struct arm_trial *t)
 {
     struct arm_receipt r = current_receipt(t);
@@ -562,7 +562,8 @@ static enum arm_result comparison(const struct arm_trial *t)
         }
         if (cuts) {
             quiet.play = plus(quiet.play, cuts * ARM_TAIL_MS);
-            noisy.smax = LLONG_MAX;
+            if (i == SIDE_OLD)
+                noisy.smax = plus(noisy.smax, ARM_TAIL_MS); /* one contiguous stall, even across many ignitions */
         }
         best[i] = i == SIDE_CHAL ? quiet : noisy;
         worst[i] = i == SIDE_CHAL ? noisy : quiet;
@@ -801,7 +802,8 @@ static int want_write(const char *retirement)
 static void publish_checkpoint(void)
 {
     /* Publish the forecast before the totals that make it decisive.
-     * A cut between names then leaves the previous checkpoint in force. */
+     * A cut between renames can load the new request with the old receipt.
+     * The next boot decides using only the totals that reached flash. */
     int want_failed = want_write(NULL) && !g_no_radio_dir;
     g_ok = !want_failed && !save();
     if (!g_ok) {

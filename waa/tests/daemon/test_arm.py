@@ -4,6 +4,7 @@ documented fields (daemon/README.md "Radio challenger"), fits the writer's 383-b
 network or credential. Usage: test_arm.py <arm_fixture executable>"""
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -41,6 +42,8 @@ def loses(a, b):
 def hidden_gaps(duration, cap, mode, rng):
     """Place closed gaps on two media players. A compressed run represents
     equally spaced arrivals, so even the every-millisecond sweep stays cheap."""
+    if cap is None:  # two unrestricted players, independent of the minute samples
+        cap = [duration, 2 * (duration // 200), 2 * (duration // 1000)]
     counts = [0, 0]
     for lane in range(2):
         pattern = (mode + lane) % 4
@@ -66,19 +69,22 @@ def hidden_gaps(duration, cap, mode, rng):
     return counts
 
 
-def check_series(line, legs):
+def check_series(line, legs, rng):
     header, row = line.split(" radio_verdict ", 1)
-    _, seed, number, side, claim, cut, peak, *minutes = header.split()
-    number, side, claim, cut, peak = map(int, (number, side, claim, cut, peak))
+    _, seed, protocol, number, side, claim, cut, peak, *minutes = header.split()
+    protocol, number, side, claim, cut, peak = map(int, (protocol, number, side, claim, cut, peak))
     assert number == len(legs) and side == 1 - number % 2, (seed, number, side, row)
     gaps = [[int(x) for x in item.split("/")] for item in minutes]
     observed = [60000 * len(gaps), sum(x[0] for x in gaps), sum(x[1] for x in gaps), peak]
     extra = [65000 * cut, *((65 * max(x[k] for x in gaps) + 59) // 60 * cut for k in (0, 1))]
-    legs.append((side, claim, cut, observed, extra))
+    duration = rng.randint(0, extra[0])
+    short, long = hidden_gaps(duration, extra, rng.randrange(4), rng)
+    completed = [observed[0]+duration, observed[1]+short, observed[2]+long, peak]
+    legs.append((side, claim, cut, observed, extra, completed))
     verified = all(any(s == i and not c for s, c, *_ in legs) for i in (0, 1))
     def summed(group):
         return [sum(x[k] for x in group) for k in range(3)] + [max((x[3] for x in group), default=0)]
-    pair, evidence, claims = [], [], []
+    pair, evidence, claims, complete = [], [], [], []
     for i in (0, 1):
         samples = [x for x in legs if x[0] == i and (not verified or not x[1])]
         claimed = [x[3] for x in legs if x[0] == i and x[1]]
@@ -87,7 +93,11 @@ def check_series(line, legs):
         claims.append("/".join(map(str, claim_tuple)))
         evidence.append("/".join(map(str, [len(samples), *a])))
         dp, dg, dh = [sum(x[4][k] for x in samples) for k in range(3)]
-        pair.append(([a[0]+dp, *a[1:]], [a[0], a[1]+dg, a[2]+dh, 2**63-1 if dp else a[3]]))
+        # A hidden stall cannot supply a witness. A cut OLD could, however,
+        # match the challenger's witnessed stall during any one of its tails.
+        ceiling = a[3] + (65000 if i == 0 and dp else 0)
+        pair.append(([a[0]+dp, *a[1:]], [a[0], a[1]+dg, a[2]+dh, ceiling]))
+        complete.append(summed([x[5] for x in samples]))
     why = None
     if not verified and any(x[1] for x in legs):
         why = "identity"
@@ -104,6 +114,21 @@ def check_series(line, legs):
                 f"ident={ident} claim={','.join(claims)}" + (f" why={why}" if why else "") +
                 f" legs={history} final=0")
     assert row == expected, (seed, number, expected, row)
+    if result != "inconclusive":
+        assert loses(*complete) == loss, (seed, number, complete, row)
+    if protocol:
+        # These independent requirements catch a pair of oracles which
+        # agree on an unusable decision (e.g. every cut means "tail").
+        assert cut and not claim and observed[0] >= 600000
+        expected_legs = 8 if protocol == 3 else 2
+        assert (dest != "-") == (len(legs) == expected_legs), (seed, protocol, row)
+        if len(legs) >= 2:
+            expected_result = {1: "pass", 2: "loss", 3: "inconclusive"}[protocol]
+            assert result == expected_result, (seed, protocol, row)
+            if protocol in (1, 2):
+                chal, old = legs[0][3], legs[1][3]
+                a, b = (chal, old) if protocol == 1 else (old, chal)
+                assert all(5*a[k]*b[0] <= 2*b[k]*a[0] for k in (1, 2)), (a, b)
     return dest != "-"
 
 
@@ -134,7 +159,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         if (root / f).exists():
             assert not PRIVATE.search((root / f).read_text()), f
             assert oct((root / f).stat().st_mode & 0o777) == "0o600", f
-    if not sys.argv[1].endswith("_n3") and ok:
+    if not sys.argv[1].endswith("_n3"):
         assert "A missing word leaves the cached-image witness in use." not in README, (
             "obsolete unconditional missing-word rule contradicts the bounded identity decision")
         examples = re.findall(r"^radio_verdict .+$", README, re.M)
@@ -151,20 +176,20 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                                capture_output=True, text=True, timeout=600)
         trips = snapshots = 0
         decisions = {}
-        import random
         rates = {}
         oracle = random.Random(1657)
         lengths = set()
         exhaustive = set()
         counts = {}
         series = {}
-        series_checked = series_legs = 0
+        series_checked = [0] * 4
+        series_legs = outside = reversed_outside = hidden_vetoes = 0
         for line in model.stdout.splitlines():
             if line.startswith("LEG "):
-                seed = line.split()[1]
+                _, seed, protocol = line.split(maxsplit=3)[:3]
                 series_legs += 1
-                if check_series(line, series.setdefault(seed, [])):
-                    series_checked += 1
+                if check_series(line, series.setdefault(seed, []), oracle):
+                    series_checked[int(protocol)] += 1
                     del series[seed]
                 continue
             if line.startswith("INPUT "):
@@ -190,14 +215,13 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             for i, s in enumerate(stats):
                 cut = (int(cuts) >> i) & 1
                 rate = rates.get((seed, i), [0, 0])
-                upper.append([65000 * cut, *((r * 65 + 59) // 60 * cut for r in (min(rate[0], 600), min(rate[1], 120))),
-                              (2**63 - 1) * cut])
+                upper.append([65000 * cut, *((r * 65 + 59) // 60 * cut for r in (min(rate[0], 600), min(rate[1], 120)))])
             def extreme(i, favour_challenger):
                 p, g, h, m = stats[i]
-                dp, dg, dh, peak = upper[i]
+                dp, dg, dh = upper[i]
                 if i == int(favour_challenger):
                     return [p + dp, g, h, m]
-                return [p, g + dg, h + dh, max(m, peak)]
+                return [p, g + dg, h + dh, m + (dp if i == 0 else 0)]
             low, high = [loses(extreme(0, favour), extreme(1, favour)) for favour in (True, False)]
             why = None
             if any(x != "0/0/0/0/0" for x in subset):
@@ -224,6 +248,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                     exhaustive.add(pattern)
                 for j in trials:
                     complete = []
+                    peaks = []
+                    inside = True
                     for i, base in enumerate(observed):
                         duration = (j if i == 0 else 65000-j) if sweep else oracle.randrange(65001)
                         if not upper[i][0]:
@@ -232,20 +258,40 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                             lengths.add(duration)
                         # Both silent time and a burst packed at the beginning
                         # or end are legal. Count using two media-player lanes.
-                        g, h = hidden_gaps(duration, upper[i], j+i, oracle)
-                        peak = (0, duration, oracle.randint(0, duration))[(j+i) % 3]
-                        complete.append([base[0]+duration, base[1]+g, base[2]+h, max(base[3], peak)])
+                        cap = upper[i] if j % 2 else None
+                        g, h = hidden_gaps(duration, cap, j+i, oracle)
+                        inside &= g <= upper[i][1] and h <= upper[i][2]
+                        # A new stall in the tail or a stall spanning the cut.
+                        unseen = (0, duration, oracle.randint(0, duration))[(j+i) % 3]
+                        peaks.append(max(base[3], unseen) if j % 2 else base[3] + unseen)
+                        complete.append([base[0]+duration, base[1]+g, base[2]+h, base[3]])
                     if not why:
-                        assert loses(*complete) == low, (seed, complete, row)
+                        # OLD may match a witnessed challenger stall. Only a
+                        # measured challenger stall may veto a pass.
+                        complete[0][3] = peaks[0]
+                        reversal = loses(*complete) != low
+                        if inside:
+                            assert not reversal, (seed, complete, row)
+                            complete[1][3] = peaks[1]
+                            if low:
+                                assert loses(*complete), (seed, complete, row)
+                            else:
+                                hidden_vetoes += loses(*complete)
+                        else:
+                            outside += 1
+                            reversed_outside += reversal
             else:
                 snapshots += 1
         if model.returncode == 0 and int(seeds) >= 256:
             assert len(lengths) == 65001 and exhaustive, (len(lengths), exhaustive)
+            assert reversed_outside and hidden_vetoes, (outside, reversed_outside, hidden_vetoes)
+        print(f"Faster-than-measured tails on decisive trips: {outside}, reversed gap/stall comparisons: {reversed_outside}")
+        print(f"Within-envelope passes where only an unwitnessed stall would veto: {hidden_vetoes}")
         print(f"Decision outcomes {counts}, sampled cut lengths {len(lengths)}")
         print(model.stderr, end="")
         if model.returncode == 0:
-            assert series_checked == int(seeds) and not series, (series_checked, series)
-            print(f"Checked {series_legs} accumulated legs in {series_checked} bounded trials")
+            assert series_checked == [int(seeds)] * 4 and not series, (series_checked, series)
+            print(f"Checked {series_legs} accumulated legs; trials mixed/win@2/loss@2/limit@8: {series_checked}")
             assert trips == int(seeds) and snapshots >= trips * 2, (trips, snapshots)
             exporter = Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_export.sh"
             assert len(list(samples.glob("*.arm"))) == trips
@@ -259,6 +305,6 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             """, "export-check", str(exporter), str(samples), str(root / "wide.arm")], check=True)
             print(f"Exporter accepted checkpoint and request for {trips} sampled saves")
             print(f"Exact verdict and input totals checked for {trips} next-boot and {snapshots} provisional receipts")
-        ok = model.returncode == 0 and "MODEL PASS" in model.stdout
+        ok = ok and model.returncode == 0 and "MODEL PASS" in model.stdout
     print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + "; every field as documented, none private")
 sys.exit(0 if ok else 1)

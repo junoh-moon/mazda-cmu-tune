@@ -6,9 +6,9 @@
  * OLD (today's start: channel 6, stock firmware, no U-APSD line):
  *   N1 firmware psi, channel 1      N2 firmware psi, channel 6
  *   N3 firmware tim + U-APSD line   N4 U-APSD line only (also where the list lands without a loadable image)
- * The challenger boots first, then OLD, alternating until both sides have 10 playing minutes; OLD's minutes stay
- * pooled for good. Then the challenger stays for good if it is not worse (arm_decide_one), else it is dropped and
- * the next one comes; an exhausted list is OLD for good.
+ * The challenger boots first. Ten playing minutes per side may still leave the trial inconclusive.
+ * arm_plan keeps a winner or advances after a loss or eight inconclusive ready ignitions.
+ * OLD's minutes carry over to the next challenger. An exhausted list stays on OLD.
  *
  * The firmware is chosen by the stock Wi-Fi start, which can follow daemon startup: want (CMU TUNE's radio directory) always says
  * what the next eligible boot needs, and the selector's result line (fw=) says what was really loaded; a boot
@@ -920,7 +920,7 @@ static void retired_parse(char *text, int n)
 {
     int bad = n <= 0;
     for (char *save = NULL, *l = n > 0 ? strtok_r(text, "\n", &save) : NULL; l && !bad; l = strtok_r(NULL, "\n", &save)) {
-        unsigned gen, k = 0;
+        unsigned gen;
         char a[8], why[24];
         if (sscanf(l, "gen=%u arm=%7s why=%23s", &gen, a, why) != 3) {
             bad = 1;
@@ -931,9 +931,8 @@ static void retired_parse(char *text, int n)
         int f = arm_find(a);
         if (f < 0)
             continue; /* a challenger the list no longer has */
-        k = (unsigned)f;
-        g_dropped |= 1u << k;
-        snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
+        g_dropped |= 1u << f;
+        snprintf(g_why[f], sizeof g_why[f], "%s", reason_word(why));
     }
     if (bad)
         for (unsigned k = 0; k < ARM_LIST; k++)
@@ -1017,11 +1016,9 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
         if (mask & (1u << k))
             snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
     if (g.dec >= 0 && (unsigned)g.dec < ARM_LIST && (mask & (1u << g.dec)))
-        g.dec = -1, g_dirty = 1;
-    if (was) {
+        g.dec = -1;
+    if (was)
         g.side = g_fw ? SIDE_NONE : SIDE_OLD;
-        g_dirty = 1;
-    }
 
     int deferred = defer_checkpoint();
     int failed = 0;

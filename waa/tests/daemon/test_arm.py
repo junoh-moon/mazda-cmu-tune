@@ -18,7 +18,7 @@ ROWS = {
                             r"want=(stock|psi|tim|n/a) ident=(claim|chip|pending|refuted)( decided=n[1-4] score=closed)?$"),
     "radio_arm_retired": re.compile(r"radio_arm_retired arm=n[1-4] why=(limit|lost|unavailable|unfinished|start-[a-z-]+|"
                                     r"ap-lost|no-media|no-play|end|stall|gaps) pos=[1-4]( end=[a-z-]+| ms=\d+| rate=\d+ "
-                                    r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=failed)? "
+                                    r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=(failed|pending))? "
                                     r"ident=(claim|chip|pending|refuted)$"),
     "radio_arm_invalid": re.compile(r"radio_arm_invalid saved=fresh$"),
     "radio_trial": re.compile(rf"radio_trial (pos=[0-4] chal=(n[1-4]|-) side=(old|chal|none) fw=(stock|psi|tim|unknown) "

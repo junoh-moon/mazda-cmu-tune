@@ -659,11 +659,17 @@ static int arm_memory_ok(void)
     return 1;
 }
 
+/* A minute write owns only the radio files. Dials can still use the AP. */
+static int recovery_blocks_dial(void)
+{
+    return d.recovery && !arm_sample_writing();
+}
+
 static void arm(void)
 {
     struct receiver s;
-    if (d.recovery || d.retiring) {
-        d.blocked = d.recovery ? "startup-recovery" : "previous-arm-pending";
+    if (recovery_blocks_dial() || d.retiring) {
+        d.blocked = recovery_blocks_dial() ? "startup-recovery" : "previous-arm-pending";
         return;
     }
     int available = !shim_state(&s);
@@ -1063,7 +1069,7 @@ static void write_hold(void)
             note("hold_write_ms=%lld since_seen_ms=%lld source=%s reason=%s",
                  (long long)d.held, (long long)(d.held - d.seen),
                  d.from_signal ? "signal" : "query",
-                 d.record.stopped ? "offers-stopped" : d.recovery ? "startup-recovery" :
+                 d.record.stopped ? "offers-stopped" : recovery_blocks_dial() ? "startup-recovery" :
                  d.blocked ? d.blocked :
                  access(d.ready, F_OK) ? "ap-starting" : "admission-pending");
         }
@@ -1160,7 +1166,7 @@ static void session_tick(int revents, int check_shim)
         d.connected_status = 1; /* Ignore repeats until BCA reports a disconnect. */
     }
     if (hold_open() &&
-        (d.writing_hold || d.record.stopped || d.recovery || d.phase == IDLE || d.blocked ||
+        (d.writing_hold || d.record.stopped || recovery_blocks_dial() || d.phase == IDLE || d.blocked ||
          access(d.ready, F_OK) || now - d.seen >= HOLD_AFTER_MS)) {
         write_hold();
         if (d.writing_hold && d.phase >= WAIT_ARM && d.phase != OFFERED && check_shim)
@@ -1332,7 +1338,7 @@ static void observe_idle_shim(int worker)
         return;
     if (d.phase != WAIT_AP || s.wired)
         listen_dial(0);
-    listen_observe(&s, !d.recovery && !d.record.stopped && !stopping &&
+    listen_observe(&s, !recovery_blocks_dial() && !d.record.stopped && !stopping &&
                    !d.retiring && !d.owned && !d.fatal);
     if (s.overflow && !overflow_seen)
         snapshot("hold-overflow");
@@ -1622,6 +1628,15 @@ static int run(void)
                 if (worker_started)
                     observe_idle_shim(worker_started);
             }
+        }
+        if (!d.recovery && arm_sample_due()) {
+            d.recovery = trial_work(&trial, ARM_SAMPLE);
+            if (d.recovery < 0) {
+                d.recovery = 0;
+                d.fatal = 1;
+                break;
+            }
+            arm_sample_started();
         }
         if (cleaning_worker && !d.recovery) {
             if (!ap_worker_alive())
@@ -1925,7 +1940,7 @@ static int run(void)
         int wait = QUERY_MS;
         /* Log EOF can precede waitpid readiness and removes the worker's poll fd. */
         if ((worker_started && ap_log_fd() < 0) ||
-            (!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released && !arm_boot_pending()))) ||
+            (!cleaning_worker && (recovery_blocks_dial() || (d.phase == WAIT_AP && !d.ap_released && !arm_boot_pending()))) ||
             (shim_watch < 0 && (d.phase != IDLE || d.retiring)))
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
@@ -1946,7 +1961,7 @@ static int run(void)
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active) {
-            if (link_second && arm_comparing() && stream_radio_published()) arm_checkpoint();
+            if (link_second) arm_poll_sample(stream_radio_published);
             minute_sample("wireless", &d.next_wireless, &until);
         }
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
@@ -2051,7 +2066,7 @@ static int run(void)
                              {ap_log_fd(), POLLIN, 0},
                              {watch, POLLIN, 0}, {address_watch_fd(), POLLIN, 0},
                              {address_sync_fd(), POLLIN, 0}};
-        int rc = poll(f, sizeof f / sizeof f[0], backlog ? 0 : wait);
+        int rc = poll(f, sizeof f / sizeof f[0], backlog || (!d.recovery && arm_sample_due()) ? 0 : wait);
         if (rc < 0 && errno != EINTR) {
             note("poll_failed errno=%d", errno);
             break;

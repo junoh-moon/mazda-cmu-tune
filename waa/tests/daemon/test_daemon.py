@@ -3427,6 +3427,65 @@ class Trial(unittest.TestCase):
                                            f"1 {end - 30000} {end} 30000 1 1 0 100 0 1 0 -\n")
         wait_for(lambda: ",1/30000/" in (self.state / "radio-arm").read_text(), 3)
 
+    def check_slow_radio_sample(self, guard):
+        self.challenger("n4")
+        self.use_clock()  # The fixture records the coordinator PID when it installs the clock.
+        _, state = self.aac_state()
+        syncs = self.root / "sample-syncs"
+        self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        gaps = state.parent / "gaps"
+        end = int(time.monotonic() // 60) * 60000
+        first = f"1 {end-30000} {end} 30000 1 1 0 100 0 1 0 -\n"
+        gaps.write_text("gaps=1 pid=4242 rseq=1\n" + first)
+        wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
+        self.assertTrue(syncs.read_text().startswith("worker begin "), "radio fsync ran on the coordinator")
+        gaps.write_text("gaps=1 pid=4242 rseq=2\n" + first +
+                        f"2 {end} {end+18000} 18000 2 2 0 100 0 1 0 -\n")
+        reason = "disconnected" if guard else "session-stopped"
+        self.shim.save("idle", reason)
+        self.logged("finish reason=" + reason)
+        self.assertNotIn("worker end", syncs.read_text(), "session teardown waited for the radio disk")
+        self.stop_daemon()
+        record = (self.state / "radio-arm").read_text()
+        self.assertIn(" gr=2 ", record)
+        self.assertIn(",1/48000/3/0/0", record)
+        if guard:
+            self.assertIn("n4 why=end", (self.state / "radio-arm-retired").read_text())
+            self.assertIn("n4", record.split(" dropped=")[1].split()[0])
+        print("slow radio sample preserved the later guard" if guard else
+              "slow radio sample preserved the later partial minute", flush=True)
+
+    def test_slow_radio_sample_keeps_the_session_responsive(self):
+        self.check_slow_radio_sample(False)
+
+    def test_guard_survives_an_inflight_radio_sample(self):
+        self.check_slow_radio_sample(True)
+
+    def test_failed_minute_write_releases_the_challenger_ap(self):
+        self.challenger("n4")
+        _, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        (self.state / ".radio-arm.new").mkdir()
+        end = int(time.monotonic() // 60) * 60000
+        (state.parent / "gaps").write_text(f"gaps=1 pid=4242 rseq=1\n"
+                                           f"1 {end-30000} {end} 30000 1 1 0 100 0 1 0 -\n")
+        self.logged("radio_arm_save_failed")
+        wait_for(lambda: self.arms()[-1:] == ["a"], 8)
+        self.assertIn("fw=stock ", (self.root / "radio/want").read_text())
+        self.stop_daemon()
+        self.assertIn("radio_checkpoint=stale", (self.state / "volatile.snap").read_text())
+
     def check_final_bucket(self, closed):
         self.challenger("n4")
         _, state = self.aac_state()

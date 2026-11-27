@@ -86,7 +86,7 @@ void arm_boot(const char *boot);
 void arm_boot_timeout(const char *boot);
 int arm_boot_available(const char *boot);
 int arm_boot_pending(void);
-enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY };
+enum arm_action { ARM_BOOT, ARM_BOOT_READY, ARM_BOOT_TIMEOUT, ARM_START, ARM_CANCEL, ARM_READY, ARM_SAMPLE };
 int arm_work_send(const char *boot, int fd, enum arm_action action);
 int arm_start_needs_save(void);
 int arm_cancel_start(void);
@@ -102,6 +102,10 @@ void arm_ap_stock(void);
 void arm_firmware_mismatch(void);
 void arm_checkpoint(void);
 void arm_quiet_checkpoint(void);
+void arm_poll_sample(int (*published)(void));
+int arm_sample_due(void);
+int arm_sample_writing(void);
+void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
@@ -109,6 +113,5 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
 void arm_transport(int wireless);
 int arm_restart_due(void);
 void arm_finish_sample(void);
-int arm_comparing(void);
 void arm_exit(int flushed);
 #endif

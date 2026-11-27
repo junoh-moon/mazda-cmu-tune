@@ -652,6 +652,8 @@ int arm_orderly(const char *reason)
 }
 
 static struct arm_trial g;
+/* A minute worker owns the staging names until its result is collected. */
+static int g_polling, g_sample_queued, g_sample_writing, g_retire_queued;
 static int g_stale;           /* the last radio checkpoint did not reach durable storage */
 static int g_ok;              /* the boot's record is on flash: a challenger may run */
 static unsigned g_dropped, g_blocked;    /* dropped challengers (mask) */
@@ -880,6 +882,30 @@ static void retired_read(void)
    selector refuses a multi-line request and loads stock. */
 static const char *boot_identity(void);
 
+static int persist_retirement(void)
+{
+    char text[512];
+    retired_format(text, sizeof text);
+    int staged = !g_no_radio_dir && !want_write(text);
+    int failed = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
+    g_retire_pending = failed;
+    if (failed && !staged && !g_no_radio_dir)
+        want_write(text); /* make a second attempt at the stock transaction */
+    if (!g_booting) {
+        if (save())
+            g_ok = 0;
+        else if (!staged)
+            g_retire_pending = 0; /* the trial record is the durable copy */
+        want_write(NULL);
+    }
+    return failed;
+}
+
+static int defer_checkpoint(void)
+{
+    return g_polling || g_sample_queued || g_sample_writing;
+}
+
 static void drop(unsigned mask, const char *why, const char *detail, int restart)
 {
     mask &= ~g_dropped & ((1u << ARM_LIST) - 1);
@@ -899,27 +925,19 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
         g_dirty = 1;
     }
 
-    char text[512];
-    retired_format(text, sizeof text);
-    int staged = !g_no_radio_dir && !want_write(text);
-    int failed = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
-    g_retire_pending = failed;
-    if (failed && !staged && !g_no_radio_dir)
-        want_write(text); /* make a second attempt at the stock transaction */
-    if (!g_booting) {
-        if (save())
-            g_ok = 0;
-        else if (!staged)
-            g_retire_pending = 0; /* the trial record is the durable copy */
-        want_write(NULL);
-    }
+    int deferred = defer_checkpoint();
+    int failed = 0;
+    if (deferred)
+        g_retire_queued = g_sample_queued = 1;
+    else
+        failed = persist_retirement();
     int ap = restart && was && g_force;
     if (ap)
         g_restart = 1;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
             note("radio_arm_retired arm=%s why=%s pos=%u%s restart=%s want=%s%s ident=%s", arm_nm(k), why, k + 1, detail,
-                 ap && k == cur ? "yes" : "no", g_want, failed ? " write=failed" : "", boot_identity());
+                 ap && k == cur ? "yes" : "no", g_want, failed ? " write=failed" : deferred ? " write=pending" : "", boot_identity());
     running();
 }
 
@@ -1239,6 +1257,11 @@ int arm_work_send(const char *boot, int fd, enum arm_action action)
     else if (action == ARM_CANCEL) {
         if (arm_cancel_start())
             return -1;
+    } else if (action == ARM_SAMPLE) {
+        if (g_retire_queued)
+            persist_retirement();
+        else
+            publish_checkpoint();
     } else {
         identify_ap();
         arm_ready();
@@ -1262,6 +1285,23 @@ int arm_work_take(int *fd)
     *fd = -1;
     if (n != sizeof result)
         return -1;
+    g_ok = result.ok;
+    g_stale = result.stale;
+    g_retire_pending = result.retire_pending;
+    memcpy(g_want, result.want, sizeof g_want);
+    if (g_sample_writing) {
+        /* The child owned the disk, while the parent kept scoring. */
+        g_sample_writing = 0;
+        if (!g_ok) {
+            g_restart |= g_force != 0; /* A failed sample already requested stock firmware. */
+            running();
+        }
+        if (!g_dirty) {
+            g.verdict = result.trial.verdict;
+            g.next = result.trial.next;
+        }
+        return 0;
+    }
     g = result.trial;
     if (g.fw_bad)
         fwr_reject_firmware();
@@ -1269,14 +1309,10 @@ int arm_work_take(int *fd)
     g_blocked = result.blocked;
     g_fw = result.fw;
     g_force = result.force;
-    g_ok = result.ok;
-    g_stale = result.stale;
     g_wait = result.wait;
     g_dirty = result.dirty;
-    g_retire_pending = result.retire_pending;
     g_no_radio_dir = result.no_radio_dir;
     memcpy(g_why, result.why, sizeof g_why);
-    memcpy(g_want, result.want, sizeof g_want);
     running();
     return 0;
 }
@@ -1478,8 +1514,43 @@ void arm_checkpoint(void)
 {
     score_ready_boot();
     observe_playback();
-    if (g_ok && g_dirty)
-        publish_checkpoint();
+    if (g_ok && g_dirty) {
+        if (defer_checkpoint())
+            g_sample_queued = 1;
+        else
+            publish_checkpoint();
+    }
+}
+
+static int arm_comparing(void)
+{
+    return g_ok && g.dec < 0;
+}
+
+/* Observe new tmpfs records on the link tick. Its gap callback can retire
+ * the radio, so defer that transaction as well as the ordinary sample. */
+void arm_poll_sample(int (*published)(void))
+{
+    if (!arm_comparing()) return;
+    g_polling = 1;
+    if (published()) arm_checkpoint();
+    g_polling = 0;
+}
+
+int arm_sample_due(void)
+{
+    return g_sample_queued;
+}
+
+int arm_sample_writing(void)
+{
+    return g_sample_writing;
+}
+
+void arm_sample_started(void)
+{
+    g_sample_writing = 1;
+    g_dirty = g_sample_queued = g_retire_queued = 0;
 }
 
 /* During playback the producer's completed minute owns the checkpoint.
@@ -1603,13 +1674,19 @@ void arm_finish_sample(void)
     arm_checkpoint();
 }
 
-int arm_comparing(void)
-{
-    return g_ok && g.dec < 0;
-}
-
 void arm_exit(int flushed)
 {
+    if (g_sample_writing) { /* The worker died before returning its write status. */
+        g_sample_writing = 0;
+        g_stale = 1;
+        g_ok = 0;
+        want_write(NULL);
+    }
+    g_sample_queued = 0; /* run() has joined the worker. Flush the latest live state. */
+    if (g_retire_queued) {
+        persist_retirement();
+        g_retire_queued = 0;
+    }
     if (*g.boot) {
         if (flushed && g.rd && g.dec < 0 && !g.flushed) g.flushed = g_dirty = 1;
         arm_finish_sample();

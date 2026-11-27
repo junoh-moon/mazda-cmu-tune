@@ -1010,11 +1010,9 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
         if (mask & (1u << k))
             snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
     if (g.dec >= 0 && (unsigned)g.dec < ARM_LIST && (mask & (1u << g.dec)))
-        g.dec = -1, g_dirty = 1;
-    if (was) {
+        g.dec = -1;
+    if (was)
         g.side = g_fw ? SIDE_NONE : SIDE_OLD;
-        g_dirty = 1;
-    }
 
     int deferred = defer_checkpoint();
     int failed = 0;

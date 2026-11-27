@@ -50,6 +50,8 @@ static struct {
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
+    long long lat_pid, lat_sid;
+    char lat_seen[3][96]; /* clock minutes accepted by the writer, including provisional snapshots */
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
     long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
     int end_read; /* the end sample's read is in text, for video_session_count */
@@ -175,7 +177,61 @@ static int own_record(void)
 {
     return num("pid", -1) != vd.before[0] || num("sid", -1) != vd.before[1];
 }
-static void gap_rows(int end);
+static void gap_rows(int end, int latency);
+
+static size_t lag_word(const char *v, long long *minute)
+{
+    const char *p = v;
+    for (unsigned j = 0; j < 7; j++) {
+        char *e;
+        if (*p != '-' && (*p < '0' || *p > '9')) return 0;
+        errno = 0;
+        long long x = strtoll(p, &e, 10);
+        if (errno || e == p || x < (j >= 1 && j <= 3 ? -1 : 0) ||
+            (j && x > UINT_MAX) || (j < 6 ? *e != '/' : *e && !strchr(", \n", *e)))
+            return 0;
+        if (!j) *minute = x;
+        if (j == 6) return (size_t)(e - v);
+        p = e + 1;
+    }
+    return 0;
+}
+/* The frame probe and daemon minutes have different origins. Write each completed
+ * monotonic minute once (and the final partial one at SAVE). A silent stream's last
+ * publication can be corrected when the next frame arrives. Old preloads lack lat. */
+static int write_minute(const char *row, int end, long long now_s, const char *v)
+{
+    int posted = 0;
+    if (v) {
+        long long pid = num("pid", -1), sid = num("sid", -1);
+        if (pid != vd.lat_pid || sid != vd.lat_sid) {
+            memset(vd.lat_seen, 0, sizeof vd.lat_seen);
+            vd.lat_pid = pid, vd.lat_sid = sid;
+        }
+        for (unsigned i = 0; i < 3 && *v != '-'; i++) {
+            long long minute = -1;
+            size_t n = lag_word(v, &minute);
+            if (!n || n >= sizeof vd.lat_seen[0]) break;
+            char lag[sizeof vd.lat_seen[0]];
+            memcpy(lag, v, n);
+            lag[n] = 0;
+            char *seen = vd.lat_seen[minute % 3];
+            if ((end || minute < now_s / 60 || num("ended", 0)) && strcmp(lag, seen)) {
+                /* Reserve a signed 64-bit timestamp, its space and the newline.
+                 * An unusually wide row or a second due minute keeps its own whole field. */
+                int wrote;
+                if (!posted && strlen(row) + 5 + n + 22 <= 383)
+                    wrote = posted = note("%s lag=%s", row, lag);
+                else
+                    wrote = note("video lag=%s", lag);
+                if (wrote) memcpy(seen, lag, n + 1);
+            }
+            if (v[n] != ',') break;
+            v += n + 1;
+        }
+    }
+    return posted || note("%s", row);
+}
 static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
@@ -276,7 +332,9 @@ static void minute_row(int end)
             at += snprintf(row + at, sizeof row - at, " out=n/a");
         at += snprintf(row + at, sizeof row - at, "%s%s", lt_in, lt_out);
     }
-    if (na)
+    const char *latency = own_record() && num("probe", 0) == 1 && !strcmp(vdrop(), "off") ? value("lat") : NULL;
+    /* When no seconds were idle, all and in have exactly the same floor. */
+    if (na && (!latency || idles || !used))
         at += snprintf(row + at, sizeof row - at, " all=%u/%u/%u/%u", all[0], all[(na - 1) * 10 / 100],
                        all[(na - 1) * 50 / 100], all[na - 1]);
     if (runs)
@@ -284,7 +342,8 @@ static void minute_row(int end)
     else if (na)
         at += snprintf(row + at, sizeof row - at, " zero=0");
     if (used || frames)
-        at += snprintf(row + at, sizeof row - at, " frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", frames, shown, burst,
+        at += snprintf(row + at, sizeof row - at, latency ? " frames=%u/%u kib=%u@%lld/%u" :
+                       " frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", frames, shown, burst,
                        burst_at * 1000, big);
     /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms[/receiver dequeue ms]: the last is
        being removed from the preload, so both 5 and 6 fields are read), in this row's seconds */
@@ -381,14 +440,20 @@ static void minute_row(int end)
             }
             size_t len = strlen(ctx);
             snprintf(ctx + len, sizeof ctx - len, "%s", len ? idle : idle + (*idle == ' '));
-            note("video_worst sid=%lld at=%lld in=%u out=%u kib=%u%s%s",
-                 num("sid", -1), at, in[wi], out[wi], k[wi], *ctx ? " " : "", ctx);
+            char lag[24] = "";
+            unsigned near[SECS];
+            if (latency && sec[wi] <= newest && !list("lnear", near)) {
+                unsigned x = near[sec[wi] - (newest - SECS + 1)];
+                if (x) snprintf(lag, sizeof lag, " lag=%u", x - 1);
+            }
+            note("video_worst sid=%lld at=%lld in=%u out=%u kib=%u%s%s%s",
+                 num("sid", -1), at, in[wi], out[wi], k[wi], lag, *ctx ? " " : "", ctx);
             vd.worst_at = at;
         }
     }
-    if (note("%s", row) && first_new)
+    if (write_minute(row, end, now_s, latency) && first_new)
         vd.first_shown = first_new;
-    gap_rows(end);
+    gap_rows(end, latency != NULL);
 }
 
 /* The preload's ten longest gaps of its record, each written once: at a minute those that ended more
@@ -402,7 +467,7 @@ static void minute_row(int end)
 enum { CAPS = 2 * WORST };
 static struct { long long at; char ctx[181]; } cap[CAPS]; /* C6: the whole 180-byte context */
 static unsigned ncap;
-static void gap_rows(int end)
+static void gap_rows(int end, int latency)
 {
     long long pid = num("pid", -1), sid = num("sid", -1), limit = end ? LLONG_MAX : wpp_now_ms() - 3000;
     if (pid != vd.gap_pid || sid != vd.gap_sid) {
@@ -412,12 +477,13 @@ static void gap_rows(int end)
     }
     long long out_max = vd.out_done;
     /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet[/step], longest first: the
-       preload's step (the receiver's clock) is being removed, so both 9 and 10 fields are read */
+       optional tenth field is lag when lat is present; older records used it for receiver-clock step */
     long long g[WORST][10];
     unsigned ng = 0;
     const char *v = value("worst");
     while (v && *v != '-' && ng < WORST) {
         char *e = (char *)v;
+        g[ng][9] = -1;
         for (unsigned j = 0; j < 10; j++) {
             errno = 0;
             g[ng][j] = strtoll(v, &e, 10);
@@ -466,12 +532,14 @@ static void gap_rows(int end)
         while (c < ncap && cap[c].at != f[0])
             c++;
         const char *more = c < ncap ? cap[c].ctx : "";
-        /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
-           not written. Whether the phone sent nothing or the frames came late is read from the
-           context's per-second kbit/s and TCP fields instead. */
+        /* With lat this is the delay of the actual gap-ending frame. Older
+         * ten-field tuples carry receiver-clock step here, which is ignored. */
+        char lag[24] = "";
+        if (latency && f[9] >= 0 && f[9] <= UINT_MAX)
+            snprintf(lag, sizeof lag, " lag=%u", (unsigned)f[9]);
         if (!note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
-                  "quiet=%lld%s%s",
-                  sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more))
+                  "quiet=%lld%s%s%s",
+                  sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], lag, *more ? " " : "", more))
             continue; /* refused: tried again with the same context */
         vd.written[vd.nwritten++ % 32] = f[0];
         if (c < ncap)

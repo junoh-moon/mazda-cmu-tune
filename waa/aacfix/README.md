@@ -412,7 +412,7 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
-mutex both video hooks share, a publication only copies the published counts (about 2.4 KB); the line is formatted
+mutex both video hooks share, a publication copies the counters and the newly matched delay samples (four bytes per sample); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
 (started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
 idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
@@ -452,10 +452,36 @@ ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest mess
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
 a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
 CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
-per-second counts) reach 4509 bytes, over the daemon's 4095, so a line that does not fit the 4096-byte buffer is
+per-second counts) can exceed the daemon's 4095 bytes, so a line that does not fit the 4096-byte buffer is
 not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
+
+### Input-to-sink delay
+
+With a confirmed `vdrop=off` and one sink probe, an input timestamp enters a 128-frame FIFO before the stock
+appsrc push. Each sink hand-off consumes the oldest timestamp. Both probes reuse their monotonic clocks and
+mutex. The publisher copies new delay samples and sorts its copy outside that mutex. Three clock minutes
+are retained. Each holds up to 4,096 samples (3,600 at 60 Hz). Beyond that count both percentiles read −1,
+and the maximum, stretch and queue peak continue. With no matches the maximum also reads −1.
+
+`lat=minute/p50/p95/max/stretch/peak/unmatched,...` uses the sink hand-off's clock minute and nearest-rank
+percentiles in whole milliseconds. The stretch runs from the first to the last consecutive hand-off over
+100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
+alignment. A stretch crossing a minute boundary contributes its overlap to each observed minute. The peak
+counts outstanding inputs, including the frame in the stock push. The gap tuple gains the matched delay
+of its ending input (−1 while unknown). `lnear` holds delay + 1 of the sink frame nearest each second
+boundary, or zero when unavailable.
+
+Inputs still in flight carry over minute boundaries. A failed push removes its input. Excess sink outputs,
+overwritten input stamps and inputs abandoned at play or deinit count as unmatched. When the FIFO
+overflows, the corresponding oldest outputs are skipped before pairing resumes. If both probes have been
+quiet for at least 500 ms and a new input arrives first, residual inputs are counted as unmatched and
+matching starts again at that input. A sink hand-off arriving first can still measure a genuine long wait.
+A silent decoder loss can bias the ordinal pairs until that boundary. Treat the affected stretch as
+uncertain. With display drop on, intentional omissions have no frame IDs at the sink, so ordinal delays
+would accumulate a fictitious backlog. The preload omits them. The synthetic vidmon test times both probes together with a simulated clock.
+A native arm64 MacBook pod measured 18 ns per input/sink pair with matching disabled and 24 ns with it enabled.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs

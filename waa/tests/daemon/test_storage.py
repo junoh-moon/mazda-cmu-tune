@@ -1457,7 +1457,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_gap": [" ", "x" * 180], "video_worst": [" ", "x" * 80],
+        "video_gap": [" lag=4294967295", " ", "x" * 180], "video_worst": [" lag=4294967295", " ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -1945,6 +1945,11 @@ class Storage(unittest.TestCase):
             kind = row.split()[1].decode()
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
+        self.assertGreaterEqual(sum(b" lag=" in r and b"/4/127/204/1233/13/0" in r for r in rows), 29,
+                                "budget must include the measured video delay")
+        self.assertEqual(sum(b" video_gap " in r and b" lag=4" in r for r in rows), 90)
+        self.assertTrue(any(b" video_worst " in r and b" lag=4" in r for r in rows))
+        self.assertLessEqual(max(map(len, rows)), 383)
         ordinary = collections.Counter()
         events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall")
         for minute in range(3, 30):

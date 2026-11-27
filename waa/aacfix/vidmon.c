@@ -78,10 +78,18 @@ enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
 static const char *const vdrop_word[] = {"-", "off", "miss", "error"};
 static unsigned g_vdrop;
 
-struct gap { long long at, quiet; unsigned gap, size, bf, bb, af, ab, key; };
+struct gap { long long at, quiet, lag; unsigned gap, size, bf, bb, af, ab, key; };
 struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev; struct gap w[WORST]; };
 /* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span */
 struct burst { long long minute, at; unsigned frames, bytes, arrive; };
+/* Three clock minutes cover a minute reader crossing a boundary in either direction.
+ * A 60 Hz sink hands off at most 3600 frames/min. Never publish a percentile of a prefix. */
+enum { LAT_MINUTES = 3, LAT_FRAMES = 4096 };
+struct lag_minute {
+    long long start;
+    unsigned n, max, stretch, peak, unmatched;
+    unsigned ms[LAT_FRAMES], sorted;
+};
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
 struct vstate {
     unsigned sid, ended, starts, keys, fails, frame_max;
@@ -89,13 +97,19 @@ struct vstate {
     long long first_ms, last_ms, big_ms, sec, pub_sec, asked; /* asked: the second the publisher was asked for */
     struct side in, out;
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
+    unsigned near[SECS];             /* nearest sink hand-off to the second boundary, delay + 1 */
     struct burst b[2];               /* by clock minute parity */
-    /* not published (a publication copies the fields above only) */
+    /* The lag samples below are copied incrementally. The input rings stay private. */
     struct { long long t; unsigned size; } recent[RECENT]; /* the latest arrivals */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
+    struct { long long at; unsigned gap; } queue[RECENT];
+    unsigned queue_head, queue_count, skipped_outputs, lag_slot;
+    long long high_since, matched_at, matched_sec;
+    unsigned matched_ms;
+    struct lag_minute lat[LAT_MINUTES];
 };
 static struct vstate V;
-/* The publication (hy4 R1, Codex A03, hy4 F4): under v_mx only a copy of the published fields (about 2.4 KB) into S;
+/* The publication (hy4 R1, Codex A03, hy4 F4): under v_mx copy the published counters and newly appended frame delays into S;
  * the line is formatted and written after v_mx is released. Every publication runs in a publisher thread of this
  * library (publisher), which the hooks only wake: the arrival hook at the first frame of a second, play (v_force) and
  * deinit (E, the ended record, copied under v_mx before a next frame can start the next record). No stock thread
@@ -165,7 +179,9 @@ static int key_frame(const uint8_t *d, size_t n)
 static void begin_locked(void)
 {
     unsigned sid = V.sid + 1;
-    memset(&V, 0, sizeof V);
+    memset(&V, 0, offsetof(struct vstate, lat));
+    for (unsigned i = 0; i < LAT_MINUTES; i++)
+        memset(&V.lat[i], 0, offsetof(struct lag_minute, ms));
     V.sid = sid;
     V.sec = V.pub_sec = -1;
 }
@@ -175,10 +191,11 @@ static unsigned slot_locked(long long s)
     if (V.sec < 0 || s - V.sec >= SECS) {
         memset(V.fin, 0, sizeof V.fin), memset(V.fout, 0, sizeof V.fout);
         memset(V.bsec, 0, sizeof V.bsec), memset(V.msec, 0, sizeof V.msec);
+        memset(V.near, 0, sizeof V.near);
     } else
         for (long long k = V.sec + 1; k <= s; k++) {
             unsigned i = (unsigned)(k % SECS);
-            V.fin[i] = V.fout[i] = V.bsec[i] = V.msec[i] = 0;
+            V.fin[i] = V.fout[i] = V.bsec[i] = V.msec[i] = V.near[i] = 0;
         }
     if (s > V.sec) V.sec = s;
     return (unsigned)(V.sec % SECS);
@@ -199,7 +216,7 @@ static struct gap *gap_locked(struct side *x, long long now)
         if (g <= x->w[k].gap) return 0;
     }
     memset(&x->w[k], 0, sizeof x->w[k]);
-    x->w[k].at = now, x->w[k].gap = g;
+    x->w[k].at = now, x->w[k].gap = g, x->w[k].lag = -1;
     return &x->w[k];
 }
 static int by_gap(const void *a, const void *b)
@@ -216,10 +233,31 @@ static int list(char *b, size_t cap, const unsigned *v, unsigned div)
     }
     return at;
 }
+/* v_mx held. Normally copy just the samples appended in the last second.
+ * A sorted prefix in S still contains exactly the same observations. */
+static void copy_record(struct vstate *dst, const struct vstate *src)
+{
+    for (unsigned i = 0; i < LAT_MINUTES; i++) {
+        struct lag_minute *d = &dst->lat[i];
+        const struct lag_minute *m = &src->lat[i];
+        unsigned have = dst->sid == src->sid && d->start == m->start ? d->n : 0;
+        if (m->n <= LAT_FRAMES && have < m->n) {
+            memcpy(d->ms + have, m->ms + have, (m->n - have) * sizeof *m->ms);
+            d->sorted = 0;
+        }
+        memcpy(d, m, offsetof(struct lag_minute, ms));
+    }
+    memcpy(dst, src, offsetof(struct vstate, recent));
+}
+static int by_delay(const void *a, const void *b)
+{
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return (x > y) - (x < y);
+}
 /* p_mx and v_mx held: the record to publish, one attempt per second also when the write fails */
 static void snap_locked(void)
 {
-    memcpy(&S, &V, offsetof(struct vstate, recent));
+    copy_record(&S, &V);
     s_probes = g_probes, s_vdrop = g_vdrop;
     V.pub_sec = V.sec;
 }
@@ -230,7 +268,7 @@ static void write_snap(void)
     struct gap w[WORST];
     /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
      * daemon, which reads up to 4095 bytes). Every field is a count or a CLOCK_MONOTONIC time: ten long gaps make
-     * about 1.2 KB (host_video.c); only the types' extremes (4509 bytes: 20-digit times, 10-digit per-second
+     * about 1.2 KB (host_video.c); only the types' extremes (20-digit times, 10-digit per-second
      * counts) would not fit. */
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
@@ -254,10 +292,13 @@ static void write_snap(void)
     memcpy(w, S.in.w, sizeof w);
     qsort(w, S.in.n, sizeof *w, by_gap);
     ADD(snprintf(b + at, sizeof b - at, " worst=%s", S.in.n ? "" : "-"));
-    for (unsigned i = 0; i < S.in.n; i++)
+    int latency = s_probes == 1 && s_vdrop == VD_OFF;
+    for (unsigned i = 0; i < S.in.n; i++) {
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld", i ? "," : "", w[i].at,
                        w[i].gap, w[i].size, w[i].bf, (w[i].bb + 1023) / 1024, w[i].af, (w[i].ab + 1023) / 1024,
                        w[i].key, w[i].quiet));
+        if (latency) ADD(snprintf(b + at, sizeof b - at, "/%lld", w[i].lag));
+    }
     memcpy(w, S.out.w, sizeof w);
     qsort(w, S.out.n, sizeof *w, by_gap);
     ADD(snprintf(b + at, sizeof b - at, " oworst=%s", S.out.n ? "" : "-"));
@@ -267,6 +308,27 @@ static void write_snap(void)
     for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms */
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
                        S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
+    if (latency) {
+        ADD(snprintf(b + at, sizeof b - at, " lnear="));
+        ADD(list(b + at, sizeof b - at, S.near, 0));
+        ADD(snprintf(b + at, sizeof b - at, " lat="));
+        unsigned printed = 0;
+        for (long long minute = S.sec / 60 - LAT_MINUTES + 1; minute <= S.sec / 60; minute++) {
+            if (minute < 0) continue;
+            struct lag_minute *m = &S.lat[minute % LAT_MINUTES];
+            if (m->start != minute * 60000 || !(m->n || m->peak || m->unmatched)) continue;
+            long long p50 = -1, p95 = -1;
+            if (m->n && m->n <= LAT_FRAMES) {
+                if (!m->sorted) qsort(m->ms, m->n, sizeof *m->ms, by_delay);
+                m->sorted = 1;
+                p50 = m->ms[(m->n - 1) / 2];
+                p95 = m->ms[(95 * m->n - 1) / 100];
+            }
+            ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%lld/%lld/%u/%u/%u", printed++ ? "," : "",
+                         minute, p50, p95, m->n ? (long long)m->max : -1, m->stretch, m->peak, m->unmatched));
+        }
+        if (!printed) ADD(snprintf(b + at, sizeof b - at, "-"));
+    }
 #undef ADD
     b[at++] = '\n';
     waa_state_write("video", b, (size_t)at);
@@ -281,7 +343,7 @@ static void publish_due(void)
         pthread_mutex_lock(&v_mx);
         int due = 1;
         if (e_pending) {
-            memcpy(&S, &E, offsetof(struct vstate, recent));
+            copy_record(&S, &E);
             s_probes = e_probes, s_vdrop = e_vdrop;
             e_pending = 0;
         } else if (V.sid && (V.sec != V.pub_sec || v_force)) {
@@ -360,7 +422,92 @@ static void publish_ask(int edge)
     }
 }
 
-static void arrival(const uint8_t *d, size_t n)
+/* Both existing probes hold v_mx. One stock video worker pushes in order, one
+ * streaming thread hands frames to the sink. No other clock, lock, or I/O. */
+static struct lag_minute *lag_minute(long long now)
+{
+    struct lag_minute *m = &V.lat[V.lag_slot];
+    if (now < m->start || now >= m->start + 60000) {
+        long long minute = now / 60000;
+        V.lag_slot = (unsigned)(minute % LAT_MINUTES);
+        m = &V.lat[V.lag_slot];
+        if (m->start != minute * 60000) {
+            memset(m, 0, offsetof(struct lag_minute, ms));
+            m->start = minute * 60000;
+        }
+    }
+    return m;
+}
+static void forget_pending(void)
+{
+    V.lat[V.lag_slot].unmatched += V.queue_count; /* overwritten timestamps already counted */
+    V.queue_count = V.skipped_outputs = 0;
+    V.high_since = V.matched_at = 0;
+}
+static void queue_frame(long long now, struct gap *g)
+{
+    /* Both sides silent for half a second: pending pre-hole inputs have no
+     * identifiable output. A sink hand-off before the new input still matches. */
+    if ((V.queue_count || V.skipped_outputs) && now - V.in.prev >= 500 && now - V.out.prev >= 500)
+        forget_pending();
+    struct lag_minute *m = lag_minute(now);
+    if (V.queue_count == RECENT) {
+        V.queue_head = (V.queue_head + 1) % RECENT;
+        V.queue_count--, V.skipped_outputs++, m->unmatched++;
+    }
+    unsigned i = (V.queue_head + V.queue_count++) % RECENT;
+    V.queue[i].at = now;
+    V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
+    if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
+}
+static void hand_off(long long now, long long sec)
+{
+    struct lag_minute *m = lag_minute(now);
+    unsigned depth = V.queue_count + V.skipped_outputs;
+    if (depth > m->peak) m->peak = depth; /* includes frames carried over a minute boundary */
+    if (V.skipped_outputs || !V.queue_count || V.queue[V.queue_head].at > now) {
+        if (V.skipped_outputs) V.skipped_outputs--;
+        else m->unmatched++;
+        V.matched_at = V.high_since = 0;
+        return;
+    }
+    long long input = V.queue[V.queue_head].at;
+    unsigned gap = V.queue[V.queue_head].gap, delay = (unsigned)(now - input);
+    V.queue_head = (V.queue_head + 1) % RECENT;
+    V.queue_count--;
+    if (gap && V.in.w[gap - 1].at == input) V.in.w[gap - 1].lag = delay;
+    if (m->n < LAT_FRAMES) m->ms[m->n] = delay;
+    m->n++;
+    if (delay > m->max) m->max = delay;
+    if (delay > 100) {
+        if (!V.high_since) V.high_since = now;
+        if (V.high_since < m->start && V.matched_at < m->start) {
+            struct lag_minute *prev = &V.lat[(V.matched_sec / 60) % LAT_MINUTES];
+            if (prev->start <= V.matched_at && V.matched_at < prev->start + 60000) {
+                long long from = V.high_since > prev->start ? V.high_since : prev->start;
+                unsigned run = (unsigned)(prev->start + 60000 - from);
+                if (run > prev->stretch) prev->stretch = run;
+            }
+        }
+        long long from = V.high_since > m->start ? V.high_since : m->start;
+        if (now - from > m->stretch) m->stretch = (unsigned)(now - from);
+    } else V.high_since = 0;
+    if (!V.queue_count) V.high_since = 0;
+
+    /* For each second boundary between these hand-offs, the nearer of the
+     * two. Usually no boundary is crossed; a long gap visits at most SECS. */
+    if (!V.matched_at || V.matched_sec != sec) {
+        long long first = V.matched_at ? V.matched_sec + 1 : sec;
+        if (first < sec - SECS + 1) first = sec - SECS + 1;
+        for (; first <= sec; first++) {
+            long long edge = first * 1000;
+            V.near[first % SECS] = 1 + (V.matched_at && edge - V.matched_at < now - edge ? V.matched_ms : delay);
+        }
+    }
+    V.matched_at = now, V.matched_ms = delay, V.matched_sec = sec;
+}
+
+static uint64_t arrival(const uint8_t *d, size_t n)
 {
     int key = key_frame(d, n);
     long long now = mono_ms();
@@ -403,8 +550,11 @@ static void arrival(const uint8_t *d, size_t n)
         bu->arrive = (unsigned)(now - V.recent[V.wi].t);
     }
     if (n >= BIG) V.big_ms = now;
+    if (g_vdrop == VD_OFF && g_probes == 1) queue_frame(now, g);
+    uint64_t id = ((uint64_t)V.sid << 32) | V.in.frames;
     V.in.prev = now;
     pthread_mutex_unlock(&v_mx);
+    return id;
 }
 
 EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t ts_lo,
@@ -412,13 +562,20 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
 {
     if (!n_push) return 1; /* the stock push's failure */
     int e = errno;
-    if (d && n) arrival(d, n);
+    uint64_t id = d && n ? arrival(d, n) : 0;
     errno = e;
     int r = n_push(p, hi, d, n, ts_lo, ts_hi);
     if (d && n) { /* after the stock push: its failure; at the first frame of a second the publisher is woken */
         e = errno;
         pthread_mutex_lock(&v_mx);
         V.fails += r != 0;
+        /* This worker has not begun its next push. A deinit/play may
+         * already have retired the failed input while the stock push ran. */
+        if (r && V.queue_count && id == (((uint64_t)V.sid << 32) | V.in.frames)) {
+            V.queue_count--;
+            V.lat[V.lag_slot].unmatched++;
+            V.high_since = 0;
+        }
         int due = V.sec != V.pub_sec && V.sec != V.asked;
         if (due) V.asked = V.sec;
         pthread_mutex_unlock(&v_mx);
@@ -434,6 +591,7 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     int e = errno;
     pthread_mutex_lock(&v_mx);
     if (V.ended || !V.sid) begin_locked();
+    forget_pending();
     V.in.prev = V.out.prev = 0; /* a pause and resume is not a stall */
     pthread_mutex_unlock(&v_mx);
     errno = e;
@@ -455,8 +613,9 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     pthread_mutex_lock(&v_mx);
     int due = V.sid && !V.ended;
     if (due) { /* this record, before a next frame can start the next one; published by the publisher */
+        forget_pending();
         V.ended = 1;
-        memcpy(&E, &V, offsetof(struct vstate, recent));
+        copy_record(&E, &V);
         e_probes = g_probes, e_vdrop = g_vdrop;
         e_pending = 1;
         V.pub_sec = V.sec, v_force = 0; /* E is this record's last publication */
@@ -480,6 +639,7 @@ static int shown(void *pad, void *buf, void *user)
         unsigned s = slot_locked(now / 1000);
         V.fout[s]++;
         V.out.frames++;
+        if (g_vdrop == VD_OFF && g_probes == 1) hand_off(now, now / 1000);
         gap_locked(&V.out, now);
         V.out.prev = now;
     }

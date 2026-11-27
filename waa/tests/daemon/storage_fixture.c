@@ -361,7 +361,7 @@ static void car_video_state(int minute, int last)
         long long t = 1000000000LL + 60000LL * (minute - (int)i / 3) - 50000 + (i % 3) * 15000;
         at += snprintf(text + at, sizeof text - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%d/%u", i ? "," : "", t, 1734 - i * 97,
                        48213 + i * 1111, 27 - i, 1176 + i * 13, 25 + i, 1390 + i * 7, i == 0, i == 0 ? 15000 : -1,
-                       i == 0 ? 1700 : 33);
+                       4u);
     }
     at += snprintf(text + at, sizeof text - at, " oworst=");
     for (unsigned i = 0; i < 10; i++)
@@ -369,6 +369,10 @@ static void car_video_state(int minute, int last)
                        1802 - i * 60);
     at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
                    (long long)now - 30000);
+    /* Current vidmon layout. Include a post-hole backlog in the budget. */
+    at += snprintf(text + at, sizeof text - at, " lat=%lld/4/127/204/1233/13/0", sec / 60 - 1);
+    for (unsigned i = 0; i < 64; i++)
+        at += snprintf(text + at, sizeof text - at, "%s5", i ? "," : " lnear=");
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);

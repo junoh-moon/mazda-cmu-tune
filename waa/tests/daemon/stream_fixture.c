@@ -1340,13 +1340,13 @@ static void minute_rows(void)
     put(aac, "aacfix=1 gen=4242 sess=1 offer=aac offer_why=- advert=aac path=own own_units=142 own_pcm=573440 "
              "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 own_drop=0 own_cpu_ms=1234 "
              "first_write_ms=150 switch_why=- verdict_why=- win_units=0 win_out=0 xrun=0 own_q_max=2 "
-             "own_sched=1/0 own_aff=2 verdict=- verdict_ms=0 switch=0 start_ms=1 playing=0 cu_max=40 cu_min=2 cu_drop=3 "
-             "cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 "
+             "own_sched=1/0 own_aff=2 verdict=- verdict_ms=0 switch=0 start_ms=1 playing=0 "
+             "ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 "
              "zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
     stream_session_check("wireless");
     stream_minute_row("wireless"); /* main.c does both at each minute sample */
-    /* the playout cushion's row (waa/aacfix/README.md "Playout cushion") is no minute row: the writer's budget */
-    CHECK(!has_row("stream-cush"), "a minute cushion row");
+    /* the session histograms are omitted from the ordinary minute to fit the writer budget */
+    CHECK(!has_row("stream-cush"), "unexpected minute histogram row");
     /* C4 (adv17 codex F6): the minute form leaves out the constants (switch=0 switch_why=-, own_wait; the
      * session's own_sched/own_aff stay on the early and end rows) and carries the CHANGING arrival
      * fields on stream-aac3 instead (stops rx pcm_bytes act_max own_fail pcm_vote) */
@@ -1365,8 +1365,8 @@ static void minute_rows(void)
     printf("ok the minute stream-aac row carries every SPEC2 key and does not judge the mode\n");
 }
 
-/* SPEC3: the state line is at most 4088 bytes at the envelope (raised from 2040 for the playout cushion's modes), read
- * into 4096 in the daemon. These two lines carry every key in the preload's order, with the longest words v3 can print.
+/* The daemon accepts older producer lines in a 4096-byte buffer. Exercise verdict and healthy states at the
+ * reader limit with the longest words v3 can print.
  * pad_line() grows them to exactly 4088 bytes (an ignored extra key) plus the newline. */
 #define V3_VERDICT_BASE \
     "aacfix=1 pid=4242 gen=4242 sess=1 starts=1 wrapped=235 errors=1 push_fail=0 oversize=0 no_config=0 " \
@@ -3254,23 +3254,20 @@ static void h23(void)
           "no early third row with the arrival evidence");
     CHECK(has_row("stream-repair media_player=aac slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
                   "defaulted=0 asc=- unknown=0 sample=early"), "no early repair row");
-    CHECK(!has_row("stream-cush"), "a cushion row for a state without the cushion's keys");
-    /* the preload's playout cushion (waa/aacfix/README.md "Playout cushion"): its row beside the third one, with the
-     * session constants early and at the end, without them each minute */
+    CHECK(!has_row("stream-cush"), "a histogram row for a state without histogram keys");
+    /* The early row carries both session histograms. */
     char wide[2200];
     int n = snprintf(wide, sizeof wide, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "start_ms=1000 starts=1 stops=0 own_rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
-             "own_fail=- verdict=- cu_max=40 cu_min=2 cu_drop=3 cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 "
-             "cu_lvl=31 cu_mode=1 cu_wide=2 cu_wide_ms=61234 cu_sdrop=22 cu_kdrop=3 cu_dly=345 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7");
-    /* aacfix.c's producer can publish over 2048 bytes; unlike the shim file
+             "own_fail=- verdict=- "
+             "ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7");
+    /* Older preload states can exceed 2048 bytes; unlike the shim file
      * this is WAA_AAC_DIR/state. The end, minute and early readers share it. */
     memset(wide + n, ' ', 2104 - n);
     strcpy(wide + 2104, "\n");
     put(aac, wide);
     stream_early_sample("wireless");
-    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 mode=1 wide=2 "
-                  "wide_s=61 sdrop=22 kdrop=3 dly=345 "
-                  "ag=5/4/3/2/1/0 zr=1/0/0/0/0/7 sample=early session=wireless"), "no early cushion row");
+    CHECK(has_row("stream-cush gen=4242 sess=1 ag=5/4/3/2/1/0 zr=1/0/0/0/0/7 sample=early session=wireless"), "no early histogram row");
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }
 
@@ -3378,21 +3375,21 @@ static void h4(void)
              "ls_stop=12 ls_units=141 ls_nz0=5 ls_nz=140 ls_dev=2 ls_wait=3\n");
     stream_verdict_check("wireless");
     CHECK(has_row("stream_stop gen=4242 sess=1 n=2 dur=1800 act_ms=7 stop_ms=12 units=141 "
-                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 cu=-1/-1/-1/-1/-1/-1/-1/-1/-1 ag=-1/-1/-1/-1/-1/-1 "
+                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 ag=-1/-1/-1/-1/-1/-1 "
                   "zr=-1/-1/-1/-1/-1/-1 session=wireless"),
-          "no stop row after the strike (a preload without the cushion: cu=-1/...)");
+          "no stop row after the strike (older preload without histograms)");
     /* the same count at the next poll writes nothing; a jump writes one row with the new n */
     stream_verdict_check("wireless");
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 1), "a finished Start was reported twice");
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=4 ls_dur=1900 ls_act=8 "
-             "ls_stop=13 ls_units=142 ls_nz0=6 ls_nz=141 ls_dev=3 ls_wait=4 ls_cmax=47 ls_cmin=0 ls_cdrop=12 "
-             "ls_crep=2 ls_csil=1 ls_csil_ms=310 ls_cpre=-1 ls_cfb=1 ls_clvl=-1 ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
+             "ls_stop=13 ls_units=142 ls_nz0=6 ls_nz=141 ls_dev=3 ls_wait=4 "
+             "ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
              "zr200=3 zr300=2 zr500=1 zr700=0 zr1000=0 zr2000=1\n");
     stream_verdict_check("wireless");
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 2) && has_row("stream_stop gen=4242 sess=1 n=4"),
           "a jump in finished Starts did not advance the row");
-    CHECK(has_row("resc_wait=4 cu=47/0/12/2/1/310/-1/1/-1 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
-          "the finished Start's cushion and the session's histograms are not on its stop row");
+    CHECK(has_row("resc_wait=4 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
+          "session histograms missing from the stop row");
     /* the phone reconnects in the same boot: the state still shows the earlier session until the next
      * one opens. Its last Start is not reported again, and the next session counts from nothing. */
     stream_offer_start();

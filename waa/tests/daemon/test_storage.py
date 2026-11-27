@@ -1449,13 +1449,7 @@ class Storage(unittest.TestCase):
         "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
         "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_nz0": "u7", "own_skip": "u7",
         "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
-        # the playout cushion (stream-cush, stream_stop cu=): levels and times L10, counts U7 (aacfix.c publish_locked)
-        "max": "l10", "min": "l10", "drop": "u7", "rep": "u7", "sil": "u7", "sil_ms": "l10", "pre": "l10", "fb": "u7",
-        # lvl (the FIFO's level at the first hand-off) and stream_stop's pre: clamped by stream.c itself to 2 and 7 digits
-        # the link-adaptive mode on stream-cush, clamped by stream.c: mode 1 digit, entries 3, WIDE seconds 8, drops 4,
-        # the mean delay 4 (ms)
-        "mode": "u1", "wide": "u3", "wide_s": "u8", "sdrop": "u4", "kdrop": "u4", "dly": "u4",
-        "lvl": "u2", "ag": "u7", "zr": "u7", "cu": ("l10", "l10", "u7", "u7", "u7", "l10", "u7", "u7", "u2"),
+        "ag": "u7", "zr": "u7",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row

@@ -17,8 +17,6 @@
  *     it); 0xfffffff9: two Stops at once (the session thread's and the media work thread's, as at a session end
  *     inside the phone's Stop), then a Start with AudioActive; 0xfffffff7: the two Stops at once, the deinit, a NEW
  *     session's player (init, play, AudioActive) that the following data goes to (Fable N1, s5/s6);
- *     0xfffffff6 followed by a u32le n: from then on the pushes are paced n us apart instead of 21333 (a phone
- *     whose clock runs fast or slow against the device's);
  *     codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
  *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second media player of the
  *     other codec (AAC for codec 3, PCM for codec 1) is built from the SAME configuration block after the
@@ -32,15 +30,9 @@
  *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
  *     deinits the data player as the stock receiver does at a session's end. deinitrace: the last unit keeps being
  *     pushed from another thread every 2 ms through the final Stop and the deinit.
- * With WAA_PAUSE_MS=<ms> set (the cushion cases), the schedule moves by every pause alsa_pace.c stopped the media
- * device's clock for (waa_pace_paused_ns): the phone and the device keep the same time across a pause of the whole
- * qemu process, so it neither catches up with a burst nor leaves the device behind the phone.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
- * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start (after a Stop and a
- * Start on the same player: "r <us>", the time the Stop was called). */
-#define _GNU_SOURCE
-#include <dlfcn.h>
+ * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -157,15 +149,12 @@ int main(int argc, char **argv)
     FILE *f = fopen(argv[1], "rb");
     FILE *log = fopen("pushes.txt", "w");
     if (!f || !log) return 1;
-    uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0, period = 21333;
+    uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0;
     static uint8_t buf[65536];
-    long long (*paused_ns)(void) = getenv("WAA_PAUSE_MS") ? (long long (*)(void))dlsym(RTLD_DEFAULT, "waa_pace_paused_ns") : 0;
-    long long paused_seen = 0;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffbu) { if (fread(&burst, 4, 1, f) != 1) break; continue; }
-        if (size == 0xfffffff6u) { if (fread(&period, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffau) { /* a Stop without a Start after it (data queued behind it may follow) */
             usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
@@ -199,7 +188,7 @@ int main(int argc, char **argv)
             long long t0 = mono_us();
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart stop rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);
-            fprintf(log, "r %lld\n", t0); /* when the Stop was called */
+            fprintf(log, "r\n");
             usleep(300000);
             rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart play rc=%d\n", rc);
@@ -217,33 +206,17 @@ int main(int argc, char **argv)
         if (rc) fails++;
         n++;
         static long long due; /* when the next push is due (0: from now) */
-        if (paused_ns) { /* the device's clock stopped: the phone's schedule moves with it */
-            long long p = paused_ns() / 1000;
-            if (due && p > paused_seen) due += p - paused_seen;
-            paused_seen = p;
-        }
         if (burst) burst--, due = 0;
         else {
             long long now = mono_us();
-            due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : period) : due + period;
-            while (due > now) {
-                usleep((useconds_t)(due - now));
-                now = mono_us();
-                if (paused_ns) {
-                    long long p = paused_ns() / 1000;
-                    if (p > paused_seen) due += p - paused_seen;
-                    paused_seen = p;
-                }
-            }
+            due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333) : due + 21333;
+            if (due > now) usleep((useconds_t)(due - now));
         }
         pause_ms = 0;
     }
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);
-    if (getenv("WAA_PAUSE_MS")) /* what the schedule followed of the device's stopped time (alsa_pace.c) */
-        printf("TEST pusher followed us=%lld of %lld (%s)\n", paused_seen, paused_ns ? paused_ns() / 1000 : -1LL,
-               paused_ns ? "found" : "waa_pace_paused_ns not found");
     int deinit_race = 0;
     for (int i = 5; i < argc; i++) deinit_race |= !strcmp(argv[i], "deinitrace");
     pthread_t pt;

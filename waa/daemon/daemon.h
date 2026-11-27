@@ -107,6 +107,7 @@ void radio_probe_stop(void);
    finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
    of 1 s or more) */
 extern void (*stall_hook)(long long ms);
+extern void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 extern void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 const char *build_id(void);
 void startup_rows(void);

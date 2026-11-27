@@ -2,6 +2,7 @@
 reads every row it wrote: each radio_arm, radio_arm_retired, radio_arm_invalid and radio_trial row has exactly the
 documented fields (daemon/README.md "Radio challenger"), fits the writer's 383-byte line, and names no address,
 network or credential. Usage: test_arm.py <arm_fixture executable>"""
+from collections import Counter
 import os
 from pathlib import Path
 import random
@@ -39,30 +40,74 @@ def loses(a, b):
             or b[3] >= 2000 and b[3] > a[3])
 
 
-def hidden_gaps(duration, cap, mode, rng):
+def cut_budget(records, window=5000):
+    # Records carry raw milliseconds of play, plus short and long counts.
+    def allowance(k, threshold):
+        busiest = max(((window * row[k] + row[0] - 1) // row[0] for row in records if row[0]), default=0)
+        return min(1 + busiest, 2 * (1 + window // threshold))
+    return [65000, allowance(1, 200), allowance(2, 1000)]
+
+
+def check_owner_trips(output):
+    trips = {}
+    for line in output.splitlines():
+        if not line.startswith("OWNER "):
+            continue
+        header, row = line.split(" radio_verdict ", 1)
+        _, minutes, capture, mirror, leg, *records = header.split()
+        key = tuple(map(int, (minutes, capture, mirror)))
+        samples = [tuple(map(int, record.split("/"))) for record in records]
+        assert len(samples) == int(minutes)
+        total = [sum(x) for x in zip(*samples)] + [0]
+        trips.setdefault(key, []).append((total, cut_budget(samples)))
+        if leg == "0":
+            assert "why=minutes" in row and "legs=C " in row, row
+            continue
+        (chal, bc), (old, bo) = trips[key]
+        def extremes(t, b):
+            return [t[0]+b[0], *t[1:]], [t[0], t[1]+b[1], t[2]+b[2], 0]
+        qc, nc = extremes(chal, bc)
+        qo, no = extremes(old, bo)
+        expected = bool(int(mirror))
+        assert loses(qo, nc) == loses(no, qc) == expected, (key, old, chal, bo, bc)
+        assert ("result=loss next=n2 " if expected else "result=pass next=n1 ") in row, (key, row)
+        assert "legs=CO final=0" in row
+        noisy, quiet = (chal, old) if expected else (old, chal)
+        counts = {(12, 0): (144, 2, 36), (30, 0): (360, 5, 60),
+                  (45, 0): (540, 8, 90), (30, 1): (314, 6, 68)}
+        assert (*noisy[1:3], quiet[1]) == counts[key[:2]] and quiet[2] == 0
+        print(f"Owner-rate ignition 2: {key[0]} minutes, capture={key[1]}, {row.split()[1]}")
+    assert len(trips) == 8 and all(len(t) == 2 for t in trips.values())
+
+
+def hidden_gaps(duration, mode, rng):
     """Place closed gaps on two media players. A compressed run represents
     equally spaced arrivals, so even the every-millisecond sweep stays cheap."""
-    if cap is None:  # two unrestricted players, independent of the minute samples
-        cap = [duration, 2 * (duration // 200), 2 * (duration // 1000)]
     counts = [0, 0]
     for lane in range(2):
         pattern = (mode + lane) % 4
         if pattern == 0:  # an entirely quiet lane
             continue
-        long = min(duration // 1000, cap[2] - counts[1], cap[1] - counts[0])
+        span = duration
+        if span and mode % 2:
+            # Both players may close a gap already open at the cut.
+            counts[0] += 1
+            counts[1] += int(pattern != 3)
+            span -= 1
+        long = span // 1000
         if pattern != 1:
             long = rng.randint(0, long)
-        short = min((duration - long * 1000) // 200, cap[1] - counts[0] - long)
+        short = (span - long * 1000) // 200
         if pattern == 3:
             short = rng.randint(0, short)
         width = 1000 * long + 200 * short
         # After the cut, before ignition-off, or straddling ignition-off.
-        at = (0, duration - width, duration - width + 100)[pattern - 1]
+        at = (0, span - width, span - width + 100)[pattern - 1]
         runs = [(1000, long), (200, short)]
         if mode % 2:
             runs.reverse()
         for step, n in runs:
-            closed = min(n, max(0, (duration - at) // step))
+            closed = min(n, max(0, (span - at) // step))
             counts[0] += closed
             counts[1] += closed if step == 1000 else 0
             at += n * step
@@ -71,20 +116,22 @@ def hidden_gaps(duration, cap, mode, rng):
 
 def check_series(line, legs, rng):
     header, row = line.split(" radio_verdict ", 1)
-    _, seed, protocol, number, side, claim, cut, peak, *minutes = header.split()
+    _, seed, protocol, number, side, claim, cut, peak, live, *minutes = header.split()
     protocol, number, side, claim, cut, peak = map(int, (protocol, number, side, claim, cut, peak))
     assert number == len(legs) and side == 1 - number % 2, (seed, number, side, row)
     gaps = [[int(x) for x in item.split("/")] for item in minutes]
     observed = [60000 * len(gaps), sum(x[0] for x in gaps), sum(x[1] for x in gaps), peak]
-    extra = [65000 * cut, *((65 * max(x[k] for x in gaps) + 59) // 60 * cut for k in (0, 1))]
-    duration = rng.randint(0, extra[0])
-    short, long = hidden_gaps(duration, extra, rng.randrange(4), rng)
+    window = 5000 if int(live) else 65000
+    duration = rng.randint(0, 65000 * cut)
+    short, long = hidden_gaps(min(window, duration), rng.randrange(4), rng)
     completed = [observed[0]+duration, observed[1]+short, observed[2]+long, peak]
-    legs.append((side, claim, cut, observed, extra, completed))
+    records = [(60000, *g) for g in gaps]
+    legs.append((side, claim, cut, observed, records, completed, window))
     verified = all(any(s == i and not c for s, c, *_ in legs) for i in (0, 1))
     def summed(group):
         return [sum(x[k] for x in group) for k in range(3)] + [max((x[3] for x in group), default=0)]
     pair, evidence, claims, complete = [], [], [], []
+    inside = True
     for i in (0, 1):
         samples = [x for x in legs if x[0] == i and (not verified or not x[1])]
         claimed = [x[3] for x in legs if x[0] == i and x[1]]
@@ -92,7 +139,10 @@ def check_series(line, legs, rng):
         claim_tuple = [len(claimed), *summed(claimed)]
         claims.append("/".join(map(str, claim_tuple)))
         evidence.append("/".join(map(str, [len(samples), *a])))
-        dp, dg, dh = [sum(x[4][k] for x in samples) for k in range(3)]
+        records = [r for x in samples for r in x[4]]
+        limits = {w: cut_budget(records, w) for w in {x[6] for x in samples if x[2]}}
+        dp, dg, dh = [sum(limits[x[6]][k] for x in samples if x[2]) for k in range(3)]
+        inside &= all(all(x[5][k]-x[3][k] <= limits[x[6]][k] for k in (1, 2)) for x in samples if x[2])
         # A hidden stall cannot supply a witness. A cut OLD could, however,
         # match the challenger's witnessed stall during any one of its tails.
         ceiling = a[3] + (65000 if i == 0 and dp else 0)
@@ -114,7 +164,7 @@ def check_series(line, legs, rng):
                 f"ident={ident} claim={','.join(claims)}" + (f" why={why}" if why else "") +
                 f" legs={history} final=0")
     assert row == expected, (seed, number, expected, row)
-    if result != "inconclusive":
+    if result != "inconclusive" and inside:
         assert loses(*complete) == loss, (seed, number, complete, row)
     if protocol:
         # These independent requirements catch a pair of oracles which
@@ -132,6 +182,34 @@ def check_series(line, legs, rng):
     return dest != "-"
 
 
+def check_paired_tail(cut_row, complete_row, peak, seed):
+    """Check every decisive pair inside the estimate and report bursts outside it."""
+    def stats(row, side):
+        return list(map(int, re.search(rf" {side}=({STAT})", row).group(1).split("/")))[1:]
+    full = [stats(complete_row, side) for side in ("old", "chal")]
+    expected = "loss" if loses(*full) else "pass"
+    assert f"result={expected} " in complete_row and "final=1" in complete_row, complete_row
+    assert stats(cut_row, "chal")[3] == peak, (cut_row, peak)
+    # Infer the unseen closures from the two actual receipts. The seed
+    # selects the fixture's minute rates. A packed burst can exceed these
+    # even when the last write was at most five seconds old.
+    profile = int(seed) % 4
+    rates = {1: (25, 10), 2: (10, 25)}.get(profile, (12, 8))
+    inside = True
+    for i, side in enumerate(("old", "chal")):
+        rate = rates[i]
+        minutes = 12 if profile in (1, 2) else 45
+        saved = stats(cut_row, side)
+        h = rate//5 if minutes == 12 else 1
+        open_counts = (saved[1] - rate*minutes, saved[2] - (h*minutes if minutes == 12 else 1))
+        budget = cut_budget([(60000, rate, h), (60000, *open_counts)])
+        inside &= all(full[i][k] - saved[k] <= budget[k] for k in (1, 2))
+    reversal = "result=inconclusive " not in cut_row and f"result={expected} " not in cut_row
+    if inside:
+        assert not reversal, (cut_row, complete_row)
+    return inside, reversal
+
+
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
     for d in ("state", "radio"):
@@ -142,7 +220,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                WAA_RADIO_PICK=str(root / "cmutune-radio"))
     env["WAA_WIDE_EXPORT"] = str(root / "wide.arm")
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
-    print(r.stdout + r.stderr, end="")
+    print("\n".join(line for line in r.stdout.splitlines() if not line.startswith("OWNER ")))
+    print(r.stderr, end="")
     ok = r.returncode == 0 and "ARM PASS" in r.stdout
     seen = {k: 0 for k in ROWS}
     for line in (root / "state/daemon.log").read_text().splitlines():
@@ -167,6 +246,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         assert all(any(f"why={reason} " in row for row in examples) for reason in ("tail", "identity")), examples
         for row in examples:
             assert ROWS["radio_verdict"].fullmatch(row) and row in r.stdout, row
+        check_owner_trips(r.stdout)
         seeds = sys.argv[2] if len(sys.argv) > 2 else "256"
         first = sys.argv[3] if len(sys.argv) > 3 else "0"
         samples = root / "saves"
@@ -176,7 +256,11 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                                capture_output=True, text=True, timeout=600)
         trips = snapshots = 0
         decisions = {}
-        rates = {}
+        paired = {}
+        pairs = delayed_decisions = 0
+        delayed_reversals = Counter()
+        timely = Counter()
+        records = {}
         oracle = random.Random(1657)
         lengths = set()
         exhaustive = set()
@@ -185,18 +269,38 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         series_checked = [0] * 4
         series_legs = outside = reversed_outside = hidden_vetoes = 0
         for line in model.stdout.splitlines():
+            if line.startswith("PAIR "):
+                _, seed, completed, peak, row = line.split(" ", 4)
+                if completed == "0":
+                    paired[seed] = row
+                elif completed == "1":
+                    assert check_paired_tail(paired[seed], row, int(peak), seed) == (True, False), (seed, row)
+                    paired[seed] = row
+                    pairs += 1
+                elif completed == "2":
+                    full = paired[seed]
+                    if "result=inconclusive" not in row:
+                        delayed_decisions += 1
+                        if full.split()[2] != row.split()[2]:
+                            delayed_reversals[row.split()[2]] += 1
+                else:
+                    assert completed == "3"
+                    timely[check_paired_tail(row, paired.pop(seed), int(peak), seed)] += 1
+                continue
             if line.startswith("LEG "):
                 _, seed, protocol = line.split(maxsplit=3)[:3]
                 series_legs += 1
                 if check_series(line, series.setdefault(seed, []), oracle):
+                    if int(protocol) == 1:
+                        # A later measured stall alone could veto this clear gap win.
+                        chal, old = series[seed][0][3], series[seed][1][3]
+                        hidden_vetoes += loses(old, [*chal[:3], max(2700, old[3]+1)])
                     series_checked[int(protocol)] += 1
                     del series[seed]
                 continue
-            if line.startswith("INPUT "):
-                _, seed, side, play, short, long = line.split()
-                rate = rates.setdefault((seed, int(side)), [0, 0])
-                for k, count in enumerate((short, long)):
-                    rate[k] = max(rate[k], (60000 * int(count) + int(play) - 1) // int(play))
+            if line.startswith("MIN "):
+                _, seed, side, ms, n, h = line.split()
+                records.setdefault(seed, [[], []])[int(side)].append(tuple(map(int, (ms, n, h))))
                 continue
             if line.startswith("DEC "):
                 _, seed, decided, candidate = line.split()
@@ -214,8 +318,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             upper = []
             for i, s in enumerate(stats):
                 cut = (int(cuts) >> i) & 1
-                rate = rates.get((seed, i), [0, 0])
-                upper.append([65000 * cut, *((r * 65 + 59) // 60 * cut for r in (min(rate[0], 600), min(rate[1], 120)))])
+                upper.append(cut_budget(records[seed][i]) if cut else [0, 0, 0])
             def extreme(i, favour_challenger):
                 p, g, h, m = stats[i]
                 dp, dg, dh = upper[i]
@@ -237,6 +340,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             if seed in decisions:
                 assert decisions.pop(seed) == ((-1, 0) if why else (-1, 1) if low else (0, 0)), (seed, row)
                 assert row.endswith(f" final={int(not why)}"), (seed, row)
+                del records[seed]
                 trips += 1
                 counts[why or result.split()[0]] = counts.get(why or result.split()[0], 0) + 1
                 # Exercise every millisecond, with silence, bursts at either end,
@@ -258,8 +362,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                             lengths.add(duration)
                         # Both silent time and a burst packed at the beginning
                         # or end are legal. Count using two media-player lanes.
-                        cap = upper[i] if j % 2 else None
-                        g, h = hidden_gaps(duration, cap, j+i, oracle)
+                        gap_time = duration if j % 2 else min(5000, duration)
+                        g, h = hidden_gaps(gap_time, j+i, oracle)
                         inside &= g <= upper[i][1] and h <= upper[i][2]
                         # A new stall in the tail or a stall spanning the cut.
                         unseen = (0, duration, oracle.randint(0, duration))[(j+i) % 3]
@@ -284,12 +388,20 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                 snapshots += 1
         if model.returncode == 0 and int(seeds) >= 256:
             assert len(lengths) == 65001 and exhaustive, (len(lengths), exhaustive)
-            assert reversed_outside and hidden_vetoes, (outside, reversed_outside, hidden_vetoes)
-        print(f"Faster-than-measured tails on decisive trips: {outside}, reversed gap/stall comparisons: {reversed_outside}")
+            assert outside and hidden_vetoes, (outside, hidden_vetoes)
+        print(f"Tails beyond the empirical gap allowance on decisive trips: {outside}, reversed gap/stall comparisons: {reversed_outside}")
         print(f"Within-envelope passes where only an unwitnessed stall would veto: {hidden_vetoes}")
         print(f"Decision outcomes {counts}, sampled cut lengths {len(lengths)}")
         print(model.stderr, end="")
         if model.returncode == 0:
+            print(f"Healthy writes within five seconds: 0/{pairs} within-allowance pairs reversed; "
+                  f"with unrestricted bursts {timely[True, False]} inside, "
+                  f"{timely[False, True]}/{timely[False, True]+timely[False, False]} beyond allowance reversed")
+            print(f"40 s without a durable worker write: {sum(delayed_reversals.values())}/{pairs} reversals, "
+                  f"false pass={delayed_reversals['result=pass']} false loss={delayed_reversals['result=loss']}, "
+                  f"{delayed_decisions} decisive cuts")
+            assert pairs == int(seeds) and not paired, (pairs, paired)
+            print(f"Checked {pairs} paired 40-second cut and complete trips")
             assert series_checked == [int(seeds)] * 4 and not series, (series_checked, series)
             print(f"Checked {series_legs} accumulated legs; trials mixed/win@2/loss@2/limit@8: {series_checked}")
             assert trips == int(seeds) and snapshots >= trips * 2, (trips, snapshots)

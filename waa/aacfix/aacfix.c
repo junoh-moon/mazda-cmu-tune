@@ -459,12 +459,13 @@ static unsigned g_gap_gen;
 static int g_gap_thread;
 static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap_publish); g_mx only inside it */
 /* g_mx NOT held: the new events copied out under g_mx (a few; never an allocation, never I/O under it), folded into
- * minute records; the file is written only when a record was finished. cut: the session's end (the deinit), 0 none */
+ * minute records; the file also publishes changed open gap counts. cut: the session's end (the deinit), 0 none */
 static void gap_publish(long long cut, unsigned session)
 {
     static struct gap_ev buf[GAP_RING];
     static struct gap_pub pub;
-    static char text[GAP_KEEP * GAP_LINE + 64];
+    static char text[GAP_KEEP * GAP_LINE + 128];
+    static int retry;
     static unsigned long long cursor;
     int c;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c); /* the deinit runs on aap_service's thread (Fable F5) */
@@ -477,10 +478,11 @@ static void gap_publish(long long cut, unsigned session)
     for (unsigned i = 0; closed && i < SLOTS; i++)
         if (g_p[i].last) closed = 0;
     pthread_mutex_unlock(&g_mx);
-    if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut) || cut) {
-        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu closed=%u\n", (int)getpid(), pub.rseq, closed);
+    if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut) || cut || retry) {
+        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu closed=%u live=%u/%u\n",
+                         (int)getpid(), pub.rseq, closed, pub.n200, pub.n1000);
         int m = gap_text(&pub, text + h, sizeof text - (size_t)h);
-        if (m >= 0) waa_state_write("gaps", text, (size_t)(h + m));
+        retry = m < 0 || waa_state_write("gaps", text, (size_t)(h + m));
     }
     pthread_mutex_unlock(&g_pub_mx);
     pthread_setcancelstate(c, 0);

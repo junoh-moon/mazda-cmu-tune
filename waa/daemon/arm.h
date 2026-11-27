@@ -34,8 +34,14 @@ struct arm_totals {
     unsigned hist[ARM_HIST];
 };
 enum arm_result { ARM_OPEN, ARM_PASS, ARM_LOSS, ARM_MINUTES, ARM_IDENTITY, ARM_TAIL };
-enum { ARM_TAIL_MS = 65000, ARM_LEGS = 8, ARM_CONTINUE = ARM_MAX + 1 };
-struct arm_tail { unsigned cuts, g200, g1000; };
+enum { ARM_TAIL_MS = 65000, ARM_PREVIEW_MS = 5000, ARM_LEGS = 8, ARM_CONTINUE = ARM_MAX + 1 };
+/* Busiest saved record, scaled to the 65 s window and rounded up. */
+struct arm_gap_rate { unsigned short_gaps, long_gaps; };
+struct arm_tail {
+    unsigned cuts, g200, g1000; /* total cuts and fixed allowances from older saves */
+    unsigned fast, slow;        /* cuts with empirical 5 s and 65 s windows */
+    struct arm_gap_rate peak;
+};
 enum arm_ident { IDENT_CHIP, IDENT_CLAIM, IDENT_AP };
 struct arm_receipt {
     struct arm_stat inputs[2], claim[2];
@@ -58,7 +64,9 @@ struct arm_trial {
     struct arm_totals totals, before; /* the same-boot rollback boundary */
     struct arm_tail past[2][2]; /* completed boots, by OLD/challenger and chip/claim */
     char history[ARM_LEGS + 1];
-    unsigned legs, flushed, tail200, tail1000; /* past eligible legs, current boot and its gap ceilings */
+    unsigned legs, flushed, open200, open1000; /* past eligible legs, current boot and its already credited open-record counts */
+    unsigned live; /* the producer publishes open-record counts on its one-second tick */
+    struct arm_gap_rate boot_rate[2]; /* provisional until this ignition closes */
     unsigned boot_claim; /* discount the whole boot if any score used a claim */
     long long boot_peak[2];
     struct arm_receipt final[ARM_MAX]; /* one durable comparison per challenger in this generation */
@@ -109,6 +117,7 @@ void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
+void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 void arm_transport(int wireless);
 int arm_restart_due(void);

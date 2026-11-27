@@ -3427,6 +3427,25 @@ class Trial(unittest.TestCase):
                                            f"1 {end - 30000} {end} 30000 1 1 0 100 0 1 0 -\n")
         wait_for(lambda: ",1/30000/" in (self.state / "radio-arm").read_text(), 3)
 
+    def test_radio_open_gap_counts_survive_until_the_minute_closes(self):
+        self.challenger("n4")
+        _, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        gaps = state.parent / "gaps"
+        record = self.state / "radio-arm"
+        end = int(time.monotonic() // 60) * 60000
+        minute = f"1 {end-60000} {end} 60000 8 8 1 100 0 1 0 -\n"
+        gaps.write_text("gaps=1 pid=4242 rseq=1 closed=0 live=3/3\n" + minute)
+        wait_for(lambda: ",1/60000/11/4/" in record.read_text(), 5)
+        gaps.write_text("gaps=1 pid=4242 rseq=2 closed=0 live=0/0\n" + minute +
+                        f"2 {end} {end+60000} 60000 5 5 3 100 0 1 0 -\n")
+        wait_for(lambda: ",1/120000/13/4/" in record.read_text(), 5)
+
     def check_slow_radio_sample(self, guard):
         self.challenger("n4")
         self.use_clock()  # The fixture records the coordinator PID when it installs the clock.

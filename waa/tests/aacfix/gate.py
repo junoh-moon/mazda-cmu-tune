@@ -1109,7 +1109,7 @@ def main():
         recs = gap_records(work)
         header = (work / "waa-aac/gaps").read_text().splitlines()[0]
         finished = state(work)
-        need(header.endswith(f" closed={finished['sess']}") and f" pid={finished['pid']} " in header,
+        need(f"closed={finished['sess']}" in header.split() and "live=0/0" in header.split() and f" pid={finished['pid']} " in header,
              "W3 final gap bucket identifies the deinitialized player session")
         segs = pushes(work)
         flat = [x for seg in segs for x in seg]

@@ -23,9 +23,9 @@
 # Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # staged under prepared with its directory fsynced before insertion. An unused
-# preparation is never a debit. If the worker cannot commit an observed
-# insertion, the launcher links the prepared row as initializing and retires it.
-# A completed insertion promotes the prepared row to state. The
+# preparation is never a debit. The insertion child moves the row to
+# initializing and syncs the directory before calling insmod. An unresolved
+# handoff stays stock on future boots. A completed attempt moves to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
 # then clears the debt. Two attempts without confirmation: stock from then on (retired=two-unconfirmed),
@@ -282,6 +282,18 @@ said() {
     printf '%s %s\n' "${w_pin:--}" "$sl"
 }
 
+insert_candidate() (
+    # Own the handoff independently of the selector. A kill before this
+    # child is dispatched leaves only prepared. Pin names to the same cwd
+    # as the journal so a late flash operation cannot reach a new install.
+    if ! mv -f ./prepared ./initializing || ! jsync . ||
+       ! kill -0 "$$" 2>/dev/null || [ ! -f "$FW_RAM/enter.$radio_owner" ]; then
+        [ ! -f ./initializing ] || { rm -f ./initializing && jsync .; }
+        exit 1
+    fi
+    insmod "$CAND"
+)
+
 pick() {
     [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded unknown; return 1; }
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
@@ -326,7 +338,9 @@ pick() {
     cut_here 6
     cut_here 7
     : > "$FW_RAM/enter.$radio_owner" || { said stock state-unwritable; return 1; }
-    insmod "$CAND"; inserted=$?
+    insert_candidate; inserted=$?
+    STATE=./initializing
+    [ -f "$STATE" ] || { said stock state-unwritable; return 1; }
     if [ "$inserted" != 0 ]; then
         if [ "$inserted" -gt 128 ] || [ -d "$ROOT/sys/module/wl12xx" ]; then
             said existing init-unavailable unknown; return 1
@@ -399,7 +413,7 @@ case "${1:-}" in
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
         if [ "${4:-}" = rearm ]; then
-            rm -f "$D/prepared.new" "$D/prepared" &&
+            rm -f "$D/prepared.new" "$D/prepared" "$D/initializing.new" &&
                 j_write - 0 - "$2" "$3" stock - &&
                 rm -f "$D/initializing" && jsync "$D" ||
                 { echo 'WARN: radio: Wi-Fi changes paused'; exit 1; }

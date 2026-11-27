@@ -61,7 +61,8 @@ cat > "$M/insmod" <<'SH'
 b=${1##*/}; n=${b%.ko}; [ "$n" != wl12xx-diag ] || n=wl12xx   # the copy is module wl12xx too
 echo "insmod $b" >> "$CMUTUNE_ROOT/trace"
 if [ "$b" = wl12xx-diag.ko ] && [ -f "$CMUTUNE_ROOT/fail-correction" ]; then
-    /bin/mkdir "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/prepared.new"
+    d=$CMUTUNE_ROOT/data_persist/cmu-tune/radio
+    /bin/mkdir "$d/prepared.new" "$d/initializing.new"
 fi
 sample_image() {
     fw=$CMUTUNE_ROOT/lib/firmware; name=ti-connectivity/wl128x-fw-4-sr.bin
@@ -99,6 +100,12 @@ if [ "$b" = wl12xx.ko ]; then
 fi
 if [ "$b" = wl12xx-diag.ko ]; then
     /usr/bin/flock -n "$CMUTUNE_ROOT/tmp/.mx5dr-mount.lock" true && echo insert-unlocked >> "$CMUTUNE_ROOT/lock-free"
+    if [ -d "$CMUTUNE_ROOT/at-insert" ]; then
+        for row in state prepared initializing; do
+            src=$CMUTUNE_ROOT/data_persist/cmu-tune/radio/$row
+            [ ! -f "$src" ] || /bin/cp "$src" "$CMUTUNE_ROOT/at-insert/$row"
+        done
+    fi
 fi
 [ ! -f "$CMUTUNE_ROOT/fail-$b" ] || exit 1
 if ! /bin/mkdir "$CMUTUNE_ROOT/sys/module/$n" 2>/dev/null; then
@@ -360,7 +367,7 @@ done
 if [ -x "$M/mv" ]; then mv "$M/mv" "$M/mv.real"; else ln -s /bin/mv "$M/mv.real"; fi
 cat > "$M/mv" <<'SH'
 #!/bin/sh
-if [ "${2:-}" = ./prepared ] && [ -f "$CMUTUNE_ROOT/finish-fault" ]; then
+if [ "${3:-}" = ./state ] && [ -f "$CMUTUNE_ROOT/finish-fault" ]; then
     case "$(/bin/cat "$CMUTUNE_ROOT/finish-fault")" in
         kill) /bin/kill -KILL "$(/bin/cat "$CMUTUNE_ROOT/selector-pid")";;
         rename|rejected) exit 1;;
@@ -370,9 +377,13 @@ fi
 exec "$0.real" "$@"
 SH
 chmod +x "$M/mv"
-for fault in kill rename rejected; do
+for fault in kill rename rejected rejected-kill; do
     fresh; arm
-    [ "$fault" != rejected ] || : > "$F/fail-wl12xx-diag.ko"
+    case "$fault" in rejected*) : > "$F/fail-wl12xx-diag.ko";; esac
+    if [ "$fault" = rejected-kill ]; then
+        # Kill the selector as insmod returns, before its caller can branch on $?.
+        sed -i '2i insmod() { command insmod "$@"; rc=$?; kill -KILL "$$"; return "$rc"; }' "$PICK_SCRIPT"
+    fi
     echo "$fault" > "$F/finish-fault"
     sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
     attempts=0
@@ -381,15 +392,31 @@ for fault in kill rename rejected; do
         grep -q '^insmod wl12xx-diag.ko$' "$F/trace" && attempts=$((attempts + 1))
         check "post-insert $fault boot $b delivers stock firmware and one ready tail" \
             'ready && [ "$(grep -c "^insmod wl12xx_sdio.ko$" "$F/trace")" = 1 ] && [ "$(cat "$F/sdio-image")" = image-stock ]' 'trace; said'
-        if [ "$b" = 1 ] && [ "$fault" != rejected ]; then
+        if [ "$fault" = rejected-kill ]; then
+            check "post-insert $fault boot $b uses one literal stock insert" \
+                '[ "$(grep -c "^insmod wl12xx.ko$" "$F/trace")" = 1 ]' 'trace; said'
+        elif [ "$b" = 1 ] && [ "$fault" != rejected ]; then
             check "post-insert $fault reaches live fallback on the diagnostic core" \
                 '[ "$attempts" = 1 ] && said | grep -q "driver=existing reason=late .*fw=unknown"' 'trace; said'
         fi
     done
     check "post-insert $fault respects the two-attempt budget across four boots" \
-        '[ "$attempts" -le 2 ] && [ "$(cat "$F/module-choice")" = wl12xx.ko ]' 'echo "diagnostic inserts=$attempts"; said'
+        '[ "$attempts" -ge 1 ] && [ "$attempts" -le 2 ] && [ "$(cat "$F/module-choice")" = wl12xx.ko ]' 'echo "diagnostic inserts=$attempts out=$(rec out)"; said'
 done
 mv "$M/mv.real" "$M/mv"
+# Keep only the journal visible at the first kernel call. No later selector
+# or launcher instruction survives this simulated power cut.
+fresh; arm; mkdir "$F/at-insert"; wifi
+mv "$F/at-insert" "$F/cut-journal"
+attempts=$(grep -c '^insmod wl12xx-diag.ko$' "$F/trace")
+rm -f "${ST%/*}/state" "${ST%/*}/prepared" "${ST%/*}/initializing"
+cp "$F/cut-journal/"* "${ST%/*}/"
+for b in 2 3 4; do
+    boot "$b"; wifi
+    grep -q '^insmod wl12xx-diag.ko$' "$F/trace" && attempts=$((attempts + 1))
+done
+check 'power cut at diagnostic insertion preserves the attempt cap' \
+    '[ "$attempts" -ge 1 ] && [ "$attempts" -le 2 ] && ready' 'echo "diagnostic inserts=$attempts"'
 for jump in 119.00 99.00; do
     fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
     # Move the clock on return from the launcher's successful initstate read.

@@ -474,10 +474,15 @@ check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" =
 reset
 
 # 6. TOOLS, REMOVE: CMU TUNE and AA DR go; AA TOUCH and DRIVE TOUCH stay
+rd=$F/data_persist/cmu-tune/radio
+cp "$rd/state" "$rd/initializing"; cp "$rd/state" "$rd/prepared"
+mkdir -p "$rd-before-touch"; cp "$rd/state" "$rd-before-touch/state"
 touch_run 0 2 2 0
 check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && ! restarted'
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'
+check 'explicit REMOVE clears live, prepared and saved radio history' \
+    '[ ! -e "$rd" ] && [ ! -e "$rd-before-touch" ]'
 check 'remove: the two XM voice plugins are back under their names' 'xm_stock'
 check 'remove: the MMUI, CarPlay and USB manager libraries are the stock files again' 'nr_stock'
 # 6a. the first half: AA DR uninstalled, a mark left; logs and files wait for the restart
@@ -544,12 +549,51 @@ check 'AA TOUCH rollback preserves the pending insertion and its previous admiss
     'cmp -s "$rd/initializing" "$F/retired" && cmp -s "$rd/state" "$F/before-touch" && grep -q "Stopped: AA DR" "$DLOG" && ! restarted && [ ! -d "$OA" ] && sm_is "$CT_STOCK" && prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
+# Resume from the real temporary off step. An unused preparation is disposable,
+# while the admission, interrupted attempt, confirmation and request belong together.
+ct_stock_on
+cp "$F/retired" "$rd/state"; cp "$F/retired" "$rd/initializing"
+cp "$F/before-touch" "$rd/prepared"
+sed -n '/^boot=/p' "$rd/state" > "$F/radio-confirm"; cp "$F/radio-confirm" "$rd/confirm"
+echo 'fw=tim gen=3 seq=7' > "$F/radio-want"; cp "$F/radio-want" "$rd/want"
+history_matches() {
+    cmp -s "$1/state" "$F/retired" && cmp -s "$1/initializing" "$F/retired" &&
+        cmp -s "$1/confirm" "$F/radio-confirm" && cmp -s "$1/want" "$F/radio-want" && [ ! -e "$1/prepared" ]
+}
+sh "$U/cmutune/menu" touch-phase1-off 2 >/dev/null; repin
+check 'interrupted INSTALL has saved history and original services' \
+    'history_matches "$rd-before-touch" && sm_is "$(m5 "$STOCK_SM/sm.conf")" && ! prof_on'
+echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+touch_run 1 0
+check 'resumed INSTALL rollback retains saved history with CMU TUNE off' \
+    'history_matches "$rd-before-touch" && grep -q "Stopped: AA DR" "$DLOG" && ! prof_on && ! restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1
+check 'next ordinary INSTALL restores the same retirement after a failed resume' \
+    'history_matches "$rd" && ct_on && restarted && grep -q "Wi-Fi changes paused" "$DLOG"'
+reset
+
+# Fail REINSTALL before and after AA DR, then retry through the same touch entry.
+cp "$F/retired" "$rd/state"; cp "$F/retired" "$rd/initializing"
+cp "$F/radio-confirm" "$rd/confirm"; cp "$F/radio-want" "$rd/want"
+: > "$F/trial.fail"; touch_run 0 2 1 1 0
+check 'failed AA DR in REINSTALL leaves the reported unchanged radio history' \
+    'history_matches "$rd" && grep -q "Stopped: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && ! restarted'
+reset; dt_off; : > "$F/tt.fail"; touch_run 0 2 1 1 0
+check 'failed DRIVE TOUCH in REINSTALL still preserves retirement' \
+    'history_matches "$rd" && grep -q "Stopped: DRIVE TOUCH" "$DLOG" && ! restarted'
+cp "$rd/state" "$rd/prepared"; cp "$rd/state" "$rd/initializing.new"
+reset; touch_run 0 2 1 1
+check 'successful DRIVE TOUCH in REINSTALL grants one fresh budget' \
+    'grep -q "^out=0$" "$rd/state" && grep -q "^retired=-$" "$rd/state" && [ ! -e "$rd/initializing" ] && [ ! -e "$rd/initializing.new" ] && [ ! -e "$rd/prepared" ] && cmp -s "$rd/want" "$F/radio-want" && dt_is_on && grep -q "Wi-Fi changes resume next start" "$DLOG"'
+reset
+
 # A foreign radio script is preserved by both halves of the AA TOUCH install.
 # The radio item cannot be reapplied, so the retirement is still in saved history.
 ct_stock_on; cp "$F/retired" "$rd/state"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
 touch_run 1
+awk '/^--/ {done_screen = /^--info\|Done. Restarting/} done_screen' "$DLOG" > "$F/radio-result"
 check 'AA TOUCH with a foreign radio script still shows the saved retirement' \
-    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
+    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -q "Wi-Fi changes paused" "$F/radio-result" && ! grep -q REINSTALL "$F/radio-result"'
 cp -p "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/check-config.sh"; reset
 
 # 9. AA TOUCH fails (package incomplete): CMU TUNE put back on, failure screen, no restart

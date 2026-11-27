@@ -558,7 +558,7 @@ radio_disarm() {
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
     # Remove rename sources first. A delayed worker cannot re-arm a
     # partially removed installation after the last state is gone.
-    rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/state.new" || return 1
+    rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/initializing.new" "$RADIO/state.new" || return 1
     if [ "${radio_keep_history:-}" = yes ]; then
         radio_move_history "$RADIO" "$RADIO_SAVED" state initializing confirm want || return 1
     else
@@ -590,9 +590,10 @@ radio_on() {
         { chmod 0644 "$RADIO/wl12xx-diag.ko.new" && sync && mv -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko" && sync; } 2>/dev/null ||
             { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
     fi
-    rm_action=
-    [ "${CMUTUNE_RADIO_REARM:-0}" != 1 ] || rm_action=rearm
-    "$RADIO/pick" install $rm_pins $rm_action || echo 'WARN: radio: admission record not written (every boot stays stock)'
+    # Touch keeps these verified pins for the success path. Other install
+    # steps can still fail or be interrupted after Phase 1 returns.
+    [ "${CMUTUNE_RADIO_REARM:-0}" != 1 ] || echo "radio-rearm $rm_pins"
+    "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
     # A legacy live bind can still point into the persistent image tree. A neutralized
     # file in that tree must stay hidden until the mount has actually disappeared.
     rf_tmpfs=0

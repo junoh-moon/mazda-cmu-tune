@@ -657,6 +657,7 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 /* the playout cushion (README "Playout cushion"): decoded units wait in a FIFO; a feeder thread hands one to the rescue
  * player for every unit's worth of frames the media device accepted, so the stock chain holds about CU_D0 units */
 #define CU_D0 6          /* units kept downstream in the stock player (128 ms) */
+#define CU_STOCK_RING_FRAMES (200 * 48) /* stock alsasink starts with a full 200 ms ring */
 #define CU_PRIME 12      /* ... until the device takes its first frame: the stock sink starts its 200 ms ring
                           * only once it is full (gate: 6 units never started it), so up to 12 units (256 ms) go first */
 /* Two modes (the lead's choice from the first drive, 2026-11-24: 758 arrival gaps of 200 ms or more in an hour,
@@ -670,7 +671,7 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_CAP SKIP      /* the FIFO's hard cap (1 s) */
 #define CU_GAP_MS 200    /* an arrival gap this long while fed, or the device running dry: WIDE (arrival jitter of up to
                           * 150 ms is ordinary and stays TIGHT) */
-#define CU_STANDING_MS 120000 /* nominal ingress that long above target before trimming standing delay */
+#define CU_STANDING_MS 120000 /* observe settled playback before measuring standing delay */
 #ifndef CU_CLEAN_MS          /* the gate shortens gap recovery to reach TIGHT within W46 */
 #define CU_CLEAN_MS CU_STANDING_MS /* WIDE this long clean: shrink back to TIGHT ... */
 #endif
@@ -843,6 +844,7 @@ static struct {
     int trend;                    /* signed count of distinct steps, saturated at three */
     unsigned paid;                /* single-unit corrections on the current slope */
     long long deficit, drift_base;
+    long long ring_full_ms, start_reserve, reserve_from, reserve_floor;
     unsigned drift_trims;        /* excludes losses at the FIFO ceiling */
     int start_refused, cold_direct, uneven_start, standing_paid;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
@@ -855,7 +857,7 @@ static struct {
     uint8_t last[UNIT_PCM];         /* the last unit handed (a repeat hands it again) */
     unsigned last_len;
     unsigned drops;                 /* the session's units dropped (own_skip) */
-    long long clean_ms, wide_at, above_ms, standing_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above its target */
+    long long clean_ms, wide_at, above_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above its target */
     struct cu_stat st;              /* this Start's */
 } CU;
 #ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
@@ -894,6 +896,7 @@ static void cu_gap_locked(long long now)
     CU.clean_ms = now;
     CU.above_ms = 0;
     CU.repay = CU.standing_paid = 0;
+    CU.reserve_from = 0;
     CU.rep_ms = now; /* the first unit after a gap can arrive ahead of the decoder's catch-up burst */
     CU.rate_ms = 0;
     CU.deficit = 0;
@@ -971,7 +974,7 @@ static long long cu_reserve_locked(void)
 {
     const unsigned unit = UNIT_PCM / 4;
     long long extra = CU.down - CU_D0 * unit;
-    return CU.n * unit + (CU.st.mode && extra > 0 ? extra : 0);
+    return CU.n * unit + (CU.st.mode ? extra : 0);
 }
 /* A steady paced Start can play below twelve. Keep its measured floor within
  * a unit when working off a backlog. An irregular Start uses the fixed target. */
@@ -1096,7 +1099,8 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int assist, int *nz)
     unsigned h = CU.head, len;
     unsigned low = CU.splice_interval >= CU_SLOW_SPLICE_MS ? CU_TIGHT : CU_LOW;
     if (CU.state == CU_RUN && CU.deficit >= (low == CU_LOW ? 2 : 1) * (UNIT_PCM / 4) && CU.n <= low && CU.last_len &&
-        cu_splice_due_locked(now) &&
+        (low != CU_LOW || CU.down <= CU_LOW * (UNIT_PCM / 4) ||
+         CU.rate_origin - CU.rate_mark >= CU_GAP_MS * 48) && cu_splice_due_locked(now) &&
         now - CU.last_in <= CU_LIVE_MS && now - CU.rep_ms >= CU_REP_MS) {
         /* the phone's clock is slower than the device's: the last unit again, faded in from what it led into */
         len = CU.last_len;
@@ -1154,9 +1158,26 @@ static void cu_pushed_locked(unsigned frames, int result)
         CU.dev_ms = mono_ms();
     }
     CU.down += frames + CU.retry_frames;
+    if (!CU.ring_full_ms && CU.dev_last == CU.dev0 && CU.down >= CU_STOCK_RING_FRAMES)
+        CU.ring_full_ms = mono_ms();
     CU.retry_n = CU.retry_head = CU.retry_frames = 0;
     if (CU.sil_run && CU.state == CU_RUN) CU.st.sil++, CU.st.sil_frames += CU.sil_run;
     CU.sil_run = 0;
+}
+/* On the first device advance, estimate the reserve of a paced Start.
+ * Five unit intervals prime the FIFO and nine more fill the 200 ms stock
+ * ring. Allow half a tick for the feeder phase. Observing a write late
+ * adds both elapsed time and accepted frames, which cancel each other. */
+static void cu_measure_start_locked(unsigned long long accepted, long long now)
+{
+    if (!accepted || CU.start_reserve || !CU.ring_full_ms) return;
+    const unsigned unit = UNIT_PCM / 4;
+    long long target = (CU_START - 1 + (CU_STOCK_RING_FRAMES - 1) / unit) * unit + unit / 2 +
+                       (now - CU.ring_full_ms) * 48 - (long long)accepted;
+    /* Leave half a unit for the phase between a feeder tick and ingress. */
+    long long maximum = (CU_TIGHT + CU_D0) * unit - unit / 2;
+    if (target < CU_D0 * unit) target = CU_D0 * unit;
+    CU.start_reserve = target > maximum ? maximum : target;
 }
 /* g_cu_mx held: one tick's bookkeeping before any hand-off: what the device took since the last tick, the no-clock
  * fallback, the cap */
@@ -1173,6 +1194,7 @@ static void cu_account_locked(unsigned long long dev, long long now)
         if (xrun != CU.xrun) CU.xrun = xrun, cu_gap_locked(now);
         unsigned long long c = dev - CU.dev_last;
         int had_clock = CU.dev_last != CU.dev0;
+        cu_measure_start_locked(dev - CU.dev0, now);
         CU.dev_last = dev;
         if ((long long)c > CU.down) CU.sil_run += c - (unsigned long long)CU.down, CU.down = 0;
         else CU.down -= (long long)c;
@@ -1206,14 +1228,21 @@ static void cu_account_locked(unsigned long long dev, long long now)
     const unsigned unit = UNIT_PCM / 4;
     long long reserve = cu_reserve_locked();
     unsigned target = cu_target_locked();
-    /* A tick can sample the FIFO a unit ahead while stock is a unit
-     * behind. Use the combined floor across the whole standing window. */
-    long long excess = CU.n * (long long)unit + CU.down - (CU_TIGHT + CU_D0) * unit;
+    /* After pacing settles, measure FIFO and stock together across a
+     * full shrink window. A write can move a unit from one to the other.
+     * Pay a standing debt once; a new gap starts a new observation. */
     int regular = !CU.uneven_start && !CU.st.wide && !CU.st.fb;
-    if (CU.st.mode || excess <= 0)
-        CU.standing_ms = 0;
-    else if (!CU.standing_ms)
-        CU.standing_ms = now;
+    if (!CU.st.mode && !CU.standing_paid && CU.start_reserve && (!regular || !CU.st.sdrop) &&
+        now - CU.act_ms >= CU_STANDING_MS && now - CU.clean_ms >= CU_STANDING_MS) {
+        long long total = CU.n * (long long)unit + CU.down;
+        if (!CU.reserve_from || total < CU.reserve_floor) CU.reserve_floor = total;
+        if (!CU.reserve_from) CU.reserve_from = now;
+        if (now - CU.reserve_from >= CU_SHRINK_MS) {
+            long long debt = CU.reserve_floor - CU.start_reserve;
+            if (debt > 0) CU.repay = regular ? (unsigned)((debt + unit / 2) / unit) * unit : (unsigned)debt;
+            CU.standing_paid = 1;
+        }
+    }
     if (reserve <= target * unit) {
         cu_level_locked(now);
     } else if (!CU.above_ms) {
@@ -1221,8 +1250,9 @@ static void cu_account_locked(unsigned long long dev, long long now)
     } else if (CU.n && now - CU.above_ms >= CU_SHRINK_MS) {
         long long surplus = cu_aac_balance_locked() - CU.drift_base - (long long)CU.drift_trims * unit;
         long long relative = CU.rate_mark - CU.rate_origin - CU.paid * (long long)unit;
-        if (CU.st.mode || surplus >= 2 * unit || (CU.trend == 3 && now - CU.rate_at >= CU_SLOW_SPLICE_MS &&
-             now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2 && relative >= 0)) {
+        if (CU.st.mode || surplus >= CU_GAP_MS * 48 ||
+            (CU.trend == 3 && CU.splice_interval >= CU_SLOW_SPLICE_MS && now - CU.rate_at >= CU_SLOW_SPLICE_MS &&
+             now - CU.rate_step_ms <= CU_RATE_MS + CU.splice_interval / 2 && relative >= (long long)unit / 2)) {
             if (!CU.st.mode && !cu_splice_due_locked(now)) return;
             if (CU.st.mode) cu_trim_locked(CU.n - 1, &CU.st.kdrop, now);
             else {
@@ -1232,22 +1262,6 @@ static void cu_account_locked(unsigned long long dev, long long now)
                 cu_trim_locked(CU.n - 1, &CU.st.drop, now);
             }
             CU.above_ms = cu_reserve_locked() > target * unit ? now : 0;
-        } else if (!CU.repay && !CU.standing_paid && (!CU.st.sdrop || CU.st.wide || CU.uneven_start) &&
-                   (regular || now - CU.rate_step_ms >= CU_STANDING_MS) && CU.standing_ms &&
-                   now - CU.standing_ms >= CU_STANDING_MS && excess >= unit) {
-            /* In a continuous nominal stream no new delay can accumulate
-             * after this debt is paid. Stock's write and the feeder tick
-             * move in and out of phase; sampling their high point again
-             * much later must not charge the same standing delay twice. */
-            if (regular) {
-                CU.repay = (unsigned)(excess / unit) * unit;
-                CU.standing_paid = 1;
-            } else {
-                /* A stalled Start or a gap can leave data in stock as
-                 * well. Re-evaluate after each unit has played through. */
-                CU.repay = unit;
-                CU.standing_ms = now - CU_STANDING_MS + CU_SHRINK_MS;
-            }
         }
     }
 }
@@ -1417,13 +1431,15 @@ static void cu_flush_snapshot(int state, struct cu_stat *finished)
     CU.act_ms = CU.last_in = CU.rep_ms = CU.tick_ms = CU.due_ms = 0;
     CU.clean_floor = CU_TIGHT;
     CU.repay = CU.standing_paid = 0;
+    CU.reserve_from = 0;
+    CU.ring_full_ms = CU.start_reserve = 0;
     CU.prime_ms = CU.splice_ms = CU.splice_interval = 0;
     CU.preactive = CU.retry_n = CU.retry_head = CU.retry_frames = 0;
     CU.start_refused = CU.cold_direct = CU.uneven_start = 0;
     CU.aac0_ms = CU.aac_ms = CU.rate_ms = CU.deficit = CU.drift_base = 0;
     CU.aac_frames = CU.drift_trims = 0;
     CU.xrun = __sync_fetch_and_add(&S.xrun, 0);
-    CU.clean_ms = CU.wide_at = CU.above_ms = CU.standing_ms = 0;
+    CU.clean_ms = CU.wide_at = CU.above_ms = 0;
     CU.state = state;
     if (state == CU_COLLECT) {
         memset(&CU.st, 0, sizeof CU.st);
@@ -1487,6 +1503,7 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now, int act, unsigned
          * stall cannot be subtracted from audio accepted afterward. */
         unsigned long long dev = __sync_fetch_and_add(&g_dev_frames, 0);
         long long used = (long long)(dev - CU.dev_last);
+        cu_measure_start_locked(dev - CU.dev0, now);
         CU.dev_last = dev;
         if (used) CU.dev_ms = now;
         CU.down = CU.down > used ? CU.down - used : 0;

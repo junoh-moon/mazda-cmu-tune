@@ -193,10 +193,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   toward the target and the trim window. Reaching the target or less restarts the trim window. In TIGHT it
   also needs a lasting net surplus measured at AAC ingress. When WIDE closes, TIGHT starts a fresh balance.
   Only clock-drift trims debit that balance. A balanced decoder catch-up can use the space above the target
-  without a trim. When the FIFO floor stays above target for 120 s at nominal ingress after priming,
-  shrinking recovers standing delay from a late device or decoder.
-  A late device or decoder can leave standing delay even on a link
-  sending at the nominal rate. A one-off burst of genuinely extra units can qualify for a TIGHT trim. The owner may hear a brief skip of one 21.33 ms unit every two seconds,
+  without a trim. A late device or decoder can also leave standing delay at nominal ingress. A one-off burst of genuinely extra units can qualify for a TIGHT trim. The owner may hear a brief skip of one 21.33 ms unit every two seconds,
   blended across the 256-frame splice, until the excess clears.
   An AAC ingress gap of at least 200 ms during clocked playback, a dry device, or an ALSA `-EPIPE` enters WIDE. The 47-unit
   ceiling applies in both modes. The arrival-gap histogram and the mode use the same AAC ingress timing.
@@ -233,19 +230,21 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   A repeat consumes one unit of the measured deficit. Corrections are spaced by at least three
   quarters of the measured time for one unit of drift, or seven eighths for intervals of at
   least 30 seconds. Slow differences can be corrected before
-  the FIFO runs down to two units. Each correction is one 1,024-frame unit with a 256-frame crossfade.
+  the FIFO runs down to two units. A fast deficit also needs stock down to two units
+  or a measured phase loss of at least 200 ms before it can repeat. Each correction is one 1,024-frame unit with a 256-frame crossfade.
   At 48 kHz, a steady difference of 20, 50 or 100 ppm amounts to 3.375, 8.4375 or 16.875
   units per hour. Whole-unit corrections leave up to one unit (21.33 ms) of relative phase.
   A gap resets the rate measurement. The device thread continues to count accepted frames.
 - During a regular Start, the feeder observes the FIFO floor while the stock ring is running.
   WIDE recovery can use that lower floor plus one unit, up to the twelve-unit target. A sustained
   slow buildup in TIGHT uses the measured floor so that drift does not add a permanent unit. A Start with
-  uneven arrival or decoder timing uses twelve. In TIGHT, a standing excess at nominal rate can
-  be worked off without dropping a decoded unit. At most 16 of its 1,024 frames are removed per
-  hand-off by linear interpolation between the stereo samples, retaining both endpoints. One
-  unit of standing delay takes 64 hand-offs at about 1.6% faster playback. The measured debt
-  is charged once after a regular Start. After a stalled Start or a gap the feeder remeasures
-  after each unit of delay has played through. WIDE can skip sound after
+  uneven arrival or decoder timing uses twelve. In TIGHT, the first device writes after the stock ring fills
+  give a reference for a paced Start, including the observed sink startup and device buffering.
+  After 120 seconds clean, the feeder measures the minimum combined FIFO and stock reserve
+  over two seconds. It repays the excess once. A fresh gap starts another observation.
+  Repayment interpolates at most 1,021 interior stereo frames per hand-off and removes at
+  most 16 frames per 1,024. Both endpoints survive. A regular Start uses whole units of debt.
+  WIDE can skip sound after
   a finite gap even when direct push has kept every unit.
 - Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
   before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock
@@ -327,9 +326,10 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   The short comparison checks unit IDs before any WIDE trim. Both arms use the production discard decision
   during direct push. The cold-boot case reports each missing ID span. Each seed logs ceiling losses and
   catch-up discards for both paths, with a zero ceiling-loss budget for ordinary balanced input and a
-  separate bound for scheduled stock refusals or cold catch-up. In the long replay with equal input and
-  output rates, standing delay can fall only by deleting the excess. The test checks that uncapped deletions are charged
-  to recovery trims and that the target is reached while audio is still arriving.
+  separate bound for scheduled stock refusals or cold catch-up. After a finite episode, every live endpoint from 200 seconds onward must remain
+  in TIGHT, below the independent FIFO, stock and device ceiling and within two units of matched
+  clean playback. The check measures silence on the direct schedule and accounts for opening skips,
+  paced WIDE trims, bounded refusal or boot losses, and isolated edits due to relative clock drift.
   W42 has no silence in either model. The lowest reserve late in the slow part is
   about 143 ms (chain + FIFO; 79 ms in the chain) on the gate's device and 309 ms (235 ms in the chain) on dmix, so a stall of the
   pusher must be longer than that to be heard. A pause of the whole process is heard from about 120 ms on the dmix

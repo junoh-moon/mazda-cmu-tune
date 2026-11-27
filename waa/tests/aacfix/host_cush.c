@@ -2048,7 +2048,7 @@ static void standing_audio(void)
  * delay on clean, impaired and direct arms, including the stock start gate. */
 static void finite_examples(void)
 {
-    const int count = 172000;
+    enum { count = 172000 };
     const op_t ops[] = {{'u', count}};
     unsigned state = 8;
     make_seed_plan(&state, 0, SEQUENTIAL);
@@ -2065,7 +2065,11 @@ static void finite_examples(void)
             p.rise_ms = p.fall_ms = k == 1 ? 18000 : 12000;
             p.plateau_ms = 10000;
         }
-        long long delay[3], silence[3], holes[3], second = 0;
+        static long long clean_end[count];
+        long long delay[3], silence[3], holes[3], second = 0, worst = 0;
+        long long last_fault = k == 0 ? 12000 : k == 3 ? 3200 * 1024 / 48 + 900 :
+                               p.ramp_from_ms + p.rise_ms + p.plateau_ms + p.fall_ms;
+        long long deadline = (last_fault + 200000) * 1000000;
         unsigned repeats[3];
         int missing[3], ok = 1;
         for (int arm = 0; arm < 3; arm++) {
@@ -2079,7 +2083,17 @@ static void finite_examples(void)
             delay[arm] = delay_ms(count - 500, count - 50, 0);
             silence[arm] = v.sil_frames;
             holes[arm] = v.sil_n;
-            if (arm == 1 && holes[arm] > 1) second = D.sil_len[1];
+            if (arm == 0) memcpy(clean_end, D.unit_end_ns, sizeof clean_end);
+            if (arm == 1) {
+                if (holes[arm] > 1) second = D.sil_len[1];
+                for (int u = 0; u < count; u++) {
+                    if (g_arr_ns[u] < deadline || !clean_end[u] || !D.unit_end_ns[u] ||
+                        D.unit_end_ns[u] > sim_start_ns + g_arr_ns[count - 1]) continue;
+                    long long delta = llabs(D.unit_end_ns[u] - clean_end[u]);
+                    if (delta > worst) worst = delta;
+                }
+                ok &= D.last_wide < sim_start_ns + deadline && D.last_hole_end < sim_start_ns + deadline;
+            }
             count_units(0, &missing[arm], &repeats[arm]);
             ok &= missing[arm] == (int)(v.sdrop + v.kdrop) && repeats[arm] == 0;
             memset(&faults, 0, sizeof faults);
@@ -2090,7 +2104,7 @@ static void finite_examples(void)
                  !k ? "469 ms startup stall" : k == 1 ? "18 s transport rise" :
                  k == 2 ? "12 s rise with 25 waiting" : "900 ms gap", delay[0], delay[1], delay[2],
                  repeats[1], holes[1], holes[2], second / 48., silence[1] / 48., silence[2] / 48.);
-        check(ok && llabs(delay[1] - delay[0]) <= 42 && silence[1] <= silence[2], line);
+        check(ok && worst <= PHASE_NS && silence[1] <= silence[2], line);
     }
 }
 

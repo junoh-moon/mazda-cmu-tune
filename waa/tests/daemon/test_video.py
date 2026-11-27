@@ -142,6 +142,10 @@ class VideoRows(unittest.TestCase):
         rows = self.run_script(["t 175000", "s wired active", f"w {v}", "t 182000", "s wired end"])
         self.assertEqual([r.split(" lag=")[1] for _, r in rows if " lag=" in r],
                          ["2/4/4/4/0/1/0/27/27o", "3/7/8/9/0/2/0/42/42o"])
+        # the second minute's own row names a wired session too (an omitted transport means wireless)
+        self.assertIn("video transport=wired lag=3/7/8/9/0/2/0/42/42o", [r for _, r in rows])
+        w = self.run_script(["t 175000", "s wireless active", f"w {v}", "t 182000", "s wireless end"])
+        self.assertIn("video lag=3/7/8/9/0/2/0/42/42o", [r for _, r in w])
 
     def test_unconfirmed_drop_cannot_label_even_a_gap(self):
         v = state(160, {130: 3}, {130: 3}, {}, {}, vdrop="miss", lat="1/4/8/12/0/2/0/1800/1799",

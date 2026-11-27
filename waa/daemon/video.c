@@ -224,6 +224,8 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
                 int wrote;
                 if (!posted && strlen(row) + 6 + n + 22 <= 383)
                     wrote = posted = note("%s lag=%so", row, lag);
+                else if (strcmp(vd.transport, "wireless"))
+                    wrote = note("video transport=%s lag=%so", vd.transport, lag);
                 else
                     wrote = note("video lag=%so", lag);
                 if (wrote) memcpy(seen, lag, n + 1);

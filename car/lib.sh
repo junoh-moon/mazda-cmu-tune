@@ -627,7 +627,27 @@ radio_on() {
             rmdir "$RADIO_SAVED" && sync ||
             { echo 'WARN: radio: cannot restore Wi-Fi trial history'; return 0; }
     fi
-    if ! { radio_clear_want && { [ -f "$HERE/recipes/fw-psi.bin" ] || radio_drop_psi; }; }; then
+    # A reused USB can still hold recipes absent from this ZIP. Accept only
+    # the images named in this package's list with matching recipe bytes.
+    rf_images=' '
+    rf_stock=
+    rf_manifest=$HERE/recipes/fw-images.txt
+    if [ -f "$rf_manifest" ]; then
+        while read -r rf_n rf_hash; do
+            case "$rf_n" in
+                stock) rf_stock=$rf_hash;;
+                tim|psi)
+                    if [ "${#rf_hash}" = 32 ] && [ "$(md5 "$HERE/recipes/fw-$rf_n.bin")" = "$rf_hash" ]; then
+                        rf_images="$rf_images$rf_n "
+                    else
+                        echo "WARN: radio: firmware recipe fw-$rf_n.bin differs from the package"
+                    fi;;
+            esac
+        done < "$rf_manifest"
+    fi
+    if ! { radio_clear_want && {
+        case "$rf_images" in *' psi '*) :;; *) radio_drop_psi;; esac
+    }; }; then
         radio_disarm || :
         echo 'WARN: radio: firmware search folder unavailable (old request or image could not be cleared)'
         return 0
@@ -659,13 +679,10 @@ radio_on() {
     # Stage by inode at INSTALL. The digest name keeps this boot's image
     # stable when a later package atomically replaces fw-psi or fw-tim.
     rf_pins=
-    rf_stock=$(awk '$1 == "md5" {print $2}' "$HERE/recipes/fw-tim.bin" 2>/dev/null)
     if [ "${#rf_stock}" = 32 ]; then rf_pins="stock $rf_stock
 "; fi
-    for rf_rec in "$HERE"/recipes/fw-*.bin; do   # each image is one recipe of the package (patches/wl128x_fw.py)
-        [ -f "$rf_rec" ] || continue
-        rf_n=${rf_rec##*/fw-}; rf_n=${rf_n%.bin}
-        case "$rf_n" in ''|stock|*[!a-z]*) continue;; esac
+    for rf_n in $rf_images; do
+        rf_rec=$HERE/recipes/fw-$rf_n.bin
         rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
         rf_file=$RADIO/fw-$rf_n/${RADIO_FW#/lib/firmware/}
         if [ ! -e "$rf_file" ] && [ "$(md5 "$rf_file.kept")" = "$rf_want" ]; then

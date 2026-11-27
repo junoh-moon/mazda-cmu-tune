@@ -171,19 +171,37 @@ radio_menu() (
     export CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH
     menu "$@"
 )
-# v1.6.5 made psi with the old recipe and staged the same inode by digest.
-# Manufacture those bytes with the real opt-in recipe, then install the default package over them.
+# Use the packager's recipe generator for a study USB alongside the default one.
 fw_name=${WLFW#lib/firmware/}
-ARM_WITH_PSI=1 python3 -I "$REPO/tools/make_recipes.py" "$F/experiment" >/dev/null
+default_pkg=$PKG
+PKG=$F/usb/study
+cp -r "$default_pkg" "$PKG"
+ARM_WITH_PSI=1 python3 -I "$REPO/tools/make_recipes.py" "$PKG/recipes" >/dev/null || exit 1
 psi="$RD/fw-psi/$fw_name"
-cp "$F/experiment/fw-psi.bin" "$PKG/recipes/fw-psi.bin"
 o=$(radio_menu 3)
 psi_pin=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-psi.bin")
 stage="$RD/images/$psi_pin/$fw_name"
 check 'explicit psi build installs and pins that study image without seeding want' \
     '[ "$(m5 "$psi")" = "$psi_pin" ] && [ "$psi" -ef "$stage" ] && grep -qx "psi-enabled $psi_pin" "$RD/fw.pins" && [ ! -e "$RD/want" ]'
-rm "$PKG/recipes/fw-psi.bin"
-# The candidate used the same bytes and a plain "psi" pin.
+# Model only the insmod syscall. The selector reads the installer-produced pins and images.
+printf '#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]\n' > "$F/radio-tools/insmod"
+chmod +x "$F/radio-tools/insmod"
+mkdir -p "$F/data_persist/mx5-aa-dr/guard" "$F/config-mfg"
+: > "$F/data_persist/mx5-aa-dr/guard/waa-on"; : > "$F/config-mfg/wl1271-nvs.bin"
+radio_request_psi() {
+    printf '00000002-0000-4000-8000-000000000002\n' > "$F/proc/sys/kernel/random/boot_id"
+    "$SHELL_BIN" "$RD/pick" install "$(m5 "$F/$WLKO")" "$RPIN" rearm >/dev/null || return 1
+    printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
+    CMUTUNE_PATH=$F/radio-tools "$SHELL_BIN" "$RD/pick"
+}
+picked=$(radio_request_psi)
+checkv 'study INSTALL lets the selector publish the requested psi image' \
+    'echo "$picked" | grep -q "driver=diag .* fw=psi$" && cmp -s "$F/lib/firmware/3.0.35/$fw_name" "$psi"' 'echo "$picked"'
+rm -rf "$F/var/run/cmutune-radio-fw/active"
+# v1.6.5 used the same bytes and a plain "psi" pin. Its recipe survives on the reused USB.
+cp "$PKG/recipes/fw-psi.bin" "$default_pkg/recipes/"
+PKG=$default_pkg
+cp "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-leftover.bin"
 sed -i 's/^psi-enabled /psi /' "$RD/fw.pins"
 ln "$psi" "$psi.kept"
 cp "$psi" "$RD/fw-psi.bin"
@@ -192,9 +210,18 @@ ln -s "$RD/images/$psi_pin" "$F/var/run/cmutune-radio-fw/active"
 printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
 rm "$RD/fw-tim/$fw_name"
 o=$(radio_menu 3)
-checkv 'default INSTALL removes the old psi files and digest even with a live flash link, and repairs tim' \
+checkv 'default INSTALL ignores stray psi, drops old psi files and pins, and repairs tim' \
     '[ -f "$RD/fw-tim/$fw_name" ] && [ ! -e "$psi" ] && [ ! -e "$psi.kept" ] && [ ! -e "$RD/fw-psi.bin" ] && [ ! -e "$stage" ] && [ ! -e "$F/lib/firmware/3.0.35/$fw_name" ] && [ ! -e "$RD/want" ] && ! grep -q "^psi" "$RD/fw.pins"' 'echo "$o"'
-rm -f "$F/var/run/cmutune-radio-fw/active"
+check 'default INSTALL ignores other undeclared fw recipes' \
+    '[ ! -e "$RD/fw-leftover" ] && ! grep -q "^leftover " "$RD/fw.pins"'
+picked=$(radio_request_psi)
+checkv 'default INSTALL with stray psi makes a psi request select stock as not shipped' \
+    'echo "$picked" | grep -q "driver=diag .* fw=stock fwwhy=not-shipped$"' 'echo "$picked"'
+rm -f "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-leftover.bin"
+rm -rf "$F/var/run/cmutune-radio-fw/active"
+rm -f "$RD/want" "$F/data_persist/mx5-aa-dr/guard/waa-on" "$F/config-mfg/wl1271-nvs.bin" \
+      "$F/tmp/cmutune-radio"
+printf '0123456789abcdef\n' > "$F/proc/sys/kernel/random/boot_id"
 # The older tmpfs can remain live during a repair. A shipped tim image remains stable.
 mkdir -p "$F/tmp/cmutune-radio-fw/ti-connectivity"
 cp "$RD/fw-tim/$fw_name" "$F/tmp/cmutune-radio-fw/$fw_name"

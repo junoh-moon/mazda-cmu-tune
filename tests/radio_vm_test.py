@@ -251,6 +251,9 @@ check('first start without want selects the stock image with the diagnostic modu
       first_boot.returncode == 0 and 'FW_WANT absent' in first_log and
       'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=stock\n' in first_log and
       f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in first_log)
+check('first start finishes Wi-Fi startup with live SDIO and stock firmware at interface-up',
+      'START_WIFI rc=0' in first_log and re.search(r'^wl12xx_sdio .* Live', first_log, re.M) and
+      f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in first_log)
 check('the selector chose the copy with the tim image requested by the daemon',
       'FW_WANT fw=tim gen=1 seq=1\n' in log and
       'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=tim\n' in log)

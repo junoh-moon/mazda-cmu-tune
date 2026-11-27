@@ -51,7 +51,7 @@ static struct {
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     long long lat_pid, lat_sid;
-    char lat_seen[3][96]; /* clock minutes accepted by the writer, including provisional snapshots */
+    char lat_seen[3][112]; /* clock minutes accepted by the writer, including provisional snapshots */
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
     long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
     int end_read; /* the end sample's read is in text, for video_session_count */
@@ -182,16 +182,18 @@ static void gap_rows(int end, int latency);
 static size_t lag_word(const char *v, long long *minute)
 {
     const char *p = v;
-    for (unsigned j = 0; j < 7; j++) {
+    for (unsigned j = 0; j < 9; j++) {
         char *e;
         if (*p != '-' && (*p < '0' || *p > '9')) return 0;
         errno = 0;
         long long x = strtoll(p, &e, 10);
         if (errno || e == p || x < (j >= 1 && j <= 3 ? -1 : 0) ||
-            (j && x > UINT_MAX) || (j < 6 ? *e != '/' : *e && !strchr(", \n", *e)))
+            (j && x > UINT_MAX))
             return 0;
         if (!j) *minute = x;
-        if (j == 6) return (size_t)(e - v);
+        /* Seven fields in the first FIFO preload, nine with ordered/stamped. */
+        if (*e != '/')
+            return (j == 6 || j == 8) && strchr(", \n", *e) ? (size_t)(e - v) : 0;
         p = e + 1;
     }
     return 0;
@@ -220,10 +222,10 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
                 /* Reserve a signed 64-bit timestamp, its space and the newline.
                  * An unusually wide row or a second due minute keeps its own whole field. */
                 int wrote;
-                if (!posted && strlen(row) + 5 + n + 22 <= 383)
-                    wrote = posted = note("%s lag=%s", row, lag);
+                if (!posted && strlen(row) + 6 + n + 22 <= 383)
+                    wrote = posted = note("%s lag=%so", row, lag);
                 else
-                    wrote = note("video lag=%s", lag);
+                    wrote = note("video lag=%so", lag);
                 if (wrote) memcpy(seen, lag, n + 1);
             }
             if (v[n] != ',') break;
@@ -323,23 +325,32 @@ static void minute_row(int end)
             big = m[i];
     }
     char row[384], lt_in[48], lt_out[48] = "";
-    int at = snprintf(row, sizeof row, "video transport=%s n=%u idle=%u lost=%u", vd.transport, used, idles, lost);
+    const char *latency = own_record() && num("probe", 0) == 1 && !strcmp(vdrop(), "off") ? value("lat") : NULL;
+    int at = snprintf(row, sizeof row, "video");
+    if (!latency || strcmp(vd.transport, "wireless"))
+        at += snprintf(row + at, sizeof row - at, " transport=%s", vd.transport);
+    at += snprintf(row + at, sizeof row - at, " n=%u", used);
+    if (!latency || idles)
+        at += snprintf(row + at, sizeof row - at, " idle=%u", idles);
+    if (!latency || lost)
+        at += snprintf(row + at, sizeof row - at, " lost=%u", lost);
     if (used) {
         at += side(row + at, sizeof row - at, "in", in, idle, sec, n, lt_in, sizeof lt_in);
         if (probe)
             at += side(row + at, sizeof row - at, "out", out, idle, sec, n, lt_out, sizeof lt_out);
         else
             at += snprintf(row + at, sizeof row - at, " out=n/a");
+        if (latency && probe && !strcmp(strchr(lt_in, '='), strchr(lt_out, '=')))
+            lt_out[0] = 0; /* same low-rate counts and worst second on both sides */
         at += snprintf(row + at, sizeof row - at, "%s%s", lt_in, lt_out);
     }
-    const char *latency = own_record() && num("probe", 0) == 1 && !strcmp(vdrop(), "off") ? value("lat") : NULL;
     /* When no seconds were idle, all and in have exactly the same floor. */
     if (na && (!latency || idles || !used))
         at += snprintf(row + at, sizeof row - at, " all=%u/%u/%u/%u", all[0], all[(na - 1) * 10 / 100],
                        all[(na - 1) * 50 / 100], all[na - 1]);
     if (runs)
         at += snprintf(row + at, sizeof row - at, " zero=%u/%u@%lld", runs, longest, longest_at * 1000);
-    else if (na)
+    else if (na && !latency)
         at += snprintf(row + at, sizeof row - at, " zero=0");
     if (used || frames)
         at += snprintf(row + at, sizeof row - at, latency ? " frames=%u/%u kib=%u@%lld/%u" :
@@ -375,7 +386,8 @@ static void minute_row(int end)
        runs (VideoDataWorkItem::run, adv14 E01), so it is the receiver's dequeue spread and adds nothing
        the arrival spread does not show; it is not written. */
     if (best[2])
-        at += snprintf(row + at, sizeof row - at, " b500=%lld/%lld@%lld span=%lld", best[2], best[3], best[1], best[4]);
+        at += snprintf(row + at, sizeof row - at, latency ? " b500=%lld/%lld@%lld/%lld" :
+                       " b500=%lld/%lld@%lld span=%lld", best[2], best[3], best[1], best[4]);
     /* H8: the arrival gaps above 100/250/500 ms and the key-frame count are
      * cumulative in the preload; publish their deltas and the first frame's
      * stamp at every minute, including on a drive that ends with a power cut. */
@@ -444,7 +456,7 @@ static void minute_row(int end)
             unsigned near[SECS];
             if (latency && sec[wi] <= newest && !list("lnear", near)) {
                 unsigned x = near[sec[wi] - (newest - SECS + 1)];
-                if (x) snprintf(lag, sizeof lag, " lag=%u", x - 1);
+                if (x) snprintf(lag, sizeof lag, " lag=%uo", x - 1);
             }
             note("video_worst sid=%lld at=%lld in=%u out=%u kib=%u%s%s%s",
                  num("sid", -1), at, in[wi], out[wi], k[wi], lag, *ctx ? " " : "", ctx);
@@ -532,11 +544,11 @@ static void gap_rows(int end, int latency)
         while (c < ncap && cap[c].at != f[0])
             c++;
         const char *more = c < ncap ? cap[c].ctx : "";
-        /* With lat this is the delay of the actual gap-ending frame. Older
+        /* With lat the FIFO associates this estimate with the gap-ending input. Older
          * ten-field tuples carry receiver-clock step here, which is ignored. */
         char lag[24] = "";
         if (latency && f[9] >= 0 && f[9] <= UINT_MAX)
-            snprintf(lag, sizeof lag, " lag=%u", (unsigned)f[9]);
+            snprintf(lag, sizeof lag, " lag=%uo", (unsigned)f[9]);
         if (!note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
                   "quiet=%lld%s%s%s",
                   sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], lag, *more ? " " : "", more))

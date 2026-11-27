@@ -175,9 +175,9 @@ kill "$child" 2>/dev/null || :
 wait "$child" || :
 exit "$rc"
 """
-        video = (b'161500 video transport=wireless n=60 lag=1/4/127/204/1233/13/0\n'
-                 b'161500 video_gap sid=1 at=130070 ms=1000 lag=4\n'
-                 b'161500 video_worst sid=1 at=130000 in=2 out=2 kib=10 lag=12\n')
+        video = (b'161500 video lag=150000/204/987/3021/4567/13/1/1500/1499o\n'
+                 b'161500 video_gap sid=1 at=130070 ms=1000 lag=3021o\n'
+                 b'161500 video_worst sid=1 at=130000 in=2 out=2 kib=10 lag=12o\n')
         (self.r.root / 'tmp/video-rows').write_bytes(video)
         rc, screen = self.r.sh(script, 'export joins fake daemon')
         self.assertEqual(rc, 0, screen)

@@ -459,29 +459,36 @@ a deinit, up to a second of them waits for it.
 
 ### Input-to-sink delay
 
-With a confirmed `vdrop=off` and one sink probe, an input timestamp enters a 128-frame FIFO before the stock
-appsrc push. Each sink hand-off consumes the oldest timestamp. Both probes reuse their monotonic clocks and
-mutex. The publisher copies new delay samples and sorts its copy outside that mutex. Three clock minutes
-are retained. Each holds up to 4,096 samples (3,600 at 60 Hz). Beyond that count both percentiles read −1,
-and the maximum, stretch and queue peak continue. With no matches the maximum also reads −1.
+With a confirmed `vdrop=off` and one sink probe, vidmon records each arrival's monotonic time before
+the stock appsrc push. The stock player gives every buffer `GST_CLOCK_TIME_NONE`. Its live appsrc has
+automatic timestamping disabled. In a stock ARM src-pad probe the first timestamp was zero and the next
+seven were NONE. The decoder obtains its output timestamp from the Freescale timestamp manager, which
+can advance the previous time by a frame interval. This path provides no per-frame identifier.
 
-`lat=minute/p50/p95/max/stretch/peak/unmatched,...` uses the sink hand-off's clock minute and nearest-rank
-percentiles in whole milliseconds. The stretch runs from the first to the last consecutive hand-off over
-100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
-alignment. A stretch crossing a minute boundary contributes its overlap to each observed minute. The peak
-counts outstanding inputs, including the frame in the stock push. The gap tuple gains the matched delay
-of its ending input (−1 while unknown). `lnear` holds delay + 1 of the sink frame nearest each second
-boundary, or zero when unavailable.
+Each sink hand-off takes the oldest arrival in a 128-entry FIFO. **Every delay is an order estimate.**
+The daemon marks each estimate with a trailing `o`, including estimates on individual gap and worst rows.
+The preload publishes `lat=minute/p50/p95/max/stretch/peak/unmatched/ordered/stamped,...` by the sink
+hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those pairs whose sink
+timestamp differs from the NONE written by the stock push. Even a zero timestamp counts as stamped.
+This cross-check shows how often a timestamp appeared downstream. Equal counts cannot establish identity.
 
-Inputs still in flight carry over minute boundaries. A failed push removes its input. Excess sink outputs,
-overwritten input stamps and inputs abandoned at play or deinit count as unmatched. When the FIFO
-overflows, the corresponding oldest outputs are skipped before pairing resumes. If both probes have been
-quiet for at least 500 ms and a new input arrives first, residual inputs are counted as unmatched and
-matching starts again at that input. A sink hand-off arriving first can still measure a genuine long wait.
-A silent decoder loss can bias the ordinal pairs until that boundary. Treat the affected stretch as
-uncertain. With display drop on, intentional omissions have no frame IDs at the sink, so ordinal delays
-would accumulate a fictitious backlog. The preload omits them. The synthetic vidmon test times both probes together with a simulated clock.
-A native arm64 MacBook pod measured 18 ns per input/sink pair with matching disabled and 24 ns with it enabled.
+Times are whole milliseconds. The publisher copies new samples and sorts its copy outside the frame mutex.
+Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096
+samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs
+above 100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
+alignment. A stretch crossing a minute boundary contributes its overlap to each observed minute.
+Peak includes the frame in the stock push. The gap tuple carries the ordered delay of its ending input
+(−1 while unknown). `lnear` holds delay + 1 of the closest paired hand-off to each second boundary,
+or zero when unavailable.
+
+Pending inputs carry over minute boundaries. A failed push removes its input. Excess outputs, overwritten
+timestamps and inputs abandoned at play or deinit count as unmatched. After overflow, the corresponding
+oldest outputs are skipped. When both probes have been quiet for 500 ms and a new input arrives, the
+resumption minute counts the forgotten inputs as unmatched. If the decoder still holds the previous
+frame, its hand-off can look like a fast response to the new input. A silent decoder loss can shift every
+later pair, even with unmatched at zero. With display drop on or unconfirmed, vidmon omits lag.
+The two existing probes reuse their clocks and mutex. A native arm64 MacBook pod with a simulated clock
+measured 18 ns per input/sink pair disabled and 24 ns enabled, including the sink timestamp check.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs

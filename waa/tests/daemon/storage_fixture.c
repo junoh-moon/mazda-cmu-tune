@@ -335,17 +335,22 @@ static void video_state(int last)
 }
 /* The car's worst ordinary minute for the video rows: three new long arrival gaps (written the next
    minute, at most three) and display gaps, in a 25 fps session. */
+#define CAR_START_MS 9000000000LL
 static void car_video_state(int minute, int last)
 {
     static char text[4096];
     const char *dir = getenv("WAA_AAC_DIR");
-    long long sec = now / 1000;
+    long long clock_minute = now / 60000;
+    /* Six 1 s holes per minute occupy one tenth of the stream. Cycle their
+       phase over ten reads taken at the boundary: one reads the pre-hole state. */
+    int quiet = !last && minute % 10 == 1;
+    long long sec = now / 1000 - quiet;
     int at = snprintf(text, sizeof text,
         "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 vdrop=off sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
-        "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=1000001500 last_ms=%lld sec=%lld",
-        last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 3 * minute, minute, (long long)now - 9000,
-        9 * minute, 3 * minute, minute, (long long)now - 8900, (long long)now, sec);
+        "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=%lld last_ms=%lld sec=%lld",
+        last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 6 * minute, 6 * minute, (long long)now - 9000,
+        9 * minute, 6 * minute, 6 * minute, (long long)now - 8900, CAR_START_MS + 1500, sec * 1000, sec);
     const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
     for (unsigned k = 0; k < 4; k++) {
         at += snprintf(text + at, sizeof text - at, "%s", names[k]);
@@ -358,10 +363,10 @@ static void car_video_state(int minute, int last)
        minutes before, written already */
     at += snprintf(text + at, sizeof text - at, " worst=");
     for (unsigned i = 0; i < 10 && minute - (int)i / 3 >= 1; i++) {
-        long long t = 1000000000LL + 60000LL * (minute - (int)i / 3) - 50000 + (i % 3) * 15000;
+        long long t = (now - (last ? 42000 : 0)) - 60000LL * (i / 3) - 50000 + (i % 3) * 15000;
         at += snprintf(text + at, sizeof text - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%d/%u", i ? "," : "", t, 1734 - i * 97,
                        48213 + i * 1111, 27 - i, 1176 + i * 13, 25 + i, 1390 + i * 7, i == 0, i == 0 ? 15000 : -1,
-                       4u);
+                       3021u);
     }
     at += snprintf(text + at, sizeof text - at, " oworst=");
     for (unsigned i = 0; i < 10; i++)
@@ -369,10 +374,15 @@ static void car_video_state(int minute, int last)
                        1802 - i * 60);
     at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
                    (long long)now - 30000);
-    /* Current vidmon layout. Include a post-hole backlog in the budget. */
-    at += snprintf(text + at, sizeof text - at, " lat=%lld/4/127/204/1233/13/0", sec / 60 - 1);
+    at += snprintf(text + at, sizeof text - at, " lat=");
+    if (!last && minute % 10 == 2)
+        at += snprintf(text + at, sizeof text - at, "%lld/204/987/3021/4567/13/2/1491/1491,",
+                       clock_minute - 2);
+    unsigned pairs = last ? 1043 : 1490;
+    at += snprintf(text + at, sizeof text - at, "%lld/204/987/3021/4567/13/1/%u/%u",
+                   clock_minute - !last, pairs, pairs);
     for (unsigned i = 0; i < 64; i++)
-        at += snprintf(text + at, sizeof text - at, "%s5", i ? "," : " lnear=");
+        at += snprintf(text + at, sizeof text - at, "%s3022", i ? "," : " lnear=");
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -634,6 +644,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "car")) {
+        now = CAR_START_MS;
         direct_fw_files = 1;
         /* A car session of argv[2] minutes with the car's row mix (the v1.6.3 session of cmu-20261123-f7c4:
            per minute 10 task, 7 irq, 6 memory and 3 cpu rows; its event rows at their lengths) and every

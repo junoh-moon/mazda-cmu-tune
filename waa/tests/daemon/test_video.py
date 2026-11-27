@@ -106,35 +106,45 @@ class VideoRows(unittest.TestCase):
         frames[130] = 2
         first = ",".join("13" if s == 130 else "0" for s in range(97, 161))
         v = state(160, frames, frames, {}, {}, vdrop="off",
-                  lat="1/4/8/12/0/2/0,2/33/181/204/1200/13/1", lnear=first,
+                  lat="1/4/8/12/0/2/0/1800/1799,2/33/181/204/1200/13/1/60/60", lnear=first,
                   worst="130070/1000/450/1/1/1/1/0/-1/4")
         rows = self.run_script(["t 100000", "s wireless active", f"w {v}", "t 161500",
                                 "s wireless minute", "t 168000", "s wireless end"])
         minutes = [r for _, r in rows if r.startswith("video ")]
         self.assertEqual([re.search(r" lag=(\S+)", r)[1] if " lag=" in r else "-" for r in minutes],
-                         ["1/4/8/12/0/2/0", "2/33/181/204/1200/13/1"], minutes)
-        self.assertTrue(any(r.startswith("video_gap ") and " lag=4" in r for _, r in rows), rows)
-        self.assertTrue(any(r.startswith("video_worst ") and " lag=12" in r for _, r in rows), rows)
+                         ["1/4/8/12/0/2/0/1800/1799o", "2/33/181/204/1200/13/1/60/60o"], minutes)
+        fields = minutes[0].split()
+        self.assertIn("n=60", fields)
+        self.assertTrue(any(f.startswith("in_lt=") for f in fields))
+        for default in ("transport=", "idle=", "lost=", "zero=", "out_lt="):
+            self.assertFalse(any(f.startswith(default) for f in fields), fields)
+        self.assertTrue(any(r.startswith("video_gap ") and " lag=4o" in r for _, r in rows), rows)
+        self.assertTrue(any(r.startswith("video_worst ") and " lag=12o" in r for _, r in rows), rows)
         self.assertTrue(all(len(t + " " + r + "\n") <= 383 for t, r in rows), rows)
+
+    def test_older_fifo_record_is_also_marked_ordered(self):
+        v = state(160, {}, {}, {}, {}, vdrop="off", lat="1/4/4/4/0/1/0")
+        rows = self.run_script(["t 100000", "s wired active", f"w {v}", "t 161500", "s wired minute"])
+        self.assertTrue(any(" lag=1/4/4/4/0/1/0o" in r for _, r in rows), rows)
 
     def test_latency_minute_revised_after_a_quiet_publication(self):
         # After a silence the first publication of the last second can be all
         # the reader has. Publish the corrected clock minute once it arrives.
-        a = state(119, {}, {}, {}, {}, vdrop="off", lat="1/4/4/4/0/1/0")
-        b = state(181, {}, {}, {}, {}, vdrop="off", lat="1/4/8/8/0/2/0,3/5/5/5/0/1/0")
+        a = state(119, {}, {}, {}, {}, vdrop="off", lat="1/4/4/4/0/1/0/30/30")
+        b = state(181, {}, {}, {}, {}, vdrop="off", lat="1/4/8/8/0/2/0/31/31,3/5/5/5/0/1/0/50/50")
         rows = self.run_script(["t 100000", "s wired active", f"w {a}", "t 161000", "s wired minute",
                                 f"w {b}", "t 221000", "s wired minute", "t 225000", "s wired end"])
         lag = [r.split(" lag=")[1].split()[0] for _, r in rows if " lag=" in r]
-        self.assertEqual(lag, ["1/4/4/4/0/1/0", "1/4/8/8/0/2/0", "3/5/5/5/0/1/0"])
+        self.assertEqual(lag, ["1/4/4/4/0/1/0/30/30o", "1/4/8/8/0/2/0/31/31o", "3/5/5/5/0/1/0/50/50o"])
 
     def test_save_between_two_clock_minutes_writes_both_once(self):
-        v = state(181, {}, {}, {}, {}, vdrop="off", lat="2/4/4/4/0/1/0,3/7/8/9/0/2/0")
+        v = state(181, {}, {}, {}, {}, vdrop="off", lat="2/4/4/4/0/1/0/27/27,3/7/8/9/0/2/0/42/42")
         rows = self.run_script(["t 175000", "s wired active", f"w {v}", "t 182000", "s wired end"])
         self.assertEqual([r.split(" lag=")[1] for _, r in rows if " lag=" in r],
-                         ["2/4/4/4/0/1/0", "3/7/8/9/0/2/0"])
+                         ["2/4/4/4/0/1/0/27/27o", "3/7/8/9/0/2/0/42/42o"])
 
     def test_unconfirmed_drop_cannot_label_even_a_gap(self):
-        v = state(160, {130: 3}, {130: 3}, {}, {}, vdrop="miss", lat="1/4/8/12/0/2/0",
+        v = state(160, {130: 3}, {130: 3}, {}, {}, vdrop="miss", lat="1/4/8/12/0/2/0/1800/1799",
                   lnear=",".join(["13"] * 64), worst="130070/1000/450/1/1/1/1/0/-1/4")
         rows = self.run_script(["t 100000", "s wireless active", f"w {v}",
                                 "t 161500", "s wireless minute"])
@@ -147,16 +157,19 @@ class VideoRows(unittest.TestCase):
         for s in range(sec - 33, sec - 25):
             values[s] = 0
         at = sec * 1000
-        lag = f"{sec // 60 - 1}/5432/9876/12345/54321/128/123"
+        lag = f"{sec // 60 - 1}/5432/9876/12345/54321/128/123/3599/3500"
         v = state(sec, values, values, {s: 99999 for s in values}, {s: 9999 for s in values},
                   vdrop="off", first_ms=at - 60000, keys=999, gap100=999, gap250=999, gap500=999,
                   burst=f"{sec // 60}/{at - 10000}/999/99999/499,0/0/0/0/0", lat=lag)
         rows = self.run_script([f"t {at - 60000}", "s wireless active", f"w {v}", f"t {at + 500}",
                                 "s wireless minute"])
         fields = " ".join(r for _, r in rows).split()
-        self.assertIn("lag=" + lag, fields)
+        self.assertIn("lag=" + lag + "o", fields)
         self.assertIn(f"first={at - 60000}", fields)
-        self.assertTrue(all(len(t + " " + r + "\n") <= 383 for t, r in rows), rows)
+        self.assertIn(f"b500=999/99999@{at - 10000}/499", fields)
+        widths = [len(t + " " + r + "\n") for t, r in rows]
+        print(f"wide measured video rows: {widths} B")
+        self.assertLessEqual(max(widths), 383)
 
     def test_first_picture_on_the_first_minute_row(self):
         """C12 (adv17 fable F11): the time of the first picture (first_ms) was only on the end row, which a

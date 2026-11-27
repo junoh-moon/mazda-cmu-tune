@@ -87,7 +87,7 @@ struct burst { long long minute, at; unsigned frames, bytes, arrive; };
 enum { LAT_MINUTES = 3, LAT_FRAMES = 4096 };
 struct lag_minute {
     long long start;
-    unsigned n, max, stretch, peak, unmatched;
+    unsigned n, max, stretch, peak, unmatched, stamped;
     unsigned ms[LAT_FRAMES], sorted;
 };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -324,8 +324,9 @@ static void write_snap(void)
                 p50 = m->ms[(m->n - 1) / 2];
                 p95 = m->ms[(95 * m->n - 1) / 100];
             }
-            ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%lld/%lld/%u/%u/%u", printed++ ? "," : "",
-                         minute, p50, p95, m->n ? (long long)m->max : -1, m->stretch, m->peak, m->unmatched));
+            ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%lld/%lld/%u/%u/%u/%u/%u", printed++ ? "," : "",
+                         minute, p50, p95, m->n ? (long long)m->max : -1, m->stretch, m->peak, m->unmatched,
+                         m->n, m->stamped));
         }
         if (!printed) ADD(snprintf(b + at, sizeof b - at, "-"));
     }
@@ -446,11 +447,11 @@ static void forget_pending(void)
 }
 static void queue_frame(long long now, struct gap *g)
 {
+    struct lag_minute *m = lag_minute(now); /* charge a quiet reset where pairing resumes */
     /* Both sides silent for half a second: pending pre-hole inputs have no
      * identifiable output. A sink hand-off before the new input still matches. */
     if ((V.queue_count || V.skipped_outputs) && now - V.in.prev >= 500 && now - V.out.prev >= 500)
         forget_pending();
-    struct lag_minute *m = lag_minute(now);
     if (V.queue_count == RECENT) {
         V.queue_head = (V.queue_head + 1) % RECENT;
         V.queue_count--, V.skipped_outputs++, m->unmatched++;
@@ -460,7 +461,7 @@ static void queue_frame(long long now, struct gap *g)
     V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
     if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
 }
-static void hand_off(long long now, long long sec)
+static void hand_off(long long now, long long sec, const void *buf)
 {
     struct lag_minute *m = lag_minute(now);
     unsigned depth = V.queue_count + V.skipped_outputs;
@@ -477,7 +478,14 @@ static void hand_off(long long now, long long sec)
     V.queue_count--;
     if (gap && V.in.w[gap - 1].at == input) V.in.w[gap - 1].lag = delay;
     if (m->n < LAT_FRAMES) m->ms[m->n] = delay;
-    m->n++;
+    m->n++; /* every pair is ordered: the stock push sets GST_CLOCK_TIME_NONE */
+    if (buf) {
+        uint64_t pts;
+        /* GstBuffer.timestamp on the pinned ARM ABI, read by vpudec's chain.
+         * A present sink timestamp differs from the value in every stock push. */
+        memcpy(&pts, (const char *)buf + 0x18, sizeof pts);
+        m->stamped += pts != UINT64_MAX;
+    }
     if (delay > m->max) m->max = delay;
     if (delay > 100) {
         if (!V.high_since) V.high_since = now;
@@ -501,7 +509,10 @@ static void hand_off(long long now, long long sec)
         if (first < sec - SECS + 1) first = sec - SECS + 1;
         for (; first <= sec; first++) {
             long long edge = first * 1000;
-            V.near[first % SECS] = 1 + (V.matched_at && edge - V.matched_at < now - edge ? V.matched_ms : delay);
+            /* A play or extra output can clear matched_at within this second.
+             * Its already recorded match is closer than any subsequent hand-off. */
+            if (!V.near[first % SECS])
+                V.near[first % SECS] = 1 + (V.matched_at && edge - V.matched_at < now - edge ? V.matched_ms : delay);
         }
     }
     V.matched_at = now, V.matched_ms = delay, V.matched_sec = sec;
@@ -631,7 +642,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
  * arrival side, play and deinit publish them (the display drains within a frame or two after the last arrival). */
 static int shown(void *pad, void *buf, void *user)
 {
-    (void)pad, (void)buf, (void)user;
+    (void)pad, (void)user;
     int e = errno;
     long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
@@ -639,7 +650,7 @@ static int shown(void *pad, void *buf, void *user)
         unsigned s = slot_locked(now / 1000);
         V.fout[s]++;
         V.out.frames++;
-        if (g_vdrop == VD_OFF && g_probes == 1) hand_off(now, now / 1000);
+        if (g_vdrop == VD_OFF && g_probes == 1) hand_off(now, now / 1000, buf);
         gap_locked(&V.out, now);
         V.out.prev = now;
     }

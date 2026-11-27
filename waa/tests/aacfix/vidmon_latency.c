@@ -47,10 +47,16 @@ static void input(long long t)
     stamp = t;
     arrival(slice, sizeof slice);
 }
+/* Stock ARM GstBuffer timestamp at +0x18 (vdplayer push and vpudec output). */
+static void output_pts(long long t, uint64_t pts)
+{
+    struct { unsigned char header[24]; uint64_t pts; } buf = {{0}, pts};
+    stamp = t;
+    if (shown(NULL, &buf, NULL) != 1) abort();
+}
 static void output(long long t)
 {
-    stamp = t;
-    if (shown(NULL, NULL, NULL) != 1) abort();
+    output_pts(t, (uint64_t)t * 1000000);
 }
 static int expect(const char *label, const char *word)
 {
@@ -100,7 +106,7 @@ static int burst(void)
     memcpy(sorted + 1, delays, sizeof delays);
     qsort(sorted, N + 1, sizeof *sorted, ascending);
     char want[120];
-    snprintf(want, sizeof want, " lat=2/%d/%d/%d/%d/%d/0", sorted[N / 2],
+    snprintf(want, sizeof want, " lat=2/%d/%d/%d/%d/%d/0/193/193", sorted[N / 2],
              sorted[((N + 1) * 95 + 99) / 100 - 1], sorted[N], stretch, peak);
     int ok = expect("burst p50/p95/max/over100/peak/unmatched", want);
     ok &= expect("the frame ending the hole", " worst=121000/1000/4/1/1/");
@@ -134,13 +140,43 @@ static int fail_push(void *p, int hi, const uint8_t *buf, size_t n, uint32_t lo,
     (void)p; (void)hi; (void)buf; (void)n; (void)lo; (void)th;
     return 1;
 }
+static int play_ok(void *p, int hi, int a, int b)
+{
+    (void)p; (void)hi; (void)a; (void)b;
+    return 0;
+}
+static void no_publisher(void) {} /* the tested edge-only publication path */
+
 static int mismatch(void)
 {
     start(VD_OFF);
     input(240000); /* no corresponding output before both probes go quiet */
     input(241000);
     output(241004);
-    int ok = expect("unpaired input excluded at the quiet boundary", " lat=4/4/4/4/0/1/1");
+    int ok = expect("unpaired input excluded at the quiet boundary", " lat=4/4/4/4/0/1/1/1/1");
+    start(VD_OFF);
+    input(299900);                 /* the decoder holds N until N+1 arrives */
+    input(300900); output(300904); /* FIFO now pairs N's hand-off with N+1 */
+    ok &= expect("quiet reset charges the new minute and labels the 4 ms order estimate",
+                 "5/4/4/4/0/1/1/1/1");
+    start(VD_OFF);
+    input(240000);                 /* silently swallowed by the decoder */
+    input(240016); output_pts(240020, 0); /* zero is present on the stock first buffer */
+    input(240032); output_pts(240036, UINT64_MAX);
+    ok &= expect("silent loss: both 20 ms pairs ordered, one output restamped",
+                 " lat=4/20/20/20/0/2/0/2/1");
+    start(VD_OFF);
+    input(240000); output(240004);
+    output(240100);                /* unmatched, then a farther match this second */
+    input(240470); output(240500);
+    ok &= expect("closest hand-off survives an unmatched output", ",5 lat=");
+    start(VD_OFF);
+    input(240000); output(240004);
+    n_play = play_ok;
+    pthread_once(&q_once, no_publisher);
+    if (gst_media_video_player_play(NULL, 0, 0, 0)) abort();
+    input(240470); output(240500);
+    ok &= expect("closest hand-off survives play", ",5 lat=");
     start(VD_OFF);
     input(240000);
     output(243021); /* sink wakes first: the queued frame really did take 3.021 seconds */

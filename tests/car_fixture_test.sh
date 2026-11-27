@@ -183,16 +183,24 @@ psi_pin=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-psi.bin")
 stage="$RD/images/$psi_pin/$fw_name"
 check 'explicit psi build installs and pins that study image without seeding want' \
     '[ "$(m5 "$psi")" = "$psi_pin" ] && [ "$psi" -ef "$stage" ] && grep -qx "psi-enabled $psi_pin" "$RD/fw.pins" && [ ! -e "$RD/want" ]'
-# Model only the insmod syscall. The selector reads the installer-produced pins and images.
-printf '#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]\n' > "$F/radio-tools/insmod"
-chmod +x "$F/radio-tools/insmod"
 mkdir -p "$F/data_persist/mx5-aa-dr/guard" "$F/config-mfg"
 : > "$F/data_persist/mx5-aa-dr/guard/waa-on"; : > "$F/config-mfg/wl1271-nvs.bin"
+radio_fixture_pick() {
+    # Source the selector so functions take precedence over BusyBox applets.
+    # Plain qemu-user cannot dispatch the stock fsync by name here. Use host
+    # file sync, and model the module insertion against the installed path.
+    CMUTUNE_PATH=$F/radio-tools "$SHELL_BIN" -c '
+        selector=$1; shift
+        fsync() { /usr/bin/sync "$@"; }
+        insmod() { [ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]; }
+        . "$selector"
+    ' pick "$RD/pick" "$@"
+}
 radio_request_psi() {
     printf '00000002-0000-4000-8000-000000000002\n' > "$F/proc/sys/kernel/random/boot_id"
-    "$SHELL_BIN" "$RD/pick" install "$(m5 "$F/$WLKO")" "$RPIN" rearm >/dev/null || return 1
+    radio_fixture_pick install "$(m5 "$F/$WLKO")" "$RPIN" rearm >/dev/null || return 1
     printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
-    CMUTUNE_PATH=$F/radio-tools "$SHELL_BIN" "$RD/pick"
+    radio_fixture_pick
 }
 picked=$(radio_request_psi)
 checkv 'study INSTALL lets the selector publish the requested psi image' \

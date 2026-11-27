@@ -2043,6 +2043,27 @@ void stream_selftest_start(void)
  * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
 static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
+/* The owner's marker precedes the channel probe. Keep the full diagnostic
+ * records, but ask the audio producer for the part belonging to the drive. */
+static long long radio_stop;
+static int radio_tail_missing;
+void stream_radio_stop(long long at)
+{
+    if (radio_stop) return;
+    radio_stop = at;
+    char path[512], text[32];
+    snprintf(path, sizeof path, "%s/radio-stop", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    snprintf(text, sizeof text, "%lld\n", at);
+    if (aac_dir_ready()) atomic_marker(path, text);
+}
+
+long long stream_radio_duration(long long at, long long ms)
+{
+    if (!radio_stop) return ms;
+    if (at >= radio_stop) return 0;
+    return ms > radio_stop - at ? radio_stop - at : ms;
+}
+
 void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 static void read_gap_rows(int changed_only)
@@ -2089,12 +2110,24 @@ static void read_gap_rows(int changed_only)
         }
         g_gap.rseq = r;
         if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;
-        if (gap_hook)
-            gap_hook(pid, r, ms, n2, n3);
+        if (radio_stop && to > radio_stop) {
+            const char *prefix = strstr(l, " score=");
+            long long at, play;
+            unsigned short_gaps, long_gaps;
+            if (!prefix || sscanf(prefix, " score=%lld/%lld/%u/%u", &at, &play, &short_gaps, &long_gaps) != 4 ||
+                at != radio_stop || play < 0 || play > ms || short_gaps > n2 || long_gaps > n3 || long_gaps > short_gaps) {
+                radio_tail_missing = 1;
+                continue;
+            }
+            ms = play;
+            n2 = short_gaps;
+            n3 = long_gaps;
+        }
+        if (gap_hook) gap_hook(pid, r, ms, n2, n3);
     }
     if (g_gap.rseq == published) {
         g_gap.closed = closed;
-        if (preview && gap_preview_hook) gap_preview_hook(pid, published, partial2, partial1);
+        if (!radio_stop && preview && gap_preview_hook) gap_preview_hook(pid, published, partial2, partial1);
     }
 }
 
@@ -2120,6 +2153,6 @@ int stream_radio_flushed(void)
     stream_gap_rows();
     char pid[16];
     snprintf(pid, sizeof pid, "%d", g_gap.pid);
-    return g_gap.closed && g_late.sess == g_gap.closed && !strcmp(g_late.gen, pid) &&
+    return !radio_tail_missing && g_gap.closed && g_late.sess == g_gap.closed && !strcmp(g_late.gen, pid) &&
            !strcmp(g_late.session, "wireless");
 }

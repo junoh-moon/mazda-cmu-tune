@@ -12,9 +12,9 @@ cases = [
     ("main.c", "SAMPLE_MS = 60000", "SAMPLE_MS = 30000",
      "wired_and_wireless_resource_deltas", "early minute sample"),
     # Model 1.8 s spent syncing the pending receipt for the second listen.
-    ("storage.c", "size_t len = strlen(data);",
-     'if (!strcmp(name, "listen.state") && strstr(data, " 5288 1 2 ")) usleep(1800000);\n'
-     "    size_t len = strlen(data);",
+    ("listen.c", 'if (atomic_file("listen.state", row)) {',
+     'if (phase == PENDING && l.attempts == 2) usleep(1800000);\n'
+     '    if (atomic_file("listen.state", row)) {',
      "boot_listen_ready_then_address_retry", "late listener retry at shim FIFO"),
     ("main.c", "until = now + 60000", "until = now + 40000",
      "stock_radio_observation_window", "missing fast stock-owner probe"),

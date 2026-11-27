@@ -284,6 +284,7 @@ enum { WAA_ADVERT_STOCK, WAA_ADVERT_AAC, WAA_ADVERT_PCM }; /* as in chswap.c */
 static const char *const g_advert_name[] = {"stock", "aac", "pcm"};
 int waa_advert(int mode);  /* chswap.c */
 int waa_aap_exe(void);     /* chswap.c */
+long long waa_radio_stop(void); /* state.c */
 int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 
 static long long mono_ms(void)
@@ -463,7 +464,7 @@ static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap
 static void gap_publish(long long cut, unsigned session)
 {
     static struct gap_ev buf[GAP_RING];
-    static struct gap_pub pub;
+    static struct gap_pub pub = {.read_radio_stop = waa_radio_stop};
     static char text[GAP_KEEP * GAP_LINE + 128];
     static int retry;
     static unsigned long long cursor;

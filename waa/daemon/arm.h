@@ -1,7 +1,7 @@
 #ifndef WAA_ARM_H
 #define WAA_ARM_H
 /* The radio challenger (daemon/README.md "Radio challenger"): OLD (channel 6, stock firmware, no U-APSD line)
- * against one challenger at a time from a short ordered list of whole sets, challenger first, then OLD,
+ * against one challenger at a time from a short ordered list of whole sets, OLD first, then the challenger,
  * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. The first challenger
  * that is not worse stays for good; one that loses or trips the guard is dropped and the next one comes. */
 #include <stddef.h>
@@ -54,7 +54,7 @@ struct arm_trial {
     int dec;         /* -1 trying; else the challenger in force for good, or arm_count: OLD for good */
     unsigned ask;    /* the side this boot asked for (SIDE_OLD, SIDE_CHAL) */
     unsigned side;   /* the side this boot really runs (SIDE_*) */
-    unsigned last;   /* the side of the trial's last eligible boot (SIDE_NONE: none yet) */
+    unsigned last;   /* the side of the trial's previous eligible boot (SIDE_NONE: none yet) */
     unsigned pend;   /* 1: a challenger start was launched, not yet ready */
     unsigned rd;     /* 1: this boot's AP became ready (its boot counted) */
     unsigned ready;  /* 1: this boot became eligible (ready with what it asked for) */
@@ -116,6 +116,7 @@ void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
+void arm_stall_at(long long at, long long ms);
 void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 void arm_transport(int wireless);

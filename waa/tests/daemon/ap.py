@@ -61,6 +61,15 @@ elif action == "chsw":
     # ap.sh's channel-switch probe: one row on stderr; what the session was when it ran.
     # (the daemon's session marker, which finish() removes: the projection is still up)
     (run / "chsw-saw").write_text("session-up" if (run / "session").exists() else "session-ended")
+    if (run / "probe-audio").exists():
+        # As on the captured SAVE, the preload closes the gap inside the probe.
+        gaps = Path(os.environ["WAA_AAC_DIR"]) / "gaps"
+        at = int(time.monotonic() * 1000)
+        previous = gaps.read_text().splitlines()[1]
+        stamp = gaps.with_name("radio-stop")
+        prefix = f" score={int(stamp.read_text())}/0/0/0" if stamp.exists() else ""
+        gaps.write_text(f"gaps=1 pid=4242 rseq=2 closed=1 live=0/0\n{previous}\n"
+                        f"2 {at} {at+1400} 1400 1 1 1 100 0 1 0 -{prefix}\n")
     if (run / "chsw-row").exists():
         print("waa-ap: " + (run / "chsw-row").read_text().strip(), file=sys.stderr, flush=True)
     assert os.environ.get("WAA_GUARD"), "the sender's path (the daemon itself) is passed to chsw"

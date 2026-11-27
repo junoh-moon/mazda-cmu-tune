@@ -640,6 +640,8 @@ class WithGuard(unittest.TestCase):
         # are kept by updates and the repair, cleared by REMOVE
         retired = self.root / 'data_persist/waa/radio-arm-retired'
         retired.write_text('gen=3 arm=n1 why=stall\n')
+        staged = retired.with_name('.radio-arm-retired.new')
+        staged.write_text('gen=3 arm=n3 why=stall\n')
         record = self.root / 'data_persist/waa/radio-arm'
         record.write_text('gen=3 x\n')
         want = self.root / 'data_persist/cmu-tune/radio/want'
@@ -657,7 +659,7 @@ class WithGuard(unittest.TestCase):
             self.i.install(target=True)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
-        self.assertTrue(retired.is_file() and record.is_file() and want.is_file())
+        self.assertTrue(retired.is_file() and staged.is_file() and record.is_file() and want.is_file())
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         r = self.i.install(target=True)                      # an update with it on
         self.assertIn('Wireless AA (optional) prepared; it stays on', r.stdout)
@@ -667,7 +669,7 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
-        self.assertFalse(os.path.lexists(retired) or os.path.lexists(record) or os.path.lexists(want))
+        self.assertFalse(any(os.path.lexists(path) for path in (retired, staged, record, want)))
         r = self.i.install(target=True)                      # INSTALL after REMOVE
         self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
         self.assertTrue((self.base / 'guard/waa-on').is_file())

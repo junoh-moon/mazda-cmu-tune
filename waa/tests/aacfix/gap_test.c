@@ -86,6 +86,34 @@ static void detection(void)
           "Stop: %llu events", R.written);
 }
 
+/* SAVE observed at 10 s. Two players overlapped, and the first had paused.
+ * The diagnostic record includes the 1.4 s probe gap. Only the pre-stop
+ * prefix of play and measured gaps belongs to the radio trial. */
+static long long stop_at_10s(void) { return 10000; }
+
+static void score_cutoff(void)
+{
+    reset();
+    P.read_radio_stop = stop_at_10s;
+    long long a = 0, b = 0;
+    gap_push(&R, &a, 5000, 1);
+    gap_push(&R, &a, 5300, 1);
+    gap_end(&R, &a, 5500, 1);
+    gap_push(&R, &a, 8900, 2);
+    gap_push(&R, &b, 9500, 3);
+    gap_push(&R, &a, 10200, 2);
+    gap_push(&R, &b, 10400, 3);
+    gap_push(&R, &a, 11600, 2); /* 1400 ms entirely after the request */
+    gap_end(&R, &b, 11800, 3);
+    gap_end(&R, &a, 12000, 2);
+    pass(12000, 1);
+    CHECK(strstr(P.keep[0], " score=10000/2100/3/1"), "stop prefix missing or incorrect: %s", P.keep[0]);
+    gap_push(&R, &a, 13000, 4);
+    gap_push(&R, &a, 14400, 4);
+    pass(14400, 1);
+    CHECK(strstr(P.keep[1], " score=10000/0/0/0"), "second close double-counted pre-stop audio: %s", P.keep[1]);
+}
+
 static FILE *open_out(const char *dir, const char *name, const char *ext)
 {
     char path[512];
@@ -195,6 +223,7 @@ static void scenarios(const char *dir)
 int main(int argc, char **argv)
 {
     detection();
+    score_cutoff();
     if (argc > 1) scenarios(argv[1]);
     printf(fails ? "GAP FAIL %d\n" : "GAP PASS\n", fails);
     return fails != 0;

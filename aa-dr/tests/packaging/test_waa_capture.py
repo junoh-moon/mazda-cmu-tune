@@ -102,11 +102,11 @@ class WirelessEvidence(unittest.TestCase):
         fixture = Path(__file__).resolve().parents[3] / 'waa/build/arm_fixture'
         subprocess.run(['make', '-s', '-C', str(fixture.parents[1]), 'build/arm_fixture'], check=True)
         for scenario, old, chal, outcome, reason in [
-                ('clear-win', '720000/240', '720000/120', 'pass next=n1', ''),
-                ('clear-loss', '720000/120', '720000/300', 'loss next=n2', ''),
-                ('plain', '600000/99', '600000/120', 'pass next=n1', ''),
-                ('stop', '630000/99', '600000/120', 'loss next=n2', ''),
-                ('mid', '300000/49', '600000/120', 'inconclusive next=-', ' why=minutes'),
+                ('clear-win', '720000/240', '720000/120', 'pass next=n3', ''),
+                ('clear-loss', '720000/120', '720000/300', 'loss next=n4', ''),
+                ('plain', '600000/120', '600000/99', 'pass next=n3', ''),
+                ('stop', '600000/120', '630000/99', 'pass next=n3', ''),
+                ('mid', '600000/120', '300000/49', 'inconclusive next=-', ' why=minutes'),
                 ('outbound-cut', '660000/100', '660000/125', 'inconclusive next=-', ' why=tail'),
                 ('claim', '660000/100', '660000/70', 'inconclusive next=-', ' why=identity')]:
             with self.subTest(scenario=scenario):
@@ -126,9 +126,9 @@ class WirelessEvidence(unittest.TestCase):
                     rows = [line for line in record.decode().splitlines() if line.startswith('radio_verdict ')]
                     ident = 'claim' if scenario == 'claim' else 'chip'
                     claim = '1/660000/70/0/0' if scenario == 'claim' else '0/0/0/0/0'
-                    self.assertEqual(rows, [f'radio_verdict arm=n1 result={outcome} old=1/{old}/0/0 '
+                    self.assertEqual(rows, [f'radio_verdict arm=n3 result={outcome} old=1/{old}/0/0 '
                                             f'chal=1/{chal}/0/0 ident={ident} claim=0/0/0/0/0,{claim}{reason} '
-                                            f'legs={"Co" if scenario in ("outbound-cut", "clear-loss") else "co"} final=0'])
+                                            f'legs={"oC" if scenario in ("outbound-cut", "clear-loss") else "oc"} final=0'])
                     print(scenario, rows[0])
 
     def test_archive_labels_stale_radio_checkpoint(self):

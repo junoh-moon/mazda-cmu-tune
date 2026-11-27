@@ -12,7 +12,7 @@ radio_fixture_prepare() {
         ln "$rf_tree/fw-$n/ti-connectivity/wl128x-fw-4-sr.bin" "$rf_tree/images/$rf_pin/ti-connectivity/"
 
     done
-    printf 'stock %s\ntim %s\npsi %s\n' "$(echo image-stock | md5sum | cut -c1-32)" \
+    printf 'stock %s\ntim %s\npsi-enabled %s\n' "$(echo image-stock | md5sum | cut -c1-32)" \
         "$(echo image-tim | md5sum | cut -c1-32)" "$(echo image-psi | md5sum | cut -c1-32)" \
         > "$1/data_persist/cmu-tune/radio/fw.pins"
     # INSTALL puts this link in the stock helper's versioned base lookup.

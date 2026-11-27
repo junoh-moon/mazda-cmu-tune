@@ -181,7 +181,7 @@ def main():
     sys.path.insert(0, os.path.join(REPO, 'patches'))
     import wl128x_fw
     fwsrc = os.path.join(a.rootfs, 'lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin')
-    for name, (edits, result_md5) in wl128x_fw.IMAGES.items():
+    for name, (edits, result_md5) in wl128x_fw.release_images().items():
         img = bytearray(open(fwsrc, 'rb').read())
         if hashlib.md5(img).hexdigest() != wl128x_fw.STOCK_MD5:
             raise SystemExit('the stock Wi-Fi firmware is not the pinned one')

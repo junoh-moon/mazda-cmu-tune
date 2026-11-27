@@ -4,7 +4,7 @@ apply on the car. Built from the same definitions as the host patchers, which st
 (tests/recipe_test.sh requires byte-identical results).
 Usage: make_recipes.py <out dir>
 """
-import json, os, sys
+import hashlib, json, os, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'patches'))
@@ -108,6 +108,7 @@ def fw_recipe(name):
                               '(patches/wl128x_fw.py)', [(o, a, b) for o, a, b in edits], wf.STOCK_MD5, result)
 
 
+FW_IMAGES = wf.release_images()
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
            'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
@@ -116,7 +117,7 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
                                            rs.CFG_OLD, rs.CFG_NEW),
-           **{f'fw-{n}.bin': fw_recipe(n) for n in wf.IMAGES}}
+           **{f'fw-{n}.bin': fw_recipe(n) for n in FW_IMAGES}}
 
 if __name__ == '__main__':
     out = sys.argv[1]
@@ -125,3 +126,9 @@ if __name__ == '__main__':
         with open(os.path.join(out, name), 'w', encoding='utf-8', newline='') as f:
             f.write(fn())
         print('recipe', name)
+    # The ZIP replaces this file even on a USB that still has older recipes.
+    with open(os.path.join(out, 'fw-images.txt'), 'w', encoding='ascii', newline='') as manifest:
+        manifest.write(f'stock {wf.STOCK_MD5}\n')
+        for name in FW_IMAGES:
+            with open(os.path.join(out, f'fw-{name}.bin'), 'rb') as recipe:
+                manifest.write(f'{name} {hashlib.md5(recipe.read()).hexdigest()}\n')

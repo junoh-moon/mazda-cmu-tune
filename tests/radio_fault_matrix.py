@@ -175,7 +175,8 @@ def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="
         # copytree copies contents; reproduce INSTALL's hard links in the clone.
         for row in (d / "fw.pins").read_text().splitlines():
             label, digest = row.split()
-            if label in ("psi", "tim"):
+            if label in ("psi-enabled", "tim"):
+                label = label.removesuffix("-enabled")
                 pinned = d / "images" / digest / IMAGE
                 pinned.parent.mkdir(parents=True, exist_ok=True)
                 pinned.unlink(missing_ok=True)

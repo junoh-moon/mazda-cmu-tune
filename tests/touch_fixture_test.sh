@@ -144,6 +144,7 @@ case "\$args" in
                # trial.failenable: files published, then the guard enable fails (pins not bound)
                if [ -f "$F/trial.failenable" ]; then echo 'FAIL: Enable command failed'; exit 1; fi
                cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"
+               if [ -f "$F/trial1.hook" ]; then sh "$F/trial1.hook"; fi
                echo 'Installation finished';;
   '3 ') n=\$(ls "$U"/mx5dr-logs-*.sha256 2>/dev/null | wc -l)
        if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
@@ -558,18 +559,25 @@ sed -n '/^boot=/p' "$rd/state" > "$F/radio-confirm"; cp "$F/radio-confirm" "$rd/
 echo 'fw=tim gen=3 seq=7' > "$F/radio-want"; cp "$F/radio-want" "$rd/want"
 history_matches() {
     cmp -s "$1/state" "$F/retired" && cmp -s "$1/initializing" "$F/retired" &&
-        cmp -s "$1/confirm" "$F/radio-confirm" && cmp -s "$1/want" "$F/radio-want" && [ ! -e "$1/prepared" ]
+        cmp -s "$1/confirm" "$F/radio-confirm" && [ ! -e "$1/prepared" ]
 }
 sh "$U/cmutune/menu" touch-phase1-off 2 >/dev/null; repin
 check 'interrupted INSTALL has saved history and original services' \
-    'history_matches "$rd-before-touch" && sm_is "$(m5 "$STOCK_SM/sm.conf")" && ! prof_on'
+    'history_matches "$rd-before-touch" && cmp -s "$rd-before-touch/want" "$F/radio-want" && sm_is "$(m5 "$STOCK_SM/sm.conf")" && ! prof_on'
 echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
 touch_run 1 0
-check 'resumed INSTALL rollback retains saved history with CMU TUNE off' \
-    'history_matches "$rd-before-touch" && grep -q "Stopped: AA DR" "$DLOG" && ! prof_on && ! restarted'
-echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1
-check 'next ordinary INSTALL restores the same retirement after a failed resume' \
-    'history_matches "$rd" && ct_on && restarted && grep -q "Wi-Fi changes paused" "$DLOG"'
+check 'resumed INSTALL rollback retains saved admission history and clears want' \
+    'history_matches "$rd-before-touch" && [ ! -e "$rd-before-touch/want" ] && grep -q "Stopped: AA DR" "$DLOG" && ! prof_on && ! restarted'
+reset
+prior_bundle=$(car_v)
+echo 9.9.9 > "$U/bundle-version"
+printf 'printf "fw=tim gen=3 seq=7\\n" > "%s/want"\n' "$rd" > "$F/trial1.hook"
+touch_run 1
+rm -f "$F/trial1.hook"
+check 'next ordinary INSTALL restores retirement and clears the request published by the AA DR update' \
+    'history_matches "$rd" && [ ! -e "$rd/want" ] && ct_on && restarted && grep -q "Wi-Fi changes paused" "$DLOG"'
+echo "$prior_bundle" > "$U/bundle-version"
+install_mx5dr "$prior_bundle"
 reset
 
 # Fail REINSTALL before and after AA DR, then retry through the same touch entry.
@@ -584,7 +592,7 @@ check 'failed DRIVE TOUCH in REINSTALL still preserves retirement' \
 cp "$rd/state" "$rd/prepared"; cp "$rd/state" "$rd/initializing.new"
 reset; touch_run 0 2 1 1
 check 'successful DRIVE TOUCH in REINSTALL grants one fresh budget' \
-    'grep -q "^out=0$" "$rd/state" && grep -q "^retired=-$" "$rd/state" && [ ! -e "$rd/initializing" ] && [ ! -e "$rd/initializing.new" ] && [ ! -e "$rd/prepared" ] && cmp -s "$rd/want" "$F/radio-want" && dt_is_on && grep -q "Wi-Fi changes resume next start" "$DLOG"'
+    'grep -q "^out=0$" "$rd/state" && grep -q "^retired=-$" "$rd/state" && [ ! -e "$rd/initializing" ] && [ ! -e "$rd/initializing.new" ] && [ ! -e "$rd/prepared" ] && [ ! -e "$rd/want" ] && dt_is_on && grep -q "Wi-Fi changes resume next start" "$DLOG"'
 reset
 
 # A foreign radio script is preserved by both halves of the AA TOUCH install.
@@ -861,6 +869,55 @@ checkv 'a two-button dialog that returns 2: no press, not a first-boot confirmat
     'o=$(d04 2); echo "$o" | grep -q "^confirmed=no$" && ! echo "$o" | grep -q "^menu 7" && echo "$o" | grep -q "^mark=kept$" && echo "$o" | grep -q "button=none("' 'd04 2'
 checkv 'menu 7 did not remove the probation mark: the next press tries again and confirms' \
     'o=$(d04 "1 1" fail7); [ "$(echo "$o" | grep -c "^menu 7$")" = 2 ] && echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^mark=gone$"' 'd04 "1 1" fail7'
+reset
+# The 2026-11-27 install log reports EBUSY with svcjciusbmgr.so mapped
+# deleted by L_jciUSBMGR. usbms's SYSV mappings are anonymous shared memory.
+cat > "$F/fakemount" <<'SH'
+#!/bin/sh
+[ "$1" = -o ] && [ "$3" = / ] || exit 98
+case "$2" in
+    remount,rw)
+        echo '/dev/ffx01p1 / relfs rw 0 0' > "$CMUTUNE_ROOT/proc/mounts";;
+    remount,ro)
+        if cmp -s "$CMUTUNE_ROOT/jci/usbmgr/svcjciusbmgr.so" "$CMUTUNE_ROOT/usbmgr-stock"; then
+            echo '/dev/ffx01p1 / relfs ro 0 0' > "$CMUTUNE_ROOT/proc/mounts"
+            exit 0
+        fi
+        echo 'mount: mounting /dev/ffx01p1 on / failed: Device or resource busy' >&2
+        exit 1;;
+    *) exit 98;;
+esac
+SH
+chmod +x "$F/fakemount"
+mkdir -p "$F/proc/4201" "$F/proc/4202"
+printf 'L_jciUSBMGR\n' > "$F/proc/4201/comm"
+printf 'usbms\n' > "$F/proc/4202/comm"
+printf '40b3b000-40bab000 r-xp 00000000 b3:01 1234 /jci/usbmgr/svcjciusbmgr.so (deleted)\n' > "$F/proc/4201/maps"
+printf '40d00000-40d10000 rw-s 00000000 00:01 7 /SYSV00000001 (deleted)\n' > "$F/proc/4202/maps"
+printf '/dev/ffx01p1 / relfs ro 0 0\n' > "$F/proc/mounts"
+ct_off_car
+cp "$F/jci/usbmgr/svcjciusbmgr.so" "$F/usbmgr-stock"
+CMUTUNE_MOUNT=$F/fakemount touch_run 1
+checkv 'INSTALL defers the remount held by the replaced USB library to its restart' \
+    'restarted && grep -q "^READ-ONLY RESTORE DEFERRED: /" "$LOG_U" && grep -q "comm=L_jciUSBMGR /jci/usbmgr/svcjciusbmgr.so (deleted)" "$LOG_U" && ! grep -q "READ-ONLY RESTORE FAILED\|RO-FAIL" "$LOG_U" && ! grep -q "One last step did not finish" "$DLOG"' \
+    'grep -E "RESTORE|RO-FAIL|open deleted|restart:" "$LOG_U"; tail -15 "$DLOG"'
+reset; ct_off_car
+printf '/dev/ffx01p1 / relfs ro 0 0\n' > "$F/proc/mounts"
+printf '40e00000-40e10000 r-xp 00000000 b3:01 42 /jci/lib/foreign.so (deleted)\n' >> "$F/proc/4201/maps"
+CMUTUNE_MOUNT=$F/fakemount touch_run 1
+checkv 'INSTALL with an unrelated holder still reports the failed restore on the restart screen' \
+    'restarted && grep -q "^READ-ONLY RESTORE FAILED: /" "$LOG_U" && grep -q "comm=L_jciUSBMGR /jci/lib/foreign.so (deleted)" "$LOG_U" && grep -q "Read-only restore failed" "$DLOG"' \
+    'grep -E "RESTORE|RO-FAIL|open deleted|restart:" "$LOG_U"; tail -15 "$DLOG"'
+reset; ct_off_car
+printf '/dev/ffx01p1 / relfs ro 0 0\n' > "$F/proc/mounts"
+sed -i '/foreign[.]so/d' "$F/proc/4201/maps"
+echo '1 precheck_failed:locked' > "$F/reb.mode"
+CMUTUNE_MOUNT=$F/fakemount touch_run 1 0 0
+checkv 'the replaced USB library is a restore failure when INSTALL stops without restarting' \
+    '! restarted && grep -q "^READ-ONLY RESTORE FAILED: /" "$LOG_U" && grep -q "One last step did not finish" "$DLOG" && ! grep -q "^READ-ONLY RESTORE DEFERRED:" "$LOG_U"' \
+    'grep -E "RESTORE|RO-FAIL|open deleted|restart:" "$LOG_U"; tail -15 "$DLOG"'
+rm -rf "$F/proc/4201" "$F/proc/4202"
+rm -f "$F/fakemount" "$F/proc/mounts" "$F/usbmgr-stock"
 reset
 # read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"

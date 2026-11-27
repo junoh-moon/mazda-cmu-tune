@@ -109,18 +109,18 @@ check 'package: the diagnostic module recipe is there (built with --arm-cc, as t
 RPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/wl12xx-diag.grow" 2>/dev/null)
 check 'phase1 on: the diagnostic module made from the car'"'"'s stock module (pinned md5), the stock module untouched' '[ -n "$RPIN" ] && [ "$(m5 "$RD/wl12xx-diag.ko")" = "$RPIN" ] && cmp -s "$F/$WLKO" "$ROOTFS/$WLKO" && [ ! -e "$RD/wl12xx-diag.ko.new" ] && [ ! -e "$RD/wl12xx-diag.ko.new.tmp" ]'
 check 'phase1 on: the admission record armed (out 0, not retired, both pins)' '[ "$(sed -n 3p "$RD/state")" = out=0 ] && [ "$(sed -n 4p "$RD/state")" = retired=- ] && [ "$(sed -n 5p "$RD/state")" = "stock=$(m5 "$F/$WLKO")" ] && [ "$(sed -n 6p "$RD/state")" = "cand=$RPIN" ]'
-for n in tim psi; do
-    FPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-$n.bin")
-    check "phase1 on: the firmware image $n made from the car's stock image (pinned md5), its pin for the selector" '[ -n "$FPIN" ] && [ "$(m5 "$RD/fw-'"$n"'/ti-connectivity/wl128x-fw-4-sr.bin")" = "$FPIN" ] && grep -qx "'"$n"' $FPIN" "$RD/fw.pins"'
-    check "INSTALL stages $n by inode under its digest" \
-        '[ "$RD/images/$FPIN/${WLFW#lib/firmware/}" -ef "$RD/fw-$n/${WLFW#lib/firmware/}" ]'
-done
+FPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-tim.bin")
+check 'phase1 on: tim is made from stock with its pinned md5' \
+    '[ -n "$FPIN" ] && [ "$(m5 "$RD/fw-tim/${WLFW#lib/firmware/}")" = "$FPIN" ] && grep -qx "tim $FPIN" "$RD/fw.pins"'
+check 'the selector pin for stock matches the car image' 'grep -qx "stock $(m5 "$F/$WLFW")" "$RD/fw.pins"'
+check 'INSTALL stages tim by inode under its digest' \
+    '[ "$RD/images/$FPIN/${WLFW#lib/firmware/}" -ef "$RD/fw-tim/${WLFW#lib/firmware/}" ]'
 check 'phase1 on: the stock image untouched; the helper'"'"'s first search folder made, empty, ours' 'cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ -f "$RD/updates-ours" ]'
 check 'INSTALL prepares a dormant versioned helper link for this boot' \
     '[ "$(readlink "$F/lib/firmware/3.0.35")" = "$F/var/run/cmutune-radio-fw/active" ] && [ ! -e "$F/lib/firmware/3.0.35/${WLFW#lib/firmware/}" ]'
-printf 'fw=psi gen=0 seq=0\n' > "$F.seed"
-check 'fresh INSTALL seeds exactly one psi request' 'cmp -s "$F.seed" "$RD/want"'
-printf 'fw=tim gen=5 seq=7\n' > "$F.seed"; cp "$F.seed" "$RD/want"
+check 'default package and fresh INSTALL omit psi' '[ ! -e "$PKG/recipes/fw-psi.bin" ] && [ ! -d "$RD/fw-psi" ] && ! grep -q "^psi" "$RD/fw.pins"'
+check 'fresh INSTALL leaves want absent' '[ ! -e "$RD/want" ]'
+printf 'fw=tim gen=5 seq=7\n' > "$RD/want"
 printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretired=two-unconfirmed\nstock=%s\ncand=%s\n' "$(m5 "$F/$WLKO")" "$RPIN" > "$RD/state"
 printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
 o=$(menu 3)
@@ -132,13 +132,14 @@ menu touch-phase1-off >/dev/null
 check 'temporary AA TOUCH step supplies both original sm files' \
     'same jci/sm/sm.conf && same jci/sm/sm_WCP.conf'
 o=$(menu 3)
-check 'ordinary activation after AA TOUCH preserves the admission, pending record, confirmation and request' \
-    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && cmp -s "$F.seed" "$RD/want" && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+check 'ordinary activation after AA TOUCH preserves admission, pending record and confirmation and clears want' \
+    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && [ ! -e "$RD/want" ] && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
 o=$(CMUTUNE_RADIO_REARM=1 menu 3)
 check 'REINSTALL phase 1 keeps the budget until all touch steps succeed' \
     'cmp -s "$RD/initializing" "$F.rs" && cmp -s "$RD/state" "$F.rs"'
-check 'INSTALL update leaves the existing want file untouched' 'cmp -s "$F.seed" "$RD/want"'
-rm -f "$F.rs" "$F.seed" "$F.confirm"
+check 'REINSTALL clears the old candidate request' '[ ! -e "$RD/want" ]'
+rm -f "$F.rs" "$F.confirm"
 check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
@@ -170,25 +171,73 @@ radio_menu() (
     export CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH
     menu "$@"
 )
-# Upgrade from the previous version, whose active link pinned a file on flash.
+# Use the packager's recipe generator for a study USB alongside the default one.
 fw_name=${WLFW#lib/firmware/}
+default_pkg=$PKG
+PKG=$F/usb/study
+cp -r "$default_pkg" "$PKG"
+ARM_WITH_PSI=1 python3 -I "$REPO/tools/make_recipes.py" "$PKG/recipes" >/dev/null || exit 1
+psi="$RD/fw-psi/$fw_name"
+o=$(radio_menu 3)
+psi_pin=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-psi.bin")
+stage="$RD/images/$psi_pin/$fw_name"
+check 'explicit psi build installs and pins that study image without seeding want' \
+    '[ "$(m5 "$psi")" = "$psi_pin" ] && [ "$psi" -ef "$stage" ] && grep -qx "psi-enabled $psi_pin" "$RD/fw.pins" && [ ! -e "$RD/want" ]'
+mkdir -p "$F/data_persist/mx5-aa-dr/guard" "$F/config-mfg"
+: > "$F/data_persist/mx5-aa-dr/guard/waa-on"; : > "$F/config-mfg/wl1271-nvs.bin"
+radio_fixture_pick() {
+    # Source the selector so functions take precedence over BusyBox applets.
+    # Plain qemu-user cannot dispatch the stock fsync by name here. Use host
+    # file sync, and model the module insertion against the installed path.
+    CMUTUNE_PATH=$F/radio-tools "$SHELL_BIN" -c '
+        selector=$1; shift
+        fsync() { /usr/bin/sync "$@"; }
+        insmod() { [ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]; }
+        . "$selector"
+    ' pick "$RD/pick" "$@"
+}
+radio_request_psi() {
+    printf '00000002-0000-4000-8000-000000000002\n' > "$F/proc/sys/kernel/random/boot_id"
+    radio_fixture_pick install "$(m5 "$F/$WLKO")" "$RPIN" rearm >/dev/null || return 1
+    printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
+    radio_fixture_pick
+}
+picked=$(radio_request_psi)
+checkv 'study INSTALL lets the selector publish the requested psi image' \
+    'echo "$picked" | grep -q "driver=diag .* fw=psi$" && cmp -s "$F/lib/firmware/3.0.35/$fw_name" "$psi"' 'echo "$picked"'
+rm -rf "$F/var/run/cmutune-radio-fw/active"
+# v1.6.5 used the same bytes and a plain "psi" pin. Its recipe survives on the reused USB.
+cp "$PKG/recipes/fw-psi.bin" "$default_pkg/recipes/"
+PKG=$default_pkg
+cp "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-leftover.bin"
+sed -i 's/^psi-enabled /psi /' "$RD/fw.pins"
+ln "$psi" "$psi.kept"
+cp "$psi" "$RD/fw-psi.bin"
 mkdir -p "$F/var/run/cmutune-radio-fw"
-pin=$(m5 "$RD/fw-psi/$fw_name")
-ln -s "$RD/images/$pin" "$F/var/run/cmutune-radio-fw/active"
+ln -s "$RD/images/$psi_pin" "$F/var/run/cmutune-radio-fw/active"
+printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
 rm "$RD/fw-tim/$fw_name"
 o=$(radio_menu 3)
-checkv 'd1-6 current REINSTALL repairs tim and keeps the live pinned psi' \
-    '[ -f "$RD/fw-tim/$fw_name" ] && [ "$(m5 "$F/lib/firmware/3.0.35/$fw_name")" = "$pin" ] && ! echo "$o" | grep -q "firmware search folder unavailable"' 'echo "$o"'
-rm "$F/var/run/cmutune-radio-fw/active"
-# The previous release’s tmpfs bind cannot expose a repair to the persistent image.
-fw_name=${WLFW#lib/firmware/}
+checkv 'default INSTALL ignores stray psi, drops old psi files and pins, and repairs tim' \
+    '[ -f "$RD/fw-tim/$fw_name" ] && [ ! -e "$psi" ] && [ ! -e "$psi.kept" ] && [ ! -e "$RD/fw-psi.bin" ] && [ ! -e "$stage" ] && [ ! -e "$F/lib/firmware/3.0.35/$fw_name" ] && [ ! -e "$RD/want" ] && ! grep -q "^psi" "$RD/fw.pins"' 'echo "$o"'
+check 'default INSTALL ignores other undeclared fw recipes' \
+    '[ ! -e "$RD/fw-leftover" ] && ! grep -q "^leftover " "$RD/fw.pins"'
+picked=$(radio_request_psi)
+checkv 'default INSTALL with stray psi makes a psi request select stock as not shipped' \
+    'echo "$picked" | grep -q "driver=diag .* fw=stock fwwhy=not-shipped$"' 'echo "$picked"'
+rm -f "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-leftover.bin"
+rm -rf "$F/var/run/cmutune-radio-fw/active"
+rm -f "$RD/want" "$F/data_persist/mx5-aa-dr/guard/waa-on" "$F/config-mfg/wl1271-nvs.bin" \
+      "$F/tmp/cmutune-radio"
+printf '0123456789abcdef\n' > "$F/proc/sys/kernel/random/boot_id"
+# The older tmpfs can remain live during a repair. A shipped tim image remains stable.
 mkdir -p "$F/tmp/cmutune-radio-fw/ti-connectivity"
-cp "$RD/fw-psi/$fw_name" "$F/tmp/cmutune-radio-fw/$fw_name"
+cp "$RD/fw-tim/$fw_name" "$F/tmp/cmutune-radio-fw/$fw_name"
 mount_view "$F/tmp/cmutune-radio-fw"
 rm "$RD/fw-tim/$fw_name"
 o=$(radio_menu 3)
-checkv 'd1-6 REINSTALL repairs persistent tim while the current tmpfs psi is live' \
-    '[ -f "$RD/fw-tim/$fw_name" ] && ! echo "$o" | grep -q "firmware search folder unavailable" && cmp -s "$RD/fw-psi/$fw_name" "$F/lib/firmware/updates/$fw_name"' 'echo "$o"'
+checkv 'REINSTALL repairs persistent tim while the current tmpfs tim is live' \
+    '[ -f "$RD/fw-tim/$fw_name" ] && ! echo "$o" | grep -q "firmware search folder unavailable" && cmp -s "$RD/fw-tim/$fw_name" "$F/lib/firmware/updates/$fw_name"' 'echo "$o"'
 rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source"
 # Also cover an older selector's bind still live during REMOVE.
 mkdir -p "$RD/fwroot/ti-connectivity"; echo patched > "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
@@ -196,7 +245,7 @@ mount_view "$RD/fwroot"
 cp "$RD/state" "$RD/prepared.new"; cp "$RD/state" "$RD/prepared"; cp "$RD/state" "$RD/initializing.new"
 active=$F/var/run/cmutune-radio-fw/active
 mkdir -p "$active/ti-connectivity"
-cp "$RD/fw-psi/$fw_name" "$active/$fw_name"
+cp "$RD/fw-tim/$fw_name" "$active/$fw_name"
 cp "$active/$fw_name" "$active/ti-connectivity/.bytes.123"
 echo other > "$active/ti-connectivity/unrelated.bin"
 o=$(radio_menu 4)
@@ -235,26 +284,26 @@ done
 check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
 check 'phase1 off: the images, want and the search folder gone; the stock image as it was' '[ ! -e "$F/lib/firmware/updates" ] && cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ "$(ls "$F/lib/firmware")" = ti-connectivity ]'
 o=$(menu 3)
-check 'reinstall after a failed detach regains both prepared images and updates ownership' \
-    '[ -f "$RD/updates-ours" ] && [ -f "$RD/fw-psi/${WLFW#lib/firmware/}" ] && [ -f "$RD/fw-tim/${WLFW#lib/firmware/}" ]'
+check 'reinstall after a failed detach regains tim and updates ownership' \
+    '[ -f "$RD/updates-ours" ] && [ ! -e "$RD/fw-psi/${WLFW#lib/firmware/}" ] && [ -f "$RD/fw-tim/${WLFW#lib/firmware/}" ]'
 # The previous selector could leave this disk-backed bind neutralized after a failed detach.
 # The stock helper uses a fixed file name. Reinstall must preserve the pin without making
 # that name visible through the live mount.
 fw_name=${WLFW#lib/firmware/}
 printf 'fw=stock gen=3 seq=0\n' > "$RD/want"
-psi_pin=$(m5 "$RD/fw-psi/$fw_name")
-mount_view "$RD/fw-psi"
+tim_pin=$(m5 "$RD/fw-tim/$fw_name")
+mount_view "$RD/fw-tim"
 CMUTUNE_PATH=$F/radio-tools sh "$RD/pick" unbind
 o=$(radio_menu 3)
-checkv 'REINSTALL with a neutralized live bind keeps stock selected and the pinned psi bytes hidden' \
-    '[ ! -e "$F/lib/firmware/updates/$fw_name" ] && [ "$(cat "$RD/want")" = "fw=stock gen=3 seq=0" ] && [ -e "$F/tmp/cmutune-radio-bind" ] && [ "$(m5 "$RD/fw-psi/$fw_name.kept")" = "$psi_pin" ]' \
+checkv 'REINSTALL with a neutralized live bind keeps stock selected and the pinned tim bytes hidden' \
+    '[ ! -e "$F/lib/firmware/updates/$fw_name" ] && [ ! -e "$RD/want" ] && [ -e "$F/tmp/cmutune-radio-bind" ] && [ "$(m5 "$RD/fw-tim/$fw_name.kept")" = "$tim_pin" ]' \
     'printf "%s\n" "$o"; m5 "$F/lib/firmware/updates/$fw_name"; cat "$RD/want"'
 rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source" "$F/unmounts" "$F/tmp/cmutune-radio-bind"
 # The kept image is reusable without rebuilding it from the base file.
 mv "$F/$WLFW" "$F/$WLFW.stock"
 o=$(radio_menu 3)
 mv "$F/$WLFW.stock" "$F/$WLFW"
-check 'INSTALL after detach reuses the pinned image' '[ "$(m5 "$RD/fw-psi/$fw_name")" = "$psi_pin" ]'
+check 'INSTALL after detach reuses the pinned image' '[ "$(m5 "$RD/fw-tim/$fw_name")" = "$tim_pin" ]'
 mkdir -p "$F/tmp/cmutune-radio-fw/ti-connectivity"
 printf partial > "$F/tmp/cmutune-radio-fw/$fw_name"
 echo foreign > "$F/lib/firmware/updates/other"
@@ -283,8 +332,8 @@ o=$(radio_menu 4)
 check 'phase1 off leaves a foreign firmware mount and its bytes alone, removes our payload' '[ ! -e "$F/unmounts" ] && [ ! -e "$RD" ] && grep -q "^foreign firmware$" "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin"'
 rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-source"
 o=$(radio_menu 3)
-check 'INSTALL after a foreign mount disappears reclaims the empty directory and both images' \
-    '[ -f "$RD/updates-ours" ] && [ "$(m5 "$RD/fw-psi/$fw_name")" = "$psi_pin" ] && [ -f "$RD/fw-tim/$fw_name" ]'
+check 'INSTALL after a foreign mount disappears reclaims the empty directory and tim' \
+    '[ -f "$RD/updates-ours" ] && [ -f "$RD/fw-tim/$fw_name" ]'
 o=$(radio_menu 4)
 check 'REMOVE preserves a borrowed updates directory' '[ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ ! -e "$RD" ]'
 rm -rf "$F/radio-tools" "$F/foreign" "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts" "$F/mount-source"

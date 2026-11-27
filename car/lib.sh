@@ -6,6 +6,7 @@ ROOT=${CMUTUNE_ROOT:-}
 BASE=$ROOT/data_persist/cmu-tune
 MOUNT_LOCK=$ROOT/tmp/.mx5dr-mount.lock   # shared with mazda-aa-dr's installer menus
 REMOUNTED=''
+REPLACED_FILES=''
 LOCKED=0
 MOUNT_CMD=mount; [ -z "$ROOT" ] || MOUNT_CMD=${CMUTUNE_MOUNT:-}   # fixture: only a fake one
 
@@ -16,12 +17,23 @@ finish_mounts() {
     if [ -n "$REMOUNTED" ]; then
         sync || rc=1
         for mp in $REMOUNTED; do
-            # busy for a moment (a writer just closing): one retry; then say what holds it
-            "$MOUNT_CMD" -o remount,ro "$mp" 2>/dev/null || { sleep 1; sync; "$MOUNT_CMD" -o remount,ro "$mp"; } ||
-                { echo "READ-ONLY RESTORE FAILED: $mp"; deleted_open "$mp"; rc=1; }
+            # A writer can be just about to close. Retry once before inspecting holders.
+            "$MOUNT_CMD" -o remount,ro "$mp" 2>/dev/null && continue
+            sleep 1; sync
+            fm_error=$(LC_ALL=C "$MOUNT_CMD" -o remount,ro "$mp" 2>&1) && continue
+            fm_expected=0
+            fm_holders=$(deleted_open "$mp") && fm_expected=1
+            case "${CMUTUNE_INSTALL_RO:-0}:$fm_expected:$mp:$fm_error" in
+                1:1:/:*'Device or resource busy')
+                    echo "READ-ONLY RESTORE PENDING: $mp";;
+                *) [ -z "$fm_error" ] || printf '%s\n' "$fm_error"
+                   echo "READ-ONLY RESTORE FAILED: $mp"; rc=1;;
+            esac
+            [ -z "$fm_holders" ] || printf '%s\n' "$fm_holders"
         done
         REMOUNTED=''
     fi
+    REPLACED_FILES=''
     return $rc
 }
 
@@ -29,7 +41,8 @@ finish_mounts() {
 # a process still has open or mapped: the stock MMUI maps libjciuiasystem.so, which item noradio
 # replaces, until the restart). Lists every /proc/<pid>/fd link and every /proc/<pid>/maps path
 # that ends in "(deleted)" and lies on mount point $1 (longest matching mount point in
-# /proc/mounts), with pid and comm. Read only: nothing is signalled.
+# /proc/mounts), with pid and comm. Success requires at least one holder and all of them
+# holding files this run replaced. SYSV shared-memory mappings do not belong to the flash root.
 deleted_open() {
     {
     for do_fd in "$ROOT"/proc/[0-9]*/fd/*; do
@@ -41,18 +54,30 @@ deleted_open() {
     for do_m in "$ROOT"/proc/[0-9]*/maps; do   # a mapping keeps the old file without an fd
         [ -r "$do_m" ] || continue
         do_pid=${do_m#"$ROOT"/proc/}; do_pid=${do_pid%%/*}
-        sed -n 's/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* *\(\/.* (deleted)\)$/\1/p' "$do_m" 2>/dev/null | sort -u |
+        sed -n '/^[^ ]* [^ ]* [^ ]* 00:[[:xdigit:]][[:xdigit:]]* [^ ]* *\/SYSV[[:xdigit:]][[:xdigit:]]* (deleted)$/d
+                s/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* *\(\/.* (deleted)\)$/\1/p' "$do_m" 2>/dev/null | sort -u |
             while read -r do_l; do
                 printf '%s\t%s\t%s\n' "$do_pid" "$(cat "$ROOT/proc/$do_pid/comm" 2>/dev/null || echo '?')" "$do_l"
             done
     done
-    } | awk -v mp="$1" -v mounts="$ROOT/proc/mounts" '
-        BEGIN { FS = "\t"; while ((getline l < mounts) > 0) { split(l, f, " "); m[f[2]] = 1 } }
+    } | awk -v mp="$1" -v mounts="$ROOT/proc/mounts" -v replaced="$REPLACED_FILES" '
+        BEGIN {
+            FS = "\t"
+            while ((getline l < mounts) > 0) { split(l, f, " "); m[f[2]] = 1 }
+            n = split(replaced, names, "\n")
+            for (i = 1; i <= n; i++) changed[names[i]] = 1
+        }
         function on(p, t) { return t == "/" || p == t || index(p, t "/") == 1 }
         { p = $3; sub(/ \(deleted\)$/, "", p)
           best = ""; for (t in m) if (on(p, t) && length(t) > length(best)) best = t
           if (best == "") best = "/"
-          if (best == mp) print "  open deleted file: pid=" $1 " comm=" $2 " " $3 }'
+          if (best == mp) {
+              print "  open deleted file: pid=" $1 " comm=" $2 " " $3
+              seen = 1
+              if (!(p in changed)) unexpected = 1
+          }
+        }
+        END { exit !(seen && !unexpected) }'
 }
 
 # Restart the CMU the stock way: SafeReboot on the system service bus turns screen and sound
@@ -480,6 +505,8 @@ put_file() {
     sync
     [ "$(md5 "$ROOT$1")" = "$4" ] || { rm -f "$stage"; err "concurrent edit: $1"; return 1; }
     mv -f "$stage" "$ROOT$1" 2>/dev/null || { rm -f "$stage"; err "cannot replace $1"; return 1; }
+    REPLACED_FILES="$REPLACED_FILES$1
+"
     sync
     [ "$(md5 "$ROOT$1")" = "$3" ] || err "verify after replace failed: $1"
 }
@@ -566,6 +593,30 @@ radio_disarm() {
     fi
     sync
 }
+radio_clear_want() {
+    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    rm -f "$RADIO/want.seed" "$RADIO/.want.new" "$RADIO/want" && sync
+}
+# v1.6.5 retained the psi image under both its name and its digest.
+# Keep the source directory of any legacy bind so REMOVE can still identify it.
+radio_drop_psi() {
+    rp_pin=bb705395618f99b2496bc090a64c1f1a
+    rp_name=${RADIO_FW#/lib/firmware/}
+    rp_image=$RADIO/fw-psi/$rp_name
+    rp_stage=$RADIO/images/$rp_pin
+    rm -f "$rp_image" "$rp_image.kept" "$rp_image.new" "$RADIO/fw-psi.bin" &&
+        rm -rf "$rp_stage" || return 1
+    if [ "$(readlink "$ROOT$RADIO_ACTIVE")" = "$rp_stage" ]; then
+        rm -f "$ROOT$RADIO_ACTIVE" || return 1
+    fi
+    for rp_file in "$ROOT$RADIO_ACTIVE/$rp_name" "$ROOT/tmp/cmutune-radio-fw/$rp_name" \
+                   "$ROOT/tmp/cmutune-radio-fw.revoked/$rp_name"; do
+        if [ -f "$rp_file" ] && [ "$(md5 "$rp_file")" = "$rp_pin" ]; then
+            rm -f "$rp_file" || return 1
+        fi
+    done
+    sync
+}
 radio_on() {
     { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
@@ -576,7 +627,31 @@ radio_on() {
             rmdir "$RADIO_SAVED" && sync ||
             { echo 'WARN: radio: cannot restore Wi-Fi trial history'; return 0; }
     fi
-    "$RADIO/pick" seed || echo 'WARN: radio: first firmware request not saved'
+    # A reused USB can still hold recipes absent from this ZIP. Accept only
+    # the images named in this package's list with matching recipe bytes.
+    rf_images=' '
+    rf_stock=
+    rf_manifest=$HERE/recipes/fw-images.txt
+    if [ -f "$rf_manifest" ]; then
+        while read -r rf_n rf_hash; do
+            case "$rf_n" in
+                stock) rf_stock=$rf_hash;;
+                tim|psi)
+                    if [ "${#rf_hash}" = 32 ] && [ "$(md5 "$HERE/recipes/fw-$rf_n.bin")" = "$rf_hash" ]; then
+                        rf_images="$rf_images$rf_n "
+                    else
+                        echo "WARN: radio: firmware recipe fw-$rf_n.bin differs from the package"
+                    fi;;
+            esac
+        done < "$rf_manifest"
+    fi
+    if ! { radio_clear_want && {
+        case "$rf_images" in *' psi '*) :;; *) radio_drop_psi;; esac
+    }; }; then
+        radio_disarm || :
+        echo 'WARN: radio: firmware search folder unavailable (old request or image could not be cleared)'
+        return 0
+    fi
     # the diagnostic module, made here from this car's own stock module; then the admission record
     # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
     rm_rec=$HERE/recipes/wl12xx-diag.grow
@@ -604,13 +679,10 @@ radio_on() {
     # Stage by inode at INSTALL. The digest name keeps this boot's image
     # stable when a later package atomically replaces fw-psi or fw-tim.
     rf_pins=
-    rf_stock=$(awk '$1 == "md5" {print $2}' "$HERE/recipes/fw-psi.bin" 2>/dev/null)
     if [ "${#rf_stock}" = 32 ]; then rf_pins="stock $rf_stock
 "; fi
-    for rf_rec in "$HERE"/recipes/fw-*.bin; do   # each image is one recipe of the package (patches/wl128x_fw.py)
-        [ -f "$rf_rec" ] || continue
-        rf_n=${rf_rec##*/fw-}; rf_n=${rf_n%.bin}
-        case "$rf_n" in ''|stock|*[!a-z]*) continue;; esac
+    for rf_n in $rf_images; do
+        rf_rec=$HERE/recipes/fw-$rf_n.bin
         rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
         rf_file=$RADIO/fw-$rf_n/${RADIO_FW#/lib/firmware/}
         if [ ! -e "$rf_file" ] && [ "$(md5 "$rf_file.kept")" = "$rf_want" ]; then
@@ -632,7 +704,8 @@ radio_on() {
                 { rm -f "$rf_stage.new"; echo "WARN: radio: firmware image $rf_n could not be staged"; continue; }
         fi
         rm -f "$RADIO/fw-$rf_n.bin"   # the unused flat copy from an older install
-        rf_pins="$rf_pins$rf_n $rf_want
+        rf_label=$rf_n; [ "$rf_n" != psi ] || rf_label=psi-enabled
+        rf_pins="$rf_pins$rf_label $rf_want
 "
     done
     { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
@@ -709,6 +782,7 @@ radio_claim_updates() {
 }
 radio_clean() {
     [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    radio_drop_psi || { err 'radio: psi image cleanup pending'; return 1; }
     if [ "$(readlink "$ROOT$RADIO_VERSION")" = "$ROOT$RADIO_ACTIVE" ]; then
         root_rw
         rc_active=$ROOT$RADIO_ACTIVE

@@ -123,6 +123,7 @@ static void wipe(void)
 {
     unlink("radio-arm");
     unlink("radio-arm-retired");
+    unlink(".radio-arm-retired.new");
     unlink("ap-tuned-try");
     unlink(want_path);
     unlink(pick_path);
@@ -196,16 +197,27 @@ static const char *boot(int no_ready, unsigned minutes, unsigned n200, unsigned 
 }
 #define RUNS(w, ...) do { const char *want_[] = {__VA_ARGS__}; for (unsigned i_ = 0; i_ < sizeof want_ / sizeof *want_; i_++) { const char *got_ = w; CHECK(!strcmp(got_, want_[i_]), "boot %u ran %s, want %s\n%s", i_, got_, want_[i_], rows()); } } while (0)
 
-/* Fresh INSTALL seeds psi before the selector runs. */
+/* A continuing v1.6.5 ignition can still have its first challenger pending.
+ * Use this saved state for the challenger-first guard and cut regressions. */
+static void pending_challenger(void)
+{
+    struct arm_trial saved = {.dec = -1, .ask = SIDE_CHAL, .side = SIDE_CHAL, .last = SIDE_NONE};
+    strcpy(saved.boot, boot_id(++g_boots));
+    char text[4096];
+    arm_format(&saved, text, sizeof text);
+    put("radio-arm", text);
+    put(want_path, "fw=psi gen=3 seq=0\n");
+}
+
 static void first_trips(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    RUNS(boot(0, 12, 20, 1), "old");
+    CHECK(row_since("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6") && !strcmp(arm_word(), "a"),
+          "first boot changed the stock AP: %s", rows());
+    CHECK(!strcmp(slurp(want_path), "fw=psi gen=3 seq=0\n"), "no challenger request after OLD");
     RUNS(boot(0, 12, 10, 0), "n1");
     CHECK(row_since("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1"), "N1's row:\n%s", rows());
-    CHECK(strstr(slurp("radio-arm"), ",1/720000/"), "seeded N1 play not checkpointed: %s", slurp("radio-arm"));
-    CHECK(!strcmp(want_fw(), "stock"), "want after the first drive: %s", want_fw());
-    RUNS(boot(0, 12, 20, 1), "old");
     CHECK(!strcmp(want_fw(), "psi"), "want after N1 won: %s", want_fw());
     CHECK(strstr(slurp("radio-arm"), "radio_verdict arm=n1 result=pass next=n1 old=1/720000/240/12/0 chal=1/720000/120/0/0"),
           "return leg has no exact N1 pass: %s", rows());
@@ -216,7 +228,7 @@ static void first_trips(void)
     }
     CHECK(!dropped("n1") && !*slurp("radio-arm-retired"), "something dropped: %s", slurp("radio-arm-retired"));
     cases++;
-    printf("ok first trips: INSTALL seed -> N1 with a checkpoint, OLD, then the winner N1\n");
+    printf("ok first trips: OLD then N1 on the psi study build\n");
 }
 
 /* n4 and p4 power cuts. Eleven actual minute records, then no orderly
@@ -238,7 +250,7 @@ static void comparison_leg(unsigned count, unsigned gaps, int clean)
 static void censored_trip(int cut_old)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(11, cut_old ? 120 : 125, cut_old);
     comparison_leg(11, 100, !cut_old);
     char *row = strstr(slurp("radio-arm"), "radio_verdict ");
@@ -255,7 +267,7 @@ static void censored_trip(int cut_old)
 static void claim_trip(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     g_claim = 1; /* stock-compatible word matched, distinguishing psi word unreadable */
     comparison_leg(11, 70, 1);
     CHECK(strstr(slurp("radio-arm"), "why=identity"), "claim-only outbound upload hid the missing chip identity");
@@ -276,7 +288,7 @@ static void claim_trip(void)
 static void cut_trip(unsigned chal, unsigned old, unsigned stall, int flush_old, const char *result)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     unsigned legs = !strcmp(result, "result=inconclusive") ? 8 : 2;
     for (unsigned leg = 0; leg < legs; leg++) {
         selector();
@@ -335,7 +347,7 @@ static int sample_result(void)
 static void inflight_adverse(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(11, 88, 0);
     arm_stall(1999);
     CHECK(!arm_sample_due(), "subthreshold peak requested a write");
@@ -368,7 +380,7 @@ static void inflight_adverse(void)
 static void adverse_trip(int late_stall, int complete)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (int chal = 1; chal >= 0; chal--) {
         selector();
         arm_boot(boot_id(++g_boots));
@@ -407,7 +419,7 @@ static void adverse_trip(int late_stall, int complete)
 static void marginal_trip(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(10, 120, 1);
     comparison_leg(10, 99, 0);
     CHECK(strstr(slurp("radio-arm"), "why=tail"), "marginal return committed at two legs");
@@ -423,7 +435,7 @@ static void marginal_trip(void)
 static void selector_lag(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(11, 10, 1);
     comparison_leg(11, 100, 1);
     put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=stock\n");
@@ -445,7 +457,7 @@ static void selector_lag(void)
 static void identity_limit(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (unsigned i = 0; i < 8; i++) {
         g_claim = !(i & 1);
         comparison_leg(11, 20, 1);
@@ -464,7 +476,7 @@ static void identity_limit(void)
 static void unresolved_limit(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     g_readback_pending = 1; /* neither chip nor a usable selector fallback */
     for (unsigned i = 0; i < 8; i++) comparison_leg(11, 20, 0);
     g_readback_pending = 0;
@@ -479,7 +491,7 @@ static void unresolved_limit(void)
 static void request_cut(int loss, int want_only)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(11, loss ? 300 : 10, 1);
     comparison_leg(9, 100, 0);
     /* The next OLD minute qualifies the comparison and changes the request. */
@@ -515,7 +527,7 @@ static void request_cut(int loss, int want_only)
 static void final_gap_verdict(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     RUNS(boot(0, 10, 12, 0), "n1");
     selector();
     arm_boot(boot_id(++g_boots));
@@ -543,7 +555,7 @@ static void final_gap_verdict(void)
 static void late_gap_verdict(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     boot(0, 10, 12, 0);
     selector();
     arm_boot(boot_id(++g_boots));
@@ -562,7 +574,7 @@ static void late_gap_verdict(void)
 static void upgrade_parked(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     boot(0, 10, 12, 0);
     boot(0, 10, 10, 0);
     char *original = slurp("radio-arm");
@@ -580,7 +592,7 @@ static void upgrade_parked(void)
 static void predecessor_without_tail(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(11, 125, 1);
     comparison_leg(11, 100, 1);
     char source[4096];
@@ -605,7 +617,7 @@ static void parked_upload(int claim)
 {
     wipe();
     g_claim = claim;
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (int old = 0; old <= 1; old++) {
         selector();
         arm_boot(boot_id(++g_boots));
@@ -627,7 +639,7 @@ static void parked_upload(int claim)
 static void receipt_cut(int directory)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     boot(0, 10, 12, 0);
     boot(0, 10, 9, 0);
     char source[4096];
@@ -652,7 +664,7 @@ static void receipt_cut(int directory)
 static void refuted_verdict(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     boot(0, 10, 12, 0);
     g_claim = 1;
     boot(0, 10, 10, 0);
@@ -668,7 +680,7 @@ static void refuted_verdict(void)
 static void reclaimed_verdict(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     boot(0, 10, 12, 0);
     boot(0, 10, 10, 0);
     /* SAVE LOGS verified the sealed segment. Startup reclaims it. */
@@ -692,7 +704,7 @@ static void reclaimed_verdict(void)
 static void verified_preference(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     /* First a short ambiguous N1 ignition, then chip-identified OLD and N1.
        The extra 200 gaps would reverse the verified comparison. */
     g_claim = 1;
@@ -714,8 +726,8 @@ static void retained_reason(void)
 {
     wipe();
     put("radio-arm-retired", "gen=3 arm=n1 why=image\ngen=3 arm=n2 why=bad=word\n");
-    put(want_path, "fw=tim gen=3 seq=2\n");
-    boot(0, 0, 0, 0);
+    RUNS(boot(0, 0, 0, 0), "old");
+    RUNS(boot(0, 0, 0, 0), "n3");
     arm_stall(6000); /* rewrite the retained reasons on a real guard transaction */
     const char *r = slurp("radio-arm-retired");
     CHECK(strstr(r, "arm=n1 why=image\n") && strstr(r, "arm=n2 why=unreadable\n"),
@@ -989,7 +1001,7 @@ static void wait_for_old_sample(void)
 static void short_drives(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (unsigned d = 0; d < 10; d++) {
         selector();
         arm_boot(boot_id(++g_boots));
@@ -1029,7 +1041,7 @@ static void old_no_checkpoints(void)
     printf("ok permanent OLD has no periodic trial writes\n");
 }
 
-static void guard_power_cut(void)
+static void guard_power_cut(int install)
 {
     wipe();
     RUNS(boot(0, 12, 20, 1), "old");
@@ -1041,6 +1053,7 @@ static void guard_power_cut(void)
     CHECK(strstr(slurp(want_path), "arm=n1 why=stall"), "first rename did not preserve the guard retirement (want=%s)", want_fw());
     CHECK(!strcmp(want_fw(), "stock"), "selector can still load retired N1");
     g_cut_at = g_dead = 0;
+    if (install) unlink(want_path); /* INSTALL clears the request even at this cut. */
     RUNS(boot(0, 0, 0, 0), "old"); /* selector reads the transaction's first line */
     CHECK(dropped("n1"), "recovery did not consolidate the retirement");
     RUNS(boot(0, 0, 0, 0), "n2");
@@ -1120,8 +1133,10 @@ static void unfinished(void)
 static void eligibility(void)
 {
     wipe();
-    RUNS(boot(1, 0, 0, 0), "old");                   /* nothing asked yet: stock; it asked the challenger */
-    RUNS(boot(0, 2, 20, 1), "n1");                   /* not eligible: its side (the challenger) again */
+    RUNS(boot(1, 0, 0, 0), "old");
+    CHECK(!strcmp(want_fw(), "stock"), "unfinished baseline requested a challenger");
+    RUNS(boot(0, 2, 20, 1), "old");                  /* first eligible ignition */
+    RUNS(boot(0, 2, 20, 1), "n1");
     RUNS(boot(1, 0, 0, 0), "old");                   /* OLD's turn, never ready */
     RUNS(boot(0, 2, 20, 1), "old");                  /* the same side again */
     arm_boot(g_boot);                                /* a relaunch in the same boot */
@@ -1203,7 +1218,7 @@ static void lifecycle(void)
     put("radio-arm", text);
     put("radio-arm-retired", "gen=2 arm=n1 why=stall\n");
     size_t before = strlen(slurp("daemon.log"));
-    RUNS(boot(0, 1, 10, 0), "n1");                    /* the list starts again: N1 first (want still asks psi) */
+    RUNS(boot(0, 1, 10, 0), "none");                  /* invalid record with stale psi: OLD still needed */
     CHECK(strstr(slurp("daemon.log") + before, "radio_arm_invalid") && row_since("reason=trial"), "rows:\n%s", rows());
     CHECK(!row_since("radio_arm_retired") && !row_since("dropped=n1"), "an older generation's drop counts:\n%s", rows());
     RUNS(boot(0, 1, 10, 0), "old");
@@ -1230,17 +1245,16 @@ static void daemon_before_selector(void)
     const char *marker = getenv("WAA_WIFI_READY");
     unlink(marker);
     unlink(getenv("WAA_BLM_BOOT"));
-    put(want_path, "fw=psi gen=0 seq=0\n");
     put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=stock boot=00000000-0000-4000-8000-000000000000\n");
     const char *id = boot_id(++g_boots);
     arm_boot(id);
-    CHECK(!strcmp(slurp(want_path), "fw=psi gen=0 seq=0\n"), "daemon overwrote seed before this boot's report: %s", slurp(want_path));
-    put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=psi\n");
+    CHECK(!*slurp(want_path), "daemon wrote a request before this boot's report: %s", slurp(want_path));
+    put(pick_path, "radio_pick driver=diag reason=armed out=1 fw=stock\n");
     mark();
     arm_boot(id);
     arm_start();
     arm_ready();
-    CHECK(row_since("arm=n1 ") && !strcmp(want_fw(), "stock"), "untagged selector did not start N1: %s", rows());
+    CHECK(row_since("arm=old ") && !strcmp(want_fw(), "psi"), "untagged selector did not start OLD: %s", rows());
     unlink(pick_path);
     put(want_path, "fw=psi gen=3 seq=0\n");
     arm_boot(boot_id(++g_boots));
@@ -1341,7 +1355,7 @@ static void mixed_identity_boot(void)
 static void pending_image_does_not_count_boot(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     selector();
     arm_boot(boot_id(++g_boots));
     arm_start();
@@ -1391,6 +1405,7 @@ static void recovery_before_ready(void)
 {
     wipe();
     put("radio-arm-retired", "gen=3 arm=n1 why=lost\ngen=3 arm=n2 why=lost\ngen=3 arm=n3 why=lost\n");
+    RUNS(boot(0, 0, 0, 0), "old");
     for (unsigned i = 0; i < 2; i++) {
         RUNS(boot(1, 0, 0, 0), "n4");
         arm_ap_row("radio_arm applied=a why=recovery");
@@ -1441,7 +1456,7 @@ static void saved_record(unsigned minute, unsigned ms, unsigned short_gaps, unsi
 static void one_burst(unsigned duration, int mirror)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     const char *expected = mirror ? "result=loss next=n2" : "result=pass next=n1";
     for (unsigned leg = 0; leg < 4; leg++) {
         start_play();
@@ -1472,7 +1487,7 @@ static void one_burst(unsigned duration, int mirror)
 static void guard_poll_schedule(int degraded)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     start_play();
     for (unsigned m = 1; m <= 25; m++) saved_record(m, 60000, 2, 0);
     start_play();
@@ -1487,7 +1502,8 @@ static void guard_poll_schedule(int degraded)
         struct gap_pub pub = {.cut_at = base + 45000};
         for (unsigned record = 1; record <= 25; record++) {
             long long end = base + 60000LL * record;
-            struct gap_play play = {end / 60000, end / 60000 - 1, 3000, record == 1 ? 15000 : 60000};
+            struct gap_play play = {.cur_b = end / 60000, .prev_b = end / 60000 - 1,
+                                    .cur_ms = 3000, .prev_ms = record == 1 ? 15000 : 60000};
             struct gap_ev events[12] = {0};
             /* Two long gaps in one minute occur in the captured route above. */
             for (unsigned i = 0; i < 12; i++) {
@@ -1547,7 +1563,7 @@ static int guard_record(void)
 static void guard_reread(const char *boundary)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(12, 24, 1);
     comparison_leg(12, 144, 1);
     start_play();
@@ -1589,7 +1605,7 @@ static void guard_reread(const char *boundary)
 static void guard_pending_identity(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(12, 24, 1);
     comparison_leg(12, 144, 1);
     g_readback_pending = 1;
@@ -1600,7 +1616,7 @@ static void guard_pending_identity(void)
 
     /* The first 15 s of play finish at the producer's minute boundary. */
     struct gap_pub pub = {.cut_at = 45000};
-    struct gap_play play = {1, 0, 3000, 15000};
+    struct gap_play play = {.cur_b = 1, .cur_ms = 3000, .prev_ms = 15000};
     struct gap_ev gaps[] = {{50000, 51000, 0, 0}, {54000, 55100, 0, 0}};
     char text[GAP_LINE + 128] = "gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n";
     size_t header = strlen(text);
@@ -1626,7 +1642,7 @@ static void guard_pending_identity(void)
 static void guard_trip(int degraded, const char *boundary)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     start_play();
     for (unsigned m = 1; m <= 25; m++) saved_record(m, 60000, 2, 0);
     start_play();
@@ -1637,7 +1653,7 @@ static void guard_trip(int degraded, const char *boundary)
         for (unsigned m = 1; m <= 25; m++) {
             unsigned h = degraded ? m % 2 : m % 7 == 0;
             if (boundary && drive == 2 && m == 25) {
-                /* The installer's fresh seed requests the same image and makes
+                /* A stale request names the same image and makes
                  * the worker republish want. Power off just after either rename. */
                 put(want_path, "fw=psi gen=0 seq=0\n");
                 cut_after_name = !strcmp(boundary, "want") ? want_path : "radio-arm";
@@ -1679,10 +1695,9 @@ static void guard_trip(int degraded, const char *boundary)
 static void owner_trip(unsigned minutes, int capture, int mirror)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
     for (unsigned leg = 0; leg < 2; leg++) {
         start_play();
-        int noisy = leg != (unsigned)mirror;
+        int noisy = leg == (unsigned)mirror;
         printf("OWNER %u %d %d %u", minutes, capture, mirror, leg);
         for (unsigned i = 0; i < minutes; i++) {
             unsigned ms = capture ? route[i][2] : 60000;
@@ -1699,12 +1714,12 @@ static void owner_trip(unsigned minutes, int capture, int mirror)
         char *row = strstr(slurp("radio-arm"), "radio_verdict ");
         CHECK(row, "missing owner-rate receipt");
         printf(" %s", row);
-        if (leg) CHECK(strstr(row, mirror ? "result=loss next=n2" : "result=pass next=n1"),
+        if (leg) CHECK(strstr(row, mirror ? "result=loss " : "result=pass "),
                        "%u min capture=%d mirrored=%d ignition 2: %s", minutes, capture, mirror, row);
     }
     selector();
     arm_boot(boot_id(++g_boots));
-    CHECK(strstr(slurp("radio-arm"), "legs=CO final=1") && dropped("n1") == mirror,
+    CHECK(strstr(slurp("radio-arm"), "legs=OC final=1") && dropped(arm_list[0].name) == mirror,
           "owner-rate verdict did not survive reboot");
     cases++;
 }
@@ -1727,7 +1742,7 @@ enum saved_version { CURRENT, NO_PREVIEW, EMPIRICAL_SAVE, PREVIEW_SAVE, PREVIEW_
 static void saved_window(enum saved_version version, unsigned total, const char *expected)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     start_play();
     for (unsigned m = 0; m < 11; m++) {
         unsigned n = total / 11 + (m < total % 11);
@@ -1761,7 +1776,7 @@ static void saved_window(enum saved_version version, unsigned total, const char 
 static void round9_cut(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(12, 36, 0);
     comparison_leg(12, 144, 0);
     /* fe05b152: previous CHAL cut at the five-second window,
@@ -1776,7 +1791,7 @@ static void round9_cut(void)
 static void prior_cut_without_long_gaps(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     comparison_leg(12, 36, 0);
     comparison_leg(12, 800, 1);
     /* 0fd69057 stored 12 hypothetical long gaps even for zero observed. */
@@ -1791,7 +1806,7 @@ static void prior_cut_without_long_gaps(void)
 static void route_guard(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     unsigned count = sizeof route / sizeof route[0];
     for (unsigned leg = 0; leg < 2; leg++) {
         start_play();
@@ -1815,7 +1830,7 @@ static void route_guard(void)
 static void delayed_trip(int false_loss, int complete)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (int leg = 0; leg < 2; leg++) {
         start_play();
         int burst = leg == false_loss;
@@ -1861,7 +1876,7 @@ static void delayed_trip(int false_loss, int complete)
 static void winner_long_gaps(void)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     RUNS(boot(0, 45, 8, 0), "n1");
     RUNS(boot(0, 45, 12, 1), "old");
     selector();
@@ -1875,7 +1890,7 @@ static void winner_long_gaps(void)
     CHECK(!dropped("n1"), "healthy winner retired");
 
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
+    pending_challenger();
     for (int side = 1; side >= 0; side--) {
         selector();
         arm_boot(boot_id(++g_boots));
@@ -1996,7 +2011,7 @@ static void decision(void)
     memset(&t, 0, sizeof t);
     t.dec = -1, t.last = SIDE_NONE;
     unsigned d = 0;
-    CHECK(arm_plan(&t, &d) == SIDE_CHAL, "fresh: not the challenger first");
+    CHECK(arm_plan(&t, &d) == SIDE_OLD, "fresh comparison did not request OLD");
     t.last = SIDE_CHAL;
     CHECK(arm_plan(&t, &d) == SIDE_OLD, "after the challenger: not OLD");
     t.totals.s[SIDE_OLD] = st(12 * M, 0, 0, 0);
@@ -2052,11 +2067,17 @@ static struct arm_trial model_saved(void)
 
 static unsigned model_drops(void)
 {
-    unsigned mask = model_saved().dropped;
+    struct arm_trial saved = model_saved();
+    unsigned mask = saved.dropped;
+    int request_absent = !*slurp(want_path);
     for (unsigned i = 0; i < arm_count; i++) {
+        /* A final loss or limit is durable before want and the retirement file.
+         * The next boot applies it even if INSTALL cleared want in between. */
+        if (saved.final[i].result && saved.final[i].next != i) mask |= 1u << i;
         char needle[24];
         snprintf(needle, sizeof needle, "arm=%s why=", arm_list[i].name);
-        if (dropped(arm_list[i].name) || strstr(slurp(want_path), needle))
+        if (dropped(arm_list[i].name) || strstr(slurp(want_path), needle) ||
+            (request_absent && strstr(slurp(".radio-arm-retired.new"), needle)))
             mask |= 1u << i;
     }
     return mask;
@@ -2095,7 +2116,7 @@ static void model_request(const struct arm_trial *saved, unsigned retired, const
             next = saved->next;
         } else {
             unsigned last = saved->ready ? saved->side : saved->last;
-            old_turn = old_full == chal_full ? last == SIDE_CHAL : chal_full;
+            old_turn = old_full == chal_full ? (last == SIDE_CHAL || (last == SIDE_NONE && saved->ask == SIDE_OLD)) : chal_full;
         }
     }
     const char *expected = old_turn || next >= arm_count ? "stock" : model_firmware(next);
@@ -2219,7 +2240,6 @@ static void model_run(unsigned seed)
     unsigned retired = 0, unavailable = 0, playing_boots[ARM_MAX] = {0};
     int permanent_old = 0;
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
     for (model_step = 0; model_step < 28; model_step++) {
         g_clock += 3600000;
         g_dead = g_cut_at = g_readback_pending = g_claim = 0;
@@ -2228,16 +2248,13 @@ static void model_run(unsigned seed)
             wipe(); /* committed REMOVE, then a fresh INSTALL */
             model_expect(!*slurp("radio-arm") && !*slurp("radio-arm-retired") && !*slurp(want_path),
                          "REMOVE retained trial state");
-            put(want_path, "fw=psi gen=0 seq=0\n");
             retired = unavailable = 0;
             memset(playing_boots, 0, sizeof playing_boots);
             permanent_old = 0;
         } else if (lifecycle == 1) {
-            /* The installer keeps an existing request when seeding an update.
-               The packaged-selector and REMOVE tests exercise the real scripts. */
+            /* INSTALL clears want. The durable controller decision survives. */
             struct arm_trial before = model_saved();
-            if (!*slurp(want_path))
-                put(want_path, "fw=psi gen=0 seq=0\n");
+            unlink(want_path);
             model_expect(model_saved().dec == before.dec, "update discarded decision");
         }
         unsigned disk_retired = model_drops();
@@ -2425,7 +2442,6 @@ static void model_trip(void)
 {
     wipe();
     g_readback_pending = g_claim = 0;
-    put(want_path, "fw=psi gen=0 seq=0\n");
     unsigned claim = choose(4), saves = 0, cuts = 0;
     unsigned ms[2], gaps[2], second[2], stall[2];
     for (int i = 0; i < 2; i++) {
@@ -2439,7 +2455,7 @@ static void model_trip(void)
     if (model_seed % 8 == 0) gaps[1] /= 3;
     if (model_seed % 8 == 1) gaps[1] += gaps[0] + 50;
     unsigned played[2] = {0}, g2[2] = {0}, g1[2] = {0}, peak[2] = {0};
-    for (int i = 1; i >= 0; i--) {
+    for (int i = 0; i < 2; i++) {
         g_claim = (claim >> i) & 1;
         selector();
         arm_boot(boot_id(++g_boots));
@@ -2490,7 +2506,7 @@ static void model_trip(void)
             if (save_now)
                 arm_exit(1); /* SAVE LOGS can also stop an active projection */
             if (!choose(++saves)) model_export();
-            if (!i) {
+            if (i == SIDE_CHAL) {
                 char *row = strstr(slurp("radio-arm"), "radio_verdict ");
                 model_expect(row && strstr(row, " final=0") && !strstr(row + 1, "radio_verdict "),
                              "SAVE LOGS expected one provisional receipt");
@@ -2522,12 +2538,11 @@ enum protocol { MIXED, CLEAR_WIN, CLEAR_LOSS, MARGINAL };
 static void model_series(enum protocol protocol)
 {
     wipe();
-    put(want_path, "fw=psi gen=0 seq=0\n");
     for (unsigned leg = 0; leg < 8; leg++) {
         selector();
         g_claim = protocol == MIXED && choose(4) == 0;
         arm_boot(boot_id(++g_boots));
-        unsigned side = !strcmp(arm_start(), "c");
+        unsigned side = strcmp(arm_start(), "a") != 0;
         arm_ready();
         arm_transport(1);
         unsigned cut = protocol == MIXED ? choose(2) : 1;
@@ -2546,7 +2561,8 @@ static void model_series(enum protocol protocol)
                 h = side ? 6 : 5;
             } else {
                 int quieter = side == (protocol == CLEAR_WIN ? SIDE_CHAL : SIDE_OLD);
-                n = (quieter ? 8 : 28) + choose(4);
+                /* Keep comparison replays below the independently tested two-minute guard. */
+                n = (quieter ? 8 : 27) + choose(4);
                 h = (quieter ? 1 : 5) + choose(2);
             }
             if (i == reconnect) {
@@ -2609,8 +2625,7 @@ static void model_pair(void)
     }
     for (unsigned replay = 0; replay < 4; replay++) {
         wipe();
-        put(want_path, "fw=psi gen=0 seq=0\n");
-        for (int side = 1; side >= 0; side--) {
+        for (int side = 0; side < 2; side++) {
             selector();
             arm_boot(boot_id(++g_boots));
             arm_start();
@@ -2654,18 +2669,31 @@ static void model_pair(void)
     }
 }
 
-#ifdef ARM_WITHOUT_PSI
+#ifndef ARM_WITH_PSI
 /* The list without the psi challengers (N3 first): one line of arm.c's table less, nothing else changes */
 static void n3_list(void)
 {
-    CHECK(arm_count == 2 && !strcmp(arm_list[0].name, "n3"), "the list does not start at N3");
+    CHECK(arm_count == 2 && !strcmp(arm_list[0].name, "n3"), "default list does not start at N3");
     wipe();
     RUNS(boot(0, 12, 20, 1), "old");
-    CHECK(!strcmp(want_fw(), "tim"), "want after the OLD boot: %s", want_fw());
+    CHECK(row_since("arm=old pos=1 side=old reason=trial fw=stock ch=6") && !strcmp(arm_word(), "a") &&
+          strstr(slurp("radio-arm"), "ask=o side=o last=x") && strstr(slurp("radio-arm"), "ub=0 na=0"),
+          "first ignition did not request and score OLD");
+    CHECK(!strcmp(slurp(want_path), "fw=tim gen=3 seq=0\n"), "wrong selector request after OLD");
     RUNS(boot(0, 12, 10, 0), "n3");
     CHECK(row_since("radio_arm arm=n3 pos=1 side=chal reason=trial fw=tim ch=6"), "N3's row:\n%s", rows());
     RUNS(boot(0, 1, 10, 0), "n3");
     CHECK(row_since("reason=decided") && row_since("decided=n3"), "rows:\n%s", rows());
+    /* Only an eligible OLD advances the fresh trial. Two unfinished OLD starts
+     * do not use N3's launch guard. A stale image also cannot replace OLD. */
+    wipe();
+    put(want_path, "fw=tim gen=3 seq=0\n");
+    RUNS(boot(0, 1, 3, 0), "none");
+    CHECK(!strcmp(want_fw(), "stock"), "fresh trial did not return to OLD after stale tim");
+    RUNS(boot(1, 0, 0, 0), "old", "old");
+    RUNS(boot(0, 1, 3, 0), "old");
+    CHECK(!dropped("n3") && strstr(slurp("radio-arm"), "ub=0 na=0"), "OLD consumed the launch guard");
+    RUNS(boot(0, 1, 3, 0), "n3");
     /* exhausted: OLD, N3, N4, then OLD for good */
     wipe();
     g_side_rates = 1;
@@ -2675,6 +2703,22 @@ static void n3_list(void)
     RUNS(boot(0, 12, 0, 0), "old");
     g_side_rates = 0;
     CHECK(row_since("reason=old-for-good") && !strcmp(want_fw(), "stock"), "rows:\n%s", rows());
+    /* A stale request from the four-entry list does not prove that the
+     * selector refused the current generation and position's image. */
+    wipe();
+    RUNS(boot(0, 1, 3, 0), "old");
+    g_selector_works = 0;
+    put(want_path, "fw=tim gen=3 seq=2\n");
+    RUNS(boot(0, 1, 3, 0), "old");
+    CHECK(strstr(slurp("radio-arm"), " na=0 "), "old list position counted as a refusal");
+    g_selector_works = 1;
+    wipe();
+    RUNS(boot(0, 1, 3, 0), "old");
+    g_selector_works = 0;
+    put(want_path, "fw=tim gen=2 seq=0\n");
+    RUNS(boot(0, 1, 3, 0), "old");
+    CHECK(strstr(slurp("radio-arm"), " na=0 "), "old generation counted as a refusal");
+    g_selector_works = 1;
     /* tim asked twice and not loaded: N3 unavailable, N4 */
     wipe();
     g_selector_works = 0;
@@ -2684,20 +2728,6 @@ static void n3_list(void)
     g_selector_works = 1;
     CHECK(strstr(slurp("radio-arm-retired"), "arm=n3 why=unavailable") && !dropped("n4"), "%s", slurp("radio-arm-retired"));
     RUNS(boot(0, 3, 20, 1), "n4");
-    /* what the full list left behind: a drop of N1 is void; a record naming N1 starts the list again */
-    wipe();
-    put("radio-arm-retired", "gen=3 arm=n1 why=stall\n");
-    RUNS(boot(0, 3, 20, 1), "old");
-    RUNS(boot(0, 3, 20, 1), "n3");
-    char text[1024];
-    snprintf(text, sizeof text, "%s", slurp("radio-arm"));
-    char *c = strstr(text, " c=n3 ");
-    CHECK(c, "record: %s", text);
-    memcpy(c, " c=n1 ", 6);
-    put("radio-arm", text);
-    size_t before = strlen(slurp("daemon.log"));
-    boot(0, 3, 20, 1);
-    CHECK(strstr(slurp("daemon.log") + before, "radio_arm_invalid"), "a record naming N1 was taken");
     /* the guard on N3: its U-APSD line restarts the AP on OLD; tim stays loaded, want turns stock */
     into_boot("arm=n3 ");
     mark();
@@ -2710,6 +2740,88 @@ static void n3_list(void)
 }
 #endif
 
+/* Private replays pass the unchanged two-line capture. The checked-in case uses
+ * the v1.6.5 record layout, with synthetic identifiers and measurements. */
+static void migration(void)
+{
+    for (unsigned mode = 0; mode < 5; mode++) {
+        wipe();
+        if (mode == 2) {
+            boot(0, 3, 20, 1); /* a known record accompanied by an obsolete retirement */
+        } else {
+            struct arm_trial candidate = {.dec = -1, .ask = SIDE_CHAL, .side = SIDE_CHAL, .last = SIDE_NONE,
+                                          .rd = 1, .ready = 1, .flushed = 1, .verdict = ARM_MINUTES, .next = ARM_CONTINUE};
+            strcpy(candidate.boot, boot_id(++g_boots));
+            candidate.totals.s[SIDE_CHAL] = (struct arm_stat){1, 500000, 100, 1, 1900};
+            char text[4096];
+            arm_format(&candidate, text, sizeof text);
+            for (char *name = text; (name = strstr(name, "n3")); name += 2) name[1] = '1';
+            put("radio-arm", getenv("WAA_MIGRATION_RECORD") ? slurp(getenv("WAA_MIGRATION_RECORD")) : text);
+        }
+        if (mode == 1 || mode == 2) put("radio-arm-retired", "gen=3 arm=n1 why=stall\n");
+        if (mode == 4) put("radio-arm-retired", "gen=3 arm=n1 why=stall\ngen=3 arm=n3 why=ap-lost\n");
+        put(want_path, mode == 3 ? "fw=psi gen=3 seq=0\n" : "fw=stock gen=3 seq=0\n");
+        size_t before = strlen(slurp("daemon.log"));
+        const char *ran = boot(0, 1, 3, 0);
+        const char *log = slurp("daemon.log") + before;
+        const char *row = strstr(log, "radio_arm_migration saved=fresh");
+        CHECK(row && !strstr(row+1, "radio_arm_migration") && !strstr(log, "radio_arm_invalid"),
+              "expected one migration row for mode %u", mode);
+        struct arm_trial t;
+        CHECK(!arm_parse(slurp("radio-arm"), &t) && t.ask == SIDE_OLD && !t.totals.s[1].boots &&
+              !t.totals.s[1].play && !t.na && t.totals.s[0].play == (mode == 3 ? 0 : 60000),
+              "obsolete evidence survived migration");
+        CHECK(!strcmp(ran, mode == 3 ? "none" : "old"), "obsolete image scored for %s", ran);
+        before = strlen(slurp("daemon.log"));
+        const char *next = boot(0, 1, 3, 0);
+        CHECK(!strcmp(next, mode == 3 ? "old" : mode == 4 ? "n4" : "n3"),
+              "next boot ran %s after migration mode %u", next, mode);
+        CHECK(!strstr(slurp("daemon.log") + before, "radio_arm_migration"), "migration repeated on next ignition");
+    }
+    cases++;
+    puts("ok migration: obsolete candidate and retirement restart once; psi scores for nobody");
+}
+
+static void stop_score(int challenger)
+{
+    wipe();
+    if (challenger) boot(0, 1, 2, 0);
+    start_play();
+    struct arm_trial before, after;
+    gap_record(53, 1, 30000, 2, 0);
+    arm_stall(450);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &before) && before.side == (unsigned)challenger,
+          "stop fixture did not reach the intended side");
+    char path[640], text[512];
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    unlink(path);
+    gap_hook = arm_gaps;
+    gap_preview_hook = arm_gap_preview;
+    long long stop = g_clock;
+    stream_radio_stop(stop);
+    /* The completed record still goes to agap; its radio prefix contains
+     * 600 ms and one short gap before the request. A second record and
+     * the open preview contain only activity during the probe. */
+    snprintf(text, sizeof text, "gaps=1 pid=53 rseq=3 closed=0 live=2/1\n"
+             "2 %lld %lld 2000 2 2 1 100 0 1 0 - score=%lld/600/1/0\n"
+             "3 %lld %lld 1400 1 1 1 100 0 1 0 - score=%lld/0/0/0\n",
+             stop-600, stop+1400, stop, stop+1400, stop+2800, stop);
+    put(path, text);
+    stream_gap_rows();
+    arm_stall_at(stop + 200, 3000);
+    arm_stall_at(stop - 700, 3300);
+    arm_exit(1);
+    CHECK(!arm_parse(slurp("radio-arm"), &after), "bad stop checkpoint");
+    CHECK(after.totals.s[challenger].smax == 700 && !after.totals.s[!challenger].smax,
+          "3 s post-stop stall affected %s: peak=%lld", challenger ? "challenger" : "OLD",
+          after.totals.s[challenger].smax);
+    CHECK(after.totals.s[challenger].play == 30600 && after.totals.s[challenger].g200 == 3 &&
+          !after.totals.s[challenger].g1000 && !memcmp(&before.totals.s[!challenger],
+          &after.totals.s[!challenger], sizeof before.totals.s[0]), "stop-time 1400 ms gap affected totals");
+    puts("ok post-stop 1400 ms gap and 3000 ms stall omitted; pre-stop 600 ms of play and 700 ms stall retained");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -2717,6 +2829,8 @@ int main(int argc, char **argv)
     snprintf(want_path, sizeof want_path, "%s/want", getenv("WAA_RADIO_DIR"));
     snprintf(pick_path, sizeof pick_path, "%s", getenv("WAA_RADIO_PICK"));
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
+    if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
+    if (argc == 2 && !strcmp(argv[1], "--migration")) { migration(); return !!fails; }
     if (argc > 1 && !strcmp(argv[1], "--model")) {
         unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 256;
         unsigned seed = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 10) : 0;
@@ -2730,29 +2844,19 @@ int main(int argc, char **argv)
         printf("MODEL PASS (%u seeds, first=%u, 28 steps each)\n", count, seed);
         return 0;
     }
-#ifdef ARM_WITHOUT_PSI
-    n3_list();
-    power_cuts();
-    decision();
-    if (fails) return 1;
-    printf("ARM PASS (%d cases, the list without psi)\n", cases);
-    return 0;
-#endif
     if (argc == 3 && !strcmp(argv[1], "--upload")) {
         wipe();
-        put(want_path, "fw=psi gen=0 seq=0\n");
         if (!strcmp(argv[2], "clear-win") || !strcmp(argv[2], "clear-loss")) {
             int win = !strcmp(argv[2], "clear-win");
-            comparison_leg(12, win ? 120 : 300, win);
             comparison_leg(12, win ? 240 : 120, 1);
+            comparison_leg(12, win ? 120 : 300, win);
             return 0;
         }
         if (!strcmp(argv[2], "outbound-cut") || !strcmp(argv[2], "claim")) {
             int claim = !strcmp(argv[2], "claim");
+            comparison_leg(11, 100, 1);
             g_claim = claim;
             comparison_leg(11, claim ? 70 : 125, claim);
-            g_claim = 0;
-            comparison_leg(11, 100, 1);
             return 0;
         }
         boot(0, 10, 12, 0);
@@ -2773,6 +2877,24 @@ int main(int argc, char **argv)
         arm_exit(1);
         return 0;
     }
+#ifndef ARM_WITH_PSI
+    for (int mirror = 0; mirror <= 1; mirror++) {
+        owner_trip(12, 0, mirror);
+        owner_trip(30, 0, mirror);
+        owner_trip(45, 0, mirror);
+        owner_trip(30, 1, mirror);
+    }
+    n3_list();
+    migration();
+    wipe();
+    put("radio-arm", "truncated\n");
+    boot(0, 0, 0, 0);
+    power_cuts();
+    decision();
+    if (fails) return 1;
+    printf("ARM PASS (%d cases, the list without psi)\n", cases);
+    return 0;
+#endif
     inflight_adverse();
     adverse_trip(1, 0);
     adverse_trip(0, 0);
@@ -2854,7 +2976,8 @@ int main(int argc, char **argv)
     winner_long_gaps();
     failed_retirement_writes();
     unknown_image();
-    guard_power_cut();
+    guard_power_cut(0);
+    guard_power_cut(1);
     guard_excuses();
     wait_for_old_sample();
     short_drives();

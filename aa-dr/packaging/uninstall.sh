@@ -122,7 +122,8 @@ else
     rm -f "$BASE/installed.txt" || fail 'Cannot commit REMOVE. Retry menu 4.'
     sync
     rm -f "$persist/waa/radio-arm" \
-        "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm.new" "$persist/cmu-tune/radio/want" ||
+        "$persist/waa/radio-arm-retired" "$persist/waa/.radio-arm-retired.new" \
+        "$persist/waa/.radio-arm.new" "$persist/cmu-tune/radio/want" ||
         fail 'Cannot clear the wireless trial during REMOVE. Retry menu 4.'
     sync
     rm -f "$BASE/pending" || fail 'Cannot clear pending REMOVE. Retry menu 4.'

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+PSI = sys.argv[1].endswith("_psi")
+FIRST, SECOND = ("n1", "n2") if PSI else ("n3", "n4")
 STAT = r"\d+/\d+/\d+/\d+/\d+"
 ROWS = {
     "radio_verdict": re.compile(rf"radio_verdict arm=n[1-4] result=(pass|loss|inconclusive) next=(n[1-4]|old|-) "
@@ -23,6 +25,7 @@ ROWS = {
                                     r"median=(\d+|-))? restart=(yes|no) want=(stock|psi|tim|n/a)( write=(failed|pending))? "
                                     r"ident=(claim|chip|pending|refuted)$"),
     "radio_arm_invalid": re.compile(r"radio_arm_invalid saved=fresh$"),
+    "radio_arm_migration": re.compile(r"radio_arm_migration saved=fresh$"),
     "radio_trial": re.compile(rf"radio_trial (pos=[0-4] chal=(n[1-4]|-) side=(old|chal|none) fw=(stock|psi|tim|unknown) "
                               rf"want=(stock|psi|tim|n/a) dropped=(-|(n[1-4]:[a-z-]+,?)+) decided=(-|old|n[1-4])"
                               rf"|old={STAT} chal={STAT} median_old=(\d+|-)/\d+) ident=(claim|chip|pending|refuted)$"),
@@ -61,17 +64,17 @@ def check_owner_trips(output):
         total = [sum(x) for x in zip(*samples)] + [0]
         trips.setdefault(key, []).append((total, cut_budget(samples)))
         if leg == "0":
-            assert "why=minutes" in row and "legs=C " in row, row
+            assert "why=minutes" in row and "legs=O " in row, row
             continue
-        (chal, bc), (old, bo) = trips[key]
+        (old, bo), (chal, bc) = trips[key]
         def extremes(t, b):
             return [t[0]+b[0], *t[1:]], [t[0], t[1]+b[1], t[2]+b[2], 0]
         qc, nc = extremes(chal, bc)
         qo, no = extremes(old, bo)
         expected = bool(int(mirror))
         assert loses(qo, nc) == loses(no, qc) == expected, (key, old, chal, bo, bc)
-        assert ("result=loss next=n2 " if expected else "result=pass next=n1 ") in row, (key, row)
-        assert "legs=CO final=0" in row
+        assert (f"result=loss next={SECOND} " if expected else f"result=pass next={FIRST} ") in row, (key, row)
+        assert "legs=OC final=0" in row
         noisy, quiet = (chal, old) if expected else (old, chal)
         counts = {(12, 0): (144, 2, 36), (30, 0): (360, 5, 60),
                   (45, 0): (540, 8, 90), (30, 1): (314, 6, 68)}
@@ -118,7 +121,7 @@ def check_series(line, legs, rng):
     header, row = line.split(" radio_verdict ", 1)
     _, seed, protocol, number, side, claim, cut, peak, live, *minutes = header.split()
     protocol, number, side, claim, cut, peak = map(int, (protocol, number, side, claim, cut, peak))
-    assert number == len(legs) and side == 1 - number % 2, (seed, number, side, row)
+    assert number == len(legs) and side == number % 2, (seed, number, side, row)
     gaps = [[int(x) for x in item.split("/")] for item in minutes]
     observed = [60000 * len(gaps), sum(x[0] for x in gaps), sum(x[1] for x in gaps), peak]
     window = 5000 if int(live) else 65000
@@ -157,10 +160,10 @@ def check_series(line, legs, rng):
         why = "tail"
     loss = loses(pair[0][1], pair[1][0])
     result = "inconclusive" if why else "loss" if loss else "pass"
-    dest = ("n2" if number == 7 else "-") if why else "n2" if loss else "n1"
+    dest = (SECOND if number == 7 else "-") if why else SECOND if loss else FIRST
     ident = "claim" if not verified and any(x[1] for x in legs) else "chip"
     history = "".join(("oOcC"[s*2+cut]) for s, _, cut, *_ in legs)
-    expected = (f"arm=n1 result={result} next={dest} old={evidence[0]} chal={evidence[1]} "
+    expected = (f"arm={FIRST} result={result} next={dest} old={evidence[0]} chal={evidence[1]} "
                 f"ident={ident} claim={','.join(claims)}" + (f" why={why}" if why else "") +
                 f" legs={history} final=0")
     assert row == expected, (seed, number, expected, row)
@@ -176,7 +179,7 @@ def check_series(line, legs, rng):
             expected_result = {1: "pass", 2: "loss", 3: "inconclusive"}[protocol]
             assert result == expected_result, (seed, protocol, row)
             if protocol in (1, 2):
-                chal, old = legs[0][3], legs[1][3]
+                old, chal = legs[0][3], legs[1][3]
                 a, b = (chal, old) if protocol == 1 else (old, chal)
                 assert all(5*a[k]*b[0] <= 2*b[k]*a[0] for k in (1, 2)), (a, b)
     return dest != "-"
@@ -212,12 +215,13 @@ def check_paired_tail(cut_row, complete_row, peak, seed):
 
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
-    for d in ("state", "radio"):
+    for d in ("state", "radio", "aac"):
         (root / d).mkdir(mode=0o700)
     (root / "blm").touch()
     (root / "wifi-ready").touch()
     env = dict(os.environ, WAA_WIFI_READY=str(root / "wifi-ready"), WAA_BLM_BOOT=str(root / "blm"), WAA_STATE=str(root / "state"), WAA_RADIO_DIR=str(root / "radio"),
                WAA_RADIO_PICK=str(root / "cmutune-radio"))
+    env["WAA_AAC_DIR"] = str(root / "aac")
     env["WAA_GUARD_EXPORT"] = str(root / "winner.arm")
     env["WAA_WIDE_EXPORT"] = str(root / "wide.arm")
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
@@ -225,21 +229,25 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     print(r.stderr, end="")
     ok = r.returncode == 0 and "ARM PASS" in r.stdout
     seen = {k: 0 for k in ROWS}
-    for line in (root / "state/daemon.log").read_text().splitlines():
+    longest = 0
+    for line in (root / "state/daemon.log").read_bytes().splitlines():
+        longest = max(longest, len(line) + 1)
         assert len(line) + 1 <= 383, line
+        line = line.decode()
         body = line.split(" ", 1)[1] if " " in line else line
         kind = body.split(" ", 1)[0]
         if kind in ROWS:
             assert ROWS[kind].match(body), body
             seen[kind] += 1
         assert not PRIVATE.search(body), body
-    assert all(n or k == "radio_verdict"
+    assert all(n or k in ("radio_verdict", "radio_arm_migration")
                for k, n in seen.items()), seen
     for f in ("state/radio-arm", "state/radio-arm-retired", "radio/want"):
         if (root / f).exists():
             assert not PRIVATE.search((root / f).read_text()), f
             assert oct((root / f).stat().st_mode & 0o777) == "0o600", f
-    if not sys.argv[1].endswith("_n3"):
+    check_owner_trips(r.stdout)
+    if PSI:
         assert "A missing word leaves the cached-image witness in use." not in README, (
             "obsolete unconditional missing-word rule contradicts the bounded identity decision")
         examples = re.findall(r"^radio_verdict .+$", README, re.M)
@@ -247,7 +255,9 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         assert all(any(f"why={reason} " in row for row in examples) for reason in ("tail", "identity")), examples
         for row in examples:
             assert ROWS["radio_verdict"].fullmatch(row) and row in r.stdout, row
-        check_owner_trips(r.stdout)
+    if ok:
+        for side in ("old", "chal"):
+            subprocess.run([sys.argv[1], "--stop-score", side], env=env, check=True)
         seeds = sys.argv[2] if len(sys.argv) > 2 else "256"
         first = sys.argv[3] if len(sys.argv) > 3 else "0"
         samples = root / "saves"
@@ -255,6 +265,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         env["WAA_MODEL_EXPORT"] = str(samples)
         model = subprocess.run([sys.argv[1], "--model", seeds, first], env=env,
                                capture_output=True, text=True, timeout=600)
+        if model.returncode:
+            sys.exit(model.stderr or f"controller model exited {model.returncode}")
         trips = snapshots = 0
         decisions = {}
         paired = {}
@@ -294,7 +306,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                 if check_series(line, series.setdefault(seed, []), oracle):
                     if int(protocol) == 1:
                         # A later measured stall alone could veto this clear gap win.
-                        chal, old = series[seed][0][3], series[seed][1][3]
+                        old, chal = series[seed][0][3], series[seed][1][3]
                         hidden_vetoes += loses(old, [*chal[:3], max(2700, old[3]+1)])
                     series_checked[int(protocol)] += 1
                     del series[seed]
@@ -334,9 +346,9 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                 why = "minutes"
             elif low != high:
                 why = "tail"
-            result = "inconclusive next=-" if why else "loss next=n2" if low else "pass next=n1"
+            result = "inconclusive next=-" if why else f"loss next={SECOND}" if low else f"pass next={FIRST}"
             ident = "claim" if int(claim) and any(x != "0/0/0/0/0" for x in subset) else "chip"
-            assert f"result={result} old={int(bool(stats[0][0]))}/{old} chal=1/{chal} ident={ident}" in row, (seed, row)
+            assert f"result={result} old={int(bool(stats[0][0]))}/{old} chal={int(bool(stats[1][0]))}/{chal} ident={ident}" in row, (seed, row)
             assert f" claim={','.join(subset)}" + (f" why={why}" if why else "") + " legs=" in row, (seed, row)
             if seed in decisions:
                 assert decisions.pop(seed) == ((-1, 0) if why else (-1, 1) if low else (0, 0)), (seed, row)
@@ -410,18 +422,19 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             assert len(list(samples.glob("*.arm"))) == trips
             subprocess.run(["sh", "-ec", """
                 . "$1"
-                waa_radio_file radio-arm "$3" && waa_radio_file radio-arm "$4" || exit 1
+                if [ "$5" = yes ]; then waa_radio_file radio-arm "$3" && waa_radio_file radio-arm "$4" || exit 1; fi
                 for file in "$2"/*.arm; do
                     waa_radio_file radio-arm "$file" && waa_radio_file want "${file%.arm}.want" ||
                         { echo "export rejected seed ${file##*/}" >&2; exit 1; }
                 done
-            """, "export-check", str(exporter), str(samples), str(root / "wide.arm"), str(root / "winner.arm")], check=True)
-            # Twelve 25-minute drives leave twenty minutes after four 70-minute samples.
-            tail = re.search(r" tail=([^ ]+)", (root / "winner.arm").read_text())[1].split(",")
-            assert tail[0].split("/")[-3:] == ["1", "1200000", "3"], tail
-            assert tail[1:] == ["1/2/2", "0/0/0", "1/2/1", "0/0/0"], tail
+            """, "export-check", str(exporter), str(samples), str(root / "wide.arm"), str(root / "winner.arm"), "yes" if PSI else "no"], check=True)
+            if PSI:
+                # Twelve 25-minute drives leave twenty minutes after four 70-minute samples.
+                tail = re.search(r" tail=([^ ]+)", (root / "winner.arm").read_text())[1].split(",")
+                assert tail[0].split("/")[-3:] == ["1", "1200000", "3"], tail
+                assert tail[1:] == ["1/2/2", "0/0/0", "1/2/1", "0/0/0"], tail
             print(f"Exporter accepted checkpoint and request for {trips} sampled saves")
             print(f"Exact verdict and input totals checked for {trips} next-boot and {snapshots} provisional receipts")
         ok = ok and model.returncode == 0 and "MODEL PASS" in model.stdout
-    print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + "; every field as documented, none private")
+    print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + f"; longest row {longest}/383 B, every field as documented, none private")
 sys.exit(0 if ok else 1)

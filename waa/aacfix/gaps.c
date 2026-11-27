@@ -1,8 +1,30 @@
-/* gaps: the arrival-gap ring and its minute records (gaps.h; README "Every arrival gap"). Pure code: no lock, no
- * I/O; the caller holds the adapter's lock for gap_close and gap_copy. */
+/* gaps: the arrival-gap ring and its minute records (gaps.h; README "Every arrival gap"). The caller holds the adapter's
+ * lock for gap_close and gap_copy. The publisher reads the radio cutoff outside that lock. */
 #include "gaps.h"
 #include <stdio.h>
 #include <string.h>
+
+/* The usual push extends one span. Only a discontinuity needs a slot.
+ * Keep the latest endpoints so earlier pauses cost no radio time. */
+static void playing_span(struct gap_spans *s, long long from, long long until)
+{
+    if (from == until) return;
+    for (unsigned i = s->n; i; i--)
+        if (s->span[i - 1].until == from) {
+            s->span[i - 1].until = until;
+            return;
+        }
+    unsigned slot = s->n;
+    if (slot < sizeof s->span / sizeof *s->span) {
+        s->n++;
+    } else {
+        slot = 0;
+        for (unsigned i = 1; i < s->n; i++)
+            if (s->span[i].until < s->span[slot].until) slot = i;
+        if (s->span[slot].until > s->evicted_until) s->evicted_until = s->span[slot].until;
+    }
+    s->span[slot] = (struct gap_span){from, until};
+}
 
 void gap_close(struct gap_ring *r, long long from, long long until, unsigned gen, int lb)
 {
@@ -10,9 +32,12 @@ void gap_close(struct gap_ring *r, long long from, long long until, unsigned gen
     if (len < 0) return;
     if (b != r->play.cur_b) {
         r->play.prev_b = r->play.cur_b, r->play.prev_ms = r->play.cur_ms;
+        r->play.prev = r->play.cur;
+        r->play.cur.n = 0, r->play.cur.evicted_until = 0;
         r->play.cur_b = b, r->play.cur_ms = 0;
     }
     r->play.cur_ms += (unsigned long long)len;
+    playing_span(&r->play.cur, from, until);
     if (len < GAP_MIN_MS) return;
     struct gap_ev *e = &r->ev[r->written % GAP_RING];
     e->from = from, e->until = until, e->gen = gen, e->lb = lb;
@@ -88,6 +113,31 @@ unsigned gap_crc32(const char *s, size_t n)
     return ~c;
 }
 
+/* Add only the measured prefix of a minute crossing SAVE. Diagnostics keep
+ * the original record. A second close in the same minute gets only its delta. */
+static void radio_prefix(struct gap_pub *p, const struct gap_spans *spans, long long ms,
+                         long long reported, long long to, char out[96])
+{
+    long long at = p->read_radio_stop ? p->read_radio_stop() : 0;
+    if (at <= 0 || at >= to || ms < 0 || p->ov || at < spans->evicted_until) return;
+    long long before = ms;
+    for (unsigned i = 0; i < spans->n; i++) {
+        struct gap_span s = spans->span[i];
+        if (s.until > at) before -= s.until - (s.from > at ? s.from : at);
+    }
+    if (p->score_at == at && p->score_b == p->bucket) reported = p->score_ms;
+    if (before < reported) return;
+    unsigned short_gaps = 0, long_gaps = 0;
+    for (unsigned i = 0; i < p->n; i++) {
+        const struct gap_ev *e = &p->ev[i];
+        long long end = e->until < at ? e->until : at;
+        if (!e->lb && end - e->from >= 200) short_gaps++;
+        if (!e->lb && end - e->from >= 1000) long_gaps++;
+    }
+    snprintf(out, 96, " score=%lld/%lld/%u/%u", at, before - reported, short_gaps, long_gaps);
+    p->score_at = at, p->score_b = p->bucket, p->score_ms = before;
+}
+
 static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
 {
     /* by onset (insertion: a record is at most GAP_REC_MAX, mostly in order already) */
@@ -102,7 +152,10 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
     long long ms = -1;
     if (play->cur_b == p->bucket) ms = (long long)play->cur_ms;
     else if (play->prev_b == p->bucket) ms = (long long)play->prev_ms;
-    long long ms_rec = ms < 0 ? -1 : ms - (p->rep_b == p->bucket ? (long long)p->rep_ms : 0);
+    long long reported = p->rep_b == p->bucket ? (long long)p->rep_ms : 0;
+    long long ms_rec = ms < 0 ? -1 : ms - reported;
+    char prefix[96] = "";
+    radio_prefix(p, play->cur_b == p->bucket ? &play->cur : &play->prev, ms, reported, to, prefix);
     if (ms >= 0) p->rep_b = p->bucket, p->rep_ms = (unsigned long long)ms;
     static const unsigned ladder[] = {100, 200, 500, 1000, 2000, 5000};
     char list[GAP_TEXT_MAX + 1];
@@ -115,8 +168,8 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         memmove(p->keep[0], p->keep[1], sizeof p->keep[0] * (GAP_KEEP - 1));
         p->keep_n--;
     }
-    snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s", ++p->rseq, p->from, to,
-             ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-");
+    snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s%s", ++p->rseq, p->from, to,
+             ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-", prefix);
     p->open = 0, p->n = p->n200 = p->n1000 = 0, p->ov = 0;
 }
 

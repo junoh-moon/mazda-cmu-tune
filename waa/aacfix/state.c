@@ -19,6 +19,21 @@
 #define WAA_AAC_DIR "/tmp/waa-aac"
 #endif
 
+/* Read once per finished gap record. The daemon writes monotonic milliseconds
+ * by rename when it first sees the owner's stop marker. */
+long long waa_radio_stop(void)
+{
+    char text[32];
+    int fd = open(WAA_AAC_DIR "/radio-stop", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    long long at = 0;
+    return sscanf(text, "%lld", &at) == 1 ? at : 0;
+}
+
 /* 0 written, -1 not (errno is the caller's to keep) */
 int waa_state_write(const char *name, const char *buf, size_t n)
 {

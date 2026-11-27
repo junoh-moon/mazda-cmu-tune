@@ -341,8 +341,8 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   playing time: when that silence is 100 ms or more it is kept as a LOWER BOUND (flag `lb`; the phone's next unit
   never came), in the list but not in the counts; the pause between a Stop and the next Play is nothing. A new
   player (a new session) never completes the previous one's gap.
-- Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: one subtraction, a store into a
-  fixed ring of 1,024 events and two additions (the closing minute's playing time); no allocation, no I/O, no new
+- Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it extends the continuous playback span and updates the closing minute's playing time. Gaps enter a
+  fixed ring of 1,024 events. There is no allocation, I/O or new
   lock on the audio path. Play bumps the generation; Stop and deinit call `gap_end`.
 - Publication: a thread of the library (`gap_main`: started at the process's first media push, SCHED_OTHER, every
   signal blocked, 64 KiB stack) wakes once a second, copies the new events out under `g_mx` (a few events; a full
@@ -359,6 +359,10 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
   more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the
   ring overwritten before the copy, or more than 1,200 in a record); `g0`: the first listed gap's generation.
+- At an owner stop, `radio-stop` in the same directory holds the monotonic cutoff. A record ending later can append
+  `score=<cutoff>/<play_ms>/<n200>/<n1000>` for the portion before the cutoff. The normal columns and encoded list
+  still include the whole record. The publisher reads the stamp once per completed record. It omits the prefix if lost
+  events or discarded playback spans prevent reconstruction. The daemon then leaves the radio leg cut.
 - List: per gap three values, each written as 5-bit groups least significant first, one character a group from
   `0-9A-Za-z-_`, every group but the last + 32: the onset (the first relative to `from`, zigzag, since a gap can
   start in the minute before; then from the previous onset), `(length - 100) * 2 + lb`, the generation (zigzag,

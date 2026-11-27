@@ -10,13 +10,14 @@ DBUS_CFLAGS ?= -I$(DBUS_CACHE)/usr/include/dbus-1.0 -I$(DBUS_CACHE)/usr/lib/x86_
 DBUS_LIBS ?= -l:libdbus-1.so.3
 endif
 DAEMON_FLAGS = -Os -std=c99 -Wall -Wextra -Werror -Iwpp
-$(BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
+$(BUILD)/waa-daemon-psi $(ARM_BUILD)/waa-daemon-psi: DAEMON_FLAGS += -DARM_WITH_PSI
+$(BUILD)/waa-daemon $(BUILD)/waa-daemon-psi: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(DAEMON_SRC) $(DBUS_LIBS) -lrt -o $@
 $(BUILD)/fake_bca: ../aa-dr/tests/collector/fake_bca.c
 	@mkdir -p $(@D)
 	$(CC) -O2 -std=c99 $(DBUS_CFLAGS) $< $(DBUS_LIBS) -o $@
-$(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
+$(ARM_BUILD)/waa-daemon $(ARM_BUILD)/waa-daemon-psi: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -lrt -o $@
 
@@ -26,11 +27,13 @@ $(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemo
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldbus-1 -lrt -o $@
 
-.PHONY: daemon test-daemon test-daemon-arm
+.PHONY: daemon daemon-psi test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
+daemon-psi: $(BUILD)/waa-daemon-psi
 test: test-daemon
-test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
+test-daemon: daemon daemon-psi $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
+	WAA_TESTS="Trial.test_radio_first_challenger_survives_native_guard_status Trial.test_radio_psi_session_follows_the_built_list" $(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon-psi
 	$(PYTHON) tests/daemon/test_evidence.py $(abspath $(BUILD))/waa-daemon
 	$(PYTHON) tests/daemon/test_tune.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
@@ -123,11 +126,11 @@ $(BUILD)/arm_fixture: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h dae
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-radio-arm
-# (and the list without the psi challengers, N3 first: arm.c's table one line shorter)
-$(BUILD)/arm_fixture_n3: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+# The study fixture also exercises the two psi challengers.
+$(BUILD)/arm_fixture_psi: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -DARM_WITHOUT_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
-test-radio-arm: $(BUILD)/arm_fixture $(BUILD)/arm_fixture_n3
+	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
+test-radio-arm: $(BUILD)/arm_fixture $(BUILD)/arm_fixture_psi
 	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture
-	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture_n3
+	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture_psi
 test: test-radio-arm

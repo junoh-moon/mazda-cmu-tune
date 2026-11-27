@@ -45,6 +45,7 @@ int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);
 int atomic_file(const char *name, const char *data);
+int stage_file(const char *stage, const char *data);
 int atomic_file_staged(const char *stage, const char *name, const char *data);
 /* The installer directory's mode files (stream-mode, video-window): storage.c */
 int mode_read(const char *path, char mode[8], unsigned *misses);
@@ -106,7 +107,7 @@ void radio_probe_stop(void);
 /* The radio challenger's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
    finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
    of 1 s or more) */
-extern void (*stall_hook)(long long ms);
+extern void (*stall_hook)(long long at, long long ms);
 extern void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 extern void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
 const char *build_id(void);

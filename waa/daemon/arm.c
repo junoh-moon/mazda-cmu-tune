@@ -4,9 +4,9 @@
  * SYNTHESIS, radio-load-20261125): the firmware's empty TIM under the Bluetooth coexistence gate, the phone's
  * power-save announcement, the channel. The countermeasures run as whole sets, one challenger at a time, against
  * OLD (today's start: channel 6, stock firmware, no U-APSD line):
- *   N1 firmware psi, channel 1      N2 firmware psi, channel 6
+ *   Study option only: N1 firmware psi, channel 1      N2 firmware psi, channel 6
  *   N3 firmware tim + U-APSD line   N4 U-APSD line only (also where the list lands without a loadable image)
- * The challenger boots first. Ten playing minutes per side may still leave the trial inconclusive.
+ * OLD boots first. Ten playing minutes per side may still leave the trial inconclusive.
  * arm_plan keeps a winner or advances after a loss or eight inconclusive ready ignitions.
  * OLD's minutes carry over to the next challenger. An exhausted list stays on OLD.
  *
@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
+#include "stream.h"
 #include "fwread.h"
 #include "vwin.h"
 #include <errno.h>
@@ -35,10 +36,10 @@
 
 static const char ARM_FILE[] = "radio-arm", RETIRED_FILE[] = "radio-arm-retired";
 /* Startup recovery writes these while the coordinator can checkpoint a dial. */
-static const char ARM_STAGE[] = ".radio-arm.new";
+static const char ARM_STAGE[] = ".radio-arm.new", RETIRED_STAGE[] = ".radio-arm-retired.new";
 /* The challengers, in order: name, firmware image (CMU TUNE's selector), channel 1, the U-APSD line. */
 const struct arm_set arm_list[] = {
-#ifndef ARM_WITHOUT_PSI /* the psi challengers: whether they ship is the owner's decision (delete this line pair) */
+#ifdef ARM_WITH_PSI
     {"n1", PART_PSI | PART_C1}, {"n2", PART_PSI},
 #endif
     {"n3", PART_TIM | PART_U}, {"n4", PART_U}};
@@ -141,8 +142,11 @@ static int read_history(const char *line, int *at, char history[ARM_LEGS + 1])
     return 0;
 }
 
+enum { ARM_LIST_CHANGED = -2 };
+
 static int read_receipts(const char *line, struct arm_trial *t)
 {
+    int changed = 0;
     while (*line) {
         char arm[8], result[16], next[8], ident[8], key[8], stats[4][96];
         unsigned final;
@@ -172,15 +176,17 @@ static int read_receipts(const char *line, struct arm_trial *t)
         line += n + end + 1;
         int pos = arm_find(arm), dest = !strcmp(next, "-") ? ARM_CONTINUE :
                                        !strcmp(next, "old") ? (int)arm_count : arm_find(next);
-        if (pos < 0)
+        if (pos < 0 || dest < 0) {
+            changed = ARM_LIST_CHANGED;
             continue;
+        }
         if (!final) {
             if ((unsigned)pos == t->c) t->verdict = outcome, t->next = dest;
             continue;
         }
         struct arm_receipt *r = &t->final[pos];
         int base = !strcmp(key, "cz") ? 32 : !strcmp(key, "cx") ? 16 : 10;
-        if (r->result || dest < 0 || dest == ARM_CONTINUE || (strcmp(key, "claim") && base == 10))
+        if (r->result || dest == ARM_CONTINUE || (strcmp(key, "claim") && base == 10))
             return -1;
         memcpy(r->history, history, sizeof history);
         r->result = outcome;
@@ -192,7 +198,7 @@ static int read_receipts(const char *line, struct arm_trial *t)
                 read_receipt_stat(stats[j + 2], base, &r->claim[j]))
                 return -1;
     }
-    return 0;
+    return changed;
 }
 
 static unsigned cut_allowance(unsigned rate, unsigned window, unsigned threshold)
@@ -217,9 +223,8 @@ int arm_parse(const char *text, struct arm_trial *t)
     /* the challengers by name: a name the list no longer has makes the record void (a list changed by a release) */
     int ci = !strcmp(cn, "-") ? (int)arm_count : arm_find(cn), di = !strcmp(dn, "-") ? -1 : !strcmp(dn, "old") ?
                                                                          (int)arm_count : arm_find(dn);
-    if (ci < 0 || (di < 0 && strcmp(dn, "-")))
-        return -1;
-    t->c = (unsigned)ci;
+    int changed = ci < 0 || (di < 0 && strcmp(dn, "-"));
+    t->c = ci < 0 ? arm_count : (unsigned)ci;
     t->dec = di;
     if (parse_stats(text, &at, t->totals.s) || strncmp(text + at, " h=", 3))
         return -1;
@@ -249,6 +254,8 @@ int arm_parse(const char *text, struct arm_trial *t)
             int d = arm_find(name);
             if (d >= 0)
                 t->dropped |= 1u << d;
+            else
+                changed = 1;
             at += len;
             if (text[at] == ',')
                 at++;
@@ -274,8 +281,8 @@ int arm_parse(const char *text, struct arm_trial *t)
                 return -1;
             t->verdict = !strcmp(result, "pass") ? ARM_PASS : !strcmp(result, "loss") ? ARM_LOSS : ARM_OPEN;
             int pos = !strcmp(next, "old") ? (int)arm_count : arm_find(next);
-            if (!t->verdict || pos < 0)
-                return -1;
+            if (!t->verdict) return -1;
+            if (pos < 0) changed = 1;
             t->next = (unsigned)pos;
             at += n;
         }
@@ -370,8 +377,11 @@ int arm_parse(const char *text, struct arm_trial *t)
         t->before = t->totals;
         t->verdict = ARM_OPEN;
     }
-    if (strncmp(text + at, " end\n", 5) || read_receipts(text + at + 5, t) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
+    if (strncmp(text + at, " end\n", 5) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
+    int receipts = read_receipts(text + at + 5, t);
+    if (receipts) return receipts;
+    if (changed) return ARM_LIST_CHANGED;
     if (legacy && t->dec < 0 && t->c < arm_count) {
         memset(&t->final[t->c], 0, sizeof t->final[t->c]);
         t->ready = t->rd = 0;
@@ -663,6 +673,7 @@ static enum arm_result comparison(const struct arm_trial *t)
 
 static void next_challenger(struct arm_trial *t)
 {
+    if (t->last != SIDE_NONE || t->legs || t->pend) t->ask = SIDE_CHAL;
     t->c++;
     t->history[0] = 0;
     t->legs = 0;
@@ -703,6 +714,8 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
             *dropped |= 1u << t->c;
             continue;
         }
+        /* Fresh trials ask for OLD. A saved, not-yet-eligible request stays due. */
+        if (cp == op && t->last == SIDE_NONE) return t->ask;
         if (cp == op)
             return t->last == SIDE_CHAL ? SIDE_OLD : SIDE_CHAL;
         return cp ? SIDE_OLD : SIDE_CHAL;
@@ -916,9 +929,9 @@ static const char *reason_word(const char *why)
 }
 
 /* absent: nothing dropped; a line of an older generation: void; anything unreadable: every challenger dropped */
-static void retired_parse(char *text, int n)
+static int retired_parse(char *text, int n)
 {
-    int bad = n <= 0;
+    int bad = n <= 0, changed = 0;
     for (char *save = NULL, *l = n > 0 ? strtok_r(text, "\n", &save) : NULL; l && !bad; l = strtok_r(NULL, "\n", &save)) {
         unsigned gen;
         char a[8], why[24];
@@ -929,8 +942,10 @@ static void retired_parse(char *text, int n)
         if (gen < ARM_GEN)
             continue;
         int f = arm_find(a);
-        if (f < 0)
-            continue; /* a challenger the list no longer has */
+        if (f < 0) {
+            changed = 1;
+            continue;
+        }
         g_dropped |= 1u << f;
         snprintf(g_why[f], sizeof g_why[f], "%s", reason_word(why));
     }
@@ -940,6 +955,7 @@ static void retired_parse(char *text, int n)
                 g_dropped |= 1u << k;
                 snprintf(g_why[k], sizeof g_why[k], "unreadable");
             }
+    return changed;
 }
 
 static void retired_format(char *text, size_t cap)
@@ -951,28 +967,40 @@ static void retired_format(char *text, size_t cap)
             n += (size_t)snprintf(text + n, cap - n, "gen=%u arm=%s why=%s\n", ARM_GEN, arm_nm(k), g_why[k]);
 }
 
-static void retired_read(void)
+static int retired_read(void)
 {
     char text[640], path[PATH_MAX];
     g_dropped = 0;
+    int changed = 0;
     int n = read_text(RETIRED_FILE, text, sizeof text);
     if (n >= 0 || errno != ENOENT)
-        retired_parse(text, n);
+        changed = retired_parse(text, n);
 
     /* An interrupted retirement may still be on want's stock transaction.
        Recover it before replacing want with a new request. */
     snprintf(path, sizeof path, "%s/want", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
-    if (read_text(path, text, sizeof text) > 0 && !strncmp(text, "fw=stock ", 9)) {
-        char *tail = strchr(text, '\n');
-        if (tail && tail[1]) {
-            unsigned before = g_dropped;
-            retired_parse(tail + 1, (int)strlen(tail + 1));
-            if (before != g_dropped) {
-                retired_format(text, sizeof text);
-                g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
-            }
-        }
+    n = read_text(path, text, sizeof text);
+    char *tail = NULL;
+    if (n < 0 && errno == ENOENT) {
+        /* INSTALL may have removed the stock request after its rename and
+         * before the canonical retirement landed. Its staged rows survive. */
+        n = read_text(RETIRED_STAGE, text, sizeof text);
+        if (n >= 0 || errno != ENOENT) tail = text;
+    } else if (n > 0 && !strncmp(text, "fw=stock ", 9)) {
+        char *end = strchr(text, '\n');
+        if (end && end[1]) tail = end + 1, n = (int)strlen(tail);
     }
+    if (tail) {
+        unsigned before = g_dropped;
+        changed |= retired_parse(tail, n);
+        if (!changed && before != g_dropped) {
+            retired_format(text, sizeof text);
+            g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
+        }
+        if (!changed && !g_retire_pending) unlink(RETIRED_STAGE);
+    }
+    if (changed) g_retire_pending = 1;
+    return changed;
 }
 
 /* A stock request and its retirement rows form one transaction. The
@@ -983,8 +1011,12 @@ static int persist_retirement(void)
 {
     char text[512];
     retired_format(text, sizeof text);
+    /* The stock request still lands first. Prepare its other durable copy
+     * outside the installer's radio directory before making the request. */
+    int prepared = !stage_file(RETIRED_STAGE, text) && !sync_parent(RETIRED_STAGE);
     int staged = !g_no_radio_dir && !want_write(text);
-    int failed = atomic_file_staged(ARM_STAGE, RETIRED_FILE, text) != 0;
+    int failed = prepared ? (rename(RETIRED_STAGE, RETIRED_FILE) || sync_parent(RETIRED_FILE))
+                          : atomic_file_staged(RETIRED_STAGE, RETIRED_FILE, text) != 0;
     g_retire_pending = failed;
     if (failed && !staged && !g_no_radio_dir)
         want_write(text); /* make a second attempt at the stock transaction */
@@ -1127,10 +1159,11 @@ static void read_fw(const char *boot, int timed_out)
     snprintf(path, sizeof path, "%s/want", dir);
     char image[8];
     unsigned gen, pos;
+    int used = 0;
     if (read_text(path, line, sizeof line) > 0 &&
-        sscanf(line, "fw=%7s gen=%u seq=%u", image, &gen, &pos) == 3 &&
-        (gen == ARM_GEN || (!gen && !pos && !strcmp(image, "psi")))) {
-        g_asked = !strcmp(image, "psi") ? PART_PSI : !strcmp(image, "tim") ? PART_TIM : 0;
+        sscanf(line, "fw=%7s gen=%u seq=%u%n", image, &gen, &pos, &used) == 3 && !strcmp(line + used, "\n") &&
+        gen == ARM_GEN && pos < arm_count && !strcmp(image, fw_name(arm_list[pos].parts))) {
+        g_asked = arm_list[pos].parts & PART_FW;
         g_asked_pos = pos;
     }
 }
@@ -1152,17 +1185,21 @@ static void boot_trial(const char *boot, enum arm_action action)
     if (timed_out)
         note("radio_arm_selector_timeout fw=unknown");
     read_fw(boot, timed_out);
-    retired_read();
+    int changed = retired_read();
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
         g_blocked = image_mask(PART_AP);
     char text[8192];
     struct arm_trial old;
     int n = read_text(ARM_FILE, text, sizeof text);
-    int have = n > 0 && !arm_parse(text, &old);
-    if (!have && (n >= 0 || errno != ENOENT))
+    int parsed = n > 0 ? arm_parse(text, &old) : -1;
+    changed |= parsed == ARM_LIST_CHANGED;
+    int have = !parsed && !changed;
+    if (changed)
+        note("radio_arm_migration saved=fresh");
+    else if (!have && (n >= 0 || errno != ENOENT))
         note("radio_arm_invalid saved=fresh");
-    if (have) {
+    if (!parsed || parsed == ARM_LIST_CHANGED) {
         for (unsigned i = 0; i < ARM_LIST; i++)
             if ((old.dropped & ~g_dropped) & (1u << i))
                 snprintf(g_why[i], sizeof g_why[i], "record");
@@ -1253,11 +1290,11 @@ static void boot_trial(const char *boot, enum arm_action action)
         g.side = g.ask;
     else if (!g_fw) {
         g.side = SIDE_OLD;
-        if (want_fw && g_asked == want_fw)
+        if (want_fw && g_asked == want_fw && g_asked_pos == current(&g))
             missing = want_fw;
         else if (want_fw && have && g_no_radio_dir)
             missing = PART_FW;
-    } else if (g.dec < 0 && current(&g) < ARM_LIST && g_fw == (arm_list[current(&g)].parts & PART_FW))
+    } else if (g.dec < 0 && g.last != SIDE_NONE && current(&g) < ARM_LIST && g_fw == (arm_list[current(&g)].parts & PART_FW))
         g.side = SIDE_CHAL;
     else
         g.side = SIDE_NONE;
@@ -1277,12 +1314,21 @@ static void boot_trial(const char *boot, enum arm_action action)
     if (missing && g.na >= ARM_UNAVAILABLE)
         drop(image_mask(missing), "unavailable", "", 0);
     g_ok = !save();
-    if (g_ok && g_retire_pending) {
-        /* Checkpoint contains the recovered retirements. Leave any existing
-           stock transaction in place until the canonical copy can land. */
+    if (g_retire_pending) {
+        /* Normalize the retirement file only after the fresh checkpoint lands. */
         char retired[512];
         retired_format(retired, sizeof retired);
-        g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, retired) != 0;
+        if (g_ok) {
+            if (*retired)
+                g_retire_pending = atomic_file_staged(ARM_STAGE, RETIRED_FILE, retired) != 0;
+            else
+                g_retire_pending = (unlink(RETIRED_FILE) && errno != ENOENT) || sync_parent(RETIRED_FILE);
+        }
+        if (!g_retire_pending) unlink(RETIRED_STAGE);
+        if (changed && g_retire_pending) {
+            g_ok = 0;
+            want_write(retired); /* a stale image request must not survive a failed migration */
+        }
     }
     g_booting = 0;
     running();
@@ -1703,6 +1749,12 @@ void arm_stall(long long ms)
         snprintf(detail, sizeof detail, " ms=%lld", ms);
         drop(in_force_mask(), "stall", detail, 1);
     }
+}
+
+void arm_stall_at(long long at, long long ms)
+{
+    long long observed = stream_radio_duration(at, ms);
+    if (observed > 0) arm_stall(observed);
 }
 
 static void observe_gap_rate(long long play, unsigned n200, unsigned n1000)

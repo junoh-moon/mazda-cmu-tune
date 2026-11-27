@@ -8,6 +8,8 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
+#include "stream.h"
+#include "../../aacfix/gaps.h"
 #include "fwread.h"
 #include <errno.h>
 #include "../../shim/sha256.h"
@@ -312,6 +314,13 @@ static void cut_trip(unsigned chal, unsigned old, unsigned stall, int flush_old,
  * the late stall and power loss. Only work requested by the controller runs. */
 static int no_minute(void) { return 0; }
 
+static int unexpected_poll(void)
+{
+    puts("FAIL polled challenger evidence while running permanent OLD or an unapplied winner");
+    fails++;
+    return 0;
+}
+
 /* Save the worker's snapshot, then let the parent receive evidence before
  * collecting the result pipe, just as main.c does while the worker syncs. */
 static int sample_result(void)
@@ -424,6 +433,7 @@ static void selector_lag(void)
     arm_ready();
     arm_transport(1);
     gap_record(61, 1, 60000, 99, 0);
+    arm_poll_sample(unexpected_poll);
     arm_exit(1);
     CHECK(row_since("radio_arm arm=old") && row_since(" decided=n1 score=closed"),
           "selector lag omitted actual OLD versus decided N1 in AP row");
@@ -796,6 +806,7 @@ static void exhausted(void)
               !strcmp(seen[4], "n4") && !strcmp(seen[5], "old"),
           "order %s %s %s %s %s %s", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]);
     CHECK(row_since("reason=old-for-good") && row_since("decided=old") && !strcmp(want_fw(), "stock"), "rows:\n%s", rows());
+    arm_poll_sample(unexpected_poll);
     for (unsigned i = 0; i < 8; i++) free((void *)seen[i]);
     cases++;
     printf("ok exhausted: OLD, N1, N2, N3, N4 each lose (OLD 12 minutes, each 12 minutes worse): OLD for good, want stock\n");
@@ -1454,6 +1465,125 @@ static void one_burst(unsigned duration, int mirror)
         CHECK(strstr(row, "result=inconclusive next=-"), "wrong burst verdict: %s", row);
     }
     CHECK(0, "%u ms burst mirror=%d still inconclusive after ignition 4", duration, mirror);
+}
+
+/* n16 replay: activation and the daemon minute timer are at :45. The
+ * producer publishes at :03 after GAP_GRACE_MS. The cut is at :25. */
+static void guard_poll_schedule(int degraded)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    start_play();
+    for (unsigned m = 1; m <= 25; m++) saved_record(m, 60000, 2, 0);
+    start_play();
+    for (unsigned m = 1; m <= 70; m++) saved_record(m, 60000, 12, m == 6);
+    CHECK(strstr(slurp("radio-arm"), "result=pass next=n1"), "missing initial N1 win");
+    setenv("WAA_AAC_DIR", getenv("WAA_STATE"), 1);
+    gap_hook = arm_gaps;
+    gap_preview_hook = arm_gap_preview;
+    for (unsigned drive = 1; drive <= 12; drive++) {
+        start_play();
+        long long base = 60000LL * (100 * g_boots);
+        struct gap_pub pub = {.cut_at = base + 45000};
+        for (unsigned record = 1; record <= 25; record++) {
+            long long end = base + 60000LL * record;
+            struct gap_play play = {end / 60000, end / 60000 - 1, 3000, record == 1 ? 15000 : 60000};
+            struct gap_ev events[12] = {0};
+            /* Two long gaps in one minute occur in the captured route above. */
+            for (unsigned i = 0; i < 12; i++) {
+                events[i].until = end - 13000 + i * 1100;
+                events[i].from = events[i].until - (degraded && record == 25 && i < 2 ? 1050 : 250);
+            }
+            g_clock = end + 3000;
+            CHECK(gap_fold(&pub, events, 12, 0, &play, g_clock, 0) && pub.rseq == record,
+                  "producer did not close record %u", record);
+            char text[GAP_KEEP * GAP_LINE + 128];
+            int n = snprintf(text, sizeof text, "gaps=1 pid=%u rseq=%u closed=0 live=%u/%u\n",
+                             500 + g_boots, record, pub.n200, pub.n1000);
+            CHECK(gap_text(&pub, text + n, sizeof text - n) > 0, "producer formatting failed");
+            put("gaps.new", text);
+            CHECK(!rename("gaps.new", "gaps"), "producer rename failed");
+            /* Link ticks through the next publication or the ignition cut. */
+            unsigned last_second = record == 25 ? 25 : 62;
+            for (unsigned second = 3; second <= last_second; second++) {
+                g_clock = end + second * 1000;
+                arm_poll_sample(stream_radio_published);
+                if (arm_sample_due()) {
+                    int fd = sample_result();
+                    CHECK(!arm_work_take(&fd), "guard worker failed");
+                }
+                if (second == 45) {
+                    stream_gap_rows();
+                    arm_quiet_checkpoint();
+                }
+            }
+            if (dropped("n1")) {
+                CHECK(degraded && drive == 3 && record == 23 &&
+                      strstr(slurp("radio-arm-retired"), "arm=n1 why=gaps"),
+                      "unexpected retirement on drive %u record %u", drive, record);
+                puts("ok guard poll retired degraded N1 on drive 3 record 23");
+                cases++;
+                return;
+            }
+        }
+        struct arm_trial t;
+        CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec == 0, "N1 decision lost");
+        CHECK(!degraded || drive < 3, "N1 still selected on drive %u: cursor=%llu guard=%lld/%lld",
+              drive, t.gr, t.guard_play, t.guard_long);
+        if (!degraded) CHECK(t.gr == 25, "healthy drive %u missed record 25", drive);
+    }
+    puts("ok guard poll kept healthy N1 through twelve drives");
+    cases++;
+}
+
+/* Deliver the same completed record to both readers, even on a relaunch
+ * where the stream reader no longer has its in-memory duplicate filter. */
+static int guard_record(void)
+{
+    gap_record(31, 1, 60000, 10, 1);
+    return 1;
+}
+
+static void guard_reread(const char *boundary)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    comparison_leg(12, 24, 1);
+    comparison_leg(12, 144, 1);
+    start_play();
+    CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "N1 not selected before reread");
+    arm_poll_sample(guard_record);
+    CHECK(arm_sample_due(), "guard poll did not queue record 1");
+    if (boundary) {
+        put(want_path, "fw=psi gen=0 seq=0\n"); /* force the worker to repair want */
+        cut_after_name = !strcmp(boundary, "want") ? want_path : "radio-arm";
+        g_cut_after = 1;
+    }
+    int fd = sample_result();
+    CHECK(!arm_work_take(&fd), "guard worker reply failed");
+    if (boundary) {
+        CHECK(g_dead, "checkpoint did not reach %s rename", boundary);
+        cut_after_name = NULL;
+        g_dead = 0;
+        arm_boot(g_boot);
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+    }
+    g_claim = 1;
+    arm_poll_sample(no_minute);
+    g_claim = 0;
+    CHECK(!arm_sample_due(), "winner polled for adverse claim evidence");
+    int writes = g_renames;
+    guard_record(); /* the minute timer rereads the producer */
+    arm_quiet_checkpoint();
+    arm_checkpoint(); /* expose any double credit still dirty in memory */
+    struct arm_trial t;
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.gp == 31 && t.gr == 1 &&
+          t.guard_play == 60000 && t.guard_long == 1 && g_renames == writes,
+          "duplicate guard credit or write, cut=%s", boundary ? boundary : "-");
+    cases++;
+    printf("ok poll + timer counted record 1 once, cut=%s\n", boundary ? boundary : "-");
 }
 
 static void guard_trip(int degraded, const char *boundary)
@@ -2673,6 +2803,11 @@ int main(int argc, char **argv)
     saved_window(EMPIRICAL_SAVE, 80, "result=pass");
     saved_window(PREVIEW_SAVE, 80, "why=tail");
     saved_window(PREVIEW_RESUME, 20, "why=tail");
+    guard_poll_schedule(1);
+    guard_poll_schedule(0);
+    guard_reread(NULL);
+    guard_reread("want");
+    guard_reread("radio-arm");
     guard_trip(1, NULL);
     guard_trip(1, "want");
     guard_trip(1, "radio-arm");

@@ -1625,14 +1625,19 @@ static int arm_comparing(void)
     return g_ok && g.dec < 0;
 }
 
+static int arm_polling_enabled(void)
+{
+    return g_ok && (g.dec < 0 || g_running == SIDE_CHAL);
+}
+
 /* Observe new tmpfs records on the link tick. Its gap callback can retire
  * the radio, so defer that transaction as well as the ordinary sample. */
 void arm_poll_sample(int (*published)(void))
 {
-    if (!arm_comparing()) return;
+    if (!arm_polling_enabled()) return;
     g_polling = 1;
     int minute = published();
-    if (g.ready && score_identified()) scoring_claim();
+    if (arm_comparing() && g.ready && score_identified()) scoring_claim();
     if (minute) arm_checkpoint();
     g_polling = 0;
 }
@@ -1654,10 +1659,10 @@ void arm_sample_started(void)
 }
 
 /* During playback the producer's completed minute owns the checkpoint.
- * Keep the normal minute observation for a silent offer and the guard. */
+ * Keep the normal minute observation for a silent offer. */
 void arm_quiet_checkpoint(void)
 {
-    if (!arm_comparing() || !g_played) arm_checkpoint();
+    if (!arm_polling_enabled() || !g_played) arm_checkpoint();
 }
 
 void arm_playback_request(void)

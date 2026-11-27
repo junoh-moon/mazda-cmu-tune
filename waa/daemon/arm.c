@@ -6,9 +6,9 @@
  * OLD (today's start: channel 6, stock firmware, no U-APSD line):
  *   N1 firmware psi, channel 1      N2 firmware psi, channel 6
  *   N3 firmware tim + U-APSD line   N4 U-APSD line only (also where the list lands without a loadable image)
- * The challenger boots first, then OLD, alternating until both sides have 10 playing minutes; OLD's minutes stay
- * pooled for good. Then the challenger stays for good if it is not worse (arm_decide_one), else it is dropped and
- * the next one comes; an exhausted list is OLD for good.
+ * The challenger boots first. Ten playing minutes per side may still leave the trial inconclusive.
+ * arm_plan keeps a winner or advances after a loss or eight inconclusive ready ignitions.
+ * OLD's minutes carry over to the next challenger. An exhausted list stays on OLD.
  *
  * The firmware is chosen by the stock Wi-Fi start, which can follow daemon startup: want (CMU TUNE's radio directory) always says
  * what the next eligible boot needs, and the selector's result line (fw=) says what was really loaded; a boot

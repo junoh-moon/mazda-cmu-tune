@@ -913,7 +913,7 @@ static void retired_parse(char *text, int n)
 {
     int bad = n <= 0;
     for (char *save = NULL, *l = n > 0 ? strtok_r(text, "\n", &save) : NULL; l && !bad; l = strtok_r(NULL, "\n", &save)) {
-        unsigned gen, k = 0;
+        unsigned gen;
         char a[8], why[24];
         if (sscanf(l, "gen=%u arm=%7s why=%23s", &gen, a, why) != 3) {
             bad = 1;
@@ -924,9 +924,8 @@ static void retired_parse(char *text, int n)
         int f = arm_find(a);
         if (f < 0)
             continue; /* a challenger the list no longer has */
-        k = (unsigned)f;
-        g_dropped |= 1u << k;
-        snprintf(g_why[k], sizeof g_why[k], "%s", reason_word(why));
+        g_dropped |= 1u << f;
+        snprintf(g_why[f], sizeof g_why[f], "%s", reason_word(why));
     }
     if (bad)
         for (unsigned k = 0; k < ARM_LIST; k++)

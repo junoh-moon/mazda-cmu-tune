@@ -236,6 +236,8 @@ if [ "$guard_ok" = 1 ]; then
                     ! -name bt-last ! -name bt-fail ! -name timing \
                     ! -name normal.source.sha256 ! -name wcp.source.sha256 \
                     ! -name normal.trial ! -name wcp.trial ! -name mx5dr-guard ! -name lock \
+                    ! -name normal.waa.trial ! -name waa-prepare ! -name waa-on ! -name waa-last \
+                    ! -name waa-startup ! -name waa-launch-refusal ! -name waa-owner-off \
                     -print0 2>/dev/null; then scan_status=0; else scan_status=$?; fi
                 # Descriptor 3 bypasses the count pipeline, so an enumeration
                 # error cannot become a successful count of zero (POSIX sh).

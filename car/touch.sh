@@ -128,7 +128,8 @@ run_menu() {  # no argument: the menu's status page; else those menu choices, wi
     if [ "$#" = 0 ]; then   # the status page only
         printf '0\n' | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
     else   # the choices only, no status pages; a choice can change what the status page says
-        ST_KEEP=no; sh "$HERE/menu" "$@" < /dev/null > "$OUT" 2>&1 || menu_rc=$?
+        ST_KEEP=no
+        CMUTUNE_INSTALL_RO=${RO_INSTALL:-0} sh "$HERE/menu" "$@" < /dev/null > "$OUT" 2>&1 || menu_rc=$?
     fi
     log_block "menu $* exit=$menu_rc uptime=$t0-$(uptime_s)" "$OUT"
     # the root filesystem stayed writable: harmless when a restart follows (it comes back
@@ -136,11 +137,12 @@ run_menu() {  # no argument: the menu's status page; else those menu choices, wi
     note_ro
     return "$menu_rc"
 }
-RO_FAILED=0; RESTARTED=0
+RO_FAILED=0; RO_PENDING=0; RESTARTED=0
 # a helper's run ($OUT) reported that the root stayed writable (menu, AA TOUCH, AA DR wordings);
 # ro_report also checks the real mount state, for helpers that only log it elsewhere
 note_ro() {
     if grep -q -i -e '^RO-FAIL' -e 'READ-ONLY RESTORE FAILED' -e 'RESTORE READ-ONLY FAILED' "$OUT" "$OUT.err" 2>/dev/null; then RO_FAILED=1; fi
+    if grep -q '^READ-ONLY RESTORE PENDING:' "$OUT" 2>/dev/null; then RO_PENDING=1; fi
 }
 # The menu finished this change ($1 = start of its last line); also when only the read-only
 # restore failed (RO-FAIL: the files are in place; RO_FAILED is set).
@@ -271,6 +273,12 @@ field() { echo "$1" | awk '{print $1}'; }
 # read on the CMU: the value counts, the status does not)
 uptime_s() { u_s=; { read -r u_s u_x < "$ROOT/proc/uptime"; } 2>/dev/null; u_s=${u_s%%.*}; echo "${u_s:-0}"; }
 
+ro_deferred() {
+    [ "$RO_PENDING" = 1 ] || return 0
+    log_line 'READ-ONLY RESTORE DEFERRED: / (restart accepted)'
+    RO_PENDING=0
+}
+
 do_restart() {
     ensure_registered
     log_line "restart: requested uptime=$(uptime_s) boot=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)"
@@ -278,7 +286,7 @@ do_restart() {
     # an unwritable log never blocks the restart (tried in a subshell: a failed redirection
     # of a special built-in would end this shell)
     rs_out=$LOG; ( : >> "$LOG" ) 2>/dev/null || rs_out=/dev/null
-    if safe_reboot "$LOG" >> "$rs_out" 2>&1; then RESTARTED=1
+    if safe_reboot "$LOG" >> "$rs_out" 2>&1; then RESTARTED=1; ro_deferred
     else note 'The CMU did not restart.\n\nLogs: cmutune-touch-log.txt'; fi
 }
 # The root filesystem stayed writable and no restart follows: say so once at the end.
@@ -287,6 +295,10 @@ do_restart() {
 root_is_rw() { awk '$2 == "/" {o = $4} END {exit !(("," o ",") ~ /,rw,/)}' "$ROOT/proc/mounts" 2>/dev/null; }
 ro_report() {
     [ "$RESTARTED" = 0 ] || return 0
+    if [ "$RO_PENDING" = 1 ]; then
+        log_line 'READ-ONLY RESTORE FAILED: / (install stopped without a restart)'
+        RO_PENDING=0; RO_FAILED=1
+    fi
     [ "$ROOT_RW_AT_START" = yes ] || ! root_is_rw || RO_FAILED=1
     [ "$RO_FAILED" = 1 ] || return 0
     log_line 'readonly: root stays writable until the next restart'
@@ -652,7 +664,11 @@ install_done_screen() {
     else
         radio_saved_note
     fi
-    show_progress "Done. Restarting...${CT_RADIO_NOTE}"
+    if [ "$RO_FAILED" = 1 ]; then
+        show_progress 'Read-only restore failed.\nRestarting...'
+    else
+        show_progress "Done. Restarting...${CT_RADIO_NOTE}"
+    fi
 }
 # Contract 1: an AA DR that cannot rule out a stop has its logs saved before it is armed again.
 # Once per session; sets DRH (dr_health) for the caller.
@@ -713,7 +729,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         radio_saved_note
         note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
-    DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
+    DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no; RO_INSTALL=1
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     ct_off_choice=4
     if [ "$ct_was" = on ] || [ -d "$RADIO_SAVED" ] || [ -d "$RADIO" ]; then
@@ -769,6 +785,12 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
+    # An AA DR update joins the old daemon, which may have published a request
+    # on exit after Phase 1 cleared it. Clear that request before any restart.
+    if [ -d "$RADIO" ] && ! (lock_mounts && radio_clear_want) > "$OUT" 2>&1; then
+        log_block 'radio: clearing the request' "$OUT"
+        step_fail CMU_TUNE 'Wi-Fi request not cleared'; return 0
+    fi
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
         log_line 'drivetouch: TouchTune starts; when done it restarts the unit itself'; sync
@@ -776,7 +798,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         log_block "drivetouch install exit=$dt_rc" "$OUT"; note_ro
         case "$dt_rc" in
             0)  # TouchTune's SafeReboot was accepted: no second request, but watch that it happens
-                RESTARTED=1; install_done_screen
+                RESTARTED=1; ro_deferred; install_done_screen
                 log_line 'touchtune: it requested the restart; watcher armed'
                 reboot_watch "$LOG"; return 0;;
             3)  # its SafeReboot reply was lost or refused: a shutdown may already be under way, so

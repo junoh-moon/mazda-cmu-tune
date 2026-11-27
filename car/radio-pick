@@ -97,24 +97,6 @@ j_write() {
     cut_here 5
 }
 
-seed_want() {
-    [ ! -e "$D/want" ] && [ ! -L "$D/want" ] || return 0
-    ws_tmp=$D/want.seed
-    rm -f "$ws_tmp"
-    if ! { printf 'fw=psi gen=0 seq=0\n' > "$ws_tmp" && jsync "$ws_tmp"; }; then
-        rm -f "$ws_tmp"
-        return 1
-    fi
-    # Link the complete record into place without replacing a request published by the daemon.
-    if ln "$ws_tmp" "$D/want" 2>/dev/null; then
-        rm -f "$ws_tmp"
-        jsync "$D"
-    else
-        rm -f "$ws_tmp"
-        [ -e "$D/want" ] || [ -L "$D/want" ]
-    fi
-}
-
 fw_revoke() {
     # Hide the previous package’s tmpfs image before detaching its bind.
     if [ -d "$FW_SLOT/ti-connectivity" ]; then
@@ -200,9 +182,15 @@ want_fw() {
     case "$wg" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
     case "$ws" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
     [ "$wl" = "fw=$wn gen=$wg seq=$ws" ] || { w_why=want-unknown; return 0; }
-    case "$wn" in stock) return 0;; psi|tim) ;; *) w_why=want-unknown; return 0;; esac
+    case "$wn" in
+        stock) return 0;;
+        tim) pin_name=tim;;
+        psi) pin_name=psi-enabled;;   # v1.6.5's plain psi pin does not opt in
+        *) w_why=want-unknown; return 0;;
+    esac
+    wp=$(awk -v n="$pin_name" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
+    [ "$wn" != psi ] || [ -n "$wp" ] || { w_why=not-shipped; return 0; }
     case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
-    wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
     wi=$D/fw-$wn/$FW_FILE
     [ -f "$wi" ] || wi=$wi.kept
     [ -f "$wi" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
@@ -408,7 +396,6 @@ case "${1:-}" in
     tmpfs-bound) [ "$(fw_source)" = "$FW_SLOT" ];;
     unbind) fw_unbind;;
     unbind-remove) fw_unbind remove;;
-    seed) seed_want;;
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
@@ -426,5 +413,5 @@ case "${1:-}" in
         else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
         fi
         if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
-    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind-remove]'; exit 2;;
+    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | unbind-remove]'; exit 2;;
 esac

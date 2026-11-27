@@ -116,7 +116,7 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
                                            rs.CFG_OLD, rs.CFG_NEW),
-           **{f'fw-{n}.bin': fw_recipe(n) for n in wf.IMAGES}}
+           **{f'fw-{n}.bin': fw_recipe(n) for n in wf.release_images()}}
 
 if __name__ == '__main__':
     out = sys.argv[1]

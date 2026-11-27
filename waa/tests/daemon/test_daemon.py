@@ -3139,10 +3139,10 @@ class Trial(unittest.TestCase):
         p = self.ap / "channels"
         return p.read_text().split() if p.exists() else []
 
-    def test_radio_install_seed_through_the_packaged_selector(self):
+    def test_radio_opt_in_request_through_the_packaged_selector(self):
         self.check_packaged_selector(daemon_first=False)
 
-    def test_daemon_before_the_packaged_selector_preserves_install_seed(self):
+    def test_daemon_before_the_packaged_selector_preserves_the_request(self):
         self.check_packaged_selector(daemon_first=True)
 
     def check_packaged_selector(self, daemon_first):
@@ -3177,7 +3177,7 @@ class Trial(unittest.TestCase):
             # Same prepared tree and inode-preserving bind as the installer fixture.
             image = "image-psi\n"
             fixtures["data_persist/cmu-tune/radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin"] = image
-            fixtures["data_persist/cmu-tune/radio/fw.pins"] = "psi " + hashlib.md5(image.encode()).hexdigest() + "\n"
+            fixtures["data_persist/cmu-tune/radio/fw.pins"] = "psi-enabled " + hashlib.md5(image.encode()).hexdigest() + "\n"
             fixtures["data_persist/cmu-tune/radio/updates-ours"] = ""
             (root / "lib/firmware/updates").mkdir(parents=True)
             for name, body in {
@@ -3204,14 +3204,15 @@ class Trial(unittest.TestCase):
         insmod.chmod(0o700)
         pins = [hashlib.md5(data).hexdigest() for data in (b"stock\n", b"copy\n")]
         subprocess.run(["sh", str(selector), "install", *pins], env=env, check=True, timeout=10)
-        subprocess.run(["sh", str(selector), "seed"], env=env, check=True, timeout=10)
+        # This is the already-requested first challenger of an opt-in study.
+        (radio / "want").write_text("fw=psi gen=3 seq=0\n")
         self.legacy_radio_debugfs()
         if daemon_first:
             (self.ap / "blm").unlink()
             (self.ap / "start_wifi_ready").unlink()
             self.start(ready=False)
             time.sleep(0.4)
-            self.assertEqual((radio / "want").read_text(), "fw=psi gen=0 seq=0\n")
+            self.assertEqual((radio / "want").read_text(), "fw=psi gen=3 seq=0\n")
             self.assertEqual(self.arms(), [])
             (self.ap / "ready-on-up").touch()
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)

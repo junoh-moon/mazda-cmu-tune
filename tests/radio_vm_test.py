@@ -67,15 +67,16 @@ mkdir -p /tmp/var/run
 # (the kernel refuses a bind whose source lies on the initramfs root itself: EINVAL)
 mkdir -p /dp-files && cp -a /data_persist/. /dp-files/ && mount -t tmpfs tmpfs /data_persist && cp -a /dp-files/. /data_persist/
 radio=/data_persist/cmu-tune/radio
-pin=$(awk '$1 == "psi" {print $2}' "$radio/fw.pins")
+pin=$(awk '$1 == "tim" {print $2}' "$radio/fw.pins")
 mkdir -p "$radio/images/$pin/ti-connectivity"
-ln "$radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin" "$radio/images/$pin/ti-connectivity/"
+ln "$radio/fw-tim/ti-connectivity/wl128x-fw-4-sr.bin" "$radio/images/$pin/ti-connectivity/"
 echo "DATA_PERSIST $(grep -c ' /data_persist ' /proc/mounts)"
 echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
 for m in drivers/mmc/core/mmc_core net/rfkill/rfkill; do insmod /lib/modules/3.0.35/kernel/$m.ko; echo "PREREQ ${m##*/} rc=$?"; done
-if [ -x /data_persist/cmu-tune/radio/pick ]; then
-    /data_persist/cmu-tune/radio/pick seed
-    echo "FW_WANT $(cat /data_persist/cmu-tune/radio/want)"
+if [ -f "$radio/want" ]; then
+    echo "FW_WANT $(cat "$radio/want")"
+else
+    echo "FW_WANT absent"
 fi
 if [ -e /full-tmp ]; then
     dd if=/dev/zero of=/tmp/fill bs=4096 count=512 2>/dev/null || echo TMP_ENOSPC
@@ -161,17 +162,19 @@ put('data_persist/cmu-tune/radio/pick', open(os.path.join(PKG, 'radio-pick'), 'r
 put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
 put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
-# the psi firmware image as INSTALL makes it (bin_edit from the stock image), and the daemon's wish for it
+# the tim firmware image as INSTALL makes it (bin_edit from the stock image), and the daemon's wish for it
 fwstock = os.path.join(ROOTFS, 'lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin')
-made = os.path.join(OUT, 'fw-psi.bin')
+made = os.path.join(OUT, 'fw-tim.bin')
 r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4"', 'b', os.path.join(PKG, 'lib.sh'),
-                    os.path.join(PKG, 'recipes/fw-psi.bin'), fwstock, made], capture_output=True, text=True)
-psi = open(made, 'rb').read() if os.path.exists(made) else b''
+                    os.path.join(PKG, 'recipes/fw-tim.bin'), fwstock, made], capture_output=True, text=True)
+tim = open(made, 'rb').read() if os.path.exists(made) else b''
 os.unlink(made) if os.path.exists(made) else None
-if r.returncode or md5(psi) != wl128x_fw.IMAGES['psi'][1]:
-    raise SystemExit(f'FAIL the psi image was not made: {r.stdout} {r.stderr}')
-put('data_persist/cmu-tune/radio/fw-psi/ti-connectivity/wl128x-fw-4-sr.bin', psi, 0o644)
-put('data_persist/cmu-tune/radio/fw.pins', f'psi {md5(psi)}\n'.encode(), 0o644)
+if r.returncode or md5(tim) != wl128x_fw.IMAGES['tim'][1]:
+    raise SystemExit(f'FAIL the tim image was not made: {r.stdout} {r.stderr}')
+put('data_persist/cmu-tune/radio/fw-tim/ti-connectivity/wl128x-fw-4-sr.bin', tim, 0o644)
+put('data_persist/cmu-tune/radio/fw.pins', f'stock {wl128x_fw.STOCK_MD5}\ntim {md5(tim)}\n'.encode(), 0o644)
+want = 'data_persist/cmu-tune/radio/want'
+put(want, b'fw=tim gen=1 seq=1\n', 0o600)
 put('data_persist/cmu-tune/radio/updates-ours', b'', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
 def write_initrd(name, files):
@@ -200,11 +203,13 @@ def write_initrd(name, files):
         emit('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
         emit('TRAILER!!!', 0)
 write_initrd('initrd.gz', files)
+os.makedirs(os.path.join(OUT, 'first'))
+write_initrd('first/initrd.gz', {k: v for k, v in files.items() if k != want})
 os.makedirs(os.path.join(OUT, 'full'))
 write_initrd('full/initrd.gz', {**files, 'full-tmp': (stat.S_IFREG | 0o600, b'')})
 # the stock control: the same initrd without the selector (an INSTALL interrupted, or REMOVE's first step)
 write_initrd('initrd-stock.gz', {k: v for k, v in files.items() if k != 'data_persist/cmu-tune/radio/pick'})
-for folder in (OUT, os.path.join(OUT, 'full')):
+for folder in (OUT, os.path.join(OUT, 'first'), os.path.join(OUT, 'full')):
     with open(os.path.join(folder, 'boot.py'), 'w') as script_file:
         script_file.write(BOOT)
 pack = os.path.join(REPO, 'aa-dr/tests/packaging')
@@ -221,6 +226,8 @@ r = boot('initrd.gz', 'console.log')
 log = console_of('console.log')
 r2 = boot('initrd-stock.gz', 'console-stock.log')
 stock_log = console_of('console-stock.log')
+first_boot = boot('initrd.gz', 'console.log', os.path.join(OUT, 'first'))
+first_log = console_of('first/console.log')
 full_boot = boot('initrd.gz', 'console.log', os.path.join(OUT, 'full'))
 full_log = console_of('full/console.log')
 stock_wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')], re.M)
@@ -238,19 +245,25 @@ check('actual tmpfs ENOSPC: no override or mount, live core and SDIO, startup fi
       and 'INITSTATE live' in full_log and 'START_WIFI rc=0' in full_log
       and 'FW_LOADABLE md5sum:' in full_log and re.search(r'^wl12xx_sdio .* Live', full_log, re.M))
 check('prerequisites loaded (mmc_core, rfkill)', 'PREREQ mmc_core rc=0' in log and 'PREREQ rfkill rc=0' in log)
-check('the installer seed was published by the car BusyBox', 'FW_WANT fw=psi gen=0 seq=0\n' in log)
-check('the selector chose the copy and the psi image requested by the installer seed (driver=diag reason=armed out=1 fw=psi)',
-      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
-check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=psi)',
-      f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=psi bad=- ' in log)
-check('live sysfs state and pinned psi at the helper path with no boot-time mount',
+if first_boot.returncode:
+    print(first_boot.stderr.strip())
+check('first start without want selects the stock image with the diagnostic module',
+      first_boot.returncode == 0 and 'FW_WANT absent' in first_log and
+      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=stock\n' in first_log and
+      f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in first_log)
+check('the selector chose the copy with the tim image requested by the daemon',
+      'FW_WANT fw=tim gen=1 seq=1\n' in log and
+      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=tim\n' in log)
+check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=tim)',
+      f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=tim bad=- ' in log)
+check('live sysfs state and pinned tim at the helper path with no boot-time mount',
       'INITSTATE live' in log and 'FW_MOUNT 0' in log and
-      f'FW_LOADABLE {wl128x_fw.IMAGES["psi"][1]}  /lib/firmware/3.0.35/' in log)
-check('stock firmware helper delivers pinned psi on acceptance, stock on fallback and ENOSPC',
-      'PERSIST_HIDDEN 0' in log and f'HANDOFF 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
+      f'FW_LOADABLE {wl128x_fw.IMAGES["tim"][1]}  /lib/firmware/3.0.35/' in log)
+check('stock firmware helper delivers pinned tim on acceptance, stock on fallback and ENOSPC',
+      'PERSIST_HIDDEN 0' in log and f'HANDOFF 0 {wl128x_fw.IMAGES["tim"][1]}' in log and
       all(f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 check('stock helper at interface-up with all flash sources hidden',
-      f'AT_INTERFACE 0 {wl128x_fw.IMAGES["psi"][1]}' in log and
+      f'AT_INTERFACE 0 {wl128x_fw.IMAGES["tim"][1]}' in log and
       all(f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
@@ -264,7 +277,7 @@ check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 # txdiag_v2 node either: that node and the fixed reads are checked by wl12xx_diag_test.py and fwread_test)
 check('no card in the VM: the ieee80211 debugfs directory is empty (no wiphy)', bool(re.search(r'^DEBUGFS $', log, re.M)))
 check('a second selector run keeps the first admission witness',
-      'PICK_AGAIN rc=1' in log and 'PICK_AGAIN_LINE radio_pick driver=diag reason=armed out=1 fw=psi\n' in log)
+      'PICK_AGAIN rc=1' in log and 'PICK_AGAIN_LINE radio_pick driver=diag reason=armed out=1 fw=tim\n' in log)
 # an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the
 # display driver's ipu_task_thread at about 0.9 s, before any module (vm3 stock control, 2026-11-25): not ours
 def clean(text):

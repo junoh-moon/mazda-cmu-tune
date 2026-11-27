@@ -253,6 +253,23 @@ class StartupDiagnosticsTests(unittest.TestCase):
         self.assertEqual(values['guard.timing.line_10'], 'total_ms=256')
         self.assertEqual(values['guard.inventory.unexpected_count'], '0')
 
+    def test_wireless_guard_records_are_expected(self):
+        # The normal wireless boot has a prepared candidate and the records
+        # created by install.sh, guard.cpp and start_waa.sh. Optional refusal
+        # and owner-off receipts also belong to this release.
+        for name in ('normal.waa.trial', 'waa-prepare', 'waa-on', 'waa-last',
+                     'waa-startup', 'waa-launch-refusal', 'waa-owner-off'):
+            (self.guard / name).touch()
+        result, values = self.run_diagnostics()
+        self.assertEqual((values['guard.inventory.status'],
+                          values['guard.inventory.unexpected_count'], result.returncode),
+                         ('known_entries_only', '0', 0))
+        (self.guard / 'waa-foreign').touch()
+        result, values = self.run_diagnostics()
+        self.assertEqual((values['guard.inventory.status'],
+                          values['guard.inventory.unexpected_count'], result.returncode),
+                         ('unexpected_entries', '1', 1))
+
     def test_bad_boot_and_source_sha_do_not_echo_untrusted_values(self):
         (self.guard / 'last-boot').write_text('PRIVATE_BOOT\n')
         (self.guard / 'normal.source.sha256').write_text('PRIVATE_SHA\n')

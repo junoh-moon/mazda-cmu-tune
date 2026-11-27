@@ -614,31 +614,17 @@ for second in 'fw=stock gen=1 seq=2' '' 'unfinished'; do
 done
 fresh; arm; printf 'fw=p\000si gen=1 seq=1\n' > "$WANT"; pick
 check 'want containing a NUL byte: stock' '[ "$(rec fw)" = stock ] && [ -z "$(loaded)" ]' 'cat "$T/out"'
-seed() { CMUTUNE_ROOT=$F "$SH_DIRECT" "$PICK_SCRIPT" seed > "$T/out" 2>&1; }
-[ ! -x "$M/fsync" ] || mv "$M/fsync" "$M/fsync.real"
-cat > "$M/fsync" <<'SH'
-#!/bin/sh
-d=$CMUTUNE_ROOT/data_persist/cmu-tune/radio
-[ "$#" = 1 ] || exit 99
-if [ "$1" = "$d" ]; then
-    [ "$(/bin/cat "$d/want")" = 'fw=psi gen=0 seq=0' ] || exit 99
-    echo directory >> "$CMUTUNE_ROOT/seed-sync"
-else
-    [ ! -e "$d/want" ] && [ "$(/bin/cat "$1")" = 'fw=psi gen=0 seq=0' ] || exit 99
-    echo request >> "$CMUTUNE_ROOT/seed-sync"
-    [ ! -f "$CMUTUNE_ROOT/fail-seed-sync" ] || exit 1
-fi
-SH
-chmod +x "$M/fsync"
-fresh; seed; rc=$?
-check 'installer seed fsyncs the record before publishing and the directory after' \
-    '[ "$rc" = 0 ] && [ "$(cat "$F/seed-sync" | tr "\n" " ")" = "request directory " ]' 'cat "$T/out" "$F/seed-sync"'
-fresh; : > "$F/fail-seed-sync"; seed; rc=$?
-check 'an unfsynced installer seed is not published' '[ "$rc" = 1 ] && [ ! -e "$WANT" ]' 'cat "$T/out"'
-rm -f "$M/fsync"
-[ ! -e "$M/fsync.real" ] || mv "$M/fsync.real" "$M/fsync"
-fresh; arm; printf 'fw=psi gen=0 seq=0\n' > "$WANT"; pick
-check 'installer seed is a regular, valid psi request' '[ "$(rec fw)" = psi ] && [ "$(loaded)" = image-psi ]' 'cat "$T/out"'
+fresh; arm; pick
+check 'missing want on the first start selects stock' '[ "$(rec fw)" = stock ] && [ -z "$(loaded)" ]' 'cat "$T/out"'
+fresh; arm
+# The v1.6.5 package left both the old-format pin and the actual psi bytes.
+sed -i 's/^psi-enabled /psi /' "${WANT%/*}/fw.pins"
+printf 'fw=psi gen=0 seq=0\n' > "$WANT"
+pick
+check 'old psi want and pin select stock with the named unshipped-image reason' \
+    'grep -q "fw=stock fwwhy=not-shipped$" "$T/out" && [ "$(rec fw)" = stock ] && [ -z "$(loaded)" ]' 'cat "$T/out"'
+fresh; arm; printf 'fw=psi gen=1 seq=1\n' > "$WANT"; pick
+check 'explicit psi opt-in accepts the daemon request' '[ "$(rec fw)" = psi ] && [ "$(loaded)" = image-psi ]' 'cat "$T/out"'
 for base in replaced unreadable; do
     fresh; arm
     case "$base" in
@@ -748,12 +734,14 @@ fi
 # ---- 5. the two firmware images as INSTALL makes them: car/lib.sh bin_edit in this shell, from the stock image
 FWS=$ROOTFS/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
 bedit() { PATH=$M:$PATH "$SH_DIRECT" -c '. "$1"; bin_edit "$2" "$3" "$4"' b "$T/pkg/lib.sh" "$@" > "$T/out" 2>&1; }
-cp "$PKG"/recipes/fw-*.bin "$T/pkg/" 2>/dev/null
+ARM_WITH_PSI=1 python3 -I "$REPO/tools/make_recipes.py" "$T/pkg" >/dev/null
+check 'the default package carries tim and the explicit option generates psi' \
+    '[ -f "$PKG/recipes/fw-tim.bin" ] && [ ! -e "$PKG/recipes/fw-psi.bin" ] && [ -f "$T/pkg/fw-psi.bin" ]'
 for n in tim psi; do
     R=$T/pkg/fw-$n.bin
     if [ ! -f "$R" ]; then bad "package without the fw-$n recipe"; continue; fi
     rm -f "$T/img"; bedit "$R" "$FWS" "$T/img"
-    check "fw-$n: made from the stock image with the pinned md5, the oracle's bytes" '[ "$(md5sum < "$T/img" | cut -c1-32)" = "$(awk '"'"'$1 == "md5" {print $3}'"'"' "$R")" ] && cmp -s "$T/img" "$REPO/out/cmutune-oracle/fw-'"$n"'.bin"' 'cat "$T/out"'
+    check "fw-$n: made from the stock image with the pinned md5, the oracle's bytes" '[ "$(md5sum < "$T/img" | cut -c1-32)" = "$(awk '"'"'$1 == "md5" {print $3}'"'"' "$R")" ] && { [ "$n" = psi ] || cmp -s "$T/img" "$REPO/out/cmutune-oracle/fw-tim.bin"; }' 'cat "$T/out"'
     awk '/^#/ || NF == 0 {next} $1 == "md5" {print "md5", $3, $2; next} {print $1, $3, $2}' "$R" > "$T/rev"
     rm -f "$T/back"; bedit "$T/rev" "$T/img" "$T/back"
     check "fw-$n: the reverse edit gives the stock image back (adopt)" 'cmp -s "$T/back" "$FWS"' 'cat "$T/out"'

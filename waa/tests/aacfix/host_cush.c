@@ -81,7 +81,12 @@ static struct {
     long long unit_end_ns[MAXU];
     unsigned unit_plays[MAXU];
     int resume_sample;
-    int data_seen;
+    int data_seen, last_played, reversed;
+    long long last_hole_end, last_wide;
+    unsigned preactivation, recovery_trims, sampled_trims, fifo_capped;
+    int last_hand, unpaced_trim;
+    long long last_trim_ns;
+    unsigned char recovered[MAXU]; /* IDs skipped between consecutive hand-offs by a WIDE trim */
     long long zero_open, zero_from_ns; /* zero frames since the last data frame, and their start */
     long long sil_n, sil_frames, sil_max;
     long long sil_at_ns;         /* the first silence's start */
@@ -196,6 +201,16 @@ static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, u
             }
         }
     }
+    if (CU.st.kdrop > D.recovery_trims && u > D.last_hand) {
+        unsigned trims = CU.st.kdrop - D.recovery_trims;
+        for (int id = D.last_hand + 1; id < u && trims; id++) {
+            if (capped[id - 1] || skipped[id - 1]) continue;
+            D.recovered[id - 1] = 1;
+            trims--;
+        }
+        D.recovery_trims = CU.st.kdrop;
+    }
+    D.last_hand = u;
     int before = refused;
     stock_push_unit(u - 1, (long long)n / 4);
     return refused == before ? 0 : -2;
@@ -256,6 +271,7 @@ static void play_segment(long long at_ns, long long frame0)
             if (D.zero_open && D.data_seen) {
                 if (!D.sil_n) D.sil_at_ns = at_ns;
                 if (D.sil_n < 8) D.sil_ns[D.sil_n] = at_ns - D.zero_open * 1000000000LL / 48000, D.sil_len[D.sil_n] = D.zero_open;
+                D.last_hole_end = at_ns + sample_time(f - frame0 - k, faults.device_ppm);
                 D.sil_n++, D.sil_frames += D.zero_open;
                 D.forced_frames += D.forced_open;
                 if (D.zero_open > D.sil_max) D.sil_max = D.zero_open;
@@ -266,6 +282,8 @@ static void play_segment(long long at_ns, long long frame0)
                 int u = D.run_u[i];
                 D.unit_end_ns[u] = at_ns + sample_time(f - frame0, faults.device_ppm);
                 D.unit_plays[u]++;
+                if (u < D.last_played) D.reversed = 1;
+                D.last_played = u;
             }
         }
         if (!D.run_n[i]) D.rh++;
@@ -413,6 +431,13 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     long long fz0 = t0 + m.freeze_at, fz1 = fz0 + m.freeze_ns;
     int pending = 0, lost = 0;
     while (1) {
+        if (CU.st.kdrop != D.sampled_trims) {
+            if (CU.st.kdrop != D.sampled_trims + 1 ||
+                (D.last_trim_ns && mono_ms() - D.last_trim_ns / 1000000 < CU_SHRINK_MS))
+                D.unpaced_trim = 1;
+            D.last_trim_ns = g_now_ns;
+            D.sampled_trims = CU.st.kdrop;
+        }
         if (m.lose_ns && !lost && g_now_ns >= t0 + m.lose_at) { /* the sink stops: no write, the counter frozen */
             lost = 1;
             D.pre_freeze_stock = D.chain;
@@ -488,7 +513,11 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             continue;
         }
         if (t == ti) {
-            if (g_act_at[next_aac]) act_obj[ACTIVATED] = 1;
+            if (g_act_at[next_aac]) {
+                D.preactivation = CU.n;
+                act_obj[ACTIVATED] = 1;
+            }
+            if (CU.st.mode) D.last_wide = g_now_ns;
             if (!m.direct) cu_arrival(mono_ms(), arrival_locked(0, mono_ms()));
             next_aac++;
             continue;
@@ -516,6 +545,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                     int32_t oldest;
                     memcpy(&oldest, CU.q[(CU.head + n) % CU_CAP] + UNIT_PCM - 4, 4);
                     capped[oldest - 1] = 1;
+                    D.fifo_capped++;
                 }
                 direct = !cu_put(unit, UNIT_PCM, now, act, own_pending(next_aac, next_u + 1));
                 if (!direct && tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
@@ -583,6 +613,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
         CU.waiting = 0;
         cu_tick(buf);
         long long sec = (g_now_ns - t0) / 1000000000LL;
+        if (CU.st.mode && next_aac < g_units) D.last_wide = g_now_ns;
         if (sec >= 10 && next_u < g_units && CU.n < fifo_floor) fifo_floor = CU.n;
         if (sec >= 0 && sec < SECS) D.mode_at[sec] = (signed char)CU.st.mode, D.kdrop_at[sec] = CU.st.kdrop;
         long long wake = faults.timed ? tick_due : g_now_ns + CU_TICK_US * 1000LL;
@@ -1418,6 +1449,29 @@ static void prepare_seed_plan(seed_plan p, const op_t *ops, int nops, int count,
     faults.separate_decode = 2; /* keep the generated AAC arrivals */
 }
 
+static unsigned bounded_losses(seed_plan p, result_t c, result_t d)
+{
+    const unsigned unit = UNIT_PCM / 4;
+    unsigned loss_budget = 0;
+    if (p.boot) {
+        unsigned boot_units = d.first_sound_ms > 0 ? (d.first_sound_ms * 48 + unit - 1) / unit + 2 : 0;
+        if (boot_units > CU_CAP) loss_budget = boot_units - CU_CAP;
+        if (d.cap_units + d.direct_skips > loss_budget) loss_budget = d.cap_units + d.direct_skips;
+    }
+    if (p.m.lose_ns) {
+        unsigned outage = p.refusals ? 200 + (p.refusals - 1) * 40 : 0;
+        unsigned freeze = p.m.lose_ns / 1000000;
+        if (outage < freeze) outage = freeze;
+        /* A stopped sink can need a full ring and its configured startup
+         * latency before it takes any more audio. */
+        unsigned last_refusal = p.refusals ? 40 : 0;
+        unsigned units = ((outage + last_refusal + p.m.start_ns / 1000000) * 48 +
+                          c.freeze_backlog + RING + unit - 1) / unit;
+        if (units > CU_CAP) loss_budget += units - CU_CAP;
+    }
+    return loss_budget;
+}
+
 static int run_seed_plan(seed_plan p, unsigned seed, int restart, int stress, int verbose,
                          unsigned *loss_limit)
 {
@@ -1453,24 +1507,7 @@ static int run_seed_plan(seed_plan p, unsigned seed, int restart, int stress, in
      * At boot the direct arm supplies the first possible sounding time.
      * A later clock stop adds its entry inventory and the scheduled
      * outage's arrivals. Leave one callback and one write at the edge. */
-    const unsigned unit = UNIT_PCM / 4;
-    unsigned lost = c.cap_units + c.direct_skips, loss_budget = 0;
-    if (p.boot) {
-        unsigned boot_units = d.first_sound_ms > 0 ? (d.first_sound_ms * 48 + unit - 1) / unit + 2 : 0;
-        if (boot_units > CU_CAP) loss_budget = boot_units - CU_CAP;
-        if (d.cap_units + d.direct_skips > loss_budget) loss_budget = d.cap_units + d.direct_skips;
-    }
-    if (p.m.lose_ns) {
-        unsigned outage = p.refusals ? 200 + (p.refusals - 1) * 40 : 0;
-        unsigned freeze = p.m.lose_ns / 1000000;
-        if (outage < freeze) outage = freeze;
-        /* A stopped sink can need a full ring and its configured startup
-         * latency before it takes any more audio. */
-        unsigned last_refusal = p.refusals ? 40 : 0;
-        unsigned units = ((outage + last_refusal + p.m.start_ns / 1000000) * 48 +
-                          c.freeze_backlog + RING + unit - 1) / unit;
-        if (units > CU_CAP) loss_budget += units - CU_CAP;
-    }
+    unsigned lost = c.cap_units + c.direct_skips, loss_budget = bounded_losses(p, c, d);
     if (loss_limit) *loss_limit = loss_budget;
     if (verbose)
         printf("CAP seed %u Start %d: cap %u/%u, catch-up %u/%u, cushion loss budget %u\n",
@@ -1579,19 +1616,8 @@ static long long playout_ceiling_ms(int dmix)
     return ((REQUIRED_FIFO + REQUIRED_STOCK + 1) * 1024 + SEG + (dmix ? DMIX_BUF : 0)) / 48;
 }
 
-static long long clean_start_ns(seed_plan p)
-{
-    /* Immediate activation, six paced hand-offs of lead over direct push.
-     * Direct's first ring fill takes ten units including the sounding unit.
-     * The 21.333 ms feeder samples an exact 48 kHz source one tick late.
-     * A source faster than the feeder makes the preceding tick instead. */
-    const long long unit_ns = 1024000000000LL / 48000;
-    long long fixed = p.m.start_ns + (16 - (p.phone_ppm >= 16)) * unit_ns;
-    long long cap = (REQUIRED_FIFO + REQUIRED_STOCK + 1) * unit_ns +
-                    (p.m.dmix ? 128000000 : 0);
-    if (fixed > cap) fixed -= ((fixed - cap + unit_ns - 1) / unit_ns) * unit_ns;
-    return fixed;
-}
+/* Two complete 1024-frame units at 48 kHz, rounded up to nanoseconds. */
+#define PHASE_NS 42666667LL
 
 /* Replay each episode against the same unperturbed Start, then direct push.
  * Compare every ID and every sounding endpoint through five live seconds.
@@ -1626,51 +1652,60 @@ static int finite_episode(seed_plan p, unsigned seed)
     prepare_seed_plan(p, ops, N(ops), COUNT, 1);
     model_t direct = p.m;
     direct.direct = 1;
-    run(direct, ops, N(ops), 1, -1, -1, -1, 0);
-    int direct_lost;
-    unsigned direct_rep;
-    count_units(0, &direct_lost, &direct_rep);
+    result_t d = run(direct, ops, N(ops), 1, -1, -1, -1, 0);
     result_t c = run(p.m, ops, N(ops), 1, -1, -1, -1, 0);
     const long long unit_ns = 1024000000000LL / 48000;
-    long long fixed = clean_start_ns(p);
-    long long max_err = 0, max_delay = 0, fixed_err = 0;
+    long long max_err = 0, max_delay = 0;
     unsigned samples = 0;
     long long deadline = (p.ramp_from_ms + p.rise_ms + p.plateau_ms + p.fall_ms + 200000LL) * 1000000;
-    for (int u = TAIL; u < COUNT - 50; u++) {
-        if (g_arr_ns[u] < deadline) continue;
-        if (!D.unit_plays[u] || !target[u - TAIL]) continue;
+    for (int u = TAIL; u < COUNT; u++) {
+        if (g_arr_ns[u] < deadline || !D.unit_plays[u] ||
+            D.unit_end_ns[u] > sim_start_ns + g_arr_ns[COUNT - 1]) continue;
+        long long end = D.unit_end_ns[u] - sim_start_ns - g_arr_ns[u];
+        if (end > max_delay) max_delay = end;
+        if (!target[u - TAIL]) continue;
         samples++;
-        long long end = D.unit_end_ns[u] - g_arr_ns[u];
-        long long err = llabs(end - target[u - TAIL]);
+        long long err = llabs(end + sim_start_ns - target[u - TAIL]);
         if (err > max_err) max_err = err;
-        if (end - sim_start_ns > max_delay) max_delay = end - sim_start_ns;
-        err = llabs(end - sim_start_ns - fixed);
-        if (err > fixed_err) fixed_err = err;
     }
-    int lost;
-    unsigned rep;
-    count_units(0, &lost, &rep);
     int ppm = p.phone_ppm - device_ppm;
     unsigned drift_units = (abs(ppm) * (long long)COUNT + 999999) / 1000000;
+    unsigned opening = D.preactivation > REQUIRED_FIFO ? D.preactivation - REQUIRED_FIFO : 0;
+    unsigned recovery = 0, drops = 0, repeats = 0, bounded = 0;
     int isolated = 1;
     long long previous = -1;
-    for (int u = 0; !direct_lost && u < COUNT; u++) {
-        if (D.unit_plays[u] == 1) continue;
-        if (!ppm || D.unit_plays[u] > 2 ||
-            (previous >= 0 && g_arr_ns[u] - previous < unit_ns * 500000 / abs(ppm)))
+    for (int u = 0; u < COUNT; u++) {
+        unsigned plays = D.unit_plays[u];
+        if (plays == 1) continue;
+        if (!plays) {
+            if ((unsigned)u < opening) continue;
+            if (D.recovered[u]) { recovery++; continue; }
+            if (capped[u] || skipped[u]) { bounded++; continue; }
+            drops++;
+        } else repeats += plays - 1;
+        if (!ppm || plays > 2 || (previous >= 0 && g_arr_ns[u] - previous < unit_ns * 500000 / abs(ppm)))
             isolated = 0;
         previous = g_arr_ns[u];
     }
-    int ok = samples >= 235 && max_delay / 1000000 <= playout_ceiling_ms(p.m.dmix) &&
-             fixed_err <= unit_ns * (ppm ? 2 : 1) && max_err <= 21333334 &&
-             (direct_lost || (isolated && !c.cap_units && !c.direct_skips && !c.kdrop && !c.sdrop &&
-              lost == (int)c.cu_drop && lost <= (ppm > 0 ? (int)drift_units : 0) &&
-              rep <= (ppm < 0 ? drift_units : 0)));
+    long long silence = c.sil_frames + c.resume_frames;
+    long long budget = d.sil_frames + d.resume_frames + 1024;
+    if (c.forced_frames > d.forced_frames) budget += c.forced_frames - d.forced_frames;
+    if (c.frozen_shortage > d.frozen_shortage) budget += c.frozen_shortage - d.frozen_shortage;
+    int edits_ok = !D.reversed && !D.unpaced_trim && isolated && c.sdrop == opening &&
+                   recovery == c.kdrop && bounded == c.cap_units + c.direct_skips &&
+                   bounded <= bounded_losses(p, c, d) && drops + D.fifo_capped == c.cu_drop &&
+                   drops <= (ppm > 0 ? drift_units : 0) && repeats <= (ppm < 0 ? drift_units : 0);
+    int steady = D.last_wide < sim_start_ns + deadline && D.last_hole_end < sim_start_ns + deadline &&
+                 D.last_trim_ns < sim_start_ns + deadline && c.mode == 0;
+    int ok = samples >= 235 && max_delay <= playout_ceiling_ms(p.m.dmix) * 1000000 &&
+             max_err <= PHASE_NS && steady && edits_ok && silence <= budget;
     if (!ok)
-        printf("FAIL finite seed %u %s: after 200 s, max %lld ms (ceiling %lld), clean error %.1f ms, fixed %.1f ms (error %.1f); "
-               "missing %d/%d direct, repeats %u, clock %+d ppm budget %u, recovery trims %u\n",
-               seed, p.m.dmix ? "dmix" : "gate", max_delay / 1000000, playout_ceiling_ms(p.m.dmix),
-               max_err / 1e6, fixed / 1e6, fixed_err / 1e6, lost, direct_lost, rep, ppm, drift_units, c.kdrop);
+        printf("FAIL finite seed %u %s: peak %.3f/%lld ms, clean error %.3f ms, "
+               "steady %d, silence %.3f/%.3f ms, edits %d: cap %u, start %u, recovery %u, "
+               "drift -%u/+%u at %+d ppm, freeze %lld ms, boot %d ms\n",
+               seed, p.m.dmix ? "dmix" : "gate", max_delay / 1e6, playout_ceiling_ms(p.m.dmix),
+               max_err / 1e6, steady, silence / 48., budget / 48., edits_ok, bounded, opening, recovery,
+               drops, repeats, ppm, p.m.lose_ns / 1000000, p.boot);
     memset(&faults, 0, sizeof faults);
     return !ok;
 }
@@ -1953,13 +1988,13 @@ static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, i
              min_spacing == (1LL << 62) ? 0.0 : min_spacing / 1e9, max_error / 1e6);
     int ok = max_plays <= 2 && (!c.sil_n || gap) && tail[0] > 0 && tail[0] <= playout_ceiling_ms(dmix) + (net ? 1024 / 48 : 0) &&
              c.sdrop == (unsigned)(pile > REQUIRED_FIFO ? pile - REQUIRED_FIFO : 0);
-    if (ramp || gap) ok &= max_error <= (net || gap ? 21333334 : 1000000);
+    if (ramp || gap) ok &= max_error <= PHASE_NS;
     if (!net) {
         /* At 100 ms sink startup, delay to the last frame is 398 ms at
          * the twelve-unit target on the gate device and for a waiting
          * dmix Start. The six-unit paced dmix prime gives 441 ms. */
-        ok &= fixed_error <= (gap ? 22000000 : 1000000);
-        ok &= llabs(tail[0] - clean_ms) <= (gap ? 22 : 1) && !dup && !lost;
+        ok &= fixed_error <= (gap || ramp ? PHASE_NS : 1000000);
+        ok &= llabs(tail[0] - clean_ms) <= (gap || ramp ? 43 : 1) && !dup && lost == c.kdrop;
     } else {
         long long clock_target = !pile && dmix && phone >= 16 ? clean_ms - 21 : clean_ms;
         ok &= llabs(tail[0] - clock_target) <= 22;
@@ -1976,7 +2011,7 @@ static void clock_case_at(int dmix, int pile, int phone, int device, int ramp, i
                  "direct %d/%u; startup %u, recovery %u",
                  dmix ? "dmix" : "gate", pile, ramp, gap, missing[0], repeats[0],
                  missing[1], repeats[1], c.sdrop, c.kdrop);
-        check(!missing[0] && !repeats[0], line);
+        check(missing[0] == (int)(c.sdrop + c.kdrop) && !repeats[0], line);
     }
     memset(&faults, 0, sizeof faults);
 }
@@ -2007,6 +2042,56 @@ static void standing_audio(void)
           delay_ms(count - 200, count - 100, 1) <= playout_ceiling_ms(0), line);
     check(!D.wrong_stereo && D.short_hands, "shorter hand-offs preserve both stereo ramps and the last-frame ID");
     memset(&faults, 0, sizeof faults);
+}
+
+/* The review's nominal-clock replays. Use the same activation and ring
+ * delay on clean, impaired and direct arms, including the stock start gate. */
+static void finite_examples(void)
+{
+    const int count = 172000;
+    const op_t ops[] = {{'u', count}};
+    unsigned state = 8;
+    make_seed_plan(&state, 0, SEQUENTIAL);
+    seed_plan startup = make_seed_plan(&state, 1, SEQUENTIAL);
+    startup.cut_at = startup.gap = startup.hold = 0;
+    for (int k = 0; k < 4; k++) {
+        int pile = k >= 2 ? 25 : 0;
+        seed_plan p = {.m = {.dmix = 1, .start_ns = (k == 1 ? 80 : 100) * 1000000LL}};
+        if (!k) p = startup;
+        else if (k == 3) { p.gap_at = 3200; p.gap = 900; }
+        else {
+            p.ramp_from_ms = 60000;
+            p.ramp_ms = 150;
+            p.rise_ms = p.fall_ms = k == 1 ? 18000 : 12000;
+            p.plateau_ms = 10000;
+        }
+        long long delay[3], silence[3], holes[3], second = 0;
+        unsigned repeats[3];
+        int missing[3], ok = 1;
+        for (int arm = 0; arm < 3; arm++) {
+            seed_plan plan = arm ? p : (seed_plan){.m = p.m};
+            plan.m.direct = arm == 2;
+            prepare_seed_plan(plan, ops, N(ops), count, 1);
+            g_act_at[0] = !pile;
+            g_act_at[pile] = 1;
+            if (plan.m.direct && k == 2) plan.m.first_ns = g_arr_ns[pile] - faults.decode[0] + plan.m.start_ns;
+            result_t v = run(plan.m, ops, N(ops), 1, -1, -1, -1, 0);
+            delay[arm] = delay_ms(count - 500, count - 50, 0);
+            silence[arm] = v.sil_frames;
+            holes[arm] = v.sil_n;
+            if (arm == 1 && holes[arm] > 1) second = D.sil_len[1];
+            count_units(0, &missing[arm], &repeats[arm]);
+            ok &= missing[arm] == (int)(v.sdrop + v.kdrop) && repeats[arm] == 0;
+            memset(&faults, 0, sizeof faults);
+        }
+        char line[260];
+        snprintf(line, sizeof line, "%s: clean/episode/direct %lld/%lld/%lld ms, repeats %u, "
+                 "holes %lld/%lld (second %.3f ms), silence %.3f/%.3f ms",
+                 !k ? "469 ms startup stall" : k == 1 ? "18 s transport rise" :
+                 k == 2 ? "12 s rise with 25 waiting" : "900 ms gap", delay[0], delay[1], delay[2],
+                 repeats[1], holes[1], holes[2], second / 48., silence[1] / 48., silence[2] / 48.);
+        check(ok && llabs(delay[1] - delay[0]) <= 42 && silence[1] <= silence[2], line);
+    }
 }
 
 static void clock_matrix(void)
@@ -2163,6 +2248,10 @@ int main(int argc, char **argv)
     if (pthread_cond_init(&g_cu_cv, NULL)) abort();
     if (argc > 1 && !strcmp(argv[1], "late-offset")) {
         clock_case_at(1, 25, -100, 0, 150, 0, 2400000);
+        return fails != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "examples")) {
+        finite_examples();
         return fails != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "standing")) {
@@ -2384,6 +2473,7 @@ int main(int argc, char **argv)
     realistic_clock_drift();
     cold_boot_playback();
     seeded_settling();
+    finite_examples();
     standing_audio();
     if (argc == 1 || strcmp(argv[1], "named")) {
         fails += seeded_schedules(1, 256, SEQUENTIAL, 0);

@@ -10,6 +10,9 @@ DBUS_CFLAGS ?= -I$(DBUS_CACHE)/usr/include/dbus-1.0 -I$(DBUS_CACHE)/usr/lib/x86_
 DBUS_LIBS ?= -l:libdbus-1.so.3
 endif
 DAEMON_FLAGS = -Os -std=c99 -Wall -Wextra -Werror -Iwpp
+ifeq ($(ARM_WITH_PSI),1)
+DAEMON_FLAGS += -DARM_WITH_PSI
+endif
 $(BUILD)/waa-daemon-psi $(ARM_BUILD)/waa-daemon-psi: DAEMON_FLAGS += -DARM_WITH_PSI
 $(BUILD)/waa-daemon $(BUILD)/waa-daemon-psi: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
@@ -27,10 +30,16 @@ $(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemo
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldbus-1 -lrt -o $@
 
-.PHONY: daemon daemon-psi test-daemon test-daemon-arm
+.PHONY: daemon daemon-psi test-daemon test-daemon-arm test-psi-option
 daemon: $(BUILD)/waa-daemon
 daemon-psi: $(BUILD)/waa-daemon-psi
-test: test-daemon
+test: test-daemon test-psi-option
+# One option for a study package: ARM_WITH_PSI=1 in the environment gives the packaged daemon the psi
+# list (the packager builds the ordinary target names) and the package the psi recipe (patches/wl128x_fw.py).
+test-psi-option:
+	@ARM_WITH_PSI=1 $(MAKE) -s -n -B $(BUILD)/waa-daemon ARM_BUILD=$(BUILD)/arm-n $(BUILD)/arm-n/waa-daemon | grep -c -- -DARM_WITH_PSI | grep -qx 2 || { echo 'FAIL ARM_WITH_PSI=1 builds the packaged daemon names with the psi list'; exit 1; }
+	@! env -u ARM_WITH_PSI $(MAKE) -s -n -B $(BUILD)/waa-daemon ARM_BUILD=$(BUILD)/arm-n $(BUILD)/arm-n/waa-daemon | grep -q -- -DARM_WITH_PSI || { echo 'FAIL the default daemon carries the psi list'; exit 1; }
+	@echo 'ok ARM_WITH_PSI=1 selects the psi list for the packaged daemon; the default build does not'
 test-daemon: daemon daemon-psi $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
 	WAA_TESTS="Trial.test_radio_first_challenger_survives_native_guard_status Trial.test_radio_psi_session_follows_the_built_list" $(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon-psi

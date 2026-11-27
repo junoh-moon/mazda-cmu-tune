@@ -102,11 +102,13 @@ def check_stock_skip():
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
-    # The tracked setting of this release (1.0.16 against 1.0.15): the garage carry on both sides.
-    tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s" "${G11_BASE_ARGS:-}" "${G11_CAND_ARGS:-}"'],
+    # The tracked setting of this release (1.0.17 against 1.0.16): the garage carry on both sides, and no
+    # switch on the candidate: 1.0.17 changes nothing in the dead-reckoning outputs the replay compares.
+    tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
+                              '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on --stale-speed off --summary-names old --t30-pre off',
-          'release.conf sets the 1.0.16 G11 arguments (%r)' % tracked)
+    check(tracked == '--g3-garage on|--g3-garage on|v1.0.16',
+          'release.conf sets the 1.0.17 G11 arguments against v1.0.16 (%r)' % tracked)
     r = subprocess.run(['./release.sh', 'aadr', '--stages', 'replay'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     out = r.stdout + r.stderr
@@ -129,7 +131,7 @@ def main():
           'check prints both G11 argument sets')
     check_stock_inputs(env)
     check_stock_skip()
-    r = subprocess.run(['./release.sh', 'unified', '1.6.5'], cwd=ROOT, env=env,
+    r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]
     check(r.returncode == 0 and len(meters) == 1,

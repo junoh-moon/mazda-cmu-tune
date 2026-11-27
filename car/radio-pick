@@ -402,8 +402,8 @@ case "${1:-}" in
             rm -f "$D/prepared.new" "$D/prepared" &&
                 j_write - 0 - "$2" "$3" stock - &&
                 rm -f "$D/initializing" && jsync "$D" ||
-                { echo 'WARN: radio: Wi-Fi trial paused'; exit 1; }
-            echo 'WARN: radio: Wi-Fi trial resumes next start'; exit 0
+                { echo 'WARN: radio: Wi-Fi changes paused'; exit 1; }
+            echo 'WARN: radio: Wi-Fi changes resume next start'; exit 0
         fi
         if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" stock - || { echo 'radio: cannot write the admission record'; exit 1; }
         elif j_read; then
@@ -411,6 +411,6 @@ case "${1:-}" in
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
         fi
-        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi trial paused'; fi;;
+        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
     *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind-remove]'; exit 2;;
 esac

@@ -610,7 +610,7 @@ step_fail() {
 }
 
 radio_pause_note() {
-    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi trial paused. To retry,\nchoose TOOLS, REINSTALL."
+    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
 }
 radio_saved_note() {
     for rd in "$RADIO" "$RADIO_SAVED"; do
@@ -635,10 +635,10 @@ ct_apply() {
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
         CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
     fi
-    if grep -q '^WARN: radio: Wi-Fi trial paused' "$OUT"; then
+    if grep -q '^WARN: radio: Wi-Fi changes paused' "$OUT"; then
         radio_pause_note
-    elif grep -q '^WARN: radio: Wi-Fi trial resumes next start' "$OUT"; then
-        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi trial resumes next start."
+    elif grep -q '^WARN: radio: Wi-Fi changes resume next start' "$OUT"; then
+        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes resume next start."
     fi
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
@@ -754,7 +754,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
-    case "$CT_RADIO_NOTE" in *"Wi-Fi trial"*) ;; *) radio_saved_note;; esac
+    case "$CT_RADIO_NOTE" in *"Wi-Fi changes"*) ;; *) radio_saved_note;; esac
     install_done="Done. Restarting...${CT_RADIO_NOTE}"
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
@@ -1192,7 +1192,7 @@ do_tools() {   # return 1 = BACK to More
         1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
            p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
            answer=0
-           ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nThe Wi-Fi trial could interrupt\nwireless AA for up to two starts.' CANCEL REINSTALL || answer=$?
+           ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nWireless AA may be unavailable\nfor up to two starts.' CANCEL REINSTALL || answer=$?
            [ "$answer" = 1 ] || return 0
            plan reinstall
            if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi

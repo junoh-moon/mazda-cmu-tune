@@ -311,7 +311,7 @@ mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 checkv 'install with a foreign firmware search folder: warning in existing restart window' \
     'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware setup skipped" && left' 'tails "$DLOG"'
 checkv 'paused Wi-Fi trial appears in the existing restart window' \
-    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi trial paused" && left' 'tails "$DLOG"'
+    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused" && left' 'tails "$DLOG"'
 # Other cases start with the original fixture, which has no radio target scripts.
 rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
 # the INSTALL press plans again from the car (the car can change while the first screen is open)
@@ -456,7 +456,7 @@ touch_run 0 0
 check 'update: AA DR row says UPDATE' 'grep -qE "AA DR +1\.0\.4 > 1\.0\.6 +UPDATE" "$DLOG"'
 touch_run 1
 check 'AA DR-only update shows the existing paused Wi-Fi trial in its result' \
-    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi trial paused"'
+    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kinds)" = "1 0 |" ] && [ "$(car_v)" = 1.0.6 ] && pin_ok && restarted && [ ! -f "$F/tt.calls" ]'
 reset
 
@@ -467,9 +467,9 @@ done
 mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 touch_run 0 2 1 1
 checkv 'TOOLS REINSTALL resumes the Wi-Fi trial and says so at restart' \
-    '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi trial resumes next start"' 'tails "$DLOG" "$LOG_U"'
+    '[ ! -e "$F/data_persist/cmu-tune/radio/initializing" ] && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes resume next start"' 'tails "$DLOG" "$LOG_U"'
 check 'REINSTALL confirmation gives the possible two-start wireless AA interruption' \
-    'grep -A4 "^--confirm|Reinstall CMU TUNE and AA DR?" "$DLOG" | grep -q "wireless AA for up to two starts"'
+    'grep -A4 "^--confirm|Reinstall CMU TUNE and AA DR?" "$DLOG" | tr "\n" " " | grep -q "Wireless AA may be unavailable.*for up to two starts"'
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 
@@ -529,7 +529,7 @@ printf 'sum=%s\n' "$(md5sum < "$F/retired" | cut -c1-32)" >> "$F/retired"
 cp "$F/retired" "$rd/state"
 touch_run 1
 check 'AA TOUCH added by INSTALL preserves retirement and shows the paused notice' \
-    'cmp -s "$F/retired" "$rd/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi trial paused"'
+    'cmp -s "$F/retired" "$rd/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 check 'aa touch with CMU TUNE on: ends as CMU TUNE over the car export, AA DR follows, restarted' 'ct_on && [ -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && restarted'
 reset
 
@@ -549,7 +549,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset
 ct_stock_on; cp "$F/retired" "$rd/state"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
 touch_run 1
 check 'AA TOUCH with a foreign radio script still shows the saved retirement' \
-    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi trial paused"'
+    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 cp -p "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/check-config.sh"; reset
 
 # 9. AA TOUCH fails (package incomplete): CMU TUNE put back on, failure screen, no restart

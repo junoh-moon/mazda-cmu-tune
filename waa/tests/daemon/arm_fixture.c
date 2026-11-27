@@ -62,7 +62,7 @@ int __wrap_fsync(int fd)
     return model_fast ? 0 : __real_fsync(fd);
 }
 
-static int cut_after_checkpoint;
+static const char *cut_after_name;
 static int g_renames, g_cut_at, g_cut_after, g_dead, g_fail_checkpoint, g_fail_retirement;
 static int ours(const char *b)
 {
@@ -79,7 +79,7 @@ int __wrap_rename(const char *a, const char *b)
         return -1;
     }
     if (g_fail_checkpoint && !strcmp(b, "radio-arm")) { errno = EIO; return -1; }
-    if (ours(b) && !g_dead && (++g_renames == g_cut_at || (cut_after_checkpoint && !strcmp(b, "radio-arm")))) {
+    if (ours(b) && !g_dead && (++g_renames == g_cut_at || (cut_after_name && !strcmp(b, cut_after_name)))) {
         g_dead = 1;
         if (g_cut_after) return __real_rename(a, b);
     }
@@ -124,7 +124,7 @@ static void wipe(void)
     unlink("ap-tuned-try");
     unlink(want_path);
     unlink(pick_path);
-    cut_after_checkpoint = 0;
+    cut_after_name = NULL;
     g_renames = g_cut_at = g_cut_after = g_dead = g_fail_checkpoint = g_fail_retirement = 0;
 }
 /* CMU TUNE's selector at the Wi-Fi start: loads what want asks for (works), else stock */
@@ -262,6 +262,45 @@ static void claim_trip(void)
     cases++;
 }
 
+/* The owner cycles the ignition at both ends. Only completed minute records
+ * reach the controller, including the last checkpoint on the return leg. */
+static void cut_trip(unsigned chal, unsigned old, unsigned stall, int flush_old, const char *result)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    unsigned legs = !strcmp(result, "result=inconclusive") ? 8 : 2;
+    for (unsigned leg = 0; leg < legs; leg++) {
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        unsigned n = leg % 2 ? old : chal;
+        for (unsigned i = 1; i <= 12; i++)
+            arm_gaps(31, i, 60000, n, n / 5);
+        arm_stall(leg % 2 ? 1999 : stall);
+        arm_checkpoint();
+        if (flush_old && leg % 2) arm_exit(1);
+        const char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+        CHECK(row && (leg + 1 == legs ? strstr(row, result) : strstr(row, "result=inconclusive next=-")),
+              "all-cut leg %u expected %s: %s", leg + 1, result, row ? row : "-");
+        if (leg + 1 == legs) puts(row);
+    }
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(strstr(slurp("radio-arm"), legs == 8 ? "legs=COCOCOCO final=1" :
+                 flush_old ? "legs=Co final=1" : "legs=CO final=1"),
+          "cut history or final receipt lost");
+    if (legs == 8) {
+        CHECK(strstr(slurp("radio-arm-retired"), "why=limit"), "unresolved comparison retired as a loss");
+    } else if (!strcmp(result, "result=pass")) {
+        CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "pass did not keep N1");
+    } else {
+        CHECK(strstr(slurp("radio-arm-retired"), "why=lost"), "loss did not retire N1");
+    }
+    cases++;
+}
+
 static void marginal_trip(void)
 {
     wipe();
@@ -333,31 +372,40 @@ static void unresolved_limit(void)
     puts("ok eight unidentifiable ready ignitions advance without firmware credit");
 }
 
-static void request_cut(int loss)
+static void request_cut(int loss, int want_only)
 {
     wipe();
     put(want_path, "fw=psi gen=0 seq=0\n");
     comparison_leg(11, loss ? 300 : 10, 1);
     comparison_leg(9, 100, 0);
-    /* OLD is just short. The next checkpoint makes even its worst cut a win.
-     * Stop immediately after radio-arm lands, before any following rename. */
+    /* The next OLD minute qualifies the comparison and changes the request. */
     CHECK(!strcmp(want_fw(), "stock"), "expected stock before qualification");
     arm_gaps(31, 10, 60000, 10, 0);
-    cut_after_checkpoint = 1;
+    cut_after_name = want_only ? want_path : "radio-arm";
     g_cut_after = 1;
     arm_checkpoint();
-    CHECK(strstr(slurp("radio-arm"), loss ? "result=loss next=n2" : "result=pass next=n1"),
-          "cut failed to land the provisional receipt");
+    const char *expected = loss ? "result=loss next=n2" : "result=pass next=n1";
+    CHECK(g_dead && strstr(slurp("radio-arm"), want_only ? "why=minutes" : expected),
+          "wrong provisional receipt at %s rename", cut_after_name);
     CHECK(!strcmp(want_fw(), "psi") && strstr(slurp(want_path), loss ? "seq=1" : "seq=0"),
           "new decisive checkpoint left selector on stock or the wrong sequence");
-    cut_after_checkpoint = g_dead = g_cut_at = 0;
+    cut_after_name = NULL;
+    g_dead = g_cut_at = 0;
     selector();
     arm_boot(boot_id(++g_boots));
+    if (want_only) {
+        CHECK(!dropped("n1") && strstr(slurp("radio-arm"), " c=n1 dec=- ") &&
+              !strcmp(want_fw(), "stock"), "forecast committed an unsaved minute");
+        comparison_leg(10, 100, 0); /* acquire the missing OLD evidence */
+        CHECK(strstr(slurp("radio-arm"), expected), "next OLD evidence did not resolve the split write");
+        selector();
+        arm_boot(boot_id(++g_boots));
+    }
     arm_start();
     CHECK(strstr(slurp("radio-arm"), loss ? " c=n2 " : " dec=n1 ") &&
           strstr(slurp("radio-arm"), " final=1"), "next boot disagreed with decisive request");
     cases++;
-    puts("ok decisive request survives split write");
+    printf("ok %s rename cut recovers %s\n", want_only ? "want" : "radio-arm", loss ? "loss" : "pass");
 }
 
 static void final_gap_verdict(void)
@@ -1884,25 +1932,42 @@ static void model_trip(void)
 
 /* Real minute buckets across up to eight ignitions. Python accumulates
  * these generated inputs independently, including each boot's own ceiling. */
-static void model_series(void)
+enum protocol { MIXED, CLEAR_WIN, CLEAR_LOSS, MARGINAL };
+static void model_series(enum protocol protocol)
 {
     wipe();
     put(want_path, "fw=psi gen=0 seq=0\n");
     for (unsigned leg = 0; leg < 8; leg++) {
         selector();
-        g_claim = choose(4) == 0;
+        g_claim = protocol == MIXED && choose(4) == 0;
         arm_boot(boot_id(++g_boots));
         unsigned side = !strcmp(arm_start(), "c");
         arm_ready();
         arm_transport(1);
-        unsigned cut = choose(2), peak = choose(2500), spike = choose(10);
-        printf("LEG %u %u %u %d %u %u", model_seed, leg, side, g_claim, cut, peak);
-        for (unsigned i = 0; i < 10; i++) {
-            unsigned n = i == spike ? 40 + choose(50) : choose(29);
-            unsigned h = n ? choose(3) : 0;
-            if (h > n) h = n;
+        unsigned cut = protocol == MIXED ? choose(2) : 1;
+        unsigned peak = choose(protocol == MIXED ? 2500 : 2000);
+        unsigned minutes = 10 + choose(5), spike = choose(minutes), reconnect = 1 + choose(minutes - 1);
+        printf("LEG %u %u %u %u %d %u %u", model_seed, protocol, leg, side, g_claim, cut, peak);
+        for (unsigned i = 0; i < minutes; i++) {
+            unsigned n, h;
+            if (protocol == MIXED) {
+                n = i == spike ? 40 + choose(50) : choose(29);
+                h = n ? choose(3) : 0;
+                if (h > n) h = n;
+            } else if (protocol == MARGINAL) {
+                n = (side ? 30 : 25) + choose(3) - 1;
+                h = side ? 6 : 5;
+            } else {
+                int quieter = side == (protocol == CLEAR_WIN ? SIDE_CHAL : SIDE_OLD);
+                n = (quieter ? 8 : 28) + choose(4);
+                h = (quieter ? 1 : 5) + choose(2);
+            }
+            if (i == reconnect) {
+                arm_session_end("session-stopped", 0, 1);
+                arm_transport(1);
+            }
             printf(" %u/%u", n, h);
-            arm_gaps(76, i+1, 60000, n, h);
+            arm_gaps(i < reconnect ? 76 : 77, i < reconnect ? i+1 : i-reconnect+1, 60000, n, h);
         }
         arm_stall(peak);
         arm_checkpoint();
@@ -1991,7 +2056,7 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i < count; i++) {
             model_run(seed + i);
             model_trip();
-            model_series();
+            for (enum protocol p = MIXED; p <= MARGINAL; p++) model_series(p);
         }
         printf("MODEL PASS (%u seeds, first=%u, 28 steps each)\n", count, seed);
         return 0;
@@ -2044,8 +2109,15 @@ int main(int argc, char **argv)
     claim_trip();
     identity_limit();
     unresolved_limit();
-    request_cut(0);
-    request_cut(1);
+    request_cut(0, 0);
+    request_cut(1, 0);
+    request_cut(0, 1);
+    request_cut(1, 1);
+    cut_trip(10, 25, 1999, 0, "result=pass");
+    cut_trip(25, 10, 1999, 0, "result=loss");
+    cut_trip(30, 25, 1999, 0, "result=inconclusive");
+    cut_trip(10, 25, 2000, 0, "result=inconclusive"); /* witnessed veto, OLD could match it */
+    cut_trip(10, 25, 2000, 1, "result=loss"); /* OLD is flushed */
     selector_lag();
     marginal_trip();
     first_trips();

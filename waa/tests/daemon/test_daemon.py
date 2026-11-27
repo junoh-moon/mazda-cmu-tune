@@ -3497,7 +3497,8 @@ class Trial(unittest.TestCase):
         self.logged("shim=active")
         state.write_text("pid=4242 gen=4242 sess=7 advert=aac path=own own_rx=10\n")
         # The preload numbers sessions within its PID and publishes on deinit.
-        (state.parent / "gaps").write_text(f"gaps=1 pid=4242 rseq=1 closed={closed}\n"
+        witness = "" if closed is None else f" closed={closed}"
+        (state.parent / "gaps").write_text(f"gaps=1 pid=4242 rseq=1{witness}\n"
                                            "1 100 30100 30000 1 1 0 100 0 1 0 -\n")
         self.daemon.terminate()
         self.daemon.wait(18)
@@ -3535,6 +3536,9 @@ class Trial(unittest.TestCase):
 
     def test_previous_session_flush_leaves_leg_cut(self):
         self.check_final_bucket(6)
+
+    def test_missing_preload_close_witness_leaves_leg_cut(self):
+        self.check_final_bucket(None)
 
     def test_failed_radio_checkpoint_is_stale_in_exit_capture(self):
         self.challenger("n4")

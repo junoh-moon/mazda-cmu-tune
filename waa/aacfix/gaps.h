@@ -38,7 +38,7 @@ unsigned gap_copy(const struct gap_ring *r, unsigned long long *cursor, struct g
 struct gap_pub {
     int open;
     long long bucket, from, cut_at;
-    unsigned n;
+    unsigned n, n200, n1000; /* measured gaps in the unfinished record, excluding Stop */
     unsigned long long ov, rseq;
     long long rep_b;
     unsigned long long rep_ms;
@@ -47,7 +47,7 @@ struct gap_pub {
     char keep[GAP_KEEP][GAP_LINE];
 };
 /* fold copied events (closing order), the ring's overwrites and its playing time at now; cut: when the session
- * ended (the deinit; 0 none): the open record is finished there. Returns 1 when a record was finished. */
+ * ended (the deinit; 0 none): the open record is finished there. Returns 1 when a record finished or its open gap counts changed. */
 int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned long long lost,
              const struct gap_play *play, long long now, long long cut);
 /* the finished records, oldest first, one per line: "<rseq> <from> <to> <play_ms> <n100> <n200> <n1000> <list

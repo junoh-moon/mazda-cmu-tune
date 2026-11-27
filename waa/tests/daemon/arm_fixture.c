@@ -152,6 +152,13 @@ static const char *want_fw(void)
     return *w ? fw : "-";
 }
 
+/* stream.c delivers completed records before the same header's open counts. */
+static void gap_record(int pid, unsigned long long r, long long ms, unsigned short_gaps, unsigned long_gaps)
+{
+    arm_gaps(pid, r, ms, short_gaps, long_gaps);
+    arm_gap_preview(pid, r, 0, 0);
+}
+
 /* One boot as the car runs it. Returns what its AP start ran: "old", "n1".."n4", or "-" (a cut before it). */
 static char g_word[8];
 static int g_side_rates; /* 1: OLD gets g_old_n200, a challenger g_chal_n200 (n1000 a tenth) */
@@ -177,7 +184,7 @@ static const char *boot(int no_ready, unsigned minutes, unsigned n200, unsigned 
     }
     for (unsigned m = 0; m < minutes && !g_dead; m++) {
         g_clock += 60000;
-        arm_gaps(100 + (int)g_boots, m + 1, 60000, n200, n1000);
+        gap_record(100 + (int)g_boots, m + 1, 60000, n200, n1000);
     }
     if (g_dead) return g_word;
     arm_session_end("session-stopped", 0, 1);
@@ -220,7 +227,7 @@ static void comparison_leg(unsigned count, unsigned gaps, int clean)
     arm_ready();
     arm_transport(1);
     for (unsigned i = 0; i < count; i++)
-        arm_gaps(31, i + 1, 60000, gaps / count + (i < gaps % count), 0);
+        gap_record(31, i + 1, 60000, gaps / count + (i < gaps % count), 0);
     arm_checkpoint();
     if (clean)
         arm_exit(1);
@@ -277,7 +284,7 @@ static void cut_trip(unsigned chal, unsigned old, unsigned stall, int flush_old,
         arm_transport(1);
         unsigned n = leg % 2 ? old : chal;
         for (unsigned i = 1; i <= 12; i++)
-            arm_gaps(31, i, 60000, n, n / 5);
+            gap_record(31, i, 60000, n, n / 5);
         arm_stall(leg % 2 ? 1999 : stall);
         arm_checkpoint();
         if (flush_old && leg % 2) arm_exit(1);
@@ -298,6 +305,91 @@ static void cut_trip(unsigned chal, unsigned old, unsigned stall, int flush_old,
     } else {
         CHECK(strstr(slurp("radio-arm-retired"), "why=lost"), "loss did not retire N1");
     }
+    cases++;
+}
+
+/* Replay a11's two 45-minute cut legs. There is no minute callback between
+ * the late stall and power loss. Only work requested by the controller runs. */
+static int no_minute(void) { return 0; }
+
+/* Save the worker's snapshot, then let the parent receive evidence before
+ * collecting the result pipe, just as main.c does while the worker syncs. */
+static int sample_result(void)
+{
+    int fd[2];
+    if (pipe(fd) || arm_work_send(g_boot, fd[1], ARM_SAMPLE)) abort();
+    close(fd[1]);
+    arm_sample_started();
+    return fd[0];
+}
+
+static void inflight_adverse(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    comparison_leg(11, 88, 0);
+    arm_stall(1999);
+    CHECK(!arm_sample_due(), "subthreshold peak requested a write");
+    arm_stall(2000);
+    CHECK(arm_sample_due(), "new threshold peak did not request a write");
+    int fd = sample_result();
+    arm_stall(2700);
+    arm_gap_preview(31, 11, 3, 3);
+    CHECK(!arm_work_take(&fd) && arm_sample_due(), "older worker consumed new adverse evidence");
+    fd = sample_result();
+    CHECK(!arm_work_take(&fd) && !arm_sample_due(), "adverse snapshot still queued");
+    arm_stall(2700);
+    arm_gap_preview(31, 11, 3, 3);
+    CHECK(!arm_sample_due(), "repeated peak or preview requested a write");
+    g_claim = 1;
+    arm_poll_sample(no_minute);
+    int due = arm_sample_due();
+    g_claim = 0;
+    CHECK(due, "identity downgrade did not request a write");
+    fd = sample_result();
+    CHECK(!arm_work_take(&fd), "identity worker failed");
+    struct arm_trial t;
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.boot_claim &&
+          t.totals.claim[SIDE_CHAL].smax == 2700 && t.totals.claim[SIDE_CHAL].g1000 == 3 &&
+          t.totals.chip_max[SIDE_CHAL] == 0, "stale chip totals after worker handoff");
+    cases++;
+    puts("ok inflight stall, open gaps and identity reach the following worker");
+}
+
+static void adverse_trip(int late_stall, int complete)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    for (int chal = 1; chal >= 0; chal--) {
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        arm_stall(chal ? 1200 : 1500);
+        for (unsigned m = 1; m <= 45; m++)
+            gap_record(31, m, 60000, chal ? 8 : 12, m == 9);
+        arm_checkpoint();
+        if (chal && late_stall) {
+            arm_stall(2700);
+            arm_poll_sample(no_minute);
+            arm_quiet_checkpoint();
+            CHECK(arm_sample_due(), "2700 ms peak still in RAM after link poll");
+            int fd = sample_result();
+            CHECK(!arm_work_take(&fd), "could not collect sample");
+            CHECK(strstr(slurp("radio-arm"), "/1/2700"), "2700 ms peak missing from checkpoint");
+        }
+        if (complete) {
+            gap_record(31, 46, 40000, chal ? 3 : 0, chal ? 3 : 0);
+            arm_exit(1);
+        }
+    }
+    selector();
+    arm_boot(boot_id(++g_boots));
+    char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+    CHECK(row && !strstr(row, "result=pass"), "unsafe cut decision: %s", row ? row : "-");
+    if (complete) CHECK(strstr(row, "result=loss next=n2") && strstr(row, "final=1"), "%s", row);
+    printf("ok adverse trip stall=%d complete=%d %s", late_stall, complete, row);
     cases++;
 }
 
@@ -329,7 +421,7 @@ static void selector_lag(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    arm_gaps(61, 1, 60000, 99, 0);
+    gap_record(61, 1, 60000, 99, 0);
     arm_exit(1);
     CHECK(row_since("radio_arm arm=old") && row_since(" decided=n1 score=closed"),
           "selector lag omitted actual OLD versus decided N1 in AP row");
@@ -380,7 +472,7 @@ static void request_cut(int loss, int want_only)
     comparison_leg(9, 100, 0);
     /* The next OLD minute qualifies the comparison and changes the request. */
     CHECK(!strcmp(want_fw(), "stock"), "expected stock before qualification");
-    arm_gaps(31, 10, 60000, 10, 0);
+    gap_record(31, 10, 60000, 10, 0);
     cut_after_name = want_only ? want_path : "radio-arm";
     g_cut_after = 1;
     arm_checkpoint();
@@ -418,11 +510,11 @@ static void final_gap_verdict(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    arm_gaps(21, 1, 600000, 99, 0); /* limit 120.8, N1 passes */
+    gap_record(21, 1, 600000, 99, 0); /* limit 120.8, N1 passes */
     arm_session_end("session-stopped", 0, 1);
     arm_finish_sample();
     arm_transport(1);
-    arm_gaps(22, 1, 30000, 0, 0);
+    gap_record(22, 1, 30000, 0, 0);
     arm_exit(1); /* SAVE LOGS stops the daemon even during projection */
     char *rec = slurp("radio-arm");
     CHECK(strstr(rec, " s=1/630000/99/0/0,1/600000/120/0/0"), "reconnect lost 30000 ms");
@@ -446,9 +538,9 @@ static void late_gap_verdict(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    arm_gaps(21, 1, 600000, 99, 0);
+    gap_record(21, 1, 600000, 99, 0);
     arm_session_end("session-stopped", 0, 1);
-    arm_gaps(21, 2, 30000, 0, 0); /* deinit record after the initial end sample */
+    gap_record(21, 2, 30000, 0, 0); /* deinit record after the initial end sample */
     arm_exit(1);
     CHECK(strstr(slurp("radio-arm"), "result=loss next=n2 old=1/630000/99/0/0"), "late deinit gap lost");
     cases++;
@@ -508,7 +600,7 @@ static void parked_upload(int claim)
         arm_start();
         arm_ready();
         arm_transport(1);
-        arm_gaps(42, 1, old ? 1019917 : 1319385, old ? 226 : claim ? 352 : 353, 0);
+        gap_record(42, 1, old ? 1019917 : 1319385, old ? 226 : claim ? 352 : 353, 0);
         arm_session_end("session-stopped", 0, 1);
         arm_finish_sample();
     }
@@ -645,7 +737,7 @@ static void unknown_image(void)
         arm_start();
         arm_ready();
         arm_transport(1);
-        arm_gaps(5, 1, 60000, 10, 0);
+        gap_record(5, 1, 60000, 10, 0);
         arm_exit(1);
         CHECK(row_since("arm=none ") && row_since("fw=unknown"), "unknown firmware was scored:\n%s", rows());
         CHECK(!strcmp(want_fw(), "stock"), "unknown firmware requested %s", want_fw());
@@ -763,7 +855,7 @@ static void into_boot(const char *chal)
         arm_ready();
         arm_transport(1);
         unsigned rate = row_since("radio_arm arm=old ") ? 10 : 25; /* challengers lose (under the guard's floor) */
-        for (unsigned m = 0; m < 12; m++) arm_gaps(100 + (int)g_boots, m + 1, 60000, rate, rate / 10);
+        for (unsigned m = 0; m < 12; m++) gap_record(100 + (int)g_boots, m + 1, 60000, rate, rate / 10);
         arm_exit(1);
     }
 }
@@ -795,8 +887,8 @@ static void guard(void)
             RUNS(boot(0, 5, 10, 0), "old");
             RUNS(boot(0, 0, 0, 0), "n1");
             mark();
-            arm_gaps(5, 1, 60000, 70, 0);
-            arm_gaps(5, 2, 60000, 70, 0);
+            gap_record(5, 1, 60000, 70, 0);
+            gap_record(5, 2, 60000, 70, 0);
             break;
         }
         if (c[i].k == 5) CHECK(row_since("radio_arm_retired arm=n1 why=gaps pos=1 rate=70"), "gaps:\n%s", rows());
@@ -819,8 +911,8 @@ static void guard(void)
     into_boot("arm=n1 ");
     arm_stall(4999);
     arm_session_end("pty-drop", 0, 0);                 /* a failure before the credentials */
-    arm_gaps(5, 1, 60000, 30, 0); arm_gaps(5, 2, 60000, 30, 0); /* 30 is not above the floor */
-    arm_gaps(5, 3, 60000, 50, 0); arm_gaps(5, 4, 60000, 2, 0); arm_gaps(5, 5, 60000, 50, 0); /* not in a row */
+    gap_record(5, 1, 60000, 30, 0); gap_record(5, 2, 60000, 30, 0); /* 30 is not above the floor */
+    gap_record(5, 3, 60000, 50, 0); gap_record(5, 4, 60000, 2, 0); gap_record(5, 5, 60000, 50, 0); /* not in a row */
     CHECK(!dropped("n1"), "N1 dropped: %s", slurp("radio-arm-retired"));
     /* a fault on OLD drops nothing */
     wipe();
@@ -851,10 +943,10 @@ static void guard(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    for (unsigned m = 1; m <= 3; m++) arm_gaps(7, m, 60000, 45, 0);
+    for (unsigned m = 1; m <= 3; m++) gap_record(7, m, 60000, 45, 0);
     CHECK(!dropped("n1"), "a bad place where OLD was as bad dropped N1");
-    arm_gaps(7, 4, 60000, 55, 0);
-    arm_gaps(7, 5, 60000, 55, 0);
+    gap_record(7, 4, 60000, 55, 0);
+    gap_record(7, 5, 60000, 55, 0);
     CHECK(dropped("n1") && strstr(slurp("daemon.log"), "why=gaps pos=1 rate=55 median=25"), "55 a minute kept N1");
     cases++;
     printf("ok the guard: 9 drops (parts restart on OLD, an image stays loaded and want stops asking for it), 8 non-drops\n");
@@ -874,8 +966,8 @@ static void wait_for_old_sample(void)
     wipe();
     RUNS(boot(0, 3, 87, 0), "old");
     RUNS(boot(0, 0, 0, 0), "n1");
-    arm_gaps(7, 1, 60000, 87, 0);
-    arm_gaps(7, 2, 60000, 87, 0);
+    gap_record(7, 1, 60000, 87, 0);
+    gap_record(7, 2, 60000, 87, 0);
     CHECK(!dropped("n1"), "gap guard ran before OLD's five-minute sample");
     cases++;
     printf("ok gaps guard waits for OLD's sample\n");
@@ -893,7 +985,7 @@ static void short_drives(void)
         arm_transport(1);
         for (unsigned m = 1; m <= 4; m++) {
             g_clock += 60000;
-            arm_gaps(100 + (int)g_boots, m, 60000, 10, 0);
+            gap_record(100 + (int)g_boots, m, 60000, 10, 0);
             arm_checkpoint();
         }
         /* Power cut: neither session end nor arm_exit runs. */
@@ -915,7 +1007,7 @@ static void old_no_checkpoints(void)
     int before = g_renames;
     for (unsigned m = 1; m <= 6; m++) {
         g_clock += 60000;
-        arm_gaps(5, m, 60000, 10, 0);
+        gap_record(5, m, 60000, 10, 0);
         arm_checkpoint();
     }
     arm_session_end("session-stopped", 0, 1);
@@ -967,7 +1059,7 @@ static void recovery_stock(void)
     arm_ap_row("radio_arm applied=a why=recovery");
     arm_ready();
     arm_transport(1);
-    arm_gaps(5, 1, 60000, 10, 0);
+    gap_record(5, 1, 60000, 10, 0);
     arm_stall(5000);
     arm_exit(1);
     CHECK(!dropped("n4"), "a stock AP retired N4: %s", slurp("radio-arm-retired"));
@@ -1152,7 +1244,7 @@ static void daemon_before_selector(void)
 static void relaunch_with_stock(void)
 {
     into_boot("arm=n1 ");
-    arm_gaps(5, 1, 60000, 10, 0);
+    gap_record(5, 1, 60000, 10, 0);
     arm_checkpoint();
     put(pick_path, "radio_pick driver=stock reason=insert-failed out=1 fw=stock\n");
     mark();
@@ -1160,8 +1252,8 @@ static void relaunch_with_stock(void)
     arm_start();
     arm_ready();
     arm_transport(1);
-    arm_gaps(5, 1, 60000, 10, 0);
-    arm_gaps(5, 2, 60000, 10, 0);
+    gap_record(5, 1, 60000, 10, 0);
+    gap_record(5, 2, 60000, 10, 0);
     arm_checkpoint();
     CHECK(row_since("arm=old ") && strstr(slurp("radio-arm"), ",1/60000/"),
           "relaunch credited stock as N1: %s\n%s", rows(), slurp("radio-arm"));
@@ -1190,7 +1282,7 @@ static void refuted_boot(void)
 {
     into_boot("arm=n1 ");
     g_claim = 1;
-    arm_gaps(5, 1, 60000, 12, 1);
+    gap_record(5, 1, 60000, 12, 1);
     arm_stall(2300);
     arm_checkpoint();
     arm_boot(g_boot); /* a daemon relaunch must not lose the rollback boundary */
@@ -1210,17 +1302,17 @@ static void refuted_boot(void)
 static void mixed_identity_boot(void)
 {
     into_boot("arm=n1 ");
-    arm_gaps(42, 1, 60000, 5, 1);
+    gap_record(42, 1, 60000, 5, 1);
     arm_stall(2300);
     arm_checkpoint();
     arm_boot(g_boot);
     arm_start();
     arm_transport(1);
     g_claim = 1;
-    arm_gaps(42, 2, 60000, 6, 1);
+    gap_record(42, 2, 60000, 6, 1);
     arm_stall(900);
     g_claim = 0;
-    arm_gaps(42, 3, 60000, 7, 0);
+    gap_record(42, 3, 60000, 7, 0);
     arm_checkpoint();
     struct arm_trial t;
     CHECK(!arm_parse(slurp("radio-arm"), &t), "invalid mixed-identity trial");
@@ -1304,7 +1396,7 @@ static void winner_no_checkpoints(void)
     RUNS(boot(0, 0, 0, 0), "n1");
     int before = g_renames;
     for (unsigned m = 1; m <= 20; m++) {
-        arm_gaps(5, m, 60000, 10, 0);
+        gap_record(5, m, 60000, 10, 0);
         arm_checkpoint();
     }
     CHECK(g_renames == before, "decided winner wrote %d additional trial checkpoints", g_renames - before);
@@ -1312,6 +1404,45 @@ static void winner_no_checkpoints(void)
     CHECK(dropped("n1"), "the decided winner's retirement was not durable");
     cases++;
     puts("ok decided winners skip totals checkpoints and keep their guard");
+}
+
+static void winner_long_gaps(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    RUNS(boot(0, 45, 8, 0), "n1");
+    RUNS(boot(0, 45, 12, 1), "old");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    arm_ready();
+    arm_transport(1);
+    /* Below the short-gap guard floor throughout. OLD's verdict measured
+     * one long gap per minute, so eight over 45 min is healthy here. */
+    for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, 8, m % 5 == 0 && m < 45);
+    CHECK(!dropped("n1"), "healthy winner retired");
+
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    for (int side = 1; side >= 0; side--) {
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, side ? 8 : 12, m == 9);
+        arm_exit(1);
+    }
+    selector();
+    arm_boot(boot_id(++g_boots));
+    CHECK(strstr(slurp("radio-arm"), " dec=n1 "), "missing selected challenger");
+    arm_start();
+    arm_ready();
+    arm_transport(1);
+    for (unsigned m = 1; m <= 45; m++) gap_record(51, m, 60000, 8, m > 37);
+    CHECK(dropped("n1"), "eight long gaps on the selected challenger left it in force");
+    cases++;
+    puts("ok selected challenger retires on long gaps relative to its verified OLD sample");
 }
 
 static void failed_retirement_writes(void)
@@ -1767,7 +1898,7 @@ static void model_run(unsigned seed)
                 g_clock += 60000;
                 if (i)
                     model_chip_step(&chip, i, &fw);
-                arm_gaps(1 + (int)g_boots, i + 1, 60000, rate, rate / 30);
+                gap_record(1 + (int)g_boots, i + 1, 60000, rate, rate / 30);
                 arm_checkpoint();
                 struct arm_trial after = model_saved();
                 if (chip.wrong && !g_dead)
@@ -1864,8 +1995,7 @@ static void model_trip(void)
             arm_transport(1);
             if (!j && choose(2)) {
                 unsigned part = ms[i] / 4, part_gaps = gaps[i] / 4;
-                printf("INPUT %u %d %u %u 0\n", model_seed, i, part, part_gaps);
-                arm_gaps(70, 1, part, part_gaps, 0);
+                gap_record(70, 1, part, part_gaps, 0);
                 played[i] += part;
                 g2[i] += part_gaps;
                 ms[i] -= part;
@@ -1890,8 +2020,7 @@ static void model_trip(void)
             g2[i] += n;
             g1[i] += n1;
             if (st > peak[i]) peak[i] = st;
-            printf("INPUT %u %d %u %u %u\n", model_seed, i, p, n, n1);
-            arm_gaps(42 + j, 1, p, n, n1);
+            gap_record(42 + j, 1, p, n, n1);
             arm_stall(st);
             int stop = choose(2), save_now = choose(2);
             if (save_now) cuts &= ~(1u << i);
@@ -1967,7 +2096,7 @@ static void model_series(enum protocol protocol)
                 arm_transport(1);
             }
             printf(" %u/%u", n, h);
-            arm_gaps(i < reconnect ? 76 : 77, i < reconnect ? i+1 : i-reconnect+1, 60000, n, h);
+            gap_record(i < reconnect ? 76 : 77, i < reconnect ? i+1 : i-reconnect+1, 60000, n, h);
         }
         arm_stall(peak);
         arm_checkpoint();
@@ -1984,6 +2113,76 @@ static void model_series(enum protocol protocol)
         }
     }
     g_claim = 0;
+}
+
+/* Replay the same 40 seconds twice. Only the preview visible at the last
+ * worker snapshot survives the cut; a completed trip also has the minute.
+ * Each lane closes at most one 1 s gap or five 200 ms gaps per second. */
+static void model_pair(void)
+{
+    g_readback_pending = g_claim = 0;
+    unsigned short_gap[2][41] = {{0}}, long_gap[2][41] = {{0}};
+    unsigned lag[2] = {choose(6), choose(6)};
+    unsigned profile = model_seed % 4;
+    unsigned minutes = profile == 1 || profile == 2 ? 12 : 45;
+    unsigned stall = profile == 3 ? 2000 + choose(2900) : 1200;
+    unsigned old_rate = profile == 2 ? 10 : profile == 1 ? 25 : 12;
+    unsigned chal_rate = profile == 2 ? 25 : profile == 1 ? 10 : 8;
+    for (unsigned side = 0; side < 2; side++) {
+        unsigned burst = choose(40), length = 1 + choose(40 - burst);
+        int packed = model_seed % 8 < 4 && ((profile == 1 && side) || (profile == 2 && !side));
+        if (packed) {
+            burst = choose(8);
+            length = 40 - burst;
+        }
+        for (unsigned sec = 1; sec <= 40; sec++) {
+            short_gap[side][sec] = short_gap[side][sec-1];
+            long_gap[side][sec] = long_gap[side][sec-1];
+            if (sec <= burst || sec > burst+length) continue;
+            for (unsigned lane = 0; lane < 2; lane++) {
+                unsigned long_event = packed ? (model_seed / 8) % 2 : choose(3) == 0;
+                long_gap[side][sec] += long_event;
+                short_gap[side][sec] += long_event ? 1 : packed ? 5 : choose(6);
+            }
+        }
+    }
+    for (unsigned replay = 0; replay < 3; replay++) {
+        wipe();
+        put(want_path, "fw=psi gen=0 seq=0\n");
+        for (int side = 1; side >= 0; side--) {
+            selector();
+            arm_boot(boot_id(++g_boots));
+            arm_start();
+            arm_ready();
+            arm_transport(1);
+            unsigned rate = side ? chal_rate : old_rate;
+            for (unsigned m = 1; m <= minutes; m++)
+                gap_record(31, m, 60000, rate, profile == 1 || profile == 2 ? rate/5 : m == 9);
+            arm_stall(side ? 1200 : 1500);
+            arm_checkpoint();
+            /* Third run: no new radio-arm rename reaches flash during the
+             * final 40 seconds, even though the coordinator keeps scoring. */
+            unsigned last = replay == 2 ? 40 : 40 - lag[side];
+            arm_gap_preview(31, minutes, short_gap[side][last], long_gap[side][last]);
+            if (side) arm_stall(stall);
+            if (arm_sample_due()) {
+                if (replay == 2) cut_after_name = "radio-arm";
+                int fd = sample_result();
+                model_expect(!arm_work_take(&fd), "paired sample result");
+                cut_after_name = NULL;
+                g_dead = 0;
+            }
+            if (replay == 1) {
+                gap_record(31, minutes+1, 40000, short_gap[side][40], long_gap[side][40]);
+                arm_exit(1);
+            }
+        }
+        selector();
+        arm_boot(boot_id(++g_boots));
+        char *row = strstr(slurp("radio-arm"), "radio_verdict ");
+        model_expect(row != NULL, "paired trip missing receipt");
+        printf("PAIR %u %u %u %s", model_seed, replay, stall, row);
+    }
 }
 
 #ifdef ARM_WITHOUT_PSI
@@ -2056,6 +2255,7 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i < count; i++) {
             model_run(seed + i);
             model_trip();
+            model_pair();
             for (enum protocol p = MIXED; p <= MARGINAL; p++) model_series(p);
         }
         printf("MODEL PASS (%u seeds, first=%u, 28 steps each)\n", count, seed);
@@ -2092,18 +2292,22 @@ int main(int argc, char **argv)
         arm_start();
         arm_ready();
         arm_transport(1);
-        arm_gaps(21, 1, !strcmp(argv[2], "mid") ? 300000 : 600000, !strcmp(argv[2], "mid") ? 49 : 99, 0);
+        gap_record(21, 1, !strcmp(argv[2], "mid") ? 300000 : 600000, !strcmp(argv[2], "mid") ? 49 : 99, 0);
         if (strcmp(argv[2], "mid")) {
             arm_session_end("session-stopped", 0, 1);
             arm_finish_sample();
             if (!strcmp(argv[2], "stop")) {
                 arm_transport(1);
-                arm_gaps(22, 1, 30000, 0, 0);
+                gap_record(22, 1, 30000, 0, 0);
             }
         }
         arm_exit(1);
         return 0;
     }
+    inflight_adverse();
+    adverse_trip(1, 0);
+    adverse_trip(0, 0);
+    adverse_trip(0, 1);
     censored_trip(0);
     censored_trip(1);
     claim_trip();
@@ -2147,6 +2351,7 @@ int main(int argc, char **argv)
     median_overflow();
     recovery_before_ready();
     winner_no_checkpoints();
+    winner_long_gaps();
     failed_retirement_writes();
     unknown_image();
     guard_power_cut();

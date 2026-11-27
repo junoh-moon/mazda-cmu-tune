@@ -543,8 +543,8 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   minute arrives, or at the deinit, which publishes on its own thread (aap_service's session end; cancellation off)
   so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
   record too (counts 0). The file holds the newest 8 finished records. The publisher replaces it in
-  tmpfs when a record finishes and once at media deinit, including a deinit with no additional record.
-- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session>`. A positive `closed` names the deinitialized
+  tmpfs when a record finishes, when a measured gap changes the open counts, and at media deinit.
+- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000>`. The live counts belong to the record following rseq. A positive `closed` names the deinitialized
   session within this PID after all media arrivals have ended. Other publications carry zero. The daemon
   matches this witness to the wireless session at SAVE LOGS. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
   <n1000> <list threshold> <ov> <g0> <crc32> <list|->`. `play_ms`: the intervals between pushes that closed in it

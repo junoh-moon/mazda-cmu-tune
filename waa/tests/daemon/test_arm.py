@@ -39,20 +39,18 @@ def loses(a, b):
             or b[3] >= 2000 and b[3] > a[3])
 
 
-def hidden_gaps(duration, cap, mode, rng):
+def hidden_gaps(duration, mode, rng):
     """Place closed gaps on two media players. A compressed run represents
     equally spaced arrivals, so even the every-millisecond sweep stays cheap."""
-    if cap is None:  # two unrestricted players, independent of the minute samples
-        cap = [duration, 2 * (duration // 200), 2 * (duration // 1000)]
     counts = [0, 0]
     for lane in range(2):
         pattern = (mode + lane) % 4
         if pattern == 0:  # an entirely quiet lane
             continue
-        long = min(duration // 1000, cap[2] - counts[1], cap[1] - counts[0])
+        long = duration // 1000
         if pattern != 1:
             long = rng.randint(0, long)
-        short = min((duration - long * 1000) // 200, cap[1] - counts[0] - long)
+        short = (duration - long * 1000) // 200
         if pattern == 3:
             short = rng.randint(0, short)
         width = 1000 * long + 200 * short
@@ -76,9 +74,9 @@ def check_series(line, legs, rng):
     assert number == len(legs) and side == 1 - number % 2, (seed, number, side, row)
     gaps = [[int(x) for x in item.split("/")] for item in minutes]
     observed = [60000 * len(gaps), sum(x[0] for x in gaps), sum(x[1] for x in gaps), peak]
-    extra = [65000 * cut, *((65 * max(x[k] for x in gaps) + 59) // 60 * cut for k in (0, 1))]
+    extra = [65000 * cut, 52 * cut, 12 * cut]
     duration = rng.randint(0, extra[0])
-    short, long = hidden_gaps(duration, extra, rng.randrange(4), rng)
+    short, long = hidden_gaps(min(5000, duration), rng.randrange(4), rng)
     completed = [observed[0]+duration, observed[1]+short, observed[2]+long, peak]
     legs.append((side, claim, cut, observed, extra, completed))
     verified = all(any(s == i and not c for s, c, *_ in legs) for i in (0, 1))
@@ -132,6 +130,17 @@ def check_series(line, legs, rng):
     return dest != "-"
 
 
+def check_paired_tail(cut_row, complete_row, peak):
+    """A cut may defer a verdict. Its decisive result must survive the full trip."""
+    def stats(row, side):
+        return list(map(int, re.search(rf" {side}=({STAT})", row).group(1).split("/")))[1:]
+    full = [stats(complete_row, side) for side in ("old", "chal")]
+    expected = "loss" if loses(*full) else "pass"
+    assert f"result={expected} " in complete_row and "final=1" in complete_row, complete_row
+    assert stats(cut_row, "chal")[3] == peak, (cut_row, peak)
+    assert "result=inconclusive " in cut_row or f"result={expected} " in cut_row, (cut_row, complete_row)
+
+
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
     for d in ("state", "radio"):
@@ -176,7 +185,9 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                                capture_output=True, text=True, timeout=600)
         trips = snapshots = 0
         decisions = {}
-        rates = {}
+        paired = {}
+        pairs = delayed_reversals = delayed_decisions = 0
+        first_reversal = None
         oracle = random.Random(1657)
         lengths = set()
         exhaustive = set()
@@ -185,18 +196,33 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         series_checked = [0] * 4
         series_legs = outside = reversed_outside = hidden_vetoes = 0
         for line in model.stdout.splitlines():
+            if line.startswith("PAIR "):
+                _, seed, completed, peak, row = line.split(" ", 4)
+                if completed == "0":
+                    paired[seed] = row
+                elif completed == "1":
+                    check_paired_tail(paired[seed], row, int(peak))
+                    paired[seed] = row
+                    pairs += 1
+                else:
+                    full = paired.pop(seed)
+                    if "result=inconclusive" not in row:
+                        delayed_decisions += 1
+                        if full.split()[2] != row.split()[2]:
+                            delayed_reversals += 1
+                            if first_reversal is None:
+                                first_reversal = (seed, row, full)
+                continue
             if line.startswith("LEG "):
                 _, seed, protocol = line.split(maxsplit=3)[:3]
                 series_legs += 1
                 if check_series(line, series.setdefault(seed, []), oracle):
+                    if int(protocol) == 1:
+                        # A later measured stall alone could veto this clear gap win.
+                        chal, old = series[seed][0][3], series[seed][1][3]
+                        hidden_vetoes += loses(old, [*chal[:3], max(2700, old[3]+1)])
                     series_checked[int(protocol)] += 1
                     del series[seed]
-                continue
-            if line.startswith("INPUT "):
-                _, seed, side, play, short, long = line.split()
-                rate = rates.setdefault((seed, int(side)), [0, 0])
-                for k, count in enumerate((short, long)):
-                    rate[k] = max(rate[k], (60000 * int(count) + int(play) - 1) // int(play))
                 continue
             if line.startswith("DEC "):
                 _, seed, decided, candidate = line.split()
@@ -214,8 +240,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             upper = []
             for i, s in enumerate(stats):
                 cut = (int(cuts) >> i) & 1
-                rate = rates.get((seed, i), [0, 0])
-                upper.append([65000 * cut, *((r * 65 + 59) // 60 * cut for r in (min(rate[0], 600), min(rate[1], 120)))])
+                upper.append([65000 * cut, 52 * cut, 12 * cut])
             def extreme(i, favour_challenger):
                 p, g, h, m = stats[i]
                 dp, dg, dh = upper[i]
@@ -258,8 +283,8 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                             lengths.add(duration)
                         # Both silent time and a burst packed at the beginning
                         # or end are legal. Count using two media-player lanes.
-                        cap = upper[i] if j % 2 else None
-                        g, h = hidden_gaps(duration, cap, j+i, oracle)
+                        gap_time = duration if j % 2 else min(5000, duration)
+                        g, h = hidden_gaps(gap_time, j+i, oracle)
                         inside &= g <= upper[i][1] and h <= upper[i][2]
                         # A new stall in the tail or a stall spanning the cut.
                         unseen = (0, duration, oracle.randint(0, duration))[(j+i) % 3]
@@ -285,11 +310,15 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
         if model.returncode == 0 and int(seeds) >= 256:
             assert len(lengths) == 65001 and exhaustive, (len(lengths), exhaustive)
             assert reversed_outside and hidden_vetoes, (outside, reversed_outside, hidden_vetoes)
-        print(f"Faster-than-measured tails on decisive trips: {outside}, reversed gap/stall comparisons: {reversed_outside}")
+        print(f"Tails beyond the five-second write budget on decisive trips: {outside}, reversed gap/stall comparisons: {reversed_outside}")
         print(f"Within-envelope passes where only an unwitnessed stall would veto: {hidden_vetoes}")
         print(f"Decision outcomes {counts}, sampled cut lengths {len(lengths)}")
         print(model.stderr, end="")
         if model.returncode == 0:
+            print(f"40 s without a durable worker write: {delayed_reversals}/{pairs} reversals, "
+                  f"{delayed_decisions} decisive cuts; first={first_reversal}")
+            assert pairs == int(seeds) and not paired, (pairs, paired)
+            print(f"Checked {pairs} paired 40-second cut and complete trips")
             assert series_checked == [int(seeds)] * 4 and not series, (series_checked, series)
             print(f"Checked {series_legs} accumulated legs; trials mixed/win@2/loss@2/limit@8: {series_checked}")
             assert trips == int(seeds) and snapshots >= trips * 2, (trips, snapshots)
@@ -305,6 +334,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             """, "export-check", str(exporter), str(samples), str(root / "wide.arm")], check=True)
             print(f"Exporter accepted checkpoint and request for {trips} sampled saves")
             print(f"Exact verdict and input totals checked for {trips} next-boot and {snapshots} provisional receipts")
+        assert not delayed_reversals, (delayed_reversals, pairs, first_reversal)
         ok = ok and model.returncode == 0 and "MODEL PASS" in model.stdout
     print("ok rows: " + ", ".join(f"{k} {v}" for k, v in seen.items()) + "; every field as documented, none private")
 sys.exit(0 if ok else 1)

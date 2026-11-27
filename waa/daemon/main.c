@@ -1570,6 +1570,7 @@ static int run(void)
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
     stall_hook = arm_stall;
     gap_hook = arm_gaps;
+    gap_preview_hook = arm_gap_preview;
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();

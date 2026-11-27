@@ -34,11 +34,17 @@ struct fwr_peer {
 };
 int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
 
-/* The read cost breaker: 2 Hz (the gate word) while a session streams; a breach (any read over
-   FWR_MAX_US, a read without an answer in FWR_TIMEOUT_MS, the minute's p99 over FWR_P99_US) drops
-   to one read a minute, a second breach stops reading for the boot. */
+/* The read cost breaker: 2 Hz (the gate word) while a session streams; a soft breach (a read over
+   FWR_MAX_US or the minute's p99 over FWR_P99_US) drops to one read a minute and recovers after
+   FWR_RECOVER_MINUTES FULL streaming minutes that each had a successful timed gate read below the soft
+   limits. An empty or partial minute and a session-end row neither advance nor reset that count; a breach
+   resets it. A hard breach (a read of FWR_HARD_US or more, which holds the driver mutex the receive thread
+   needs, or no answer in FWR_TIMEOUT_MS, including the autonomous 2 Hz read) stops reading for the boot.
+   The car's own reads were 5.960 ms and 6.364 ms under two saturated cores: the 12 ms read / 8 ms p99
+   limits leave about twice that cost while keeping a read clearly cheaper than the receive stall it causes. */
 enum { FWR_FAST, FWR_SLOW, FWR_OFF };
-enum { FWR_P99_US = 2000, FWR_MAX_US = 5000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128 };
+enum { FWR_P99_US = 8000, FWR_MAX_US = 12000, FWR_HARD_US = 100000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128,
+       FWR_RECOVER_MINUTES = 2 };
 /* how long the loop waits on the worker's socket for an answer it has just asked for; a later answer is taken
    at a later pass */
 enum { FWR_WAIT_MS = 50 };
@@ -48,12 +54,15 @@ struct fwr_cost {
     unsigned n;          /* the minute's reads with an answer */
     unsigned us[FWR_KEEP];
     unsigned max_us;
+    unsigned quiet;      /* full SLOW minutes with a successful quiet gate read */
+    unsigned gate_ok;    /* this minute's successful timed gate reads */
     int minute_breach;   /* a breach in this minute already (its p99 then does not count again) */
 };
 /* one read's answer (us: its time) or a timeout (us < 0); 1 when this read breached */
 int fwr_cost_read(struct fwr_cost *c, long us);
-/* the minute's end: p99 and max into p99 and max (us; 0 none), the p99 breach applied; 1 on a breach */
-int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max);
+/* the minute's end: p99 and max into p99 and max (us; 0 none), the p99 breach applied; 1 on a breach.
+   full: a streaming minute (0 for a session-end row, which advances no recovery count) */
+int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max, int full);
 
 /* The gate word's minute (bits 11-12: the coexistence gate). */
 struct fwr_gate {
@@ -77,7 +86,7 @@ void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
 enum { FWR_FILE_MAX = 4096 };
 int fwr_read_file(const char *path, char *buf, size_t cap);
 int fwr_read_state(const char *path, char *buf, size_t cap);
-void fwr_minute_rows(void);
+void fwr_minute_rows(int full); /* full: a streaming minute, not a session-end row */
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
 /* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the

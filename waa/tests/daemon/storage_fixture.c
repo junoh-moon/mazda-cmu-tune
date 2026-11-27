@@ -468,15 +468,26 @@ static void tcp_scenario(int64_t t, int stopped)
     }
     /* the chip's statistics (stock wl12xx.ko: DEBUGFS_FWSTATS_FILE "%u\n" under fw-statistics/, the driver's own
        retry_count and excessive_retries "%u\n" beside driver_state): exchange expiries (isr_pci_pm) grow 2 a second
-       in the held stall's seconds (beacons that missed their budget), rx_fcs_err answers 7 at every read (the chip
-       clears it), the driver's retries follow the station's */
+       in the held stall's seconds (beacons that missed their budget). rx_fcs_err is CUMULATIVE on this image: the
+       debugfs reader copies the chip's statistics word under wl->mutex and does not clear it (stock wl12xx.ko's
+       rx_fcs_err_read -> wl1271_debugfs_update_stats; the car's wlfw fcs divided by rd rose 3.2k -> 90.6k). It grows
+       7 a second here, so a row must report the change between reads, not what a read answered. The driver's
+       retry_count and excessive_retries are its own cumulative counters and follow the station's. */
     if (!getenv("FIXTURE_NO_FWSTATS")) {
         snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/fw-statistics", dbg);
         mkdir(path, 0700);
         long long held_ms = t < 10200 ? 0 : t < 12000 ? t - 10200 : 1800;
         const char *fs[] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err", "fw-statistics/event_tx_stuck",
                             "retry_count", "excessive_retries"};
-        long long fv[] = {40 + held_ms / 500, 7, 0, retry, failed};
+        long long fcs = 7 * t / 1000;
+        if (getenv("FIXTURE_FCS_CONSTANT"))
+            fcs = 100; /* a constant counter: every delta must be zero, so a real delta cannot pass by chance */
+        if (getenv("FIXTURE_FCS_RESET"))
+            /* A reset in the long stall: the reads at 10/20 s are above 5,000, the one at 40 s is 150,
+               and by the minute end it climbed to 12,100, past the old baseline. That must not print a
+               positive delta: the 40 s read invalidated the baseline when it saw the drop. */
+            fcs = t < 35000 ? 5000 + t / 2 : 100 + (t - 35000) / 2;
+        long long fv[] = {40 + held_ms / 500, fcs, 0, retry, failed};
         for (int i = 0; i < 5; i++) {
             snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
             if ((f = fopen(path, "w"))) {
@@ -505,12 +516,41 @@ static void tcp_scenario(int64_t t, int stopped)
 }
 /* The simulated clock advances faster than the worker's real clock. Give
    each pass the same fresh worker budget the coordinator would use. */
+/* The car session's debugfs counters, readable by the real readers (direct_fw_files): five- to six-digit
+   cumulative values rising by thousands a minute (cmu-20261127-2SG8's wlfw fcs/rd grew 3.2k to 90.6k). */
+static void car_fwstats(void)
+{
+    if (!getenv("FIXTURE_CAR_FWSTATS"))
+        return;
+    const char *dbg = getenv("FIXTURE_DBG");
+    if (!dbg)
+        dbg = getenv("WAA_DEBUGFS"); /* the car mode's debugfs root */
+    if (!dbg)
+        return;
+    char path[600], text[32];
+    long long sec = now % 100000000 / 1000; /* fixture clock starts at a large boot-relative value */
+    long long v[5] = {12345 + sec * 37, 12656 + sec * 200, 12 + sec, 54321 + sec * 50, 6789 + sec * 11};
+    static const char *const fs[] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err",
+                                     "fw-statistics/event_tx_stuck", "retry_count", "excessive_retries"};
+    snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/fw-statistics", dbg);
+    mkdir(path, 0700);
+    for (unsigned i = 0; i < 5; i++) {
+        snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
+        FILE *f = fopen(path, "w");
+        if (f) {
+            snprintf(text, sizeof text, "%lld\n", v[i]);
+            fputs(text, f);
+            fclose(f);
+        }
+    }
+}
 static void fixture_link_tick(int64_t *until)
 {
     if (worker_time) {
         *worker_time = now;
         usleep(2500);
     }
+    car_fwstats();
     fwr_begin_pass(0);
     link_tick(until);
     if (worker_time && *until > now + 500)
@@ -703,11 +743,14 @@ int main(int argc, char **argv)
         /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
            this build's stream rows and the channel-switch probe's two rows (and its ap_cmd row: it takes
            more than a second) before the session's end; 42 s after the last minute. */
-        for (int second = 0; second < 42; second++) {
-            int64_t until = INT64_MAX;
-            now += 1000;
-            fixture_link_tick(&until);
-        }
+        /* FIXTURE_SHORT_END: the session ends within the driver's 1 s statistics copy of its minute row,
+           so the end wlfw has no fresh read and must print -, never a snapshot subtracted from itself. */
+        if (!getenv("FIXTURE_SHORT_END"))
+            for (int second = 0; second < 42; second++) {
+                int64_t until = INT64_MAX;
+                now += 1000;
+                fixture_link_tick(&until);
+            }
         car_row("ap", 51);
         car_row("shim=idle", 35);
         car_row("shim_ended", 78); /* with this build's quiet_ms= tcp= */

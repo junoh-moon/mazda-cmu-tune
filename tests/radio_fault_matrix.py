@@ -41,7 +41,7 @@ case "$name:$1" in
     awk:-v) case "$2" in path=*) point=check-mount;; n=*) point=lookup-pin;; esac;;
     ls:-A) point=check-updates;;
     readlink:*/3.0.35) point=check-version-link;;
-    rm:-f) case "$2" in */state.new|*/prepared.new) point=clear-record-temp;; esac;;
+    rm:-f) case "$2" in */state.new|*/prepared.new|*/initializing.new) point=clear-record-temp;; esac;;
     printf:cmutune-radio*) point=record-write;;
     printf:sum=*) point=record-checksum-write;;
     printf:%s*) case "$*" in *"radio_pick driver="*) point=result-row;; esac;;
@@ -51,10 +51,13 @@ case "$name:$1" in
     md5sum:*/updates/*bin) point=bound-hash;;
     md5sum:*/.bytes.*|md5sum:*/wl128x-fw-4-sr.bin*) point=stage-hash;;
     md5sum:) case "$(/usr/bin/readlink /proc/$$/fd/0)" in
-        */state.new*|*/prepared.new*) point=record-checksum;; pipe:*) point=record-read-hash;; esac;;
-    fsync:*/state.new*|fsync:*/prepared.new*) point=record-fsync;;
-    fsync:*) if [ -e "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/initializing" ] || [ -e "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/prepared" ]; then point=admission-fsync; else point=directory-fsync; fi;;
-    mv:-f) case "$2" in */state.new*|*/prepared.new*) point=record-rename;; */initializing|*/prepared) point=finish-rename;; *cmutune-radio.new) point=result-rename;; esac;;
+        */state.new*|*/prepared.new*|*/initializing.new*) point=record-checksum;; pipe:*) point=record-read-hash;; esac;;
+    fsync:*/state.new*|fsync:*/prepared.new*|fsync:*/initializing.new*) point=record-fsync;;
+    fsync:*) if [ -f ./initializing ] && [ ! -e "$CASE_DIR/correcting" ]; then point=handoff-fsync
+             elif [ -f ./prepared ] || [ -f ./initializing ]; then point=admission-fsync
+             else point=directory-fsync; fi;;
+    mv:-f) case "$2" in */state.new*|*/prepared.new*|*/initializing.new*) point=record-rename;; */prepared) point=handoff-rename;;
+               */initializing) point=finish-rename;; *cmutune-radio.new) point=result-rename;; esac;;
     stat:-f) point=ram-space;;
     awk:END*) point=ram-available;;
     mkdir:*/active) point=ram-directory;;
@@ -371,6 +374,8 @@ fi\n''' + marker)
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
                 if not args.history and not point:
+                    events = read(case / "events").splitlines()
+                    assert events.index("handoff-fsync/after") < events.index("insmod/before"), "insmod before durable handoff"
                     control = ("wl12xx-diag.ko", "image-tim") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
@@ -406,6 +411,13 @@ fi\n''' + marker)
                         assert (case / "returned").exists(), "faulting endpoint never returned after release"
                     time.sleep(2.05)
                 after = snapshot(root)
+                if point.startswith(("handoff-rename/", "handoff-fsync/")):
+                    inserted = "insmod wl12xx-diag.ko" in after["trace"]
+                    if mode in ("kill-selector", "kill-child", "release", "stall", "failed-revocation"):
+                        assert not inserted, "an abandoned handoff dispatched insmod after fallback"
+                    if not inserted:
+                        assert not (d / "initializing").exists() and "out=0" in read(d / "state").splitlines(), \
+                            "a cancelled handoff spent an attempt before insmod"
                 if init != "absent":
                     assert before["state"] == "coming", ("name not held at the decision", before)
                     assert after["state"] == {"coming": "coming", "fail": "", "live": "live"}[init], ("late init", after)
@@ -649,7 +661,8 @@ def main():
                      "boot-id", "read-record-body", "record-field", "checksum-field", "stock-field",
                      "diag-field", "stage-field", "request-length", "check-mount", "lookup-pin",
                      "ram-space", "ram-available", "ram-directory", "ram-image-directory", "stage-copy", "prepare-link",
-                     "check-updates", "check-version-link", "clear-record-temp", "admission-fsync", "finish-rename", "directory-fsync", "insmod", "result-row"}
+                     "check-updates", "check-version-link", "clear-record-temp", "admission-fsync", "handoff-rename",
+                     "handoff-fsync", "finish-rename", "directory-fsync", "insmod", "result-row"}
             expected = {f"{step}/{side}" for step in steps for side in ("before", "after")}
             if events != expected:
                 raise SystemExit(f"FAIL boundary inventory missing={expected-events} extra={events-expected}")

@@ -41,21 +41,10 @@ radio_probe() {
     fi
     wait "$radio_reader"
 }
-radio_reconcile() {
-    # enter is in RAM. Only an observed module or a post-insmod reply calls
-    # this path. A successful worker already promoted the row to state.
-    [ -n "$radio_pid" ] && [ "$radio_rc" != 0 ] && [ -z "$radio_reconciled" ] &&
-        [ -f "$FW_RAM/enter.$$" ] || return 0
-    radio_reconciled=yes
-    # A second name for the fsynced inode retires the interrupted attempt
-    # even when renaming prepared fails. Never hold the lock across flash I/O.
-    (cd "${radio_pick%/*}" && ln ./prepared ./initializing && fsync .) 9>&- </dev/null >/dev/null 2>&1 &
-}
 radio_live() {
     # 0 live, 3 free, anything else still pending or unreadable.
     [ -d "$radio_module" ] || return 3
     radio_late=yes
-    radio_reconcile
     radio_probe radio_sys_live; radio_status=$?
     if [ "$radio_status" = 2 ] && [ "${1:-}" != accept ]; then
         radio_probe radio_proc_live; radio_status=$?
@@ -118,7 +107,6 @@ radio_attempt() {
     IFS= read -r radio_reply 2>/dev/null < "$FW_RAM/reply.$$" || radio_reply=
     radio_live accept || radio_rc=1
     radio_result
-    case "$radio_line" in 'radio_pick driver=existing reason=state-unwritable '*) radio_reconcile;; esac
     if ! radio_in_time; then radio_line=; return; fi
     if [ "$radio_trial" = yes ]; then
         if radio_enable 5< "$radio_dir"; then radio_enabled=yes
@@ -169,7 +157,7 @@ radio_follow() {
 }
 radio_lock=/tmp/.mx5dr-mount.lock
 radio_owner=$$; radio_paths
-radio_pid=; radio_rc=1; radio_reconciled=; radio_late=
+radio_pid=; radio_rc=1; radio_late=
 radio_enabled=; radio_line=; radio_last=0; radio_started=
 exec 6<&-
 if radio_clock; then

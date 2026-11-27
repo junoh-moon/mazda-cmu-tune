@@ -135,8 +135,8 @@ o=$(menu 3)
 check 'ordinary activation after AA TOUCH preserves the admission, pending record, confirmation and request' \
     'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && cmp -s "$F.seed" "$RD/want" && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
 o=$(CMUTUNE_RADIO_REARM=1 menu 3)
-check 'explicit reinstall grants a fresh budget and clears the pending initializer' \
-    '[ ! -e "$RD/initializing" ] && grep -q "^out=0$" "$RD/state" && grep -q "^retired=-$" "$RD/state" && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes resume next start"'
+check 'REINSTALL phase 1 keeps the budget until all touch steps succeed' \
+    'cmp -s "$RD/initializing" "$F.rs" && cmp -s "$RD/state" "$F.rs"'
 check 'INSTALL update leaves the existing want file untouched' 'cmp -s "$F.seed" "$RD/want"'
 rm -f "$F.rs" "$F.seed" "$F.confirm"
 check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
@@ -193,7 +193,7 @@ rm -f "$F/lib/firmware/updates/ti-connectivity" "$F/proc/mounts" "$F/mount-sourc
 # Also cover an older selector's bind still live during REMOVE.
 mkdir -p "$RD/fwroot/ti-connectivity"; echo patched > "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
 mount_view "$RD/fwroot"
-cp "$RD/state" "$RD/prepared.new"; cp "$RD/state" "$RD/prepared"
+cp "$RD/state" "$RD/prepared.new"; cp "$RD/state" "$RD/prepared"; cp "$RD/state" "$RD/initializing.new"
 active=$F/var/run/cmutune-radio-fw/active
 mkdir -p "$active/ti-connectivity"
 cp "$RD/fw-psi/$fw_name" "$active/$fw_name"
@@ -203,7 +203,7 @@ o=$(radio_menu 4)
 check 'REMOVE frees only its own current RAM files and preserves an unrelated file' \
     '[ ! -e "$active/$fw_name" ] && [ ! -e "$active/ti-connectivity/.bytes.123" ] && [ -s "$active/ti-connectivity/unrelated.bin" ]'
 check 'interrupted REMOVE disarms the source of a delayed admission rename' \
-    '[ ! -e "$RD/prepared.new" ] && [ ! -e "$RD/prepared" ] && [ ! -e "$RD/state" ]'
+    '[ ! -e "$RD/prepared.new" ] && [ ! -e "$RD/prepared" ] && [ ! -e "$RD/initializing.new" ] && [ ! -e "$RD/initializing" ] && [ ! -e "$RD/state" ]'
 checkv 'phase1 off with a live bind that does not unmount: tried detaching ours, no patched byte reachable' \
     '[ -s "$F/unmounts" ] && [ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ]' \
     'printf "%s\n" "$o"; ls -la "$RD" "$F/lib/firmware/updates"; cat "$F/proc/mounts"'

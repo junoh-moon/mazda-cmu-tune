@@ -609,14 +609,16 @@ step_fail() {
     [ "$mixed" = no ] || do_fix
 }
 
-radio_pause_note() {
-    CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
-}
 radio_saved_note() {
     for rd in "$RADIO" "$RADIO_SAVED"; do
         [ -d "$rd" ] || continue
         if [ -f "$rd/initializing" ] || grep -q '^retired=two-unconfirmed$' "$rd/state" 2>/dev/null; then
-            radio_pause_note; return
+            if [ "$(item_state radio)" = foreign ]; then
+                CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused."
+            else
+                CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
+            fi
+            return
         fi
     done
 }
@@ -635,12 +637,22 @@ ct_apply() {
     if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
         CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
     fi
-    if grep -q '^WARN: radio: Wi-Fi changes paused' "$OUT"; then
-        radio_pause_note
-    elif grep -q '^WARN: radio: Wi-Fi changes resume next start' "$OUT"; then
-        CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes resume next start."
-    fi
+    CT_REARM_PINS=$(sed -n 's/^radio-rearm //p' "$OUT")
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
+}
+install_done_screen() {
+    if [ -n "$CT_REARM_PINS" ]; then
+        if (lock_mounts && [ "$(item_state radio)" = on ] &&
+            "$RADIO/pick" install $CT_REARM_PINS rearm) > "$OUT" 2>&1; then
+            CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes resume next start."
+        else
+            CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes could not resume."
+        fi
+        log_block 'radio re-arm' "$OUT"
+    else
+        radio_saved_note
+    fi
+    show_progress "Done. Restarting...${CT_RADIO_NOTE}"
 }
 # Contract 1: an AA DR that cannot rule out a stop has its logs saved before it is armed again.
 # Once per session; sets DRH (dr_health) for the caller.
@@ -684,7 +696,7 @@ dr_apply() {
 aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) finished
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
-    CT_RADIO_NOTE=
+    CT_RADIO_NOTE=; CT_REARM_PINS=
     # at once on the press: the checks below take 10-20 s at boot (nothing changes before the plan)
     show_progress 'Checking the car before\ninstalling...'
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
@@ -703,7 +715,10 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
-    ct_off_choice=4; [ "$ct_was" != on ] || ct_off_choice=touch-phase1-off
+    ct_off_choice=4
+    if [ "$ct_was" = on ] || [ -d "$RADIO_SAVED" ] || [ -d "$RADIO" ]; then
+        ct_off_choice=touch-phase1-off
+    fi
     snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
     case "$DR_DO" in update|repair) dr_save_first || { DRH_REUSE=no; step_fail AA_DR logs_not_saved; return 0; };; esac
@@ -754,8 +769,6 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
         step_done AA_TOUCH
     fi
-    case "$CT_RADIO_NOTE" in *"Wi-Fi changes"*) ;; *) radio_saved_note;; esac
-    install_done="Done. Restarting...${CT_RADIO_NOTE}"
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
         log_line 'drivetouch: TouchTune starts; when done it restarts the unit itself'; sync
@@ -763,18 +776,18 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         log_block "drivetouch install exit=$dt_rc" "$OUT"; note_ro
         case "$dt_rc" in
             0)  # TouchTune's SafeReboot was accepted: no second request, but watch that it happens
-                RESTARTED=1; show_progress "$install_done"
+                RESTARTED=1; install_done_screen
                 log_line 'touchtune: it requested the restart; watcher armed'
                 reboot_watch "$LOG"; return 0;;
             3)  # its SafeReboot reply was lost or refused: a shutdown may already be under way, so
                 # give it time before asking again (a second request could cut it short)
-                step_done DRIVE_TOUCH; show_progress "$install_done"
+                step_done DRIVE_TOUCH; install_done_screen
                 sleep "${CMUTUNE_TT_SETTLE:-45}"; do_restart; return 0;;
             *)  step_fail DRIVE_TOUCH failed;;   # the screen shows what TouchTune left, checked again
         esac
         return 0
     fi
-    show_progress "$install_done"
+    install_done_screen
     do_restart
 }
 

@@ -903,6 +903,17 @@ def fuel_chart_test(exe):
           f'coarse history includes five idle minutes and the last partial five-minute block ({after["coarse"]})')
 
 
+def fuel_cut_test(exe, tmp):
+    log = os.path.join(tmp, 'log_fuel_cut')
+    r = subprocess.run([exe, log], capture_output=True, text=True, check=True)
+    cuts, odo = map(int, r.stdout.split())
+    with open(log) as f:
+        rows = sum(' fuel cut t=' in line for line in f)
+    check(cuts == rows == 2,
+          f'one cut count and row per fuel pause, even across the speed threshold (cuts={cuts} rows={rows})')
+    check(odo == 10, f'only above-threshold distance contributes to CUT (cut_odo={odo})')
+
+
 def fuel_test(exe, tmp):
     """FUEL: the counters from the SMDB, the values, the fuel cut, TOTAL AVG from the stock EEM copy,
     and the calibration log. Reports every 3 s."""
@@ -2221,6 +2232,7 @@ def main():
     downshift_test(exe, tmp)
     downshift_replay_test(exe, tmp)
     fuel_chart_test(chart_exe)
+    fuel_cut_test(chart_exe, tmp)
     fuel_test(exe, tmp)
     fuel_no_odo_test(exe, tmp)
     fuel_gap_test(exe, tmp)

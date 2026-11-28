@@ -1968,8 +1968,9 @@ static void slip_report(int end)
  * chart = per-minute buckets (minutes of uptime), each bar the distance over the fuel of its period.
  * Fuel cut (simple rule, logged for a better one): moving faster than CUT_MIN_KMH above CUT_MIN_RPM,
  * the Odocount still advancing, and no FuelPulse change for CUT_STALL_MS; it ends at the next fuel
- * count or when rpm or speed drop to the limits. A cut ended by the rpm limit while the counter stays silent
- * logs that tail when the counter resumes (or the car stops): "fuel cut_tail ms= rpm= end=", the rpm the fuel
+ * count or when rpm or speed drop to the limits. Only the first cut in each FuelPulse pause is
+ * logged and counted, while all qualifying distance is kept. A cut ended by the rpm limit while the
+ * counter stays silent logs that tail when the counter resumes (or the car stops): "fuel cut_tail ms= rpm= end=", the rpm the fuel
  * came back at, so a drive gives the car's own resume rpm. */
 #define FUEL_COUNTS_PER_L 5000.0     /* the stock trip average's ratio (see above) */
 #define ODO_M_PER_COUNT 0.2
@@ -2018,7 +2019,8 @@ static int g_inst_ok;
 static double g_inst;
 static int g_cut;                   /* in a fuel cut now */
 static uint64_t g_cut_odo;          /* odo counts driven in a cut */
-typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear; uint64_t cut_ms; } fev_t;
+static uint64_t g_cut_pause;        /* last FuelPulse change before the cut we record */
+typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear, had_cut; } fev_t;
 static fev_t g_fc, g_fs;            /* the cut and the stall (no fuel count while moving) being watched */
 static int g_tail_on;               /* a cut ended at CUT_MIN_RPM and the counter is still silent */
 static uint64_t g_tail_t0;
@@ -2135,7 +2137,7 @@ static void fuel_total_dbus(int raw)
 
 static void fev_start(fev_t *e, uint64_t t, uint64_t since, int has_rpm, double rpm, int has_v, double v, int has_thr, double thr, int gear)
 {
-    e->on = 1; e->t0 = t; e->since = since; e->cut_ms = 0;
+    e->on = 1; e->t0 = t; e->since = since; e->had_cut = 0;
     e->has_rpm = has_rpm; e->rpm = rpm; e->has_v = has_v; e->v = v; e->has_thr = has_thr; e->thr = thr; e->gear = gear;
 }
 
@@ -2176,16 +2178,14 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
     if (!counting) {   /* no cut without both counters */
         if (g_fc.on) { g_r_cut++; fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, "gap"); }
         g_fs.on = 0; g_tail_on = 0;
-        g_cut = 0;
+        g_cut = 0; g_cut_pause = 0;
         return;
     }
     stalled = t - g_cf.chg_t >= CUT_STALL_MS;
     moving = have_kmh && kmh >= 1.0 && t - g_co.chg_t <= ODO_ADVANCE_MS;
     cutc = stalled && moving && kmh > CUT_MIN_KMH && have_rpm && rpm > CUT_MIN_RPM;
     why = df ? "fuel" : !moving ? "stop" : (!have_rpm || rpm <= CUT_MIN_RPM) ? "rpm" : "speed";
-    if (g_cut && !cutc) {
-        g_cut = 0;
-        if (g_fs.on) g_fs.cut_ms += t - g_fc.t0;
+    if (g_fc.on && !cutc) {
         g_r_cut++;
         fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why);
         if (!strcmp(why, "rpm") && g_fs.on) { g_tail_on = 1; g_tail_t0 = t; }
@@ -2198,12 +2198,19 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
         else { g_r_lines++; logf_("fuel cut_tail ms=%llu rpm=%s end=%s", (unsigned long long)(t - g_tail_t0), r1, cutc ? "cut" : why); }
     }
     if (g_fs.on && !(stalled && moving)) {
-        if (g_fs.cut_ms == 0) { g_r_stall++; fev_end(&g_fs, "stall", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why); }
+        if (!g_fs.had_cut) { g_r_stall++; fev_end(&g_fs, "stall", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why); }
         g_fs.on = 0;
     }
     if (!g_fs.on && stalled && moving) fev_start(&g_fs, t, t - g_cf.chg_t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, gear);
-    if (!g_cut && cutc) { g_cut = 1; fev_start(&g_fc, t, t - g_cf.chg_t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, gear); }
-    if (g_cut) g_cut_odo += (uint64_t)dob;
+    if (cutc && g_cut_pause != g_cf.chg_t) {
+        g_cut_pause = g_cf.chg_t;
+        fev_start(&g_fc, t, t - g_cf.chg_t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, gear);
+    }
+    g_cut = cutc;
+    if (g_cut) {
+        g_fs.had_cut = 1;
+        g_cut_odo += (uint64_t)dob;
+    }
 }
 
 /* once a second: INSTANT and the TOTAL AVG from the SMDB copy */

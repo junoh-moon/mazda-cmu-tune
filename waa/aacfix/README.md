@@ -511,8 +511,9 @@ At the common exit of `InputReport::SerializeWithCachedSizes` the stock code
 calls the imported `std::string::data() const` with return address 0xc586c.
 `input_hook.c` forwards the original call and result and observes that one
 caller in the pinned service. It records the CMU monotonic time only. The hook
-reads no key, coordinates or string contents. The ARM gate checks the actual
-stock serializer's bytes and the resulting episode during complete video silence.
+reads no key, coordinates or string contents. The ARM gate verifies that both
+stock serializers preserve bytes and errno. In separate runs, Ack produces zero
+episodes and InputReport produces one during complete video silence.
 `std::string::data() const` remains interposed when the firmware pin fails,
 so the preload is safe only on the pinned build.
 

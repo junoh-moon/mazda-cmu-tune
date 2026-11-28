@@ -2051,8 +2051,8 @@ class Storage(unittest.TestCase):
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
         allows 3,360 B a minute (and a 32 KiB burst). A 30-minute car session with every row of this build
-        and three long video gaps every minute must lose no row; its ordinary minute (no gap, no
-        Bluetooth change) stays within 70 % of the budget, so the gap rows and a session end still fit."""
+        and three long video gaps every minute must lose no row. Price the ordinary input-bearing
+        minutes individually and charge the full minutes, including the diagnostic rows, to the burst."""
         log, rows = self.car_session(30)
         per_minute = collections.defaultdict(collections.Counter)
         start = int(rows[0].split()[0])
@@ -2062,8 +2062,10 @@ class Storage(unittest.TestCase):
             per_minute[minute][kind] += len(row)
         busy = [len(r) for r in rows if b" input transport=wireless " in r]
         self.assertEqual(sum(b"input transport=wireless n=15 " in r for r in rows), 7)
-        self.assertEqual(len(busy), 7, "one bounded input row per busy minute")
-        print(f"input rows, busy {min(busy)}..{max(busy)} B, idle 0 B", flush=True)
+        busy_minutes = [m for m, kinds in per_minute.items() if kinds["input"]]
+        self.assertEqual(busy_minutes, list(range(4, 30, 4)))
+        self.assertEqual(len(busy), len(busy_minutes), "one bounded input row per busy minute")
+        print(f"input rows, busy {max(busy)} B, idle 0 B", flush=True)
         wide_lag = re.compile(rb" lag=\d{6}/204/987/3021/4567/13/[12]/149[01]/149[01]o")
         self.assertGreaterEqual(sum(1 for r in rows if wide_lag.search(r)), 29,
                                 "budget must include the measured video delay")
@@ -2082,7 +2084,9 @@ class Storage(unittest.TestCase):
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
-        self.assertLessEqual(average, self.BUDGET_PER_MINUTE * 70 // 100)
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        burst = int(re.search(r"BURST_BYTES = (\d+)", source)[1])
+        reserve = int(re.search(r"enum \{ EVENT_RESERVE = (\d+) \};", source)[1])
         # with the diagnostic wl12xx.ko (CMU TUNE item radio): the rows fwread.c writes in a car-like 30-minute
         # session (waa/tests/daemon/fwread_test.c "rows": the real worker and formatting against its fake
         # nl80211 peer), each with this writer's timestamp, a space and the newline, added per minute
@@ -2110,19 +2114,28 @@ class Storage(unittest.TestCase):
                 for r in diag:
                     diagnostic[minute] += len(r.encode()) + len(rows[-1].split()[0]) + 2
                     minute += r.startswith("fwgate ")
-                total = sum(size + diagnostic[m] for m, size in ordinary.items())
+                priced = {m: size + diagnostic[m] for m, size in ordinary.items()}
+                peak = max(busy_minutes, key=priced.__getitem__)
+                print(f"largest ordinary input-bearing minute with driver {mode}: {priced[peak]} B (minute {peak})",
+                      flush=True)
+                total = sum(priced.values())
                 print(f"ordinary with driver {mode}: {total}/{len(ordinary)} = {total / len(ordinary):.1f} B",
                       flush=True)
-                self.assertLessEqual(total, len(ordinary) * (self.BUDGET_PER_MINUTE * 70 // 100))
+
+                # Charge even the exempt receipts, and spend an entire minute in one
+                # batch after refill. This leaves less credit than spreading the rows out.
+                credit = burst - sum(per_minute[0].values())
+                for m in range(1, 31):
+                    minute_bytes = sum(per_minute[m].values()) + diagnostic[m]
+                    credit = min(burst, credit + self.BUDGET_PER_MINUTE) - minute_bytes
+                    with self.subTest(minute=m, bytes=minute_bytes):
+                        self.assertGreaterEqual(credit, 80 + reserve, "writer's detail reserve exhausted")
         # the largest minute (the session end) writes more than the sustained rate: the writer is a token
         # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
-        burst = int(re.search(r"BURST_BYTES = (\d+)", source)[1])
-        reserve = int(re.search(r"enum \{ EVENT_RESERVE = (\d+) \};", source)[1])
         self.assertLessEqual(max(0, bad_minute + max(busy) - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):

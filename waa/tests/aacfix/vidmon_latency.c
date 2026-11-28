@@ -3,6 +3,7 @@
  * state-file destination are replaced here. No sleeps determine the expected lag. */
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -303,22 +304,45 @@ static int driver_episodes(void)
            lines == 4 ? "ok" : "FAIL", lines ? lines - 1 : 0);
     return ok && lines == 4;
 }
-/* Hold the video lock across a driver report. An error-checking mutex
- * turns a regression to blocking lock into a test failure without a timer. */
+struct input_contention {
+    sem_t locked, returned;
+    int timed_out;
+};
+
+/* A different thread holds the real mutex until the observer returns. */
+static void *hold_video_lock(void *arg)
+{
+    struct input_contention *test = arg;
+    struct timespec deadline;
+    if (pthread_mutex_lock(&v_mx) || clock_gettime(CLOCK_REALTIME, &deadline)) abort();
+    deadline.tv_sec += 2;
+    if (sem_post(&test->locked)) abort();
+    if (sem_timedwait(&test->returned, &deadline)) {
+        if (errno != ETIMEDOUT) abort();
+        test->timed_out = 1;
+    }
+    if (pthread_mutex_unlock(&v_mx)) abort();
+    return NULL;
+}
+
 static int contended_input(void)
 {
-    pthread_mutexattr_t attr;
-    if (pthread_mutexattr_init(&attr) ||
-        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) ||
-        pthread_mutex_destroy(&v_mx) || pthread_mutex_init(&v_mx, &attr) ||
-        pthread_mutexattr_destroy(&attr) || pthread_mutex_lock(&v_mx)) abort();
+    struct input_contention test = {0};
+    pthread_t holder;
+    if (sem_init(&test.locked, 0, 0) || sem_init(&test.returned, 0, 0) ||
+        pthread_create(&holder, NULL, hold_video_lock, &test) || sem_wait(&test.locked)) abort();
     press(500000);
-    int held = !pthread_mutex_unlock(&v_mx);
+    if (sem_post(&test.returned) || pthread_join(holder, NULL) ||
+        sem_destroy(&test.locked) || sem_destroy(&test.returned)) abort();
+    if (test.timed_out) {
+        puts("FAIL driver input did not return before video lock timeout");
+        return 0;
+    }
     stamp = 501000;
     publish_due();
     char want[64];
     snprintf(want, sizeof want, "input1 %d 1\n", (int)getpid());
-    int ok = held && !strcmp(episodes, want);
+    int ok = !strcmp(episodes, want);
     printf("%s contended input reported as missed only: %s", ok ? "ok" : "FAIL", episodes);
     return ok;
 }

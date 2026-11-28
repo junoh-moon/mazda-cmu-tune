@@ -140,15 +140,18 @@ static bool token_scenario(const std::string& s) {
 // in g3_send.
 static bool pre_session_scenario(const std::string& s) { return s=="g3_send_premove" || s=="g3_send_prestill"; }
 static const unsigned PRE_SESSION_MS=3000;
+static bool g3_nofix_scenario(const std::string& s) {
+    return s=="g3_send_nofix" || s=="g3_send_nofix_abort";
+}
 static bool g3_send_scenario(const std::string& s) {
     return s=="g3_send" || s=="g3_send_conflict" || s=="g3_send_off" || s=="g3_send_abort" ||
-           s=="g3_send_fence" || pre_session_scenario(s);
+           s=="g3_send_fence" || g3_nofix_scenario(s) || pre_session_scenario(s);
 }
 static bool replaced_overlay(const uint8_t* original);
 // One OEM position callback: POSITION enter, one LOCATION send, leave.
 // stored: the boot-time no-fix value (mode 1, utc 0, fixed coordinates,
 // 335 deg, 4 km/h, HDOP 4.4 -> accuracy 8.8 m), as observed on 2026-10-05.
-static bool oem_call(unsigned ms,int mode,bool stored=false) {
+static bool oem_call(unsigned ms,int mode,bool stored=false,bool mismatched_location=false) {
     uint8_t position[72];memset(position,0,sizeof position);
     const double lat=stored?35.0:latitude(ms);
     put32(position,uint32_t(mode));put64(position+8,stored?0:1700000000ULL+ms/1000);
@@ -161,6 +164,7 @@ static bool oem_call(unsigned ms,int mode,bool stored=false) {
     // The LOCATION carries this POSITION's coordinates (MakeLocation).
     put32(original+8,uint32_t(int32_t(lround(lat*1e7))));put32(original+12,1350000000u);
     if(stored) { original[16]=1;put32(original+20,8800);put32(original+36,1111);put32(original+44,335000000); }
+    if(mismatched_location)put32(original+8,get32(original+8)+5);
     memcpy(current_original,original,48);
     A::VehicleData data={1,original,48};
     A::position_enter(&manager,position);
@@ -176,17 +180,22 @@ static bool oem_call(unsigned ms,int mode,bool stored=false) {
     if(speed_only)assert(sent[32]==1);
     const bool loss_speed=speed_only && mode==0, stale_speed=speed_only && mode!=0;
     if(speed_only)replaced=false;
-    // G3 bearing overlay: a FIX send with only hasBearing (40) and bearing (44..47) changed.
+    // Bearing (40, 44..47); a stored LOCATION can also carry wheel speed.
+    const bool stored_bearing=overlay && (sent[40]!=original[40] || memcmp(sent+44,original+44,4)!=0);
     bool bearing=replaced && !stored && mode!=0;
     for(unsigned i=0;i<48 && bearing;++i)if(i!=40 && !(i>=44 && i<48) && sent[i]!=original[i])bearing=false;
     if(replaced && !stored && mode!=0)assert(bearing && sent[40]==1);
-    Call c={ms,mode,replaced && !overlay && !bearing,overlay,result,get32(sent+20),get32(sent+36),bearing,get32(sent+44),
+    Call c={ms,mode,replaced && !overlay && !bearing,overlay,result,get32(sent+20),get32(sent+36),bearing || stored_bearing,get32(sent+44),
             clock_ns(0),{0},loss_speed,stale_speed};
     memcpy(c.sent_bytes,sent,48);
     calls.push_back(c);
     if(speed_only)return false;   // not a DR replacement (counted through calls[].loss_speed)
     if(bearing)return true;
-    if(overlay)assert(replaced_overlay(original));
+    if(stored_bearing) {
+        assert(sent[32]==1 && sent[40]==1);
+        for(unsigned i=0;i<48;++i)
+            if(i!=32 && i!=40 && !(i>=36 && i<40) && !(i>=44 && i<48))assert(sent[i]==original[i]);
+    } else if(overlay)assert(replaced_overlay(original));
     else if(replaced) {
         // Never on a non-mode-0 call; copy-then-overwrite keeps 0..7, 24..31.
         assert(mode==0);
@@ -391,6 +400,8 @@ int main(int argc,char** argv) {
         }
     }
     const bool g3_send_case=g3_send_scenario(scenario);
+    const bool garage_nofix=g3_nofix_scenario(scenario);
+    const bool garage_abort=scenario=="g3_send_nofix_abort";
     if(g3_send_case) {
         // A parked record of an earlier boot at the start position: the
         // worker restores it CARRIED (chain none = none, wall-clock age 10 min).
@@ -400,6 +411,13 @@ int main(int argc,char** argv) {
         r.heading_cdeg=scenario=="g3_send_conflict"?9000:200;r.unc_cdeg=450;
         r.lat_e7=350000000;r.lon_e7=1350000000;r.pos_err_dm=50;
         r.rt_s=mx5::runtime::g3_realtime_s()-600;strcpy(r.chain,"none");
+        if(garage_nofix) {
+            r.flags|=mx5::runtime::G3_FLAG_DEPART;
+            r.unc_cdeg=5960;r.rt_s=0;
+            const std::string token=std::string("mx5g3start 1 ")+r.boot_id+"\n";
+            const int fd=open((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+            assert(fd>=0 && write(fd,token.data(),token.size())==ssize_t(token.size()));close(fd);
+        }
         char line[mx5::runtime::G3_RECORD_MAX];const size_t n=mx5::runtime::g3_encode(r,line,sizeof line);assert(n);
         const int fd=open((logs+"/"+mx5::runtime::G3_STORE_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
         assert(fd>=0 && write(fd,line,n)==ssize_t(n));close(fd);
@@ -650,7 +668,7 @@ int main(int argc,char** argv) {
             // g3_fault (rule F v5): no REVERSE message at all, so the BETA seed
             // and every G3 heading of this boot derive from the assumption.
             if(kind==N::REVERSE && (contradict ? ms!=8000+4400 :
-                                    (no_reverse || scenario=="g3_fault" || (ms!=pre_ms && ms!=pre_ms+100))))continue;
+                                    (no_reverse || scenario=="g3_fault" || (ms!=pre_ms && ms!=pre_ms+(garage_nofix?2000:100)))))continue;
             N::RawEvent r=N::RawEvent();r.kind=static_cast<N::SensorKind>(kind);
             r.epoch=1;r.receive_seq=++sequence;r.received_ns=now;r.count=1;r.reverse=contradict || ms==pre_ms?1:0;
             if(ms<pre_ms)r.source_mono_ms=1;   // before the session: excluded from the MODEL
@@ -676,7 +694,9 @@ int main(int argc,char** argv) {
             if(scenario=="g3_send_abort" && abort_ns && !abort_closed_ns && !A::bearing_overlay())abort_closed_ns=clock_ns(0);
             // g3_send_fence: no POSITION/SEND for 4 s (a dongle reconnect) at 2.5-6.5 s.
             if(scenario=="g3_send_fence" && t>=2500 && t<6500)continue;
-            if(ms>=pre_ms && t%500==0)oem_call(ms,1);
+            if(garage_abort && t==4000)audit_fault=1;
+            // An unmatched LOCATION in the open garage window keeps stock speed and bearing.
+            if(ms>=pre_ms && t%500==0)oem_call(ms,1,garage_nofix,garage_nofix && t==3000);
             continue;
         }
         if(scenario=="g3_cancel" || scenario=="g3_move" || scenario=="g3_stop" || scenario=="g3_fault") {
@@ -875,17 +895,20 @@ int main(int argc,char** argv) {
             std::ifstream f((logs+"/trace."+char('0'+k)+".jsonl").c_str());std::string l;
             while(std::getline(f,l))lines.push_back(l);
         }
-        unsigned bearing=0,first_ms=0,last_ms=0,choice6=0,starts=0,ends=0,conflicts=0;uint32_t e6=0;
+        unsigned bearing=0,first_ms=0,last_ms=0,choice6=0,starts=0,ends=0,conflicts=0;
+        unsigned garage_rows=0;uint32_t e6=0;
         std::string start_row,end_row,restore;
         for(size_t i=0;i<calls.size();++i)if(calls[i].bearing) {
             if(!bearing++)first_ms=calls[i].ms;
             last_ms=calls[i].ms;e6=calls[i].bearing_e6;
-            assert(calls[i].mode==1 && !calls[i].replaced && !calls[i].overlay);
+            assert(calls[i].mode==1 && !calls[i].replaced && calls[i].overlay==garage_nofix);
         }
         uint64_t end_ns=0;
         for(size_t i=0;i<lines.size();++i) {
             const std::string& l=lines[i];
             if(l.find("{\"kind\":\"send\"")==0 && l.find("\"choice\":6,")!=std::string::npos)++choice6;
+            if(l.find("{\"kind\":\"send\"")==0 && l.find("\"choice\":4,")!=std::string::npos &&
+               has_text(l,"\"g3_bearing\":true"))++garage_rows;
             if(l.find("{\"kind\":\"send\"")==0 && l.find("\"choice\":3,")!=std::string::npos)assert(0);
             if(l.find("{\"kind\":\"g3_send\"")==0 && l.find("\"event\":\"start\"")!=std::string::npos) { ++starts;start_row=l; }
             if(l.find("{\"kind\":\"g3_send\"")==0 && l.find("\"event\":\"end\"")!=std::string::npos) {
@@ -897,7 +920,26 @@ int main(int argc,char** argv) {
         printf("%s: calls=%zu bearing_overlays=%u (%u..%u ms, e6 %u) choice6_rows=%u starts=%u ends=%u conflicts=%u\n  %s\n  %s\n",
                scenario.c_str(),calls.size(),bearing,first_ms,last_ms,unsigned(e6),choice6,starts,ends,conflicts,
                start_row.c_str(),end_row.c_str());
-        if(scenario=="g3_send_off") {
+        if(garage_nofix) {
+            assert(has_text(restore,"\"reason\":\"chain_depart\""));
+            assert(starts==1 && ends==1 && !choice6);
+            assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":"\"why\":\"unc_grew\""));
+            assert(bearing>=2 && "NO_FIX speed sends must carry the restored G3 bearing");
+            assert(garage_rows==bearing);
+            assert(first_ms>2000 && last_ms<(garage_abort?4500u:10000u));
+            assert(e6==2000000);
+            printf("  combined NO_FIX journal rows=%u\n",garage_rows);
+            const size_t sent_at=end_row.find("\"sent\":");
+            assert(sent_at!=std::string::npos && strtoul(end_row.c_str()+sent_at+7,0,10)==bearing);
+            const size_t stock_at=end_row.find("\"stock\":");
+            assert(stock_at!=std::string::npos && strtoul(end_row.c_str()+stock_at+8,0,10)>=1);
+            for(const Call& c:calls) {
+                if(c.ms==3000)assert(!c.overlay && !c.bearing && c.speed_e3==1111);
+                if(c.bearing && c.ms<6000)assert(c.speed_e3==0);
+                if(c.bearing && c.ms>6500)assert(c.speed_e3==10000);
+                if(c.ms>=11000)assert(!c.bearing && c.bearing_e6==335000000);
+            }
+        } else if(scenario=="g3_send_off") {
             // Owner switch: no restore, no window, no overlaid send, no g3_send row.
             assert(!bearing && !choice6 && !starts && !ends && !conflicts);
             assert(restore.find("\"event\":\"off\",\"reason\":\"marker\"")!=std::string::npos);

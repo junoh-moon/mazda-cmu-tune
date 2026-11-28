@@ -113,6 +113,7 @@ static const double BETA_MAX_SPEED_MPS = 100.0;
 static const double BETA_MAX_ACCURACY_M = 40.0;
 static pthread_mutex_t snapshot_mutex = PTHREAD_MUTEX_INITIALIZER;
 static DrSnapshot candidate = DrSnapshot();
+static DrSnapshot nofix_bearing_candidate = DrSnapshot();
 // Diagnostic build (validation/TUNNEL_REPORT_CAP_2026-10-12.md). diag_on is
 // written by the worker before BETA is enabled.
 static std::atomic<unsigned> diag_on(0);
@@ -311,12 +312,20 @@ Reason choose_beta(Context& ctx, uint64_t time,
     *arm = s.diag_arm;
     return PASS;
 }
-// Mode::BETA, class NO_FIX_STALE (BETA_DECISIONS 2). The stored position and
-// bearing stay original; only the speed is overlaid, and only when this
-// LOCATION carries this POSITION's coordinates and there is speed to show.
+Reason check_bearing_snapshot(const DrSnapshot& s, const Context& ctx, uint32_t generation, uint64_t time) {
+    if (ctx.generation != generation || s.prediction_generation != generation ||
+        s.source_epoch != ctx.provenance.source_epoch ||
+        s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
+    if (!s.ready || !s.beta || !s.bearing_only || s.speed_only || s.speed_check) return NOT_READY;
+    if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
+        time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
+    return PASS;
+}
+// NO_FIX (BETA_DECISIONS 2): match this POSITION's coordinates and overlay
+// wheel speed. An eligible G3 garage bearing can accompany that speed.
 Reason choose_beta_speed(Context& ctx, uint64_t time,
                          const runtime::session_trace::Snapshot& session,
-                         const uint8_t original[48], uint8_t bytes[48]) {
+                         const uint8_t original[48], uint8_t bytes[48], bool* g3_bearing) {
     if (beta_hold.load(std::memory_order_acquire)) return HELD;
     if (!options.allow_beta || !options.clock ||
         ctx.provenance.domain != Provenance::Domain::BETA) return BAD_PROVENANCE;
@@ -331,6 +340,9 @@ Reason choose_beta_speed(Context& ctx, uint64_t time,
     if (dlat < -1 || dlat > 1 || dlon < -1 || dlon > 1) return OVERLAY_MISMATCH;
     if (pthread_mutex_trylock(&snapshot_mutex) != 0) return LOCK_BUSY;
     const DrSnapshot s = candidate;
+    const bool g3_open = bearing_on.load(std::memory_order_acquire) != 0;
+    DrSnapshot bearing;
+    if (g3_open) bearing = nofix_bearing_candidate;
     pthread_mutex_unlock(&snapshot_mutex);
     const uint32_t live_generation = prediction_generation.load(std::memory_order_acquire);
     if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
@@ -343,8 +355,11 @@ Reason choose_beta_speed(Context& ctx, uint64_t time,
     const bool original_speed = original[32] != 0 && int32_t(get32(original + 36)) > 0;
     if (!original_speed && (s.stopped || !(s.speed_mps > 0))) return OVERLAY_NOT_NEEDED;
     if (!encode_speed_overlay(s, original, bytes)) return BAD_ENCODING;
+    const bool combined = g3_open && check_bearing_snapshot(bearing, ctx, live_generation, time) == PASS &&
+                          encode_bearing_overlay(bearing, bytes, bytes);
     if (prediction_generation.load(std::memory_order_acquire) != live_generation)
         return EPOCH_MISMATCH;
+    *g3_bearing = combined;
     return PASS;
 }
 // Mode::BETA, class FIX, only while the worker armed the G3 bearing overlay
@@ -369,12 +384,8 @@ Reason choose_beta_bearing(Context& ctx, uint64_t time,
     const DrSnapshot s = candidate;
     pthread_mutex_unlock(&snapshot_mutex);
     const uint32_t live_generation = prediction_generation.load(std::memory_order_acquire);
-    if (ctx.generation != live_generation || s.prediction_generation != live_generation ||
-        s.source_epoch != ctx.provenance.source_epoch ||
-        s.session_epoch != ctx.provenance.session_epoch) return EPOCH_MISMATCH;
-    if (!s.ready || !s.beta || !s.bearing_only || s.speed_only || s.speed_check) return NOT_READY;
-    if (time < s.frontier_mono_ns || time > s.valid_until_mono_ns ||
-        time - s.frontier_mono_ns > options.max_snapshot_age_ns) return EXPIRED;
+    const Reason reason = check_bearing_snapshot(s, ctx, live_generation, time);
+    if (reason != PASS) return reason;
     if (!encode_bearing_overlay(s, original, bytes)) return BAD_ENCODING;
     if (prediction_generation.load(std::memory_order_acquire) != live_generation)
         return EPOCH_MISMATCH;
@@ -558,14 +569,20 @@ uint32_t invalidate_if_generation(uint32_t owned) {
 uint32_t generation() { return prediction_generation.load(std::memory_order_acquire); }
 bool faulted() { return fault.load(std::memory_order_acquire)!=0; }
 bool beta_held() { return beta_hold.load(std::memory_order_acquire)!=0; }
-bool publish_snapshot(const DrSnapshot& snapshot) {
+static bool publish_candidate(const DrSnapshot& snapshot, DrSnapshot& slot) {
     if (!configured || snapshot.prediction_generation != generation() ||
         fault.load(std::memory_order_acquire)) return false;
     pthread_mutex_lock(&snapshot_mutex); // Worker API, never used by the hook.
     const bool current = snapshot.prediction_generation == generation();
-    if (current) candidate = snapshot;
+    if (current) slot = snapshot;
     pthread_mutex_unlock(&snapshot_mutex);
     return current;
+}
+bool publish_snapshot(const DrSnapshot& snapshot) {
+    return publish_candidate(snapshot, candidate);
+}
+bool publish_nofix_bearing(const DrSnapshot& snapshot) {
+    return publish_candidate(snapshot, nofix_bearing_candidate);
 }
 bool decode_position(const void* raw, PositionInput* out) {
     if (!raw || !out) return false;
@@ -623,7 +640,7 @@ bool encode_bearing_overlay(const DrSnapshot& in, const uint8_t original[48], ui
     // that rounds to 360) is sent as 359.99.
     if (bearing_e6 <= BEARING_OVERLAY_MIN_E6 || bearing_e6 > BEARING_OVERLAY_MAX_E6)
         bearing_e6 = BEARING_OVERLAY_MAX_E6;
-    std::memcpy(out, original, 48);
+    if (out != original) std::memcpy(out, original, 48);
     out[40] = 1; put32(out + 44, uint32_t(bearing_e6));
     return true;
 }
@@ -845,7 +862,7 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                 else {
                     event.mono_ns = now();
                     event.reason = choose_beta_speed(*ctx, event.mono_ns, event.send_session,
-                                                     event.original, replacement);
+                                                     event.original, replacement, &event.g3_bearing);
                     if (event.reason == PASS) event.choice = BETA_SPEED_OVERLAY;
                 }
             }

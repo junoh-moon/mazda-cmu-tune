@@ -675,7 +675,7 @@ struct SendRecord {
     uint8_t original[48], outgoing[48];
     // Stale speed check of this send (adapter Observation).
     int32_t position_class, speed_check, band_lo_e3, band_hi_e3, wheel_e3;
-    bool loss_first;
+    bool loss_first, g3_bearing;
     // The pipeline's wheel speed at the send (speed_publication, mm/s, -1 none):
     // the reference of --speed-out, whatever the check decided.
     int32_t ref_e3;
@@ -728,6 +728,7 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
                 r.speed_check = pending[i].speed_check; r.band_lo_e3 = pending[i].band_lo_e3;
                 r.band_hi_e3 = pending[i].band_hi_e3; r.wheel_e3 = pending[i].wheel_e3;
                 r.loss_first = pending[i].loss_first;
+                r.g3_bearing = pending[i].g3_bearing;
             }
         sends.push_back(r);
         if (!opt.g3_send_out.empty()) g3_send_record(f, t, r);
@@ -770,13 +771,13 @@ void g3_send_record(const Fix& f, uint64_t t, const SendRecord& r) {
     snprintf(line, sizeof line,
         "{\"t_ns\":%llu,\"mode\":%d,\"utc\":%llu,\"kmh\":%.3f,\"course\":%.3f,\"choice\":%d,"
         "\"reason\":%d,\"result\":%d,\"orig\":[%d,%lld],\"sent\":[%d,%lld],\"wheel\":%.3f,"
-        "\"turn\":%.6f,\"breaks\":%u,\"g3\":\"%s\",\"phase\":\"%s\",\"h\":%.3f}",
+        "\"turn\":%.6f,\"breaks\":%u,\"g3\":\"%s\",\"phase\":\"%s\",\"h\":%.3f%s}",
         (unsigned long long)t, f.mode, (unsigned long long)f.utc, f.kmh, f.heading, r.choice,
         r.reason, r.result, int(r.original[40]), (long long)int32_t(get32(r.original + 44)),
         int(r.outgoing[40]), (long long)int32_t(get32(r.outgoing + 44)),
         std::isfinite(m.speed_mps) ? m.speed_mps : -1.0, std::isfinite(m.turn_rad) ? m.turn_rad : 0.0,
         m.breaks, R::g3_state_name(g3.state()), R::g3_send_phase_name(g3send.phase()),
-        g3send.heading());
+        g3send.heading(), r.g3_bearing ? ",\"g3_bearing\":true" : "");
     g3_send_lines.push_back(line);
 }
 // --record-out: the drive data rows in their own file (no gate: every row
@@ -1046,10 +1047,8 @@ bool start_product(uint64_t t) {
 //   NO_FIX mode 1/2 with utc_s 0 (no fix since boot: stored stale fix)
 //   FIX    mode 1/2 with utc_s > 0
 //   OTHER  mode 3, undecodable, anything else
-// What may change per class (the checker, independent of what the product
-// currently implements): LOST the BETA replacement fields; NO_FIX only the
-// speed (bytes 32..39, the planned speed overlay; position/accuracy/bearing
-// never); FIX and OTHER nothing.
+// The checker validates full LOST replacements and the field overlays
+// authorized for each position class.
 enum FixClass { CLASS_LOST = 0, CLASS_NO_FIX, CLASS_FIX, CLASS_OTHER, CLASS_COUNT };
 const char* class_name(int c) {
     static const char* const names[] = {"LOST", "NO_FIX", "FIX", "OTHER"};
@@ -1060,9 +1059,9 @@ int classify(int32_t mode, uint64_t utc) {
     if (mode == 1 || mode == 2) return utc ? CLASS_FIX : CLASS_NO_FIX;
     return CLASS_OTHER;
 }
-// change: 0 unchanged, 1 speed only (bytes 32..39), 2 replacement.
-// 3: bearing only (bytes 40, 44..47; the G3 bearing overlay, FIX class).
-enum Change { CHANGE_NONE = 0, CHANGE_SPEED = 1, CHANGE_REPLACED = 2, CHANGE_BEARING = 3 };
+enum Change { CHANGE_NONE = 0, CHANGE_SPEED = 1, CHANGE_REPLACED = 2,
+              CHANGE_BEARING = 3, CHANGE_SPEED_BEARING = 4 };
+bool changes_speed(int change) { return change == CHANGE_SPEED || change == CHANGE_SPEED_BEARING; }
 struct SendEval {
     int32_t window;
     double t_s, elapsed_s;
@@ -1143,8 +1142,9 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     bool bearing_only = s.replaced;
     for (unsigned i = 0; i < 48; ++i)
         if (out[i] != r.original[i] && i != 40 && (i < 44 || i > 47)) bearing_only = false;
-    s.change = !s.replaced ? CHANGE_NONE : speed_only ? CHANGE_SPEED : bearing_only ? CHANGE_BEARING :
-               CHANGE_REPLACED;
+    const bool combined = r.g3_bearing && s.cls == CLASS_NO_FIX && r.choice == A::BETA_SPEED_OVERLAY;
+    s.change = combined ? CHANGE_SPEED_BEARING : !s.replaced ? CHANGE_NONE :
+               speed_only ? CHANGE_SPEED : bearing_only ? CHANGE_BEARING : CHANGE_REPLACED;
     // Each change must report its own choice (BETA replacement / overlay).
     // A speed-only change is the overlay of its class: NO_FIX choice 4, FIX
     // choice 7 (stale stock speed), LOST choice 8 (the first mode-0 send of a
@@ -1152,7 +1152,8 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     const int32_t speed_choice = s.cls == CLASS_NO_FIX ? int32_t(A::BETA_SPEED_OVERLAY) :
                                  s.cls == CLASS_FIX ? int32_t(A::BETA_STALE_SPEED) :
                                  s.cls == CLASS_LOST ? int32_t(A::BETA_LOSS_SPEED) : -1;
-    s.contract_ok = r.one_call && (s.change != CHANGE_REPLACED || r.choice == int32_t(A::BETA_REPLACEMENT)) &&
+    s.contract_ok = r.one_call && (!r.g3_bearing || combined) &&
+                    (s.change != CHANGE_REPLACED || r.choice == int32_t(A::BETA_REPLACEMENT)) &&
                     (s.change != CHANGE_SPEED || r.choice == speed_choice) &&
                     (s.change != CHANGE_BEARING || r.choice == int32_t(A::BETA_BEARING_OVERLAY)) &&
                     // A bearing overlay may equal the stock bearing byte for byte,
@@ -1161,23 +1162,22 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
                     (s.change != CHANGE_NONE || r.choice == int32_t(A::ORIGINAL) ||
                      r.choice == int32_t(A::BETA_BEARING_OVERLAY) ||
                      (r.choice == int32_t(A::BETA_LOSS_SPEED) && s.cls == CLASS_LOST));
-    s.payload_ok = 1;
+    s.payload_ok = !combined || out[40] == 1;
     for (unsigned i = 0; i < 48; ++i) {
         if (out[i] == r.original[i]) continue;
-        // FIX: only the G3 bearing overlay may change hasBearing/bearing and
-        // only the stale speed overlay hasSpeed/speed.
+        const bool speed = i == 32 || (i >= 36 && i <= 39);
+        const bool bearing = i == 40 || (i >= 44 && i <= 47);
         const bool allowed = s.cls == CLASS_LOST ? allowed_byte(i) :
-                             s.cls == CLASS_NO_FIX ? (i >= 32 && i <= 39) :
-                             s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_BEARING_OVERLAY) ?
-                                 (i == 40 || (i >= 44 && i <= 47)) :
-                             s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_STALE_SPEED) ?
-                                 (i == 32 || (i >= 36 && i <= 39)) : false;
+                             s.cls == CLASS_NO_FIX ? (speed || (combined && bearing)) :
+                             s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_BEARING_OVERLAY) ? bearing :
+                             s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_STALE_SPEED) ? speed : false;
         if (!allowed) s.payload_ok = 0;
     }
     s.speed_ok = 1;
-    if (s.change == CHANGE_SPEED) {
+    if (changes_speed(s.change)) {
         s.accuracy_ok = 1;
-        s.accuracy_m = s.error_m = s.bearing_deg = NAN;
+        s.accuracy_m = s.error_m = NAN;
+        s.bearing_deg = combined ? int32_t(get32(out + 44)) / 1e6 : NAN;
         s.speed_mps = int32_t(get32(out + 36)) / 1000.0;
     } else if (!s.replaced || s.change == CHANGE_BEARING) {
         s.accuracy_ok = 1;
@@ -1212,7 +1212,7 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     }
     double w;
     if (wheel_at(r.t, &w)) { s.has_wheel = 1; s.wheel_mps = w; }
-    if (s.change == CHANGE_SPEED)
+    if (changes_speed(s.change))
         s.speed_ok = out[32] == 1 && s.has_wheel &&
                      std::fabs(s.speed_mps - s.wheel_mps) <= std::max(0.5, 0.05 * s.wheel_mps);
     return s;
@@ -1747,7 +1747,7 @@ int main(int argc, char** argv) {
             ++c.sends;
             if (s.change == CHANGE_SPEED) ++c.speed_only;
             else if (s.change == CHANGE_REPLACED) ++c.replaced;
-            if (s.cls == CLASS_NO_FIX && s.change == CHANGE_SPEED && s.has_wheel)
+            if (s.cls == CLASS_NO_FIX && changes_speed(s.change) && s.has_wheel)
                 no_fix_speed_err.push_back(std::fabs(s.speed_mps - s.wheel_mps));
         }
         if (s.change == CHANGE_REPLACED && s.cls != CLASS_LOST)

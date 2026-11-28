@@ -10,7 +10,7 @@ build/replay_beta runs the real Pipeline, BetaController, G3 tracker, G3 send
 window and adapter, with one store directory across both boots.
   --g3-garage on : boot A stores its final garage park (BETA replacing, no
                    fsync), boot B restores it as CARRIED/chain_depart and the
-                   first FIX LOCATIONs at the exit carry the integrated heading.
+                   NO_FIX speed overlays and first eligible exit FIXes carry the integrated heading.
   --g3-garage off: beta.16 rules (no store while BETA replaces; nothing carried,
                    no overlay). The --g3-send-out record holds only the send's
                    bytes 40 and 44..47 (stock and sent) and the decoded fields,
@@ -27,6 +27,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 import test_replay_beta as base
 
@@ -172,10 +173,11 @@ class G3GarageChainReplay(unittest.TestCase):
         cls.runs = {}
         # gap: garage on, but another product boot (BOOT_X) started between A
         # and B and wrote no record (review P1: its token replaces A's).
+        # broken: garage on, with a valid previous boot and a mismatched stored chain.
         # lag: garage on with a journal writer lag of 150 ms at every turn
         # (--writer-lag-ms; third review C3): the departure mark while BETA
         # replaces waits (> 100 ms), the parked S is not held (idle rule 300 ms).
-        for mode in ("on", "off", "gap", "lag"):
+        for mode in ("on", "off", "gap", "broken", "lag"):
             store = os.path.join(root, "store-" + mode)
             os.mkdir(store)
             out = {}
@@ -183,12 +185,21 @@ class G3GarageChainReplay(unittest.TestCase):
                 if mode == "gap" and name == "b":
                     with open(os.path.join(store, "g3-last-start"), "w") as f:
                         f.write("mx5g3start 1 %s\n" % BOOT_X)
+                if mode == "broken" and name == "b":
+                    # The replay passes "none" as the current chain. Change
+                    # only the stored chain and recompute the record's CRC.
+                    prefix, chain, _ = out["a"]["store"].rsplit(" ", 2)
+                    assert chain == "none", chain
+                    record = prefix + " 12345678"
+                    with open(os.path.join(store, "g3-heading.v1"), "w") as f:
+                        f.write(f"{record} {zlib.crc32(record.encode('ascii')):08x}\n")
                 prefix = os.path.join(root, mode + "-" + name)
                 p = subprocess.run(
                     [base.TOOL, "--trip", trip, "--real-only", "--report", prefix + ".json", "--csv", prefix + ".csv",
                      "--journal", prefix + ".jsonl", "--g3", "on", "--g3-store", store,
                      "--g3-garage", "off" if mode == "off" else "on",
                      "--g3-send", "on", "--g3-out", prefix + ".g3.jsonl", "--g3-send-out", prefix + ".sends.jsonl"] +
+                    (["--check"] if mode == "on" and name == "b" else []) +
                     (["--writer-lag-ms", "150"] if mode == "lag" else []),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
                 assert p.returncode == 0, p.stderr
@@ -250,6 +261,13 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertEqual((s["mode"], s["sent"][0]), (1, 1))
             err = wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))
             self.assertLess(abs(err), 5.0, (s, self.truth_b(s["t_ns"])))
+        nofix = [s for s in b["sends"] if s["choice"] == 4 and s["sent"] != s["orig"]]
+        self.assertGreater(len(nofix), 20, "NO_FIX speed sends must carry the propagated G3 bearing")
+        for s in nofix:
+            self.assertTrue(s["g3_bearing"])
+            self.assertLess(s["t_ns"], int(B_EXIT * 1e9))
+            self.assertEqual((s["utc"], s["sent"][0]), (0, 1))
+            self.assertLess(abs(wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))), 5.0, s)
         # The first two FIX sends after the exit pass the original (BETA leaves
         # SPEED_ENGAGED at the first FIX and the window needs a FIX POSITION of
         # the current generation, as in beta.15); the third is overlaid.
@@ -258,6 +276,11 @@ class G3GarageChainReplay(unittest.TestCase):
         end = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
         self.assertEqual(len(end), 1)
         self.assertIn(end[0]["reason"], ("trusted",))
+        # The FIX that closes the window can already have been sent when the
+        # worker handles its POSITION. Its SEND follows the end observation.
+        self.assertEqual(end[0]["by"], "fix")
+        self.assertEqual(end[0]["sent"], len(nofix) + len(overlaid) - 1)
+        self.assertGreater(end[0]["stock"], 0)
         # Departure mark: the restored S record was replaced by M when boot B left.
         marks = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "written" and r["st"] == "M"]
         self.assertEqual(len(marks), 1)
@@ -273,7 +296,7 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertFalse([r for r in a["g3"] if r["kind"] == "g3_store" and r["event"] == "written"])
         self.assertEqual([(r["event"], r["reason"]) for r in b["g3"] if r["kind"] == "g3_store"][:1],
                          [("missing", "missing")])
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["sent"] != s["orig"]])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
 
     def test_gap_boot_refuses_the_carry(self):
@@ -283,9 +306,20 @@ class G3GarageChainReplay(unittest.TestCase):
         loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
         self.assertEqual([(r["g3"], r["reason"], r["prev"]) for r in loaded],
                          [("CARRIED_UNVERIFIED", "not_prev_boot", BOOT_X[:8])])
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["sent"] != s["orig"]])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
         self.assertEqual(self.runs["gap"]["a"]["store"], self.runs["on"]["a"]["store"])
+
+    def test_mismatched_stored_chain_keeps_stock_nofix_bearing(self):
+        b = self.runs["broken"]["b"]
+        restore = next(r for r in b["g3"] if r["kind"] == "g3_store")
+        with self.subTest(check="restore"):
+            self.assertEqual((restore["event"], restore["reason"], restore["prev"]),
+                             ("rejected", "chain_broken", BOOT_A[:8]))
+        eligible = [s for s in b["sends"] if s["choice"] == 4]
+        self.assertTrue(eligible, "expected eligible choice-4 sends")
+        changed = sum(s["sent"] != s["orig"] for s in eligible)
+        self.assertEqual(changed, 0, f"{len(eligible)} eligible choice-4 sends")
 
     def test_writer_lag_holds_the_mark_while_replacing(self):
         # --writer-lag-ms 150: boot A still stores its final garage park (the
@@ -302,7 +336,7 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertEqual(lag["b"]["store"].split()[4], "M")
         self.assertEqual(lag["b"]["sends"], on["b"]["sends"])
 
-    def test_sends_differ_only_in_the_bearing_of_overlaid_fixes(self):
+    def test_sends_differ_only_in_the_bearing_of_overlaid_locations(self):
         # Bytes 40 and 44..47 only (the record holds no other payload byte).
         for name in ("a", "b"):
             on, off = self.runs["on"][name], self.runs["off"][name]
@@ -310,7 +344,7 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertEqual(len(on["sends"]), len(off["sends"]))
             for x, y in zip(on["sends"], off["sends"]):
                 self.assertEqual(x["orig"], y["orig"])
-                if x["choice"] == 6:
+                if x["choice"] == 6 or (x["choice"] == 4 and x["sent"] != x["orig"]):
                     self.assertEqual(y["sent"], y["orig"])
                 else:
                     self.assertEqual(x["sent"], y["sent"])

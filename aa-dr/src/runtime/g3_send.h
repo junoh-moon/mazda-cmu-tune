@@ -23,11 +23,12 @@
 //    forward, or on any fault (journal failure, writer lag, BETA not live,
 //    adapter fault or hold, clock regression, a stale wheel stream, a yaw
 //    chain break while moving, a failed overlaid send, MODEL tick abort).
-//  * The worker publishes a bearing_only candidate only while BETA is ARMED
-//    (no BETA candidate in the slot), the newest POSITION is class FIX and
-//    its generation is still current; adapter::set_bearing_overlay() is the
-//    OEM-side gate. A send that read the gate open just before it closed may
-//    still be overlaid once (the call in progress). Rows: g3_send (start,
+//  * On FIX the worker publishes a bearing_only candidate while BETA is
+//    ARMED and the newest POSITION is still of the current generation.
+//    In a garage window a current NO_FIX POSITION gets a bearing candidate
+//    alongside the wheel speed. The adapter's bearing gate covers both.
+//    One send that read the gate just before it closed may still be overlaid.
+//    Rows: g3_send (start,
 //    none, count, end with the deciding call) and g3_send_conflict;
 //    diagnostic class, never j.fail().
 //  * Garage carry (G3_GARAGE_*, validation/G3_GARAGE_EXIT_FIX_2026-10-17.md,
@@ -177,10 +178,11 @@ public:
     // send ends it (the adapter also sets its hold).
     template<class J> void send(J& j,const adapter::Observation& o,uint64_t now) {
         if(!active() || o.kind!=adapter::Observation::SEND || o.type!=1 || !o.has_payload)return;
-        if(o.choice==adapter::BETA_BEARING_OVERLAY) {
+        if(o.choice==adapter::BETA_BEARING_OVERLAY || o.g3_bearing) {
             ++sent_;
             if(o.result)end(j,now,"fault","send_result",false,NAN,NAN,NAN);
-        } else if(o.position_class==adapter::POSITION_FIX)++stock_;
+        } else if(o.position_class==adapter::POSITION_FIX ||
+                  (garage_ && o.position_class==adapter::POSITION_NO_FIX_STALE))++stock_;
     }
     // MODEL tick, after G3Tracker::tick (the propagated heading is current).
     template<class J> void tick(J& j,const G3Tracker& g3,const G3Sample& s,const G3SendView& v) {
@@ -369,9 +371,10 @@ private:
         adapter::publish_snapshot(empty);
     }
     void publish(const G3SendView& v) {
-        if(!v.beta_armed || !have_position_ || last_class_!=adapter::POSITION_FIX)return;
+        const bool nofix=garage_ && last_class_==adapter::POSITION_NO_FIX_STALE;
+        if(!have_position_ || (!nofix && (!v.beta_armed || last_class_!=adapter::POSITION_FIX)))return;
         const uint32_t generation=adapter::generation();
-        // The worker must have seen a FIX POSITION of this very generation.
+        // The worker must have seen a POSITION of this very generation.
         if(last_generation_!=generation || v.session_epoch!=session_epoch_ || v.source_epoch!=source_epoch_)return;
         adapter::DrSnapshot c=adapter::DrSnapshot();
         c.prediction_generation=generation;c.source_epoch=source_epoch_;c.session_epoch=session_epoch_;
@@ -379,7 +382,8 @@ private:
         c.travel_bearing_deg=g3_wrap360(travel_);
         // No position, speed or accuracy claim; qualified flags stay false.
         c.ready=true;c.beta=true;c.bearing_only=true;
-        if(adapter::publish_snapshot(c))published_=true;
+        if(nofix)adapter::publish_nofix_bearing(c);
+        else if(adapter::publish_snapshot(c))published_=true;
     }
     template<class J> void row(J& j,const char* fmt,const char* kind,...) __attribute__((format(printf,3,5)));
 };

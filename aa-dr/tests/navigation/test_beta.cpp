@@ -3101,7 +3101,8 @@ static void wheel_contradicted_navigation() {
     BetaAnchorRecord r; CHECK(last_entry(entry,&r));
 
     // A slow, valid course can seed BETA. Only the first wheel-confirmed
-    // course at or above 10 km/h can grade the carried garage heading.
+    // course at or above 10 km/h that BETA uses can grade the garage heading.
+    // The first 10 km/h fix points east although wheels and yaw track north.
     Pipeline grade; tunnel(grade);
     Plan normal; normal.boot_reverse(); normal.end_ms=12300;
     normal.wheel=[](unsigned ms){return ms<8000?8.0:10.0;};
@@ -3109,7 +3110,7 @@ static void wheel_contradicted_navigation() {
     for(unsigned ms=3410;ms<=11410;ms+=1000) {
         const double kmh=normal.wheel(ms);
         north+=kmh/3.6;
-        normal.fixes.push_back(fix_at(ms,35+north/111320,kmh));
+        normal.fixes.push_back(fix_at(ms,35+north/111320,kmh,ms==8410?90:0));
     }
     run(grade,normal);
     uint64_t seen=0; runtime::G3Course course={};
@@ -3120,7 +3121,9 @@ static void wheel_contradicted_navigation() {
     CHECK(!exit.beta_seeded() && !parked.heading_valid);
     CHECK(exit.wheel_eps().blocks()==0);
     CHECK(std::fabs(r.entry_age_s-5.21)<0.01);
-    CHECK(course.kmh==10 && course.mono_ns==T(8410));
+    std::printf("garage grade: %.0f deg at %.2f s, %.0f km/h, source %u\n",
+                course.course_deg,course.mono_ns/1e9,course.kmh,course.source);
+    CHECK(course.kmh==10 && course.course_deg==0 && course.mono_ns>T(8410));
 }
 int main() {
     unusable_return_preserves_outage_limits(false);

@@ -1866,10 +1866,11 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     }
     else beta_gate_=BETA_GATE_CORE;
     beta_record(o,beta_gate_,ratio,weight,check.reversing?"reverse":!have_heading?"seed":check.resync?"resync":weight>0?"blend":"yaw");
-    if (beta_gate_==BETA_GATE_ACCEPTED&&speed_check==adapter::SPEED_CHECK_IN_BAND&&
-        !check.reversing&&o.position.velocity_kmh>=WheelEps::min_kmh()&&
-        finite(o.position.heading_deg)&&o.position.heading_deg>=0&&o.position.heading_deg<360)
-        beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY].measured_course_deg=o.position.heading_deg;
+    BetaAnchorRecord& record=beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY];
+    // A position refresh that only carries yaw gives the receiver course zero weight.
+    if (record.course_weight>0&&speed_check==adapter::SPEED_CHECK_IN_BAND&&
+        o.position.velocity_kmh>=WheelEps::min_kmh())
+        record.measured_course_deg=o.position.heading_deg;
 }
 PipelineResult Pipeline::drain(uint64_t watermark) {
     if (!configured_) return PIPELINE_BAD_INPUT;

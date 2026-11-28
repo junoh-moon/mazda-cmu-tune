@@ -34,6 +34,16 @@ int __wrap_fwr_firmware_claim(void) { return g_claim; }
 int __wrap_fwr_firmware_unverified(void);
 int __wrap_fwr_firmware_unverified(void) { return g_readback_pending; }
 
+/* The simulated controller trips exercise known-clear inputs. The call test
+ * drives the real proc reader on the same simulated clock. */
+static int g_real_hfp;
+int __real_hfp_window(long long from, long long to);
+int __wrap_hfp_window(long long from, long long to);
+int __wrap_hfp_window(long long from, long long to)
+{
+    return g_real_hfp ? __real_hfp_window(from, to) : 0;
+}
+
 /* power cuts: the n-th rename (1-based) of the controller's files is the cut; before: it does not land; after:
  * it lands. From the cut on nothing more of that boot lands (dead). */
 static int model_fast;
@@ -123,6 +133,7 @@ static unsigned old_fr = 24, challenger_fr = 6;
 
 static void wipe(void)
 {
+    g_real_hfp = 0;
     old_fr = 24;
     challenger_fr = 6;
     unlink("radio-arm");
@@ -3055,6 +3066,83 @@ static void stop_score(int challenger)
     puts("ok post-stop 1400 ms gap and 3000 ms stall omitted; pre-stop 600 ms of play and 700 ms stall retained");
 }
 
+static const char sco_pcm[] = "asound/card1/pcm0c/sub0/hw_params";
+
+static void call_source(void)
+{
+    mkdir("asound", 0700);
+    mkdir("asound/card1", 0700);
+    mkdir("asound/card1/pcm0c", 0700);
+    mkdir("asound/card1/pcm0c/sub0", 0700);
+    setenv("WAA_PROC", ".", 1);
+    g_real_hfp = 1;
+}
+
+static void call_ticks(long long to)
+{
+    (void)hfp_window(g_clock - 1000, g_clock);
+    while (g_clock < to) {
+        g_clock += 1000;
+        (void)hfp_window(g_clock - 1000, g_clock);
+    }
+}
+
+static void unknown_call_score(void)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    call_source();
+    unlink(sco_pcm);
+    long long start = g_clock;
+    struct arm_trial after;
+    /* An entirely post-stop record can be clipped to an empty interval. */
+    arm_gaps_at(61, 1, start, start, 0, 0, 0);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &after) && !after.hfp_missing && after.gr == 1,
+          "an empty clipped record marked the leg's SCO coverage unknown");
+    arm_link_at(start - 60000, 60000, 77);
+    arm_gap_preview_at(61, 1, start - 60000, 4, 2);
+    arm_gaps_at(61, 2, start - 60000, start, 60000, 7, 3);
+    arm_stall_at(start - 11000, 3000);
+    arm_stall_at(start - 6000, 6000);
+    arm_exit(1);
+
+    CHECK(!arm_parse(slurp("radio-arm"), &after), "invalid unknown-call checkpoint");
+    const struct arm_stat *chal = &after.totals.s[SIDE_CHAL];
+    const struct arm_link *link = &after.totals.link[SIDE_CHAL];
+    printf("unknown SCO retired=%d link=%u/%u gaps=%lld/%lld peak=%lld\n",
+           dropped(winner_name), link->minutes, link->fr, chal->g200, chal->g1000, chal->smax);
+    CHECK(!dropped(winner_name) && !link->minutes && !link->fr && !chal->g200 && !chal->g1000 && !chal->smax,
+          "unknown SCO evidence entered the score or stall guard");
+    CHECK(strstr(slurp("radio-arm"), " result=inconclusive ") && strstr(slurp("radio-arm"), " why=hfp "),
+          "unmeasurable challenger leg lacks why=hfp");
+    g_real_hfp = 0;
+    puts("ok absent SCO coverage excludes link, gaps and stalls; challenger remains incomplete");
+}
+
+static void lost_call_source(void)
+{
+    call_source();
+    put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+    g_clock += 2000;
+    long long open = g_clock;
+    CHECK(hfp_window(open - 1000, open) == 1, "readable SCO opening not observed");
+    unlink(sco_pcm);
+    g_clock += 2000;
+    CHECK(hfp_window(open, g_clock) == 1, "lost source immediately forgot the SCO opening");
+    g_clock = open + 126000;
+    CHECK(hfp_window(g_clock - 5000, g_clock) == -1, "lost SCO source looks open after its expiry");
+    put(sco_pcm, "closed\n");
+    g_clock += 1000;
+    long long closed = g_clock;
+    call_ticks(closed + 2000);
+    CHECK(hfp_window(closed - 1000, g_clock) == -1, "current idle reading hid an earlier hole in coverage");
+    CHECK(hfp_window(closed, g_clock) == 0, "fresh closed coverage did not recover");
+    g_real_hfp = 0;
+    puts("ok lost SCO source expires; closed coverage restarts at the readable sample");
+}
+
 static void call_score(void)
 {
     wipe();
@@ -3064,14 +3152,12 @@ static void call_score(void)
     CHECK(!arm_parse(slurp("radio-arm"), &before) && before.side == SIDE_CHAL,
           "call fixture did not reach the challenger");
     /* Stock asound.conf.LHD binds bluetoothSco capture to hw:1,0.
-     * Boot 81's AAL_OpenAudioByName opened that dedicated capture stream. */
-    const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
-    mkdir("asound", 0700);
-    mkdir("asound/card1", 0700);
-    mkdir("asound/card1/pcm0c", 0700);
-    mkdir("asound/card1/pcm0c/sub0", 0700);
-    setenv("WAA_PROC", ".", 1);
-    put(pcm, "closed\n");
+     * The capture open is recorded by AAL_OpenAudioByName in the stock log. */
+    call_source();
+    put(sco_pcm, "closed\n");
+    g_clock += 3000;
+    long long clear_from = g_clock;
+    call_ticks(clear_from + 60000);
     long long start = g_clock;
     char path[640], text[512];
     snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
@@ -3082,7 +3168,7 @@ static void call_score(void)
     put(path, text);
     stream_gap_rows();
     g_clock = start + 1000;
-    put(pcm, "access: MMAP_INTERLEAVED\n");
+    put(sco_pcm, "access: MMAP_INTERLEAVED\n");
     arm_link_at(g_clock - 60000, 60000, 99);
     g_clock = start + 60000;
     arm_stall_at(start + 4000, 6000);
@@ -3091,10 +3177,10 @@ static void call_score(void)
              "1 %lld %lld 2000 2 2 1 200 0 1 0 -\n", start, (long long)g_clock);
     put(path, text);
     stream_gap_rows();
-    put(pcm, "closed\n");
+    put(sco_pcm, "closed\n");
     g_clock = start + 61000;
     arm_link_at(g_clock - 60000, 60000, 99); /* boundary minute still overlaps SCO */
-    g_clock = start + 122000;
+    call_ticks(start + 122000);
     arm_link_at(start + 62000, 60000, 20);
     arm_exit(1);
     CHECK(!arm_parse(slurp("radio-arm"), &after), "invalid post-call checkpoint");
@@ -3125,7 +3211,12 @@ int main(int argc, char **argv)
         if (argc == 2) return !!fails;
     }
     if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
-    if (argc == 2 && !strcmp(argv[1], "--call-score")) { call_score(); return !!fails; }
+    if (argc == 2 && !strcmp(argv[1], "--call-score")) {
+        unknown_call_score();
+        lost_call_source();
+        call_score();
+        return !!fails;
+    }
     if (argc == 2 && !strcmp(argv[1], "--migration")) { migration(); return !!fails; }
     if (argc > 1 && !strcmp(argv[1], "--model")) {
         unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 256;

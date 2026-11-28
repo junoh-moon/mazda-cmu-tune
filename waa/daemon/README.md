@@ -667,8 +667,8 @@ The audio producer reports the pre-stop share of the closing minute, including o
 If that share is unavailable, the daemon keeps the preceding evidence and treats the leg as cut. Gap, link and
 stall diagnostics continue through the channel probe.
 
-The `link` row's `hfp=1` means SCO capture overlapped the measured interval. `hfp=0` means there was no
-observed overlap and the source was readable. `hfp=-` marks an unreadable source with no known overlap.
+The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
+samples and `hfp=-` for incomplete coverage without a witnessed overlap.
 Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
 installs the `wl1285q-bt` PCM on the second sound card. The first line of
 `/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.
@@ -678,10 +678,12 @@ The observation is the stock audio path opening, with second-scale resolution. T
 that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
 (`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
 
-Known SCO overlap excludes the link interval, the audio record and any overlapping stall from the comparison
-and stall guard. The first and last intervals can both overlap. The controller removes any preview counts for
-an excluded audio record. It keeps the diagnostic rows. An unreadable PCM sample keeps the last known opening
-until it sees a close. With no known opening, an unreadable source leaves scoring as before.
+Only intervals fully covered by idle samples can score link minutes, audio records and stalls or trigger
+the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
+opening expires 120 seconds after the last open sample if the source disappears. The controller removes
+preview counts for excluded audio records and keeps the diagnostic rows. `why=hfp` marks a comparison that
+still lacks enough scored play or link minutes on a side with unknown intervals. The checkpoint's optional
+`hfp=` mask stores those sides (bit 0 OLD, bit 1 challenger).
 
 A cut leg reserves 65,000 ms of unreported playing time on the normal minute cadence. The producer publishes the counts of measured 200 ms and 1 s gaps in its unfinished minute on its existing one-second tick. During an open comparison the daemon reads both unfinished counts and completed records on the one-second wireless link tick. Its checkpoint includes the producer cursor and both counts. When the complete record arrives, it adds only the remaining gaps and credits the whole playing duration. A complete link sample, a new relevant TCP peak of at least 2,000 ms or a downgrade to claim identity also requests a worker. A refutation rolls back the ignition. A worker already writing its snapshot can finish first. One subsequent worker then writes all intervening evidence.
 

@@ -133,12 +133,12 @@ test: test-vwin
 # cuts at every write (--wrap=rename) and an hour between boots (--wrap=wpp_now_ms)
 $(BUILD)/arm_fixture: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-radio-arm
 # The study fixture also exercises the two psi challengers.
 $(BUILD)/arm_fixture_psi: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
 test-radio-arm: $(BUILD)/arm_fixture $(BUILD)/arm_fixture_psi
 	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture
 	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture_psi

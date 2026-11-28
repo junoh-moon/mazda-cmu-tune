@@ -16,7 +16,7 @@ FIRST, SECOND = ("n1", "n2") if PSI else ("n3", "n4")
 STAT = r"\d+/\d+/\d+/\d+/\d+"
 ROWS = {
     "radio_verdict": re.compile(rf"radio_verdict arm=n[1-4] result=(pass|loss|inconclusive) next=(n[1-4]|old|-) "
-                                 rf"old={STAT} chal={STAT} ident=(chip|claim|ap) claim={STAT},{STAT}( why=(minutes|tail|identity))? legs=[oOcCxX-]{{1,8}} final=[01]$"),
+                                 rf"old={STAT} chal={STAT} ident=(chip|claim|ap) claim={STAT},{STAT}( why=(minutes|tail|identity|hfp))? legs=[oOcCxX-]{{1,8}} final=[01]$"),
     "radio_arm": re.compile(r"radio_arm arm=(old|n[1-4]|none) pos=[0-4] side=(old|chal|none) "
                             r"reason=(trial|decided|old-for-good|no-record) fw=(stock|psi|tim|unknown) ch=(1|6) "
                             r"want=(stock|psi|tim|n/a) ident=(claim|chip|pending|refuted)( decided=n[1-4] score=closed)?$"),

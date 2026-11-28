@@ -73,19 +73,33 @@ static FILE *proc_file(const char *name)
 }
 
 /* Stock bluetoothSco and bluetoothScoWB capture both use hw:1,0.
- * Cache one small proc read per existing link tick. Remember recent
- * openings for the differently aligned link and producer minutes. */
-enum { HFP_SPANS = 16 };
+ * Keep recent coverage for link and producer windows with different boundaries. */
+enum { HFP_SPANS = 16, HFP_TICK_MS = 1000, HFP_MAX_STEP_MS = 2000, HFP_OPEN_GRACE_MS = 120000 };
+struct hfp_span { long long from, to; };
+struct hfp_history {
+    struct hfp_span span[HFP_SPANS];
+    unsigned last;
+};
 static struct {
     long long sampled;
     int state;
-    unsigned next;
-    struct { long long from, to; } open[HFP_SPANS];
+    struct hfp_history clear, open;
 } hfp = {.state = -1};
+
+static void hfp_extend(struct hfp_history *history, long long from, long long to)
+{
+    struct hfp_span *last = &history->span[history->last];
+    if (!last->to || last->to < from) {
+        history->last = (history->last + 1) % HFP_SPANS;
+        last = &history->span[history->last];
+        last->from = from;
+    }
+    last->to = to;
+}
 
 static void hfp_sample(long long now)
 {
-    if (hfp.sampled && now - hfp.sampled < 1000)
+    if (hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
         return;
     FILE *fp = proc_file("asound/card1/pcm0c/sub0/hw_params");
     char line[40];
@@ -97,26 +111,38 @@ static void hfp_sample(long long now)
         }
         fclose(fp);
     }
-    unsigned last = (hfp.next + HFP_SPANS - 1) % HFP_SPANS;
-    if (state == 1 && (!hfp.open[last].from || hfp.open[last].to)) {
-        hfp.open[hfp.next].from = hfp.sampled && now - hfp.sampled <= 2000 ? hfp.sampled : now - 1000;
-        hfp.open[hfp.next].to = 0;
-        hfp.next = (hfp.next + 1) % HFP_SPANS;
-    } else if (state == 0 && hfp.open[last].from && !hfp.open[last].to) {
-        hfp.open[last].to = now;
+    int nearby = hfp.sampled && now - hfp.sampled <= HFP_MAX_STEP_MS;
+    if (state == 0) {
+        struct hfp_span *open = &hfp.open.span[hfp.open.last];
+        if (open->to > now)
+            open->to = now;
+        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now + HFP_TICK_MS);
+    } else if (hfp.state == 0) {
+        hfp.clear.span[hfp.clear.last].to = hfp.sampled;
     }
+    if (state == 1)
+        hfp_extend(&hfp.open, nearby ? hfp.sampled : now - HFP_TICK_MS, now + HFP_OPEN_GRACE_MS);
     hfp.state = state;
     hfp.sampled = now;
 }
 
-/* 1: some SCO capture in the interval. -1: no overlap known and unreadable. */
+/* A witnessed opening takes precedence. Idle requires coverage of the entire interval. */
 int hfp_window(long long from, long long to)
 {
     hfp_sample(wpp_now_ms());
-    for (unsigned i = 0; to > from && i < sizeof hfp.open / sizeof *hfp.open; i++)
-        if (hfp.open[i].from && hfp.open[i].from < to && (!hfp.open[i].to || hfp.open[i].to > from))
+    if (from >= to)
+        return -1;
+    for (unsigned i = 0; i < HFP_SPANS; i++) {
+        const struct hfp_span *span = &hfp.open.span[i];
+        if (span->to > from && span->from < to)
             return 1;
-    return hfp.state < 0 ? -1 : 0;
+    }
+    for (unsigned i = 0; i < HFP_SPANS; i++) {
+        const struct hfp_span *span = &hfp.clear.span[i];
+        if (span->to && span->from <= from && span->to >= to)
+            return 0;
+    }
+    return -1;
 }
 
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
@@ -1639,8 +1665,10 @@ static void link_minute(int full)
     int64_t end = wpp_now_ms();
     /* Only a complete streaming minute with two readable endpoints.
      * The global MIB is already sampled here for the link row. */
-    if (full && link_minute_hook && wl.tcpx[TCPX_FAST_RETRANS] >= 0 && now[TCPX_FAST_RETRANS] >= wl.tcpx[TCPX_FAST_RETRANS])
-        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, now[TCPX_FAST_RETRANS] - wl.tcpx[TCPX_FAST_RETRANS]);
+    if (full && link_minute_hook) {
+        long long before = wl.tcpx[TCPX_FAST_RETRANS], after = now[TCPX_FAST_RETRANS];
+        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1);
+    }
     int sco = hfp_window(wl.tcpx_at, end);
     LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;

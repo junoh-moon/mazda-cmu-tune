@@ -134,7 +134,7 @@ waa_radio_file() {
                          $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||
                          $i ~ /^(ask|side|last)=[ocx]$/ || $i ~ /^dropped=n[1-4](,n[1-4])*$/ ||
                          $i ~ /^(s|h|claim|before|chipmax|tail)=[0-9,\/]+$/ ||
-                         ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
+                         ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="score=1" || $i=="end") continue
                      bad=1
                  }} END {for (arm in missing) bad=1; exit (bad || !NR)}' "$2";;
     esac

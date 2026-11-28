@@ -408,6 +408,10 @@ int arm_parse(const char *text, struct arm_trial *t)
         t->before = t->totals;
         t->verdict = ARM_OPEN;
     }
+    if (!strncmp(text + at, " score=1", 8)) {
+        t->scoring = 1;
+        at += 8;
+    }
     if (strncmp(text + at, " end\n", 5) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     int receipts = read_receipts(text + at + 5, t, frozen);
@@ -584,7 +588,7 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
             n += (size_t)snprintf(out + n, cap - n, ",%u/%u/%u", u->cuts, u->g200, u->g1000);
         }
     if (n < cap)
-        n += (size_t)snprintf(out + n, cap - n, " legs=%s end\n", *t->history ? t->history : "-");
+        n += (size_t)snprintf(out + n, cap - n, " legs=%s score=1 end\n", *t->history ? t->history : "-");
     for (unsigned i = 0; i < arm_count && n < cap; i++)
         if (t->final[i].result)
             n += write_receipt(out + n, cap - n, i, &t->final[i], 1);
@@ -1246,6 +1250,9 @@ static void boot_trial(const char *boot, enum arm_action action)
     int n = read_text(ARM_FILE, text, sizeof text);
     int parsed = n > 0 ? arm_parse(text, &old) : -1;
     changed |= parsed == ARM_LIST_CHANGED;
+    int score_changed = !parsed && !old.scoring && old.dec < 0 && old.c < arm_count &&
+                        old.final[old.c].result != ARM_PASS;
+    changed |= score_changed;
     int have = !parsed && !changed;
     if (changed)
         note("radio_arm_migration saved=fresh");
@@ -1290,7 +1297,7 @@ static void boot_trial(const char *boot, enum arm_action action)
             g.flushed = 0;
             g_dirty = 1;
         }
-        if (g.verdict && !strstr(text, " final=0\n"))
+        if (!g.scoring || (g.verdict && !strstr(text, " final=0\n")))
             g_dirty = 1; /* upgrade a parked predecessor even without another sample */
         if (g.fw_bad)
             g_fw = FW_UNKNOWN;
@@ -1328,11 +1335,15 @@ static void boot_trial(const char *boot, enum arm_action action)
     } else {
         g.dec = -1;
         g.last = SIDE_NONE;
+        if (score_changed) {
+            g.c = old.c;
+            memcpy(g.final, old.final, sizeof g.final);
+        }
     }
     unsigned d = g_dropped | g_blocked;
     g.ask = arm_plan(&g, &d);
     if (d & ~(g_dropped | g_blocked))
-        drop(d & ~g_blocked, have && old.c < arm_count && old.final[old.c].result >= ARM_MINUTES ? "limit" : "lost", "", 0);
+        drop(d & ~g_blocked, (have || score_changed) && old.c < arm_count && old.final[old.c].result >= ARM_MINUTES ? "limit" : "lost", "", 0);
     unsigned want_fw = g.ask == SIDE_CHAL ? arm_list[current(&g)].parts & PART_FW : 0;
     unsigned missing = 0;
     if (g_fw == FW_UNKNOWN ||

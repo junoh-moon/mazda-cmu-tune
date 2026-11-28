@@ -3143,7 +3143,7 @@ class Trial(unittest.TestCase):
             f"gen=3 boot=00000000-0000-4000-8000-000000000003 c={name} dec=- ask=c side=c last=o "
             f"pend=0 rd=0 ready=0 ub=0 na=0 gp=0 gr=0 s={stats} h={hist} np=0 {identity} "
             f"before={stats} {identity} h={hist} bootclaim=0 peaks=0/0 "
-            "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- end\n")
+            "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- score=1 end\n")
         before = {"n1": [], "n3": [], "n4": ["n3"]}[name]
         if before:
             (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))

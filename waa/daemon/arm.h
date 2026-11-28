@@ -76,6 +76,7 @@ struct arm_trial {
     unsigned fw_bad;  /* this boot's read-back contradicted the selector */
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
+    unsigned scoring; /* checkpoint uses call coverage and the owner stop cutoff */
     unsigned np;     /* playback requests with no play since the last successful session */
     long long guard_play, guard_long; /* verified winner exposure since the last rate decision */
     long long gp;

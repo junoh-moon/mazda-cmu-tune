@@ -2965,16 +2965,14 @@ static void previous_score(int selected)
     }
     char text[4096];
     snprintf(text, sizeof text, "%s", slurp("radio-arm"));
-    /* v1.6.6 has only two chipmax fields in each snapshot. */
-    for (char *field = text; (field = strstr(field, " chipmax="));) {
-        field += 9;
-        char *space = strchr(field, ' ');
-        char *extra = strchr(strchr(field, '/') + 1, '/');
-        if (extra && extra < space) memmove(extra, space, strlen(space) + 1);
-    }
-    char *peaks = strstr(text, " peaks="), *end = strchr(peaks + 1, ' ');
-    char *final_link = strchr(peaks, ',');
-    if (final_link && final_link < end) memmove(final_link, end, strlen(end) + 1);
+    /* The published car checkpoints have six fields in both chipmax tuples.
+     * Keep their layout and use the synthetic measurements from the boots above. */
+    char *field = strstr(text, " chipmax=");
+    char *before = strstr(text, " before=");
+    CHECK(field && before && field < before && strcspn(field + 9, " ") > 9,
+          "missing six-field score fixture");
+    char *marker = strstr(text, " score=1");
+    if (marker) memmove(marker, marker + strlen(" score=1"), strlen(marker + strlen(" score=1")) + 1);
     char retired[64];
     snprintf(retired, sizeof retired, "gen=3 arm=%s why=stall\n", arm_list[1].name);
     put("radio-arm-retired", retired);
@@ -2983,11 +2981,24 @@ static void previous_score(int selected)
     mark();
     selector();
     arm_boot(boot_id(++g_boots));
-    CHECK(row_since("radio_arm_migration saved=fresh") && strstr(slurp("radio-arm"), " s=0/0/0/0/0,0/0/0/0/0 "),
-          "pre-link checkpoint carried old audio into the new comparison");
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved), "could not parse migrated checkpoint");
+    if (selected) {
+        CHECK(!row_since("radio_arm_migration") && saved.dec == 0 && saved.final[0].result == ARM_PASS,
+              "finished verdict lost during migration");
+    } else {
+        CHECK(row_since("radio_arm_migration saved=fresh") && saved.ask == SIDE_OLD &&
+              !saved.totals.link[0].minutes && !saved.totals.link[0].fr && !saved.totals.s[0].g200,
+              "unmarked six-field checkpoint carried old scores into the comparison");
+        mark();
+        selector();
+        arm_boot(boot_id(++g_boots));
+        CHECK(!row_since("radio_arm_migration"), "score migration repeated on the next ignition");
+    }
     CHECK(dropped(arm_list[1].name), "migration rearmed a retired challenger");
-    printf("ok v1.6.6 %s starts a fresh OLD comparison and preserves retirements\n",
-           selected ? "winner" : "open trial");
+    CHECK(strstr(slurp("radio-arm"), " score=1 end\n"), "checkpoint omitted its scoring marker");
+    printf("ok six-field checkpoint: %s; named retirement preserved\n",
+           selected ? "finished verdict retained" : "open trial restarted on OLD once");
     cases++;
 }
 

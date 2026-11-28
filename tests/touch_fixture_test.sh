@@ -1659,12 +1659,15 @@ check 'this start, an unreadable stopped field: the running text as before' 'scr
 # replica e2e), then a restart for wired Android Auto is offered
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 printf '#!/bin/sh\necho stop >> "%s/stop.calls"\n[ ! -f "%s/stop.fail" ] || exit 1\necho waa_stop=stopped\n' "$F" "$F" > "$U/stop_waa.sh"
+echo "123.45 1.00" > "$F/proc/uptime"
 hold_lock; touch_run 1 2 0 0; drop_lock
 check 'TURN OFF writes the earliest stop time' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'TURN OFF in a wireless start: at once (no question), off, stopped now, restart offered (LATER)' '! seen "Turn wireless Android Auto off?" && [ "$(wcalls)" = "--cancel|" ] && [ "$(cat "$F/stop.calls")" = stop ] && flat | grep -q "Wireless Android Auto is off. Restart now for wired Android Auto?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted && [ ! -e "$G/waa-on" ]'
 check 'TURN OFF in a wireless start, LATER: the off screen keeps RESTART (BACK | REFRESH | RESTART)' 'flat | grep -q "To turn it on again, restart first." && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|0$" "$F/dpress"'
 : > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"
+echo "124.56 1.00" > "$F/proc/uptime"
 hold_lock; touch_run 1 2 0 2; drop_lock
+check 'a later TURN OFF or RESTART keeps the first cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'TURN OFF in a wireless start, LATER, then RESTART on the off screen: one restart' 'restarted && [ "$(grep -c "^restart: requested" "$LOG_U")" = 1 ] && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|2$" "$F/dpress"'
 : > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"; : > "$F/stop.fail"
 hold_lock; touch_run 1 2 1; drop_lock

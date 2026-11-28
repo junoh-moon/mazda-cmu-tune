@@ -396,7 +396,7 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   (CLOCK_MONOTONIC ms, the clock of the daemon's rows) and the Play generation. The first push
   after a Play is not a gap. A Stop or the deinit closes the interval since the player's last push and ends its
   playing time: when that silence is 100 ms or more it is kept as a LOWER BOUND (flag `lb`; the phone's next unit
-  never came). Longer lower bounds appear in the list and shorter ones in the histogram. The closed-gap counters
+  never came). Lower bounds of 200 ms or more can appear in the list. The closed-gap counters and histogram
   exclude lower bounds. The pause between a Stop and the next Play contributes no gap. A new
   player (a new session) never completes the previous one's gap.
 - Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it extends the continuous playback span and updates the closing minute's playing time. Gaps enter a
@@ -409,16 +409,18 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
   record too (counts 0). The file holds the newest 8 finished records. The publisher replaces it in
   tmpfs when a record finishes, when a measured gap changes the open counts, and at media deinit.
-- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000>`. The live counts belong to the record following rseq. A positive `closed` names the deinitialized
+- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000> live_at=<from>`. The live counts and start time belong to the record
+  following rseq. A zero `live_at` indicates no open record. A positive `closed` names the deinitialized
   session within this PID after all media arrivals have ended. Other publications carry zero. The daemon
   matches this witness to the wireless session at SAVE LOGS. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
   <n1000> <list threshold> <ov> <g0> <crc32> <list|-> h=<100-119>/<120-139>/<140-159>/<160-179>/<180-199>/<total ms>`.
-  The histogram counts all retained 100–199 ms intervals by length and records their combined duration in ms.
+  The histogram counts retained closed gaps of 100–199 ms by length and records their combined duration in ms.
   Older records have no `h=` field. `play_ms`: the intervals between pushes that closed in it
   (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
   more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the
   ring overwritten before the copy, or more than 1,200 in a record); `g0`: the record's reference generation.
-- At an owner stop, `radio-stop` in the same directory holds the monotonic cutoff. A record ending later can append
+- At an owner stop, touch publishes `radio-stop` in the same directory when it accepts the press.
+  The timestamp is the monotonic cutoff for this boot. A record ending later can append
   `score=<cutoff>/<play_ms>/<n200>/<n1000>` for the portion before the cutoff. The normal columns and encoded list
   still include the whole record. The publisher reads the stamp once per completed record. It omits the prefix if lost
   events or discarded playback spans prevent reconstruction. The daemon then leaves the radio leg cut.
@@ -427,7 +429,7 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   start in the minute before; then from the previous onset), `(length - 100) * 2 + lb`, the generation (zigzag,
   from the previous). The list starts at 200 ms, with the same exact onsets, lengths, generations and lower-bound
   flags as before. The existing 900-character cap raises the threshold to 500, 1000, 2000 or 5000 ms in a
-  dense record. The closed-gap counts and short-gap histogram still cover every event retained by the publisher.
+  dense record. The closed-gap counts and short-gap histogram still cover the retained closed gaps.
 - Proof: `waa/tests/aacfix/gap_test.c` (host): pushes every 21.333 ms with a stall of L ms at 1,000 onset phases:
   every stall of 200, 201, 300, 500, 1,000 and 4,062 ms is recorded once, its length L+1..L+22 ms (within one push
   interval); 100 and 199 ms too; an interval of 99 ms between two pushes is never recorded, of 100 ms always (a

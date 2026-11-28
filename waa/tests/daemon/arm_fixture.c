@@ -34,6 +34,16 @@ int __wrap_fwr_firmware_claim(void) { return g_claim; }
 int __wrap_fwr_firmware_unverified(void);
 int __wrap_fwr_firmware_unverified(void) { return g_readback_pending; }
 
+/* The simulated controller trips exercise known-clear inputs. The call test
+ * drives the real proc reader on the same simulated clock. */
+static int g_real_hfp;
+int __real_hfp_window(long long from, long long to);
+int __wrap_hfp_window(long long from, long long to);
+int __wrap_hfp_window(long long from, long long to)
+{
+    return g_real_hfp ? __real_hfp_window(from, to) : 0;
+}
+
 /* power cuts: the n-th rename (1-based) of the controller's files is the cut; before: it does not land; after:
  * it lands. From the cut on nothing more of that boot lands (dead). */
 static int model_fast;
@@ -123,6 +133,7 @@ static unsigned old_fr = 24, challenger_fr = 6;
 
 static void wipe(void)
 {
+    g_real_hfp = 0;
     old_fr = 24;
     challenger_fr = 6;
     unlink("radio-arm");
@@ -131,6 +142,10 @@ static void wipe(void)
     unlink("ap-tuned-try");
     unlink(want_path);
     unlink(pick_path);
+    char stop[640];
+    const char *aac = getenv("WAA_AAC_DIR");
+    if (aac && snprintf(stop, sizeof stop, "%s/radio-stop", aac) < (int)sizeof stop)
+        unlink(stop);
     cut_after_name = NULL;
     g_renames = g_cut_at = g_cut_after = g_dead = g_fail_checkpoint = g_fail_retirement = 0;
 }
@@ -1584,8 +1599,8 @@ static void guard_poll_schedule(int degraded)
     for (unsigned m = 1; m <= 70; m++) saved_record(m, 60000, 12, m == 6);
     CHECK(strstr(slurp("radio-arm"), with_winner("result=pass next=%s")), "missing initial %s win", winner_name);
     setenv("WAA_AAC_DIR", getenv("WAA_STATE"), 1);
-    gap_hook = arm_gaps;
-    gap_preview_hook = arm_gap_preview;
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
     for (unsigned drive = 1; drive <= 12; drive++) {
         start_play();
         long long base = 60000LL * (100 * g_boots);
@@ -1703,8 +1718,8 @@ static void guard_pending_identity(void)
     g_readback_pending = 1;
     start_play();
     setenv("WAA_AAC_DIR", getenv("WAA_STATE"), 1);
-    gap_hook = arm_gaps;
-    gap_preview_hook = arm_gap_preview;
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
 
     /* The first 15 s of play finish at the producer's minute boundary. */
     struct gap_pub pub = {.cut_at = 45000};
@@ -2961,16 +2976,14 @@ static void previous_score(int selected)
     }
     char text[4096];
     snprintf(text, sizeof text, "%s", slurp("radio-arm"));
-    /* v1.6.6 has only two chipmax fields in each snapshot. */
-    for (char *field = text; (field = strstr(field, " chipmax="));) {
-        field += 9;
-        char *space = strchr(field, ' ');
-        char *extra = strchr(strchr(field, '/') + 1, '/');
-        if (extra && extra < space) memmove(extra, space, strlen(space) + 1);
-    }
-    char *peaks = strstr(text, " peaks="), *end = strchr(peaks + 1, ' ');
-    char *final_link = strchr(peaks, ',');
-    if (final_link && final_link < end) memmove(final_link, end, strlen(end) + 1);
+    /* The published car checkpoints have six fields in both chipmax tuples.
+     * Keep their layout and use the synthetic measurements from the boots above. */
+    char *field = strstr(text, " chipmax=");
+    char *before = strstr(text, " before=");
+    CHECK(field && before && field < before && strcspn(field + 9, " ") > 9,
+          "missing six-field score fixture");
+    char *marker = strstr(text, " score=1");
+    if (marker) memmove(marker, marker + strlen(" score=1"), strlen(marker + strlen(" score=1")) + 1);
     char retired[64];
     snprintf(retired, sizeof retired, "gen=3 arm=%s why=stall\n", arm_list[1].name);
     put("radio-arm-retired", retired);
@@ -2979,11 +2992,24 @@ static void previous_score(int selected)
     mark();
     selector();
     arm_boot(boot_id(++g_boots));
-    CHECK(row_since("radio_arm_migration saved=fresh") && strstr(slurp("radio-arm"), " s=0/0/0/0/0,0/0/0/0/0 "),
-          "pre-link checkpoint carried old audio into the new comparison");
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved), "could not parse migrated checkpoint");
+    if (selected) {
+        CHECK(!row_since("radio_arm_migration") && saved.dec == 0 && saved.final[0].result == ARM_PASS,
+              "finished verdict lost during migration");
+    } else {
+        CHECK(row_since("radio_arm_migration saved=fresh") && saved.ask == SIDE_OLD &&
+              !saved.totals.link[0].minutes && !saved.totals.link[0].fr && !saved.totals.s[0].g200,
+              "unmarked six-field checkpoint carried old scores into the comparison");
+        mark();
+        selector();
+        arm_boot(boot_id(++g_boots));
+        CHECK(!row_since("radio_arm_migration"), "score migration repeated on the next ignition");
+    }
     CHECK(dropped(arm_list[1].name), "migration rearmed a retired challenger");
-    printf("ok v1.6.6 %s starts a fresh OLD comparison and preserves retirements\n",
-           selected ? "winner" : "open trial");
+    CHECK(strstr(slurp("radio-arm"), " score=1 end\n"), "checkpoint omitted its scoring marker");
+    printf("ok six-field checkpoint: %s; named retirement preserved\n",
+           selected ? "finished verdict retained" : "open trial restarted on OLD once");
     cases++;
 }
 
@@ -3001,10 +3027,13 @@ static void stop_score(int challenger)
     char path[640], text[512];
     snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
     unlink(path);
-    gap_hook = arm_gaps;
-    gap_preview_hook = arm_gap_preview;
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
     long long stop = g_clock;
-    stream_radio_stop(stop);
+    snprintf(path, sizeof path, "%s/radio-stop", getenv("WAA_AAC_DIR"));
+    snprintf(text, sizeof text, "%lld\n", stop);
+    put(path, text); /* touch published the cutoff; daemon.stop has not arrived */
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
     /* The completed record still goes to agap; its radio prefix contains
      * 600 ms and one short gap before the request. A second record and
      * the open preview contain only activity during the probe. */
@@ -3013,6 +3042,7 @@ static void stop_score(int challenger)
              "3 %lld %lld 1400 1 1 1 100 0 1 0 - score=%lld/0/0/0\n",
              stop-600, stop+1400, stop, stop+1400, stop+2800, stop);
     put(path, text);
+    g_clock = stop + 3000; /* daemon was busy until after the recorded gaps */
     stream_gap_rows();
     /* Only the full, pre-stop radio interval is usable. No partial counter
      * can attribute the probe's traffic to either side of daemon.stop. */
@@ -3036,6 +3066,137 @@ static void stop_score(int challenger)
     puts("ok post-stop 1400 ms gap and 3000 ms stall omitted; pre-stop 600 ms of play and 700 ms stall retained");
 }
 
+static const char sco_pcm[] = "asound/card1/pcm0c/sub0/hw_params";
+
+static void call_source(void)
+{
+    mkdir("asound", 0700);
+    mkdir("asound/card1", 0700);
+    mkdir("asound/card1/pcm0c", 0700);
+    mkdir("asound/card1/pcm0c/sub0", 0700);
+    setenv("WAA_PROC", ".", 1);
+    g_real_hfp = 1;
+}
+
+static void call_ticks(long long to)
+{
+    (void)hfp_window(g_clock - 1000, g_clock);
+    while (g_clock < to) {
+        g_clock += 1000;
+        (void)hfp_window(g_clock - 1000, g_clock);
+    }
+}
+
+static void unknown_call_score(void)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    call_source();
+    unlink(sco_pcm);
+    long long start = g_clock;
+    struct arm_trial after;
+    /* An entirely post-stop record can be clipped to an empty interval. */
+    arm_gaps_at(61, 1, start, start, 0, 0, 0);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &after) && !after.hfp_missing && after.gr == 1,
+          "an empty clipped record marked the leg's SCO coverage unknown");
+    arm_link_at(start - 60000, 60000, 77);
+    arm_gap_preview_at(61, 1, start - 60000, 4, 2);
+    arm_gaps_at(61, 2, start - 60000, start, 60000, 7, 3);
+    arm_stall_at(start - 11000, 3000);
+    arm_stall_at(start - 6000, 6000);
+    arm_exit(1);
+
+    CHECK(!arm_parse(slurp("radio-arm"), &after), "invalid unknown-call checkpoint");
+    const struct arm_stat *chal = &after.totals.s[SIDE_CHAL];
+    const struct arm_link *link = &after.totals.link[SIDE_CHAL];
+    printf("unknown SCO retired=%d link=%u/%u gaps=%lld/%lld peak=%lld\n",
+           dropped(winner_name), link->minutes, link->fr, chal->g200, chal->g1000, chal->smax);
+    CHECK(!dropped(winner_name) && !link->minutes && !link->fr && !chal->g200 && !chal->g1000 && !chal->smax,
+          "unknown SCO evidence entered the score or stall guard");
+    CHECK(strstr(slurp("radio-arm"), " result=inconclusive ") && strstr(slurp("radio-arm"), " why=hfp "),
+          "unmeasurable challenger leg lacks why=hfp");
+    g_real_hfp = 0;
+    puts("ok absent SCO coverage excludes link, gaps and stalls; challenger remains incomplete");
+}
+
+static void lost_call_source(void)
+{
+    call_source();
+    put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+    g_clock += 2000;
+    long long open = g_clock;
+    CHECK(hfp_window(open - 1000, open) == 1, "readable SCO opening not observed");
+    unlink(sco_pcm);
+    g_clock += 2000;
+    CHECK(hfp_window(open, g_clock) == 1, "lost source immediately forgot the SCO opening");
+    g_clock = open + 126000;
+    CHECK(hfp_window(g_clock - 5000, g_clock) == -1, "lost SCO source looks open after its expiry");
+    put(sco_pcm, "closed\n");
+    g_clock += 1000;
+    long long closed = g_clock;
+    call_ticks(closed + 2000);
+    CHECK(hfp_window(closed - 1000, g_clock) == -1, "current idle reading hid an earlier hole in coverage");
+    CHECK(hfp_window(closed, g_clock) == 0, "fresh closed coverage did not recover");
+    g_real_hfp = 0;
+    puts("ok lost SCO source expires; closed coverage restarts at the readable sample");
+}
+
+static void call_score(void)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    struct arm_trial before, after;
+    CHECK(!arm_parse(slurp("radio-arm"), &before) && before.side == SIDE_CHAL,
+          "call fixture did not reach the challenger");
+    /* Stock asound.conf.LHD binds bluetoothSco capture to hw:1,0.
+     * The capture open is recorded by AAL_OpenAudioByName in the stock log. */
+    call_source();
+    put(sco_pcm, "closed\n");
+    g_clock += 3000;
+    long long clear_from = g_clock;
+    call_ticks(clear_from + 60000);
+    long long start = g_clock;
+    char path[640], text[512];
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
+    arm_link_at(start - 60000, 60000, 10);
+    snprintf(text, sizeof text, "gaps=1 pid=61 rseq=0 closed=0 live=1/0 live_at=%lld\n", start);
+    put(path, text);
+    stream_gap_rows();
+    g_clock = start + 1000;
+    put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+    arm_link_at(g_clock - 60000, 60000, 99);
+    g_clock = start + 60000;
+    arm_stall_at(start + 4000, 6000);
+    arm_link_at(start, 60000, 99);
+    snprintf(text, sizeof text, "gaps=1 pid=61 rseq=1 closed=0 live=2/1\n"
+             "1 %lld %lld 2000 2 2 1 200 0 1 0 -\n", start, (long long)g_clock);
+    put(path, text);
+    stream_gap_rows();
+    put(sco_pcm, "closed\n");
+    g_clock = start + 61000;
+    arm_link_at(g_clock - 60000, 60000, 99); /* boundary minute still overlaps SCO */
+    call_ticks(start + 122000);
+    arm_link_at(start + 62000, 60000, 20);
+    arm_exit(1);
+    CHECK(!arm_parse(slurp("radio-arm"), &after), "invalid post-call checkpoint");
+    printf("HFP score retired=%d link=%u/%u gaps=%lld/%lld\n", dropped(winner_name),
+           after.totals.link[SIDE_CHAL].minutes, after.totals.link[SIDE_CHAL].fr,
+           after.totals.s[SIDE_CHAL].g200, after.totals.s[SIDE_CHAL].g1000);
+    CHECK(!dropped(winner_name) && !after.totals.s[SIDE_CHAL].smax, "6 s SCO stall vetoed or retired the challenger");
+    CHECK(after.totals.link[SIDE_CHAL].minutes == before.totals.link[SIDE_CHAL].minutes + 2 &&
+          after.totals.link[SIDE_CHAL].fr == before.totals.link[SIDE_CHAL].fr + 30,
+          "comparison kept a minute with SCO overlap");
+    CHECK(after.totals.s[SIDE_CHAL].g200 == before.totals.s[SIDE_CHAL].g200 &&
+          after.totals.s[SIDE_CHAL].g1000 == before.totals.s[SIDE_CHAL].g1000 && row_since(" agap r=1 "),
+          "SCO gaps entered the score or lost their diagnostic row");
+    puts("ok SCO gaps, link overlap and 6 s stall excluded; clean link minutes retained");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -3050,6 +3211,12 @@ int main(int argc, char **argv)
         if (argc == 2) return !!fails;
     }
     if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
+    if (argc == 2 && !strcmp(argv[1], "--call-score")) {
+        unknown_call_score();
+        lost_call_source();
+        call_score();
+        return !!fails;
+    }
     if (argc == 2 && !strcmp(argv[1], "--migration")) { migration(); return !!fails; }
     if (argc > 1 && !strcmp(argv[1], "--model")) {
         unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 256;

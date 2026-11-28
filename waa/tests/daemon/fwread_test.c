@@ -432,9 +432,14 @@ static int rows_mode(const char *m)
     p32(b + 28, 300), p32(b + 56, 297), p32(b + 92, 3); /* n; status 0 and "other" */
     p32(b + 96, 300 * 4), p32(b + 104, 25), p32(b + 112, 6);
     put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
-    session(m);
-    for (int minute = 0; minute < 30; minute++)
-        worker_minute(!minute || !strcmp(m, "rows"));
+    if (!strcmp(m, "rows-breach")) {
+        session("slow-soft");
+        run_for(1000);
+    } else {
+        session(m);
+        for (int minute = 0; minute < 30; minute++)
+            worker_minute(!minute || !strcmp(m, "rows"));
+    }
     fwr_session_end();
     for (int i = 0; i < nrows; i++)
         printf("%s\n", rows[i]);
@@ -714,7 +719,7 @@ int main(int argc, char **argv)
     if (worker == MAP_FAILED)
         abort();
     signal(SIGALRM, blocked);
-    if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow")))
+    if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow") || !strcmp(argv[1], "rows-breach")))
         return rows_mode(argv[1]);
     CHECK("fwid: both firmware words on the one radio_pick row",
           fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));

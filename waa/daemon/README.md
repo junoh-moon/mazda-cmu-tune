@@ -152,6 +152,17 @@ largest ordinary input-bearing minute, and requires zero rate-limited rows (the 
 `ordinary minutes` and `largest input minute`). The 32 KiB burst covers a minute with three video gaps, their
 context and two stall rows.
 
+The same test replays the row widths and frequencies of the first two v1.6.6 drives through the writer. It uses
+the 36 and 33 complete boot-clock minutes during projection. The actual means were 2,448.3 and 2,460.9 B/min,
+including timestamps and newlines. Video gap detail, worst seconds and output gap rows contributed about
+306 and 435 B/min. Stall, archive and profile rows added 103 and 152 B/min. The ordinary formatter fixture
+excludes all six families, while active-playback rows and wider ordinary fields make its base heavier.
+The ordinary car minute is **2,462 B** against a 2,352 B target, which the 3,360 B/min writer can sustain
+with about 14 hours of retention in one segment against the owner's 10-hour requirement.
+Both test workloads keep every row. Sampling `cpu` and
+`task` on alternate minutes could save about 151 B/min with two-minute deltas. That would lose the CPU and
+process breakdown at one-minute resolution. The current cadence keeps that evidence.
+
 Before the playback observations were added, with the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
 and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements exceed the 2,352 B/min allowance
 and fall below the sustained 3,360 B/min limit.
@@ -704,7 +715,38 @@ On a psi boot the chip does not report the phone asleep. The firmware power-save
 * A challenger can win when OLD has high loss, or when the challenger averages at most one fast retransmission per minute against at least four on OLD. Both audio gap classes must also pass. At 200 ms and 1 s, audio vetoes a win when `5 (g_c - 2) p_o > 6 g_o p_c`, where `g` counts gaps and `p` counts playing milliseconds. Equality passes this check.
 * All other qualified comparisons continue. The eighth ready ignition closes an unresolved comparison with a final inconclusive receipt and moves to the next challenger. Old and new settings with ordinary link rates can therefore use all eight ignitions.
 
-When the daemon first observes `daemon.stop`, it records the monotonic time before the channel-switch probe. The radio comparison counts playback, measured gaps and TCP stalls only up to that instant. The audio producer reports the pre-stop share of the closing minute, including overlapping players and pauses. If that share is unavailable, the daemon keeps the preceding evidence and treats the leg as cut. The diagnostic gap and stall rows still cover the probe.
+Touch publishes `/tmp/waa-aac/radio-stop` at acceptance of an owner stop, before any logging or USB work.
+This covers SAVE LOGS, TURN OFF, INSTALL, REINSTALL, REMOVE and confirmed restarts. The first press in the boot
+wins. The marker is an atomically published uptime in milliseconds at 10 ms resolution. The stock drive clock
+anchors agree with `CLOCK_MONOTONIC`. The daemon consults it before scoring, including after a busy pass.
+The separate `daemon.stop` fence still controls teardown and provides a time fallback for stops without a stamp.
+The audio producer reports the pre-stop share of the closing minute, including overlapping players and pauses.
+If that share is unavailable, the daemon keeps the preceding evidence and treats the leg as cut. Gap, link and
+stall diagnostics continue through the channel probe.
+
+The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
+samples and `hfp=-` for incomplete coverage without a witnessed overlap.
+Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
+installs the `wl1285q-bt` PCM on the second sound card. The first line of
+`/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.
+`no setup` indicates an open capture that is still being configured. The daemon reads one small proc file on
+its existing wireless second tick and at the session baseline. There is no extra wake, D-Bus query or radio read.
+The observation is the stock audio path opening, with second-scale resolution. The drive with a call showed
+that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
+(`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
+
+At the first wireless session of the Linux boot, `hfp_source` records the source as found. `exists=0|1|?`
+reports absence, presence or an inconclusive lookup. `readable=0|1` describes the read, and
+`first=closed|access|no-setup|other|empty|-` classifies the first line without retaining its text.
+The existing per-minute station check emits a changed `radio_assoc` alongside that minute's `link` row.
+The two recorded calls both coincided with a change to `rxba=-`.
+
+Only intervals fully covered by idle samples can score link minutes, audio records and stalls or trigger
+the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
+opening expires 120 seconds after the last open sample if the source disappears. The controller removes
+preview counts for excluded audio records and keeps the diagnostic rows. `why=hfp` marks a comparison that
+still lacks enough scored play or link minutes on a side with unknown intervals. The checkpoint's optional
+`hfp=` mask stores those sides (bit 0 OLD, bit 1 challenger).
 
 A cut leg reserves 65,000 ms of unreported playing time on the normal minute cadence. The producer publishes the counts of measured 200 ms and 1 s gaps in its unfinished minute on its existing one-second tick. During an open comparison the daemon reads both unfinished counts and completed records on the one-second wireless link tick. Its checkpoint includes the producer cursor and both counts. When the complete record arrives, it adds only the remaining gaps and credits the whole playing duration. A complete link sample, a new relevant TCP peak of at least 2,000 ms or a downgrade to claim identity also requests a worker. A refutation rolls back the ignition. A worker already writing its snapshot can finish first. One subsequent worker then writes all intervening evidence.
 
@@ -734,7 +776,7 @@ The checkpoint journal holds at most four rows per generation, one per challenge
 
 A guard retirement with AP parts in force restarts the AP on OLD's settings and keeps its retry budget. The loaded firmware stays until reboot. When the radio directory exists, a retirement first commits a stock request together with its retirement rows. The selector rejects the multiline request and chooses stock. Before publishing the stock request, the daemon syncs the retirement staging file in its own state directory. After a cut it can recover those rows even if INSTALL cleared the request. The controller record also keeps the dropped names so a failed retirement-file write cannot re-arm a dropped challenger. During normal operation `radio-arm-retired` keeps the reasons and `want` goes back to one line.
 
-**Lifecycle.** The record `radio-arm` and the drops `radio-arm-retired` are not `ap-*` files: INSTALL keeps them, so a decision survives updates. A previous generation starts afresh. A v1.6.6 checkpoint without link counters also starts a fresh comparison on OLD, including a previously selected winner. Named retirements stay in force for the generation. A saved trial or retirement naming a removed challenger also starts a fresh OLD comparison. The daemon logs one `radio_arm_migration saved=fresh` row, clears that trial’s evidence and preserves known guard retirements. A loaded image used by no listed challenger scores for neither side. REMOVE (`aa-dr/packaging/uninstall.sh`) deletes both and want. An unreadable record starts the list again (`radio_arm_invalid`); an unreadable drop record drops every challenger (OLD for good); an unwritable record runs OLD for the boot (`reason=no-record`).
+**Lifecycle.** The record `radio-arm` and the drops `radio-arm-retired` are not `ap-*` files: INSTALL keeps them, so a decision survives updates. A previous generation starts afresh. Checkpoints written with call-state and owner-stop scoring carry `score=1`. An unmarked open comparison starts afresh on OLD once, with no inherited scores. Finished verdicts in checkpoints with link counters and named retirements stay in force for the generation. A saved trial or retirement naming a removed challenger also starts a fresh OLD comparison. The daemon logs one `radio_arm_migration saved=fresh` row, clears that trial’s evidence and preserves known guard retirements. A loaded image used by no listed challenger scores for neither side. REMOVE (`aa-dr/packaging/uninstall.sh`) deletes both and want. An unreadable record starts the list again (`radio_arm_invalid`); an unreadable drop record drops every challenger (OLD for good); an unwritable record runs OLD for the boot (`reason=no-record`).
 
 **What the car sees of U-APSD.** `radio_sta` prints hostapd 2.6's station `flags`: `WMM` means the phone associated with QoS, which U-APSD needs; hostapd 2.6 has no field for the phone's U-APSD request (`qosinfo`), so no row claims it. The AP's own advertisement is the `ready` row's `uapsd=1`.
 
@@ -769,7 +811,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | row | keys | scope | written | a power cut loses |
 |---|---|---|---|---|
 | `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added; the minute form carries `gen sess`, the fields that changed since the session's previous stream-aac/aac2 row (all of them on its first) and `session sample` (the unchanged values are on the row before: a reader carries them forward); a minute where none changed writes none | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
-| `agap r t ms n l ov lost g h q z tail k c d p`, `agap r=<rseq>.<i> d p` | audio arrival gaps per minute (`waa/aacfix/README.md` “Every arrival gap”). `r` preload record, `t=<from>/<to>` CLOCK_MONOTONIC ms, `ms` playing time, `n=<100>/<200>/<1000 ms and more>` closed gaps, `l` list threshold, `ov` events lost at the writer of the preload file, `lost` records missed by the daemon, `g` reference generation, `h` five counts for 100–199 ms in 20 ms classes and their combined duration in ms. `k` rows of the record, `c` CRC-32 of the list, `d` the list of exact intervals from 200 ms up (up to 240 characters on the first row, 330 on later rows). Own AAC adds `q` (end lead/cap drops/prefills), `z` (count of completed device zero runs ≥50 ms and the longest as end offset/length), `p` (paired opening/closing lead codes for each listed interval) and, on Stop, `tail` (last nonzero write in ms after Stop). The part limits apply to the combined list and lead characters. `waa/tests/daemon/agap.py` reads both generations of rows and prints the paired lead bins in ms. | minute (the preload's) | each minute sample, a session's end, the 2.5 s re-read (the deinit's record) | the records after the last synced sample (the file keeps 8 and the reader drops repeats) |
+| `agap r t ms n l ov lost g h q z tail k c d p`, `agap r=<rseq>.<i> d p` | audio arrival gaps per minute (`waa/aacfix/README.md` “Every arrival gap”). `r` preload record, `t=<from>/<to>` CLOCK_MONOTONIC ms, `ms` playing time, `n=<100>/<200>/<1000 ms and more>` closed gaps, `l` list threshold, `ov` events lost at the writer of the preload file, `lost` records missed by the daemon, `g` reference generation, `h` five closed-gap counts for 100–199 ms in 20 ms classes and their combined duration in ms. `k` rows of the record, `c` CRC-32 of the list, `d` the list of exact intervals from 200 ms up (up to 240 characters on the first row, 330 on later rows). Own AAC adds `q` (end lead/cap drops/prefills), `z` (count of completed device zero runs ≥50 ms and the longest as end offset/length), `p` (paired opening/closing lead codes for each listed interval) and, on Stop, `tail` (last nonzero write in ms after Stop). The part limits apply to the combined list and lead characters. `waa/tests/daemon/agap.py` reads both generations of rows and prints the paired lead bins in ms. | minute (the preload's) | each minute sample, a session's end, the 2.5 s re-read (the deinit's record) | the records after the last synced sample (the file keeps 8 and the reader drops repeats) |
 | `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; each minute too, with every changing field except the arrival gaps (`audio_ms gap200 gap1000 gap_max gap_at`: the minute's `agap` row carries the counts, histogram and longer intervals) and `gen sess pi` | nothing after the last synced sample; before phase 8 all of it was end-only |
 | `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first, idle stock errors | session | early and end | the end copy only |
 | `stream_late_gap gen sess gap_max gap_at after_ms session` | the ended session's longest audio gap when it ended after the end read (`after_ms` after it; the first drive's fatal 4062 ms gap ended 207 ms after it), found by one re-read of the preload's state 2.5 s after the end; its `gap_at` is then the base, so the next session's rows do not show it (`gap_max=0 gap_at=0` on `stream-aac3`, `-` on `stream`) | session end | once, 2.5 s after an end, only for such a gap of the same `gen`/`sess` | a power cut inside the 2.5 s |

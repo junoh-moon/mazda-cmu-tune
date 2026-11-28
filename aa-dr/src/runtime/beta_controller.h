@@ -95,8 +95,6 @@ inline const char* beta_state_name(BetaState s) {
                                       "NO_FIX","SPEED_ENGAGED"};
     return unsigned(s)<sizeof names/sizeof names[0]?names[s]:"UNKNOWN";
 }
-// Sensor silence (design fault-injection list): no motion receipt for this long.
-static const uint64_t BETA_SENSOR_SILENCE_NS=300000000ULL;
 // NO_FIX withdrawals are not whole-episode (BETA_DECISIONS F2): a send-result
 // hold re-arms this long after the adapter cleared it (an ORIGINAL LOCATION
 // send returned 0); a session storage change (phone/dongle reconnect) re-arms
@@ -126,20 +124,6 @@ static const uint64_t BETA_CADENCE_RESUME_NS=10000000000ULL;
 // cadence_fence(): nothing due; the caller resets the BETA anchor state
 // (Pipeline::fence_beta) now; or holds it until take_cadence_reset().
 enum BetaCadence { BETA_CADENCE_NONE=0, BETA_CADENCE_RESET, BETA_CADENCE_HOLD };
-
-// Stale stock speed check (validation/STALE_SPEED_2026-11-25.md, owner
-// approved 2026-11-25). While ARMED and the newest POSITION is a FIX of the
-// current generation, every worker tick publishes a speed_check candidate:
-// the wheel speed (as the NO_FIX overlay sends it) and the band of the
-// four-wheel mean over [now - LAG_FROM, now - LAG_TO] (the receiver's speed
-// lags the wheels by 1.2-1.4 s), scaled by the pipeline's wheel/GPS scale.
-// Not while the wheels slip (|rear - front| above SLIP over [now - LAG_FROM,
-// now]), the wheel stream is not fresh or a G3 bearing window holds the slot.
-// band_now_mps: the scaled wheel speed now (a stock speed within the margin
-// of it is never replaced).
-static const uint64_t STALE_SPEED_LAG_FROM_NS=2250000000ULL;
-static const uint64_t STALE_SPEED_LAG_TO_NS=250000000ULL;
-static const double STALE_SPEED_SLIP_MPS=3.0/3.6;
 
 // Worker-owned. J must provide line(const char*), fail() and a bool failed.
 class BetaController {
@@ -622,6 +606,10 @@ private:
             if(r.gate==navigation::BETA_GATE_ACCEPTED&&std::isfinite(r.heading_deg)&&
                std::isfinite(r.heading_error_rad)) {
                 const unsigned code=navigation::beta_heading_source_code(r.heading_source);
+                // w: wheel km/h in tenths. A seed always carries it. For
+                // refreshes omit it when kmh already gives the same tenth.
+                if(code==1||::lround(r.wheel_kmh*10)!=::lround(r.kmh*10))
+                    append(extra,sizeof extra,&at,",\"w\":%ld",::lround(r.wheel_kmh*10));
                 append(extra,sizeof extra,&at,",\"h\":[%u,%ld,%ld",code,
                              ::lround(r.heading_deg*10),::lround(r.heading_error_rad*1800/3.14159265358979323846));
                 if(code==2&&std::isfinite(r.course_weight))
@@ -632,6 +620,7 @@ private:
                 char age[48],budget[48];
                 compact_or_null(r.entry_age_s,age);compact_or_null(r.entry_budget_m,budget);
                 append(extra,sizeof extra,&at,",\"entry\":[%s,%s,\"%s\"]",age,budget,r.entry_reason);
+                append(extra,sizeof extra,&at,",\"eps\":[%.7g,%u]",r.entry_eps,r.entry_eps_blocks);
             }
             char line[512];
             const int n=at<sizeof extra?snprintf(line,sizeof line,

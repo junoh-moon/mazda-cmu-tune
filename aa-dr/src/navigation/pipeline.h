@@ -85,12 +85,18 @@ struct BetaAnchorRecord {
     BetaAnchorGate gate;
     double hdop, kmh, displacement_ratio, streak_s; // NaN when not evaluated
     double heading_deg, heading_error_rad, course_weight;
+    double wheel_kmh; // causal four-wheel mean at an accepted fix
+    double measured_course_deg; // wheel-confirmed forward course for the garage grade, else NaN
     const char* heading_source; // see beta_heading_source_code()
     bool continuous;
-    // ENTRY_* rows: age of the last accepted GPS position (s, NaN if none),
-    // honest budget at the loss (m, NaN if unseeded) and the reason
-    // ("fresh", "fallback", "unseeded", "age", "budget", "disagree", "state").
+    // ENTRY_* triple: age of the last accepted GPS position (s, NaN if none)
+    // and honest budget (m, NaN if unseeded), both at stock loss, then reason.
+    // "fresh_at_stale" / "fallback_at_stale" reuse eligibility from the first
+    // wheel-stale fix. "fresh", "fallback", "unseeded", "age", "budget",
+    // "disagree" and "state" describe the decision at stock loss.
     double entry_age_s, entry_budget_m;
+    double entry_eps;
+    unsigned entry_eps_blocks;
     const char* entry_reason;
     // Rule F: the BETA gates assumed forward when this record was made (the
     // MODEL reverse latch was unknown). Journaled as "rev_assumed":true.
@@ -535,6 +541,9 @@ private:
     // data-valid fix since then agreed with the dead-reckoned estimate.
     uint64_t beta_fix_ns_;
     bool beta_fix_agrees_;
+    // Eligibility at the first wheel-stale FIX or the stock loss. A trusted
+    // position, a fence or a normal GPS return starts a new decision.
+    BetaAnchorGate beta_pending_entry_;
     // 3.1-3.2: start of the current run of consecutive increasing fixes.
     bool beta_streak_;
     uint64_t beta_streak_mono_, beta_streak_utc_;
@@ -594,6 +603,7 @@ private:
     void beta_assume_forward(const adapter::Observation&);
     void reset_beta(mx5_dr_context);
     mx5_dr_result beta_control(mx5_dr_control_kind);
+    adapter::SpeedCheck fix_speed_check(uint64_t now,double kmh) const;
     void beta_position(const adapter::Observation&);
     BetaAnchorGate evaluate_beta_gate(const adapter::Observation&,double* ratio) const;
     // Continuous tracking: what one data-valid fix says about the heading.

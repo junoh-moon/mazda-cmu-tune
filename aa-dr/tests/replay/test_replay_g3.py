@@ -50,6 +50,26 @@ def g3_rows(path):
 
 @unittest.skipUnless(os.path.exists(base.TOOL), "build/replay_beta missing")
 class G3ReplayIdentical(unittest.TestCase):
+    def test_contradicted_course_at_the_first_stop(self):
+        with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as store:
+            base.write_fixture(trip, tunnel=False, end=75, speed=lambda t: 2 if t < 60 else 0)
+            path = os.path.join(trip, "collector.0.jsonl")
+            with open(path) as f:
+                rows = [json.loads(line) for line in f]
+            for row in rows:
+                if row.get("utc_s") and row["receipt_ns"] < 60e9:
+                    row["kmh"] = 14
+            with open(path, "w") as f:
+                for row in rows:
+                    f.write(json.dumps(row, separators=(",", ":")) + "\n")
+            out = os.path.join(store, "garage.jsonl")
+            subprocess.run([base.TOOL, "--trip", trip, "--real-only", "--g3", "on",
+                            "--g3-garage", "on", "--g3-store", store, "--g3-out", out],
+                           check=True, stdout=subprocess.DEVNULL)
+            parked = [r for r in g3_rows(out) if r.get("event") == "written" and r["st"] == "S"]
+            self.assertTrue(parked)
+            self.assertEqual([r["hv"] for r in parked], [0])
+
     def test_sends_identical_with_tracker_off_on_and_slow_store(self):
         with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as store:

@@ -13,6 +13,7 @@
 // reverse 1 then 0 at boot, and the straight-line yaw raw 2048.
 #include "navigation/pipeline.h"
 #include "runtime/core_bridge.h"
+#include "runtime/g3_heading.h"
 #include "runtime/motion_gap.h"
 #include <cmath>
 #include <cstdio>
@@ -802,6 +803,40 @@ static void back_to_back_tunnels_keep_the_heading() {
         else if(!long_first) CHECK(r.gate==BETA_GATE_ENTRY_FALLBACK && published>0);
         else CHECK(r.gate==BETA_GATE_ENTRY_REFUSED && published==0);
     }
+}
+// A return with no accepted position never renews the seed, including a UTC-zero poll.
+static void unusable_return_preserves_outage_limits(bool zero_utc) {
+    Pipeline p; init(p,true,false);
+    BetaProfile profile=runtime::beta_profile_tunnel();
+    profile.duration_max_s=25; // exercise the same core limit in a short stream
+    CHECK(p.enable_beta(profile));
+    Plan plan=straight(); plan.fixes.pop_back();
+    const double lat=plan.fixes.back().lat;
+    for(unsigned i=1;i<=21;++i) {
+        const unsigned ms=ANCHOR_MS+1000*i;
+        if(i==5||i==21) plan.fixes.push_back(fix(ms,0));
+        else if(i<5||(i>=16&&i<21)) {
+            Fix f=fix_at(ms,lat,0);
+            if(i==16&&zero_utc) f.utc=0;
+            plan.fixes.push_back(f);
+        }
+    }
+    plan.end_ms=ANCHOR_MS+28000;
+    BetaAnchorRecord entry={};
+    double elapsed=0, distance=0;
+    bool expired=false;
+    plan.each=[&](Pipeline& q,unsigned ms) {
+        if(ms==33000) {
+            CHECK(last_entry(q,&entry));
+            elapsed=q.beta_estimate().elapsed_s;
+            distance=q.beta_estimate().distance_m;
+        }
+        if(ms==38000) expired=!q.beta_seeded() && q.beta_core_failure()==MX5_DR_E_LIMIT;
+    };
+    run(p,plan);
+    std::printf("wheel-stale return: %s, age %.2f, core %.2f s / %.1f m, expired %d\n",
+                entry.entry_reason,entry.entry_age_s,elapsed,distance,int(expired));
+    CHECK(entry.gate==BETA_GATE_ENTRY_FRESH && elapsed>21 && distance>210 && expired);
 }
 static void tunnel_entry_has_no_speed_gate() {
     const double speeds[]={0.5,5,19,61,180};
@@ -2917,15 +2952,23 @@ static void tunnel_map_episodes() {
 static void tunnel_map_fix_age_from_the_last_valid_fix() {
     SynthMap m; m.straight(0.0,50.0,0.0,800.0);
     const BetaProfile profile=runtime::beta_profile_tunnel();
-    struct Case { bool degraded; unsigned lost; bool lock; };
+    struct Case { bool degraded; unsigned lost; bool lock; bool stale_speed; };
     // degraded: the 11410 fix is valid but HDOP 6 (not accepted: the anchor
     // stays at 10410). Without it the newest valid fix is 10410.
-    const Case cases[]={{true,12460,true},{false,12460,false},{false,12400,true}};
-    for(unsigned c=0;c<3;++c) {
+    const Case cases[]={{true,12460,true,false},{false,12460,false,false},{false,12400,true,false},
+                        {false,12460,true,true}};
+    for(unsigned c=0;c<sizeof cases/sizeof cases[0];++c) {
         Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
         Plan plan; plan.end_ms=cases[c].lost+1000; plan.boot_reverse();
         for(unsigned ms=410;ms<=10410;ms+=1000) plan.fixes.push_back(fix(ms,1,36));
         if(cases[c].degraded) { Fix d=fix(11410,1,36); d.hdop=6.0; plan.fixes.push_back(d); }
+        // A fresh UTC still dates the receiver stream. The contradicted fix
+        // must contribute no coordinates, course or speed to the map match.
+        if(cases[c].stale_speed) {
+            Fix stale=fix(11410,1,4,180);
+            stale.lat+=0.005;
+            plan.fixes.push_back(stale);
+        }
         plan.fixes.push_back(fix(cases[c].lost,0,36));
         double anchor_age=-1; bool seeded=false;
         plan.each=[&](Pipeline& q,unsigned ms){
@@ -3025,7 +3068,67 @@ static void low_speed_turn_uses_the_gyro() {
     CHECK(w.wheel_steps>=30 && w.tight_steps>=30 && w.gyro_steps==w.tight_steps && switches==0);
     CHECK(std::fabs(36.0-(switched_at-from)*0.004-21.6)<1.0);
 }
+// Garage exit and approach: the receiver moves along its reported course
+// while the wheels crawl, then freezes while the car is still moving.
+static void wheel_contradicted_navigation() {
+    Pipeline exit; tunnel(exit);
+    Plan bad; bad.boot_reverse(); bad.end_ms=68000;
+    bad.wheel=[](unsigned ms){return ms<61000?2.0:0.0;};
+    for(unsigned ms=3410;ms<=60410;ms+=1000) bad.fixes.push_back(fix(ms,1,14));
+    run(exit,bad);
+    const runtime::G3Sample parked=runtime::g3_sample(exit,T(bad.end_ms),0);
+
+    // On a deceleration the lag band can still admit a fast course. A
+    // poor-HDOP baseline followed by only two good fixes cannot establish
+    // the cold-start pair and independent heading chord.
+    Pipeline braking; tunnel(braking);
+    Plan brake; brake.boot_reverse(); brake.end_ms=6600;
+    brake.wheel=[](unsigned ms){return ms<5200?13.0:4.0;};
+    Fix poor=fix(3410,1,13); poor.hdop=4;
+    brake.fixes.push_back(poor);
+    brake.fixes.push_back(fix(4410,1,13));
+    brake.fixes.push_back(fix(5410,1,13));
+    run(braking,brake);
+
+    Pipeline entry; tunnel(entry);
+    Plan stop=straight(); stop.fixes.pop_back();
+    const double lat=stop.fixes.back().lat;
+    for(unsigned k=1;k<=5;++k)
+        stop.fixes.push_back(fix_at(ANCHOR_MS+k*1000,lat+k*0.25/111320,1));
+    const unsigned loss=ANCHOR_MS+5210;
+    stop.fixes.push_back(fix(loss,0)); stop.end_ms=loss+1000;
+    run(entry,stop);
+    BetaAnchorRecord r; CHECK(last_entry(entry,&r));
+
+    // A slow, valid course can seed BETA. Only the first wheel-confirmed
+    // course at or above 10 km/h that BETA uses can grade the garage heading.
+    // The first 10 km/h fix points east although wheels and yaw track north.
+    Pipeline grade; tunnel(grade);
+    Plan normal; normal.boot_reverse(); normal.end_ms=12300;
+    normal.wheel=[](unsigned ms){return ms<8000?8.0:10.0;};
+    double north=0;
+    for(unsigned ms=3410;ms<=11410;ms+=1000) {
+        const double kmh=normal.wheel(ms);
+        north+=kmh/3.6;
+        normal.fixes.push_back(fix_at(ms,35+north/111320,kmh,ms==8410?90:0));
+    }
+    run(grade,normal);
+    uint64_t seen=0; runtime::G3Course course={};
+    CHECK(runtime::g3_find_course(grade,&seen,&course));
+    std::fprintf(stderr,"wheel evidence: seed=%d park_heading=%d eps_blocks=%u entry_age=%.2f grade_kmh=%.1f\n",
+                 int(exit.beta_seeded()),int(parked.heading_valid),exit.wheel_eps().blocks(),r.entry_age_s,course.kmh);
+    CHECK(!braking.beta_seeded());
+    CHECK(!exit.beta_seeded() && !parked.heading_valid);
+    CHECK(exit.wheel_eps().blocks()==0);
+    CHECK(std::fabs(r.entry_age_s-5.21)<0.01);
+    std::printf("garage grade: %.0f deg at %.2f s, %.0f km/h, source %u\n",
+                course.course_deg,course.mono_ns/1e9,course.kmh,course.source);
+    CHECK(course.kmh==10 && course.course_deg==0 && course.mono_ns>T(8410));
+}
 int main() {
+    unusable_return_preserves_outage_limits(false);
+    unusable_return_preserves_outage_limits(true);
+    wheel_contradicted_navigation();
     low_speed_turn_uses_the_gyro();
     beta_location_bearing_normalised();
     tunnel_zero_wheel_yaw_holds_heading();

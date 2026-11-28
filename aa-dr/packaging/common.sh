@@ -670,8 +670,8 @@ waa_bundle_ok() {
         [ -n "$waa_want" ] && [ "$waa_have" = "$waa_want" ] || return 1
     done
 }
-# Stages the payload (root-only), the waa Bluetooth XML (stock plus exactly one
-# service-16 line) and the NORMAL-only candidate built from the freshly
+# Stages the payload (root-only), the waa Bluetooth XML (stock plus service 16
+# and the hands-free eSCO S4 bit) and the NORMAL-only candidate from the freshly
 # generated normal template $1: the canonical result (the template without the
 # IMU argument, as the guard stages it with the IMU off) plus exactly three
 # differences, proven by undoing them. Returns 1 with WAA_REASON.
@@ -697,10 +697,14 @@ stage_waa() {
     WAA_REASON=xml_failed
     waa_xml_new=$BASE/waa/BdsConfiguration.xml.new.$$
     waa_stock=$ROOT/jci/bds/BdsConfiguration.xml
+    waa_hfp_stock=' hfpSupportedFeatures="0x0000006F"'
+    waa_hfp_s4=' hfpSupportedFeatures="0x0000026F"'
     awk -v what=xml -v entry=waa -f "$HERE/edit_bds.awk" "$waa_stock" > "$waa_xml_new" || return 1
     [ "$(wc -l < "$waa_xml_new")" -eq $(($(wc -l < "$waa_stock") + 1)) ] || return 1
     [ "$(grep -c -F 'name="AA Wireless"' "$waa_xml_new")" = 1 ] || return 1
-    grep -v -F 'name="AA Wireless"' "$waa_xml_new" | cmp -s - "$waa_stock" || return 1
+    [ "$(grep -c -F "$waa_hfp_s4" "$waa_xml_new")" = 1 ] || return 1
+    grep -v -F 'name="AA Wireless"' "$waa_xml_new" |
+        sed "s/$waa_hfp_s4/$waa_hfp_stock/" | cmp -s - "$waa_stock" || return 1
     hash "$waa_xml_new" > "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
     chmod 0600 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
     if [ -z "$ROOT" ]; then chown 0 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1; fi

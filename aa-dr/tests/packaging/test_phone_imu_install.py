@@ -27,6 +27,7 @@ UUID = 'FAE5777963AA4424BF7166CE5951B0BE'
 SERIAL = ('       <serialPort id="%d" name="%s" noOfInstances="1" critical="false" enabled="true" '
           'uuidServer="%s" uuidClient="%s" writeDelay="3"/>\n')
 XML = ('<bdsConfig logLevel="info">\n'
+       '   <transport uartsnifferenable="false"/>\n'  # NA 74.00.324A stock BdsConfiguration.xml
        '   <didInfo enableDid="true" productId="0x5701" version="0x0001" />\n'
        '    <!-- authored fixture, not the OEM file -->\n'
        '   <serviceConfiguration>\n'

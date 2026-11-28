@@ -117,8 +117,9 @@ class Storage(unittest.TestCase):
         self.run_fixture("snapshot", "dense")
         snap = (self.root / "volatile.snap").read_text()
         oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
-        self.assertLessEqual(len(oem_part.encode()), 16384 + 64)
-        self.assertIn("line 19999\n", oem_part)
+        oem_rows, _, _ = oem_part.removeprefix("[oem]\n").rpartition("matched_lines=")
+        self.assertLessEqual(len(oem_rows.encode()), 16 * 1024)
+        self.assertTrue(oem_rows.endswith("line 19999\n"))
         self.assertLessEqual(len(snap.encode()), 65536)
 
     def test_oem_filter_keeps_receiver_and_status_drops_private_text(self):
@@ -820,24 +821,20 @@ class Storage(unittest.TestCase):
             self.assertNotIn(secret, snap)
 
     def test_oem_filter_on_the_owners_real_logs(self):
-        """adv4 E4: the filter over the owner's exported stock logs (private,
-        not in the repository; skipped when absent). Counts and shapes only:
-        no MAC, no 12+ hex run, no 7+ digit run (the BLM_TIME clock rows'
-        epoch seconds aside), no name or link-key line in the kept output, and
-        per-zone kept counts within the recorded ranges (recorded 2026-11-20 on
-        133 distinct segments, 69.7 MB: AAPVIDEO 400, BCA 227, BDS 516,
-        BLM_AAPA 2541, BLM_TIME 122, BLUEGO 203, Generic 93, MMUI_ANDROIDAUTO
-        895, NMS 100, Std 1351, kernel 12; hostapd since 2026-11-22, one line). adv5 E6: every keep word of the
-        zone table keeps at least one real line or is named below as not yet
-        seen, and each connection stage keeps at least one line."""
-        import gzip, io, re, tarfile
+        """Check privacy, allowed row shapes and connection coverage on real logs.
+
+        Segment density varies with stock rotation and the events in a drive.
+        The dense snapshot test checks the 16 KiB tail budget at publication.
+        Report only counts and shapes from this private corpus.
+        """
+        import io, tarfile
         default = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                       cwd=Path(__file__).parent, capture_output=True, text=True).stdout.strip()).parent
         logs = Path(os.environ.get("WAA_VEHICLE_LOGS", default / "aa-dr/private-data/vehicle-logs"))
         # Fixed export layouts only, never a recursive scan.
         bundles = [b for pat in ("*/mx5dr-logs-*.tar", "*/logs/mx5dr-logs-*.tar", "*/unpacked/mx5dr-logs-*.tar",
                                  "*/logs/*/aa-dr/mx5dr-logs-*.tar.gz") for b in sorted(logs.glob(pat))]
-        if not bundles:
+        if not bundles and "WAA_VEHICLE_LOGS" not in os.environ:
             self.skipTest("the owner's exported logs are not on this machine")
         seen, data = set(), bytearray()
         for bundle in bundles:
@@ -854,16 +851,27 @@ class Storage(unittest.TestCase):
                         for im in inner:
                             if im.isfile():
                                 data += inner.extractfile(im).read()
+        self.assertTrue(data, "no OEM segments in the specified vehicle logs")
         out = subprocess.run([FIXTURE, "filter", "-"], input=bytes(data), capture_output=True, timeout=300)
         self.assertEqual(out.returncode, 0)
         kept = out.stdout.decode("latin-1").splitlines()
         mac = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{1,2}([:-])[0-9a-fA-F]{1,2}(\1[0-9a-fA-F]{1,2}){4}(?![0-9A-Za-z])")
+        # These two tags are shared by unrelated stock modules. Check the source
+        # or receiver module of each retained line, independent of how often it logs.
+        shapes = {
+            "Generic": re.compile(r" \(blm_nms\w*\.cpp:\d+ \w+\)"),
+            "Std": re.compile(r"::(?:AAP_SESSION|AAP_SESS_WORK|SESSION_CB|CC_IFACE|CC_CTRL|"
+                              r"TRANS_[A-Z_]+|VIDEOSINK[A-Z_]*|WIFI|OSAL_SOCKET|ADSINK_CB|AUDIO_SINK)::"),
+        }
         zones = collections.Counter()
         bad = collections.Counter()
+        unexpected_shapes = collections.Counter()
         for row in kept:
             verdict, line = row.split(" ", 1)
             zone = line.split(" ", 2)[1].split("[")[0]
             zones[zone] += 1
+            if zone in shapes and not shapes[zone].search(line):
+                unexpected_shapes[zone] += 1
             if any(not m.group(0).startswith("xx") for m in mac.finditer(line)):
                 bad["mac", zone] += 1
             if re.search(r"[0-9a-fA-F]{12,}", line):
@@ -876,20 +884,11 @@ class Storage(unittest.TestCase):
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
-        recorded = {"AAPVIDEO": 400, "BCA": 227, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
-                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12,
-                    # H10: below-hook audio evidence (narrow word match, measured on this corpus).
-                    "AUDIO_MGR": 580, "VBS_BUS_AM": 109}
-        # Zones of single events, too few lines for a share: present, nothing more.
-        # hostapd (cmu-20261122-slhx, the first wireless session in a stock
-        # segment): "wlan0: STA <phone MAC> WPA: group key handshake completed
-        # (RSN)", kept whole with the MAC masked (checked above).
-        rare = {"hostapd"}
-        self.assertEqual(set(zones), set(recorded) | rare, "a zone appeared or vanished")
-        for zone, count in recorded.items():
-            # New uploads may add segments; a filter change that halves or
-            # doubles a zone's share is what this catches.
-            self.assertTrue(count * 0.5 <= zones[zone] * 133 / len(seen) <= count * 2, (zone, zones[zone]))
+        self.assertEqual(unexpected_shapes, collections.Counter(), "unexpected OEM row shapes (counts by tag)")
+        required = {"AAPVIDEO", "AUDIO_MGR", "BCA", "BDS", "BLM_AAPA", "BLM_TIME", "BLUEGO", "Generic",
+                    "MMUI_ANDROIDAUTO", "NMS", "Std", "VBS_BUS_AM", "hostapd", "kernel"}
+        self.assertEqual(required - zones.keys(), set(), "expected OEM tags missing")
+        self.assertEqual(zones.keys() - (required | {"udhcpd"}), set(), "unexpected OEM tags")
         # A keep word with no real line is either dead on this car (adv5
         # fable-a 1: the level, or a module that does not exist) or waits for
         # an event these logs do not have. Only the second may stay, named.

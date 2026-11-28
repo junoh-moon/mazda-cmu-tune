@@ -35,6 +35,7 @@
  *   snd_pcm_writei                      while a session pushes media, on the media device: the first non-zero write,
  *                                       -EPIPE answers, non-zero frames (routing evidence) and all-zero runs; every call
  *                                       passes through unchanged
+ *   snd_pcm_delay                       records the stock sink's own result on the measured media handle
  * In an AAC offer the phone's units go to our own decoder and its PCM into the rescue PCM player (path own), PCM sent
  * into the AAC sink into the rescue player (path pcm); the AAC player is never fed. Without an AAC offer the units are
  * framed into the AAC player (below).
@@ -165,6 +166,8 @@ typedef int (*play_fn)(void *, int, int, int);
 typedef int (*bus_fn)(void *bus, void *msg, void *user);
 typedef unsigned (*add_watch_fn)(void *bus, bus_fn func, void *user);
 typedef void (*parse_state_fn)(void *msg, int *old, int *now, int *pending);
+typedef int (*delay_fn)(void *, long *);
+static delay_fn n_delay;
 static push_fn n_push;
 static play_fn n_play;
 static add_watch_fn n_watch;
@@ -341,6 +344,7 @@ static void arm_slot(void)
 __attribute__((constructor)) static void resolve(void)
 {
     int e = errno;
+    n_delay = (delay_fn)next_sym("libasound.so.2", "snd_pcm_delay");
     n_push = (push_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_push_buffer");
     n_play = (play_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_play");
     n_watch = (add_watch_fn)next_sym(GST_LIB, "gst_bus_add_watch");
@@ -463,16 +467,16 @@ static struct gap_ring g_gaps;
  * arrival, Stop and the 1 Hz publisher fold them into the minute. One media
  * writer per rescue player (W15/W26, 480 frames per write); overlapping device
  * lifetimes or a full ring can cost observations, never a device write. */
-enum { WRITE_OBS = 256, KEEP_DELAY = -2 };
+enum { WRITE_OBS = 256 };
 struct write_obs {
     long long now;
     struct sound_count samples;
-    long delay;
+    void *pcm;
     unsigned epoch;
 };
 static struct {
     struct write_obs buf[WRITE_OBS];
-    unsigned head, tail, lost, next_query;
+    unsigned head, tail, lost;
     unsigned char busy;
 } writes;
 static struct {
@@ -482,7 +486,7 @@ static struct {
     int own, incomplete;
     long long stop, last_sound;
     unsigned long long zeros;
-    long cached_delay;
+    void *pcm; /* handle of the last accepted media write folded in this Start */
 } meter;
 
 static void observe_write(struct write_obs w)
@@ -540,11 +544,11 @@ static void meter_drain(void)
             meter.zeros = 0;
             continue;
         }
-        if (w.delay != KEEP_DELAY) meter.cached_delay = w.delay;
-        meter_write(&meter.frames, w.samples, meter.cached_delay, w.now);
+        meter.pcm = w.pcm;
+        meter_write(&meter.frames, w.samples);
         if (w.samples.sound && w.now > meter.last_sound) meter.last_sound = w.now;
         if (!meter.stop) {
-            a->lead = meter_lead(&meter.frames, w.now);
+            a->lead = meter_lead(&meter.frames);
             if (w.samples.sound) {
                 gap_silence(a, w.now, (unsigned)(meter.zeros / 48));
                 meter.zeros = 0;
@@ -563,7 +567,7 @@ static void meter_reset(void)
     }
     memset(&meter.frames, 0, sizeof meter.frames);
     __atomic_store_n(&meter.own, 0, __ATOMIC_RELAXED);
-    meter.cached_delay = -1;
+    meter.pcm = NULL;
     meter.incomplete = 0;
     meter.stop = meter.last_sound = 0;
     meter.zeros = 0;
@@ -574,7 +578,7 @@ static void meter_reset(void)
 static unsigned char playback_lead(long long now)
 {
     meter_drain();
-    unsigned lead = meter.own ? meter_lead(&meter.frames, now) : 0;
+    unsigned lead = meter.own ? meter_lead(&meter.frames) : 0;
     if (meter.own) audio_minute(now)->lead = lead;
     return (unsigned char)lead;
 }
@@ -874,7 +878,7 @@ static int rescue_push(const uint8_t *d, size_t n, const struct sound_count *sam
         meter_drain();
         __atomic_store_n(&meter.own, 1, __ATOMIC_RELAXED);
         meter_send(&meter.frames, *samples);
-        audio_minute(now)->lead = meter_lead(&meter.frames, now);
+        audio_minute(now)->lead = meter_lead(&meter.frames);
     }
     pthread_mutex_unlock(&g_mx);
     if (!pcm) return -2;
@@ -1491,13 +1495,39 @@ typedef const char *(*pcm_name_fn)(void *);
 static pcm_name_fn n_pcm_name;
 typedef long (*f2b_fn)(void *, long);
 static f2b_fn n_f2b;
-static int (*n_delay)(void *, long *);
+/* Stock asks for delay on audio-clock reads, including during teardown. Keep
+ * its last successful media sample only if it can be recorded immediately. */
+EXPORT int snd_pcm_delay(void *pcm, long *frames)
+{
+    delay_fn real = n_delay; /* aap_service links libasound.so.2 at startup */
+    if (!real) { /* another process may have loaded ALSA later */
+        int saved = errno;
+        real = (delay_fn)next_sym("libasound.so.2", "snd_pcm_delay");
+        errno = saved;
+        if (!real) return -ENOSYS;
+    }
+    unsigned epoch = __atomic_load_n(&meter.epoch, __ATOMIC_ACQUIRE);
+    int r = real(pcm, frames), e = errno;
+    if (r == 0 && frames && *frames >= 0 && __atomic_load_n(&meter.own, __ATOMIC_RELAXED)) {
+        long long now = mono_ms();
+        if (!pthread_mutex_trylock(&g_mx)) {
+            if (S.open && meter.epoch == epoch && pcm == meter.pcm) {
+                struct gap_audio *a = audio_minute(now);
+                a->delay_at = now;
+                a->delay_frames = (unsigned)*frames;
+            }
+            pthread_mutex_unlock(&g_mx);
+        }
+    }
+    errno = e;
+    return r;
+}
+
 EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
 {
     if (!n_writei) {
         n_writei = (writei_fn)dlsym(RTLD_NEXT, "snd_pcm_writei");
         n_pcm_name = (pcm_name_fn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
-        n_delay = (int (*)(void *, long *))dlsym(RTLD_DEFAULT, "snd_pcm_delay");
         n_f2b = (f2b_fn)dlsym(RTLD_DEFAULT, "snd_pcm_frames_to_bytes");
         if (!n_writei) return -38; /* -ENOSYS */
     }
@@ -1526,14 +1556,7 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
             if (r > 0 && b == r * 4 && __atomic_load_n(&meter.own, __ATOMIC_RELAXED)) {
                 struct sound_count samples = i < b ? sound_count(buf, (unsigned)r) :
                                                      (struct sound_count){.frames=(unsigned)r};
-                long delay = KEEP_DELAY;
-                unsigned due = __atomic_load_n(&writes.next_query, __ATOMIC_RELAXED);
-                if ((int32_t)((unsigned)now - due) >= 0 &&
-                    __atomic_compare_exchange_n(&writes.next_query, &due, (unsigned)now + 100,
-                                                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                    if (!n_delay || n_delay(pcm, &delay) || delay < 0) delay = -1;
-                }
-                observe_write((struct write_obs){now, samples, delay, epoch});
+                observe_write((struct write_obs){now, samples, pcm, epoch});
             }
             if (r == -EPIPE) {
                 __sync_fetch_and_add(&S.xrun, 1);
@@ -1605,6 +1628,7 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
         pthread_mutex_lock(&g_mx);
         if (mine && meter.stop == t0) {
             meter_drain();
+            meter.pcm = NULL;
             audio_minute(t0)->lead = 0; /* closed device */
         }
         if (mine && ms > (long long)S.stop_ms_max) S.stop_ms_max = (unsigned long long)ms;

@@ -82,7 +82,7 @@ def records(lines):
         heads.append(dict(parts=current[f["r"]], boot=boot, r=f["r"], start=int(a), end=int(b), ms=int(f["ms"]), n=tuple(int(x) for x in f["n"].split("/")),
                           l=int(f["l"]), ov=int(f["ov"]), lost=int(f["lost"]), g0=int(f["g"]), k=int(f["k"]),
                           h=tuple(map(int, f["h"].split("/"))) if "h" in f else None,
-                          crc=int(f["c"], 16), d=f["d"], p=f.get("p", ""), q=f.get("q"), z=f.get("z"), tail=f.get("tail")))
+                          crc=int(f["c"], 16), d=f["d"], p=f.get("p", ""), q=f.get("q"), z=f.get("z"), tail=f.get("tail"), ad=f.get("ad")))
     out = {}
     for h in heads:
         key = (h["boot"], h["start"], h["end"])
@@ -116,7 +116,7 @@ if __name__ == "__main__":
                 if rec["q"]:
                     q, drops, prefill = rec["q"].split("/")
                     print(f"  end_lead_ms={lead_ms(q)} cap_drops={drops} prefills={prefill} "
-                          f"zero_runs={rec['z']} stop_tail_ms={rec['tail']}")
+                          f"zero_runs={rec['z']} stop_tail_ms={rec['tail']} stock_delay_offset_ms/frames={rec['ad']}")
                 for i, g in enumerate(rec["gaps"] or ()):
                     print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}" +
                           (f" lead_ms={rec['leads'][i]}" if rec["leads"] is not None else ""))

@@ -30,6 +30,8 @@ struct gap_audio {
     struct { long long end; unsigned ms; } worst;
     int active, stopped, incomplete;
     unsigned tail;
+    long long delay_at; /* last stock ALSA sample, CLOCK_MONOTONIC ms */
+    unsigned delay_frames;
 };
 void gap_silence(struct gap_audio *a, long long end, unsigned ms);
 struct gap_play {

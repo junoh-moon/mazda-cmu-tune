@@ -199,6 +199,8 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
             at += (size_t)snprintf(row + at, GAP_LINE - at, ",%lld/%u", a->worst.end - p->from, a->worst.ms);
         if (a->stopped)
             at += (size_t)snprintf(row + at, GAP_LINE - at, " tail=%u", a->tail);
+        if (a->delay_at && a->delay_at >= p->from && a->delay_at <= to)
+            at += (size_t)snprintf(row + at, GAP_LINE - at, " ad=%lld/%u", a->delay_at - p->from, a->delay_frames);
         if (len) {
             memcpy(row + at, " p=", 3);
             at += 3;

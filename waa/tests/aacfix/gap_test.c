@@ -11,24 +11,22 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
-/* The file/null ALSA sink in the stock-player gate has no hardware delay.
- * Exercise the separate, variable downstream queue in frames at 48 kHz. */
-static void device_lead(void)
+/* Stock's media sink asks ALSA for delay at transitions. The gap endpoint
+ * must still measure pending hand-offs during steady playback. */
+static void upstream_lead(void)
 {
     struct playmeter m = {0};
     meter_send(&m, (struct sound_count){4800, 4800, 4800});
-    meter_write(&m, (struct sound_count){4800, 4800, 4800}, 4800, 1000);
-    CHECK(meter_lead(&m, 1000) == 6, "100 ms of music still queued in ALSA");
-    meter_write(&m, (struct sound_count){4800, 0, 0}, 4800, 1100);
-    CHECK(meter_lead(&m, 1100) == 1, "queued device zeros counted as music");
+    CHECK(meter_lead(&m) == 6, "100 ms submitted before first ALSA write");
+    meter_write(&m, (struct sound_count){4800, 4800, 4800});
+    CHECK(meter_lead(&m) == 1, "ALSA accepted all frames; device queue counted upstream");
+    meter_write(&m, (struct sound_count){4800, 0, 0});
+    CHECK(meter_lead(&m) == 1, "missing ALSA sample hid empty upstream queue");
     meter_send(&m, (struct sound_count){4800, 0, 0});
-    CHECK(!meter_lead(&m, 1100), "authored silence confused with sink fill");
+    CHECK(!meter_lead(&m), "authored silence confused with sink fill");
     meter_send(&m, (struct sound_count){48, 48, 48});
-    meter_write(&m, (struct sound_count){48, 48, 48}, 0, 1210);
-    CHECK(meter_lead(&m, 1210) == 1, "later sound did not resolve source silence");
-    meter_write(&m, (struct sound_count){480, 0, 0}, -1, 1220);
-    CHECK(!meter_lead(&m, 1220), "missing ALSA delay reported as empty");
-
+    meter_write(&m, (struct sound_count){48, 48, 48});
+    CHECK(meter_lead(&m) == 1, "later sound did not resolve source silence");
 }
 static struct gap_ring R;
 static struct gap_pub P;
@@ -192,7 +190,7 @@ static void scenarios(const char *dir)
         if (k == 1900) { R.ev[1].before = 16; R.ev[1].after = 0; }
         if (k % 300 == 0) pass(at, 0);
     }
-    R.play.audio[100 % 3] = (struct gap_audio){.bucket=100, .active=1, .lead=1};
+    R.play.audio[100 % 3] = (struct gap_audio){.bucket=100, .active=1, .lead=1, .delay_at=6004321, .delay_frames=4800};
     pass(6063000, 0);
     CHECK(P.rseq == 1, "sparse: %llu records", P.rseq);
     write_case(dir, "sparse", ALL, NALL);
@@ -295,7 +293,7 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[2], "budget")) {
         budget(argv[1]);
     } else {
-        device_lead();
+        upstream_lead();
         detection();
         score_cutoff();
         if (argc > 1) scenarios(argv[1]);

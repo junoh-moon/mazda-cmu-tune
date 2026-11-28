@@ -2134,6 +2134,11 @@ static void read_gap_rows(int changed_only)
             if ((size_t)width >= sizeof head) continue;
             if (t && sscanf(t, " tail=%15[0-9]", tail) == 1)
                 width += snprintf(head + width, sizeof head - (size_t)width, " tail=%s", tail);
+            if ((size_t)width >= sizeof head) continue;
+            const char *ad = strstr(obs, " ad=");
+            unsigned offset, frames;
+            if (ad && sscanf(ad, " ad=%u/%u", &offset, &frames) == 2)
+                width += snprintf(head + width, sizeof head - (size_t)width, " ad=%u/%u", offset, frames);
             if (p) sscanf(p, " p=%600[0-9A-Za-z_-]", pairs);
         }
         if (width < 0 || (size_t)width >= sizeof head) continue;

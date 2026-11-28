@@ -13,6 +13,3 @@ except the files below.
 
 Mazda, Mazda Connect and MX-5 are trademarks of their owners. This project is
 not affiliated with Mazda, Johnson Controls or any other company.
-
-No Mazda firmware files are stored in Git. Some recipes quote short anchor
-lines of Mazda/JCI files so the car can edit its own copies.

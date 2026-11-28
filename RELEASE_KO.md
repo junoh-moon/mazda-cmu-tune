@@ -76,7 +76,7 @@ ZIP에 포함된 외부 파일의 출처와 라이선스는 [NOTICE.md](NOTICE.m
    결과: ZIP, `.sha256`, `RELEASE_NOTES.md` 초안(구성요소 버전, 외부 패키지 고정값, 구성요소별 변경).
 6. **확인**
    - ZIP을 빈 폴더에 풉니다. `.up`이 루트에 1개만 있는지 확인합니다. TouchTune의 진입 파일은 `third_party/touchtune/LAUNCHER.bin`으로 들어 있고, 차에서 `car/drivetouch.sh`가 `/tmp` 사본에 원래 이름으로 되살려 실행합니다(이름이 253자라 USB 깊은 경로에 두면 Windows에서 복사되지 않음).
-   - `cmutune/`에 순정 파일이 없는지 확인합니다(레시피와 스크립트만).
+   - ZIP의 `cmutune/`에는 빌드한 패키지 파일과 `release.txt`, `build-info.txt`가 들어 있는지 확인합니다.
    - mazda-aa-dr의 `verify_bundle_manifest`가 일반 sh와 busybox sh에서 통과하는지 확인합니다.
    - `third_party/touchtune/`을 복사해 `LAUNCHER.bin`을 `LAUNCHER.NAME`의 이름으로 바꾼 뒤 TouchTune의 `mzd_verify_payload`가 통과하는지 확인합니다.
    - 실차 재현: `python3 tests/e2e_release_test.py <릴리즈 ZIP> <v0.7.7 ZIP>[,<그 뒤 릴리즈 ZIP>...]`(약 15분, 한 번에 하나씩: 메모리). 직전 릴리즈들은 차가 거친 순서대로 쉼표로 잇습니다(첫 번째는 v0.7.7: export의 AA DR이 1.0.4 이전이라 통합 릴리즈는 거절함). v0.7.7만 주면 TouchTune 경로, v0.7.7,v1.1.0이면 주인 차와 같은 경로입니다. 순정 rootfs 사본에 차의 export를 얹고, 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 직전 릴리즈 설치 → INSTALL → SAVE LOGS → REINSTALL → REMOVE → (재시작 뒤) 남은 파일 삭제 → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. 대역(화면, SafeReboot, 테스트용 guard, sha256, TouchTune)은 스크립트 머리말에 있습니다.

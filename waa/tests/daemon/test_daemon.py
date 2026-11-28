@@ -3516,6 +3516,43 @@ class Trial(unittest.TestCase):
     def test_guard_survives_an_inflight_radio_sample(self):
         self.check_slow_radio_sample(True)
 
+    def check_quiet_link_checkpoint(self, fail):
+        self.use_clock()
+        self.challenger("n4")
+        syncs = self.root / "sample-syncs"
+        if not fail:
+            self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
+        netstat = self.proc.parent / "net/netstat"
+        netstat.parent.mkdir(exist_ok=True)
+        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 300\n")
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("resources transport=wireless sample=active")
+        if fail:
+            (self.state / ".radio-arm.new").mkdir()
+        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 327\n")
+        self.advance(60)
+        if fail:
+            self.logged("radio_arm_save_failed")
+            try:
+                wait_for(lambda: self.arms() == ["b", "a"], 8)
+            finally:
+                print("AP launches after quiet-link save failure:", self.arms(), flush=True)
+            self.assertIn("fw=stock ", (self.root / "radio/want").read_text())
+        else:
+            wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
+            first = syncs.read_text().splitlines()[0]
+            self.assertEqual(first.split()[:2], ["worker", "begin"], first)
+            print("quiet-link radio checkpoint fsync:", first, flush=True)
+
+    def test_quiet_link_checkpoint_runs_on_worker(self):
+        self.check_quiet_link_checkpoint(False)
+
+    def test_failed_quiet_link_checkpoint_releases_the_challenger_ap(self):
+        self.check_quiet_link_checkpoint(True)
+
     def test_failed_minute_write_releases_the_challenger_ap(self):
         self.challenger("n4")
         _, state = self.aac_state()

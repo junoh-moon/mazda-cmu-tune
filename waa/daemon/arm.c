@@ -1748,11 +1748,14 @@ void arm_sample_started(void)
     g_dirty = g_sample_queued = g_retire_queued = g_adverse = 0;
 }
 
-/* During playback the producer's completed minute owns the checkpoint.
- * Keep the normal minute observation for a silent offer. */
+/* During playback the producer owns the checkpoint. A silent minute can
+ * still credit the link or observe no-play. Use the same sample worker. */
 void arm_quiet_checkpoint(void)
 {
-    if (!arm_polling_enabled() || !g_played) arm_checkpoint();
+    if (arm_polling_enabled() && g_played) return;
+    g_polling = 1;
+    arm_checkpoint();
+    g_polling = 0;
 }
 
 void arm_playback_request(void)

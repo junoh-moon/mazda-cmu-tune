@@ -32,7 +32,7 @@ import test_packaging
 import test_waa_install as w
 
 sys.path.insert(0, str(test_packaging.PACK.parents[1] / 'waa/tests'))
-from stream_derive import legacy_aac60
+from stream_derive import legacy_aac60, oem_video_layout
 
 STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
 AAC = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
@@ -417,6 +417,41 @@ class Stream(w.WithGuard):
                                  'unexpected source still produced a derived video file')
                 self.assertTrue((self.base / 'waa/aap-plain.aac.xml').is_file())
                 self.assertEqual(ucp.read_bytes(), changed)
+
+    def test_oem_video_layout_is_required_for_both_paths(self):
+        sources = {name: self.root / rel for name, rel in LIVE.items()}
+        originals = {name: oem_video_layout(path.read_bytes()) for name, path in sources.items()}
+        for name, path in sources.items():
+            path.write_bytes(originals[name])
+        self.selftest_install('pass', target=True)
+        self.assertEqual(self.files(), AAC)
+        fps = b'<fps>60</fps>'
+        depth = b'<decoder_additional_depth>3</decoder_additional_depth>'
+        for name, path in sources.items():
+            original = originals[name]
+            declaration, _, rest = (self.base / 'waa' / name).read_bytes().split(b'\n', 2)
+            self.assertEqual(declaration + b'\n' + rest, original.replace(fps, b'<fps>30</fps>').replace(
+                b'<type>PCM_48KHZ_2</type>', b'<type>AAC_LC_48KHZ_2</type>'))
+
+        # The stock receiver did not handle resolution/codec_profile/fps (review v82a).
+        for name, path in sources.items():
+            original = originals[name]
+            variants = {
+                'nested fps': original.replace(fps, b'<codec_profile>' + fps + b'</codec_profile>'),
+                'nested depth': original.replace(depth, b'<codec_profile>' + depth + b'</codec_profile>'),
+                'missing value': original.replace(b'<value>800x480</value>', b''),
+                'wrong value': original.replace(b'<value>800x480</value>', b'<value>1024x600</value>'),
+            }
+            for shape, changed in variants.items():
+                with self.subTest(path=name, shape=shape):
+                    path.write_bytes(changed)
+                    r = self.selftest_install('pass', target=True)
+                    self.assertIn('Wireless AA (optional) prepared', r.stdout)
+                    self.assertFalse((self.base / 'waa' / name).exists(),
+                                     'unexpected OEM source still produced a derived copy')
+                    self.assertIn('derive_aap: expected supported video layout', r.stderr)
+                    self.assertEqual(path.read_bytes(), changed)
+            path.write_bytes(original)
 
     def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
         self.selftest_install('pass', target=True)

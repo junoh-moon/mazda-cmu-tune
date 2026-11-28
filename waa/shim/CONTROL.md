@@ -53,8 +53,12 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    XML this is a direct change to `resolution/fps`. The supported factory 800×480 XML places fps and decoder depth
    outside the resolution where the receiver uses them. Putting both under `resolution` makes fps
    effective. The same exact edit spells out the factory offer's effective density of 160 and depth
-   of 3, which the receiver otherwise gets from defaults. The discovery gate checks all video
-   fields and audio configs before and after. The protocol's video enum has `FPS_60=1` and `FPS_30=2`.
+   of 3, which the receiver otherwise gets from defaults. The installer accepts the two supported
+   video layouts for both plain and UCP. The shim requires fps and depth directly under
+   `resolution` in either derived layout. An unsupported live layout produces no copy for that
+   path and the installer logs the derivation reason. A supplied copy with an unsupported layout
+   gives `why=derived-corrupt`. The discovery gate checks all video fields and audio configs
+   before and after. The protocol's video enum has `FPS_60=1` and `FPS_30=2`.
    The stock attribute validator at `aap_service:0x1d794` accepts 60 and 30. There is no 45 fps offer.
 
    A 30 fps offer requires the shim to choose the derived copy and the receiver's AAC offer guard

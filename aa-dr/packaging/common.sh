@@ -782,11 +782,10 @@ remove_waa() {
 # and records the source and body SHA-256 for the shim to verify. An unsupported source
 # leaves no copy for that path, so the receiver uses the live file.
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
-# The two edited fields have the same spelling in both pinned stock and oem-aa-mod files.
-# The receiver reads fps inside resolution. Move the factory file's legacy fps line there;
-# oem-aa-mod already puts it there. Count candidates in the whole input including comments,
-# then validate their locations outside comments.
-# Keep all other bytes, including the existing indentation and XML declaration.
+# Match the complete video block in the supported factory and oem-aa-mod layouts.
+# Only the factory layout needs its legacy fps and depth moved into resolution.
+# Count candidates in the whole input including comments, and edit the actual video
+# block and media field. Keep the other bytes, indentation and XML declaration.
 WAA_DERIVE_AWK='
 function die(s) { print "derive_aap: " s > "/dev/stderr"; bad=1; exit 3 }
 { all=all $0 "\n" }
@@ -810,29 +809,35 @@ END {
     shape=all
     gsub(/<!--([^-]|-[^-])*-->/, "", shape)
     if (index(shape, "<!--") || !match(shape, /<application>[[:space:]]*<video>/)) die("expected application video")
-    video=substr(shape, RSTART+RLENGTH)
-    end=index(video, "</video>")
-    if (!end || !index(substr(video, 1, end-1), "<fps>60</fps>")) die("expected video fps 60")
-    res_end=index(video, "</resolution>")
-    if (video !~ /^[[:space:]]*<resolution>/ || !res_end || res_end >= end) die("expected video resolution")
-    if (substr(video, end) !~ /^<\/video>[[:space:]]*<audio>[[:space:]]*<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
+    tail=substr(shape, RSTART+RLENGTH)
+    end=index(tail, "</video>")
+    if (!end || substr(tail, end) !~ /^<\/video>[[:space:]]*<audio>[[:space:]]*<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
         die("expected application media type PCM_48KHZ_2")
-    resolution=substr(video, 1, res_end-1)
-    if (index(resolution, "<fps>60</fps>")) {
-        if (!index(resolution, "<decoder_additional_depth>3</decoder_additional_depth>"))
-            die("expected video decoder depth")
-        sub(/<fps>60<\/fps>/, "<fps>30</fps>", all)
-    } else {
-        # The factory settings fall back as a group. Move depth with fps and
-        # use the density the factory receiver actually offers (160).
-        if (resolution !~ /^[[:space:]]*<resolution>[[:space:]]*<value>800x480<\/value>[[:space:]]*<density>141<\/density>[[:space:]]*$/ ||
-            split(all, parts, /<\/resolution>/) != 2 ||
-            !sub(/<density>141<\/density>\n            <\/resolution>/,
-                 "<density>160</density>\n                <fps>30</fps>\n                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>", all) ||
-            !sub(/\n                <decoder_additional_depth>3<\/decoder_additional_depth>\n            <\/codec_profile>\n            <fps>60<\/fps>\n        <\/video>/,
-                 "\n            </codec_profile>\n        </video>", all))
+    video=substr(tail, 1, end-1)
+    # Locate those exact bytes in the original. A comment inside video is unsupported.
+    if (!match(all, /<application>[ \t\n]*<video>/)) die("expected application video")
+    video_at=RSTART+RLENGTH
+    if (substr(all, video_at, length(video)+8) != video "</video>") die("expected uncommented video")
+
+    layout="<video>" video "</video>"
+    gsub(/>[ \t\n]+</, "><", layout)
+    start="<video><resolution><value>800x480</value><density>141</density>"
+    depth="<decoder_additional_depth>3</decoder_additional_depth>"
+    codec="<codec_profile><value>H.264_BP_L3.1</value>"
+    oem=start "<real_density>141</real_density><par>10670</par><fps>60</fps>" depth "</resolution>" codec "</codec_profile></video>"
+    factory=start "</resolution>" codec depth "</codec_profile><fps>60</fps></video>"
+    video_len=length(video)
+    if (layout == oem) {
+        sub(/<fps>60<\/fps>/, "<fps>30</fps>", video)
+    } else if (layout == factory) {
+        # Move both fields and spell out the density the factory receiver offers (160).
+        if (!sub(/<density>141<\/density>\n            <\/resolution>/,
+                 "<density>160</density>\n                <fps>30</fps>\n                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>", video) ||
+            !sub(/\n                <decoder_additional_depth>3<\/decoder_additional_depth>\n            <\/codec_profile>\n            <fps>60<\/fps>\n        $/,
+                 "\n            </codec_profile>\n        ", video))
             die("expected factory video layout")
-    }
+    } else die("expected supported video layout")
+    all=substr(all,1,video_at-1) video substr(all,video_at+video_len)
     match(all, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
     at=RSTART; len=RLENGTH
     seg=substr(all,at,len); sub(/PCM_48KHZ_2/,"AAC_LC_48KHZ_2",seg)

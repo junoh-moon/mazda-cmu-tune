@@ -1476,19 +1476,41 @@ static size_t replace_xml(char *xml, size_t size, char *at, size_t len, const ch
     memcpy(at, text, n);
     return size - len + n;
 }
+/* A line break in the pattern allows XML whitespace between adjacent fields. */
+static int xml_video_matches(const char *xml, const char *pattern)
+{
+    for (;;) {
+        size_t n = strcspn(pattern, "\n");
+        xml += strspn(xml, " \t\n");
+        if (strncmp(xml, pattern, n)) return 0;
+        if (!pattern[n]) return 1;
+        xml += n;
+        pattern += n + 1;
+    }
+}
 static int derived_matches_source(char *xml, size_t size, const char *src)
 {
-    static const char fps30[] = "<fps>30</fps>";
+    static const char oem_video[] =
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n"
+        "<real_density>141</real_density>\n<par>10670</par>\n<fps>30</fps>\n"
+        "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
+        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
+    static const char factory_video[] =
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>160</density>\n<fps>30</fps>\n"
+        "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
+        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char aac[] = "<type>AAC_LC_48KHZ_2</type>", pcm[] = "<type>PCM_48KHZ_2</type>";
-    char *video = strstr(xml, "<video>");
-    char *end = video ? strstr(video, "</video>") : NULL;
-    char *res = video ? strstr(video, "<resolution>") : NULL;
-    char *res_end = res ? strstr(res, "</resolution>") : NULL;
-    char *fps = strstr(xml, "<fps");
-    char *depth = res ? strstr(res, "<decoder_additional_depth>3</decoder_additional_depth>") : NULL;
-    if (!end || !res_end || res_end >= end || !fps || fps < res || fps >= res_end ||
-        strncmp(fps, fps30, sizeof fps30 - 1) || strstr(fps + 1, "<fps") ||
-        !depth || depth >= res_end || xml_in_comment(xml, fps) || xml_in_comment(xml, depth)) return 0;
+    char *app = strstr(xml, "<application>");
+    if (!app || xml_in_comment(xml, app)) return 0;
+    char *video = app + strlen("<application>");
+    int oem = xml_video_matches(video, oem_video);
+    if (!oem && !xml_video_matches(video, factory_video)) return 0;
+
+    char *res = strstr(video, "<resolution>");
+    char *res_end = strstr(res, "</resolution>");
+    char *end = strstr(res_end, "</video>");
+    char *fps = strstr(res, "<fps>30</fps>");
+    if (strstr(xml, "<fps") != fps || strstr(fps + 1, "<fps")) return 0;
 
     char *type = strstr(end, "<stream_media>");
     if (!type) return 0;
@@ -1499,8 +1521,10 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
     size = replace_xml(xml, size, type, sizeof aac - 1, pcm);
     fps[5] = '6';
     char got[65];
-    waa_sha256_bytes(xml, size, got);
-    if (!strcmp(got, src)) return 1;
+    if (oem) {
+        waa_sha256_bytes(xml, size, got);
+        return !strcmp(got, src);
+    }
 
     /* Undo the exact factory-layout translation. The first replacement
      * shrinks the scratch buffer before the second one lengthens it. */

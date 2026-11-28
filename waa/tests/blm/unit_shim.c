@@ -1732,6 +1732,24 @@ static void h12_create_session(const char *dir)
     memset(&g_cs, 0, sizeof g_cs);
     int r = create_unresolved(h12_live);
     CHECK(r != 0x104 && r != 0 && !g_cs.state, "unresolved next: %#x", r);
+    /* H12 independently checks the OEM layout even when both recorded hashes match. */
+    const struct { const char *live, *derived, *why; } oem[] = {
+        {"oem-live.xml", "oem-derived.xml", "ok"},
+        {"oem-live.xml", "oem-rehashed-audio.xml", "derived-corrupt"},
+        {"nested-fps-live.xml", "nested-fps-derived.xml", "derived-corrupt"},
+        {"nested-depth-live.xml", "nested-depth-derived.xml", "derived-corrupt"},
+    };
+    for (unsigned i = 0; i < sizeof oem / sizeof *oem; i++) {
+        h12_clear();
+        snprintf(h12_live, sizeof h12_live, "%s/%s", dir, oem[i].live);
+        h12_mode("aac\n");
+        h12_put("aap-ucp.aac.xml", oem[i].derived, 0600);
+        got = h12_call(h12_live, &why);
+        const char *want = i == 0 ? d_aac : h12_live;
+        CHECK(!strcmp(got, want) && !strcmp(why, oem[i].why),
+              "H12 OEM %s: got %s why=%s, expected %s", oem[i].derived, got, why, oem[i].why);
+    }
+    ok("H12 OEM layout: direct fields accepted, nested fps/depth and rehashed 24-bit audio rejected");
     h12_clear();
     memset(&g_cs, 0, sizeof g_cs);
     g_xml_map[0].stock = "/etc/aap_system_attributes_UCP.xml";

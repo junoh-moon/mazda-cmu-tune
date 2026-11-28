@@ -34,12 +34,34 @@ def derive(live, mode, out):
     return out
 
 
-def legacy_aac60(live):
-    """The complete bytes v1.6.6 wrote (WAA_DERIVE_AWK at 43061924)."""
-    old = b"<type>PCM_48KHZ_2</type>"
-    assert live.count(old) == 1
-    body = live.replace(old, b"<type>AAC_LC_48KHZ_2</type>", 1)
+def oem_video_layout(factory):
+    """Use the 0.10.0 resources' video shape with the factory fixture's other services.
+
+    Evidence: compare video in resources/aap_system_attributes{,_UCP}.xml of oem-aa-mod
+    0.10.0 with etc/aap_system_attributes{,_UCP}.xml of NA 74.00.324A.
+    """
+    fps = b"<fps>60</fps>"
+    depth = b"<decoder_additional_depth>3</decoder_additional_depth>"
+    assert factory.count(fps) == factory.count(depth) == 1
+    return (factory.replace(b"\n            " + fps, b"", 1)
+            .replace(b"\n                " + depth, b"", 1)
+            .replace(b"\n            </resolution>",
+                     b"\n                <real_density>141</real_density>"
+                     b"\n                <par>10670</par>"
+                     b"\n                " + fps + b"\n                " + depth
+                     + b"\n            </resolution>", 1))
+
+
+def with_aac_header(live, body):
+    """Add the recorded source and body digests, even for a deliberately unsupported body."""
     header = "<!-- waa-derived mode=aac src-sha256=%s body-sha256=%s -->\n" % (
         hashlib.sha256(live).hexdigest(), hashlib.sha256(body).hexdigest())
     declaration, rest = body.split(b"\n", 1)
     return declaration + b"\n" + header.encode() + rest
+
+
+def legacy_aac60(live):
+    """The complete bytes v1.6.6 wrote (WAA_DERIVE_AWK at 43061924)."""
+    old = b"<type>PCM_48KHZ_2</type>"
+    assert live.count(old) == 1
+    return with_aac_header(live, live.replace(old, b"<type>AAC_LC_48KHZ_2</type>", 1))

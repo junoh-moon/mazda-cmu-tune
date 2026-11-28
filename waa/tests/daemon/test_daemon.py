@@ -441,12 +441,22 @@ class Trial(unittest.TestCase):
     def hangup(self):
         self.bca_cmd("signal 16 6 7 104 -")
 
-    def happy(self, link):
+    def expect_start(self, link, timeout):
+        # A dial can arrive while the AP's ready checkpoint is in flight.
+        # Allow one empty WPP hold before the offer within the same deadline.
+        deadline = time.monotonic() + timeout
+        kind, payload = link.recv(timeout, "StartRequest")
+        if (kind, payload) == (9, b""):
+            return link.expect(1, deadline - time.monotonic())
+        self.assertEqual(kind, 1)
+        return phone.parse_pb(payload)
+
+    def happy(self, link, *, start_timeout=4):
         ssid, key = (self.state / "credentials").read_text().splitlines()
         ap = dict(
             ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"
         )
-        phone.check_start_request(link.expect(1, 4), ap)
+        phone.check_start_request(self.expect_start(link, start_timeout), ap)
         phone.handshake(link, ap)
         link.send(phone.frame(6, phone.pb([(1, 0)])))
         started = self.log().count("tcp_accepted source=starting")
@@ -2061,16 +2071,6 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_boot_listen_restart_while_pending(self):
-        def expect_start(link):
-            # A dial can arrive while the recovered AP's ready checkpoint
-            # is in flight. Its one WPP hold is valid before the offer.
-            deadline = time.monotonic() + 7
-            first = link.recv(7, "StartRequest after the listener handoff")
-            if first == (9, b""):
-                link.expect(1, deadline - time.monotonic())
-            else:
-                self.assertEqual(first[0], 1)
-
         self.shim.hold_listen = True
         self.start()
         wait_for(lambda: self.shim.listens)
@@ -2084,13 +2084,13 @@ class Trial(unittest.TestCase):
         wait_for(lambda: self.log().count("ap_start bds=") == 2)
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        expect_start(link)
+        self.expect_start(link, 7)
         self.stop_daemon()
         self.start(bus=False)
         wait_for(lambda: self.log().count("ap_start bds=") == 3)
         m, link = self.connect(8)
         self.addCleanup(os.close, m)
-        expect_start(link)
+        self.expect_start(link, 7)
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_stop_fences_pending_boot_listen(self):
@@ -2752,12 +2752,7 @@ class Trial(unittest.TestCase):
         (self.root / "stations").write_text("1")
         master, link = self.connect()
         try:
-            deadline = time.monotonic() + 6
-            message = link.recv(6, "guarded offer")
-            if message == (9, b""):
-                message = link.recv(deadline - time.monotonic(), "offer after hold")
-            self.assertEqual(message[0], 1)
-            phone.check_start_request(phone.parse_pb(message[1]), dict(ip="192.168.53.1", port=5288))
+            phone.check_start_request(self.expect_start(link, 6), dict(ip="192.168.53.1", port=5288))
             self.logged("first_frame_ms=")
             print(
                 "parked fixture",
@@ -3301,8 +3296,14 @@ class Trial(unittest.TestCase):
         since = time.monotonic()
         master, link = self.connect()
         try:
-            self.assertEqual(link.recv(2.5, f"hold during {stage} checkpoint"), (9, b""))
-            self.assertLess(time.monotonic() - since, 2.5)
+            if stage == "ready":
+                self.logged("hold_write_ms=", 2.5)
+                self.assertLess(time.monotonic() - since, 2.5)
+                self.happy(link, start_timeout=7)
+                self.assertEqual(link.received[:2], [9, 1])
+            else:
+                self.assertEqual(link.recv(2.5, "hold during launch checkpoint"), (9, b""))
+                self.assertLess(time.monotonic() - since, 2.5)
         finally:
             os.close(master)
         self.stop_daemon()

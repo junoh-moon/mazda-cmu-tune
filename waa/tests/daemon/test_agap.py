@@ -83,6 +83,12 @@ class Agap(unittest.TestCase):
         # a part lost on the way (a row the writer refused) is detected, not decoded wrongly
         cut = [x for x in rows if f" agap r={recs[0]['r']}.2 " not in x]
         self.assertFalse(agap.records(cut)[0]["complete"])
+        boot = ["0 startup boot=first"]
+        expected = [dict(r, boot="first") for r in recs]
+        for first in (cut, [x.replace(" d=", " d=0", 1) for x in rows]):
+            repaired = agap.records(boot + first + boot + rows)
+            self.assertEqual(repaired, expected)
+            self.assertEqual(agap.records(boot + rows + boot + first), expected)
 
     def test_leads_across_boots_in_one_log(self):
         _, rows = self.check("dense")

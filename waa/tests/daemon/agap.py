@@ -82,12 +82,11 @@ def records(lines):
                           l=int(f["l"]), ov=int(f["ov"]), lost=int(f["lost"]), g0=int(f["g"]), k=int(f["k"]),
                           h=tuple(map(int, f["h"].split("/"))) if "h" in f else None,
                           crc=int(f["c"], 16), d=f["d"], p=f.get("p", ""), q=f.get("q"), z=f.get("z"), tail=f.get("tail")))
-    out, seen = [], set()
+    out = {}
     for h in heads:
         key = (h["boot"], h["start"], h["end"])
-        if key in seen:  # a restarted daemon prints the file's records again
+        if key in out and out[key]["complete"]:  # a restarted daemon prints the file's records again
             continue
-        seen.add(key)
         got = h.pop("parts")
         text = "" if h["d"] == "-" else h["d"]
         complete = all(i in got for i in range(2, h["k"] + 1))
@@ -101,8 +100,9 @@ def records(lines):
             ms = [lead_ms(c) for c in pairs]
             h["leads"] = list(zip(ms[::2], ms[1::2]))
         h["complete"] = complete
-        out.append(h)
-    return out
+        if complete or key not in out:
+            out[key] = h
+    return list(out.values())
 
 
 if __name__ == "__main__":

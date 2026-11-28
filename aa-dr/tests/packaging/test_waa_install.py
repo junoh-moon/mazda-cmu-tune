@@ -32,6 +32,10 @@ BASE_LOGS = 'data_persist/mx5-aa-dr/logs'
 LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false" enabled="true" '
         'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3" '
         'securityLevel="LEVEL3"/>\n')
+STOCK_HFP = 'hfpSupportedFeatures="0x0000006F"'
+S4_HFP = 'hfpSupportedFeatures="0x0000026F"'
+V166_XML = imu.XML.replace('  </serviceConfiguration>', LINE + '  </serviceConfiguration>')
+S4_XML = V166_XML.replace(STOCK_HFP, S4_HFP)
 # A stand-in for the other track's on-car decoder self-test: MX5DR_FIXTURE_SELFTEST selects pass,
 # fail:<reason>, hang or the two-attempt sequences timeout-then-pass / timeout-then-error. It prints
 # the marker line without build= and follows the script's exit contract. MX5DR_FIXTURE_SELFTEST_STATE,
@@ -230,8 +234,9 @@ class Install(unittest.TestCase):
             self.assertEqual((waa / name).stat().st_mode & 0o777, 0o700 if name in ('waa-daemon', 'ap/ap.sh') else 0o600)
         self.assertEqual((waa / 'payload.sha256').read_text(), manifest(PAYLOAD))
         xml = (waa / 'BdsConfiguration.xml').read_text()
-        self.assertEqual(xml, imu.XML.replace('  </serviceConfiguration>', LINE + '  </serviceConfiguration>'))
-        self.assertEqual(''.join(l for l in xml.splitlines(True) if 'name="AA Wireless"' not in l), imu.XML)
+        self.assertEqual(xml, S4_XML)
+        imu_xml = (self.base / 'bt/BdsConfiguration.xml').read_text()
+        self.assertEqual(''.join(l for l in imu_xml.splitlines(True) if 'name="MX5DR IMU"' not in l), imu.XML)
         self.assertEqual((waa / 'BdsConfiguration.xml.sha256').read_text(), sha(xml.encode()) + '\n')
         self.assertEqual((waa / 'BdsConfiguration.xml').stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.base.rglob('*.new.*')))
@@ -242,6 +247,34 @@ class Install(unittest.TestCase):
         first = tree(self.base / 'waa'), cand
         self.i.install()
         self.assertEqual((tree(self.base / 'waa'), self.i.candidate()), first)
+
+    def test_upgrade_replaces_the_old_wireless_xml_and_its_digest(self):
+        add_payload(self.bundle)
+        self.i.install()
+        xml = self.base / 'waa/BdsConfiguration.xml'
+        digest = xml.with_suffix('.xml.sha256')
+        # d6eee080 also enabled the OEM UART sniffer in the generated copy.
+        calltrace = S4_XML.replace('uartsnifferenable="false"', 'uartsnifferenable="true"')
+        for version, previous in (('v1.6.6', V166_XML), ('calltrace', calltrace)):
+            with self.subTest(version=version):
+                xml.write_text(previous)
+                digest.write_text(sha(previous.encode()) + '\n')
+                self.i.install()
+                self.assertIn('prepared=yes\nreason=ok', self.i.prepare_record())
+                self.assertEqual(xml.read_bytes(), S4_XML.encode())
+                self.assertEqual(digest.read_text(), sha(S4_XML.encode()) + '\n')
+
+    def test_wireless_refused_unless_one_stock_hfp_feature_word_can_change(self):
+        add_payload(self.bundle)
+        stock = self.root / 'jci/bds/BdsConfiguration.xml'
+        for word in ('', S4_HFP, STOCK_HFP + '/>\n   <hfpConfiguration ' + STOCK_HFP):
+            with self.subTest(word=word):
+                stock.write_text(imu.XML.replace(STOCK_HFP, word))
+                self.i.pin()
+                self.i.install()
+                self.assertIn('prepared=no\nreason=xml_failed', self.i.prepare_record())
+                self.assertFalse((self.guard_dir / 'normal.waa.trial').exists())
+                self.assertTrue((self.guard_dir / 'normal.trial').is_file())
 
     def test_install_forgets_the_access_points_tuned_verdicts(self):
         """The AP worker (waa/ap/ap.sh) keeps its start records in the daemon's state directory, each
@@ -502,7 +535,7 @@ class Editor(unittest.TestCase):
             with self.subTest(awk=awk):
                 r = imu.edit(['-v', 'what=xml', '-v', 'entry=waa'], imu.XML, awk)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(r.stdout, imu.XML.replace('  </serviceConfiguration>', LINE + '  </serviceConfiguration>'))
+                self.assertEqual(r.stdout, S4_XML)
                 cases = {
                     'id16': imu.XML.replace('id="14"', 'id="16"'),
                     'name': imu.XML.replace('Serial 5', 'AA Wireless'),

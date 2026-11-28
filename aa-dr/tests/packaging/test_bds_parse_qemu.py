@@ -12,7 +12,7 @@ Asserts: no crash before the radio open, serial count 8 (7 stock + ours), our
 id 15 appended to the stock ids 5,8,9,10,11,12,14, bds then ends on the normal "no radio"
 path (exit 1). Controls: the stock XML (count 7, no MX5DR), a malformed XML
 (the crash is detected) and 21 entries (count capped at 20). The optional
-wireless AA XML (edit_bds.awk entry=waa: id 16) is checked the same way with
+wireless AA XML (installed service 16 and eSCO S4) is checked the same way with
 the normal (non-WCP) arguments, the only ones its candidate uses.
 
 Not covered (needs the parked vehicle): SDP registration, RFCOMM, pairing,
@@ -153,11 +153,26 @@ class BdsParseCheck(unittest.TestCase):
         self.assertEqual(rc, 1, strace[-2000:])  # normal "Failed to start BDS" without a radio
         print(f'\nbds parse check: {radio[0]}; exit {rc}')
 
+    def installed_waa_xml(self):
+        from test_waa_install import Installer, add_payload
+        fixture = Installer()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        shutil.copyfile(STOCK / 'jci/bds/BdsConfiguration.xml', fixture.root / 'jci/bds/BdsConfiguration.xml')
+        fixture.pin()
+        add_payload(fixture.bundle)
+        fixture.install(guard=False)
+        return (fixture.base / 'waa/BdsConfiguration.xml').read_text()
+
     def test_waa_xml_is_parsed_without_crash(self):
         # The exact XML the installer writes for the wireless candidate.
-        xml = self.generated('-v', 'entry=waa')
+        xml = self.installed_waa_xml()
         self.assertEqual(xml.count('<serialPort id="16" name="AA Wireless" '), 1)
-        self.assertEqual(''.join(l for l in xml.splitlines(True) if 'name="AA Wireless"' not in l), self.stock_xml)
+        self.assertEqual(xml.count(' hfpSupportedFeatures="0x0000026F"'), 1)
+        self.assertIn(' uartsnifferenable="false"', xml)
+        without_port = ''.join(l for l in xml.splitlines(True) if 'name="AA Wireless"' not in l)
+        self.assertEqual(without_port.replace(' hfpSupportedFeatures="0x0000026F"',
+                                              ' hfpSupportedFeatures="0x0000006F"'), self.stock_xml)
         rc, cp, strace, probe = self.run_bds('waa', xml)
         self.assertIn('probe_loaded', probe)
         self.assertRegex(cp, r'^cp-argv: -vf \S+/waa\.xml /tmp/BdsConfiguration\.xml\n$')
@@ -187,7 +202,7 @@ class BdsParseCheck(unittest.TestCase):
     def test_waa_security_attribute_meaning(self):
         # The attribute on our serialPort parses (no crash, same serial list)
         # and is honoured: absent and LEVEL2 give Handsfree's 1, LEVEL3 gives 2.
-        xml = self.generated('-v', 'entry=waa')
+        xml = self.installed_waa_xml()
         line = next(l for l in xml.splitlines() if 'name="AA Wireless"' in l)
         self.assertIn(' securityLevel="LEVEL3"/>', line)
         for level, want in ((None, 1), ('LEVEL2', 1), ('LEVEL3', 2)):
@@ -198,6 +213,15 @@ class BdsParseCheck(unittest.TestCase):
             self.assertIn('radio_open count=8 ids=5,8,9,10,11,12,14,16', probe)
             self.assertEqual(self.security(probe)[16], want, probe)
             self.assertEqual(rc, 1)
+
+    def test_waa_duplicate_hfp_attribute_refused_by_stock_busybox(self):
+        attr = ' hfpSupportedFeatures="0x0000006F"'
+        self.assertEqual(self.stock_xml.count(attr), 1)
+        source = self.work / 'duplicate-hfp.xml'
+        source.write_text(self.stock_xml.replace(attr, attr + attr))
+        r = self.awk(True, '-v', 'what=xml', '-v', 'entry=waa', src=source)
+        self.assertNotEqual(r.returncode, 0, 'two HFP feature words accepted')
+        self.assertEqual(r.stdout, '')
 
     def test_waa_editors_under_stock_busybox_awk(self):
         ours = self.generated('-v', 'entry=waa')

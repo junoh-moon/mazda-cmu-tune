@@ -2,7 +2,13 @@
 
 `waa-daemon` is the root, foreground session coordinator for NA 74.00.324A. A single poll loop services the phone. A short-lived startup child syncs the radio trial, fences any orphan arm and recovers the AP journal before new admission. Launch it as an independent background job. Stock boot, BDS, NMS and jciAAPA must have no dependency on its readiness or exit status. Use a single launcher with no automatic respawn on exit.
 
-The service declaration belongs in the private XML supplied to BDS with `-configFilePath`. The installer can obtain the ID, name and UUID from [service.h](service.h). The daemon only observes BDS. Service 15 remains available for the IMU collector. Installer and service advertisement are separate deliverables.
+The installer generates `/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml` from the pinned stock XML. It adds serial service 16 for wireless Android Auto and sets hands-free feature bit 9, “eSCO S4 settings supported” (`0x0000006F` → `0x0000026F`). Bluetooth voice shares the antenna with projection Wi-Fi during wireless AA. The bit invites the phone to request a more robust voice link. With wireless off, the IMU configuration in `bt/` adds only service 15 and keeps the stock hands-free word.
+
+INSTALL regenerates the wireless copy and its SHA-256 from stock on every upgrade, including an upgrade from the call-trace test build. The stock HCI trace switch stays off. REMOVE restores the stock BDS arguments for the next boot. The daemon adds no call rows. The service ID and UUIDs are defined in [service.h](service.h).
+
+In the November 28 test call (boot 83), the controller reported HCI/LMP 6 and support for EV3, EV4, EV5 and 2/3 Mb/s EDR eSCO. The car sent `AT+BRSF=623`. The phone requested eSCO and the stock stack accepted on the first request with a 12 ms maximum latency, retransmission effort 2 and packet mask `0x038d`. Audio stayed connected for 135 s. The stock trace omits the synchronous completion event, so the negotiated retransmission window is unknown. A listening comparison is still needed to establish whether speech breaks up less often.
+
+In the S77 stock-stack replay, the two words produced `AT+BRSF=111` and `AT+BRSF=623` with codec negotiation and hands-free indicators disabled in both. In S80, both words produced the same local accept command on a capable controller. After a simulated S4 refusal the stock stack accepted a fresh lower-setting request from the peer.
 
 ## Boot listener
 

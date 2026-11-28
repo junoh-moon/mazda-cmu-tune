@@ -280,15 +280,17 @@ static int driver_episodes(void)
     input(400181); output(400185);
     for (int i = 0; i < 136; i++) press(400200 + i * 2);
     input(400700); output(400720);
-    press(401200); /* no picture anywhere in this window */
+    press(401200);
     press(401750); /* distinct but overlaps the previous window */
+    input(402000); output(402005); /* inside both windows */
+    press(402250); /* exactly 500 ms after the previous report */
     input(402300); output(402305);
-    stamp = 403000;
+    stamp = 403250;
     publish_due();
     const char *want[] = {
         "400100 81 85 2 3 519 535\n",
-        "401200 -1 -1 0 0 1000 1000\n",
-        "401750 550 555 1 1 550 555\n"
+        "401200 800 805 1 1 800 805\n",
+        "401750 250 255 2 2 450 445\n"
     };
     for (unsigned i = 0; i < sizeof want / sizeof *want; i++) {
         int found = strstr(episodes, want[i]) != NULL;
@@ -297,7 +299,7 @@ static int driver_episodes(void)
     }
     unsigned lines = 0;
     for (const char *p = episodes; *p; p++) lines += *p == '\n';
-    printf("%s 137 sends coalesce, two overlapping windows: %u episodes\n",
+    printf("%s 137 sends coalesce, both windows see overlap, 500 ms stays grouped: %u episodes\n",
            lines == 4 ? "ok" : "FAIL", lines ? lines - 1 : 0);
     return ok && lines == 4;
 }

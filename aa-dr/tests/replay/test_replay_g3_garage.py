@@ -27,6 +27,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 import test_replay_beta as base
 
@@ -172,10 +173,11 @@ class G3GarageChainReplay(unittest.TestCase):
         cls.runs = {}
         # gap: garage on, but another product boot (BOOT_X) started between A
         # and B and wrote no record (review P1: its token replaces A's).
+        # broken: garage on, with a valid previous boot and a mismatched stored chain.
         # lag: garage on with a journal writer lag of 150 ms at every turn
         # (--writer-lag-ms; third review C3): the departure mark while BETA
         # replaces waits (> 100 ms), the parked S is not held (idle rule 300 ms).
-        for mode in ("on", "off", "gap", "lag"):
+        for mode in ("on", "off", "gap", "broken", "lag"):
             store = os.path.join(root, "store-" + mode)
             os.mkdir(store)
             out = {}
@@ -183,6 +185,14 @@ class G3GarageChainReplay(unittest.TestCase):
                 if mode == "gap" and name == "b":
                     with open(os.path.join(store, "g3-last-start"), "w") as f:
                         f.write("mx5g3start 1 %s\n" % BOOT_X)
+                if mode == "broken" and name == "b":
+                    # The replay passes "none" as the current chain. Change
+                    # only the stored chain and recompute the record's CRC.
+                    prefix, chain, _ = out["a"]["store"].rsplit(" ", 2)
+                    assert chain == "none", chain
+                    record = prefix + " 12345678"
+                    with open(os.path.join(store, "g3-heading.v1"), "w") as f:
+                        f.write(f"{record} {zlib.crc32(record.encode('ascii')):08x}\n")
                 prefix = os.path.join(root, mode + "-" + name)
                 p = subprocess.run(
                     [base.TOOL, "--trip", trip, "--real-only", "--report", prefix + ".json", "--csv", prefix + ".csv",
@@ -299,6 +309,17 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertFalse([s for s in b["sends"] if s["sent"] != s["orig"]])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
         self.assertEqual(self.runs["gap"]["a"]["store"], self.runs["on"]["a"]["store"])
+
+    def test_mismatched_stored_chain_keeps_stock_nofix_bearing(self):
+        b = self.runs["broken"]["b"]
+        restore = next(r for r in b["g3"] if r["kind"] == "g3_store")
+        with self.subTest(check="restore"):
+            self.assertEqual((restore["event"], restore["reason"], restore["prev"]),
+                             ("rejected", "chain_broken", BOOT_A[:8]))
+        eligible = [s for s in b["sends"] if s["choice"] == 4]
+        self.assertTrue(eligible, "expected eligible choice-4 sends")
+        changed = sum(s["sent"] != s["orig"] for s in eligible)
+        self.assertEqual(changed, 0, f"{len(eligible)} eligible choice-4 sends")
 
     def test_writer_lag_holds_the_mark_while_replacing(self):
         # --writer-lag-ms 150: boot A still stores its final garage park (the

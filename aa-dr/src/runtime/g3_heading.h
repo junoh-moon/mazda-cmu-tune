@@ -961,14 +961,18 @@ inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
 struct G3Course { uint64_t mono_ns; double course_deg, kmh; unsigned source; };
 inline bool g3_find_course(const navigation::Pipeline& nav,uint64_t* seen,G3Course* out) {
     const uint64_t latest=nav.beta_anchor_sequence();
+    const bool wheel_evidence=nav.beta_profile_in_use().wheel_evidence;
     if(latest<*seen)*seen=0;
     for(uint64_t seq=*seen+1;seq<=latest;++seq) {
         navigation::BetaAnchorRecord r;
-        if(!nav.beta_anchor_record(seq,&r) || r.gate!=navigation::BETA_GATE_ACCEPTED ||
-           !std::isfinite(r.measured_course_deg))continue;
+        if(!nav.beta_anchor_record(seq,&r) || r.gate!=navigation::BETA_GATE_ACCEPTED)continue;
+        const double course=wheel_evidence?r.measured_course_deg:r.heading_deg;
+        if(!std::isfinite(course))continue;
         const unsigned code=navigation::beta_heading_source_code(r.heading_source);
+        // 1.0.16 graded against the anchor heading at seed, resync or legacy acceptance.
+        if(!wheel_evidence && code!=1 && code!=5 && code!=9)continue;
         *seen=seq;
-        out->mono_ns=r.mono_ns;out->course_deg=r.measured_course_deg;
+        out->mono_ns=r.mono_ns;out->course_deg=wheel_evidence?course:g3_wrap360(course);
         out->kmh=std::isfinite(r.kmh)?r.kmh:-1;out->source=code;
         return true;
     }

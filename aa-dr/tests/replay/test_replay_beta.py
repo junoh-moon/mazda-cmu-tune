@@ -218,7 +218,8 @@ class ReplayBetaSynthetic(unittest.TestCase):
         # The receiver freezes at its last trusted position until it reports loss.
         states = truth(end=116)
         for case, freeze, expected in (("frozen", 98, "fresh_at_stale"), ("fallback", 98, "fallback_at_stale"),
-                                       ("cancel", 80, "budget"), ("expired", 48, "age"), ("ordinary", 110, "fresh")):
+                                       ("cancel", 80, "budget"), ("expired", 48, "age"), ("ordinary", 110, "fresh"),
+                                       ("frozen-1.0.16", 98, "fresh")):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as trip:
                 write_fixture(trip, window=(110, 116), end=116)
                 collector = os.path.join(trip, "collector.0.jsonl")
@@ -243,16 +244,28 @@ class ReplayBetaSynthetic(unittest.TestCase):
                         f.write(json.dumps(row, separators=(",", ":")) + "\n")
                 payload = os.path.join(trip, "payload")
                 journal = os.path.join(trip, "journal")
-                self.run_tool("--trip", trip, "--real-only", "--payload-out", payload, "--journal", journal)
+                evidence = "off" if case == "frozen-1.0.16" else "on"
+                self.run_tool("--trip", trip, "--real-only", "--payload-out", payload, "--journal", journal,
+                              "--wheel-evidence", evidence)
                 with open(journal) as f:
-                    entries = [json.loads(line) for line in f if '"entry":' in line]
+                    anchors = [json.loads(line) for line in f if '"kind":"beta_anchor"' in line]
+                entries = [a for a in anchors if "entry" in a]
                 self.assertEqual(len(entries), 1)
+                self.assertEqual("eps" in entries[0], evidence == "on")
+                self.assertEqual(any("w" in a for a in anchors), evidence == "on")
                 age, budget, reason = entries[0]["entry"]
                 with open(payload) as f:
                     sends = [line.split() for line in f]
                 lost = [(int(choice), bytes.fromhex(data)) for _, mode, choice, data in sends if mode == "0"]
                 self.assertEqual(reason, expected, (case, age, budget, [c for c, _ in lost]))
-                if case == "ordinary":
+                if case == "frozen-1.0.16":
+                    # Measured with 54ff742a on this frozen turn. The speed overlay still runs.
+                    self.assertEqual(entries[0]["entry"], [1, 23.64, "fresh"])
+                    self.assertEqual([a["gate"] for a in anchors if freeze <= a["mono_ns"] // 10**9 < 110],
+                                     ["ACCEPTED"] * 12)
+                    self.assertEqual([choice for t, _, choice, _ in sends if freeze <= int(t) // 10**9 < 110],
+                                     ["7"] * 12)
+                elif case == "ordinary":
                     # All six actual outgoing LOCATION payloads of this loss on 201bdc0a.
                     self.assertEqual(hashlib.sha256(b"".join(b for _, b in lost)).hexdigest(),
                                      "61e67384ad4eb5209cb35a18187204e098a6484b7945a0a3627e5375eec8c6de")

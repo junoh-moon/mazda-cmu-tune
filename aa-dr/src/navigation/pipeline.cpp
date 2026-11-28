@@ -1687,7 +1687,8 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     if (!beta_enabled_||!beta_core_.configured) return;
     const int mode=o.position.mode;
     const bool valid=valid_gps_position(o);
-    const adapter::SpeedCheck speed_check=valid?fix_speed_check(o.mono_ns,o.position.velocity_kmh):adapter::SPEED_CHECK_NONE;
+    const adapter::SpeedCheck speed_check=beta_.wheel_evidence&&valid?
+        fix_speed_check(o.mono_ns,o.position.velocity_kmh):adapter::SPEED_CHECK_NONE;
     const bool stale=speed_check==adapter::SPEED_CHECK_STALE;
     {
         // v1.0.7 eps learner: good fixes only (a forward GPS course).
@@ -1755,7 +1756,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     // yaw heading and the honest budgets across the return instead; the next
     // fix that passes every check refreshes only the position.
     if (returned&&beta_.continuous_anchor&&have_heading&&carried.state==MX5_DR_ACTIVE) {
-        if (beta_.unbounded&&beta_core_result_==MX5_DR_OK) {
+        if (beta_.wheel_evidence&&beta_.unbounded&&beta_core_result_==MX5_DR_OK) {
             // GPS_RETURN fenced publication and cleared interval history.
             // Keep propagating from the same origin until a position is
             // accepted, even if the first return has no usable UTC.
@@ -1768,7 +1769,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     beta_mode_=mode;
     // Before a heading exists both ends of its evidence must be usable:
     // a bad-HDOP fix cannot start the pair preceding the course chord.
-    const bool cold_bad_hdop=valid&&beta_.continuous_anchor&&!have_heading&&
+    const bool cold_bad_hdop=beta_.wheel_evidence&&valid&&beta_.continuous_anchor&&!have_heading&&
         !(o.position.horizontal>0&&o.position.horizontal<=beta_.anchor_hdop_max);
     if ((beta_.continuous_anchor&&stale)||cold_bad_hdop) {
         // Keep the last good pair endpoint. The existing pair time limit

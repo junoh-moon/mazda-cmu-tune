@@ -781,37 +781,20 @@ remove_waa() {
     fi
     rmdir "$BASE/waa" 2>/dev/null || :
 }
-# Wireless stream mode (waa/shim/CONTROL.md "Stream mode"): while wireless is
-# on, $BASE/waa holds the receiver attribute files the shim hands to
-# aap_service instead of the live /etc file (AAC-LC media advertised; video
-# and everything else byte for byte),
-# each derived from the LIVE file by the awk program WAA_DERIVE_AWK and headed by the live
-# file's and its own body's SHA-256 (a changed /etc file or a damaged copy
-# makes the shim keep the stock path), and stream-mode (aac|stock; the
-# daemon lowers aac to stock for the next start). Nothing here fails the caller:
-# a file that cannot be derived is absent, which the shim treats as stock.
-# No installer path writes aac (it starts stock, and only aac derives the
-# files): in car upload cmu-20261123-f7c4 the owner's Galaxy S25 took the PCM
-# media sink when the receiver advertised both, and the aac-mode start played
-# nothing. The derivation and the aac mode stay for a later build (the shim
-# and the daemon still honour a stream-mode that says aac).
+# Wireless stream mode (waa/shim/CONTROL.md "Stream mode"): the aac copies advertise AAC-LC
+# media and 30 fps, and leave the live /etc files alone. WAA_DERIVE_AWK checks the two edits
+# and records the source and body SHA-256 for the shim to verify. An unsupported source
+# leaves no copy for that path, so the receiver uses the live file.
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
-# WAA_DERIVE_AWK: a narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
-# POSIX awk. Two uses, both from waa_derive below:
-#   awk -v mode=aac "$WAA_DERIVE_AWK" live.xml    -> the body: the live bytes with exactly one change,
-#       <stream_media> <type>PCM_48KHZ_2</type> -> AAC_LC_48KHZ_2
-#     (the stock receiver keeps PCM as a second media sink by itself); the pattern is required to
-#     occur exactly once in the whole file (comments included), else exit 2 and nothing is used.
-#     Everything else, the video settings included, stays byte for byte.
-#   awk -v header='<!-- ... -->' "$WAA_DERIVE_AWK" body     -> the header as its own line right
-#     after the XML declaration (or first when there is none).
-# The stock parser was shown to reject an ElementTree rewrite of this file (Invalid tag), and to
-# accept these text substitutions (waa/tests/receiver gate, stream cases).
+# Match the complete video block in the supported factory and oem-aa-mod layouts.
+# Only the factory layout needs its legacy fps and depth moved into resolution.
+# Count candidates in the whole input including comments, and edit the actual video
+# block and media field. Keep the other bytes, indentation and XML declaration.
 WAA_DERIVE_AWK='
-function die(s) { print "derive_aap: " s > "/dev/stderr"; bad=1; exit 2 }
+function die(s) { print "derive_aap: " s > "/dev/stderr"; bad=1; exit 3 }
 { all=all $0 "\n" }
 END {
-    if (bad) exit 2
+    if (bad) exit 3
     if (index(all,"\r")) die("CRLF unsupported")
     if (header != "") {
         if (mode != "") die("header and mode")
@@ -824,38 +807,76 @@ END {
     }
     if (mode != "aac") die("unsupported mode")
     if (index(all,"waa-derived")) die("already derived")
-    rest=all; n=0; at=0; pos=1
-    while (match(rest,/<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)) {
-        n++; at=pos+RSTART-1; len=RLENGTH; pos=at+len; rest=substr(all,pos)
-    }
-    if (n != 1) die("stream_media: " n " matches")
+    if (split(all, parts, /<fps([[:space:]\/>])/) != 2) die("expected one fps field")
+    if (split(all, parts, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/) != 2)
+        die("expected one PCM stream_media type")
+    shape=all
+    gsub(/<!--([^-]|-[^-])*-->/, "", shape)
+    if (index(shape, "<!--") || !match(shape, /<application>[[:space:]]*<video>/)) die("expected application video")
+    tail=substr(shape, RSTART+RLENGTH)
+    end=index(tail, "</video>")
+    if (!end || substr(tail, end) !~ /^<\/video>[[:space:]]*<audio>[[:space:]]*<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
+        die("expected application media type PCM_48KHZ_2")
+    video=substr(tail, 1, end-1)
+    # Locate those exact bytes in the original. A comment inside video is unsupported.
+    if (!match(all, /<application>[ \t\n]*<video>/)) die("expected application video")
+    video_at=RSTART+RLENGTH
+    if (substr(all, video_at, length(video)+8) != video "</video>") die("expected uncommented video")
+
+    layout="<video>" video "</video>"
+    gsub(/>[ \t\n]+</, "><", layout)
+    start="<video><resolution><value>800x480</value><density>141</density>"
+    depth="<decoder_additional_depth>3</decoder_additional_depth>"
+    codec="<codec_profile><value>H.264_BP_L3.1</value>"
+    oem=start "<real_density>141</real_density><par>10670</par><fps>60</fps>" depth "</resolution>" codec "</codec_profile></video>"
+    factory=start "</resolution>" codec depth "</codec_profile><fps>60</fps></video>"
+    video_len=length(video)
+    if (layout == oem) {
+        sub(/<fps>60<\/fps>/, "<fps>30</fps>", video)
+    } else if (layout == factory) {
+        # Move both fields and spell out the density the factory receiver offers (160).
+        if (!sub(/<density>141<\/density>\n            <\/resolution>/,
+                 "<density>160</density>\n                <fps>30</fps>\n                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>", video) ||
+            !sub(/\n                <decoder_additional_depth>3<\/decoder_additional_depth>\n            <\/codec_profile>\n            <fps>60<\/fps>\n        $/,
+                 "\n            </codec_profile>\n        ", video))
+            die("expected factory video layout")
+    } else die("expected supported video layout")
+    all=substr(all,1,video_at-1) video substr(all,video_at+video_len)
+    match(all, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
+    at=RSTART; len=RLENGTH
     seg=substr(all,at,len); sub(/PCM_48KHZ_2/,"AAC_LC_48KHZ_2",seg)
-    all=substr(all,1,at-1) seg substr(all,at+len)
-    printf "%s", all
+    printf "%s%s%s", substr(all,1,at-1), seg, substr(all,at+len)
 }
 '
-# waa_derive LIVE MODE OUT: OUT, or no OUT and 1.
+# waa_derive LIVE MODE OUT: 0 writes OUT, 2 means unsupported source, 1 means I/O failure.
+# Both failures leave OUT absent unless the filesystem refused the removal.
 waa_derive() {
     waa_d_tmp=$3.src.$$
     rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$" || return 1
-    if cp "$1" "$waa_d_tmp" && awk -v mode="$2" "$WAA_DERIVE_AWK" "$waa_d_tmp" > "$3.body.$$" &&
-        waa_d_src=$(hash "$waa_d_tmp") && waa_d_body=$(hash "$3.body.$$") &&
-        awk -v header="<!-- waa-derived mode=$2 src-sha256=$waa_d_src body-sha256=$waa_d_body -->" \
-            "$WAA_DERIVE_AWK" "$3.body.$$" > "$3.new.$$" &&
-        [ "$(wc -l < "$3.new.$$")" -eq $(($(wc -l < "$waa_d_tmp") + 1)) ] &&
-        chmod 0600 "$3.new.$$" && { [ -n "$ROOT" ] || chown 0 "$3.new.$$"; } && mv -f "$3.new.$$" "$3"; then
-        rm -f "$waa_d_tmp" "$3.body.$$"
-        return 0
+    waa_d_result=1
+    if cp "$1" "$waa_d_tmp"; then
+        waa_d_awk=0
+        awk -v mode="$2" "$WAA_DERIVE_AWK" "$waa_d_tmp" > "$3.body.$$" || waa_d_awk=$?
+        if [ "$waa_d_awk" = 3 ] ||
+            { [ "$waa_d_awk" = 0 ] && [ "$(wc -l < "$3.body.$$")" -ne "$(wc -l < "$waa_d_tmp")" ]; }; then
+            # awk adds a final newline to an unterminated source line.
+            waa_d_result=2
+        elif [ "$waa_d_awk" = 0 ] &&
+            waa_d_src=$(hash "$waa_d_tmp") && waa_d_body=$(hash "$3.body.$$") &&
+            awk -v header="<!-- waa-derived mode=$2 src-sha256=$waa_d_src body-sha256=$waa_d_body -->" \
+                "$WAA_DERIVE_AWK" "$3.body.$$" > "$3.new.$$" &&
+            [ "$(wc -l < "$3.new.$$")" -eq $(($(wc -l < "$waa_d_tmp") + 1)) ] &&
+            chmod 0600 "$3.new.$$" && { [ -n "$ROOT" ] || chown 0 "$3.new.$$"; } &&
+            mv -f "$3.new.$$" "$3"; then
+            waa_d_result=0
+        fi
     fi
-    rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$"
-    return 1
+    rm -f "$waa_d_tmp" "$3.body.$$" "$3.new.$$" || :
+    return "$waa_d_result"
 }
-# While wireless is on (guard/waa-on): stream-mode (RESET=1: stock, for
-# INSTALL, also over an aac; 0 keeps a valid mode, TURN ON and rebaseline),
-# video-window alike (RESET=1: 8, also over stock) and the derived files while
-# stream-mode says aac; while it is off: no derived file, and stream-mode and
-# video-window only with RESET=0 (a rebaseline while off keeps a lowered value,
-# as TURN OFF does).
+# With guard/waa-on, INSTALL resets stream-mode from the self-test and video-window to 8.
+# TURN ON and rebaseline keep valid settings. The copies follow aac or a repairable timeout.
+# With wireless off the copies go, and a rebaseline keeps the settings as TURN OFF does.
 waa_stream_sync() {
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"
     elif [ "$1" = 0 ]; then waa_stream_remove keep-mode
@@ -1031,24 +1052,35 @@ why=$WAA_STREAM_WHY"
     rm -f "$waa_m.new.$$"
     return 1
 }
-# The derived attribute files exist only while stream-mode says aac and only on the pinned player
-# library (the slot repair is built for that one). Used by TURN ON/rebaseline and by INSTALL's reset.
+# Prepare each supported copy on the pinned player library. Its caller selects aac or a
+# repairable timeout during INSTALL, TURN ON or rebaseline.
 waa_stream_derive() {
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
     waa_s_pinned=0
     if [ -f "$waa_s_player" ] && [ ! -L "$waa_s_player" ] &&
         [ "$(hash "$waa_s_player" 2>/dev/null)" = "$WAA_PLAYER_SHA256" ]; then waa_s_pinned=1; fi
+    waa_s_status=0
     for waa_s in $WAA_STREAM_FILES; do
         case "$waa_s" in aap-ucp.*) waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml;; *) waa_s_live=$ROOT/etc/aap_system_attributes.xml;; esac
         waa_s_out=$BASE/waa/$waa_s
-        if [ "$waa_s_pinned" != 1 ] || [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
-            remove_entry "$waa_s_out" || return 1
+        waa_s_result=2
+        if [ "$waa_s_pinned" = 1 ] && [ ! -L "$waa_s_live" ] && [ -f "$waa_s_live" ]; then
+            waa_s_result=0
+            waa_derive "$waa_s_live" aac "$waa_s_out" || waa_s_result=$?
         fi
+        case "$waa_s_result" in
+            0) :;;
+            2) if [ "$waa_s_pinned" = 1 ]; then waa_s_xml_fallback=yes; fi
+               remove_entry "$waa_s_out" || waa_s_status=1;;
+            *) waa_s_status=1;;
+        esac
     done
+    return "$waa_s_status"
 }
 # stream-mode and video-window (RESET=1, or keep a valid one at TURN ON/rebaseline), then the derived
 # files only while the mode says aac. The default follows the self-test marker for this build.
 waa_stream_prepare() {
+    waa_s_xml_fallback=no
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
     waa_selftest_default
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
@@ -1092,11 +1124,8 @@ waa_stream_reset() {
     waa_s_file=$BASE/waa/stream-mode
     [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
         [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = "$WAA_STREAM_DEFAULT" ] || return 1
-    if [ "$waa_s_keep" = yes ]; then
-        for waa_s in $WAA_STREAM_FILES; do
-            [ -f "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
-        done
-    else
+    # waa_stream_derive already checked each write or removed an unsupported copy.
+    if [ "$waa_s_keep" = no ]; then
         for waa_s in $WAA_STREAM_FILES; do
             [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
         done

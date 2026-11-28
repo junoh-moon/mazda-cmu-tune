@@ -995,7 +995,7 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
 def level2_stream(r, ok):
     """The receiver, given the derived file by the shim through oem-aa-mod's own aap_create_session hook
     (libpatch-blmjciaapa.so is preloaded after the shim in this chain), advertises what that file says:
-    video FPS_60 as the live file, PCM and AAC_LC media sinks."""
+    video FPS_30 plus PCM and AAC_LC media sinks."""
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "receiver"))
     from peer import connect, version_request, client_hello, authenticate, discovery

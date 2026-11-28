@@ -386,6 +386,10 @@ def run(args, work, output):
                     response = discovery(peer, tls, incoming, outgoing)
                     (case / f"ServiceDiscoveryResponse.{n}.pb").write_bytes(response)
                     _, sinks = stream.services(response)
+                    fps = [rate for _, codec, _, _, rate in sinks if codec == "H264_BP"]
+                    want_fps = "FPS_30" if marker == PASS else "FPS_60"
+                    if fps != [[want_fps]]:
+                        raise RuntimeError(f"{label}/{n}: video frame rates {fps}, expected [[{want_fps}]]")
                     media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
                     audio = [a for ch, c, s, a, _ in sinks if s == "MEDIA"]
                     guidance = [(ch, c, a) for ch, c, s, a, _ in sinks if s == "GUIDANCE"]
@@ -451,6 +455,6 @@ def run(args, work, output):
                 if not check(sec, hz, st, sw, cap):
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "
                                        f"chswap {sw}, {summary}")
-                print(f"PASS {label}/{n}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
+                print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)

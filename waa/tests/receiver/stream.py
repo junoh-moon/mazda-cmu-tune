@@ -5,20 +5,16 @@ For each base attribute XML (the stock UCP file and oem-aa-mod 0.10.0's UCP file
 runs: aa-dr/private-data/vehicle-logs/cmu-20261025 jci/sm/sm.conf preloads oem-aa-mod), the base itself
 (stock) and the installer's own derivation (aac; waa/tests/stream_derive.py runs aa-dr/packaging/common.sh
 waa_derive) go through the real aap_service: TLS with fixture identities, then ServiceDiscoveryResponse.
-Asserted per case: no XML error in the receiver's log; video FPS_60 in both; the media sinks: PCM
-48 kHz/16/2 on MEDIA only (stock) or also AAC_LC 48 kHz/16/2 on MEDIA (aac); every service of the stock
-case byte-identical in the aac case (the AAC sink is the only addition). The derived file itself differs
-from the live file in the header line and the media type line only (the video settings byte for byte).
+The cases compare FPS_60 with FPS_30, keep PCM 48 kHz/16/2 and add only the expected AAC_LC
+media sink with the same audio config. The remaining discovery fields must match, including all
+other fields in the video config. Reversing the XML changes must recover the live bytes.
 
 The credentials are pointed at the run's fixture identities by a text substitution of three element
 values (an ElementTree rewrite of oem-aa-mod's file is not what the car parses); the derivation then
 reads that file as the live file, exactly as on the car.
 """
-from contextlib import ExitStack
-import os
 from pathlib import Path
 import re
-import socket
 import struct
 import sys
 
@@ -103,10 +99,19 @@ PCM_MEDIA = ("PCM", "MEDIA", [((1, 48000), (2, 16), (3, 2))])
 AAC_MEDIA = ("AAC_LC", "MEDIA", [((1, 48000), (2, 16), (3, 2))])
 
 
+def video_fields(service, fps):
+    """Decode the video config, normalizing only field 2 (frame-rate enum)."""
+    def sink_fields(sink):
+        return [(n, [(f, fps if f == 2 else v) for f, v in _fields(value)] if n == 4 else value)
+                for n, value in _fields(sink)]
+
+    return [(n, sink_fields(value) if n == 3 else value) for n, value in _fields(service)]
+
+
 def check(label, mode, sinks, raw, stock_raw):
     media = sorted((c, s, a) for _, c, s, a, _ in sinks if s == "MEDIA")
     video = [f for _, c, _, _, f in sinks if c == "H264_BP"]
-    want_fps = "FPS_60"
+    want_fps = "FPS_30" if mode == "aac" else "FPS_60"
     want_media = sorted([PCM_MEDIA] + ([AAC_MEDIA] if mode == "aac" else []))
     if video != [[want_fps]]:
         raise RuntimeError(f"{label}: video frame rates {video}, expected [[{want_fps}]]")
@@ -114,7 +119,13 @@ def check(label, mode, sinks, raw, stock_raw):
         raise RuntimeError(f"{label}: media sinks {media}, expected {want_media}")
     if stock_raw is not None:
         extra = sorted(set(raw) - set(stock_raw))
-        changed = sorted(c for c in raw if c in stock_raw and raw[c] != stock_raw[c])
+        video_ch, = [ch for ch, c, _, _, _ in sinks if c == "H264_BP"]
+        changed = sorted(c for c in raw if c in stock_raw and c != video_ch and raw[c] != stock_raw[c])
+        if video_ch in stock_raw:
+            expected = video_fields(stock_raw[video_ch], 2)
+            actual = video_fields(raw[video_ch], 2)
+            if actual != expected:
+                raise RuntimeError(f"{label}: video fields other than FPS changed: {actual} != {expected}")
         gone = sorted(set(stock_raw) - set(raw))
         aac_ch = [c for c, k, s, *_ in sinks if k == "AAC_LC"]
         if gone or changed or extra != (aac_ch if mode == "aac" else []):
@@ -131,7 +142,7 @@ def run(args, work, output, run_session):
     for name, base in bases.items():
         live = work / f"{name}.live.xml"
         live.write_text(fixture_text(base))
-        stock_raw = None
+        stock_raw = stock_properties = None
         for mode in ("stock", "aac"):
             label = f"stream-{name}-{mode}"
             if mode == "stock":
@@ -140,17 +151,29 @@ def run(args, work, output, run_session):
                 text = derive(live, mode, work / f"{label}.xml").read_text()
                 if text.count("<!-- waa-derived mode=" + mode + " ") != 1:
                     raise RuntimeError(f"{label}: the derived file has no header")
-                a, b = live.read_text().splitlines(), text.splitlines()
-                b = [x for x in b if not x.startswith("<!-- waa-derived ")]
-                diff = [(x, y) for x, y in zip(a, b) if x != y]
-                if len(a) != len(b) or len(diff) != 1 or diff[0][1].strip() != "<type>AAC_LC_48KHZ_2</type>":
-                    raise RuntimeError(f"{label}: the derived file differs beyond the media type: {diff[:3]}")
             response, log = run_session(label, text)
             bad = [l for l in log.splitlines() if "Failed to get the config from XML" in l or "Invalid tag" in l]
             if bad:
                 raise RuntimeError(f"{label}: the receiver rejected the attribute file: {bad[:3]}")
             raw, sinks = services(response)
             what = check(label, mode, sinks, raw, stock_raw)
+            properties = [(n, v) for n, v in _fields(response) if n != 1]
             if mode == "stock":
-                stock_raw = raw
-            print(f"PASS {label} {what}; no XML error; other services identical to stock", flush=True)
+                stock_raw, stock_properties = raw, properties
+            else:
+                if properties != stock_properties:
+                    raise RuntimeError(f"{label}: top-level discovery fields changed")
+                body = b"".join(line for line in (work / f"{label}.xml").read_bytes().splitlines(keepends=True)
+                                if not line.startswith(b"<!-- waa-derived "))
+                restored = body.replace(b"<type>AAC_LC_48KHZ_2</type>", b"<type>PCM_48KHZ_2</type>", 1)
+                if name == "stock-ucp":
+                    depth = b"\n                <decoder_additional_depth>3</decoder_additional_depth>"
+                    restored = restored.replace(b"\n                <fps>30</fps>" + depth, b"", 1)
+                    restored = restored.replace(b"<density>160</density>", b"<density>141</density>", 1)
+                    restored = restored.replace(b"\n            </codec_profile>",
+                                                depth + b"\n            </codec_profile>\n            <fps>60</fps>", 1)
+                else:
+                    restored = restored.replace(b"<fps>30</fps>", b"<fps>60</fps>", 1)
+                if restored != live.read_bytes():
+                    raise RuntimeError(f"{label}: undoing the two edits did not restore the live bytes")
+            print(f"PASS {label} {what}; no XML error; all other discovery fields unchanged", flush=True)

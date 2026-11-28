@@ -12,6 +12,8 @@ Full sessions (TLS, discovery, video channel 1 and the audio channels opened, Se
                                                 answer (discovery, channel opens, audio Configs) byte-identical
                                                 to U; state "window=8"; the phone sends 8 frames without waiting
                                                 and gets 8 acknowledgements (no 9th frame needed)
+  D  preload, video-window "8", installer's derived XML
+                                                video FPS_30; the same Config and 8 acknowledgements as P
   S  preload, video-window "stock"              byte-identical to U; state "stock why=stock"
   A  preload, no video-window file              byte-identical to U; state "stock why=absent"
   M  preload, video-window "8", aap_service copy with the immediate at 0x400a0 changed from 4 to 5 (another
@@ -42,6 +44,8 @@ from fixture_pki import create_pki  # noqa: E402
 from gate import child, fields, private_queue, wait_log  # noqa: E402  (receiver/gate.py)
 from peer import authenticate, client_hello, connect, discovery, version_request  # noqa: E402
 from phone import Phone, pb  # noqa: E402
+from stream import fixture_text, services  # noqa: E402
+from stream_derive import derive  # noqa: E402
 
 AACFIX = TESTS.parent / "aacfix"
 WINDOW_AT = 0x400a0 - 0x8000  # file offset of `mov r3,#4` in CCVideoSink::cc_videosink_init (EXEC, base 0x8000)
@@ -106,7 +110,7 @@ def state(work):
     return p.read_text() if p.exists() else None
 
 
-def session(args, work, output, name, preload, mode, binary=None, frames=0):
+def session(args, work, output, name, preload, mode, binary=None, frames=0, fps=60):
     """One full session. Returns the answers the phone received, in order, plus the acknowledgements."""
     case = output / name
     case.mkdir()
@@ -143,7 +147,7 @@ def session(args, work, output, name, preload, mode, binary=None, frames=0):
                     out[f"open{channel}"] = phone.open_channel(channel)
                     out[f"config{channel}"] = phone.video_setup(channel, codec=sinks[channel])
                 if frames:
-                    out["acks"] = stream_video(phone, frames, service, service_log)
+                    out["acks"] = stream_video(phone, frames, fps)
             finally:
                 phone.stop = True
         out["vplayer"] = [x for x in service_log.read_text(errors="replace").splitlines() if x.startswith("vplayer ")]
@@ -151,7 +155,7 @@ def session(args, work, output, name, preload, mode, binary=None, frames=0):
     return out
 
 
-def stream_video(phone, count, service, service_log):
+def stream_video(phone, count, fps):
     """Start the video stream, send `count` frames back to back (no wait for an ack), then wait for the
     acknowledgements. Returns ({session: acks summed}, ack messages) after 1.5 quiet seconds; never sends frame
     count+1. The stock receiver acknowledges the codec configuration too, with session 0 (its first Ack
@@ -160,7 +164,7 @@ def stream_video(phone, count, service, service_log):
     phone.send(VIDEO, 0x0001, bytes.fromhex("000000016742c01e") + bytes(24))  # codec configuration (SPS-like)
     stamp = int(time.time() * 1e6)
     for i in range(count):
-        phone.send(VIDEO, 0x0000, struct.pack(">Q", stamp + i * 16667) + b"\x00\x00\x00\x01\x65" + bytes([i]) * 1500)
+        phone.send(VIDEO, 0x0000, struct.pack(">Q", stamp + round(i * 1_000_000 / fps)) + b"\x00\x00\x00\x01\x65" + bytes([i]) * 1500)
     acked, messages, deadline, last = {}, [], time.monotonic() + 30, None
     while time.monotonic() < deadline:
         try:
@@ -216,7 +220,7 @@ def main():
     for name in ("stock", "qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--cases", default="UPSAMFX")
+    parser.add_argument("--cases", default="UPDSAMFX")
     args = parser.parse_args()
     args.stock = Path(args.stock).resolve()
     failures = []
@@ -267,6 +271,22 @@ def main():
                   f"codec configuration + 8 frames sent back to back, acknowledged per session {acked} in "
                   f"{len(messages)} Ack(s) {messages}; "
                   f"stand-in pushes {pushes}, calls {sorted(set(x.split()[1] for x in got['vplayer']))}")
+        if "D" in args.cases:
+            fixture = work / "fixture.xml"
+            original = fixture.read_bytes()
+            live = work / "factory.xml"
+            live.write_text(fixture_text(args.stock / "etc/aap_system_attributes.xml"))
+            try:
+                derive(live, "aac", fixture)
+                got = session(args, work, output, "D", True, b"8\n", frames=8, fps=30)
+            finally:
+                fixture.write_bytes(original)
+            _, sinks = services(got["discovery"])
+            fps = [f for ch, _, _, _, f in sinks if ch == VIDEO]
+            cfg = dict(config_fields(got[f"config{VIDEO}"]))
+            acked, _ = got["acks"]
+            check("D", fps == [["FPS_30"]] and cfg.get(2) == 8 and acked == {0: 1, 1: 8},
+                  f"discovery={fps}, max_unacked={cfg.get(2)}, acknowledgements={acked}")
         for label, mode, why in (("S", b"stock\n", "stock"), ("A", None, "absent")):
             if label not in args.cases:
                 continue

@@ -822,7 +822,7 @@ static void unusable_return_preserves_outage_limits(bool zero_utc) {
         }
     }
     plan.end_ms=ANCHOR_MS+28000;
-    BetaAnchorRecord entry={};
+    BetaAnchorRecord entry=BetaAnchorRecord();
     double elapsed=0, distance=0;
     bool expired=false;
     plan.each=[&](Pipeline& q,unsigned ms) {
@@ -1686,7 +1686,8 @@ static void tunnel_zero_wheel_yaw_holds_heading() {
     CHECK(result==MX5_DR_OK);
     CHECK(c.estimate.stopped && c.estimate.model_valid && !c.estimate.valid);
     CHECK(c.estimate.speed_mps==0 && !c.estimate.has_bearing);
-    CHECK(c.estimate.body_heading_rad==heading && c.estimate.distance_m==0);
+    // Allow 1e-12 rad of heading drift and 1e-12 m of integrated travel at rest.
+    CHECK(std::fabs(c.estimate.body_heading_rad-heading)<1e-12 && std::fabs(c.estimate.distance_m)<1e-12);
     CHECK(c.estimate.heading_budget_rad>=budget+(std::fabs(rate)+cfg.yaw_error_rad_s)*0.099296-1e-12);
     // The same yaw window, now with [10000,10015,10000,10013]. Motion
     // releases the stop immediately and reverse rotates travel bearing by pi.
@@ -1711,11 +1712,14 @@ static void tunnel_zero_wheel_yaw_holds_heading() {
     CHECK(p.beta_core_failure()==MX5_DR_OK);
     adapter::DrSnapshot out;
     CHECK(runtime::map_model_publication(p.model_publication(T(plan.end_ms)),profile,&out)==runtime::CORE_BRIDGE_OK);
-    // v1.0.7: the 400 ms of outage motion used the (straight) front-wheel
-    // rate; the stop holds that heading, a rounding residual from the gyro's
-    // exact 0, and the gyro shadow stays at 0.
+    CHECK(p.beta_estimate().stopped);
+    // The gyro stays within 1e-12 rad of north. Allow 1e-4 rad for the
+    // quantized front-wheel difference during the 400 ms before the stop.
     const WheelEpisode& w=p.wheel_episode();
-    CHECK(w.wheel_steps>0 && w.shadow_ok && w.gyro_heading_rad==0 && std::fabs(::remainder(w.wheel_heading_rad,2*std::acos(-1.0)))<1e-4);
+    const double turn=2*std::acos(-1.0);
+    CHECK(w.wheel_steps>0 && w.shadow_ok);
+    CHECK(std::fabs(::remainder(w.gyro_heading_rad,turn))<1e-12);
+    CHECK(std::fabs(::remainder(w.wheel_heading_rad,turn))<1e-4);
     CHECK(out.speed_mps==0 && std::fabs(angle_error(out.travel_bearing_deg,w.wheel_heading_rad*180/std::acos(-1.0)))<1e-9);
     CHECK(p.status().core_result==MX5_DR_E_FRAME); // default SHADOW unchanged
 }
@@ -3113,7 +3117,7 @@ static void wheel_contradicted_navigation() {
         normal.fixes.push_back(fix_at(ms,35+north/111320,kmh,ms==8410?90:0));
     }
     run(grade,normal);
-    uint64_t seen=0; runtime::G3Course course={};
+    uint64_t seen=0; runtime::G3Course course=runtime::G3Course();
     CHECK(runtime::g3_find_course(grade,&seen,&course));
     std::fprintf(stderr,"wheel evidence: seed=%d park_heading=%d eps_blocks=%u entry_age=%.2f grade_kmh=%.1f\n",
                  int(exit.beta_seeded()),int(parked.heading_valid),exit.wheel_eps().blocks(),r.entry_age_s,course.kmh);

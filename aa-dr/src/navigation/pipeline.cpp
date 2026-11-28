@@ -367,6 +367,9 @@ PipelineResult Pipeline::enqueue_raw_event(const RawEvent& r) {
         for (unsigned i=0;i<4;++i) {
             if (r.raw[i]>40000) return fault(PIPELINE_BAD_INPUT);
             double wheel=r.raw[i]*profile_.wheel_kmh_per_count+profile_.wheel_zero_kmh;
+            // A fused decode of the standstill count (10000) can leave a residual.
+            // Snap less than a billionth of one wheel count (1e-11 km/h) to zero.
+            if (std::fabs(wheel)<1e-9*profile_.wheel_kmh_per_count) wheel=0.0;
             if (wheel<0) return fault(PIPELINE_BAD_INPUT);
             kmh+=wheel*0.25; wheels[i]=wheel/3.6;
         }

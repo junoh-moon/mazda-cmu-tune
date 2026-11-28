@@ -16,6 +16,7 @@ import carplay_idle_wait as cp      # noqa: E402
 import usbmgr_bounded_recovery as ub  # noqa: E402
 import syslog_rules as sr           # noqa: E402
 import gui_log_quiet as gl          # noqa: E402
+import ui_transitions as ui
 import radio_select as rs           # noqa: E402
 import wl128x_fw as wf              # noqa: E402
 
@@ -79,6 +80,12 @@ def guilog_recipe(name):
                     + ''.join(row('line', '-', '-', o, n) for o, n in gl.EDITS[name]))
 
 
+def ui_recipe(name):
+    return lambda: (f'# CMU TUNE UI: {name} (car/textedit.awk)\n' + ''.join(
+        row('line', '=' + ui.ROUTE if old == ui.QUEUE else '-', '^}' if old == ui.QUEUE else '-', old, new)
+        for old, new in ui.EDITS[name]))
+
+
 def radio_recipe(name, old, new):
     return lambda: (f'# item radio: {name} (car/textedit.awk; patches/radio_select.py)\n' + row('line', '-', '-', old, new))
 
@@ -113,6 +120,8 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
            'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
            'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js'),
+           'uiprobe-fw.txt': ui_recipe('GuiFramework.js'), 'uiprobe-trans.txt': ui_recipe('Transitions.js'),
+           'aafade.txt': ui_recipe('TransitionsGen.js'),
            'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",

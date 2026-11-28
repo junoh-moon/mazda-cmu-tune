@@ -26,6 +26,8 @@ status() {
     echo "cpidle    : $(item_state cpidle)"
     echo "logquiet  : $(item_state logquiet)"
     echo "usbquiet  : $(item_state usbquiet)"
+    echo "uiprobe   : $(item_state uiprobe)"
+    echo "aafade    : $(item_state aafade)"
     echo "radio     : $(opt_state radio)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$st_p1" = on ] || p=-
@@ -108,7 +110,7 @@ profiler_off() {
 # lib.sh radio_on, car/radio-pick).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet radio'
+OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")

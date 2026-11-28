@@ -37,6 +37,9 @@ mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logqu
 cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
 mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet)
 cp -p "$ROOTFS/jci/gui/framework/js/Log.js" "$F/jci/gui/framework/js/"; cp -p "$ROOTFS/jci/gui/common/js/logDefaults.js" "$F/jci/gui/common/js/"
+GUI_FILES='jci/gui/framework/js/GuiFramework.js jci/gui/common/transitions/js/Transitions.js jci/gui/common/transitions/js/TransitionsGen.js'
+mkdir -p "$F/jci/gui/common/transitions/js"
+for p in $GUI_FILES; do cp -p "$ROOTFS/$p" "$F/$p"; done
 mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/usbmgr"   # the USB manager library (item usbquiet: bounded root-hub recovery)
@@ -328,6 +331,9 @@ checkv 'install: a progress window at once on the press, before the plan' '[ "$(
 checkv 'install: AA DR read once at the press (the start snapshot reuses the plan'"'"'s reading)' '[ "$(grep -c "^press: AA DR reading reused (match)$" "$LOG_U")" = 1 ] && [ "$(awk "/^plan: / {p++} p >= 1 && /^== mx5dr rebaseline --check exit/ {n++} /^== install: start/ {exit} END {print n + 0}" "$LOG_U")" = 1 ]' 'grep -e "^plan" -e "^== mx5dr rebaseline" -e "^== install" "$LOG_U"'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
+for p in $GUI_FILES; do
+    check "touch INSTALL edits $p" '[ "$(m5 "$F/$p")" = "$(want "/$p")" ]'
+done
 check 'install: the no-radio, CarPlay idle-wait and bounded root-hub recovery edits are in their libraries' 'nr_on'
 check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
 checkv 'install: no second restart after TouchTune' '! restarted' 'tails "$LOG_U"'
@@ -485,6 +491,9 @@ check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, resta
 check 'explicit REMOVE clears live, prepared and saved radio history' \
     '[ ! -e "$rd" ] && [ ! -e "$rd-before-touch" ]'
 check 'remove: the two XM voice plugins are back under their names' 'xm_stock'
+for p in $GUI_FILES; do
+    check "touch REMOVE restores $p byte-for-byte" 'cmp -s "$F/$p" "$ROOTFS/$p"'
+done
 check 'remove: the MMUI, CarPlay and USB manager libraries are the stock files again' 'nr_stock'
 # 6a. the first half: AA DR uninstalled, a mark left; logs and files wait for the restart
 CT=$F/data_persist/cmu-tune; MARK=$U/cmutune-remove-pending.txt

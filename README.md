@@ -27,9 +27,30 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 | Websockets.js 수정 | `_isStack`/`_delStack` 호출이 매번 TypeError를 내는 두 줄 버그를 고칩니다(`patches/`). |
 | 시리얼 콘솔 로그 | syslog-ng의 시리얼 출력 대상을 `/dev/null`로 돌립니다. |
 | 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
+| 화면 전환 기록 (`uiprobe`) | 순정 화면이 바뀔 때 준비 시간과 애니메이션 콜백 간격을 한 줄로 기록합니다. |
+| Android Auto에서 나오는 전환 (`aafade`) | 실차 기록에서 확인한 순정 화면 다섯 곳으로 나올 때 목적 화면을 즉시 페이드인합니다. |
 | 계기판 (Meters) | `Applications`에 `Meters`를 더합니다. 데이터 데몬(`meters/daemon`)이 순정 SMDB를 잠금 없이 읽어 로컬 WebSocket으로 보내고, 화면 앱(`meters/gui`)이 캔버스로 그립니다. 근거와 설계는 [PHASE2_KO.md](PHASE2_KO.md). |
 
 목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
+
+## Android Auto에서 순정 화면으로 나올 때
+
+`INSTALL`은 `uiprobe`와 `aafade`를 함께 적용합니다. `REMOVE`는 원본 세 파일을 복원합니다. `aafade`는 Android Auto에서 홈, 엔터테인먼트, 애플리케이션, 종료 대기 또는 통화 화면으로 갈 때 순정 `Fadeover`를 선택합니다. 목적 화면이 처음부터 200 ms 동안 나타납니다. 이전 `FastCrossfade`에서는 처음 200 ms 동안 목적 화면이 투명했습니다. 이 시간은 화면을 준비한 뒤에 시작합니다.
+
+`SAVE LOGS`로 받은 순정 GUI 기록에서 `uiprobe`를 찾으십시오. 다음은 가상 시계로 재현한 한 줄입니다.
+
+```text
+uiprobe androidauto.AndroidAutoUI/NoCtrlTmplt>system.Entertainment/List2Tmplt FastCrossfade cold pre=90 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend
+```
+
+- 양 끝은 앱.문맥/템플릿입니다. 전환 이름 뒤의 `cold`와 `warm`은 목적지를 받았을 때 템플릿 코드가 등록되어 있었는지를 나타냅니다.
+- 시간 단위는 ms입니다. `pre`는 목적지 문맥 수신부터 애니메이션 함수 호출까지입니다. 이미 표시했던 문맥으로 돌아갈 때는 새 포커스 스택 수신 시각을 씁니다. `anim`은 함수 호출부터 프레임워크 완료 콜백 직전까지입니다.
+- `n`은 콜백 수입니다. `max`와 `p95`는 연속한 두 콜백 간격의 최댓값과 95백분위수입니다. `first`는 시작부터 첫 콜백까지, `tail`은 마지막 콜백부터 완료까지입니다. 측정할 양 끝점이 없으면 `-`를 기록합니다. 간격은 고정 크기 버퍼에 집계합니다. 128 ms 이상 간격이 32개를 넘고 백분위수가 이 구간에 있으면 `p95=>=128`로 표시합니다.
+- `via=raf` 또는 `oRAF`는 브라우저의 애니메이션 콜백입니다. 순정 Opera 실행 파일의 DOM 이름에서 두 API를 찾지 못해 이 차에서는 `via=timer`가 예상됩니다. 이때는 16 ms 타이머로 이벤트 루프의 지연을 측정합니다. 실제 패널에 표시된 프레임은 별도 관찰이 필요합니다.
+- `end`는 마지막 애니메이션 이벤트(`animationend`), 감시 타이머(`watchdog`), 즉시 전환(`snap`), 순정 미디어 패널 정리 타이머(`timer`), 다음 전환에 의한 교체(`replaced`) 중 하나입니다.
+- 전환마다 한 줄이며 대기 중에는 추가 기록이 없습니다. 예시는 본문 172바이트입니다. 시험 장면은 149~175바이트이며 순정 로거가 시각과 출처를 더합니다. 보관 구간 3.07시간에 시작과 완료가 짝지어진 전환은 201회였습니다. 같은 사용량이면 시간당 약 66줄, 예시 길이로 본문 약 11 KiB입니다. 순정 기록 보관기는 압축 조각을 총 32 MiB까지 보관합니다.
+
+실차에서 확인할 항목은 화면 전환의 체감, Android Auto 영상 표면이 사라질 때 검은 화면이 잠시 보이는지, 그리고 실제 콜백 종류와 시간입니다. 휴대전화가 그리는 Android Auto 내부 화면에는 이 전환 표가 관여하지 않습니다.
 
 ## 순정 파일은 들어 있지 않습니다
 

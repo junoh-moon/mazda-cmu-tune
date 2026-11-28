@@ -26,8 +26,13 @@ FADE = [(TABLE, TABLE[:-1] + ' // cmu-tune aafade\r\n' + '\r\n'.join(
     f'        "androidauto.AndroidAutoUI..{dest}" : "Fadeover",' for dest in EXITS) + '\r')]
 
 CLOCK = """function cmuUiNow() {
-    return window.performance && window.performance.now ?
-           Math.round(window.performance.now()) : Date.now();
+    // Never throws; null when this browser has no usable clock.
+    try {
+        var perf = window.performance;
+        if (perf && perf.now) return Math.round(perf.now());
+        if (Date.now) return Date.now();
+    } catch (err) { /* fall through */ }
+    return null;
 }
 
 function cmuUiStamp(obj, time, generation) {
@@ -35,51 +40,62 @@ function cmuUiStamp(obj, time, generation) {
     Object.defineProperty(obj, "_cmuUiReceipt", {configurable: true,
         value: {time: time, generation: generation || 0}});
 }
+
+function cmuUiArrive(fw, msg) {
+    var target = msg.msgType === "ctxtChg" ? msg :
+                 msg.msgType === "focusStack" ? msg.appIdList : null;
+    if (!target || typeof target !== "object" || target._cmuUiReceipt) return;
+    var time = cmuUiNow();
+    if (time === null) return;
+    cmuUiStamp(target, time, fw._cmuUiGeneration);
+}
+
+function cmuUiPick(fw, ctxtObj) {
+    var receipt = ctxtObj._cmuUiReceipt || fw._focusStack._cmuUiReceipt;
+    if (!receipt) {
+        cmuUiStamp(ctxtObj, null, fw._cmuUiGeneration);
+        receipt = ctxtObj._cmuUiReceipt;
+    }
+    return receipt;
+}
+
+function cmuUiAttach(fw, ctxtObj, receipt, template) {
+    try { delete ctxtObj._cmuUiReceipt; } catch (err) { /* stays quiet */ }
+    try { delete fw._focusStack._cmuUiReceipt; } catch (err) { /* stays quiet */ }
+    if (!receipt) return;
+    var entry = fw._templatesLoaded[template];
+    fw._commonTransitionData._cmuUiReceipt = {time: receipt.time,
+        warm: !!(entry && entry.isLoaded && (entry._cmuUiGeneration || 0) <= receipt.generation)};
+}
 """
 FRAMEWORK = [
     ('function GuiFramework()', CLOCK + '\nfunction GuiFramework() // cmu-tune uiprobe'),
-    before(QUEUE, """    var target = jsObject.msgType === "ctxtChg" ? jsObject :
-                 jsObject.msgType === "focusStack" ? jsObject.appIdList : null;
-    if (target && typeof target === "object" && !target._cmuUiReceipt)
-        cmuUiStamp(target, cmuUiNow(), this._cmuUiGeneration);"""),
+    before(QUEUE, """    try { cmuUiArrive(this, jsObject); } catch (err) { /* The probe never interrupts the router. */ }"""),
     after('    this._templatesLoaded[templateName] = {isLoaded:true, nameCounter:0};',
-          """    this._cmuUiGeneration = (this._cmuUiGeneration || 0) + 1;
-    this._templatesLoaded[templateName]._cmuUiGeneration = this._cmuUiGeneration;"""),
+          """    try {
+        this._cmuUiGeneration = (this._cmuUiGeneration || 0) + 1;
+        this._templatesLoaded[templateName]._cmuUiGeneration = this._cmuUiGeneration;
+    } catch (err) { /* stays quiet */ }"""),
     before('                    var tempTemplate = this.instantiateTemplate(newUiaId, this._offscreenTemplateParent, ctxtTableEntry.template, ctxtTableEntry.controlProperties, ctxtTableEntry.templatePath);',
-           """                    var receipt = ctxtObj._cmuUiReceipt || this._focusStack._cmuUiReceipt;
-                    if (!receipt) {
-                        cmuUiStamp(ctxtObj, null, this._cmuUiGeneration);
-                        receipt = ctxtObj._cmuUiReceipt;
-                    }"""),
+           """                    var receipt = null;
+                    try { receipt = cmuUiPick(this, ctxtObj); } catch (err) { receipt = null; }"""),
     after('                    this._commonTransitionData = this.common.getCommonTransitionData(this._currTmpltInstance);',
-          """                    var entry = this._templatesLoaded[ctxtTableEntry.template];
-                    this._commonTransitionData._cmuUiReceipt = {time: receipt.time,
-                        warm: !!(entry && entry.isLoaded && (entry._cmuUiGeneration || 0) <= receipt.generation)};
-                    delete ctxtObj._cmuUiReceipt;
-                    delete this._focusStack._cmuUiReceipt;"""),
+          """                    try { cmuUiAttach(this, ctxtObj, receipt, ctxtTableEntry.template); } catch (err) { /* no probe */ }"""),
 ]
 SAMPLER = Path(__file__).with_name('uiprobe.js').read_text().rstrip()
 MANAGER = [
     ('function Transitions()', SAMPLER + '\n\nfunction Transitions() // cmu-tune uiprobe'),
-    after('    if (transitionFunction) {', """        if (this._cmuUiProbe) this._cmuUiProbe.finish("replaced");
-        if (commonTransitionData._cmuUiReceipt) {
-            try {
-                this._cmuUiProbe = cmuUiSample(this, prevTemplate, currentTemplate,
-                    transitionElements.transitionName, commonTransitionData._cmuUiReceipt);
-            } catch (err) { /* The transition still runs if observation is unavailable. */ }
-        }"""),
+    after('    if (transitionFunction) {', """        try {
+            cmuUiStart(this, prevTemplate, currentTemplate, transitionElements.transitionName, commonTransitionData);
+        } catch (err) { this._cmuUiProbe = null; /* The transition still runs. */ }"""),
     after('Transitions.prototype._animateGlobalCtrlComplete = function(evt) {',
-          '    if (this._cmuUiProbe) this._cmuUiProbe.reason = "animationend";'),
+          '    try { cmuUiMark(this, "animationend"); } catch (err) { /* stays quiet */ }'),
     after('Transitions.prototype._cleanupAfterTransition = function() {',
-          """    var probe = this._cmuUiProbe;
-    if (probe && probe.reason !== "snap") {
-        var target = this._animationTargetDescriptions[this._TRANSITION_ELEMENT_PREFIX + "Non-Global-Control"];
-        probe.reason = target && target.target ? "animationend" : "timer";
-    }"""),
+          '    try { cmuUiCleanupMark(this); } catch (err) { /* stays quiet */ }'),
     after('Transitions.prototype._watchdogTimerCallback = function() {',
-          '    if (this._cmuUiProbe) this._cmuUiProbe.reason = "watchdog";'),
+          '    try { cmuUiMark(this, "watchdog"); } catch (err) { /* stays quiet */ }'),
     before('    // Call the user-defined transition complete function (if any)',
-           '    if (this._cmuUiProbe) this._cmuUiProbe.finish(this._cmuUiProbe.reason);'),
+           '    try { cmuUiDone(this); } catch (err) { /* stock cleanup continues */ }'),
 ]
 EDITS = {'GuiFramework.js': FRAMEWORK, 'Transitions.js': MANAGER, 'TransitionsGen.js': FADE}
 

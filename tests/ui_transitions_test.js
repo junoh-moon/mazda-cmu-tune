@@ -22,7 +22,7 @@ const screens = {
 const exits = Object.keys(screens).filter(key => key !== aa);
 const noop = () => {};
 function trial(dest, {probe = false, fade = false, warm = false, events = true, api = 'raf',
-                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0} = {}) {
+                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}} = {}) {
     let now = 0, seq = 0, callbacks = 0, kindUsed, inline = true, samplingCalls = 0;
     const jobs = new Map(), dom = new Map(), trace = [], lines = [], results = [], cancelled = [], fired = [];
     const record = (...args) => trace.push([now, ...args]);
@@ -92,12 +92,28 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
     load('common/transitions/js/Transitions.js', probe);
     load('framework/js/GuiFramework.js', probe);
     load('common/js/Common.js', false);
+    if (faults.noUint32) vm.runInContext('delete this.Uint32Array', env);
+    if (probe && faults.stamp) env.cmuUiStamp = () => {throw Error('probe stamp failed');};
+    let completing = false;
+    if (probe && (faults.clockAt != null || faults.clockInCompletion)) {
+        const real = env.cmuUiNow;
+        env.cmuUiNow = () => {
+            if (now >= (faults.clockAt ?? Infinity) || (faults.clockInCompletion && completing)) throw Error('probe clock failed');
+            return real();
+        };
+    }
+    if (faults.perfAt != null) window.performance.now = () => {
+        if (now >= faults.perfAt) throw Error('performance.now failed');
+        return now;
+    };
     for (const ctor of [env.GuiFramework, env.Transitions, env.TransitionsGen, env.Common]) {
         for (const name of Object.keys(ctor.prototype)) {
             const method = ctor.prototype[name];
             if (typeof method === 'function') ctor.prototype[name] = function(...args) {
                 record('call', name);
-                return method.apply(this, args);
+                if (name !== '_transitionCompleted') return method.apply(this, args);
+                completing = true;
+                try {return method.apply(this, args);} finally {completing = false;}
             };
         }
     }
@@ -258,4 +274,24 @@ test('stock media-panel cleanup timer has its own reason', () => {
     assert.deepEqual(run.trace, trial(exits[0], opts).trace);
     assert.match(run.lines[0], /anim=400 .*end=timer$/);
     console.log(run.lines[0]);
+});
+
+// The probe must never throw into stock code nor skip stock cleanup: with each
+// injected probe failure the stock sequence equals the run without the probe.
+for (const [title, faults] of [
+    ['a failing receipt stamp', {stamp: true}],
+    ['a clock failing in the probe helper at completion', {clockAt: 425}],
+    ['a clock failing only inside the completion hook', {clockInCompletion: true}],
+    ['performance.now failing at completion', {perfAt: 425}],
+    ['performance.now failing from the start', {perfAt: 0}],
+    ['Uint32Array missing', {noUint32: true}]
+]) test('stock sequence is unchanged with ' + title, () => {
+    const opts = {warm: true};
+    const stock = trial(exits[0], opts), run = trial(exits[0], {...opts, probe: true, faults});
+    assert.equal(stock.callbacks, 1);
+    assert.equal(run.callbacks, 1);
+    assert.deepEqual(run.trace, stock.trace);
+    assert.deepEqual(run.results, stock.results);
+    if (faults.noUint32) assert.deepEqual(run.lines, trial(exits[0], {...opts, probe: true}).lines);
+    else assert.deepEqual(run.lines, []);
 });

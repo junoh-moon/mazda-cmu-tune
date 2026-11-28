@@ -836,6 +836,51 @@ check 'recipe changed: off restores the original' 'same jci/opera/opera_home/ope
 cp -p "$F.op" "$PKG/recipes/opera.txt"; rm -f "$F.op"
 o=$(menu 2)
 
+# confirmation: fake ps lists the main UI (per poll, from a script file); fake usleep advances
+# the fixture clock by 1 s per poll. Opera's PID comes from $STUB/opera.pids, one line per
+# second from uptime 120 (last line repeats); an empty line means the UI is not running then.
+STUB=$F.stub; mkdir -p "$STUB"; trap 'rm -rf "$F" "$ORIG" "$STUB"' EXIT
+cat > "$STUB/ps" <<PS
+#!/bin/sh
+echo x >> "$STUB/ps.calls"
+n=\$((\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1) - 119))
+pid=\$(sed -n "\${n}p" "$STUB/opera.pids"); [ \$n -le \$(wc -l < "$STUB/opera.pids") ] || pid=\$(tail -n 1 "$STUB/opera.pids")
+echo '  266 cmu  0:01 {[SM]MainThread} /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt'
+[ -n "\$pid" ] || exit 0
+echo ' 1200 cmu  0:03 {L_jciMMUI} /jci/sm/sm_svclauncher -l jciMMUI /jci/mmui/svcjcimmui.so 0 -a'
+echo " \$pid cmu  0:09 /jci/opera/opera -u /jci/gui/index.html"
+PS
+cat > "$STUB/usleep" <<'US'
+#!/bin/sh
+read -r u rest < "$CMUTUNE_ROOT/proc/uptime"; u=$((${u%%.*} + 1))
+echo "$u.00 1.00" > "$CMUTUNE_ROOT/proc/uptime"
+# process-log writes directly to the final archive name. The previous poll
+# can see that name before either the archive or its count is complete.
+if [ "${ROTATE:-0}" = 1 ] && [ "$((u + 1))" = "$READY_AT" ]; then
+    : > "$CMUTUNE_ROOT/var/log/running_log/log_0000.tar.gz"
+fi
+[ "$u" = "${READY_AT:-}" ] || exit 0
+cd "$CMUTUNE_ROOT/var/log/running_log" || exit 1
+# BaseApp._templateDisplayed, NA 74.00.324A. All six retained boots have this
+# framework Info message, with Opera's PID. The timestamp and PID here are synthetic.
+printf '00:02:%02d.000 GUI_FRAMEWORK[%s] Info (BaseApp.js:320 ) * * * * * Sending InitializeGuiComplete event to MMUI_System. * * * * *\n' \
+    "$((u - 120))" "${READY_PID:-1300}" >> log
+if [ "${ROTATE:-0}" = 1 ]; then
+    # Stock process-log finishes tar and advances count.bin before unlinking log.
+    tar -czf log_0000.tar.gz log && printf '\001\000\000\000' > count.bin && rm log
+    echo 'next segment' > log
+fi
+US
+chmod +x "$STUB/ps" "$STUB/usleep"
+uiboot() {  # $1: opera PID script (one per line)
+    printf '%s\n' "$@" > "$STUB/opera.pids"
+    echo "120.00 1.00" > "$F/proc/uptime"
+    PATH=$STUB:$PATH CMUTUNE_POLL_END=125 CMUTUNE_CONFIRM_HOLD=5 CMUTUNE_CONFIRM_END=${WINDOW_END:-140} CMUTUNE_SNAP_AT=${SNAP:-0} \
+        "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh" >/dev/null 2>&1
+    log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt | sort | tail -n 1)
+}
+RL=$F/var/log/running_log; mkdir -p "$RL"
+
 # ---- probation and automatic rollback (boot.sh) ----
 o=$(menu 3)
 check 'phase1 needs profiler: refused while profiler off' 'echo "$o" | grep -q "turn the profiler on first"'
@@ -843,10 +888,10 @@ o=$(menu 1 3)
 check 'probation: armed at 0' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 0 ]'
 check 'probation: runtime copied' '[ -x "$F/data_persist/cmu-tune/boot.sh" ] && [ -f "$F/data_persist/cmu-tune/manifest.txt" ]'
 boot() { CMUTUNE_POLL_END=0 CMUTUNE_CONFIRM_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh" >/dev/null 2>&1; }
-boot
-check 'probation: 1 after an unconfirmed boot' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 1 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
-boot
-check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+uiboot 1300
+check 'stable PIDs without GUI completion: boot one stays on probation' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 1 ] && grep -q "^unconfirmed .* missing=gui$" "$log" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+uiboot 1300
+check 'stable PIDs without GUI completion: boot two stays on probation' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 check 'probation: meters link there before the rollback' '[ -L "$F/jci/gui/apps/_cmumeters" ]'
 check 'probation: no-radio edit in place before the rollback' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ]'
 check 'probation: XM voice plugins renamed before the rollback' 'xm_hidden'
@@ -910,32 +955,6 @@ boot
 check 'rollback retried next boot: restored' 'all_orig && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
-# confirmation: fake ps lists the main UI (per poll, from a script file); fake usleep advances
-# the fixture clock by 1 s per poll. Opera's PID comes from $STUB/opera.pids, one line per
-# second from uptime 120 (last line repeats); an empty line means the UI is not running then.
-STUB=$F.stub; mkdir -p "$STUB"; trap 'rm -rf "$F" "$ORIG" "$STUB"' EXIT
-cat > "$STUB/ps" <<PS
-#!/bin/sh
-echo x >> "$STUB/ps.calls"
-n=\$((\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1) - 119))
-pid=\$(sed -n "\${n}p" "$STUB/opera.pids"); [ \$n -le \$(wc -l < "$STUB/opera.pids") ] || pid=\$(tail -n 1 "$STUB/opera.pids")
-echo '  266 cmu  0:01 {[SM]MainThread} /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt'
-[ -n "\$pid" ] || exit 0
-echo ' 1200 cmu  0:03 {L_jciMMUI} /jci/sm/sm_svclauncher -l jciMMUI /jci/mmui/svcjcimmui.so 0 -a'
-echo " \$pid cmu  0:09 /jci/opera/opera -u /jci/gui/index.html"
-PS
-cat > "$STUB/usleep" <<'US'
-#!/bin/sh
-u=$(cut -d' ' -f1 "$CMUTUNE_ROOT/proc/uptime" | cut -d. -f1); echo "$((u + 1)).00 1.00" > "$CMUTUNE_ROOT/proc/uptime"
-US
-chmod +x "$STUB/ps" "$STUB/usleep"
-uiboot() {  # $1: opera PID script (one per line)
-    printf '%s\n' "$@" > "$STUB/opera.pids"
-    echo "120.00 1.00" > "$F/proc/uptime"
-    PATH=$STUB:$PATH CMUTUNE_POLL_END=125 CMUTUNE_CONFIRM_HOLD=5 CMUTUNE_CONFIRM_END=140 CMUTUNE_SNAP_AT=${SNAP:-0} \
-        "$SHELL_BIN" "$F/data_persist/cmu-tune/boot.sh" >/dev/null 2>&1
-    log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt | sort | tail -n 1)
-}
 o=$(menu 3)
 
 # armed during this boot (probation 0): the running UI uses the old files, nothing confirmed
@@ -945,13 +964,13 @@ check 'armed this boot: not confirmed' '[ "$(cat "$PROB")" = 0 ] && ! grep -q "^
 
 # UI comes up and then disappears: never confirmed, probation stays, the loss is logged;
 # the snapshot still comes at SNAP_AT while the watch goes on
-SNAP=130 uiboot 1300 1300 ''
-check 'flapping UI: not confirmed' '[ -f "$PROB" ] && grep -q "^ui_lost 122" "$log" && grep -q "^unconfirmed" "$log" && ! grep -q "^confirmed" "$log"'
+READY_AT=121 SNAP=130 uiboot 1300 1300 ''
+check 'flapping UI: not confirmed' '[ -f "$PROB" ] && grep -q "^ui_lost 122" "$log" && grep -q "^unconfirmed .* missing=pids$" "$log" && ! grep -q "^confirmed" "$log"'
 check 'flapping UI: snapshot on time' 'grep -q "^snapshot_uptime=130" "$log"'
 
 # Opera restarts (new PID) once: the count starts again from the new PID
-echo 0 > "$PROB"
-uiboot 1300 1300 1300 1301
+: > "$RL/log"; echo 0 > "$PROB"
+READY_AT=124 READY_PID=1301 uiboot 1300 1300 1300 1301
 check 'restarted UI: count restarts, then confirmed' 'grep -q "^ui_restart 123.00 was=1200 1300 now=1200 1301" "$log" && grep -q "^confirmed 128.00 hold=5 pids=1200 1301" "$log" && [ ! -f "$PROB" ]'
 check 'confirm: phase 1 still on' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 check 'confirm: no polled milestones (SM events have them)' '! grep -q "^milestone " "$log" && grep -qx "milestones=smevents" "$log"'
@@ -961,8 +980,8 @@ check 'confirm: label phase1 in log' 'grep -q "^state=phase1" "$log"'
 # (a process, the interrupts and an IRQ mask in the fixture's /proc for the middle read and the snapshot)
 mkdir -p "$F/proc/4242" "$F/proc/irq/62"; echo '4242 (L_jci VBS) S 1 1 1 0 -1 0 0 0 0 0 1004 37 0 0 20 0 1 0 900' > "$F/proc/4242/stat"
 printf '           CPU0       CPU1\n 62:         10         20       GIC  uart\n' > "$F/proc/interrupts"; echo 2 > "$F/proc/irq/62/smp_affinity"
-echo 0 > "$PROB"; : > "$STUB/ps.calls"
-uiboot 1300
+echo 0 > "$PROB"; : > "$STUB/ps.calls"; : > "$RL/log"
+READY_AT=121 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
 check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
 # the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
@@ -974,6 +993,37 @@ checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q
 # says the profiler's niceness, last core and allowed cores
 checkv 'boot.sh: the profiler runs on core 1, its niceness and cores in the record' \
     'grep -Eq "^profiler_sched nice=-?[0-9]+ cpu=1 cpus=1$" "$log"' 'grep "^profiler_sched" "$log"'
+
+# The old Opera completed, then the replacement remained alive with a blank UI.
+: > "$RL/log"; echo 0 > "$PROB"
+READY_AT=121 uiboot 1300 1300 1300 1301
+check 'restarted Opera needs its own completion' '[ -f "$PROB" ] && grep -q "^ui_restart " "$log" && grep -q "^unconfirmed .* missing=gui$" "$log"'
+
+# The replacement completes, but its PID hold expires outside the window.
+: > "$RL/log"; echo 0 > "$PROB"
+WINDOW_END=126 READY_AT=124 READY_PID=1301 uiboot 1300 1300 1300 1301
+check 'restart near deadline: GUI complete but PID hold too short' '[ -f "$PROB" ] && grep -q "^ui_restart 123" "$log" && grep -q "^unconfirmed .* missing=pids$" "$log"'
+
+for rotate in 0 1; do
+    : > "$RL/log"; echo 0 > "$PROB"
+    READY_AT=139 ROTATE=$rotate uiboot 1300
+    check "late GUI completion at last poll (rotated=$rotate): confirmed at 139" '[ ! -f "$PROB" ] && grep -q "^confirmed 139.00 hold=5 pids=1200 1300" "$log"'
+done
+# The OEM keeper retains earlier boots on flash. Even a matching PID in
+# such a copy cannot confirm this boot.
+keep=$F/data_persist/waa/oem; mkdir -p "$keep"
+mv "$RL/log_0000.tar.gz" "$keep/000001.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.log_0000.tar.gz"
+rm -f "$RL/log" "$RL/count.bin"
+echo 0 > "$PROB"; uiboot 1300
+check 'completion kept from an earlier boot is ignored' '[ -f "$PROB" ] && grep -q "^unconfirmed .* missing=gui$" "$log"'
+echo 0 > "$PROB"; WINDOW_END=122 uiboot ''
+check 'no processes or GUI evidence: both missing in the boot record' 'grep -q "^unconfirmed .* missing=pids+gui$" "$log"'
+
+# A pre-UI-items install has stock transition scripts and only an integer probation
+# counter. Exercise its second boot with the new profiler, after restoring those items.
+( HERE=$PKG; . "$HERE/lib.sh"; item_off uiprobe && item_off aafade && finish_mounts ) > /dev/null
+echo 1 > "$PROB"; READY_AT=121 uiboot 1300
+check 'existing probation with stock UI scripts confirms on boot two' 'same jci/gui/framework/js/GuiFramework.js && same jci/gui/common/transitions/js/Transitions.js && same jci/gui/common/transitions/js/TransitionsGen.js && [ ! -f "$PROB" ] && grep -q "^confirmed 125.00 " "$log"'
 
 # screen confirmed by a button press (menu 7, used by the touch screen)
 echo 1 > "$PROB"; o=$(menu 7)

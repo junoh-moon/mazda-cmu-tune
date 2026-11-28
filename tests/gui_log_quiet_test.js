@@ -25,14 +25,17 @@ function load(logJs, defaults) {
     return (level, m) => vm.runInContext(`say_${uia}(${JSON.stringify(level)}, ${JSON.stringify(m)})`, ctx, { filename: file });
   };
   return { lines, sched: app('schedmaintApp.js', 'schedmaint'), sys: app('systemApp.js', 'system'),
-           meters: app('_cmumetersApp.js', '_cmumeters') };
+           framework: app('BaseApp.js', 'framework'), meters: app('_cmumetersApp.js', '_cmumeters') };
 }
 const stock = load(files[0], files[1]), quiet = load(files[2], files[3]);
+const ready = '* * * * * Sending InitializeGuiComplete event to MMUI_System. * * * * *';
 for (const t of [stock, quiet]) {
+  t.framework('info', ready);
   t.sched('info', 'maintenance distance 1234'); t.sched('warn', 'maintenance warning'); t.sched('error', 'maintenance error');
   t.sys('info', 'system info'); t.meters('info', 'meters info'); t.sys('debug', 'system debug');
 }
 const has = (t, m) => t.lines.some((l) => l.indexOf(m) >= 0);
+check(has(stock, ready) && has(quiet, ready), 'BaseApp GUI completion reaches JCILogger with stock and edited levels');
 check(has(stock, 'maintenance distance 1234') && has(stock, 'system info') && !has(stock, 'system debug'),
       `stock on the car: only __global__ gates (the maintenance Info line passes, Debug does not) (${stock.lines.length} lines)`);
 check(!has(quiet, 'maintenance distance 1234'), 'edited: the maintenance app\'s Info line is dropped');

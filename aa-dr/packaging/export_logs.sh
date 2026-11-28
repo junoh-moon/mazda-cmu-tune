@@ -220,15 +220,26 @@ oem_log_directory running "$ROOT/var/log/running_log"
 
 # SM writes its reset reports (meminfo, ps, top, kernel thread stacks, df, dmesg) to /data just
 # before it stops the watchdog. They can survive the reboot and show what a hung service was
-# waiting on. Read only these fixed names; each is bounded like the other captured files.
+# waiting on. Keep stale reports as retained evidence, outside the current-boot verdict.
 sm_reports_dir=$ROOT/data
 [ -d "$sm_reports_dir" ] || sm_reports_dir=$ROOT/tmp/mnt/data
+sm_now=$(date +%s) || sm_now=
+# Round uptime up for a conservative lower bound with second-resolution mtime.
+sm_uptime=$(LC_ALL=C awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ {printf "%.0f\n", int($1)+1}' "$ROOT/proc/uptime" 2>/dev/null) || sm_uptime=
 for sm_report in thread_info.out ps_info.out top_info.out meminfo.out free_info.out df_info.out dmesg.out; do
-    bounded_file "sm-reports/$sm_report" "$sm_reports_dir/$sm_report"
-    if [ -f "$sm_reports_dir/$sm_report" ] && [ ! -L "$sm_reports_dir/$sm_report" ]; then
-        printf 'sm-reports/%s.mtime=%s\n' "$sm_report" \
-            "$(stat -c %y "$sm_reports_dir/$sm_report" 2>/dev/null || echo unknown)" >> "$report"
+    sm_path=$sm_reports_dir/$sm_report
+    if [ -f "$sm_path" ] && [ ! -L "$sm_path" ]; then
+        printf 'sm-reports/%s.mtime=%s\n' "$sm_report" "$(stat -c %y "$sm_path" 2>/dev/null || echo unknown)" >> "$report"
+        # The CMU clock can restart near the Unix epoch, leaving older reports
+        # dated ahead of today's wall clock as well as before this boot began.
+        if [ -n "$sm_now" ] && [ -n "$sm_uptime" ] && sm_mtime=$(stat -c %Y "$sm_path" 2>/dev/null) &&
+           { [ "$sm_mtime" -lt "$((sm_now - sm_uptime))" ] || [ "$sm_mtime" -gt "$sm_now" ]; }; then
+            printf 'sm-reports/%s.boot_scope=stale\n' "$sm_report" >> "$report"
+            (bounded_file "sm-reports/$sm_report" "$sm_path")
+            continue
+        fi
     fi
+    bounded_file "sm-reports/$sm_report" "$sm_path"
 done
 
 # The user's third-party AA patch (oem-aa-mod) interposes the BLM's session functions and decides

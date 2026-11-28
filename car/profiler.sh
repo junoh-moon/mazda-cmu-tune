@@ -144,9 +144,11 @@ usb_kernel() {
 # carplayd and aap_service (their plugin scanners), USER_HZ ticks. Shell reads only per process.
 gst_lines() {
     h=$(awk -F: '$1 == "root" {print $6; exit}' "$ROOT/etc/passwd" 2>/dev/null)
-    echo "root_home=${h:-not_found}"
+    echo "root_home=${h:-unknown}"
     r=$ROOT${h%/}/.gstreamer-0.10/registry.arm.bin
-    if [ -n "$h" ] && [ -f "$r" ] && sm=$(stat -c 'size=%s mtime=%Y' "$r" 2>/dev/null); then
+    if [ -z "$h" ]; then
+        echo "gst_registry=not_checked"
+    elif [ -f "$r" ] && sm=$(stat -c 'size=%s mtime=%Y' "$r" 2>/dev/null); then
         echo "gst_registry=$sm"
     else
         echo "gst_registry=not_found"

@@ -15,6 +15,10 @@ function field(key, s, p) {
 function not_future(ns) {return ns ~ /^[0-9]+$/ && ns+0>0 && ns+0<=now*1e9+10000000}
 function recent(ns, seconds) {return not_future(ns) && now-ns/1e9<=seconds}
 function fresh(ns) {return recent(ns,30)}
+# Reverse is change-only. Keep the newest receipt across worker restarts in this kernel boot.
+function note_reverse(ns) {
+    if (not_future(ns) && ns+0>=runtime_boot+0 && ns+0>reverse_receipt+0) reverse_receipt=ns
+}
 # log_profile=persistent (the always-on BETA journal) writes health and the
 # MODEL diagnostic at most once per 10 s; its windows follow the boot row.
 function health_recent(ns) {return recent(ns,health_window)}
@@ -235,7 +239,7 @@ FILENAME ~ /\/collector\.[01]\.jsonl$/ && !/^\{"stream":"collector","collector_p
         if (kind=="log_digest" && field("schema")=="1") {
             if (fresh(field("wheels_last_ns")) && field("wheels_last_ns")+0>=runtime_boot+0) sensor[1]=field("wheels_last_ns")
             if (fresh(field("yaw_last_ns")) && field("yaw_last_ns")+0>=runtime_boot+0) sensor[2]=field("yaw_last_ns")
-            if (fresh(field("reverse_last_ns")) && field("reverse_last_ns")+0>=runtime_boot+0) sensor[3]=field("reverse_last_ns")
+            note_reverse(field("reverse_last_ns"))
         }
         if (kind=="motion_batch" && field("schema")=="1") {
             rows=$0
@@ -243,8 +247,10 @@ FILENAME ~ /\/collector\.[01]\.jsonl$/ && !/^\{"stream":"collector","collector_p
             count=split(rows,events,/\],\[/)
             for (j=1;j<=count;j++) {
                 n=split(events[j],values,",")
-                if (n==10 && values[1] ~ /^[123]$/ && fresh(values[3]) && values[3]+0>=runtime_boot+0)
-                    sensor[values[1]]=values[3]
+                if (n==10 && values[1] ~ /^[123]$/) {
+                    if (values[1]==3) note_reverse(values[3])
+                    else if (fresh(values[3]) && values[3]+0>=runtime_boot+0) sensor[values[1]]=values[3]
+                }
             }
         }
     }
@@ -267,7 +273,8 @@ END {
     report("capture_active",runtime && health_recent(health) && (mode=="4" || mode=="5") && capture=="true","")
     report("wheels_received_recently",runtime && fresh(sensor[1]),"receipt_only")
     report("yaw_received_recently",runtime && fresh(sensor[2]),"receipt_only")
-    report("reverse_received_recently",runtime && fresh(sensor[3]),"receipt_only_not_direction_quality")
+    report("reverse_received_this_boot",runtime && reverse_receipt+0>0,"receipt_only_not_direction_quality reverse_age_s=" age(reverse_receipt))
+    observe("reverse_received_recently",runtime && fresh(reverse_receipt),"receipt_only_not_direction_quality")
     report("audit_clean",runtime && health_recent(health) && audit=="0" && dropped=="0", "audit_fault=" audit " dropped=" dropped)
     report("collector_poll_recent",collector && !stopped && poll_recent(poll),"window=8s poll_age_s=" age(poll) " polling_does_not_prove_sensor_validity")
     # A parked capture may collect raw even when AA/session/GPS is unavailable.

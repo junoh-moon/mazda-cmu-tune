@@ -1047,14 +1047,20 @@ export CMUTUNE_OEM_MAX=200; uiboot 1300; unset CMUTUNE_OEM_MAX
 check 'stock log: bounded (nothing read past the byte limit)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=not_found" "$log"'
 # unreadable or missing: said so, the record is complete anyway
 printf '#!/bin/sh\nexit 1\n' > "$STUB/dmesg"; rm -f "$F/home/r/.gstreamer-0.10/registry.arm.bin" "$F/proc/600/stat" "$F/proc/601/stat"
+uiboot 1300
+check 'gstreamer: registry not found after checking a known home' 'grep -qx "root_home=/home/r" "$log" && grep -qx "gst_registry=not_found" "$log"'
 chmod 000 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
 if [ -r "$F/proc/stat" ]; then echo 'skip unreadable profiler inputs check (running as root)'
 else
     export CMUTUNE_SELF_STAT=$F/no-such-stat; uiboot 1300; unset CMUTUNE_SELF_STAT
     check 'unreadable inputs: said unavailable / not found, record complete' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 120.00 unavailable$" "$log")" = 3 ] && [ "$(grep -Ec "^self_cpu (before_snapshot|after_snapshot|end) 120.00 unavailable$" "$log")" = 3 ] && grep -qx "oem_acc_on=not_found" "$log" && grep -qx "oem_aa_connected=not_found" "$log" && grep -qx "oem_aa_connecting_count=0" "$log" && grep -qx "oem_starting_link=not_found" "$log" && grep -qx "oem_phone_version=not_found" "$log" && grep -q "^--- smevents" "$log"'
-    check 'unreadable inputs: kernel log and GStreamer sources not found' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "root_home=not_found" "$log" && grep -qx "gst_registry=not_found" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
+    check 'unreadable inputs: kernel log and GStreamer process CPU unavailable' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
 fi
-chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
+chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log"
+rm -f "$F/etc/passwd"
+uiboot 1300
+# The 2026-11-27 profiler capture had no root home to check.
+checkv 'gstreamer: unknown root home leaves registry unchecked' 'grep -qx "root_home=unknown" "$log" && grep -qx "gst_registry=not_checked" "$log"' 'grep -E "^(root_home|gst_registry)=" "$log"'
 rm -rf "$F/var" "$F/proc/stat" "$F/etc/passwd" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)

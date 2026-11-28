@@ -2897,6 +2897,8 @@ static void radio_rates(void)
     static const unsigned normal[] = {2, 8, 13, 4, 10, 2, 4, 12, 6, 9};
     static const unsigned busy[] = {19, 6, 14, 21, 8, 3, 16, 7, 9, 17};
     static const unsigned noisy[] = {38, 33, 30, 16, 16, 18, 15, 31, 38, 35};
+    static const unsigned old15[] = {15, 15, 15, 15, 15, 15, 15, 15, 15, 15};
+    static const unsigned chal21[] = {21, 21, 21, 21, 21, 21, 21, 21, 21, 21};
     static const unsigned quiet[] = {0, 2, 0, 1, 0, 1, 2, 1, 3, 0};
     static const unsigned missing[] = {38, 33, 30, 16, 16, 18, 15, 31, 38, UINT32_MAX};
     static const struct {
@@ -2906,6 +2908,7 @@ static void radio_rates(void)
         {"roof to street", "inconclusive", {roof, street}, {normal, busy}},
         {"street to roof", "inconclusive", {street, roof}, {busy, normal}},
         {"outbound loss", "loss", {roof, roof}, {normal, noisy}},
+        {"21/min vs OLD 15/min", "inconclusive", {roof, roof}, {old15, chal21}},
         {"outbound recovery", "pass", {roof, roof}, {noisy, normal}},
         {"quiet challenger", "pass", {roof, roof}, {normal, quiet}},
         {"audio veto", "inconclusive", {roof, street}, {noisy, normal}},

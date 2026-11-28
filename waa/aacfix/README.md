@@ -205,7 +205,7 @@ advert after a verdict, the phone's PCM in an aac-mode start; gate cases P and M
 preload in every wireless start, stock mode or aac (`aa-dr/packaging/common.sh stage_waa_candidate`: the candidate
 configuration always carries it; the stream mode only chooses the attribute file); a start with wireless off never
 loads it, so a wired session has no state line. Per write: the device name and the zero scan, as before; the lock
-only for the one stamp. `dev_nz`: non-zero frames (reset at each AAC Start and at each play of the stock PCM media
+only for the one stamp; own AAC also samples the separate player meter. `dev_nz`: non-zero frames (reset at each AAC Start and at each play of the stock PCM media
 player, not at the rescue player's own play; gate case P2); `first_write_ms`: the session's first media push to the first non-zero write; `xrun`: writes answered -EPIPE.
 `own_fail`: the reason of the session's latest pipeline failure (`-` none), also when no verdict followed.
 `switch=0` and `switch_why=-` are constants (v3 has no second path; kept for the daemon's parser).
@@ -327,6 +327,49 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
+### Music lead and device silence
+
+Own AAC music (media stream `0xa03`) still goes directly from the decoder to the rescue PCM player.
+The proposed fixed prefill is 300 ms. Music can tolerate that startup delay, and the arrival study
+projected roughly ten more percentage points of cuts avoided than at 200 ms. The release condition
+also requires an immediate flush on loss of cabin focus. The audio manager reports that transition
+in another process. The player's activation byte can stay set for seconds until the phone sends Stop.
+Delaying hand-off at Start would put the extra audio in the stock retry list, appsrc and sink.
+Stop can drain those buffers. The preload has no verified focus-triggered flush of that chain.
+Consequently prefill, cap drops, repeats and extra teardown delay from a reserve are all zero.
+
+The stock advert sends guidance to its PCM alternate device. Assistant microphone capture uses the
+voice device. Hands-free calls use Bluetooth SCO. Only decoded music is metered here. Anything the
+phone mixes into that music shares its path.
+
+The following optional fields accompany a finished `agap` record. Times use the daemon's monotonic clock.
+
+- `p` holds two characters per listed interval in onset order, including terminal lower bounds.
+  The first is the rescue player's lead sampled on the preceding arrival. The second is sampled
+  before feeding the returning unit, or on entry to Stop/deinit. Concatenate the parts' `p` strings.
+  Each character uses the gap alphabet below. Index 0 means unknown, 1 means less than 1 ms, and
+  2 through 62 give upper edges of 20 through 1,220 whole milliseconds. Index 63 means above 1,220 ms.
+- `q=<lead>/<cap drops>/<prefills>` gives the last observed lead in the record and the direct path's
+  two zero counters. A closed device has unknown lead. The meter counts 48 kHz stereo frames handed
+  to the rescue player, tracks nonzero frames accepted by ALSA, and samples `snd_pcm_delay` on that
+  handle after a successful write. It projects the remaining device frames at 48 kHz up to the observation.
+  A later nonzero frame confirms that earlier source zeros were written. Source silence and sink
+  zero fill can otherwise look identical. A lead is published only when its lower and upper bounds
+  fall in the same bin. An unmeasurable device delay, a refused hand-off, an xrun or inconsistent
+  counts can make it unknown. Undecoded AAC and downstream amplifier latency are outside this measurement.
+- `z=<count>[,<end offset>/<length>...]` counts consecutive runs of **all-zero accepted writes**
+  lasting at least 50 ms. The two longest include their closing clock offset in ms relative to this
+  record's start, and their accepted frame count in ms. A run belongs to the minute in which sound
+  resumes or the run closes at the stream boundary. Content silence also counts. The session histograms
+  keep their existing thresholds and reset rules.
+- `tail=<ms>` records the longest interval from an observed music Stop to a subsequent nonzero device
+  write for that Stop in this record. Zero means no later observed sound write at millisecond resolution.
+  Audio already accepted by the device can still play. Compare the field with `stop_ms`, which includes
+  the time for both stock stops to return.
+
+The meter keeps frame counts and the two run timestamps. Its leaf mutex protects counters only.
+Sample scanning, the ALSA query and journal formatting run outside that mutex.
+
 ### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)
 
 Why: the first drive (2026-11-24) had 758 media arrival gaps of 200 ms or more in an hour, but only the longest one
@@ -343,8 +386,7 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   exclude lower bounds. The pause between a Stop and the next Play contributes no gap. A new
   player (a new session) never completes the previous one's gap.
 - Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it extends the continuous playback span and updates the closing minute's playing time. Gaps enter a
-  fixed ring of 1,024 events. There is no allocation, I/O or new
-  lock on the audio path. Play bumps the generation; Stop and deinit call `gap_end`.
+  fixed ring of 1,024 events. The own AAC path snapshots the player meter under its leaf mutex. Play bumps the generation; Stop and deinit call `gap_end`.
 - Publication: a thread of the library (`gap_main`: started at the process's first media push, SCHED_OTHER, every
   signal blocked, 64 KiB stack) wakes once a second, copies the new events out under `g_mx` (a few events; a full
   ring is 24 KiB, never reached at 10 gaps a second) and folds them into records of one CLOCK_MONOTONIC minute each

@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -156,7 +157,11 @@ int main(int argc, char **argv)
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffbu) { if (fread(&burst, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffau) { /* a Stop without a Start after it (data queued behind it may follow) */
-            usleep(300000);
+            if (getenv("WAA_CAPTURE_STOP")) {
+                struct stat st;
+                if (stat("/tmp/capture.raw", &st)) return 1;
+                printf("TEST capture at Stop %lld\n", (long long)st.st_size);
+            } else usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST stop-only rc=%d\n", rc);
             usleep(300000);

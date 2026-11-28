@@ -1917,6 +1917,8 @@ class Storage(unittest.TestCase):
         rows = [row.split(b" ", 1)[1] for row in (work / "state/daemon.log").read_bytes().splitlines(keepends=True)
                 if b" agap " in row]
         self.assertIn(b" n=128/18/0 ", rows[0])
+        self.assertRegex(rows[0], rb" q=[0-9A-Za-z_-]/0/0 z=3,58500/220,49000/120 ")
+        self.assertEqual(len(b"".join(re.findall(rb" p=([0-9A-Za-z_-]+)", b"".join(rows)))), 36)
         path = self.root / "car-agap"
         path.write_bytes(b"".join(rows))
         return str(path)

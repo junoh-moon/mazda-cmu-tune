@@ -11,10 +11,10 @@ enum {
     GAP_REC_MAX = 1200, /* events one record keeps (two media players at 600 each); more: counted in ov */
     GAP_TEXT_MAX = 900, /* the encoded list of one record; the ladder keeps it bounded */
     GAP_KEEP = 8,       /* finished records the file keeps (8 minutes of a daemon that does not read it) */
-    GAP_LINE = GAP_TEXT_MAX + 256,
+    GAP_LINE = GAP_TEXT_MAX + 2 * GAP_TEXT_MAX / 3 + 384,
     GAP_GRACE_MS = 2500 /* a minute's record is finished this long after the minute (late copies still fit it) */
 };
-struct gap_ev { long long from, until; unsigned gen; int lb; }; /* lb: closed by a Stop or the deinit, a lower bound */
+struct gap_ev { long long from, until; unsigned gen; unsigned char lb, before, after; }; /* lb: closed by a Stop or the deinit, a lower bound */
 /* the playing time closed in the newest two minutes (every interval between pushes, the closing minute's) */
 struct gap_span { long long from, until; };
 struct gap_spans {
@@ -22,10 +22,21 @@ struct gap_spans {
     unsigned n;
     long long evicted_until;
 };
+/* Device observations use the same clock as the arrival endpoints. The two
+ * longest completed runs retain their end time and accepted zero frames in ms. */
+struct gap_audio {
+    long long bucket;
+    unsigned lead, runs;
+    struct { long long end; unsigned ms; } worst[2];
+    int active, stopped;
+    unsigned tail;
+};
+void gap_silence(struct gap_audio *a, long long end, unsigned ms);
 struct gap_play {
     long long cur_b, prev_b;
     unsigned long long cur_ms, prev_ms;
     struct gap_spans cur, prev;
+    struct gap_audio audio[3];
 };
 struct gap_ring {
     struct gap_ev ev[GAP_RING];

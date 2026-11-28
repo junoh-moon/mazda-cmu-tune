@@ -315,7 +315,8 @@ def gap_records(work):
     for line in p.read_text().splitlines()[1:] if p.exists() else ():
         w = line.split()
         out.append(dict(start=int(w[1]), end=int(w[2]), ms=int(w[3]), n=tuple(int(x) for x in w[4:7]), l=int(w[7]),
-                        ov=int(w[8]), gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
+                        ov=int(w[8]), obs=dict(x.split("=", 1) for x in w[12:]),
+                        gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
     return out
 
 
@@ -1088,6 +1089,29 @@ def main():
         # the deinit adds no Start (ls_n == starts)
         latched = lambda st: num(st, "ls_n") == num(st, "starts") == num(st, "stops") and num(st, "ls_dur") > 0 \
             and num(st, "ls_stop") > 0 and num(st, "ls_act") == num(st, "act_ms")
+        wcase("W37_device_hole", [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
+              "libwaa-aacfix.so", "music either side of a device hole",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
+        stop_log = (report / "W37_device_hole.log").read_text()
+        offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
+        post = (work / "capture.raw").read_bytes()[offset:]
+        frames = sum(bool(x) for x in memoryview(post).cast("I"))
+        tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
+        need(bool(tails) and (frames <= 480 or max(tails) > 0),
+             f"W37 Stop: {frames} nonzero stereo frames accepted after Stop, last write {tails} ms")
+        evidence, timed = [], []
+        for rec in gap_records(work):
+            pairs = rec["obs"].get("p", "")
+            for i, (start, end, _, lower_bound) in enumerate(rec["gaps"]):
+                if not lower_bound and end - start >= 1500:
+                    evidence.append((pairs[2*i:2*i+2], start, end))
+            for z in rec["obs"].get("z", "0").split(",")[1:]:
+                offset, length = map(int, z.split("/"))
+                timed.append((rec["start"] + offset, length))
+        need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
+                 and any(at >= start and at - length < end and length >= 500 for at, length in timed)
+                 for pair, start, end in evidence),
+             f"W37 measured lead before and after starvation, timed device silence: {evidence} {timed}")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)
@@ -1371,7 +1395,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W36 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W37 V LQ", flush=True)
         return 0
 
 

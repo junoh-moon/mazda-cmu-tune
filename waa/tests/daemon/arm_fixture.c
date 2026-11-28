@@ -1709,7 +1709,7 @@ static void guard_pending_identity(void)
     /* The first 15 s of play finish at the producer's minute boundary. */
     struct gap_pub pub = {.cut_at = 45000};
     struct gap_play play = {.cur_b = 1, .cur_ms = 3000, .prev_ms = 15000};
-    struct gap_ev gaps[] = {{50000, 51000, 0, 0}, {54000, 55100, 0, 0}};
+    struct gap_ev gaps[] = {{.from = 50000, .until = 51000}, {.from = 54000, .until = 55100}};
     char text[GAP_LINE + 128] = "gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n";
     size_t header = strlen(text);
     CHECK(gap_fold(&pub, gaps, 2, 0, &play, 63000, 0) && pub.rseq == 1 &&

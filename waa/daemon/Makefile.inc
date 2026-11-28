@@ -106,7 +106,7 @@ test: test-stream
 
 # The arrival-gap ring and its records (aacfix/gaps.c) on the host: the detection table, then gaps.c -> the
 # daemon's agap rows -> the reader (tests/daemon/agap.py)
-$(BUILD)/gap_test: aacfix/gaps.c aacfix/gaps.h tests/aacfix/gap_test.c
+$(BUILD)/gap_test: aacfix/gaps.c aacfix/gaps.h aacfix/playmeter.h tests/aacfix/gap_test.c
 	@mkdir -p $(@D)
 	$(CC) -O2 -std=c99 -Wall -Wextra -Wconversion -Werror aacfix/gaps.c tests/aacfix/gap_test.c -o $@
 .PHONY: test-agap

@@ -34,7 +34,7 @@ EXPORTS = fopen g_main_loop_quit gst_bus_add_watch gst_element_factory_make gst_
 
 all: $(OUT)/libwaa-aacfix.so
 
-$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c gaps.c gaps.h loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c Makefile
+$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c gaps.c gaps.h playmeter.h loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c Makefile
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c chswap.c gaps.c loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c -ldl -lpthread
 	@! $(READELF) -d $@ | grep -q TEXTREL || { echo 'TEXTREL in $@'; rm -f $@; exit 1; }

@@ -91,6 +91,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "gaps.h"
+#include "playmeter.h"
 
 #define EXPORT __attribute__((visibility("default")))
 #define PLAYER_CFG 0x6c
@@ -118,6 +119,7 @@
 #define NOT_PLAYING_MS 5000 /* a Start's audio not PLAYING by then: the daemon's aac-not-playing (daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t meter_mx = PTHREAD_MUTEX_INITIALIZER;
 static int g_pi; /* g_mx inherits priority: the protocol and the init both answered 0 (pi=) */
 /* held across a whole media Stop (its own pipeline teardown, the stock stop calls of stream 0xa03: the rescue player,
  * then the AAC player, and the latch) and around session_retire's rescue stop; g_mx may be taken inside it, never the
@@ -145,7 +147,7 @@ static struct {
 /* per AAC player (g_mx): cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
  * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
  * cleared when the stock player registers a new AAC player's bus watch) */
-static struct { const void *player; int kind, cfg, bad, dflt; unsigned prof, sfi, ch, session; unsigned long age; long long last; } g_p[SLOTS];
+static struct { const void *player; int kind, cfg, bad, dflt, media_aac; unsigned prof, sfi, ch, session; unsigned long age; long long last; unsigned char lead; } g_p[SLOTS];
 /* bad: the phone's configuration named an AAC other than LC (HE-AAC object type 5 or 29): its units are never
  * framed as LC; kept like cfg until a valid configuration comes. dflt: this Start's units are framed with the
  * advertised default (counted once per Start). */
@@ -247,6 +249,7 @@ static struct {
     char dev[64];              /* its ALSA device (the media device) */
     void *pcm[2];              /* the rescue PCM player (gst_media_audio_player_init's out[0], out[1]) */
     struct player_cfg cfg;     /* its configuration block (the stock player keeps a pointer to it) */
+    int media_aac;             /* stream 0xa03 at construction of the own decoder's input player */
     int path, live;            /* live: the rescue player played since its last stop */
     void *pipe, *src, *sink, *bus; /* the own pipeline (pipe 0: none) */
     long long first_ms;        /* the session's first AAC unit, 0 none */
@@ -354,6 +357,7 @@ __attribute__((constructor)) static void resolve(void)
     pthread_mutexattr_t ma;
     if (!pthread_mutexattr_init(&ma)) {
         g_pi = !pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT) && !pthread_mutex_init(&g_mx, &ma);
+        if (g_pi) pthread_mutex_init(&meter_mx, &ma);
         pthread_mutexattr_destroy(&ma);
     }
     C.verdict = C.verdict_why = "-";
@@ -450,12 +454,70 @@ static void construct_locked(const void *p, int kind)
     memset(&g_p[k], 0, sizeof g_p[k]);
     g_p[k].player = p;
     g_p[k].kind = kind;
+    g_p[k].media_aac = kind == KIND_AAC && player_cfg(p)[4] == MEDIA;
     g_p[k].session = S.sess;
     g_p[k].age = ++g_age;
 }
 /* every arrival gap of GAP_MIN_MS or more (gaps.c; README "Every arrival gap"): the ring under g_mx, its Play
  * generation (each play of a media player), and the publisher thread (0 not started, 1 runs, -1 could not start) */
 static struct gap_ring g_gaps;
+/* Leaf lock. No stock call, sample scan or file operation under it. The
+ * device writer and decoder exchange frame counts across this boundary. */
+static struct {
+    struct playmeter frames;
+    struct gap_audio minute[3];
+    unsigned epoch;
+    int own;
+    long long stop;
+    unsigned long long zeros;
+} meter;
+
+static struct gap_audio *audio_minute(long long now)
+{
+    long long bucket = now / 60000;
+    struct gap_audio *a = &meter.minute[bucket % 3];
+    if (!a->active || a->bucket != bucket)
+        *a = (struct gap_audio){.bucket=bucket, .active=1};
+    return a;
+}
+
+static void meter_reset(void)
+{
+    pthread_mutex_lock(&meter_mx);
+    if (meter.own && !meter.stop && meter.zeros >= 50 * 48) {
+        long long now = mono_ms();
+        gap_silence(audio_minute(now), now, (unsigned)(meter.zeros / 48));
+    }
+    memset(&meter.frames, 0, sizeof meter.frames);
+    __atomic_store_n(&meter.own, 0, __ATOMIC_RELAXED);
+    meter.stop = 0;
+    meter.zeros = 0;
+    __atomic_add_fetch(&meter.epoch, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&meter_mx);
+}
+
+/* Snapshot at the actual arrival/Stop, before feeding or tearing down. */
+static unsigned char playback_lead(long long now)
+{
+    pthread_mutex_lock(&meter_mx);
+    unsigned lead = meter.own ? meter_lead(&meter.frames, now) : 0;
+    audio_minute(now)->lead = lead;
+    pthread_mutex_unlock(&meter_mx);
+    return (unsigned char)lead;
+}
+
+static void meter_stop(long long now)
+{
+    pthread_mutex_lock(&meter_mx);
+    if (meter.own && !meter.stop) {
+        meter.stop = now;
+        struct gap_audio *a = audio_minute(now);
+        gap_silence(a, now, (unsigned)(meter.zeros / 48));
+        meter.zeros = 0;
+        a->stopped = 1;
+    }
+    pthread_mutex_unlock(&meter_mx);
+}
 static unsigned g_gap_gen;
 static int g_gap_thread;
 static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap_publish); g_mx only inside it */
@@ -475,6 +537,10 @@ static void gap_publish(long long cut, unsigned session)
     pthread_mutex_lock(&g_mx);
     unsigned n = gap_copy(&g_gaps, &cursor, buf, GAP_RING, &lost);
     struct gap_play play = g_gaps.play;
+    pthread_mutex_lock(&meter_mx);
+    memcpy(play.audio, meter.minute, sizeof play.audio);
+    if (cut) memset(meter.minute, 0, sizeof meter.minute);
+    pthread_mutex_unlock(&meter_mx);
     unsigned closed = cut && session == S.sess && !S.open ? session : 0;
     for (unsigned i = 0; closed && i < SLOTS; i++)
         if (g_p[i].last) closed = 0;
@@ -532,10 +598,28 @@ static int hist_class(long long ms)
 {
     return ms < 200 ? -1 : ms < 300 ? 0 : ms < 500 ? 1 : ms < 700 ? 2 : ms < 1000 ? 3 : ms < 2000 ? 4 : 5;
 }
+static void end_arrivals(int k, long long now)
+{
+    unsigned long long before = g_gaps.written;
+    gap_end(&g_gaps, &g_p[k].last, now, g_gap_gen);
+    if (g_gaps.written != before && g_p[k].media_aac && g_offer == 1 && M.path != PATH_PCM) {
+        struct gap_ev *ev = &g_gaps.ev[before % GAP_RING];
+        ev->before = g_p[k].lead;
+        ev->after = playback_lead(now);
+    }
+}
+
 /* g_mx held: a media push of slot k at now */
-static void arrival_locked(int k, long long now)
+static void arrival_locked(int k, long long now, int own_aac)
 {
     long long gap = gap_push(&g_gaps, &g_p[k].last, now, g_gap_gen); /* every gap of 100 ms or more is recorded */
+    unsigned char lead = own_aac && g_p[k].media_aac ? playback_lead(now) : 0;
+    if (gap >= GAP_MIN_MS) {
+        struct gap_ev *ev = &g_gaps.ev[(g_gaps.written - 1) % GAP_RING];
+        ev->before = g_p[k].lead;
+        ev->after = lead;
+    }
+    g_p[k].lead = lead;
     gap_thread_locked();
     if (!S.push_ms) S.push_ms = now; /* media is pushed in this session: the device evidence counts from here */
     if (gap < 0) return;
@@ -778,6 +862,24 @@ static int own_probe(void *pad, void *buf, void *user)
     if (WAA_COLD_MS) usleep(WAA_COLD_MS * 1000); /* the gates' cold decoder */
     return 1; /* TRUE: the buffer passes */
 }
+/* Own AAC only. Book the decoded frames before the stock call: its streaming
+ * thread can deliver them to ALSA before the call returns. */
+static void handoff_pcm(const uint8_t *d, unsigned n, long long now)
+{
+    struct sound_count samples = sound_count(d, n / 4);
+    pthread_mutex_lock(&meter_mx);
+    __atomic_store_n(&meter.own, 1, __ATOMIC_RELAXED);
+    meter_send(&meter.frames, samples);
+    audio_minute(now)->lead = meter_lead(&meter.frames, now);
+    pthread_mutex_unlock(&meter_mx);
+    if (rescue_push(d, n)) {
+        /* The stock retry list can evict a refused buffer. */
+        pthread_mutex_lock(&meter_mx);
+        meter.frames.invalid = 1;
+        pthread_mutex_unlock(&meter_mx);
+    }
+}
+
 /* the own pipeline's appsink: each decoded buffer (48 kHz/16/2) into the rescue player. On the pipeline's streaming
  * thread (appsrc's task runs aacparse, beepdec, audioresample and this callback: no queue element); no stock mutex
  * held, ours only around the counts. */
@@ -811,13 +913,17 @@ static int own_buffer(void *sink, void *user)
     int fast = M.cb_ms && now - M.cb_ms < 10;
     M.cb_ms = now;
     int skip = (M.o_fed > dec + SKIP && fast) || (!act && S.handed >= HOLD);
+    int measure = M.media_aac;
     if (skip) S.skip_bytes += n;
     else S.handed++;
     if (i < n) S.nz0 += n;                               /* decoded sound this Start (rule b) */
     if (i < n && !skip && S.act) S.nz_act += n;          /* ... handed over since the activation (rule a) */
     cpu_locked();
     pthread_mutex_unlock(&g_mx);
-    if (n && !skip) rescue_push(d, n);
+    if (n && !skip) {
+        if (measure) handoff_pcm(d, n, now);
+        else rescue_push(d, n);
+    }
     G.mini_unref(buf);
     return 0; /* GST_FLOW_OK */
 }
@@ -932,6 +1038,8 @@ static void deliver(void *p, const uint8_t *f, size_t n, long long now)
     pthread_mutex_lock(&g_mx);
     if (M.path == PATH_NONE) {
         M.aac = p;
+        int k = find_locked(p);
+        M.media_aac = k >= 0 && g_p[k].media_aac;
         M.first_ms = now;
         const uint32_t *c = player_cfg(p);
         if (c) memcpy(M.dev, (const char *)(c + 5), sizeof M.dev - 1);
@@ -1017,7 +1125,7 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
     }
     pthread_mutex_unlock(&g_mx);
     if (off) return 0;
-    if (first) own_destroy();
+    if (first) { own_destroy(); meter_reset(); }
     if (rescue_live()) return -2;
     pthread_mutex_lock(&g_mx);
     /* as own_buffer: while the rescue player is not activated, at most HOLD buffers per Start (on a session's first
@@ -1040,7 +1148,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     int k = find_locked(p);
     if (k >= 0) g_p[k].last = 0, g_gap_gen++; /* a media player's arrivals are measured from its next push */
     if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) {
-        if (p != M.pcm[0]) S.dev_nz = 0; /* a Start of the stock PCM media player (not our rescue player's internal
+        if (p != M.pcm[0]) { meter_reset(); S.dev_nz = 0; } /* a Start of the stock PCM media player (not our rescue player's internal
                                           * play): the device evidence of this Start, as at an AAC Start (Codex F9) */
         count_locked(&C.pcm_starts, 0);
     }
@@ -1065,6 +1173,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     }
     pthread_mutex_unlock(&g_mx);
     if (stale) own_destroy(); /* fresh evidence for this Start: the next unit builds a new pipeline */
+    if (aac) meter_reset();
     errno = e;
     int r = n_play(p, hi, a, b);
     if (aac) { /* counted only when the stock play took it (it refuses a null handle or a player without a
@@ -1098,7 +1207,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         if (kind == KIND_PCM_MEDIA) { /* media sent as PCM: the daemon judges it in an aac start */
             const uint32_t *c = M.dev[0] ? 0 : player_cfg(p);
             if (c) memcpy(M.dev, (const char *)(c + 5), sizeof M.dev - 1); /* its ALSA device: the media device */
-            arrival_locked(k, now);
+            arrival_locked(k, now, 0);
             C.pcm_bytes += size;
             count_locked(&C.pcm_media_pushes, now);
         } else if (g_offer == 1) { /* an AAC offer (armed: the pinned library's player layout): a media player whose
@@ -1114,7 +1223,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         return n_push(p, hi, data, size, ts_lo, ts_hi);
     }
     if (g_offer == 1 && size > PCM_MIN) { /* no AAC-LC unit is this long: PCM sent into the AAC sink */
-        arrival_locked(k, now);
+        arrival_locked(k, now, 0);
         C.pcm_bytes += size;
         pthread_mutex_unlock(&g_mx);
         errno = e;
@@ -1136,7 +1245,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         g_p[k].bad = 1;
         g_p[k].cfg = 0;
     } else { /* every access unit is an arrival, wrapped, ADTS or passed raw */
-        arrival_locked(k, now);
+        arrival_locked(k, now, g_offer == 1);
         if (!C.unit_ms) C.unit_ms = now; /* the daemon owes PLAYING only after audio of this Start */
     }
     int have = g_p[k].cfg, bad = g_p[k].bad, dflt = 0;
@@ -1257,6 +1366,7 @@ static void session_open(void *user, int kind)
         int adv = retry && waa_aap_exe() ? waa_advert(req) : -1; /* a list change that failed: again */
         pthread_mutex_lock(&g_mx);
         if (adv >= 0) g_advert = adv;
+        meter_reset();
         unsigned sess = S.sess + 1;
         memset(&S, 0, sizeof S);
         S.sess = sess;
@@ -1307,14 +1417,17 @@ typedef const char *(*pcm_name_fn)(void *);
 static pcm_name_fn n_pcm_name;
 typedef long (*f2b_fn)(void *, long);
 static f2b_fn n_f2b;
+static int (*n_delay)(void *, long *);
 EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
 {
     if (!n_writei) {
         n_writei = (writei_fn)dlsym(RTLD_NEXT, "snd_pcm_writei");
         n_pcm_name = (pcm_name_fn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
+        n_delay = (int (*)(void *, long *))dlsym(RTLD_DEFAULT, "snd_pcm_delay");
         n_f2b = (f2b_fn)dlsym(RTLD_DEFAULT, "snd_pcm_frames_to_bytes");
         if (!n_writei) return -38; /* -ENOSYS */
     }
+    unsigned epoch = __atomic_load_n(&meter.epoch, __ATOMIC_ACQUIRE);
     long r = n_writei(pcm, buf, frames);
     int e = errno;
     /* from the session's first media push to its end, any media player (the own path, PCM into the AAC sink, the stock
@@ -1335,7 +1448,43 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
                 } else
                     __sync_fetch_and_add(&g_zrun, (unsigned long)r);
             }
-            if (r == -EPIPE) __sync_fetch_and_add(&S.xrun, 1);
+            if (r > 0 && b == r * 4 && __atomic_load_n(&meter.own, __ATOMIC_RELAXED)) {
+                struct sound_count samples = i < b ? sound_count(buf, (unsigned)r) :
+                                                     (struct sound_count){.frames=(unsigned)r};
+                long delay;
+                if (!n_delay || n_delay(pcm, &delay)) delay = -1;
+                long long now = mono_ms();
+                pthread_mutex_lock(&meter_mx);
+                if (meter.own && epoch == meter.epoch) {
+                    meter_write(&meter.frames, samples, delay, now);
+                    if (!meter.stop) {
+                        struct gap_audio *a = audio_minute(now);
+                        a->lead = meter_lead(&meter.frames, now);
+                        if (samples.sound) {
+                            gap_silence(a, now, (unsigned)(meter.zeros / 48));
+                            meter.zeros = 0;
+                        } else meter.zeros += (unsigned long)r;
+                    } else if (samples.sound) {
+                        struct gap_audio *a = audio_minute(meter.stop);
+                        unsigned tail = (unsigned)(now - meter.stop);
+                        if (tail > a->tail) a->tail = tail;
+                    }
+                }
+                pthread_mutex_unlock(&meter_mx);
+            }
+            if (r == -EPIPE) {
+                __sync_fetch_and_add(&S.xrun, 1);
+                pthread_mutex_lock(&meter_mx);
+                if (meter.own && epoch == meter.epoch) {
+                    meter.frames.invalid = 1;
+                    if (!meter.stop && meter.zeros >= 50 * 48) {
+                        long long now = mono_ms();
+                        gap_silence(audio_minute(now), now, (unsigned)(meter.zeros / 48));
+                    }
+                    meter.zeros = 0;
+                }
+                pthread_mutex_unlock(&meter_mx);
+            }
             else if (i < b) {
                 __sync_fetch_and_add(&S.dev_nz, (unsigned long long)r);
                 if (S.first_write_ms < 0) {
@@ -1372,6 +1521,9 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     int mine = p && p == M.aac;
     void *pcm = mine && M.live ? M.pcm[0] : 0;
     int hp = (int)(intptr_t)M.pcm[1];
+    int slot = find_locked(p);
+    if (slot >= 0) end_arrivals(slot, t0);
+    if (mine) meter_stop(t0);
     if (mine) M.live = 0, M.o_off = 1; /* no pipeline until the next Start (a unit queued behind the Stop) */
     pthread_mutex_unlock(&g_mx);
     if (mine) own_destroy();
@@ -1380,7 +1532,6 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
      * after the stock stops (their time is part of it); a second Stop finishes nothing */
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p), aac = k >= 0 && g_p[k].kind == KIND_AAC, open = aac && S.st.play_ms;
-    if (k >= 0) gap_end(&g_gaps, &g_p[k].last, t0, g_gap_gen); /* playing ends: a silence before it, a lower bound */
     unsigned sess = S.sess;
     struct start_rec ls = S.st;
     if (aac) S.stops++, S.st.play_ms = 0, g_dirty = 1;
@@ -1394,6 +1545,11 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     errno = e;
     int r = n_stop(p, hi);
     e = errno;
+    if (mine) {
+        pthread_mutex_lock(&meter_mx);
+        if (meter.stop == t0) audio_minute(t0)->lead = 0; /* closed device */
+        pthread_mutex_unlock(&meter_mx);
+    }
     if (mine || open) {
         long long ms = mono_ms() - t0;
         pthread_mutex_lock(&g_mx);
@@ -1424,10 +1580,11 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
     int k = find_locked(p), media = k >= 0 && g_p[k].kind != KIND_NONE;
     unsigned session = media ? g_p[k].session : 0;
     long long cut = media ? mono_ms() : 0;
-    if (media) gap_end(&g_gaps, &g_p[k].last, cut, g_gap_gen); /* a gap still open: a lower bound */
+    if (media) end_arrivals(k, cut); /* a gap still open: a lower bound */
     int mine = p && p == M.aac;
     void *pcm = mine ? M.pcm[0] : 0;
     int hp = (int)(intptr_t)M.pcm[1];
+    if (mine) meter_stop(cut);
     if (mine) M.o_off = 1; /* as at a Stop: a unit still arriving on the work thread builds no pipeline now */
     pthread_mutex_unlock(&g_mx);
     if (mine) {

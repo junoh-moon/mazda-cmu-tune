@@ -2,3 +2,6 @@
 07638ca584911e380504a9788c955d3abae4c220c021f7460085aa3858d0e9e6  usr/lib/libgstreamer-0.10.so.0.29.0
 05c9fa40ed4f53f9fb57c08f05f8f2fe55e8f88b70a1901d0b5afd4fa82fc55b  usr/lib/libgstfsl-0.10.so.0.0.1
 11ebff62a47f93501d7accb2c0ea3ff06ebde02be3473289a8e5366d5e4bc582  usr/lib/libgobject-2.0.so.0.2200.1
+a0e01693669a698a22eb94073de5b2670adcdc4856d244886572d5fed3da5304  usr/lib/gstreamer-0.10/libmfw_gst_v4lsink.so
+e1a4897a36ee958c8a398d8069f26c561638671b2a21a41428cb6f5a27f8f662  usr/lib/libaap_vdplayer.so
+e4ff19b7dadb65bcb071c18d9a3747d8eb7e270b13539d2a050153eef5f53628  usr/lib/gstreamer-0.10/libgstapp.so

@@ -154,21 +154,34 @@ class VideoRows(unittest.TestCase):
                                 "t 161500", "s wireless minute"])
         self.assertFalse([r for _, r in rows if " lag=" in r], rows)
 
+    def test_catchup_drops_follow_their_clock_minute_and_revision(self):
+        clock1 = "1/4/4/4/0/8/0/30/30"
+        clock2 = "2/5/5/5/0/1/0/50/50"
+        a = state(119, {}, {}, {}, {}, vdrop="off", lat=clock1 + ":7/7/8/1")
+        b = state(150, {}, {}, {}, {}, vdrop="off", lat=clock1 + ":7/7/8/1!," + clock2 + ":!")
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161000", "s wireless minute",
+                                f"w {b}", "t 221000", "s wireless minute", "s wireless end"])
+        self.assertEqual([r.split(" lag=")[1] for _, r in rows if " lag=" in r],
+                         [clock1 + "o d=7/7/8/1", clock1 + "o d=7/7/8/1!", clock2 + "o d=!"])
+
     def test_wide_video_minute_keeps_complete_latency_and_first_picture(self):
         sec = 12345678
         values = {s: 987 for s in range(sec - 63, sec + 1)}
         values[sec - 13] = 0
         for s in range(sec - 33, sec - 25):
             values[s] = 0
+        shown = dict(values)
+        shown[sec - 2] = 1
         at = sec * 1000
-        lag = f"{sec // 60 - 1}/5432/9876/12345/54321/128/123/3599/3500"
-        v = state(sec, values, values, {s: 99999 for s in values}, {s: 9999 for s in values},
+        # Exercise the writer's width boundary with maximum-width FIFO counters.
+        lag = f"{sec // 60 - 1}/5432/9876/4294967295/4294967295/4294967295/4294967295/4294967295/4294967295"
+        v = state(sec, values, shown, {s: 99999 for s in values}, {s: 9999 for s in values},
                   vdrop="off", first_ms=at - 60000, keys=999, gap100=999, gap250=999, gap500=999,
-                  burst=f"{sec // 60}/{at - 10000}/999/99999/499,0/0/0/0/0", lat=lag)
+                  burst=f"{sec // 60}/{at - 10000}/999/99999/499,0/0/0/0/0", lat=lag + ":2468/126/128/2!")
         rows = self.run_script([f"t {at - 60000}", "s wireless active", f"w {v}", f"t {at + 500}",
                                 "s wireless minute"])
         fields = " ".join(r for _, r in rows).split()
-        self.assertIn("lag=" + lag + "o", fields)
+        self.assertIn("video lag=" + lag + "o d=2468/126/128/2!", [r for _, r in rows])
         self.assertIn(f"first={at - 60000}", fields)
         self.assertIn(f"b500=999/99999@{at - 10000}/499", fields)
         widths = [len(t + " " + r + "\n") for t, r in rows]

@@ -396,7 +396,7 @@ whether the gaps the row records are what the owner hears as cuts.
 
 ## Video measurement (`vidmon.c`)
 
-The same library measures the stock video path, read-only, for the daemon's `video` rows
+The same library measures the stock video path for the daemon's `video` rows
 (`waa/daemon/README.md` "Reading a parked trial"). Every hook calls the next definition with the same arguments
 and returns its value; a missing next definition returns the stock function's own failure code (1).
 
@@ -406,21 +406,20 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size and whether the first slice
   NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`. `ts` is not read:
   the stock receiver puts its own dequeue time there, not the phone's, and the stock push does not use it.
-- `gst_element_factory_make`: for the factory `mfw_v4lsink` only (the stock display sink, `sync=FALSE`) a buffer
-  probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
-  buffer passes untouched); for the factory `vpudec` only (the decoder) its `framedrop` property set FALSE ("Decoder
-  display drop" below: the one change of this file); every other element is made untouched.
+- `gst_element_factory_make` installs a buffer probe on the stock `mfw_v4lsink` sink pad and disables
+  the `vpudec` decoder's periodic QoS drops. The probe timestamps admitted decoded pictures and performs
+  the bounded catch-up described below.
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
-the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
+the first arrival of each new second, at play, at deinit and when catch-up switches off (about 2 KB). Under the
 mutex both video hooks share, a publication copies the counters and the newly matched delay samples (four bytes per sample); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
 (started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
-idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
+idle, ending with the process). The hooks wake it for a due snapshot or a catch-up deadline: neither video thread
 formats or writes the file, so neither the display nor the receiver's acknowledgement of a frame to the phone waits
 for it (Codex A03); a publisher that falls behind misses a second. Play and deinit only ask the publisher too (hy4
 F4: they ran a whole publication under the publisher's mutex, so a play at an app transition could wait for a
@@ -481,7 +480,7 @@ Times are whole milliseconds. The publisher copies new samples and sorts its cop
 Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096
 samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs
 above 100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
-alignment. A stretch crossing a minute boundary contributes its overlap to each observed minute.
+alignment, and also ends at a catch-up discard. A stretch crossing a minute boundary contributes its overlap to each observed minute.
 Peak includes the frame in the stock push. The gap tuple carries the ordered delay of its ending input
 (−1 while unknown). `lnear` holds delay + 1 of the closest paired hand-off to each second boundary,
 or zero when unavailable.
@@ -492,8 +491,7 @@ oldest outputs are skipped. When both probes have been quiet for 500 ms and a ne
 resumption minute counts the forgotten inputs as unmatched. If the decoder still holds the previous
 frame, its hand-off can look like a fast response to the new input. A silent decoder loss can shift every
 later pair, even with unmatched at zero. With display drop on or unconfirmed, vidmon omits lag.
-The two existing probes reuse their clocks and mutex. A native arm64 MacBook pod with a simulated clock
-measured 18 ns per input/sink pair disabled and 24 ns enabled, including the sink timestamp check.
+Both probes reuse their clocks and mutex.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs
@@ -501,6 +499,51 @@ decoder and sink, so the driver's appsrc feeds a filesink registered under the n
 the real `vpudec` (its drop and the hook's setting on it: `waa/tests/vpudec`, "Decoder display drop") and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
 in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0), and the
 cost on the i.MX6.
+
+### Decoded-picture catch-up
+
+The default admits every picture until one decoded hand-off empties the arrival FIFO. Catch-up then
+requires one identified sink pad, confirmed `vdrop=off`, a running publisher with a monotonic timer
+and **4–11 accepted pictures** pending. The stock push still in progress is excluded. Four arrivals must
+also have accumulated since the previous decoded callback, or the newest four accepted arrivals must
+span at most 33 ms. Four evenly spaced pictures at 60 fps span 50 ms. Depth alone is a poor trigger.
+A low-lag drive minute peaked at three pending, and the fast minutes peaked at up to eleven.
+
+At entry the probe reserves the newest accepted picture and discards the preceding decoded outputs
+in FIFO order. New arrivals cannot move that target. A bunch of eight can therefore use one sink hand-off
+instead of eight. A fresh run requires another observed empty FIFO. Each discarded output retires one
+arrival and contributes only to the discard counters. The admitted outputs supply `out`, gap and
+ordered lag measurements. H.264 decoding and the stock push run for every input. The receiver returns
+its credit at the push. With a 30 fps offer the display usually drains on its own, but a transport stall
+can still release several pictures together. This mechanism saves display service time after such a stall.
+
+On the pinned stock decoder, the output step adds a downstream buffer reference at 0x38a0 before
+`gst_pad_push` at 0x39b0. Its own periodic skip at 0x39bc consumes a timestamp without taking that
+reference. On probe FALSE the stock GStreamer sink-pad chain releases the downstream reference at
+0x55aa0 and returns `GST_FLOW_OK` at 0x55afc. The probe holds no reference. The decoder tests older
+occupied pool slots for writability at 0x4904, calls `VPU_DecOutFrameDisplayed` at 0x493c and retires
+the slot. The display sink increments its outstanding count only after successful `VIDIOC_QBUF` at
+0x80f4 and decrements it after successful dequeue at 0x5988. A discarded picture never enters that
+chain. The decoder's QoS and B-picture skip modes cannot select this particular set of decoded outputs.
+
+The existing publisher watches the fixed target for 100 ms (six nominal refresh periods). Once the target
+passes, its next input also gets 100 ms to produce a decoded callback. That callback shows the streaming
+thread has returned from the previous hand-off. Silence with an empty FIFO needs no timer. Expiry, a
+failed push after a discard, loss of pairing, or growth beyond the entry depth during verification
+switches catch-up off through the player's deinit. Later callbacks pass. The timer can publish the
+fallback even when both video hooks are silent. The decoder's `framedrop` property stays FALSE.
+
+The preload appends `:drops/longest/before/after` to the affected clock minute's `lat` tuple.
+Before and after are the depths immediately before the first and after the last discard of that
+minute's longest run. A run crossing a minute boundary contributes to each minute. A latched fallback
+adds `!` (or just `:!` without drops). The daemon emits the suffix as `d=` beside `lag=`.
+An ordinary minute adds zero journal bytes. The example ` d=7/7/8/1` adds ten bytes.
+
+The ARM gate passes individually numbered buffers through the stock decoder output step and the real
+sink pad. A counting chain replaces hardware rendering. In the deterministic clock fixture with
+3 ms per decoded picture, the newest of eight reaches the sink 30 ms after the last arrival. Hardware
+decode time, VPU/V4L2 buffer return and panel scanout need a car. The timeout bounds further discards
+when progress fails. It cannot restart a blocked driver.
 
 ## Decoder display drop (`vidmon.c`)
 
@@ -548,7 +591,7 @@ will show it.
 State: `vdrop=` on the video state line, per session (reset at the deinit like `probe`): `off` (set FALSE and read
 back FALSE), `miss` (no such property: nothing done), `error` (a GObject call missing, or still TRUE after the
 set), `-` (the session made no decoder yet). The daemon prints it on `video_first` and `video_session`. With it,
-`out`/`in` per minute (`frames=<in>/<out>`) should be about 1.0 (up to a second in flight); before it, 0.875.
+accounted outputs (admitted plus catch-up discards) should track inputs over a session. Before the decoder property change the ratio was 0.875.
 Gates: `waa/tests/vpudec/run.sh` (the real plugin under qemu-user: the stock element drops every 8th picture at
 lateness 0, every 4th above 2 s with skip mode 2, none when early; made through the preload: FALSE, every picture,
 skip mode never set; `gate.py` and `fixture.c` say what is substituted: no VPU, no decode); the hook on the host:

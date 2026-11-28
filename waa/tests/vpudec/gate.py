@@ -16,6 +16,9 @@ event, then N pictures; the pictures are numbered over the whole run.
   P  the preload (the real libwaa-aacfix.so, built by its Makefile) in front of the same process: the element made by
      gst_element_factory_make("vpudec") comes out with framedrop FALSE (the mask left at 0x3ff); the same four
      events: every picture out, and the decoder's skip mode never touched
+  C/W  real decoder output step and display sink pad, a counting render chain in place of V4L2: no loss at 60 Hz,
+     one display slot used for an eight-picture bunch, passage after a stock push failure or a silent decoded pad.
+     The independent publisher must publish the silent failure before either pad moves again.
 """
 import argparse
 from pathlib import Path
@@ -31,13 +34,14 @@ N = 80
 LATE = (0, 2500000, 300000, -11000)  # us
 
 
-def run(args, work, preload):
+def run(args, work, preload, scenario=None):
     (work / "env.sh").write_text(
         "export HOME=/tmp LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib GST_REGISTRY=/tmp/fixture.registry "
         f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={'/tmp/libwaa-aacfix.so' if preload else ''}\n"
         'exec "$@"\n')
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null", "-b", "/proc",
-           "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/fixture", str(N), *map(str, LATE)]
+           "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/fixture",
+           *([scenario] if scenario else [str(N), *map(str, LATE)])]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     out = [x for x in r.stdout.splitlines() if x.startswith("TEST ")]
     if "TEST end" not in out:
@@ -64,8 +68,9 @@ def main():
         work = Path(name)
         lib = args.stock / "usr/lib"
         subprocess.run([args.cross + "gcc", *ARM, "-rdynamic", "-o", str(work / "fixture"), str(HERE / "fixture.c"),
-                        "-Wl,--no-as-needed",
-                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0")],
+                        "-Wl,--no-as-needed", f"-L{lib}", "-laap_vdplayer",
+                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
+                                                 "libgobject-2.0.so.0", "libglib-2.0.so.0")],
                         "-ldl", "-Wl,--allow-shlib-undefined",
                         f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
@@ -95,6 +100,13 @@ def main():
         need(all(num(x, "pushed") == N and num(x, "dropped") == 0 and num(x, "config") == 0 for x in rows),
              f"P every picture out at lateness {', '.join(f'{x} us' for x in LATE)}, the skip mode never set: "
              f"{[(x.get('pushed'), x.get('config')) for x in rows]}")
+        for name, scenario in (("C", "catchup"), ("W", "watchdog")):
+            _, _, text = run(args, work, True, scenario)
+            print(text, flush=True)
+            result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
+            need(result == f"TEST {scenario} even=60 burst=1 newest=68 interrupted=7 fallback=8 flow=0 busy=0 "
+                           f"badpush=0 silent_record={int(scenario == 'watchdog')}",
+                 f"{name} one refresh slot for newest of eight, writable buffers and session fallback: {result}")
     print(("VPUDEC FAIL " + " ".join(fails)) if fails else "VPUDEC PASS", flush=True)
     return 1 if fails else 0
 

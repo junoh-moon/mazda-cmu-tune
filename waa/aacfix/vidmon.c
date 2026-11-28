@@ -1,9 +1,8 @@
 /* vidmon: measurement of the stock VIDEO path in aap_service (NA 74.00.324A), part of libwaa-aacfix.so
- * (aacfix.c is the audio adapter), and the decoder's display drop switched off. Contract: README.md "Video
- * measurement", "Decoder display drop".
+ * (aacfix.c is the audio adapter). See README.md "Video measurement", "Decoded-picture catch-up" and
+ * "Decoder display drop".
  *
- * Apart from the decoder's framedrop property, nothing here changes what the stock player gets: every hook calls the
- * next definition with the same arguments and returns its value; a missing next definition returns the stock function's own failure
+ * Each interposed player call forwards its arguments and return value. A missing definition returns the stock failure
  * code. The stock video path (libaap_vdplayer.so, checked in its disassembly):
  *   aap_service -> aap_plat_vplayer_process_data(handle, data, size, u64 ts) -> (its PLT)
  *   gst_media_video_player_appsrc_push_buffer(player, hi, data, size, u64 ts): copies the bytes into a
@@ -16,9 +15,8 @@
  *       time, size and whether its first slice NAL is an IDR/SPS (a key frame). The u64 ts is not read: the
  *       stock receiver puts its own dequeue time there, not the phone's (and the stock push does not use it)
  *   gst_element_factory_make                   for the factory "mfw_v4lsink" only: a buffer probe on the
- *       new sink's "sink" pad that takes the time of each decoded frame reaching the display sink and
- *       returns TRUE (the buffer passes untouched); for the factory "vpudec" (the i.MX decoder) only: its
- *       property framedrop set FALSE (README "Decoder display drop": the one change this file makes); any other
+ *       new sink's "sink" pad that admits decoded frames and can discard stale pictures in a bunch.
+ *       For the factory "vpudec" (the i.MX decoder) only: its property framedrop set FALSE; any other
  *       factory: untouched
  *   gst_media_video_player_play                a (re)start: the next frame closes no gap
  *   gst_media_video_player_deinit              the session's end: ended=1, the record kept aside for the
@@ -51,6 +49,7 @@
 #define GST_LIB "libgstreamer-0.10.so.0"
 #define GOBJ_LIB "libgobject-2.0.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
+enum { CATCH_MIN = 4, CATCH_MAX = 11, BUNCH_MS = 33, RECOVERY_MS = 100 };
 #ifndef VIDMON_LINE /* the state line's buffer; only the host test (waa/tests/aacfix/host_video.c) makes it smaller */
 #define VIDMON_LINE 4096
 #endif
@@ -72,6 +71,7 @@ static unref_fn n_unref;
 static findprop_fn n_find;
 static gobj_fn n_set, n_get;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
+static void *g_sink_pad; /* identity only, owned by the sink */
 /* the decoder's display drop since the last deinit (v_mx): no decoder made, framedrop set FALSE, no such property,
  * not done (a GObject call missing or the property still TRUE) */
 enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
@@ -88,6 +88,7 @@ enum { LAT_MINUTES = 3, LAT_FRAMES = 4096 };
 struct lag_minute {
     long long start;
     unsigned n, max, stretch, peak, unmatched, stamped;
+    unsigned drops, run, run_before, longest, before, after, off;
     unsigned ms[LAT_FRAMES], sorted;
 };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -104,6 +105,10 @@ struct vstate {
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
     struct { long long at; unsigned gap; } queue[RECENT];
     unsigned queue_head, queue_count, skipped_outputs, lag_slot;
+    unsigned pushing, at_probe; /* one push in flight; accepted input ordinal at the last sink callback */
+    unsigned ready, remaining, entry_depth; /* saw an empty FIFO; stale outputs left before the fixed target */
+    unsigned tried, disabled, verify_next; /* verify the first output following the target */
+    long long deadline; /* nonzero while waiting for a decoded hand-off, CLOCK_MONOTONIC ms */
     long long high_since, matched_at, matched_sec;
     unsigned matched_ms;
     struct lag_minute lat[LAT_MINUTES];
@@ -118,7 +123,8 @@ static struct vstate V;
  * time and S and the line with it. */
 static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t q_mx = PTHREAD_MUTEX_INITIALIZER; /* q_want: the publisher's wake-up */
-static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t q_cv;
+static int q_timed; /* publisher supports CLOCK_MONOTONIC deadlines */
 static int q_want;
 static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
@@ -316,7 +322,7 @@ static void write_snap(void)
         for (long long minute = S.sec / 60 - LAT_MINUTES + 1; minute <= S.sec / 60; minute++) {
             if (minute < 0) continue;
             struct lag_minute *m = &S.lat[minute % LAT_MINUTES];
-            if (m->start != minute * 60000 || !(m->n || m->peak || m->unmatched)) continue;
+            if (m->start != minute * 60000 || !(m->n || m->peak || m->unmatched || m->drops || m->off)) continue;
             long long p50 = -1, p95 = -1;
             if (m->n && m->n <= LAT_FRAMES) {
                 if (!m->sorted) qsort(m->ms, m->n, sizeof *m->ms, by_delay);
@@ -327,6 +333,10 @@ static void write_snap(void)
             ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%lld/%lld/%u/%u/%u/%u/%u", printed++ ? "," : "",
                          minute, p50, p95, m->n ? (long long)m->max : -1, m->stretch, m->peak, m->unmatched,
                          m->n, m->stamped));
+            if (m->drops)
+                ADD(snprintf(b + at, sizeof b - at, ":%u/%u/%u/%u%s", m->drops, m->longest,
+                             m->before, m->after, m->off ? "!" : ""));
+            else if (m->off) ADD(snprintf(b + at, sizeof b - at, ":!"));
         }
         if (!printed) ADD(snprintf(b + at, sizeof b - at, "-"));
     }
@@ -357,14 +367,38 @@ static void publish_due(void)
         write_snap();
     }
 }
-/* the publisher: waits for a wake-up, then publishes what is due; blocks every signal (they stay with aap_service's
- * own threads), detached, a small stack; it ends with the process and holds no lock while it waits */
+static struct lag_minute *lag_minute(long long now);
+/* v_mx held. Latch for the whole player record, including pause and resume. */
+static void stop_catchup(struct lag_minute *m)
+{
+    V.disabled = m->off = 1;
+    V.deadline = V.remaining = V.verify_next = 0;
+    v_force = 1;
+}
+/* Detached publisher. Its only timed wake is a pending catch-up check. */
 static void *publisher(void *arg)
 {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&q_mx);
-        while (!q_want) pthread_cond_wait(&q_cv, &q_mx);
+        while (!q_want) {
+            pthread_mutex_lock(&v_mx);
+            long long due = V.deadline;
+            if (due) {
+                long long now = mono_ms();
+                if (now >= due) {
+                    slot_locked(now / 1000);
+                    stop_catchup(lag_minute(now));
+                    q_want = 1;
+                }
+            }
+            pthread_mutex_unlock(&v_mx);
+            if (q_want) break;
+            if (due) {
+                struct timespec until = {due / 1000, (due % 1000) * 1000000};
+                pthread_cond_timedwait(&q_cv, &q_mx, &until);
+            } else pthread_cond_wait(&q_cv, &q_mx);
+        }
         q_want = 0;
         pthread_mutex_unlock(&q_mx);
         int e = errno;
@@ -382,6 +416,16 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_t t;
     struct sched_param sp = {0};
     if (pthread_attr_init(&a)) return;
+    pthread_condattr_t ca;
+    int timed = 0;
+    if (!pthread_condattr_init(&ca)) {
+        timed = !pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) && !pthread_cond_init(&q_cv, &ca);
+        pthread_condattr_destroy(&ca);
+    }
+    if (!timed && pthread_cond_init(&q_cv, NULL)) {
+        pthread_attr_destroy(&a);
+        return;
+    }
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     /* 64 KiB on the car (ARM glibc 2.11.1: PTHREAD_STACK_MIN is 16 KiB). A host whose minimum is larger
      * (arm64: 128 KiB) would refuse 64 KiB and silently give the default 8 MiB: ask for its minimum. */
@@ -392,9 +436,13 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
      * priorities: a formatting thread must never run at one); the inherited one only if the explicit one is refused */
     int x = !pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) &&
             !pthread_attr_setschedpolicy(&a, SCHED_OTHER) && !pthread_attr_setschedparam(&a, &sp);
-    q_running = x && !pthread_create(&t, &a, publisher, 0);
-    if (!q_running && !pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED))
-        q_running = !pthread_create(&t, &a, publisher, 0);
+    int running = x && !pthread_create(&t, &a, publisher, 0);
+    if (!running && !pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED))
+        running = !pthread_create(&t, &a, publisher, 0);
+    pthread_mutex_lock(&v_mx);
+    q_running = running;
+    q_timed = running && timed;
+    pthread_mutex_unlock(&v_mx);
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
 }
@@ -437,10 +485,14 @@ static struct lag_minute *lag_minute(long long now)
             m->start = minute * 60000;
         }
     }
+    if (V.disabled) m->off = 1;
     return m;
 }
 static void forget_pending(void)
 {
+    if (V.deadline) stop_catchup(&V.lat[V.lag_slot]);
+    V.ready = V.pushing = V.verify_next = 0;
+    V.at_probe = V.in.frames;
     V.lat[V.lag_slot].unmatched += V.queue_count; /* overwritten timestamps already counted */
     V.queue_count = V.skipped_outputs = 0;
     V.high_since = V.matched_at = 0;
@@ -453,17 +505,20 @@ static void queue_frame(long long now, struct gap *g)
     if ((V.queue_count || V.skipped_outputs) && now - V.in.prev >= 500 && now - V.out.prev >= 500)
         forget_pending();
     if (V.queue_count == RECENT) {
+        if (V.tried && !V.disabled) stop_catchup(m);
+        V.ready = 0;
         V.queue_head = (V.queue_head + 1) % RECENT;
         V.queue_count--, V.skipped_outputs++, m->unmatched++;
     }
     unsigned i = (V.queue_head + V.queue_count++) % RECENT;
     V.queue[i].at = now;
     V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
+    V.pushing = 1;
+    if (V.deadline && V.queue_count > V.entry_depth) stop_catchup(m);
     if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
 }
-static void hand_off(long long now, long long sec, const void *buf)
+static void hand_off(struct lag_minute *m, long long now, long long sec, const void *buf)
 {
-    struct lag_minute *m = lag_minute(now);
     unsigned depth = V.queue_count + V.skipped_outputs;
     if (depth > m->peak) m->peak = depth; /* includes frames carried over a minute boundary */
     if (V.skipped_outputs || !V.queue_count || V.queue[V.queue_head].at > now) {
@@ -562,9 +617,13 @@ static uint64_t arrival(const uint8_t *d, size_t n)
     }
     if (n >= BIG) V.big_ms = now;
     if (g_vdrop == VD_OFF && g_probes == 1) queue_frame(now, g);
+    int watch = V.verify_next && !V.deadline;
+    if (watch) V.deadline = now + RECOVERY_MS;
+    int wake = watch || (V.disabled && v_force);
     uint64_t id = ((uint64_t)V.sid << 32) | V.in.frames;
     V.in.prev = now;
     pthread_mutex_unlock(&v_mx);
+    if (wake) publish_ask(0); /* arm or report even if the stock push blocks */
     return id;
 }
 
@@ -582,12 +641,18 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
         V.fails += r != 0;
         /* This worker has not begun its next push. A deinit/play may
          * already have retired the failed input while the stock push ran. */
-        if (r && V.queue_count && id == (((uint64_t)V.sid << 32) | V.in.frames)) {
-            V.queue_count--;
-            V.lat[V.lag_slot].unmatched++;
-            V.high_since = 0;
+        if (id == (((uint64_t)V.sid << 32) | V.in.frames)) {
+            V.pushing = 0;
+            if (r && V.queue_count) {
+                V.ready = 0;
+                V.queue_count--;
+                V.lat[V.lag_slot].unmatched++;
+                V.high_since = 0;
+            }
+            if (r && V.tried && !V.ended && !V.disabled)
+                stop_catchup(&V.lat[V.lag_slot]);
         }
-        int due = V.sec != V.pub_sec && V.sec != V.asked;
+        int due = v_force || (V.sec != V.pub_sec && V.sec != V.asked);
         if (due) V.asked = V.sec;
         pthread_mutex_unlock(&v_mx);
         if (due) publish_ask(0);
@@ -631,32 +696,107 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
         e_pending = 1;
         V.pub_sec = V.sec, v_force = 0; /* E is this record's last publication */
     }
-    g_probes = 0, g_vdrop = VD_NONE; /* the next session's pipeline makes its own sink and decoder */
+    g_probes = 0, g_sink_pad = NULL, g_vdrop = VD_NONE;
     pthread_mutex_unlock(&v_mx);
     if (due) publish_ask(1);
     errno = e;
     return n_deinit(p, hi, a, b);
 }
 
-/* The display sink's pad: a decoded frame reaches mfw_v4lsink (sync=FALSE: shown on arrival). Counts only: the
- * arrival side, play and deinit publish them (the display drains within a frame or two after the last arrival). */
+/* The FIFO includes the current stock push. Reserve an already accepted successor.
+ * Four arrivals in two panel periods, or four since the last sink callback, are
+ * independent evidence of a bunch. An old FIFO estimate alone cannot start a run.
+ * Freeze its size at entry; even if new inputs arrive, the target always passes. */
+static int discard_stale(struct lag_minute *m, long long now, int *wake)
+{
+    unsigned depth = V.queue_count;
+    if (V.disabled || !q_timed) return 0;
+    if (V.skipped_outputs || !depth || V.queue[V.queue_head].at > now) {
+        V.ready = 0;
+        if (V.tried) {
+            stop_catchup(m);
+            *wake = 1;
+        }
+        return 0;
+    }
+    unsigned accepted = depth - V.pushing;
+    if (V.deadline) {
+        if (now >= V.deadline || depth > V.entry_depth ||
+            (!V.verify_next && accepted <= V.remaining)) {
+            stop_catchup(m);
+            *wake = 1;
+            return 0;
+        }
+        if (V.verify_next) {
+            /* A later decoded output proves that the target returned from the sink. */
+            V.verify_next = 0;
+            V.deadline = 0;
+        } else if (!V.remaining) {
+            V.verify_next = 1;
+            /* With no pending input a static picture needs no successor yet. */
+            V.deadline = depth > 1 ? now + RECOVERY_MS : 0;
+            return 0;
+        }
+    }
+    if (!V.deadline) {
+        if (!V.ready || accepted < CATCH_MIN || accepted > CATCH_MAX) return 0;
+        unsigned tail = V.queue_head + accepted - 1;
+        if (V.in.frames - V.pushing - V.at_probe < CATCH_MIN &&
+            V.queue[tail % RECENT].at - V.queue[(tail + 1 - CATCH_MIN) % RECENT].at > BUNCH_MS) return 0;
+        V.ready = 0;
+        V.tried = 1;
+        V.remaining = accepted - 1;
+        V.entry_depth = depth;
+        V.deadline = now + RECOVERY_MS;
+        *wake = 1;
+    }
+    if (!m->run) m->run_before = depth;
+    if (depth > m->peak) m->peak = depth;
+    m->run++;
+    m->drops++;
+    V.remaining--;
+    V.queue_head = (V.queue_head + 1) % RECENT;
+    V.queue_count--;
+    if (m->run > m->longest) {
+        m->longest = m->run;
+        m->before = m->run_before;
+        m->after = V.queue_count;
+    }
+    V.high_since = 0;
+    return 1;
+}
+/* GStreamer 0.10 owns the downstream reference and releases it if this probe
+ * returns FALSE. No buffer reference or hardware slot belongs to the probe. */
 static int shown(void *pad, void *buf, void *user)
 {
-    (void)pad, (void)user;
+    (void)user;
     int e = errno;
+    int discard = 0, wake = 0;
     long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
     if (V.sid && !V.ended) { /* frames still draining after a deinit belong to no record */
         unsigned s = slot_locked(now / 1000);
-        V.fout[s]++;
-        V.out.frames++;
-        if (g_vdrop == VD_OFF && g_probes == 1) hand_off(now, now / 1000, buf);
-        gap_locked(&V.out, now);
-        V.out.prev = now;
+        if (g_vdrop == VD_OFF && g_probes == 1 && pad == g_sink_pad) {
+            struct lag_minute *m = lag_minute(now);
+            if (buf && pad) discard = discard_stale(m, now, &wake);
+            V.at_probe = V.in.frames - V.pushing;
+            if (!discard) {
+                m->run = 0;
+                hand_off(m, now, now / 1000, buf);
+                if (!V.queue_count && V.matched_at == now) V.ready = 1;
+            }
+        }
+        if (!discard) {
+            V.fout[s]++;
+            V.out.frames++;
+            gap_locked(&V.out, now);
+            V.out.prev = now;
+        }
     }
     pthread_mutex_unlock(&v_mx);
+    if (wake) publish_ask(0);
     errno = e;
-    return 1; /* TRUE: the buffer passes */
+    return !discard;
 }
 /* The decoder (vpudec, gst-fsl-plugins 3.0.5): framedrop FALSE. Its QoS handler then only passes the event upstream:
  * it no longer picks a drop policy from the sink's lateness, so its output step pushes every decoded picture (with
@@ -695,6 +835,7 @@ EXPORT void *gst_element_factory_make(const char *factory, const char *name)
             n_unref(pad);
             if (id) {
                 pthread_mutex_lock(&v_mx);
+                g_sink_pad = pad;
                 g_probes++;
                 pthread_mutex_unlock(&v_mx);
             }

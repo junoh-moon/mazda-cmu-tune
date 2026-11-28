@@ -51,7 +51,7 @@ static struct {
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     long long lat_pid, lat_sid;
-    char lat_seen[3][112]; /* clock minutes accepted by the writer, including provisional snapshots */
+    char lat_seen[3][160]; /* complete clock-minute fields accepted by the writer, including revisions */
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
     long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
     int end_read; /* the end sample's read is in text, for video_session_count */
@@ -179,10 +179,10 @@ static int own_record(void)
 }
 static void gap_rows(int end, int latency);
 
-static size_t lag_word(const char *v, long long *minute)
+static size_t lag_word(const char *v, long long *minute, size_t *lag_len)
 {
     const char *p = v;
-    for (unsigned j = 0; j < 9; j++) {
+    for (unsigned j = 0; j < 13; j++) {
         char *e;
         if (*p != '-' && (*p < '0' || *p > '9')) return 0;
         errno = 0;
@@ -191,9 +191,19 @@ static size_t lag_word(const char *v, long long *minute)
             (j && x > UINT_MAX))
             return 0;
         if (!j) *minute = x;
-        /* Seven fields in the first FIFO preload, nine with ordered/stamped. */
-        if (*e != '/')
-            return (j == 6 || j == 8) && strchr(", \n", *e) ? (size_t)(e - v) : 0;
+        /* Seven fields in the first FIFO preload, nine with ordered/stamped.
+         * Only the latter can carry :drops/run/before/after[!] or :!. */
+        if ((j == 6 || j == 8) && strchr(", \n", *e))
+            return *lag_len = (size_t)(e - v);
+        if (j == 8) {
+            if (*e != ':') return 0;
+            *lag_len = (size_t)(e - v);
+            if (e[1] == '!')
+                return strchr(", \n", e[2]) ? *lag_len + 2 : 0;
+        } else if (j == 12) {
+            if (*e == '!') e++;
+            return strchr(", \n", *e) ? (size_t)(e - v) : 0;
+        } else if (*e != '/') return 0;
         p = e + 1;
     }
     return 0;
@@ -212,23 +222,25 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
         }
         for (unsigned i = 0; i < 3 && *v != '-'; i++) {
             long long minute = -1;
-            size_t n = lag_word(v, &minute);
-            if (!n || n >= sizeof vd.lat_seen[0]) break;
+            size_t lag_len = 0;
+            size_t n = lag_word(v, &minute, &lag_len);
+            if (!n || n + 4 >= sizeof vd.lat_seen[0]) break;
             char lag[sizeof vd.lat_seen[0]];
-            memcpy(lag, v, n);
-            lag[n] = 0;
+            int len = snprintf(lag, sizeof lag, "%.*so", (int)lag_len, v);
+            if (n > lag_len)
+                len += snprintf(lag + len, sizeof lag - len, " d=%.*s", (int)(n - lag_len - 1), v + lag_len + 1);
             char *seen = vd.lat_seen[minute % 3];
             if ((end || minute < now_s / 60 || num("ended", 0)) && strcmp(lag, seen)) {
                 /* Reserve a signed 64-bit timestamp, its space and the newline.
                  * An unusually wide row or a second due minute keeps its own whole field. */
                 int wrote;
-                if (!posted && strlen(row) + 6 + n + 22 <= 383)
-                    wrote = posted = note("%s lag=%so", row, lag);
+                if (!posted && strlen(row) + 5 + len + 22 <= 383)
+                    wrote = posted = note("%s lag=%s", row, lag);
                 else if (strcmp(vd.transport, "wireless"))
-                    wrote = note("video transport=%s lag=%so", vd.transport, lag);
+                    wrote = note("video transport=%s lag=%s", vd.transport, lag);
                 else
-                    wrote = note("video lag=%so", lag);
-                if (wrote) memcpy(seen, lag, n + 1);
+                    wrote = note("video lag=%s", lag);
+                if (wrote) memcpy(seen, lag, (size_t)len + 1);
             }
             if (v[n] != ',') break;
             v += n + 1;

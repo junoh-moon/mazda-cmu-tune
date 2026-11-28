@@ -40,6 +40,7 @@ static void start(unsigned drop)
     begin_locked();
     g_vdrop = drop;
     g_probes = 1;
+    g_sink_pad = NULL;
 }
 static void input(long long t)
 {
@@ -147,6 +148,113 @@ static int play_ok(void *p, int hi, int a, int b)
 }
 static void no_publisher(void) {} /* the tested edge-only publication path */
 
+/* Drive the production push wrapper so the streaming thread can distinguish an
+ * accepted input from the one still inside appsrc. Only the display clock and
+ * service times below are synthetic (3 ms/decode, up to 17 ms/display slot). */
+static int push_ok(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th)
+{
+    (void)p; (void)hi; (void)d; (void)n; (void)lo; (void)th;
+    return 0;
+}
+static char sink_pad;
+static unsigned long install_probe(void *pad, void *cb, void *user)
+{
+    (void)user;
+    return pad == &sink_pad && cb == (void *)shown;
+}
+static void *make_sink(const char *name, const char *id)
+{
+    (void)id;
+    return !strcmp(name, "mfw_v4lsink") ? &sink_pad : NULL;
+}
+static void *pad_of(void *el, const char *name) { return !strcmp(name, "sink") ? el : NULL; }
+static void unref_pad(void *pad) { if (pad != &sink_pad) abort(); }
+static void accepted(long long t)
+{
+    stamp = t;
+    if (gst_media_video_player_appsrc_push_buffer(NULL, 0, (const uint8_t *)"x", 1, 0, 0)) abort();
+}
+static int displayed(long long t)
+{
+    static const uint64_t buf[4] = {0, 0, 0, 12345};
+    stamp = t;
+    return shown(&sink_pad, (void *)buf, NULL);
+}
+static void warm(long long t)
+{
+    start(VD_OFF);
+    g_probes = 0;
+    q_timed = 1; /* deterministic clock; the ARM case runs the real timed publisher */
+    n_make = make_sink; n_pad = pad_of; n_probe = install_probe; n_unref = unref_pad;
+    gst_element_factory_make("mfw_v4lsink", "sink");
+    n_push = push_ok;
+    accepted(t);
+    if (!displayed(t + 3)) abort();
+}
+static int catchup(void)
+{
+    int ok = 1;
+    warm(178000);
+    for (int i = 1; i <= 60; i++) {
+        long long at = 178000 + i * 1000 / 60;
+        accepted(at);
+        if (!displayed(at + 3)) ok = 0;
+    }
+    /* The next refresh can release the streaming thread up to 16 ms later.
+     * The first three decoded outputs are in the preceding clock minute. */
+    for (int i = 0; i < 8; i++) accepted(179975 + i);
+    long long t = 179991;
+    unsigned kept = 0;
+    for (int i = 0; i < 8; i++) {
+        if (displayed(t)) {
+            kept++;
+            if (i != 7) ok = 0;
+            if (i != 7) t += 17;
+        }
+        if (i != 7) t += 3;
+    }
+    printf("%s catch-up newest at +%lld ms from first arrival (+%lld from bunch completion), kept=%u\n",
+           ok && kept == 1 && t - 179982 <= 34 ? "ok" : "FAIL", t - 179975, t - 179982, kept);
+    ok &= kept == 1 && t - 179982 <= 34;
+    ok &= expect("three stale pictures before the minute edge", ":3/3/8/5");
+    ok &= expect("four stale pictures after the minute edge", ":4/4/5/1");
+    ok &= V.out.frames == 62; /* warm, sixty steady and the newest of eight */
+
+    warm(240000);
+    for (int i = 0; i < 3; i++) accepted(240050 + i);
+    input(240054); /* stock has not accepted the fourth input yet */
+    ok &= displayed(240055);
+    ok &= expect("three accepted and one in push: pass", " out=2 ");
+
+    warm(240000);
+    for (int i = 0; i < 8; i++) accepted(240050 + i);
+    ok &= !displayed(240060);
+    for (int i = 0; i < 3; i++) accepted(240061 + i); /* grows beyond entry depth */
+    for (int i = 0; i < 10; i++) ok &= displayed(240065 + i);
+    for (int i = 0; i < 8; i++) accepted(240100 + i);
+    for (int i = 0; i < 8; i++) ok &= displayed(240110 + i);
+    ok &= expect("growing queue latches pass-through", ":1/1/8/7!");
+
+    warm(240000);
+    for (int i = 0; i < 8; i++) accepted(240050 + i);
+    for (int i = 0; i < 8; i++) ok &= displayed(240060 + i) == (i == 7);
+    accepted(240500); /* silence was fine; this input now needs a hand-off */
+    ok &= displayed(240601);
+    ok &= expect("late successor after the admitted target latches pass-through", ":7/7/8/1!");
+
+    warm(240000);
+    for (int i = 0; i < 8; i++) accepted(240050 + i);
+    for (int i = 0; i < 8; i++) {
+        ok &= displayed(240060 + 2*i) == (i == 7);
+        if (i < 2) accepted(240061 + 2*i);
+    }
+    ok &= displayed(240076) && displayed(240079);
+    ok &= expect("newer arrivals leave the original target in place", ":7/7/8/3");
+    ok &= displayed(240082); /* no matching input */
+    ok &= expect("loss of pairing after catch-up latches pass-through", ":7/7/8/3!");
+    return ok;
+}
+
 static int mismatch(void)
 {
     start(VD_OFF);
@@ -250,6 +358,7 @@ int main(void)
 {
     int ok = burst();
     ok &= mismatch();
+    ok &= catchup();
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

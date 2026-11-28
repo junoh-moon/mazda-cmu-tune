@@ -46,6 +46,8 @@ static struct {
     long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
     long long input_from; /* first episode still eligible for this transport */
+    int input_pid;
+    unsigned input_missed; /* producer total at the last admitted row */
     long long worst_at;                   /* H8: newest second already written as video_worst */
     long long first_shown;                /* C12: the first_ms already written on a minute row */
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
@@ -658,7 +660,8 @@ static void input_row(void)
     unsigned frames[KEEP], shown[KEEP], n = 0, measured = 0, late = 0;
     long long now = wpp_now_ms(), latest = -1;
     int pid = 0;
-    if (fgets(line, sizeof line, f) && sscanf(line, "input1 %d", &pid) == 1 && pid > 0) {
+    unsigned total = 0;
+    if (fgets(line, sizeof line, f) && sscanf(line, "input1 %d %u", &pid, &total) >= 1 && pid > 0) {
         for (unsigned i = 0; i < KEEP && fgets(line, sizeof line, f); i++) {
             struct input_result r;
             if (sscanf(line, "%lld %d %d %d %d %d %d", &r.at, &r.first, &r.hand, &r.frames,
@@ -674,11 +677,12 @@ static void input_row(void)
         }
     }
     fclose(f);
-    if (!n) return;
+    unsigned missed = pid > 0 ? total - (pid == vd.input_pid ? vd.input_missed : 0) : 0;
+    if (!n && !missed) return;
     qsort(rows, n, sizeof *rows, worst_input);
     qsort(frames, n, sizeof *frames, by_value);
     qsort(shown, measured, sizeof *shown, by_value);
-    char worst[224];
+    char worst[224] = "-";
     int len = 0;
     for (unsigned i = 0; i < n && i < 3; i++) {
         const struct input_result *r = &rows[i];
@@ -687,11 +691,16 @@ static void input_row(void)
         len += snprintf(worst + len, sizeof worst - len, "%s%lld/%d/%d/%d/%d/%d/%d/%s",
                         i ? "," : "", r->at, r->first, r->hand, r->frames, r->shown, r->gap, r->out_gap, flags);
     }
-    if (note("input transport=%s n=%u first=%d/%d frames=%u/%u shown=%d/%d late=%u win=%d worst=%s",
-             vd.transport, n, rows[n / 2].first, rows[0].first, frames[(n - 1) / 2], frames[0],
-             measured == n ? (int)shown[(n - 1) / 2] : -1, measured == n ? (int)shown[0] : -1,
-             late, input_window(dir, pid), worst))
-        vd.input_from = latest + 1;
+    if (note("input transport=%s n=%u first=%d/%d frames=%u/%u shown=%d/%d late=%u missed=%u win=%d worst=%s",
+             vd.transport, n, n ? rows[n / 2].first : -1, n ? rows[0].first : -1,
+             n ? frames[(n - 1) / 2] : 0, n ? frames[0] : 0,
+             measured && measured == n ? (int)shown[(n - 1) / 2] : -1,
+             measured && measured == n ? (int)shown[0] : -1,
+             late, missed, input_window(dir, pid), worst)) {
+        if (n) vd.input_from = latest + 1;
+        vd.input_pid = pid;
+        vd.input_missed = total;
+    }
 }
 
 void video_sample(const char *transport, enum sample_point point)

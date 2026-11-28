@@ -83,7 +83,7 @@ class VideoRows(unittest.TestCase):
             script = ["t 100000", f"s {transport} active", "t 160000",
                       f"s {transport} minute", f"s {transport} end"]
             rows = [r for _, r in self.run_script(script, inputs=data) if r.startswith("input ")]
-            self.assertEqual(rows, [f"input transport={transport} n=4 first=81/-1 frames=1/0 shown=1/0 late=2 win=8 "
+            self.assertEqual(rows, [f"input transport={transport} n=4 first=81/-1 frames=1/0 shown=1/0 late=2 missed=0 win=8 "
                                     f"worst=102100/-1/-1/0/0/1000/1000/{net},"
                                     f"102650/550/555/1/1/550/555/{net},101000/81/85/2/3/519/535/{net}"])
             self.assertFalse(any(r.startswith("input ") for _, r in self.run_script(script)))
@@ -95,7 +95,14 @@ class VideoRows(unittest.TestCase):
                 "t 160000", "s wired minute", "t 162000", "s wired end"], inputs=data)
                 if r.startswith("input ")]
         self.assertEqual(rows, ["input transport=wired n=1 first=500/500 frames=1/1 shown=-1/-1 "
-                                "late=0 win=8 worst=159500/500/-1/1/-1/500/-1/--"])
+                                "late=0 missed=0 win=8 worst=159500/500/-1/1/-1/500/-1/--"])
+
+    def test_input_misses_are_logged_once_without_an_episode(self):
+        rows = [r for _, r in self.run_script(["t 100000", "s wired active",
+                "t 160000", "s wired minute", "t 162000", "s wired end"],
+                inputs="input1 4242 7\n") if r.startswith("input ")]
+        self.assertEqual(rows, ["input transport=wired n=0 first=-1/-1 frames=0/0 shown=-1/-1 "
+                                "late=0 missed=7 win=8 worst=-"])
 
     def test_input_row_at_maximum_field_width(self):
         start = 9_000_000_000_000_000_000

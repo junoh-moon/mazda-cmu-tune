@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -117,9 +118,7 @@ static struct vstate V;
  * before v_mx; a hook takes it only with a try-lock, in the fallback without the thread) keeps one publication at a
  * time and S and the line with it. */
 static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t q_mx = PTHREAD_MUTEX_INITIALIZER; /* q_want: the publisher's wake-up */
-static pthread_cond_t q_cv;
-static int q_want;
+static int q_want; /* atomic futex word: publication requested */
 static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
 static struct vstate S, E;
@@ -145,11 +144,23 @@ struct input_episode {
 static struct input_episode inputs[INPUT_KEEP];
 static unsigned input_head, input_n;
 static long long last_send = -1000, published_input = -1;
-static void publish_ask(int edge);
+static unsigned input_missed, published_missed;
+
+/* Setting the word before waking makes requests survive a racing wait.
+ * The stock input path never waits on a lock, the futex or the publisher. */
+static void publish_signal(void)
+{
+    if (!__atomic_exchange_n(&q_want, 1, __ATOMIC_RELEASE))
+        syscall(SYS_futex, &q_want, FUTEX_WAKE_PRIVATE, 1);
+}
 
 void waa_driver_input(void)
 {
-    pthread_mutex_lock(&v_mx);
+    if (pthread_mutex_trylock(&v_mx)) {
+        __atomic_fetch_add(&input_missed, 1, __ATOMIC_RELAXED);
+        publish_signal();
+        return;
+    }
     long long now = mono_ms();
     int start = now - last_send > 500;
     last_send = now;
@@ -160,7 +171,7 @@ void waa_driver_input(void)
         if (input_n < INPUT_KEEP) input_n++;
     }
     pthread_mutex_unlock(&v_mx);
-    if (start) publish_ask(0);
+    if (start) publish_signal();
 }
 
 static void input_frame(long long now, int sink, uint64_t picture)
@@ -193,6 +204,7 @@ static long long publish_inputs(void)
     unsigned n = 0;
     long long next = 0;
     pthread_mutex_lock(&v_mx);
+    unsigned missed = __atomic_load_n(&input_missed, __ATOMIC_RELAXED);
     if (input_n) {
         long long now = mono_ms();
         unsigned count = input_n, oldest = (input_head + INPUT_KEEP - count) % INPUT_KEEP;
@@ -202,15 +214,16 @@ static long long publish_inputs(void)
             next = end;
             count--;
         }
-        if (count && inputs[(oldest + count - 1) % INPUT_KEEP].at > published_input)
+        if (count && (missed != published_missed ||
+                      inputs[(oldest + count - 1) % INPUT_KEEP].at > published_input))
             for (unsigned i = 0; i < count; i++) {
                 const struct input_episode *e = &inputs[(oldest + i) % INPUT_KEEP];
                 if (now - e->at <= 72000) snap[n++] = *e;
             }
     }
     pthread_mutex_unlock(&v_mx);
-    if (n) {
-        int pos = snprintf(text, sizeof text, "input1 %d\n", (int)getpid());
+    if (n || missed != published_missed) {
+        int pos = snprintf(text, sizeof text, "input1 %d %u\n", (int)getpid(), missed);
         for (unsigned i = 0; i < n; i++) {
             struct input_episode *e = &snap[i];
             for (unsigned k = 0; k < 2; k++)
@@ -219,7 +232,10 @@ static long long publish_inputs(void)
                             e->at, e->first, e->hand, e->count[0], e->count[1],
                             e->gap[0], e->count[1] < 0 ? -1 : e->gap[1]);
         }
-        if (!waa_state_write("inputs", text, (size_t)pos)) published_input = snap[n - 1].at;
+        if (!waa_state_write("inputs", text, (size_t)pos)) {
+            if (n) published_input = snap[n - 1].at;
+            published_missed = missed;
+        }
     }
     return next;
 }
@@ -454,17 +470,17 @@ static void *publisher(void *arg)
     (void)arg;
     long long next = 0;
     for (;;) {
-        pthread_mutex_lock(&q_mx);
-        while (!q_want) {
-            if (!next) pthread_cond_wait(&q_cv, &q_mx);
-            else {
-                struct timespec until = {.tv_sec = (time_t)(next / 1000),
-                                         .tv_nsec = (long)(next % 1000) * 1000000};
-                if (pthread_cond_timedwait(&q_cv, &q_mx, &until) == ETIMEDOUT) break;
+        while (!__atomic_exchange_n(&q_want, 0, __ATOMIC_ACQUIRE)) {
+            struct timespec wait, *timeout = NULL;
+            if (next) {
+                long long left = next - mono_ms();
+                if (left <= 0) break;
+                wait = (struct timespec){.tv_sec = (time_t)(left / 1000),
+                                         .tv_nsec = (long)(left % 1000) * 1000000};
+                timeout = &wait;
             }
+            syscall(SYS_futex, &q_want, FUTEX_WAIT_PRIVATE, 0, timeout);
         }
-        q_want = 0;
-        pthread_mutex_unlock(&q_mx);
         int e = errno;
         pthread_mutex_lock(&p_mx);
         next = publish_due();
@@ -473,18 +489,13 @@ static void *publisher(void *arg)
     }
     return 0;
 }
-static void start_publisher(void) /* once, at a hook's first request (after any daemon-style fork of aap_service) */
+static void start_publisher(void)
 {
     pthread_attr_t a;
     sigset_t all, old;
     pthread_t t;
     struct sched_param sp = {0};
-    pthread_condattr_t clock;
-    if (pthread_condattr_init(&clock)) return;
-    int rc = pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
-    if (!rc) rc = pthread_cond_init(&q_cv, &clock);
-    pthread_condattr_destroy(&clock);
-    if (rc || pthread_attr_init(&a)) return;
+    if (pthread_attr_init(&a)) return;
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     /* 64 KiB on the car (ARM glibc 2.11.1: PTHREAD_STACK_MIN is 16 KiB). A host whose minimum is larger
      * (arm64: 128 KiB) would refuse 64 KiB and silently give the default 8 MiB: ask for its minimum. */
@@ -501,6 +512,13 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
 }
+/* The pinned service does not daemonize itself. Start up before its input
+ * serializer can call the observer, including when video has yet to play. */
+void waa_input_start(void)
+{
+    pthread_once(&q_once, start_publisher);
+}
+
 /* a hook asks for a publication (v_mx not held): it wakes the publisher. Without the thread (its creation failed:
  * the state says pub=edges) only play and deinit (edge) publish, here, with a try-lock, never waiting: a publication
  * running elsewhere sees the request after its write (publish_due), or this loop takes p_mx when that one has let it
@@ -509,10 +527,7 @@ static void publish_ask(int edge)
 {
     pthread_once(&q_once, start_publisher);
     if (q_running) {
-        pthread_mutex_lock(&q_mx);
-        q_want = 1;
-        pthread_cond_signal(&q_cv);
-        pthread_mutex_unlock(&q_mx);
+        publish_signal();
         return;
     }
     if (!edge) return;

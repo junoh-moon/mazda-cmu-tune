@@ -445,7 +445,7 @@ libc; case VH measures the whole thread's high-water at about 11 KB of its 64 Ki
 x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
 again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
 the child would not wait on a lock held by the parent's publisher at the fork: no hook takes `p_mx` except with a
-try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during a stalled write and runs push, play
+try-lock; `v_mx` is held only for an update or a copy (VH forks during a stalled write and runs push, play
 and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
 start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
@@ -525,7 +525,9 @@ an empty side. A report and the next picture can describe different map states.
 
 The video publisher wakes at the end of an open window even if no frame arrives.
 It atomically replaces the private tmpfs file `inputs` with completed windows from
-the past 72 s (144 slots). No input thread writes a file. The daemon summarizes
+the past 72 s (144 slots) and the process's missed-observation count. An
+input that finds the video lock busy increments that count and returns. The
+input path never waits for the video lock or publisher, and writes no file. The daemon summarizes
 new complete windows at its minute and final samples. An episode crossing a
 sample is picked up on the next read. A session ending before the window is
 complete has no result for it. Wired USB projection served by the preloaded

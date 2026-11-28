@@ -205,10 +205,13 @@ checks the archive bytes on readback. [Preload measurement details](../aacfix/RE
 
 ### Driver input row
 
-`input transport=wireless n=15 first=54/206 frames=22/1 shown=22/1 late=0 win=8 worst=...`
+`input transport=wireless n=15 first=54/206 frames=22/1 shown=22/1 late=0 missed=0 win=8 worst=...`
 
 At each daemon minute or session end, `n` counts newly completed one-second
-episodes starting during this transport's session. Zero episodes cost zero bytes.
+episodes starting during this transport's session. `missed` counts newly
+published input observations skipped when the video lock was busy. A nonzero
+count means episode coverage is incomplete. A minute with neither completed
+episodes nor missed observations emits no row.
 `first` gives median/worst milliseconds to the first video arrival.
 `frames` and `shown` give median/minimum counts at the stock push and display
 sink. Medians select the lower middle observation. A missing first picture

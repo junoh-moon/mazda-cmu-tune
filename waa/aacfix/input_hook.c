@@ -10,6 +10,7 @@
 int waa_aap_exe(void);
 int waa_pinned_text(void);
 void waa_driver_input(void);
+void waa_input_start(void);
 
 typedef const char *(*string_data_fn)(const void *);
 static string_data_fn stock_data;
@@ -20,8 +21,10 @@ __attribute__((constructor)) static void resolve_input(void)
     int e = errno;
     stock_data = (string_data_fn)dlsym(RTLD_NEXT, "_ZNKSs4dataEv");
     if (waa_aap_exe() && waa_pinned_text() &&
-        (uintptr_t)dlsym(RTLD_DEFAULT, "_ZTV11InputReport") == 0x1f5e60)
+        (uintptr_t)dlsym(RTLD_DEFAULT, "_ZTV11InputReport") == 0x1f5e60) {
+        waa_input_start();
         input_return = 0xc586c;
+    }
     errno = e;
 }
 

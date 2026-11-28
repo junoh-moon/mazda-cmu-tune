@@ -2,22 +2,34 @@
  * post-hole arrival seconds at 66 fps and sink seconds at 60. Only the clock and
  * state-file destination are replaced here. No sleeps determine the expected lag. */
 #define _GNU_SOURCE
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 static long long stamp;
-static long fixture_clock(long call, int clock, struct timespec *t)
+static long fixture_syscall(long call, ...)
 {
-    if (call != SYS_clock_gettime || clock != CLOCK_MONOTONIC) abort();
+    va_list args;
+    va_start(args, call);
+    if (call == SYS_futex) {
+        (void)va_arg(args, int *);
+        if (va_arg(args, int) != FUTEX_WAKE_PRIVATE) abort();
+        va_end(args);
+        return 0; /* the fixture calls the publisher itself */
+    }
+    if (call != SYS_clock_gettime || va_arg(args, int) != CLOCK_MONOTONIC) abort();
+    struct timespec *t = va_arg(args, struct timespec *);
+    va_end(args);
     t->tv_sec = stamp / 1000;
     t->tv_nsec = (stamp % 1000) * 1000000;
     return 0;
 }
-#define syscall fixture_clock
+#define syscall fixture_syscall
 #include "../../aacfix/vidmon.c"
 #undef syscall
 
@@ -273,6 +285,25 @@ static int driver_episodes(void)
            lines == 4 ? "ok" : "FAIL", lines ? lines - 1 : 0);
     return ok && lines == 4;
 }
+/* Hold the video lock across a driver report. An error-checking mutex
+ * turns a regression to blocking lock into a test failure without a timer. */
+static int contended_input(void)
+{
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) ||
+        pthread_mutex_destroy(&v_mx) || pthread_mutex_init(&v_mx, &attr) ||
+        pthread_mutexattr_destroy(&attr) || pthread_mutex_lock(&v_mx)) abort();
+    press(500000);
+    int held = !pthread_mutex_unlock(&v_mx);
+    stamp = 501000;
+    publish_due();
+    char want[64];
+    snprintf(want, sizeof want, "input1 %d 1\n", (int)getpid());
+    int ok = held && !strcmp(episodes, want);
+    printf("%s contended input reported as missed only: %s", ok ? "ok" : "FAIL", episodes);
+    return ok;
+}
 static long long cpu_ns(void)
 {
     struct timespec t;
@@ -295,6 +326,7 @@ int main(void)
     int ok = burst();
     ok &= mismatch();
     ok &= driver_episodes();
+    ok &= contended_input();
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

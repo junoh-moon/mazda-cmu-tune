@@ -67,10 +67,12 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    For these supported live files, the live path offers **60 fps** in the following cases.
 
    - Wireless OFF or REMOVE on the next start, including a stock selection or shim pass-through.
-   - Missing, invalid or `stock` stream mode. Failed, missing, invalid or stale-build self-tests
-     default to stock. A timeout retains the copies for the once-per-boot repair, with 60 fps while
-     the start still selects stock. A successful repair can give 30 only if it wins before the
-     receiver makes its selection. Otherwise it takes effect on a later start.
+   - Missing, invalid or `stock` stream mode. When selecting a default, the installer uses stock for
+     a failed, missing, invalid or stale-build self-test. TURN ON can retain a saved `aac` selection.
+     If the marker's first word is `pass`, the receiver guard accepts it even with a stale build ID,
+     so that start can offer 30 fps. A timeout retains the copies for the once-per-boot repair, with
+     60 fps while the start still selects stock. A successful repair can give 30 only if it wins
+     before the receiver makes its selection. Otherwise it takes effect on a later start.
    - Missing, unsafe, corrupt, wrong-mode, legacy 60 fps or source-mismatched copy. An unsupported
      player or XML can leave the copy absent. The shim passes unknown paths through untouched.
    - The AAC offer guard opens live instead of derived, with `offer=stock` and

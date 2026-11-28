@@ -75,6 +75,12 @@ QUIET_MSGS = [   # (zone, file, func, line, the whole message)
      'PrevContextId:1010 > CurrentContextId:1010 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'),
     ('MMUI_SYSTEM', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
      'PrevContextId:1015 > CurrentContextId:1015 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'),
+    ('MMUI_SYSTEM', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
+     'PrevContextId:1001 > CurrentContextId:1001 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'),
+    ('MMUI_SYSTEM', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
+     'PrevContextId:1023 > CurrentContextId:1023 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'),
+    ('MMUI_SYSTEM', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
+     'PrevContextId:1012 > CurrentContextId:1012 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'),
 ]
 QUIET = (''.join(quiet(f'cmutune-quiet-{i}', z, f, fn) for i, (z, f, fn) in enumerate(QUIET_LINES))
          + ''.join(quiet(f'cmutune-quiet-m{i}', z, f, fn, m, ln) for i, (z, f, fn, ln, m) in enumerate(QUIET_MSGS)))

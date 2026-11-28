@@ -57,6 +57,10 @@ MSGS = [
     ('ji', 'info', jci('MMUI_EMNAVI', 'Info', 'uia_emnavi.c', 'UIA_EMNAVI_ContextChangeNotificationCallback', 498, 'EndStateSbn_NextTurn')),
     ('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
                        'PrevContextId:1010 > CurrentContextId:1010 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]')),
+    # Same-context Info rows observed on the car on 2026-11-27, with all three flags zero.
+    *[('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
+                        f'PrevContextId:{context} > CurrentContextId:{context} [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'))
+      for context in (1015, 1001, 1023, 1012)],
     # kept: a real context change, the turn callback's other line, the same function at Warn, other features' lines
     ('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
                        'PrevContextId:1015 > CurrentContextId:1010 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]')),
@@ -67,7 +71,7 @@ MSGS = [
     ('ji', 'info', jci('BLM_AAPA', 'Info', 'RaceAap.cpp', 'SessionStatusCb', 77, 'eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0')),
 ]
 DROPPED = {0, 3, 6}   # from the error log with the patched rules
-QUIET = {8, 9, 10, 11, 12, 13}   # from the RAM log with the patched rules and the console item's filter
+QUIET = set(range(8, 18))   # from the RAM log with the patched rules and the console item's filter
 
 
 def run(rules, d, user=None):
@@ -138,7 +142,9 @@ check(any('state 5' in e for e in err1) and any('hub 1-0' in e for e in err1) an
 ram2, err2, o2 = run(PATCHED, os.path.join(tmp, 'quiet'), USER)
 ramq = sorted(set(ram1) - set(ram2))
 check(USER is not None and not set(ram2) - set(ram1) and len(ramq) == len(QUIET) and err2 == err1,
-      f'with the console item\'s filter the RAM log loses the six chain lines, nothing else; the error log as without it ({len(ramq)}) {o2[:200]}')
+      f'with the console item\'s filter the RAM log loses exactly {len(QUIET)} chain lines, with the same error log ({len(ramq)} dropped) {o2[:200]}')
+check(sorted(re.findall(r'PrevContextId:(\d+) > CurrentContextId:\1 ', '\n'.join(ramq))) ==
+      ['1001', '1010', '1012', '1015', '1023'], 'all five same-context Info rows leave the RAM log')
 check(any('Warn (vwm_hmi_interface.c' in x for x in ram2) and any('CurrentContextId:1010' in x and '1015' in x for x in ram2) and
       any('uiaId=43' in x for x in ram2), 'kept in the RAM log: the same function at Warn, a real context change, the turn callback\'s other line')
 check(any('$PASCD' in x for x in ram2) and any('AAP_SESSION_STATE_CONNECTED' in x for x in ram2) and any('ACC ON' in x for x in ram2),

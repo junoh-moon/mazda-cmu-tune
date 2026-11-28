@@ -124,6 +124,27 @@ class TrialStatusTests(unittest.TestCase):
         self.assertIn('guard_last_boot=current guard_consumed=present', r.stdout)
         self.assertIn('reverse_received_recently=observed receipt_only_not_direction_quality', r.stdout)
 
+    def test_change_only_reverse_receipt_counts_for_this_boot(self):
+        # The 2026-11-27 car capture had a valid receipt about 32 s before SAVE LOGS.
+        for source in ('motion_batch', 'log_digest', 'before_worker_restart'):
+            with self.subTest(source=source):
+                rows = self.trace[:-1] + [dict(self.trace[-1],
+                                              events=self.trace[-1]['events'][:2])]
+                if source == 'log_digest':
+                    rows.append(dict(kind='log_digest', schema=1, mono_ns=99000000000,
+                                     reverse_last_ns=67000000000))
+                elif source == 'before_worker_restart':
+                    rows[:0] = [self.trace[0], dict(self.trace[-1], events=[
+                        [3, 3, 67000000000, 90000, 0, 0, 0, 0, 1, 0]])]
+                    rows[2] = dict(rows[2], mono_ns=96000000000)
+                else:
+                    rows[-1]['events'].append([3, 3, 67000000000, 90000, 0, 0, 0, 0, 1, 0])
+                r = self.run_status(trace=rows)
+                self.assertEqual(r.returncode, 0, '\n'.join(
+                    line for line in r.stdout.splitlines() if line.startswith('reverse_received')))
+                self.assertIn('reverse_received_this_boot=observed', r.stdout)
+                self.assertIn('reverse_received_recently=unavailable', r.stdout)
+
     def test_failed_od_cannot_validate_boot_id(self):
         shim = self.root / 'shim'
         shim.mkdir()
@@ -620,11 +641,14 @@ exec "$MX5DR_REAL_OD" "$@"
 
     def test_rejected_raw_checked_now_does_not_refresh_old_receipt(self):
         self.trace[-1]['events'] = self.trace[-1]['events'][:2]
+        self.write('trace.1.jsonl', [dict(self.trace[0], boot_id=OLD), dict(kind='log_digest',
+                   schema=1, mono_ns=68000000000, reverse_last_ns=67000000000)])
         self.trace.append(dict(kind='motion_rejected', authenticated_decoded=True,
                                sensor=3, checked_ns=99000000000, received_ns=1000000000,
                                reason='stale'))
         r = self.run_status()
         self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('reverse_received_this_boot=unavailable', r.stdout)
         self.assertIn('reverse_received_recently=unavailable receipt_only_not_direction_quality', r.stdout)
         self.assertIn('reverse_rejected_checked_recently=observed worker_check_only', r.stdout)
         self.assertIn('rejected_raw_seen_this_boot=true', r.stdout)
@@ -804,8 +828,15 @@ exec "$MX5DR_REAL_OD" "$@"
             self.trace[2]['mono_ns'] = ns
             self.assertNotEqual(self.run_status().returncode, 0)
         self.trace[2]['mono_ns'] = 99000000000
-        self.trace[-1]['events'][2][2] = 1000000000
-        self.assertNotEqual(self.run_status().returncode, 0)
+        for event in self.trace[-1]['events'][:2]:
+            event[2] = 1000000000
+            self.assertNotEqual(self.run_status().returncode, 0)
+            event[2] = 99000000000
+        for ns in (999999999, 101000000000):
+            self.trace[-1]['events'][2][2] = ns
+            r = self.run_status()
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn('reverse_received_this_boot=unavailable', r.stdout)
 
     def test_uptime_centisecond_quantization_has_bounded_allowance(self):
         # Real CLOCK_MONOTONIC records may be just under 10 ms ahead of the

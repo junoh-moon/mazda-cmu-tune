@@ -193,6 +193,8 @@ public:
     // boot row "raw_window": stream, available or unavailable.
     const char* raw_mode() const { return sink_?"stream":cap_?"available":"unavailable"; }
 
+    bool health_due(uint64_t now) const { return periodic_due(last_health_,now); }
+
     // Every journal row except POSITION/SEND observations.
     void row(const char* s,uint64_t now,Emit emit,void* context) {
         digest_due(now,emit,context);
@@ -417,8 +419,11 @@ private:
         ++window_written_;
         emit(context,scratch_,evidence && journal_current_?unsigned(ROW_KEEP):other);
     }
+    static bool periodic_due(uint64_t last,uint64_t now) {
+        return !last || now<last || now-last>=PERIODIC_NS;
+    }
     bool periodic(uint64_t* last,uint64_t now) {
-        if(*last && now>=*last && now-*last<PERIODIC_NS)return false;
+        if(!periodic_due(*last,now))return false;
         *last=now?now:1;return true;
     }
     void fault(Suppressed which,bool triggers,const char* s,uint64_t now,Emit emit,void* context) {

@@ -35,6 +35,11 @@ init 뒤 할당 없음, OEM 스레드는 닿지 않음).
 | motion_batch, ORIGINAL LOCATION SEND | RAW 창(아래), 통계는 digest |
 | ORIGINAL 비-LOCATION SEND, lds_sideband | digest 카운터만 |
 
+2026-11-28: `health.mem`은 jciAAPA의 RSS와 data KiB 두 값이며,
+`/proc/self/statm` 읽기에 실패하면 `null`을 기록합니다. 첫 번째 보존
+health와 그로부터 60 s 이상 지난 첫 번째 보존 health에서 읽습니다.
+persistent 필터가 버리는 행은 60 s 간격을 소비하지 않습니다.
+
 - **log_digest**(10 s마다, capture 종료 때 `digest:"final"`): motion 이벤트 수(센서별),
   epoch, 첫/끝 순번, 순번 공백, 최대 수신 간격, 속도 km/h min/max/mean, yaw raw
   min/max/mean과 rad/s 평균/절댓값 최대, 마지막 후진 값, 센서별 최신 수신 시각

@@ -25,8 +25,9 @@
 //    chain break while moving, a failed overlaid send, MODEL tick abort).
 //  * On FIX the worker publishes a bearing_only candidate while BETA is
 //    ARMED and the newest POSITION is still of the current generation.
-//    In a garage window a current NO_FIX POSITION gets a bearing candidate
-//    alongside the wheel speed. The adapter's bearing gate covers both.
+//    In a garage window a current NO_FIX POSITION can get a bearing alongside
+//    wheel speed. Beyond the cumulative limit the stock bearing must be more
+//    than 120 degrees away. The adapter's bearing gate covers both modes.
 //    One send that read the gate just before it closed may still be overlaid.
 //    Rows: g3_send (start,
 //    none, count, end with the deciding call) and g3_send_conflict;
@@ -83,8 +84,7 @@ static const uint64_t G3_SEND_OPEN_WAIT_NS=30000000000ULL;
 static const double G3_SEND_MIN_KMH=3.6;
 static const double G3_SEND_MIN_WHEEL_MPS=1.0;
 static const double G3_SEND_RATIO_MAX=0.1;
-// Agreement with the carried heading: within max(10 deg, the honest
-// propagated uncertainty, which is <= G3_UNC_MAX_DEG while CARRIED).
+// Agreement with the carried heading: within max(10 deg, cumulative uncertainty).
 static const double G3_SEND_AGREE_MIN_DEG=10.0;
 // Consecutive gated fixes: agreeing ones make the stock course trusted,
 // disagreeing ones make the carried heading wrong (the stock course wins).

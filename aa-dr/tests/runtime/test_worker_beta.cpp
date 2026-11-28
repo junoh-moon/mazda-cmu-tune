@@ -402,6 +402,7 @@ int main(int argc,char** argv) {
     const bool g3_send_case=g3_send_scenario(scenario);
     const bool garage_nofix=g3_nofix_scenario(scenario);
     const bool garage_abort=scenario=="g3_send_nofix_abort";
+    const unsigned garage_fix_ms=13000;
     if(g3_send_case) {
         // A parked record of an earlier boot at the start position: the
         // worker restores it CARRIED (chain none = none, wall-clock age 10 min).
@@ -696,7 +697,8 @@ int main(int argc,char** argv) {
             if(scenario=="g3_send_fence" && t>=2500 && t<6500)continue;
             if(garage_abort && t==4000)audit_fault=1;
             // An unmatched LOCATION in the open garage window keeps stock speed and bearing.
-            if(ms>=pre_ms && t%500==0)oem_call(ms,1,garage_nofix,garage_nofix && t==3000);
+            if(ms>=pre_ms && t%500==0)
+                oem_call(ms,1,garage_nofix && (garage_abort || t<garage_fix_ms),garage_nofix && t==3000);
             continue;
         }
         if(scenario=="g3_cancel" || scenario=="g3_move" || scenario=="g3_stop" || scenario=="g3_fault") {
@@ -937,7 +939,12 @@ int main(int argc,char** argv) {
                 if(c.ms==3000)assert(!c.overlay && !c.bearing && c.speed_e3==1111);
                 if(c.bearing && c.ms<6000)assert(c.speed_e3==0);
                 if(c.bearing && c.ms>6500)assert(c.speed_e3==10000);
-                if(c.ms>=11000)assert(!c.bearing && c.bearing_e6==335000000);
+                if(c.ms>=11000 && c.ms<garage_fix_ms) {
+                    // After cumulative 60 degrees the close stock bearing stays.
+                    assert(!c.bearing && c.bearing_e6==335000000);
+                    if(!garage_abort)assert(c.overlay && c.speed_e3==10000 && c.sent_ns<end_ns);
+                }
+                if(c.ms>=garage_fix_ms)assert(!c.bearing);
             }
         } else if(scenario=="g3_send_off") {
             // Owner switch: no restore, no window, no overlaid send, no g3_send row.

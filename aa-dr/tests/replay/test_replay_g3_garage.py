@@ -189,6 +189,7 @@ class G3GarageChainReplay(unittest.TestCase):
                      "--journal", prefix + ".jsonl", "--g3", "on", "--g3-store", store,
                      "--g3-garage", "off" if mode == "off" else "on",
                      "--g3-send", "on", "--g3-out", prefix + ".g3.jsonl", "--g3-send-out", prefix + ".sends.jsonl"] +
+                    (["--check"] if mode == "on" and name == "b" else []) +
                     (["--writer-lag-ms", "150"] if mode == "lag" else []),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
                 assert p.returncode == 0, p.stderr

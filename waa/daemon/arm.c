@@ -155,7 +155,7 @@ static int read_history(const char *line, int *at, char history[ARM_LEGS + 1])
 
 enum { ARM_LIST_CHANGED = -2 };
 
-static int read_receipts(const char *line, struct arm_trial *t)
+static int read_receipts(const char *line, struct arm_trial *t, unsigned missing)
 {
     int changed = 0;
     while (*line) {
@@ -185,6 +185,8 @@ static int read_receipts(const char *line, struct arm_trial *t)
             n + end > 382 || line[n+end] != '\n')
             return -1;
         line += n + end + 1;
+        if (final && arm[0] == 'n' && arm[1] >= '1' && arm[1] <= '4' && !arm[2])
+            missing &= ~(1u << (arm[1] - '0'));
         int pos = arm_find(arm), dest = !strcmp(next, "-") ? ARM_CONTINUE :
                                        !strcmp(next, "old") ? (int)arm_count : arm_find(next);
         if (pos < 0 || dest < 0) {
@@ -209,7 +211,7 @@ static int read_receipts(const char *line, struct arm_trial *t)
                 read_receipt_stat(stats[j + 2], base, &r->claim[j]))
                 return -1;
     }
-    return changed;
+    return missing ? -1 : changed;
 }
 
 static unsigned cut_allowance(unsigned rate, unsigned window, unsigned threshold)
@@ -272,6 +274,7 @@ int arm_parse(const char *text, struct arm_trial *t)
                 at++;
         }
     }
+    unsigned frozen = 0; /* one bit per stable arm ID, including arms removed from the list */
     int current_format = 0;
     if (!strncmp(text + at, " claim=", 7)) {
         int status = parse_identity_totals(text, &at, &t->totals);
@@ -295,6 +298,8 @@ int arm_parse(const char *text, struct arm_trial *t)
             unsigned id;
             struct arm_link link[2];
             if (sscanf(text + at, ",%u%n", &id, &n) != 1 || id < 1 || id > 4) return -1;
+            if (frozen & (1u << id)) return -1;
+            frozen |= 1u << id;
             snprintf(name, sizeof name, "n%u", id);
             at += n;
             if (parse_link(text, &at, link)) return -1;
@@ -405,7 +410,7 @@ int arm_parse(const char *text, struct arm_trial *t)
     }
     if (strncmp(text + at, " end\n", 5) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
-    int receipts = read_receipts(text + at + 5, t);
+    int receipts = read_receipts(text + at + 5, t, frozen);
     if (receipts) return receipts;
     if (changed || !current_format) return ARM_LIST_CHANGED;
     if (legacy && t->dec < 0 && t->c < arm_count) {

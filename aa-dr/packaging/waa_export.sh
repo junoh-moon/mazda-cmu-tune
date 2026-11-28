@@ -100,11 +100,14 @@ waa_radio_file() {
                  NR>1 && NR<=5 && /^gen=[0-9]+ arm=n[1-4] why=[a-z-]+$/ && length($3)<=27 {next}
                  {bad=1} END {exit (bad || !NR)}' "$2";;
         radio-arm)
+            # awk also reads an unterminated last row. A durable row ends in LF.
+            tail -c 1 "$2" | grep -qx '' || return 1
             awk 'NR>1 {
                      if (NR>5 || length($0)>382 || (NF<9 || NF>11) || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
                          seen[$2]++ || $3 !~ /^result=(pass|loss|inconclusive|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||
                          $7 !~ /^ident=(chip|claim|ap)$/ || $NF !~ /^final=[01]$/ ||
                          ($3=="result=inconclusive" && $9 !~ /^why=(identity|minutes|tail)$/)) bad=1
+                     if ($NF=="final=1") delete missing[$2]
                      k=9+($3=="result=inconclusive")
                      if ($k ~ /^legs=(-|[coCOxX]+)$/ && length($k)<=13) k++
                      if (k!=NF) bad=1
@@ -116,13 +119,24 @@ waa_radio_file() {
                      next
                  }
                  {for(i=1;i<=NF;i++) {
+                     if ($i ~ /^peaks=/) {
+                         n=split(substr($i,7), groups, ",")
+                         if (groups[1] !~ /^[0-9]+\/[0-9]+$/) bad=1
+                         for (j=2;j<=n;j++) {
+                             if (groups[j] !~ /^[1-4]\/[0-9]+\/[0-9]+\/[0-9]+\/[0-9]+$/) bad=1
+                             arm="arm=n" substr(groups[j],1,1)
+                             if (arm in missing) bad=1
+                             missing[arm]=1
+                         }
+                         continue
+                     }
                      if ($i ~ /^(gen|pend|rd|ready|ub|na|gp|gr|np|fwbad|fwwait|bootclaim)=[0-9]+$/ ||
                          $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||
                          $i ~ /^(ask|side|last)=[ocx]$/ || $i ~ /^dropped=n[1-4](,n[1-4])*$/ ||
-                         $i ~ /^(s|h|claim|before|chipmax|peaks|tail)=[0-9,\/]+$/ ||
+                         $i ~ /^(s|h|claim|before|chipmax|tail)=[0-9,\/]+$/ ||
                          ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
                      bad=1
-                 }} END {exit (bad || !NR)}' "$2";;
+                 }} END {for (arm in missing) bad=1; exit (bad || !NR)}' "$2";;
     esac
 }
 waa_stage() {

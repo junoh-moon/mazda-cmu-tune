@@ -216,6 +216,28 @@ def check_paired_tail(cut_row, complete_row, peak, seed):
     return inside, reversal
 
 
+EXPORTER = Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_export.sh"
+
+
+def check_cut_exports(path):
+    record = path.read_bytes()
+    header, receipts = record.split(b"\n", 1)
+
+    def accepted(data):
+        path.write_bytes(data)
+        return subprocess.run(["sh", "-c", '. "$1"; waa_radio_file radio-arm "$2"',
+                               "export-check", EXPORTER, path]).returncode == 0
+
+    assert accepted(record), "exporter refused intact winner"
+    assert not accepted(header + b"\n"), "exporter accepted winner cut after first newline"
+    assert not accepted(record.replace(b"final=1", b"final=0", 1)), "exporter accepted provisional receipt"
+    wrong_arm = receipts.replace(b"arm=" + FIRST.encode(), b"arm=n4", 1)
+    assert not accepted(header + b"\n" + wrong_arm), "exporter accepted another arm's receipt"
+    for cut in range(len(record)):
+        assert not accepted(record[:cut]), f"exporter accepted winner cut at byte {cut}/{len(record)}"
+    print(f"Exporter refused all {len(record)} byte cuts of the {path.stem} winner")
+
+
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
     for d in ("state", "radio", "aac"):
@@ -227,9 +249,14 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     env["WAA_AAC_DIR"] = str(root / "aac")
     env["WAA_GUARD_EXPORT"] = str(root / "winner.arm")
     env["WAA_WIDE_EXPORT"] = str(root / "wide.arm")
+    cuts = root / "cuts"
+    cuts.mkdir()
+    env["WAA_CUT_EXPORT"] = str(cuts)
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
     print("\n".join(line for line in r.stdout.splitlines() if not line.startswith("OWNER ")))
     print(r.stderr, end="")
+    for winner in (("n1", "n3") if PSI else ("n3",)):
+        check_cut_exports(cuts / f"{winner}.arm")
     ok = r.returncode == 0 and "ARM PASS" in r.stdout
     seen = {k: 0 for k in ROWS}
     longest = 0
@@ -422,7 +449,6 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             assert series_checked == [int(seeds)] * 4 and not series, (series_checked, series)
             print(f"Checked {series_legs} accumulated legs; trials mixed/win@2/loss@2/limit@8: {series_checked}")
             assert trips == int(seeds) and snapshots >= trips * 2, (trips, snapshots)
-            exporter = Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_export.sh"
             assert len(list(samples.glob("*.arm"))) == trips
             subprocess.run(["sh", "-ec", """
                 . "$1"
@@ -431,7 +457,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                     waa_radio_file radio-arm "$file" && waa_radio_file want "${file%.arm}.want" ||
                         { echo "export rejected seed ${file##*/}" >&2; exit 1; }
                 done
-            """, "export-check", str(exporter), str(samples), str(root / "wide.arm"), str(root / "winner.arm"), "yes" if PSI else "no"], check=True)
+            """, "export-check", str(EXPORTER), str(samples), str(root / "wide.arm"), str(root / "winner.arm"), "yes" if PSI else "no"], check=True)
             if PSI:
                 # Twelve 25-minute drives leave twenty minutes after four 70-minute samples.
                 tail = re.search(r" tail=([^ ]+)", (root / "winner.arm").read_text())[1].split(",")

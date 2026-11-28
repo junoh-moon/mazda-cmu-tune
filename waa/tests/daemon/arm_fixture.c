@@ -806,6 +806,53 @@ static void unknown_image(void)
     printf("ok missing selector and legacy report are unscored and request stock\n");
 }
 
+/* Exercise both readers on the same saved winner, including earlier losses. */
+static void winner_record_cuts(unsigned winner)
+{
+    char record[4096];
+    snprintf(record, sizeof record, "%s", slurp("radio-arm"));
+    size_t len = strlen(record);
+    char *receipt = strchr(record, '\n');
+    struct arm_trial t;
+    CHECK(receipt && !arm_parse(record, &t) && t.dec == (int)winner && t.final[winner].result == ARM_PASS,
+          "expected an intact saved winner");
+    receipt++;
+    const char *export = getenv("WAA_CUT_EXPORT");
+    if (export) {
+        char path[640];
+        snprintf(path, sizeof path, "%s/%s.arm", export, arm_list[winner].name);
+        put(path, record);
+    }
+
+    char first = *receipt;
+    *receipt = 0;
+    put("radio-arm", record);
+    put(want_path, "fw=stock gen=3 seq=0\n");
+    selector();
+    mark();
+    arm_boot(boot_id(++g_boots));
+    CHECK(!arm_parse(slurp("radio-arm"), &t) && t.dec < 0 && t.ask == SIDE_OLD &&
+          row_since("radio_arm_invalid saved=fresh"),
+          "cut after first newline retained %s (dec=%d) without its receipt", arm_list[winner].name, t.dec);
+    *receipt = first;
+
+    for (size_t cut = 0; cut < len; cut++) {
+        char saved = record[cut];
+        record[cut] = 0;
+        CHECK(arm_parse(record, &t) == -1, "accepted a winner cut at byte %zu/%zu", cut, len);
+        record[cut] = saved;
+    }
+    CHECK(len >= 9 && !strcmp(record + len - 9, " final=1\n"), "expected a final receipt");
+    record[len - 2] = '0';
+    CHECK(arm_parse(record, &t) == -1, "provisional receipt accepted for frozen link inputs");
+    record[len - 2] = '1';
+    char *arm = strstr(receipt, "arm=n");
+    CHECK(arm, "missing receipt arm");
+    arm[5] = '4'; /* N4 has no receipt in these runs. */
+    CHECK(arm_parse(record, &t) == -1, "another arm's receipt accepted for frozen link inputs");
+    printf("ok %s winner: %zu byte cuts refused; first newline boots fresh OLD\n", arm_list[winner].name, len);
+}
+
 /* Alternation until both sides have 10 minutes: short trips alternate challenger/OLD; OLD's minutes stay pooled,
  * so the next challenger only needs its own 10 minutes. */
 static void alternation(void)
@@ -833,6 +880,7 @@ static void alternation(void)
     CHECK(strstr(history, "radio_verdict arm=n1 result=loss") && strstr(history, "radio_verdict arm=n2 result=loss")
           && strstr(history, "radio_verdict arm=n3 result=pass"), "later decisions erased an earlier receipt");
     CHECK(row_since("reason=decided"), "N3 not decided:\n%s", rows());
+    winner_record_cuts(2);
     cases++;
     printf("ok alternation: challenger and OLD alternate until both have 10 minutes; OLD pooled for the next one\n");
 }
@@ -1210,6 +1258,7 @@ static void power_cuts(void)
     for (unsigned i = 0; i < 6; i++) boot(0, 12, 20, 1);
     unsigned writes = (unsigned)g_renames, runs = 0;
     CHECK(writes >= 12, "only %u writes", writes);
+    winner_record_cuts(0);
     for (unsigned at = 1; at <= writes; at++)
         for (int after = 0; after <= 1; after++) {
             wipe();

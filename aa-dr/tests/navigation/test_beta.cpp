@@ -804,8 +804,8 @@ static void back_to_back_tunnels_keep_the_heading() {
         else CHECK(r.gate==BETA_GATE_ENTRY_REFUSED && published==0);
     }
 }
-// A stock return containing only wheel-stale fixes never renews the seed.
-static void wheel_stale_return_preserves_outage_limits() {
+// A return with no accepted position never renews the seed, including a UTC-zero poll.
+static void unusable_return_preserves_outage_limits(bool zero_utc) {
     Pipeline p; init(p,true,false);
     BetaProfile profile=runtime::beta_profile_tunnel();
     profile.duration_max_s=25; // exercise the same core limit in a short stream
@@ -815,7 +815,11 @@ static void wheel_stale_return_preserves_outage_limits() {
     for(unsigned i=1;i<=21;++i) {
         const unsigned ms=ANCHOR_MS+1000*i;
         if(i==5||i==21) plan.fixes.push_back(fix(ms,0));
-        else if(i<5||(i>=16&&i<21)) plan.fixes.push_back(fix_at(ms,lat,0));
+        else if(i<5||(i>=16&&i<21)) {
+            Fix f=fix_at(ms,lat,0);
+            if(i==16&&zero_utc) f.utc=0;
+            plan.fixes.push_back(f);
+        }
     }
     plan.end_ms=ANCHOR_MS+28000;
     BetaAnchorRecord entry={};
@@ -3119,7 +3123,8 @@ static void wheel_contradicted_navigation() {
     CHECK(course.kmh==10 && course.mono_ns==T(8410));
 }
 int main() {
-    wheel_stale_return_preserves_outage_limits();
+    unusable_return_preserves_outage_limits(false);
+    unusable_return_preserves_outage_limits(true);
     wheel_contradicted_navigation();
     low_speed_turn_uses_the_gyro();
     beta_location_bearing_normalised();

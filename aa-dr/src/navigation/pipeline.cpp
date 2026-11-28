@@ -1465,8 +1465,10 @@ bool Pipeline::beta_entry(const adapter::Observation& o) {
     } else if (!(honest<=bounded.accuracy_max_m)) why="budget";
     else if (!beta_fix_agrees_) why="disagree";
     else { gate=BETA_GATE_ENTRY_FALLBACK; why="fallback"; }
-    beta_pending_entry_=gate;
-    if (o.position.mode!=0) return gate!=BETA_GATE_ENTRY_REFUSED;
+    if (o.position.mode!=0) {
+        beta_pending_entry_=gate;
+        return gate!=BETA_GATE_ENTRY_REFUSED;
+    }
     beta_record(o,gate,std::numeric_limits<double>::quiet_NaN());
     BetaAnchorRecord& r=beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY];
     r.entry_eps=wheel_eps_.eps(); r.entry_eps_blocks=wheel_eps_.blocks();
@@ -1749,12 +1751,11 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     // COURSE -> seed (>= 3 fixes) before a second outage could start. Carry the
     // yaw heading and the honest budgets across the return instead; the next
     // fix that passes every check refreshes only the position.
-    if (returned&&!stale) beta_pending_entry_=BETA_GATE_WAITING;
     if (returned&&beta_.continuous_anchor&&have_heading&&carried.state==MX5_DR_ACTIVE) {
-        if (stale&&beta_.unbounded&&beta_core_result_==MX5_DR_OK) {
-            // GPS_RETURN fenced publication and cleared interval history. A
-            // contradicted return pauses this same seed in READY: preserve
-            // its elapsed time, travelled distance and uncertainty in full.
+        if (beta_.unbounded&&beta_core_result_==MX5_DR_OK) {
+            // GPS_RETURN fenced publication and cleared interval history.
+            // Keep propagating from the same origin until a position is
+            // accepted, even if the first return has no usable UTC.
             beta_core_.seeded=1;
             beta_core_.estimate.state=MX5_DR_READY;
             beta_core_.estimate.reason=MX5_DR_OK;

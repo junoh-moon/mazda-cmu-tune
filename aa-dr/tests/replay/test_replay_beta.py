@@ -273,6 +273,37 @@ class ReplayBetaSynthetic(unittest.TestCase):
                     self.assertEqual(age, 17 if case == "cancel" else 63)
                     self.assertNotIn(3, [c for c, _ in lost])
 
+    def test_unusable_return_between_stock_losses(self):
+        with tempfile.TemporaryDirectory() as trip:
+            write_fixture(trip, tunnel=False, end=116)
+            collector = os.path.join(trip, "collector.0.jsonl")
+            with open(collector) as f:
+                rows = [json.loads(line) for line in f]
+            for row in rows[1:]:
+                sec = row["receipt_ns"] // 10**9
+                if sec == 89:
+                    frozen = row
+                if sec >= 90:
+                    row.update(lat=frozen["lat"], lon=frozen["lon"], heading=frozen["heading"], kmh=0)
+                    if 94 <= sec < 102 or sec >= 110:
+                        row["mode"] = 0
+                    elif sec == 102:
+                        row["utc_s"] = 0
+            with open(collector, "w") as f:
+                for row in rows:
+                    f.write(json.dumps(row, separators=(",", ":")) + "\n")
+            payload = os.path.join(trip, "payload")
+            journal = os.path.join(trip, "journal")
+            self.run_tool("--trip", trip, "--real-only", "--payload-out", payload, "--journal", journal)
+            with open(journal) as f:
+                entries = [json.loads(line) for line in f if '"entry":' in line]
+            with open(payload) as f:
+                choices = [int(choice) for t, mode, choice, _ in map(str.split, f)
+                           if mode == "0" and int(t) >= 110 * 10**9]
+            self.assertEqual(choices, [8, 3, 3, 3, 3, 3], entries[-1]["entry"])
+            self.assertEqual([row["gate"] for row in entries], ["ENTRY_FRESH", "ENTRY_FRESH"])
+            self.assertEqual(entries[-1]["entry"][0], 21)
+
     def test_g11_switches_give_the_1015_journal(self):
         # G11 against 1.0.15 (2026-11-25): --stale-speed off writes no beta_loss
         # row and no speed_check field; --summary-names old writes the summary

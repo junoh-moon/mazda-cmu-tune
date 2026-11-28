@@ -300,8 +300,8 @@ insert_candidate() {
     if ! mv -f ./prepared ./initializing || ! jsync . ||
        ! kill -0 "$$" 2>/dev/null || [ ! -f "$FW_RAM/enter.$radio_owner" ]; then
         radio_elapsed
-        printf '%s/-\n' "$radio_lap"
         [ ! -f ./initializing ] || { rm -f ./initializing && jsync .; }
+        printf '%s/-\n' "$radio_lap"
         exit 1
     fi
     radio_elapsed; init_ms=$radio_lap

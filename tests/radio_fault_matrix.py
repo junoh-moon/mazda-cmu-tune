@@ -204,8 +204,15 @@ fi\n'''
             write(mock / cmd, code.replace("#!/bin/sh\n", "#!/bin/sh\n" + guard, 1))
         # Builtins need the same interposition as applets; keep their actual
         # redirections in ash (including ENOSPC after a successful open).
+        # The timing pipe has no injected write fault. Keep its prints in ash
+        # so that a closed reader sends SIGPIPE to the handoff child itself.
         header = ('echo $$ > "$CASE_DIR/selector"\nexport FAULT_WORKER=1\n'
-                  'printf() { "$FAULT_TOOLS/printf" "$@"; }\n'
+                  'printf() {\n'
+                  '    case "$1" in\n'
+                  "        '%s/-\\n'|'%s/%s\\n') command printf \"$@\";;\n"
+                  '        *) "$FAULT_TOOLS/printf" "$@";;\n'
+                  '    esac\n'
+                  '}\n'
                   'echo() { "$FAULT_TOOLS/echo" "$@"; }\n')
         # cut sees only stdin. Keep the pipeline and its failure semantics;
         # label each distinct digest (the old recipes use the same pipelines).

@@ -125,6 +125,15 @@ radio_fixture_mount_tools "$M"
 if [ -x "$M/fsync" ]; then mv "$M/fsync" "$M/fsync.stock"; fi
 cat > "$M/fsync" <<'SH'
 #!/bin/sh
+if [ "$1" = . ] && [ -f ./initializing ] && [ -f "$CMUTUNE_ROOT/kill-handoff" ]; then
+    selector=$(/bin/cat "$CMUTUNE_ROOT/selector-pid")
+    /bin/kill -KILL "$selector" || exit 1
+    echo "$PPID" > "$CMUTUNE_ROOT/handoff-pid"
+    /bin/rm "$CMUTUNE_ROOT/kill-handoff"
+    # The launcher reaps the selector and closes the timing pipe before
+    # this fsync can return control to the handoff child.
+    while kill -0 "$selector" 2>/dev/null; do /bin/sleep .05; done
+fi
 if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
     case "$1" in
         ./prepared.new) clock=101.18;;
@@ -372,6 +381,28 @@ if [ -e "$F/helper-pid" ]; then
     for i in $(seq 1 100); do [ ! -f "$F/helper-released" ] || break; sleep .05; done
 fi
 rm "$M/fsync"; [ ! -e "$M/fsync.saved" ] || mv "$M/fsync.saved" "$M/fsync"
+fresh; arm
+sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
+: > "$F/kill-handoff"
+wifi
+# The launcher may finish while the handoff child is still withdrawing.
+handoff_done=no
+if [ -s "$F/handoff-pid" ]; then
+    handoff_pid=$(cat "$F/handoff-pid")
+    for i in $(seq 1 100); do
+        case "$(ps -o stat= -p "$handoff_pid")" in
+            ''|Z*) handoff_done=yes; break;;
+        esac
+        sleep .05
+    done
+fi
+check 'cancelled handoff withdraws initializing before insmod' \
+    '[ "$handoff_done" = yes ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] &&
+     [ ! -e "${ST%/*}/initializing" ] && [ "$(rec out)" = 0 ]' \
+    'echo "handoff_done=$handoff_done out=$(rec out)"; ls "${ST%/*}"; echo "$(trace)"; said'
+boot 2; wifi
+check 'boot after cancelled handoff selects diag armed out=1' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && said | grep -q "driver=diag reason=armed out=1"' 'echo "$(trace)"; said'
 fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
 sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
 # Once the optional selector dies, no subsequent selector invocation is

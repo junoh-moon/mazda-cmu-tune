@@ -10,13 +10,12 @@ const gui = path.join(root, 'jci/gui');
 const css = fs.readFileSync(path.join(gui, 'common/transitions/css/TransitionsGen.css'), 'utf8');
 const aa = 'androidauto.AndroidAutoUI';
 // App context tables and template defaults in apps/{androidauto,system,phone}
-// and common/templates. These five direct stock exits occur in the s63 drive records.
+// and common/templates. These four direct stock exits occur in the s63 drive records (system.WaitForEnding, shutdown, stays stock).
 const screens = {
     [aa]: ['NoCtrlTmplt', true, false, false, true],
     'system.Entertainment': ['List2Tmplt', true, true, true],
     'system.Applications': ['List2Tmplt', true, true, true],
     'system.HomeScreen': ['MainMenuTmplt', true, false, false],
-    'system.WaitForEnding': ['OffScreenTmplt', false, false, false, true],
     'phone.ActiveCall': ['InCall2Tmplt', true, false, false]
 };
 const exits = Object.keys(screens).filter(key => key !== aa);
@@ -217,7 +216,7 @@ function test(title, fn) {
     try {fn(); console.log('PASS', title);}
     catch (e) {console.error('FAIL', title, e.stack); process.exitCode = 1;}
 }
-test('only the five confirmed directional exceptions change', () => {
+test('only the four confirmed directional exceptions change', () => {
     const stock = trial(exits[0]).table;
     for (const dest of exits) stock[aa + '..' + dest] = 'Fadeover';
     assert.deepEqual(trial(exits[0], {fade: true}).table, stock);

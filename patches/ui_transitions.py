@@ -21,7 +21,7 @@ def after(line, code):
 
 TABLE = '    this._TRANSITION_EXCEPTIONS_TABLE = {\r'
 EXITS = ('system.Entertainment', 'system.Applications', 'system.HomeScreen',
-         'system.WaitForEnding', 'phone.ActiveCall')
+         'phone.ActiveCall')
 FADE = [(TABLE, TABLE[:-1] + ' // cmu-tune aafade\r\n' + '\r\n'.join(
     f'        "androidauto.AndroidAutoUI..{dest}" : "Fadeover",' for dest in EXITS) + '\r')]
 

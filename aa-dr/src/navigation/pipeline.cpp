@@ -1684,7 +1684,9 @@ void Pipeline::beta_position(const adapter::Observation& o) {
             p.velocity_kmh>=WheelEps::min_kmh()&&finite(p.horizontal)&&p.horizontal>0&&
             p.horizontal<=beta_.anchor_hdop_max&&!(reverse_latch_&&latch_valid_&&latch_value_==1);
         wheel_eps_.fix(o.mono_ns,p.utc_seconds,good,p.heading_deg);
-        if (!stale&&valid&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
+        // Record the receiver cadence independently of the position seed.
+        // tunnel_lock uses only the accepted anchor for map geometry.
+        if (valid&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
     }
     if (mode!=0) { wheel_ep_.active=false; tunnel_.mode=TUNNEL_OFF; }
     if (mode==0||mode==3) {

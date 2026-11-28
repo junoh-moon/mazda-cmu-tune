@@ -2918,15 +2918,23 @@ static void tunnel_map_episodes() {
 static void tunnel_map_fix_age_from_the_last_valid_fix() {
     SynthMap m; m.straight(0.0,50.0,0.0,800.0);
     const BetaProfile profile=runtime::beta_profile_tunnel();
-    struct Case { bool degraded; unsigned lost; bool lock; };
+    struct Case { bool degraded; unsigned lost; bool lock; bool stale_speed; };
     // degraded: the 11410 fix is valid but HDOP 6 (not accepted: the anchor
     // stays at 10410). Without it the newest valid fix is 10410.
-    const Case cases[]={{true,12460,true},{false,12460,false},{false,12400,true}};
-    for(unsigned c=0;c<3;++c) {
+    const Case cases[]={{true,12460,true,false},{false,12460,false,false},{false,12400,true,false},
+                        {false,12460,true,true}};
+    for(unsigned c=0;c<sizeof cases/sizeof cases[0];++c) {
         Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
         Plan plan; plan.end_ms=cases[c].lost+1000; plan.boot_reverse();
         for(unsigned ms=410;ms<=10410;ms+=1000) plan.fixes.push_back(fix(ms,1,36));
         if(cases[c].degraded) { Fix d=fix(11410,1,36); d.hdop=6.0; plan.fixes.push_back(d); }
+        // A fresh UTC still dates the receiver stream. The contradicted fix
+        // must contribute no coordinates, course or speed to the map match.
+        if(cases[c].stale_speed) {
+            Fix stale=fix(11410,1,4,180);
+            stale.lat+=0.005;
+            plan.fixes.push_back(stale);
+        }
         plan.fixes.push_back(fix(cases[c].lost,0,36));
         double anchor_age=-1; bool seeded=false;
         plan.each=[&](Pipeline& q,unsigned ms){

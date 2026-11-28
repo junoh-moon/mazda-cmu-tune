@@ -70,8 +70,12 @@ function cmuUiPick(fw, ctxtObj) {
         cmuUiStamp(ctxtObj, null, fw._cmuUiGeneration);
         receipt = ctxtObj._cmuUiReceipt;
     }
-    receipt.begun = true;
     return receipt;
+}
+
+function cmuUiWaiting(receipt) {
+    // Stock returned to wait for template loading: this receipt's transition is pending.
+    if (receipt) receipt.begun = true;
 }
 
 function cmuUiAttach(fw, ctxtObj, receipt, template) {
@@ -94,6 +98,8 @@ FRAMEWORK = [
     before('                    var tempTemplate = this.instantiateTemplate(newUiaId, this._offscreenTemplateParent, ctxtTableEntry.template, ctxtTableEntry.controlProperties, ctxtTableEntry.templatePath);',
            """                    var receipt = null;
                     try { receipt = cmuUiPick(this, ctxtObj); } catch (err) { receipt = null; }"""),
+    after('                        log.debug(this._frameworkState + " Waiting for template to load.");',
+          """                        try { cmuUiWaiting(receipt); } catch (err) { /* stays quiet */ }"""),
     after('                    this._commonTransitionData = this.common.getCommonTransitionData(this._currTmpltInstance);',
           """                    try { cmuUiAttach(this, ctxtObj, receipt, ctxtTableEntry.template); } catch (err) { /* no probe */ }"""),
 ]

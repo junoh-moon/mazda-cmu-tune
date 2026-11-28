@@ -21,7 +21,7 @@ const screens = {
 const exits = Object.keys(screens).filter(key => key !== aa);
 const noop = () => {};
 function trial(dest, {probe = false, fade = false, warm = false, events = true, api = 'raf',
-                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}, earlier, earlierFocus = false, focusOnly = false, slowControl = false} = {}) {
+                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}, earlier, earlierFocus = false, focusOnly = false, slowControl = false, failOnce = false} = {}) {
     let now = 0, seq = 0, callbacks = 0, kindUsed, inline = true, samplingCalls = 0;
     const jobs = new Map(), dom = new Map(), trace = [], lines = [], results = [], cancelled = [], fired = [];
     const record = (...args) => trace.push([now, ...args]);
@@ -176,7 +176,11 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
             }, 70);
             later(() => {fw._filesToLoad.control = true; fw._tmpltFinishedLoading();}, 90);
         }});
-    window[name] = function(app, parent, id) {return template(dest, id);};
+    let failed = false;
+    window[name] = function(app, parent, id) {
+        if (failOnce && !failed) {failed = true; throw Error('template constructor failed once');}
+        return template(dest, id);
+    };
     if (warm) fw._templatesLoaded[name] = {isLoaded: true, nameCounter: 0};
     const original = fw._templateTransitionCompleteCallback.bind(fw);
     fw._templateTransitionCompleteCallback = () => {callbacks++; original();};
@@ -204,6 +208,19 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
     if (!focusOnly) fw.routeMmuiMsg(fw._msgQueue.shift().msg);
     fw.routeMmuiMsg({msgType: 'focusStack', appIdList: [{id: appId}]});
     assert.equal(samplingCalls, 0);
+    if (failOnce) {
+        // Stock stays on Android Auto after the failure; MMUI then delivers the
+        // same context and focus again minutes later.
+        assert.throws(() => fw.routeMmuiMsg({msgType: 'transition', enabled: false}), /constructor failed once/);
+        now += 316000;
+        const again = now;
+        fw._frameworkState = 'busy';
+        fw.routeMmuiMsg({msgType: 'ctxtChg', uiaId: appId, ctxtId, contextSeq: 8});
+        now = again + 30;
+        fw._frameworkState = 'idle';
+        fw.routeMmuiMsg(fw._msgQueue.shift().msg);
+        fw.routeMmuiMsg({msgType: 'focusStack', appIdList: [{id: appId}]});
+    }
     fw.routeMmuiMsg({msgType: 'transition', enabled: false});
     inline = false;
     if (replace) {
@@ -272,6 +289,8 @@ for (const [title, opts, expected] of [
         'cold pre=60 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
     ['duplicate focus while a control still loads keeps the first receipt', {slowControl:true},
         'cold pre=120 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
+    ['a failed transition leaves no stale receipt for the retry', {warm:true,failOnce:true},
+        'warm pre=30 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
     ['p95 excludes isolated stall', {warm:true,gaps:[...Array(22).fill(10),80]}, 'warm pre=30 anim=400 n=32 max=80 p95=10 first=10 tail=10 via=raf end=animationend']
 ]) test(title, () => {
     const stock = trial(exits[0], opts), run = trial(exits[0], {...opts,probe:true});

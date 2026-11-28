@@ -12,7 +12,13 @@ if (!root || !oracle || oracle === 'stock' || !fs.existsSync(root)) {
     console.log('SKIP ES5 parse: no stock root or generated files');
     process.exit(0);
 }
-const acorn = require('internal/deps/acorn/acorn/dist/acorn');
+let acorn;
+try {
+    acorn = require('internal/deps/acorn/acorn/dist/acorn');
+} catch (err) {
+    console.log('SKIP ES5 parse: the acorn parser is unavailable in this node (' + process.version + ', ' + err.code + ')');
+    process.exit(0);
+}
 const parse = text => acorn.parse(text, {ecmaVersion: 5});
 let failed = false;
 function test(title, fn) {

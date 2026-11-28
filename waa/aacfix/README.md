@@ -60,12 +60,12 @@ player, activation before play), L (the stock single-player behaviour), P (one p
 
 Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
 session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
-is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), AAC is
-offered (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the 30 fps copy
+and offers AAC (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
 passed: `/data_persist/mx5-aa-dr/waa/aac-selftest` begins with the word `pass` (SPEC.md "Interface"; written by the
 installer and the daemon), and (3) in aap_service, the AAC-only advert below is in force. Otherwise the live file it
 was derived from (`/etc/aap_system_attributes_UCP.xml`, `/etc/aap_system_attributes.xml`) is opened instead
-(`offer=stock`, `offer_why=slot-unarmed|selftest|advert`). The decision is taken at the first open and kept for the
+(`offer=stock`, `offer_why=slot-unarmed|selftest|advert`), so discovery keeps the live 60 fps. The decision is taken at the first open and kept for the
 process (the stock code opens the file twice: size, then parse). Every other path passes through. The installer
 derives the files only on the pinned `usr/lib/libaap_adplayer.so` (`aa-dr/packaging/common.sh` `WAA_PLAYER_SHA256`).
 Gate cases S (unarmed, host), O (armed, self-test passed), O2 O3 O4 (no marker, `fail ...`, `passed`: the live file).
@@ -414,6 +414,9 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
+The frame counts use monotonic one-second bins, and the display lag uses actual arrival and sink
+times. Both apply at 30 fps with the same gap thresholds, timestamps and `lag=` tuple.
+
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
@@ -592,7 +595,10 @@ State: `/tmp/waa-aac/vwin`, one line: `window=<n> pid=<pid>` | `stock why=<absen
 Value: 8, written by the installer (`aa-dr/packaging/common.sh` `waa_stream_prepare`, as for `stream-mode`): every
 INSTALL that leaves wireless on writes 8, also over the daemon's `stock`; TURN ON and a rebaseline keep a valid value
 (`stock` or 4..12) and write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE deletes it. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
-267 ms (4: 133 ms); the car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
+267 ms (4: 133 ms). At steady cadence, eight credits can therefore cover about twice as much
+time before a sender needs an ACK. Credits are still counted in frames and returned at the receiver's player
+handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 30 fps discovery.
+The car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
 about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the
 highest value a public receiver uses for wireless video with a hardware decoder (headunit-revived: 12 wireless, 16

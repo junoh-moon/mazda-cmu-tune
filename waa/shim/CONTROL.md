@@ -38,21 +38,43 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    does nothing (pin=failed turns everything off as before).
 
 **Changes in v3.6 (stream mode)** — three new fields, nothing else changes:
-1. Hook H12 `aap_create_session`. jciAAPA (RaceAap::Init) hands aap_service one of two constant attribute files
-   once per jciAAPA lifetime; aap_service parses it once, so a mode applies to a whole **CMU start** (every
-   session of it, cable and dongle included) and a change of `stream-mode` takes effect at the **next** start.
-   The shim hands on `/data_persist/mx5-aa-dr/waa/<aap-ucp|aap-plain>.aac.xml` instead of
-   `/etc/aap_system_attributes_UCP.xml` / `/etc/aap_system_attributes.xml` only when: the caller is the pinned
-   BLM; `/data_persist/mx5-aa-dr/waa/stream-mode` is a regular file of this uid, not group/other-writable,
-   opened non-blocking (a FIFO there never blocks), whose first line is `aac`; the derived file passes the same
-   checks, is 256 B..64 KiB, and its header line `<!-- waa-derived mode=aac src-sha256=<live file> body-sha256=<the
-   file without this line> -->` names that mode and both hashes match now. The derived file is the live file with
-   one change, the media stream type PCM_48KHZ_2 -> AAC_LC_48KHZ_2 (the receiver then advertises an AAC_LC media
-   sink next to the PCM one; video and everything else byte-identical). The installer makes it
-   (aa-dr/packaging/common.sh `waa_derive`) only while wireless is on and only on the pinned stock media player
-   library. Anything else: the caller's own path. In aap_service the AAC adapter opens the live file instead of the
-   derived one when its slot repair is not armed (`waa/aacfix/README.md` "Offer guard"; the daemon's row:
-   `offer=stock`, `why=slot-unarmed`), and lists the AAC media sink first when it is ("AAC first").
+1. Hook H12 `aap_create_session`. jciAAPA (`RaceAap::Init`) picks one live attribute file before a
+   transport connects. The receiver parses it at creation, so the video offer applies to the whole
+   CMU start, including cable and dongle sessions. The next CMU start reads the setting afresh.
+   The shim can supply `/data_persist/mx5-aa-dr/waa/<aap-ucp|aap-plain>.aac.xml` for the corresponding
+   live `/etc/aap_system_attributes_UCP.xml` or `/etc/aap_system_attributes.xml`. It checks the pinned
+   caller, a private regular `stream-mode` file whose first line is `aac`, and a private regular copy
+   of 256 B to 64 KiB. The header `<!-- waa-derived mode=aac src-sha256=<live> body-sha256=<body> -->`
+   must have the current mode and both hashes must match. Undoing the media and video edits must
+   recover the live hash, including on an upgrade from a v1.6.6 copy.
+
+   The installer derives the copy from live bytes while wireless is on and the media player is
+   pinned. It replaces the media type with AAC-LC and the video offer with **30 fps**. In oem-aa-mod's
+   XML this is a direct change to `resolution/fps`. The supported factory 800×480 XML places fps and decoder depth
+   outside the resolution where the receiver uses them. Putting both under `resolution` makes fps
+   effective. The same exact edit spells out the factory offer's effective density of 160 and depth
+   of 3, which the receiver otherwise gets from defaults. The discovery gate checks all video
+   fields and audio configs before and after. The protocol's video enum has `FPS_60=1` and `FPS_30=2`.
+   The stock attribute validator at `aap_service:0x1d794` accepts 60 and 30. There is no 45 fps offer.
+
+   A 30 fps offer requires the shim to choose the derived copy and the receiver's AAC offer guard
+   to open it. The guard checks that the slot repair is armed, the self-test marker starts with
+   `pass`, and the AAC-only advert is armed. It publishes `offer=aac` when it opens the copy.
+   For these supported live files, the live path offers **60 fps** in the following cases.
+
+   - Wireless OFF or REMOVE on the next start, including a stock selection or shim pass-through.
+   - Missing, invalid or `stock` stream mode. Failed, missing, invalid or stale-build self-tests
+     default to stock. A timeout retains the copies for the once-per-boot repair, with 60 fps while
+     the start still selects stock. A successful repair can give 30 only if it wins before the
+     receiver makes its selection. Otherwise it takes effect on a later start.
+   - Missing, unsafe, corrupt, wrong-mode, legacy 60 fps or source-mismatched copy. An unsupported
+     player or XML can leave the copy absent. The shim passes unknown paths through untouched.
+   - The AAC offer guard opens live instead of derived, with `offer=stock` and
+     `offer_why=slot-unarmed|selftest|advert`.
+   - A daemon lowering that is in force when the next start makes its selection. During a start
+     already on the derived file, sending or rescuing PCM, switching later media discovery to PCM,
+     or saving `next=stock` leaves the current 30 fps video offer in force.
+
    The next definition (oem-aa-mod's own hook when preloaded after the shim, else libaap_interface) is called
    exactly once per call with the chosen path and its result is returned; the first call's decision is kept
    for the retries (0x104). If no next definition exists the BLM gets -1 (not retried; logged

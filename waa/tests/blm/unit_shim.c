@@ -1511,6 +1511,19 @@ static void h12_write(const char *path, const char *data, size_t n)
     if (fd < 0 || write(fd, data, n) != (ssize_t)n) g_fail = 1;
     if (fd >= 0) close(fd);
 }
+/* Recompute the body hash without touching the recorded live source hash. */
+static void h12_rehash(char *file)
+{
+    char *header = strstr(file, "<!-- waa-derived ");
+    char *end = strchr(header, '\n') + 1;
+    char *digest = strstr(header, "body-sha256=") + strlen("body-sha256=");
+    char body[70000], hash[65];
+    size_t before = (size_t)(header - file);
+    memcpy(body, file, before);
+    strcpy(body + before, end);
+    waa_sha256_bytes(body, strlen(body), hash);
+    memcpy(digest, hash, 64);
+}
 static void h12_mode(const char *text)
 {
     char p[256];
@@ -1599,7 +1612,18 @@ static void h12_create_session(const char *dir)
         int in = open(a, O_RDONLY);
         ssize_t n = read(in, buf, sizeof buf);
         close(in);
-        CHECK(n > 600, "fixture size %zd", n);
+        CHECK(n > 600 && n < (ssize_t)sizeof buf, "fixture size %zd", n);
+        buf[n] = 0;
+        char *media = strstr(buf, "<bps>16</bps>");
+        CHECK(media != NULL, "no audio sample depth in the derived fixture");
+        media[6] = '4'; /* change an unrelated setting without changing the layout */
+        h12_rehash(buf);
+        snprintf(b, sizeof b, "%s/changed-body.xml", dir);
+        h12_write(b, buf, (size_t)n);
+        /* Reload the genuine installer output for the existing damage cases. */
+        in = open(a, O_RDONLY);
+        CHECK(read(in, buf, sizeof buf) == n, "reload derived fixture");
+        close(in);
         snprintf(b, sizeof b, "%s/truncated.xml", dir);
         h12_write(b, buf, (size_t)n - 40);
         snprintf(b, sizeof b, "%s/small.xml", dir);
@@ -1621,6 +1645,8 @@ static void h12_create_session(const char *dir)
         {"truncated.xml", 0600, 0, "derived-corrupt"},   /* a power cut while it was written */
         {"flipped.xml", 0600, 0, "derived-corrupt"},     /* one body byte changed */
         {"small.xml", 0600, 0, "derived-unsafe"},        /* below 256 bytes */
+        {"v166.xml", 0600, 0, "derived-corrupt"},        /* valid old header and hashes, 60 fps */
+        {"changed-body.xml", 0600, 0, "derived-corrupt"}, /* recomputed hash after another edit */
         {"othermode.xml", 0600, 0, "derived-mode"},      /* its header names another mode */
     };
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {

@@ -120,8 +120,9 @@ def level0(args, work, src, report):
     stream.mkdir(mode=0o700)
     shutil.copyfile(args.stock / "etc/aap_system_attributes_UCP.xml", stream / "live.xml")
     sys.path.insert(0, str(HERE.parent))
-    from stream_derive import derive
+    from stream_derive import derive, legacy_aac60
     derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
+    (stream / "v166.xml").write_bytes(legacy_aac60((stream / "live.xml").read_bytes()))
     # The 1 s publication checks (F3c, R4) time the control thread's open/write/rename of the state
     # file; on the shared server's disk a metadata stall can exceed that (1/40 runs on /tmp, 0/60 on
     # tmpfs), so the state directory lives in memory when /dev/shm exists.

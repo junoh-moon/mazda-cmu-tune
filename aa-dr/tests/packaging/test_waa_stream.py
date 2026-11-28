@@ -1,18 +1,11 @@
 """Wireless stream mode, installer side (aa-dr/packaging/common.sh waa_stream_*; waa/shim/CONTROL.md
 "Stream mode"): stream-mode and the derived receiver attribute files exist only while wireless is on.
 
-No installer path switches compressed audio on (car upload cmu-20261123-f7c4: the owner's Galaxy S25
-took the PCM media sink when both were advertised, and the aac-mode start played nothing). INSTALL
-(fresh or update, which turns wireless on, owner 2026-11-22) writes stream-mode "stock", also over an
-aac, and leaves no derived file; TURN ON and a rebaseline keep the mode (absent: stock) and derive the
-files only while it says aac, a mode only written by hand or by a later build (the shim and the daemon
-still honour it); TURN OFF, and a rebaseline while wireless is off, remove the derived files and keep the
-mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of them. Each derived
-file is the LIVE /etc file (the stock NA 74.00.324A attribute files, copied into the fixture root from
-MX5DR_STOCK_ROOT) with a header line and the media type changed, nothing else (the video settings byte
-for byte); a live file in which the media type is not found exactly once gives no file. The derived files are made only on the pinned stock media
-player library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which
-an AAC advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
+INSTALL resets stream-mode from the current build's self-test. TURN ON and a rebaseline keep the
+saved mode. An AAC selection derives both live files when supported, changing the video offer to
+30 fps and the media type to AAC-LC. A self-test timeout can keep the copies for a later repair
+while the mode stays stock. The live XML and player fixtures come from stock NA 74.00.324A.
+TURN OFF and rebaseline while off remove the copies and keep the mode. REMOVE clears both.
 
 video-window (waa/aacfix/README.md "Video window": the stock receiver's video max_unacked, 4..12 or stock)
 follows the same rules: every INSTALL that leaves wireless on writes 8, also over a "stock" the daemon
@@ -30,12 +23,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
 
 import test_packaging
 import test_waa_install as w
+
+sys.path.insert(0, str(test_packaging.PACK.parents[1] / 'waa/tests'))
+from stream_derive import legacy_aac60
 
 STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
 AAC = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
@@ -106,18 +103,25 @@ class Stream(w.WithGuard):
 
     def check_derived(self):
         for name, rel in LIVE.items():
-            live = (self.root / rel).read_text().splitlines(True)
-            got = (self.base / 'waa' / name).read_text().splitlines(True)
-            self.assertEqual(oct((self.base / 'waa' / name).stat().st_mode & 0o777), oct(0o600))
-            self.assertTrue(got[0].startswith('<?xml') and got[1].startswith('<!-- waa-derived mode=aac src-sha256='))
-            body = got[:1] + got[2:]
-            diff = [(a, b) for a, b in zip(live, body) if a != b]
-            self.assertEqual(len(live), len(body))
-            self.assertEqual([b.strip() for _, b in diff], ['<type>AAC_LC_48KHZ_2</type>'], diff)
-            # the video part (and everything but the media type) byte for byte
-            video = lambda t: re.search(r'<video>.*?</video>', ''.join(t), re.S).group(0)
-            self.assertEqual(video(body), video(live))
-            self.assertIn('<fps>60</fps>', video(body))
+            live = (self.root / rel).read_bytes()
+            path = self.base / 'waa' / name
+            declaration, header, body = path.read_bytes().split(b'\n', 2)
+            body = declaration + b'\n' + body
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(body.count(b'<fps>30</fps>'), 1, 'derived video must advertise 30 fps')
+            expected = live.replace(b'<type>PCM_48KHZ_2</type>', b'<type>AAC_LC_48KHZ_2</type>', 1)
+            # Factory defaults on the wire are density 160 and extra decoder depth 3.
+            # Keep those defaults when moving the video settings into <resolution>.
+            depth = b'<decoder_additional_depth>3</decoder_additional_depth>'
+            expected = expected.replace(b'\n            <fps>60</fps>', b'', 1)
+            expected = expected.replace(b'\n                ' + depth, b'', 1)
+            expected = expected.replace(b'<density>141</density>', b'<density>160</density>', 1)
+            expected = expected.replace(b'\n            </resolution>',
+                                        b'\n                <fps>30</fps>\n                ' + depth
+                                        + b'\n            </resolution>', 1)
+            self.assertEqual(body, expected, 'derived factory video must retain effective density and depth')
+            self.assertEqual(header.decode(), '<!-- waa-derived mode=aac src-sha256=%s body-sha256=%s -->' %
+                             (hashlib.sha256(live).hexdigest(), hashlib.sha256(body).hexdigest()))
 
     def test_on_off_install_remove(self):
         stock = ['stream-mode', 'video-window']
@@ -367,6 +371,52 @@ class Stream(w.WithGuard):
                 self.assertEqual(len(self.files()), 4)
                 self.selftest_install(outcome, target=True)
                 self.assertEqual((self.files(), self.mode()), want)
+
+    def test_update_from_v166_replaces_60_fps_copy_and_remove_restores_stock(self):
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        originals = {name: (self.root / rel).read_bytes() for name, rel in LIVE.items()}
+        for name, live in originals.items():
+            path = self.base / 'waa' / name
+            path.write_bytes(legacy_aac60(live))
+            self.assertIn(b'<fps>60</fps>', path.read_bytes())
+            path.chmod(0o600)
+
+        self.selftest_install('pass', target=True)
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        self.check_derived()
+        self.i.fx.run_script('uninstall.sh')
+        self.assertEqual(self.files(), [])
+        for name, rel in LIVE.items():
+            self.assertEqual((self.root / rel).read_bytes(), originals[name])
+
+    def test_unexpected_video_fps_refuses_derivation_and_keeps_wireless(self):
+        ucp = self.root / LIVE['aap-ucp.aac.xml']
+        original = ucp.read_bytes()
+        fps = b'<fps>60</fps>'
+        variants = {
+            'missing': original.replace(fps, b'', 1),
+            'only in comment': original.replace(fps, b'<!--' + fps + b'-->', 1),
+            'no final newline': original.removesuffix(b'\n'),
+            'different': original.replace(fps, b'<fps>45</fps>', 1),
+            'duplicate in comment': original.replace(fps, fps + b'<!--' + fps + b'-->', 1),
+            'incomplete resolution': original.replace(b'            ' + fps + b'\n', b'', 1).replace(
+                b'</resolution>', fps + b'\n            </resolution>', 1),
+            'unrecognized factory resolution': original.replace(b'<value>800x480</value>', b'<value>1280x720</value>', 1),
+            'unrecognized factory density': original.replace(b'<density>141</density>', b'<density>140</density>', 1),
+            'unrecognized factory depth': original.replace(b'decoder_additional_depth>3<',
+                                                          b'decoder_additional_depth>4<', 1),
+            'outside video': original.replace(fps, b'', 1).replace(b'</video>', b'</video>' + fps, 1),
+        }
+        for name, changed in variants.items():
+            with self.subTest(name=name):
+                ucp.write_bytes(changed)
+                r = self.selftest_install('pass', target=True)
+                self.assertIn('Wireless AA (optional) prepared', r.stdout)
+                self.assertFalse((self.base / 'waa/aap-ucp.aac.xml').exists(),
+                                 'unexpected source still produced a derived video file')
+                self.assertTrue((self.base / 'waa/aap-plain.aac.xml').is_file())
+                self.assertEqual(ucp.read_bytes(), changed)
 
     def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
         self.selftest_install('pass', target=True)

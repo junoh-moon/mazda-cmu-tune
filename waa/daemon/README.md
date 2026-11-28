@@ -381,7 +381,8 @@ One row per offered session (wireless or wired):
 `stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> own_fail=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n> [xml_why=<reason>]`
 
 `xml_why` is the shim's published reason for serving the stock attribute file (`mode-stock`,
-`derived-absent`, `derived-unsafe`, `derived-corrupt`, `mode-absent`, `mode-invalid`, `unknown-path`);
+`derived-absent`, `derived-unsafe`, `derived-corrupt`, `derived-mode`, `source-changed`,
+`mode-absent`, `mode-invalid`, `unknown-path`);
 it appears on the row whenever `xml=stock`, and a stock start never rewrites the mode, so it shares
 the row's one tail field with `write=failed`. `own_fail` is the preload's reason for its latest
 pipeline failure in this session (`-` when none).
@@ -528,6 +529,14 @@ Other events:
   child cannot unlink each other's staging file.
 - `stream_lowered why=<reason> session=<wireless|wired>` — an older counter rule in a state with no
   path, written at the minute sample. A verdict mid-session uses `stream_verdict` instead.
+
+**Video offer.** Read the shim's `create-session xml=derived mode=aac why=ok` or the daemon's
+`stream mode=aac xml=derived` with the adapter's `stream-repair offer=aac` to identify a 30 fps boot.
+If the adapter reports `offer=stock`, its `stream-aac offer_why=` explains why it opened the 60 fps
+live file even though the shim chose the copy. `media=pcm` and `advert=pcm` can occur after the
+derived file was opened, with its 30 fps still in use. `next=stock` takes effect on a later start.
+The `video` rates count frames per monotonic second, and the `lag=` tuple times actual frames in
+milliseconds at either offer. There is no added journal row.
 
 **Reading a session.** Start at `stream mode=` for what the shim chose and what the next start will
 run (`next=`). Then read `stream-aac`/`stream-aac2`: `path=own verdict=- own_units≥141 resc_ok>0

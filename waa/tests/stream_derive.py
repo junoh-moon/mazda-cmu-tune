@@ -4,6 +4,7 @@ Runs aa-dr/packaging/common.sh `waa_derive` in a marked fixture root, so a
 gate that needs a derived file gets exactly what the installer would write on the car; a change of
 the derivation changes every gate that uses it (AGENTS.md, rule 7). No copy of the logic here.
 """
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ PACKAGING = REPO / "aa-dr/packaging"
 
 
 def derive(live, mode, out):
-    """out <- the derived file of `live` for mode fps30|aac30. Raises if the installer refuses."""
+    """out <- the derived file of `live` for mode aac. Raises if the installer refuses."""
     live, out = Path(live), Path(out)
     with tempfile.TemporaryDirectory(prefix="waa-derive-") as name:
         root = Path(name)
@@ -31,3 +32,14 @@ def derive(live, mode, out):
         shutil.copyfile(work / "out.xml", out)
     out.chmod(0o600)
     return out
+
+
+def legacy_aac60(live):
+    """The complete bytes v1.6.6 wrote (WAA_DERIVE_AWK at 43061924)."""
+    old = b"<type>PCM_48KHZ_2</type>"
+    assert live.count(old) == 1
+    body = live.replace(old, b"<type>AAC_LC_48KHZ_2</type>", 1)
+    header = "<!-- waa-derived mode=aac src-sha256=%s body-sha256=%s -->\n" % (
+        hashlib.sha256(live).hexdigest(), hashlib.sha256(body).hexdigest())
+    declaration, rest = body.split(b"\n", 1)
+    return declaration + b"\n" + header.encode() + rest

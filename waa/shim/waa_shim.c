@@ -26,7 +26,7 @@
  *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
  *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
  *                                        activated the session (`activated`)
- *   H12 aap_create_session               stream mode: the installer's derived attribute XML (AAC-LC
+ *   H12 aap_create_session               stream mode: the installer's derived attribute XML (30 fps and AAC-LC
  *                                        media advertised) instead of the stock path, when safe
  *   H13 aap_send_key_input               recovery (R, CONTROL.md v3.7): one MEDIA_PLAY pair past a later
  *                                        preloaded key filter after the shim's ResumeLastMode call (H10)
@@ -1431,14 +1431,15 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  * RaceAap::Init (BLM 0x9c64c) hands one of two constant attribute XML paths to
  * aap_create_session once per jciAAPA lifetime (retried on 0x104); aap_service parses that file
  * once into the attributes of every session of this start. In a wireless start the shim hands
- * on the installer's derived copy (AAC-LC media advertised, all else byte-identical) instead, only when all of
+ * on the installer's derived copy (AAC-LC media and 30 fps advertised) instead, only when all of
  * this holds, else the caller's own path:
  *   - the caller is the pinned BLM and the path is one of the two stock paths;
  *   - $STREAM/stream-mode is a private regular file whose first line is aac (read once per start:
  *     a change takes effect at the next CMU start);
  *   - $STREAM/<aap-ucp|aap-plain>.<mode>.xml is a private regular file of 256 B..64 KiB whose
  *     header (aa-dr/packaging/common.sh WAA_DERIVE_AWK) names that mode, the SHA-256 of the live stock file
- *     and the SHA-256 of the file without the header line, and both match now.
+ *     and the SHA-256 of the file without the header line, and both match now;
+ *   - undoing the media and video edits produces the source hash again.
  * Chaining: RTLD_NEXT first (oem-aa-mod's libpatch-blmjciaapa.so exports the same symbol and is
  * preloaded after the shim), else libaap_interface; exactly one call per call. The first call's
  * decision is kept for the retries and logged once (`create-session ...`) by the control thread. */
@@ -1455,6 +1456,69 @@ static int open_private(const char *p, struct stat *st)
     if (fd < 0) return errno == ENOENT ? -2 : -1;
     if (fstat(fd, st) || !S_ISREG(st->st_mode) || st->st_uid != geteuid() || (st->st_mode & 022)) { close(fd); return -1; }
     return fd;
+}
+/* The installer counts candidates in comments too, but only edits actual fields.
+ * Check the locations before undoing the edits in the scratch buffer. */
+static int xml_in_comment(const char *xml, const char *field)
+{
+    const char *p = xml;
+    while ((p = strstr(p, "<!--")) && p < field) {
+        const char *end = strstr(p + 4, "-->");
+        if (!end || field < end) return 1;
+        p = end + 3;
+    }
+    return 0;
+}
+static size_t replace_xml(char *xml, size_t size, char *at, size_t len, const char *text)
+{
+    size_t n = strlen(text);
+    memmove(at + n, at + len, (size_t)(xml + size - (at + len)) + 1);
+    memcpy(at, text, n);
+    return size - len + n;
+}
+static int derived_matches_source(char *xml, size_t size, const char *src)
+{
+    static const char fps30[] = "<fps>30</fps>";
+    static const char aac[] = "<type>AAC_LC_48KHZ_2</type>", pcm[] = "<type>PCM_48KHZ_2</type>";
+    char *video = strstr(xml, "<video>");
+    char *end = video ? strstr(video, "</video>") : NULL;
+    char *res = video ? strstr(video, "<resolution>") : NULL;
+    char *res_end = res ? strstr(res, "</resolution>") : NULL;
+    char *fps = strstr(xml, "<fps");
+    char *depth = res ? strstr(res, "<decoder_additional_depth>3</decoder_additional_depth>") : NULL;
+    if (!end || !res_end || res_end >= end || !fps || fps < res || fps >= res_end ||
+        strncmp(fps, fps30, sizeof fps30 - 1) || strstr(fps + 1, "<fps") ||
+        !depth || depth >= res_end || xml_in_comment(xml, fps) || xml_in_comment(xml, depth)) return 0;
+
+    char *type = strstr(end, "<stream_media>");
+    if (!type) return 0;
+    type += strlen("<stream_media>");
+    type += strspn(type, " \t\n");
+    if (strncmp(type, aac, sizeof aac - 1) || xml_in_comment(xml, type)) return 0;
+
+    size = replace_xml(xml, size, type, sizeof aac - 1, pcm);
+    fps[5] = '6';
+    char got[65];
+    waa_sha256_bytes(xml, size, got);
+    if (!strcmp(got, src)) return 1;
+
+    /* Undo the exact factory-layout translation. The first replacement
+     * shrinks the scratch buffer before the second one lengthens it. */
+    static const char resolution[] = "<density>160</density>\n                <fps>60</fps>\n"
+        "                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>";
+    static const char codec[] = "\n            </codec_profile>\n        </video>";
+    char *line = strstr(res, resolution);
+    char *profile = strstr(res_end, codec);
+    if (!line || line >= fps || fps >= line + sizeof resolution - 1 ||
+        !profile || profile >= end) return 0;
+    const char *orig_res = "<density>141</density>\n            </resolution>";
+    size = replace_xml(xml, size, line, sizeof resolution - 1, orig_res);
+    profile -= sizeof resolution - 1 - strlen(orig_res);
+    size = replace_xml(xml, size, profile, sizeof codec - 1,
+        "\n                <decoder_additional_depth>3</decoder_additional_depth>\n"
+        "            </codec_profile>\n            <fps>60</fps>\n        </video>");
+    waa_sha256_bytes(xml, size, got);
+    return !strcmp(got, src);
 }
 static const char *create_choose(const char *xml, char mode[8], const char **why)
 {
@@ -1488,7 +1552,7 @@ static const char *create_choose(const char *xml, char mode[8], const char **why
     size_t have = 0;
     while (have < (size_t)st.st_size && (n = read(fd, file + have, (size_t)st.st_size - have)) > 0) have += (size_t)n;
     close(fd);
-    if (have != (size_t)st.st_size) { *why = "derived-corrupt"; return xml; }
+    if (have != (size_t)st.st_size || memchr(file, 0, have)) { *why = "derived-corrupt"; return xml; }
     file[have] = 0;
     /* the header: the first line, or the second after the XML declaration */
     char *h = file, *e;
@@ -1498,13 +1562,15 @@ static const char *create_choose(const char *xml, char mode[8], const char **why
     if (!e || e - h > 250 ||
         sscanf(h, "<!-- waa-derived mode=%7[a-z0-9] src-sha256=%64[0-9a-f] body-sha256=%64[0-9a-f] %3s", hm, src, body, tail) != 4 ||
         strcmp(tail, "-->") || strlen(src) != 64 || strlen(body) != 64) { *why = "derived-corrupt"; return xml; }
-    size_t hl = (size_t)(e + 1 - h);
+    size_t size = have - (size_t)(e + 1 - h);
     memmove(h, e + 1, have - (size_t)(e + 1 - file)); /* the body: the file without the header line */
+    file[size] = 0;
     char got[65];
-    waa_sha256_bytes(file, have - hl, got);
+    waa_sha256_bytes(file, size, got);
     if (strcmp(got, body)) { *why = "derived-corrupt"; return xml; }
     if (strcmp(hm, want)) { *why = "derived-mode"; return xml; }
     if (!waa_sha256_file(xml, got) || strcmp(got, src)) { *why = "source-changed"; return xml; }
+    if (!derived_matches_source(file, size, src)) { *why = "derived-corrupt"; return xml; }
     snprintf(mode, 8, "%s", want);
     *why = "ok";
     return g_xml_derived;

@@ -1916,7 +1916,7 @@ class Storage(unittest.TestCase):
                        env=env, check=True, timeout=30, capture_output=True)
         rows = [row.split(b" ", 1)[1] for row in (work / "state/daemon.log").read_bytes().splitlines(keepends=True)
                 if b" agap " in row]
-        self.assertIn(b" n=62/7/0 ", rows[0])
+        self.assertIn(b" n=128/18/0 ", rows[0])
         path = self.root / "car-agap"
         path.write_bytes(b"".join(rows))
         return str(path)

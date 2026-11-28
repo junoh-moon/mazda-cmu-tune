@@ -136,16 +136,15 @@ Budget **4 MiB for append logs** (two 2 MiB segments), plus **192 KiB** peak for
 The ten-hour test uses the real sampler and writer with a simulated clock, two CPUs, seven IRQs, four userspace processes and eight kernel workers. Its per-hour byte costs (including start and end amortized over ten hours) are about 8,293 resources, 6,780 CPU, 2,880 task, 32 memory, 2,330 IRQ, 9,556 WLAN, 5,289 TCP, 7,810 link, 6,120 radio and 14,600 video. Stable session total is about **63,874 bytes/h** (168,655 before the compact detail rows of 2026-11-23), 18 B/s against the 56 B/s limit; the test fails if any row of the ten hours is rate-limited. The car's own mix is heavier.
 
 `test_car_session_fits_the_writer_budget` runs 30 minutes with the car's sampler row mix, three long video gaps
-per minute and 62 synthetic audio arrival gaps per minute, seven lasting at least 200 ms. It feeds rows from
-the real arrival-gap encoder and daemon formatter to the writer. An ordinary minute averages **2,080 B** with
-readable cumulative firmware counters, **2,194 B** with the diagnostic driver in sustained SLOW mode and
-**2,186 B** at 2 Hz. The fixture allows 2,352 B for the ordinary minute, 70 % of the sustained 3,360 B/min limit,
-and fails if any row is rate-limited. A minute with three video gaps and their context uses 3,098 B before
-diagnostic rows, or 3,424 B with two stall rows. The 32 KiB burst covers the 64 B excess in that example.
+per minute and the car's average full playing minute of audio arrival gaps, `n=128/18/0` (128 gaps of at least
+100 ms, 18 of them at least 200 ms, none at least 1,000 ms; the average of eight full playing minutes). It feeds
+rows from the real arrival-gap encoder and daemon formatter to the writer. An ordinary minute averages
+**2,155.6 B** with readable cumulative firmware counters, **2,270.0 B** with the diagnostic driver in sustained
+SLOW mode and **2,262.0 B** at 2 Hz. The fixture allows 2,352 B for the ordinary minute, 70 % of the sustained
+3,360 B/min limit, and fails if any row is rate-limited. A minute with three video gaps and their context uses
+3,174 B before diagnostic rows, or 3,500 B with two stall rows. The 32 KiB burst covers the excess in that example.
 
-Using the average audio gap counts from eight full playing minutes (`n=128/18/0`), the same encoder, formatter
-and writer fixture measured 2,155.6 B/min before diagnostic rows, 2,270.0 B/min in SLOW and 2,262.0 B/min at
-2 Hz. With the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
+With the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
 and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements exceed the 2,352 B/min allowance
 and fall below the sustained 3,360 B/min limit.
 

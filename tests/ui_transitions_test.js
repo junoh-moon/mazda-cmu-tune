@@ -317,3 +317,35 @@ for (const [title, faults] of [
     if (faults.noUint32) assert.deepEqual(run.lines, trial(exits[0], {...opts, probe: true}).lines);
     else assert.deepEqual(run.lines, []);
 });
+
+// The car's Opera runs ES5 only. Everything the items insert into the stock
+// files (patches/uiprobe.js and the snippets in patches/ui_transitions.py)
+// must parse there. Comments and strings are removed before the scan.
+function es5Problems(text) {
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ')
+        .replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '""');
+    return [['arrow function', /=>/], ['let/const/class/async/await/yield', /\b(?:let|const|class|async|await|yield)\b/],
+        ['template string', /`/], ['spread or rest', /\.\.\./], ['for-of', /\bfor\s*\([^;)]*\bof\b/],
+        ['default parameter', /\bfunction\s*[\w$]*\s*\([^)]*=/]].filter(([, re]) => re.test(code)).map(([what]) => what);
+}
+function insertedText(file) {
+    const rel = {'GuiFramework.js': 'framework/js/', 'Transitions.js': 'common/transitions/js/',
+                 'TransitionsGen.js': 'common/transitions/js/'}[file];
+    const stock = new Set(fs.readFileSync(path.join(gui, rel, file), 'utf8').split('\n'));
+    return fs.readFileSync(path.join(oracle, file), 'utf8').split('\n').filter(line => !stock.has(line)).join('\n');
+}
+test('the ES5 check recognises post-ES5 syntax', () => {
+    for (const bad of ['x => 1', 'let a = 1;', 'const a = 1;', 'var s = `a`;', 'class A {}', 'f(...a);',
+                       'for (var a of b) {}', 'function f(a = 1) {}'])
+        assert.equal(es5Problems(bad).length, 1, bad);
+    assert.deepEqual(es5Problems('var a = "let x => `"; // const\nfunction f(a, b) { return a === b; } /* class */'), []);
+});
+test('inserted JavaScript is ES5', () => {
+    assert.deepEqual(es5Problems(fs.readFileSync(path.join(__dirname, '..', 'patches/uiprobe.js'), 'utf8')), []);
+    if (oracle === 'stock') return;
+    for (const file of ['GuiFramework.js', 'Transitions.js', 'TransitionsGen.js']) {
+        const text = insertedText(file);
+        assert.ok(text.length > 100, file + ' has inserted text');
+        assert.deepEqual(es5Problems(text), [], file);
+    }
+});

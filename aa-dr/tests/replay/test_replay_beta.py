@@ -217,8 +217,8 @@ class ReplayBetaSynthetic(unittest.TestCase):
         # The wheels and gyro follow the synthetic 90-degree turn at 100..110 s.
         # The receiver freezes at its last trusted position until it reports loss.
         states = truth(end=116)
-        for case, freeze, expected in (("frozen", 98, "fresh"), ("cancel", 80, "budget"),
-                                       ("expired", 48, "age"), ("ordinary", 110, "fresh")):
+        for case, freeze, expected in (("frozen", 98, "fresh_at_stale"), ("fallback", 98, "fallback_at_stale"),
+                                       ("cancel", 80, "budget"), ("expired", 48, "age"), ("ordinary", 110, "fresh")):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as trip:
                 write_fixture(trip, window=(110, 116), end=116)
                 collector = os.path.join(trip, "collector.0.jsonl")
@@ -227,6 +227,9 @@ class ReplayBetaSynthetic(unittest.TestCase):
                 trusted = states[(freeze - 1) * 100 + 37]
                 for row in rows[1:]:
                     sec = row["receipt_ns"] // 10**9
+                    if case == "fallback" and 94 < sec < freeze:
+                        # The seed is four seconds old when the wheels first contradict GPS.
+                        row["utc_s"] = 1700000094
                     if freeze <= sec < 110:
                         if case == "cancel" and sec >= 92:
                             # Two usable fixes re-establish an accepted position.
@@ -253,8 +256,9 @@ class ReplayBetaSynthetic(unittest.TestCase):
                     # All six actual outgoing LOCATION payloads of this loss on 201bdc0a.
                     self.assertEqual(hashlib.sha256(b"".join(b for _, b in lost)).hexdigest(),
                                      "61e67384ad4eb5209cb35a18187204e098a6484b7945a0a3627e5375eec8c6de")
-                elif case == "frozen":
-                    self.assertEqual(age, 13)
+                elif case in ("frozen", "fallback"):
+                    self.assertEqual(age, 13 if case == "frozen" else 16)
+                    self.assertEqual(entries[0]["gate"], "ENTRY_FRESH" if case == "frozen" else "ENTRY_FALLBACK")
                     self.assertGreater(budget, 40)
                     for t, mode, choice, data in sends:
                         if freeze <= int(t) // 10**9 < 110:

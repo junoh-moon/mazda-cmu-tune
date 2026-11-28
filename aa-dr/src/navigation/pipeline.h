@@ -89,9 +89,11 @@ struct BetaAnchorRecord {
     double measured_course_deg; // wheel-confirmed forward course for the garage grade, else NaN
     const char* heading_source; // see beta_heading_source_code()
     bool continuous;
-    // ENTRY_* rows: age of the last accepted GPS position (s, NaN if none),
-    // honest budget at the loss (m, NaN if unseeded) and the reason
-    // ("fresh", "fallback", "unseeded", "age", "budget", "disagree", "state").
+    // ENTRY_* triple: age of the last accepted GPS position (s, NaN if none)
+    // and honest budget (m, NaN if unseeded), both at stock loss, then reason.
+    // "fresh_at_stale" / "fallback_at_stale" reuse eligibility from the first
+    // wheel-stale fix. "fresh", "fallback", "unseeded", "age", "budget",
+    // "disagree" and "state" describe the decision at stock loss.
     double entry_age_s, entry_budget_m;
     double entry_eps;
     unsigned entry_eps_blocks;

@@ -1461,7 +1461,7 @@ bool Pipeline::beta_entry(const adapter::Observation& o) {
     else if (e.reason!=MX5_DR_OK||e.state!=MX5_DR_READY||e.frontier_ns!=o.mono_ns) why="state";
     else if (!(age<=bounded.duration_max_s)) why="age";
     else if (beta_pending_entry_==BETA_GATE_ENTRY_FRESH||beta_pending_entry_==BETA_GATE_ENTRY_FALLBACK) {
-        gate=beta_pending_entry_; why=gate==BETA_GATE_ENTRY_FRESH?"fresh":"fallback";
+        gate=beta_pending_entry_; why=gate==BETA_GATE_ENTRY_FRESH?"fresh_at_stale":"fallback_at_stale";
     } else if (!(honest<=bounded.accuracy_max_m)) why="budget";
     else if (!beta_fix_agrees_) why="disagree";
     else { gate=BETA_GATE_ENTRY_FALLBACK; why="fallback"; }

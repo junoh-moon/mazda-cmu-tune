@@ -115,6 +115,8 @@ def main():
             src[name] = os.path.join(a.rootfs, target.lstrip('/'))
             run(py + [os.path.join(REPO, 'patches/ui_transitions.py'), src[name], os.path.join(oracle, name)])
     run(['node', os.path.join(REPO, 'tests/ui_transitions_test.js'), a.rootfs, oracle])
+    # a real ES5 parse of the three generated files (acorn inside node, hence --expose-internals)
+    run(['node', '--expose-internals', os.path.join(REPO, 'tests/ui_es5_test.js'), a.rootfs, oracle])
     run(py + [os.path.join(REPO, 'patches/radio_select.py'), src['start_wifi.sh'], os.path.join(oracle, 'start_wifi.sh'),
               src['check-config.sh'], os.path.join(oracle, 'check-config.sh')])
     run(['node', os.path.join(REPO, 'tests/gui_log_quiet_test.js'), src['Log.js'], src['logDefaults.js'],

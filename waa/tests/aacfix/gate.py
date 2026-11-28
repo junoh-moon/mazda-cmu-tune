@@ -20,7 +20,8 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      wrapped (the first ones with the advertised default, defaulted=1): no AAC-LC access unit begins with the
      five bits of object type 2, 5 or 29 (Fable F3)
   P  PCM, with and without the adapter     -> all fixture pushes reach the player and every fixture byte plays
-     unchanged. The adapter counts only the PCM media player, its pushes and their bytes, and the non-zero
+     unchanged. A 440 Hz tone on the left and a 16-bit frame counter on the right distinguish all 10 ms periods.
+     The adapter counts only the PCM media player, its pushes and their bytes, and the non-zero
      frames its sink writes to the media device (dev_nz, first_write_ms). The adapter must be transparent
      on this stock-mode start (wireless on, the adapter preloaded, one PCM media player)
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
@@ -767,8 +768,11 @@ def main():
         f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
         f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
                              + records(work / "resume2.frames", raw[70:]).read_bytes())
-        pcm = array.array("h", [int(8000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 2)
-                                for _ in (0, 1)]).tobytes()
+        samples = array.array("h")
+        for frame in range(48000 * 2):
+            left = int(8000 * math.sin(2 * math.pi * 440 * frame / 48000))
+            samples.extend((left, (frame % 65536) - 32768))
+        pcm = samples.tobytes()
         pcm_chunks = [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)]
         f_pcm = records(work / "pcm.frames", pcm_chunks)
         fails = []
@@ -777,6 +781,11 @@ def main():
             print(("PASS " if cond else "FAIL ") + what, flush=True)
             if not cond:
                 fails.append(what)
+
+        period_bytes = 480 * 4  # 10 ms at 48 kHz, stereo s16
+        periods = [pcm[i:i + period_bytes] for i in range(0, len(pcm), period_bytes)]
+        distinct = len(set(periods))
+        need(distinct == len(periods), f"P PCM fixture: {distinct} distinct 10 ms periods of {len(periods)}")
 
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())

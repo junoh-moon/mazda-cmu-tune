@@ -1,6 +1,7 @@
 #ifndef MX5_AA_DR_ADAPTER_H
 #define MX5_AA_DR_ADAPTER_H
 
+#include <cmath>
 #include <stddef.h>
 #include <stdint.h>
 #include "runtime/request_trace.h"
@@ -38,6 +39,11 @@ enum Choice { ORIGINAL = 0, SCRUBBED = 1, DR_REPLACEMENT = 2, BETA_REPLACEMENT =
 // the wheels is never replaced. Decided by the replay of the stored drives.
 static const double STALE_SPEED_MARGIN_ABS_MPS = 3.0 / 3.6;
 static const double STALE_SPEED_MARGIN_REL = 0.03;
+inline bool speed_in_wheel_band(double v,double lo,double hi,double now) {
+    return (v>=lo-(STALE_SPEED_MARGIN_ABS_MPS+STALE_SPEED_MARGIN_REL*lo) &&
+            v<=hi+(STALE_SPEED_MARGIN_ABS_MPS+STALE_SPEED_MARGIN_REL*hi)) ||
+        std::fabs(v-now)<=STALE_SPEED_MARGIN_ABS_MPS+STALE_SPEED_MARGIN_REL*now;
+}
 // Outcome of the stale speed check of one FIX LOCATION (Observation.speed_check).
 // NO_STOCK: the original has no speed or a negative one (left alone).
 enum SpeedCheck { SPEED_CHECK_NONE = 0, SPEED_CHECK_IN_BAND = 1, SPEED_CHECK_STALE = 2,

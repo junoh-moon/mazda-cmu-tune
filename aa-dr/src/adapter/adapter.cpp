@@ -425,10 +425,7 @@ Reason choose_stale_speed(Context& ctx, uint64_t time,
         event->speed_check = SPEED_CHECK_NO_STOCK; return OVERLAY_NOT_NEEDED;
     }
     const double v = stock / 1000.0;
-    const double low = s.band_lo_mps - (STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_lo_mps);
-    const double high = s.band_hi_mps + (STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_hi_mps);
-    const double now_margin = STALE_SPEED_MARGIN_ABS_MPS + STALE_SPEED_MARGIN_REL * s.band_now_mps;
-    if ((v >= low && v <= high) || std::fabs(v - s.band_now_mps) <= now_margin) {
+    if (speed_in_wheel_band(v,s.band_lo_mps,s.band_hi_mps,s.band_now_mps)) {
         event->speed_check = SPEED_CHECK_IN_BAND; return OVERLAY_NOT_NEEDED;
     }
     event->speed_check = SPEED_CHECK_STALE;

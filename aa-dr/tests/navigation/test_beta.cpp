@@ -13,6 +13,7 @@
 // reverse 1 then 0 at boot, and the straight-line yaw raw 2048.
 #include "navigation/pipeline.h"
 #include "runtime/core_bridge.h"
+#include "runtime/g3_heading.h"
 #include "runtime/motion_gap.h"
 #include <cmath>
 #include <cstdio>
@@ -3025,7 +3026,62 @@ static void low_speed_turn_uses_the_gyro() {
     CHECK(w.wheel_steps>=30 && w.tight_steps>=30 && w.gyro_steps==w.tight_steps && switches==0);
     CHECK(std::fabs(36.0-(switched_at-from)*0.004-21.6)<1.0);
 }
+// Garage exit and approach: the receiver moves along its reported course
+// while the wheels crawl, then freezes while the car is still moving.
+static void wheel_contradicted_navigation() {
+    Pipeline exit; tunnel(exit);
+    Plan bad; bad.boot_reverse(); bad.end_ms=68000;
+    bad.wheel=[](unsigned ms){return ms<61000?2.0:0.0;};
+    for(unsigned ms=3410;ms<=60410;ms+=1000) bad.fixes.push_back(fix(ms,1,14));
+    run(exit,bad);
+    const runtime::G3Sample parked=runtime::g3_sample(exit,T(bad.end_ms),0);
+
+    // On a deceleration the lag band can still admit a fast course. A
+    // poor-HDOP baseline followed by only two good fixes cannot establish
+    // the cold-start pair and independent heading chord.
+    Pipeline braking; tunnel(braking);
+    Plan brake; brake.boot_reverse(); brake.end_ms=6600;
+    brake.wheel=[](unsigned ms){return ms<5200?13.0:4.0;};
+    Fix poor=fix(3410,1,13); poor.hdop=4;
+    brake.fixes.push_back(poor);
+    brake.fixes.push_back(fix(4410,1,13));
+    brake.fixes.push_back(fix(5410,1,13));
+    run(braking,brake);
+
+    Pipeline entry; tunnel(entry);
+    Plan stop=straight(); stop.fixes.pop_back();
+    const double lat=stop.fixes.back().lat;
+    for(unsigned k=1;k<=5;++k)
+        stop.fixes.push_back(fix_at(ANCHOR_MS+k*1000,lat+k*0.25/111320,1));
+    const unsigned loss=ANCHOR_MS+5210;
+    stop.fixes.push_back(fix(loss,0)); stop.end_ms=loss+1000;
+    run(entry,stop);
+    BetaAnchorRecord r; CHECK(last_entry(entry,&r));
+
+    // A slow, valid course can seed BETA. Only the first wheel-confirmed
+    // course at or above 10 km/h can grade the carried garage heading.
+    Pipeline grade; tunnel(grade);
+    Plan normal; normal.boot_reverse(); normal.end_ms=12300;
+    normal.wheel=[](unsigned ms){return ms<8000?8.0:10.0;};
+    double north=0;
+    for(unsigned ms=3410;ms<=11410;ms+=1000) {
+        const double kmh=normal.wheel(ms);
+        north+=kmh/3.6;
+        normal.fixes.push_back(fix_at(ms,35+north/111320,kmh));
+    }
+    run(grade,normal);
+    uint64_t seen=0; runtime::G3Course course={};
+    CHECK(runtime::g3_find_course(grade,&seen,&course));
+    std::fprintf(stderr,"wheel evidence: seed=%d park_heading=%d eps_blocks=%u entry_age=%.2f grade_kmh=%.1f\n",
+                 int(exit.beta_seeded()),int(parked.heading_valid),exit.wheel_eps().blocks(),r.entry_age_s,course.kmh);
+    CHECK(!braking.beta_seeded());
+    CHECK(!exit.beta_seeded() && !parked.heading_valid);
+    CHECK(exit.wheel_eps().blocks()==0);
+    CHECK(std::fabs(r.entry_age_s-5.21)<0.01);
+    CHECK(course.kmh==10 && course.mono_ns==T(8410));
+}
 int main() {
+    wheel_contradicted_navigation();
     low_speed_turn_uses_the_gyro();
     beta_location_bearing_normalised();
     tunnel_zero_wheel_yaw_holds_heading();

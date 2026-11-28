@@ -957,8 +957,7 @@ inline G3Sample g3_sample(const navigation::Pipeline& nav,uint64_t now,uint64_t 
 inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
     s.pre_watch=w.active;s.pre_m=w.pre_m;s.pre_why=w.pre_why;
 }
-// The first policy-M-accepted GPS course: an ACCEPTED beta_anchor record whose
-// heading came from the GPS course (1 seed, 5 resync, 9 legacy gate).
+// Grade against the first accepted forward receiver course confirmed by the wheels.
 struct G3Course { uint64_t mono_ns; double course_deg, kmh; unsigned source; };
 inline bool g3_find_course(const navigation::Pipeline& nav,uint64_t* seen,G3Course* out) {
     const uint64_t latest=nav.beta_anchor_sequence();
@@ -966,11 +965,10 @@ inline bool g3_find_course(const navigation::Pipeline& nav,uint64_t* seen,G3Cour
     for(uint64_t seq=*seen+1;seq<=latest;++seq) {
         navigation::BetaAnchorRecord r;
         if(!nav.beta_anchor_record(seq,&r) || r.gate!=navigation::BETA_GATE_ACCEPTED ||
-           !std::isfinite(r.heading_deg))continue;
+           !std::isfinite(r.measured_course_deg))continue;
         const unsigned code=navigation::beta_heading_source_code(r.heading_source);
-        if(code!=1 && code!=5 && code!=9)continue;
         *seen=seq;
-        out->mono_ns=r.mono_ns;out->course_deg=g3_wrap360(r.heading_deg);
+        out->mono_ns=r.mono_ns;out->course_deg=r.measured_course_deg;
         out->kmh=std::isfinite(r.kmh)?r.kmh:-1;out->source=code;
         return true;
     }

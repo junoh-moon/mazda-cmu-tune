@@ -85,12 +85,16 @@ struct BetaAnchorRecord {
     BetaAnchorGate gate;
     double hdop, kmh, displacement_ratio, streak_s; // NaN when not evaluated
     double heading_deg, heading_error_rad, course_weight;
+    double wheel_kmh; // causal four-wheel mean at an accepted fix
+    double measured_course_deg; // wheel-confirmed forward course for the garage grade, else NaN
     const char* heading_source; // see beta_heading_source_code()
     bool continuous;
     // ENTRY_* rows: age of the last accepted GPS position (s, NaN if none),
     // honest budget at the loss (m, NaN if unseeded) and the reason
     // ("fresh", "fallback", "unseeded", "age", "budget", "disagree", "state").
     double entry_age_s, entry_budget_m;
+    double entry_eps;
+    unsigned entry_eps_blocks;
     const char* entry_reason;
     // Rule F: the BETA gates assumed forward when this record was made (the
     // MODEL reverse latch was unknown). Journaled as "rev_assumed":true.
@@ -594,6 +598,7 @@ private:
     void beta_assume_forward(const adapter::Observation&);
     void reset_beta(mx5_dr_context);
     mx5_dr_result beta_control(mx5_dr_control_kind);
+    adapter::SpeedCheck fix_speed_check(uint64_t now,double kmh) const;
     void beta_position(const adapter::Observation&);
     BetaAnchorGate evaluate_beta_gate(const adapter::Observation&,double* ratio) const;
     // Continuous tracking: what one data-valid fix says about the heading.

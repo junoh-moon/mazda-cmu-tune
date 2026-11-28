@@ -1158,10 +1158,13 @@ void Pipeline::beta_record(const adapter::Observation& o,BetaAnchorGate gate,dou
     r.continuous=beta_.continuous_anchor;
     r.heading_deg=r.heading_error_rad=r.course_weight=std::numeric_limits<double>::quiet_NaN();
     r.heading_source="none";
+    r.wheel_kmh=r.measured_course_deg=std::numeric_limits<double>::quiet_NaN();
     r.entry_age_s=r.entry_budget_m=std::numeric_limits<double>::quiet_NaN();
+    r.entry_eps=std::numeric_limits<double>::quiet_NaN(); r.entry_eps_blocks=0;
     r.entry_reason=0;
     r.reverse_assumed=reverse_assumed();
     if(gate==BETA_GATE_ACCEPTED) {
+        r.wheel_kmh=speed_.value*3.6;
         r.heading_deg=beta_core_.anchor.body_heading_rad*180/PI;
         r.heading_error_rad=beta_core_.anchor.heading_error_rad;
         r.course_weight=beta_.continuous_anchor?weight:1;
@@ -1459,6 +1462,7 @@ bool Pipeline::beta_entry(const adapter::Observation& o) {
     else { gate=BETA_GATE_ENTRY_FALLBACK; why="fallback"; }
     beta_record(o,gate,std::numeric_limits<double>::quiet_NaN());
     BetaAnchorRecord& r=beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY];
+    r.entry_eps=wheel_eps_.eps(); r.entry_eps_blocks=wheel_eps_.blocks();
     r.entry_age_s=age; r.entry_budget_m=honest; r.entry_reason=why;
     // An unseeded core keeps the historical GAP control (it reports NO_SEED).
     return gate!=BETA_GATE_ENTRY_REFUSED||!beta_core_.seeded;
@@ -1653,17 +1657,34 @@ double Pipeline::tunnel_steer(const mx5_dr_interval& b,double sensor_rate) {
     }
     return rate;
 }
+// A send slot is generation-fenced at a GPS return. Navigation has the
+// causal wheel history at the time of the drained POSITION itself.
+adapter::SpeedCheck Pipeline::fix_speed_check(uint64_t now,double kmh) const {
+    if (now<runtime::STALE_SPEED_LAG_FROM_NS) return adapter::SPEED_CHECK_NONE;
+    const SpeedPublication wheel=speed_publication(now);
+    if (!wheel.ok||now-wheel.measured_ns>runtime::BETA_SENSOR_SILENCE_NS)
+        return adapter::SPEED_CHECK_NONE;
+    const SpeedBand band=speed_band(now-runtime::STALE_SPEED_LAG_FROM_NS,now-runtime::STALE_SPEED_LAG_TO_NS);
+    const double scale=wheel_calibration().active_scale;
+    if (!band.ok||band.slip_mps>runtime::STALE_SPEED_SLIP_MPS||!finite(scale)||scale<=0)
+        return adapter::SPEED_CHECK_NONE;
+    return adapter::speed_in_wheel_band(kmh/3.6,band.lo_mps*scale,band.hi_mps*scale,wheel.speed_mps*scale)?
+        adapter::SPEED_CHECK_IN_BAND:adapter::SPEED_CHECK_STALE;
+}
 void Pipeline::beta_position(const adapter::Observation& o) {
     if (!beta_enabled_||!beta_core_.configured) return;
     const int mode=o.position.mode;
+    const bool valid=valid_gps_position(o);
+    const adapter::SpeedCheck speed_check=valid?fix_speed_check(o.mono_ns,o.position.velocity_kmh):adapter::SPEED_CHECK_NONE;
+    const bool stale=speed_check==adapter::SPEED_CHECK_STALE;
     {
         // v1.0.7 eps learner: good fixes only (a forward GPS course).
         const adapter::PositionInput& p=o.position;
-        const bool good=valid_gps_position(o)&&finite(p.heading_deg)&&p.heading_deg>=0&&p.heading_deg<360&&
+        const bool good=!stale&&valid&&finite(p.heading_deg)&&p.heading_deg>=0&&p.heading_deg<360&&
             p.velocity_kmh>=WheelEps::min_kmh()&&finite(p.horizontal)&&p.horizontal>0&&
             p.horizontal<=beta_.anchor_hdop_max&&!(reverse_latch_&&latch_valid_&&latch_value_==1);
         wheel_eps_.fix(o.mono_ns,p.utc_seconds,good,p.heading_deg);
-        if (valid_gps_position(o)&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
+        if (!stale&&valid&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
     }
     if (mode!=0) { wheel_ep_.active=false; tunnel_.mode=TUNNEL_OFF; }
     if (mode==0||mode==3) {
@@ -1722,6 +1743,19 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     if (returned&&beta_.continuous_anchor&&have_heading&&carried.state==MX5_DR_ACTIVE)
         beta_carry_across_return(o,carried,carried_stop_dwell);
     beta_mode_=mode;
+    // Before a heading exists both ends of its evidence must be usable:
+    // a bad-HDOP fix cannot start the pair preceding the course chord.
+    const bool cold_bad_hdop=valid&&beta_.continuous_anchor&&!have_heading&&
+        !(o.position.horizontal>0&&o.position.horizontal<=beta_.anchor_hdop_max);
+    if ((beta_.continuous_anchor&&stale)||cold_bad_hdop) {
+        // Keep the last good pair endpoint. The existing pair time limit
+        // decides whether a later usable fix can still be compared with it.
+        beta_have_heading_ref_=false;
+        af_count_=beta_resync_count_=0;
+        beta_gate_=stale?BETA_GATE_WHEEL:BETA_GATE_HDOP;
+        beta_record(o,beta_gate_,std::numeric_limits<double>::quiet_NaN());
+        return;
+    }
     // Only a fix passing the selected policy refreshes position. A failing fix
     // leaves the previous position, heading and clock untouched; it never
     // reseeds or disables the estimate.
@@ -1755,7 +1789,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         // Review M3 entry evidence: a rejected data-valid fix must agree with
         // the dead-reckoned estimate (honest budget + slack) for a later
         // fallback entry. A fix that cannot be compared counts as disagreeing.
-        if (valid_gps_position(o)&&beta_gate_!=BETA_GATE_ACCEPTED&&beta_core_.seeded) {
+        if (valid&&beta_gate_!=BETA_GATE_ACCEPTED&&beta_core_.seeded) {
             const mx5_dr_snapshot& e=beta_core_.estimate;
             adapter::PositionInput at=o.position;
             at.latitude_deg=e.latitude_deg; at.longitude_deg=e.longitude_deg;
@@ -1769,7 +1803,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     // 3.1-3.2 bookkeeping: a no-fix value (utc 0) ends the run; the same utc
     // second keeps the baseline; any other valid fix becomes the baseline and
     // either continues the run or starts a new one.
-    if (!valid_gps_position(o)) { beta_have_prev_=false; beta_streak_=false; }
+    if (!valid) { beta_have_prev_=false; beta_streak_=false; }
     else if (beta_gate_!=BETA_GATE_UTC) {
         if (!beta_pair_continues(o)) {
             beta_streak_=true; beta_streak_mono_=o.mono_ns; beta_streak_utc_=o.position.utc_seconds;
@@ -1810,6 +1844,10 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     }
     else beta_gate_=BETA_GATE_CORE;
     beta_record(o,beta_gate_,ratio,weight,check.reversing?"reverse":!have_heading?"seed":check.resync?"resync":weight>0?"blend":"yaw");
+    if (beta_gate_==BETA_GATE_ACCEPTED&&speed_check==adapter::SPEED_CHECK_IN_BAND&&
+        !check.reversing&&o.position.velocity_kmh>=WheelEps::min_kmh()&&
+        finite(o.position.heading_deg)&&o.position.heading_deg>=0&&o.position.heading_deg<360)
+        beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY].measured_course_deg=o.position.heading_deg;
 }
 PipelineResult Pipeline::drain(uint64_t watermark) {
     if (!configured_) return PIPELINE_BAD_INPUT;

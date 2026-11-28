@@ -339,6 +339,13 @@ class ReplayBetaSynthetic(unittest.TestCase):
                 anchors = [json.loads(line) for line in f if '"kind":"beta_anchor"' in line]
             accepted = [a for a in anchors if a["gate"] == "ACCEPTED"]
             self.assertTrue(accepted)
+            if policy == "continuous":
+                entries = [a for a in anchors if a["gate"].startswith("ENTRY_")]
+                self.assertTrue(entries)
+                self.assertTrue(all("eps" in a and len(a["eps"]) == 2 for a in entries))
+                self.assertTrue(all(a["eps"][1] > 0 for a in entries))
+                seed = next(a for a in accepted if a["h"][0] == 1)
+                self.assertAlmostEqual(seed["w"] / 10, speed_kmh(seed["mono_ns"] / 1e9), delta=0.5)
             # Compact "h":[source code, heading 0.1 deg, uncertainty 0.1 deg(,
             # GPS weight %)] keeps every decision within the persistent log
             # rate budget. Codes: 1 seed, 2 blend, 3 yaw, 4 reverse, 5 resync,

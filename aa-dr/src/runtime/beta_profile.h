@@ -12,6 +12,13 @@ namespace mx5 { namespace runtime {
 // validation/ASSIST_BETA_DESIGN_2026-10-05.md decisions 3, 4 and 7. They are
 // replay-calibrated values from one drive, not worst-case bounds and not a
 // physical sensor qualification. BETA output stays MODEL evidence.
+// Wheel history for the stale-speed overlay and navigation fix check. The
+// lag window covers receiver delay; a slipping axle makes the band unusable.
+static const uint64_t STALE_SPEED_LAG_FROM_NS=2250000000ULL;
+static const uint64_t STALE_SPEED_LAG_TO_NS=250000000ULL;
+static const double STALE_SPEED_SLIP_MPS=3.0/3.6;
+static const uint64_t BETA_SENSOR_SILENCE_NS=300000000ULL;
+
 // Continuous tunnel tracking (MODEL only; validation/TUNNEL_UNBOUNDED_2026-10-09.md
 // and validation/ENGAGEMENT_POLICY_M_2026-10-09.md). Every data-valid fix that
 // passes the pair, displacement, HDOP and reverse checks refreshes the

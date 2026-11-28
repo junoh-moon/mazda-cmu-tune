@@ -898,7 +898,7 @@ int main(int argc,char** argv) {
             while(std::getline(f,l))lines.push_back(l);
         }
         unsigned bearing=0,first_ms=0,last_ms=0,choice6=0,starts=0,ends=0,conflicts=0;
-        unsigned garage_rows=0;uint32_t e6=0;
+        unsigned garage_rows=0,garage_rows_at_end=0;uint32_t e6=0;
         std::string start_row,end_row,restore;
         for(size_t i=0;i<calls.size();++i)if(calls[i].bearing) {
             if(!bearing++)first_ms=calls[i].ms;
@@ -915,6 +915,7 @@ int main(int argc,char** argv) {
             if(l.find("{\"kind\":\"g3_send\"")==0 && l.find("\"event\":\"start\"")!=std::string::npos) { ++starts;start_row=l; }
             if(l.find("{\"kind\":\"g3_send\"")==0 && l.find("\"event\":\"end\"")!=std::string::npos) {
                 ++ends;end_row=l;end_ns=strtoull(l.c_str()+l.find("\"mono_ns\":")+10,0,10);
+                garage_rows_at_end=garage_rows;
             }
             if(l.find("{\"kind\":\"g3_send_conflict\"")==0)++conflicts;
             if(l.find("{\"kind\":\"g3_store\"")==0 && restore.empty())restore=l;
@@ -932,7 +933,11 @@ int main(int argc,char** argv) {
             assert(e6==2000000);
             printf("  combined NO_FIX journal rows=%u\n",garage_rows);
             const size_t sent_at=end_row.find("\"sent\":");
-            assert(sent_at!=std::string::npos && strtoul(end_row.c_str()+sent_at+7,0,10)==bearing);
+            assert(sent_at!=std::string::npos && strtoul(end_row.c_str()+sent_at+7,0,10)==garage_rows_at_end);
+            // At 4 s the fault and the OEM call coincide. An overlay already selected
+            // by that call can reach the worker after it wrote the end row.
+            assert(garage_rows==garage_rows_at_end ||
+                   (garage_abort && last_ms==4000 && garage_rows==garage_rows_at_end+1));
             const size_t stock_at=end_row.find("\"stock\":");
             assert(stock_at!=std::string::npos && strtoul(end_row.c_str()+stock_at+8,0,10)>=1);
             for(const Call& c:calls) {

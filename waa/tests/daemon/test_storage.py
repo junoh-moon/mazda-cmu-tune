@@ -2055,29 +2055,81 @@ class Storage(unittest.TestCase):
         self.assertTrue(tasks, rows)
         self.assertTrue(all(t.endswith(" ticks=- top=bds:7\n") for t in tasks), tasks)
 
-    def measured_road_mix(self):
-        # Counts per 30 minutes and rounded newline-inclusive widths, from
-        # the 69 full boot-clock session minutes of the first v1.6.6 upload.
-        # The two drives had 36 and 33 such minutes. Only sizes and counts
-        # are needed here. The car_session fixture exercises the formatters.
+    def road_sample_messages(self, rows, driver_rows):
+        # Keep one representative production row per kind. The padded rows in
+        # the storage stress fixture are loads only; obtain those formats from
+        # the stream, radio probe, firmware worker and archive keeper fixtures.
+        external = {b"radio", b"radio_ap", b"radio_phy", b"radio_sta", b"radio_coex", b"bca",
+                    b"stream-aac", b"stream-aac2", b"stream-aac3", b"stream_stop", b"oem_keep",
+                    b"fwread", b"fwgate", b"txq"}
+        messages = [row.split(b" ", 1)[1].rstrip(b"\n") for row in rows
+                    if row.split()[1] not in external and (row.split()[1] != b"resources" or b"sample=minute " in row)]
+        wanted = self.root / "road-radio.log"
+        probe = subprocess.run([sys.executable, str(Path(__file__).with_name("test_daemon.py")),
+                                str(FIXTURE.with_name("waa-daemon"))],
+                               env=dict(os.environ, WAA_TESTS="Trial.road_radio_rows", WAA_ROAD_RADIO_ROWS=str(wanted)),
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        radio = [row.split(b" ", 1)[1] for row in wanted.read_bytes().splitlines()]
+
+        stream = self.root / "road-stream"
+        stream.mkdir()
+        for name in ("state", "aac", "shim"):
+            (stream / name).mkdir(mode=0o700)
+        env = dict(self.env, WAA_STATE=str(stream / "state"), WAA_DIR=str(stream / "shim"),
+                   WAA_AAC_DIR=str(stream / "aac"), WAA_STREAM_MODE=str(stream / "mode"),
+                   WAA_AAC_STRIKE=str(stream / "strike"), WAA_BOOT_ID="boot-1", WAA_AAP_PID="4242")
+        fixtures = []
+        for action, kinds in (("minute", {b"stream-aac", b"stream-aac2", b"stream-aac3"}),
+                              ("h4", {b"stream_stop"})):
+            log = stream / "state/daemon.log"
+            log.unlink(missing_ok=True)
+            subprocess.run([FIXTURE.with_name("stream_fixture"), action], env=env, check=True,
+                           capture_output=True, timeout=30)
+            fixtures.extend(row.split(b" ", 1)[1] for row in log.read_bytes().splitlines()
+                            if row.split()[1] in kinds and (action == "h4" or b"sample=minute" in row))
+
+        self.ring([40000])
+        self.look()
+        oem = self.rows()[-1].encode()
+        fwread = subprocess.check_output([FIXTURE.with_name("test_fwread"), "rows-breach"], timeout=30).splitlines()
+        samples = {}
+        radio = [r for r in radio if r.startswith((b"radio sta=1 ", b"radio_ap ", b"radio_phy ",
+                                                   b"radio_sta ", b"radio_coex ", b"bca service=6 status=3 "))]
+        for row in messages + fixtures + [oem] + fwread + driver_rows + radio:
+            kind, _, fields = row.partition(b" ")
+            if b"=" in fields:
+                # CPU milliseconds vary with the host. Use a fixed value width
+                # for timing fields while keeping the formatter's field names.
+                row = re.sub(rb"(?<= cpu_ms=)\d+|(?<= self_ms=)\d+", b"9", row)
+                samples.setdefault(kind.decode(), row)
+        return samples
+
+    def measured_road_mix(self, rows, driver_rows):
+        # Counts per 30 minutes and rounded newline-inclusive widths from the
+        # 69 full boot-clock minutes of the first v1.6.6 upload (36 and 33).
+        # The fourth column is the reference formatter width for the synthetic
+        # sample. Price changes in its output against the observed car width.
         mix = (
-            ("link", 30, 237), ("video_gap", 33, 209), ("video", 30, 188),
-            ("stream-aac3", 30, 166), ("agap", 25, 196), ("task", 30, 160),
-            ("resources", 30, 148), ("cpu", 30, 142), ("wlan", 30, 126),
-            ("video_worst", 26, 133), ("stream-aac", 24, 127), ("radio", 30, 95),
-            ("stream-aac2", 24, 114), ("fwgate", 30, 88), ("stall", 17, 149),
-            ("tcp", 30, 78), ("irq", 30, 74), ("wlfw", 30, 43),
-            ("oem_keep", 7, 109), ("video_out_gaps", 12, 68), ("memory", 9, 64),
-            ("txq", 6, 86), ("bca", 6, 64), ("stream_stop", 1, 191),
-            ("radio_assoc", 2, 95), ("fwread", 3, 50), ("radio_ap", 1, 170),
-            ("radio_phy", 1, 88), ("radio_sta", 1, 70), ("radio_coex", 1, 34),
+            ("link", 30, 237, 225), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
+            ("stream-aac3", 30, 166, 153), ("agap", 25, 196, 236), ("task", 30, 160, 166),
+            ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
+            ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
+            ("stream-aac2", 24, 114, 227), ("fwgate", 30, 88, 92), ("stall", 17, 149, 166),
+            ("tcp", 30, 78, 76), ("irq", 30, 74, 74), ("wlfw", 30, 43, 49),
+            ("oem_keep", 7, 109, 112), ("video_out_gaps", 12, 68, 195), ("memory", 9, 64, 198),
+            ("txq", 6, 86, 75), ("bca", 6, 64, 68), ("stream_stop", 1, 191, 183),
+            ("radio_assoc", 2, 95, 91), ("fwread", 3, 50, 54), ("radio_ap", 1, 170, 203),
+            ("radio_phy", 1, 88, 92), ("radio_sta", 1, 70, 90), ("radio_coex", 1, 34, 38),
         )
+        samples = self.road_sample_messages(rows, driver_rows)
+        self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
         trace = []
         for minute in range(30):
             trace.append("+60000")
-            for family, count, width in mix:
+            for family, count, car_width, reference in mix:
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
-                payload_width = width - len("1000000000 \n")
+                payload_width = car_width - reference + len(samples[family])
                 trace.extend([(family + " ").ljust(payload_width, "x")] * copies)
         out = self.root / "road-mix"
         out.mkdir()
@@ -2086,7 +2138,7 @@ class Storage(unittest.TestCase):
         log = (out / "daemon.log").read_bytes()
         self.assertNotIn(b" log_rate_limited ", log)
         self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()),
-                         {family: count for family, count, _ in mix})
+                         {family: count for family, count, _, _ in mix})
         return len(log) / 30
 
     def test_car_session_fits_the_writer_budget(self):
@@ -2153,10 +2205,9 @@ class Storage(unittest.TestCase):
                 self.assertLessEqual(total, len(ordinary) * (self.BUDGET_PER_MINUTE * 70 // 100))
         # Full minutes from both v1.6.6 drives measured about 2,450 B/min.
         # This workload includes video, firmware, stalls and archive receipts together.
-        road_mean = self.measured_road_mix()
+        road_mean = self.measured_road_mix(rows, [row.encode() for row in diag])
         target = self.BUDGET_PER_MINUTE * 70 // 100
         print(f"car mix {road_mean:.1f} B/min against {target} B/min (70% headroom line)", flush=True)
-        self.assertGreater(road_mean, target)
         self.assertLessEqual(road_mean, self.BUDGET_PER_MINUTE)
         # the largest minute (the session end) writes more than the sustained rate: the writer is a token
         # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap

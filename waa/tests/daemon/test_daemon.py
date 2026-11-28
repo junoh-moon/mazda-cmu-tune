@@ -4205,6 +4205,25 @@ class Trial(unittest.TestCase):
         (self.root / "address").symlink_to(self.ap / "address")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
+    def road_radio_rows(self):
+        """Supply the storage budget with rows from the real BCA and radio probe."""
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("resources transport=wireless sample=active")
+        self.bca_cmd("signal 6 3 7 100 -")
+        self.logged("bca service=6 status=3")
+        self.advance(60)
+        self.logged("radio sta=1 ")
+        self.logged("radio_ap state=ENABLED ")
+        self.logged("radio_phy bands=1 ")
+        self.logged("radio_sta li=10 ")
+        self.logged("radio_coex bt_coex_state=1")
+        Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
+
     def test_wireless_link_rows(self):
         # The car session of 2026-11-22 ran at ~10 fps and its log could not
         # tell a link ceiling from a latency-bound sender or a slow reader.

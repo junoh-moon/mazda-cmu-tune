@@ -204,7 +204,7 @@ radio_request_psi() {
 }
 picked=$(radio_request_psi)
 checkv 'study INSTALL lets the selector publish the requested psi image' \
-    'echo "$picked" | grep -q "driver=diag .* fw=psi$" && cmp -s "$F/lib/firmware/3.0.35/$fw_name" "$psi"' 'echo "$picked"'
+    'echo "$picked" | sed "s/ ms=[0-9/-]*\$//" | grep -q "driver=diag .* fw=psi$" && cmp -s "$F/lib/firmware/3.0.35/$fw_name" "$psi"' 'echo "$picked"'
 rm -rf "$F/var/run/cmutune-radio-fw/active"
 # v1.6.5 used the same bytes and a plain "psi" pin. Its recipe survives on the reused USB.
 cp "$PKG/recipes/fw-psi.bin" "$default_pkg/recipes/"
@@ -224,7 +224,7 @@ check 'default INSTALL ignores other undeclared fw recipes' \
     '[ ! -e "$RD/fw-leftover" ] && ! grep -q "^leftover " "$RD/fw.pins"'
 picked=$(radio_request_psi)
 checkv 'default INSTALL with stray psi makes a psi request select stock as not shipped' \
-    'echo "$picked" | grep -q "driver=diag .* fw=stock fwwhy=not-shipped$"' 'echo "$picked"'
+    'echo "$picked" | sed "s/ ms=[0-9/-]*\$//" | grep -q "driver=diag .* fw=stock fwwhy=not-shipped$"' 'echo "$picked"'
 rm -f "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-leftover.bin"
 rm -rf "$F/var/run/cmutune-radio-fw/active"
 rm -f "$RD/want" "$F/data_persist/mx5-aa-dr/guard/waa-on" "$F/config-mfg/wl1271-nvs.bin" \

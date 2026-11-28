@@ -38,7 +38,9 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
     }
     const window = {opera: {version: () => 12.16}, performance: {now: () => now}};
     const cancel = id => jobs.delete(id);
-    if (api !== 'timer') {
+    // This unit's Opera, as far as known, has neither requestAnimationFrame nor performance.now.
+    if (api === 'timer') delete window.performance;
+    else {
         const prefix = api === 'oRAF';
         window[prefix ? 'oRequestAnimationFrame' : 'requestAnimationFrame'] =
             fn => later(() => {fired.push(fn); fn();}, gaps[samplingCalls++ % gaps.length]);

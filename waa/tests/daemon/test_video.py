@@ -158,11 +158,15 @@ class VideoRows(unittest.TestCase):
         clock1 = "1/4/4/4/0/8/0/30/30"
         clock2 = "2/5/5/5/0/1/0/50/50"
         a = state(119, {}, {}, {}, {}, vdrop="off", lat=clock1 + ":7/7/8/1")
-        b = state(150, {}, {}, {}, {}, vdrop="off", lat=clock1 + ":7/7/8/1!," + clock2 + ":!")
+        b = state(150, {}, {}, {}, {}, vdrop="off", fallback=1, lat=clock1 + ":7/7/8/1!," + clock2)
+        clock1_final = "1/4/4/5/0/8/0/31/31"
+        c = state(160, {}, {}, {}, {}, vdrop="off", fallback=1, lat=clock1_final + ":7/7/8/1!," + clock2)
         rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161000", "s wireless minute",
-                                f"w {b}", "t 221000", "s wireless minute", "s wireless end"])
+                                f"w {b}", "t 221000", "s wireless minute", f"w {c}", "s wireless end"])
         self.assertEqual([r.split(" lag=")[1] for _, r in rows if " lag=" in r],
-                         [clock1 + "o d=7/7/8/1", clock1 + "o d=7/7/8/1!", clock2 + "o d=!"])
+                         [clock1 + "o d=7/7/8/1", clock1 + "o d=7/7/8/1!", clock2 + "o",
+                          clock1_final + "o d=7/7/8/1"])
+        self.assertTrue(any(r.startswith("video_session ") and r.endswith(" d=!") for _, r in rows), rows)
 
     def test_wide_video_minute_keeps_complete_latency_and_first_picture(self):
         sec = 12345678

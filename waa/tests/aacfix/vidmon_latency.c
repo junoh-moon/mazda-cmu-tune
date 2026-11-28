@@ -169,6 +169,17 @@ static void *make_sink(const char *name, const char *id)
 }
 static void *pad_of(void *el, const char *name) { return !strcmp(name, "sink") ? el : NULL; }
 static void unref_pad(void *pad) { if (pad != &sink_pad) abort(); }
+static void *ref_pad(void *pad) { if (pad != &sink_pad) abort(); return pad; }
+static unsigned long install_events(void *pad, void *cb, void *user)
+{
+    (void)user;
+    return pad == &sink_pad && cb == (void *)sink_event;
+}
+/* Only the clock is simulated in the decision tests. Enforce the ARM gate's
+ * one-extra-reference contract whenever the sink probe holds a picture. */
+static void *pinned;
+static void *pin(void *buf) { if (pinned) abort(); return pinned = buf; }
+static void unpin(void *buf) { if (pinned != buf) abort(); pinned = NULL; }
 static void accepted(long long t)
 {
     stamp = t;
@@ -176,24 +187,76 @@ static void accepted(long long t)
 }
 static int displayed(long long t)
 {
-    static const uint64_t buf[4] = {0, 0, 0, 12345};
+    static uint64_t buffers[2][4] = {{0, 0, 0, 12345}, {0, 0, 0, 67890}};
+    void *buf = pinned == buffers[0] ? buffers[1] : buffers[0];
     stamp = t;
-    return shown(&sink_pad, (void *)buf, NULL);
+    return shown(&sink_pad, buf, NULL);
+}
+static void cold(void)
+{
+    static int clock_ready;
+    if (!clock_ready) {
+        if (pthread_cond_init(&delivery_cv, NULL)) abort();
+        clock_ready = 1;
+    }
+    if (pinned) {
+        n_deinit = play_ok;
+        gst_media_video_player_deinit(NULL, 0, 0, 0);
+        if (pinned) abort();
+    }
+    start(VD_OFF);
+    g_probes = 0;
+    q_timed = delivery_running = 1; /* ARM gate runs both real timers */
+    n_make = make_sink; n_pad = pad_of; n_probe = install_probe; n_unref = unref_pad;
+    n_event_probe = install_events; n_pad_ref = ref_pad; n_buf_ref = pin; n_buf_unref = unpin;
+    gst_element_factory_make("mfw_v4lsink", "sink");
+    n_push = push_ok;
 }
 static void warm(long long t)
 {
-    start(VD_OFF);
-    g_probes = 0;
-    q_timed = 1; /* deterministic clock; the ARM case runs the real timed publisher */
-    n_make = make_sink; n_pad = pad_of; n_probe = install_probe; n_unref = unref_pad;
-    gst_element_factory_make("mfw_v4lsink", "sink");
-    n_push = push_ok;
+    cold();
     accepted(t);
     if (!displayed(t + 3)) abort();
 }
 static int catchup(void)
 {
     int ok = 1;
+    cold();
+    accepted(300000); /* codec configuration can enter the FIFO before any picture */
+    for (int i = 0; i < 8; i++) accepted(300050 + i);
+    unsigned passed = 0;
+    for (int i = 0; i < 8; i++) passed += displayed(300060 + 3*i);
+    printf("%s startup before a clean hand-off: %u/8 admitted\n", passed == 8 ? "ok" : "FAIL", passed);
+    ok &= passed == 8;
+    for (int hz = 30; hz <= 60; hz += 30) {
+        long long t = 300000;
+        warm(t);
+        for (int i = 1; i <= 3; i++) accepted(t + i * 1000 / hz);
+        int first = displayed(t + 3 * 1000 / hz + 1);
+        for (int i = 4; i <= 5; i++) accepted(t + i * 1000 / hz);
+        unsigned pending = V.queue_count;
+        int second = displayed(t + 5 * 1000 / hz + 1);
+        int pass = pending == 4 && first && second;
+        printf("%s even %d Hz, %u pending, two arrivals since callback: admitted=%d,%d\n",
+               pass ? "ok" : "FAIL", hz, pending, first, second);
+        ok &= pass;
+    }
+    /* Exercise each half of the burst trigger alone. Drain each run. */
+    for (int spaced = 0; spaced <= 1; spaced++) {
+        long long t = 300000;
+        int interval = spaced ? 34 : 2;
+        warm(t);
+        for (int i = 1; i <= 3; i++) accepted(t + i * interval);
+        if (!spaced) ok &= displayed(t + 3 * interval + 1);
+        accepted(t + 4 * interval);
+        if (!spaced) accepted(t + 5 * interval);
+        long long decode = t + (spaced ? 4 : 5) * interval + 1;
+        int first = displayed(decode);
+        printf("%s catch-up on %s alone\n", first ? "FAIL" : "ok",
+               spaced ? "four since callback" : "four within 33 ms");
+        ok &= !first;
+        for (int i = 1; i < 4; i++) ok &= displayed(decode + i) == (i == 3);
+    }
     warm(178000);
     for (int i = 1; i <= 60; i++) {
         long long at = 178000 + i * 1000 / 60;
@@ -201,7 +264,8 @@ static int catchup(void)
         if (!displayed(at + 3)) ok = 0;
     }
     /* The next refresh can release the streaming thread up to 16 ms later.
-     * The first three decoded outputs are in the preceding clock minute. */
+     * The first three decoded outputs arrive in the preceding clock minute.
+     * The third becomes discardable only on the next minute's first decode. */
     for (int i = 0; i < 8; i++) accepted(179975 + i);
     long long t = 179991;
     unsigned kept = 0;
@@ -216,8 +280,8 @@ static int catchup(void)
     printf("%s catch-up newest at +%lld ms from first arrival (+%lld from bunch completion), kept=%u\n",
            ok && kept == 1 && t - 179982 <= 34 ? "ok" : "FAIL", t - 179975, t - 179982, kept);
     ok &= kept == 1 && t - 179982 <= 34;
-    ok &= expect("three stale pictures before the minute edge", ":3/3/8/5");
-    ok &= expect("four stale pictures after the minute edge", ":4/4/5/1");
+    ok &= expect("two confirmed successors before the minute edge", ":2/2/8/6");
+    ok &= expect("five confirmed successors after the minute edge", ":5/5/6/1");
     ok &= V.out.frames == 62; /* warm, sixty steady and the newest of eight */
 
     warm(240000);
@@ -229,11 +293,24 @@ static int catchup(void)
     warm(240000);
     for (int i = 0; i < 8; i++) accepted(240050 + i);
     ok &= !displayed(240060);
+    int pending_only = V.lat[V.lag_slot].drops == 0;
+    printf("%s first held output has no confirmed discard\n", pending_only ? "ok" : "FAIL");
+    ok &= pending_only;
     for (int i = 0; i < 3; i++) accepted(240061 + i); /* grows beyond entry depth */
     for (int i = 0; i < 10; i++) ok &= displayed(240065 + i);
     for (int i = 0; i < 8; i++) accepted(240100 + i);
     for (int i = 0; i < 8; i++) ok &= displayed(240110 + i);
     ok &= expect("growing queue latches pass-through", ":1/1/8/7!");
+
+    warm(240000);
+    for (int i = 0; i < 8; i++) accepted(240050 + i);
+    ok &= !displayed(240060);
+    stamp = 240061;
+    n_push = fail_push;
+    ok &= gst_media_video_player_appsrc_push_buffer(NULL, 0, (const uint8_t *)"x", 1, 0, 0) != 0;
+    int pass_after_failure = displayed(240062) && V.disabled;
+    printf("%s failed push restores passage before either deadline\n", pass_after_failure ? "ok" : "FAIL");
+    ok &= pass_after_failure;
 
     warm(240000);
     for (int i = 0; i < 8; i++) accepted(240050 + i);
@@ -252,7 +329,51 @@ static int catchup(void)
     ok &= expect("newer arrivals leave the original target in place", ":7/7/8/3");
     ok &= displayed(240082); /* no matching input */
     ok &= expect("loss of pairing after catch-up latches pass-through", ":7/7/8/3!");
+
+    warm(240000);
+    for (int i = 0; i < 8; i++) accepted(240050 + i);
+    int first = displayed(240060), early = displayed(240093), due = displayed(240094);
+    int bound = !first && !early && due && V.disabled;
+    printf("%s entire run has one 34 ms deadline: admitted=%d,%d,%d\n",
+           bound ? "ok" : "FAIL", first, early, due);
+    ok &= bound;
+
+    warm(240000);
+    for (int i = 0; i < 4; i++) accepted(240050 + i);
+    ok &= !displayed(240060);
+    n_deinit = play_ok;
+    gst_media_video_player_deinit(NULL, 0, 0, 0);
+    int ended = strstr(line, " ended=1 ") && strstr(line, "4/3/3/3/0/4/4/1/1:!");
+    printf("%s end retires the held pair and three unpaired inputs\n", ended ? "ok" : "FAIL");
+    ok &= ended;
+    warm(240000);
+    for (int i = 0; i < 4; i++) accepted(240050 + i);
+    ok &= !displayed(240060);
+    n_play = play_ok;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    printf("%s Play without Stop keeps the last decoded picture deliverable\n", pinned ? "ok" : "FAIL");
+    ok &= pinned != NULL;
+    ok &= displayed(240064); /* its successor wins */
     return ok;
+}
+
+static int fallback_rows(void)
+{
+    start(VD_OFF);
+    input(240000); output(240004);
+    stop_catchup(lag_minute(stamp));
+    input(300000); output(300004);
+    snapshot();
+    int once = strstr(line, "4/4/4/4/0/1/0/1/1:!,5/") && !strstr(line, "5/4/4/4/0/1/0/1/1:!");
+    printf("%s only the fallback minute has !\n", once ? "ok" : "FAIL");
+    input(480000); output(480004); /* the fallback minute has left the publication ring */
+    n_deinit = play_ok;
+    if (gst_media_video_player_deinit(NULL, 0, 0, 0)) abort();
+    int end = strstr(line, " ended=1 ") && strstr(line, " fallback=1") && !strstr(line, ":!");
+    printf("%s ended record keeps fallback after the minute expires\n", end ? "ok" : "FAIL");
+    start(VD_OFF);
+    snapshot();
+    return once && end && !strstr(line, " fallback=1");
 }
 
 static int mismatch(void)
@@ -358,6 +479,7 @@ int main(void)
 {
     int ok = burst();
     ok &= mismatch();
+    ok &= fallback_rows();
     ok &= catchup();
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,

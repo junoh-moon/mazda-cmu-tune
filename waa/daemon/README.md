@@ -189,11 +189,14 @@ The unmatched count includes inputs forgotten on resumption. Older seven-number 
 same `o` marker and have no ordered/stamped counts.
 
 The optional `d=drops/run/before/after` belongs to the same clock minute as `lag`.
-It counts decoded pictures discarded before the display sink. For the longest consecutive run,
-`before` is the pending count immediately before its first discard and `after` is the count
-immediately after its last. Seven discards from a bunch of eight add 10 bytes
-(` d=7/7/8/1`). A trailing `!` marks automatic fallback for the session. A minute with fallback
-and zero drops adds four bytes (` d=!`). A minute with neither adds zero bytes.
+A newer decoded picture confirms each discard. Its callback determines the clock minute. For
+the longest consecutive run, `before` and `after` give the FIFO depths recorded when the first
+and last discarded pictures retired their input entries. Seven discards from a bunch of eight add 10 bytes
+(` d=7/7/8/1`). A trailing `!` marks the minute catch-up switched to pass-through. With zero
+drops the same marker takes four bytes (` d=!`). It appears once when the daemon records that
+minute, including a late revision. Affected records also end with ` d=!` on `video_session`.
+Later minutes and revisions omit a marker already written. The player stays in pass-through
+until deinit ends its record.
 
 A daemon sample writes the completed clock minutes. The end sample includes the last available partial
 minute. A later tuple for the same clock minute supersedes the previous publication. A second due tuple

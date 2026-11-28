@@ -408,14 +408,15 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   the stock receiver puts its own dequeue time there, not the phone's, and the stock push does not use it.
 - `gst_element_factory_make` installs a buffer probe on the stock `mfw_v4lsink` sink pad and disables
   the `vpudec` decoder's periodic QoS drops. The probe timestamps admitted decoded pictures and performs
-  the bounded catch-up described below.
+  the bounded catch-up described below. A second probe observes flush events.
+- `gst_media_video_player_stop` releases a waiting picture before stock sets the pipeline to NULL.
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
-the first arrival of each new second, at play, at deinit and when catch-up switches off (about 2 KB). Under the
+the first arrival of each new second, at play, at deinit, when catch-up switches off and when its timed hand-off is admitted (about 2 KB). Under the
 mutex both video hooks share, a publication copies the counters and the newly matched delay samples (four bytes per sample); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
 (started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
@@ -502,48 +503,63 @@ cost on the i.MX6.
 
 ### Decoded-picture catch-up
 
-The default admits every picture until one decoded hand-off empties the arrival FIFO. Catch-up then
-requires one identified sink pad, confirmed `vdrop=off`, a running publisher with a monotonic timer
-and **4–11 accepted pictures** pending. The stock push still in progress is excluded. Four arrivals must
-also have accumulated since the previous decoded callback, or the newest four accepted arrivals must
-span at most 33 ms. Four evenly spaced pictures at 60 fps span 50 ms. Depth alone is a poor trigger.
-A low-lag drive minute peaked at three pending, and the fast minutes peaked at up to eleven.
+The default admits every picture until one decoded hand-off empties the arrival FIFO. A burst
+requires 4–11 accepted inputs pending. Four must have arrived since the last decoded callback,
+or the latest four accepted arrivals must span at most 33 ms. Four evenly spaced at 60 fps span
+50 ms. The stock push still in progress is excluded. Catch-up requires one monitored sink,
+confirmed `vdrop=off`, flush and Stop observation, and both timer threads running.
 
-At entry the probe reserves the newest accepted picture and discards the preceding decoded outputs
-in FIFO order. New arrivals cannot move that target. A bunch of eight can therefore use one sink hand-off
-instead of eight. A fresh run requires another observed empty FIFO. Each discarded output retires one
-arrival and contributes only to the discard counters. The admitted outputs supply `out`, gap and
-ordered lag measurements. H.264 decoding and the stock push run for every input. The receiver returns
-its credit at the push. With a 30 fps offer the display usually drains on its own, but a transport stall
-can still release several pictures together. This mechanism saves display service time after such a stall.
+The first eligible decoded picture stays available in one VPU buffer. Each newer decoded picture
+can replace the waiting one. Only that replacement counts as a discard. At most the initial
+burst depth minus one pictures can be discarded. New input cannot extend the run. A delivered
+picture and another empty FIFO are required before a new run. Configuration messages can occupy
+the FIFO without yielding pictures. They can affect the decision to wait, but only a real decoded
+successor retires a picture. The receiver acknowledges input at the stock push. Catch-up saves
+display service slots when several pictures arrive after a transport stall, including at 30 fps.
 
-On the pinned stock decoder, the output step adds a downstream buffer reference at 0x38a0 before
-`gst_pad_push` at 0x39b0. Its own periodic skip at 0x39bc consumes a timestamp without taking that
-reference. On probe FALSE the stock GStreamer sink-pad chain releases the downstream reference at
-0x55aa0 and returns `GST_FLOW_OK` at 0x55afc. The probe holds no reference. The decoder tests older
-occupied pool slots for writability at 0x4904, calls `VPU_DecOutFrameDisplayed` at 0x493c and retires
-the slot. The display sink increments its outstanding count only after successful `VIDIOC_QBUF` at
-0x80f4 and decrements it after successful dequeue at 0x5988. A discarded picture never enters that
-chain. The decoder's QoS and B-picture skip modes cannot select this particular set of decoded outputs.
+The deadline is **34 ms from the first hold**, about two 60 Hz refresh periods. The entire burst
+shares that deadline. At expiry a dedicated thread switches the player to pass-through, takes a
+pad reference and waits for the sink's stream lock. A newer decode or teardown winning that lock
+can immediately return the old VPU slot. Once inside, the worker rechecks the held picture and
+transfers its reference to `gst_pad_chain`. The public chain takes the same recursive lock and
+runs the probe before calling the sink. Stop, flush and deinit invalidate a pending delivery
+before forwarding. A Play without a preceding Stop preserves the latest picture. While the worker
+is occupied, other players pass every picture. The worker sleeps on a monotonic condition and
+uses the process default thread stack for the stock render call. The journal publisher has its
+own thread. OS scheduling, an occupied stream lock and the stock display driver can add time
+after the deadline.
 
-The existing publisher watches the fixed target for 100 ms (six nominal refresh periods). Once the target
-passes, its next input also gets 100 ms to produce a decoded callback. That callback shows the streaming
-thread has returned from the previous hand-off. Silence with an empty FIFO needs no timer. Expiry, a
-failed push after a discard, loss of pairing, or growth beyond the entry depth during verification
-switches catch-up off through the player's deinit. Later callbacks pass. The timer can publish the
-fallback even when both video hooks are silent. The decoder's `framedrop` property stays FALSE.
+On the pinned ARM GStreamer core, `gst_pad_chain` branches at 0x57588 to the common chain, which
+loads the pad's stream mutex at 0x55360 and locks it at 0x55378. Both the probe at 0x55438 and
+the element chain at 0x55500 run under that lock. Probe FALSE consumes the downstream reference
+at 0x55aa0. The decoder takes that reference at 0x38a0 before its push at 0x39b0. Its own skip
+at 0x39bc takes none. The decoder excludes its latest generation at 0x48f0 before checking
+older slots for writability at 0x4904 and returning them at 0x493c.
 
-The preload appends `:drops/longest/before/after` to the affected clock minute's `lat` tuple.
-Before and after are the depths immediately before the first and after the last discard of that
-minute's longest run. A run crossing a minute boundary contributes to each minute. A latched fallback
-adds `!` (or just `:!` without drops). The daemon emits the suffix as `d=` beside `lag=`.
-An ordinary minute adds zero journal bytes. The example ` d=7/7/8/1` adds ten bytes.
+The stock player sets `frame-plus=2` at 0x20a4. The decoder adds it to the VPU minimum at
+0x4564–0x4574 and registers that total at 0x5ad4. The negotiated count of five includes the
+three required frames and both extras. The sink normally retains one displayed buffer. Its
+outstanding count rises after successful QBUF at 0x80f4 and falls after DQBUF at 0x5988.
+The probe holds at most one other picture, the newest generation already excluded from reclamation.
 
-The ARM gate passes individually numbered buffers through the stock decoder output step and the real
-sink pad. A counting chain replaces hardware rendering. In the deterministic clock fixture with
-3 ms per decoded picture, the newest of eight reaches the sink 30 ms after the last arrival. Hardware
-decode time, VPU/V4L2 buffer return and panel scanout need a car. The timeout bounds further discards
-when progress fails. It cannot restart a blocked driver.
+After a burst, the publisher gives a pending input 100 ms to produce the next decoded callback.
+A failed push, growth beyond the starting depth during verification, lost pairing or a missed
+deadline latches pass-through through deinit. The latch does not change the decoder's
+`framedrop` property. A growing burst or a player transition can end catch-up early.
+
+The affected minute's `lat` tuple adds `:drops/longest/before/after`. The confirming decode
+determines the minute. The two depths come from retiring the first and last held pictures'
+inputs in that minute's longest run. A held picture keeps its original arrival for a timed
+hand-off. An interrupted hold contributes one unmatched input at teardown. Only admitted pictures
+supply `out`, gaps and ordered lag. The transition minute carries `!` and the preload retains
+`fallback=1` for the session summary. The daemon writes the marker once at the transition and
+once at session end. An ordinary minute adds zero journal bytes. The suffix ` d=7/7/8/1` adds ten.
+
+The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. It
+substitutes a counting sink chain for hardware rendering. With four accepted inputs and three
+decoded pictures, only the third reaches that chain after silence. The deterministic display
+model uses 3 ms per decode and a 17 ms display slot. It admits the newest of eight 30 ms after
+the final arrival. Physical VPU return, V4L2 progress and visible panel timing require the car.
 
 ## Decoder display drop (`vidmon.c`)
 

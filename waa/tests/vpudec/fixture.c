@@ -19,15 +19,17 @@
  *     downstream of it.
  *
  *   fixture <n> <lateness_us>...   for each lateness: one QoS event (proportion 1.0, that difference), then n pictures
- *   fixture catchup|watchdog        stock arrivals, decoded outputs, real sink pad; its chain consumes a refresh slot
+ *   fixture <scenario>             stock arrivals, numbered decoded outputs and the real display sink pad
  * Prints "TEST made framedrop=<0|1> mask=<hex>", per lateness "TEST qos lateness_us=<l> sent=<0|1> pushed=<p>
  * dropped=<d> config=<calls> mode=<last mode|-1> at=<numbers of the dropped pictures, 1-based over the run>", "TEST end". */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PLUGIN "/usr/lib/gstreamer-0.10/libmfw_vpu.so"
@@ -51,6 +53,16 @@ extern void gst_mini_object_unref(void *object);
 extern int gst_mini_object_is_writable(void *object);
 extern void g_object_get(void *object, const char *first, ...);
 extern int gst_media_video_player_appsrc_push_buffer(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
+
+extern int gst_media_video_player_stop(void *, int);
+extern int gst_media_video_player_deinit(void *, int);
+extern void *gst_pipeline_new(const char *);
+extern void *g_main_loop_new(void *, int);
+extern void *gst_event_new_flush_start(void);
+extern void *gst_event_new_flush_stop(void);
+extern void *gst_event_new_tag(void *);
+extern void *gst_tag_list_new(void);
+extern void gst_pad_set_event_function(void *, int (*)(void *, void *));
 
 /* the VPU wrapper and timestamp manager calls the path reaches (see above) */
 static unsigned picture, pushed, dropped, configs;
@@ -82,16 +94,45 @@ static int counted(void *pad, void *buf)
 }
 
 typedef int (*output_fn)(void *, void **, void *);
-static unsigned latest, flow_errors, busy_buffers;
+static unsigned flow_errors;
+static void *pool[128]; /* Keep the decoder's own reference until all downstream paths have returned it. */
+static pthread_mutex_t display_mx = PTHREAD_MUTEX_INITIALIZER;
+struct display { unsigned count, latest; long long at; };
+static struct display panel;
+static struct display displayed(void)
+{
+    pthread_mutex_lock(&display_mx);
+    struct display state = panel;
+    pthread_mutex_unlock(&display_mx);
+    return state;
+}
+static unsigned busy_buffers(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof pool / sizeof *pool; i++)
+        if (pool[i] && !gst_mini_object_is_writable(pool[i])) n++;
+    return n;
+}
+static long long clock_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
 
-/* The real sink pad and probes still run. Only the hardware render chain is replaced.
- * Charge one simulated 60 Hz display service slot for each decoded picture it accepts. */
+/* Count admissions to the real sink pad and read the picture number at chain entry. */
 static int display_slot(void *pad, void *buf)
 {
     uint8_t *data;
     memcpy(&data, (const char *)buf + 0x10, sizeof data); /* pinned ARM GstBuffer.data, stock player 0x429c */
-    latest = *data;
-    return counted(pad, buf);
+    (void)pad;
+    pthread_mutex_lock(&display_mx);
+    panel.latest = *data;
+    panel.count++;
+    panel.at = clock_ms();
+    pthread_mutex_unlock(&display_mx);
+    gst_mini_object_unref(buf);
+    return 0;
 }
 
 static void decoded(output_fn output, void *dec, uint8_t number)
@@ -104,8 +145,7 @@ static void decoded(output_fn output, void *dec, uint8_t number)
     if (output(dec, &buf, NULL)) flow_errors++;
     /* The decoder uses this predicate on each older frame pool slot at 0x4904,
      * before passing its frame to VPU_DecOutFrameDisplayed at 0x493c. */
-    if (!gst_mini_object_is_writable(buf)) busy_buffers++;
-    gst_mini_object_unref(buf);
+    pool[number] = buf;
 }
 
 static int arrive(void *player)
@@ -114,7 +154,7 @@ static int arrive(void *player)
     return gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
 }
 
-static int wait_disabled(void)
+static int wait_state(const char *field)
 {
     char line[4096], identity[48];
     snprintf(identity, sizeof identity, " pid=%d ", getpid());
@@ -126,8 +166,9 @@ static int wait_disabled(void)
             int read_line = fgets(line, sizeof line, state) != NULL;
             fclose(state);
             if (read_line && strstr(line, identity)) {
+                if (field && strstr(line, field)) return 1;
                 char *lag = strstr(line, " lat=");
-                if (lag) {
+                if (!field && lag) {
                     lag += 5;
                     lag[strcspn(lag, " \n")] = 0;
                     if (strchr(lag, '!')) {
@@ -142,7 +183,101 @@ static int wait_disabled(void)
     return 0;
 }
 
-static int catchup(output_fn output, void *dec, void *src, int watchdog)
+/* The serialized tag's stock send_event owns the recursive pad stream lock.
+ * While its handler runs, a timeout can request delivery but cannot enter this
+ * pad. A recursive decoder callback or lifecycle edge can win the race first. */
+static struct {
+    output_fn output;
+    void *dec, *player, *marker;
+    const char *action;
+    int held, wait_for_timer, timed, edge_ok;
+} edge;
+
+static int event(void *pad, void *ev)
+{
+    if (ev == edge.marker) {
+        decoded(edge.output, edge.dec, 61);
+        edge.held = !gst_mini_object_is_writable(pool[61]) && busy_buffers() == 1;
+        if (edge.wait_for_timer) edge.timed = wait_state(NULL);
+        if (!strcmp(edge.action, "published")) {
+            edge.edge_ok = displayed().latest == 60; /* the timeout publication preceded the hand-off */
+        } else if (!strcmp(edge.action, "successor")) {
+            decoded(edge.output, edge.dec, 62);
+            edge.edge_ok = displayed().latest == 62;
+        } else if (!strcmp(edge.action, "flush")) {
+            edge.edge_ok = gst_pad_send_event(pad, gst_event_new_flush_start()) &&
+                           gst_pad_send_event(pad, gst_event_new_flush_stop());
+        } else if (!strcmp(edge.action, "stop")) {
+            edge.edge_ok = !gst_media_video_player_stop(edge.player, 0);
+        } else {
+            edge.edge_ok = !gst_media_video_player_deinit(edge.player, 0);
+        }
+        /* Still inside the stream lock. No old pool reference may be left
+         * waiting behind the newer output or behind a completed teardown. */
+        if (strcmp(edge.action, "published"))
+            edge.edge_ok &= gst_mini_object_is_writable(pool[61]);
+    }
+    gst_mini_object_unref(ev);
+    return 1;
+}
+
+/* Run the failing input and its decoded successor under the serialized tag's
+ * stream lock. The stock failure can take longer than the timer on a busy CPU.
+ * In C, picture 70 must reach the pad before the worker can replay picture 69. */
+static int interrupted_event(void *pad, void *ev)
+{
+    (void)pad;
+    if (ev == edge.marker) {
+        decoded(edge.output, edge.dec, 69);
+        edge.held = !gst_mini_object_is_writable(pool[69]) && busy_buffers() == 1;
+        edge.edge_ok = arrive(NULL) != 0;
+        decoded(edge.output, edge.dec, 70);
+        edge.edge_ok &= displayed().latest == 70 && gst_mini_object_is_writable(pool[69]);
+    }
+    gst_mini_object_unref(ev);
+    return 1;
+}
+
+static void last_picture(output_fn output, void *dec, void *pad, void *player, const char *scenario)
+{
+    unsigned bad_push = 0, held = 0, returned = 0;
+    for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
+    if (!strcmp(scenario, "tail")) {
+        long long start = clock_ms();
+        for (unsigned i = 61; i <= 63; i++) {
+            decoded(output, dec, i);
+            if (!gst_mini_object_is_writable(pool[i]) && busy_buffers() == 1) held++;
+        }
+        struct display before_timeout = displayed();
+        /* Three decoded pictures for four accepted messages. No fourth picture
+         * or further input ever arrives. Only timeout delivery can show 63. */
+        int timed = wait_state(NULL);
+        while (busy_buffers() && clock_ms() - start < 2000) usleep(1000);
+        struct display after = displayed();
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u fallback=%d elapsed_ms=%lld\n",
+               held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, timed,
+               after.count > 60 ? after.at - start : -1LL);
+    } else {
+        edge.output = output;
+        edge.dec = dec;
+        edge.player = player;
+        edge.wait_for_timer = strncmp(scenario, "held-", 5) != 0;
+        edge.action = edge.wait_for_timer ? scenario : scenario + 5;
+        gst_pad_set_event_function(pad, event);
+        edge.marker = gst_event_new_tag(gst_tag_list_new());
+        int sent = gst_pad_send_event(pad, edge.marker);
+        for (unsigned i = 0; i < 200; i++) {
+            if (!busy_buffers()) { returned = 1; break; }
+            usleep(1000);
+        }
+        struct display after = displayed();
+        if (!strcmp(scenario, "published")) edge.edge_ok &= wait_state(" out=61 ");
+        printf("\nTEST %s sent=%d held=%d timed=%d edge=%d count=%u newest=%u returned=%u badpush=%u\n",
+               scenario, sent, edge.held, edge.timed, edge.edge_ok, after.count - 60, after.latest, returned, bad_push);
+    }
+}
+
+static int catchup(output_fn output, void *dec, void *src, const char *scenario)
 {
     if (!gst_plugin_load_file("/usr/lib/gstreamer-0.10/libmfw_gst_v4lsink.so", NULL) ||
         !gst_plugin_load_file("/usr/lib/gstreamer-0.10/libgstapp.so", NULL)) return 1;
@@ -153,35 +288,55 @@ static int catchup(output_fn output, void *dec, void *src, int watchdog)
     if (!pad) return 1;
     gst_pad_set_chain_function(pad, display_slot);
     if (gst_pad_link_full(src, pad, 0) || !gst_pad_set_active(pad, 1) || !gst_pad_set_active(src, 1)) return 1;
-    /* Stock push uses only the player's appsrc at +4. It accepts every arrival;
-     * the real decoder output step below models completion of that same picture. */
-    void *player[2] = {NULL, app};
+    /* The stock player reads its appsrc at +4. Stop sets the pipeline (+0) NULL
+     * if a main loop (+0x1c) exists. Deinit frees its record at 0x535c. */
+    void **player = calloc(1, 0x68);
+    if (!player) return 1;
+    player[0] = gst_pipeline_new("stock-stop");
+    player[1] = app;
+    if (!strcmp(scenario, "stop") || !strcmp(scenario, "held-stop")) player[7] = g_main_loop_new(NULL, 0);
     unsigned bad_push = 0;
     for (unsigned i = 1; i <= 60; i++) {
         bad_push += arrive(player) != 0;
         decoded(output, dec, i);
         usleep(16667);
     }
-    unsigned even = pushed, first = 0, newest = 0, interrupted = 0, fallback = 0;
+    int watchdog = !strcmp(scenario, "watchdog");
+    if (!watchdog && strcmp(scenario, "catchup")) {
+        last_picture(output, dec, pad, player, scenario);
+        puts("TEST end");
+        return 0;
+    }
+    unsigned even = displayed().count, first = 0, newest = 0, interrupted = 0, fallback = 0;
     int disabled = 0;
     /* One healthy bunch, one interrupted after the first stale decoded picture,
      * then one more to establish the rest of the session runs normally. */
     for (unsigned batch = 0; batch < 3; batch++) {
-        unsigned before = pushed;
+        unsigned before = displayed().count;
         for (unsigned i = 1; i <= 8; i++) bad_push += arrive(player) != 0;
-        for (unsigned i = 1; i <= 8; i++) {
-            decoded(output, dec, 60 + batch * 8 + i);
-            if (batch == 1 && i == 1) {
-                if (watchdog) disabled = wait_disabled();
-                else bad_push += arrive(NULL) == 0;
-            }
+        unsigned next = 1;
+        if (batch == 1 && !watchdog) {
+            edge.output = output;
+            edge.dec = dec;
+            edge.marker = gst_event_new_tag(gst_tag_list_new());
+            gst_pad_set_event_function(pad, interrupted_event);
+            bad_push += !gst_pad_send_event(pad, edge.marker) || !edge.held || !edge.edge_ok;
+            next = 3;
+        } else if (batch == 1) {
+            /* The previous newest reached the sink. Inputs now wait with no
+             * decoded callback and no held picture. Only the 100 ms watchdog
+             * can publish this fallback. */
+            disabled = wait_state(NULL);
         }
-        if (!batch) first = pushed - before, newest = latest;
-        else if (batch == 1) interrupted = pushed - before;
-        else fallback = pushed - before;
+        for (unsigned i = next; i <= 8; i++)
+            decoded(output, dec, 60 + batch * 8 + i);
+        struct display after = displayed();
+        if (!batch) first = after.count - before, newest = after.latest;
+        else if (batch == 1) interrupted = after.count - before;
+        else fallback = after.count - before;
     }
     printf("\nTEST %s even=%u burst=%u newest=%u interrupted=%u fallback=%u flow=%u busy=%u badpush=%u silent_record=%d\n",
-           watchdog ? "watchdog" : "catchup", even, first, newest, interrupted, fallback, flow_errors, busy_buffers,
+           watchdog ? "watchdog" : "catchup", even, first, newest, interrupted, fallback, flow_errors, busy_buffers(),
            bad_push, disabled);
     puts("TEST end");
     return 0;
@@ -206,8 +361,12 @@ int main(int argc, char **argv)
     g_object_get(dec, "framedrop", &framedrop, "framedrop-level-mask", &mask, NULL);
     printf("TEST made framedrop=%d mask=%#x\n", framedrop, mask);
     void *src = gst_element_get_static_pad(dec, "src");
-    if (!strcmp(argv[1], "catchup") || !strcmp(argv[1], "watchdog"))
-        return src ? catchup(output, dec, src, !strcmp(argv[1], "watchdog")) : 1;
+    if (!n) {
+        int rc = src ? catchup(output, dec, src, argv[1]) : 1;
+        for (unsigned i = 0; i < sizeof pool / sizeof *pool; i++)
+            if (pool[i]) gst_mini_object_unref(pool[i]);
+        return rc;
+    }
     void *in = gst_pad_new_from_template(
         gst_pad_template_new("in", 2 /* GST_PAD_SINK */, 0 /* GST_PAD_ALWAYS */, gst_caps_new_any()), "in");
     gst_pad_set_chain_function(in, counted);

@@ -51,6 +51,7 @@ static struct {
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     long long lat_pid, lat_sid;
+    int fallback_logged; /* the transition was written for this player record */
     char lat_seen[3][160]; /* complete clock-minute fields accepted by the writer, including revisions */
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
     long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
@@ -218,6 +219,7 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
         long long pid = num("pid", -1), sid = num("sid", -1);
         if (pid != vd.lat_pid || sid != vd.lat_sid) {
             memset(vd.lat_seen, 0, sizeof vd.lat_seen);
+            vd.fallback_logged = 0;
             vd.lat_pid = pid, vd.lat_sid = sid;
         }
         for (unsigned i = 0; i < 3 && *v != '-'; i++) {
@@ -227,10 +229,13 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
             if (!n || n + 4 >= sizeof vd.lat_seen[0]) break;
             char lag[sizeof vd.lat_seen[0]];
             int len = snprintf(lag, sizeof lag, "%.*so", (int)lag_len, v);
-            if (n > lag_len)
-                len += snprintf(lag + len, sizeof lag - len, " d=%.*s", (int)(n - lag_len - 1), v + lag_len + 1);
+            int fallback = v[n - 1] == '!';
+            size_t fields = n - lag_len;
+            if (fallback && vd.fallback_logged) fields--;
+            if (fields > 1)
+                len += snprintf(lag + len, sizeof lag - len, " d=%.*s", (int)(fields - 1), v + lag_len + 1);
             char *seen = vd.lat_seen[minute % 3];
-            if ((end || minute < now_s / 60 || num("ended", 0)) && strcmp(lag, seen)) {
+            if ((end || minute < now_s / 60 || num("ended", 0)) && (strlen(seen) != n || memcmp(v, seen, n))) {
                 /* Reserve a signed 64-bit timestamp, its space and the newline.
                  * An unusually wide row or a second due minute keeps its own whole field. */
                 int wrote;
@@ -240,7 +245,11 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
                     wrote = note("video transport=%s lag=%s", vd.transport, lag);
                 else
                     wrote = note("video lag=%s", lag);
-                if (wrote) memcpy(seen, lag, (size_t)len + 1);
+                if (wrote) {
+                    memcpy(seen, v, n);
+                    seen[n] = 0;
+                    vd.fallback_logged |= fallback;
+                }
             }
             if (v[n] != ',') break;
             v += n + 1;
@@ -609,12 +618,12 @@ static void session_rows(void)
     memcpy(vd.rep, id, sizeof id);
     note("video_session transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
          "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
-         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s",
+         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s%s",
          vd.transport, id[1], num("ended", -1), num("starts", -1), id[2], id[3], num("bytes", -1), num("keys", -1),
          num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
          num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
          num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
-         num("probe", -1), vdrop());
+         num("probe", -1), vdrop(), num("fallback", 0) == 1 ? " d=!" : "");
 }
 
 /* G10: the first picture's stamp at the 20 s early sample, when the record has it already: a session

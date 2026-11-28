@@ -19,6 +19,10 @@ event, then N pictures; the pictures are numbered over the whole run.
   C/W  real decoder output step and display sink pad, a counting render chain in place of V4L2: no loss at 60 Hz,
      one display slot used for an eight-picture bunch, passage after a stock push failure or a silent decoded pad.
      The independent publisher must publish the silent failure before either pad moves again.
+  tail  four accepted inputs, three decoded outputs. Each owns one pool slot until superseded or delivered.
+  successor/flush/stop/deinit  a serialized event blocks timeout delivery until a newer decoded picture or teardown
+     has won. The pending picture must never render after that edge. All buffers must return to the decoder.
+  held-flush/held-stop/held-deinit  cancel while the probe still owns the picture, before its timer is due.
 """
 import argparse
 from pathlib import Path
@@ -71,7 +75,7 @@ def main():
                         "-Wl,--no-as-needed", f"-L{lib}", "-laap_vdplayer",
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
                                                  "libgobject-2.0.so.0", "libglib-2.0.so.0")],
-                        "-ldl", "-Wl,--allow-shlib-undefined",
+                        "-ldl", "-lpthread", "-lrt", "-Wl,--allow-shlib-undefined",
                         f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
 
@@ -104,9 +108,23 @@ def main():
             _, _, text = run(args, work, True, scenario)
             print(text, flush=True)
             result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
-            need(result == f"TEST {scenario} even=60 burst=1 newest=68 interrupted=7 fallback=8 flow=0 busy=0 "
+            need(result == f"TEST {scenario} even=60 burst=1 newest=68 interrupted={8 if scenario == 'watchdog' else 7} fallback=8 flow=0 busy=0 "
                            f"badpush=0 silent_record={int(scenario == 'watchdog')}",
                  f"{name} one refresh slot for newest of eight, writable buffers and session fallback: {result}")
+        for scenario in ("tail", "published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
+            _, _, text = run(args, work, True, scenario)
+            result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
+            row = dict(x.split("=") for x in result.split()[2:])
+            if scenario == "tail":
+                elapsed = int(row.pop("elapsed_ms"))
+                need(row == dict(held="3", before="60", count="1", newest="63", busy="0", badpush="0", fallback="1")
+                     and 0 <= elapsed < 150, f"{scenario} three decoded pictures, newest reaches sink after silence: {result}")
+            else:
+                latest = {"successor": 62, "published": 61}.get(scenario, 60)
+                need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
+                                 edge="1", count=str(int(latest != 60)),
+                                 newest=str(latest), returned="1", badpush="0"),
+                     f"{scenario} pending timeout cannot render after the winning edge: {result}")
     print(("VPUDEC FAIL " + " ".join(fails)) if fails else "VPUDEC PASS", flush=True)
     return 1 if fails else 0
 

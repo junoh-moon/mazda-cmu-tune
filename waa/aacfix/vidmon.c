@@ -15,10 +15,11 @@
  *       time, size and whether its first slice NAL is an IDR/SPS (a key frame). The u64 ts is not read: the
  *       stock receiver puts its own dequeue time there, not the phone's (and the stock push does not use it)
  *   gst_element_factory_make                   for the factory "mfw_v4lsink" only: a buffer probe on the
- *       new sink's "sink" pad that admits decoded frames and can discard stale pictures in a bunch.
+ *       new sink's "sink" pad that admits decoded frames and discards a waiting picture on its successor.
  *       For the factory "vpudec" (the i.MX decoder) only: its property framedrop set FALSE; any other
  *       factory: untouched
  *   gst_media_video_player_play                a (re)start: the next frame closes no gap
+ *   gst_media_video_player_stop                cancel a waiting delivery before the stock pipeline goes NULL
  *   gst_media_video_player_deinit              the session's end: ended=1, the record kept aside for the
  *       publisher (E); the next frame or play starts a new record (sid+1)
  * Per frame: one clock read and a few additions under a mutex. The state file /tmp/waa-aac/video (one
@@ -48,30 +49,39 @@
 #define VD_LIB "libaap_vdplayer.so"
 #define GST_LIB "libgstreamer-0.10.so.0"
 #define GOBJ_LIB "libgobject-2.0.so.0"
+#define GLIB_LIB "libglib-2.0.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
-enum { CATCH_MIN = 4, CATCH_MAX = 11, BUNCH_MS = 33, RECOVERY_MS = 100 };
+enum { CATCH_MIN = 4, CATCH_MAX = 11, BUNCH_MS = 33, HOLD_MS = 34, RECOVERY_MS = 100 };
 #ifndef VIDMON_LINE /* the state line's buffer; only the host test (waa/tests/aacfix/host_video.c) makes it smaller */
 #define VIDMON_LINE 4096
 #endif
 
 typedef int (*vpush_fn)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int (*vcall_fn)(void *, int, int, int);
+typedef int (*vstop_fn)(void *, int);
 typedef void *(*make_fn)(const char *, const char *);
 typedef void *(*pad_fn)(void *, const char *);
 typedef unsigned long (*probe_fn)(void *, void *, void *);
 typedef void (*unref_fn)(void *);
+typedef void *(*ref_fn)(void *);
+typedef int (*chain_fn)(void *, void *);
 typedef void *(*findprop_fn)(void *, const char *);
 typedef void (*gobj_fn)(void *, const char *, ...);
 static vpush_fn n_push;
 static vcall_fn n_play, n_deinit;
+static vstop_fn n_stop;
 static make_fn n_make;
 static pad_fn n_pad;
-static probe_fn n_probe;
-static unref_fn n_unref;
+static probe_fn n_probe, n_event_probe;
+static ref_fn n_pad_ref, n_buf_ref;
+static unref_fn n_unref, n_buf_unref;
+static void (*n_stream_lock)(void *), (*n_stream_unlock)(void *);
+static chain_fn n_chain;
 static findprop_fn n_find;
 static gobj_fn n_set, n_get;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
 static void *g_sink_pad; /* identity only, owned by the sink */
+static int g_events; /* flush probe installed on this sink */
 /* the decoder's display drop since the last deinit (v_mx): no decoder made, framedrop set FALSE, no such property,
  * not done (a GObject call missing or the property still TRUE) */
 enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
@@ -92,8 +102,22 @@ struct lag_minute {
     unsigned ms[LAT_FRAMES], sorted;
 };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
+struct queued_input { long long at; unsigned gap; };
+struct picture_refs { void *pad, *buf; };
+/* v_mx. Only the delivery thread uses gst_pad_chain. Once it takes the references,
+ * cancellation only invalidates its admission token; the chain consumes the buffer. */
+static struct {
+    struct picture_refs refs;
+    struct queued_input input;
+    unsigned depth;
+    long long until;
+    int valid, chaining;
+} held;
+static pthread_cond_t delivery_cv;
+static pthread_t delivery_thread;
+static int delivery_running, delivery_busy;
 struct vstate {
-    unsigned sid, ended, starts, keys, fails, frame_max;
+    unsigned sid, ended, starts, keys, fails, frame_max, disabled;
     unsigned long long bytes;
     long long first_ms, last_ms, big_ms, sec, pub_sec, asked; /* asked: the second the publisher was asked for */
     struct side in, out;
@@ -103,11 +127,11 @@ struct vstate {
     /* The lag samples below are copied incrementally. The input rings stay private. */
     struct { long long t; unsigned size; } recent[RECENT]; /* the latest arrivals */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
-    struct { long long at; unsigned gap; } queue[RECENT];
+    struct queued_input queue[RECENT];
     unsigned queue_head, queue_count, skipped_outputs, lag_slot;
     unsigned pushing, at_probe; /* one push in flight; accepted input ordinal at the last sink callback */
     unsigned ready, remaining, entry_depth; /* saw an empty FIFO; stale outputs left before the fixed target */
-    unsigned tried, disabled, verify_next; /* verify the first output following the target */
+    unsigned tried, verify_next, stopped, flushing;
     long long deadline; /* nonzero while waiting for a decoded hand-off, CLOCK_MONOTONIC ms */
     long long high_since, matched_at, matched_sec;
     unsigned matched_ms;
@@ -154,10 +178,18 @@ __attribute__((constructor)) static void vresolve(void)
     int e = errno;
     n_push = (vpush_fn)next_of(VD_LIB, "gst_media_video_player_appsrc_push_buffer");
     n_play = (vcall_fn)next_of(VD_LIB, "gst_media_video_player_play");
+    n_stop = (vstop_fn)next_of(VD_LIB, "gst_media_video_player_stop");
     n_deinit = (vcall_fn)next_of(VD_LIB, "gst_media_video_player_deinit");
     n_make = (make_fn)next_of(GST_LIB, "gst_element_factory_make");
     n_pad = (pad_fn)next_of(GST_LIB, "gst_element_get_static_pad");
     n_probe = (probe_fn)next_of(GST_LIB, "gst_pad_add_buffer_probe");
+    n_event_probe = (probe_fn)next_of(GST_LIB, "gst_pad_add_event_probe");
+    n_pad_ref = (ref_fn)next_of(GST_LIB, "gst_object_ref");
+    n_buf_ref = (ref_fn)next_of(GST_LIB, "gst_mini_object_ref");
+    n_buf_unref = (unref_fn)next_of(GST_LIB, "gst_mini_object_unref");
+    n_chain = (chain_fn)next_of(GST_LIB, "gst_pad_chain");
+    n_stream_lock = (void (*)(void *))next_of(GLIB_LIB, "g_static_rec_mutex_lock");
+    n_stream_unlock = (void (*)(void *))next_of(GLIB_LIB, "g_static_rec_mutex_unlock");
     n_unref = (unref_fn)next_of(GST_LIB, "gst_object_unref");
     n_find = (findprop_fn)next_of(GOBJ_LIB, "g_object_class_find_property");
     n_set = (gobj_fn)next_of(GOBJ_LIB, "g_object_set");
@@ -314,6 +346,7 @@ static void write_snap(void)
     for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms */
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
                        S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
+    if (S.disabled) ADD(snprintf(b + at, sizeof b - at, " fallback=1"));
     if (latency) {
         ADD(snprintf(b + at, sizeof b - at, " lnear="));
         ADD(list(b + at, sizeof b - at, S.near, 0));
@@ -371,9 +404,55 @@ static struct lag_minute *lag_minute(long long now);
 /* v_mx held. Latch for the whole player record, including pause and resume. */
 static void stop_catchup(struct lag_minute *m)
 {
+    if (V.disabled) return;
     V.disabled = m->off = 1;
     V.deadline = V.remaining = V.verify_next = 0;
     v_force = 1;
+}
+static void publish_ask(int edge);
+/* Wait for the pad with just a pad reference. A decoder or Stop winning the
+ * stream lock can still return the held buffer immediately. Never wait for
+ * this lock or call the sink chain under v_mx. */
+static void *deliver_latest(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&v_mx);
+    for (;;) {
+        while (!held.valid) pthread_cond_wait(&delivery_cv, &v_mx);
+        long long now = mono_ms();
+        if (now < held.until) {
+            struct timespec until = {held.until / 1000, (held.until % 1000) * 1000000};
+            pthread_cond_timedwait(&delivery_cv, &v_mx, &until);
+            continue;
+        }
+        slot_locked(now / 1000);
+        stop_catchup(lag_minute(now));
+        delivery_busy = 1; /* even a new player must pass until this worker is free */
+        void *pad = n_pad_ref(held.refs.pad);
+        pthread_mutex_unlock(&v_mx);
+        publish_ask(0);
+        void *lock;
+        /* GST_PAD_STREAM_LOCK on the pinned ARM core: gst_pad_chain loads
+         * the GStaticRecMutex pointer at 0x55360 and locks it at 0x55378. */
+        memcpy(&lock, (const char *)pad + 0x34, sizeof lock);
+        n_stream_lock(lock);
+        pthread_mutex_lock(&v_mx);
+        if (held.valid) {
+            held.chaining = 1;
+            struct picture_refs refs = held.refs;
+            pthread_mutex_unlock(&v_mx);
+            n_chain(refs.pad, refs.buf); /* recursively locks the pad and consumes the buffer */
+            n_unref(refs.pad);
+            pthread_mutex_lock(&v_mx);
+            memset(&held, 0, sizeof held);
+        }
+        pthread_mutex_unlock(&v_mx);
+        n_stream_unlock(lock);
+        n_unref(pad);
+        pthread_mutex_lock(&v_mx);
+        delivery_busy = 0;
+    }
+    return NULL;
 }
 /* Detached publisher. Its only timed wake is a pending catch-up check. */
 static void *publisher(void *arg)
@@ -416,10 +495,13 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_t t;
     struct sched_param sp = {0};
     if (pthread_attr_init(&a)) return;
+    size_t sink_stack = 0;
+    pthread_attr_getstacksize(&a, &sink_stack);
     pthread_condattr_t ca;
-    int timed = 0;
+    int timed = 0, delivery_clock = 0;
     if (!pthread_condattr_init(&ca)) {
         timed = !pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) && !pthread_cond_init(&q_cv, &ca);
+        delivery_clock = timed && !pthread_cond_init(&delivery_cv, &ca);
         pthread_condattr_destroy(&ca);
     }
     if (!timed && pthread_cond_init(&q_cv, NULL)) {
@@ -436,12 +518,20 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
      * priorities: a formatting thread must never run at one); the inherited one only if the explicit one is refused */
     int x = !pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) &&
             !pthread_attr_setschedpolicy(&a, SCHED_OTHER) && !pthread_attr_setschedparam(&a, &sp);
-    int running = x && !pthread_create(&t, &a, publisher, 0);
+    int normal_policy = x && !pthread_create(&t, &a, publisher, 0);
+    int running = normal_policy;
     if (!running && !pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED))
         running = !pthread_create(&t, &a, publisher, 0);
     pthread_mutex_lock(&v_mx);
     q_running = running;
     q_timed = running && timed;
+    /* This worker calls the stock render chain. Give it the process default
+     * thread stack and SCHED_OTHER, not the publisher's small formatting stack. */
+    delivery_running = normal_policy && delivery_clock && n_stop && n_play && n_deinit &&
+                       n_buf_ref && n_buf_unref && n_chain && n_pad_ref && n_unref && n_event_probe &&
+                       sizeof(void *) == 4 && n_stream_lock && n_stream_unlock &&
+                       !pthread_attr_setstacksize(&a, sink_stack) &&
+                       !pthread_create(&delivery_thread, &a, deliver_latest, NULL);
     pthread_mutex_unlock(&v_mx);
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
@@ -471,8 +561,7 @@ static void publish_ask(int edge)
     }
 }
 
-/* Both existing probes hold v_mx. One stock video worker pushes in order, one
- * streaming thread hands frames to the sink. No other clock, lock, or I/O. */
+/* Arrival and admission use v_mx. FIFO order is an estimate of picture identity. */
 static struct lag_minute *lag_minute(long long now)
 {
     struct lag_minute *m = &V.lat[V.lag_slot];
@@ -485,7 +574,6 @@ static struct lag_minute *lag_minute(long long now)
             m->start = minute * 60000;
         }
     }
-    if (V.disabled) m->off = 1;
     return m;
 }
 static void forget_pending(void)
@@ -517,20 +605,18 @@ static void queue_frame(long long now, struct gap *g)
     if (V.deadline && V.queue_count > V.entry_depth) stop_catchup(m);
     if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
 }
-static void hand_off(struct lag_minute *m, long long now, long long sec, const void *buf)
+static struct queued_input pop_input(void)
 {
-    unsigned depth = V.queue_count + V.skipped_outputs;
-    if (depth > m->peak) m->peak = depth; /* includes frames carried over a minute boundary */
-    if (V.skipped_outputs || !V.queue_count || V.queue[V.queue_head].at > now) {
-        if (V.skipped_outputs) V.skipped_outputs--;
-        else m->unmatched++;
-        V.matched_at = V.high_since = 0;
-        return;
-    }
-    long long input = V.queue[V.queue_head].at;
-    unsigned gap = V.queue[V.queue_head].gap, delay = (unsigned)(now - input);
+    struct queued_input input = V.queue[V.queue_head];
     V.queue_head = (V.queue_head + 1) % RECENT;
     V.queue_count--;
+    return input;
+}
+static void matched_hand_off(struct lag_minute *m, long long now, long long sec, const void *buf,
+                            struct queued_input pair)
+{
+    long long input = pair.at;
+    unsigned gap = pair.gap, delay = (unsigned)(now - input);
     if (gap && V.in.w[gap - 1].at == input) V.in.w[gap - 1].lag = delay;
     if (m->n < LAT_FRAMES) m->ms[m->n] = delay;
     m->n++; /* every pair is ordered: the stock push sets GST_CLOCK_TIME_NONE */
@@ -571,6 +657,18 @@ static void hand_off(struct lag_minute *m, long long now, long long sec, const v
         }
     }
     V.matched_at = now, V.matched_ms = delay, V.matched_sec = sec;
+}
+static void hand_off(struct lag_minute *m, long long now, long long sec, const void *buf)
+{
+    unsigned depth = V.queue_count + V.skipped_outputs;
+    if (depth > m->peak) m->peak = depth; /* includes frames carried over a minute boundary */
+    if (V.skipped_outputs || !V.queue_count || V.queue[V.queue_head].at > now) {
+        if (V.skipped_outputs) V.skipped_outputs--;
+        else m->unmatched++;
+        V.matched_at = V.high_since = 0;
+        return;
+    }
+    matched_hand_off(m, now, sec, buf, pop_input());
 }
 
 static uint64_t arrival(const uint8_t *d, size_t n)
@@ -661,6 +759,45 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
     return r;
 }
 
+/* v_mx held. In-flight gst_pad_chain owns its references, even if its probe
+ * has not run yet. All other releases take place outside our state mutex. */
+static struct picture_refs cancel_held(void)
+{
+    struct picture_refs release = {0};
+    held.valid = 0;
+    if (!held.chaining) {
+        release = held.refs;
+        held.refs = (struct picture_refs){0};
+    }
+    return release;
+}
+static void release_picture(struct picture_refs refs)
+{
+    if (refs.buf) {
+        n_buf_unref(refs.buf);
+        n_unref(refs.pad);
+    }
+}
+static struct picture_refs abandon_held(void)
+{
+    if (held.valid) V.lat[V.lag_slot].unmatched++;
+    return cancel_held();
+}
+EXPORT int gst_media_video_player_stop(void *p, int hi)
+{
+    if (!n_stop) return 1;
+    int e = errno;
+    pthread_mutex_lock(&v_mx);
+    V.stopped = 1;
+    int wake = V.deadline != 0;
+    if (wake) stop_catchup(lag_minute(mono_ms()));
+    struct picture_refs refs = abandon_held();
+    pthread_mutex_unlock(&v_mx);
+    release_picture(refs);
+    if (wake) publish_ask(0);
+    errno = e;
+    return n_stop(p, hi);
+}
 EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return 1;
@@ -668,6 +805,7 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     pthread_mutex_lock(&v_mx);
     if (V.ended || !V.sid) begin_locked();
     forget_pending();
+    V.stopped = 0;
     V.in.prev = V.out.prev = 0; /* a pause and resume is not a stall */
     pthread_mutex_unlock(&v_mx);
     errno = e;
@@ -688,6 +826,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     int e = errno;
     pthread_mutex_lock(&v_mx);
     int due = V.sid && !V.ended;
+    struct picture_refs refs = abandon_held();
     if (due) { /* this record, before a next frame can start the next one; published by the publisher */
         forget_pending();
         V.ended = 1;
@@ -698,19 +837,19 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     }
     g_probes = 0, g_sink_pad = NULL, g_vdrop = VD_NONE;
     pthread_mutex_unlock(&v_mx);
+    release_picture(refs);
     if (due) publish_ask(1);
     errno = e;
     return n_deinit(p, hi, a, b);
 }
 
-/* The FIFO includes the current stock push. Reserve an already accepted successor.
- * Four arrivals in two panel periods, or four since the last sink callback, are
- * independent evidence of a bunch. An old FIFO estimate alone cannot start a run.
- * Freeze its size at entry; even if new inputs arrive, the target always passes. */
-static int discard_stale(struct lag_minute *m, long long now, int *wake)
+/* The input FIFO sets a budget for lookahead. Only a newer decoded buffer can
+ * confirm a discard. New input cannot extend either the budget or the timer. */
+static int may_hold(struct lag_minute *m, long long now, int *wake)
 {
     unsigned depth = V.queue_count;
-    if (V.disabled || !q_timed) return 0;
+    if (V.disabled || !q_timed || !delivery_running || !g_events || V.stopped || V.flushing || delivery_busy)
+        return 0;
     if (V.skipped_outputs || !depth || V.queue[V.queue_head].at > now) {
         V.ready = 0;
         if (V.tried) {
@@ -750,53 +889,117 @@ static int discard_stale(struct lag_minute *m, long long now, int *wake)
         V.deadline = now + RECOVERY_MS;
         *wake = 1;
     }
-    if (!m->run) m->run_before = depth;
-    if (depth > m->peak) m->peak = depth;
+    V.remaining--;
+    return 1;
+}
+/* Charge the minute of the confirming decode. Depth is the backlog the held
+ * picture saw, before and after retiring its input, as on an ordinary hand-off. */
+static void confirmed_drop(struct lag_minute *m)
+{
+    if (!m->run) m->run_before = held.depth;
     m->run++;
     m->drops++;
-    V.remaining--;
-    V.queue_head = (V.queue_head + 1) % RECENT;
-    V.queue_count--;
     if (m->run > m->longest) {
         m->longest = m->run;
         m->before = m->run_before;
-        m->after = V.queue_count;
+        m->after = held.depth - 1;
     }
     V.high_since = 0;
+}
+/* One FIFO entry per real decode. A timed admission uses the original pair
+ * and republishes its out/lag counts even if the last input is already past. */
+static int admit_picture(void *pad, void *buf, long long now, int replay, int *wake)
+{
+    struct lag_minute *m = lag_minute(now);
+    if (replay) {
+        matched_hand_off(m, now, now / 1000, buf, held.input);
+        v_force = *wake = 1;
+    } else {
+        int hold = buf && pad && may_hold(m, now, wake);
+        V.at_probe = V.in.frames - V.pushing;
+        if (hold) {
+            held.depth = V.queue_count;
+            if (held.depth > m->peak) m->peak = held.depth;
+            held.input = pop_input();
+            held.refs = (struct picture_refs){n_pad_ref(pad), n_buf_ref(buf)};
+            held.until = V.deadline - RECOVERY_MS + HOLD_MS;
+            held.valid = 1;
+            pthread_cond_signal(&delivery_cv);
+            return 0;
+        }
+        hand_off(m, now, now / 1000, buf);
+    }
+    m->run = 0;
+    if (!V.queue_count && V.matched_at == now) V.ready = 1;
     return 1;
 }
-/* GStreamer 0.10 owns the downstream reference and releases it if this probe
- * returns FALSE. No buffer reference or hardware slot belongs to the probe. */
+/* gst_pad_chain takes the sink stream lock before this probe and holds it through
+ * the sink chain. A timed delivery can never pass an intervening newer decode. */
 static int shown(void *pad, void *buf, void *user)
 {
     (void)user;
-    int e = errno;
-    int discard = 0, wake = 0;
+    int e = errno, pass = 1, wake = 0;
     long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
-    if (V.sid && !V.ended) { /* frames still draining after a deinit belong to no record */
-        unsigned s = slot_locked(now / 1000);
-        if (g_vdrop == VD_OFF && g_probes == 1 && pad == g_sink_pad) {
-            struct lag_minute *m = lag_minute(now);
-            if (buf && pad) discard = discard_stale(m, now, &wake);
-            V.at_probe = V.in.frames - V.pushing;
-            if (!discard) {
-                m->run = 0;
-                hand_off(m, now, now / 1000, buf);
-                if (!V.queue_count && V.matched_at == now) V.ready = 1;
-            }
+    int replay = held.chaining && pad == held.refs.pad && buf == held.refs.buf &&
+                 pthread_equal(pthread_self(), delivery_thread);
+    if (replay) {
+        pass = held.valid;
+        held.valid = 0;
+    } else if (held.valid && held.refs.pad == pad && buf) {
+        confirmed_drop(lag_minute(now));
+        if (now >= held.until) {
+            stop_catchup(lag_minute(now));
+            wake = 1;
         }
-        if (!discard) {
+        unsigned sid = V.sid;
+        struct picture_refs old = cancel_held();
+        /* Before taking a reference to the successor, return the previous slot. */
+        pthread_mutex_unlock(&v_mx);
+        release_picture(old);
+        pthread_mutex_lock(&v_mx);
+        if (V.sid != sid) goto done;
+    }
+    if (pass && V.sid && !V.ended) {
+        unsigned s = slot_locked(now / 1000);
+        if (g_vdrop == VD_OFF && g_probes == 1 && pad == g_sink_pad)
+            pass = admit_picture(pad, buf, now, replay, &wake);
+        if (pass) {
             V.fout[s]++;
             V.out.frames++;
             gap_locked(&V.out, now);
             V.out.prev = now;
         }
     }
+done:
     pthread_mutex_unlock(&v_mx);
     if (wake) publish_ask(0);
     errno = e;
-    return !discard;
+    return pass;
+}
+static int sink_event(void *pad, void *event, void *user)
+{
+    (void)user;
+    unsigned type;
+    memcpy(&type, (const char *)event + 0x10, sizeof type); /* pinned ARM GstEvent.type */
+    if (type != 0x13 && type != 0x27) return 1; /* FLUSH_START / FLUSH_STOP */
+    int e = errno, wake = 0;
+    struct picture_refs old = {0};
+    pthread_mutex_lock(&v_mx);
+    if (pad == g_sink_pad) {
+        V.flushing = type == 0x13;
+        V.ready = 0;
+        old = abandon_held();
+        if (V.deadline) {
+            stop_catchup(lag_minute(mono_ms()));
+            wake = 1;
+        }
+    }
+    pthread_mutex_unlock(&v_mx);
+    release_picture(old);
+    if (wake) publish_ask(0);
+    errno = e;
+    return 1;
 }
 /* The decoder (vpudec, gst-fsl-plugins 3.0.5): framedrop FALSE. Its QoS handler then only passes the event upstream:
  * it no longer picks a drop policy from the sink's lateness, so its output step pushes every decoded picture (with
@@ -832,10 +1035,12 @@ EXPORT void *gst_element_factory_make(const char *factory, const char *name)
         void *pad = n_pad(el, "sink"); /* a new reference: the probe stays with the pad, the element owns it */
         if (pad) {
             unsigned long id = n_probe(pad, (void *)shown, 0);
+            int events = id && n_event_probe && n_event_probe(pad, (void *)sink_event, 0);
             n_unref(pad);
             if (id) {
                 pthread_mutex_lock(&v_mx);
                 g_sink_pad = pad;
+                g_events = events;
                 g_probes++;
                 pthread_mutex_unlock(&v_mx);
             }

@@ -101,7 +101,7 @@ waa_radio_file() {
                  {bad=1} END {exit (bad || !NR)}' "$2";;
         radio-arm)
             # awk also reads an unterminated last row. A durable row ends in LF.
-            tail -c 1 "$2" | grep -qx '' || return 1
+            tail -c 1 "$2" | grep -q '^$' || return 1
             awk 'NR>1 {
                      if (NR>5 || length($0)>382 || (NF<9 || NF>11) || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
                          seen[$2]++ || $3 !~ /^result=(pass|loss|inconclusive|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||

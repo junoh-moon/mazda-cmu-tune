@@ -131,6 +131,37 @@ class WirelessEvidence(unittest.TestCase):
                                             f'legs={"oC" if scenario in ("outbound-cut", "clear-loss") else "oc"} final=0'])
                     print(scenario, rows[0])
 
+    @unittest.skipIf(CAR_SKIP, f'SKIP exporter checkpoint check on the car BusyBox: {CAR_SKIP}')
+    def test_export_checkpoint_check_on_stock_busybox_grep(self):
+        """The car's BusyBox 1.19.2 grep has no -x. The exporter's blank-line
+        check of the radio checkpoint must work with the stock grep: an intact
+        checkpoint is exported, one cut inside its last row is refused."""
+        intact = (b'gen=3 boot=00000000-0000-4000-8000-000000000001 c=n3 dec=-\n'
+                  b'radio_verdict arm=n3 result=pass next=n3 old=1/720000/240/0/0 '
+                  b'chal=1/720000/120/0/0 ident=chip claim=0/0/0/0/0,0/0/0/0/0 legs=oc final=1\n')
+        for name, record, accepted in [('intact', intact, True), ('cut', intact[:-1], False)]:
+            with self.subTest(record=name):
+                f = self.fixture(test_debug_export.DebugExportTests)
+                tools = f.root.parent / 'car-grep'
+                tools.mkdir()
+                (tools / 'grep').write_text('#!/bin/sh\nexec %s grep "$@"\n' % shlex.join(
+                    [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX)]))
+                (tools / 'grep').chmod(0o755)
+                f.env['PATH'] = str(tools) + os.pathsep + f.env['PATH']
+                probe = subprocess.run(['grep', '-x', 'a', '/dev/null'], env=f.env,
+                                       capture_output=True, text=True)
+                self.assertIn("invalid option", probe.stderr, 'not the stock grep')
+                state = f.base.parent / 'waa'
+                state.mkdir(mode=0o700)
+                (state / 'radio-arm').write_bytes(record)
+                result = f.run_export()
+                self.assertNotIn("invalid option", result.stderr)
+                if accepted:
+                    with f.archive(result) as tar:
+                        self.assertEqual(tar.extractfile(f.member(tar, 'wireless/radio-arm')).read(), record)
+                else:
+                    self.assertNotIn('wireless_export=verified', result.stdout)
+
     def test_archive_labels_stale_radio_checkpoint(self):
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'

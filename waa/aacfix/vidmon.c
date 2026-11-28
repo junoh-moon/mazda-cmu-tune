@@ -642,8 +642,8 @@ static uint64_t hand_off(long long now, long long sec, const void *buf)
 static uint64_t arrival(const uint8_t *d, size_t n)
 {
     int key = key_frame(d, n);
-    long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
+    long long now = mono_ms(); /* timestamp and account before a window can close */
     if (V.ended || !V.sid) begin_locked();
     unsigned s = slot_locked(now / 1000);
     V.fin[s]++;
@@ -766,9 +766,9 @@ static int shown(void *pad, void *buf, void *user)
 {
     (void)pad, (void)user;
     int e = errno;
-    long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
     if (V.sid && !V.ended) { /* frames still draining after a deinit belong to no record */
+        long long now = mono_ms();
         unsigned s = slot_locked(now / 1000);
         V.fout[s]++;
         V.out.frames++;

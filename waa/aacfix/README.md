@@ -517,7 +517,8 @@ stock serializer's bytes and the resulting episode during complete video silence
 Consecutive reports up to 500 ms apart form one episode, even across a minute
 boundary or during a continuous drag. Its window is the half-open second
 starting at the first report. The existing arrival and sink probes update at most
-two overlapping windows. The first arrival's sink time uses the same ordered
+two overlapping windows. They timestamp and count each picture under the
+same lock the publisher uses to close a window. The first arrival's sink time uses the same ordered
 match and limitations as the [input-to-sink delay](#input-to-sink-delay). Overall
 sink counts include earlier pictures handed off during the window. The largest
 quiet interval includes the leading and trailing silence, reaching 1000 ms on

@@ -2,6 +2,7 @@
  * post-hole arrival seconds at 66 fps and sink seconds at 60. Only the clock and
  * state-file destination are replaced here. No sleeps determine the expected lag. */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +30,24 @@ static long fixture_syscall(long call, ...)
     t->tv_nsec = (stamp % 1000) * 1000000;
     return 0;
 }
+static int before_accounting(pthread_mutex_t *mutex);
 #define syscall fixture_syscall
+#define pthread_mutex_lock before_accounting
 #include "../../aacfix/vidmon.c"
+#undef pthread_mutex_lock
 #undef syscall
+
+/* Advance to the deadline and let the publisher win the accounting lock. */
+static long long publish_at_lock;
+static int before_accounting(pthread_mutex_t *mutex)
+{
+    if (publish_at_lock && mutex == &v_mx) {
+        stamp = publish_at_lock;
+        publish_at_lock = 0;
+        publish_due();
+    }
+    return pthread_mutex_lock(mutex);
+}
 
 static char line[4096], episodes[12288];
 int waa_state_write(const char *name, const char *buf, size_t n)
@@ -304,6 +320,30 @@ static int contended_input(void)
     printf("%s contended input reported as missed only: %s", ok ? "ok" : "FAIL", episodes);
     return ok;
 }
+static int input_deadline(long long at, int sink, int publish_first)
+{
+    start(VD_OFF);
+    press(at);
+    if (sink) input(at + 500);
+    if (publish_first) publish_at_lock = at + 1000;
+    if (sink) output(at + 999);
+    else input(at + 999);
+    stamp = at + 1000;
+    publish_due();
+
+    const struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1) % INPUT_KEEP];
+    int first = sink ? 500 : publish_first ? -1 : 999;
+    int hand = sink && !publish_first ? 999 : -1;
+    char want[80];
+    snprintf(want, sizeof want, "%lld %d %d %d %d %d %d\n", at, first, hand,
+             first >= 0, hand >= 0, sink ? 500 : publish_first ? 1000 : 999, hand >= 0 ? 999 : 1000);
+    int ok = strstr(episodes, want) && e->first == first && e->hand == hand &&
+             e->count[0] == (first >= 0) && e->count[1] == (hand >= 0);
+    printf("%s %s deadline, %s first: first=%d hand=%d frames=%d shown=%d\n",
+           ok ? "ok" : "FAIL", sink ? "sink" : "arrival", publish_first ? "publisher" : "frame",
+           e->first, e->hand, e->count[0], e->count[1]);
+    return ok;
+}
 static long long cpu_ns(void)
 {
     struct timespec t;
@@ -327,6 +367,10 @@ int main(void)
     ok &= mismatch();
     ok &= driver_episodes();
     ok &= contended_input();
+    ok &= input_deadline(600000, 0, 1);
+    ok &= input_deadline(602000, 1, 1);
+    ok &= input_deadline(604000, 0, 0);
+    ok &= input_deadline(606000, 1, 0);
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

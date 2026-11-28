@@ -350,16 +350,16 @@ The following optional fields accompany a finished `agap` record. Times use the 
   Each character uses the gap alphabet below. Index 0 means unknown, 1 means less than 1 ms, and
   2 through 62 give upper edges of 20 through 1,220 whole milliseconds. Index 63 means above 1,220 ms.
 - `q=<lead>/<cap drops>/<prefills>` gives the last observed lead in the record and the direct path's
-  two zero counters. A closed device has unknown lead. The meter counts 48 kHz stereo frames handed
+  two zero counters. A minute without decoded music omits these observations. A closed device has unknown lead. The meter counts 48 kHz stereo frames handed
   to the rescue player, tracks nonzero frames accepted by ALSA, and samples `snd_pcm_delay` on that
-  handle after a successful write. It projects the remaining device frames at 48 kHz up to the observation.
+  handle at most ten times per second. Intervening successful writes use the cached delay. It projects the remaining device frames at 48 kHz up to the observation.
   A later nonzero frame confirms that earlier source zeros were written. Source silence and sink
   zero fill can otherwise look identical. A lead is published only when its lower and upper bounds
   fall in the same bin. An unmeasurable device delay, a refused hand-off, an xrun or inconsistent
-  counts can make it unknown. Undecoded AAC and downstream amplifier latency are outside this measurement.
+  counts can make it unknown. A retained retry clears when the writer has witnessed all submitted sound and the retry prefix. Undecoded AAC and downstream amplifier latency are outside this measurement.
 - `z=<count>[,<end offset>/<length>...]` counts consecutive runs of **all-zero accepted writes**
-  lasting at least 50 ms. The two longest include their closing clock offset in ms relative to this
-  record's start, and their accepted frame count in ms. A run belongs to the minute in which sound
+  lasting at least 50 ms. Only the longest includes its closing clock offset in ms relative to this
+  record's start and its accepted frame count in ms. Shorter runs contribute to the count. A run belongs to the minute in which sound
   resumes or the run closes at the stream boundary. Content silence also counts. The session histograms
   keep their existing thresholds and reset rules.
 - `tail=<ms>` records the longest interval from an observed music Stop to a subsequent nonzero device
@@ -367,7 +367,7 @@ The following optional fields accompany a finished `agap` record. Times use the 
   Audio already accepted by the device can still play. Compare the field with `stop_ms`, which includes
   the time for both stock stops to return.
 
-The meter keeps frame counts and the two run timestamps. Its leaf mutex protects counters only.
+The meter keeps frame counts and the longest run timestamp. Its leaf mutex protects counters only.
 Sample scanning, the ALSA query and journal formatting run outside that mutex.
 
 ### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)

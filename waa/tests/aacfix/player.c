@@ -160,7 +160,7 @@ int main(int argc, char **argv)
             if (getenv("WAA_CAPTURE_STOP")) {
                 struct stat st;
                 if (stat("/tmp/capture.raw", &st)) return 1;
-                printf("TEST capture at Stop %lld\n", (long long)st.st_size);
+                printf("TEST capture at Stop %lld time_us=%lld\n", (long long)st.st_size, mono_us());
             } else usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST stop-only rc=%d\n", rc);

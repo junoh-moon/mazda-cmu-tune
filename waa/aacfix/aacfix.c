@@ -470,6 +470,8 @@ static struct {
     int own;
     long long stop;
     unsigned long long zeros;
+    long long next_query;
+    long cached_delay;
 } meter;
 
 static struct gap_audio *audio_minute(long long now)
@@ -490,6 +492,7 @@ static void meter_reset(void)
     }
     memset(&meter.frames, 0, sizeof meter.frames);
     __atomic_store_n(&meter.own, 0, __ATOMIC_RELAXED);
+    meter.cached_delay = -1;
     meter.stop = 0;
     meter.zeros = 0;
     __atomic_add_fetch(&meter.epoch, 1, __ATOMIC_RELEASE);
@@ -501,7 +504,7 @@ static unsigned char playback_lead(long long now)
 {
     pthread_mutex_lock(&meter_mx);
     unsigned lead = meter.own ? meter_lead(&meter.frames, now) : 0;
-    audio_minute(now)->lead = lead;
+    if (meter.own) audio_minute(now)->lead = lead;
     pthread_mutex_unlock(&meter_mx);
     return (unsigned char)lead;
 }
@@ -875,7 +878,7 @@ static void handoff_pcm(const uint8_t *d, unsigned n, long long now)
     if (rescue_push(d, n)) {
         /* The stock retry list can evict a refused buffer. */
         pthread_mutex_lock(&meter_mx);
-        meter.frames.invalid = 1;
+        meter.frames.retry_end = meter.frames.sent;
         pthread_mutex_unlock(&meter_mx);
     }
 }
@@ -1430,6 +1433,7 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     unsigned epoch = __atomic_load_n(&meter.epoch, __ATOMIC_ACQUIRE);
     long r = n_writei(pcm, buf, frames);
     int e = errno;
+    long long now = mono_ms();
     /* from the session's first media push to its end, any media player (the own path, PCM into the AAC sink, the stock
      * PCM media player): the media device (read without the lock) */
     if (S.push_ms && S.open && n_pcm_name && n_f2b && buf) {
@@ -1451,12 +1455,17 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
             if (r > 0 && b == r * 4 && __atomic_load_n(&meter.own, __ATOMIC_RELAXED)) {
                 struct sound_count samples = i < b ? sound_count(buf, (unsigned)r) :
                                                      (struct sound_count){.frames=(unsigned)r};
-                long delay;
-                if (!n_delay || n_delay(pcm, &delay)) delay = -1;
-                long long now = mono_ms();
                 pthread_mutex_lock(&meter_mx);
+                if (epoch == meter.epoch && now >= meter.next_query) {
+                    meter.next_query = now + 100;
+                    pthread_mutex_unlock(&meter_mx);
+                    long delay;
+                    if (!n_delay || n_delay(pcm, &delay)) delay = -1;
+                    pthread_mutex_lock(&meter_mx);
+                    if (epoch == meter.epoch) meter.cached_delay = delay;
+                }
                 if (meter.own && epoch == meter.epoch) {
-                    meter_write(&meter.frames, samples, delay, now);
+                    meter_write(&meter.frames, samples, meter.cached_delay, now);
                     if (!meter.stop) {
                         struct gap_audio *a = audio_minute(now);
                         a->lead = meter_lead(&meter.frames, now);
@@ -1464,7 +1473,7 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
                             gap_silence(a, now, (unsigned)(meter.zeros / 48));
                             meter.zeros = 0;
                         } else meter.zeros += (unsigned long)r;
-                    } else if (samples.sound) {
+                    } else if (samples.sound && now >= meter.stop) {
                         struct gap_audio *a = audio_minute(meter.stop);
                         unsigned tail = (unsigned)(now - meter.stop);
                         if (tail > a->tail) a->tail = tail;

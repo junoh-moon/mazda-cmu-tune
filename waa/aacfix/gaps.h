@@ -22,12 +22,12 @@ struct gap_spans {
     unsigned n;
     long long evicted_until;
 };
-/* Device observations use the same clock as the arrival endpoints. The two
- * longest completed runs retain their end time and accepted zero frames in ms. */
+/* Device observations use the same clock as the arrival endpoints. The longest
+ * completed run retains its end time and accepted zero frames in ms. */
 struct gap_audio {
     long long bucket;
     unsigned lead, runs;
-    struct { long long end; unsigned ms; } worst[2];
+    struct { long long end; unsigned ms; } worst;
     int active, stopped;
     unsigned tail;
 };

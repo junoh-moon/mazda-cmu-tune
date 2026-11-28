@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 struct playmeter {
-    uint64_t sent, sound, written, known_zeros, witness, witness_zeros;
+    uint64_t sent, sound, written, known_zeros, witness, witness_zeros, retry_end;
     int invalid, device_valid;
     long long device_end, sound_end; /* monotonic time in 48 kHz frames */
 };
@@ -49,6 +49,8 @@ static inline void meter_write(struct playmeter *m, struct sound_count s, long d
         m->known_zeros = m->witness_zeros;
         m->witness = 0;
     }
+    if (m->written == m->sound && m->written + m->known_zeros >= m->retry_end)
+        m->retry_end = 0;
 }
 
 /* 0 unknown, 1 empty, 2..62 upper edges in 20 ms steps, 63 over 1220 ms. */
@@ -60,7 +62,7 @@ static inline unsigned lead_bin(uint64_t frames)
 
 static inline unsigned meter_lead(const struct playmeter *m, long long now)
 {
-    if (m->invalid || !m->device_valid) return 0;
+    if (m->invalid || !m->device_valid || m->retry_end) return 0;
     uint64_t low = m->sound - m->written;
     uint64_t high = m->sent - m->written - m->known_zeros;
     /* Pending media must wait for the whole device queue. Once empty, only

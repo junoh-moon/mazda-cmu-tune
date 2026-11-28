@@ -143,12 +143,9 @@ void gap_silence(struct gap_audio *a, long long end, unsigned ms)
 {
     if (ms < 50) return;
     a->runs++;
-    for (unsigned i = 0; i < 2; i++) {
-        if (ms <= a->worst[i].ms) continue;
-        if (!i) a->worst[1] = a->worst[0];
-        a->worst[i].end = end;
-        a->worst[i].ms = ms;
-        break;
+    if (ms > a->worst.ms) {
+        a->worst.end = end;
+        a->worst.ms = ms;
     }
 }
 
@@ -198,8 +195,8 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         char *row = p->keep[p->keep_n - 1];
         size_t at = strlen(row);
         at += (size_t)snprintf(row + at, GAP_LINE - at, " q=%c/0/0 z=%u", A64[a->lead], a->runs);
-        for (unsigned i = 0; i < 2 && a->worst[i].ms; i++)
-            at += (size_t)snprintf(row + at, GAP_LINE - at, ",%lld/%u", a->worst[i].end - p->from, a->worst[i].ms);
+        if (a->worst.ms)
+            at += (size_t)snprintf(row + at, GAP_LINE - at, ",%lld/%u", a->worst.end - p->from, a->worst.ms);
         if (a->stopped)
             at += (size_t)snprintf(row + at, GAP_LINE - at, " tail=%u", a->tail);
         if (len) {

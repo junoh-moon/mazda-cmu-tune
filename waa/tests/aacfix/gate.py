@@ -794,6 +794,11 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
+        sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
+        subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
+                        "-ldl", "-lpthread"], check=True)
+        meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=10)
+        need(meter_run.returncode == 0, "Media retry, delay sampling and concurrent Stop: " + meter_run.stdout.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
@@ -1097,8 +1102,12 @@ def main():
         post = (work / "capture.raw").read_bytes()[offset:]
         frames = sum(bool(x) for x in memoryview(post).cast("I"))
         tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
-        need(bool(tails) and (frames <= 480 or max(tails) > 0),
-             f"W37 Stop: {frames} nonzero stereo frames accepted after Stop, last write {tails} ms")
+        stop_us = int(re.search(r"TEST capture at Stop \d+ time_us=(\d+)", stop_log)[1])
+        writes = [(int(us), int(n)) for us, n in re.findall(r"TEST sound write (\d+) us (\d+) frames", stop_log)]
+        last_ms = max(0, (max(us for us, _ in writes) - stop_us) // 1000)
+        period = max(n for _, n in writes) / 48
+        need(bool(tails) and abs(max(tails) - last_ms) <= period,
+             f"W37 Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
         evidence, timed = [], []
         for rec in gap_records(work):
             pairs = rec["obs"].get("p", "")

@@ -779,8 +779,14 @@ Corrections to older readings: a verdict from an earlier session prints `verdict
 a measured 0 ms `own_first_ms`/`first_write_ms` is `0`, not `-1`; the phone-pcm run is
 written at the first minute sample (once per session), not only at the end.
 
-Cap of the 16 KiB OEM tail: AUDIO_MGR state-change lines, VBS_BUS_AM mute lines and the
-Std `::ADSINK_CB::`/`::AUDIO_SINK::` modules are now kept; see the phase 8 report for the
-measured ~1,493 B/min and the narrowing used.
+The snapshot's OEM section keeps the newest complete filtered lines within 16 KiB.
+Up to two BLM_TIME clock rows and a count summary follow that tail. Kept classes
+include stock network-manager rows under Generic, projection receiver modules under
+Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. The real-corpus test
+checks privacy, shared-tag row shapes and connection-stage coverage. It reports
+tag counts for diagnosis. The dense snapshot test checks the byte cap. The stock
+archive keeper copies compressed segments raw under its separate 32 MiB budget.
+The phase 8 report measured about 1,493 B/min for the added audio diagnostics and
+describes how the filter narrows those rows.
 
 Gate: `make -C waa test` (stream, storage, video, daemon, guard).

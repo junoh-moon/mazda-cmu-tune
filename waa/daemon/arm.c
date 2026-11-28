@@ -711,11 +711,11 @@ static int high_loss(const struct arm_link *high, const struct arm_link *low)
 static enum arm_result comparison(const struct arm_trial *t)
 {
     struct arm_receipt r = current_receipt(t);
-    if (r.ident == IDENT_CLAIM) return ARM_IDENTITY;
     for (unsigned i = 0; i < 2; i++)
         if ((t->hfp_missing & (1u << i)) &&
             (r.inputs[i].play < ARM_MIN_PLAY_MS || r.link[i].minutes < 10))
             return ARM_HFP;
+    if (r.ident == IDENT_CLAIM) return ARM_IDENTITY;
     if (r.inputs[0].play < ARM_MIN_PLAY_MS || r.inputs[1].play < ARM_MIN_PLAY_MS)
         return t->legs >= ARM_LEGS && strpbrk(t->history, "xX") ? ARM_IDENTITY : ARM_MINUTES;
     /* Give the audio veto the OLD-favouring tail. A measured stall can also
@@ -781,6 +781,10 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
             return SIDE_CHAL;
         }
         if (result == ARM_LOSS || final->result || t->legs >= ARM_LEGS) {
+            if (result == ARM_HFP) {
+                t->dec = (int)ARM_LIST; /* insufficient SCO coverage: stay on OLD until INSTALL */
+                return SIDE_OLD;
+            }
             *dropped |= 1u << t->c;
             continue;
         }
@@ -850,7 +854,7 @@ static const char *fw_name(unsigned parts)
 /* the challenger this boot's CHAL side means */
 static unsigned current(const struct arm_trial *t)
 {
-    return t->dec >= 0 && (unsigned)t->dec < ARM_LIST ? (unsigned)t->dec : t->c;
+    return t->dec >= 0 ? (unsigned)t->dec : t->c;
 }
 
 /* the challengers with a firmware image */
@@ -1216,7 +1220,7 @@ int arm_boot_pending(void)
     return g_wait;
 }
 
-static void read_fw(const char *boot, int timed_out)
+static int read_fw(const char *boot, int timed_out)
 {
     char line[200], path[PATH_MAX];
     const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
@@ -1230,12 +1234,14 @@ static void read_fw(const char *boot, int timed_out)
     char image[8];
     unsigned gen, pos;
     int used = 0;
-    if (read_text(path, line, sizeof line) > 0 &&
+    int n = read_text(path, line, sizeof line);
+    if (n > 0 &&
         sscanf(line, "fw=%7s gen=%u seq=%u%n", image, &gen, &pos, &used) == 3 && !strcmp(line + used, "\n") &&
         gen == ARM_GEN && pos < arm_count && !strcmp(image, fw_name(arm_list[pos].parts))) {
         g_asked = arm_list[pos].parts & PART_FW;
         g_asked_pos = pos;
     }
+    return !g_no_radio_dir && n < 0 && errno == ENOENT;
 }
 
 static void boot_trial(const char *boot, enum arm_action action)
@@ -1254,7 +1260,7 @@ static void boot_trial(const char *boot, enum arm_action action)
     int timed_out = action == ARM_BOOT_TIMEOUT;
     if (timed_out)
         note("radio_arm_selector_timeout fw=unknown");
-    read_fw(boot, timed_out);
+    int want_cleared = read_fw(boot, timed_out);
     int changed = retired_read();
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
@@ -1266,7 +1272,13 @@ static void boot_trial(const char *boot, enum arm_action action)
     changed |= parsed == ARM_LIST_CHANGED;
     int score_changed = !parsed && !old.scoring && old.dec < 0 && old.c < arm_count &&
                         old.final[old.c].result != ARM_PASS;
-    changed |= score_changed;
+    /* Touch INSTALL clears want after stopping the previous daemon. Retry
+     * only the comparison parked for SCO coverage, keeping any named drops. */
+    int retry_hfp = !parsed && want_cleared && strcmp(old.boot, boot) &&
+                    old.c < arm_count && !(old.dropped & (1u << old.c)) &&
+                    ((old.final[old.c].result == ARM_HFP && old.final[old.c].next == ARM_LIST) ||
+                     (old.verdict == ARM_HFP && old.next == ARM_LIST));
+    changed |= score_changed || retry_hfp;
     int have = !parsed && !changed;
     if (changed)
         note("radio_arm_migration saved=fresh");
@@ -1349,9 +1361,11 @@ static void boot_trial(const char *boot, enum arm_action action)
     } else {
         g.dec = -1;
         g.last = SIDE_NONE;
-        if (score_changed) {
+        if (score_changed || retry_hfp) {
             g.c = old.c;
             memcpy(g.final, old.final, sizeof g.final);
+            if (retry_hfp)
+                memset(&g.final[g.c], 0, sizeof g.final[g.c]);
         }
     }
     unsigned d = g_dropped | g_blocked;

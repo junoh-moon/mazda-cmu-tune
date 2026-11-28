@@ -142,6 +142,13 @@ readable cumulative firmware counters, **2,194 B** with the diagnostic driver in
 **2,186 B** at 2 Hz. The fixture allows 2,352 B for the ordinary minute, 70 % of the sustained 3,360 B/min limit,
 and fails if any row is rate-limited. A minute with three video gaps and their context uses 3,098 B before
 diagnostic rows, or 3,424 B with two stall rows. The 32 KiB burst covers the 64 B excess in that example.
+
+Using the average audio gap counts from eight full playing minutes (`n=128/18/0`), the same encoder, formatter
+and writer fixture measured 2,155.6 B/min before diagnostic rows, 2,270.0 B/min in SLOW and 2,262.0 B/min at
+2 Hz. With the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
+and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements exceed the 2,352 B/min allowance
+and fall below the sustained 3,360 B/min limit.
+
 The audio minute rows still report changed fields, with the minute's arrival gaps carried by `agap`.
 On the ten complete captured session minutes, re-encoding the `agap` rows reduced the mean from 683 to
 200 B/min and the total mean from 3,430 to 2,947 B/min. Connection and end rows share the byte limit.

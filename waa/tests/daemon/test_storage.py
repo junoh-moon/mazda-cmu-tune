@@ -1486,7 +1486,8 @@ class Storage(unittest.TestCase):
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
         "push_wait": "counter", "wait_run": "counter", "misses": "counter", "slot_moved": "counter",
         "reactivated": "counter", "defaulted": "counter", "unknown": "counter", "frames": "counter",
-        "starts": "counter", "sid": "counter", "ended": "counter", "keys": "counter", "fails": "counter",
+        # vidmon.c begin_locked clears ended and deinit sets it to 1. The reader's unknown is -1.
+        "starts": "counter", "sid": "counter", "ended": "u2", "keys": "counter", "fails": "counter",
         "frame_max": "counter", "in_gaps": "counter", "out_gaps": "counter", "probe": "counter",
         "before": "counter", "after": "counter", "size": "counter", "quiet": "ms", "logw": "counter",
         "aac_bytes": "bytes", "pcm_bytes": "bytes", "bytes": "bytes", "audio_ms": "ms", "gap_max": "ms",
@@ -1532,6 +1533,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
+        "video_session": [" d=!"],
         "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_worst": [" lag=4294967295o", " ", "x" * 80],
     }
 

@@ -192,6 +192,23 @@ class VideoRows(unittest.TestCase):
         print(f"wide measured video rows: {widths} B")
         self.assertLessEqual(max(widths), 383)
 
+    def test_wide_session_end_keeps_fallback_on_flash(self):
+        # The same car-day bounds as Storage.test_no_row_can_be_cut. Read the
+        # real journal, including the timestamp, final suffix and newline.
+        count, ms = 99_999_999, 99_999_999_999
+        counters = dict.fromkeys(("sid", "starts", "frames", "out", "keys", "fails", "frame_max",
+                                  "gap100", "gap250", "gap500", "out_gap100", "out_gap250", "out_gap500",
+                                  "probe"), count)
+        times = dict.fromkeys(("gap_max", "gap_at", "out_max", "out_at", "first_ms", "last_ms"), ms)
+        v = state(ms // 1000, {}, {}, {}, {}, ended=1, bytes=999_999_999_999, vdrop="error",
+                  fallback=1, **counters, **times)
+        rows = self.run_script([f"t {ms - 1000}", "s wireless active", f"w {v}", f"t {ms}", "s wireless end"])
+        [(stamp, row)] = [(s, r) for s, r in rows if r.startswith("video_session ")]
+        self.assertTrue(row.endswith(" vdrop=error d=!"), row)
+        width = len(f"{stamp} {row}\n")
+        print(f"wide fallback video_session on flash: {width} B")
+        self.assertLessEqual(width, 383)
+
     def test_first_picture_on_the_first_minute_row(self):
         """C12 (adv17 fable F11): the time of the first picture (first_ms) was only on the end row, which a
         power cut never reaches. The session's first minute row with a picture carries it once (once per preload record)."""

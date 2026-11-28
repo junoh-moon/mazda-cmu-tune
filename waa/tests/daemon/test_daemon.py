@@ -256,6 +256,9 @@ class Trial(unittest.TestCase):
             os.environ,
             WAA_STATE=str(self.state),
             WAA_DIR=str(self.shim.path),
+            # Each fixture is a fresh boot, including the preload's tmpfs
+            # publications and any score cutoff left by an earlier daemon.
+            WAA_AAC_DIR=str(self.root / "waa-aac"),
             WAA_HMI_BUS=self.addr,
             WAA_PROC=str(self.proc.parent),
             WAA_BDS_XML="/private/bds.xml",
@@ -2158,6 +2161,7 @@ class Trial(unittest.TestCase):
         (self.ap / "other.log").symlink_to(self.state / "credentials")
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(9), 0)
+        self.assertGreater(int((self.root / "waa-aac/radio-stop").read_text()), 0)
         self.assertEqual(self.shim.state, "idle")
         self.assertFalse((self.ap / "worker").exists())
         snap = (self.state / "volatile.snap").read_text()

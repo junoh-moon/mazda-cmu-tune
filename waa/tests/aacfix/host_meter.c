@@ -180,6 +180,17 @@ int main(void)
     meter_stop(stop_entry);
     unsigned crossed = audio_minute(stop_entry)->tail;
     printf("write after Stop entry: tail=%u (expected 7)\n", crossed);
+
+    meter_reset();
+    clock_ms += 60000; /* a fresh minute cannot inherit the preceding Stop's tail */
+    send_frames(frames);
+    meter_stop(clock_ms);
+    clock_ms += 7;
+    write_frames(frames);
+    playback_lead(clock_ms);
+    unsigned late = audio_minute(clock_ms)->tail;
+    printf("write accepted after Stop took lock: tail=%u (expected 7)\n", late);
+
     meter_reset();
     send_frames(frames);
     int before = device_calls;
@@ -199,6 +210,6 @@ int main(void)
     printf("stalled observer: writes=%d incomplete=%d next Start lead=%u\n",
            device_calls - before - 1, missing, fresh);
     failed |= stock_sample();
-    return failed || crossed != 7 || device_calls - before != 301 || !missing ||
+    return failed || crossed != 7 || late != 7 || device_calls - before != 301 || !missing ||
            audio_minute(clock_ms)->incomplete || fresh != 1 || locks[WRITE] || bad_call;
 }

@@ -177,7 +177,7 @@ class G3GarageChainReplay(unittest.TestCase):
         # lag: garage on with a journal writer lag of 150 ms at every turn
         # (--writer-lag-ms; third review C3): the departure mark while BETA
         # replaces waits (> 100 ms), the parked S is not held (idle rule 300 ms).
-        for mode in ("on", "off", "gap", "broken", "lag"):
+        for mode in ("on", "off", "gap", "broken", "lag", "nofix-off"):
             store = os.path.join(root, "store-" + mode)
             os.mkdir(store)
             out = {}
@@ -199,6 +199,8 @@ class G3GarageChainReplay(unittest.TestCase):
                      "--journal", prefix + ".jsonl", "--g3", "on", "--g3-store", store,
                      "--g3-garage", "off" if mode == "off" else "on",
                      "--g3-send", "on", "--g3-out", prefix + ".g3.jsonl", "--g3-send-out", prefix + ".sends.jsonl"] +
+                    (["--nofix-bearing", "off" if mode == "nofix-off" else "on"]
+                     if mode in ("on", "nofix-off") else []) +
                     (["--check"] if mode == "on" and name == "b" else []) +
                     (["--writer-lag-ms", "150"] if mode == "lag" else []),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
@@ -286,6 +288,20 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertEqual(len(marks), 1)
         self.assertGreaterEqual(marks[0]["mono_ns"], int(40e9))
         self.assertEqual(b["store"].split()[4], "M")
+
+    def test_nofix_bearing_off_keeps_1016_garage_sends_and_counts(self):
+        on, off = self.runs["on"]["b"], self.runs["nofix-off"]["b"]
+        self.assertTrue(any(s.get("g3_bearing") for s in on["sends"]))
+        self.assertFalse(any("g3_bearing" in s for s in off["sends"]))
+        self.assertEqual([s["choice"] for s in on["sends"]], [s["choice"] for s in off["sends"]])
+        for a, b in zip(on["sends"], off["sends"]):
+            if a.get("g3_bearing"):
+                self.assertEqual((b["choice"], b["sent"]), (4, b["orig"]))
+            else:
+                self.assertEqual(a, b)
+        end = [r for r in off["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
+        # The 1.0.16 window counts FIX only, including the carried FIX at the exit.
+        self.assertEqual([(r["sent"], r["stock"]) for r in end], [(1, 2)])
 
     def test_off_is_beta16(self):
         a, b = self.runs["off"]["a"], self.runs["off"]["b"]

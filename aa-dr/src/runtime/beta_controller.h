@@ -584,6 +584,7 @@ private:
     // m, reason].
     template<class J> void journal_anchors(J& j,const navigation::Pipeline& nav) {
         const uint64_t latest=nav.beta_anchor_sequence();
+        const bool wheel_evidence=nav.beta_profile_in_use().wheel_evidence;
         if(latest<seen_anchor_seq_)seen_anchor_seq_=0;
         for(uint64_t seq=seen_anchor_seq_+1;seq<=latest;++seq) {
             navigation::BetaAnchorRecord r;
@@ -608,7 +609,7 @@ private:
                 const unsigned code=navigation::beta_heading_source_code(r.heading_source);
                 // w: wheel km/h in tenths. A seed always carries it. For
                 // refreshes omit it when kmh already gives the same tenth.
-                if(code==1||::lround(r.wheel_kmh*10)!=::lround(r.kmh*10))
+                if(wheel_evidence&&(code==1||::lround(r.wheel_kmh*10)!=::lround(r.kmh*10)))
                     append(extra,sizeof extra,&at,",\"w\":%ld",::lround(r.wheel_kmh*10));
                 append(extra,sizeof extra,&at,",\"h\":[%u,%ld,%ld",code,
                              ::lround(r.heading_deg*10),::lround(r.heading_error_rad*1800/3.14159265358979323846));
@@ -620,7 +621,8 @@ private:
                 char age[48],budget[48];
                 compact_or_null(r.entry_age_s,age);compact_or_null(r.entry_budget_m,budget);
                 append(extra,sizeof extra,&at,",\"entry\":[%s,%s,\"%s\"]",age,budget,r.entry_reason);
-                append(extra,sizeof extra,&at,",\"eps\":[%.7g,%u]",r.entry_eps,r.entry_eps_blocks);
+                if(wheel_evidence)
+                    append(extra,sizeof extra,&at,",\"eps\":[%.7g,%u]",r.entry_eps,r.entry_eps_blocks);
             }
             char line[512];
             const int n=at<sizeof extra?snprintf(line,sizeof line,

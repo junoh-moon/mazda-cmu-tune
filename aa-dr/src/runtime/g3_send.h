@@ -130,8 +130,10 @@ public:
     G3Send() { clear(); }
     // Worker start. enabled: the G3 tracker is active (BETA, no g3-off marker).
     // garage: the garage carry rules (no g3-garage-off marker).
-    void start(bool enabled,bool garage=false) {
+    // Replay can retain the 1.0.16 FIX-only window with garage carry still enabled.
+    void start(bool enabled,bool garage=false,bool nofix_bearing=true) {
         clear();phase_=enabled?G3_SEND_IDLE:G3_SEND_OFF;garage_=enabled && garage;
+        nofix_bearing_=garage_ && nofix_bearing;
     }
     G3SendPhase phase() const { return phase_; }
     bool active() const { return phase_==G3_SEND_ACTIVE; }
@@ -182,7 +184,7 @@ public:
             ++sent_;
             if(o.result)end(j,now,"fault","send_result",false,NAN,NAN,NAN);
         } else if(o.position_class==adapter::POSITION_FIX ||
-                  (garage_ && o.position_class==adapter::POSITION_NO_FIX_STALE))++stock_;
+                  (nofix_bearing_ && o.position_class==adapter::POSITION_NO_FIX_STALE))++stock_;
     }
     // MODEL tick, after G3Tracker::tick (the propagated heading is current).
     template<class J> void tick(J& j,const G3Tracker& g3,const G3Sample& s,const G3SendView& v) {
@@ -243,7 +245,7 @@ private:
     double last_m_;
     // Garage carry: switch; IDLE break watch (breaks seen at the previous
     // tick, a break while not standing, the previous tick stood).
-    bool garage_,idle_seen_,idle_moving_break_,idle_parked_;
+    bool garage_,nofix_bearing_,idle_seen_,idle_moving_break_,idle_parked_;
     uint32_t idle_breaks_;
     double idle_m_;
     // Garage carry: the last journaled wait reason and the wait rows so far.
@@ -257,7 +259,7 @@ private:
         travel_=unc_=session_m_=0;breaks_=session_epoch_=source_epoch_=last_generation_=last_call_=0;
         gated_=agree_=conflict_=parked_breaks_=0;
         have_position_=published_=withdraw_pending_=last_parked_=false;last_m_=0;
-        garage_=idle_seen_=idle_moving_break_=idle_parked_=false;idle_breaks_=0;idle_m_=0;
+        garage_=nofix_bearing_=idle_seen_=idle_moving_break_=idle_parked_=false;idle_breaks_=0;idle_m_=0;
         wait_why_="none";wait_rows_=0;
         last_class_=adapter::POSITION_UNDECODED;
     }
@@ -371,7 +373,7 @@ private:
         adapter::publish_snapshot(empty);
     }
     void publish(const G3SendView& v) {
-        const bool nofix=garage_ && last_class_==adapter::POSITION_NO_FIX_STALE;
+        const bool nofix=nofix_bearing_ && last_class_==adapter::POSITION_NO_FIX_STALE;
         if(!have_position_ || (!nofix && (!v.beta_armed || last_class_!=adapter::POSITION_FIX)))return;
         const uint32_t generation=adapter::generation();
         // The worker must have seen a POSITION of this very generation.

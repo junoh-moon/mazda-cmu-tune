@@ -585,6 +585,8 @@ struct Options {
     // check's values (private output).
     bool stale_speed;
     std::string speed_out;
+    // G11 against 1.0.16: wheel-confirmed GPS evidence and garage bearing on NO_FIX sends.
+    bool wheel_evidence, nofix_bearing;
     // --summary-names old: the beta_summary/beta_state field names before
     // 2026-11-25 (BetaController::set_old_names), for the G11 comparison with
     // 1.0.15; the values are the same.
@@ -985,6 +987,7 @@ bool start_product(uint64_t t) {
     if (!A::configure(fake_send, o) || !A::set_mode(A::OBSERVE)) return false;
     const mx5_dr_context x = {1, 1, 1};
     R::BetaProfile profile=R::beta_profile_tunnel();
+    profile.wheel_evidence=opt.wheel_evidence;
     // Counterfactuals are replay-only. Controller/bridge still use the same
     // tunnel budgets; only the pipeline's engagement policy changes.
     if (opt.engagement=="legacy") profile.continuous_anchor=false;
@@ -1036,7 +1039,7 @@ bool start_product(uint64_t t) {
         }
         g3.journal_start(g3_journal, t);
     }
-    g3send.start(opt.g3_send && g3.active(), g3.garage());
+    g3send.start(opt.g3_send && g3.active(), g3.garage(), opt.nofix_bearing);
     return true;
 }
 
@@ -1490,7 +1493,7 @@ void usage() {
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
-        "                   [--t30-pre on|off]\n"
+        "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1510,6 +1513,8 @@ int main(int argc, char** argv) {
     opt.acc_cap_off = false;
     opt.low_gyro = true;
     opt.stale_speed = true;
+    opt.wheel_evidence = true;
+    opt.nofix_bearing = true;
     opt.old_names = false;
     opt.t30_pre = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
@@ -1615,6 +1620,16 @@ int main(int argc, char** argv) {
             opt.stale_speed = v == "on";
         }
         else if (a == "--speed-out" && more) opt.speed_out = argv[++i];
+        else if (a == "--wheel-evidence" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") usage();
+            opt.wheel_evidence = v == "on";
+        }
+        else if (a == "--nofix-bearing" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") usage();
+            opt.nofix_bearing = v == "on";
+        }
         else if (a == "--summary-names" && more) {
             const std::string v = argv[++i];
             if (v != "old" && v != "new") { usage(); return 2; }

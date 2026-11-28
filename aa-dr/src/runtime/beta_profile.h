@@ -132,6 +132,8 @@ struct BetaProfile {
     // unbounded && !continuous_anchor is a replay-only counterfactual
     // (replay_beta --engagement legacy); no product profile selects it.
     bool continuous_anchor;
+    // Replay disables the wheel evidence rules to reproduce 1.0.16.
+    bool wheel_evidence;
     double course_weight_kmh, course_innovation_rad, course_correction_rad;
     double position_slack_m;
     // Stopped accuracy (validation/STOPPED_ACCURACY_2026-10-10.md; DHU
@@ -212,6 +214,7 @@ inline BetaProfile beta_profile() {
     p.lease_ns=500000000ULL; p.accuracy_max_m=40.0;
     p.unbounded=false;
     p.continuous_anchor=false;
+    p.wheel_evidence=true;
     p.course_weight_kmh=10.0;
     p.course_innovation_rad=5.0*3.14159265358979323846/180.0;
     p.course_correction_rad=10.0*3.14159265358979323846/180.0;

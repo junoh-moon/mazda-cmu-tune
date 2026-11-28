@@ -1592,6 +1592,15 @@ static void garage_codec_restore() {
       // ... and 20 + 0.02 * 2101 deg = 62.02 deg is rejected (unc_grew).
       s.motion.abs_turn_rad=2101*G3_PI/180;t.tick(j,s,0,0);
       CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
+    // An admitted park close to the limit can track a separate NO_FIX exit.
+    // Keep the total in the journal and reject once the exit alone spends 60 degrees.
+    { G3Tracker t=started_garage(depart_record(5990));Rows j;
+      G3Sample s=sample(2*S,30,180,10,true);
+      adapter::Observation o=fix(1*S,0,0,0);o.position_class=adapter::POSITION_NO_FIX_STALE;
+      t.position(j,o,s.motion);t.tick(j,s,0,0);
+      CHECK(t.propagated_unc()>60 && t.state()==G3_CARRIED);
+      s.motion.abs_turn_rad=3000*G3_PI/180;t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
     // The beta.16 coefficient with the switch off (a record without flag 4):
     // 20 + 60 deg.
     { G3Record o=depart_record(2000);o.flags=3;o.rt_s=RT;G3Tracker t=started_garage(o,"none",RT+60,BOOT_B,false);

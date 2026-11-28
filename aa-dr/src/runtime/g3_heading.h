@@ -157,7 +157,9 @@ static const uint64_t G3_PLAUSIBLE_UTC_S=1600000000ULL;
 //    propagation of a carried flag-4 record grow with the rotation term
 //    G3_GARAGE_ROTATION_PER_RAD (2 % instead of BETA's 10 %) and the time
 //    term max(BETA, G3_GARAGE_YAW_ERROR_RAD_S); the rail allowance is
-//    unchanged; limit G3_GARAGE_UNC_MAX_DEG for flag-4 records. A carried
+//    unchanged; limit G3_GARAGE_UNC_MAX_DEG for stored flag-4 records.
+//    A verified NO_FIX departure may spend a separate exit budget (see
+//    validation/G3_NOFIX_EXIT_BUDGET_2026-11-28.md). A carried
 //    record WITHOUT flag 4 (written by beta.16 or with the marker) keeps the
 //    BETA terms and the 30 deg limit. With the marker a flag-4 record is
 //    rejected as a format error, exactly as beta.16 decodes it, so no build
@@ -994,10 +996,12 @@ inline const char* g3_state_name(G3State s) {
 
 class G3Tracker {
 public:
-    G3Tracker() : t30_pre_(true) { clear(); }
+    G3Tracker() : t30_pre_(true), garage_exit_budget_(true) { clear(); }
     // Replay/test hook (replay_beta --t30-pre off, the G11 comparison with
     // 1.0.15): the t30 row without m_pre, as before 19cda0f. Kept by clear().
     void set_t30_pre(bool on) { t30_pre_=on; }
+    // Replay can reproduce the cumulative 60 degree cutoff of 1.0.17.
+    void set_garage_exit_budget(bool on) { garage_exit_budget_=on; }
     G3State state() const { return state_; }
     const char* reason() const { return reason_; }
     bool active() const { return state_!=G3_OFF; }
@@ -1020,6 +1024,12 @@ public:
     bool garage() const { return garage_; }
     bool garage_carry() const { return garage_carry_; }
     double unc_max() const { return garage_carry_?G3_GARAGE_UNC_MAX_DEG:G3_UNC_MAX_DEG; }
+    // Above the cumulative limit, spend a separate exit budget only on a
+    // stale bearing outside twice the measured 60 degree error allowance.
+    bool allow_send_bearing(double travel_deg) const {
+        return prop_unc_<=unc_max() || (stock_valid_ && stock_has_ && stock_deg_<=360 &&
+            fabs(g3_wrap180(stock_deg_-travel_deg))>2*G3_GARAGE_UNC_MAX_DEG);
+    }
     // Lazy previous-product-boot token (G3_TOKEN_*): this boot rewrites it
     // later (lazy), it still has to (wanted: no write landed and no terminal
     // attempt yet), and the first trigger.
@@ -1141,7 +1151,9 @@ public:
     }
     // Every POSITION observation: GPS time and the first-fix continuity check.
     template<class J> void position(J& j,const adapter::Observation& o,const navigation::G3Motion& m) {
-        if(!active() || o.kind!=adapter::Observation::POSITION || o.position_class!=adapter::POSITION_FIX)return;
+        if(!active() || o.kind!=adapter::Observation::POSITION)return;
+        nofix_=o.position_class==adapter::POSITION_NO_FIX_STALE;
+        if(o.position_class!=adapter::POSITION_FIX)return;
         const adapter::PositionInput& p=o.position;
         if((p.mode!=1 && p.mode!=2) || !p.utc_seconds || !std::isfinite(p.latitude_deg) ||
            !std::isfinite(p.longitude_deg) || fabs(p.latitude_deg)>90 || fabs(p.longitude_deg)>180)return;
@@ -1196,7 +1208,12 @@ public:
     template<class J> void tick(J& j,const G3Sample& s,const G3Course* course,const char* io_block) {
         if(!active())return;
         if(have_carried_)propagate(s);
-        if((state_==G3_CARRIED || state_==G3_CARRIED_UNVERIFIED) && prop_unc_>unc_max()) {
+        // The store admission and all FIX paths use the cumulative budget.
+        // Only an admitted garage park that still has NO_FIX can spend 60
+        // degrees of new motion before it loses the carried heading.
+        const bool exit_budget=garage_exit_budget_ && garage_carry_ && state_==G3_CARRIED && nofix_ && !first_fix_;
+        const double limit=unc_max()+(exit_budget?carried_unc_:0);
+        if((state_==G3_CARRIED || state_==G3_CARRIED_UNVERIFIED) && prop_unc_>limit) {
             state_=G3_REJECTED;reason_="unc_grew";
             row(j,",\"mono_ns\":%llu,\"event\":\"checked\",\"reason\":\"%s\",\"g3\":\"%s\",\"punc\":%ld,\"m_b\":%.1f}",
                 "g3_store",(unsigned long long)s.now,reason_,g3_state_name(state_),lround(prop_unc_*10),
@@ -1471,7 +1488,7 @@ private:
     uint64_t session_ns_;
     double session_m0_;
     bool start_done_, t30_done_, course_done_;
-    bool t30_pre_;
+    bool t30_pre_, garage_exit_budget_, nofix_;
     bool stock_valid_, stock_has_;
     double stock_deg_, stock_speed_;
     unsigned stock_n_, stock_zero_, stock_none_;
@@ -1528,7 +1545,7 @@ private:
 
     void clear() {
         state_=G3_OFF;reason_="not_started";chain_="none";age_src_="none";pos_check_="none";
-        garage_=garage_carry_=pending_mark_=false;
+        garage_=garage_carry_=pending_mark_=nofix_=false;
         token_lazy_=token_done_=token_closed_=pending_token_=false;token_why_=0;token_mode_=0;obs_end_=false;
         s_heading_writes_=0;
         token_seq_=G3_TOKEN_SEQ_BASE;token_failures_=0;token_prev_request_ns_=0;

@@ -225,7 +225,7 @@ public:
                 (unsigned long long)stock_,lround(travel_*10),lround(unc_*10),gated_,agree_,conflict_,
                 std::isfinite(s.motion.distance_m)?s.motion.distance_m:0.0);
         }
-        publish(v);
+        publish(v,g3.allow_send_bearing(travel_));
     }
     // The worker cannot run the MODEL tick any more (journal failure, model
     // disabled, audit fault): end at once.
@@ -372,7 +372,7 @@ private:
         empty.prediction_generation=adapter::generation();
         adapter::publish_snapshot(empty);
     }
-    void publish(const G3SendView& v) {
+    void publish(const G3SendView& v,bool allow_bearing) {
         const bool nofix=nofix_bearing_ && last_class_==adapter::POSITION_NO_FIX_STALE;
         if(!have_position_ || (!nofix && (!v.beta_armed || last_class_!=adapter::POSITION_FIX)))return;
         const uint32_t generation=adapter::generation();
@@ -383,7 +383,9 @@ private:
         c.frontier_mono_ns=v.now;c.valid_until_mono_ns=v.now+G3_SEND_LEASE_NS;
         c.travel_bearing_deg=g3_wrap360(travel_);
         // No position, speed or accuracy claim; qualified flags stay false.
-        c.ready=true;c.beta=true;c.bearing_only=true;
+        // Writing an unready candidate also withdraws the previous lease
+        // when the spiral turns back toward the stale stock bearing.
+        c.ready=allow_bearing;c.beta=true;c.bearing_only=true;
         if(nofix)adapter::publish_nofix_bearing(c);
         else if(adapter::publish_snapshot(c))published_=true;
     }

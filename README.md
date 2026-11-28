@@ -52,16 +52,14 @@ uiprobe androidauto.AndroidAutoUI/NoCtrlTmplt>system.Entertainment/List2Tmplt Fa
 
 실차에서 확인할 항목은 화면 전환의 체감, Android Auto 영상 표면이 사라질 때 검은 화면이 잠시 보이는지, 그리고 실제 콜백 종류와 시간입니다. 휴대전화가 그리는 Android Auto 내부 화면에는 이 전환 표가 관여하지 않습니다.
 
-## 순정 파일은 들어 있지 않습니다
+## 설치 방식과 빌드
 
-이 저장소에는 Mazda 펌웨어 파일이나 그 디컴파일 결과가 없습니다.
-
-v0.4.0부터 USB 묶음에도 순정 파일에서 만든 결과물이 들어가지 않습니다. 차가 **자기 파일을 직접 고칩니다.**
-- 묶음에는 편집기(`car/smedit.awk`, `car/textedit.awk`)와 레시피(`recipes/`)만 들어 있습니다. 레시피는 끌 서비스 이름과, 고칠 줄과 바꿀 줄의 목록입니다.
+v0.4.0부터 설치기는 차량에서 레시피를 적용합니다.
+- 편집기(`car/smedit.awk`, `car/textedit.awk`)는 `recipes/`에서 끌 서비스 이름과 바꿀 줄을 읽습니다.
 - 편집기는 레시피가 정확히 들어맞을 때만 고치고, 조금이라도 다르면 아무것도 바꾸지 않습니다.
 - 차의 `sm.conf`가 터치 모드나 다른 패치로 조금 다른 상태여도, 레시피가 들어맞으면 그대로 적용됩니다.
 
-빌드할 때는 레시피가 기존 호스트 패처(`tools/sm_optimize.py`, `patches/*.py`)와 바이트 단위로 같은 결과를 내는지 검증합니다. 그래서 차량 `/jci/sm` 폴더와 펌웨어 rootfs가 여전히 필요합니다. 검증용 결과물은 `out/cmutune-oracle/`에 남는데, 순정에서 만든 것이므로 공유하지 마십시오.
+빌드할 때는 차량의 `/jci/sm` 폴더와 펌웨어 rootfs를 사용해 레시피와 호스트 패처(`tools/sm_optimize.py`, `patches/*.py`)의 결과가 바이트 단위로 일치하는지 검증합니다. 검증용 결과물은 `out/cmutune-oracle/`에 로컬로 보관하십시오.
 
 ```sh
 python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune
@@ -79,7 +77,6 @@ node tests/meters_gui_test.js
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
-- ZIP의 `cmutune/`에는 순정 파일이 없습니다. 다만 레시피에 순정 코드의 짧은 줄이 들어 있어, 지금은 비공개 저장소의 릴리즈에만 올립니다.
 
 ## mazda-aa-dr과 함께 쓰기
 

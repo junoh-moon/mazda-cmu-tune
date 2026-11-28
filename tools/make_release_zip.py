@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build the private release ZIP: unzip onto a FAT32 USB root, insert the stick, press buttons.
+"""Build the release ZIP for installation from a FAT32 USB stick.
 
 ZIP layout (USB root):
   $(...).up, CMUTUNE.ID, jci-autoupdate   the only USB entry: starts cmutune/touch.sh on insert
   cmutune/                                touch front end, menu engine, runtime, car-side editors and
-                                          recipes (no OEM file inside; the car edits its own files)
+                                          recipes
   CMUTUNE_START_KO.md                     field procedure
   <mazda-aa-dr bundle files>              optional (--mx5dr-zip, 1.0.4 or newer), at the root where its trial expects
                                           them, byte-identical (SHA256SUMS included) except that its own
@@ -20,8 +20,6 @@ mazda-aa-dr lives in aa-dr/ of this repository; its ZIP still comes from its own
 The bundle's build-info source_commit (a standalone hash is translated with
 aa-dr/docs/MONOREPO_COMMIT_MAP.txt) must be an ancestor of HEAD, and aa-dr's shipped inputs
 (MX5DR_SHIPPED) must not have changed since; --mx5dr-drift-ok bundles such a combination anyway.
-The recipes quote short anchor lines of Mazda/JCI files: attach the ZIP only to a PRIVATE repository
-release until that is decided otherwise.
 Usage: make_release_zip.py --car-sm DIR --rootfs DIR [--mx5dr-zip Z] --out cmutune-vX.Y.Z.zip
 """
 import argparse, hashlib, io, json, os, re, subprocess, sys, tempfile, zipfile

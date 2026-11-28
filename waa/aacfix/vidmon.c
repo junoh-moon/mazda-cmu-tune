@@ -102,7 +102,7 @@ struct vstate {
     /* The lag samples below are copied incrementally. The input rings stay private. */
     struct { long long t; unsigned size; } recent[RECENT]; /* the latest arrivals */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
-    struct { long long at; unsigned gap; } queue[RECENT];
+    struct { long long at; unsigned gap, serial; } queue[RECENT];
     unsigned queue_head, queue_count, skipped_outputs, lag_slot;
     long long high_since, matched_at, matched_sec;
     unsigned matched_ms;
@@ -118,7 +118,7 @@ static struct vstate V;
  * time and S and the line with it. */
 static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t q_mx = PTHREAD_MUTEX_INITIALIZER; /* q_want: the publisher's wake-up */
-static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t q_cv;
 static int q_want;
 static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
@@ -132,6 +132,96 @@ static long long mono_ms(void)
     struct timespec t;
     syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* At a spacing of >500 ms only the latest two windows can still be
+ * open. 144 slots cover over 72 seconds even at that rate. v_mx protects
+ * the ring; the publisher alone owns the snapshot and formats outside it. */
+enum { INPUT_KEEP = 144 };
+struct input_episode {
+    long long at;
+    uint64_t picture; /* video record and serial of the first arrival */
+    int first, hand, count[2], gap[2], last[2];
+};
+static struct input_episode inputs[INPUT_KEEP];
+static unsigned input_head, input_n;
+static long long last_send = -1000, published_input = -1;
+static void publish_ask(int edge);
+
+void waa_driver_input(void)
+{
+    pthread_mutex_lock(&v_mx);
+    long long now = mono_ms();
+    int start = now - last_send > 500;
+    last_send = now;
+    if (start) {
+        inputs[input_head] = (struct input_episode){.at = now, .first = -1, .hand = -1,
+            .count = {0, g_probes == 1 ? 0 : -1}};
+        input_head = (input_head + 1) % INPUT_KEEP;
+        if (input_n < INPUT_KEEP) input_n++;
+    }
+    pthread_mutex_unlock(&v_mx);
+    if (start) publish_ask(0);
+}
+
+static void input_frame(long long now, int sink, uint64_t picture)
+{
+    if (!input_n || now - last_send >= 1000) return;
+    for (unsigned i = 0; i < input_n && i < 2; i++) {
+        struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1 - i) % INPUT_KEEP];
+        long long dt = now - e->at;
+        if (dt >= 1000) break;
+        if (dt < 0) continue;
+        if (!sink && !e->count[0]) {
+            e->first = (int)dt;
+            e->picture = picture;
+        }
+        if (sink && picture && picture == e->picture) e->hand = (int)dt;
+        if (e->count[sink] < 0) continue;
+        e->count[sink]++;
+        int gap = (int)dt - e->last[sink];
+        if (gap > e->gap[sink]) e->gap[sink] = gap;
+        e->last[sink] = (int)dt;
+    }
+}
+
+/* p_mx held. Publish completed windows only. The deadline wakes the existing
+ * worker once even when a button is followed by a completely silent player. */
+static long long publish_inputs(void)
+{
+    static struct input_episode snap[INPUT_KEEP];
+    static char text[INPUT_KEEP * 80 + 40];
+    unsigned n = 0;
+    long long next = 0;
+    pthread_mutex_lock(&v_mx);
+    if (input_n) {
+        long long now = mono_ms();
+        unsigned count = input_n, oldest = (input_head + INPUT_KEEP - count) % INPUT_KEEP;
+        while (count) {
+            long long end = inputs[(oldest + count - 1) % INPUT_KEEP].at + 1000;
+            if (end <= now) break;
+            next = end;
+            count--;
+        }
+        if (count && inputs[(oldest + count - 1) % INPUT_KEEP].at > published_input)
+            for (unsigned i = 0; i < count; i++) {
+                const struct input_episode *e = &inputs[(oldest + i) % INPUT_KEEP];
+                if (now - e->at <= 72000) snap[n++] = *e;
+            }
+    }
+    pthread_mutex_unlock(&v_mx);
+    if (n) {
+        int pos = snprintf(text, sizeof text, "input1 %d\n", (int)getpid());
+        for (unsigned i = 0; i < n; i++) {
+            struct input_episode *e = &snap[i];
+            for (unsigned k = 0; k < 2; k++)
+                if (1000 - e->last[k] > e->gap[k]) e->gap[k] = 1000 - e->last[k];
+            pos += snprintf(text + pos, sizeof text - pos, "%lld %d %d %d %d %d %d\n",
+                            e->at, e->first, e->hand, e->count[0], e->count[1],
+                            e->gap[0], e->count[1] < 0 ? -1 : e->gap[1]);
+        }
+        if (!waa_state_write("inputs", text, (size_t)pos)) published_input = snap[n - 1].at;
+    }
+    return next;
 }
 static void *next_of(const char *lib, const char *name)
 {
@@ -338,7 +428,7 @@ static void write_snap(void)
 /* p_mx held: everything due, oldest first: an ended record (E), then the current one when its second was not
  * published yet or a play asked. Each pass takes what is due under v_mx and writes it after; a hook that asks while
  * a write runs is seen by the next pass. */
-static void publish_due(void)
+static long long publish_due(void)
 {
     for (;;) {
         pthread_mutex_lock(&v_mx);
@@ -353,7 +443,7 @@ static void publish_due(void)
         } else
             due = 0;
         pthread_mutex_unlock(&v_mx);
-        if (!due) return;
+        if (!due) return publish_inputs();
         write_snap();
     }
 }
@@ -362,14 +452,22 @@ static void publish_due(void)
 static void *publisher(void *arg)
 {
     (void)arg;
+    long long next = 0;
     for (;;) {
         pthread_mutex_lock(&q_mx);
-        while (!q_want) pthread_cond_wait(&q_cv, &q_mx);
+        while (!q_want) {
+            if (!next) pthread_cond_wait(&q_cv, &q_mx);
+            else {
+                struct timespec until = {.tv_sec = (time_t)(next / 1000),
+                                         .tv_nsec = (long)(next % 1000) * 1000000};
+                if (pthread_cond_timedwait(&q_cv, &q_mx, &until) == ETIMEDOUT) break;
+            }
+        }
         q_want = 0;
         pthread_mutex_unlock(&q_mx);
         int e = errno;
         pthread_mutex_lock(&p_mx);
-        publish_due();
+        next = publish_due();
         pthread_mutex_unlock(&p_mx);
         errno = e;
     }
@@ -381,7 +479,12 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     sigset_t all, old;
     pthread_t t;
     struct sched_param sp = {0};
-    if (pthread_attr_init(&a)) return;
+    pthread_condattr_t clock;
+    if (pthread_condattr_init(&clock)) return;
+    int rc = pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
+    if (!rc) rc = pthread_cond_init(&q_cv, &clock);
+    pthread_condattr_destroy(&clock);
+    if (rc || pthread_attr_init(&a)) return;
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     /* 64 KiB on the car (ARM glibc 2.11.1: PTHREAD_STACK_MIN is 16 KiB). A host whose minimum is larger
      * (arm64: 128 KiB) would refuse 64 KiB and silently give the default 8 MiB: ask for its minimum. */
@@ -458,10 +561,11 @@ static void queue_frame(long long now, struct gap *g)
     }
     unsigned i = (V.queue_head + V.queue_count++) % RECENT;
     V.queue[i].at = now;
+    V.queue[i].serial = V.in.frames;
     V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
     if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
 }
-static void hand_off(long long now, long long sec, const void *buf)
+static uint64_t hand_off(long long now, long long sec, const void *buf)
 {
     struct lag_minute *m = lag_minute(now);
     unsigned depth = V.queue_count + V.skipped_outputs;
@@ -470,8 +574,9 @@ static void hand_off(long long now, long long sec, const void *buf)
         if (V.skipped_outputs) V.skipped_outputs--;
         else m->unmatched++;
         V.matched_at = V.high_since = 0;
-        return;
+        return 0;
     }
+    uint64_t picture = ((uint64_t)V.sid << 32) | V.queue[V.queue_head].serial;
     long long input = V.queue[V.queue_head].at;
     unsigned gap = V.queue[V.queue_head].gap, delay = (unsigned)(now - input);
     V.queue_head = (V.queue_head + 1) % RECENT;
@@ -516,6 +621,7 @@ static void hand_off(long long now, long long sec, const void *buf)
         }
     }
     V.matched_at = now, V.matched_ms = delay, V.matched_sec = sec;
+    return picture;
 }
 
 static uint64_t arrival(const uint8_t *d, size_t n)
@@ -563,6 +669,7 @@ static uint64_t arrival(const uint8_t *d, size_t n)
     if (n >= BIG) V.big_ms = now;
     if (g_vdrop == VD_OFF && g_probes == 1) queue_frame(now, g);
     uint64_t id = ((uint64_t)V.sid << 32) | V.in.frames;
+    input_frame(now, 0, id);
     V.in.prev = now;
     pthread_mutex_unlock(&v_mx);
     return id;
@@ -650,7 +757,8 @@ static int shown(void *pad, void *buf, void *user)
         unsigned s = slot_locked(now / 1000);
         V.fout[s]++;
         V.out.frames++;
-        if (g_vdrop == VD_OFF && g_probes == 1) hand_off(now, now / 1000, buf);
+        uint64_t picture = g_vdrop == VD_OFF && g_probes == 1 ? hand_off(now, now / 1000, buf) : 0;
+        input_frame(now, 1, picture);
         gap_locked(&V.out, now);
         V.out.prev = now;
     }

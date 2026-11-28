@@ -500,6 +500,19 @@ def host_patch(work, report):
     return r.returncode == 0 and "PATCH PASS" in r.stdout, r.stdout + r.stderr
 
 
+def stock_input(args, work):
+    """Run the stock protobuf serializer with the production observation in place."""
+    subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", str(HERE / "input_report.c"),
+                    "-o", str(work / "input_report.so")], check=True)
+    (work / "input.sh").write_text("export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib\n"
+                                  "export LD_PRELOAD=/tmp/input_report.so:/tmp/libwaa-aacfix.so\n"
+                                  "exec /usr/bin/aap_service\n")
+    r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp",
+                        "-b", "/proc", "-b", "/dev/null", "-q", args.qemu, "/bin/sh", "/tmp/input.sh"],
+                       capture_output=True, text=True, timeout=30)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
 def host_video(work, report):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
@@ -777,6 +790,8 @@ def main():
             if not cond:
                 fails.append(what)
 
+        ok, text = stock_input(args, work)
+        need(ok, "VI " + text)
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)

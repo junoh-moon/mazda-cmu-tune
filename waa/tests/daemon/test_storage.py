@@ -605,7 +605,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst"}
+                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -1180,7 +1180,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows)[-10:], list(range(7091, 7101)))
 
-    def tcp_stall_session(self, variant, extra=None):
+    def tcp_stall_session(self, variant, extra=None, inputs=None):
         """storage_fixture.c tcpstall: 70 s of a wireless session through its scenario (a held stall, a lost
         one, a silence longer than the cap), main.c's loop honouring link_tick's deadlines; returns the
         printed lookups/reads per moment, the end's fields and the session's daemon.log rows."""
@@ -1199,6 +1199,8 @@ class Storage(unittest.TestCase):
         (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
         (self.root / "wlan/statistics").mkdir(parents=True)
         (self.root / "aac").mkdir(mode=0o700)
+        if inputs:
+            (self.root / "aac/inputs").write_text(inputs)
         r = subprocess.run([FIXTURE, "tcpstall", variant], cwd=self.root, capture_output=True, text=True,
                            env=dict(self.env, FIXTURE_DIAG="1", FIXTURE_DBG=str(dbg), **(extra or {})), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1206,6 +1208,14 @@ class Storage(unittest.TestCase):
         who = re.search(r"who=\[(.*)\]", r.stdout)[1]
         rows = [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
         return marks, who, rows
+
+    def test_input_windows_locate_sampled_link_faults(self):
+        data = ("input1 3733\n1000005000 -1 -1 0 0 1000 1000\n"
+                "1000011000 -1 -1 0 0 1000 1000\n1000021500 -1 -1 0 0 1000 1000\n")
+        _, _, rows = self.tcp_stall_session("disconnected", inputs=data)
+        result, = [r for r in rows if r.startswith("input ")]
+        flags = [word.rsplit("/", 1)[1] for word in result.split("worst=")[1].split(",")]
+        self.assertEqual(flags, ["00", "10", "11"])  # quiet, held without retransmit, lost
 
     def test_stall_rows_tell_a_held_stall_from_a_lost_one(self):
         """The first drive's car->phone stalls (0.2-1.7 s, one of 4 s that ended the session) could be the
@@ -2050,6 +2060,10 @@ class Storage(unittest.TestCase):
             kind = row.split()[1].decode()
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
+        busy = [len(r) for r in rows if b" input transport=wireless " in r]
+        self.assertEqual(sum(b"input transport=wireless n=15 " in r for r in rows), 7)
+        self.assertEqual(len(busy), 7, "one bounded input row per busy minute")
+        print(f"input rows, busy {min(busy)}..{max(busy)} B, idle 0 B", flush=True)
         wide_lag = re.compile(rb" lag=\d{6}/204/987/3021/4567/13/[12]/149[01]/149[01]o")
         self.assertGreaterEqual(sum(1 for r in rows if wide_lag.search(r)), 29,
                                 "budget must include the measured video delay")
@@ -2109,7 +2123,7 @@ class Storage(unittest.TestCase):
         source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
         burst = int(re.search(r"BURST_BYTES = (\d+)", source)[1])
         reserve = int(re.search(r"enum \{ EVENT_RESERVE = (\d+) \};", source)[1])
-        self.assertLessEqual(max(0, bad_minute - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
+        self.assertLessEqual(max(0, bad_minute + max(busy) - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

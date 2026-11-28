@@ -45,6 +45,7 @@ static struct {
     long long done; /* the newest second already in a row */
     long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
+    long long input_from; /* first episode still eligible for this transport */
     long long worst_at;                   /* H8: newest second already written as video_worst */
     long long first_shown;                /* C12: the first_ms already written on a minute row */
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
@@ -617,12 +618,89 @@ void video_early(const char *transport)
              vdrop()))
         vd.first_shown = first_ms;
 }
+struct input_result {
+    long long at;
+    int first, hand, frames, shown, gap, out_gap;
+};
+
+static int worst_input(const void *a, const void *b)
+{
+    const struct input_result *x = a, *y = b;
+    int xd = x->first < 0 ? 1000 : x->first, yd = y->first < 0 ? 1000 : y->first;
+    if (xd != yd) return yd - xd;
+    if (x->frames != y->frames) return x->frames - y->frames;
+    return (x->at > y->at) - (x->at < y->at);
+}
+
+/* vwin is a process-start decision. Only the publishing process's state
+ * establishes its window. The phone's outstanding credit count is unknown. */
+static int input_window(const char *dir, int pid)
+{
+    char path[256], text[96];
+    snprintf(path, sizeof path, "%s/vwin", dir);
+    if (read_text(path, text, sizeof text) <= 0) return -1;
+    char *owner = strstr(text, " pid=");
+    if (!owner || strtol(owner + 5, NULL, 10) != pid) return -1;
+    if (!strncmp(text, "stock ", 6)) return 4;
+    int window;
+    return sscanf(text, "window=%d", &window) == 1 && window >= 4 && window <= 12 ? window : -1;
+}
+
+static void input_row(void)
+{
+    const char *dir = setting("WAA_AAC_DIR", "/tmp/waa-aac");
+    char path[256], line[96];
+    snprintf(path, sizeof path, "%s/inputs", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    enum { KEEP = 144 };
+    struct input_result rows[KEEP];
+    unsigned frames[KEEP], shown[KEEP], n = 0, measured = 0, late = 0;
+    long long now = wpp_now_ms(), latest = -1;
+    int pid = 0;
+    if (fgets(line, sizeof line, f) && sscanf(line, "input1 %d", &pid) == 1 && pid > 0) {
+        for (unsigned i = 0; i < KEEP && fgets(line, sizeof line, f); i++) {
+            struct input_result r;
+            if (sscanf(line, "%lld %d %d %d %d %d %d", &r.at, &r.first, &r.hand, &r.frames,
+                       &r.shown, &r.gap, &r.out_gap) != 7 || r.at < vd.input_from || r.at > now - 1000 ||
+                r.first < -1 || r.first >= 1000 || r.hand < -1 || r.hand >= 1000 ||
+                r.frames < 0 || r.frames > 65535 || r.shown < -1 || r.shown > 65535 ||
+                r.gap < 0 || r.gap > 1000 || r.out_gap < -1 || r.out_gap > 1000) continue;
+            if (r.shown >= 0) shown[measured++] = (unsigned)r.shown;
+            rows[n] = r;
+            frames[n++] = (unsigned)r.frames;
+            late += r.first < 0 || r.first > 500;
+            if (r.at > latest) latest = r.at;
+        }
+    }
+    fclose(f);
+    if (!n) return;
+    qsort(rows, n, sizeof *rows, worst_input);
+    qsort(frames, n, sizeof *frames, by_value);
+    qsort(shown, measured, sizeof *shown, by_value);
+    char worst[224];
+    int len = 0;
+    for (unsigned i = 0; i < n && i < 3; i++) {
+        const struct input_result *r = &rows[i];
+        char flags[3] = "--";
+        if (!strcmp(vd.transport, "wireless")) video_input_link(r->at, flags);
+        len += snprintf(worst + len, sizeof worst - len, "%s%lld/%d/%d/%d/%d/%d/%d/%s",
+                        i ? "," : "", r->at, r->first, r->hand, r->frames, r->shown, r->gap, r->out_gap, flags);
+    }
+    if (note("input transport=%s n=%u first=%d/%d frames=%u/%u shown=%d/%d late=%u win=%d worst=%s",
+             vd.transport, n, rows[n / 2].first, rows[0].first, frames[(n - 1) / 2], frames[0],
+             measured == n ? (int)shown[(n - 1) / 2] : -1, measured == n ? (int)shown[0] : -1,
+             late, input_window(dir, pid), worst))
+        vd.input_from = latest + 1;
+}
+
 void video_sample(const char *transport, enum sample_point point)
 {
     if (point == SAMPLE_ACTIVE) {
         vd.on = 1;
         snprintf(vd.transport, sizeof vd.transport, "%s", transport);
-        vd.done = wpp_now_ms() / 1000 - 1;
+        vd.input_from = wpp_now_ms();
+        vd.done = vd.input_from / 1000 - 1;
         vd.worst_at = 0;
         /* H6: a record already ended when this session starts is an earlier session's (a restarted
          * daemon finds it on disk): its first picture is not this session's */
@@ -633,6 +711,7 @@ void video_sample(const char *transport, enum sample_point point)
     }
     if (!vd.on || strcmp(vd.transport, transport))
         return;
+    input_row();
     minute_row(point == SAMPLE_END);
     if (point == SAMPLE_END) {
         session_rows();

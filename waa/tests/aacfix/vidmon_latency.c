@@ -21,9 +21,14 @@ static long fixture_clock(long call, int clock, struct timespec *t)
 #include "../../aacfix/vidmon.c"
 #undef syscall
 
-static char line[4096];
+static char line[4096], episodes[12288];
 int waa_state_write(const char *name, const char *buf, size_t n)
 {
+    if (!strcmp(name, "inputs") && n < sizeof episodes) {
+        memcpy(episodes, buf, n);
+        episodes[n] = 0;
+        return 0;
+    }
     if (strcmp(name, "video") || n >= sizeof line) abort();
     memcpy(line, buf, n);
     line[n] = 0;
@@ -229,6 +234,45 @@ static int mismatch(void)
     printf("%s drop unconfirmed: no ordinal latency\n", off_only ? "ok" : "FAIL");
     return ok && off_only;
 }
+/* The same observation the stock InputReport serializer triggers. */
+static void press(long long t)
+{
+    stamp = t;
+    waa_driver_input();
+}
+static int driver_episodes(void)
+{
+    start(VD_OFF);
+    stamp = 400000;
+    publish_due();
+    int ok = !episodes[0];
+    input(400050); /* already queued before the first press */
+    press(400100);
+    output(400130);
+    input(400181); output(400185);
+    for (int i = 0; i < 136; i++) press(400200 + i * 2);
+    input(400700); output(400720);
+    press(401200); /* no picture anywhere in this window */
+    press(401750); /* distinct but overlaps the previous window */
+    input(402300); output(402305);
+    stamp = 403000;
+    publish_due();
+    const char *want[] = {
+        "400100 81 85 2 3 519 535\n",
+        "401200 -1 -1 0 0 1000 1000\n",
+        "401750 550 555 1 1 550 555\n"
+    };
+    for (unsigned i = 0; i < sizeof want / sizeof *want; i++) {
+        int found = strstr(episodes, want[i]) != NULL;
+        printf("%s input episode %s", found ? "ok" : "FAIL", want[i]);
+        ok &= found;
+    }
+    unsigned lines = 0;
+    for (const char *p = episodes; *p; p++) lines += *p == '\n';
+    printf("%s 137 sends coalesce, two overlapping windows: %u episodes\n",
+           lines == 4 ? "ok" : "FAIL", lines ? lines - 1 : 0);
+    return ok && lines == 4;
+}
 static long long cpu_ns(void)
 {
     struct timespec t;
@@ -250,6 +294,7 @@ int main(void)
 {
     int ok = burst();
     ok &= mismatch();
+    ok &= driver_episodes();
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

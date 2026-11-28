@@ -57,10 +57,13 @@ def without_receiver_clock(line):
 
 
 class VideoRows(unittest.TestCase):
-    def run_script(self, lines, out=None):
+    def run_script(self, lines, out=None, inputs=None):
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
             root = Path(name)
             (root / "aac").mkdir(mode=0o700)
+            if inputs is not None:
+                (root / "aac/inputs").write_text(inputs)
+                (root / "aac/vwin").write_text("window=8 pid=4242\n")
             env = dict(os.environ, WAA_AAC_DIR=str(root / "aac"))
             r = subprocess.run([FIXTURE], input="\n".join(lines) + "\n", cwd=root, env=env, capture_output=True,
                                text=True, timeout=60)
@@ -69,6 +72,41 @@ class VideoRows(unittest.TestCase):
                 out.extend(r.stdout.splitlines())
             log = root / "daemon.log"
             return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def test_input_summary_and_worst_three_on_both_transports(self):
+        # Times are synthetic. Each producer tuple is checked against the real
+        # arrival and sink probes in the aacfix gate's vidmon_latency.c.
+        data = ("input1 4242\n101000 81 85 2 3 519 535\n"
+                "102100 -1 -1 0 0 1000 1000\n102650 550 555 1 1 550 555\n"
+                "104000 20 29 4 4 450 450\n")
+        for transport, net in (("wireless", "??"), ("wired", "--")):
+            script = ["t 100000", f"s {transport} active", "t 160000",
+                      f"s {transport} minute", f"s {transport} end"]
+            rows = [r for _, r in self.run_script(script, inputs=data) if r.startswith("input ")]
+            self.assertEqual(rows, [f"input transport={transport} n=4 first=81/-1 frames=1/0 shown=1/0 late=2 win=8 "
+                                    f"worst=102100/-1/-1/0/0/1000/1000/{net},"
+                                    f"102650/550/555/1/1/550/555/{net},101000/81/85/2/3/519/535/{net}"])
+            self.assertFalse(any(r.startswith("input ") for _, r in self.run_script(script)))
+
+    def test_input_at_sample_boundary_and_unknown_sink(self):
+        data = ("input1 4242\n99999 1 2 1 1 999 998\n"
+                "159500 500 -1 1 -1 500 -1\n")
+        rows = [r for _, r in self.run_script(["t 100000", "s wired active",
+                "t 160000", "s wired minute", "t 162000", "s wired end"], inputs=data)
+                if r.startswith("input ")]
+        self.assertEqual(rows, ["input transport=wired n=1 first=500/500 frames=1/1 shown=-1/-1 "
+                                "late=0 win=8 worst=159500/500/-1/1/-1/500/-1/--"])
+
+    def test_input_row_at_maximum_field_width(self):
+        start = 9_000_000_000_000_000_000
+        inputs = "input1 4242\n" + "".join(f"{start + i * 501} 999 999 65535 65535 1000 1000\n"
+                                            for i in range(120))
+        row, = [(at + " " + r + "\n").encode() for at, r in self.run_script(
+            [f"t {start}", "s wireless active", f"t {start + 61000}", "s wireless minute"], inputs=inputs)
+                if r.startswith("input ")]
+        self.assertLessEqual(len(row), 383)
+        self.assertIn(b"n=120", row)
+        self.assertTrue(row.endswith(b"/1000/1000/??\n"), row)
 
     def test_worst_low_fps_second_and_pending_output_gap(self):
         """H8: a minute with a non-idle second below 10 fps writes one

@@ -1102,6 +1102,8 @@ static struct {
     unsigned total0, total;
     long long sta0[3];
     struct stall s, kept[STALL_KEEP];
+    struct { int64_t at, end; } intervals[RING];
+    unsigned interval_next;
     unsigned nkept, count;
     long long sum_ms, max_ms;
 } st;
@@ -1172,6 +1174,9 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     st.on = st.fw_due = 0;
     long long end = t && !strcmp(why, "data") ? now - t->last_data_recv : now;
     s->ms = end > s->at ? end - s->at : 0;
+    st.intervals[st.interval_next].at = s->at;
+    st.intervals[st.interval_next].end = end;
+    st.interval_next = (st.interval_next + 1) % RING;
     s->end = why;
     s->rtx = st.total >= st.total0 ? st.total - st.total0 : 0;
     long long sta[3];
@@ -1431,6 +1436,38 @@ static void link_second(int64_t now)
     r->ps = wl.ps_now; r->bt = wl.bt_now; r->state_at = wl.state_at;
     if (q < 0)
         r->tcp.valid = 0;
+}
+
+/* The TCP counter is sampled, so a positive step straddling the input
+ * boundary cannot localize the retransmission. A sampled RTO inside can. */
+void video_input_link(long long at, char flags[3])
+{
+    long long end = at + 1000;
+    int stall = st.on && st.s.at < end && at < wpp_now_ms();
+    for (unsigned i = 0; i < RING && !stall; i++)
+        stall = st.intervals[i].at < end && st.intervals[i].end > at &&
+                st.intervals[i].at < st.intervals[i].end;
+    int covered = 0, missing = 0, ambiguous = 0, retrans = 0;
+    const struct second *prev = NULL;
+    for (unsigned i = 0; i < ring_n; i++) {
+        const struct second *s = &ring[(ring_head + RING - ring_n + i) % RING];
+        if (s->at >= at && s->at < end && s->tcp.valid && s->tcp.retransmits) retrans = 1;
+        if (prev && prev->at < end && s->at > at) {
+            if (prev->at <= at) covered = 1;
+            if (!prev->tcp.valid || !s->tcp.valid || s->at - prev->at > 1500 ||
+                s->tcp.total_retrans < prev->tcp.total_retrans) missing = 1;
+            else if (s->tcp.total_retrans > prev->tcp.total_retrans) {
+                if (prev->at >= at && s->at < end) retrans = 1;
+                else ambiguous = 1;
+            }
+        }
+        prev = s;
+        if (s->at >= end) break;
+    }
+    covered = covered && prev && prev->at >= end;
+    flags[0] = stall ? '1' : covered && !missing ? '0' : '?';
+    flags[1] = retrans ? '1' : covered && !missing && !ambiguous ? '0' : '?';
+    flags[2] = 0;
 }
 
 /* A field of three seconds, oldest first: "-" where the sample has no value. */

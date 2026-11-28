@@ -22,7 +22,7 @@
 - 리뷰(아래 3단계)와 게시·재다운로드 확인(7·8단계)은 아직 사람이 합니다.
 
 v1.1.0부터 릴리즈는 저장소 하나에서 나오는 USB ZIP 하나(`mazda-cmu-tune-vX.Y.Z.zip`)입니다. 이 ZIP에 CMU TUNE, mazda-aa-dr(`aa-dr/`), AA TOUCH(oem-aa-mod), DRIVE TOUCH(TouchTune)가 함께 들어 있습니다. 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
-ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부를 정하기 전까지는 **비공개 저장소의 릴리즈에만** 올립니다.
+ZIP에 포함된 외부 파일의 출처와 라이선스는 [NOTICE.md](NOTICE.md)에서 확인하십시오.
 
 ## 버전
 

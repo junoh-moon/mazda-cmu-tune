@@ -1615,7 +1615,7 @@ static void garage_codec_restore() {
       CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
     // A packet can retain a distant value in its unused bearing bytes when hasBearing is clear.
     { adapter::Observation absent=location(2*S,false,180,2);
-      adapter::DrSnapshot bearing={};bearing.travel_bearing_deg=0;bearing.require_distant_stock=true;
+      adapter::DrSnapshot bearing=adapter::DrSnapshot();bearing.require_distant_stock=true;
       CHECK(!adapter::encode_bearing_overlay(bearing,absent.original,absent.outgoing)); }
     // The beta.16 coefficient with the switch off (a record without flag 4):
     // 20 + 60 deg.

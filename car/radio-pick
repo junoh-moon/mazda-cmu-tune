@@ -262,27 +262,58 @@ radio_note() {
 }
 # end radio result
 
+# BusyBox ash builtins only. The kernel exposes hundredths of a second.
+# A missing or backwards reading leaves the step unknown; it cannot veto Wi-Fi.
+radio_clock() {
+    radio_now=
+    IFS=' ' read -r radio_up radio_idle 2>/dev/null < "$ROOT/proc/uptime" || return 0
+    case "$radio_up" in *.[0-9][0-9]) ;; *) return 0;; esac
+    radio_s=${radio_up%.*}; radio_cs=${radio_up#*.}
+    case "$radio_s" in ''|*[!0-9]*|0?*) return 0;; esac
+    radio_now=$((radio_s * 1000 + (1$radio_cs - 100) * 10))
+}
+
+radio_elapsed() {
+    radio_clock
+    radio_lap=-
+    if [ -n "$radio_start" ] && [ -n "$radio_now" ] && [ "$radio_now" -ge "$radio_start" ]; then
+        radio_lap=$((radio_now - radio_start))
+        [ "$radio_lap" -le 999999 ] || radio_lap=999999
+    fi
+    radio_start=$radio_now
+}
+
 said() {
     reported_fw=${3:-stock}
     if [ "$reported_fw" = stock ] && ! fw_stock; then reported_fw=unknown; fi
     sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=$reported_fw"
     [ "${4:--}" = - ] || sl="$sl fwwhy=$4"
+    steps="$hash_stock_ms/$hash_diag_ms/$want_ms/$prepare_ms/$insert_times/$correct_ms/$commit_ms"
+    [ "$steps" = -/-/-/-/-/-/-/- ] || sl="$sl ms=$steps"
     printf '%s %s\n' "${w_pin:--}" "$sl"
 }
 
-insert_candidate() (
-    # Own the handoff independently of the selector. A kill before this
-    # child is dispatched leaves only prepared. Pin names to the same cwd
-    # as the journal so a late flash operation cannot reach a new install.
+insert_candidate() {
+    # Called in a command substitution: the child owns the handoff and
+    # returns its two times on stdout. Relative paths pin the journal inode.
+    radio_clock; radio_start=$radio_now
     if ! mv -f ./prepared ./initializing || ! jsync . ||
        ! kill -0 "$$" 2>/dev/null || [ ! -f "$FW_RAM/enter.$radio_owner" ]; then
+        radio_elapsed
         [ ! -f ./initializing ] || { rm -f ./initializing && jsync .; }
+        printf '%s/-\n' "$radio_lap"
         exit 1
     fi
-    insmod "$CAND"
-)
+    radio_elapsed; init_ms=$radio_lap
+    insmod "$CAND" >&2; insert_rc=$?
+    radio_elapsed
+    printf '%s/%s\n' "$init_ms" "$radio_lap"
+    exit "$insert_rc"
+}
 
 pick() {
+    hash_stock_ms=-; hash_diag_ms=-; want_ms=-; prepare_ms=-
+    insert_times=-/-; correct_ms=-; commit_ms=-
     [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded unknown; return 1; }
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
@@ -316,17 +347,26 @@ pick() {
         said stock retired-two-unconfirmed; return 1
     fi
     [ -f "$CAND" ] || { said stock no-candidate; return 1; }
-    [ "$(md5sum "$MODULE" 2>/dev/null | cut -c1-32)" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
-    [ "$(md5sum "$CAND" 2>/dev/null | cut -c1-32)" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
+    radio_clock; radio_start=$radio_now
+    module_sum=$(md5sum "$MODULE" 2>/dev/null | cut -c1-32)
+    radio_elapsed; hash_stock_ms=$radio_lap
+    [ "$module_sum" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
+    module_sum=$(md5sum "$CAND" 2>/dev/null | cut -c1-32)
+    radio_elapsed; hash_diag_ms=$radio_lap
+    [ "$module_sum" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
     want_fw
+    radio_elapsed; want_ms=$radio_lap
     j_out=$((j_out + 1))
     # Durable preparation is harmless until the kernel has seen an attempt.
     STATE=./prepared
-    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
+    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad"; written=$?
+    radio_elapsed; prepare_ms=$radio_lap
+    [ "$written" = 0 ] || { said stock state-unwritable; return 1; }
     cut_here 6
     cut_here 7
     : > "$FW_RAM/enter.$radio_owner" || { said stock state-unwritable; return 1; }
-    insert_candidate; inserted=$?
+    insert_times=$(insert_candidate); inserted=$?
+    insert_times=${insert_times:--/-}
     STATE=./initializing
     [ -f "$STATE" ] || { said stock state-unwritable; return 1; }
     if [ "$inserted" != 0 ]; then
@@ -335,7 +375,9 @@ pick() {
         fi
         if [ "$w_fw" != stock ]; then
             w_why=-
+            radio_clock; radio_start=$radio_now
             j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || w_why=state-unwritable
+            radio_elapsed; correct_ms=$radio_lap
         fi
     elif [ "${1:-}" = prepare ]; then
         IFS= read -r state 2>/dev/null < "$ROOT/sys/module/wl12xx/initstate" && [ "$state" = live ] ||
@@ -343,7 +385,11 @@ pick() {
     fi
     # Relative names pin this rename to our installation even if REMOVE and a
     # new INSTALL finish before an abandoned rename syscall returns.
-    mv -f "$STATE" ./state && jsync . || { said existing state-unwritable unknown; return 1; }
+    radio_clock; radio_start=$radio_now
+    mv -f "$STATE" ./state && jsync .
+    written=$?
+    radio_elapsed; commit_ms=$radio_lap
+    [ "$written" = 0 ] || { said existing state-unwritable unknown; return 1; }
     [ "$inserted" = 0 ] || { said stock insert-failed stock "$w_why"; return 1; }
     said diag armed "$w_fw" "$w_why"
 }

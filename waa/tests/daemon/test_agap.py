@@ -54,6 +54,10 @@ class Agap(unittest.TestCase):
                 self.assertEqual(rec["n"][0], len(closed), rec)
                 self.assertEqual(rec["n"][1], sum(w[1] - w[0] >= 200 for w in closed))
                 self.assertEqual(rec["n"][2], sum(w[1] - w[0] >= 1000 for w in closed))
+            short = [w[1] - w[0] for w in mine if 100 <= w[1] - w[0] < 200]
+            bins = tuple(sum(lo <= v < lo + 20 for v in short) for lo in range(100, 200, 20))
+            self.assertEqual(rec.get("h"), (*bins, sum(short)), rec)
+            self.assertGreaterEqual(rec["l"], 200)
             self.assertEqual(sorted(rec["gaps"]), sorted(w for w in mine if w[1] - w[0] >= rec["l"]), rec)
         return recs, rows
 
@@ -66,9 +70,9 @@ class Agap(unittest.TestCase):
 
     def test_dense(self):
         recs, rows = self.check("dense")
-        self.assertEqual((recs[0]["n"][0], recs[0]["l"], len(recs[0]["gaps"])), (150, 100, 150))
+        self.assertEqual((recs[0]["n"][0], recs[0]["l"], len(recs[0]["gaps"])), (150, 200, 75))
         self.assertGreaterEqual(recs[0]["k"], 2)
-        # 600 gaps of 100 ms: only the counts fit (the list's next rung, 200 ms, is empty)
+        # A minute of 100 ms gaps uses the histogram without a continuation row.
         self.assertEqual((recs[1]["n"][0], recs[1]["l"], recs[1]["gaps"]), (599, 200, []))
         # a part lost on the way (a row the writer refused) is detected, not decoded wrongly
         cut = [x for x in rows if f" agap r={recs[0]['r']}.2 " not in x]

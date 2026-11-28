@@ -236,6 +236,14 @@ def check(name, cond):
     global passed, failed
     print(('ok   ' if cond else 'FAIL ') + name)
     passed, failed = passed + bool(cond), failed + (not cond)
+# The VM uses the stock BusyBox and the stock kernel's /proc/uptime.
+timing = r" ms=(?:[0-9]+/){6}-/[0-9]+\n"
+
+
+def timed_pick(log, label, image):
+    return re.search(fr"^{label} radio_pick driver=diag reason=armed out=1 fw={image}" + timing, log, re.M)
+
+
 boot = (re.search(r'BOOT_ID=(\S+)', log) or [None, '?'])[1]
 check('the stock kernel reached the guest init (Linux version 3.0.35)', 'Linux version 3.0.35' in log and 'BOOT_ID=' in log)
 if full_boot.returncode:
@@ -249,14 +257,14 @@ if first_boot.returncode:
     print(first_boot.stderr.strip())
 check('first start without want selects the stock image with the diagnostic module',
       first_boot.returncode == 0 and 'FW_WANT absent' in first_log and
-      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=stock\n' in first_log and
+      timed_pick(first_log, 'PICK_LINE', 'stock') and
       f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in first_log)
 check('first start finishes Wi-Fi startup with live SDIO and stock firmware at interface-up',
       'START_WIFI rc=0' in first_log and re.search(r'^wl12xx_sdio .* Live', first_log, re.M) and
       f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in first_log)
 check('the selector chose the copy with the tim image requested by the daemon',
       'FW_WANT fw=tim gen=1 seq=1\n' in log and
-      'PICK_LINE radio_pick driver=diag reason=armed out=1 fw=tim\n' in log)
+      timed_pick(log, 'PICK_LINE', 'tim'))
 check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=tim)',
       f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=tim bad=- ' in log)
 check('live sysfs state and pinned tim at the helper path with no boot-time mount',
@@ -280,7 +288,7 @@ check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 # txdiag_v2 node either: that node and the fixed reads are checked by wl12xx_diag_test.py and fwread_test)
 check('no card in the VM: the ieee80211 debugfs directory is empty (no wiphy)', bool(re.search(r'^DEBUGFS $', log, re.M)))
 check('a second selector run keeps the first admission witness',
-      'PICK_AGAIN rc=1' in log and 'PICK_AGAIN_LINE radio_pick driver=diag reason=armed out=1 fw=tim\n' in log)
+      'PICK_AGAIN rc=1' in log and timed_pick(log, 'PICK_AGAIN_LINE', 'tim'))
 # an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the
 # display driver's ipu_task_thread at about 0.9 s, before any module (vm3 stock control, 2026-11-25): not ours
 def clean(text):

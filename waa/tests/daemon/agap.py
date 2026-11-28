@@ -3,11 +3,13 @@ waa/aacfix/gaps.c). Usage: agap.py <daemon.log>... prints one line per record an
 
 A record is the part-1 row
   agap r=<rseq> t=<from>/<to> ms=<playing ms> n=<n100>/<n200>/<n1000> l=<list threshold> ov=<overrun>
-       lost=<records never seen> g=<gen0> k=<parts> c=<crc32 of the list> d=<list part 1|->
+       lost=<records never seen> g=<gen0> [h=<five short-gap counts>/<total ms>] k=<parts>
+       c=<crc32 of the list> d=<list part 1|->
 and k-1 rows `agap r=<rseq>.<i> d=<part i>`. The list: per gap three values, each in 5-bit groups least significant
 first, one character per group from A64, every group but the last + 32: onset (the first relative to `from`, zigzag;
 then from the previous onset), (length - 100) * 2 + lower-bound flag, generation (zigzag, from the previous; first
-from g0). Gaps shorter than the list threshold are only in the counts."""
+from g0). New records summarize lengths 100-199 ms in five 20 ms classes, including lower bounds.
+Older records may list these gaps and have no histogram."""
 import sys
 import zlib
 
@@ -50,7 +52,7 @@ def fields(row):
 
 def records(lines):
     """Every record of the agap rows, in order: dicts with from, to, ms, n (3), l, ov, lost, g0, gaps (list or None
-    when a part is missing or the checksum fails), complete."""
+    when a part is missing or the checksum fails), h (six values or None for old rows), complete."""
     heads, parts = [], {}
     for line in lines:
         w = line.split()
@@ -64,6 +66,7 @@ def records(lines):
         a, b = f["t"].split("/")
         heads.append(dict(r=f["r"], start=int(a), end=int(b), ms=int(f["ms"]), n=tuple(int(x) for x in f["n"].split("/")),
                           l=int(f["l"]), ov=int(f["ov"]), lost=int(f["lost"]), g0=int(f["g"]), k=int(f["k"]),
+                          h=tuple(map(int, f["h"].split("/"))) if "h" in f else None,
                           crc=int(f["c"], 16), d=f["d"]))
     out, seen = [], set()
     for h in heads:
@@ -87,6 +90,7 @@ if __name__ == "__main__":
         with open(path, errors="replace") as fh:
             for rec in records(fh):
                 print(f"{rec['start']}..{rec['end']} ms={rec['ms']} n={rec['n']} l={rec['l']} ov={rec['ov']} "
-                      f"lost={rec['lost']} {'gaps=' + str(len(rec['gaps'])) if rec['complete'] else 'INCOMPLETE'}")
+                      f"lost={rec['lost']} " + ("h=" + "/".join(map(str, rec["h"])) + " " if rec["h"] else "") +
+                      f"{'gaps=' + str(len(rec['gaps'])) if rec['complete'] else 'INCOMPLETE'}")
                 for g in rec["gaps"] or ():
                     print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}")

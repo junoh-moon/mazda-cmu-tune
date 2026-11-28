@@ -191,6 +191,8 @@ static void scenarios(const char *dir)
     /* a minute boundary inside a gap (it belongs to the minute it ends in), and a terminal gap at the deinit */
     reset(), NALL = 0, last = 0;
     for (t = 18000000 - 30000; t < 18000000 - 400; t += 21) push(&last, t, 4);
+    gap_close(&R, 18000100, 18000250, 5, 1); /* a short terminal gap during the other player's wait */
+    ALL[NALL++] = (struct gap_ev){18000100, 18000250, 5, 1};
     push(&last, 18000000 + 300, 4);
     for (t = 18000000 + 321; t < 18000000 + 20000; t += 21) push(&last, t, 4);
     pass(18000000 + 20200, 0);
@@ -220,11 +222,48 @@ static void scenarios(const char *dir)
     write_case(dir, "empty", ALL, NALL);
 }
 
+/* Boot 78 agap records give the full-playing-minute mean n=128/18/0.
+ * Use 110 short gaps, apportioned by the replay's 405/420/42/109/69 duration counts,
+ * and spread them and 18 representative long gaps through the minute. */
+static void budget(const char *dir)
+{
+    static const unsigned count[] = {43, 44, 5, 11, 7};
+    static const unsigned longer[] = {210, 232, 246, 281, 312, 367, 480, 205, 222,
+                                      255, 268, 290, 330, 400, 225, 275, 350, 560};
+    const unsigned nlong = sizeof longer / sizeof *longer, n = 110 + nlong;
+    const long long start = 9000000000LL, step = 58000 / n;
+    long long end = start;
+    unsigned bucket = 0, left = count[0], short_i = 0, long_i = 0;
+    reset();
+    NALL = 0;
+    for (unsigned i = 0; i < n; i++) {
+        long long at = start + i * step;
+        long long len;
+        if (at < end) at = end;
+        if ((i + 1) * nlong / n > i * nlong / n) {
+            len = longer[long_i++];
+        } else {
+            if (!left) left = count[++bucket];
+            len = 100 + 20 * bucket + (7 * short_i++ + 3) % 20;
+            left--;
+        }
+        end = at + len;
+        push(&at, end, 42);
+    }
+    P.rseq = 29; /* the width of the newest record in the 30-minute budget test */
+    pass(9000063000LL, 0);
+    write_case(dir, "budget", ALL, NALL);
+}
+
 int main(int argc, char **argv)
 {
-    detection();
-    score_cutoff();
-    if (argc > 1) scenarios(argv[1]);
+    if (argc == 3 && !strcmp(argv[2], "budget")) {
+        budget(argv[1]);
+    } else {
+        detection();
+        score_cutoff();
+        if (argc > 1) scenarios(argv[1]);
+    }
     printf(fails ? "GAP FAIL %d\n" : "GAP PASS\n", fails);
     return fails != 0;
 }

@@ -601,6 +601,26 @@ static void car_second(long long *rx)
     car_rx(*rx);
     fixture_link_tick(&until);
 }
+static void car_gap_rows(void)
+{
+    FILE *f = fopen(getenv("FIXTURE_CAR_AGAP"), "r");
+    if (!f) {
+        perror("open car gap rows");
+        exit(2);
+    }
+    char row[384];
+    while (fgets(row, sizeof row, f)) {
+        char *end = strchr(row, '\n');
+        if (strncmp(row, "agap ", 5) || !end) {
+            fprintf(stderr, "invalid car gap row\n");
+            exit(2);
+        }
+        *end = 0;
+        note("%s", row);
+    }
+    fclose(f);
+}
+
 static void car_reconnect(int m, int seconds, long long *rx)
 {
     static const struct { const char *kind; int length; } start[] = {
@@ -634,10 +654,7 @@ static void car_reconnect(int m, int seconds, long long *rx)
             car_row("stream-aac", 145);
             car_row("stream-aac2", 146);
             car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
-            /* the minute's arrival-gap record (stream.c stream_gap_rows): a drive minute of the first drive's
-             * ordinary sessions, 12 gaps of 200 ms or more a playing minute and about 30 of 100 ms or more
-             * (6 list characters a gap): one row of about 280 bytes (a session-2 minute: two rows, ~640) */
-            car_row("agap", 280);
+            car_gap_rows();
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }
     }
@@ -755,10 +772,7 @@ int main(int argc, char **argv)
             car_row("stream-aac", 145);
             car_row("stream-aac2", 146);
             car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
-            /* the minute's arrival-gap record (stream.c stream_gap_rows): a drive minute of the first drive's
-             * ordinary sessions, 12 gaps of 200 ms or more a playing minute and about 30 of 100 ms or more
-             * (6 list characters a gap): one row of about 280 bytes (a session-2 minute: two rows, ~640) */
-            car_row("agap", 280);
+            car_gap_rows();
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }

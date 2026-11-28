@@ -146,9 +146,16 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
             struct gap_ev x = p->ev[j];
             p->ev[j] = p->ev[j - 1], p->ev[j - 1] = x;
         }
-    unsigned n100 = 0;
-    for (unsigned i = 0; i < p->n; i++)
-        n100 += !p->ev[i].lb;
+    unsigned n100 = 0, short_count[5] = {0}, short_ms = 0;
+    for (unsigned i = 0; i < p->n; i++) {
+        const struct gap_ev *e = &p->ev[i];
+        n100 += !e->lb;
+        long long len = e->until - e->from;
+        if (len >= GAP_MIN_MS && len < 200) {
+            short_count[(len - GAP_MIN_MS) / 20]++;
+            short_ms += (unsigned)len;
+        }
+    }
     long long ms = -1;
     if (play->cur_b == p->bucket) ms = (long long)play->cur_ms;
     else if (play->prev_b == p->bucket) ms = (long long)play->prev_ms;
@@ -157,7 +164,7 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
     char prefix[96] = "";
     radio_prefix(p, play->cur_b == p->bucket ? &play->cur : &play->prev, ms, reported, to, prefix);
     if (ms >= 0) p->rep_b = p->bucket, p->rep_ms = (unsigned long long)ms;
-    static const unsigned ladder[] = {100, 200, 500, 1000, 2000, 5000};
+    static const unsigned ladder[] = {200, 500, 1000, 2000, 5000};
     char list[GAP_TEXT_MAX + 1];
     unsigned g0 = p->n ? p->ev[0].gen : 0, thr = 0;
     int len = -1;
@@ -168,8 +175,10 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         memmove(p->keep[0], p->keep[1], sizeof p->keep[0] * (GAP_KEEP - 1));
         p->keep_n--;
     }
-    snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s%s", ++p->rseq, p->from, to,
-             ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-", prefix);
+    snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s h=%u/%u/%u/%u/%u/%u%s",
+             ++p->rseq, p->from, to, ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len),
+             len ? list : "-", short_count[0], short_count[1], short_count[2], short_count[3], short_count[4], short_ms,
+             prefix);
     p->open = 0, p->n = p->n200 = p->n1000 = 0, p->ov = 0;
 }
 

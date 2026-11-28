@@ -929,7 +929,8 @@ int main(int argc,char** argv) {
             assert(first_ms>2000 && last_ms<(garage_abort?4500u:10000u));
             assert(e6==2000000);
             printf("  combined NO_FIX journal rows=%u\n",garage_rows);
-            assert(has_text(end_row,("\"sent\":"+std::to_string(bearing)+",").c_str()));
+            const size_t sent_at=end_row.find("\"sent\":");
+            assert(sent_at!=std::string::npos && strtoul(end_row.c_str()+sent_at+7,0,10)==bearing);
             const size_t stock_at=end_row.find("\"stock\":");
             assert(stock_at!=std::string::npos && strtoul(end_row.c_str()+stock_at+8,0,10)>=1);
             for(const Call& c:calls) {

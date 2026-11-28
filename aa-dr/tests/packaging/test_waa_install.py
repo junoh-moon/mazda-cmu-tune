@@ -276,6 +276,15 @@ class Install(unittest.TestCase):
                 self.assertFalse((self.guard_dir / 'normal.waa.trial').exists())
                 self.assertTrue((self.guard_dir / 'normal.trial').is_file())
 
+    def test_wireless_refused_when_editor_also_enables_hci_trace(self):
+        add_payload(self.bundle)
+        editor = self.bundle / 'edit_bds.awk'
+        trace_on = r'entry == "waa" { sub(/uartsnifferenable="false"/, "uartsnifferenable=\"true\"") }'
+        editor.write_text(trace_on + '\n' + editor.read_text())
+        self.i.install()
+        self.assertIn('prepared=no\nreason=xml_failed', self.i.prepare_record())
+        self.assertFalse((self.guard_dir / 'normal.waa.trial').exists())
+
     def test_install_forgets_the_access_points_tuned_verdicts(self):
         """The AP worker (waa/ap/ap.sh) keeps its start records in the daemon's state directory, each
         named ap-*: ap-tuned-try (on flash before a tuned start's scan and radio start, removed once

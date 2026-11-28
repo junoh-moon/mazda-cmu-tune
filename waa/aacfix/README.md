@@ -522,7 +522,9 @@ starting at the first report. The existing arrival and sink probes update at mos
 two overlapping windows. They timestamp and count each picture under the
 same lock the publisher uses to close a window. The first arrival's sink time uses the same ordered
 match and limitations as the [input-to-sink delay](#input-to-sink-delay). Overall
-sink counts include earlier pictures handed off during the window. The largest
+sink counts include earlier pictures handed off during the window. An episode
+starting before sink creation can count hand-offs once the probe is installed.
+A failed probe leaves the sink count and gap unavailable. The largest
 quiet interval includes the leading and trailing silence, reaching 1000 ms on
 an empty side. A report and the next picture can describe different map states.
 

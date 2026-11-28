@@ -205,7 +205,7 @@ checks the archive bytes on readback. [Preload measurement details](../aacfix/RE
 
 ### Driver input row
 
-`input transport=wireless n=15 first=54/206 frames=22/1 shown=22/1 late=0 missed=0 win=8 worst=...`
+`input transport=wireless n=15 first=54/206 frames=22/1 shown=22/1 shown_n=15 late=0 missed=0 win=8 worst=...`
 
 At each daemon minute or session end, `n` counts newly completed one-second
 episodes starting during this transport's session. `missed` counts newly
@@ -215,8 +215,9 @@ episodes nor missed observations emits no row.
 `first` gives median/worst milliseconds to the first video arrival.
 `frames` and `shown` give median/minimum counts at the stock push and display
 sink. Medians select the lower middle observation. A missing first picture
-ranks last and prints as −1. Unavailable sink coverage makes the sink summary
-−1/−1. `late` counts episodes without an arrival by 500 ms, including empty
+ranks last and prints as −1. `shown_n` counts episodes with sink coverage.
+Only those episodes contribute to `shown`, which is −1/−1 when `shown_n=0`.
+`late` counts episodes without an arrival by 500 ms, including empty
 windows. `win` is the configured video acknowledgement limit for the publishing
 process from its startup state, or −1 if unknown. The phone's instantaneous
 outstanding credits and receipt of the input are unobservable here.

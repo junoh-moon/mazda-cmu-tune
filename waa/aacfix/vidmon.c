@@ -73,6 +73,7 @@ static unref_fn n_unref;
 static findprop_fn n_find;
 static gobj_fn n_set, n_get;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
+static int g_probe_failed; /* a sink was created without a probe (v_mx) */
 /* the decoder's display drop since the last deinit (v_mx): no decoder made, framedrop set FALSE, no such property,
  * not done (a GObject call missing or the property still TRUE) */
 enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
@@ -135,7 +136,7 @@ static long long mono_ms(void)
 /* At a spacing of >500 ms only the latest two windows can still be
  * open. 144 slots cover over 72 seconds even at that rate. v_mx protects
  * the ring; the publisher alone owns the snapshot and formats outside it. */
-enum { INPUT_KEEP = 144 };
+enum { INPUT_KEEP = 144, SINK_PENDING = -2 };
 struct input_episode {
     long long at;
     uint64_t picture; /* video record and serial of the first arrival */
@@ -165,8 +166,11 @@ void waa_driver_input(void)
     int start = now - last_send > 500;
     last_send = now;
     if (start) {
+        int sink = SINK_PENDING;
+        if (g_probe_failed || g_probes > 1) sink = -1;
+        else if (g_probes == 1) sink = 0;
         inputs[input_head] = (struct input_episode){.at = now, .first = -1, .hand = -1,
-            .count = {0, g_probes == 1 ? 0 : -1}};
+            .count = {0, sink}};
         input_head = (input_head + 1) % INPUT_KEEP;
         if (input_n < INPUT_KEEP) input_n++;
     }
@@ -192,6 +196,22 @@ static void input_frame(long long now, int sink, uint64_t picture)
         int gap = (int)dt - e->last[sink];
         if (gap > e->gap[sink]) e->gap[sink] = gap;
         e->last[sink] = (int)dt;
+    }
+}
+
+/* v_mx held. A sink arriving inside an open window completes its
+ * coverage only if every sink was observable. */
+static void input_sink_probe(unsigned long id)
+{
+    if (id) g_probes++;
+    else g_probe_failed = 1;
+    if (!input_n) return;
+    long long now = mono_ms();
+    for (unsigned i = 0; i < input_n && i < 2; i++) {
+        struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1 - i) % INPUT_KEEP];
+        if (now - e->at >= 1000) break;
+        if (g_probe_failed || g_probes > 1) e->count[1] = -1;
+        else if (e->count[1] == SINK_PENDING) e->count[1] = 0;
     }
 }
 
@@ -229,7 +249,7 @@ static long long publish_inputs(void)
             for (unsigned k = 0; k < 2; k++)
                 if (1000 - e->last[k] > e->gap[k]) e->gap[k] = 1000 - e->last[k];
             pos += snprintf(text + pos, sizeof text - pos, "%lld %d %d %d %d %d %d\n",
-                            e->at, e->first, e->hand, e->count[0], e->count[1],
+                            e->at, e->first, e->hand, e->count[0], e->count[1] < 0 ? -1 : e->count[1],
                             e->gap[0], e->count[1] < 0 ? -1 : e->gap[1]);
         }
         if (!waa_state_write("inputs", text, (size_t)pos)) {
@@ -753,7 +773,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
         e_pending = 1;
         V.pub_sec = V.sec, v_force = 0; /* E is this record's last publication */
     }
-    g_probes = 0, g_vdrop = VD_NONE; /* the next session's pipeline makes its own sink and decoder */
+    g_probes = 0, g_probe_failed = 0, g_vdrop = VD_NONE; /* the next session's pipeline makes its own sink and decoder */
     pthread_mutex_unlock(&v_mx);
     if (due) publish_ask(1);
     errno = e;
@@ -810,18 +830,19 @@ EXPORT void *gst_element_factory_make(const char *factory, const char *name)
         pthread_mutex_unlock(&v_mx);
         errno = e;
     }
-    if (el && factory && !strcmp(factory, "mfw_v4lsink") && n_pad && n_probe && n_unref) {
+    if (el && factory && !strcmp(factory, "mfw_v4lsink")) {
         int e = errno;
-        void *pad = n_pad(el, "sink"); /* a new reference: the probe stays with the pad, the element owns it */
-        if (pad) {
-            unsigned long id = n_probe(pad, (void *)shown, 0);
-            n_unref(pad);
-            if (id) {
-                pthread_mutex_lock(&v_mx);
-                g_probes++;
-                pthread_mutex_unlock(&v_mx);
+        unsigned long id = 0;
+        if (n_pad && n_probe && n_unref) {
+            void *pad = n_pad(el, "sink"); /* a new reference: the probe stays with the pad, the element owns it */
+            if (pad) {
+                id = n_probe(pad, (void *)shown, 0);
+                n_unref(pad);
             }
         }
+        pthread_mutex_lock(&v_mx);
+        input_sink_probe(id);
+        pthread_mutex_unlock(&v_mx);
         errno = e;
     }
     return el;

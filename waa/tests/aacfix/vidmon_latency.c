@@ -346,6 +346,57 @@ static int input_deadline(long long at, int sink, int publish_first)
            e->first, e->hand, e->count[0], e->count[1]);
     return ok;
 }
+/* The factory and probe signatures match the stock calls in vidmon.c.
+ * Use the actual hook to move from absent sink to installed/failed probe. */
+static int sink_element, sink_pad, fail_probe;
+static void *make_sink(const char *factory, const char *name)
+{
+    if (strcmp(factory, "mfw_v4lsink") || name) abort();
+    return &sink_element;
+}
+static void *get_sink_pad(void *element, const char *name)
+{
+    if (element != &sink_element || strcmp(name, "sink")) abort();
+    return &sink_pad;
+}
+static unsigned long install_sink_probe(void *pad, void *cb, void *user)
+{
+    if (pad != &sink_pad || cb != (void *)shown || user) abort();
+    return !fail_probe;
+}
+static void unref_sink_pad(void *pad)
+{
+    if (pad != &sink_pad) abort();
+}
+static int cold_input_sink(long long at, int fail)
+{
+    start(VD_OFF);
+    g_probes = 0;
+    n_make = make_sink;
+    n_pad = get_sink_pad;
+    n_probe = install_sink_probe;
+    n_unref = unref_sink_pad;
+    press(at);
+    stamp = at + 100;
+    fail_probe = fail;
+    if (gst_element_factory_make("mfw_v4lsink", NULL) != &sink_element) abort();
+    if (fail) {
+        /* A later probe can see a hand-off without recovering full coverage. */
+        fail_probe = 0;
+        if (gst_element_factory_make("mfw_v4lsink", NULL) != &sink_element) abort();
+    }
+    input(at + 200);
+    output(at + 204);
+    stamp = at + 1000;
+    publish_due();
+
+    char want[80];
+    snprintf(want, sizeof want, "%lld 200 204 1 %d 800 %d\n", at, fail ? -1 : 1, fail ? -1 : 796);
+    int ok = strstr(episodes, want) != NULL;
+    printf("%s cold sink, probe %s: %s", ok ? "ok" : "FAIL", fail ? "failed" : "installed", want);
+    if (!ok) printf("published: %s", episodes);
+    return ok;
+}
 static long long cpu_ns(void)
 {
     struct timespec t;
@@ -373,6 +424,8 @@ int main(void)
     ok &= input_deadline(602000, 1, 1);
     ok &= input_deadline(604000, 0, 0);
     ok &= input_deadline(606000, 1, 0);
+    ok &= cold_input_sink(608000, 0);
+    ok &= cold_input_sink(610000, 1);
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

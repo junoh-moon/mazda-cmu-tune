@@ -132,5 +132,31 @@ for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.b
     be "$T/bin/r3" "$ROOTFS/$t" "$T/bin/o3"; refused $? 'result differs from the pinned md5' "[bin] $r: a result other than the pinned one refused"
     if [ -e "$T/bin/o1" ] || [ -e "$T/bin/o2" ] || [ -e "$T/bin/o3" ]; then bad "[bin] $r: a refused edit left a file"; else ok "[bin] $r: refused edits write nothing"; fi
 done
+# probation needle (car/profiler.sh ui_complete) pins BaseApp.js:<line> of the stock file. Read it from the script.
+needle=$(grep -a 'needle="GUI_FRAMEWORK' "$REPO/car/profiler.sh" | head -n 1)
+nfile=$(printf '%s\n' "$needle" | sed -n 's/.*(\([A-Za-z_]*\.js\):\([0-9][0-9]*\) ).*/\1/p')
+nline=$(printf '%s\n' "$needle" | sed -n 's/.*(\([A-Za-z_]*\.js\):\([0-9][0-9]*\) ).*/\2/p')
+if [ -z "$nfile" ] || [ -z "$nline" ]; then bad "[needle] no file:line found in the car/profiler.sh needle"
+elif [ -z "${MX5DR_STOCK_ROOT:-}" ]; then echo "skip [needle] MX5DR_STOCK_ROOT not set"
+else
+    sf=$MX5DR_STOCK_ROOT/jci/gui/framework/js/$nfile
+    got=$(sed -n "${nline}p" "$sf" 2>/dev/null)
+    case "$got" in
+        *log.info*'Sending InitializeGuiComplete event to MMUI_System'*) ok "[needle] stock $nfile:$nline is the log.info InitializeGuiComplete call" ;;
+        *) bad "[needle] stock $nfile:$nline is not the log.info 'Sending InitializeGuiComplete event to MMUI_System' call (the probation needle in car/profiler.sh names it): $(printf '%s' "$got" | head -c 120)" ;;
+    esac
+fi
+# no item may edit the file the needle pins (its log.info call would move)
+hit=$(python3 -I -c '
+import ast, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+tree = ast.parse(src)
+for n in tree.body:
+    if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "TARGETS" for t in n.targets):
+        for row in ast.literal_eval(n.value):
+            if row[1].endswith("/jci/gui/framework/js/" + sys.argv[2]): print(row[0], row[1])
+' "$REPO/tools/build_package.py" "${nfile:-BaseApp.js}")
+if [ -z "$hit" ]; then ok "[needle] no item recipe targets ${nfile:-BaseApp.js}"
+else bad "[needle] item recipe targets ${nfile:-BaseApp.js} ($hit): the probation needle in car/profiler.sh pins a line of that file, so if an item must edit it the needle has to follow"; fi
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

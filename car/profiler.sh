@@ -218,11 +218,31 @@ armed_booted() {
 
 pid_of() { echo "$listing" | awk -v p="$1" 'index($0, p) {print $1; exit}'; }
 
-# UI confirmation for the phase 1 probation (see boot.sh): MMUI and Opera must both be running
-# with the same PIDs for HOLD seconds in a row. A process that disappears or restarts (new PID)
-# starts the count again, so a UI that comes up and then crashes or loops is not confirmed.
-# The UI is polled only while confirmation is pending, up to CONFIRM_END; otherwise no polling.
-ui_pids=''; ui_since=0; polls=0
+# BaseApp logs this after the first transition and showOperaSurface(). The RAM log and
+# its archives are all from this boot. The PID in GUI_FRAMEWORK is the emitting Opera.
+ui_complete() {
+    needle="GUI_FRAMEWORK[$1] Info (BaseApp.js:320 ) * * * * * Sending InitializeGuiComplete event to MMUI_System."
+    [ -f "$OEMLOG/log" ] && grep -Fq "$needle" "$OEMLOG/log" 2>/dev/null && return 0
+    next=
+    for seg in "$OEMLOG"/log_[0-9][0-9][0-9][0-9].tar.gz; do
+        [ -f "$seg" ] && [ "$seg" \> "$ui_scanned" ] || continue
+        # process-log compresses directly to this name, advances the four-byte count
+        # on success, then unlinks log. Only cache a miss if already committed BEFORE
+        # the scan. A missing count or a scan during rotation gets another chance.
+        if [ -z "$next" ]; then
+            set -- $(od -An -tu4 "$OEMLOG/count.bin" 2>/dev/null)
+            next=${1:-0}
+        fi
+        tar -xzOf "$seg" 2>/dev/null | grep -Fq "$needle" && return 0
+        seq=${seg##*_}; seq=${seq%%.*}
+        [ "$seq" -ge "$next" ] || ui_scanned=$seg
+    done
+    return 1
+}
+
+# Only while probation is pending: watch from the first poll so rotation cannot hide
+# an early completion. A new Opera needs its own event. Either PID changing resets HOLD.
+ui_pids=''; ui_since=0; polls=0; probe_pid=''; ui_scanned=''; gui_seen=0; pids_held=0
 while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if uptime stalled
     polls=$((polls + 1))
     u=$(upi)
@@ -232,6 +252,13 @@ while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if
     [ "$snapped" = 1 ] || { [ "$u" -lt "$SNAP_AT" ] && [ ! -e "$REQ" ]; } || snapshot
     if armed_booted; then
         pm=$(pid_of L_jciMMUI); po=$(pid_of /jci/opera/opera)
+        if [ -n "$po" ]; then
+            if [ "$po" != "$probe_pid" ]; then
+                probe_pid=$po; gui_seen=0; ui_scanned=''
+            fi
+            if [ "$gui_seen" = 0 ] && ui_complete "$po"; then gui_seen=1; fi
+        fi
+        pids_held=0
         if [ -z "$pm" ] || [ -z "$po" ]; then
             [ -z "$ui_pids" ] || echo "ui_lost $(up) was=$ui_pids" >> "$tmp"
             ui_pids=''
@@ -239,13 +266,23 @@ while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if
             [ -z "$ui_pids" ] || echo "ui_restart $(up) was=$ui_pids now=$pm $po" >> "$tmp"
             ui_pids="$pm $po"; ui_since=$u
         elif [ $((u - ui_since)) -ge "$HOLD" ]; then
+            pids_held=1
+        fi
+        if [ "$pids_held" = 1 ] && [ "$gui_seen" = 1 ]; then
             rm -f "$BASE/probation"; sync
             echo "confirmed $(up) hold=$HOLD pids=$ui_pids" >> "$tmp"
         fi
     fi
     usleep "$POLL_US"
 done
-! armed_booted || echo "unconfirmed $(up)" >> "$tmp"
+if armed_booted; then
+    case "$pids_held/$gui_seen" in
+        1/0) missing=gui;;
+        0/1) missing=pids;;
+        *)   missing=pids+gui;;
+    esac
+    echo "unconfirmed $(up) missing=$missing" >> "$tmp"
+fi
 
 # sleeps in 5 s steps (one sleep process each, no polling of anything else) until uptime $1 or a
 # SAVE LOGS request

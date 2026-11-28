@@ -42,6 +42,7 @@ CONTEXT_TRANSITIONS = [(1015, 1010), (1012, 1001), (1001, 1023), (1023, 1012)]
 
 
 # (source, priority, raw message)
+GUI_READY = '* * * * * Sending InitializeGuiComplete event to MMUI_System. * * * * *'
 MSGS = [
     ('k', 'err', '[  108.868171] hub 2-0:1.0: hub_events state 7 ports 1 chg 0000 evt 0000'),   # item 10: dropped from the error log
     ('k', 'err', '[  108.868171] hub 2-0:1.0: hub_events state 5 ports 1 chg 0002 evt 0000'),   # another state: kept
@@ -75,6 +76,7 @@ MSGS = [
     ('ji', 'info', jci('VBS_BUS_BCM', 'Info', 'mod_bcm_manage_svc.c', 'VBS_BCM_Update_PASCD_WheelSpeed', 2557,
                        '[CORE_MAZ]135:$PASCD,15.350,C,P,0,10,0.00,0.000,0.14,0.000,0.17,0.000,0.28,0.000')),
     ('ji', 'info', jci('BLM_AAPA', 'Info', 'RaceAap.cpp', 'SessionStatusCb', 77, 'eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0')),
+    ('ji', 'info', jci('GUI_FRAMEWORK', 'Info', 'BaseApp.js', '', 320, GUI_READY)),
 ]
 DROPPED = {0, 3, 6}   # from the error log with the patched rules
 QUIET = set(range(8, 18))   # from the RAM log with the patched rules and the console item's filter
@@ -160,5 +162,7 @@ check(any('Warn (vwm_hmi_interface.c' in x for x in ram2) and any('uiaId=43' in 
       'kept in the RAM log: the same function at Warn and the turn callback\'s other line')
 check(any('$PASCD' in x for x in ram2) and any('AAP_SESSION_STATE_CONNECTED' in x for x in ram2) and any('ACC ON' in x for x in ram2),
       'kept in the RAM log: the PASCD wheel sentences, the AAPA session states and ACC ON (AA DR, wireless, the profiler read them)')
+ready = 'GUI_FRAMEWORK[3531] Info (BaseApp.js:320 ) ' + GUI_READY
+check(all(ready in rows for rows in (ram0, ram1, ram2)), 'stock and logquiet RAM logs preserve the GUI completion used by probation')
 print(f'{fails} failed')
 sys.exit(1 if fails else 0)

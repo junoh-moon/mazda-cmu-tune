@@ -314,10 +314,10 @@ bool format_observation(char* line,size_t capacity,const A::Observation& o) {
       "{\"kind\":\"send\",\"call\":%u,\"generation\":%u,\"mono_ns\":%llu,\"mode\":%d,"
       "\"type\":%u,\"length\":%u,\"choice\":%u,\"reason\":%u,\"result\":%d,"
       "\"original_hex\":\"%s\",\"outgoing_hex\":\"%s\",\"request\":%s,\"send_session\":%s,\"lds_association\":%s,"
-      "\"class\":%u%s%s}",
+      "\"class\":%u%s%s%s}",
       o.call_sequence,o.prediction_generation,(unsigned long long)o.mono_ns,o.original_mode,
       o.type,o.length,unsigned(o.choice),unsigned(o.reason),o.result,a,b,request,session,association,
-      unsigned(o.position_class),small,check);
+      unsigned(o.position_class),small,check,o.g3_bearing?",\"g3_bearing\":true":"");
   }
   return n>0 && size_t(n)<capacity;
 }

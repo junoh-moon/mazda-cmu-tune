@@ -443,7 +443,7 @@ class G3Rows(unittest.TestCase):
 
 def location(bearing_e6, speed_e3=280):
     payload = bytearray(range(0x50, 0x80))
-    payload[40] = 1
+    payload[32] = payload[40] = 1
     payload[36:40] = speed_e3.to_bytes(4, "little")
     payload[44:48] = bearing_e6.to_bytes(4, "little", signed=True)
     return bytes(payload)
@@ -487,7 +487,7 @@ class G3BearingSend(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             audit.print_g3_data(report["g3"])
-        self.assertIn("G3 bearing send: 1 windows, ends {'trusted': 1}, overlaid FIX sends 1", out.getvalue())
+        self.assertIn("G3 bearing send: 1 windows, ends {'trusted': 1}, overlaid sends 1", out.getvalue())
         self.assertIn("start 2.0 deg +- 4.5 (tol 10.0); end trusted/stock_course at 3.0 s, sent 1, stock 0",
                       out.getvalue())
         # Real-order clock: the end row carries the worker time; the send of
@@ -509,6 +509,26 @@ class G3BearingSend(unittest.TestCase):
                                       [send_row(5 * S + 1000, 6, self.stock, self.sent, call=8),
                                        send_row(6 * S, 6, self.stock, self.sent, call=9)])
         self.assertIn("g3_bearing_outside_window", found)
+
+    def test_nofix_bearing_also_counts_as_speed_overlay(self):
+        rows = window()
+        rows[0]["garage"] = 1
+        both = send_row(3 * S, 4, self.stock, location(2000000, speed_e3=500), cls=1)
+        both["g3_bearing"] = True
+        _, report = consume([boot(BOOT_A)] + rows + [both])
+        self.assertEqual(report["g3"]["send"]["overlaid_sends"], 1)
+        self.assertEqual(report["send_choices"]["BETA_SPEED_OVERLAY"], 1)
+        self.assertNotIn("beta_overlay_payload_mismatch", codes(report))
+        self.assertNotIn("g3_bearing_payload_mismatch", codes(report))
+
+        found, _ = self.bearing_codes([both])
+        self.assertIn("g3_bearing_outside_window", found)
+        rows[0].pop("garage")
+        found, _ = self.bearing_codes(rows + [both])
+        self.assertIn("g3_bearing_wrong_class", found)
+        fix = dict(both, choice=6, **{"class": 2})
+        found, _ = self.bearing_codes(rows + [fix])
+        self.assertIn("g3_bearing_wrong_class", found)
 
     def test_violations(self):
         cases = [

@@ -12,7 +12,9 @@ namespace mx5 { namespace adapter {
 // qualified ASSIST gate and ASSIST stays unreachable without allow_assist.
 enum Mode { OFF = 0, OBSERVE = 1, SCRUB_STALE = 2, ASSIST = 3, BETA = 4 };
 // BETA_SPEED_OVERLAY (BETA_DECISIONS_2026-10-05.md 2, NO_FIX only): the
-// original 48 bytes with only hasSpeed (32) and speed_e3 (36..39) replaced.
+// original 48 bytes with hasSpeed (32) and speed_e3 (36..39) replaced.
+// An open G3 garage window can also replace hasBearing (40) and bearing_e6
+// (44..47) in this choice (Observation::g3_bearing).
 // Choice 5 (DIAG_SATELLITE) was the beta.12 S5 satellite rewrite
 // (validation/DIAG_BUILD_A20_S5_2026-10-12.md). Retired by the diagnostic
 // version 2 (validation/TUNNEL_REPORT_CAP_2026-10-12.md): never produced; the
@@ -124,7 +126,7 @@ struct DrSnapshot {
     // candidate belongs to (0 when the diagnostic marker is absent). Read by
     // send_vehicle_data only while set_diag(true) is in effect.
     uint8_t diag_arm;
-    // G3 bearing overlay candidate (FIX class only): only travel_bearing_deg
+    // G3 bearing overlay candidate: only travel_bearing_deg
     // and the identity/lease fields are meaningful. Every other chooser
     // rejects it; the bearing overlay accepts nothing else.
     bool bearing_only;
@@ -178,6 +180,7 @@ struct Observation {
     // a non-LOST class), whatever was sent.
     uint8_t speed_check;
     bool loss_first;
+    bool g3_bearing; // Choice 4 also carried the G3 heading.
     int32_t band_lo_e3, band_hi_e3, wheel_e3;
 };
 
@@ -253,7 +256,7 @@ bool diag();
 // G3 first-connection bearing overlay (validation/G3_SEND_2026-10-13.md).
 // Worker only. false (default, and after the overlay ended): a FIX LOCATION
 // takes exactly the beta.14 path (NOT_UNKNOWN, original). true: a FIX
-// LOCATION in Mode::BETA may receive a bearing_only candidate.
+// LOCATION or an eligible garage NO_FIX speed overlay may carry the G3 bearing.
 void set_bearing_overlay(bool on);
 bool bearing_overlay();
 Mode mode();
@@ -268,6 +271,8 @@ bool faulted(); // Sticky observation/contract failure; never qualifies input.
 bool beta_held();
 // Worker-side only; copies values, never borrowed OEM pointers.
 bool publish_snapshot(const DrSnapshot& snapshot);
+// A bearing-only candidate for NO_FIX has its own lease alongside wheel speed.
+bool publish_nofix_bearing(const DrSnapshot& snapshot);
 
 // Testable logic shared by the real ARM veneer and host fake OEM tests.
 void position_enter(void* manager, const void* oem_position);

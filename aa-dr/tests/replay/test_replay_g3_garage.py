@@ -10,7 +10,7 @@ build/replay_beta runs the real Pipeline, BetaController, G3 tracker, G3 send
 window and adapter, with one store directory across both boots.
   --g3-garage on : boot A stores its final garage park (BETA replacing, no
                    fsync), boot B restores it as CARRIED/chain_depart and the
-                   first FIX LOCATIONs at the exit carry the integrated heading.
+                   NO_FIX speed overlays and first eligible exit FIXes carry the integrated heading.
   --g3-garage off: beta.16 rules (no store while BETA replaces; nothing carried,
                    no overlay). The --g3-send-out record holds only the send's
                    bytes 40 and 44..47 (stock and sent) and the decoded fields,
@@ -250,6 +250,13 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertEqual((s["mode"], s["sent"][0]), (1, 1))
             err = wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))
             self.assertLess(abs(err), 5.0, (s, self.truth_b(s["t_ns"])))
+        nofix = [s for s in b["sends"] if s["choice"] == 4 and s["sent"] != s["orig"]]
+        self.assertGreater(len(nofix), 20, "NO_FIX speed sends must carry the propagated G3 bearing")
+        for s in nofix:
+            self.assertTrue(s["g3_bearing"])
+            self.assertLess(s["t_ns"], int(B_EXIT * 1e9))
+            self.assertEqual((s["utc"], s["sent"][0]), (0, 1))
+            self.assertLess(abs(wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))), 5.0, s)
         # The first two FIX sends after the exit pass the original (BETA leaves
         # SPEED_ENGAGED at the first FIX and the window needs a FIX POSITION of
         # the current generation, as in beta.15); the third is overlaid.
@@ -258,6 +265,11 @@ class G3GarageChainReplay(unittest.TestCase):
         end = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
         self.assertEqual(len(end), 1)
         self.assertIn(end[0]["reason"], ("trusted",))
+        # The FIX that closes the window can already have been sent when the
+        # worker handles its POSITION. Its SEND follows the end observation.
+        self.assertEqual(end[0]["by"], "fix")
+        self.assertEqual(end[0]["sent"], len(nofix) + len(overlaid) - 1)
+        self.assertGreater(end[0]["stock"], 0)
         # Departure mark: the restored S record was replaced by M when boot B left.
         marks = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "written" and r["st"] == "M"]
         self.assertEqual(len(marks), 1)
@@ -273,7 +285,7 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertFalse([r for r in a["g3"] if r["kind"] == "g3_store" and r["event"] == "written"])
         self.assertEqual([(r["event"], r["reason"]) for r in b["g3"] if r["kind"] == "g3_store"][:1],
                          [("missing", "missing")])
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["sent"] != s["orig"]])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
 
     def test_gap_boot_refuses_the_carry(self):
@@ -283,7 +295,7 @@ class G3GarageChainReplay(unittest.TestCase):
         loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
         self.assertEqual([(r["g3"], r["reason"], r["prev"]) for r in loaded],
                          [("CARRIED_UNVERIFIED", "not_prev_boot", BOOT_X[:8])])
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["sent"] != s["orig"]])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
         self.assertEqual(self.runs["gap"]["a"]["store"], self.runs["on"]["a"]["store"])
 
@@ -302,7 +314,7 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertEqual(lag["b"]["store"].split()[4], "M")
         self.assertEqual(lag["b"]["sends"], on["b"]["sends"])
 
-    def test_sends_differ_only_in_the_bearing_of_overlaid_fixes(self):
+    def test_sends_differ_only_in_the_bearing_of_overlaid_locations(self):
         # Bytes 40 and 44..47 only (the record holds no other payload byte).
         for name in ("a", "b"):
             on, off = self.runs["on"][name], self.runs["off"][name]
@@ -310,7 +322,7 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertEqual(len(on["sends"]), len(off["sends"]))
             for x, y in zip(on["sends"], off["sends"]):
                 self.assertEqual(x["orig"], y["orig"])
-                if x["choice"] == 6:
+                if x["choice"] == 6 or (x["choice"] == 4 and x["sent"] != x["orig"]):
                     self.assertEqual(y["sent"], y["orig"])
                 else:
                     self.assertEqual(x["sent"], y["sent"])

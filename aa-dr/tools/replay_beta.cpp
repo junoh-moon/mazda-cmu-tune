@@ -675,7 +675,7 @@ struct SendRecord {
     uint8_t original[48], outgoing[48];
     // Stale speed check of this send (adapter Observation).
     int32_t position_class, speed_check, band_lo_e3, band_hi_e3, wheel_e3;
-    bool loss_first;
+    bool loss_first, g3_bearing;
     // The pipeline's wheel speed at the send (speed_publication, mm/s, -1 none):
     // the reference of --speed-out, whatever the check decided.
     int32_t ref_e3;
@@ -728,6 +728,7 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
                 r.speed_check = pending[i].speed_check; r.band_lo_e3 = pending[i].band_lo_e3;
                 r.band_hi_e3 = pending[i].band_hi_e3; r.wheel_e3 = pending[i].wheel_e3;
                 r.loss_first = pending[i].loss_first;
+                r.g3_bearing = pending[i].g3_bearing;
             }
         sends.push_back(r);
         if (!opt.g3_send_out.empty()) g3_send_record(f, t, r);
@@ -770,13 +771,13 @@ void g3_send_record(const Fix& f, uint64_t t, const SendRecord& r) {
     snprintf(line, sizeof line,
         "{\"t_ns\":%llu,\"mode\":%d,\"utc\":%llu,\"kmh\":%.3f,\"course\":%.3f,\"choice\":%d,"
         "\"reason\":%d,\"result\":%d,\"orig\":[%d,%lld],\"sent\":[%d,%lld],\"wheel\":%.3f,"
-        "\"turn\":%.6f,\"breaks\":%u,\"g3\":\"%s\",\"phase\":\"%s\",\"h\":%.3f}",
+        "\"turn\":%.6f,\"breaks\":%u,\"g3\":\"%s\",\"phase\":\"%s\",\"h\":%.3f%s}",
         (unsigned long long)t, f.mode, (unsigned long long)f.utc, f.kmh, f.heading, r.choice,
         r.reason, r.result, int(r.original[40]), (long long)int32_t(get32(r.original + 44)),
         int(r.outgoing[40]), (long long)int32_t(get32(r.outgoing + 44)),
         std::isfinite(m.speed_mps) ? m.speed_mps : -1.0, std::isfinite(m.turn_rad) ? m.turn_rad : 0.0,
         m.breaks, R::g3_state_name(g3.state()), R::g3_send_phase_name(g3send.phase()),
-        g3send.heading());
+        g3send.heading(), r.g3_bearing ? ",\"g3_bearing\":true" : "");
     g3_send_lines.push_back(line);
 }
 // --record-out: the drive data rows in their own file (no gate: every row

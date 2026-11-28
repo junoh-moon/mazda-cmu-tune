@@ -1126,7 +1126,7 @@ class Auditor:
         self.beta_speed_engaged_periods = 0
         self.beta_speed_engaged_seconds = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlays = 0
-        self.g3_bearing_overlays = 0            # choice-6 LOCATION sends (G3 bearing send)
+        self.g3_bearing_overlays = 0            # FIX and NO_FIX G3 bearing sends
         # Stale speed check: choice-7/8 sends, the "sc" outcomes of FIX sends,
         # beta_loss rows by what the first mode-0 send carried.
         self.stale_speed_sends = 0
@@ -1202,7 +1202,7 @@ class Auditor:
                                       # rule F: first seed recorded.
                                       seeded=False),
                             # G3 bearing send window of this boot (g3_send start/end mono_ns).
-                            g3_send=dict(start_ns=None, end_ns=None, end_calls=(), post_end=False))
+                            g3_send=dict(start_ns=None, end_ns=None, end_calls=(), post_end=False, garage=False))
         self.sessions.append(self.session)
         self.positions = {}
         self.invalid_positions = set()
@@ -1840,6 +1840,7 @@ class Auditor:
             window = self.session["g3_send"]
             if row["event"] == "start":
                 window["start_ns"] = row["mono_ns"]
+                window["garage"] = row.get("garage") == 1
             elif row["event"] == "end":
                 window["end_ns"] = row["mono_ns"]
                 # The send of the call the end was decided in (by a fix: that
@@ -2836,6 +2837,9 @@ class Auditor:
             self.issue("dr_replacement_impossible", source, "DR_REPLACEMENT is disabled in the live runtime", True)
         elif choice not in CHOICES and not diag_rewrite:
             self.issue("unknown_send_choice", source, str(choice), True)
+        if "g3_bearing" in row and (row["g3_bearing"] is not True or choice != 4 or
+                                    row["type"] != 1 or row["length"] != 48):
+            self.issue("g3_bearing_wrong_class", source, "g3_bearing requires a NO_FIX speed overlay", True)
         if row["type"] != 1 or row["length"] != 48:
             if diag_rewrite:
                 location = s.get("diag_locations", {}).pop((row["call"], row["generation"]), None)
@@ -2887,6 +2891,8 @@ class Auditor:
             self.beta_send(row, original, outgoing, source)
         elif choice == 4:
             self.beta_overlay(row, original, outgoing, source)
+            if row.get("g3_bearing") is True:
+                self.beta_bearing(row, original, outgoing, source, no_fix=True)
         elif choice == 6:
             self.beta_bearing(row, original, outgoing, source)
         elif choice in (7, 8):
@@ -3154,8 +3160,8 @@ class Auditor:
 
     def beta_overlay(self, row, original, outgoing, source):
         """BETA_SPEED_OVERLAY (choice 4): only on a NO_FIX send (original mode
-        1/2 with GetPosition utc_s 0), only bytes 32 and 36..39 changed,
-        hasSpeed 1 and a plausible speed. The wheel comparison runs at session
+        1/2 with GetPosition utc_s 0), with hasSpeed 1 and a plausible speed.
+        The G3-marked sends can also change the bearing fields. The wheel comparison runs at session
         close because motion batches may be journaled after the send."""
         s = self.session
         beta = s["beta"]
@@ -3186,9 +3192,10 @@ class Auditor:
             self.issue("beta_overlay_without_no_fix_state", source,
                        "No preceding beta_state NO_FIX/SPEED_ENGAGED covers this overlay", True)
         changed = [i for i in range(48) if original[i] != outgoing[i]]
-        if any(i not in BETA_OVERLAY_BYTES for i in changed):
+        allowed = BETA_OVERLAY_BYTES + BETA_BEARING_BYTES if row.get("g3_bearing") is True else BETA_OVERLAY_BYTES
+        if any(i not in allowed for i in changed):
             self.issue("beta_overlay_payload_mismatch", source,
-                       "Only bytes 32 and 36..39 may differ from the original (changed %s)" % changed, True)
+                       "Bytes outside the overlay changed (allowed %s, changed %s)" % (allowed, changed), True)
             return
         if outgoing[32] != 1:
             self.issue("beta_overlay_payload_mismatch", source, "hasSpeed (byte32) must be 1", True)
@@ -3201,26 +3208,28 @@ class Auditor:
         if len(beta["overlays"]) < 1000000:
             beta["overlays"].append((row["mono_ns"], speed_e3, source))
 
-    def beta_bearing(self, row, original, outgoing, source):
-        """BETA_BEARING_OVERLAY (choice 6, G3 first-connection bearing send):
-        only on a FIX send (original mode 1/2 with GetPosition utc_s > 0),
-        only bytes 40 and 44..47 changed, hasBearing 1, a bearing in
-        (0.01, 359.99] deg, and only inside this boot's g3_send window
-        (after its start row, not after its end row)."""
+    def beta_bearing(self, row, original, outgoing, source, no_fix=False):
+        """G3 bearing: choice 6 on FIX, or a marked speed overlay in a
+        garage window on NO_FIX. Check the send window, fields and range."""
         s = self.session
-        self.lag_violation(row, source, "BETA_BEARING_OVERLAY")
         self.g3_bearing_overlays += 1
-        if s["boot"] is not None and s["boot"].get("mode") != 5:
-            self.issue("beta_without_beta_config", source, "BETA_BEARING_OVERLAY requires boot configuration BETA=5", True)
-        if row["reason"] != 0:
-            self.issue("beta_nonpass_reason", source, "BETA_BEARING_OVERLAY must have reason PASS", True)
-        position = self.positions.get((row["call"], row["generation"]))
-        if row["mode"] not in (1, 2) or ("class" in row and row["class"] != POSITION_CLASS_FIX):
-            self.issue("g3_bearing_wrong_class", source,
-                       "BETA_BEARING_OVERLAY requires a FIX send (mode %d class %r)" % (row["mode"], row.get("class")), True)
-        elif position is not None and integer(position.get("utc_s")) and position["utc_s"] == 0:
-            self.issue("g3_bearing_wrong_class", source, "BETA_BEARING_OVERLAY on a NO_FIX send (utc_s 0)", True)
         window = s["g3_send"]
+        if no_fix:
+            # beta_overlay already checked the speed decision and byte mask.
+            if window["start_ns"] is not None and not window["garage"]:
+                self.issue("g3_bearing_wrong_class", source, "NO_FIX bearing requires a garage window", True)
+        else:
+            self.lag_violation(row, source, "BETA_BEARING_OVERLAY")
+            if s["boot"] is not None and s["boot"].get("mode") != 5:
+                self.issue("beta_without_beta_config", source, "BETA_BEARING_OVERLAY requires boot configuration BETA=5", True)
+            if row["reason"] != 0:
+                self.issue("beta_nonpass_reason", source, "BETA_BEARING_OVERLAY must have reason PASS", True)
+            position = self.positions.get((row["call"], row["generation"]))
+            if row["mode"] not in (1, 2) or ("class" in row and row["class"] != POSITION_CLASS_FIX):
+                self.issue("g3_bearing_wrong_class", source,
+                           "BETA_BEARING_OVERLAY requires a FIX send (mode %d class %r)" % (row["mode"], row.get("class")), True)
+            elif position is not None and integer(position.get("utc_s")) and position["utc_s"] == 0:
+                self.issue("g3_bearing_wrong_class", source, "BETA_BEARING_OVERLAY on a NO_FIX send (utc_s 0)", True)
         outside = window["start_ns"] is None or row["mono_ns"] < window["start_ns"]
         if not outside and window["end_ns"] is not None and row["mono_ns"] > window["end_ns"]:
             # Consistent by call: exactly one changed send of the deciding call
@@ -3231,11 +3240,11 @@ class Auditor:
                 outside = True
         if outside:
             self.issue("g3_bearing_outside_window", source,
-                       "BETA_BEARING_OVERLAY outside this boot's g3_send window", True)
+                       "G3 bearing outside this boot's g3_send window", True)
         changed = [i for i in range(48) if original[i] != outgoing[i]]
-        if any(i not in BETA_BEARING_BYTES for i in changed) or outgoing[40] != 1:
+        if outgoing[40] != 1 or (not no_fix and any(i not in BETA_BEARING_BYTES for i in changed)):
             self.issue("g3_bearing_payload_mismatch", source,
-                       "Only hasBearing (byte40, set to 1) and bearing (44..47) may differ (changed %s)" % changed, True)
+                       "Expected hasBearing=1 and changes confined to overlay fields (changed %s)" % changed, True)
             return
         bearing_e6 = int.from_bytes(outgoing[44:48], 'little', signed=True)
         if not BETA_BEARING_MIN_E6 < bearing_e6 <= BETA_BEARING_MAX_E6:
@@ -4447,8 +4456,8 @@ def g3_replacing_rate_unmarked(rows):
 
 def g3_send_report(rows, boots, overlays=0):
     """G3 bearing send windows (src/runtime/g3_send.h), one per boot: start
-    (carried travel heading, uncertainty), end reason, overlaid and stock FIX
-    sends inside the window, conflict rows. overlays: choice-6 SEND rows."""
+    (carried travel heading, uncertainty), end reason, overlaid and stock
+    sends inside the window, and conflict rows."""
     per = {}
     for session, row in rows:
         boot_id = boots.get(session)
@@ -4474,7 +4483,7 @@ def g3_send_report(rows, boots, overlays=0):
     return dict(boots=out, windows=sum(1 for b in out if b["start"]),
                 end_reasons=dict(Counter(b["end"]["reason"] for b in out if b["end"])),
                 overlaid_sends=overlays,
-                scope="FIX LOCATION bearing replaced by the carried G3 heading until the stock course is trusted")
+                scope="Carried G3 bearing on FIX LOCATION and garage NO_FIX speed overlays")
 
 
 # Lazy previous-product-boot token (fifth fix, review P1/P2): a digest window
@@ -4719,7 +4728,7 @@ def print_g3_data(g3):
             "%s %s/%s (prev %s)" % (bid or "?", t["result"], t["reason"], t["prev"]) for bid, t in tokens))
     send = g3.get("send")
     if send:
-        print("G3 bearing send: %d windows, ends %s, overlaid FIX sends %d" %
+        print("G3 bearing send: %d windows, ends %s, overlaid sends %d" %
               (send["windows"], send["end_reasons"], send["overlaid_sends"]))
         for b in send["boots"]:
             st, en = b["start"], b["end"]

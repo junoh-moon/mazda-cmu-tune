@@ -19,10 +19,10 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      adapter -> both configurations taken wherever they come (configs=2), never pushed as audio; every unit
      wrapped (the first ones with the advertised default, defaulted=1): no AAC-LC access unit begins with the
      five bits of object type 2, 5 or 29 (Fable F3)
-  P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
-     but the PCM media player, its pushes and their bytes, and the non-zero frames its sink writes to the media
-     device (dev_nz, first_write_ms: the device evidence of a PCM session). This is a stock-mode start (wireless on,
-     the adapter preloaded, one PCM media player): the adapter must be transparent there
+  P  PCM, with and without the adapter     -> all fixture pushes reach the player and every fixture byte plays
+     unchanged. The adapter counts only the PCM media player, its pushes and their bytes, and the non-zero
+     frames its sink writes to the media device (dev_nz, first_write_ms). The adapter must be transparent
+     on this stock-mode start (wireless on, the adapter preloaded, one PCM media player)
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
   H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
@@ -769,7 +769,8 @@ def main():
                              + records(work / "resume2.frames", raw[70:]).read_bytes())
         pcm = array.array("h", [int(8000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 2)
                                 for _ in (0, 1)]).tobytes()
-        f_pcm = records(work / "pcm.frames", [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)])
+        pcm_chunks = [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)]
+        f_pcm = records(work / "pcm.frames", pcm_chunks)
         fails = []
 
         def need(cond, what):
@@ -926,25 +927,35 @@ def main():
              and st.get("no_config") == "0" and st.get("bad_config") == "0" and st.get("asc") == asc.hex(),
              f"F a configuration after units and again mid-stream: both taken, never pushed, all 40 units wrapped "
              f"(the first 10 with the advertised default): {st}")
-        plain, st0, _ = run_case(args, work, report, "P_pcm_stock", f_pcm, 3, False)
-        fixed, st1, _ = run_case(args, work, report, "P_pcm_aacfix", f_pcm, 3, True)
+        def pcm_output(name, adapter):
+            out, st, _ = run_case(args, work, report, f"P_pcm_{name}", f_pcm, 3, adapter)
+            appsrc = work / "appsrc.log"
+            sizes = [int(line.split()[1]) for line in appsrc.read_text().splitlines()] if appsrc.exists() else []
+            audio, tail = out[:len(pcm)], out[len(pcm):]
+            # After the last input sample plays, the stock sink writes 10 ms silence periods (1,920 bytes
+            # at 48 kHz stereo s16) until ALSA drops the stream during Stop. EOF starts a wall-clock wait.
+            # Require every input byte in order and allow only that zero tail. The appsrc sizes also rule out
+            # added silent pushes, which would be indistinguishable from sink silence in the ALSA file.
+            difference = next((i for i, (played, sent_byte) in enumerate(zip(audio, pcm)) if played != sent_byte),
+                              len(audio) if len(audio) < len(pcm) else -1)
+            tail_silent = not any(tail)
+            need(audio == pcm and tail_silent and sizes == [len(chunk) for chunk in pcm_chunks],
+                 f"P PCM {name}: every fixture push and byte reached playback "
+                 f"({len(sizes)} pushes, {sum(sizes)} bytes at appsrc, {len(out)} bytes captured, "
+                 f"first audio difference at {difference}, {len(tail)} tail bytes, silent={tail_silent})")
+            return st
+
+        pcm_output("stock", False)
+        st1 = pcm_output("aacfix", True)
         n1 = int(st1.get("pcm_media_pushes", 0))
         p_bytes = sent(pushes(work), [False], n1)
-        # The player stops 2 s after its last push, on the wall clock: whether the sink has written its last
-        # 10 ms period by then differs from run to run, with or without the adapter (MacBook, 24 runs at
-        # eight at once: 357120 or 359040 bytes on either side, never a differing byte). So: every byte both
-        # runs played is the same, and only that tail (under 0.1 s) may be missing from one of them.
-        short = min(len(plain), len(fixed))
-        need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
-             and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
-             and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0
+        need(st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
+             and st1.get("pcm_media_players", "1") == "1" and n1 > 0
              and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0"
              and st1.get("armed") == "1" and st1.get("slot_moved") == "0" and st1.get("pcm_starts") == "1"
              and int(st1.get("dev_nz", -1)) > 0 and 0 <= int(st1.get("first_write_ms", -1)) < 3000
              and int(st1.get("xrun", -1)) >= 0 and st1.get("stops") == "0" and st1.get("ls_n") == "0",
-             f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
-             f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
+             f"P PCM counters: only the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
              f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
              f"(one media player): {st1}")
         # P2 (Codex F9): the stock PCM media player resumed (Stop, Start) and sent silence: dev_nz belongs to the latest

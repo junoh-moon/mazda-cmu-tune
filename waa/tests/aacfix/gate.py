@@ -316,7 +316,8 @@ def gap_records(work):
     for line in p.read_text().splitlines()[1:] if p.exists() else ():
         w = line.split()
         out.append(dict(start=int(w[1]), end=int(w[2]), ms=int(w[3]), n=tuple(int(x) for x in w[4:7]), l=int(w[7]),
-                        ov=int(w[8]), gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
+                        ov=int(w[8]), obs=dict(x.split("=", 1) for x in w[12:]),
+                        gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
     return out
 
 
@@ -583,6 +584,8 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    if adapter and "WAA_CAPTURE_STOP=1" in env:
+        pre = f"/tmp/{lib}:/tmp/alsa_pace.so"  # timestamp the write submitted by the adapter
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
                                  f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
@@ -827,6 +830,11 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
+        sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
+        subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
+                        "-ldl", "-lpthread"], check=True)
+        meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=10)
+        need(meter_run.returncode == 0, "Media retry, delay sampling and concurrent Stop: " + meter_run.stdout.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
@@ -1132,6 +1140,36 @@ def main():
         # the deinit adds no Start (ls_n == starts)
         latched = lambda st: num(st, "ls_n") == num(st, "starts") == num(st, "stops") and num(st, "ls_dur") > 0 \
             and num(st, "ls_stop") > 0 and num(st, "ls_act") == num(st, "act_ms")
+        wcase("W37_device_hole", [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
+              "libwaa-aacfix.so", "music either side of a device hole",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
+        stop_log = (report / "W37_device_hole.log").read_text()
+        offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
+        post = (work / "capture.raw").read_bytes()[offset:]
+        frames = sum(bool(x) for x in memoryview(post).cast("I"))
+        tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
+        stop_us = int(re.search(r"TEST capture at Stop \d+ time_us=(\d+)", stop_log)[1])
+        writes = [(int(us), int(n)) for us, n in re.findall(r"TEST sound write (\d+) us (\d+) frames", stop_log)]
+        last_ms = max(0, (max(us for us, _ in writes) - stop_us) // 1000)
+        period = max(n for _, n in writes) / 48
+        need(bool(tails) and abs(max(tails) - last_ms) <= period,
+             f"W37 direct Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
+        q = [r["obs"]["q"] for r in gap_records(work) if "q" in r["obs"]]
+        need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
+             f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
+        evidence, timed = [], []
+        for rec in gap_records(work):
+            pairs = rec["obs"].get("p", "")
+            for i, (start, end, _, lower_bound) in enumerate(rec["gaps"]):
+                if not lower_bound and end - start >= 1500:
+                    evidence.append((pairs[2*i:2*i+2], start, end))
+            for z in rec["obs"].get("z", "0").split(",")[1:]:
+                offset, length = map(int, z.split("/"))
+                timed.append((rec["start"] + offset, length))
+        need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
+                 and any(at >= start and at - length < end and length >= 500 for at, length in timed)
+                 for pair, start, end in evidence),
+             f"W37 measured lead before and after starvation, timed device silence: {evidence} {timed}")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)
@@ -1415,7 +1453,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W36 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W37 V LQ", flush=True)
         return 0
 
 

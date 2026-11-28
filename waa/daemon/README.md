@@ -144,14 +144,15 @@ The ten-hour test uses the real sampler and writer with a simulated clock, two C
 `test_car_session_fits_the_writer_budget` runs 30 minutes with the car's sampler row mix, three long video gaps
 per minute and the car's average full playing minute of audio arrival gaps, `n=128/18/0` (128 gaps of at least
 100 ms, 18 of them at least 200 ms, none at least 1,000 ms; the average of eight full playing minutes). It feeds
-rows from the real arrival-gap encoder and daemon formatter to the writer. Every fourth minute includes 15
-input episodes, as in the busiest measured 137-send minute. The input row adds **219 B** in a busy fixture
-minute and **0 B** when idle, and the largest ordinary input-bearing fixture minute is about **2,550 B**.
-The fixture prices each minute against the 3,360 B/min writer and its 32 KiB burst, prints the ordinary
-averages and requires zero rate-limited rows. A minute with three video gaps and their context uses
-3,174 B before diagnostic rows, or 3,500 B with two stall rows.
+rows from the real arrival-gap encoder and daemon formatter to the writer. It prices 18 pairs of lead samples
+and three device silences with one timed entry. Every fourth minute includes 15 input episodes, as in the busiest
+measured 137-send minute. The input row adds **219 B** in a busy fixture minute and **0 B** when idle. The fixture
+prices each minute against the 3,360 B/min writer and its 32 KiB burst, prints the ordinary averages and the
+largest ordinary input-bearing minute, and requires zero rate-limited rows (the figures are printed by the test:
+`ordinary minutes` and `largest input minute`). The 32 KiB burst covers a minute with three video gaps, their
+context and two stall rows.
 
-With the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
+Before the playback observations were added, with the two busiest captured gap counts, the fixture measured 2,384.0 B/min in SLOW for `178/37/0`
 and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements exceed the 2,352 B/min allowance
 and fall below the sustained 3,360 B/min limit.
 
@@ -759,7 +760,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | row | keys | scope | written | a power cut loses |
 |---|---|---|---|---|
 | `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added; the minute form carries `gen sess`, the fields that changed since the session's previous stream-aac/aac2 row (all of them on its first) and `session sample` (the unchanged values are on the row before: a reader carries them forward); a minute where none changed writes none | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
-| `agap r t ms n l ov lost g h k c d`, `agap r=<rseq>.<i> d` | audio arrival gaps per minute (`waa/aacfix/README.md` “Every arrival gap”). `r` preload record, `t=<from>/<to>` CLOCK_MONOTONIC ms, `ms` playing time, `n=<100>/<200>/<1000 ms and more>` closed gaps, `l` list threshold, `ov` events lost at the writer of the preload file, `lost` records missed by the daemon, `g` reference generation, `h` five counts for 100–199 ms in 20 ms classes and their combined duration in ms. `k` rows of the record, `c` CRC-32 of the list, `d` the list of exact intervals from 200 ms up (up to 240 characters on the first row, 330 on later rows). `waa/tests/daemon/agap.py` also reads older rows without `h`. | minute (the preload's) | each minute sample, a session's end, the 2.5 s re-read (the deinit's record) | the records after the last synced sample (the file keeps 8 and the reader drops repeats) |
+| `agap r t ms n l ov lost g h q z tail k c d p`, `agap r=<rseq>.<i> d p` | audio arrival gaps per minute (`waa/aacfix/README.md` “Every arrival gap”). `r` preload record, `t=<from>/<to>` CLOCK_MONOTONIC ms, `ms` playing time, `n=<100>/<200>/<1000 ms and more>` closed gaps, `l` list threshold, `ov` events lost at the writer of the preload file, `lost` records missed by the daemon, `g` reference generation, `h` five counts for 100–199 ms in 20 ms classes and their combined duration in ms. `k` rows of the record, `c` CRC-32 of the list, `d` the list of exact intervals from 200 ms up (up to 240 characters on the first row, 330 on later rows). Own AAC adds `q` (end lead/cap drops/prefills), `z` (count of completed device zero runs ≥50 ms and the longest as end offset/length), `p` (paired opening/closing lead codes for each listed interval) and, on Stop, `tail` (last nonzero write in ms after Stop). The part limits apply to the combined list and lead characters. `waa/tests/daemon/agap.py` reads both generations of rows and prints the paired lead bins in ms. | minute (the preload's) | each minute sample, a session's end, the 2.5 s re-read (the deinit's record) | the records after the last synced sample (the file keeps 8 and the reader drops repeats) |
 | `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; each minute too, with every changing field except the arrival gaps (`audio_ms gap200 gap1000 gap_max gap_at`: the minute's `agap` row carries the counts, histogram and longer intervals) and `gen sess pi` | nothing after the last synced sample; before phase 8 all of it was end-only |
 | `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first, idle stock errors | session | early and end | the end copy only |
 | `stream_late_gap gen sess gap_max gap_at after_ms session` | the ended session's longest audio gap when it ended after the end read (`after_ms` after it; the first drive's fatal 4062 ms gap ended 207 ms after it), found by one re-read of the preload's state 2.5 s after the end; its `gap_at` is then the base, so the next session's rows do not show it (`gap_max=0 gap_at=0` on `stream-aac3`, `-` on `stream`) | session end | once, 2.5 s after an end, only for such a gap of the same `gen`/`sess` | a power cut inside the 2.5 s |

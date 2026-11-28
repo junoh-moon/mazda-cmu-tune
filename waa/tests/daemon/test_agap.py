@@ -68,15 +68,33 @@ class Agap(unittest.TestCase):
         self.assertEqual(recs[0]["gaps"][1][2], 2)  # the Play after the 5 s pause: its generation
         self.assertTrue(54000 < recs[0]["ms"] < 55500, recs[0]["ms"])
 
+    def test_player_lead_and_device_silence(self):
+        recs, rows = self.check("sparse")
+        self.assertIn(" q=1/0/0 z=0 ", rows[0], "missing direct playback observation")
+        self.assertEqual(recs[0].get("leads"), [(200, 0), (300, None)])
+
     def test_dense(self):
         recs, rows = self.check("dense")
         self.assertEqual((recs[0]["n"][0], recs[0]["l"], len(recs[0]["gaps"])), (150, 200, 75))
         self.assertGreaterEqual(recs[0]["k"], 2)
+        self.assertEqual(recs[0]["leads"], [(180, 20)] * 75)
         # A minute of 100 ms gaps uses the histogram without a continuation row.
         self.assertEqual((recs[1]["n"][0], recs[1]["l"], recs[1]["gaps"]), (599, 200, []))
         # a part lost on the way (a row the writer refused) is detected, not decoded wrongly
         cut = [x for x in rows if f" agap r={recs[0]['r']}.2 " not in x]
         self.assertFalse(agap.records(cut)[0]["complete"])
+        boot = ["0 startup boot=first"]
+        expected = [dict(r, boot="first") for r in recs]
+        for first in (cut, [x.replace(" d=", " d=0", 1) for x in rows]):
+            repaired = agap.records(boot + first + boot + rows)
+            self.assertEqual(repaired, expected)
+            self.assertEqual(agap.records(boot + rows + boot + first), expected)
+
+    def test_leads_across_boots_in_one_log(self):
+        _, rows = self.check("dense")
+        other = [x.replace("A2", "B3") if " p=" in x else x for x in rows]
+        recs = agap.records(["0 startup boot=first", *rows, "0 startup boot=second", *other])
+        self.assertEqual([r["leads"][0] for r in recs if r["gaps"]], [(180, 20), (200, 40)])
 
     def test_boundary_and_terminal(self):
         recs, _ = self.check("boundary")

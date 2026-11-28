@@ -3,6 +3,7 @@
  * gap_test <dir>      also writes the round-trip scenarios: <name>.gaps (the preload's file) and <name>.want (what a
  *                     reader of the daemon's agap rows must get back), read by waa/tests/daemon/test_agap.py */
 #include "../../aacfix/gaps.h"
+#include "../../aacfix/playmeter.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,25 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
+/* The file/null ALSA sink in the stock-player gate has no hardware delay.
+ * Exercise the separate, variable downstream queue in frames at 48 kHz. */
+static void device_lead(void)
+{
+    struct playmeter m = {0};
+    meter_send(&m, (struct sound_count){4800, 4800, 4800});
+    meter_write(&m, (struct sound_count){4800, 4800, 4800}, 4800, 1000);
+    CHECK(meter_lead(&m, 1000) == 6, "100 ms of music still queued in ALSA");
+    meter_write(&m, (struct sound_count){4800, 0, 0}, 4800, 1100);
+    CHECK(meter_lead(&m, 1100) == 1, "queued device zeros counted as music");
+    meter_send(&m, (struct sound_count){4800, 0, 0});
+    CHECK(!meter_lead(&m, 1100), "authored silence confused with sink fill");
+    meter_send(&m, (struct sound_count){48, 48, 48});
+    meter_write(&m, (struct sound_count){48, 48, 48}, 0, 1210);
+    CHECK(meter_lead(&m, 1210) == 1, "later sound did not resolve source silence");
+    meter_write(&m, (struct sound_count){480, 0, 0}, -1, 1220);
+    CHECK(!meter_lead(&m, 1220), "missing ALSA delay reported as empty");
+
+}
 static struct gap_ring R;
 static struct gap_pub P;
 static unsigned long long cursor;
@@ -144,7 +164,7 @@ static void push(long long *last, long long t, unsigned gen)
 {
     long long before = *last;
     long long g = gap_push(&R, last, t, gen);
-    if (g >= GAP_MIN_MS) ALL[NALL++] = (struct gap_ev){before, t, gen, 0};
+    if (g >= GAP_MIN_MS) ALL[NALL++] = (struct gap_ev){before, t, gen, 0, 0, 0};
 }
 
 static void scenarios(const char *dir)
@@ -168,8 +188,11 @@ static void scenarios(const char *dir)
         long long at = 6000000 + 21LL * k + extra;
         if (at >= 6060000) break;
         push(&last, at, gen);
+        if (k == 477) { R.ev[0].before = 11; R.ev[0].after = 1; }
+        if (k == 1900) { R.ev[1].before = 16; R.ev[1].after = 0; }
         if (k % 300 == 0) pass(at, 0);
     }
+    R.play.audio[100 % 3] = (struct gap_audio){.bucket=100, .active=1, .lead=1};
     pass(6063000, 0);
     CHECK(P.rseq == 1, "sparse: %llu records", P.rseq);
     write_case(dir, "sparse", ALL, NALL);
@@ -183,6 +206,10 @@ static void scenarios(const char *dir)
         t += 21 + 100 + (i * 37) % 200;
     }
     for (; t < 12060000; t += 21) push(&last, t, 3);
+    R.play.audio[200 % 3] = (struct gap_audio){.bucket=200, .active=1, .lead=1};
+    for (unsigned i = 0; i < R.written; i++) {
+        R.ev[i].before = 10; R.ev[i].after = 2;
+    }
     pass(12063000, 0);
     for (t = 12060000; t < 12120000; t += 100) push(&last, t, 3);
     pass(12123000, 0);
@@ -192,13 +219,13 @@ static void scenarios(const char *dir)
     reset(), NALL = 0, last = 0;
     for (t = 18000000 - 30000; t < 18000000 - 400; t += 21) push(&last, t, 4);
     gap_close(&R, 18000100, 18000250, 5, 1); /* a short terminal gap during the other player's wait */
-    ALL[NALL++] = (struct gap_ev){18000100, 18000250, 5, 1};
+    ALL[NALL++] = (struct gap_ev){18000100, 18000250, 5, 1, 0, 0};
     push(&last, 18000000 + 300, 4);
     for (t = 18000000 + 321; t < 18000000 + 20000; t += 21) push(&last, t, 4);
     pass(18000000 + 20200, 0);
     long long before = last;
     gap_end(&R, &last, 18000000 + 20900, 4);
-    ALL[NALL++] = (struct gap_ev){before, 18000000 + 20900, 4, 1};
+    ALL[NALL++] = (struct gap_ev){before, 18000000 + 20900, 4, 1, 0, 0};
     pass(18000000 + 20900, 1);
     CHECK(P.rseq == 2, "boundary: %llu records", P.rseq);
     /* the same minute goes on in a new session: a third record, from the cut */
@@ -250,6 +277,14 @@ static void budget(const char *dir)
         end = at + len;
         push(&at, end, 42);
     }
+    struct gap_audio *a = &R.play.audio[R.play.cur_b % 3];
+    *a = (struct gap_audio){.bucket=R.play.cur_b, .active=1, .lead=12};
+    gap_silence(a, start + 31000, 50);
+    gap_silence(a, start + 49000, 120);
+    gap_silence(a, start + 58500, 220);
+    for (unsigned i = 0; i < R.written; i++) {
+        R.ev[i].before = 12; R.ev[i].after = 1;
+    }
     P.rseq = 29; /* the width of the newest record in the 30-minute budget test */
     pass(9000063000LL, 0);
     write_case(dir, "budget", ALL, NALL);
@@ -260,6 +295,7 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[2], "budget")) {
         budget(argv[1]);
     } else {
+        device_lead();
         detection();
         score_cutoff();
         if (argc > 1) scenarios(argv[1]);

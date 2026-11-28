@@ -50,39 +50,59 @@ def fields(row):
     return {k: v for k, _, v in (w.partition("=") for w in words[2:])}
 
 
+def lead_ms(c):
+    """Upper bin in ms. The first measured bin is below 1 ms."""
+    code = A64.index(c)
+    if code == 0:
+        return None
+    return ">1220" if code == 63 else (code - 1) * 20
+
+
 def records(lines):
     """Every record of the agap rows, in order: dicts with from, to, ms, n (3), l, ov, lost, g0, gaps (list or None
     when a part is missing or the checksum fails), h (six values or None for old rows), complete."""
-    heads, parts = [], {}
+    heads, current = [], {}
+    boot = None
     for line in lines:
         w = line.split()
+        if len(w) >= 3 and w[1] == "startup":
+            boot = fields(line).get("boot")
+            current.clear()
         if len(w) < 3 or w[1] != "agap":
             continue
         f = fields(line)
         if "." in f["r"]:
             r, i = f["r"].split(".")
-            parts.setdefault(r, {})[int(i)] = f["d"]
+            if r in current:
+                current[r][int(i)] = f
             continue
         a, b = f["t"].split("/")
-        heads.append(dict(r=f["r"], start=int(a), end=int(b), ms=int(f["ms"]), n=tuple(int(x) for x in f["n"].split("/")),
+        current[f["r"]] = {}
+        heads.append(dict(parts=current[f["r"]], boot=boot, r=f["r"], start=int(a), end=int(b), ms=int(f["ms"]), n=tuple(int(x) for x in f["n"].split("/")),
                           l=int(f["l"]), ov=int(f["ov"]), lost=int(f["lost"]), g0=int(f["g"]), k=int(f["k"]),
                           h=tuple(map(int, f["h"].split("/"))) if "h" in f else None,
-                          crc=int(f["c"], 16), d=f["d"]))
-    out, seen = [], set()
+                          crc=int(f["c"], 16), d=f["d"], p=f.get("p", ""), q=f.get("q"), z=f.get("z"), tail=f.get("tail")))
+    out = {}
     for h in heads:
-        if (h["start"], h["end"]) in seen:  # a restarted daemon prints the file's records again
+        key = (h["boot"], h["start"], h["end"])
+        if key in out and out[key]["complete"]:  # a restarted daemon prints the file's records again
             continue
-        seen.add((h["start"], h["end"]))
-        got = parts.get(h["r"], {})
+        got = h.pop("parts")
         text = "" if h["d"] == "-" else h["d"]
         complete = all(i in got for i in range(2, h["k"] + 1))
         if complete:
-            text += "".join(got[i] for i in range(2, h["k"] + 1))
+            text += "".join(got[i]["d"] for i in range(2, h["k"] + 1))
             complete = zlib.crc32(text.encode()) == h["crc"]
         h["gaps"] = decode_list(text, h["start"], h["g0"]) if complete else None
+        pairs = h["p"] + "".join(got[i].get("p", "") for i in sorted(got))
+        h["leads"] = None
+        if complete and h["q"] and len(pairs) == 2 * len(h["gaps"]) and all(c in A64 for c in pairs):
+            ms = [lead_ms(c) for c in pairs]
+            h["leads"] = list(zip(ms[::2], ms[1::2]))
         h["complete"] = complete
-        out.append(h)
-    return out
+        if complete or key not in out:
+            out[key] = h
+    return list(out.values())
 
 
 if __name__ == "__main__":
@@ -92,5 +112,10 @@ if __name__ == "__main__":
                 print(f"{rec['start']}..{rec['end']} ms={rec['ms']} n={rec['n']} l={rec['l']} ov={rec['ov']} "
                       f"lost={rec['lost']} " + ("h=" + "/".join(map(str, rec["h"])) + " " if rec["h"] else "") +
                       f"{'gaps=' + str(len(rec['gaps'])) if rec['complete'] else 'INCOMPLETE'}")
-                for g in rec["gaps"] or ():
-                    print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}")
+                if rec["q"]:
+                    q, drops, prefill = rec["q"].split("/")
+                    print(f"  end_lead_ms={lead_ms(q)} cap_drops={drops} prefills={prefill} "
+                          f"zero_runs={rec['z']} stop_tail_ms={rec['tail']}")
+                for i, g in enumerate(rec["gaps"] or ()):
+                    print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}" +
+                          (f" lead_ms={rec['leads'][i]}" if rec["leads"] is not None else ""))

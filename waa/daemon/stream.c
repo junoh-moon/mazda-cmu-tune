@@ -2110,16 +2110,38 @@ static void read_gap_rows(int changed_only)
         char head[320];
         int width = snprintf(head, sizeof head, "r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u%s",
                              r, from, to, ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, hist);
-        /* Reserve the timestamp, newline and the single-digit k field. */
-        size_t first = 383 - sizeof("00000000000 agap  k=1 c=12345678 d=") - (size_t)width;
+        /* Optional playback observations. The same list ordering applies to
+         * its endpoint pairs. Split both strings across the existing parts so
+         * older readers can still concatenate d and verify its CRC. */
+        char q[16], z[80], tail[16], pairs[601] = "";
+        const char *obs = strstr(l + end, " q=");
+        if (obs && sscanf(obs, " q=%15[0-9A-Za-z_/-] z=%79[0-9,/-]", q, z) == 2) {
+            width += snprintf(head + width, sizeof head - (size_t)width, " q=%s z=%s", q, z);
+            const char *t = strstr(obs, " tail="), *p = strstr(obs, " p=");
+            if ((size_t)width >= sizeof head) continue;
+            if (t && sscanf(t, " tail=%15[0-9]", tail) == 1)
+                width += snprintf(head + width, sizeof head - (size_t)width, " tail=%s", tail);
+            if (p) sscanf(p, " p=%600[0-9A-Za-z_-]", pairs);
+        }
+        if (width < 0 || (size_t)width >= sizeof head) continue;
+        size_t len = strcmp(list, "-") ? strlen(list) : 0, plen = strlen(pairs);
+        size_t first = 383 - sizeof("00000000000 agap  k=1 c=12345678 d= p=") - (size_t)width;
         if (first > 240) first = 240;
-        size_t len = strcmp(list, "-") ? strlen(list) : 0;
-        if (first > len) first = len;
-        unsigned k = 1 + (unsigned)((len - first + 329) / 330);
-        note("agap %s k=%u c=%08x d=%.*s", head, k, crc, len ? (int)first : 1, len ? list : "-");
-        for (unsigned i = 2; i <= k; i++) {
-            size_t at = first + (size_t)(i - 2) * 330;
-            note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
+        size_t total = len + plen;
+        unsigned k = total <= first ? 1 : 1 + (unsigned)((total - first + 329) / 330);
+        for (unsigned i = 0; i < k; i++) {
+            size_t at = i ? first + (i - 1) * 330u : 0, cap = i ? 330 : first;
+            size_t d = at >= len ? 0 : len - at;
+            if (d > cap) d = cap;
+            size_t pos = at > len ? at - len : 0;
+            size_t part = plen - pos;
+            if (part > cap - d) part = cap - d;
+            if (!i)
+                note("agap %s k=%u c=%08x d=%.*s%s%.*s", head, k, crc, len ? (int)d : 1,
+                     len ? list : "-", part ? " p=" : "", (int)part, pairs + pos);
+            else
+                note("agap r=%llu.%u d=%.*s%s%.*s", r, i+1, (int)d, list + (at < len ? at : len),
+                     part ? " p=" : "", (int)part, pairs + pos);
         }
         g_gap.rseq = r;
         if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;

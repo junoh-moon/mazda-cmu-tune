@@ -1592,6 +1592,31 @@ static void garage_codec_restore() {
       // ... and 20 + 0.02 * 2101 deg = 62.02 deg is rejected (unc_grew).
       s.motion.abs_turn_rad=2101*G3_PI/180;t.tick(j,s,0,0);
       CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
+    // An admitted park close to the limit can track a separate NO_FIX exit.
+    // Keep the total in the journal and reject once the exit alone spends 60 degrees.
+    { G3Tracker t=started_garage(depart_record(5990));Rows j;
+      G3Sample s=sample(2*S,30,180,10,true);
+      adapter::Observation o=fix(1*S,0,0,0);o.position_class=adapter::POSITION_NO_FIX_STALE;
+      t.position(j,o,s.motion);t.tick(j,s,0,0);
+      CHECK(t.propagated_unc()>60 && t.state()==G3_CARRIED);
+      s.motion.abs_turn_rad=3000*G3_PI/180;t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
+    // A valid FIX below the cumulative limit permanently ends the extra allowance,
+    // even if NO_FIX returns before that limit is crossed.
+    { G3Tracker t=started_garage(depart_record(5990));Rows j;
+      G3Sample s=sample(2*S);
+      adapter::Observation o=fix(1*S,35.5,139.5,0);o.position_class=adapter::POSITION_NO_FIX_STALE;
+      t.position(j,o,s.motion);
+      o=fix(2*S,35.5,139.5,RT);
+      t.position(j,o,s.motion);t.tick(j,s,0,0);
+      CHECK(t.state()==G3_CARRIED && t.propagated_unc()<=60);
+      o.position_class=adapter::POSITION_NO_FIX_STALE;o.position.utc_seconds=0;o.mono_ns=3*S;
+      s=sample(4*S,30,180,2,true);t.position(j,o,s.motion);t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"unc_grew")); }
+    // A packet can retain a distant value in its unused bearing bytes when hasBearing is clear.
+    { adapter::Observation absent=location(2*S,false,180,2);
+      adapter::DrSnapshot bearing=adapter::DrSnapshot();bearing.require_distant_stock=true;
+      CHECK(!adapter::encode_bearing_overlay(bearing,absent.original,absent.outgoing)); }
     // The beta.16 coefficient with the switch off (a record without flag 4):
     // 20 + 60 deg.
     { G3Record o=depart_record(2000);o.flags=3;o.rt_s=RT;G3Tracker t=started_garage(o,"none",RT+60,BOOT_B,false);

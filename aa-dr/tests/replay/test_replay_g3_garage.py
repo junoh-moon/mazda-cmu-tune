@@ -37,6 +37,7 @@ BOOT_X = "00000000-0000-4000-8000-00000000c003"   # a product boot between A and
 A_LOST = 104.0          # garage entry (GPS mode 0 from here)
 A_END = 150.0
 B_EXIT = 130.0          # first GPS fix of boot B
+B_COURSE_UPDATE = 107   # one current NO_FIX bearing near ours between two distant ones
 B_END = 230.0
 
 
@@ -136,7 +137,8 @@ def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, 
                    "utc_s": utc0 + k, "lat": s[1], "lon": s[2], "heading": round(s[3], 1),
                    "kmh": round(s[4]), "request_provenance": False}
             if t < fix_from:
-                row.update(utc_s=0, lat=lat0 + 0.0027, lon=lon0, heading=335, kmh=4)
+                heading = round(s[3], 1) if k == B_COURSE_UPDATE else 335
+                row.update(utc_s=0, lat=lat0 + 0.0027, lon=lon0, heading=heading, kmh=4)
             elif lost_from is not None and t >= lost_from:
                 row = dict(frozen, receipt_ns=ns(t), mode=0)
             else:
@@ -288,6 +290,44 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertEqual(len(marks), 1)
         self.assertGreaterEqual(marks[0]["mono_ns"], int(40e9))
         self.assertEqual(b["store"].split()[4], "M")
+
+    def test_near_limit_park_uses_only_distant_nofix_bearings(self):
+        # Use the same synthetic descent and exit, with a previous drive that
+        # spent nearly the whole admission budget. Keep its position and CRC valid.
+        for extended in (True, False):
+            with self.subTest(extended=extended), tempfile.TemporaryDirectory() as store:
+                fields = self.runs["on"]["a"]["store"].split()[:-1]
+                fields[7] = "5990"
+                record = " ".join(fields)
+                with open(os.path.join(store, "g3-heading.v1"), "w") as f:
+                    f.write(f"{record} {zlib.crc32(record.encode()):08x}\n")
+                with open(os.path.join(store, "g3-last-start"), "w") as f:
+                    f.write(self.runs["on"]["a"]["token"])
+                output = os.path.join(store, "sends.jsonl")
+                args = [base.TOOL, "--trip", self.trip_b, "--real-only", "--g3", "on", "--g3-send", "on",
+                        "--g3-garage", "on", "--g3-store", store, "--g3-send-out", output]
+                if not extended:
+                    args += ["--garage-exit-budget", "off"]
+                result = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr[:200])
+                sends = rows(output)
+                ramp = [r for r in sends if 51e9 < r["t_ns"] < B_EXIT * 1e9 and r["choice"] == 4]
+                if extended:
+                    update = [r for r in ramp if abs(r["t_ns"] // 10**9 - B_COURSE_UPDATE) <= 1]
+                    self.assertEqual([bool(r.get("g3_bearing")) for r in update], [True, False, True],
+                                     "compare the current NO_FIX packet on both course changes")
+                    self.assertEqual(update[1]["sent"], update[1]["orig"])
+                far, near = [], []
+                for r in ramp:
+                    separation = abs(wrap180(self.truth_b(r["t_ns"]) - r["orig"][1] / 1e6))
+                    if separation > 125:
+                        far.append(bool(r.get("g3_bearing")))
+                    if separation < 115:
+                        near.append(r["sent"] == r["orig"])
+                self.assertTrue(far and near)
+                self.assertEqual(set(far), {extended}, "distant stale bearing after cumulative 60 degrees")
+                self.assertTrue(all(near), "a nearby stale bearing must pass through")
+                self.assertFalse(any(r["choice"] == 6 for r in sends if r["utc"]))
 
     def test_nofix_bearing_off_keeps_1016_garage_sends_and_counts(self):
         on, off = self.runs["on"]["b"], self.runs["nofix-off"]["b"]

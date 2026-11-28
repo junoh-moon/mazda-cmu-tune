@@ -586,7 +586,7 @@ struct Options {
     bool stale_speed;
     std::string speed_out;
     // G11 against 1.0.16: wheel-confirmed GPS evidence and garage bearing on NO_FIX sends.
-    bool wheel_evidence, nofix_bearing;
+    bool wheel_evidence, nofix_bearing, garage_exit_budget;
     // --summary-names old: the beta_summary/beta_state field names before
     // 2026-11-25 (BetaController::set_old_names), for the G11 comparison with
     // 1.0.15; the values are the same.
@@ -1030,6 +1030,7 @@ bool start_product(uint64_t t) {
         } else if (!opt.g3_store.empty()) R::g3_last_start_swap(opt.g3_store.c_str(), boot.c_str(), prev_boot);
         if (!opt.g3_store.empty()) load = R::g3_load(opt.g3_store.c_str(), &stored);
         g3.set_t30_pre(opt.t30_pre);
+        g3.set_garage_exit_budget(opt.garage_exit_budget && opt.nofix_bearing);
         g3.start(t, true, "replay", boot.c_str(), "none", opt.g3_rt, load, stored, opt.g3_garage, prev_boot, swap);
         // runtime.cpp: the watch runs for the lazy token and for every
         // garage-on tracker (moved_before_session reads it).
@@ -1494,6 +1495,7 @@ void usage() {
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
+        "                   [--garage-exit-budget on|off]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1515,6 +1517,7 @@ int main(int argc, char** argv) {
     opt.stale_speed = true;
     opt.wheel_evidence = true;
     opt.nofix_bearing = true;
+    opt.garage_exit_budget = true;
     opt.old_names = false;
     opt.t30_pre = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
@@ -1629,6 +1632,11 @@ int main(int argc, char** argv) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") usage();
             opt.nofix_bearing = v == "on";
+        }
+        else if (a == "--garage-exit-budget" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") usage();
+            opt.garage_exit_budget = v == "on";
         }
         else if (a == "--summary-names" && more) {
             const std::string v = argv[++i];

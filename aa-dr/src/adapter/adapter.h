@@ -136,6 +136,8 @@ struct DrSnapshot {
     // and the identity/lease fields are meaningful. Every other chooser
     // rejects it; the bearing overlay accepts nothing else.
     bool bearing_only;
+    // Extended NO_FIX garage budget: compare with this LOCATION's stock bearing at send time.
+    bool require_distant_stock;
     // Stale speed check candidate (FIX class, and the first mode-0 send of a
     // loss): speed_mps/stopped (the wheel speed to send), the band
     // band_lo_mps..band_hi_mps (wheel mean over the receiver's lag window,

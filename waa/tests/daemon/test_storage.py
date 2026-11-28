@@ -856,13 +856,31 @@ class Storage(unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         kept = out.stdout.decode("latin-1").splitlines()
         mac = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{1,2}([:-])[0-9a-fA-F]{1,2}(\1[0-9a-fA-F]{1,2}){4}(?![0-9A-Za-z])")
-        # These two tags are shared by unrelated stock modules. Check the source
-        # or receiver module of each retained line, independent of how often it logs.
+        # Content rules from snapshot.c (zones, kernel_line, bca_line).
+        # Check each retained row independently of how often the car logs it.
         shapes = {
+            "kernel": re.compile(r"wl1271|wl12xx|wlcore|cfg80211|mac80211|mmc|"
+                                 r"Bluetooth|rfcomm|oom-killer|Out of memory|Killed process|wlan0", re.I),
+            "AUDIO_MGR": re.compile(r"methodName: (?:audioActive|onModeChange|onAudioFocusChange|"
+                                    r"onRequestAudioFocusResult)"),
+            "VBS_BUS_AM": re.compile(r"SetMute|SetUnMute|EventMute_On|EventMute_Off"),
+            "BLM_TIME": re.compile(r"blm_time_event"),
             "Generic": re.compile(r" \(blm_nms\w*\.cpp:\d+ \w+\)"),
             "Std": re.compile(r"::(?:AAP_SESSION|AAP_SESS_WORK|SESSION_CB|CC_IFACE|CC_CTRL|"
-                              r"TRANS_[A-Z_]+|VIDEOSINK[A-Z_]*|WIFI|OSAL_SOCKET|ADSINK_CB|AUDIO_SINK)::"),
+                              r"TRANS_[A-Z_]+|VIDEOSINK[A-Z_]*|WIFI|ADSINK_CB|AUDIO_SINK)::|ERR::OSAL_SOCKET::"),
+            "BLUEGO": re.compile(r"serial|BGSPP|SPP_|ServiceConnect|Authenticat", re.I),
+            "BCA": re.compile(r"\(bca_aapa_handler\.c:|\)-\(BCA_AAPA_|"
+                              r"^(?=.*BCA_DispDbg)(?=.*\) Handsfree )|"
+                              r"(?i:PairingResult|AA Wireless)|AndroidAuto pairing|BT pairing request"),
+            "BDS": re.compile(r"Service Connected|Connected the service|Service Disconnected|"
+                              r"SIGOUT_CONNECT|SIGOUT_DISCONNECT|AA Wireless|Serial|Authenticat|"
+                              r"Pairing|hciError|Disconnected with status", re.I),
         }
+        # BCA also keeps ConnectionStatus rows for the first service ID (1 or 16).
+        bca_service_id = re.compile(r"ervice id(?:[ :]*([0-9]+))?", re.I)
+        # BLM_AAPA keeps everything that passes privacy except vehicle-state and touch noise.
+        aapa_noise = re.compile(r"\((?:VehicleDataManagerDbusVbsBcm|VehicleDataManagerSendGearInfo|"
+                                r"VehicleDataManagerSendDriveLevel)\.cpp:| SendTouchInput\) ")
         zones = collections.Counter()
         bad = collections.Counter()
         unexpected_shapes = collections.Counter()
@@ -870,8 +888,14 @@ class Storage(unittest.TestCase):
             verdict, line = row.split(" ", 1)
             zone = line.split(" ", 2)[1].split("[")[0]
             zones[zone] += 1
-            if zone in shapes and not shapes[zone].search(line):
+            if zone == "BLM_AAPA" and aapa_noise.search(line):
                 unexpected_shapes[zone] += 1
+            shape = shapes.get(zone)
+            if shape and not shape.search(line):
+                service = bca_service_id.search(line) if zone == "BCA" else None
+                if not (service and service[1] and service[1].lstrip("0") in ("1", "16")
+                        and "ConnectionStatus" in line):
+                    unexpected_shapes[zone] += 1
             if any(not m.group(0).startswith("xx") for m in mac.finditer(line)):
                 bad["mac", zone] += 1
             if re.search(r"[0-9a-fA-F]{12,}", line):
@@ -883,8 +907,8 @@ class Storage(unittest.TestCase):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
-        self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         self.assertEqual(unexpected_shapes, collections.Counter(), "unexpected OEM row shapes (counts by tag)")
+        self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         required = {"AAPVIDEO", "AUDIO_MGR", "BCA", "BDS", "BLM_AAPA", "BLM_TIME", "BLUEGO", "Generic",
                     "MMUI_ANDROIDAUTO", "NMS", "Std", "VBS_BUS_AM", "hostapd", "kernel"}
         self.assertEqual(required - zones.keys(), set(), "expected OEM tags missing")

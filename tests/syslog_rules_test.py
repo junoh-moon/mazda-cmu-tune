@@ -36,6 +36,11 @@ def jci(zone, level, file, func, line, msg, pid=3531, tid=3540):   # the raw for
     return f'[0.43696], {zone}, {pid}, {zone}, {tid}, {level}, {file}, {func} {line}, {msg}'
 
 
+# 1012 -> 1001 was observed on the car on 2026-11-27. The new rows use the
+# same synthetic header and flags as the existing 1015 -> 1010 fixture.
+CONTEXT_TRANSITIONS = [(1015, 1010), (1012, 1001), (1001, 1023), (1023, 1012)]
+
+
 # (source, priority, raw message)
 MSGS = [
     ('k', 'err', '[  108.868171] hub 2-0:1.0: hub_events state 7 ports 1 chg 0000 evt 0000'),   # item 10: dropped from the error log
@@ -61,9 +66,10 @@ MSGS = [
     *[('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
                         f'PrevContextId:{context} > CurrentContextId:{context} [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'))
       for context in (1015, 1001, 1023, 1012)],
-    # kept: a real context change, the turn callback's other line, the same function at Warn, other features' lines
-    ('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
-                       'PrevContextId:1015 > CurrentContextId:1010 [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]')),
+    # kept: context changes, the turn callback's other line, the same function at Warn, other features' lines
+    *[('ji', 'info', jci('MMUI_SYSTEM', 'Info', 'uia_system.c', 'UIA_SYSTEM_EventCallback', 776,
+                        f'PrevContextId:{prev} > CurrentContextId:{current} [turnBackLightOn:0 updateDisplayMode:0 updateSystemSettingsDisplay:0]'))
+      for prev, current in CONTEXT_TRANSITIONS],
     ('ji', 'info', jci('MMUI_EMNAVI', 'Info', 'uia_emnavi.c', 'UIA_EMNAVI_ContextChangeNotificationCallback', 480, 'uiaId=43')),
     ('jw', 'warning', jci('VWM', 'Warn', 'vwm_hmi_interface.c', 'VWM_HMI_SendMaintenanceLatestData', 3337, 'Sending latest data failed')),
     ('ji', 'info', jci('VBS_BUS_BCM', 'Info', 'mod_bcm_manage_svc.c', 'VBS_BCM_Update_PASCD_WheelSpeed', 2557,
@@ -145,8 +151,13 @@ check(USER is not None and not set(ram2) - set(ram1) and len(ramq) == len(QUIET)
       f'with the console item\'s filter the RAM log loses exactly {len(QUIET)} chain lines, with the same error log ({len(ramq)} dropped) {o2[:200]}')
 check(sorted(re.findall(r'PrevContextId:(\d+) > CurrentContextId:\1 ', '\n'.join(ramq))) ==
       ['1001', '1010', '1012', '1015', '1023'], 'all five same-context Info rows leave the RAM log')
-check(any('Warn (vwm_hmi_interface.c' in x for x in ram2) and any('CurrentContextId:1010' in x and '1015' in x for x in ram2) and
-      any('uiaId=43' in x for x in ram2), 'kept in the RAM log: the same function at Warn, a real context change, the turn callback\'s other line')
+for prev, current in CONTEXT_TRANSITIONS:
+    marker = f'PrevContextId:{prev} > CurrentContextId:{current} '
+    stock = [line for line in ram0 if marker in line]
+    quiet = [line for line in ram2 if marker in line]
+    check(len(stock) == 1 and quiet == stock, f'context transition {prev} -> {current} stays unchanged in the RAM log')
+check(any('Warn (vwm_hmi_interface.c' in x for x in ram2) and any('uiaId=43' in x for x in ram2),
+      'kept in the RAM log: the same function at Warn and the turn callback\'s other line')
 check(any('$PASCD' in x for x in ram2) and any('AAP_SESSION_STATE_CONNECTED' in x for x in ram2) and any('ACC ON' in x for x in ram2),
       'kept in the RAM log: the PASCD wheel sentences, the AAPA session states and ACC ON (AA DR, wireless, the profiler read them)')
 print(f'{fails} failed')

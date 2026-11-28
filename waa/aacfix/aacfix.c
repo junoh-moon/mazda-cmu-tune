@@ -119,7 +119,6 @@
 #define NOT_PLAYING_MS 5000 /* a Start's audio not PLAYING by then: the daemon's aac-not-playing (daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t meter_mx = PTHREAD_MUTEX_INITIALIZER;
 static int g_pi; /* g_mx inherits priority: the protocol and the init both answered 0 (pi=) */
 /* held across a whole media Stop (its own pipeline teardown, the stock stop calls of stream 0xa03: the rescue player,
  * then the AAC player, and the latch) and around session_retire's rescue stop; g_mx may be taken inside it, never the
@@ -357,7 +356,6 @@ __attribute__((constructor)) static void resolve(void)
     pthread_mutexattr_t ma;
     if (!pthread_mutexattr_init(&ma)) {
         g_pi = !pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT) && !pthread_mutex_init(&g_mx, &ma);
-        if (g_pi) pthread_mutex_init(&meter_mx, &ma);
         pthread_mutexattr_destroy(&ma);
     }
     C.verdict = C.verdict_why = "-";
@@ -461,18 +459,46 @@ static void construct_locked(const void *p, int kind)
 /* every arrival gap of GAP_MIN_MS or more (gaps.c; README "Every arrival gap"): the ring under g_mx, its Play
  * generation (each play of a media player), and the publisher thread (0 not started, 1 runs, -1 could not start) */
 static struct gap_ring g_gaps;
-/* Leaf lock. No stock call, sample scan or file operation under it. The
- * device writer and decoder exchange frame counts across this boundary. */
+/* Only the sink produces observations. The existing g_mx sections on hand-off,
+ * arrival, Stop and the 1 Hz publisher fold them into the minute. One media
+ * writer per rescue player (W15/W26, 480 frames per write); overlapping device
+ * lifetimes or a full ring can cost observations, never a device write. */
+enum { WRITE_OBS = 256, KEEP_DELAY = -2 };
+struct write_obs {
+    long long now;
+    struct sound_count samples;
+    long delay;
+    unsigned epoch;
+};
+static struct {
+    struct write_obs buf[WRITE_OBS];
+    unsigned head, tail, lost, next_query;
+    unsigned char busy;
+} writes;
 static struct {
     struct playmeter frames;
     struct gap_audio minute[3];
     unsigned epoch;
-    int own;
-    long long stop;
+    int own, incomplete;
+    long long stop, last_sound;
     unsigned long long zeros;
-    long long next_query;
     long cached_delay;
 } meter;
+
+static void observe_write(struct write_obs w)
+{
+    if (!__atomic_test_and_set(&writes.busy, __ATOMIC_ACQUIRE)) {
+        unsigned head = __atomic_load_n(&writes.head, __ATOMIC_RELAXED);
+        if (head - __atomic_load_n(&writes.tail, __ATOMIC_ACQUIRE) < WRITE_OBS) {
+            writes.buf[head % WRITE_OBS] = w;
+            __atomic_store_n(&writes.head, head + 1, __ATOMIC_RELEASE);
+            __atomic_clear(&writes.busy, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_clear(&writes.busy, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&writes.lost, w.epoch + 1, __ATOMIC_RELEASE);
+}
 
 static struct gap_audio *audio_minute(long long now)
 {
@@ -480,46 +506,90 @@ static struct gap_audio *audio_minute(long long now)
     struct gap_audio *a = &meter.minute[bucket % 3];
     if (!a->active || a->bucket != bucket)
         *a = (struct gap_audio){.bucket=bucket, .active=1};
+    if (meter.incomplete) a->incomplete = 1;
     return a;
+}
+
+/* A write can finish on either side of Stop taking g_mx. Compare its
+ * acceptance stamp with Stop entry, including writes already folded. */
+static void meter_tail(struct gap_audio *a)
+{
+    if (meter.last_sound > meter.stop) {
+        unsigned ms = (unsigned)(meter.last_sound - meter.stop);
+        if (ms > a->tail) a->tail = ms;
+    }
+}
+
+/* g_mx held. The snapshot bounds the work even if more writes arrive. */
+static void meter_drain(void)
+{
+    unsigned tail = __atomic_load_n(&writes.tail, __ATOMIC_RELAXED);
+    unsigned head = __atomic_load_n(&writes.head, __ATOMIC_ACQUIRE);
+    if (!meter.incomplete && __atomic_load_n(&writes.lost, __ATOMIC_ACQUIRE) == meter.epoch + 1) {
+        meter.incomplete = meter.frames.invalid = 1;
+        for (unsigned i = 0; i < 3; i++)
+            meter.minute[i].incomplete = 1;
+    }
+    for (; tail != head; tail++) {
+        struct write_obs w = writes.buf[tail % WRITE_OBS];
+        if (w.epoch != meter.epoch || meter.incomplete) continue;
+        struct gap_audio *a = audio_minute(meter.stop ? meter.stop : w.now);
+        if (!w.samples.frames) { /* xrun */
+            meter.frames.invalid = 1;
+            if (!meter.stop) gap_silence(a, w.now, (unsigned)(meter.zeros / 48));
+            meter.zeros = 0;
+            continue;
+        }
+        if (w.delay != KEEP_DELAY) meter.cached_delay = w.delay;
+        meter_write(&meter.frames, w.samples, meter.cached_delay, w.now);
+        if (w.samples.sound && w.now > meter.last_sound) meter.last_sound = w.now;
+        if (!meter.stop) {
+            a->lead = meter_lead(&meter.frames, w.now);
+            if (w.samples.sound) {
+                gap_silence(a, w.now, (unsigned)(meter.zeros / 48));
+                meter.zeros = 0;
+            } else meter.zeros += w.samples.frames;
+        } else meter_tail(a);
+    }
+    __atomic_store_n(&writes.tail, tail, __ATOMIC_RELEASE);
 }
 
 static void meter_reset(void)
 {
-    pthread_mutex_lock(&meter_mx);
-    if (meter.own && !meter.stop && meter.zeros >= 50 * 48) {
+    meter_drain();
+    if (!meter.incomplete && meter.own && !meter.stop && meter.zeros >= 50 * 48) {
         long long now = mono_ms();
         gap_silence(audio_minute(now), now, (unsigned)(meter.zeros / 48));
     }
     memset(&meter.frames, 0, sizeof meter.frames);
     __atomic_store_n(&meter.own, 0, __ATOMIC_RELAXED);
     meter.cached_delay = -1;
-    meter.stop = 0;
+    meter.incomplete = 0;
+    meter.stop = meter.last_sound = 0;
     meter.zeros = 0;
     __atomic_add_fetch(&meter.epoch, 1, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&meter_mx);
 }
 
 /* Snapshot at the actual arrival/Stop, before feeding or tearing down. */
 static unsigned char playback_lead(long long now)
 {
-    pthread_mutex_lock(&meter_mx);
+    meter_drain();
     unsigned lead = meter.own ? meter_lead(&meter.frames, now) : 0;
     if (meter.own) audio_minute(now)->lead = lead;
-    pthread_mutex_unlock(&meter_mx);
     return (unsigned char)lead;
 }
 
 static void meter_stop(long long now)
 {
-    pthread_mutex_lock(&meter_mx);
+    meter_drain();
     if (meter.own && !meter.stop) {
         meter.stop = now;
         struct gap_audio *a = audio_minute(now);
         gap_silence(a, now, (unsigned)(meter.zeros / 48));
         meter.zeros = 0;
         a->stopped = 1;
+        meter_tail(a);
     }
-    pthread_mutex_unlock(&meter_mx);
 }
 static unsigned g_gap_gen;
 static int g_gap_thread;
@@ -540,10 +610,9 @@ static void gap_publish(long long cut, unsigned session)
     pthread_mutex_lock(&g_mx);
     unsigned n = gap_copy(&g_gaps, &cursor, buf, GAP_RING, &lost);
     struct gap_play play = g_gaps.play;
-    pthread_mutex_lock(&meter_mx);
+    meter_drain();
     memcpy(play.audio, meter.minute, sizeof play.audio);
     if (cut) memset(meter.minute, 0, sizeof meter.minute);
-    pthread_mutex_unlock(&meter_mx);
     unsigned closed = cut && session == S.sess && !S.open ? session : 0;
     for (unsigned i = 0; closed && i < SLOTS; i++)
         if (g_p[i].last) closed = 0;
@@ -759,9 +828,10 @@ static int rescue_cb(void *a, void *b, void *c) { (void)a; (void)b; (void)c; ret
 /* The rescue PCM player of the session (built once, with the AAC player's device), played and, when the AAC player
  * had been activated already, activated: its start (inside the stock init) put it in the 0xa03 slot, so the audio
  * manager's next activation reaches it too. Not under g_mx (the stock init and play take their own locks). 0 ready. */
-static int rescue_live(void)
+static int rescue_live(int reset_meter)
 {
     pthread_mutex_lock(&g_mx);
+    if (reset_meter) meter_reset();
     void *aac = M.aac, *pcm = M.pcm[0];
     int live = M.live;
     pthread_mutex_unlock(&g_mx);
@@ -795,11 +865,17 @@ static int rescue_live(void)
 /* PCM bytes into the rescue player. The stock push answers 0 (taken) or -2: not taken now, kept with the newest 50
  * buffers of the stream for later, after sleeping 200 ms (the first time) or 40 ms on the calling thread
  * (libaap_adplayer.so push_buffer 0x3e18). Taken and refused are only counted: a refusal is no fault by itself. */
-static int rescue_push(const uint8_t *d, size_t n)
+static int rescue_push(const uint8_t *d, size_t n, const struct sound_count *samples, long long now)
 {
     pthread_mutex_lock(&g_mx);
     void *pcm = M.pcm[0];
     int hp = (int)(intptr_t)M.pcm[1];
+    if (samples && pcm) {
+        meter_drain();
+        __atomic_store_n(&meter.own, 1, __ATOMIC_RELAXED);
+        meter_send(&meter.frames, *samples);
+        audio_minute(now)->lead = meter_lead(&meter.frames, now);
+    }
     pthread_mutex_unlock(&g_mx);
     if (!pcm) return -2;
 #if WAA_REFUSE_AFTER /* the gates' fault build: from the n-th push of a Start on, refused as by the stock push */
@@ -812,6 +888,7 @@ static int rescue_push(const uint8_t *d, size_t n)
 #endif
     int e = errno;
     pthread_mutex_lock(&g_mx);
+    if (r && samples) meter.frames.retry_end = meter.frames.sent;
     if (r) S.resc_wait++, C.own_wait++, S.st.wait++;
     else S.resc_ok++;
     count_locked(&C.rescued, 0); /* published at most ~1/s */
@@ -870,17 +947,7 @@ static int own_probe(void *pad, void *buf, void *user)
 static void handoff_pcm(const uint8_t *d, unsigned n, long long now)
 {
     struct sound_count samples = sound_count(d, n / 4);
-    pthread_mutex_lock(&meter_mx);
-    __atomic_store_n(&meter.own, 1, __ATOMIC_RELAXED);
-    meter_send(&meter.frames, samples);
-    audio_minute(now)->lead = meter_lead(&meter.frames, now);
-    pthread_mutex_unlock(&meter_mx);
-    if (rescue_push(d, n)) {
-        /* The stock retry list can evict a refused buffer. */
-        pthread_mutex_lock(&meter_mx);
-        meter.frames.retry_end = meter.frames.sent;
-        pthread_mutex_unlock(&meter_mx);
-    }
+    rescue_push(d, n, &samples, now);
 }
 
 /* the own pipeline's appsink: each decoded buffer (48 kHz/16/2) into the rescue player. On the pipeline's streaming
@@ -925,7 +992,7 @@ static int own_buffer(void *sink, void *user)
     pthread_mutex_unlock(&g_mx);
     if (n && !skip) {
         if (measure) handoff_pcm(d, n, now);
-        else rescue_push(d, n);
+        else rescue_push(d, n, NULL, 0);
     }
     G.mini_unref(buf);
     return 0; /* GST_FLOW_OK */
@@ -1024,7 +1091,7 @@ static void own_build(long long now)
     pthread_mutex_lock(&g_mx);
     if (M.rebuild) S.own_rebuild++, M.rb_rx = M.rx, M.rebuild = 0;
     pthread_mutex_unlock(&g_mx);
-    if (!rescue_live() && !own_create()) return;
+    if (!rescue_live(0) && !own_create()) return;
     pthread_mutex_lock(&g_mx);
     C.own_err++;
     pthread_mutex_unlock(&g_mx);
@@ -1128,8 +1195,8 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
     }
     pthread_mutex_unlock(&g_mx);
     if (off) return 0;
-    if (first) { own_destroy(); meter_reset(); }
-    if (rescue_live()) return -2;
+    if (first) own_destroy();
+    if (rescue_live(first)) return -2;
     pthread_mutex_lock(&g_mx);
     /* as own_buffer: while the rescue player is not activated, at most HOLD buffers per Start (on a session's first
      * Start the stock push accepts and keeps everything before the activation); the rest is discarded (own_skip, in
@@ -1139,7 +1206,7 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
     else S.handed++;
     if (first) publish_locked(); /* published at the change of path */
     pthread_mutex_unlock(&g_mx);
-    return skip ? 0 : rescue_push(d, n);
+    return skip ? 0 : rescue_push(d, n, NULL, 0);
 }
 
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
@@ -1176,7 +1243,11 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     }
     pthread_mutex_unlock(&g_mx);
     if (stale) own_destroy(); /* fresh evidence for this Start: the next unit builds a new pipeline */
-    if (aac) meter_reset();
+    if (aac) {
+        pthread_mutex_lock(&g_mx);
+        meter_reset();
+        pthread_mutex_unlock(&g_mx);
+    }
     errno = e;
     int r = n_play(p, hi, a, b);
     if (aac) { /* counted only when the stock play took it (it refuses a null handle or a player without a
@@ -1455,44 +1526,19 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
             if (r > 0 && b == r * 4 && __atomic_load_n(&meter.own, __ATOMIC_RELAXED)) {
                 struct sound_count samples = i < b ? sound_count(buf, (unsigned)r) :
                                                      (struct sound_count){.frames=(unsigned)r};
-                pthread_mutex_lock(&meter_mx);
-                if (epoch == meter.epoch && now >= meter.next_query) {
-                    meter.next_query = now + 100;
-                    pthread_mutex_unlock(&meter_mx);
-                    long delay;
-                    if (!n_delay || n_delay(pcm, &delay)) delay = -1;
-                    pthread_mutex_lock(&meter_mx);
-                    if (epoch == meter.epoch) meter.cached_delay = delay;
+                long delay = KEEP_DELAY;
+                unsigned due = __atomic_load_n(&writes.next_query, __ATOMIC_RELAXED);
+                if ((int32_t)((unsigned)now - due) >= 0 &&
+                    __atomic_compare_exchange_n(&writes.next_query, &due, (unsigned)now + 100,
+                                                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    if (!n_delay || n_delay(pcm, &delay) || delay < 0) delay = -1;
                 }
-                if (meter.own && epoch == meter.epoch) {
-                    meter_write(&meter.frames, samples, meter.cached_delay, now);
-                    if (!meter.stop) {
-                        struct gap_audio *a = audio_minute(now);
-                        a->lead = meter_lead(&meter.frames, now);
-                        if (samples.sound) {
-                            gap_silence(a, now, (unsigned)(meter.zeros / 48));
-                            meter.zeros = 0;
-                        } else meter.zeros += (unsigned long)r;
-                    } else if (samples.sound && now >= meter.stop) {
-                        struct gap_audio *a = audio_minute(meter.stop);
-                        unsigned tail = (unsigned)(now - meter.stop);
-                        if (tail > a->tail) a->tail = tail;
-                    }
-                }
-                pthread_mutex_unlock(&meter_mx);
+                observe_write((struct write_obs){now, samples, delay, epoch});
             }
             if (r == -EPIPE) {
                 __sync_fetch_and_add(&S.xrun, 1);
-                pthread_mutex_lock(&meter_mx);
-                if (meter.own && epoch == meter.epoch) {
-                    meter.frames.invalid = 1;
-                    if (!meter.stop && meter.zeros >= 50 * 48) {
-                        long long now = mono_ms();
-                        gap_silence(audio_minute(now), now, (unsigned)(meter.zeros / 48));
-                    }
-                    meter.zeros = 0;
-                }
-                pthread_mutex_unlock(&meter_mx);
+                if (__atomic_load_n(&meter.own, __ATOMIC_RELAXED))
+                    observe_write((struct write_obs){.now=now, .epoch=epoch});
             }
             else if (i < b) {
                 __sync_fetch_and_add(&S.dev_nz, (unsigned long long)r);
@@ -1554,14 +1600,13 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     errno = e;
     int r = n_stop(p, hi);
     e = errno;
-    if (mine) {
-        pthread_mutex_lock(&meter_mx);
-        if (meter.stop == t0) audio_minute(t0)->lead = 0; /* closed device */
-        pthread_mutex_unlock(&meter_mx);
-    }
     if (mine || open) {
         long long ms = mono_ms() - t0;
         pthread_mutex_lock(&g_mx);
+        if (mine && meter.stop == t0) {
+            meter_drain();
+            audio_minute(t0)->lead = 0; /* closed device */
+        }
         if (mine && ms > (long long)S.stop_ms_max) S.stop_ms_max = (unsigned long long)ms;
         g_dirty = 1;
         if (open && S.sess == sess) { /* published now: a drive ends with a power cut, maybe in this pause */

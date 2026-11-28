@@ -561,6 +561,8 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    if adapter and "WAA_CAPTURE_STOP=1" in env:
+        pre = f"/tmp/{lib}:/tmp/alsa_pace.so"  # timestamp the write submitted by the adapter
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
                                  f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
@@ -1107,7 +1109,10 @@ def main():
         last_ms = max(0, (max(us for us, _ in writes) - stop_us) // 1000)
         period = max(n for _, n in writes) / 48
         need(bool(tails) and abs(max(tails) - last_ms) <= period,
-             f"W37 Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
+             f"W37 direct Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
+        q = [r["obs"]["q"] for r in gap_records(work) if "q" in r["obs"]]
+        need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
+             f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
         evidence, timed = [], []
         for rec in gap_records(work):
             pairs = rec["obs"].get("p", "")

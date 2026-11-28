@@ -191,7 +191,7 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
              len ? list : "-", short_count[0], short_count[1], short_count[2], short_count[3], short_count[4], short_ms,
              prefix);
     const struct gap_audio *a = &play->audio[p->bucket % 3];
-    if (a->active && a->bucket == p->bucket) {
+    if (a->active && !a->incomplete && a->bucket == p->bucket) {
         char *row = p->keep[p->keep_n - 1];
         size_t at = strlen(row);
         at += (size_t)snprintf(row + at, GAP_LINE - at, " q=%c/0/0 z=%u", A64[a->lead], a->runs);

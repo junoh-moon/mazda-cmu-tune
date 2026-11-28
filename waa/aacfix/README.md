@@ -329,14 +329,17 @@ here and is not recorded.
 
 ### Music lead and device silence
 
-Own AAC music (media stream `0xa03`) still goes directly from the decoder to the rescue PCM player.
-The proposed fixed prefill is 300 ms. Music can tolerate that startup delay, and the arrival study
-projected roughly ten more percentage points of cuts avoided than at 200 ms. The release condition
-also requires an immediate flush on loss of cabin focus. The audio manager reports that transition
-in another process. The player's activation byte can stay set for seconds until the phone sends Stop.
-Delaying hand-off at Start would put the extra audio in the stock retry list, appsrc and sink.
-Stop can drain those buffers. The preload has no verified focus-triggered flush of that chain.
-Consequently prefill, cap drops, repeats and extra teardown delay from a reserve are all zero.
+This build keeps direct AAC music playback (media stream `0xa03`) because the 300 ms reserve
+reduced modelled silences of at least 50 ms only from 40.6 to 37.2 per playing hour on OLD
+and from 73.2 to 60.4 on N3, with the count at 200 ms unchanged on OLD.
+The reserve stays out of this build because a 1.3 s sink refusal silenced music until Stop in the stock-player test, while direct
+playback recovered and played 8.9 s of the second tone.
+A 1.8 s arrival hole during prefill moved the first audible write from 497 ms to 2,368 ms.
+
+On the next drive, match each minute’s worst device silence (`z`) to the timed arrival gaps.
+Use the gap’s starting and returning lead (`p`) and the minute’s closing lead (`q`) to estimate
+how many observed silences extra queued music could cover. Use `tail` to measure the
+time from Stop to the last accepted write of old music.
 
 The stock advert sends guidance to its PCM alternate device. Assistant microphone capture uses the
 voice device. Hands-free calls use Bluetooth SCO. Only decoded music is metered here. Anything the
@@ -367,8 +370,19 @@ The following optional fields accompany a finished `agap` record. Times use the 
   Audio already accepted by the device can still play. Compare the field with `stop_ms`, which includes
   the time for both stock stops to return.
 
-The meter keeps frame counts and the longest run timestamp. Its leaf mutex protects counters only.
-Sample scanning, the ALSA query and journal formatting run outside that mutex.
+The measurement uses the existing decoder hand-off and ALSA write hooks. At 48 kHz it examines
+one stereo word per frame at each hook (up to 192 kB/s per hook), plus at most ten ALSA delay
+queries per second. The cost of that query on the car’s dmix device is unmeasured.
+The sink submits the original buffer, then posts its accepted-frame counts to a 256-entry ring.
+Hand-off, arrival, Stop and the once-per-second publisher read those counts inside their existing
+critical sections. At the observed 480-frame write size the ring holds 2.56 s of writes.
+If observations are lost, the affected unfinished music records omit the optional fields.
+The next Start measures again.
+
+With one timed silence per music record the projected drive mixes cost 54 B/min more on OLD
+and 39 B/min more on N3 (2,502 and 2,500 B/min total). Those means exceed the 2,352 B/min
+ordinary-minute target accepted for this drive and fit the sustained writer rate of 3,360 B/min.
+The largest projected music rows occupy 379 and 378 bytes including the newline.
 
 ### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)
 

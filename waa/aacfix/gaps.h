@@ -28,7 +28,7 @@ struct gap_audio {
     long long bucket;
     unsigned lead, runs;
     struct { long long end; unsigned ms; } worst;
-    int active, stopped;
+    int active, stopped, incomplete;
     unsigned tail;
 };
 void gap_silence(struct gap_audio *a, long long end, unsigned ms);

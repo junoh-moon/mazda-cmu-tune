@@ -516,6 +516,23 @@ class Storage(unittest.TestCase):
         rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
         self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
 
+    def test_hfp_source_is_logged_once_per_boot(self):
+        # Two coordinator processes share the shim's boot-local tmpfs.
+        (self.root / "shim").mkdir(mode=0o700)
+        log = self.root / "daemon.log"
+        self.run_fixture("temp")
+        expected = b" hfp_source exists=0 readable=0 first=-\n"
+        self.assertIn(expected, log.read_bytes())
+
+        pcm = self.root / "proc/asound/card1/pcm0c/sub0/hw_params"
+        pcm.parent.mkdir(parents=True)
+        pcm.write_text("closed\n")
+        self.run_fixture("temp")
+        rows = log.read_bytes().splitlines(keepends=True)
+        self.assertEqual(sum(b" resources transport=wireless sample=active " in row for row in rows), 2)
+        self.assertEqual([row.split(b" ", 1)[1] for row in rows if b" hfp_source " in row],
+                         [expected.lstrip()])
+
     def test_temperature_only_at_the_minute_sample_in_either_unit(self):
         """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
         up to about half a second) on the daemon's only thread: read only at the minute sample, never at a

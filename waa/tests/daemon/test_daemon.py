@@ -4222,6 +4222,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        self.logged("hfp_source exists=1 readable=1 first=closed\n")
         wait_for(lambda: samples.read_text().count("\n") == 1)
         # Once per association, from debugfs: values only, never the address.
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")

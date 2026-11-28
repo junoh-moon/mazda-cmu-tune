@@ -678,6 +678,12 @@ The observation is the stock audio path opening, with second-scale resolution. T
 that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
 (`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
 
+At the first wireless session of the Linux boot, `hfp_source` records the source as found. `exists=0|1|?`
+reports absence, presence or an inconclusive lookup. `readable=0|1` describes the read, and
+`first=closed|access|no-setup|other|empty|-` classifies the first line without retaining its text.
+The existing per-minute station check emits a changed `radio_assoc` alongside that minute's `link` row.
+The two recorded calls both coincided with a change to `rxba=-`.
+
 Only intervals fully covered by idle samples can score link minutes, audio records and stalls or trigger
 the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
 opening expires 120 seconds after the last open sample if the source disappears. The controller removes

@@ -21,7 +21,7 @@ const screens = {
 const exits = Object.keys(screens).filter(key => key !== aa);
 const noop = () => {};
 function trial(dest, {probe = false, fade = false, warm = false, events = true, api = 'raf',
-                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}, earlier, earlierFocus = false, focusOnly = false} = {}) {
+                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}, earlier, earlierFocus = false, focusOnly = false, slowControl = false} = {}) {
     let now = 0, seq = 0, callbacks = 0, kindUsed, inline = true, samplingCalls = 0;
     const jobs = new Map(), dom = new Map(), trace = [], lines = [], results = [], cancelled = [], fired = [];
     const record = (...args) => trace.push([now, ...args]);
@@ -165,7 +165,17 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
         _showTemplateSurfaces: () => record('surfaces'), _hideTemplateSurfaces: () => false,
         _multicontrollerEventHandler: noop, multicontroller: {getMode: noop},
         debug: {logDebug: noop, contextChanged: noop},
-        _addTmpltFiles() {later(() => fw.registerTmpltLoaded(name), 60);}});
+        _addTmpltFiles() {
+            if (!slowControl) return later(() => fw.registerTmpltLoaded(name), 60);
+            // The template registers while one control is still loading; a duplicate
+            // focus message for the same destination arrives in between and is queued.
+            later(() => {fw._filesToLoad.control = false; fw.registerTmpltLoaded(name);}, 60);
+            later(() => {
+                fw._frameworkState = 'busy';
+                fw.routeMmuiMsg({msgType: 'focusStack', appIdList: [{id: appId}]});
+            }, 70);
+            later(() => {fw._filesToLoad.control = true; fw._tmpltFinishedLoading();}, 90);
+        }});
     window[name] = function(app, parent, id) {return template(dest, id);};
     if (warm) fw._templatesLoaded[name] = {isLoaded: true, nameCounter: 0};
     const original = fw._templateTransitionCompleteCallback.bind(fw);
@@ -260,6 +270,8 @@ for (const [title, opts, expected] of [
         'cold pre=90 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
     ['return to a cached context: pre counts from the fresh focus', {earlier:316000,earlierFocus:true,focusOnly:true},
         'cold pre=60 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
+    ['duplicate focus while a control still loads keeps the first receipt', {slowControl:true},
+        'cold pre=120 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
     ['p95 excludes isolated stall', {warm:true,gaps:[...Array(22).fill(10),80]}, 'warm pre=30 anim=400 n=32 max=80 p95=10 first=10 tail=10 via=raf end=animationend']
 ]) test(title, () => {
     const stock = trial(exits[0], opts), run = trial(exits[0], {...opts,probe:true});

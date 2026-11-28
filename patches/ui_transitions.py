@@ -54,6 +54,8 @@ function cmuUiArrive(fw, msg) {
     var app = fw._appInstances[msg.msgType === "ctxtChg" ? msg.uiaId : msg.appIdList[0].id];
     var held = app && app.getCurrentContext ? app.getCurrentContext() : null;
     if (!held || held === msg) return;
+    // A transition that already began with this receipt keeps its first receipt.
+    if (held._cmuUiReceipt && held._cmuUiReceipt.begun) return;
     if (msg.msgType === "ctxtChg") {
         if (app.isContextDifferentFrom && !app.isContextDifferentFrom(msg)) cmuUiStamp(held, time, fw._cmuUiGeneration);
     } else if (held._cmuUiReceipt) {
@@ -68,6 +70,7 @@ function cmuUiPick(fw, ctxtObj) {
         cmuUiStamp(ctxtObj, null, fw._cmuUiGeneration);
         receipt = ctxtObj._cmuUiReceipt;
     }
+    receipt.begun = true;
     return receipt;
 }
 

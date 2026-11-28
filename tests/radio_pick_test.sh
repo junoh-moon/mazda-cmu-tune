@@ -60,6 +60,9 @@ cat > "$M/insmod" <<'SH'
 #!/bin/sh
 b=${1##*/}; n=${b%.ko}; [ "$n" != wl12xx-diag ] || n=wl12xx   # the copy is module wl12xx too
 echo "insmod $b" >> "$CMUTUNE_ROOT/trace"
+if [ "$b" = wl12xx-diag.ko ] && [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
+    printf '101.51 0.00\n' > "$CMUTUNE_ROOT/proc/uptime"
+fi
 if [ "$b" = wl12xx-diag.ko ] && [ -f "$CMUTUNE_ROOT/fail-correction" ]; then
     d=$CMUTUNE_ROOT/data_persist/cmu-tune/radio
     /bin/mkdir "$d/prepared.new" "$d/initializing.new"
@@ -122,6 +125,17 @@ radio_fixture_mount_tools "$M"
 if [ -x "$M/fsync" ]; then mv "$M/fsync" "$M/fsync.stock"; fi
 cat > "$M/fsync" <<'SH'
 #!/bin/sh
+if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
+    case "$1" in
+        ./prepared.new) clock=101.18;;
+        .)
+            if [ -f ./initializing ]; then clock=101.34
+            elif [ -f ./prepared ]; then clock=101.23
+            else clock=101.66; fi;;
+        *) clock=;;
+    esac
+    [ -z "$clock" ] || printf '%s 0.00\n' "$clock" > "$CMUTUNE_ROOT/proc/uptime"
+fi
 if [ -x "${0}.stock" ]; then exec "${0}.stock" "$@"; fi
 exec /usr/bin/sync "$@"
 SH
@@ -129,6 +143,12 @@ chmod +x "$M/fsync"
 if [ -x "$M/md5sum" ]; then mv "$M/md5sum" "$M/md5sum.real"; else ln -s /usr/bin/md5sum "$M/md5sum.real"; fi
 cat > "$M/md5sum" <<'SH'
 #!/bin/sh
+if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
+    case "${1:-}" in
+        */wl12xx.ko) printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+        */wl12xx-diag.ko) printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+    esac
+fi
 if [ -f "$CMUTUNE_ROOT/fail-stock-read" ] && [ "${1:-}" = "$CMUTUNE_ROOT/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin" ]; then
     exit 1
 fi
@@ -208,6 +228,20 @@ matrix() {
 }
 if [ -n "${RADIO_HISTORY:-}" ]; then matrix --history "$RADIO_HISTORY"; exit $?; fi
 if [ "${RADIO_MATRIX_ONLY:-0}" = 1 ]; then matrix; exit $?; fi
+
+# /proc/uptime uses two decimals on the car (boot 78's diagnostics/proc/uptime.txt).
+# Step completions advance that clock across a second boundary without sleeps.
+timed_pick() {
+    fresh; arm
+    printf '100.96 0.00\n' > "$F/proc/uptime"
+    : > "$F/timed-pick"
+    wifi
+    check 'radio_pick times each module hash, firmware step, journal step and insmod in ms' \
+        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(said)" = "radio_pick driver=diag reason=armed out=1 fw=stock ms=70/50/0/150/110/170/-/150" ]' \
+        'trace; said; cat "$T/out"'
+}
+timed_pick
+if [ "${RADIO_TIMING_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
 
 # The shipped kernel publishes sysfs at 0x800b0364 before calling init at
 # 0x800b0910. A failed init removes the object. Model each later outcome.

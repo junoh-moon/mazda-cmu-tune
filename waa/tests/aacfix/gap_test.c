@@ -191,6 +191,8 @@ static void scenarios(const char *dir)
     /* a minute boundary inside a gap (it belongs to the minute it ends in), and a terminal gap at the deinit */
     reset(), NALL = 0, last = 0;
     for (t = 18000000 - 30000; t < 18000000 - 400; t += 21) push(&last, t, 4);
+    gap_close(&R, 18000100, 18000250, 5, 1); /* a short terminal gap during the other player's wait */
+    ALL[NALL++] = (struct gap_ev){18000100, 18000250, 5, 1};
     push(&last, 18000000 + 300, 4);
     for (t = 18000000 + 321; t < 18000000 + 20000; t += 21) push(&last, t, 4);
     pass(18000000 + 20200, 0);
@@ -220,11 +222,37 @@ static void scenarios(const char *dir)
     write_case(dir, "empty", ALL, NALL);
 }
 
+/* Boot 78's quiet playing minutes give the car budget test a synthetic minute with 62 gaps, 7 of at least 200 ms.
+ * Across its decoded agap list, the 20 ms short classes had 405/420/42/109/69 events.
+ * Spread representative lengths from each class through the minute; no captured onsets. */
+static void budget(const char *dir)
+{
+    static const unsigned count[] = {21, 22, 2, 6, 4};
+    static const unsigned longer[] = {210, 232, 246, 281, 312, 367, 480};
+    long long at = 9000000000LL;
+    reset();
+    NALL = 0;
+    for (unsigned i = 0; i < 5; i++)
+        for (unsigned j = 0; j < count[i]; j++, at += 950) {
+            long long len = 100 + 20 * i + (7 * j + 3) % 20;
+            push(&(long long){at}, at + len, 42);
+        }
+    for (unsigned i = 0; i < sizeof longer / sizeof *longer; i++, at += 950)
+        push(&(long long){at}, at + longer[i], 42);
+    P.rseq = 29; /* the width of the newest record in the 30-minute budget test */
+    pass(9000063000LL, 0);
+    write_case(dir, "budget", ALL, NALL);
+}
+
 int main(int argc, char **argv)
 {
-    detection();
-    score_cutoff();
-    if (argc > 1) scenarios(argv[1]);
+    if (argc == 3 && !strcmp(argv[2], "budget")) {
+        budget(argv[1]);
+    } else {
+        detection();
+        score_cutoff();
+        if (argc > 1) scenarios(argv[1]);
+    }
     printf(fails ? "GAP FAIL %d\n" : "GAP PASS\n", fails);
     return fails != 0;
 }

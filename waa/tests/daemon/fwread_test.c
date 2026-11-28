@@ -873,15 +873,15 @@ int main(int argc, char **argv)
     snprintf(bootf, sizeof bootf, "%s/boot_id", root);
     setenv("WAA_RADIO_PICK", pickf, 1);
     setenv("WAA_BOOT_ID", bootf, 1);
-    const char *pick_line = "radio_pick driver=diag reason=armed out=1 fw=tim\n";
+    const char *pick_line = "radio_pick driver=diag reason=armed out=1 fw=tim ms=70/50/0/150/110/170/-/150\n";
     put_file("cmutune-radio", pick_line, strlen(pick_line));
     put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
     const char *st = "cmutune-radio 1\nboot=0123abcd-0000-4000-8000-000000000001\nout=1\nretired=-\n";
     put_file("radio/state", st, strlen(st));
     now_ms = 100000;
     session("ok");
-    CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=- fwid=- ident=pending"));
+    CHECK("radio_pick: the selector's step times and the record's retirement, once", count_rows("radio_pick ") == 1 &&
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim ms=70/50/0/150/110/170/-/150 retired=- fwid=- ident=pending"));
     CHECK("a missing driver directory cannot authorize legacy credit", fwr_firmware_unverified());
     fwr_session_end();
     settle();

@@ -955,7 +955,7 @@ static void pick_load(void)
         return; /* CMU TUNE item radio not on */
     }
     line[strcspn(line, "\n")] = 0;
-    if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- ") != strlen(line)) {
+    if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- /") != strlen(line)) {
         *line = 0;
         return;
     }

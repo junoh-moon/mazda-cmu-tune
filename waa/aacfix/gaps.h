@@ -9,9 +9,9 @@ enum {
     GAP_MIN_MS = 100,   /* the shortest interval recorded */
     GAP_RING = 1024,    /* events kept for the publisher (a minute holds at most 600 of 100 ms per player) */
     GAP_REC_MAX = 1200, /* events one record keeps (two media players at 600 each); more: counted in ov */
-    GAP_TEXT_MAX = 900, /* the encoded list of one record (three daemon rows: 240 + 330 + 330); the ladder keeps it there */
+    GAP_TEXT_MAX = 900, /* the encoded list of one record; the ladder keeps it bounded */
     GAP_KEEP = 8,       /* finished records the file keeps (8 minutes of a daemon that does not read it) */
-    GAP_LINE = GAP_TEXT_MAX + 224,
+    GAP_LINE = GAP_TEXT_MAX + 256,
     GAP_GRACE_MS = 2500 /* a minute's record is finished this long after the minute (late copies still fit it) */
 };
 struct gap_ev { long long from, until; unsigned gen; int lb; }; /* lb: closed by a Stop or the deinit, a lower bound */
@@ -63,7 +63,7 @@ struct gap_pub {
 int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned long long lost,
              const struct gap_play *play, long long now, long long cut);
 /* the finished records, oldest first, one per line: "<rseq> <from> <to> <play_ms> <n100> <n200> <n1000> <list
- * threshold> <ov> <g0> <crc32 hex> <list|->" (README); returns the length, -1 no room */
+ * threshold> <ov> <g0> <crc32 hex> <list|-> h=<five short-gap counts>/<total ms>" (README); -1 no room */
 int gap_text(const struct gap_pub *p, char *buf, size_t cap);
 /* the list of n events (sorted by onset) at threshold thr, relative to from and g0; -1 over cap */
 int gap_encode(const struct gap_ev *e, unsigned n, long long from, unsigned g0, unsigned thr, char *out, size_t cap);

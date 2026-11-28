@@ -90,7 +90,7 @@ $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/stora
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
 .PHONY: test-storage
-test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread
+test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/gap_test $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
 

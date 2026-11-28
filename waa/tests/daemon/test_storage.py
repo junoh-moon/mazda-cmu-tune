@@ -1903,6 +1903,24 @@ class Storage(unittest.TestCase):
     # The car's log writer budget (storage.c BYTES_PER_SEC): what a minute may spend for ever.
     BUDGET_PER_MINUTE = 56 * 60
 
+    def car_gap_rows(self):
+        # Price the real encoder and daemon formatter, then let the simulated writer add its timestamp.
+        work = self.root / "arrival-gaps"
+        work.mkdir()
+        for name in ("aac", "state"):
+            (work / name).mkdir(mode=0o700)
+        subprocess.run([FIXTURE.with_name("gap_test"), work, "budget"], check=True, timeout=30, capture_output=True)
+        env = dict(self.env, WAA_DIR=str(work), WAA_STATE=str(work / "state"), WAA_AAC_DIR=str(work / "aac"),
+                   WAA_STREAM_MODE=str(work / "mode"), WAA_AAC_STRIKE=str(work / "strike"), WAA_BOOT_ID="b")
+        subprocess.run([FIXTURE.with_name("stream_fixture"), "agap", work / "budget.gaps"],
+                       env=env, check=True, timeout=30, capture_output=True)
+        rows = [row.split(b" ", 1)[1] for row in (work / "state/daemon.log").read_bytes().splitlines(keepends=True)
+                if b" agap " in row]
+        self.assertIn(b" n=62/7/0 ", rows[0])
+        path = self.root / "car-agap"
+        path.write_bytes(b"".join(rows))
+        return str(path)
+
     def car_session(self, minutes, extra=(), idle=False, reconnect=False, short_end=False):
         """A car session with the car's row mix (cmu-20261123-f7c4, the v1.6.3 session, daemon.log lines
         663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
@@ -1980,7 +1998,8 @@ class Storage(unittest.TestCase):
         (self.root / "thermal_temp").write_text("61250\n")
         # (a bad car minute: one held and one lost stall a minute, storage_fixture.c "car")
         self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="car",
-                        WAA_THERMAL=str(self.root / "thermal_temp"), FIXTURE_CAR_FWSTATS="1")
+                        WAA_THERMAL=str(self.root / "thermal_temp"), FIXTURE_CAR_FWSTATS="1",
+                        FIXTURE_CAR_AGAP=self.car_gap_rows())
         if short_end:
             self.env["FIXTURE_SHORT_END"] = "1"
         if reconnect:

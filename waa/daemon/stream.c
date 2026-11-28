@@ -2039,8 +2039,8 @@ void stream_selftest_start(void)
 /* The preload's arrival-gap records (waa/aacfix/README.md "Every arrival gap"; gaps.c writes <WAA_AAC_DIR>/gaps: a
  * header "gaps=1 pid=<pid> rseq=<newest>" and the newest GAP_KEEP finished records, one a line). Each record not
  * printed yet (by its rseq within the preload's pid) becomes one agap row and, for a long list, continuation rows
- * agap r=<rseq>.<i> (at most 240 characters of the list on the first, 330 on each next: every row under the writer's
- * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
+ * agap r=<rseq>.<i> (at most 240 list characters on the first and 330 on each next; the histogram can
+ * shorten the first part to fit the writer's 383-byte limit). lost= records the file no longer held. A restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
 static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
 /* The owner's marker precedes the channel probe. Keep the full diagnostic
@@ -2097,13 +2097,26 @@ static void read_gap_rows(int changed_only)
         long long from, to, ms;
         unsigned n1, n2, n3, thr, g0, crc;
         char list[1024];
-        if (sscanf(l, "%llu %lld %lld %lld %u %u %u %u %llu %u %x %1023s", &r, &from, &to, &ms, &n1, &n2, &n3, &thr,
-                   &ov, &g0, &crc, list) != 12 || r <= g_gap.rseq)
+        int end = 0;
+        if (sscanf(l, "%llu %lld %lld %lld %u %u %u %u %llu %u %x %1023s%n", &r, &from, &to, &ms, &n1, &n2, &n3, &thr,
+                   &ov, &g0, &crc, list, &end) != 12 || r <= g_gap.rseq)
             continue;
-        size_t len = strcmp(list, "-") ? strlen(list) : 0, first = len < 240 ? len : 240;
+        unsigned short_count[5], short_ms;
+        char hist[80] = "";
+        if (sscanf(l + end, " h=%u/%u/%u/%u/%u/%u", &short_count[0], &short_count[1], &short_count[2],
+                   &short_count[3], &short_count[4], &short_ms) == 6)
+            snprintf(hist, sizeof hist, " h=%u/%u/%u/%u/%u/%u", short_count[0], short_count[1], short_count[2],
+                     short_count[3], short_count[4], short_ms);
+        char head[320];
+        int width = snprintf(head, sizeof head, "r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u%s",
+                             r, from, to, ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, hist);
+        /* Reserve the timestamp, newline and the single-digit k field. */
+        size_t first = 383 - sizeof("00000000000 agap  k=1 c=12345678 d=") - (size_t)width;
+        if (first > 240) first = 240;
+        size_t len = strcmp(list, "-") ? strlen(list) : 0;
+        if (first > len) first = len;
         unsigned k = 1 + (unsigned)((len - first + 329) / 330);
-        note("agap r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u k=%u c=%08x d=%.*s", r, from, to,
-             ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, k, crc, len ? (int)first : 1, len ? list : "-");
+        note("agap %s k=%u c=%08x d=%.*s", head, k, crc, len ? (int)first : 1, len ? list : "-");
         for (unsigned i = 2; i <= k; i++) {
             size_t at = first + (size_t)(i - 2) * 330;
             note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
@@ -2111,7 +2124,7 @@ static void read_gap_rows(int changed_only)
         g_gap.rseq = r;
         if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;
         if (radio_stop && to > radio_stop) {
-            const char *prefix = strstr(l, " score=");
+            const char *prefix = strstr(l + end, " score=");
             long long at, play;
             unsigned short_gaps, long_gaps;
             if (!prefix || sscanf(prefix, " score=%lld/%lld/%u/%u", &at, &play, &short_gaps, &long_gaps) != 4 ||

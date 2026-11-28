@@ -822,7 +822,7 @@ static void unusable_return_preserves_outage_limits(bool zero_utc) {
         }
     }
     plan.end_ms=ANCHOR_MS+28000;
-    BetaAnchorRecord entry={};
+    BetaAnchorRecord entry=BetaAnchorRecord();
     double elapsed=0, distance=0;
     bool expired=false;
     plan.each=[&](Pipeline& q,unsigned ms) {
@@ -3117,7 +3117,7 @@ static void wheel_contradicted_navigation() {
         normal.fixes.push_back(fix_at(ms,35+north/111320,kmh,ms==8410?90:0));
     }
     run(grade,normal);
-    uint64_t seen=0; runtime::G3Course course={};
+    uint64_t seen=0; runtime::G3Course course=runtime::G3Course();
     CHECK(runtime::g3_find_course(grade,&seen,&course));
     std::fprintf(stderr,"wheel evidence: seed=%d park_heading=%d eps_blocks=%u entry_age=%.2f grade_kmh=%.1f\n",
                  int(exit.beta_seeded()),int(parked.heading_valid),exit.wheel_eps().blocks(),r.entry_age_s,course.kmh);

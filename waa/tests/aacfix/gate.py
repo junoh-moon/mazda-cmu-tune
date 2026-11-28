@@ -800,7 +800,7 @@ def main():
         subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
                         "-ldl", "-lpthread"], check=True)
         meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=10)
-        need(meter_run.returncode == 0, "Media retry, delay sampling and concurrent Stop: " + meter_run.stdout.strip())
+        need(meter_run.returncode == 0, "Media retry, passive stock delay and concurrent Stop: " + meter_run.stdout.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
@@ -1125,7 +1125,7 @@ def main():
         need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
                  and any(at >= start and at - length < end and length >= 500 for at, length in timed)
                  for pair, start, end in evidence),
-             f"W37 measured lead before and after starvation, timed device silence: {evidence} {timed}")
+             f"W37 upstream lead before and after starvation, timed device silence: {evidence} {timed}")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)

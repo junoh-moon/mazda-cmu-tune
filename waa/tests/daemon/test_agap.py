@@ -71,11 +71,13 @@ class Agap(unittest.TestCase):
     def test_player_lead_and_device_silence(self):
         recs, rows = self.check("sparse")
         self.assertIn(" q=1/0/0 z=0 ", rows[0], "missing direct playback observation")
+        self.assertEqual(recs[0].get("ad"), "4321/4800", "stock delay offset (ms) and frames")
         self.assertEqual(recs[0].get("leads"), [(200, 0), (300, None)])
 
     def test_dense(self):
         recs, rows = self.check("dense")
         self.assertEqual((recs[0]["n"][0], recs[0]["l"], len(recs[0]["gaps"])), (150, 200, 75))
+        self.assertIsNone(recs[0].get("ad"), "device delay without a sample")
         self.assertGreaterEqual(recs[0]["k"], 2)
         self.assertEqual(recs[0]["leads"], [(180, 20)] * 75)
         # A minute of 100 ms gaps uses the histogram without a continuation row.

@@ -337,8 +337,8 @@ playback recovered and played 8.9 s of the second tone.
 A 1.8 s arrival hole during prefill moved the first audible write from 497 ms to 2,368 ms.
 
 On the next drive, match each minute’s worst device silence (`z`) to the timed arrival gaps.
-Use the gap’s starting and returning lead (`p`) and the minute’s closing lead (`q`) to estimate
-how many observed silences extra queued music could cover. Use `tail` to measure the
+Use `p` and `q` to see how much decoded music still awaited an ALSA write.
+The device can hold additional frames after accepting the write. Use `tail` to measure the
 time from Stop to the last accepted write of old music.
 
 The stock advert sends guidance to its PCM alternate device. Assistant microphone capture uses the
@@ -348,18 +348,22 @@ phone mixes into that music shares its path.
 The following optional fields accompany a finished `agap` record. Times use the daemon's monotonic clock.
 
 - `p` holds two characters per listed interval in onset order, including terminal lower bounds.
-  The first is the rescue player's lead sampled on the preceding arrival. The second is sampled
-  before feeding the returning unit, or on entry to Stop/deinit. Concatenate the parts' `p` strings.
-  Each character uses the gap alphabet below. Index 0 means unknown, 1 means less than 1 ms, and
-  2 through 62 give upper edges of 20 through 1,220 whole milliseconds. Index 63 means above 1,220 ms.
-- `q=<lead>/<cap drops>/<prefills>` gives the last observed lead in the record and the direct path's
-  two zero counters. A minute without decoded music omits these observations. A closed device has unknown lead. The meter counts 48 kHz stereo frames handed
-  to the rescue player, tracks nonzero frames accepted by ALSA, and samples `snd_pcm_delay` on that
-  handle at most ten times per second. Intervening successful writes use the cached delay. It projects the remaining device frames at 48 kHz up to the observation.
-  A later nonzero frame confirms that earlier source zeros were written. Source silence and sink
-  zero fill can otherwise look identical. A lead is published only when its lower and upper bounds
-  fall in the same bin. An unmeasurable device delay, a refused hand-off, an xrun or inconsistent
-  counts can make it unknown. A retained retry clears when the writer has witnessed all submitted sound and the retry prefix. Undecoded AAC and downstream amplifier latency are outside this measurement.
+  The first samples decoded PCM still awaiting acceptance by ALSA at the preceding arrival.
+  The second samples it before feeding the returning unit, or on entry to Stop/deinit.
+  Concatenate the parts' `p` strings. Each character uses the gap alphabet below. Index 0
+  means unknown, 1 means less than 1 ms, and 2 through 62 give upper edges of 20 through
+  1,220 whole milliseconds. Index 63 means above 1,220 ms.
+- `q=<lead>/<cap drops>/<prefills>` gives the last upstream lead in the record and the direct
+  path's two zero counters. A closed player reports unknown lead. The meter counts 48 kHz stereo
+  frames handed to the rescue player and nonzero frames ALSA accepted. A later nonzero frame
+  confirms the earlier source zeros. Until then, a lead is known only if both possible counts
+  fall in the same bin. A retained refusal makes the lead unknown until the writer witnesses all
+  submitted sound and the retry prefix. An xrun or inconsistent counts invalidate it for this Start.
+- `ad=<offset ms>/<frames>` gives the last successful nonnegative delay returned by a stock
+  `snd_pcm_delay` call on the observed media handle. The offset runs from the record start to
+  the call's return. Zero frames is a measured zero. An absent field means device delay is
+  unknown. The sample applies only at that timestamp. Neither `p` nor `q` includes device
+  delay, undecoded AAC or amplifier latency.
 - `z=<count>[,<end offset>/<length>...]` counts consecutive runs of **all-zero accepted writes**
   lasting at least 50 ms. Only the longest includes its closing clock offset in ms relative to this
   record's start and its accepted frame count in ms. Shorter runs contribute to the count. A run belongs to the minute in which sound
@@ -370,19 +374,21 @@ The following optional fields accompany a finished `agap` record. Times use the 
   Audio already accepted by the device can still play. Compare the field with `stop_ms`, which includes
   the time for both stock stops to return.
 
-The measurement uses the existing decoder hand-off and ALSA write hooks. At 48 kHz it examines
-one stereo word per frame at each hook (up to 192 kB/s per hook), plus at most ten ALSA delay
-queries per second. The cost of that query on the car’s dmix device is unmeasured.
+The meter examines one stereo word per frame at hand-off and accepted write (up to 192 kB/s
+per hook at 48 kHz). In the stock GStreamer audio sink, an audio-clock read calls the ALSA
+sink's delay method. In W37 under emulation, stock made four media delay calls over 7.46 s of
+writes, at startup and teardown. It made none during steady playback or the 1.5 s input gap.
+The delay hook forwards each stock call once and skips its observation if the meter lock is busy.
 The sink submits the original buffer, then posts its accepted-frame counts to a 256-entry ring.
 Hand-off, arrival, Stop and the once-per-second publisher read those counts inside their existing
 critical sections. At the observed 480-frame write size the ring holds 2.56 s of writes.
 If observations are lost, the affected unfinished music records omit the optional fields.
 The next Start measures again.
 
-With one timed silence per music record the projected drive mixes cost 54 B/min more on OLD
-and 39 B/min more on N3 (2,502 and 2,500 B/min total). Those means exceed the 2,352 B/min
-ordinary-minute target accepted for this drive and fit the sustained writer rate of 3,360 B/min.
-The largest projected music rows occupy 379 and 378 bytes including the newline.
+Projecting one timed silence and a maximum-width `ad` on every music record adds 74 B/min on
+OLD and 50 B/min on N3 (2,522 and 2,511 B/min total). Those means exceed the 2,352 B/min
+ordinary-minute target and fit the sustained writer rate of 3,360 B/min. The largest projected
+rows occupy 379 and 378 bytes including the newline.
 
 ### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)
 

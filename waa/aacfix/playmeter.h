@@ -8,8 +8,7 @@
 #include <string.h>
 struct playmeter {
     uint64_t sent, sound, written, known_zeros, witness, witness_zeros, retry_end;
-    int invalid, device_valid;
-    long long device_end, sound_end; /* monotonic time in 48 kHz frames */
+    int invalid;
 };
 struct sound_count { unsigned frames, sound, last; };
 
@@ -36,14 +35,9 @@ static inline void meter_send(struct playmeter *m, struct sound_count s)
     }
 }
 
-static inline void meter_write(struct playmeter *m, struct sound_count s, long delay, long long now)
+static inline void meter_write(struct playmeter *m, struct sound_count s)
 {
     m->written += s.sound;
-    m->device_valid = delay >= 0;
-    if (m->device_valid) {
-        m->device_end = now * 48 + delay;
-        if (s.sound) m->sound_end = m->device_end - (s.frames - s.last);
-    }
     if (m->written > m->sound) m->invalid = 1;
     if (m->witness && m->written >= m->witness) {
         m->known_zeros = m->witness_zeros;
@@ -60,17 +54,11 @@ static inline unsigned lead_bin(uint64_t frames)
     return frames > 61 * 960 ? 63 : 2 + (unsigned)((frames - 1) / 960);
 }
 
-static inline unsigned meter_lead(const struct playmeter *m, long long now)
+static inline unsigned meter_lead(const struct playmeter *m)
 {
-    if (m->invalid || !m->device_valid || m->retry_end) return 0;
+    if (m->invalid || m->retry_end) return 0;
     uint64_t low = m->sound - m->written;
     uint64_t high = m->sent - m->written - m->known_zeros;
-    /* Pending media must wait for the whole device queue. Once empty, only
-     * its last accepted sound matters: ALSA keeps accepting synthetic zeros. */
-    long long low_end = low ? m->device_end : m->sound_end;
-    long long high_end = high ? m->device_end : m->sound_end;
-    if (low_end > now * 48) low += (uint64_t)(low_end - now * 48);
-    if (high_end > now * 48) high += (uint64_t)(high_end - now * 48);
     /* A few sub-ms trailing zero samples are indistinguishable at the tap. */
     unsigned lo = lead_bin(low / 48 * 48), hi = lead_bin(high / 48 * 48);
     return lo == hi ? hi : 0;

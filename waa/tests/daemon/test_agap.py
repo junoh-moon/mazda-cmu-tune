@@ -54,7 +54,7 @@ class Agap(unittest.TestCase):
                 self.assertEqual(rec["n"][0], len(closed), rec)
                 self.assertEqual(rec["n"][1], sum(w[1] - w[0] >= 200 for w in closed))
                 self.assertEqual(rec["n"][2], sum(w[1] - w[0] >= 1000 for w in closed))
-            short = [w[1] - w[0] for w in mine if 100 <= w[1] - w[0] < 200]
+            short = [w[1] - w[0] for w in closed if 100 <= w[1] - w[0] < 200]
             bins = tuple(sum(lo <= v < lo + 20 for v in short) for lo in range(100, 200, 20))
             self.assertEqual(rec.get("h"), (*bins, sum(short)), rec)
             self.assertGreaterEqual(rec["l"], 200)

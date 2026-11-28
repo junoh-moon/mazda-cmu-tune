@@ -8,8 +8,9 @@ A record is the part-1 row
 and k-1 rows `agap r=<rseq>.<i> d=<part i>`. The list: per gap three values, each in 5-bit groups least significant
 first, one character per group from A64, every group but the last + 32: onset (the first relative to `from`, zigzag;
 then from the previous onset), (length - 100) * 2 + lower-bound flag, generation (zigzag, from the previous; first
-from g0). New records summarize lengths 100-199 ms in five 20 ms classes, including lower bounds.
-Older records may list these gaps and have no histogram."""
+from g0). The histogram summarizes closed lengths of 100-199 ms in five 20 ms classes.
+Published v1.6.6 histograms could include short lower bounds. Earlier records
+may list these gaps and have no histogram."""
 import sys
 import zlib
 

@@ -72,6 +72,53 @@ static FILE *proc_file(const char *name)
     return fopen(path, "r");
 }
 
+/* Stock bluetoothSco and bluetoothScoWB capture both use hw:1,0.
+ * Cache one small proc read per existing link tick. Remember recent
+ * openings for the differently aligned link and producer minutes. */
+enum { HFP_SPANS = 16 };
+static struct {
+    long long sampled;
+    int state;
+    unsigned next;
+    struct { long long from, to; } open[HFP_SPANS];
+} hfp = {.state = -1};
+
+static void hfp_sample(long long now)
+{
+    if (hfp.sampled && now - hfp.sampled < 1000)
+        return;
+    FILE *fp = proc_file("asound/card1/pcm0c/sub0/hw_params");
+    char line[40];
+    int state = -1;
+    if (fp) {
+        if (fgets(line, sizeof line, fp)) {
+            if (!strcmp(line, "closed\n")) state = 0;
+            else if (!strncmp(line, "access: ", 8) || !strcmp(line, "no setup\n")) state = 1;
+        }
+        fclose(fp);
+    }
+    unsigned last = (hfp.next + HFP_SPANS - 1) % HFP_SPANS;
+    if (state == 1 && (!hfp.open[last].from || hfp.open[last].to)) {
+        hfp.open[hfp.next].from = hfp.sampled && now - hfp.sampled <= 2000 ? hfp.sampled : now - 1000;
+        hfp.open[hfp.next].to = 0;
+        hfp.next = (hfp.next + 1) % HFP_SPANS;
+    } else if (state == 0 && hfp.open[last].from && !hfp.open[last].to) {
+        hfp.open[last].to = now;
+    }
+    hfp.state = state;
+    hfp.sampled = now;
+}
+
+/* 1: some SCO capture in the interval. -1: no overlap known and unreadable. */
+int hfp_window(long long from, long long to)
+{
+    hfp_sample(wpp_now_ms());
+    for (unsigned i = 0; to > from && i < sizeof hfp.open / sizeof *hfp.open; i++)
+        if (hfp.open[i].from && hfp.open[i].from < to && (!hfp.open[i].to || hfp.open[i].to > from))
+            return 1;
+    return hfp.state < 0 ? -1 : 0;
+}
+
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
    inside Cached but not reclaimable: a filling /tmp is not free (opus-a F2). */
 long available_kib(void)
@@ -1381,6 +1428,7 @@ void link_end_reason(const char *reason)
 
 static void link_second(int64_t now)
 {
+    hfp_sample(now);
     long long rx = wlan_counter("rx_bytes");
     long kbps = -1;
     if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
@@ -1593,6 +1641,8 @@ static void link_minute(int full)
      * The global MIB is already sampled here for the link row. */
     if (full && link_minute_hook && wl.tcpx[TCPX_FAST_RETRANS] >= 0 && now[TCPX_FAST_RETRANS] >= wl.tcpx[TCPX_FAST_RETRANS])
         link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, now[TCPX_FAST_RETRANS] - wl.tcpx[TCPX_FAST_RETRANS]);
+    int sco = hfp_window(wl.tcpx_at, end);
+    LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
@@ -1659,6 +1709,7 @@ static void link_start(void)
         fws.v[i] = fws.base[i] = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
+    hfp_sample(wl.last_ms);
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
     wl.next_state = wl.last_ms;

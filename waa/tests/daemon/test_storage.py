@@ -1718,7 +1718,7 @@ class Storage(unittest.TestCase):
         widest["link"] = 12 + len(
             f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
             f" stall=99/999999/99999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
-            f" dsack={d7} lundo={d7} bca=1.99,2.99,4.99,6.99,16.99"
+            f" dsack={d7} lundo={d7} hfp=1 bca=1.99,2.99,4.99,6.99,16.99"
             f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
         # Five saturated deltas, ten stall reads plus the boundary read, and a uint32 millisecond cost.
         widest["wlfw"] = 12 + len("wlfw fx=" + "/".join(["999999+"] * 5) + " rd=11/4294967295") + 1
@@ -2038,6 +2038,40 @@ class Storage(unittest.TestCase):
         self.assertTrue(tasks, rows)
         self.assertTrue(all(t.endswith(" ticks=- top=bds:7\n") for t in tasks), tasks)
 
+    def measured_road_mix(self):
+        # Counts per 30 minutes and rounded newline-inclusive widths, from
+        # the 69 full boot-clock session minutes of the first v1.6.6 upload.
+        # The two drives had 36 and 33 such minutes. Only sizes and counts
+        # are needed here. The car_session fixture exercises the formatters.
+        mix = (
+            ("link", 30, 237), ("video_gap", 33, 209), ("video", 30, 188),
+            ("stream-aac3", 30, 166), ("agap", 25, 196), ("task", 30, 160),
+            ("resources", 30, 148), ("cpu", 30, 142), ("wlan", 30, 126),
+            ("video_worst", 26, 133), ("stream-aac", 24, 127), ("radio", 30, 95),
+            ("stream-aac2", 24, 114), ("fwgate", 30, 88), ("stall", 17, 149),
+            ("tcp", 30, 78), ("irq", 30, 74), ("wlfw", 30, 43),
+            ("oem_keep", 7, 109), ("video_out_gaps", 12, 68), ("memory", 9, 64),
+            ("txq", 6, 86), ("bca", 6, 64), ("stream_stop", 1, 191),
+            ("radio_assoc", 2, 95), ("fwread", 3, 50), ("radio_ap", 1, 170),
+            ("radio_phy", 1, 88), ("radio_sta", 1, 70), ("radio_coex", 1, 34),
+        )
+        trace = []
+        for minute in range(30):
+            trace.append("+60000")
+            for family, count, width in mix:
+                copies = ((minute + 1) * count // 30) - (minute * count // 30)
+                payload_width = width - len("1000000000 \n")
+                trace.extend([(family + " ").ljust(payload_width, "x")] * copies)
+        out = self.root / "road-mix"
+        out.mkdir()
+        subprocess.run([FIXTURE, "rows", "-"], cwd=out, env=self.env, text=True, check=True,
+                       input="\n".join(trace) + "\n", timeout=60)
+        log = (out / "daemon.log").read_bytes()
+        self.assertNotIn(b" log_rate_limited ", log)
+        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()),
+                         {family: count for family, count, _ in mix})
+        return len(log) / 30
+
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
         allows 3,360 B a minute (and a 32 KiB burst). A 30-minute car session with every row of this build
@@ -2100,6 +2134,13 @@ class Storage(unittest.TestCase):
                 print(f"ordinary with driver {mode}: {total}/{len(ordinary)} = {total / len(ordinary):.1f} B",
                       flush=True)
                 self.assertLessEqual(total, len(ordinary) * (self.BUDGET_PER_MINUTE * 70 // 100))
+        # Full minutes from both v1.6.6 drives measured about 2,450 B/min.
+        # This workload includes video, firmware, stalls and archive receipts together.
+        road_mean = self.measured_road_mix()
+        target = self.BUDGET_PER_MINUTE * 70 // 100
+        print(f"car mix {road_mean:.1f} B/min against {target} B/min (70% headroom line)", flush=True)
+        self.assertGreater(road_mean, target)
+        self.assertLessEqual(road_mean, self.BUDGET_PER_MINUTE)
         # the largest minute (the session end) writes more than the sustained rate: the writer is a token
         # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)

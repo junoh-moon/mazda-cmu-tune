@@ -4177,6 +4177,11 @@ class Trial(unittest.TestCase):
         # tell a link ceiling from a latency-bound sender or a slow reader.
         self.use_clock(stepped=True)
         self.radio_session_fixture()
+        # NA LHD asound.conf maps narrowband and wideband SCO to hw:1,0.
+        # The stock kernel's PCM hw_params first line changes on open.
+        sco = self.proc.parent / "asound/card1/pcm0c/sub0/hw_params"
+        sco.parent.mkdir(parents=True)
+        sco.write_text("closed\n")
         self.driver_state(8, 0x80a)  # first sample can be queued at activation
         samples = self.root / "driver-samples"
         samples.touch()
@@ -4197,7 +4202,7 @@ class Trial(unittest.TestCase):
         self.logged("bca service=6 status=3")
         # What the sampler opens: wlan0's rx_bytes each second, the interrupt counts at each power-save
         # sample (one a step of this stepped clock; the map and its freshness), last_signal
-        # every 10 s, nothing else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the
+        # every 10 s, and the HFP PCM's first line each second. The session opened /proc/net/tcp once to find the
         # connection. driver_state is not among them: the session's worker reads it (fwread.c: a read the
         # driver holds under its mutex never stops the loop), its samples are the ps2= below.
         opens = self.root / "opens"
@@ -4211,6 +4216,7 @@ class Trial(unittest.TestCase):
         # first second and again at the minute (10 s later or more): two samples.
         for second, (rx, rxq, ps, flags) in enumerate(((126000, 0x100, 8, 0x80a), (376000, 0x300, 0, 0xf7ff),
                                                        (751000, 0x200, 8, 0)), 1):
+            sco.write_text("access: MMAP_INTERLEAVED\n" if second == 2 else "closed\n")
             self.rx(rx)
             self.tcp(rxq)
             self.driver_state(ps, flags)
@@ -4219,7 +4225,7 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
@@ -4239,7 +4245,7 @@ class Trial(unittest.TestCase):
         # The first power-save read is queued at activation. Its result and
         # the next three are consumed on later wakes. Three have the bit set.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
-                    "ps2=3/4/1/0/0 ofo=3 dack=60 "
+                    "ps2=3/4/1/0/0 hfp=1 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")

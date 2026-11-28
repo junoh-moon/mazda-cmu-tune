@@ -670,6 +670,10 @@ static void close_leg(struct arm_trial *t)
         if (!t->flushed) {
             struct arm_tail *u = &t->past[i][t->boot_claim];
             struct arm_gap_rate r = t->boot_rate[i];
+            if (t->side == i && t->live) {
+                keep_peak(&r.short_gaps, scaled_rate(t->open200, 60000, 200));
+                keep_peak(&r.long_gaps, scaled_rate(t->open1000, 60000, 1000));
+            }
             /* A resumed predecessor can publish previews but still lack
              * saved rates for the earlier part of this same ignition. */
             unsigned window = t->live && r.short_gaps != UINT_MAX && r.long_gaps != UINT_MAX
@@ -1725,6 +1729,9 @@ static int arm_polling_enabled(void)
     return g_ok && (g.dec < 0 || (g_running == SIDE_CHAL && score_identified()));
 }
 
+static long long preview_from;
+static void skip_gap_preview(void);
+
 /* Observe new tmpfs records on the link tick. Its gap callback can retire
  * the radio, so defer that transaction as well as the ordinary sample. */
 void arm_poll_sample(int (*published)(void))
@@ -1732,6 +1739,9 @@ void arm_poll_sample(int (*published)(void))
     if (!arm_polling_enabled()) return;
     g_polling = 1;
     int minute = published();
+    /* SCO can start while the producer's open counts are unchanged. */
+    if (g.live && preview_from && hfp_window(preview_from, wpp_now_ms() + 1) == 1)
+        skip_gap_preview();
     if (arm_comparing() && g.ready && score_identified()) scoring_claim();
     if (minute) arm_checkpoint();
     g_polling = 0;
@@ -1784,7 +1794,8 @@ void arm_session_end(const char *reason, int no_media, int active)
 
 void arm_link_at(long long start, long long duration, long long retransmits)
 {
-    if (duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration) return;
+    if (duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration ||
+        hfp_window(start, start + duration) == 1) return;
     if (!arm_comparing() || !g_wireless || !g.ready || g_running < 0 || !score_identified() ||
         (scoring_claim() && !ap_only()) || retransmits < 0) return;
     struct arm_link *link = &g.totals.link[g_running];
@@ -1818,7 +1829,7 @@ void arm_stall(long long ms)
 void arm_stall_at(long long at, long long ms)
 {
     long long observed = stream_radio_duration(at, ms);
-    if (observed > 0) arm_stall(observed);
+    if (observed > 0 && hfp_window(at, at + observed) != 1) arm_stall(observed);
 }
 
 static void observe_gap_rate(long long play, unsigned n200, unsigned n1000)
@@ -1859,7 +1870,6 @@ void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n100
     if (n200 < g.open200 || n1000 < g.open1000) return;
     if (!g.live || n200 != g.open200 || n1000 != g.open1000) {
         credit(0, n200 - g.open200, n1000 - g.open1000);
-        observe_gap_rate(60000, n200, n1000);
         g.open200 = n200;
         g.open1000 = n1000;
         g.live = g_adverse = 1;
@@ -1919,6 +1929,57 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     } else {
         g_streak = 0;
     }
+}
+
+/* Undo the provisional counts when the same record later overlaps SCO.
+ * Its cursor still advances, including when a daemon re-reads it on exit. */
+static void skip_gap_preview(void)
+{
+    if (!g.live || !arm_comparing() || g_running < 0)
+        return;
+    (void)scoring_claim();
+    struct arm_stat *s = &g.totals.s[g_running];
+    s->g200 -= g.open200;
+    s->g1000 -= g.open1000;
+    if (g.boot_claim) {
+        struct arm_stat *claim = &g.totals.claim[g_running];
+        claim->g200 -= g.open200;
+        claim->g1000 -= g.open1000;
+    }
+    g.open200 = g.open1000 = g.live = 0;
+    g_dirty = g_adverse = 1;
+}
+
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000)
+{
+    long long now = wpp_now_ms();
+    if (hfp_window(from > 0 ? from : now / 60000 * 60000, now + 1) == 1) {
+        if (g.gp == pid && g.gr == r)
+            skip_gap_preview();
+        return;
+    }
+    arm_gap_preview(pid, r, n200, n1000);
+    if (g.live && g.gp == pid && g.gr == r)
+        preview_from = from;
+}
+
+void arm_gaps_at(int pid, unsigned long long r, long long from, long long to,
+                 long long play_ms, unsigned n200, unsigned n1000)
+{
+    if (hfp_window(from, to) != 1) {
+        arm_gaps(pid, r, play_ms, n200, n1000);
+        return;
+    }
+    if (!g_wireless || !g_ok || g_running < 0 || (pid == g.gp && r <= g.gr))
+        return;
+    if (pid == g.gp && r == g.gr + 1)
+        skip_gap_preview();
+    g.open200 = g.open1000 = g.live = 0;
+    g.gp = pid;
+    g.gr = r;
+    g_played |= play_ms > 0;
+    g_streak = 0;
+    g_dirty = 1;
 }
 
 void arm_transport(int wireless)

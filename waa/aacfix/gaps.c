@@ -151,7 +151,7 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         const struct gap_ev *e = &p->ev[i];
         n100 += !e->lb;
         long long len = e->until - e->from;
-        if (len >= GAP_MIN_MS && len < 200) {
+        if (!e->lb && len >= GAP_MIN_MS && len < 200) {
             short_count[(len - GAP_MIN_MS) / 20]++;
             short_ms += (unsigned)len;
         }

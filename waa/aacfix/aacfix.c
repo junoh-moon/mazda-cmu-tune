@@ -480,8 +480,8 @@ static void gap_publish(long long cut, unsigned session)
         if (g_p[i].last) closed = 0;
     pthread_mutex_unlock(&g_mx);
     if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut) || cut || retry) {
-        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu closed=%u live=%u/%u\n",
-                         (int)getpid(), pub.rseq, closed, pub.n200, pub.n1000);
+        int h = snprintf(text, sizeof text, "gaps=1 pid=%d rseq=%llu closed=%u live=%u/%u live_at=%lld\n",
+                         (int)getpid(), pub.rseq, closed, pub.n200, pub.n1000, pub.open ? pub.from : 0);
         int m = gap_text(&pub, text + h, sizeof text - (size_t)h);
         retry = m < 0 || waa_state_write("gaps", text, (size_t)(h + m));
     }

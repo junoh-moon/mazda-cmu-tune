@@ -288,6 +288,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     if ok:
         for side in ("old", "chal"):
             subprocess.run([sys.argv[1], "--stop-score", side], env=env, check=True)
+        subprocess.run([sys.argv[1], "--call-score"], env=env, check=True)
         seeds = sys.argv[2] if len(sys.argv) > 2 else "256"
         first = sys.argv[3] if len(sys.argv) > 3 else "0"
         samples = root / "saves"

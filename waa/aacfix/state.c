@@ -19,8 +19,8 @@
 #define WAA_AAC_DIR "/tmp/waa-aac"
 #endif
 
-/* Read once per finished gap record. The daemon writes monotonic milliseconds
- * by rename when it first sees the owner's stop marker. */
+/* Read once per finished gap record. Touch publishes the owner's stop time
+ * in monotonic milliseconds. The daemon can supply a fallback at teardown. */
 long long waa_radio_stop(void)
 {
     char text[32];

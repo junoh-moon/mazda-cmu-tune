@@ -70,12 +70,38 @@ show_progress() {
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
     PROG_PID=$!; PROG_TEXT=$1
 }
+# Freeze the radio comparison before logging the press or starting any USB work.
+# This boot's private tmpfs marker is shared by the daemon and the audio producer.
+radio_owner_stop() {
+    sc_up=; { read -r sc_up sc_rest < "$ROOT/proc/uptime"; } 2>/dev/null
+    answered=${sc_up%%.*}; answered=${answered:-0}
+    [ -d "$ROOT/data_persist/waa" ] && [ ! -L "$ROOT/data_persist/waa" ] || return 0
+    if ! (
+        sec=${sc_up%.*}; centis=${sc_up#*.}
+        case "$sec:$centis" in :*|*[!0-9:]*) exit 1;; esac
+        [ "${#centis}" = 2 ] && [ "$sc_up" = "$sec.$centis" ] || exit 1
+        dir=$ROOT/tmp/waa-aac; mark=$dir/radio-stop
+        umask 077
+        [ -d "$dir" ] || mkdir "$dir" || exit 1
+        [ ! -L "$dir" ] && [ "$(stat -c '%u:%a' "$dir")" = "$(id -u):700" ] || exit 1
+        [ ! -e "$mark" ] && [ ! -L "$mark" ] || exit 0
+        tmp=$dir/.radio-stop.$$
+        (set -C; printf '%s%s0\n' "$sec" "$centis" > "$tmp") || exit 1
+        if ! mv "$tmp" "$mark"; then rm -f "$tmp"; exit 1; fi
+    ) 2>/dev/null; then
+        log_line 'wireless: could not publish the owner score cutoff'
+    fi
+}
 ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
     case "$answer" in 0|1) ;; *) answer=9;; esac   # two buttons: any other code is no press (adv14c E4)
-    answered=$(uptime_s)
+    answered=
+    if [ "$answer" = 1 ]; then
+        case "${4:-}:$3" in stop:*|*:INSTALL|*:RESTART|*:FIX) radio_owner_stop;; esac
+    fi
+    [ -n "$answered" ] || answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
     screen_ok
     return "$answer"
@@ -85,7 +111,9 @@ ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
-    answered=$(uptime_s)
+    answered=
+    [ "$answer:$4" != 2:INSTALL ] || radio_owner_stop
+    [ -n "$answered" ] || answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "$4"
     screen_ok
     return "$answer"
@@ -834,7 +862,7 @@ purge_finished() {
 }
 do_remove() {
     answer=0
-    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nRestarts once. Keep the USB in.' CANCEL REMOVE || answer=$?
+    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nRestarts once. Keep the USB in.' CANCEL REMOVE stop || answer=$?
     [ "$answer" = 1 ] || return 0
     dr_removable=no
     if { mx5dr_installed || mx5dr_pending; } && mx5dr_present && ! { mx5dr_installed && usb_older; }; then dr_removable=yes; fi
@@ -1117,7 +1145,7 @@ do_save_all() {
     w_reset=no; [ "$(waa_latch_word)" != reason=reset-in-wireless-boot ] || w_reset=yes
     if waa_evidence; then   # it also stops wireless AA: say so first
         WAA_EV=yes; answer=0
-        ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' || :
+        ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' stop || :
         [ "$answer" = 1 ] || return 0
     fi
     # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
@@ -1227,7 +1255,7 @@ do_tools() {   # return 1 = BACK to More
         1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
            p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
            answer=0
-           ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nWireless AA may be unavailable\nfor up to two starts.' CANCEL REINSTALL || answer=$?
+           ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nWireless AA may be unavailable\nfor up to two starts.' CANCEL REINSTALL stop || answer=$?
            [ "$answer" = 1 ] || return 0
            plan reinstall
            if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
@@ -1257,6 +1285,7 @@ restore_snapshot() {   # what the menu reports for every item, and the two pinne
 }
 no_dialog_restore() {
     NO_DIALOG=1
+    radio_owner_stop
     if mv -f "$USB/CMUTUNE-RESTORE" "$USB/CMUTUNE-RESTORE.done" 2>/dev/null; then sync
     else log_line 'restore: could not rename CMUTUNE-RESTORE (it will run again next time)'; fi
     log_line 'restore: CMUTUNE-RESTORE found; putting the original files back, no dialog'
@@ -1595,7 +1624,11 @@ waa_ask() {
         "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
         case "$answer" in 0|1) ;; *) answer=9;; esac
     fi
-    answered=$(uptime_s)
+    answered=
+    case "$answer:$3:${4:-}" in
+        1:TURN\ OFF:*|2:*:TURN\ OFF|1:RESTART:*|2:*:RESTART) radio_owner_stop;;
+    esac
+    [ -n "$answered" ] || answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "${4:-}"
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }

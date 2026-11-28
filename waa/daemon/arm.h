@@ -2,8 +2,8 @@
 #define WAA_ARM_H
 /* The radio challenger (daemon/README.md "Radio challenger"): OLD (channel 6, stock firmware, no U-APSD line)
  * against one challenger at a time from a short ordered list of whole sets, OLD first, then the challenger,
- * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. The first challenger
- * that is not worse stays for good; one that loses or trips the guard is dropped and the next one comes. */
+ * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. A challenger with a link advantage
+ * that passes the audio and stall checks stays for good; one that loses or trips the guard is dropped and the next one comes. */
 #include <stddef.h>
 enum { SIDE_OLD, SIDE_CHAL, SIDE_NONE }; /* SIDE_NONE: a loaded image this boot must not count */
 #define PART_U 1u   /* the U-APSD line (ap.sh) */
@@ -28,7 +28,9 @@ enum { ARM_MAX = 8 };              /* rows at most (the masks of dropped challen
 #define ARM_MEDIAN_MIN 5u          /* OLD minutes before their median takes part in the guard */
 #define ARM_UNAVAILABLE 2u         /* boots an image was asked and not loaded before the image challengers go */
 struct arm_stat { unsigned boots; long long play, g200, g1000, smax; };
+struct arm_link { unsigned minutes, fr; };
 struct arm_totals {
+    struct arm_link link[2]; /* full wireless link minutes credited to the identified setting */
     struct arm_stat s[2], claim[2]; /* all samples, and the selector-only subset */
     long long chip_max[2];          /* maxima cannot be recovered by subtraction */
     unsigned hist[ARM_HIST];
@@ -42,6 +44,7 @@ struct arm_tail {
 };
 enum arm_ident { IDENT_CHIP, IDENT_CLAIM, IDENT_AP };
 struct arm_receipt {
+    struct arm_link link[2];
     struct arm_stat inputs[2], claim[2];
     enum arm_result result;
     unsigned next;
@@ -80,7 +83,7 @@ struct arm_trial {
 };
 int arm_parse(const char *text, struct arm_trial *t);
 void arm_format(const struct arm_trial *t, char *out, size_t cap);
-/* OLD against the challenger: "a" (OLD), "b" (the challenger stays) or "insufficient" */
+/* Audio and stall screen for a potential win: "b" permits it, "a" vetoes it. */
 const char *arm_decide_one(const struct arm_stat *a, const struct arm_stat *b);
 /* the next boot's side; decides and moves down the list on t as it goes. *dropped: mask of dropped challengers,
    one that loses the decision is added */
@@ -116,6 +119,7 @@ void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
+void arm_link_at(long long start, long long duration, long long retransmits);
 void arm_stall_at(long long at, long long ms);
 void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);

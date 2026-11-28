@@ -107,6 +107,7 @@ void radio_probe_stop(void);
 /* The radio challenger's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
    finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
    of 1 s or more) */
+extern void (*link_minute_hook)(long long start, long long duration, long long fr);
 extern void (*stall_hook)(long long at, long long ms);
 extern void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
 extern void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);

@@ -156,9 +156,10 @@ def check_series(line, legs, rng):
         why = "identity"
     elif not number:
         why = "minutes"
-    elif loses(pair[0][0], pair[1][1]) != loses(pair[0][1], pair[1][0]):
+    stalled = pair[1][0][3] >= 2000 and pair[1][0][3] > pair[0][1][3]
+    loss = stalled or protocol == 2
+    if not why and not loss and loses(pair[0][0], pair[1][1]):
         why = "tail"
-    loss = loses(pair[0][1], pair[1][0])
     result = "inconclusive" if why else "loss" if loss else "pass"
     dest = (SECOND if number == 7 else "-") if why else SECOND if loss else FIRST
     ident = "claim" if not verified and any(x[1] for x in legs) else "chip"
@@ -167,8 +168,8 @@ def check_series(line, legs, rng):
                 f"ident={ident} claim={','.join(claims)}" + (f" why={why}" if why else "") +
                 f" legs={history} final=0")
     assert row == expected, (seed, number, expected, row)
-    if result != "inconclusive" and inside:
-        assert loses(*complete) == loss, (seed, number, complete, row)
+    if result == "pass" and inside:
+        assert not loses(*complete), (seed, number, complete, row)
     if protocol:
         # These independent requirements catch a pair of oracles which
         # agree on an unusable decision (e.g. every cut means "tail").
@@ -190,8 +191,10 @@ def check_paired_tail(cut_row, complete_row, peak, seed):
     def stats(row, side):
         return list(map(int, re.search(rf" {side}=({STAT})", row).group(1).split("/")))[1:]
     full = [stats(complete_row, side) for side in ("old", "chal")]
-    expected = "loss" if loses(*full) else "pass"
-    assert f"result={expected} " in complete_row and "final=1" in complete_row, complete_row
+    link_loss = int(seed) % 4 == 2
+    stall_loss = full[1][3] >= 2000 and full[1][3] > full[0][3]
+    expected = "loss" if link_loss or stall_loss else "inconclusive" if loses(*full) else "pass"
+    assert f"result={expected} " in complete_row, complete_row
     assert stats(cut_row, "chal")[3] == peak, (cut_row, peak)
     # Infer the unseen closures from the two actual receipts. The seed
     # selects the fixture's minute rates. A packed burst can exceed these
@@ -338,13 +341,14 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                 if i == int(favour_challenger):
                     return [p + dp, g, h, m]
                 return [p, g + dg, h + dh, m + (dp if i == 0 else 0)]
-            low, high = [loses(extreme(0, favour), extreme(1, favour)) for favour in (True, False)]
+            high = loses(extreme(0, False), extreme(1, False))
+            low = stats[1][3] >= 2000 and stats[1][3] > extreme(0, True)[3]
             why = None
             if any(x != "0/0/0/0/0" for x in subset):
                 why = "identity"
             elif min(s[0] for s in stats) < 600000:
                 why = "minutes"
-            elif low != high:
+            elif high and not low:
                 why = "tail"
             result = "inconclusive next=-" if why else f"loss next={SECOND}" if low else f"pass next={FIRST}"
             ident = "claim" if int(claim) and any(x != "0/0/0/0/0" for x in subset) else "chip"

@@ -1569,6 +1569,7 @@ static int run(void)
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     stream_setup_joined(); /* G1: no session's offer: nothing is followed until one */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
+    link_minute_hook = arm_link_at;
     stall_hook = arm_stall_at;
     gap_hook = arm_gaps;
     gap_preview_hook = arm_gap_preview;

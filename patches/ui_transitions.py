@@ -38,7 +38,7 @@ CLOCK = """function cmuUiNow() {
 function cmuUiStamp(obj, time, generation) {
     // Non-enumerable: queue replay, stock JSON and app-visible context fields stay intact.
     Object.defineProperty(obj, "_cmuUiReceipt", {configurable: true,
-        value: {time: time, generation: generation || 0}});
+        value: {time: time, generation: generation || 0, seen: false}});
 }
 
 function cmuUiArrive(fw, msg) {
@@ -48,6 +48,18 @@ function cmuUiArrive(fw, msg) {
     var time = cmuUiNow();
     if (time === null) return;
     cmuUiStamp(target, time, fw._cmuUiGeneration);
+    // Stock keeps the earlier context object when the same context arrives again,
+    // so its receipt must follow the latest delivery. A focus message that finds a
+    // receipt it has already seen is a return to a cached context without delivery.
+    var app = fw._appInstances[msg.msgType === "ctxtChg" ? msg.uiaId : msg.appIdList[0].id];
+    var held = app && app.getCurrentContext ? app.getCurrentContext() : null;
+    if (!held || held === msg) return;
+    if (msg.msgType === "ctxtChg") {
+        if (app.isContextDifferentFrom && !app.isContextDifferentFrom(msg)) cmuUiStamp(held, time, fw._cmuUiGeneration);
+    } else if (held._cmuUiReceipt) {
+        if (held._cmuUiReceipt.seen) cmuUiStamp(held, time, fw._cmuUiGeneration);
+        else held._cmuUiReceipt.seen = true;
+    }
 }
 
 function cmuUiPick(fw, ctxtObj) {

@@ -22,7 +22,7 @@ const screens = {
 const exits = Object.keys(screens).filter(key => key !== aa);
 const noop = () => {};
 function trial(dest, {probe = false, fade = false, warm = false, events = true, api = 'raf',
-                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}} = {}) {
+                      kind, duration, replace = false, gaps = [12, 18, 25], lateRegistration = false, setupMs = 0, faults = {}, earlier, earlierFocus = false, focusOnly = false} = {}) {
     let now = 0, seq = 0, callbacks = 0, kindUsed, inline = true, samplingCalls = 0;
     const jobs = new Map(), dom = new Map(), trace = [], lines = [], results = [], cancelled = [], fired = [];
     const record = (...args) => trace.push([now, ...args]);
@@ -147,8 +147,12 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
     const [appId, ctxtId] = dest.split('.');
     const name = screens[dest][0];
     let context;
-    const app = {handleContext(msg) {context = msg;}, getCurrentContext: () => context,
-        hasContextChanged: () => true, isContextDifferentFrom: () => true,
+    // Like stock BaseApp: the same context arriving again keeps the earlier object.
+    const app = {handleContext(msg) {
+            if (context && context.ctxtId === msg.ctxtId) context.contextSeq = msg.contextSeq;
+            else context = msg;
+        }, getCurrentContext: () => context,
+        hasContextChanged: () => true, isContextDifferentFrom: msg => !context || context.ctxtId !== msg.ctxtId,
         getContextTableEntry: () => ({template: name}), templateReadyToDisplay: () => record('ready'),
         templateDisplayed: () => {record('display'); results.push([now, inline]);}};
     Object.assign(fw, {_appStack: {[appId]: {}}, _appInstances: {androidauto: {
@@ -165,15 +169,28 @@ function trial(dest, {probe = false, fade = false, warm = false, events = true, 
     if (warm) fw._templatesLoaded[name] = {isLoaded: true, nameCounter: 0};
     const original = fw._templateTransitionCompleteCallback.bind(fw);
     fw._templateTransitionCompleteCallback = () => {callbacks++; original();};
+    if (earlier != null) {
+        // An earlier delivery of the same context that no transition consumed.
+        fw.routeMmuiMsg({msgType: 'ctxtChg', uiaId: appId, ctxtId, contextSeq: 6});
+        fw._frameworkState = 'idle';
+        fw.routeMmuiMsg(fw._msgQueue.shift().msg);
+        if (earlierFocus) {
+            now = 30;
+            fw.routeMmuiMsg({msgType: 'focusStack', appIdList: [{id: appId}]});
+        }
+        now = earlier;
+        fw._frameworkState = 'busy';
+    }
+    const base = now;
     // Arrival precedes queue replay by 30 ms. Cold loading re-enters _transitionChange.
-    fw.routeMmuiMsg({msgType: 'ctxtChg', uiaId: appId, ctxtId, contextSeq: 7});
+    if (!focusOnly) fw.routeMmuiMsg({msgType: 'ctxtChg', uiaId: appId, ctxtId, contextSeq: 7});
     if (lateRegistration) {
         fw._tmpltFinishedLoading = noop;
         fw.registerTmpltLoaded(name);
     }
-    now = 30;
+    if (!focusOnly) now = base + 30;
     fw._frameworkState = 'idle';
-    fw.routeMmuiMsg(fw._msgQueue.shift().msg);
+    if (!focusOnly) fw.routeMmuiMsg(fw._msgQueue.shift().msg);
     fw.routeMmuiMsg({msgType: 'focusStack', appIdList: [{id: appId}]});
     assert.equal(samplingCalls, 0);
     fw.routeMmuiMsg({msgType: 'transition', enabled: false});
@@ -238,6 +255,10 @@ for (const [title, opts, expected] of [
     ['long callback gaps', {events:false,warm:true,gaps:[173]}, 'warm pre=30 anim=900 n=5 max=173 p95=173 first=173 tail=35 via=raf end=watchdog'],
     ['timer fallback', {api:'timer',warm:true}, 'warm pre=30 anim=400 n=24 max=16 p95=16 first=16 tail=16 via=timer end=animationend'],
     ['prefixed, registered while queued', {api:'oRAF',lateRegistration:true,gaps:[35]}, 'cold pre=30 anim=400 n=11 max=35 p95=35 first=35 tail=15 via=oRAF end=animationend'],
+    ['context delivered again after minutes: pre counts from the latest delivery', {earlier:316000},
+        'cold pre=90 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
+    ['return to a cached context: pre counts from the fresh focus', {earlier:316000,earlierFocus:true,focusOnly:true},
+        'cold pre=60 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend'],
     ['p95 excludes isolated stall', {warm:true,gaps:[...Array(22).fill(10),80]}, 'warm pre=30 anim=400 n=32 max=80 p95=10 first=10 tail=10 via=raf end=animationend']
 ]) test(title, () => {
     const stock = trial(exits[0], opts), run = trial(exits[0], {...opts,probe:true});

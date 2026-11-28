@@ -3535,13 +3535,22 @@ class Trial(unittest.TestCase):
         self.shim.save("idle", reason)
         self.logged("finish reason=" + reason)
         self.assertNotIn("worker end", syncs.read_text(), "session teardown waited for the radio disk")
-        self.stop_daemon()
-        record = (self.state / "radio-arm").read_text()
-        self.assertIn(" gr=2 ", record)
-        self.assertIn(",1/48000/3/0/0", record)
+        record = self.state / "radio-arm"
+
+        def second_checkpoint():
+            saved = record.read_text()
+            return " gr=2 " in saved and ",1/48000/3/0/0" in saved
+
+        try:
+            wait_for(second_checkpoint, 8)
+        except AssertionError:
+            cursor = record.read_text().split(" gp=", 1)[1].split(" h=", 1)[0]
+            self.fail(f"missing second live checkpoint (gr=2, play=48000, gaps=3): gp={cursor}")
+        self.assertIsNone(self.daemon.poll(), "daemon exited before the live checkpoint check")
         if guard:
             self.assertIn("n4 why=end", (self.state / "radio-arm-retired").read_text())
-            self.assertIn("n4", record.split(" dropped=")[1].split()[0])
+            self.assertIn("n4", record.read_text().split(" dropped=")[1].split()[0])
+        self.stop_daemon()
         print("slow radio sample preserved the later guard" if guard else
               "slow radio sample preserved the later partial minute", flush=True)
 

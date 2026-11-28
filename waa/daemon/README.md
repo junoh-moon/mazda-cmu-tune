@@ -745,8 +745,13 @@ Only intervals fully covered by idle samples can score link minutes, audio recor
 the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
 opening expires 120 seconds after the last open sample if the source disappears. The controller removes
 preview counts for excluded audio records and keeps the diagnostic rows. `why=hfp` marks a comparison that
-still lacks enough scored play or link minutes on a side with unknown intervals. The checkpoint's optional
-`hfp=` mask stores those sides (bit 0 OLD, bit 1 challenger).
+still lacks enough scored play or link minutes on a side with unknown intervals, even if firmware identity
+is only a selector claim. The checkpoint's optional `hfp=` mask stores those sides (bit 0 OLD, bit 1
+challenger). At the eight-leg limit the verdict is `result=inconclusive next=old ... why=hfp`.
+The next ignition freezes that receipt and starts the stock AP. Later ignitions stay on OLD without
+starting a challenger or writing a named retirement for the inconclusive comparison. INSTALL clears
+`want`. The first ignition after that clear restarts the comparison on OLD with zero scores and
+keeps any existing named retirements and earlier receipts. SCO source rows remain diagnostic.
 
 A cut leg reserves 65,000 ms of unreported playing time on the normal minute cadence. The producer publishes the counts of measured 200 ms and 1 s gaps in its unfinished minute on its existing one-second tick. During an open comparison the daemon reads both unfinished counts and completed records on the one-second wireless link tick. Its checkpoint includes the producer cursor and both counts. When the complete record arrives, it adds only the remaining gaps and credits the whole playing duration. A complete link sample, a new relevant TCP peak of at least 2,000 ms or a downgrade to claim identity also requests a worker. A refutation rolls back the ignition. A worker already writing its snapshot can finish first. One subsequent worker then writes all intervening evidence.
 

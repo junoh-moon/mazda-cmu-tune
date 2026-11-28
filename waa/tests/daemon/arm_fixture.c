@@ -3121,6 +3121,75 @@ static void unknown_call_score(void)
     puts("ok absent SCO coverage excludes link, gaps and stalls; challenger remains incomplete");
 }
 
+static void missing_call_limit(int claim)
+{
+    wipe();
+    call_source();
+    unlink(sco_pcm);
+    g_claim = claim;
+    int last_leg_old = 0, later_boots_old = 1, retired = 0;
+    for (unsigned boot = 1; boot <= 20; boot++) {
+        g_clock += 3600000;
+        mark();
+        start_play();
+        for (unsigned minute = 1; minute <= 10; minute++) {
+            g_clock += 60000;
+            arm_link_at(g_clock - 60000, 60000, 35);
+            arm_gaps_at(70 + (int)boot, minute, g_clock - 60000, g_clock, 60000, 9, 2);
+        }
+        arm_session_end("session-stopped", 0, 1);
+        arm_exit(1);
+
+        struct arm_trial saved;
+        CHECK(!arm_parse(slurp("radio-arm"), &saved), "bad missing-SCO checkpoint on boot %u", boot);
+        for (unsigned side = 0; side < 2; side++)
+            CHECK(!saved.totals.link[side].minutes && !saved.totals.s[side].play,
+                  "missing SCO scored minutes on boot %u", boot);
+
+        struct stat st;
+        retired |= !stat("radio-arm-retired", &st) || row_since("radio_arm_retired ");
+        if (boot == ARM_LEGS) {
+            const char *verdict = strstr(slurp("radio-arm"), "radio_verdict ");
+            CHECK(verdict, "missing verdict on boot %u", boot);
+            printf("missing SCO boot %u: %s", boot, verdict);
+            last_leg_old = strstr(verdict, "result=inconclusive next=old ") &&
+                           strstr(verdict, " why=hfp ") && !strcmp(want_fw(), "stock");
+        } else if (boot > ARM_LEGS) {
+            later_boots_old &= row_since("radio_arm arm=old pos=0 side=old reason=old-for-good ") &&
+                               !strcmp(want_fw(), "stock") && saved.final[0].result == ARM_HFP &&
+                               saved.final[0].next == arm_count && !saved.dropped;
+            if (row_since("radio_arm_retired "))
+                printf("missing SCO boot %u retirement: %s", boot, slurp("radio-arm-retired"));
+        }
+    }
+    g_claim = 0;
+    CHECK(last_leg_old && later_boots_old && !retired,
+          "20 missing-SCO boots: eighth requests OLD=%d, later boots stay on OLD=%d, retired=%d",
+          last_leg_old, later_boots_old, retired);
+
+    /* car/touch.sh clears want at the end of INSTALL, after joining the
+     * previous daemon. The named retirement of another arm survives. */
+    char earlier[64];
+    snprintf(earlier, sizeof earlier, "gen=%u arm=%s why=stall\n", ARM_GEN, arm_list[1].name);
+    put("radio-arm-retired", earlier);
+    unlink(want_path);
+    g_clock += 3600000;
+    mark();
+    start_play();
+    arm_exit(1);
+    CHECK(row_since("radio_arm_migration saved=fresh") &&
+          row_since("radio_arm arm=old pos=1 side=old reason=trial ") &&
+          !strcmp(want_fw(), winner_image) && !strcmp(slurp("radio-arm-retired"), earlier),
+          "INSTALL did not reopen the comparison on OLD with prior retirements preserved");
+    g_clock += 3600000;
+    mark();
+    start_play();
+    CHECK(row_since(with_winner("radio_arm arm=%s ")) && !row_since("radio_arm_migration "),
+          "INSTALL did not resume the challenger after one fresh OLD leg");
+    g_real_hfp = 0;
+    puts("ok 20 missing-SCO boots: zero scored minutes, OLD from the limit, no retirement; INSTALL restarts once");
+}
+
 static void lost_call_source(void)
 {
     call_source();
@@ -3213,6 +3282,8 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
     if (argc == 2 && !strcmp(argv[1], "--call-score")) {
         unknown_call_score();
+        missing_call_limit(0);
+        missing_call_limit(1);
         lost_call_source();
         call_score();
         return !!fails;

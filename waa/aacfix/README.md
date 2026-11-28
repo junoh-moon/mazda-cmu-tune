@@ -445,7 +445,7 @@ libc; case VH measures the whole thread's high-water at about 11 KB of its 64 Ki
 x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
 again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
 the child would not wait on a lock held by the parent's publisher at the fork: no hook takes `p_mx` except with a
-try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during a stalled write and runs push, play
+try-lock; `v_mx` is held only for an update or a copy (VH forks during a stalled write and runs push, play
 and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
 start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
@@ -501,6 +501,44 @@ decoder and sink, so the driver's appsrc feeds a filesink registered under the n
 the real `vpudec` (its drop and the hook's setting on it: `waa/tests/vpudec`, "Decoder display drop") and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
 in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0), and the
 cost on the i.MX6.
+
+### Driver input episodes
+
+On NA 74.00.324A, touch (screen or pad), bound keys including long presses, and
+absolute and relative controller movements all reach `InputSource::sendInputReport`.
+The stock executable serializes message 0x8001 before calling `queueOutgoing`.
+At the common exit of `InputReport::SerializeWithCachedSizes` the stock code
+calls the imported `std::string::data() const` with return address 0xc586c.
+`input_hook.c` forwards the original call and result and observes that one
+caller in the pinned service. It records the CMU monotonic time only. The hook
+reads no key, coordinates or string contents. The ARM gate verifies that both
+stock serializers preserve bytes and errno. In separate runs, Ack produces zero
+episodes and InputReport produces one during complete video silence.
+`std::string::data() const` remains interposed when the firmware pin fails,
+so the preload is safe only on the pinned build.
+
+Consecutive reports up to 500 ms apart form one episode, even across a minute
+boundary or during a continuous drag. Its window is the half-open second
+starting at the first report. The existing arrival and sink probes update at most
+two overlapping windows. They timestamp and count each picture under the
+same lock the publisher uses to close a window. The first arrival's sink time uses the same ordered
+match and limitations as the [input-to-sink delay](#input-to-sink-delay). Overall
+sink counts include earlier pictures handed off during the window. An episode
+starting before sink creation can count hand-offs once the probe is installed.
+A failed probe leaves the sink count and gap unavailable. The largest
+quiet interval includes the leading and trailing silence, reaching 1000 ms on
+an empty side. A report and the next picture can describe different map states.
+
+The video publisher wakes at the end of an open window even if no frame arrives.
+It atomically replaces the private tmpfs file `inputs` with completed windows from
+the past 72 s (144 slots) and the process's missed-observation count. An
+input that finds the video lock busy increments that count and returns. The
+input path never waits for the video lock or publisher, and writes no file. The daemon summarizes
+new complete windows at its minute and final samples. An episode crossing a
+sample is picked up on the next read. A session ending before the window is
+complete has no result for it. Wired USB projection served by the preloaded
+receiver uses the same probes. A stock-only process has no observer.
+See the [daemon row fields](../daemon/README.md#driver-input-row).
 
 ## Decoder display drop (`vidmon.c`)
 

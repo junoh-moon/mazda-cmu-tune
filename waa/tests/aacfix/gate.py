@@ -501,6 +501,28 @@ def host_patch(work, report):
     return r.returncode == 0 and "PATCH PASS" in r.stdout, r.stdout + r.stderr
 
 
+def stock_input(args, work):
+    """Run each stock protobuf serializer in its own process and state directory."""
+    subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", str(HERE / "input_report.c"),
+                    "-o", str(work / "input_report.so")], check=True)
+    (work / "input.sh").write_text("export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib\n"
+                                  "export LD_PRELOAD=/tmp/input_report.so:/tmp/libwaa-aacfix.so\n"
+                                  'export WAA_TEST_SERIALIZER="$1"\n'
+                                  "exec /usr/bin/aap_service\n")
+    ok, output = True, []
+    for kind in ("Ack", "InputReport"):
+        run = work / kind
+        run.mkdir()
+        for name in ("input.sh", "input_report.so", "libwaa-aacfix.so"):
+            shutil.copyfile(work / name, run / name)
+        r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{run}:/tmp",
+                            "-b", "/proc", "-b", "/dev/null", "-q", args.qemu, "/bin/sh", "/tmp/input.sh", kind],
+                           capture_output=True, text=True, timeout=30)
+        ok &= r.returncode == 0
+        output.append((r.stdout + r.stderr).strip())
+    return ok, "\n".join(output)
+
+
 def host_video(work, report):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
@@ -787,6 +809,8 @@ def main():
         distinct = len(set(periods))
         need(distinct == len(periods), f"P PCM fixture: {distinct} distinct 10 ms periods of {len(periods)}")
 
+        ok, text = stock_input(args, work)
+        need(ok, "VI " + text)
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)

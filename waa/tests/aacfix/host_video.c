@@ -366,7 +366,7 @@ static void leave_tmp(void)
 
 /* aap_service calls system(): its child holds a copy of every lock as the fork found it. Forked while the publisher
  * is inside a stalled write (holding p_mx), a child whose hooks ran before its exec does not wait: no hook takes p_mx
- * (only a try-lock without the thread), and v_mx and q_mx are held only for a copy or a flag */
+ * (only a try-lock without the thread), and v_mx is held only for an update or a copy */
 static void forked_child(void)
 {
     long long sid = next_sid++;

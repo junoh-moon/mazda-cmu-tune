@@ -8,6 +8,7 @@ void video_sample(const char *transport, enum sample_point point);
 void video_early(const char *transport);
 /* Extra fields for a `video_gap` row at time at_ms ("" for none): resources.c, from its per-second ring. */
 const char *video_gap_context(long long at_ms);
+void video_input_link(long long at, char flags[3]);
 /* The session's video for the video window's judgement (vwin.c): video_session_begin when the session
    reaches CONNECTED (main.c), video_session_count at its end, after the end sample (main.c finish). */
 struct video_count {

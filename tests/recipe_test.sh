@@ -39,6 +39,14 @@ for A in "$@"; do
     te "$A" "$T/rec/rules.txt" "$T/r.xml" "$T/out"; refused $? 'found 0 times' "[$tag] rules.xml of another shape refused"
     te "$A" "$T/rec/guilog.txt" "$ROOTFS/jci/gui/framework/js/Log.js" "$T/out" || bad "[$tag] guilog rc"; same "$T/out" "$PAY/Log.js" "[$tag] Log.js identical"
     te "$A" "$T/rec/logdefaults.txt" "$ROOTFS/jci/gui/common/js/logDefaults.js" "$T/out" || bad "[$tag] logdefaults rc"; same "$T/out" "$PAY/logDefaults.js" "[$tag] logDefaults.js identical"
+    for spec in uiprobe-fw:framework/js/GuiFramework.js uiprobe-trans:common/transitions/js/Transitions.js aafade:common/transitions/js/TransitionsGen.js; do
+        r=$T/rec/${spec%%:*}.txt
+        path=${spec#*:}; name=${path##*/}
+        te "$A" "$r" "$ROOTFS/jci/gui/$path" "$T/out" || bad "[$tag] $name edit failed"
+        same "$T/out" "$PAY/$name" "[$tag] $name identical"
+        printf 'synthetic file without recipe anchors\n' > "$T/foreign"
+        te "$A" "$r" "$T/foreign" "$T/out"; refused $? 'found 0 times' "[$tag] unsupported $name refused"
+    done
     te "$A" "$T/rec/startwifi.txt" "$ROOTFS/jci/scripts/start_wifi.sh" "$T/out" || bad "[$tag] startwifi rc"; same "$T/out" "$PAY/start_wifi.sh" "[$tag] start_wifi.sh identical"
     te "$A" "$T/rec/checkconfig.txt" "$ROOTFS/jci/scripts/check-config.sh" "$T/out" || bad "[$tag] checkconfig rc"; same "$T/out" "$PAY/check-config.sh" "[$tag] check-config.sh identical"
     te "$A" "$T/rec/startwifi.txt" "$PAY/start_wifi.sh" "$T/out"; refused $? 'found 0 times' "[$tag] start_wifi.sh already edited refused"

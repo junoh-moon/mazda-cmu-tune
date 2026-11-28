@@ -55,6 +55,9 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     # the GUI logger: per-app levels on the car too, the maintenance app at warn (patches/gui_log_quiet.py)
     ('logquiet', '/jci/gui/framework/js/Log.js', 'text', 'guilog.txt', 'Log.js'),
     ('logquiet', '/jci/gui/common/js/logDefaults.js', 'text', 'logdefaults.txt', 'logDefaults.js'),
+    ('uiprobe', '/jci/gui/framework/js/GuiFramework.js', 'text', 'uiprobe-fw.txt', 'GuiFramework.js'),
+    ('uiprobe', '/jci/gui/common/transitions/js/Transitions.js', 'text', 'uiprobe-trans.txt', 'Transitions.js'),
+    ('aafade', '/jci/gui/common/transitions/js/TransitionsGen.js', 'text', 'aafade.txt', 'TransitionsGen.js'),
     # the Wi-Fi start asks CMU TUNE's selector which wl12xx module to load (patches/radio_select.py)
     ('radio', '/jci/scripts/start_wifi.sh', 'text', 'startwifi.txt', 'start_wifi.sh'),
     ('radio', '/jci/scripts/check-config.sh', 'text', 'checkconfig.txt', 'check-config.sh'),
@@ -107,6 +110,13 @@ def main():
     run(py + [os.path.join(REPO, 'patches/syslog_rules.py'), src['rules.xml'], os.path.join(oracle, 'rules.xml')])
     for name in ('Log.js', 'logDefaults.js'):
         run(py + [os.path.join(REPO, 'patches/gui_log_quiet.py'), name, src[name], os.path.join(oracle, name)])
+    for item, target, _, _, name in TARGETS:
+        if item in ('uiprobe', 'aafade'):
+            src[name] = os.path.join(a.rootfs, target.lstrip('/'))
+            run(py + [os.path.join(REPO, 'patches/ui_transitions.py'), src[name], os.path.join(oracle, name)])
+    run(['node', os.path.join(REPO, 'tests/ui_transitions_test.js'), a.rootfs, oracle])
+    # a real ES5 parse of the three generated files (acorn inside node, hence --expose-internals)
+    run(['node', '--expose-internals', os.path.join(REPO, 'tests/ui_es5_test.js'), a.rootfs, oracle])
     run(py + [os.path.join(REPO, 'patches/radio_select.py'), src['start_wifi.sh'], os.path.join(oracle, 'start_wifi.sh'),
               src['check-config.sh'], os.path.join(oracle, 'check-config.sh')])
     run(['node', os.path.join(REPO, 'tests/gui_log_quiet_test.js'), src['Log.js'], src['logDefaults.js'],

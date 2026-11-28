@@ -453,6 +453,22 @@ class Stream(w.WithGuard):
                     self.assertEqual(path.read_bytes(), changed)
             path.write_bytes(original)
 
+    def test_install_warns_once_when_xml_falls_back_to_stock(self):
+        warning = 'Warning: Using stock settings for unsupported Android Auto XML.'
+        originals = {rel: (self.root / rel).read_bytes() for rel in LIVE.values()}
+        for rel, live in originals.items():
+            (self.root / rel).write_bytes(live.replace(b'<fps>60</fps>', b'', 1))
+        r = self.selftest_install('pass', target=True)
+        self.assertEqual(self.files(), STOCK)
+        self.assertTrue((self.base / 'guard/waa-on').is_file())
+        self.assertEqual(r.stdout.splitlines().count(warning), 1, 'missing or repeated XML fallback warning')
+
+        for rel, live in originals.items():
+            (self.root / rel).write_bytes(live)
+        r = self.selftest_install('pass', target=True)
+        self.assertEqual(self.files(), AAC)
+        self.assertNotIn(warning, r.stdout.splitlines())
+
     def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
         self.selftest_install('pass', target=True)
         marker = self.marker()

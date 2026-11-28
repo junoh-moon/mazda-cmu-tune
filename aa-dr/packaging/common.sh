@@ -1066,7 +1066,8 @@ waa_stream_derive() {
         fi
         case "$waa_s_result" in
             0) :;;
-            2) remove_entry "$waa_s_out" || waa_s_status=1;;
+            2) if [ "$waa_s_pinned" = 1 ]; then waa_s_xml_fallback=yes; fi
+               remove_entry "$waa_s_out" || waa_s_status=1;;
             *) waa_s_status=1;;
         esac
     done
@@ -1075,6 +1076,7 @@ waa_stream_derive() {
 # stream-mode and video-window (RESET=1, or keep a valid one at TURN ON/rebaseline), then the derived
 # files only while the mode says aac. The default follows the self-test marker for this build.
 waa_stream_prepare() {
+    waa_s_xml_fallback=no
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
     waa_selftest_default
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+import time
 import unittest
 
 import test_synthetic_install
@@ -241,6 +242,35 @@ class DebugExportTests(unittest.TestCase):
             self.assertIn('sm-reports/thread_info.out.mtime=', report)
             self.assertIn('sm-reports/ps_info.out=missing', report)
             self.assertFalse(any('unrelated' in m.name for m in tar))
+
+    def test_only_this_boots_oversized_sm_report_makes_diagnostics_partial(self):
+        # The 2026-11-27 capture's SM thread report survived an earlier boot.
+        # Its mtime was even ahead of the wall clock after the clock restarted.
+        data = self.root / 'data'
+        data.mkdir()
+        source = data / 'thread_info.out'
+        payload = b'x' * 132000
+        source.write_bytes(payload)
+        (self.base / 'guard/arm').unlink()  # This fixture's intentionally malformed retained arm.
+        # Covering root row in the format of the car's /proc/self/mountinfo.
+        (self.root / 'proc/self/mountinfo').write_text('1 0 0:1 / / rw - rootfs rootfs rw\n')
+        export_root = self.dest.parent
+        now = int(time.time())
+        for delta, stale in ((-3600, True), (3600, True), (-10, False)):
+            with self.subTest(mtime_offset=delta):
+                self.dest = export_root / f'usb-{delta}'
+                self.dest.mkdir()
+                os.utime(source, (now + delta, now + delta))
+                with self.archive(self.run_export()) as tar:
+                    report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
+                    self.assertEqual(payload[:131072],
+                                     tar.extractfile(self.member(tar, 'sm-reports/thread_info.out.txt')).read())
+                    self.assertIn('sm-reports/thread_info.out=truncated cut=end kept_bytes=131072', report)
+                    self.assertIn('startup_diagnostics_exit=0', report, tar.extractfile(
+                        self.member(tar, 'startup-diagnostics.txt')).read().decode())
+                    self.assertEqual(next(line for line in report.splitlines() if line.startswith('diagnostic_partial=')),
+                                     f'diagnostic_partial={int(not stale)}')
+                    self.assertEqual('sm-reports/thread_info.out.boot_scope=stale' in report, stale)
 
     def test_installed_oem_aa_mod_patch_is_identified_by_hash(self):
         mod = self.root / 'data_persist/oem-aa-mod'

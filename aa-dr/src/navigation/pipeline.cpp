@@ -48,7 +48,7 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     beta_core_result_(MX5_DR_E_CONFIG), beta_core_failure_(MX5_DR_OK), beta_mode_(-1), beta_position_seq_(0),
     beta_conflict_since_(0), beta_rotation_rad_(0), beta_rotation_budget_m_(0),
     beta_have_heading_ref_(false), beta_resync_count_(0), beta_resync_innovation_(0), beta_resync_ns_(0),
-    beta_fix_ns_(0), beta_fix_agrees_(false),
+    beta_fix_ns_(0), beta_fix_agrees_(false), beta_pending_entry_(BETA_GATE_WAITING),
     beta_streak_(false), beta_streak_mono_(0), beta_streak_utc_(0),
     reverse_exit_seen_(false), beta_reverse_suspect_(false), reverse_any_seen_(false),
     keep_latch_on_reset_(false), last_latch_clear_(LATCH_CLEAR_RESET), beta_reverse_fast_since_(0),
@@ -974,7 +974,7 @@ void Pipeline::reset_beta(mx5_dr_context x) {
     beta_reverse_suspect_=false; beta_reverse_fast_since_=0;
     beta_yaw_size_=beta_yaw_next_=0;
     beta_have_heading_ref_=false; beta_resync_count_=0; beta_resync_innovation_=0; beta_resync_ns_=0;
-    beta_fix_ns_=0; beta_fix_agrees_=false;
+    beta_fix_ns_=0; beta_fix_agrees_=false; beta_pending_entry_=BETA_GATE_WAITING;
     af_count_=0; af_last_ns_=0;  // rule F run (the assumption itself stays like the latch)
     wheel_ep_.active=false;      // v1.0.7: the outage record stays, its integration ends
     tunnel_.mode=TUNNEL_OFF;     // the lock ends with the outage (its record stays)
@@ -997,6 +997,7 @@ mx5_dr_result Pipeline::beta_control(mx5_dr_control_kind kind) {
     // Any control but the outage start ends a tunnel lock (GPS return,
     // native position, disable).
     if (kind!=MX5_DR_GAP) tunnel_.mode=TUNNEL_OFF;
+    if (kind==MX5_DR_DISABLE||kind==MX5_DR_NATIVE_POSITION) beta_pending_entry_=BETA_GATE_WAITING;
     beta_core_result_=mx5_dr_control(&beta_core_,kind,x,beta_position_seq_);
     return beta_core_result_;
 }
@@ -1442,7 +1443,9 @@ BetaAnchorGate Pipeline::evaluate_beta_gate(const adapter::Observation& o,double
 // within the bounded accuracy (40 m) and every rejected data-valid fix since
 // then agreed with the estimate. Positions are still refreshed only from
 // fixes passing every check (HDOP <= 3 among them); the fallback only lets an
-// outage start from the dead-reckoned estimate. Returns false to refuse.
+// outage start from the dead-reckoned estimate. Assess it once when the wheels
+// first contradict a FIX. At stock loss the seed and duration must still be
+// valid, but an eligible outage has already passed its entry budget check.
 bool Pipeline::beta_entry(const adapter::Observation& o) {
     const runtime::BetaProfile bounded=runtime::beta_profile_bounded();
     const mx5_dr_snapshot& e=beta_core_.estimate;
@@ -1457,9 +1460,13 @@ bool Pipeline::beta_entry(const adapter::Observation& o) {
     else if (o.mono_ns-beta_fix_ns_<=runtime::BETA_POSITION_MAX_AGE_NS) { gate=BETA_GATE_ENTRY_FRESH; why="fresh"; }
     else if (e.reason!=MX5_DR_OK||e.state!=MX5_DR_READY||e.frontier_ns!=o.mono_ns) why="state";
     else if (!(age<=bounded.duration_max_s)) why="age";
-    else if (!(honest<=bounded.accuracy_max_m)) why="budget";
+    else if (beta_pending_entry_==BETA_GATE_ENTRY_FRESH||beta_pending_entry_==BETA_GATE_ENTRY_FALLBACK) {
+        gate=beta_pending_entry_; why=gate==BETA_GATE_ENTRY_FRESH?"fresh":"fallback";
+    } else if (!(honest<=bounded.accuracy_max_m)) why="budget";
     else if (!beta_fix_agrees_) why="disagree";
     else { gate=BETA_GATE_ENTRY_FALLBACK; why="fallback"; }
+    beta_pending_entry_=gate;
+    if (o.position.mode!=0) return gate!=BETA_GATE_ENTRY_REFUSED;
     beta_record(o,gate,std::numeric_limits<double>::quiet_NaN());
     BetaAnchorRecord& r=beta_records_[(beta_record_seq_-1)%BETA_RECORD_CAPACITY];
     r.entry_eps=wheel_eps_.eps(); r.entry_eps_blocks=wheel_eps_.blocks();
@@ -1742,8 +1749,18 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     // COURSE -> seed (>= 3 fixes) before a second outage could start. Carry the
     // yaw heading and the honest budgets across the return instead; the next
     // fix that passes every check refreshes only the position.
-    if (returned&&beta_.continuous_anchor&&have_heading&&carried.state==MX5_DR_ACTIVE)
-        beta_carry_across_return(o,carried,carried_stop_dwell);
+    if (returned&&!stale) beta_pending_entry_=BETA_GATE_WAITING;
+    if (returned&&beta_.continuous_anchor&&have_heading&&carried.state==MX5_DR_ACTIVE) {
+        if (stale&&beta_.unbounded&&beta_core_result_==MX5_DR_OK) {
+            // GPS_RETURN fenced publication and cleared interval history. A
+            // contradicted return pauses this same seed in READY: preserve
+            // its elapsed time, travelled distance and uncertainty in full.
+            beta_core_.seeded=1;
+            beta_core_.estimate.state=MX5_DR_READY;
+            beta_core_.estimate.reason=MX5_DR_OK;
+            beta_core_.stop_dwell_s=carried_stop_dwell;
+        } else beta_carry_across_return(o,carried,carried_stop_dwell);
+    }
     beta_mode_=mode;
     // Before a heading exists both ends of its evidence must be usable:
     // a bad-HDOP fix cannot start the pair preceding the course chord.
@@ -1754,6 +1771,8 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         // decides whether a later usable fix can still be compared with it.
         beta_have_heading_ref_=false;
         af_count_=beta_resync_count_=0;
+        if (stale&&beta_.unbounded&&beta_pending_entry_==BETA_GATE_WAITING)
+            beta_entry(o);
         beta_gate_=stale?BETA_GATE_WHEEL:BETA_GATE_HDOP;
         beta_record(o,beta_gate_,std::numeric_limits<double>::quiet_NaN());
         return;
@@ -1834,7 +1853,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         beta_core_failure_=MX5_DR_OK;
         beta_rotation_rad_=0; beta_rotation_budget_m_=0; beta_conflict_since_=0;
         beta_reverse_suspect_=false;
-        beta_fix_ns_=o.mono_ns; beta_fix_agrees_=true;
+        beta_fix_ns_=o.mono_ns; beta_fix_agrees_=true; beta_pending_entry_=BETA_GATE_WAITING;
         // Rule F origin (v3): a heading taken from a GPS course (seed or
         // resync) inherits the current reverse basis; a refresh keeps the
         // carried heading's origin (and an assumed refresh marks it).

@@ -8,9 +8,11 @@ drives the real Pipeline, BetaController/bridge and adapter with a fake OEM
 send. Synthetic receipt-time data only: not vehicle, phone or DHU evidence.
 """
 import csv
+import hashlib
 import json
 import math
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -210,6 +212,66 @@ class ReplayBetaSynthetic(unittest.TestCase):
                 self.assertFalse([i for i in range(48) if x[i] != y[i] and i != 32 and not 36 <= i <= 39], (a, b))
             else:
                 self.assertEqual(a, b)
+
+    def test_wheel_stale_outage_entry(self):
+        # The wheels and gyro follow the synthetic 90-degree turn at 100..110 s.
+        # The receiver freezes at its last trusted position until it reports loss.
+        states = truth(end=116)
+        for case, freeze, expected in (("frozen", 98, "fresh"), ("cancel", 80, "budget"),
+                                       ("expired", 48, "age"), ("ordinary", 110, "fresh")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as trip:
+                write_fixture(trip, window=(110, 116), end=116)
+                collector = os.path.join(trip, "collector.0.jsonl")
+                with open(collector) as f:
+                    rows = [json.loads(line) for line in f]
+                trusted = states[(freeze - 1) * 100 + 37]
+                for row in rows[1:]:
+                    sec = row["receipt_ns"] // 10**9
+                    if freeze <= sec < 110:
+                        if case == "cancel" and sec >= 92:
+                            # Two usable fixes re-establish an accepted position.
+                            # Repeating its UTC then lets its budget exceed 40 m.
+                            if sec > 93:
+                                row["utc_s"] = 1700000093
+                        else:
+                            row.update(lat=trusted[1], lon=trusted[2], kmh=0, heading=0)
+                with open(collector, "w") as f:
+                    for row in rows:
+                        f.write(json.dumps(row, separators=(",", ":")) + "\n")
+                payload = os.path.join(trip, "payload")
+                journal = os.path.join(trip, "journal")
+                self.run_tool("--trip", trip, "--real-only", "--payload-out", payload, "--journal", journal)
+                with open(journal) as f:
+                    entries = [json.loads(line) for line in f if '"entry":' in line]
+                self.assertEqual(len(entries), 1)
+                age, budget, reason = entries[0]["entry"]
+                with open(payload) as f:
+                    sends = [line.split() for line in f]
+                lost = [(int(choice), bytes.fromhex(data)) for _, mode, choice, data in sends if mode == "0"]
+                self.assertEqual(reason, expected, (case, age, budget, [c for c, _ in lost]))
+                if case == "ordinary":
+                    # All six actual outgoing LOCATION payloads of this loss on 201bdc0a.
+                    self.assertEqual(hashlib.sha256(b"".join(b for _, b in lost)).hexdigest(),
+                                     "61e67384ad4eb5209cb35a18187204e098a6484b7945a0a3627e5375eec8c6de")
+                elif case == "frozen":
+                    self.assertEqual(age, 13)
+                    self.assertGreater(budget, 40)
+                    for t, mode, choice, data in sends:
+                        if freeze <= int(t) // 10**9 < 110:
+                            self.assertEqual((mode, choice), ("1", "7"))
+                            lat, lon = struct.unpack_from("<ii", bytes.fromhex(data), 8)
+                            self.assertEqual((lat, lon), tuple(round(x * 1e7) for x in trusted[1:3]))
+                    self.assertEqual([c for c, _ in lost], [8, 3, 3, 3, 3, 3])
+                    first = lost[1][1]
+                    lat, lon = struct.unpack_from("<ii", first, 8)
+                    _, want_lat, want_lon, heading, _ = states[11137]
+                    m, p = meters_per_degree(want_lat)
+                    self.assertLess(math.hypot((lat / 1e7 - want_lat) * m, (lon / 1e7 - want_lon) * p), 6)
+                    self.assertEqual(first[40], 1)
+                    self.assertAlmostEqual(struct.unpack_from("<I", first, 44)[0] / 1e6, heading, delta=2)
+                else:
+                    self.assertEqual(age, 17 if case == "cancel" else 63)
+                    self.assertNotIn(3, [c for c, _ in lost])
 
     def test_g11_switches_give_the_1015_journal(self):
         # G11 against 1.0.15 (2026-11-25): --stale-speed off writes no beta_loss

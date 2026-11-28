@@ -539,6 +539,9 @@ private:
     // data-valid fix since then agreed with the dead-reckoned estimate.
     uint64_t beta_fix_ns_;
     bool beta_fix_agrees_;
+    // Eligibility at the first wheel-stale FIX or the stock loss. A trusted
+    // position, a fence or a normal GPS return starts a new decision.
+    BetaAnchorGate beta_pending_entry_;
     // 3.1-3.2: start of the current run of consecutive increasing fixes.
     bool beta_streak_;
     uint64_t beta_streak_mono_, beta_streak_utc_;

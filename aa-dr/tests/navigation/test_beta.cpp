@@ -804,6 +804,36 @@ static void back_to_back_tunnels_keep_the_heading() {
         else CHECK(r.gate==BETA_GATE_ENTRY_REFUSED && published==0);
     }
 }
+// A stock return containing only wheel-stale fixes never renews the seed.
+static void wheel_stale_return_preserves_outage_limits() {
+    Pipeline p; init(p,true,false);
+    BetaProfile profile=runtime::beta_profile_tunnel();
+    profile.duration_max_s=25; // exercise the same core limit in a short stream
+    CHECK(p.enable_beta(profile));
+    Plan plan=straight(); plan.fixes.pop_back();
+    const double lat=plan.fixes.back().lat;
+    for(unsigned i=1;i<=21;++i) {
+        const unsigned ms=ANCHOR_MS+1000*i;
+        if(i==5||i==21) plan.fixes.push_back(fix(ms,0));
+        else if(i<5||(i>=16&&i<21)) plan.fixes.push_back(fix_at(ms,lat,0));
+    }
+    plan.end_ms=ANCHOR_MS+28000;
+    BetaAnchorRecord entry={};
+    double elapsed=0, distance=0;
+    bool expired=false;
+    plan.each=[&](Pipeline& q,unsigned ms) {
+        if(ms==33000) {
+            CHECK(last_entry(q,&entry));
+            elapsed=q.beta_estimate().elapsed_s;
+            distance=q.beta_estimate().distance_m;
+        }
+        if(ms==38000) expired=!q.beta_seeded() && q.beta_core_failure()==MX5_DR_E_LIMIT;
+    };
+    run(p,plan);
+    std::printf("wheel-stale return: %s, age %.2f, core %.2f s / %.1f m, expired %d\n",
+                entry.entry_reason,entry.entry_age_s,elapsed,distance,int(expired));
+    CHECK(entry.gate==BETA_GATE_ENTRY_FRESH && elapsed>21 && distance>210 && expired);
+}
 static void tunnel_entry_has_no_speed_gate() {
     const double speeds[]={0.5,5,19,61,180};
     for(unsigned i=0;i<sizeof speeds/sizeof speeds[0];++i) {
@@ -3089,6 +3119,7 @@ static void wheel_contradicted_navigation() {
     CHECK(course.kmh==10 && course.mono_ns==T(8410));
 }
 int main() {
+    wheel_stale_return_preserves_outage_limits();
     wheel_contradicted_navigation();
     low_speed_turn_uses_the_gyro();
     beta_location_bearing_normalised();

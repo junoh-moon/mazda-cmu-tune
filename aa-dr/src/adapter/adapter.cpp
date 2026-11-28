@@ -637,6 +637,14 @@ bool encode_bearing_overlay(const DrSnapshot& in, const uint8_t original[48], ui
     // that rounds to 360) is sent as 359.99.
     if (bearing_e6 <= BEARING_OVERLAY_MIN_E6 || bearing_e6 > BEARING_OVERLAY_MAX_E6)
         bearing_e6 = BEARING_OVERLAY_MAX_E6;
+    if (in.require_distant_stock) {
+        // The speed overlay preserves the original bearing bytes. Compare the
+        // two wire values on the circle before changing either bearing field.
+        const uint32_t stock = get32(original + 44);
+        if (!original[40] || stock > 360000000) return false;
+        const int32_t delta = std::abs(int32_t(stock) - bearing_e6);
+        if (delta <= 120000000 || delta >= 240000000) return false;
+    }
     if (out != original) std::memcpy(out, original, 48);
     out[40] = 1; put32(out + 44, uint32_t(bearing_e6));
     return true;

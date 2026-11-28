@@ -1024,12 +1024,6 @@ public:
     bool garage() const { return garage_; }
     bool garage_carry() const { return garage_carry_; }
     double unc_max() const { return garage_carry_?G3_GARAGE_UNC_MAX_DEG:G3_UNC_MAX_DEG; }
-    // Above the cumulative limit, spend a separate exit budget only on a
-    // stale bearing outside twice the measured 60 degree error allowance.
-    bool allow_send_bearing(double travel_deg) const {
-        return prop_unc_<=unc_max() || (stock_valid_ && stock_has_ && stock_deg_<=360 &&
-            fabs(g3_wrap180(stock_deg_-travel_deg))>2*G3_GARAGE_UNC_MAX_DEG);
-    }
     // Lazy previous-product-boot token (G3_TOKEN_*): this boot rewrites it
     // later (lazy), it still has to (wanted: no write landed and no terminal
     // attempt yet), and the first trigger.

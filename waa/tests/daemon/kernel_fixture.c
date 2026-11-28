@@ -196,14 +196,15 @@ int fsync(int fd)
     const char *sample = getenv("WAA_TEST_ARM_SAMPLE_DELAY");
     const char *which = NULL;
     if (trial || phases || sample) {
-        char proc[64], data[240];
+        char proc[64], data[1024];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
         int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (in >= 0) {
             ssize_t n = read(in, data, sizeof data - 1);
             close(in);
             data[n > 0 ? n : 0] = 0;
-            if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) && strstr(data, " gr=1 ")) {
+            if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) &&
+                (strstr(data, " gr=1 ") || strstr(data, " chipmax=0/0/0/0/1/27 "))) {
                 which = getpid() == coordinator ? "coordinator" : "worker";
                 trial = sample;
             } else if (phases && n >= 11 && !memcmp(data, "gen=3 boot=", 11)) {

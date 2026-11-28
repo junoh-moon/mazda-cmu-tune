@@ -3131,12 +3131,15 @@ class Trial(unittest.TestCase):
         """The radio challenger (daemon/arm.c) in force at this boot: the drops of the ones before it, the image
         CMU TUNE's selector loaded at the Wi-Fi start (/tmp/cmutune-radio fw=) and the want that asked for it."""
         self.state.mkdir(mode=0o700, exist_ok=True)
-        # Resume an eligible comparison at its challenger start. The legacy
-        # checkpoint is the public arm_parse format, before tail metadata.
+        # The current controller's empty checkpoint at the next challenger start.
         hist = ",".join(["0"] * 65)
+        stats = "0/0/0/0/0,0/0/0/0/0"
+        identity = f"claim={stats} chipmax=0/0/0/0/0/0"
         (self.state / "radio-arm").write_text(
             f"gen=3 boot=00000000-0000-4000-8000-000000000003 c={name} dec=- ask=c side=c last=o "
-            f"pend=0 rd=0 ready=0 ub=0 na=0 gp=0 gr=0 s=0/0/0/0/0,0/0/0/0/0 h={hist} end\n")
+            f"pend=0 rd=0 ready=0 ub=0 na=0 gp=0 gr=0 s={stats} h={hist} np=0 {identity} "
+            f"before={stats} {identity} h={hist} bootclaim=0 peaks=0/0 "
+            "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- end\n")
         before = {"n1": [], "n3": [], "n4": ["n3"]}[name]
         if before:
             (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))
@@ -3513,6 +3516,43 @@ class Trial(unittest.TestCase):
     def test_guard_survives_an_inflight_radio_sample(self):
         self.check_slow_radio_sample(True)
 
+    def check_quiet_link_checkpoint(self, fail):
+        self.use_clock()
+        self.challenger("n4")
+        syncs = self.root / "sample-syncs"
+        if not fail:
+            self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
+        netstat = self.proc.parent / "net/netstat"
+        netstat.parent.mkdir(exist_ok=True)
+        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 300\n")
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("resources transport=wireless sample=active")
+        if fail:
+            (self.state / ".radio-arm.new").mkdir()
+        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 327\n")
+        self.advance(60)
+        if fail:
+            self.logged("radio_arm_save_failed")
+            try:
+                wait_for(lambda: self.arms() == ["b", "a"], 8)
+            finally:
+                print("AP launches after quiet-link save failure:", self.arms(), flush=True)
+            self.assertIn("fw=stock ", (self.root / "radio/want").read_text())
+        else:
+            wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
+            first = syncs.read_text().splitlines()[0]
+            self.assertEqual(first.split()[:2], ["worker", "begin"], first)
+            print("quiet-link radio checkpoint fsync:", first, flush=True)
+
+    def test_quiet_link_checkpoint_runs_on_worker(self):
+        self.check_quiet_link_checkpoint(False)
+
+    def test_failed_quiet_link_checkpoint_releases_the_challenger_ap(self):
+        self.check_quiet_link_checkpoint(True)
+
     def test_failed_minute_write_releases_the_challenger_ap(self):
         self.challenger("n4")
         _, state = self.aac_state()
@@ -3605,20 +3645,30 @@ class Trial(unittest.TestCase):
         self.assertIn("radio_checkpoint=stale", (self.state / "volatile.snap").read_text())
 
     def test_radio_final_gap_is_checkpointed_before_finish(self):
+        self.use_clock()
         self.challenger("n4")
+        netstat = self.proc.parent / "net/netstat"
+        netstat.parent.mkdir(exist_ok=True)
+        netstat.write_text("TcpExt: TCPTimeouts TCPFastRetrans\nTcpExt: 20 300\n")
         _, state = self.aac_state()
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
-        self.logged("shim=active")
+        self.logged("projection_activated")
+        self.logged("resources transport=wireless sample=active")
+        netstat.write_text("TcpExt: TCPTimeouts TCPFastRetrans\nTcpExt: 100 327\n")
+        self.advance(60)
+        self.logged(" fr=27 ")
         (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
                                             "1 100 101 1000 0 0 0 100 0 1 0 -\n")
         # Stock reports the phone's orderly SessionStopped via the receiver state.
         self.shim.save("idle", "session-stopped")
         self.logged("finish reason=session-stopped")
-        self.assertIn(",1/1000/", (self.state / "radio-arm").read_text())
+        record = (self.state / "radio-arm").read_text()
+        self.assertIn(",1/1000/", record)
+        self.assertIn(" chipmax=0/0/0/0/1/27 ", record)
 
     def test_radio_silent_session_does_not_strike_but_unplayed_requests_do(self):
         self.challenger("n4")

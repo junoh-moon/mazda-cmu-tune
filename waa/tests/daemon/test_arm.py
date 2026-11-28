@@ -156,9 +156,10 @@ def check_series(line, legs, rng):
         why = "identity"
     elif not number:
         why = "minutes"
-    elif loses(pair[0][0], pair[1][1]) != loses(pair[0][1], pair[1][0]):
+    stalled = pair[1][0][3] >= 2000 and pair[1][0][3] > pair[0][1][3]
+    loss = stalled or protocol == 2
+    if not why and not loss and loses(pair[0][0], pair[1][1]):
         why = "tail"
-    loss = loses(pair[0][1], pair[1][0])
     result = "inconclusive" if why else "loss" if loss else "pass"
     dest = (SECOND if number == 7 else "-") if why else SECOND if loss else FIRST
     ident = "claim" if not verified and any(x[1] for x in legs) else "chip"
@@ -167,8 +168,8 @@ def check_series(line, legs, rng):
                 f"ident={ident} claim={','.join(claims)}" + (f" why={why}" if why else "") +
                 f" legs={history} final=0")
     assert row == expected, (seed, number, expected, row)
-    if result != "inconclusive" and inside:
-        assert loses(*complete) == loss, (seed, number, complete, row)
+    if result == "pass" and inside:
+        assert not loses(*complete), (seed, number, complete, row)
     if protocol:
         # These independent requirements catch a pair of oracles which
         # agree on an unusable decision (e.g. every cut means "tail").
@@ -190,8 +191,10 @@ def check_paired_tail(cut_row, complete_row, peak, seed):
     def stats(row, side):
         return list(map(int, re.search(rf" {side}=({STAT})", row).group(1).split("/")))[1:]
     full = [stats(complete_row, side) for side in ("old", "chal")]
-    expected = "loss" if loses(*full) else "pass"
-    assert f"result={expected} " in complete_row and "final=1" in complete_row, complete_row
+    link_loss = int(seed) % 4 == 2
+    stall_loss = full[1][3] >= 2000 and full[1][3] > full[0][3]
+    expected = "loss" if link_loss or stall_loss else "inconclusive" if loses(*full) else "pass"
+    assert f"result={expected} " in complete_row, complete_row
     assert stats(cut_row, "chal")[3] == peak, (cut_row, peak)
     # Infer the unseen closures from the two actual receipts. The seed
     # selects the fixture's minute rates. A packed burst can exceed these
@@ -213,6 +216,28 @@ def check_paired_tail(cut_row, complete_row, peak, seed):
     return inside, reversal
 
 
+EXPORTER = Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_export.sh"
+
+
+def check_cut_exports(path):
+    record = path.read_bytes()
+    header, receipts = record.split(b"\n", 1)
+
+    def accepted(data):
+        path.write_bytes(data)
+        return subprocess.run(["sh", "-c", '. "$1"; waa_radio_file radio-arm "$2"',
+                               "export-check", EXPORTER, path]).returncode == 0
+
+    assert accepted(record), "exporter refused intact winner"
+    assert not accepted(header + b"\n"), "exporter accepted winner cut after first newline"
+    assert not accepted(record.replace(b"final=1", b"final=0", 1)), "exporter accepted provisional receipt"
+    wrong_arm = receipts.replace(b"arm=" + FIRST.encode(), b"arm=n4", 1)
+    assert not accepted(header + b"\n" + wrong_arm), "exporter accepted another arm's receipt"
+    for cut in range(len(record)):
+        assert not accepted(record[:cut]), f"exporter accepted winner cut at byte {cut}/{len(record)}"
+    print(f"Exporter refused all {len(record)} byte cuts of the {path.stem} winner")
+
+
 with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     root = Path(name)
     for d in ("state", "radio", "aac"):
@@ -224,9 +249,14 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
     env["WAA_AAC_DIR"] = str(root / "aac")
     env["WAA_GUARD_EXPORT"] = str(root / "winner.arm")
     env["WAA_WIDE_EXPORT"] = str(root / "wide.arm")
+    cuts = root / "cuts"
+    cuts.mkdir()
+    env["WAA_CUT_EXPORT"] = str(cuts)
     r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=600)
     print("\n".join(line for line in r.stdout.splitlines() if not line.startswith("OWNER ")))
     print(r.stderr, end="")
+    for winner in (("n1", "n3") if PSI else ("n3",)):
+        check_cut_exports(cuts / f"{winner}.arm")
     ok = r.returncode == 0 and "ARM PASS" in r.stdout
     seen = {k: 0 for k in ROWS}
     longest = 0
@@ -338,13 +368,14 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                 if i == int(favour_challenger):
                     return [p + dp, g, h, m]
                 return [p, g + dg, h + dh, m + (dp if i == 0 else 0)]
-            low, high = [loses(extreme(0, favour), extreme(1, favour)) for favour in (True, False)]
+            high = loses(extreme(0, False), extreme(1, False))
+            low = stats[1][3] >= 2000 and stats[1][3] > extreme(0, True)[3]
             why = None
             if any(x != "0/0/0/0/0" for x in subset):
                 why = "identity"
             elif min(s[0] for s in stats) < 600000:
                 why = "minutes"
-            elif low != high:
+            elif high and not low:
                 why = "tail"
             result = "inconclusive next=-" if why else f"loss next={SECOND}" if low else f"pass next={FIRST}"
             ident = "claim" if int(claim) and any(x != "0/0/0/0/0" for x in subset) else "chip"
@@ -418,7 +449,6 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
             assert series_checked == [int(seeds)] * 4 and not series, (series_checked, series)
             print(f"Checked {series_legs} accumulated legs; trials mixed/win@2/loss@2/limit@8: {series_checked}")
             assert trips == int(seeds) and snapshots >= trips * 2, (trips, snapshots)
-            exporter = Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_export.sh"
             assert len(list(samples.glob("*.arm"))) == trips
             subprocess.run(["sh", "-ec", """
                 . "$1"
@@ -427,7 +457,7 @@ with tempfile.TemporaryDirectory(prefix="waa-arm-") as name:
                     waa_radio_file radio-arm "$file" && waa_radio_file want "${file%.arm}.want" ||
                         { echo "export rejected seed ${file##*/}" >&2; exit 1; }
                 done
-            """, "export-check", str(exporter), str(samples), str(root / "wide.arm"), str(root / "winner.arm"), "yes" if PSI else "no"], check=True)
+            """, "export-check", str(EXPORTER), str(samples), str(root / "wide.arm"), str(root / "winner.arm"), "yes" if PSI else "no"], check=True)
             if PSI:
                 # Twelve 25-minute drives leave twenty minutes after four 70-minute samples.
                 tail = re.search(r" tail=([^ ]+)", (root / "winner.arm").read_text())[1].split(",")

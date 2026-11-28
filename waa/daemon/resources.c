@@ -451,7 +451,7 @@ static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeout
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop",
                                        "TCPSpuriousRTOs", "TCPDSACKRecv", "TCPLossUndo"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop", "srto", "dsack", "lundo"};
-enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
+enum { TCPX_FAST_RETRANS = 3, NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
 static struct {
     int on, mounted;
     int64_t next, last_ms;
@@ -465,7 +465,7 @@ static struct {
     unsigned misses;              /* consecutive seconds without an answer for that tuple */
     unsigned diag_seq;
     long long cpu_ms;             /* getrusage user+system at the last minute row */
-    long long tcpx[NTCPX];
+    long long tcpx[NTCPX], tcpx_at;
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
     long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
@@ -1106,6 +1106,7 @@ static struct {
     long long sum_ms, max_ms;
 } st;
 static char end_reason[32];
+void (*link_minute_hook)(long long start, long long duration, long long fr);
 void (*stall_hook)(long long at, long long ms);
 
 /* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
@@ -1587,6 +1588,12 @@ static void link_minute(int full)
 
     long long now[NTCPX];
     tcpx_read(now);
+    int64_t end = wpp_now_ms();
+    /* Only a complete streaming minute with two readable endpoints.
+     * The global MIB is already sampled here for the link row. */
+    if (full && link_minute_hook && wl.tcpx[TCPX_FAST_RETRANS] >= 0 && now[TCPX_FAST_RETRANS] >= wl.tcpx[TCPX_FAST_RETRANS])
+        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, now[TCPX_FAST_RETRANS] - wl.tcpx[TCPX_FAST_RETRANS]);
+    wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
             LPRINT(" %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
@@ -1656,6 +1663,7 @@ static void link_start(void)
     wl.next = wl.last_ms + 1000;
     wl.next_state = wl.last_ms;
     tcpx_read(wl.tcpx);
+    wl.tcpx_at = wpp_now_ms();
     struct rusage self;
     if (!getrusage(RUSAGE_SELF, &self))
         wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +

@@ -77,9 +77,6 @@ void stream_end_reread(void);
    minute sample, a session's end and its re-read */
 void stream_gap_rows(void);
 void stream_radio_stop(long long at);
-long long stream_radio_duration(long long at, long long ms);
-int stream_radio_flushed(void);
-int stream_radio_published(void);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */
 void stream_minute_row(const char *session);

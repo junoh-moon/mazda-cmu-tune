@@ -219,13 +219,6 @@ static int hfp_coverage(long long from, long long to)
     return -1;
 }
 
-int hfp_window(long long from, long long to)
-{
-    long long now = wpp_now_ms();
-    hfp_sample(now, 0, to > hfp.sampled && to <= now);
-    return hfp_coverage(from, to ? to : hfp.sampled);
-}
-
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
    inside Cached but not reclaimable: a filling /tmp is not free (opus-a F2). */
 long available_kib(void)
@@ -605,7 +598,7 @@ static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeout
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop",
                                        "TCPSpuriousRTOs", "TCPDSACKRecv", "TCPLossUndo"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop", "srto", "dsack", "lundo"};
-enum { TCPX_FAST_RETRANS = 3, NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
+enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
 static struct {
     int on, mounted;
     int64_t next, last_ms;
@@ -1262,8 +1255,6 @@ static struct {
     long long sum_ms, max_ms;
 } st;
 static char end_reason[32];
-void (*link_minute_hook)(long long start, long long duration, long long fr, int sco);
-void (*stall_hook)(long long at, long long ms);
 
 /* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
    mac80211.ko's names; the link row's sta= reads the first two too) */
@@ -1350,8 +1341,6 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     }
     st.count++;
     st.sum_ms += s->ms;
-    if (stall_hook)
-        stall_hook(s->at, s->ms);
     if (s->ms > st.max_ms)
         st.max_ms = s->ms;
     if (s->ms < STALL_QUIET_MS)
@@ -1784,12 +1773,6 @@ static void link_minute(int full)
     int64_t end = wpp_now_ms();
     hfp_sample(end, 0, 1);
     int sco = hfp_coverage(wl.tcpx_at, end);
-    /* Only a complete streaming minute with two readable endpoints.
-     * The global MIB is already sampled here for the link row. */
-    if (full && link_minute_hook) {
-        long long before = wl.tcpx[TCPX_FAST_RETRANS], after = now[TCPX_FAST_RETRANS];
-        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1, sco);
-    }
     LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {

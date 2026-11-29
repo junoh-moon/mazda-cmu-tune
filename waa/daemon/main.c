@@ -21,8 +21,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int stream_requested_playback(void);
-
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 enum { HANDSFREE_SIGNAL_MS = 200 };
@@ -428,9 +426,6 @@ static void finish(const char *reason, int failed)
         vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0,
                          known ? &v : NULL, reason);
     }
-    if (offered && stream_requested_playback())
-        arm_playback_request();
-    arm_session_end(reason, charged && (d.joined || d.creds_written), d.active);
     if (charged) {
         d.record.failures++;
         snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
@@ -660,17 +655,11 @@ static int arm_memory_ok(void)
     return 1;
 }
 
-/* A minute write owns only the radio files. Dials can still use the AP. */
-static int recovery_blocks_dial(void)
-{
-    return d.recovery && !arm_sample_writing();
-}
-
 static void arm(void)
 {
     struct receiver s;
-    if (recovery_blocks_dial() || d.retiring) {
-        d.blocked = recovery_blocks_dial() ? "startup-recovery" : "previous-arm-pending";
+    if (d.recovery || d.retiring) {
+        d.blocked = d.recovery ? "startup-recovery" : "previous-arm-pending";
         return;
     }
     int available = !shim_state(&s);
@@ -698,7 +687,7 @@ static void arm(void)
         d.blocked = "boot-listen";
         return;
     }
-    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, 2407 + 5 * arm_channel())) {
+    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ)) {
         defer_admission("ap-facts");
         return;
     }
@@ -1003,7 +992,7 @@ static int prepare_start(void)
     char ip[16], mac[18];
     unsigned freq;
     int recheck = wpp_now_ms() - d.ap_facts_at > AP_FACTS_FRESH_MS;
-    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, 2407 + 5 * arm_channel()) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
+    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
                      freq != d.freq)) ||
         access(d.ready, F_OK)) {
         defer_admission("ap-lost-before-offer");
@@ -1070,7 +1059,7 @@ static void write_hold(void)
             note("hold_write_ms=%lld since_seen_ms=%lld source=%s reason=%s",
                  (long long)d.held, (long long)(d.held - d.seen),
                  d.from_signal ? "signal" : "query",
-                 d.record.stopped ? "offers-stopped" : recovery_blocks_dial() ? "startup-recovery" :
+                 d.record.stopped ? "offers-stopped" : d.recovery ? "startup-recovery" :
                  d.blocked ? d.blocked :
                  access(d.ready, F_OK) ? "ap-starting" : "admission-pending");
         }
@@ -1167,7 +1156,7 @@ static void session_tick(int revents, int check_shim)
         d.connected_status = 1; /* Ignore repeats until BCA reports a disconnect. */
     }
     if (hold_open() &&
-        (d.writing_hold || d.record.stopped || recovery_blocks_dial() || d.phase == IDLE || d.blocked ||
+        (d.writing_hold || d.record.stopped || d.recovery || d.phase == IDLE || d.blocked ||
          access(d.ready, F_OK) || now - d.seen >= HOLD_AFTER_MS)) {
         write_hold();
         if (d.writing_hold && d.phase >= WAIT_ARM && d.phase != OFFERED && check_shim)
@@ -1247,7 +1236,6 @@ static void session_tick(int revents, int check_shim)
                 if (stream_offer_start()) /* stream.c: this session's counts start here; arm the 1 s verdict poll */
                     d.next_aac = now + 1000;
                 d.phase = OFFERED;
-                arm_transport(1); /* arm.c: this session's gap records count for the AP's arm */
                 int fd = open(d.session, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd >= 0)
                     close(fd);
@@ -1317,7 +1305,7 @@ static void watch_shim(int *fd, int *wd)
                                 IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_MASK_ADD);
 }
 
-static int watch_trial_file(int fd, const char *path, const char **name, unsigned mask)
+static int watch_wifi_file(int fd, const char *path, const char **name, unsigned mask)
 {
     char parent[PATH_MAX];
     const char *slash = strrchr(path, '/');
@@ -1339,7 +1327,7 @@ static void observe_idle_shim(int worker)
         return;
     if (d.phase != WAIT_AP || s.wired)
         listen_dial(0);
-    listen_observe(&s, !recovery_blocks_dial() && !d.record.stopped && !stopping &&
+    listen_observe(&s, !d.recovery && !d.record.stopped && !stopping &&
                    !d.retiring && !d.owned && !d.fatal);
     if (s.overflow && !overflow_seen)
         snapshot("hold-overflow");
@@ -1369,7 +1357,6 @@ static void observe_idle_shim(int worker)
         if (s.activated > 0)
             stream_setup_joined(); /* G1: found already projecting (this daemon started mid-session) */
         d.wired = d.wired_seen = 1;
-        arm_transport(0); /* arm.c: a wired session's gap records are not the radio's */
     }
 }
 
@@ -1392,11 +1379,6 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
                                           * judged for a wired session too, with its own row label */
         stream_minute_row(transport); /* Fable S4: the path evidence of a drive that never reaches its finish */
-        if (!strcmp(transport, "wireless")) {
-            if (stream_requested_playback())
-                arm_playback_request();
-            arm_quiet_checkpoint();
-        }
         /* H1: one sync for the whole minute, AFTER every row. Before this the
          * stream rows were written after the sync and a cut in that minute
          * lost them; their logw= is timed by log_sync into the next row. */
@@ -1532,7 +1514,7 @@ static int radio_boot_ready(void)
 
 static int frozen_exit(void);
 
-static pid_t trial_work(int *reader, enum arm_action action)
+static pid_t wifi_boot_work(int *reader, enum wifi_boot_action action)
 {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC | O_NONBLOCK))
@@ -1543,7 +1525,7 @@ static pid_t trial_work(int *reader, enum arm_action action)
         close(fds[0]);
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
             _exit(1);
-        _exit(arm_work_send(d.record.boot, fds[1], action) ? 1 : 0);
+        _exit(wifi_boot_send(d.record.boot, fds[1], action) ? 1 : 0);
     }
     close(fds[1]);
     if (child < 0)
@@ -1560,9 +1542,9 @@ static int run(void)
     int64_t no_dial_at = 0, no_dial_ms = 0;
     int no_dial_kept = 0;
     int last_query = INT_MIN, watch = -1, shim_watch = -1, read_bus = 1;
-    int trial_loaded = 0, trial_watched = 0, pick_watch = -1, wifi_watch = -1, wifi_finished = 0;
+    int wifi_checked = 0, wifi_watched = 0, pick_watch = -1, wifi_watch = -1, wifi_finished = 0;
     const char *pick_name = NULL, *wifi_name = NULL;
-    /* Recovery syncs the radio trial and fences old AP/receiver ownership
+    /* Recovery checks Wi-Fi startup and fences old AP/receiver ownership
        before the AP starts, while the parent can hold a pending dial. */
     struct receiver initial;
     stream_set_boot(d.record.boot); /* SPEC2 strikes: the boot id and the tmpfs flag seen at this start */
@@ -1576,14 +1558,14 @@ static int run(void)
     }
     int prior_unfinished = d.record.pid && !frozen_exit();
     pid_t parent = getpid();
-    int trial_pipe[2];
-    if (pipe2(trial_pipe, O_CLOEXEC | O_NONBLOCK))
+    int wifi_pipe[2];
+    if (pipe2(wifi_pipe, O_CLOEXEC | O_NONBLOCK))
         return -1;
     d.recovery = fork();
     if (!d.recovery) {
-        close(trial_pipe[0]);
-        int trial_failed = arm_work_send(d.record.boot, trial_pipe[1], ARM_BOOT);
-        close(trial_pipe[1]);
+        close(wifi_pipe[0]);
+        int wifi_failed = wifi_boot_send(d.record.boot, wifi_pipe[1], WIFI_BOOT_CHECK);
+        close(wifi_pipe[1]);
         struct receiver s;
         int down_failed = ap_down_needed() ? ap_down() : 0;
         int failed = 0;
@@ -1593,16 +1575,16 @@ static int run(void)
             if (!failed)
                 note("recovered");
         }
-        _exit(trial_failed || down_failed || failed ? 1 : 0);
+        _exit(wifi_failed || down_failed || failed ? 1 : 0);
     }
-    close(trial_pipe[1]);
-    int trial = trial_pipe[0];
+    close(wifi_pipe[1]);
+    int wifi_result = wifi_pipe[0];
     if (d.recovery < 0) {
-        close(trial);
+        close(wifi_result);
         return -1;
     }
-    int64_t next_memory = 0, next_trial = 0, trial_deadline = boot + 60000;
-    int cleaning_worker = 0, start_prepared = 0;
+    int64_t next_memory = 0, next_wifi = 0, wifi_deadline = boot + 60000;
+    int cleaning_worker = 0;
     watch_shim(&watch, &shim_watch);
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -1614,28 +1596,18 @@ static int run(void)
             pid_t child = waitpid(d.recovery, &status, WNOHANG);
             if (child == d.recovery) {
                 d.recovery = 0;
-                trial_loaded = 1;
+                wifi_checked = 1;
                 if (cleaning_worker)
                     ap_until = now + 500;
-                if (!WIFEXITED(status) || WEXITSTATUS(status) || arm_work_take(&trial)) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status) || wifi_boot_take(&wifi_result)) {
                     note("ap_or_shim_cleanup_failed");
                     d.fatal = 1;
                     break;
                 }
-                /* The AP address notification can arrive during the ready
-                   checkpoint while listen admission is deferred. */
+                /* An address notification can arrive while admission is deferred. */
                 if (worker_started)
                     observe_idle_shim(worker_started);
             }
-        }
-        if (!d.recovery && arm_sample_due()) {
-            d.recovery = trial_work(&trial, ARM_SAMPLE);
-            if (d.recovery < 0) {
-                d.recovery = 0;
-                d.fatal = 1;
-                break;
-            }
-            arm_sample_started();
         }
         if (cleaning_worker && !d.recovery) {
             if (!ap_worker_alive())
@@ -1646,27 +1618,27 @@ static int run(void)
                 break;
             }
         }
-        if (watch >= 0 && !trial_watched && (!trial_loaded || arm_boot_pending())) {
-            trial_watched = 1;
-            pick_watch = watch_trial_file(watch, setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), &pick_name,
+        if (watch >= 0 && !wifi_watched && (!wifi_checked || wifi_boot_pending())) {
+            wifi_watched = 1;
+            pick_watch = watch_wifi_file(watch, setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), &pick_name,
                                           IN_MOVED_TO | IN_CLOSE_WRITE);
-            wifi_watch = watch_trial_file(watch, setting("WAA_WIFI_READY", "/var/run/start_wifi_ready"), &wifi_name,
+            wifi_watch = watch_wifi_file(watch, setting("WAA_WIFI_READY", "/var/run/start_wifi_ready"), &wifi_name,
                                           IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
-            next_trial = 0; /* check after watching, including an already-published row */
-        } else if (trial_watched && trial_loaded && !arm_boot_pending()) {
+            next_wifi = 0; /* check after watching, including an already-published row */
+        } else if (wifi_watched && wifi_checked && !wifi_boot_pending()) {
             if (pick_watch >= 0 && pick_watch != shim_watch)
                 inotify_rm_watch(watch, pick_watch);
             if (wifi_watch >= 0 && wifi_watch != pick_watch && wifi_watch != shim_watch)
                 inotify_rm_watch(watch, wifi_watch);
             pick_watch = wifi_watch = -1;
-            trial_watched = 0;
+            wifi_watched = 0;
         }
-        if (!d.recovery && !d.record.stopped && arm_boot_pending() &&
-            (now >= next_trial || now >= trial_deadline)) {
-            next_trial = now + 1000;
-            int available = wifi_finished || arm_boot_available(d.record.boot);
-            if (available || now >= trial_deadline) {
-                d.recovery = trial_work(&trial, available ? ARM_BOOT_READY : ARM_BOOT_TIMEOUT);
+        if (!d.recovery && !d.record.stopped && wifi_boot_pending() &&
+            (now >= next_wifi || now >= wifi_deadline)) {
+            next_wifi = now + 1000;
+            int available = wifi_finished || wifi_boot_available(d.record.boot);
+            if (available || now >= wifi_deadline) {
+                d.recovery = wifi_boot_work(&wifi_result, available ? WIFI_BOOT_READY : WIFI_BOOT_TIMEOUT);
                 if (d.recovery < 0) {
                     d.recovery = 0;
                     d.fatal = 1;
@@ -1708,7 +1680,7 @@ static int run(void)
                 break;
         }
         keep_tick(now, health);
-        int start_allowed = !d.record.stopped && !d.recovery && !arm_boot_pending() &&
+        int start_allowed = !d.record.stopped && !d.recovery && !wifi_boot_pending() &&
                             !cleaning_worker && !worker_started && d.record.pid &&
                             (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
                             now >= next_memory && stock_retry_ready(health, now);
@@ -1718,27 +1690,14 @@ static int run(void)
         } else if (start_allowed) {
             long memory = available_kib();
             if (memory < ADMIT_KIB) {
-                start_allowed = 0;
                 if (!next_memory)
                     note("memory_block decision=ap free_buf_cache_kib=%ld", memory);
                 next_memory = now + QUERY_MS;
             } else if (d.ap_released && !radio_boot_ready()) {
-                start_allowed = 0;
                 next_memory = now + QUERY_MS;
             } else if (!bds_same(&d.record)) {
-                start_allowed = 0;
                 stop_offers("bds-restarted");
             } else {
-                if (!start_prepared && arm_start_needs_save()) {
-                    d.recovery = trial_work(&trial, ARM_START);
-                    if (d.recovery < 0) {
-                        d.recovery = 0;
-                        d.fatal = 1;
-                        break;
-                    }
-                    start_prepared = 1;
-                    continue; /* release the launch only after the pending write completed */
-                }
                 next_memory = 0;
                 if (d.ap_released) {
                     d.record.radio = AP_RETRY_USED;
@@ -1750,8 +1709,6 @@ static int run(void)
                 ap_was_ready = d.ap_released = 0;
                 worker_started = 1;
                 ap_until = now + 180000;
-                arm_start(); /* already prepared, or no pending checkpoint needed */
-                start_prepared = 0;
                 if (ap_start())
                     note("ap_launch_failed");
                 else {
@@ -1760,45 +1717,10 @@ static int run(void)
                 }
             }
         }
-        if (!d.recovery && start_prepared && !start_allowed) {
-            d.recovery = trial_work(&trial, ARM_CANCEL);
-            if (d.recovery < 0) {
-                d.recovery = 0;
-                d.fatal = 1;
-                break;
-            }
-            start_prepared = 0;
-        }
         if (worker_started && !d.recovery) {
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = !access(d.ready, F_OK);
-            if (alive && !d.record.stopped && arm_restart_due()) {
-                /* arm.c retired B within this boot: the AP starts again on A (the phone reconnects once). Not
-                   the AP's failure: the retry budget stays, the start follows at once once the journal is
-                   released (d.ap_released stays 0). */
-                int waiting = d.phase == WAIT_AP ||
-                              (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
-                note("ap_restart why=radio-arm");
-                if (d.phase != IDLE && d.phase != WAIT_AP)
-                    finish("radio-arm", 0);
-                if (waiting && d.pty >= 0)
-                    d.phase = WAIT_AP;
-                worker_started = ap_was_ready = 0;
-                d.recovery = fork();
-                if (!d.recovery) {
-                    int reader = ap_log_fd();
-                    if (reader >= 0)
-                        close(reader);
-                    _exit(ap_release_journal() ? 1 : 0);
-                }
-                if (d.recovery < 0) {
-                    d.recovery = 0;
-                    d.fatal = 1;
-                    worker_started = 1; /* final synchronous cleanup */
-                    break;
-                }
-                cleaning_worker = 1;
-            } else if (!alive || d.record.stopped || (!ready && (ap_was_ready || now >= ap_until))) {
+            if (!alive || d.record.stopped || (!ready && (ap_was_ready || now >= ap_until))) {
                 int waiting = d.phase == WAIT_AP ||
                               (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
                 note("ap-unavailable offers=suspended");
@@ -1808,10 +1730,6 @@ static int run(void)
                 d.ap_released = 1;
                 if (!d.record.stopped) {
                     int yielded = !alive && !ap_was_ready && ap_preflight_owner();
-                    if (yielded)
-                        arm_ap_stock();
-                    else
-                        arm_ap_lost(); /* arm.c: on B, retired; the retry below starts A */
                     if (d.record.radio == AP_RETRY_USED && !yielded)
                         stop_offers("ap-retry-exhausted");
                     else {
@@ -1845,14 +1763,6 @@ static int run(void)
             } else if (ready) {
                 if (!ap_was_ready) {
                     ap_logs(); /* fallback and recovery rows precede readiness */
-                    if (arm_ready_needs_save()) {
-                        d.recovery = trial_work(&trial, ARM_READY);
-                        if (d.recovery < 0) {
-                            d.recovery = 0;
-                            d.fatal = 1;
-                            break;
-                        }
-                    }
                     resource_point("ap-ready");
                     snapshot("ap-ready");
                     no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
@@ -1939,31 +1849,27 @@ static int run(void)
         int wait = QUERY_MS;
         /* Log EOF can precede waitpid readiness and removes the worker's poll fd. */
         if ((worker_started && ap_log_fd() < 0) ||
-            (!cleaning_worker && (recovery_blocks_dial() || (d.phase == WAIT_AP && !d.ap_released && !arm_boot_pending()))) ||
+            (!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released && !wifi_boot_pending()))) ||
             (shim_watch < 0 && (d.phase != IDLE || d.retiring)))
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
-        if (!d.recovery && !d.record.stopped && arm_boot_pending()) {
-            if (next_trial > now && next_trial < until)
-                until = next_trial;
-            if (trial_deadline < until)
-                until = trial_deadline;
+        if (!d.recovery && !d.record.stopped && wifi_boot_pending()) {
+            if (next_wifi > now && next_wifi < until)
+                until = next_wifi;
+            if (wifi_deadline < until)
+                until = wifi_deadline;
         }
         if (listen_retry_due && listen_retry_due < until)
             until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
         int link_second = link_tick(d.active ? &until : NULL);
-        if (fwr_firmware_mismatch())
-            arm_firmware_mismatch();
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active) {
-            if (link_second) {
-                arm_poll_sample(stream_radio_published);
+            if (link_second)
                 calllink_tick(d.record.pid, d.record.born);
-            }
             minute_sample("wireless", &d.next_wireless, &until);
         }
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
@@ -1993,7 +1899,6 @@ static int run(void)
         if (d.next_reread) {
             if (now >= d.next_reread) {
                 stream_end_reread();
-                arm_finish_sample();
                 d.next_reread = 0;
             } else if (d.next_reread < until)
                 until = d.next_reread;
@@ -2068,7 +1973,7 @@ static int run(void)
                              {ap_log_fd(), POLLIN, 0},
                              {watch, POLLIN, 0}, {address_watch_fd(), POLLIN, 0},
                              {address_sync_fd(), POLLIN, 0}};
-        int rc = poll(f, sizeof f / sizeof f[0], backlog || (!d.recovery && arm_sample_due()) ? 0 : wait);
+        int rc = poll(f, sizeof f / sizeof f[0], backlog ? 0 : wait);
         if (rc < 0 && errno != EINTR) {
             note("poll_failed errno=%d", errno);
             break;
@@ -2090,10 +1995,10 @@ static int run(void)
                     shim_watch = -1; /* keep selector and stock Wi-Fi watches alive */
                 }
                 if (e->len && e->wd == pick_watch && !strcmp(e->name, pick_name))
-                    next_trial = 0;
+                    next_wifi = 0;
                 if (e->len && e->wd == wifi_watch && !strcmp(e->name, wifi_name)) {
                     wifi_finished = 1; /* SM may remove the flag when start_wifi exits. */
-                    next_trial = 0;
+                    next_wifi = 0;
                 }
                 pos += sizeof *e + e->len;
             }
@@ -2139,13 +2044,11 @@ static int run(void)
         do {
             child = waitpid(d.recovery, &status, 0);
         } while (child < 0 && errno == EINTR);
-        if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || arm_work_take(&trial))
+        if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || wifi_boot_take(&wifi_result))
             d.fatal = 1;
     }
-    if (trial >= 0)
-        close(trial);
-    if (start_prepared && !d.fatal && arm_cancel_start())
-        d.fatal = 1;
+    if (wifi_result >= 0)
+        close(wifi_result);
     if (cleaning_worker && ap_worker_alive() && ap_down())
         d.fatal = 1;
     return d.fatal ? -1 : 0;
@@ -2278,7 +2181,8 @@ int main(int argc, char **argv)
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
     if (d.next_reread)
         stream_end_reread();
-    arm_exit(!rc && stream_radio_flushed()); /* arm.c: the totals on flash and the radio_trial row */
+    if (!rc)
+        stream_gap_rows();
     resource_point("exit");
     int written = note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                                          : d.record.stopped ? "offers-stopped"

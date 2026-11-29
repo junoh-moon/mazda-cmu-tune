@@ -15,14 +15,6 @@ enum {
     GAP_GRACE_MS = 2500 /* a minute's record is finished this long after the minute (late copies still fit it) */
 };
 struct gap_ev { long long from, until; unsigned gen; unsigned char lb, before, after; }; /* lb: closed by a Stop or the deinit, a lower bound */
-/* the playing time closed in the newest two minutes (every interval between pushes, the closing minute's) */
-struct gap_span { long long from, until; };
-struct gap_spans {
-    struct gap_span span[8]; /* contiguous runs of playback, including overlapping players */
-    unsigned n;
-    long long evicted_until;
-    long long from, until; /* include spans evicted from the cutoff accounting */
-};
 /* Device observations use the same clock as the arrival endpoints. The longest
  * completed run retains its end time and accepted zero frames in ms. */
 struct gap_audio {
@@ -38,7 +30,6 @@ void gap_silence(struct gap_audio *a, long long end, unsigned ms);
 struct gap_play {
     long long cur_b, prev_b;
     unsigned long long cur_ms, prev_ms;
-    struct gap_spans cur, prev;
     struct gap_audio audio[3];
 };
 struct gap_ring {
@@ -63,21 +54,18 @@ struct gap_pub {
     int open;
     long long bucket, from, cut_at;
     unsigned n, n200, n1000; /* measured gaps in the unfinished record, excluding Stop */
-    long long live_from, live_to; /* playback start and latest counted gap end */
     unsigned long long ov, rseq;
     long long rep_b;
     unsigned long long rep_ms;
-    long long (*read_radio_stop)(void); /* only at record closure, outside the audio lock */
-    long long score_at, score_b, score_ms;
     struct gap_ev ev[GAP_REC_MAX];
     unsigned keep_n;
     char keep[GAP_KEEP][GAP_LINE];
 };
 /* fold copied events (closing order), the ring's overwrites and its playing time at now; cut: when the session
- * ended (the deinit; 0 none): the open record is finished there. Returns 1 when a record finished or its open gap counts changed. */
+ * ended (the deinit; 0 none): the open record is finished there. Returns 1 when a record finished. */
 int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned long long lost,
              const struct gap_play *play, long long now, long long cut);
-int gap_header(const struct gap_pub *p, int pid, unsigned closed, char *buf, size_t cap);
+int gap_header(const struct gap_pub *p, int pid, char *buf, size_t cap);
 /* the finished records, oldest first, one per line: "<rseq> <from> <to> <play_ms> <n100> <n200> <n1000> <list
  * threshold> <ov> <g0> <crc32 hex> <list|-> h=<five short-gap counts>/<total ms>" (README); -1 no room */
 int gap_text(const struct gap_pub *p, char *buf, size_t cap);

@@ -13,6 +13,7 @@
 - 입력 경로와 게이트 설정(직전 태그와 sha256, `G11_BASE_COMMIT`, `G11_BASE_ARGS`, `G11_CAND_ARGS`, `REL_GATE_FLAGS`, `REL_SOAK`, `REL_G9_STRIDE`)은 저장소 루트의 `release.conf`에 있습니다. 새 판을 게이트하기 전에 직전 판의 값으로 바꾸십시오. 맞지 않으면 `check`가 알려 줍니다.
 - 결과는 `SUMMARY.txt` 한 파일입니다(단계별 결과·시간·메모, 커밋, ZIP 해시, 실패한 검사 줄). 단계 로그는 `jobs/`, 증거는 `evidence/`에 남습니다. 있는 실행 폴더는 다시 쓰지 않습니다. `--stages "host pack"`(build와 zip은 항상 실행)이나 설정보다 큰 `--g9-stride N`은 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
 - ARM 단계는 추적된 `tests/run_arm_all.sh`를 그대로 씁니다. 게스트 zlib은 `MX5DR_ARM_GUEST_LIBDIR`(순정 루트의 `libz.so.1.2.5` 사본)로 넣습니다.
+- 호스트와 ARM의 `worker-beta-test`는 수신 큐를 채운 뒤 같은 모션 데이터그램이 한 번만 전달되는지 검사합니다. BETA와 세션 시험의 입력 생성기는 일시적인 송신 실패 후 최대 100 ms 동안 같은 순번과 수신 시각으로 재시도하고 재시도 횟수를 출력합니다. 제품 송신기는 비차단 방식으로 동작하며 다음 입력으로 진행합니다.
 - 알려진 실패 목록은 없습니다. 게이트가 하나라도 실패하면 `aadr`는 FAILED이고, 그 상태로는 릴리즈하지 않습니다. 제품을 바꿔 게이트가 깨지면 같은 변경에서 제품이나 기대값을 고쳐 통과시킵니다.
 - G11은 보고서 JSON에서 후보에만 있는 키를 비교에서 빼고 그 이름을 출력합니다(보고서에는 릴리즈마다 진단 필드가 늘어납니다). 빠진 키, 달라진 값, 다른 파일의 차이는 실패입니다. 각 부트는 양쪽 모두 종료 코드 0이거나 "no position rows" 메시지의 2여야 하며, 양쪽이 똑같이 실패하는 것은 통과가 아닙니다. 출력된 키 이름은 릴리즈 기록에 적으십시오.
 - `REL_SOAK=fast`는 G10의 스모크 검사이며 정식 게이트(4시간, 100회 부팅)가 아닙니다. 그래서 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
@@ -93,7 +94,14 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 
 - 어느 게이트든 SKIP(종료 77)은 통과가 아닙니다. 순정 단계에서 게이트가 하나라도 종료 77을 반환하면 단계 전체를 실패로 판정합니다.
 - `make test` 종료 코드만으로 판정하지 않습니다. fixture 누락에 따른 packaging skip과 소켓 금지 환경의 exit 77은 전체 명령에서 성공처럼 보일 수 있습니다. 실제 PASS/FAIL/SKIP과 이유를 기록합니다.
-- **시간 계열 ARM 시험과 flaky 보고**: 벽시계로 제품 시간 계약(기록 스레드 250 ms 자체 flush·50 ms 이하 잔여, 1.5 s 지연 가드, 워커 턴·idle 게이트 기한)을 단언하는 시험만 `tests/run_arm_timing.sh`로 최대 3회 실행합니다. 한 번이라도 통과하면 통과, 세 번 모두 실패하면 스위트 실패입니다. 임계값은 바꾸지 않으며 다른 ARM 시험은 재시도하지 않습니다. 로그 끝의 `== ARM timing-class flaky report` 블록과 `ARM_TIMING_RETRIES=n`, `ARM_TIMING_FAILED=n`을 확인하고, 릴리즈 노트에는 `ARM_TIMING_RETRIES` 값을 항상 적고 **1 이상이면** 재시도한 시험 이름·첫 실패 단언·부하를 함께 적습니다. 같은 시험이 연속 릴리즈에서 재시도되거나 부하 약 2 이하에서 재시도되면 실제 경쟁 조건일 수 있으므로 릴리즈 전에 원인을 조사합니다. 4코어에서 nice 0 작업이 코어를 모두 점유한 채 nice 10으로 돌리면 재시도해도 결정적으로 실패합니다(`journal_lag_bound` 미회복, `worker-session-test` 20 s alarm). 이때는 임계값을 바꾸지 말고 호스트가 조용할 때 다시 실행합니다. 근거: [ARM 시간 시험 안정화 기록](../validation/ARM_TIMING_STABILISATION_2026-10-10.md). 호스트 `test_worker_beta`의 같은 부류(`g3_garage`, `g3_cancel`)는 `tests/runtime/run_worker_beta_timing.sh`가 같은 규칙으로 재시도합니다.
+- **시간 계열 ARM 시험과 flaky 보고**: 벽시계로 제품 시간 계약(기록 스레드 250 ms 자체 flush·50 ms 이하 잔여, 1.5 s 지연 가드, 워커 턴·idle 게이트 기한)을 단언하는 시험만 `tests/run_arm_timing.sh`로 최대 3회 실행합니다. 한 번이라도 통과하면 통과, 세 번 모두 실패하면 스위트 실패입니다. 임계값은 바꾸지 않으며 다른 ARM 시험은 재시도하지 않습니다. 로그 끝의 `== ARM timing-class flaky report` 블록과 `ARM_TIMING_RETRIES=n`, `ARM_TIMING_FAILED=n`을 확인하고, 릴리즈 노트에는 `ARM_TIMING_RETRIES` 값을 항상 적고 **1 이상이면** 재시도한 시험 이름·첫 실패 단언·부하를 함께 적습니다. 같은 시험이 연속 릴리즈에서 재시도되거나 부하 약 2 이하에서 재시도되면 실제 경쟁 조건일 수 있으므로 릴리즈 전에 원인을 조사합니다. 4코어에서 nice 0 작업이 코어를 모두 점유한 채 nice 10으로 돌리면 재시도해도 결정적으로 실패합니다(`journal_lag_bound` 미회복, `worker-session-test` 20 s alarm). 이때는 임계값을 바꾸지 말고 호스트가 조용할 때 다시 실행합니다. 근거: [ARM 시간 시험 안정화 기록](../validation/ARM_TIMING_STABILISATION_2026-10-10.md). 호스트 `test_worker_beta`의 시간 계열 시험(`g3_garage`, `g3_cancel`, `g3_move`)은 `tests/runtime/run_worker_beta_timing.sh`가 같은 규칙으로 재시도합니다.
+- `g3_move`는 합성 yaw 이벤트의 송신 간격이 250 ms를 넘은 뒤 `MISSING_SENSOR` 리셋과
+  이른 시동 끔 저장이 이어지면 종료 77로 재시도합니다. 이른 저장은 60초 정차 쓰기의
+  훅 감시 전에 시작하며 `g3_store`의 `event=written,off=1,sync=1` 행으로 확인합니다.
+  첫 시도는 간격, 훅 시각, 모델 리셋과 저장 행을 남깁니다. 통과하려면 한 시도에서
+  정차 쓰기가 2,900 ms 이상 진행된 뒤 `wheels_moving`으로 rename에서 취소되어야
+  합니다. `writer_busy` 취소는 이 호스트 재시도 조건에 해당하지 않습니다.
+- `worker-session-test destroy`가 경계 이전 READY 또는 holdout BEGIN 단언에 실패하면, 첫 시도의 `worker_session_pre_boundary_begin`과 `worker_session_pre_boundary_end` 사이를 확인하십시오. 합성 입력과 워커의 JSONL 행을 경계 탐색 구간 끝까지 기록합니다. 재시도가 통과해도 첫 시도의 행은 ARM 로그에 남습니다.
 - G10 soak의 짧은 부팅에서 종료 77(시간 단언 불확정)은 실패로 셉니다. 부하가 높았던 실행은 부하 기록과 함께 다시 실행합니다.
 
 ### 단계별 확인 사항

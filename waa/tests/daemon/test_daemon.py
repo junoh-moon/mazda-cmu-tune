@@ -256,7 +256,7 @@ class Trial(unittest.TestCase):
             WAA_STATE=str(self.state),
             WAA_DIR=str(self.shim.path),
             # Each fixture is a fresh boot, including the preload's tmpfs
-            # publications and any score cutoff left by an earlier daemon.
+            # publications and any owner stop timestamp left by an earlier daemon.
             WAA_AAC_DIR=str(self.root / "waa-aac"),
             WAA_HMI_BUS=self.addr,
             WAA_PROC=str(self.proc.parent),
@@ -441,7 +441,7 @@ class Trial(unittest.TestCase):
         self.bca_cmd("signal 16 6 7 104 -")
 
     def expect_start(self, link, timeout):
-        # A dial can arrive while the AP's ready checkpoint is in flight.
+        # A dial can arrive while the AP is becoming ready.
         # Allow one empty WPP hold before the offer within the same deadline.
         deadline = time.monotonic() + timeout
         kind, payload = link.recv(timeout, "StartRequest")
@@ -1599,7 +1599,7 @@ class Trial(unittest.TestCase):
         start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active ", self.log())[1])
         end = start + 1000
         wait_for(lambda: time.monotonic_ns() // 1000000 >= end)
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n"
+        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
                                            f"1 {start} {end} 1000 1 1 0 100 0 1 0 -\n")
         (self.ap / "probe-audio").touch()
         requested = int(time.monotonic() * 1000)
@@ -3110,31 +3110,8 @@ class Trial(unittest.TestCase):
         standins.mkdir()
         env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(standins))
         shared = repo / "tests/radio_fixture.sh"
-        if shared.is_file():
-            subprocess.run(["sh", "-ec", '. "$1"; radio_fixture_prepare "$2"; radio_fixture_mount_tools "$3"',
-                            "radio-fixture", str(shared), str(root), str(standins)], env=env, check=True, timeout=10)
-        else:
-            # Same prepared tree and inode-preserving bind as the installer fixture.
-            image = "image-tim\n"
-            fixtures["data_persist/cmu-tune/radio/fw-tim/ti-connectivity/wl128x-fw-4-sr.bin"] = image
-            fixtures["data_persist/cmu-tune/radio/fw.pins"] = "tim " + hashlib.md5(image.encode()).hexdigest() + "\n"
-            fixtures["data_persist/cmu-tune/radio/updates-ours"] = ""
-            (root / "lib/firmware/updates").mkdir(parents=True)
-            for name, body in {
-                "mount": ('[ "$#" = 4 ] && [ "$1 $2" = "-o bind" ] && '
-                          'printf "%s\\n" "$3" > "$CMUTUNE_ROOT/mount-source" && '
-                          'printf "tmpfs %s none rw,bind 0 0\\n" "$4" > "$CMUTUNE_ROOT/proc/mounts" && '
-                          'exec ln -s "$3/ti-connectivity" "$4/ti-connectivity"'),
-                "stat": ('[ "$#" = 3 ] && [ "$1 $2" = "-c %d:%i" ] || exit 99\n'
-                         'path=$3; if [ "$path" = "$CMUTUNE_ROOT/lib/firmware/updates" ] && '
-                         '[ -s "$CMUTUNE_ROOT/mount-source" ]; then path=$(cat "$CMUTUNE_ROOT/mount-source"); fi\n'
-                         'exec /usr/bin/stat "$1" "$2" "$path"'),
-                "umount": ('[ "$#" = 2 ] && [ "$1" = -l ] && '
-                           'exec rm -f "$2/ti-connectivity" "$CMUTUNE_ROOT/mount-source" "$CMUTUNE_ROOT/proc/mounts"'),
-            }.items():
-                path = standins / name
-                path.write_text("#!/bin/sh\n" + body + "\n")
-                path.chmod(0o700)
+        subprocess.run(["sh", "-ec", '. "$1"; radio_fixture_prepare "$2"; radio_fixture_mount_tools "$3"',
+                        "radio-fixture", str(shared), str(root), str(standins)], env=env, check=True, timeout=10)
         for name, content in fixtures.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3682,7 +3659,7 @@ class Trial(unittest.TestCase):
         self.write_video(state.parent, 1, 0, 1, 30)
         start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active", self.log())[1])
         (state.parent / "gaps").write_text(
-            f"gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n1 {start} {start+1000} 1000 1 1 0 100 0 1 0 -\n")
+            f"gaps=1 pid=4242 rseq=1\n1 {start} {start+1000} 1000 1 1 0 100 0 1 0 -\n")
         self.advance(1)
         self.advance(60)
         self.logged("wlfw fx=")

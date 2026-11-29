@@ -10,7 +10,7 @@ The first classified FIX ends that hold. Reverse, an uncertain reverse latch, st
 
 The existing `g3_send` end records `fix/first_fix`, `cap/garage_1km` or `cap/garage_900s` in `reason/why`. The FIX end has `by=fix`. Both caps have `by=tick`. In `g3_store`, the existing departure-mark result (`mark=1`) gains `trigger` equal to `distance`, `turn` or `both`, and signed `turn_deg` since the parking reference rounded to 0.1°, or null if unavailable. The predicates use the unrounded values at the write request. The mark still invalidates the stored heading. In replay, 150 marks remained 150. The maximum mark grew from 257 to 295 bytes including newline. The largest send-window row occupied 209 bytes.
 
-On INSTALL boot 84 the ten-second wheel digest averaged 0.201 km/h and peaked at 1.92 km/h, about 0.56 m over the full interval. The recorded mark fell inside that interval and reported `m_b=0.1`. The old row lacks the trigger and turn delta. The retained inputs do not reproduce that mark in replay. Boot 85's real incoming M record was available and both builds refused it as `moving_at_end`.
+On INSTALL boot 84 the ten-second wheel digest averaged 0.201 km/h and peaked at 1.92 km/h, about 0.56 m over the full interval. The recorded mark fell inside that interval and reported `m_b=0.1`. The old row lacks the trigger and turn delta. The retained inputs do not reproduce that mark in replay. Boot 85's restore journal identifies the incoming M record. Reconstructing that record from the journal reproduced `moving_at_end` in both builds.
 
 ## Recorded exits
 
@@ -54,7 +54,7 @@ Only the saved heading and its checksum change. Every run uses the original whee
 
 ## Can stock identify a wrong hold sooner?
 
-All 63 replayed initial NO_FIX spans with a present stock bearing kept one value until FIX or the end of the recording. The collector's stale course also stayed constant on the three admitted exits. Its first valid poll came 0.143 s after classified FIX on boot 74, 0.196 s before on boot 78, and 0.175 s before on boot 80. On boot 85 it led by 0.520 s. Boot 81's poll led its first LOCATION by 34.842 s, but the replay already had FIX at the first send. It supplied no NO_FIX window to shorten.
+All 63 replayed initial NO_FIX spans with a present stock bearing kept one value until FIX or the end of the recording. The collector's stale course also stayed constant on the three admitted exits. Its first valid poll came 0.143 s after classified FIX on boot 74, 0.196 s before on boot 78, and 0.175 s before on boot 80. On boot 85 it led by 0.520 s. The first valid poll reported 0, 2, 24 and 0 km/h on boots 74, 78, 80 and 85 respectively. The corresponding wheels indicated 0, 13.0, 26.7 and 0 km/h. Boot 81's poll led its first LOCATION by 34.842 s, but the replay already had FIX at the first send. It supplied no NO_FIX window to shorten.
 
 Across 233 boot-tagged stock keeper archives, the retained pre-fix RMC sentences on boots 74, 78, 80 and 85 were void. The VTG sentences on those starts reported 0.0° at 0.0 knots with mode N. None of those boots retained either sentence in the last ten seconds before FIX. Boot 81 did retain active RMC samples at 0.1–0.2 knots. Those samples do not measure a moving departure. Earlier raw course logging is sparse. No observed input identified the rotated heading early. Wheels and yaw only measure motion since power-on, and the product has no independent garage direction at that point.
 
@@ -79,3 +79,7 @@ Of 32 starts with paired initial NO_FIX wheel-speed packets, only boots 74, 78 a
 | 9 | 88 | 167.8 / 178.7 |
 | 10 | 46 | 88.7 / 178.7 |
 | 11 | 88 | 26.5 / 128.4 |
+
+## MacBook verification
+
+On implementation commit `4881b418`, the amd64 runtime and replay shards returned 0 in 1,699 s and 85 s. The arm64 shard returned 0 in 1,475 s with zero timing retries. Each shard ran once. The runtime logged 2,095 G3 checks passed. The standard replay shard lacked two private case inputs and the trip sweep. Separate pods ran both private cases successfully and measured 0.973 coverage at the shipped 25 m cap and 0.990 at the 40 m ceiling.

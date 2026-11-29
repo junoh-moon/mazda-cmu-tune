@@ -2878,6 +2878,91 @@ class Trial(unittest.TestCase):
         calls = (self.ap / "calls").read_text().split()
         self.assertEqual(calls[calls.index("up") + 1:].count("status"), 1, calls)
 
+    def test_held_offer_precedes_slow_ready_snapshot(self):
+        # Boots 80/81/85/87: a dial and boot listener preceded AP readiness.
+        # Inject a slow sync on the real snapshot, long enough to expire the
+        # arm's one-second reading if the coordinator waits for it.
+        sync = self.root / "snapshot-sync"
+        self.env["WAA_TEST_READY_SYNC"] = str(sync)
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        (self.ap / "assigned").touch()
+        self.logged("reply=listen-ok", 12)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        published = time.monotonic_ns() // 1000000
+        (self.ap / "ready").touch()
+        self.shim.save()
+        self.happy(link, start_timeout=10)
+        self.logged("projection_activated")
+        wait_for(lambda: sync.exists() and "ap-ready end" in sync.read_text())
+        begin, end = [int(row.split()[2]) for row in sync.read_text().splitlines()]
+        log = self.log()
+        offer = int(re.search(r" pty_write_ms=(\d+)", log)[1])
+        active = int(re.search(r"^(\d+) projection_activated ", log, re.M)[1])
+        calls = (self.ap / "calls").read_text().split().count("status")
+        print(f"ready-to-offer={offer-published} ms status={calls} "
+              f"snapshot-sync-minus-offer={begin-offer} ms sync={end-begin} ms", flush=True)
+        self.assertEqual((calls, begin >= active >= offer), (1, True))
+        self.logged("ap_snapshot ")
+        ack = int(re.search(r" arm_ack_ms=(\d+)", self.log())[1])
+        self.assertLessEqual(published, ack)
+        self.assertLessEqual(ack, offer)
+        ready, start, done = map(int, re.search(
+            r" ap_snapshot ready_ms=(\d+) start_ms=(\d+) end_ms=(\d+) result=saved", self.log()).groups())
+        self.assertLessEqual(published, ready)
+        self.assertLessEqual(ready, active)
+        self.assertLessEqual(active, start)
+        self.assertLessEqual(start, begin)
+        self.assertLessEqual(end, done)
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertIn(f"\nap_ready_ms={ready}\n", snap)
+        self.assertIn("\nevent=ap-ready\n", snap)
+        self.assertTrue(snap.endswith("[end]\n"))
+
+    def test_shutdown_keeps_pending_ready_in_exit_snapshot(self):
+        self.start()
+        self.logged("sample=ap-ready")
+        self.stop_daemon()
+        self.assertEqual(self.daemon.returncode, 0)
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertIn("\nevent=exit\n", snap)
+        self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
+        self.assertRegex(self.log(), r" ap_snapshot .* result=combined\n")
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_pin_fault_captures_pending_ready_before_offer(self):
+        self.start()
+        self.logged("sample=ap-ready")
+        self.shim.pin = "failed"
+        self.shim.save()
+        first = self.state / "volatile.first"
+        wait_for(first.exists)
+        self.shim.pin = "ok"
+        self.shim.save()
+        self.stop_daemon()
+        snap = first.read_text()
+        self.assertIn("\nevent=pin-failed\n", snap)
+        self.assertIn(" pin=failed ", snap)
+        self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
+        self.assertTrue(snap.endswith("[end]\n"))
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_deferred_probe_keeps_pending_ready(self):
+        self.use_clock()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_start(link, 6)
+        self.hangup()
+        self.logged("finish reason=probe")
+        self.advance(31)
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: snap.exists() and "\nevent=probe\n" in snap.read_text())
+        self.assertRegex(snap.read_text(), r"\nap_ready_ms=\d+\n")
+        self.assertRegex(self.log(), r" ap_snapshot .* result=combined\n")
+
     def test_live_facts_changed_at_ack(self):
         """An arm answered after more than a second (a cold arm: jciAAPA's worker and the receiver's listener
         setup): the AP facts are read again before the offer."""
@@ -2893,6 +2978,11 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.quiet(0.2)
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 2)
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: snap.exists() and "event=ap-lost-before-offer\n" in snap.read_text())
+        self.assertRegex(snap.read_text(), r"\nap_ready_ms=\d+\n")
+        self.assertNotIn("pty_write_ms=", self.log())
 
     def test_hangup_while_held_and_fresh_dial(self):
         self.start(ready=False)
@@ -3512,6 +3602,7 @@ class Trial(unittest.TestCase):
         self.logged("memory transport=wireless sample=active kib=")
         (service / "status").write_text("VmRSS: 8400 kB\nVmHWM: 8600 kB\n")
         snap = self.state / "volatile.snap"
+        self.logged("ap_snapshot ")
         initial = snap.stat().st_ino
         (self.shim.path / "log").write_text("123 state active\n")
         counters(25)

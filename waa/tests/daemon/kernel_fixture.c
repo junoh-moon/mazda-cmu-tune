@@ -194,8 +194,9 @@ int fsync(int fd)
     const char *trial = getenv("WAA_TEST_ARM_START_DELAY");
     const char *phases = getenv("WAA_TEST_ARM_AP_DELAY");
     const char *sample = getenv("WAA_TEST_ARM_SAMPLE_DELAY");
+    const char *ready = getenv("WAA_TEST_READY_SYNC");
     const char *which = NULL;
-    if (trial || phases || sample) {
+    if (trial || phases || sample || ready) {
         char proc[64], data[1024];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
         int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -203,7 +204,10 @@ int fsync(int fd)
             ssize_t n = read(in, data, sizeof data - 1);
             close(in);
             data[n > 0 ? n : 0] = 0;
-            if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) &&
+            if (ready && !strncmp(data, "waa-snapshot-v1 ", 16) && strstr(data, "\nevent=ap-ready\n")) {
+                which = "ap-ready";
+                trial = ready;
+            } else if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) &&
                 (strstr(data, " gr=1 ") || strstr(data, " chipmax=0/0/0/0/1/27 "))) {
                 which = getpid() == coordinator ? "coordinator" : "worker";
                 trial = sample;

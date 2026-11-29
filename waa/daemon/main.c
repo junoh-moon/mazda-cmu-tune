@@ -43,7 +43,7 @@ static struct {
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
     int btstart_seen, cutoff_query_used, wired_seen;
-    int64_t fallback_due, signal_query_after, ap_facts_at;
+    int64_t fallback_due, signal_query_after, ap_facts_at, arm_ack_ms;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
@@ -58,7 +58,7 @@ static struct {
     /* evidence (adv1 C4/C7): pre-offer input, credential rows, deferred snapshot */
     unsigned long long pre_bytes;
     unsigned creds_requested, creds_written;
-    int64_t next_deferred;
+    int64_t next_deferred, pending_ready_ms;
     char deferred[80];
     const char *blocked, *shim_exit, *handsfree;
     char wait_reason[sizeof ((struct receiver *)0)->reply];
@@ -125,7 +125,7 @@ static int incident_exit(const char *event)
         goto done;
     *end = 0;
     /* An interrupted merge must not have a successful stop header. */
-    if (snapshot_save(d.record.boot, "exit-pending", d.ssid, d.key) ||
+    if (snapshot_save(d.record.boot, "exit-pending", d.ssid, d.key, d.pending_ready_ms) ||
         read_text("volatile.snap", out, SNAP_BYTES + 1) < 0)
         goto done;
     char *pending = strstr(out, "\nevent=exit-pending\n");
@@ -163,13 +163,23 @@ done:
 static int snapshot(const char *event)
 {
     int rc = 0;
+    int64_t start = d.pending_ready_ms ? wpp_now_ms() : 0;
+    const char *result = !strcmp(event, "ap-ready") ? "saved" : "combined";
     if (!incident_saved)
-        rc = snapshot_save(d.record.boot, event, d.ssid, d.key);
+        rc = snapshot_save(d.record.boot, event, d.ssid, d.key, d.pending_ready_ms);
     else if (!strcmp(event, "exit") || !strcmp(event, "stop-error"))
         rc = incident_exit(event);
+    else
+        result = "pinned";
     if (rc)
         note("snapshot_write_failed errno=%d", errno);
-    next_snapshot = wpp_now_ms() + SAMPLE_MS;
+    int64_t end = wpp_now_ms();
+    if (d.pending_ready_ms) {
+        note_at(end, "ap_snapshot ready_ms=%lld start_ms=%lld end_ms=%lld result=%s",
+                (long long)d.pending_ready_ms, (long long)start, (long long)end, rc ? "failed" : result);
+        d.pending_ready_ms = 0;
+    }
+    next_snapshot = end + SAMPLE_MS;
     d.deferred[0] = 0;
     return rc;
 }
@@ -454,7 +464,7 @@ static void finish(const char *reason, int failed)
     }
     if (charged)
         snapshot_first_next(); /* the charged failure itself, whatever its name (adv3 D1) */
-    if (offered && strcmp(reason, "probe"))
+    if ((offered && strcmp(reason, "probe")) || (failed && d.pending_ready_ms))
         snapshot(reason);
     else
         snapshot_soon(reason);
@@ -925,6 +935,8 @@ static void receiver_tick(void)
                 defer_admission("arm-timeout");
             return;
         }
+        if (d.pending)
+            d.arm_ack_ms = wpp_now_ms();
         d.pending = 0;
         if (!strcmp(s.pin, "failed"))
             stop_offers("pin-failed");
@@ -1219,10 +1231,10 @@ static void session_tick(int revents, int check_shim)
             d.start_started = 1;
             wpp_hu_out_consume(&d.hu, (size_t)n);
             if (!d.start_left) {
-                note("first_frame_ms=%lld pty_write_ms=%lld bca_observed_ms=%lld source=%s",
+                note("first_frame_ms=%lld pty_write_ms=%lld bca_observed_ms=%lld source=%s arm_ack_ms=%lld",
                      (long long)((d.held ? d.held : written) - d.seen),
                      (long long)written, (long long)d.seen,
-                     d.from_signal ? "signal" : "query");
+                     d.from_signal ? "signal" : "query", (long long)d.arm_ack_ms);
                 /* Queue-only callers time from enqueue. Here the PTY supplies
                    a later, observable handshake boundary under backpressure. */
                 d.hu.start_ms = d.offered_at = written;
@@ -1763,8 +1775,8 @@ static int run(void)
             } else if (ready) {
                 if (!ap_was_ready) {
                     ap_logs(); /* fallback and recovery rows precede readiness */
+                    d.pending_ready_ms = wpp_now_ms();
                     resource_point("ap-ready");
-                    snapshot("ap-ready");
                     no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
                     no_dial_at = now + no_dial_ms;
                 }
@@ -1903,12 +1915,19 @@ static int run(void)
             } else if (d.next_reread < until)
                 until = d.next_reread;
         }
-        if (d.phase != IDLE && now >= next_snapshot)
+        /* Leave the held dial, arm, PTY write and phone handshake free of
+           routine snapshot work. An incident or exit takes the ready stamp
+           into its own capture. A probe can do the same once the dial ends. */
+        if (d.pending_ready_ms && d.active)
+            snapshot("ap-ready");
+        else if (!d.pending_ready_ms && d.phase != IDLE && now >= next_snapshot)
             snapshot("live");
-        else if (d.deferred[0] && now >= d.next_deferred)
-            snapshot(d.deferred);
-        if (d.deferred[0] && d.next_deferred < until)
-            until = d.next_deferred;
+        else if (d.deferred[0] && (!d.pending_ready_ms || d.phase == IDLE)) {
+            if (now >= d.next_deferred)
+                snapshot(d.deferred);
+            else if (d.next_deferred < until)
+                until = d.next_deferred;
+        }
         /* No service-16 dial 120 s after the AP came up (a LEVEL3 refusal or
            a phone that never dials leaves no daemon event): keep the archived
            OEM segments once, without the failure slot or a charge (adv4 E2). */

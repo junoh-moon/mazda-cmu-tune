@@ -1013,7 +1013,7 @@ int keep_oem_archives(const char *why, const char *boot)
     return rc;
 }
 
-int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key)
+int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key, int64_t ap_ready_ms)
 {
     static char text[SNAP_LIMIT + 1], previous[SNAP_LIMIT + 1];
     if (sensitive(event, ssid, key))
@@ -1024,6 +1024,8 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
     n += clock_row(text + n, 128);
     text[n++] = '\n';
     size_t clock_end = n;
+    if (ap_ready_ms)
+        n += snprintf(text + n, sizeof text - n, "ap_ready_ms=%lld\n", (long long)ap_ready_ms);
     const char *shim = setting("WAA_DIR", "/tmp/waa"), *ap = setting("WAA_AP_RUN", "/var/run/waa-ap");
     /* The shim rotates log to log.1 (2 x 128 KiB). One SHIM_TAIL budget for
        both, newest first: log.1 only gets what log leaves, printed oldest first. */

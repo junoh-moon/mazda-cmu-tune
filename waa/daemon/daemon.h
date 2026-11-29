@@ -62,7 +62,7 @@ void sync_due_retry(void);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);
-int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key);
+int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key, int64_t ap_ready_ms);
 void snapshot_first_next(void);
 int keep_oem_archives(const char *why, const char *boot);
 long oem_newest(void);

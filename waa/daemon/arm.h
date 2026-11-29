@@ -124,7 +124,7 @@ void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
 void arm_link_at(long long start, long long duration, long long retransmits, int sco);
 void arm_stall_at(long long at, long long ms);
-void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000);
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, long long to, unsigned n200, unsigned n1000);
 void arm_gaps_at(int pid, unsigned long long r, long long from, long long to,
                  long long play_ms, unsigned n200, unsigned n1000);
 void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n1000);

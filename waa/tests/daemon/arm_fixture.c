@@ -3107,7 +3107,7 @@ static void unknown_call_score(void)
     CHECK(!arm_parse(slurp("radio-arm"), &after) && !after.hfp_missing && after.gr == 1,
           "an empty clipped record marked the leg's SCO coverage unknown");
     score_link(start - 60000, 60000, 77);
-    arm_gap_preview_at(61, 1, start - 60000, 4, 2);
+    arm_gap_preview_at(61, 1, start - 60000, start, 4, 2);
     arm_gaps_at(61, 2, start - 60000, start, 60000, 7, 3);
     arm_stall_at(start - 11000, 3000);
     arm_stall_at(start - 6000, 6000);
@@ -3306,6 +3306,72 @@ static void call_link_boundary(void)
     g_real_hfp = 0;
 }
 
+static void publish_gap_fixture(const struct gap_pub *pub, int pid)
+{
+    char path[640], snapshot[4096];
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    int n = gap_header(pub, pid, 0, snapshot, sizeof snapshot);
+    CHECK(gap_text(pub, snapshot + n, sizeof snapshot - (size_t)n) >= 0, "gap snapshot overflow");
+    put(path, snapshot);
+    stream_gap_rows();
+}
+
+static void call_audio_bounds(int carry)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    call_source();
+    const long long edge = (g_clock / 60000 + 1) * 60000;
+    const long long onset = edge + (carry ? -1300 : 15100);
+    const long long end = onset + 1500;
+    if (carry) {
+        g_clock = edge - 2000;
+        put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+        (void)hfp_window(g_clock - 1000, g_clock);
+    }
+    g_clock = edge + (carry ? -1000 : 15000);
+    put(sco_pcm, "closed\n");
+    call_ticks(edge + (carry ? 1000 : 17000));
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
+    struct gap_ring ring = {0};
+    struct gap_pub pub = {0};
+    const int pid = 610 + carry;
+    struct arm_trial empty, live, done;
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &empty), "bad empty preview checkpoint");
+
+    gap_close(&ring, onset, end, 1, 0);
+    gap_fold(&pub, ring.ev, 1, 0, &ring.play, g_clock, 0);
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &live), "bad live preview checkpoint");
+
+    const long long last = edge + (carry ? 59980 : 50000);
+    for (long long at = end; at + 20 <= last; at += 20)
+        gap_close(&ring, at, at + 20, 1, 0);
+    call_ticks(edge + (carry ? 63000 : 50000));
+    g_clock = edge + 63000;
+    gap_fold(&pub, ring.ev, 0, 0, &ring.play, g_clock, 0);
+    char minute[80];
+    snprintf(minute, sizeof minute, " agap r=1 t=%lld/%lld ", edge, edge + 60000);
+    mark();
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(row_since(minute), "journal regrouped the audio minute");
+    CHECK(!arm_parse(slurp("radio-arm"), &done), "bad finished audio checkpoint");
+    const struct arm_stat *score = &done.totals.s[SIDE_CHAL];
+    long long preview = live.totals.s[SIDE_CHAL].g1000;
+    printf("SCO audio carry=%d empty_missing=%u preview=%lld play=%lld long=%lld\n",
+           carry, empty.hfp_missing, preview, score->play, score->g1000);
+    CHECK(!empty.hfp_missing && !done.hfp_missing && preview == !carry &&
+          score->play == (carry ? 0 : last - onset) && score->g1000 == !carry,
+          "wrong SCO coverage for contributing audio");
+    g_real_hfp = 0;
+}
+
 static void call_score(void)
 {
     wipe();
@@ -3385,6 +3451,8 @@ int main(int argc, char **argv)
         lost_call_source();
         call_score();
         call_link_boundary();
+        call_audio_bounds(0);
+        call_audio_bounds(1);
         return !!fails;
     }
     if (argc == 2 && !strcmp(argv[1], "--migration")) { migration(); return !!fails; }

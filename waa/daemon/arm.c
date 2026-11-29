@@ -2026,10 +2026,12 @@ static void skip_gap_preview(void)
     g_dirty = g_adverse = 1;
 }
 
-void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000)
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, long long to, unsigned n200, unsigned n1000)
 {
+    if (!n200)
+        return;
     long long now = wpp_now_ms();
-    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, 0)) {
+    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, to)) {
         if (g.gp == pid && g.gr == r)
             skip_gap_preview();
         return;

@@ -725,6 +725,11 @@ The separate `daemon.stop` fence still controls teardown and provides a time fal
 The audio producer reports the pre-stop share of the closing minute, including overlapping players and pauses.
 If that share is unavailable, the daemon keeps the preceding evidence and treats the leg as cut. Gap, link and
 stall diagnostics continue through the channel probe.
+For SCO coverage the producer's tmpfs record carries `bounds=<first contributing playback>/<last end>` and
+its live header carries `live_at=<first contributing playback> live_to=<latest counted gap end>`. An
+empty preview does not test SCO coverage. The daemon still groups and encodes `agap` by the minute
+where each gap ends, with the original `t=` interval. Scoring looks back into the preceding minute for
+carry-in and can count partial playback when the session starts inside an idle minute.
 
 The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
 samples and `hfp=-` for incomplete coverage without a witnessed overlap. Idle coverage ends at the last

@@ -186,7 +186,8 @@ static int hfp_coverage(long long from, long long to)
 
 int hfp_window(long long from, long long to)
 {
-    hfp_sample(wpp_now_ms(), 0, 0);
+    long long now = wpp_now_ms();
+    hfp_sample(now, 0, to > hfp.sampled && to <= now);
     return hfp_coverage(from, to ? to : hfp.sampled);
 }
 

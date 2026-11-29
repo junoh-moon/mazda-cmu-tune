@@ -11,7 +11,7 @@ enum {
     GAP_REC_MAX = 1200, /* events one record keeps (two media players at 600 each); more: counted in ov */
     GAP_TEXT_MAX = 900, /* the encoded list of one record; the ladder keeps it bounded */
     GAP_KEEP = 8,       /* finished records the file keeps (8 minutes of a daemon that does not read it) */
-    GAP_LINE = GAP_TEXT_MAX + 2 * GAP_TEXT_MAX / 3 + 384,
+    GAP_LINE = GAP_TEXT_MAX + 2 * GAP_TEXT_MAX / 3 + 448,
     GAP_GRACE_MS = 2500 /* a minute's record is finished this long after the minute (late copies still fit it) */
 };
 struct gap_ev { long long from, until; unsigned gen; unsigned char lb, before, after; }; /* lb: closed by a Stop or the deinit, a lower bound */
@@ -21,6 +21,7 @@ struct gap_spans {
     struct gap_span span[8]; /* contiguous runs of playback, including overlapping players */
     unsigned n;
     long long evicted_until;
+    long long from, until; /* include spans evicted from the cutoff accounting */
 };
 /* Device observations use the same clock as the arrival endpoints. The longest
  * completed run retains its end time and accepted zero frames in ms. */
@@ -62,6 +63,7 @@ struct gap_pub {
     int open;
     long long bucket, from, cut_at;
     unsigned n, n200, n1000; /* measured gaps in the unfinished record, excluding Stop */
+    long long live_from, live_to; /* playback start and latest counted gap end */
     unsigned long long ov, rseq;
     long long rep_b;
     unsigned long long rep_ms;
@@ -75,6 +77,7 @@ struct gap_pub {
  * ended (the deinit; 0 none): the open record is finished there. Returns 1 when a record finished or its open gap counts changed. */
 int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned long long lost,
              const struct gap_play *play, long long now, long long cut);
+int gap_header(const struct gap_pub *p, int pid, unsigned closed, char *buf, size_t cap);
 /* the finished records, oldest first, one per line: "<rseq> <from> <to> <play_ms> <n100> <n200> <n1000> <list
  * threshold> <ov> <g0> <crc32 hex> <list|-> h=<five short-gap counts>/<total ms>" (README); -1 no room */
 int gap_text(const struct gap_pub *p, char *buf, size_t cap);

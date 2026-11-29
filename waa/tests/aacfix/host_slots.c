@@ -97,13 +97,13 @@ static void delayed_deinit(void)
     FILE *f = fopen(path, "r");
     CHECK(f && fgets(header, sizeof header, f), "deinit did not publish its closure witness");
     fclose(f);
-    CHECK(strstr(header, " closed=0 live=0/0 live_at=0\n"), "previous player's deinit closed the current session: %s", header);
+    CHECK(strstr(header, " closed=0 live=0/0 live_at=0 live_to=0\n"), "previous player's deinit closed the current session: %s", header);
     CHECK(!gst_media_audio_player_deinit(obj, 0), "second deinit failed");
     f = fopen(path, "r");
     CHECK(f && fgets(header, sizeof header, f), "second deinit did not publish");
     fclose(f);
     char expected[64];
-    snprintf(expected, sizeof expected, " closed=%lld live=0/0 live_at=0\n", current);
+    snprintf(expected, sizeof expected, " closed=%lld live=0/0 live_at=0 live_to=0\n", current);
     CHECK(strstr(header, expected), "current player's deinit did not close its session: %s", header);
     puts("ok a late deinit only closes its own media session");
 }

@@ -2073,7 +2073,8 @@ long long stream_radio_duration(long long at, long long ms)
     return ms > radio_stop - at ? radio_stop - at : ms;
 }
 
-void (*gap_preview_hook)(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000);
+void (*gap_preview_hook)(int pid, unsigned long long r, long long from, long long to,
+                         unsigned n200, unsigned n1000);
 void (*gap_hook)(int pid, unsigned long long r, long long from, long long to,
                  long long play_ms, unsigned n200, unsigned n1000);
 static void read_gap_rows(int changed_only)
@@ -2099,9 +2100,10 @@ static void read_gap_rows(int changed_only)
     unsigned closed = 0;
     sscanf(l, "gaps=1 pid=%*d rseq=%llu closed=%u", &published, &closed);
     unsigned partial2, partial1;
-    long long live_from = 0;
+    long long live_from = 0, live_to = 0;
     char *live = strstr(l, " live=");
-    int preview = live && sscanf(live, " live=%u/%u live_at=%lld", &partial2, &partial1, &live_from) >= 2;
+    int preview = live && sscanf(live, " live=%u/%u live_at=%lld live_to=%lld",
+                                 &partial2, &partial1, &live_from, &live_to) >= 2;
     if (changed_only) seen = file;
     if (pid != g_gap.pid)
         g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
@@ -2177,11 +2179,19 @@ static void read_gap_rows(int changed_only)
             n2 = short_gaps;
             n3 = long_gaps;
         }
+        long long score_from, score_to;
+        const char *bounds = strstr(l + end, " bounds=");
+        if (bounds && sscanf(bounds, " bounds=%lld/%lld", &score_from, &score_to) == 2 &&
+            score_from >= 0 && score_to > score_from) {
+            from = score_from;
+            if (score_to < to) to = score_to;
+        }
         if (gap_hook) gap_hook(pid, r, from, to, ms, n2, n3);
     }
     if (g_gap.rseq == published) {
         g_gap.closed = closed;
-        if (!radio_stop && preview && gap_preview_hook) gap_preview_hook(pid, published, live_from, partial2, partial1);
+        if (!radio_stop && preview && gap_preview_hook)
+            gap_preview_hook(pid, published, live_from, live_to, partial2, partial1);
     }
 }
 

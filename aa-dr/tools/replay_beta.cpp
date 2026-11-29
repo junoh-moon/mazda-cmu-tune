@@ -55,6 +55,7 @@
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace A = mx5::adapter;
@@ -209,6 +210,32 @@ std::vector<std::string> journal_files(const std::string& dir, const char* prefi
     return out;
 }
 
+// Detect a cut journal object, including cuts inside a string or a nested
+// array/object. The journal writers terminate each record with LF.
+bool complete_journal_row(const std::string& line, bool terminated) {
+    if (!terminated || line.empty() || line[0] != '{') return false;
+    std::string closing;
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quoted) {
+            if (c == '\\') ++i;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') quoted = true;
+        else if (c == '{' || c == '[') closing += c == '{' ? '}' : ']';
+        else if (c == '}' || c == ']') {
+            if (closing.back() != c) return false;
+            closing.pop_back();
+            if (closing.empty()) return line.find_first_not_of(" \t\r", i + 1) == std::string::npos;
+        }
+    }
+    return false;
+}
+bool read_failed(const std::ifstream& f) { return f.bad() || (f.fail() && !f.eof()); }
+std::string incomplete_row(const std::string& file, size_t line_number) {
+    return "incomplete JSONL record in " + file + ":" + std::to_string(line_number);
+}
+
 // Rows attributed to the latest boot row of their file. Rows before the first
 // boot row of a file continue the boot that was current at the end of the
 // next older rotation (<prefix>.N+1.jsonl, when present: a long boot spans
@@ -224,7 +251,7 @@ long rotation_index(const std::string& path) {
 }
 // newest_boot (optional): the last boot row of the first (newest) file.
 std::vector<Row> read_rows(const std::vector<std::string>& files, const char* boot_kind,
-                           std::vector<std::string>* boots, std::string* newest_boot = 0) {
+                           std::vector<std::string>* boots, std::string* error, std::string* newest_boot = 0) {
     // The boot current at the end of each file, oldest rotation first.
     std::map<long, std::string> end_boot;
     std::vector<size_t> order;
@@ -238,6 +265,7 @@ std::vector<Row> read_rows(const std::vector<std::string>& files, const char* bo
         std::string line, id;
         while (std::getline(f, line))
             if (!line.empty() && line[0] == '{' && kind_of(line) == boot_kind && str_field(line, "boot_id", &id)) boot = id;
+        if (error && read_failed(f)) { *error = "cannot read " + files[order[k]]; return {}; }
         if (n >= 0) end_boot[n] = boot;
     }
     std::vector<Row> rows;
@@ -245,7 +273,13 @@ std::vector<Row> read_rows(const std::vector<std::string>& files, const char* bo
         std::ifstream f(files[i].c_str());
         const long n = rotation_index(files[i]);
         std::string line, boot = n >= 0 && end_boot.count(n + 1) ? end_boot[n + 1] : std::string();
+        size_t line_number = 0;
         while (std::getline(f, line)) {
+            ++line_number;
+            if (error && !complete_journal_row(line, !f.eof())) {
+                *error = incomplete_row(files[i], line_number);
+                return {};
+            }
             if (line.empty() || line[0] != '{') continue;
             if (kind_of(line) == boot_kind && str_field(line, "boot_id", &boot)) {
                 if (std::find(boots->begin(), boots->end(), boot) == boots->end())
@@ -254,14 +288,15 @@ std::vector<Row> read_rows(const std::vector<std::string>& files, const char* bo
             }
             Row r; r.boot = boot; r.line = line; rows.push_back(r);
         }
+        if (error && read_failed(f)) { *error = "cannot read " + files[i]; return {}; }
     }
     return rows;
 }
 // RAW stream files (src/runtime/raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md):
 // logs/raw.<N>.jsonl.gz, oldest first, concatenated gzip members of trace-format
 // rows; every member starts with a raw_block row naming its boot. A member that
-// does not end (a cut file) is skipped. Exports before 2026-11-15 have none.
-std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read) {
+// does not end (a cut file) is skipped by default. Exports before 2026-11-15 have none.
+std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read, std::string* error) {
     std::vector<Row> rows;
     std::vector<std::pair<unsigned long, std::string> > files;
     if (DIR* d = opendir(dir.c_str())) {
@@ -277,16 +312,32 @@ std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read) {
     static mx5::zlibdyn::Api z;
     static int loaded = 0;
     if (!loaded) loaded = mx5::zlibdyn::load(z) ? 1 : -1;
-    if (loaded < 0) { fprintf(stderr, "replay_beta: no zlib, raw.*.jsonl.gz not read\n"); return rows; }
+    if (loaded < 0) {
+        if (error) *error = "no zlib, raw.*.jsonl.gz not read";
+        else fprintf(stderr, "replay_beta: no zlib, raw.*.jsonl.gz not read\n");
+        return rows;
+    }
     for (size_t i = 0; i < files.size(); ++i) {
-        std::ifstream f(files[i].second.c_str(), std::ios::binary);
-        const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string& file = files[i].second;
+        std::ifstream f(file.c_str(), std::ios::binary);
+        if (error && !f) { *error = "cannot read " + file; return {}; }
+        std::string bytes;
+        try {
+            bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        } catch (const std::ios_base::failure&) {
+            if (!error) throw;
+            *error = "cannot read " + file;
+            return {};
+        }
         ++*files_read;
-        size_t at = 0;
+        size_t at = 0, line_number = 0;
         while (at < bytes.size()) {
             z_stream s;
             memset(&s, 0, sizeof s);
-            if (z.inflate_init2(&s, 15 + 16, ZLIB_VERSION, int(sizeof s)) != Z_OK) break;
+            if (z.inflate_init2(&s, 15 + 16, ZLIB_VERSION, int(sizeof s)) != Z_OK) {
+                if (error) { *error = "cannot decompress " + file; return {}; }
+                break;
+            }
             s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(bytes.data() + at));
             s.avail_in = uInt(bytes.size() - at);
             std::string text;
@@ -300,7 +351,10 @@ std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read) {
             } while (rc == Z_OK && (s.avail_in || s.avail_out == 0));
             const size_t used = bytes.size() - at - s.avail_in;
             z.inflate_end(&s);
-            if (rc != Z_STREAM_END) break;   // cut member: the rest of the file is lost
+            if (rc != Z_STREAM_END) {
+                if (error) { *error = "invalid or incomplete gzip member in " + file; return {}; }
+                break;  // default recovery: the rest of the file is lost
+            }
             at += used;
             std::string boot;
             size_t p = 0;
@@ -309,6 +363,11 @@ std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read) {
                 if (e == std::string::npos) e = text.size();
                 const std::string line = text.substr(p, e - p);
                 p = e + 1;
+                ++line_number;
+                if (error && !complete_journal_row(line, e < text.size())) {
+                    *error = incomplete_row(file, line_number);
+                    return {};
+                }
                 if (line.empty() || line[0] != '{') continue;
                 if (kind_of(line) == "raw_block") { str_field(line, "boot_id", &boot); continue; }
                 Row r; r.boot = boot; r.line = line; rows.push_back(r);
@@ -330,7 +389,7 @@ bool valid_truth(const Fix& f) {
 // source: "auto" (adapter rows when present, else collector polls),
 // "adapter" or "poll". Polls also cover time without an AA session.
 bool load(const std::string& dir, const std::string& want_boot, double poll_hdop,
-          const std::string& source, Input* in, std::string* error) {
+          const std::string& source, bool strict_journal, Input* in, std::string* error) {
     *in = Input();
     const std::vector<std::string> trace = journal_files(dir, "trace.");
     const std::vector<std::string> collector = journal_files(dir, "collector.");
@@ -338,11 +397,14 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     if (trace.empty()) { *error = "no trace.*.jsonl in " + dir; return false; }
     std::vector<std::string> trace_boots, collector_boots;
     std::string newest_boot;
-    std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, &newest_boot);
+    std::string* journal_error = strict_journal ? error : nullptr;
+    std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, journal_error, &newest_boot);
+    if (!error->empty()) return false;
     // Raw rows of the RAW stream (motion batches, ORIGINAL sends, FIX
     // POSITION rows) are read with the trace; every row is in one of them.
     unsigned raw_files = 0;
-    const std::vector<Row> raw = read_raw_rows(dir, &raw_files);
+    const std::vector<Row> raw = read_raw_rows(dir, &raw_files, journal_error);
+    if (!error->empty()) return false;
     rows.insert(rows.end(), raw.begin(), raw.end());
     in->files += raw_files;
     std::string boot = want_boot;
@@ -465,7 +527,13 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
             sends[call] = hex;
         }
     }
-    if (source == "adapter" || (source == "auto" && !positions.empty())) {
+    const bool use_adapter = source == "adapter" || (source == "auto" && !positions.empty());
+    std::vector<Row> crow;
+    if (strict_journal || !use_adapter) {
+        crow = read_rows(collector, "collector_boot", &collector_boots, journal_error);
+        if (!error->empty()) return false;
+    }
+    if (use_adapter) {
         in->position_source = "adapter_position";
         for (std::map<uint64_t, Fix>::iterator i = positions.begin(); i != positions.end(); ++i) {
             Fix f = i->second;
@@ -477,7 +545,6 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
         }
     } else {
         in->position_source = "collector_position_poll";
-        const std::vector<Row> crow = read_rows(collector, "collector_boot", &collector_boots);
         for (size_t i = 0; i < crow.size(); ++i) {
             if (!same_boot(crow[i].boot, boot, collector_boots.size())) continue;
             const std::string& l = crow[i].line;
@@ -515,6 +582,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
 // ------------------------------------------------------------ options ----
 struct Options {
     std::string trip, report, csv, boot_id, corrupt, journal, position_source, engagement;
+    bool strict_journal, pre_cap_budget;
     // G3 record-only tracker (validation/G3_RECORD_ONLY_2026-10-11.md): off,
     // on (store results at once) or slow (each store write completes 3 s of
     // replay time later). g3_store: a directory holding the real store file
@@ -685,6 +753,7 @@ struct SendRecord {
     // came (real_outage_list).
     double lat, lon, heading, kmh;
     N::WheelEpisode episode;
+    double pre_cap_radius_m;
 };
 std::vector<SendRecord> sends;
 
@@ -732,6 +801,10 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
                 r.loss_first = pending[i].loss_first;
                 r.g3_bearing = pending[i].g3_bearing;
             }
+        // The controller saves this alongside the last successfully published
+        // snapshot. A replacement is the send that consumed that snapshot.
+        if (opt.pre_cap_budget && r.choice == A::BETA_REPLACEMENT)
+            r.pre_cap_radius_m = beta->last_honest_accuracy();
         sends.push_back(r);
         if (!opt.g3_send_out.empty()) g3_send_record(f, t, r);
     }
@@ -1073,7 +1146,7 @@ struct SendEval {
     uint8_t synthetic, replaced, payload_ok, accuracy_ok, contract_ok, after_return,
             has_truth, has_course, has_wheel, speed_ok;
     double accuracy_m, error_m, speed_mps, wheel_mps, gps_kmh, bearing_deg, course_deg,
-           bearing_error_deg, lat, lon;
+           bearing_error_deg, lat, lon, pre_cap_radius_m;
 };
 struct WindowEval {
     int32_t id, exit_status;
@@ -1133,6 +1206,7 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     s.elapsed_s = run_start != NONE && r.t >= run_start ? (r.t - run_start) / 1e9 : NAN;
     s.mode = r.mode; s.choice = r.choice; s.reason = r.reason; s.result = r.result;
     s.synthetic = r.synthetic;
+    s.pre_cap_radius_m = r.pre_cap_radius_m;
     s.cls = classify(r.mode, r.utc);
     uint8_t out[48];
     memcpy(out, r.outgoing, 48);
@@ -1428,11 +1502,12 @@ void replay(Cursor& c, uint64_t until, bool parent, size_t window_index) {
 }
 
 // ---------------------------------------------------------------- report ----
-struct Stat { size_t n; double median, p90, max; };
+struct Stat { size_t n; double min, median, p90, max; };
 Stat stat(std::vector<double> v) {
-    Stat s = {v.size(), NAN, NAN, NAN};
+    Stat s = {v.size(), NAN, NAN, NAN, NAN};
     if (v.empty()) return s;
     std::sort(v.begin(), v.end());
+    s.min = v.front();
     s.median = v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
     s.p90 = v[size_t(std::ceil(0.9 * v.size())) - 1];
     s.max = v.back();
@@ -1483,6 +1558,7 @@ void usage() {
         "                   [--engagement continuous|legacy|latest-course]\n"
         "                   [--truth-gap-ms N] [--course-min-kmh K] [--coverage-min F]\n"
         "                   [--boot-id ID] [--poll-hdop H] [--position-source auto|adapter|poll] [--report FILE.json] [--csv FILE.csv] [--check]\n"
+        "                   [--strict-journal] [--pre-cap-budget]\n"
         "                   [--journal FILE] [--self-test-corrupt payload|accuracy|mode]\n"
         "                   [--g3 off|on|slow] [--g3-store DIR] [--g3-out FILE]\n"
         "                   [--g3-send off|on] [--g3-send-out FILE] [--g3-rt S] [--g3-garage off|on]\n"
@@ -1649,6 +1725,8 @@ int main(int argc, char** argv) {
             opt.t30_pre = v == "on";
         }
         else if (a == "--map" && more) opt.map_file = argv[++i];
+        else if (a == "--strict-journal") opt.strict_journal = true;
+        else if (a == "--pre-cap-budget") opt.pre_cap_budget = true;
         else if (a == "--check") opt.check = true;
         else if (a == "--real-only") opt.real_only = true;
         else usage();
@@ -1657,7 +1735,10 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < opt.durations.size(); ++i)
         if (!(opt.durations[i] > 0)) usage();
     std::string error;
-    if (!load(opt.trip, opt.boot_id, opt.poll_hdop, opt.position_source, &in, &error)) { fprintf(stderr, "replay_beta: %s\n", error.c_str()); return 2; }
+    if (!load(opt.trip, opt.boot_id, opt.poll_hdop, opt.position_source, opt.strict_journal, &in, &error)) {
+        fprintf(stderr, "replay_beta: %s\n", error.c_str());
+        return 2;
+    }
 
     // --reverse-fence/--motion-fence runtime: before the first recorded row of a fence kind
     // the runtime has no input; a kind never recorded (older builds) admits.
@@ -1727,6 +1808,8 @@ int main(int argc, char** argv) {
     std::map<double, std::pair<int, int> > cov_by_d;
     std::vector<double> err_all, speed_err, bearing_all, bearing30, bearing60, gps_speed_err;
     size_t replaced = 0, with_truth = 0, covered = 0, engaged_windows = 0, crashed = 0;
+    std::vector<double> pre_cap_radii;
+    size_t pre_cap_covered = 0;
     double longest = baseline_longest;
     struct Worst { double err, acc, t0, d, elapsed; };
     std::vector<Worst> worst;
@@ -1796,6 +1879,10 @@ int main(int argc, char** argv) {
             ++with_truth;
             const bool ok = s.error_m <= s.accuracy_m;
             if (ok) ++covered;
+            if (opt.pre_cap_budget && std::isfinite(s.pre_cap_radius_m) && s.pre_cap_radius_m > 0) {
+                pre_cap_radii.push_back(s.pre_cap_radius_m);
+                if (s.error_m <= s.pre_cap_radius_m) ++pre_cap_covered;
+            }
             err_all.push_back(s.error_m);
             err_by_d[w.d_s].push_back(s.error_m);
             err_by_bucket[std::floor(s.elapsed_s / 10) * 10].push_back(s.error_m);
@@ -1907,6 +1994,13 @@ int main(int argc, char** argv) {
          std::to_string(engaged_windows) + ",\"crashed\":" + std::to_string(crashed) + "},";
     j += "\"replaced_sends\":" + std::to_string(replaced) + ",\"replaced_with_gps\":" + std::to_string(with_truth) +
          ",\"coverage\":" + num(coverage) + ",";
+    if (opt.pre_cap_budget) {
+        const Stat budget = stat(std::move(pre_cap_radii));
+        j += "\"pre_cap_budget\":{\"n\":" + std::to_string(budget.n) +
+             ",\"coverage\":" + num(budget.n ? double(pre_cap_covered) / budget.n : NAN) +
+             ",\"radius_m\":{\"min\":" + num(budget.min) + ",\"median\":" + num(budget.median) +
+             ",\"max\":" + num(budget.max) + "}},";
+    }
     j += "\"position_error_m\":{\"all\":" + stat_json(stat(err_all)) + ",\"by_duration\":{";
     bool first = true;
     for (std::map<double, std::vector<double> >::iterator i = err_by_d.begin(); i != err_by_d.end(); ++i) {

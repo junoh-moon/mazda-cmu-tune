@@ -242,17 +242,37 @@ $(BUILD)/test_pipeline: $(BUILD)/core_host.o src/runtime/core_bridge.cpp tests/i
 	$(CXX) $(CXX_WARN) src/runtime/core_bridge.cpp tests/integration/test_pipeline.cpp $(ADAPTER) $(BUILD)/core_host.o -lm -ldl -pthread -o $@
 # BETA replay harness (task T6): the real Pipeline, BetaController/bridge and
 # adapter driven from vehicle-style journals with a fake OEM send. CI uses a
-# synthetic fixture only. MX5DR_TRIP_DIR optionally replays a private local
-# journal directory; its report stays under $(BUILD) and is never committed.
+# synthetic fixture only. MX5DR_TRIP_DIR optionally checks a private local
+# journal directory; its reports stay under $(BUILD) and are never committed.
 $(BUILD)/replay_beta: tools/replay_beta.cpp src/runtime/drive_record_log.h src/runtime/zlib_dyn.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp src/runtime/worker_tick.h $(ADAPTER) src/adapter/adapter.h src/adapter/session_hooks.h $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 test-replay-beta: $(BUILD)/replay_beta
 	MX5DR_TEST_BUILD=$(abspath $(BUILD)) $(PYTHON) -m unittest discover -s tests/replay -v
-	@if [ -n "$$MX5DR_TRIP_DIR" ]; then \
-	  echo "replay_beta: private trip $$MX5DR_TRIP_DIR (report: $(BUILD)/replay_beta_trip.json)"; \
-	  $(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --sweep $${MX5DR_TRIP_SWEEP:-0:100000:2} \
-	    --report $(BUILD)/replay_beta_trip.json --csv $(BUILD)/replay_beta_trip.csv --check; \
+	@if [ -n "$$MX5DR_TRIP_DIR" ]; then $(MAKE) test-replay-trip; \
 	else echo "replay_beta: MX5DR_TRIP_DIR unset; private trip replay skipped"; fi
+
+.PHONY: test-replay-trip
+# Replay exit 1 denotes a check failure with reports available to summarize.
+test-replay-trip: $(BUILD)/replay_beta
+	@test -n "$$MX5DR_TRIP_DIR" || { echo "replay_beta: MX5DR_TRIP_DIR is required" >&2; exit 2; }
+	$(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --strict-journal --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" \
+	  --acc-cap on --coverage-min 0 --check --report "$(BUILD)/replay_beta_trip.json" --csv "$(BUILD)/replay_beta_trip.csv"
+	@rc=0; $(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --strict-journal --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" \
+	  --acc-cap off --coverage-min 0.95 --pre-cap-budget --check \
+	  --report "$(BUILD)/replay_beta_trip_40m_ceiling.json" --csv "$(BUILD)/replay_beta_trip_40m_ceiling.csv" || rc=$$?; \
+	if [ "$$rc" -gt 1 ]; then exit "$$rc"; fi; \
+	$(PYTHON) -I -c 'import json, sys; \
+	  ceiling, shipped = [json.load(open(path)) for path in sys.argv[1:]]; \
+	  budget = ceiling["pre_cap_budget"]; radii = budget["radius_m"]; \
+	  c40, c25, cb = (json.dumps(report["coverage"]) for report in (ceiling, shipped, budget)); \
+	  span = "/".join(json.dumps(radii[key]) for key in ("min", "median", "max")); \
+	  print(f"replay_beta: 25 m tunnel cap off, 40 m ceiling in force: coverage={c40}"); \
+	  print(f"replay_beta: shipped (25 m tunnel cap): coverage={c25}"); \
+	  print(f"replay_beta: estimator pre-cap budget: coverage={cb}, radius min/median/max={span} m"); \
+	  sys.exit("replay_beta: no replaced sends with GPS in one or both private sweeps" \
+	           if not all(r["replaced_with_gps"] for r in (ceiling, shipped)) else 0)' \
+	  "$(BUILD)/replay_beta_trip_40m_ceiling.json" "$(BUILD)/replay_beta_trip.json" && exit "$$rc"
+
 test-loader:
 	$(PYTHON) tests/runtime/test_loader_interposer.py
 

@@ -20,7 +20,7 @@ struct pin_file {
     struct pin_mapping mapping;
 };
 enum pin_verdict { PIN_VERIFIED = 1, PIN_BLM_LEASE, PIN_IFACE_LEASE, PIN_BLM_DIGEST,
-                   PIN_IFACE_DIGEST, PIN_MAPPING, PIN_FILE_CHANGED };
+                   PIN_IFACE_DIGEST, PIN_MAPPING, PIN_FILE_CHANGED, PIN_FILE_UNAVAILABLE };
 struct receiver_pin {
     char boot[37], blm_hash[65], iface_hash[65];
     int pid, verdict;
@@ -70,5 +70,7 @@ static inline int pin_same_file(const struct pin_file *p, const struct stat64 *s
            p->mtime_ns == s->st_mtim.tv_nsec && p->ctime == s->st_ctim.tv_sec &&
            p->ctime_ns == s->st_ctim.tv_nsec;
 }
-const char *receiver_pin_check(uintptr_t blm, uintptr_t iface, long long *ms);
+/* Both fields are NULL for a verified pair. Only a mismatch rules out self-verification. */
+struct pin_check { const char *mismatch, *fallback; };
+struct pin_check receiver_pin_check(uintptr_t blm, uintptr_t iface, long long *ms);
 #endif

@@ -51,15 +51,27 @@ backing mapping catches a replacement even if the verified path was restored bef
 The leases also cover same-timestamp writes. A writable open or shared writable mapping
 already in use prevents the verifier obtaining its read lease. A later write-open breaks it.
 
-A missing or late result, changed firmware, interrupted verifier, failed lease, stale record
-or mismatched mapping leaves this jciAAPA process in stock pass-through for its lifetime.
-A wired session uses its original callbacks and XML in that case. A later result does not
-take over a running session. A process without the BLM creates no shim files or thread.
-Successful activation resolves the real functions and creates its FIFO, wake pipe and control
-thread before publishing `pin=ok`. The existing pin row reports `verifier=daemon files=2`,
-`hashing N ms` for the verifier, `stock_wait_ms=N` for the receiver's pin checks, and
-`activation N ms` through synchronous setup. A completed refusal names the failed check and its elapsed time.
-A duration of −1 means there was no usable current result. The fields contain no device or network identifiers.
+If the first hook arrives before publication, the verifier has died, the record is invalid
+or from an earlier boot, or the leases, file metadata or mappings cannot be checked, the
+calling thread hashes both stock paths itself. It compares the full SHA-256 digests against
+the same compiled pins and performs the same mapped-word checks. This also applies to a
+wired start with the daemon absent. A match preserves the usual callback wrappers and H12
+attribute selection, including a valid derived AAC file. The shim makes the decision once
+per process. A later publication does not change an active session.
+
+A digest mismatch, a change to a verified file, a different mapped inode, or a failed
+interface word check leaves the stock callbacks and XML in place. Failure to read a file
+during the shim's own hash also refuses activation. When the daemon observes `pin=failed`,
+it writes `disable-next-start`. A successful self-check publishes `pin=ok` and leaves later
+boots enabled. A process without the BLM creates no shim files or thread.
+
+Successful activation resolves the real functions and creates the FIFO, wake pipe and control
+thread before publishing `pin=ok`. The existing pin row reports `verifier=daemon` for a
+daemon decision or `verifier=self fallback=<reason>,` for a synchronous hash. On either
+path, `hashing N ms` comes from the process that did the verification, `stock_wait_ms=N`
+measures the first hook through the pin checks, and `activation N ms` includes synchronous
+setup. An unexpected library path is refused before either verifier runs (`verifier=none`,
+hashing −1 ms). These fields contain no device or network identifiers.
 
 As before, the admission decision applies to the mapped libraries at activation. Subsequent
 changes to process memory or writes to its backing files after admission are outside that

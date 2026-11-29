@@ -6,8 +6,10 @@ At coordinator startup a separate `--receiver-pin` worker requests core 1 and ve
 two stock receiver libraries. It publishes the complete result in root-private tmpfs and
 sleeps holding read leases. A write request releases the leases by terminating the worker.
 The coordinator's existing poll loop reaps its exit, and coordinator death releases the
-worker and leases. A missing proof leaves jciAAPA available for stock wired use. The shim
-README describes the boot record, first-call checks and timing fields. [Receiver activation](../shim/README.md)
+worker and leases. If the verifier cannot finish or its proof is unavailable, the first
+jciAAPA hook hashes the libraries itself. A successful fallback keeps wireless enabled and
+preserves the wired stream configuration. The coordinator writes the durable pin-failure
+latch when it observes a failed receiver pin. [Receiver activation](../shim/README.md)
 
 The installer generates `/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml` from the pinned stock XML. It adds serial service 16 for wireless Android Auto and sets hands-free feature bit 9, “eSCO S4 settings supported” (`0x0000006F` → `0x0000026F`). Bluetooth voice shares the antenna with projection Wi-Fi during wireless AA. The bit invites the phone to request a more robust voice link. With wireless off, the IMU configuration in `bt/` adds only service 15 and keeps the stock hands-free word.
 

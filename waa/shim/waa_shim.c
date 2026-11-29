@@ -2131,7 +2131,7 @@ static void *control_thread(void *arg)
 
 static void activate_once(void)
 {
-    char bp[256], ip[256];
+    char bp[256], ip[256], verifier[80] = "none";
     uintptr_t bb, ib;
     long long t0 = mono_ms();
     long long hash_ms = -1;
@@ -2143,7 +2143,18 @@ static void activate_once(void)
     }
     const char *why = 0;
     if (strcmp(bp, WAA_BLM_PATH) || strcmp(ip, WAA_IFACE_PATH)) why = "unexpected path";
-    else why = receiver_pin_check(bb, ib, &hash_ms);
+    else {
+        struct pin_check pin = receiver_pin_check(bb, ib, &hash_ms);
+        why = pin.mismatch;
+        if (pin.fallback) {
+            char h[65];
+            long long start = mono_ms();
+            if (!waa_sha256_file(bp, h) || strcmp(h, WAA_BLM_SHA256)) why = "blmjciaapa.so sha256 mismatch";
+            else if (!waa_sha256_file(ip, h) || strcmp(h, WAA_IFACE_SHA256)) why = "libaap_interface.so sha256 mismatch";
+            hash_ms = mono_ms() - start;
+            snprintf(verifier, sizeof verifier, "self fallback=%s,", pin.fallback);
+        } else strcpy(verifier, "daemon");
+    }
     if (!why && (*(uint32_t *)(ib + WAA_IFACE_PIN1_AT) != WAA_IFACE_PIN1_VAL ||
                  *(uint32_t *)(ib + WAA_IFACE_PIN2_AT) != WAA_IFACE_PIN2_VAL))
         why = "libaap_interface.so mapping mismatch";
@@ -2198,13 +2209,13 @@ static void activate_once(void)
         g_pin = PIN_FAILED; /* published before any contender leaves the once boundary */
         if (fd >= 0) close(fd);
         if (keep >= 0) close(keep);
-        lg("pin failed (%s; blm=%s iface=%s, verifier=daemon hashing %lld ms, stock_wait_ms=%lld, activation %lld ms): pass-through for "
-           "the life of this process\n", why, bp, ip, hash_ms, stock_pin_ms, mono_ms() - t0);
+        lg("pin failed (%s; blm=%s iface=%s, verifier=%s hashing %lld ms, stock_wait_ms=%lld, activation %lld ms): pass-through for "
+           "the life of this process\n", why, bp, ip, verifier, hash_ms, stock_pin_ms, mono_ms() - t0);
         if (dir_ok) write_state(); /* no control thread: single writer */
         return;
     }
-    lg("pinned blm bias=%#lx iface bias=%#lx (verifier=daemon files=2 hashing %lld ms, stock_wait_ms=%lld, activation %lld ms)\n", (unsigned long)bb,
-       (unsigned long)ib, hash_ms, stock_pin_ms, mono_ms() - t0);
+    lg("pinned blm bias=%#lx iface bias=%#lx (verifier=%s files=2 hashing %lld ms, stock_wait_ms=%lld, activation %lld ms)\n", (unsigned long)bb,
+       (unsigned long)ib, verifier, hash_ms, stock_pin_ms, mono_ms() - t0);
     lg("recover %s\n", g_rx_off ? "off (fingerprint)" : "on");
     publish_pin_ok(); /* the control thread publishes the first state */
 }

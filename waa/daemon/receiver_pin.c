@@ -41,13 +41,15 @@ static enum pin_verdict verify_files(struct receiver_pin *pin)
         void *p = mmap(NULL, 1, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) return PIN_MAPPING;
         addr[i] = (uintptr_t)p;
-        if (!waa_sha256_fd(fd, hash) || strcmp(hash, want[i]))
+        if (!waa_sha256_fd(fd, hash)) return PIN_FILE_UNAVAILABLE;
+        if (strcmp(hash, want[i]))
             return i ? PIN_IFACE_DIGEST : PIN_BLM_DIGEST;
     }
     if (!pin_mappings(addr, map)) return PIN_MAPPING;
     for (int i = 0; i < 2; i++) {
         munmap((void *)addr[i], 1);
-        if (lstat64(paths[i], &s) || !pin_same_file(&pin->files[i], &s)) return PIN_FILE_CHANGED;
+        if (lstat64(paths[i], &s)) return PIN_FILE_UNAVAILABLE;
+        if (!pin_same_file(&pin->files[i], &s)) return PIN_FILE_CHANGED;
         pin->files[i].mapping = map[i];
     }
     return PIN_VERIFIED;

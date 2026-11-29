@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 RECEIVER = HERE.parent / "receiver"
 SHIM = HERE.parent.parent / "shim"
 sys.path.insert(0, str(RECEIVER))
-from gate import private_queue, child  # noqa: E402  (Codex receiver gate helpers)
+from gate import private_queue, child, wait_log  # noqa: E402  (Codex receiver gate helpers)
 
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",
        "-mfloat-abi=softfp", "-marm"]
@@ -217,30 +217,35 @@ class Rig:
         gateprofile.install(self.dp)  # car profile: libpatch.conf + libpatch-aap_service.so (adv1 A9)
 
     @contextmanager
-    def verifier(self, binds=(), case="valid"):
+    def verifier(self, binds=(), case="valid", **settings):
         daemon = Path(self.args.mx5dr).parent / "waa/waa-daemon"
         extra = [*binds, (daemon, "/data_persist/receiver-verifier"),
                  (self.b / "interrupt-pin.so", "/data_persist/interrupt-pin.so")]
         record = self.tmp / "waa-receiver-pin/ready"
-        log = self.root / "verifier.log"
+        log = self.root / ("coordinator.log" if case in ("daemon", "racing") else "verifier.log")
         cmd = self.cmd(extra) + ["/data_persist/receiver-verifier"]
-        if case != "daemon":
+        if case not in ("daemon", "racing"):
             cmd.append("--receiver-pin")
-        preloads = "/data_persist/interrupt-pin.so" if case in ("pending", "killed") else ""
-        env = guest_env(preloads, WAA_STATE="/data_persist/pin-daemon", WAA_AP="/bin/true")
+        preloads = "/data_persist/interrupt-pin.so" if case in ("pending", "killed", "racing", "read-error") else ""
+        env = guest_env(preloads, WAA_STATE="/data_persist/pin-daemon", WAA_AP="/bin/true", **settings)
+        if case == "read-error":
+            env["WAA_TEST_PIN_READ_ERROR"] = "1"
+        if case == "racing":
+            os.mkfifo(self.tmp / "resume-hash")
+            env["WAA_TEST_PIN_RESUME"] = "/tmp/resume-hash"
         if case == "pending":
             env["WAA_TEST_PIN_PAUSE"] = "1"
         with log.open("w") as out:
             proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=out, start_new_session=True)
             try:
-                if case in ("changed", "writable", "killed"):
+                if case in ("changed", "writable", "killed", "read-error"):
                     rc = proc.wait(timeout=15)
                     if not rc or record.exists() != (case != "killed") or (case == "killed" and
                                                      "interrupted during BLM hash" not in log.read_text()):
                         raise Fail(f"L1 {case}: expected completed refusal only after a verifier decision, rc={rc}")
                 else:
                     def ready():
-                        if case == "pending":
+                        if case in ("pending", "racing"):
                             return "interrupted during BLM hash" in log.read_text()
                         return record.exists()
 
@@ -391,26 +396,31 @@ def pin_work(args, work, b, shim, report):
     (report / "L1-pin-work.log").write_text(result.stdout)
     if result.returncode or "PASS-THROUGH ok" not in result.stdout:
         raise Fail("L1 pin-work: stock call did not return normally")
+    reads = hook_library_reads(result.stdout)
+    if "same=0 owner=libwaa-jciaapa.so" not in result.stdout or "/proc/locks" not in result.stdout:
+        raise Fail("L1 pin-work: verifier or successful activation missing in trace")
+    if reads:
+        raise Fail(f"L1 pin-work: stock hook opened pinned libraries: {reads}")
+    ok("L1", "stock hook library bytes read=0, wired pass-through ok")
+
+
+def hook_library_reads(out):
     # The guest loader itself reads ELF headers before any of the BLM slots is called.
-    trace = result.stdout.split("dlopen ok bias=", 1)[1]
+    trace = out.split("dlopen ok bias=", 1)[1]
     files = {}
-    total = opens = 0
+    reads = {}
     for line in trace.splitlines():
         opened = re.search(r'(\d+) open(?:at)?\([^"]*"(/jci/aapa/blmjciaapa.so|/usr/lib/libaap_interface.so)".*?= (\d+)', line)
         if opened:
-            opens += 1
+            reads.setdefault(opened[2], 0)
             files[opened[1], opened[3]] = opened[2]
         io = re.search(r'(\d+) (read|close)\((\d+)[,)].*?= (\d+)', line)
         if io and (io[1], io[3]) in files:
             if io[2] == "close":
                 del files[io[1], io[3]]
             else:
-                total += int(io[4])
-    if total == 0 and ("same=0 owner=libwaa-jciaapa.so" not in result.stdout or "/proc/locks" not in trace):
-        raise Fail("L1 pin-work: verifier or successful activation missing in trace")
-    if opens or total:
-        raise Fail(f"L1 pin-work: stock hook read {total} library bytes for verification, expected 0")
-    ok("L1", f"stock hook library bytes read={total}, wired pass-through ok")
+                reads[files[io[1], io[3]]] += int(io[4])
+    return reads
 
 
 def flip_last_byte(path):
@@ -422,19 +432,53 @@ def flip_last_byte(path):
         f.write(bytes([value ^ 1]))
 
 
+def coordinator_latched(rig):
+    # With BDS present and no HMI bus, the first HMI connection attempt follows
+    # observe_idle_shim() in the coordinator. Check the durable result after that pass.
+    bds = rig.tmp / "proc/123"
+    bds.mkdir(parents=True)
+    (bds / "cmdline").write_bytes(b"/jci/bds/bds\0-configFilePath\0/data_persist/waa/BdsConfiguration.xml\0")
+    (bds / "stat").write_text("123 (bds) S 1 " + "0 " * 17 + "100 0\n")
+    state = rig.dp / "pin-daemon"
+    (rig.tmp / "waa-receiver-pin/ready").unlink(missing_ok=True)
+    with rig.verifier(case="daemon", WAA_PROC="/tmp/proc") as daemon:
+        wait_log(daemon, state / "daemon.log", "hmi_unavailable attempt=1")
+        (state / "daemon.stop").touch()
+        if daemon.wait(timeout=30):
+            raise Fail("latch check: coordinator did not stop cleanly")
+    latch = state / "disable-next-start"
+    if latch.exists():
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if latch.read_text() != f"reason=pin-failed boot={boot}\n":
+            raise Fail("latch check: durable pin-failed reason missing")
+        return True
+    return False
+
+
 def pin_failures(args, work, b, shim, report):
-    """A bad or incomplete proof may never wrap even the first stock registration."""
-    for case in ("missing", "stale", "changed", "writable", "swapped", "mapping",
-                 "written", "breaking", "pending", "killed", "dead"):
+    """An unavailable verifier defers to the full hashes. A known mismatch stays inert."""
+    fallback = {"missing": "no verifier record", "bad-fallback": "no verifier record",
+                "pending": "no verifier record", "killed": "no verifier record",
+                "dead": "invalid verifier record", "stale": "stale verifier record",
+                "writable": "libaap_interface.so lease unavailable", "breaking": "verifier lease lost",
+                "invalid": "invalid verifier record", "read-error": "verifier file unavailable"}
+    mismatch = {"changed": "libaap_interface.so sha256 mismatch", "bad-fallback": "libaap_interface.so sha256 mismatch",
+                "mapping": "mapped inode changed", "swapped": "verified file changed", "written": "verified file changed"}
+    for case in sorted(fallback.keys() | mismatch.keys()):
         rig = Rig(args, work, "l1-pin-" + case, b, shim)
         iface = rig.root / "libaap_interface.so"
         src = args.stock / "usr/lib/libaap_interface.so"
         shutil.copyfile(src, iface)
         binds = [(iface, "/usr/lib/libaap_interface.so")]
-        if case == "changed":
+        if case in ("changed", "bad-fallback"):
             flip_last_byte(iface)
         with ExitStack() as stack:
-            if case != "missing":
+            if case == "invalid":
+                record = rig.tmp / "waa-receiver-pin/ready"
+                record.parent.mkdir(mode=0o700)
+                record.write_bytes(b"incomplete")
+                record.chmod(0o600)
+            elif case not in ("missing", "bad-fallback"):
                 if case == "writable":
                     stack.enter_context(iface.open("r+b"))
                 check_binds = list(binds)
@@ -470,33 +514,44 @@ def pin_failures(args, work, b, shim, report):
                 # its bind placeholders before another PRoot starts the guest loader.
                 verifier.wait(timeout=15)
             mode = "bind-restored" if case == "mapping" else "bind"
-            r = subprocess.run(rig.cmd(binds) + ["/data_persist/blm_host", mode],
-                               env=guest_env(preload(["waa"])), capture_output=True, text=True, timeout=30)
-            out = r.stdout + r.stderr
+            r = subprocess.run(rig.cmd(binds) + ["/data_persist/blm_host", mode, "1"],
+                               env=guest_env(preload(["waa"]), QEMU_STRACE="1"), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, timeout=30)
+            out = r.stdout
             (report / f"L1-pin-{case}.log").write_text(out)
-            state = rig.tmp / "waa/state"
-            if not state.exists() or "pin=failed" not in state.read_text() or (rig.tmp / "waa/ctl").exists():
-                reason = state.read_text().split(" pin=")[-1].split()[0] if state.exists() else "no state"
-                raise Fail(f"L1 {case}: expected failed pin, no FIFO and stock callbacks; "
-                           f"got {reason}, guest rc={r.returncode}\n{r.stderr[-1000:]}")
-            for api in ("CDRP_ConnectedDeviceSignal_enable cb", "eDevMgrRegisterProcess(mask 8) r=1 enabled"):
-                if not re.search(rf"^IDENTITY {re.escape(api)} same=1", out, re.M):
-                    raise Fail(f"L1 {case}: {api} substituted under failed pin")
-            if r.returncode or "PASS-THROUGH ok" not in out:
-                raise Fail(f"L1 {case}: wired pass-through mismatch")
-            log = (rig.tmp / "waa/log").read_text()
-            expected = {"mapping": "mapped inode changed", "stale": "stale verifier record",
-                        "swapped": "verified file changed", "dead": "invalid verifier record",
-                        "changed": "libaap_interface.so sha256 mismatch",
-                        "writable": "libaap_interface.so lease unavailable",
-                        "breaking": "verifier lease lost", "pending": "no verifier record"}.get(case)
-            if expected and f"pin failed ({expected};" not in log:
-                raise Fail(f"L1 {case}: expected {expected}: {log}")
-            if case in ("changed", "writable") and not re.search(r"verifier=daemon hashing \d+ ms", log):
-                raise Fail(f"L1 {case}: missing duration of rejected verification")
-            if log.count("pin failed (") != 1 or "stock_wait_ms=" not in log:
-                raise Fail(f"L1 {case}: missing pin failure and stock wait")
-            ok("L1", f"{case}: pin failed, no FIFO, stock callbacks and wired pass-through ok")
+        if r.returncode or "PASS-THROUGH ok" not in out:
+            raise Fail(f"L1 {case}: wired pass-through mismatch, guest rc={r.returncode}")
+        failed = case in mismatch
+        pin = "failed" if failed else "ok"
+        state = dict(kv.split("=", 1) for kv in (rig.tmp / "waa/state").read_text().split())
+        reads = hook_library_reads(out)
+        log = (rig.tmp / "waa/log").read_text()
+        latched = coordinator_latched(rig)
+        if state["pin"] != pin or latched != failed:
+            raise Fail(f"L1 {case}: expected pin={pin}, got pin={state['pin']}, "
+                       f"shim read {sum(reads.values())} bytes, latch={latched}")
+        if (rig.tmp / "waa/ctl").is_fifo() == failed:
+            raise Fail(f"L1 {case}: wrong control FIFO state")
+        identity = "same=1" if failed else "same=0 owner=libwaa-jciaapa.so"
+        for api in ("CDRP_ConnectedDeviceSignal_enable cb", "eDevMgrRegisterProcess(mask 8) r=1 enabled"):
+            if f"IDENTITY {api} {identity}" not in out:
+                raise Fail(f"L1 {case}: expected {api} {identity}")
+        expected_reads = {}
+        if case in fallback:
+            for path in ("/jci/aapa/blmjciaapa.so", "/usr/lib/libaap_interface.so"):
+                expected_reads[path] = (args.stock / path[1:]).stat().st_size
+        if reads != expected_reads:
+            raise Fail(f"L1 {case}: stock hook read {reads}, expected {expected_reads}")
+        via = "self" if case in fallback else "daemon"
+        prefix = f"pin failed ({mismatch[case]};" if failed else "pinned blm "
+        rows = [line for line in log.splitlines() if prefix in line]
+        timing = re.search(rf"verifier={via} .*?hashing (\d+) ms, stock_wait_ms=(\d+)", rows[0]) if len(rows) == 1 else None
+        if not timing:
+            raise Fail(f"L1 {case}: missing pin decision or {via} timings: {log}")
+        if case in fallback and f"fallback={fallback[case]}," not in rows[0]:
+            raise Fail(f"L1 {case}: missing fallback reason: {rows[0]}")
+        ok("L1", f"{case}: pin={pin} verifier={via} bytes={sum(reads.values())} latch={int(latched)} "
+           f"hashing {timing[1]} ms, stock_wait_ms={timing[2]}")
 
 
 def no_blm(args, work, b, shim, report):

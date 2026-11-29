@@ -1593,7 +1593,9 @@ private:
         }
         bool lost(const G3Sample& s) const { return lost(s.motion,s.gear_generation); }
     };
-    navigation::ParkBody normal_ref_{},stood_ref_{},off_ref_{};
+    navigation::ParkBody normal_ref_=navigation::ParkBody();
+    navigation::ParkBody stood_ref_=navigation::ParkBody();
+    navigation::ParkBody off_ref_=navigation::ParkBody();
     char pending_audit_[224]={};
     ParkProof pending_proof_, disk_proof_;
     bool body_used_, stood_body_, off_body_;

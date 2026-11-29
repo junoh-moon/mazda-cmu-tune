@@ -579,8 +579,8 @@ private:
     YawRecord beta_yaw_[HISTORY_CAPACITY];
     size_t beta_yaw_size_, beta_yaw_next_;
     G3Motion g3_;
-    ParkGear park_gear_{};
-    ParkBody park_body_{};
+    ParkGear park_gear_=ParkGear();
+    ParkBody park_body_=ParkBody();
     // v1.0.7 outage heading: eps learner (process lifetime, never reset),
     // the gyro shadow core of the current outage and its episode record.
     WheelEps wheel_eps_;

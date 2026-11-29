@@ -12,7 +12,7 @@
 
 namespace mx5 { namespace runtime {
 inline int gear_socket(const char* root,bool listener) {
-    sockaddr_un addr={};addr.sun_family=AF_UNIX;
+    sockaddr_un addr=sockaddr_un();addr.sun_family=AF_UNIX;
     int n=snprintf(addr.sun_path+1,sizeof(addr.sun_path)-1,"%s/g3-gear",root);
     if(n<=0 || size_t(n)>=sizeof(addr.sun_path)-1)return -1;
     socklen_t len=offsetof(sockaddr_un,sun_path)+1+n;
@@ -36,12 +36,12 @@ public:
         if(peer_<0) {
             int fd=accept(listener_,0,0);
             if(fd<0)return;
-            ucred cred={};socklen_t n=sizeof cred;
+            ucred cred=ucred();socklen_t n=sizeof cred;
             if(fcntl(fd,F_SETFD,FD_CLOEXEC)<0 || getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cred,&n) || cred.uid!=uid_) { close(fd);return; }
             peer_=fd;remote_=0;
         }
         for(unsigned i=0;i<32;++i) {
-            navigation::ParkGear g={};
+            navigation::ParkGear g=navigation::ParkGear();
             ssize_t n=recv(peer_,&g,sizeof g,MSG_TRUNC|MSG_DONTWAIT);
             if(n<0 && (errno==EAGAIN || errno==EINTR))return;
             if(n==sizeof g && g.ns>now) {

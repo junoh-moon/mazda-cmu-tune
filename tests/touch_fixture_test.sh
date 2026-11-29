@@ -409,7 +409,7 @@ d02() {   # $1 = race | partfail; prints the screens, then the files on the USB
       echo 'run_menu() { d=$USB/cmutune-logs/save-001; mkdir -p "$d"; cp "$BASE/logs/boot-0006-89abcdef.txt" "$d/"'
       echo '    if [ "$MODE" = race ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; echo snapshot_uptime=180.00 >> "$BASE/logs/boot-0007-01234567.txt"; fi'
       echo '    echo "Copied 1 logs to USB." > "$OUT"; }'
-      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start do_save_all; do tfn "$f"; done
+      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start freeze_waa_save do_save_all; do tfn "$f"; done
       echo 'do_save_all; echo "--"; cd "$USB" && find . -type f | sort'
     } > "$D2/t.sh"
     [ "$1" != partfail ] || chmod 000 "$D2/tmp/cmutune-profile.4242"
@@ -435,7 +435,7 @@ d05() {   # $1 = uptime at the press, $2 = publication time; prints "<uptime> pr
       echo 'sleep() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; u=$((u + $1)); echo "$u.00 1.00" > "$ROOT/proc/uptime"'
       echo '    if [ "$PUB" != 0 ] && [ "$u" -ge "$PUB" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi; }'
       echo 'logs_dir() { echo "$(uptime_s) end" >&2; return 1; }'   # the wait is over: stop here
-      for f in uptime_s boot_logged boot_log_pending do_save_all; do tfn "$f"; done
+      for f in uptime_s boot_logged boot_log_pending freeze_waa_save do_save_all; do tfn "$f"; done
       echo 'do_save_all 2>&1'
     } > "$D2/t.sh"
     $SHELL_BIN "$D2/t.sh" 2>&1

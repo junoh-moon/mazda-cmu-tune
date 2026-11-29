@@ -113,6 +113,9 @@ extern void (*gap_preview_hook)(int pid, unsigned long long r, long long from, u
 extern void (*gap_hook)(int pid, unsigned long long r, long long from, long long to,
                         long long play_ms, unsigned n200, unsigned n1000);
 int hfp_window(long long from, long long to);
+/* calllink.c: the hands-free voice link as the stock Bluetooth stack holds it, read on the wireless second.
+   pid and born name the stack process (the boot record's); 0 while none is known. */
+void calllink_tick(long pid, unsigned long long born);
 const char *build_id(void);
 void startup_rows(void);
 int bds_find(struct record *r);

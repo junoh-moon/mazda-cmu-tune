@@ -78,6 +78,19 @@ test-fwread: $(BUILD)/test_fwread
 	./$(BUILD)/test_fwread
 test: test-fwread
 
+# The reader of the hands-free voice link (calllink.c) against a constructed /proc tree (no Bluetooth stack);
+# the same reader beside the stock ARM stack, cross-built for QEMU (tests/daemon/run_arm.sh).
+$(BUILD)/test_calllink: daemon/calllink.c shim/sha256.c tests/daemon/calllink_test.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -Idaemon $(filter %.c,$^) -Wl,--wrap=waa_sha256_file,--wrap=pread64 -o $@
+$(ARM_BUILD)/calllink_stack: daemon/calllink.c shim/sha256.c tests/daemon/calllink_stack.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -rdynamic -ldl -o $@
+.PHONY: test-calllink
+test-calllink: $(BUILD)/test_calllink
+	./$(BUILD)/test_calllink
+test: test-calllink
+
 $(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
@@ -90,7 +103,7 @@ $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/stora
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
 .PHONY: test-storage
-test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/gap_test $(BUILD)/stream_fixture \
+test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/test_calllink $(BUILD)/gap_test $(BUILD)/stream_fixture \
               $(BUILD)/waa-daemon $(BUILD)/fake_bca $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage

@@ -1,4 +1,5 @@
 #include "navigation/channel.h"
+#include "../runtime/motion_sender_fixture.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -20,7 +21,7 @@ static void* delayed_input(void* context) {
     DelayedInput* input=static_cast<DelayedInput*>(context);
     usleep(20000);
     input->event.received_ns=monotonic_ns();
-    assert(input->sender->send_event(input->event));return 0;
+    assert(send_fixture_motion(*input->sender,input->event));return 0;
 }
 static void wait_tests() {
     MotionReceiver receiver;MotionSender sender;
@@ -214,21 +215,21 @@ int main() {
 #endif
     wait_tests();
     assert(receiver.receive(&decoded)==CHANNEL_EMPTY);
-    e.received_ns=monotonic_ns();assert(sender.send_event(e));assert(receiver.receive(&decoded)==CHANNEL_EVENT);
+    e.received_ns=monotonic_ns();assert(send_fixture_motion(sender,e));assert(receiver.receive(&decoded)==CHANNEL_EVENT);
     assert(decoded.receive_seq==1 && decoded.epoch==9);
-    e.receive_seq=3;assert(sender.send_event(e));
+    e.receive_seq=3;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded)==CHANNEL_FAULT); // lost datagram
-    e.receive_seq=4;assert(sender.send_event(e));
+    e.receive_seq=4;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded)==CHANNEL_EVENT);
-    assert(sender.send_event(e));assert(receiver.receive(&decoded)==CHANNEL_FAULT);
-    e.epoch=10;e.receive_seq=1;assert(sender.send_event(e));
+    assert(send_fixture_motion(sender,e));assert(receiver.receive(&decoded)==CHANNEL_FAULT);
+    e.epoch=10;e.receive_seq=1;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded)==CHANNEL_FAULT); // source restart
-    ++e.receive_seq;assert(sender.send_event(e));
+    ++e.receive_seq;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded)==CHANNEL_EVENT);
     ReceiveDiagnostic diagnostic;
-    ++e.receive_seq;e.received_ns=monotonic_ns()-250000001ULL;assert(sender.send_event(e));
+    ++e.receive_seq;e.received_ns=monotonic_ns()-250000001ULL;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded,&diagnostic)==CHANNEL_FAULT && diagnostic.reason==RECEIVE_STALE);
-    ++e.receive_seq;e.received_ns=UINT64_MAX;assert(sender.send_event(e));
+    ++e.receive_seq;e.received_ns=UINT64_MAX;assert(send_fixture_motion(sender,e));
     assert(receiver.receive(&decoded,&diagnostic)==CHANNEL_FAULT && diagnostic.reason==RECEIVE_FUTURE);
     puts("motion channel: exact encoding, credentials, singleton, datagram loss/restart/age passed");
 }

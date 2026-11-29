@@ -1,14 +1,13 @@
 // The actual worker supplies owned LDS/request evidence to a source callback.
 // The authored peer supplies no physical qualification, so ASSIST stays idle.
 #include "../../src/runtime/runtime.cpp"
+#include "lds_sender_fixture.h"
 #include "runtime/lds_request_source.h"
 #include <atomic>
 #include <cassert>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <sys/socket.h>
-#include <sys/un.h>
 
 namespace R=mx5::runtime;
 namespace L=R::lds_sideband;
@@ -98,14 +97,6 @@ static void prepare_bus() {
     // No LDS submission has used this real registry entry yet.
     assert(A::read_position_bus().connection.result==R::bus_trace::UNOBSERVED);
 }
-static void send_malformed() {
-    const int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0);assert(fd>=0);
-    sockaddr_un address=sockaddr_un();address.sun_family=AF_UNIX;
-    const size_t length=strlen(channel);memcpy(address.sun_path+1,channel,length);
-    const socklen_t size=static_cast<socklen_t>(offsetof(sockaddr_un,sun_path)+1+length);
-    assert(sendto(fd,"bad",3,MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&address),size)==3);
-    assert(!close(fd));
-}
 static void prepare() {
     const uint64_t now=clock_ns(0);
     expected=A::Observation();expected.kind=A::Observation::POSITION;
@@ -188,20 +179,20 @@ int main(int argc,char** argv) {
     char raw[R::OBSERVATION_JSON_CAPACITY];assert(format_observation(raw,sizeof raw,expected));
     if(discovery) {
         // Both halves predate the next worker poll, as in the original LDS run.
-        sink(&expected,0);assert(sender.try_send(side));consumer.pause.store(3);
+        sink(&expected,0);assert(send_fixture_lds(sender,side));consumer.pause.store(3);
     } else if(scenario=="sideband_first") {
-        assert(sender.try_send(side));assert(wait_text(trace,"\"kind\":\"lds_sideband\""));
+        assert(send_fixture_lds(sender,side));assert(wait_text(trace,"\"kind\":\"lds_sideband\""));
         assert(!consumer.matched.load());sink(&expected,0);
     } else {
         sink(&expected,0);assert(wait_text(trace,raw));assert(!consumer.matched.load());
         if(scenario=="malformed_recovery") {
             // A rejected local packet cannot erase an already retained exact
             // request or require a new issue before its legitimate reply.
-            send_malformed();assert(wait_text(trace,"\"reason\":\"bad_record\""));
+            send_fixture_malformed_lds(channel);assert(wait_text(trace,"\"reason\":\"bad_record\""));
             assert(!consumer.matched.load());
         }
         if(scenario=="mismatch")side.position.altitude_m+=1;
-        assert(sender.try_send(side));
+        assert(send_fixture_lds(sender,side));
     }
     if(scenario=="mismatch")assert(wait_count(consumer.mismatched));
     else assert(wait_count(consumer.matched));
@@ -212,7 +203,7 @@ int main(int argc,char** argv) {
         A::observe_position_bus(&bus_fixture::handles[0]);
         // Replaying the old issue after a real observed lifetime change must
         // neither preserve the old lease nor create a new match.
-        sink(&expected,0);assert(sender.try_send(side));consumer.pause.store(3);
+        sink(&expected,0);assert(send_fixture_lds(sender,side));consumer.pause.store(3);
         assert(wait_count(consumer.revoked));
         consumer.pause.store(1);wait_paused();
         assert(consumer.source.status().matches==1);
@@ -226,12 +217,12 @@ int main(int argc,char** argv) {
         side=sideband();
         side.wire.request_serial=side.wire.reply_serial=expected.request_trace.issue.wire.serial;
         side.wire.response_serial=expected.request_trace.reply.wire.serial;
-        consumer.matched.store(0);sink(&expected,0);assert(sender.try_send(side));consumer.pause.store(3);
+        consumer.matched.store(0);sink(&expected,0);assert(send_fixture_lds(sender,side));consumer.pause.store(3);
         assert(wait_count(consumer.matched));
     }
     if(scenario=="late_conflict") {
         side.position.latitude_deg+=1;side.observed_ns=clock_ns(0);
-        assert(sender.try_send(side));assert(wait_count(consumer.conflicts));
+        assert(send_fixture_lds(sender,side));assert(wait_count(consumer.conflicts));
     }
     assert(wait_text(trace,raw));
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));assert(!pthread_join(thread,0));

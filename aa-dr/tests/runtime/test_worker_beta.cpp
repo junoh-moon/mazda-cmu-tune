@@ -614,7 +614,11 @@ int main(int argc,char** argv) {
                 N::RawEvent r=N::RawEvent();r.kind=N::WHEELS;
                 r.epoch=1;r.receive_seq=++sequence;r.received_ns=clock_ns(0);r.count=1;r.reverse=0;
                 for(unsigned i=0;i<4;++i)r.raw[i]=scenario=="g3_stop_moved" && ms>=1500?uint16_t(10720):uint16_t(10000);
-                if(!sender.send_event(r))break;
+                if(!send_fixture_motion(sender,r)) {
+                    // The observation window can close while the wheel fixture is still running.
+                    assert(errno==ECONNREFUSED);
+                    break;
+                }
             }
         }
         assert(!pthread_join(worker_thread,0));

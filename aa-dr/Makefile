@@ -82,11 +82,15 @@ $(BUILD)/yaw_replay: tests/runtime/yaw_replay.cpp src/runtime/log_profile.h src/
 	$(CXX) $(CXX_WARN) $< -o $@
 $(BUILD)/test_journal_queue: tests/runtime/test_journal_queue.cpp src/runtime/journal_queue.h src/adapter/adapter.h src/runtime/request_trace.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $< -pthread -o $@
+MOTION_SENDER_FIXTURE = tests/runtime/motion_sender_fixture.h tests/runtime/datagram_sender_fixture.h
+$(addprefix $(BUILD)/,test_journal test_worker_session test_worker_beta test_channel): $(MOTION_SENDER_FIXTURE)
+$(BUILD)/test_chan_channel: tests/runtime/datagram_sender_fixture.h
+
 $(BUILD)/test_journal: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/motion_batch.h tests/runtime/test_journal.cpp $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_journal.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp tests/runtime/motion_sender_fixture.h $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
+$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_session.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/motion_sender_fixture.h tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
+$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -lpthread -lrt -lm -o $@
 # Journal byte-rate harness (full vs persistent profile, synthetic drive in
 # simulated time; validation/PERSISTENT_LOGGING_2026-10-06.md).
@@ -441,12 +445,15 @@ $(BUILD)/test_data_patch: tests/adapter/data_patch_test.cpp src/adapter/data_pat
 	$(CXX) $(CXX_WARN) $< -o $@
 $(BUILD)/test_lds_hooks: tests/adapter/lds_hooks_test.cpp tests/adapter/lds_relay.S $(LDS_HOOKS) $(LDS_SIDEBAND) src/adapter/lds_hooks.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
+LDS_FIXTURE_WRAP = -Wl,--wrap=sendto,--wrap=sendmsg
+$(addprefix $(BUILD)/,test_lds_tap test_lds_association_channel test_runtime_lds_association test_worker_lds test_worker_lds_source): tests/runtime/lds_sender_fixture.cpp tests/runtime/lds_sender_fixture.h tests/runtime/datagram_sender_fixture.h
+
 $(BUILD)/test_lds_sideband: tests/runtime/test_lds_sideband.cpp $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_log.h src/runtime/request_trace.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
 $(BUILD)/test_worker_lds: tests/runtime/test_worker_lds.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_HEADERS) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_worker_lds_source: tests/runtime/test_worker_lds_source.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_lds_request_source: tests/runtime/test_lds_request_source.cpp $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_trace.cpp | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
 $(BUILD)/test_lds_source_bus: tests/runtime/test_lds_source_bus.cpp src/runtime/lds_source_bus.h src/runtime/bus_trace.h $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_trace.cpp | $(BUILD)
@@ -454,7 +461,7 @@ $(BUILD)/test_lds_source_bus: tests/runtime/test_lds_source_bus.cpp src/runtime/
 $(BUILD)/test_lds_install: tests/adapter/lds_install_test.cpp src/adapter/lds_install.cpp src/adapter/lds_install.h src/adapter/data_patch.h src/adapter/lds_hooks.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -ldl -o $@
 $(BUILD)/test_lds_tap: tests/sensors/test_lds_tap.cpp src/sensors/lds_tap.cpp $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_ASSOCIATION) src/adapter/lds_install.h src/runtime/loader.h src/runtime/config.h src/runtime/sha256.h $(LDS_HEADERS) | $(BUILD)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/sensors/lds_tap.cpp,$^) -pthread -lrt -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/sensors/lds_tap.cpp,$^) -pthread -lrt $(LDS_FIXTURE_WRAP) -o $@
 
 test-lds: $(BUILD)/test_lds_association_channel $(BUILD)/test_data_patch $(BUILD)/test_lds_hooks $(BUILD)/test_lds_sideband $(BUILD)/test_worker_lds $(BUILD)/test_lds_request_source $(BUILD)/test_lds_source_bus $(BUILD)/test_worker_lds_source $(BUILD)/test_lds_install $(BUILD)/test_lds_tap
 	@set -e; for scenario in basic exact capacity invalidation fork stop allocation scalar_bits old_offer loss borrowing exhaustion fd_validation drain_bound malformed_map concurrent retirement_scheduled heading_presence rmc_status protocol_version; do $(BUILD)/test_lds_association_channel $$scenario; done
@@ -475,9 +482,9 @@ $(BUILD)/test_context_pool_association: tests/adapter/context_pool_association_t
 $(BUILD)/test_context_pool_atfork_failure: tests/adapter/context_pool_atfork_failure_test.cpp src/adapter/adapter.cpp src/adapter/bus_hooks.cpp src/runtime/request_trace.cpp src/adapter/adapter.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pthread_atfork -pthread -o $@
 $(BUILD)/test_runtime_lds_association: tests/adapter/runtime_lds_association_test.cpp tests/runtime/model_bus_fixture.h src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_lds_association_channel: tests/runtime/test_lds_association_channel.cpp $(LDS_ASSOCIATION) $(LDS_HEADERS) src/adapter/adapter.h src/adapter/lds_hooks.h | $(BUILD)
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt $(LDS_FIXTURE_WRAP) -o $@
 
 # adapter.cpp consumes the shared association protocol version. Host fixtures
 # compile sources directly, so record this prerequisite as well as ARM .d files.

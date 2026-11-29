@@ -115,8 +115,9 @@ if arm_case data-patch-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/adapter/data_patch_test.cpp -o "$build/data-patch-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/data-patch-test"
 fi
+lds_fixture='tests/runtime/lds_sender_fixture.cpp -Wl,--wrap=sendto,--wrap=sendmsg'
 if arm_case lds-tap-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/sensors/test_lds_tap.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_association_channel.cpp -pthread -lrt -o "$build/lds-tap-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/sensors/test_lds_tap.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_association_channel.cpp -pthread -lrt $lds_fixture -o "$build/lds-tap-test"
     for scenario in off invalid missing_mode missing_config disabled marker_symlink marker_error observe scrub install_failed rollback_failed cold_lost normal late_receiver sender_failed unrequested null_handle repeated association association_fork association_failed association_invalidate; do
         qemu-arm -L "$QEMU_SYSROOT" "$build/lds-tap-test" "$scenario"
     done
@@ -162,19 +163,19 @@ if [ "$list_cases" -eq 0 ]; then
     "${CROSS_COMPILE}gcc" -std=c99 $warn -pedantic $arch -Isrc/core -c src/core/dr_core.c -o "$build/core.o"
 fi
 if arm_case lds-association-channel-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_lds_association_channel.cpp src/runtime/lds_association_channel.cpp -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt -o "$build/lds-association-channel-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_lds_association_channel.cpp src/runtime/lds_association_channel.cpp -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt $lds_fixture -o "$build/lds-association-channel-test"
     for scenario in basic exact capacity invalidation fork stop allocation scalar_bits old_offer loss borrowing exhaustion fd_validation drain_bound malformed_map concurrent retirement_scheduled heading_presence rmc_status protocol_version; do
         qemu-arm -L "$QEMU_SYSROOT" "$build/lds-association-channel-test" "$scenario"
     done
 fi
 if arm_case runtime-lds-association-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/adapter/runtime_lds_association_test.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm -o "$build/runtime-lds-association-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/adapter/runtime_lds_association_test.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/runtime-lds-association-test"
     for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do
         $timing "runtime-lds-association-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/runtime-lds-association-test" "$scenario"
     done
 fi
 if arm_case worker-lds-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm -o "$build/worker-lds-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-test"
     for scenario in capture occupied pre_stopped bounded malformed wrong_uid; do
         $timing "worker-lds-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-test" "$scenario"
     done
@@ -188,7 +189,7 @@ if arm_case lds-source-bus-test; then
     qemu-arm -L "$QEMU_SYSROOT" "$build/lds-source-bus-test"
 fi
 if arm_case worker-lds-source-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds_source.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm -o "$build/worker-lds-source-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds_source.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-source-test"
     for scenario in position_first sideband_first mismatch late_conflict pre_stopped malformed_recovery first_bus startup_bus bus_reconnect; do
         $timing "worker-lds-source-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-source-test" "$scenario"
     done

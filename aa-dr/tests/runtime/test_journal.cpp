@@ -5,6 +5,7 @@
 #define MX5DR_JOURNAL_TEST_HOOKS 1
 #define statvfs(path,info) fixture_statvfs(path,info)
 #include "../../src/runtime/runtime.cpp"
+#include "motion_sender_fixture.h"
 #include "raw_reader.h"
 #undef statvfs
 #include <algorithm>
@@ -258,7 +259,7 @@ static void* motion_sender(void* argument) {
   for(unsigned i=1;i<=job->count;++i) {
     N::RawEvent e=N::RawEvent();e.kind=N::WHEELS;e.epoch=7;e.receive_seq=i;e.received_ns=clock_ns(0);
     for(unsigned k=0;k<4;++k)e.raw[k]=13600;
-    assert(sender.send_event(e));
+    assert(send_fixture_motion(sender,e));
     usleep(20000);
   }
   return 0;

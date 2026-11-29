@@ -138,8 +138,9 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
-        if (d / "stop-at-phy").exists():  # a stop request while radio_reg reads the phy
-            (d / "ap/stop").touch()
+        delay = d / "phy-delay"
+        if delay.exists():
+            time.sleep(float(delay.read_text()))
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
@@ -158,56 +159,22 @@ elif name == "iw":
               "\t\tHT TX/RX MCS rate indexes supported: 0-7\n\t\tFrequencies:\n" + chans +
               "\t\tBitrates (non-HT):\n\t\t\t* 1.0 Mbps\n\t\t\t* 54.0 Mbps\n"
               "\tSupported interface modes:\n\t\t * IBSS\n\t\t * managed\n\t\t * AP\n", end="")
-    elif args == ["reg", "get"]:
-        if (d / "reg-fails").exists():
-            sys.exit(1)
-        # iw 0.9.21 reg.c ("country %s:", "\t(%d - %d @ %d), (", ", %d)", ", %s") over the
-        # stock cfg80211.ko world table (.rodata+0x60: five rules, gain 600 mBi, 2000 mBm,
-        # flags 0, 0x180, 0x181, 0x180, 0x180); the car's boot asks CRDA, which is absent
-        # (kernel-log.txt of cmu-20261122-slhx: "Calling CRDA to update world regulatory domain").
-        print("country 00:\n\t(2402 - 2472 @ 40), (6, 20)\n\t(2457 - 2482 @ 20), (6, 20), PASSIVE-SCAN, NO-IBSS\n"
-              "\t(2474 - 2494 @ 20), (6, 20), NO-OFDM, PASSIVE-SCAN, NO-IBSS\n"
-              "\t(5170 - 5250 @ 40), (6, 20), PASSIVE-SCAN, NO-IBSS\n\t(5735 - 5835 @ 40), (6, 20), PASSIVE-SCAN, NO-IBSS")
     elif args == ["dev", "wlan0", "survey", "dump"]:
         if (d / "survey-fails").exists():
             sys.exit(1)
         # iw 0.9.21 ("Survey data from %s", "\tfrequency:\t%u MHz", "\tnoise:\t\t%d dBm"):
         # wl12xx.ko's wl1271_op_get_survey answers index 0 only, the current channel and its noise.
         print("Survey data from wlan0\n\tfrequency:\t2437 MHz\n\tnoise:\t\t-92 dBm")
-    elif args == ["dev", "wlan0", "scan"]:
-        # One scan before hostapd (ap.sh radio_scan). The output is iw-scan.txt (or a test's
-        # own text in "scan-output"): iw 0.9.21's stock format, see that file's evidence note
-        # in tests/offline.sh. "scan-fails": iw's error exit; "scan-hangs": what the
-        # 3 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
-        if (d / "scan-fails").exists():
-            print("command failed: Device or resource busy (-16)", file=sys.stderr)
-            sys.exit(2)
-        if (d / "scan-hangs").exists():
-            if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
-                time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
-            sys.exit(137)
-        (d / "scan-started").touch()
-        if (d / "state/ap-tuned-try").exists():  # the try mark is on flash while the scan runs
-            (d / "scan-mark-seen").touch()
-        if (d / "scan-takes-owner").exists():  # the stock side takes wlan0 while the scan runs
-            what = (d / "scan-takes-owner").read_text().strip()
-            if what == "nms":
-                (d / "mode").write_text("1")  # WIFI_GetMode: NMS has wlan0 as a station
-            else:
-                (d / "other-daemon").touch()  # a wpa_supplicant, hostapd or udhcpd appears
-        if (d / "scan-sleep").exists():  # a slow scan inside its bound (its seconds)
-            time.sleep(float((d / "scan-sleep").read_text()))
-        if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop
-            deadline = time.monotonic() + 3
-            while not (d / "ap/stop").exists() and time.monotonic() < deadline:
-                time.sleep(.02)
-        out = d / "scan-output"
-        print((out if out.exists() else Path(__file__).resolve().with_name("iw-scan.txt")).read_text(), end="")
-    else:
+    elif args == ["dev", "wlan0", "scan"] and (d / "scan-sleep").exists():
+        # Startup's timing regression injects a scan delay and checks the call log.
+        time.sleep(float((d / "scan-sleep").read_text()))
+    elif args == ["dev", "wlan0", "info"]:
         print(
             "Interface wlan0\n  type "
             + ((d / "kind").read_text() if (d / "kind").exists() else "managed")
         )
+    else:
+        sys.exit("fake iw: unexpected call: " + cmd)
 elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
     if scripted("owner-script") == "absent":
         print("Error org.freedesktop.DBus.Error.NameHasNoOwner: no owner", file=sys.stderr)

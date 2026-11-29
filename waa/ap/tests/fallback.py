@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
     # The once-per-start ready row: the start's own duration, the mark's write and the
     # transmit opportunity the AP advertised for the phone's best-effort traffic (32 us units).
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0 uapsd=0\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ enabled_up=[0-9.]+\n", rows), rows
     assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
@@ -166,12 +166,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert (d / "hostapd-configs").read_text() == "plain\n"
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=no-try-record"], rows
-    # ... and the scan, which the mark would have covered, is not run without it (adv14b2 codex A2).
-    assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
     (d / TRY).rmdir()
     # adv14c O1: the write fails but leaves a file behind (an fsync error after the text was
     # written; ENOSPC after the truncation). The start is plain (no-try-record) and removes what
-    # it left, so a leftover 2 cannot keep every later start plain without a scan until INSTALL.
+    # it left, so a leftover 2 cannot keep every later start plain until INSTALL.
     hook = d / "bin/dd"
     for entry, leaves in (("1 retry\n", '/bin/dd "$@"'), ("", 'for a do case $a in of=*) : > "${a#of=}";; esac; done')):
         if entry:
@@ -182,7 +180,6 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
         assert config == plain, config
         assert config_rows(rows) == ["hostapd_config try=cleared reason=write-failed",
                                      "hostapd_config profile=plain reason=no-try-record"], rows
-        assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
         assert not (d / TRY).exists(), rows
         hook.unlink()
         rows, config = session(d, env)
@@ -219,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0 uapsd=0\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ enabled_up=[0-9.]+\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.
@@ -274,14 +271,14 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     hook.write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) [ ! -f "$FIXTURE/stop-at-sync" ] || '
                     'touch "$WAA_AP_RUN/stop";; esac\nexec /bin/dd "$@"\n')
     hook.chmod(0o755)
-    # (adv13b finding 1) A stop that arrives while the try mark is flushed (now before the scan):
-    # no scan, nothing on wlan0, no child launched at all.
+    # (adv13b finding 1) A stop that arrives while the try mark is flushed:
+    # nothing on wlan0, no child launched at all.
     (d / "stop-at-sync").touch()
     before = (d / "calls").read_text()
     rows = stopped_start(d, env)
     assert "waa-ap: starting radio" not in rows, rows
     later = (d / "calls").read_text()[len(before):]
-    assert "wlan0 scan" not in later and "ip addr add" not in later, later
+    assert "ip addr add" not in later, later
     assert not (d / "hostapd-configs").exists() and "\nhostapd " not in "\n" + later, later
     assert "\nudhcpd " not in "\n" + later, later
     # The mark this worker made goes again: an orderly stop proves the CMU

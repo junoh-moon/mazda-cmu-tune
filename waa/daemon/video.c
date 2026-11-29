@@ -351,8 +351,14 @@ static void short_rows(long long newest)
             if (max < 36) /* one base36 digit per bin; 36 or more uses the wide form below */
                 for (unsigned b = 0; b < 8; b++) *h++ = short_b36[bins[b]];
             else {
-                *h++ = 'A'; /* marker: two base36 digits per bin, up to the producer's 625 cap */
-                for (unsigned b = 0; b < 8; b++) h = short36(h, bins[b]);
+                /* Uppercase 'A' marks the wide form. Exactly two base36 digits per
+                   bin (625 < 36*36) keep every bin boundary readable: shortest-form
+                   digits made 37/0/.. and 1/36/.. the same row. */
+                *h++ = 'A';
+                for (unsigned b = 0; b < 8; b++) {
+                    *h++ = short_b36[bins[b] / 36];
+                    *h++ = short_b36[bins[b] % 36];
+                }
             }
             *h = 0;
             char *s = sb;
@@ -362,7 +368,7 @@ static void short_rows(long long newest)
                 s = short36(s, off[j]);
             }
             *s = 0;
-            if (note("video_short %s %s %s", mb, hb, sb))
+            if (note_measurement("video_short %s %s %s", mb, hb, sb))
                 *seen = minute + 1;
         }
         if (*p != ';') return;

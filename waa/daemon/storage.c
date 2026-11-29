@@ -87,10 +87,17 @@ static int spend(size_t bytes, int64_t floor)
     credit -= bytes * 1000;
     return 1;
 }
-enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+/* The measurement row (video_short) must never displace a row master writes. In
+ * the first drive's two reconnects a full 32,768 B bucket is drawn down to about
+ * 5,800 B before a last 5,351 B burst: the small credit left is all the ordinary
+ * rows of a reconnect have, so 30,000 B is the lowest floor at which the replay
+ * keeps every master row (28,000 B still lost one task row). */
+enum { SHORT_ROW_FLOOR = 30000 };
+enum { ROW_MEASURE, ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
 static int64_t row_floor(int kind)
 {
-    return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
+    return kind == ROW_MEASURE ? SHORT_ROW_FLOOR :
+           kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
 }
 /* extra: the pending count row's bytes, written before this row only when both fit the row's floor (*with
    set); otherwise the row alone, and the count waits for the next written row (hy4 F1: charged after the
@@ -109,6 +116,11 @@ static int admit_row(size_t bytes, size_t extra, int kind, int *with)
         return 0;
     }
     dropped++;
+    /* A measurement row refused by its own floor is counted by the uncharged
+       count row, not by spending 80 B like a refused session event would: that
+       penalty would itself take the credit a reconnect's ordinary rows need. */
+    if (kind == ROW_MEASURE)
+        return 0;
     if (!limited && credit >= 80000) {
         credit -= 80000;
         limited = 1;
@@ -218,7 +230,8 @@ done:
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
    for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
    (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). The short-gap
-   measurement row is deliberately not here: it yields to these when the writer is short. Kinds ending
+   measurement row is deliberately not here: note_measurement gives it its own floor, so it yields
+   to a reconnect's ordinary rows when the writer is short. Kinds ending
    in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
    listen retries, the keeper's) stay ordinary events; test_storage.py
    test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
@@ -337,6 +350,17 @@ int note_detail(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     int written = vnote(ROW_BULK, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
+/* A measurement row uses its own floor: the short-gap histogram yields to the
+   reconnect burst, and a refused one is counted like any other dropped event. */
+int note_measurement(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int written = vnote(ROW_MEASURE, fmt, ap);
     va_end(ap);
     return written;
 }

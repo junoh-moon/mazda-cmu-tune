@@ -244,8 +244,10 @@ usable published histogram. The last four clock minutes fit in the preload's rin
 
 The eight `hist` characters are the counts in the inclusive bins 96–99 / 100–101 /
 102–103 / 104–112 / 113–124 / 125–149 / 150–199 / 200–250 ms, one base36 digit each
-(0–35). If a bin reaches 36 the field begins with `A` and each count takes two base36
-digits, up to the producer's 625-per-minute cap. The adjacent bins show the shape
+(0–35). If a bin reaches 36 the field begins with `A` and the wide form follows with
+exactly two base36 digits per bin (high digit first, `00` for zero), up to the
+producer's 625-per-minute cap; a reader reads `A` plus sixteen digits, two at a
+time, and never a shortest-form digit. The adjacent bins show the shape
 around the stock 100 Hz reorder timer's nominal 100–110 ms hold. 111–112 ms allows
 a little scheduling delay. With millisecond timestamps, a nominal 102.4 ms beacon
 interval appears as 102 or 103 ms. The reorder timer can land in that same bin: the
@@ -281,13 +283,15 @@ line count is not a hole count. This build therefore changes no kernel state:
 an independently captured, parent-filtered trace is needed to count and time
 aged releases.
 
-`video_short` is a measurement row, not a session record: `storage.c` writes it as an
-ordinary event, so it is the first class the writer drops when credit is short, and the
-drop is counted by `log_rate_limited`. The three-gap car fixture writes rows of at most
-49 B including the timestamp and newline; the largest form (four samples, a wide
-histogram and a four-character minute) is 66 B. In the road-mix fixture one row per
-minute adds 49 B/min, or 2,940 B/hour; with the stall-record branch's 2,812.8 B/min
-alone, that leaves 498.2 B/min of the 3,360 B/min budget.
+`video_short` is a measurement row, not a session record: `storage.c` writes it with its
+own floor (`SHORT_ROW_FLOOR`, 30,000 B), so it is written only while the credit left
+still covers a reconnect's ordinary rows and is dropped and counted by `log_rate_limited`
+otherwise. The three-gap car fixture writes rows of at most 49 B including the timestamp
+and newline; the largest form (four samples, a wide histogram and a four-character
+minute) is 68 B, or 69 B with a five-character minute, still below the 383 B row limit.
+In the road-mix fixture one row per minute adds 49 B/min, or 2,940 B/hour; with the
+stall-record branch's 2,812.8 B/min alone, that leaves 498.2 B/min of the 3,360 B/min
+budget.
 
 With complete aged-release coverage, frequent gaps with zero aged releases rule out
 the host reorder hold for those gaps. Similar numbers of releases and gaps, a peak

@@ -132,7 +132,7 @@ static int short_gap_minute_ring(void)
     input(360001); /* same ring slot as minute 2 in a four-minute ring */
     ok &= expect("short gap minute ring wraps", " short=3/0/0/0/0/0/0/0/1:180050/200;"
                  "4/0/0/0/0/0/0/0/0:-;5/0/0/0/0/0/0/0/0:-;6/0/0/0/0/0/0/0/0:-");
-    long long t = 300001 + (1LL << 32) + 101;
+    long long t = 360001 + (1LL << 32) + 101;
     input(t); /* narrowing this interval before testing its range produces 101 */
     char word[96];
     snprintf(word, sizeof word, " short=%lld/0/0/0/0/0/0/0/0:-\n", t / 60000);

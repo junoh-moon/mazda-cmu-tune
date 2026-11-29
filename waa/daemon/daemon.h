@@ -33,6 +33,8 @@ int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* A measurement row: written only with enough credit left for a reconnect's ordinary rows */
+int note_measurement(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* After a session's finish row or the daemon's exit row (written: that row's note result) */
 void log_final(const char *end, int written);
 /* 1 when a note() row of this message is a key row (storage.c: a session's boundaries, decisions and errors) */

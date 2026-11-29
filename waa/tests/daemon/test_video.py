@@ -96,6 +96,39 @@ class VideoRows(unittest.TestCase):
             ["181300", "video_short 3 00000001 1e"],
         ])
 
+    def test_wide_short_gap_histogram_has_two_digits_in_every_bin(self):
+        # A bin of 36 or more selects the wide form. Two base36 digits per bin are
+        # required: the old shortest-form formatter wrote 37/0/.. and 1/36/.. as
+        # the same undecodable A110000000, and 40/5/..36 as A1450000010.
+        short = ("2/37/0/0/0/0/0/0/0:-;3/1/36/0/0/0/0/0/0:-;"
+                 "4/40/5/0/0/0/0/0/36:-")
+        before = state(179, {}, {}, {}, {}, first_ms=120000, last_ms=179850, frames=4,
+                       short=short.split(";")[0])
+        after = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short)
+        ended = state(240, {}, {}, {}, {}, first_ms=120000, last_ms=240050, frames=7, short=short, ended=1)
+        script = ["t 120000", "s wireless active", f"w {before}", "t 180100", "s wireless minute",
+                  f"w {after}", "t 181000", "s wireless minute", "t 181200", "s wireless minute",
+                  f"w {ended}", "t 181300", "s wireless end"]
+        rows = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
+        self.assertEqual([r.split()[1] for r in rows], ["2", "3", "4"], rows)
+        def decode(hist):
+            self.assertEqual(hist[0], "A", hist)  # uppercase marks the wide form
+            self.assertEqual(len(hist), 17, hist)  # 'A' + eight fixed two-digit bins
+            return tuple(int(hist[1 + 2 * i:3 + 2 * i], 36) for i in range(8))
+        self.assertEqual([decode(r.split()[2]) for r in rows],
+                         [(37, 0, 0, 0, 0, 0, 0, 0), (1, 36, 0, 0, 0, 0, 0, 0),
+                          (40, 5, 0, 0, 0, 0, 0, 36)], rows)
+
+    def test_short_gap_readme_lets_a_reader_decode_the_wide_form(self):
+        # The README is the only decoder specification a reader has. It must say
+        # the wide form uses exactly two base36 digits per bin and name the real
+        # largest row (68 B at four-digit minute, 69 B at five), not 66 B.
+        readme = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
+        self.assertIn("two base36 digits per bin", readme)
+        self.assertIn("68 B", readme)
+        self.assertIn("69 B", readme)
+        self.assertNotIn("is 66 B", readme)
+
     def test_short_gap_minute_is_not_repeated_after_a_daemon_restart(self):
         # short_from (video.c:329) keeps an old minute left in the preload's ring from being written
         # twice when a restarted daemon adopts a session already in progress.

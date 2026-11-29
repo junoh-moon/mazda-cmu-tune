@@ -174,13 +174,18 @@ static const char *want_fw(void)
     return *w ? fw : "-";
 }
 
+static void score_link(long long start, long long duration, long long retransmits)
+{
+    arm_link_at(start, duration, retransmits, hfp_window(start, start + duration));
+}
+
 /* The radio counter and the audio producer are independent observations.
  * Ordinary fixture legs give the challenger an outbound advantage so that
  * the audio veto, cut, identity and durability scenarios can exercise it. */
 static void link_minutes(unsigned minutes)
 {
     int old = !strcmp(arm_word(), "a") && strstr(slurp(pick_path), "fw=stock");
-    while (minutes--) arm_link_at(g_clock - 60000, 60000, old ? old_fr : challenger_fr);
+    while (minutes--) score_link(g_clock - 60000, 60000, old ? old_fr : challenger_fr);
 }
 
 /* stream.c delivers completed records before the same header's open counts. */
@@ -2935,7 +2940,7 @@ static void radio_rates(void)
             start_play();
             for (unsigned m = 0; m < 10; m++) {
                 unsigned fr = series[k].fr[side][m];
-                if (fr != UINT32_MAX) arm_link_at(g_clock - 60000, 60000, fr);
+                if (fr != UINT32_MAX) score_link(g_clock - 60000, 60000, fr);
                 arm_gaps(97, m + 1, 60000, series[k].gaps[side][m], 0);
                 arm_gap_preview(97, m + 1, 0, 0);
             }
@@ -3046,10 +3051,10 @@ static void stop_score(int challenger)
     stream_gap_rows();
     /* Only the full, pre-stop radio interval is usable. No partial counter
      * can attribute the probe's traffic to either side of daemon.stop. */
-    arm_link_at(stop - 60000, 60000, 11);
-    arm_link_at(stop - 1000, 60000, 505);
-    arm_link_at(stop - 55000, 55000, 101);
-    arm_link_at(stop - 60000, 60000, -1);
+    score_link(stop - 60000, 60000, 11);
+    score_link(stop - 1000, 60000, 505);
+    score_link(stop - 55000, 55000, 101);
+    score_link(stop - 60000, 60000, -1);
     arm_stall_at(stop + 200, 3000);
     arm_stall_at(stop - 700, 3300);
     arm_exit(1);
@@ -3074,8 +3079,11 @@ static void call_source(void)
     mkdir("asound/card1", 0700);
     mkdir("asound/card1/pcm0c", 0700);
     mkdir("asound/card1/pcm0c/sub0", 0700);
+    /* Linux v3.0 /proc/asound/cards, with the stock ASoC card short name. */
+    put("asound/cards", " 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n");
     setenv("WAA_PROC", ".", 1);
     g_real_hfp = 1;
+    resource_sample("wireless", SAMPLE_ACTIVE);
 }
 
 static void call_ticks(long long to)
@@ -3101,8 +3109,8 @@ static void unknown_call_score(void)
     arm_checkpoint();
     CHECK(!arm_parse(slurp("radio-arm"), &after) && !after.hfp_missing && after.gr == 1,
           "an empty clipped record marked the leg's SCO coverage unknown");
-    arm_link_at(start - 60000, 60000, 77);
-    arm_gap_preview_at(61, 1, start - 60000, 4, 2);
+    score_link(start - 60000, 60000, 77);
+    arm_gap_preview_at(61, 1, start - 60000, start, 4, 2);
     arm_gaps_at(61, 2, start - 60000, start, 60000, 7, 3);
     arm_stall_at(start - 11000, 3000);
     arm_stall_at(start - 6000, 6000);
@@ -3121,6 +3129,58 @@ static void unknown_call_score(void)
     puts("ok absent SCO coverage excludes link, gaps and stalls; challenger remains incomplete");
 }
 
+static void unknown_stall_fallback(int decided, int ap_only)
+{
+    wipe();
+    const char *candidate = ap_only ? "n4" : winner_name;
+    if (ap_only) {
+        char retired[160];
+        size_t at = 0;
+        for (unsigned i = 0; i + 1 < arm_count; i++)
+            at += (size_t)snprintf(retired + at, sizeof retired - at, "gen=%u arm=%s why=stall\n",
+                                   ARM_GEN, arm_list[i].name);
+        put("radio-arm-retired", retired);
+    }
+    RUNS(boot(0, 12, 20, 1), "old");
+    RUNS(boot(0, decided ? 12 : 0, 10, 0), candidate);
+    start_play();
+    call_source();
+    put(sco_pcm, "closed\n");
+    call_ticks(g_clock + 2000);
+    const long long began = g_clock + 200;
+    g_clock += 6300;
+    CHECK(hfp_window(began, began + 6000) == -1, "sampling gap did not produce unknown SCO");
+    arm_stall_at(began, 4999);
+    arm_checkpoint();
+    CHECK(!strcmp(want_fw(), ap_only ? "stock" : winner_image), "subthreshold stall changed the want file");
+    arm_stall_at(began, 6000);
+    arm_checkpoint();
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved) &&
+          (decided ? saved.dec >= 0 && saved.dec < (int)arm_count : saved.dec < 0) &&
+          !dropped(candidate) && !saved.totals.s[SIDE_CHAL].smax,
+          "unknown stall affected the challenger score or retirement");
+    CHECK(!strcmp(want_fw(), "stock"), "unknown %s stall next=%s, expected stock",
+          decided ? "winner" : "trial", want_fw());
+    arm_boot(g_boot);
+    CHECK(!strcmp(want_fw(), "stock"), "same-boot daemon restart lost the stock request");
+    g_real_hfp = 0;
+    const char *next = boot(0, 0, 0, 0);
+    CHECK(!strcmp(next, "old"), "unknown %s %s stall: next AP=%s, expected old",
+          candidate, decided ? "winner" : "trial", next);
+    RUNS(boot(0, 0, 0, 0), candidate);
+    printf("ok unknown %s %s stall requests stock through relaunch, then challenger remains eligible\n",
+           candidate, decided ? "winner" : "trial");
+    g_real_hfp = 1;
+    const long long idle = g_clock + 1000;
+    call_ticks(idle + 5000);
+    arm_stall_at(idle, 5000);
+    arm_checkpoint();
+    CHECK(dropped(candidate), "idle-covered stall did not retire");
+    g_real_hfp = 0;
+    puts("ok known-idle 5 s stall retires the challenger");
+}
+
 static void missing_call_limit(int claim)
 {
     wipe();
@@ -3134,7 +3194,7 @@ static void missing_call_limit(int claim)
         start_play();
         for (unsigned minute = 1; minute <= 10; minute++) {
             g_clock += 60000;
-            arm_link_at(g_clock - 60000, 60000, 35);
+            score_link(g_clock - 60000, 60000, 35);
             arm_gaps_at(70 + (int)boot, minute, g_clock - 60000, g_clock, 60000, 9, 2);
         }
         arm_session_end("session-stopped", 0, 1);
@@ -3212,6 +3272,109 @@ static void lost_call_source(void)
     puts("ok lost SCO source expires; closed coverage restarts at the readable sample");
 }
 
+static void call_link_boundary(void)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    call_source();
+    mkdir("net", 0700);
+    put("net/netstat", "TcpExt: TCPFastRetrans\nTcpExt: 0\n");
+    put(sco_pcm, "closed\n");
+    g_clock += 3000;
+    link_minute_hook = arm_link_at;
+    resource_sample("wireless", SAMPLE_ACTIVE);
+    const long long start = g_clock;
+    g_clock += 500;
+    call_ticks(start + 59500);
+    int future = hfp_window(g_clock - 500, g_clock + 100);
+    g_clock = start + 59900;
+    put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+    put("net/netstat", "TcpExt: TCPFastRetrans\nTcpExt: 77\n");
+    g_clock = start + 60000;
+    mark();
+    resource_sample("wireless", SAMPLE_MINUTE);
+    int call_row = row_since(" hfp=1 ");
+    int idle_row = row_since(" hfp=0 ");
+    arm_checkpoint();
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved), "bad link checkpoint");
+    const struct arm_link *link = &saved.totals.link[SIDE_CHAL];
+    printf("SCO boundary future=%d call_row=%d idle_row=%d scored=%u/%u\n",
+           future, call_row, idle_row, link->minutes, link->fr);
+    CHECK(future == -1 && call_row && !idle_row && !link->minutes && !link->fr,
+          "late call was not excluded by the link boundary sample");
+    link_minute_hook = NULL;
+    resource_sample("wireless", SAMPLE_END);
+    g_real_hfp = 0;
+}
+
+static void publish_gap_fixture(const struct gap_pub *pub, int pid)
+{
+    char path[640], snapshot[4096];
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    int n = gap_header(pub, pid, 0, snapshot, sizeof snapshot);
+    CHECK(gap_text(pub, snapshot + n, sizeof snapshot - (size_t)n) >= 0, "gap snapshot overflow");
+    put(path, snapshot);
+    stream_gap_rows();
+}
+
+static void call_audio_bounds(int carry)
+{
+    wipe();
+    boot(0, 1, 2, 0);
+    start_play();
+    call_source();
+    const long long edge = (g_clock / 60000 + 1) * 60000;
+    const long long onset = edge + (carry ? -1300 : 15100);
+    const long long end = onset + 1500;
+    if (carry) {
+        g_clock = edge - 2000;
+        put(sco_pcm, "access: MMAP_INTERLEAVED\n");
+        (void)hfp_window(g_clock - 1000, g_clock);
+    }
+    g_clock = edge + (carry ? -1000 : 15000);
+    put(sco_pcm, "closed\n");
+    call_ticks(edge + (carry ? 1000 : 17000));
+    gap_hook = arm_gaps_at;
+    gap_preview_hook = arm_gap_preview_at;
+    struct gap_ring ring = {0};
+    struct gap_pub pub = {0};
+    const int pid = 610 + carry;
+    struct arm_trial empty, live, done;
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &empty), "bad empty preview checkpoint");
+
+    gap_close(&ring, onset, end, 1, 0);
+    gap_fold(&pub, ring.ev, 1, 0, &ring.play, g_clock, 0);
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(!arm_parse(slurp("radio-arm"), &live), "bad live preview checkpoint");
+
+    const long long last = edge + (carry ? 59980 : 50000);
+    for (long long at = end; at + 20 <= last; at += 20)
+        gap_close(&ring, at, at + 20, 1, 0);
+    call_ticks(edge + (carry ? 63000 : 50000));
+    g_clock = edge + 63000;
+    gap_fold(&pub, ring.ev, 0, 0, &ring.play, g_clock, 0);
+    char minute[80];
+    snprintf(minute, sizeof minute, " agap r=1 t=%lld/%lld ", edge, edge + 60000);
+    mark();
+    publish_gap_fixture(&pub, pid);
+    arm_checkpoint();
+    CHECK(row_since(minute), "journal regrouped the audio minute");
+    CHECK(!arm_parse(slurp("radio-arm"), &done), "bad finished audio checkpoint");
+    const struct arm_stat *score = &done.totals.s[SIDE_CHAL];
+    long long preview = live.totals.s[SIDE_CHAL].g1000;
+    printf("SCO audio carry=%d empty_missing=%u preview=%lld play=%lld long=%lld\n",
+           carry, empty.hfp_missing, preview, score->play, score->g1000);
+    CHECK(!empty.hfp_missing && !done.hfp_missing && preview == !carry &&
+          score->play == (carry ? 0 : last - onset) && score->g1000 == !carry,
+          "wrong SCO coverage for contributing audio");
+    g_real_hfp = 0;
+}
+
 static void call_score(void)
 {
     wipe();
@@ -3232,25 +3395,25 @@ static void call_score(void)
     snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
     gap_hook = arm_gaps_at;
     gap_preview_hook = arm_gap_preview_at;
-    arm_link_at(start - 60000, 60000, 10);
+    score_link(start - 60000, 60000, 10);
     snprintf(text, sizeof text, "gaps=1 pid=61 rseq=0 closed=0 live=1/0 live_at=%lld\n", start);
     put(path, text);
     stream_gap_rows();
     g_clock = start + 1000;
     put(sco_pcm, "access: MMAP_INTERLEAVED\n");
-    arm_link_at(g_clock - 60000, 60000, 99);
+    score_link(g_clock - 60000, 60000, 99);
     g_clock = start + 60000;
     arm_stall_at(start + 4000, 6000);
-    arm_link_at(start, 60000, 99);
+    score_link(start, 60000, 99);
     snprintf(text, sizeof text, "gaps=1 pid=61 rseq=1 closed=0 live=2/1\n"
              "1 %lld %lld 2000 2 2 1 200 0 1 0 -\n", start, (long long)g_clock);
     put(path, text);
     stream_gap_rows();
     put(sco_pcm, "closed\n");
     g_clock = start + 61000;
-    arm_link_at(g_clock - 60000, 60000, 99); /* boundary minute still overlaps SCO */
+    score_link(g_clock - 60000, 60000, 99); /* boundary minute still overlaps SCO */
     call_ticks(start + 122000);
-    arm_link_at(start + 62000, 60000, 20);
+    score_link(start + 62000, 60000, 20);
     arm_exit(1);
     CHECK(!arm_parse(slurp("radio-arm"), &after), "invalid post-call checkpoint");
     printf("HFP score retired=%d link=%u/%u gaps=%lld/%lld\n", dropped(winner_name),
@@ -3282,10 +3445,17 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
     if (argc == 2 && !strcmp(argv[1], "--call-score")) {
         unknown_call_score();
+        unknown_stall_fallback(0, 0);
+        unknown_stall_fallback(1, 0);
+        unknown_stall_fallback(0, 1);
+        unknown_stall_fallback(1, 1);
         missing_call_limit(0);
         missing_call_limit(1);
         lost_call_source();
         call_score();
+        call_link_boundary();
+        call_audio_bounds(0);
+        call_audio_bounds(1);
         return !!fails;
     }
     if (argc == 2 && !strcmp(argv[1], "--migration")) { migration(); return !!fails; }

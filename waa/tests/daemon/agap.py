@@ -106,17 +106,21 @@ def records(lines):
     return list(out.values())
 
 
-if __name__ == "__main__":
-    for path in sys.argv[1:]:
+def log_lines(paths):
+    for path in paths:
         with open(path, errors="replace") as fh:
-            for rec in records(fh):
-                print(f"{rec['start']}..{rec['end']} ms={rec['ms']} n={rec['n']} l={rec['l']} ov={rec['ov']} "
-                      f"lost={rec['lost']} " + ("h=" + "/".join(map(str, rec["h"])) + " " if rec["h"] else "") +
-                      f"{'gaps=' + str(len(rec['gaps'])) if rec['complete'] else 'INCOMPLETE'}")
-                if rec["q"]:
-                    q, drops, prefill = rec["q"].split("/")
-                    print(f"  end_lead_ms={lead_ms(q)} cap_drops={drops} prefills={prefill} "
-                          f"zero_runs={rec['z']} stop_tail_ms={rec['tail']} stock_delay_offset_ms/frames={rec['ad']}")
-                for i, g in enumerate(rec["gaps"] or ()):
-                    print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}" +
-                          (f" lead_ms={rec['leads'][i]}" if rec["leads"] is not None else ""))
+            yield from fh
+
+
+if __name__ == "__main__":
+    for rec in records(log_lines(sys.argv[1:])):
+        print(f"{rec['start']}..{rec['end']} ms={rec['ms']} n={rec['n']} l={rec['l']} ov={rec['ov']} "
+              f"lost={rec['lost']} " + ("h=" + "/".join(map(str, rec["h"])) + " " if rec["h"] else "") +
+              f"{'gaps=' + str(len(rec['gaps'])) if rec['complete'] else 'INCOMPLETE'}")
+        if rec["q"]:
+            q, drops, prefill = rec["q"].split("/")
+            print(f"  end_lead_ms={lead_ms(q)} cap_drops={drops} prefills={prefill} "
+                  f"zero_runs={rec['z']} stop_tail_ms={rec['tail']} stock_delay_offset_ms/frames={rec['ad']}")
+        for i, g in enumerate(rec["gaps"] or ()):
+            print(f"  {g[0]} {g[1] - g[0]} ms gen={g[2]}{' lower-bound' if g[3] else ''}" +
+                  (f" lead_ms={rec['leads'][i]}" if rec["leads"] is not None else ""))

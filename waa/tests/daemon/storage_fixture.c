@@ -680,6 +680,47 @@ static const char *fixture_boot(void)
     const char *boot = getenv("FIXTURE_BOOT");
     return boot ? boot : "11111111-2222-3333-4444-555555555555";
 }
+static int fixture_pcm(const char *state)
+{
+    FILE *f = fopen("proc/asound/card1/pcm0c/sub0/hw_params", "w");
+    if (!f)
+        return 1;
+    int written = fputs(state, f);
+    return fclose(f) || written < 0;
+}
+
+static void fixture_hfp_tick(int64_t at)
+{
+    int64_t until = INT64_MAX;
+    now = at;
+    link_tick(&until);
+}
+
+static int hfp_after_boundary(int call)
+{
+    int64_t start = now;
+    resource_sample("wireless", SAMPLE_ACTIVE);
+    for (int i = 1; i <= 60; i++)
+        fixture_hfp_tick(start + i * 1000);
+    now = start + 60006;
+    resource_sample("wireless", SAMPLE_MINUTE);
+
+    /* A 1.3 s call straddles only the tick that runs 2 ms after its deadline.
+       The idle variant delays subsequent ticks by another 5 ms. */
+    now = start + 60500;
+    if (call && fixture_pcm("access: MMAP_INTERLEAVED\n"))
+        return 1;
+    fixture_hfp_tick(start + 61002);
+    now = start + 61800;
+    if (call && fixture_pcm("closed\n"))
+        return 1;
+    for (int i = 62; i < 120; i++)
+        fixture_hfp_tick(start + i * 1000 + (call ? 4 : 9));
+    now = start + 120006;
+    resource_sample("wireless", SAMPLE_MINUTE);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3)
@@ -691,6 +732,19 @@ int main(int argc, char **argv)
         if (worker_time == MAP_FAILED)
             return 2;
         *worker_time = now;
+    }
+    if (!strcmp(argv[1], "hfp-after-boundary"))
+        return hfp_after_boundary(!strcmp(argv[2], "call"));
+    if (!strcmp(argv[1], "input-credit")) {
+        video_sample("wireless", SAMPLE_ACTIVE);
+        now += 60000;
+        /* Key rows spend the writer's credit, including its reserve. */
+        for (int i = 0; i < 150; i++)
+            note("finish reason=fill%0330d", i);
+        video_sample("wireless", SAMPLE_MINUTE);
+        now += 180000;
+        video_sample("wireless", SAMPLE_MINUTE);
+        return 0;
     }
     if (!strcmp(argv[1], "retention")) {
         /* The accelerated ten-hour writer test supplies readable files on

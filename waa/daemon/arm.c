@@ -416,6 +416,10 @@ int arm_parse(const char *text, struct arm_trial *t)
                 return -1;
             at += n;
         }
+        if (!strncmp(text + at, " hfp_fallback=1", 15)) {
+            t->hfp_fallback = 1;
+            at += 15;
+        }
     }
     if (strncmp(text + at, " end\n", 5) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
@@ -596,6 +600,8 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
         n += (size_t)snprintf(out + n, cap - n, " legs=%s score=1", *t->history ? t->history : "-");
     if (t->hfp_missing && n < cap)
         n += (size_t)snprintf(out + n, cap - n, " hfp=%u", t->hfp_missing);
+    if (t->hfp_fallback && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " hfp_fallback=1");
     if (n < cap)
         n += (size_t)snprintf(out + n, cap - n, " end\n");
     for (unsigned i = 0; i < arm_count && n < cap; i++)
@@ -921,6 +927,8 @@ static void running(void)
    gives way to the next one (on a copy: nothing is decided here). */
 static unsigned next_fw(unsigned *pos)
 {
+    if (g.hfp_fallback)
+        return 0;
     struct arm_trial t = g;
     unsigned d = g_dropped | g_blocked;
     if (g.ready)
@@ -978,9 +986,9 @@ static int want_write(const char *retirement)
 
 static void publish_checkpoint(void)
 {
-    if (g.dec >= 0) {
-        /* The choice is already final. Commit guard time, gaps and cursor
-         * together before repairing a stale request for that same image. */
+    if (g.dec >= 0 || g.hfp_fallback) {
+        /* Commit the guard state before writing the request so a same-boot
+         * daemon restart can reconstruct it. */
         g_ok = !save();
         if (g_ok && want_write(NULL) && !g_no_radio_dir) g_ok = 0;
     } else {
@@ -1370,11 +1378,15 @@ static void boot_trial(const char *boot, enum arm_action action)
     }
     unsigned d = g_dropped | g_blocked;
     g.ask = arm_plan(&g, &d);
+    /* N4 shares stock firmware, so the request alone cannot select the OLD AP. */
+    int fallback = have && old.hfp_fallback;
+    if (fallback)
+        g.ask = SIDE_OLD;
     if (d & ~(g_dropped | g_blocked))
         drop(d & ~g_blocked, (have || score_changed) && old.c < arm_count && old.final[old.c].result >= ARM_MINUTES ? "limit" : "lost", "", 0);
     unsigned want_fw = g.ask == SIDE_CHAL ? arm_list[current(&g)].parts & PART_FW : 0;
     unsigned missing = 0;
-    if (g_fw == FW_UNKNOWN ||
+    if (g_fw == FW_UNKNOWN || (fallback && g_fw) ||
         (g_fw && g_asked == g_fw && g_asked_pos < ARM_LIST && (d & (1u << g_asked_pos))))
         g.side = SIDE_NONE;
     else if (g_fw == want_fw)
@@ -1391,6 +1403,7 @@ static void boot_trial(const char *boot, enum arm_action action)
         g.side = SIDE_NONE;
     memset(g.boot_rate, 0, sizeof g.boot_rate);
     g.flushed = g.live = g.open200 = g.open1000 = 0;
+    g.hfp_fallback = 0;
     g.before = g.totals;
     g.boot_peak[0] = g.boot_peak[1] = 0;
     g.boot_claim = g.verdict = 0;
@@ -1769,9 +1782,8 @@ static int arm_polling_enabled(void)
 }
 
 /* Keep the reason if excluded intervals leave a side short of evidence. */
-static int hfp_clear(long long from, long long to)
+static int score_hfp(int sco)
 {
-    int sco = hfp_window(from, to);
     if (sco < 0 && arm_comparing() && g_wireless && g.ready && g_running >= 0) {
         unsigned side = 1u << g_running;
         if (!(g.hfp_missing & side)) {
@@ -1779,7 +1791,12 @@ static int hfp_clear(long long from, long long to)
             g_dirty = g_adverse = 1;
         }
     }
-    return sco == 0;
+    return sco;
+}
+
+static int hfp_clear(long long from, long long to)
+{
+    return score_hfp(hfp_window(from, to)) == 0;
 }
 
 static long long preview_from;
@@ -1793,7 +1810,7 @@ void arm_poll_sample(int (*published)(void))
     g_polling = 1;
     int minute = published();
     /* SCO can start while the producer's open counts are unchanged. */
-    if (g.live && preview_from && !hfp_clear(preview_from, wpp_now_ms() + 1))
+    if (g.live && preview_from && !hfp_clear(preview_from, 0))
         skip_gap_preview();
     if (arm_comparing() && g.ready && score_identified()) scoring_claim();
     if (minute) arm_checkpoint();
@@ -1845,11 +1862,11 @@ void arm_session_end(const char *reason, int no_media, int active)
     g_played = g_play_requested = g_play_observed = 0;
 }
 
-void arm_link_at(long long start, long long duration, long long retransmits)
+void arm_link_at(long long start, long long duration, long long retransmits, int sco)
 {
     if (!arm_comparing() || !g_wireless || !g.ready || g_running < 0 ||
         duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration ||
-        !hfp_clear(start, start + duration) || !score_identified() ||
+        score_hfp(sco) != 0 || !score_identified() ||
         (scoring_claim() && !ap_only()) || retransmits < 0) return;
     struct arm_link *link = &g.totals.link[g_running];
     if (link->minutes >= INT_MAX || retransmits > INT_MAX - (long long)link->fr) return;
@@ -1882,7 +1899,13 @@ void arm_stall(long long ms)
 void arm_stall_at(long long at, long long ms)
 {
     long long observed = stream_radio_duration(at, ms);
-    if (observed > 0 && hfp_clear(at, at + observed)) arm_stall(observed);
+    if (observed <= 0)
+        return;
+    int sco = score_hfp(hfp_window(at, at + observed));
+    if (sco == 0)
+        arm_stall(observed);
+    else if (sco < 0 && observed >= ARM_STALL_RETIRE_MS && in_force_mask() && !g.hfp_fallback)
+        g.hfp_fallback = g_dirty = g_adverse = 1;
 }
 
 static void observe_gap_rate(long long play, unsigned n200, unsigned n1000)
@@ -2003,10 +2026,12 @@ static void skip_gap_preview(void)
     g_dirty = g_adverse = 1;
 }
 
-void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000)
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, long long to, unsigned n200, unsigned n1000)
 {
+    if (!n200)
+        return;
     long long now = wpp_now_ms();
-    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, now + 1)) {
+    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, to)) {
         if (g.gp == pid && g.gr == r)
             skip_gap_preview();
         return;

@@ -76,6 +76,8 @@ static FILE *proc_file(const char *name)
 /* Stock bluetoothSco and bluetoothScoWB capture both use hw:1,0.
  * Keep recent coverage for link and producer windows with different boundaries. */
 enum { HFP_SPANS = 16, HFP_TICK_MS = 1000, HFP_MAX_STEP_MS = 2000, HFP_OPEN_GRACE_MS = 120000 };
+enum hfp_card { HFP_CARD_UNKNOWN, HFP_CARD_BT, HFP_CARD_OTHER };
+static const char *const hfp_card_name[] = {"unknown", "ok", "mismatch"};
 struct hfp_span { long long from, to; };
 struct hfp_history {
     struct hfp_span span[HFP_SPANS];
@@ -84,8 +86,29 @@ struct hfp_history {
 static struct {
     long long sampled;
     int state, reported;
+    enum hfp_card card;
     struct hfp_history clear, open;
 } hfp = {.state = -1};
+
+static enum hfp_card hfp_card_read(void)
+{
+    FILE *fp = proc_file("asound/cards");
+    if (!fp)
+        return HFP_CARD_UNKNOWN;
+    char line[256];
+    enum hfp_card card = HFP_CARD_UNKNOWN;
+    while (fgets(line, sizeof line, fp)) {
+        int index, at = 0;
+        if (sscanf(line, " %d [%*[^]]]:%n", &index, &at) != 1 || !at || index != 1)
+            continue;
+        const char *name = strstr(line + at, " - ");
+        if (name && strchr(name, '\n'))
+            card = !strcmp(name + 3, "wl1285q-audio\n") ? HFP_CARD_BT : HFP_CARD_OTHER;
+        break;
+    }
+    fclose(fp);
+    return card;
+}
 
 static void hfp_extend(struct hfp_history *history, long long from, long long to)
 {
@@ -98,13 +121,22 @@ static void hfp_extend(struct hfp_history *history, long long from, long long to
     last->to = to;
 }
 
-static void hfp_sample(long long now, int session_start)
+static void hfp_sample(long long now, int session_start, int force)
 {
     char marker[512];
     int report = 0, fd = -1;
+    if (session_start) {
+        enum hfp_card card = hfp_card_read();
+        if (hfp.card != card) {
+            memset(&hfp, 0, sizeof hfp);
+            hfp.card = card;
+            hfp.state = -1;
+        }
+    }
     if (session_start && !hfp.reported) {
         /* The shim directory is on the stock boot's /tmp tmpfs. */
-        if (snprintf(marker, sizeof marker, "%s/hfp-source-seen", setting("WAA_DIR", "/tmp/waa")) <
+        if (snprintf(marker, sizeof marker, "%s/hfp-source-seen-%s", setting("WAA_DIR", "/tmp/waa"),
+                     hfp_card_name[hfp.card]) <
             (int)sizeof marker) {
             fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
             if (fd >= 0)
@@ -114,10 +146,12 @@ static void hfp_sample(long long now, int session_start)
         }
         report = !hfp.reported;
     }
-    if (!report && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
+    if (!report && hfp.card != HFP_CARD_BT)
+        return;
+    if (!report && !force && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
         return;
     const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
-    FILE *fp = proc_file(pcm);
+    FILE *fp = hfp.card == HFP_CARD_BT ? proc_file(pcm) : NULL;
     char line[40], exists = '?';
     const char *first = "-";
     int state = -1, readable = 0;
@@ -149,7 +183,8 @@ static void hfp_sample(long long now, int session_start)
         }
     }
     if (report) {
-        hfp.reported = note("hfp_source exists=%c readable=%d first=%s", exists, readable, first);
+        hfp.reported = note("hfp_source exists=%c readable=%d first=%s card=%s",
+                            exists, readable, first, hfp_card_name[hfp.card]);
         if (!hfp.reported && fd >= 0)
             unlink(marker);
     }
@@ -158,9 +193,7 @@ static void hfp_sample(long long now, int session_start)
         struct hfp_span *open = &hfp.open.span[hfp.open.last];
         if (open->to > now)
             open->to = now;
-        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now + HFP_TICK_MS);
-    } else if (hfp.state == 0) {
-        hfp.clear.span[hfp.clear.last].to = hfp.sampled;
+        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now);
     }
     if (state == 1)
         hfp_extend(&hfp.open, nearby ? hfp.sampled : now - HFP_TICK_MS, now + HFP_OPEN_GRACE_MS);
@@ -169,10 +202,9 @@ static void hfp_sample(long long now, int session_start)
 }
 
 /* A witnessed opening takes precedence. Idle requires coverage of the entire interval. */
-int hfp_window(long long from, long long to)
+static int hfp_coverage(long long from, long long to)
 {
-    hfp_sample(wpp_now_ms(), 0);
-    if (from >= to)
+    if (hfp.card != HFP_CARD_BT || from >= to)
         return -1;
     for (unsigned i = 0; i < HFP_SPANS; i++) {
         const struct hfp_span *span = &hfp.open.span[i];
@@ -185,6 +217,13 @@ int hfp_window(long long from, long long to)
             return 0;
     }
     return -1;
+}
+
+int hfp_window(long long from, long long to)
+{
+    long long now = wpp_now_ms();
+    hfp_sample(now, 0, to > hfp.sampled && to <= now);
+    return hfp_coverage(from, to ? to : hfp.sampled);
 }
 
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
@@ -1223,7 +1262,7 @@ static struct {
     long long sum_ms, max_ms;
 } st;
 static char end_reason[32];
-void (*link_minute_hook)(long long start, long long duration, long long fr);
+void (*link_minute_hook)(long long start, long long duration, long long fr, int sco);
 void (*stall_hook)(long long at, long long ms);
 
 /* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
@@ -1501,7 +1540,8 @@ void link_end_reason(const char *reason)
 
 static void link_second(int64_t now)
 {
-    hfp_sample(now, 0);
+    /* The minute's boundary read can be less than a second before this tick. */
+    hfp_sample(now, 0, 1);
     long long rx = wlan_counter("rx_bytes");
     long kbps = -1;
     if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
@@ -1742,13 +1782,14 @@ static void link_minute(int full)
     long long now[NTCPX];
     tcpx_read(now);
     int64_t end = wpp_now_ms();
+    hfp_sample(end, 0, 1);
+    int sco = hfp_coverage(wl.tcpx_at, end);
     /* Only a complete streaming minute with two readable endpoints.
      * The global MIB is already sampled here for the link row. */
     if (full && link_minute_hook) {
         long long before = wl.tcpx[TCPX_FAST_RETRANS], after = now[TCPX_FAST_RETRANS];
-        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1);
+        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1, sco);
     }
-    int sco = hfp_window(wl.tcpx_at, end);
     LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
@@ -1816,7 +1857,7 @@ static void link_start(void)
         fws.v[i] = fws.base[i] = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
-    hfp_sample(wl.last_ms, 1);
+    hfp_sample(wl.last_ms, 1, 0);
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
     wl.next_state = wl.last_ms;

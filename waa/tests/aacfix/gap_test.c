@@ -130,6 +130,7 @@ static void score_cutoff(void)
     gap_push(&R, &a, 14400, 4);
     pass(14400, 1);
     CHECK(strstr(P.keep[1], " score=10000/0/0/0"), "second close double-counted pre-stop audio: %s", P.keep[1]);
+    CHECK(strstr(P.keep[1], " bounds=13000/14400 "), "second close included the pause before playback: %s", P.keep[1]);
 }
 
 static FILE *open_out(const char *dir, const char *name, const char *ext)
@@ -276,7 +277,8 @@ static void budget(const char *dir)
         push(&at, end, 42);
     }
     struct gap_audio *a = &R.play.audio[R.play.cur_b % 3];
-    *a = (struct gap_audio){.bucket=R.play.cur_b, .active=1, .lead=12};
+    *a = (struct gap_audio){.bucket=R.play.cur_b, .active=1, .lead=12, .stopped=1, .tail=7,
+                            .delay_at=start + 59000, .delay_frames=4800};
     gap_silence(a, start + 31000, 50);
     gap_silence(a, start + 49000, 120);
     gap_silence(a, start + 58500, 220);

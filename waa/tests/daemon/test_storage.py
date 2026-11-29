@@ -522,7 +522,7 @@ class Storage(unittest.TestCase):
         (self.root / "shim").mkdir(mode=0o700)
         log = self.root / "daemon.log"
         self.run_fixture("temp")
-        expected = b" hfp_source exists=0 readable=0 first=-\n"
+        expected = b" hfp_source exists=0 readable=0 first=- card=unknown\n"
         self.assertIn(expected, log.read_bytes())
 
         pcm = self.root / "proc/asound/card1/pcm0c/sub0/hw_params"
@@ -533,6 +533,46 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(b" resources transport=wireless sample=active " in row for row in rows), 2)
         self.assertEqual([row.split(b" ", 1)[1] for row in rows if b" hfp_source " in row],
                          [expected.lstrip()])
+
+    def test_hfp_source_refuses_reordered_card(self):
+        (self.root / "shim").mkdir(mode=0o700)
+        asound = self.root / "proc/asound"
+        pcm = asound / "card1/pcm0c/sub0/hw_params"
+        pcm.parent.mkdir(parents=True)
+        pcm.write_text("access: MMAP_INTERLEAVED\n")
+        # Stock snd-soc-imx-wl1285q.ko names its card wl1285q-audio.
+        # Linux v3.0 sound/core/init.c prints the short name after " - ".
+        bluetooth = " [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n"
+        cards = asound / "cards"
+        log = self.root / "daemon.log"
+        cards.write_text(" 1" + bluetooth)
+        self.run_fixture("temp")
+        good = log.read_text()
+        cards.write_text(" 1 [Device         ]: USB-Audio - USB Audio\n 2" + bluetooth)
+        self.run_fixture("temp")
+        bad = log.read_text()[len(good):]
+        aid = [row.split(" hfp=")[1].split()[0] for row in bad.splitlines() if " link " in row]
+        print(f"reordered card link hfp={aid}", flush=True)
+        self.assertEqual(aid, ["-", "-"])
+        self.assertIn(" hfp_source exists=1 readable=1 first=access card=ok\n", good)
+        self.assertIn(" hfp_source exists=1 readable=0 first=- card=mismatch\n", bad)
+
+    def test_hfp_tick_after_minute_boundary(self):
+        asound = self.root / "proc/asound"
+        pcm = asound / "card1/pcm0c/sub0/hw_params"
+        pcm.parent.mkdir(parents=True)
+        # Stock wl1285q ASoC driver supplies this short name. Linux v3.0
+        # sound/core/init.c prints it after " - " in /proc/asound/cards.
+        (asound / "cards").write_text(" 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n")
+        log = self.root / "daemon.log"
+        for scenario, expected in (("call", "1"), ("idle", "0")):
+            with self.subTest(scenario=scenario):
+                pcm.write_text("closed\n")
+                log.unlink(missing_ok=True)
+                self.run_fixture("hfp-after-boundary", scenario)
+                states = re.findall(r"^\d+ link .*? hfp=([01-])(?: |$)", log.read_text(), re.M)
+                print(f"SCO after boundary {scenario}: hfp={states}", flush=True)
+                self.assertEqual(states, ["0", expected])
 
     def test_temperature_only_at_the_minute_sample_in_either_unit(self):
         """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
@@ -1970,6 +2010,7 @@ class Storage(unittest.TestCase):
                 if b" agap " in row]
         self.assertIn(b" n=128/18/0 ", rows[0])
         self.assertRegex(rows[0], rb" q=[0-9A-Za-z_-]/0/0 z=3,58500/220 ")
+        self.assertIn(b" tail=7 ad=59000/4800 ", rows[0])
         self.assertEqual(len(b"".join(re.findall(rb" p=([0-9A-Za-z_-]+)", b"".join(rows)))), 36)
         path = self.root / "car-agap"
         path.write_bytes(b"".join(rows))
@@ -2154,7 +2195,7 @@ class Storage(unittest.TestCase):
         # sample. Price changes in its output against the observed car width.
         mix = (
             ("link", 30, 237, 225), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
-            ("stream-aac3", 30, 166, 153), ("agap", 25, 196, 236), ("task", 30, 160, 166),
+            ("stream-aac3", 30, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
             ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
             ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
             ("stream-aac2", 24, 114, 227), ("fwgate", 30, 88, 92), ("stall", 17, 149, 166),
@@ -2166,25 +2207,44 @@ class Storage(unittest.TestCase):
             # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
+            ("input", 30, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
+        input_row = samples["input"].decode()
+        full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines()}
         trace = []
+        expected = collections.Counter()
         for minute in range(30):
             trace.append("+60000")
             for family, count, car_width, reference in mix:
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
                 payload_width = car_width - reference + len(samples[family])
-                trace.extend([(family + " ").ljust(payload_width, "x")] * copies)
+                messages = full_rows.get(family, [(family + " ").ljust(payload_width, "x")])
+                trace.extend(messages * copies)
+                expected[family] += copies * len(messages)
         out = self.root / "road-mix"
         out.mkdir()
         subprocess.run([FIXTURE, "rows", "-"], cwd=out, env=self.env, text=True, check=True,
                        input="\n".join(trace) + "\n", timeout=60)
         log = (out / "daemon.log").read_bytes()
         self.assertNotIn(b" log_rate_limited ", log)
-        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()),
-                         {family: count for family, count, _, _ in mix})
+        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
+        self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
+
+        print(f"combined road mix input={expected['input']} agap={expected['agap']}", flush=True)
         return len(log) / 30
+
+    def test_pending_input_waits_for_writer_credit(self):
+        aac = self.root / "aac"
+        aac.mkdir()
+        # One completed result from the preload's input1 format.
+        (aac / "inputs").write_text("input1 4242 0\n1000001000 90 95 2 2 150 140\n")
+        self.run_fixture("input-credit")
+        rows = (self.root / "daemon.log").read_text().splitlines()
+        inputs = [int(row.split()[0]) for row in rows if " input " in row]
+        print(f"input journal timestamps={inputs}; spent=1000060000 refilled=1000240000", flush=True)
+        self.assertEqual(inputs, [1000240000], "pending input must be written once, after refill")
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
@@ -2269,7 +2329,8 @@ class Storage(unittest.TestCase):
                     with self.subTest(minute=m, bytes=minute_bytes):
                         self.assertGreaterEqual(credit, 80 + reserve, "writer's detail reserve exhausted")
         # Full minutes from both v1.6.6 drives measured about 2,450 B/min.
-        # This workload includes video, firmware, stalls and archive receipts together.
+        # This workload includes video, full audio observations, input every minute,
+        # firmware, stalls and archive receipts together.
         road_mean = self.measured_road_mix(rows, [row.encode() for row in diag])
         target = self.BUDGET_PER_MINUTE * 70 // 100
         print(f"car mix {road_mean:.1f} B/min against {target} B/min (70% headroom line)", flush=True)

@@ -98,6 +98,17 @@ class Agap(unittest.TestCase):
         recs = agap.records(["0 startup boot=first", *rows, "0 startup boot=second", *other])
         self.assertEqual([r["leads"][0] for r in recs if r["gaps"]], [(180, 20), (200, 40)])
 
+    def test_cli_decodes_record_split_across_rotated_logs(self):
+        recs, rows = self.check("dense")
+        record = recs[0]
+        older, newer = self.root / "daemon.log.1", self.root / "daemon.log"
+        older.write_text("0 startup boot=first\n" + rows[0] + "\n")
+        newer.write_text("\n".join(rows[1:record["k"]]) + "\n")
+        output = subprocess.check_output([sys.executable, agap.__file__, older, newer], text=True, timeout=30)
+        print(output.splitlines()[0], flush=True)
+        self.assertIn("gaps=75", output)
+        self.assertEqual(output.count("lead_ms=(180, 20)"), 75)
+
     def test_boundary_and_terminal(self):
         recs, _ = self.check("boundary")
         self.assertEqual(len(recs), 3)

@@ -158,9 +158,10 @@ the 36 and 33 complete boot-clock minutes during projection. The actual means we
 including timestamps and newlines. Video gap detail, worst seconds and output gap rows contributed about
 306 and 435 B/min. Stall, archive and profile rows added 103 and 152 B/min. The ordinary formatter fixture
 excludes all six families, while active-playback rows and wider ordinary fields make its base heavier.
-The ordinary car minute is **2,462 B** against a 2,352 B target, which the 3,360 B/min writer can sustain
-with about 14 hours of retention in one segment against the owner's 10-hour requirement.
-Both test workloads keep every row. Sampling `cpu` and
+With a 219 B input row every minute and full audio gap observations, the combined road workload is
+about **2,783 B/min**, against a 2,352 B target and the 3,360 B/min sustained limit. A 2 MiB segment
+holds about 12.6 hours at that mean. Both test workloads keep every row. A separate test drives the video
+sampler with exhausted writer credit and checks that the pending input is logged once, after refill. Sampling `cpu` and
 `task` on alternate minutes could save about 151 B/min with two-minute deltas. That would lose the CPU and
 process breakdown at one-minute resolution. The current cadence keeps that evidence.
 
@@ -169,6 +170,7 @@ and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements excee
 and fall below the sustained 3,360 B/min limit.
 
 The audio minute rows still report changed fields, with the minute's arrival gaps carried by `agap`.
+Pass rotated segments to `agap.py` oldest first so a record spanning two files is decoded together.
 On the ten complete captured session minutes, re-encoding the `agap` rows reduced the mean from 683 to
 200 B/min and the total mean from 3,430 to 2,947 B/min. Connection and end rows share the byte limit.
 
@@ -779,26 +781,41 @@ The separate `daemon.stop` fence still controls teardown and provides a time fal
 The audio producer reports the pre-stop share of the closing minute, including overlapping players and pauses.
 If that share is unavailable, the daemon keeps the preceding evidence and treats the leg as cut. Gap, link and
 stall diagnostics continue through the channel probe.
+For SCO coverage the producer's tmpfs record carries `bounds=<first contributing playback>/<last end>` and
+its live header carries `live_at=<first contributing playback> live_to=<latest counted gap end>`. An
+empty preview does not test SCO coverage. The daemon still groups and encodes `agap` by the minute
+where each gap ends, with the original `t=` interval. Scoring looks back into the preceding minute for
+carry-in and can count partial playback when the session starts inside an idle minute.
 
 The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
-samples and `hfp=-` for incomplete coverage without a witnessed overlap.
+samples and `hfp=-` for incomplete coverage without a witnessed overlap. Idle coverage ends at the last
+real sample. One read at the link boundary supplies the same coverage result to the row and radio score.
+The next scheduled second tick reads SCO even when that boundary read was less than a second ago.
 Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
-installs the `wl1285q-bt` PCM on the second sound card. The first line of
+installs the `wl1285q-bt` PCM on the `wl1285q-audio` card. At each wireless session start the daemon checks
+that index 1 has that exact short name in `/proc/asound/cards`. The first line of
 `/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.
 `no setup` indicates an open capture that is still being configured. The daemon reads one small proc file on
-its existing wireless second tick and at the session baseline. There is no extra wake, D-Bus query or radio read.
+its existing wireless second tick and at the session baseline. The card list is read only at session start.
 The observation is the stock audio path opening, with second-scale resolution. The drive with a call showed
 that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
 (`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
 
-At the first wireless session of the Linux boot, `hfp_source` records the source as found. `exists=0|1|?`
+At session start, `hfp_source` records the source once per card verification result per Linux boot.
+`card=ok|mismatch|unknown` identifies a matching card, a different card at index 1, or an unavailable identity.
+The daemon only reads the PCM state for `card=ok`. `exists=0|1|?`
 reports absence, presence or an inconclusive lookup. `readable=0|1` describes the read, and
 `first=closed|access|no-setup|other|empty|-` classifies the first line without retaining its text.
 The existing per-minute station check emits a changed `radio_assoc` alongside that minute's `link` row.
 The two recorded calls both coincided with a change to `rxba=-`.
 
 Only intervals fully covered by idle samples can score link minutes, audio records and stalls or trigger
-the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
+the live 5 s stall retirement. A qualifying stall with unknown call state on a running challenger requests
+OLD for the next ignition without scoring the stall or retiring the challenger. The checkpoint stores
+`hfp_fallback=1` for the rest of the ignition so a daemon restart preserves the request. It also selects OLD
+AP settings on the next ignition, including after a challenger that already used stock firmware. The following
+ignition can request the challenger again. A witnessed SCO overlap excludes the stall from both actions.
+A missing, unreadable or unrecognized sample breaks idle coverage. A readable
 opening expires 120 seconds after the last open sample if the source disappears. The controller removes
 preview counts for excluded audio records and keeps the diagnostic rows. `why=hfp` marks a comparison that
 still lacks enough scored play or link minutes on a side with unknown intervals, even if firmware identity

@@ -77,6 +77,7 @@ struct arm_trial {
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned hfp_missing; /* sides with intervals excluded for unknown call coverage */
+    unsigned hfp_fallback; /* a qualifying unknown-state stall requests stock on the next boot */
     unsigned scoring; /* checkpoint uses call coverage and the owner stop cutoff */
     unsigned np;     /* playback requests with no play since the last successful session */
     long long guard_play, guard_long; /* verified winner exposure since the last rate decision */
@@ -121,9 +122,9 @@ void arm_sample_started(void);
 void arm_playback_request(void);
 void arm_session_end(const char *reason, int no_media, int active);
 void arm_stall(long long ms);
-void arm_link_at(long long start, long long duration, long long retransmits);
+void arm_link_at(long long start, long long duration, long long retransmits, int sco);
 void arm_stall_at(long long at, long long ms);
-void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000);
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, long long to, unsigned n200, unsigned n1000);
 void arm_gaps_at(int pid, unsigned long long r, long long from, long long to,
                  long long play_ms, unsigned n200, unsigned n1000);
 void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n1000);

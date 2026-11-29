@@ -33,6 +33,12 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 
 목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
 
+## 부팅 기록
+
+부팅 약 60초에 기록기는 awk 한 번으로 프로세스별 누적 CPU tick을 읽습니다. `ticks_mid_at=`와 `ticks_mid_end=`는 앞뒤의 가동 시간(초)입니다. 두 값의 차이로 읽는 데 걸린 시간을 구하십시오. 사이에 `ticks_mid <pid> <comm> <utime> <stime>`을 PID 디렉터리의 글로브 순서대로 기록하며, 이름의 공백은 `_`로 적습니다. 약 180초 스냅숏의 CPU와 RSS도 각각 awk 한 번으로 읽습니다. CPU는 같은 PID 순서로, RSS는 내림차순으로 기록합니다. 도중에 사라진 프로세스는 건너뜁니다.
+
+중간 읽기의 awk가 실패하면 `ticks_mid_end=` 앞에 `ticks_mid_failed=<status>`를 기록합니다. 스냅숏에서도 같은 방식으로 해당 섹션에 `rss_kb_failed=<status>` 또는 `cpu_ticks_failed=<status>`를 기록합니다. `<status>`는 셸이 받은 awk 종료 상태입니다. 실패한 섹션에는 중단 전까지 읽은 행이 남을 수 있습니다.
+
 ## Android Auto에서 순정 화면으로 나올 때
 
 `INSTALL`은 `uiprobe`와 `aafade`를 함께 적용합니다. `REMOVE`는 원본 세 파일을 복원합니다. `aafade`는 Android Auto에서 홈, 엔터테인먼트, 애플리케이션 또는 통화 화면으로 갈 때 순정 `Fadeover`를 선택합니다. 목적 화면이 처음부터 200 ms 동안 나타납니다. 이전 `FastCrossfade`에서는 처음 200 ms 동안 목적 화면이 투명했습니다. 이 시간은 화면을 준비한 뒤에 시작합니다. 종료 대기 화면으로 가는 전환은 순정 그대로입니다.

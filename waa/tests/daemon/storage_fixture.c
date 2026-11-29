@@ -1320,7 +1320,7 @@ int main(int argc, char **argv)
         event += 6;
     }
     int rc = snapshot_save("fixture-boot", event, "Mazda-AA-12345678",
-                           "0123456789abcdef0123456789abcdef") != 0;
+                           "0123456789abcdef0123456789abcdef", 0) != 0;
     const char *look = oem_keep_requested(); /* a trigger asks the coordinator for a look */
     if (look)
         printf("look=%s\n", look);

@@ -77,7 +77,11 @@ echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
 [ "\$kind" = --info ] && [ -f "$F/dialog.infofail" ] && exit 3
 if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
-if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
+if [ -f "$F/dialog.hook" ] && { [ ! -f "$F/dialog.hook.button" ] ||
+    [ "\$l2" = "\$(cat "$F/dialog.hook.button")" ]; }; then
+    sh "$F/dialog.hook"
+    rm -f "$F/dialog.hook" "$F/dialog.hook.button"
+fi
 if [ -f "$F/dialog.slow" ]; then u=\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1); echo "\$((u + 3)).00 1.00" > "$F/proc/uptime"; fi
 a=\$(head -n 1 "$ANS" 2>/dev/null); sed -i 1d "$ANS" 2>/dev/null
 [ -n "\$a" ] || { echo NO_ANSWER >> "$DLOG"; echo "\$kind|\$l1|\$l2|\$l3|9" >> "$F/dpress"; exit 9; }
@@ -409,7 +413,7 @@ d02() {   # $1 = race | partfail; prints the screens, then the files on the USB
       echo 'run_menu() { d=$USB/cmutune-logs/save-001; mkdir -p "$d"; cp "$BASE/logs/boot-0006-89abcdef.txt" "$d/"'
       echo '    if [ "$MODE" = race ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; echo snapshot_uptime=180.00 >> "$BASE/logs/boot-0007-01234567.txt"; fi'
       echo '    echo "Copied 1 logs to USB." > "$OUT"; }'
-      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start do_save_all; do tfn "$f"; done
+      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start freeze_waa_save do_save_all; do tfn "$f"; done
       echo 'do_save_all; echo "--"; cd "$USB" && find . -type f | sort'
     } > "$D2/t.sh"
     [ "$1" != partfail ] || chmod 000 "$D2/tmp/cmutune-profile.4242"
@@ -435,7 +439,7 @@ d05() {   # $1 = uptime at the press, $2 = publication time; prints "<uptime> pr
       echo 'sleep() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; u=$((u + $1)); echo "$u.00 1.00" > "$ROOT/proc/uptime"'
       echo '    if [ "$PUB" != 0 ] && [ "$u" -ge "$PUB" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi; }'
       echo 'logs_dir() { echo "$(uptime_s) end" >&2; return 1; }'   # the wait is over: stop here
-      for f in uptime_s boot_logged boot_log_pending do_save_all; do tfn "$f"; done
+      for f in uptime_s boot_logged boot_log_pending freeze_waa_save do_save_all; do tfn "$f"; done
       echo 'do_save_all 2>&1'
     } > "$D2/t.sh"
     $SHELL_BIN "$D2/t.sh" 2>&1
@@ -1953,6 +1957,156 @@ check 'save logs not complete (MORE, SAVE LOGS): back to the first screen, MORE,
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; wreset; waa_stick; prepared; rm -rf "$WD"; mkdir -p "$F/tmp/mx5dr-waa-once"; : > "$F/gs.fail"
 touch_run 2 1 1
 check 'save logs with only an attempt marker and an unusable guard: warning, not complete, no restart' 'seen "SAVE LOGS stops wireless Android" && seen "Wireless logs not complete" && ! restarted'
+
+# Run the real trial and its helpers. Publish samples while the confirmation
+# dialog is open, then again at the start of CMU TUNE log collection.
+# state.c publishes by rename when a newer episode or video sample lands.
+wreset; waa_stick; prepared
+(
+    PACK=$REPO/aa-dr/packaging
+    saved=$F/snapshot-fixture
+    mkdir -p "$saved" "$F/proc/self" "$MX/logs"
+    cp "$U/trial" "$U/export_logs.sh" "$saved/"
+    for f in trial common.sh startup_diagnostics.sh trial_status.sh finish_capture.sh stop_collector.sh \
+             export_logs.sh prune_logs.sh waa_export.sh stop_waa.sh waa-recovery.sha256 waa_save_snapshots.sh; do
+        cp "$PACK/$f" "$U/$f"
+    done
+    (cd "$U" && sha256sum waa_save_snapshots.sh > SHA256SUMS)
+    touch "$F/.mx5dr-fixture"
+    printf '/dev/sda1 %s vfat rw 0 0\n' "$U" > "$F/proc/self/mounts"
+    ln -s self/mounts "$F/proc/mounts"
+    printf '%s\n' '12345678-1234-1234-1234-123456789abc' > "$F/proc/sys/kernel/random/boot_id"
+    cp "$F/proc/sys/kernel/random/boot_id" "$MX/logs/capture.done"
+    mkdir -m 700 "$WD" "$F/tmp/waa-aac"
+    printf 'wireless evidence\n' > "$WD/daemon.log"
+    printf 'vidmon=1 pid=19 frames=30 bytes=3210\n' > "$saved/video"
+    printf 'before confirmation\n' > "$F/tmp/waa-aac/inputs"
+    printf 'before confirmation\n' > "$F/tmp/waa-aac/video"
+    cat > "$saved/publish" <<EOF
+set -e
+for member in inputs video; do
+    cp "$saved/\$member" "$F/tmp/waa-aac/\$member.new"
+    mv "$F/tmp/waa-aac/\$member.new" "$F/tmp/waa-aac/\$member"
+done
+: > "$saved/dialog-published"
+EOF
+    # Execute the real trial in the stock shell for either front-end shell.
+    # The native bbsh prefers its own sh and tar applets regardless of PATH.
+    trial_qemu=${QEMU_ARM:-$(command -v qemu-arm-static || command -v qemu-arm)}
+    [ -x "$trial_qemu" ] || { echo 'stock trial fixture requires QEMU_ARM'; exit 1; }
+    mv "$U/trial" "$U/trial.real"
+    cat > "$U/trial" <<EOF
+#!/bin/sh
+exec "$trial_qemu" -L "$ROOTFS" "$ROOTFS/bin/busybox" sh "$U/trial.real" "\$@"
+EOF
+    mv "$U/cmutune/menu" "$U/cmutune/menu.real"
+    cat > "$U/cmutune/menu" <<EOF
+#!/bin/sh
+if [ "\$1" = 5 ]; then
+    for marker in "$F/tmp"/mx5dr-waa-save.*/boot-id; do
+        [ ! -f "\$marker" ] || : > "$saved/frozen"
+    done
+    for member in inputs video; do
+        printf 'new sample\n' > "$F/tmp/waa-aac/\$member.new"
+        mv "$F/tmp/waa-aac/\$member.new" "$F/tmp/waa-aac/\$member"
+    done
+fi
+exec /bin/sh "$U/cmutune/menu.real" "\$@"
+EOF
+    export MX5DR_FIXTURE_ROOT="$F" MX5DR_FIXTURE_FINISH_WAIT=0
+    fail_snapshot() { tail -n 25 "$LOG_U"; exit 1; }
+    # touch_run is called with SHELL_BIN=timed-shell, and a preceding assignment
+    # to a function is exported to its children: keep the real shell under test.
+    real_shell=$SHELL_BIN
+    cat > "$saved/timed-shell" <<EOF
+#!/bin/sh
+timeout -k 2 60 $real_shell "\$@"
+rc=\$?
+echo "\$rc" > "$saved/touch-exit"
+exit "\$rc"
+EOF
+    chmod +x "$saved/timed-shell"
+    : > "$saved/archives"
+    save_snapshot() {
+        printf 'input1 19 0\n%s 32 64 30 30 66 66\n' "$1" > "$saved/inputs"
+        rm -f "$saved/dialog-published" "$saved/frozen" "$saved/touch-exit"
+        cp "$saved/publish" "$F/dialog.hook"
+        printf '%s\n' 'SAVE LOGS' > "$F/dialog.hook.button"
+        SHELL_BIN=$saved/timed-shell touch_run 2 1 0
+        [ "$(cat "$saved/touch-exit")" = 0 ] || {
+            echo "touch SAVE ($1) exit=$(cat "$saved/touch-exit"); expected saved screen and verified archive"
+            fail_snapshot
+        }
+        [ -f "$saved/dialog-published" ] || { echo 'confirmation hook did not publish'; fail_snapshot; }
+        seen 'Wireless logs saved.' && ! restarted || {
+            echo "save_snapshot $1: no saved screen or a restart was requested"
+            grep -a 'logs saved\|logs not complete' "$DLOG" | tail -n 4
+            fail_snapshot
+        }
+        # The saved screen alone does not prove that the restart offer was
+        # shown: pressing the left button of a CLOSE / OK dialog would also
+        # leave the run going. The dialog record names both buttons.
+        grep -Fqx -- '--confirm|LATER|RESTART||0' "$F/dpress" || {
+            echo "save_snapshot $1: LATER / RESTART was not offered"
+            cat "$F/dpress"
+            fail_snapshot
+        }
+        archive=
+        for arc in "$U"/logs-*/aa-dr/mx5dr-logs-*.tar; do
+            [ -f "$arc" ] || continue
+            grep -Fqx -- "$arc" "$saved/archives" && continue
+            [ -z "$archive" ] || { echo "save_snapshot $1: more than one new archive"; fail_snapshot; }
+            archive=$arc
+        done
+        [ -n "$archive" ] || { echo "save_snapshot $1: no new archive"; fail_snapshot; }
+        (cd "${archive%/*}" && sha256sum -c "${archive##*/}.sha256") || {
+            echo "save_snapshot $1: archive checksum failed"; fail_snapshot; }
+        entry=$(tar -tf "$archive" | grep '/wireless/daemon.log$') &&
+            tar -xOf "$archive" "$entry" | cmp -s - "$WD/daemon.log" || {
+            echo "save_snapshot $1: daemon.log is not the original"; fail_snapshot; }
+        echo "save_snapshot $1: saved screen, verified archive, original daemon.log"
+        printf '%s\n' "$archive" >> "$saved/archives"
+    }
+    for episode in 10001 90001; do
+        save_snapshot "$episode"
+        for member in inputs video; do
+            grep -q '^new sample$' "$F/tmp/waa-aac/$member" || fail_snapshot
+            entry=$(tar -tf "$archive" | grep "/wireless/$member\$") &&
+                tar -xOf "$archive" "$entry" | cmp -s - "$saved/$member" || {
+                    echo "wireless/$member differs from its confirmation sample, episode $episode"
+                    fail_snapshot
+                }
+        done
+    done
+    # Stock carsh reproduced a read error changing the X case bit in this
+    # assignment. Keep the original digest, as on the damaged stick.
+    sed 's/^        prefix=/        prefiX=/' "$U/waa_save_snapshots.sh" > "$saved/damaged"
+    mv "$saved/damaged" "$U/waa_save_snapshots.sh"
+    # A harmless write at source time. The digest no longer matches, so this
+    # line must never run. Moving the checksum below the source line runs it,
+    # while boot-id (which the freeze check used to look for) is still later.
+    printf ': > "%s"\n' "$saved/loaded-damaged-helper" >> "$U/waa_save_snapshots.sh"
+    if (cd "$U" && sha256sum -c SHA256SUMS); then fail_snapshot; fi
+    save_snapshot 17001
+    [ ! -e "$saved/loaded-damaged-helper" ] || {
+        echo 'changed helper was loaded before the checksum'; fail_snapshot
+    }
+    [ ! -e "$saved/frozen" ] || { echo 'damaged helper was sourced during freeze'; fail_snapshot; }
+    if tar -tf "$archive" | grep -Eq '/wireless/(inputs|video)$'; then
+        echo 'damaged helper: the archive still carried a monitor member'; fail_snapshot
+    fi
+) > "$F/snapshot-result" 2>&1
+snapshot_rc=$?
+checkv 'save logs: two real saves verify their own samples; a damaged helper still verifies daemon.log and offers restart' \
+    '[ "$snapshot_rc" = 0 ]' 'grep -a -E "save_snapshot|damaged|touch SAVE|no saved screen|confirmation hook|no new archive|checksum failed|daemon.log is" "$F/snapshot-result"; tail -n 8 "$F/snapshot-result"'
+for f in trial export_logs.sh; do cp "$F/snapshot-fixture/$f" "$U/$f"; done
+mv "$U/cmutune/menu.real" "$U/cmutune/menu"
+rm -f "$U/trial.real" "$U/common.sh" "$U/startup_diagnostics.sh" "$U/trial_status.sh" "$U/finish_capture.sh" \
+      "$U/stop_collector.sh" "$U/prune_logs.sh" "$U/waa_export.sh" "$U/stop_waa.sh" "$U/waa-recovery.sha256" \
+      "$U/waa_save_snapshots.sh" "$U/SHA256SUMS" "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" \
+      "$F/.mx5dr-fixture" "$MX/logs/capture.done"
+rmdir "$F/proc/self"
+rmdir "$MX/logs/capture.stop" "$MX/logs/collector.stop" 2>/dev/null
 
 # 40i. INSTALL / REINSTALL / FIX wait (hold note) only while the reading is unsure; with wireless
 # simply on they go ahead (owner 2026-11-21: the update stops wireless for the rest of the start);

@@ -40,3 +40,11 @@ The separate worker drive observes twelve 500 ms waits and the real gate replies
 collected by the parent. The firmware-confirmation fixture starts each standalone
 witness sample with its own pass budget. The redial-counter test waits for the
 listener's acknowledgement before driving the first successful connection.
+
+The offer-order tests receive the hold, StartRequest, ping and credential
+replies on a PTY. They compare snapshot sync records across the exchange.
+At a live redial on the minute boundary, the published live snapshot must
+already contain that dial's hold. The stepped coordinator clock checks the
+first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
+reads the readiness checkpoint at status entry. At arm acknowledgement the
+tests require one status call for 1,000 ms old facts and a second at 1,001 ms.

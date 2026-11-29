@@ -76,11 +76,14 @@ class Evidence(test_daemon.Trial):
         return oem
 
     def rotate_and_stop(self, oem):
+        # The daemon logs finish before it publishes the first-failure snapshot.
+        first_path = self.state / "volatile.first"
+        wait_for(first_path.exists)
         # The OEM segment rotates (16-60 s early in a boot), then an orderly stop.
         oem.write_text("00:21:00.000 BLM_AAPA[1] Info (a.c:1 f) later segment\n")
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(15), 0)
-        first = (self.state / "volatile.first").read_text()
+        first = first_path.read_text()
         self.assertIn("certificate is not yet valid", first)
         self.assertNotIn("certificate is not yet valid", (self.state / "volatile.snap").read_text())
         return first
@@ -138,6 +141,9 @@ class Evidence(test_daemon.Trial):
         tcp = self.happy(link)
         tcp.close()
         self.logged("finish reason=disconnected")
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: snap.exists() and "\nevent=disconnected\n" in snap.read_text())
+        self.assertRegex(snap.read_text(), r"\nap_ready_ms=\d+\n")
         self.assertFalse((self.state / "volatile.first").exists())
 
 
@@ -259,9 +265,17 @@ class Evidence(test_daemon.Trial):
         time.sleep(0.5)
         self.assertNotIn("no_dial_archives", self.log())
         self.assertNotIn("why=no-dial", self.log())
+        snap = self.state / "volatile.snap"
+        self.assertFalse(snap.exists())
         self.advance(0.001)
         self.logged("oem_keep why=no-dial kept=")
         self.assertRegex(self.log(), r" no_dial_archives after_ms=120000 ")
+        self.assertTrue(snap.exists(), "no complete no-dial snapshot at 120000 ms")
+        saved = snap.read_text()
+        for row in ("event=no-dial", f"ap_ready_ms={ready}", "[oem]", "[kernel]", "[decisions]"):
+            self.assertIn(f"\n{row}\n", saved)
+        self.assertTrue(saved.endswith("[end]\n"))
+        self.assertFalse((self.state / "volatile.first").exists())
 
     def test_no_dial_row_on_the_cars_idle_query_and_a_wired_session(self):
         # adv6 fable-b (c): on the car the first idle query writes service 16

@@ -138,14 +138,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
 
     probe = probe_clock(d, ap)
 
-    def chsw(e=owner, preflight_cs=100):
+    def chsw(e=owner, preflight_cs=150):
         def hook(p):
             since = len((d / "calls").read_text())
-            began = time.monotonic()
             (d / "probe-uptime").write_text("100.00 0.00\n")
             r = subprocess.run([probe, "chsw"], env=dict(e, PROBE_PREFLIGHT_CS=str(preflight_cs)),
                                capture_output=True, text=True, timeout=30)
-            got.update(rc=r.returncode, rows=r.stderr, took=time.monotonic() - began,
+            got.update(rc=r.returncode, rows=r.stderr,
                        calls=(d / "calls").read_text()[since:])
         return hook
 
@@ -165,12 +164,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     rows, _ = session(d, owner, [stop, arp], before_down=chsw())
     assert got["rc"] == 0, got
     c = probe_rows()
+    assert "--ch-switch-probe" in got["calls"], got["rows"]
     ms = c["chsw_probe"].pop("ms")
     assert c["chsw_probe"] == {"set": "1", "update": "1", "req": "0", "req_ms": "40", "event": "1", "event_ms": "620",
                                "from": "2437", "to": "2412", "count": "5", "event_freq": "2412", "clear": "1",
                                "ht": "1", "hostapd_freq": "2412", "sta_before": "1", "sta_after": "1",
                                "inactive_ms": "304", "signal": "-45", "sta_events": "0/0"}, c
-    assert int(ms) == 1000, ms
+    assert int(ms) == 1500, ms
     assert c["chsw_link"] == {"ping_gap_ms": "180", "ping_lost": "0/131", "tcp0": "1/0/0/12/0",
                               "tcp1": "1/0/0/40/0"}, c
     assert (f"waa-daemon --ch-switch-probe wlan0 2412 5 {d}/ap/control/wlan0 {PHONE_IP} 192.168.53.1:5288"
@@ -189,12 +189,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     rows, _ = session(d, owner, [stop, arp], before_down=chsw())
     assert got["rc"] == 0 and "chsw_" not in got["rows"] and "--ch-switch-probe" not in got["calls"], got
 
-    # The kernel reports uptime in centiseconds. At the very next tick
-    # there is no room for the sender and its one-second reserve.
+    # The preceding sender ran at 1,500 ms. At the next kernel uptime tick,
+    # the six-second sender and its watcher no longer fit the shell budget.
     reset()
-    rows, _ = session(d, owner, [stop, arp], before_down=chsw(preflight_cs=101))
-    assert probe_rows() == {"chsw_probe": {"n/a": "", "why": "slow", "ms": "1010"}}, got
-    assert not mark.exists() and "--ch-switch-probe" not in got["calls"], got
+    rows, _ = session(d, owner, [stop, arp], before_down=chsw(preflight_cs=151))
+    assert got["rc"] == 0 and probe_rows() == {"chsw_probe": {"n/a": "", "why": "slow", "ms": "1510"}}, got["rows"]
+    assert "--ch-switch-probe" not in got["calls"] and not mark.exists() and not told.exists(), got["rows"]
+    print("PASS SAVE LOGS sender at 1500 ms, slow at 1510 ms, attempt preserved")
+
+    # iw returns after the guard has withdrawn ready, still at an admissible
+    # preflight tick. The sender must leave the attempt for a later stop.
+    reset()
+    rows, _ = session(d, owner, [stop, arp, ("guard-release-at-phy", "")], before_down=chsw(), worker_rc=1)
+    (d / "guard-release").unlink()
+    assert "guard releasing AP" in rows, rows
+    sender_ran = "--ch-switch-probe" in got["calls"]
+    assert got["rc"] == 0 and not got["rows"] and not sender_ran and not mark.exists() and not told.exists(), (
+        f"SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()} "
+        f"probe={got['rows'].strip()}"
+    )
+    print(f"PASS SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()}")
 
     # No station: one n/a row, the try kept for a later stop; two stations: the same.
     for phones, why in ((False, "why=no-station"), (True, "why=stations sta=2")):
@@ -248,10 +262,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
         assert (t["stations_before"], t["deauth"], t["stations_after"]) == ("1", "ok", "0"), (step, t)
 
     # Whatever fails leaves one n/a row and the stop as it was: no sender (standalone), a build
-    # without the mode, unreadable or short output, nothing sent, a sender that hangs past its bound.
+    # without the mode, unreadable or short output, or nothing sent. stock.py covers a hung sender.
     for step, e, why in (("no-sender", dict(env, WAA_STATE=str(d / "state")), "no-sender"),
                          ("unknown", owner, "sender"), ("garbage", owner, "output"), ("short", owner, "output"),
-                         ("not-sent", owner, "not-sent"), ("hang", owner, "timeout")):
+                         ("not-sent", owner, "not-sent")):
         reset()
         if step == "unknown":
             (d / "chsw-unknown").touch()
@@ -262,8 +276,6 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
         c = probe_rows()
         assert set(c) == {"chsw_probe"} and c["chsw_probe"].get("n/a") == "" and c["chsw_probe"]["why"] == why, (step, c)
         assert 0 <= int(c["chsw_probe"]["ms"]) < 8000, (step, c)
-        if step == "hang":  # killed at its 6 s bound, inside the daemon's 9 s
-            assert 6 <= got["took"] < 9, got
         if step == "not-sent":
             assert c["chsw_probe"]["req"] == "2", c
         t = row(rows, "teardown")
@@ -305,7 +317,7 @@ assert 2 * daemon_ms + cleanup_wait_ms + 1000 <= entry * 1000, (daemon_ms, clean
 # shim's retirement come after it).
 chsw_ms = int(re.search(r"AP_CHSW_MS = (\d+)", ap_c)[1])
 budget = int(re.search(r"^chsw_budget=(\d+)$", ap.read_text(), re.M)[1])
-assert budget + 1000 <= chsw_ms, (budget, chsw_ms)
+assert budget + 500 <= chsw_ms, (budget, chsw_ms)
 assert chsw_ms + 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 + 5000 <= limit * 1000, (chsw_ms, daemon_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
       " an owner's stop sends no bare channel switch; the probe (ap.sh chsw) runs once at an owner's stop of a"

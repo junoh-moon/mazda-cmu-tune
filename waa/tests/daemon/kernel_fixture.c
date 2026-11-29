@@ -112,6 +112,15 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     }
     int rc = real_poll(fds, count, timeout);
     if (main_loop) {
+        /* Publish the AP marker on poll return, so a held dial observes it in
+           session_tick before the next worker check. */
+        const char *publish = getenv("WAA_TEST_READY_ON_POLL");
+        if (publish && (fds[3].revents & POLLIN) && !access(publish, F_OK)) {
+            char ready[PATH_MAX];
+            snprintf(ready, sizeof ready, "%s/ready", getenv("WAA_AP_RUN"));
+            if (rename(publish, ready))
+                abort();
+        }
         offset_ms = clock_words[0];
         if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS)
             expired_ms += timeout;
@@ -241,8 +250,10 @@ int fsync(int fd)
     const char *trial = getenv("WAA_TEST_ARM_START_DELAY");
     const char *phases = getenv("WAA_TEST_ARM_AP_DELAY");
     const char *sample = getenv("WAA_TEST_ARM_SAMPLE_DELAY");
+    const char *snapshots = getenv("WAA_TEST_SNAPSHOT_SYNC");
+    char event[80];
     const char *which = NULL;
-    if (trial || phases || sample) {
+    if (trial || phases || sample || snapshots) {
         char proc[64], data[1024];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
         int in = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -250,7 +261,11 @@ int fsync(int fd)
             ssize_t n = read(in, data, sizeof data - 1);
             close(in);
             data[n > 0 ? n : 0] = 0;
-            if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) &&
+            if (snapshots && !strncmp(data, "waa-snapshot-v1 ", 16) && strchr(data, '\n') &&
+                sscanf(strchr(data, '\n'), "\nevent=%79s", event) == 1) {
+                which = event;
+                trial = snapshots;
+            } else if (sample && n >= 11 && !memcmp(data, "gen=3 boot=", 11) &&
                 (strstr(data, " gr=1 ") || strstr(data, " chipmax=0/0/0/0/1/27 "))) {
                 which = getpid() == coordinator ? "coordinator" : "worker";
                 trial = sample;
@@ -268,15 +283,22 @@ int fsync(int fd)
     }
     if (which) {
         trial_sync_mark(trial, which, "begin");
-        poll(NULL, 0, phases || sample ? 3200 : 1500);
+        const char *delay_ms = getenv("WAA_TEST_SNAPSHOT_MS");
+        int delay = which == event && delay_ms ? atoi(delay_ms) : phases || sample ? 3200 : 1500;
+        poll(NULL, 0, delay);
     }
     int rc = real_sync(fd);
     if (which)
         trial_sync_mark(trial, which, "end");
     const char *path = getenv("WAA_TEST_LOG_SYNC");
+    const char *times = getenv("WAA_TEST_LOG_TIMES");
     struct stat file, log;
+    if (!rc && times && !fstat(fd, &file) && S_ISDIR(file.st_mode) && getpid() == coordinator)
+        trial_sync_mark(times, "directory", "synced");
     if (!rc && path && !fstat(fd, &file) && !stat("daemon.log", &log) &&
         file.st_dev == log.st_dev && file.st_ino == log.st_ino) {
+        if (times && getpid() == coordinator)
+            trial_sync_mark(times, "journal", "synced");
         FILE *f = fopen(path, "w");
         if (f) {
             fprintf(f, "%ld", (long)file.st_size);

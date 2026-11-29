@@ -9,6 +9,7 @@ the real one against the car's hostapd).
 Anything else fails loudly, so a changed call in ap.sh breaks the test.
 """
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -37,9 +38,10 @@ assert args[5] == "-" or args[5].startswith("192.168.53."), args
 assert (run / "chsw.done").exists() and (run / "chsw.freq").read_text() == args[2] + "\n", args
 step = (d / "chsw").read_text().strip() if (d / "chsw").exists() else "follows"
 done = "setup=0 set=1 update=1 sent=1 req=0 req_ms=40"
-if step == "hang":  # what "busybox timeout -t 6 -s KILL" leaves (the fake busybox only execs)
-    time.sleep(6)
-    os.kill(os.getpid(), 9)
+if step == "block":
+    # Only the stock timeout applet can terminate this sender.
+    (d / "sender-blocked").touch()
+    signal.pause()
 elif step == "garbage":
     print("chsw setup=0 req=zero!")
 elif step == "short":

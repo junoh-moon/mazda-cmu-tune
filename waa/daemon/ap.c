@@ -280,8 +280,8 @@ int ap_release_journal(void)
 }
 
 /* The channel-switch probe (waa/ap/README.md "Channel switch probe"): ap.sh decides whether it runs
-   (an owner's stop of a ready AP with one phone, once per CMU start) and bounds it at 8 s, plus 1 s
-   for the car's timeout watcher. Before the session ends and before "down"; its rows go to the log. */
+   (an owner's stop of a ready AP with one phone, once per CMU start) and budgets 8.5 s including time for
+   the car's timeout watcher. Before the session ends and before "down"; its rows go to the log. */
 enum { AP_CHSW_MS = 9000 };
 void ap_chsw(void)
 {

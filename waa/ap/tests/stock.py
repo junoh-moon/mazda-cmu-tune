@@ -10,7 +10,8 @@ import time
 from radio_fixture import probe_clock, radio_fixture
 
 qemu, stock = sys.argv[1:]
-shell = [qemu, "-L", stock, stock + "/bin/busybox", "sh"]
+busybox = [qemu, "-L", stock, stock + "/bin/busybox"]
+shell = busybox + ["sh"]
 ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
 
@@ -23,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     wrapper.chmod(0o755)
     env["WAA_AP_CHECK_SECONDS"] = "1"
     # The daemon's state directory, as on the car (/data_persist/waa): without a writable one the
-    # tuned try mark fails, the start is plain and does not scan (why=no-mark).
+    # tuned try mark fails and the start is plain (reason=no-try-record).
     env["WAA_STATE"] = str(d / "state0")
     (d / "state0").mkdir(mode=0o700)
 
@@ -66,16 +67,24 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
         assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
         assert "7a:11" not in rows, rows
-        # The rows before the radio start, from the car's ash (the summaries' awk runs on the
-        # car's BusyBox in offline.sh under run.sh).
-        assert re.search(r"waa-ap: radio_reg alpha2=00 ch12=passive\+noibss ch13=passive\+noibss ms=\d+\n", rows), rows
-        assert re.search(r"waa-ap: starting radio at uptime [0-9.]+ pre_ms=\d+ tuned_mark=0 refused=0\n", rows), rows
-        assert re.search(r"waa-ap: radio_scan n=9 aps=1,0,1,0,0,4,0,0,1,0,1,0,1 \S+ score=-56/-48/-67 "
-                         r"would=11 ms=\d+\n", rows), rows
+        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ restore_up=([0-9.]+) tuned_mark=0 refused=0\n", rows)
+        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
+        assert start and ready, "stock ash startup timestamps are missing"
+        launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
+        assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
     assert call("status").returncode == 1
     assert not (d / "address").exists() and not (d / "rules").read_text()
     assert (d / "kind").read_text() == "managed"
     assert not list((d / "ap").glob("*.child"))
+
+    timeout_wrapper = ('#!/bin/sh\nif [ "$7" = --ch-switch-probe ]; then '
+                       'echo "$1 $2 $3 $4 $5" >> "$FIXTURE/sender-timeout"; fi\n'
+                       + 'exec ' + shlex.join(busybox) + ' "$@"\n')
+    stock_bin = d / "stock-bin"
+    stock_bin.mkdir()
+    stock_timeout = stock_bin / "busybox"
+    stock_timeout.write_text(timeout_wrapper)
+    stock_timeout.chmod(0o755)
 
     # The channel-switch probe ("ap.sh chsw") under the car's ash (its parsing, eval, arithmetic and
     # the car's timeout killing a hung sender), beside the supervisor, then the stop as before.
@@ -90,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
                                     "count=5 event_freq=2412 clear=1 ht=1 hostapd_freq=2412 sta_before=1 sta_after=1 "
                                     "inactive_ms=304 signal=-45 sta_events=0/0 ms=",
                                     "chsw_link ping_gap_ms=180 ping_lost=0/131 tcp0=1/0/0/12/0 tcp1=1/0/0/40/0\n")),
-                       ("hang", ("chsw_probe n/a why=timeout ms=",))):
+                       ("block", ("chsw_probe n/a why=timeout ms=",))):
         (d / "chsw").write_text(step)
         for name in ("ap/chsw.done", "ap/chsw.freq", "freq"):
             (d / name).unlink(missing_ok=True)
@@ -104,7 +113,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
                 time.sleep(0.05)
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
             (d / "probe-uptime").write_text("100.00 0.00\n")
-            probe = subprocess.run(shell + [str(probe_script), "chsw"], env=dict(owner, PROBE_PREFLIGHT_CS="100"),
+            probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS="150")
+            probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
                                    text=True, capture_output=True, timeout=40)
             r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
             assert r.returncode == 0, r
@@ -113,6 +123,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert worker.returncode == 0 and probe.returncode == 0, (rows, probe)
         for part in want:
             assert "waa-ap: " + part in probe.stderr, (step, probe.stderr)
+        if step == "block":
+            assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
+            limits = (d / "sender-timeout").read_text().splitlines()
+            assert limits == ["timeout -t 6 -s KILL"] * 2, limits
+            print("PASS stock BusyBox killed the blocked sender at its configured six-second timeout")
         assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "session resources released" in rows and "7a:11" not in rows, rows
@@ -206,8 +221,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # that inherits the caller's descriptors for up to a second after the
     # command. It must not carry the control lock past a finished "down".
     (d / "bin/busybox").unlink()
-    (d / "bin/busybox").write_text(
-        '#!/bin/sh\nexec ' + shlex.join([qemu, "-L", stock, stock + "/bin/busybox"]) + ' "$@"\n')
+    (d / "bin/busybox").write_text(timeout_wrapper)
     (d / "bin/busybox").chmod(0o755)
     before = (d / "calls").read_text()
     for attempt in range(3):
@@ -237,20 +251,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert r.returncode == 255 and 'or "rto_minx" is a garbage' in r.stderr, r
     r = stock_ip([word.replace("100ms", "100xs") for word in route])
     assert r.returncode == 255 and '"rto_min" value is invalid' in r.stderr, r
-    # The car's timeout applet bounds the scan: an iw that does not return is
-    # killed after 3 s, the row says so, and the start goes on to its end.
     (d / "fail-hostapd").unlink()
     del env["WAA_PROC"]
     env["WAA_GUARD"] = str(guard)
-    (d / "scan-hangs").touch()
-    env["FAKE_SCAN_SLEEP"] = "30"
-    r = up()
-    assert r.returncode == 17 and "session resources released" in r.stderr, r
-    m = re.search(r"waa-ap: radio_scan n/a why=timeout ms=(\d+)\n", r.stderr)
-    assert m and 2500 <= int(m[1]) <= 5000, r.stderr
-    (d / "scan-hangs").unlink()
     # adv13b finding 1 on the car's ash: a stop request that arrives while the
-    # tuned try mark is flushed (dd conv=fsync, before the scan) launches no scan, hostapd or DHCP.
+    # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
     env["WAA_STATE"] = str(d / "state-stop")
     (d / "state-stop").mkdir(mode=0o700)
     (d / "bin/dd").write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) touch "$WAA_AP_RUN/stop";; esac\n'
@@ -260,7 +265,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     later = (d / "calls").read_text()[len(before):]
     assert r.returncode == 0 and "waa-ap: starting radio" not in r.stderr, r
-    assert "wlan0 scan" not in later and "ip addr add" not in later, later
+    assert "ip addr add" not in later, later
     assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
@@ -283,7 +288,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # adv14c A1 on the car's ash: the retry writes "2" to flash, and once ready it writes the mark
     # once more, cleared, before it unlinks it. The dd stand-in keeps what each flush wrote: a power
     # cut right after ready leaves that content, which the next start reads as no mark (tuned,
-    # first choice, with the scan).
+    # first choice).
     (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\n/bin/dd "$@" || exit\n'
                               'for a do case $a in of=*) cp "${a#of=}" "$FIXTURE/flushed.${a##*/}";; esac; done\n')
     (d / "bin/dd").chmod(0o755)
@@ -298,49 +303,12 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     later = (d / "calls").read_text()[len(before):]
     assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=first-choice\n" in r.stderr, r
-    assert "iw dev wlan0 scan" in later and not tried.exists(), r
+    assert not tried.exists(), r
     assert [l for l in later.splitlines() if l.startswith("dd ")] == [f"dd of={tried} conv=fsync"], later
     (d / "bin/dd").unlink()
     tried.write_text("2\n")
     r = up()
     assert r.returncode == 17 and "waa-ap: hostapd_config try=kept unfinished=2\n" in r.stderr, r
-    assert "waa-ap: radio_scan n/a why=skipped-unfinished-twice ms=-\n" in r.stderr, r
     assert tried.read_text() == "2\n", r
     tried.unlink()
-    # The one durable write of a tuned start, on the car's ash: the try mark, before radio_reg and
-    # the scan (one flash commit covers the scan, the recheck, the address and the tuned start).
-    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
-    (d / "bin/dd").chmod(0o755)
-    before = (d / "calls").read_text()
-    r = up()
-    later = (d / "calls").read_text()[len(before):]
-    assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=first-choice\n" in r.stderr, r
-    assert [l for l in later.splitlines() if l.startswith("dd ")] == [f"dd of={tried} conv=fsync"], later
-    assert (later.index("dd of=") < later.index("iw reg get") < later.index("iw dev wlan0 scan")
-            < later.index("ip addr add") < later.index("\nhostapd ")), later
-    # A death in the scan leaves the mark; the next start, read by the car's ash, is plain without
-    # a scan or a durable write.
-    import os, signal
-    (d / "scan-sleep").write_text("20")
-    (d / "scan-started").unlink(missing_ok=True)
-    with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE, env=env, text=True,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as worker:
-        worker.stdin.write(creds)
-        worker.stdin.close()
-        deadline = time.monotonic() + 25
-        while not (d / "scan-started").exists():
-            assert worker.poll() is None and time.monotonic() < deadline, "the scan"
-            time.sleep(0.05)
-        os.killpg(worker.pid, signal.SIGKILL)
-        worker.wait(10)
-    (d / "scan-sleep").unlink()
-    assert call("down").returncode == 0
-    assert tried.read_text() == "1\n"
-    before = (d / "calls").read_text()
-    r = up()
-    later = (d / "calls").read_text()[len(before):]
-    assert r.returncode == 17 and "waa-ap: radio_scan n/a why=skipped-after-unfinished ms=-\n" in r.stderr, r
-    assert "wlan0 scan" not in later and "\ndd " not in "\n" + later, later
-    assert tried.read_text() == "1 retry\n", r
-    (d / "bin/dd").unlink()
-print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout, the car's ip route line and the bounded scan")
+print("PASS stock ash up/status/down, startup timestamps, private bus, owned rules, children, no-adapter refusals, the car's timeout and ip route line")

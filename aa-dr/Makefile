@@ -255,16 +255,23 @@ test-replay-beta: $(BUILD)/replay_beta
 # Replay exit 1 denotes a check failure with reports available to summarize.
 test-replay-trip: $(BUILD)/replay_beta
 	@test -n "$$MX5DR_TRIP_DIR" || { echo "replay_beta: MX5DR_TRIP_DIR is required" >&2; exit 2; }
-	$(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" --acc-cap on --coverage-min 0 \
-	  --report "$(BUILD)/replay_beta_trip.json" --csv "$(BUILD)/replay_beta_trip.csv"
-	@rc=0; $(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" --acc-cap off \
-	  --report "$(BUILD)/replay_beta_trip_uncapped.json" --csv "$(BUILD)/replay_beta_trip_uncapped.csv" --check || rc=$$?; \
+	$(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --strict-journal --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" \
+	  --acc-cap on --coverage-min 0 --check --report "$(BUILD)/replay_beta_trip.json" --csv "$(BUILD)/replay_beta_trip.csv"
+	@rc=0; $(BUILD)/replay_beta --trip "$$MX5DR_TRIP_DIR" --strict-journal --sweep "$${MX5DR_TRIP_SWEEP:-0:100000:2}" \
+	  --acc-cap off --coverage-min 0.95 --pre-cap-budget --check \
+	  --report "$(BUILD)/replay_beta_trip_40m_ceiling.json" --csv "$(BUILD)/replay_beta_trip_40m_ceiling.csv" || rc=$$?; \
 	if [ "$$rc" -gt 1 ]; then exit "$$rc"; fi; \
 	$(PYTHON) -I -c 'import json, sys; \
-	  uncapped, capped = (json.load(open(path))["coverage"] for path in sys.argv[1:]); \
-	  print(f"replay_beta: uncapped coverage={json.dumps(uncapped)} capped coverage={json.dumps(capped)}"); \
-	  sys.exit("replay_beta: no replaced sends with GPS in the private sweep" if uncapped is None else 0)' \
-	  "$(BUILD)/replay_beta_trip_uncapped.json" "$(BUILD)/replay_beta_trip.json" && exit "$$rc"
+	  ceiling, shipped = [json.load(open(path)) for path in sys.argv[1:]]; \
+	  budget = ceiling["pre_cap_budget"]; radii = budget["radius_m"]; \
+	  c40, c25, cb = (json.dumps(report["coverage"]) for report in (ceiling, shipped, budget)); \
+	  span = "/".join(json.dumps(radii[key]) for key in ("min", "median", "max")); \
+	  print(f"replay_beta: 25 m tunnel cap off, 40 m ceiling in force: coverage={c40}"); \
+	  print(f"replay_beta: shipped (25 m tunnel cap): coverage={c25}"); \
+	  print(f"replay_beta: estimator pre-cap budget: coverage={cb}, radius min/median/max={span} m"); \
+	  sys.exit("replay_beta: no replaced sends with GPS in one or both private sweeps" \
+	           if not all(r["replaced_with_gps"] for r in (ceiling, shipped)) else 0)' \
+	  "$(BUILD)/replay_beta_trip_40m_ceiling.json" "$(BUILD)/replay_beta_trip.json" && exit "$$rc"
 
 test-loader:
 	$(PYTHON) tests/runtime/test_loader_interposer.py

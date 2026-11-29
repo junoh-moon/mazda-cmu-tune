@@ -2,11 +2,15 @@
 # Run the real profiler against a large synthetic procfs. The stat layout follows
 # the kernel 3.0 fixture in car_fixture_test.sh; status uses the kernel's Name and VmRSS fields.
 # Usage: sh tests/profiler_sweeps_test.sh <profiler.sh>
-# TEST_SHELL and TEST_AWK can point to launchers for the car's BusyBox under qemu-arm.
+# Pair a custom TEST_SHELL with its TEST_AWK launcher, e.g. stock BusyBox under qemu-arm.
 set -eu
 export LC_ALL=C
 profiler=$1
 shell=${TEST_SHELL:-sh}
+if [ "$shell" != sh ] && [ -z "${TEST_AWK:-}" ]; then
+    echo 'FAIL profiler: TEST_AWK is required with a custom TEST_SHELL' >&2
+    exit 1
+fi
 TEST_AWK=${TEST_AWK:-$(command -v awk)}
 export TEST_AWK
 F=$(mktemp -d)
@@ -73,21 +77,70 @@ if [ "$paths" -gt 0 ]; then
         fi
     fi
     printf '%s %s\n' "$paths" "$bytes" >> "$F/calls.$kind"
+    if [ "${INTERRUPT_SWEEPS:-0}" = 1 ]; then
+        # Two fixture entries do not yield an RSS row, and one does not yield a
+        # CPU row. Block on the next file after 173 rows in each sweep.
+        case "$kind" in
+            rss) gate=$F/proc/100174/status;;
+            *) gate=$F/proc/100173/stat;;
+        esac
+        exec python3 -I "$F/interrupt-awk.py" "$gate" "$TEST_AWK" "$@"
+    fi
 fi
 exec "$TEST_AWK" "$@"
 WRAPPER
 chmod +x "$F/bin/awk"
+cat > "$F/interrupt-awk.py" <<'PY'
+import errno
+import os
+import signal
+import subprocess
+import sys
+import time
+
+gate, *awk = sys.argv[1:]
+saved = gate + ".saved"
+os.rename(gate, saved)
+os.mkfifo(gate)
+try:
+    with subprocess.Popen(awk) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    writer = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO or proc.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            try:
+                proc.kill()
+                status = proc.wait()
+            finally:
+                os.close(writer)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+finally:
+    os.replace(saved, gate)
+assert status == -signal.SIGKILL
+sys.exit(128 + signal.SIGKILL)
+PY
 # Native BusyBox ash can run its own awk applet ahead of PATH. The function
 # routes every invocation through the counter, then into the selected real awk.
 cat > "$F/run" <<'RUN'
 awk() { "$CMUTUNE_ROOT/bin/awk" "$@"; }
 . "$1"
 RUN
-CMUTUNE_CPU_AT=0 CMUTUNE_SNAP_AT=0 "$shell" "$F/run" "$profiler" 2>"$F/stderr"
+run_profiler() {
+    CMUTUNE_CPU_AT=0 CMUTUNE_SNAP_AT=0 "$shell" "$F/run" "$profiler" 2>"$F/stderr"
+}
+run_profiler
 log=$L/boot-0001-01234567.txt
 sed -n '/^ticks_mid /p' "$log" > "$F/actual.mid"
-sed -n '/^--- rss_kb /,/^--- cpu_ticks /{ /^--- /!p; }' "$log" > "$F/actual.rss"
-sed -n '/^--- cpu_ticks /,/^--- interrupts/{ /^--- /!p; }' "$log" > "$F/actual.cpu"
+sed -n '/^--- rss_kb /,/^--- cpu_ticks /{ /^[0-9]/p; }' "$log" > "$F/actual.rss"
+sed -n '/^--- cpu_ticks /,/^--- interrupts/{ /^[0-9]/p; }' "$log" > "$F/actual.cpu"
 
 failed=0
 for kind in mid rss cpu; do
@@ -120,6 +173,30 @@ else
     echo "FAIL profiler: expected ticks_mid_at=123.45 then rows then ticks_mid_end=123.46, with empty stderr"
     sed -n '/^ticks_mid_[a-z]*=/p' "$log"
     cat "$F/stderr"
+    failed=1
+fi
+if grep -E '^(rss_kb|cpu_ticks)_failed=' "$log"; then
+    echo 'FAIL profiler: unexpected failure markers after completed snapshot sweeps'
+    failed=1
+fi
+
+# A complete log is still published after the interrupted reads, with the
+# end uptime and one failure marker per sweep.
+[ "$failed" = 0 ] || exit "$failed"
+INTERRUPT_SWEEPS=1 run_profiler
+log=$L/boot-0002-01234567.txt
+for key in ticks_mid rss_kb cpu_ticks; do
+    if grep -qx "${key}_failed=137" "$log"; then
+        echo "ok   profiler interrupted $key: ${key}_failed=137"
+    else
+        echo "FAIL profiler interrupted $key: missing ${key}_failed=137"
+        failed=1
+    fi
+done
+if grep -qx 'ticks_mid_end=123.46' "$log" && grep -q '^self_cpu end ' "$log"; then
+    echo 'ok   profiler interrupted: end uptime and completed boot record retained'
+else
+    echo 'FAIL profiler interrupted: missing end uptime or completed boot record'
     failed=1
 fi
 exit "$failed"

@@ -88,7 +88,8 @@ proc_ticks() {
 }
 
 proc_rss() {
-    awk '
+    # Keep the awk status out of the sort input. The shell reports sort's status for the pipe.
+    { awk '
         BEGIN {
             for (i = 1; i < ARGC; i++) {
                 file = ARGV[i] "/status"
@@ -105,15 +106,16 @@ proc_rss() {
                 }
             }
             exit
-        }' "$ROOT"/proc/[0-9]* 2>/dev/null | sort -rn
-}
+        }' "$ROOT"/proc/[0-9]* 2>/dev/null || echo "rss_kb_failed=$?" >&3
+    } | sort -rn
+} 3>&1
 
 # At the middle read, record each process's CPU time so far in USER_HZ ticks.
 # The wall time of the sweep comes from the two uptime readings around it.
 cpu_mid() {
     cpu_stat mid
     echo "ticks_mid_at=$(up)"
-    proc_ticks mid
+    proc_ticks mid || echo "ticks_mid_failed=$?"
     echo "ticks_mid_end=$(up)"
 }
 cpu_mid=0
@@ -230,7 +232,7 @@ snapshot() {
         echo "--- rss_kb pid name"
         proc_rss
         echo "--- cpu_ticks pid comm utime stime"
-        proc_ticks snapshot
+        proc_ticks snapshot || echo "cpu_ticks_failed=$?"
         # interrupts per CPU (which core serves which device) and each IRQ's allowed cores
         echo "--- interrupts"; head -c 16384 "$ROOT/proc/interrupts" 2>/dev/null
         echo "--- smp_affinity irq mask"

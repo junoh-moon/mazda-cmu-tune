@@ -87,7 +87,7 @@ static int spend(size_t bytes, int64_t floor)
     credit -= bytes * 1000;
     return 1;
 }
-enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY, ROW_CHECKPOINT };
 static int64_t row_floor(int kind)
 {
     return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
@@ -152,24 +152,16 @@ int log_sync(void)
     errno = err;
     return rc;
 }
-static void append_log_untimed(const char *line);
-static void append_log(const char *line)
-{
-    int64_t since = wpp_now_ms();
-    append_log_untimed(line);
-    log_timed(since);
-}
-static void append_log_untimed(const char *line)
+static int append_log_untimed(const char *line, int durable)
 {
     struct stat st;
+    int rc = -1;
     int dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dir < 0)
-        return;
+        return -1;
     /* The startup recovery child can log concurrently with its parent. */
-    if (flock(dir, LOCK_EX)) {
-        close(dir);
-        return;
-    }
+    if (flock(dir, LOCK_EX))
+        goto done;
     char dropped[80] = "";
     size_t len = strlen(line);
     const off_t reserve = 384;
@@ -208,11 +200,22 @@ static void append_log_untimed(const char *line)
             perror("daemon.log rotation row");
         if (write(fd, line, len) != (ssize_t)len)
             perror("daemon.log");
+        else if (!durable || (!fsync(fd) && !fsync(dir)))
+            rc = 0; /* the current name may have just been created by rotation */
         close(fd);
     } else
         perror("daemon.log");
 done:
     close(dir);
+    return rc;
+}
+
+static int append_log(const char *line, int durable)
+{
+    int64_t since = wpp_now_ms();
+    int rc = append_log_untimed(line, durable);
+    log_timed(since);
+    return rc;
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
@@ -232,7 +235,7 @@ int log_key_row(const char *message)
                                          "vwin", "video_session", "video_gap", "video_first", "video_start",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
-                                        "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
+                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy", "hfp_source", "call_link",
                                         "radio_coex", "radio_sta", "chsw_probe", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
@@ -264,6 +267,8 @@ static int vnote(int kind, const char *fmt, va_list ap)
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
+    if (kind == ROW_CHECKPOINT)
+        return append_log(line, 1) == 0;
     if ((kind == ROW_EVENT && log_key_row(line + n)) || (kind == ROW_BULK && detail_key))
         kind = ROW_KEY;
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
@@ -275,21 +280,21 @@ static int vnote(int kind, const char *fmt, va_list ap)
     int with = kind == ROW_RECEIPT && *count;
     int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
     if (admit > 0 && with) {
-        append_log(count);
+        append_log(count, 0);
         dropped = dropped_bulk = 0;
     }
     static int64_t alone_at = INT64_MIN / 2;
     int64_t now = wpp_now_ms();
     if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        append_log(count);
+        append_log(count, 0);
         dropped = dropped_bulk = 0;
         alone_at = now;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
-        append_log(line);
+        append_log(line, 0);
     return admit > 0;
 }
 
@@ -326,7 +331,7 @@ void log_final(const char *end, int end_written)
     char row[160];
     snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
-    append_log(row);
+    append_log(row, 0);
     dropped = dropped_bulk = 0;
 }
 
@@ -349,6 +354,17 @@ void note_receipt(const char *fmt, ...)
     va_start(ap, fmt);
     vnote(ROW_RECEIPT, fmt, ap);
     va_end(ap);
+}
+
+/* One small receipt per AP readiness edge. Sync the bytes and their name
+   under the writer lock, even if this append crossed a segment boundary. */
+int note_checkpoint(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int written = vnote(ROW_CHECKPOINT, fmt, ap);
+    va_end(ap);
+    return written;
 }
 
 /* A mode file of the installer directory (stream-mode, video-window: absent means stock): its first line as

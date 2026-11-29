@@ -27,7 +27,7 @@ build_dir=$(dirname -- "$lib")
 # (car/touch.sh, unit 3b) is the only place that authorizes the one parked trial.
 mkdir -p "$dest"
 (cd "$HERE" && sha256sum -c waa-recovery.sha256)
-cp "$HERE/waa-recovery.sha256" "$dest/"
+cp "$HERE/waa-recovery.sha256" "$HERE/waa_save_snapshots.sh" "$dest/"
 if [ "$WIRELESS" = 1 ]; then
   mkdir -p "$dest/waa/ap"
   cp "$build_dir/waa/libwaa-jciaapa.so" "$build_dir/waa/waa-daemon" "$build_dir/waa/libwaa-aacfix.so" \

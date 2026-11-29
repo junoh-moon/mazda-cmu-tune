@@ -696,6 +696,34 @@ complete has no result for it. Wired USB projection served by the preloaded
 receiver uses the same probes. A stock-only process has no observer.
 See the [daemon row fields](../daemon/README.md#driver-input-row).
 
+After the SAVE LOGS confirmation and before CMU TUNE collection, the trial
+pins both published monitor files in private RAM before copying either.
+Direct trial menu 3 does this before startup diagnostics. The exporter checks
+the completed snapshot's boot ID and verifies each USB copy before archiving
+it as `wireless/inputs` or `wireless/video`.
+The caps are 11,560 and 4,095 bytes respectively, 15,655 bytes combined.
+`inputs` contains completed input episodes. `video` contains frame counts,
+sizes, timing and monitor state. Neither file contains pictures or control
+values. Saving adds zero bytes per minute to the journal.
+
+After staging the legacy diagnostics, the exporter reserves USB space for
+all existing archive inputs and the wireless readback. If it cannot establish
+that budget, or if the legacy archive and readback take the available space,
+it omits both optional files and their status rows. With a budget,
+`collection.txt` reports `wireless_snapshot.inputs` and `wireless_snapshot.video`
+as `captured bytes=N`, `missing`, `withheld`, `no_space` or `copy_failed`.
+The first captured member counts against the allowance for the second.
+The full and base-only USB bundles both carry the snapshot script. The stick
+running SAVE LOGS or menu 3 determines whether the monitor files are included.
+The trial and exporter each check the script against the stick's `SHA256SUMS`
+before loading it. A missing entry, unreadable file or checksum mismatch omits
+the monitor files and their rows. SAVE continues with the ordinary archive
+and its verification. The space check also omits the snapshots if accounting
+for a path component fails to shorten the path.
+The recovery helper copied to flash stays byte-identical to v1.6.9, so a
+published v1.6.9 base-only stick can still verify it and save the wireless logs.
+The snapshot script stays on USB.
+
 ## Decoder display drop (`vidmon.c`)
 
 What it changes: one property of the stock decoder element, `framedrop` of `vpudec` (gst-fsl-plugins 3.0.5,

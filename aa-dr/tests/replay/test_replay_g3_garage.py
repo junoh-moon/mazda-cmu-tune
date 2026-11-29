@@ -105,7 +105,7 @@ def integrate(speed, yaw, heading0, end, lat0=base.LAT0, lon0=base.LON0):
 
 
 def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, reverse_at=(),
-               lat0=base.LAT0, lon0=base.LON0, utc0=1700000000, yaw_end=None):
+               lat0=base.LAT0, lon0=base.LON0, utc0=1700000000, yaw_end=None, motion_offset=0.0):
     """yaw_end: no yaw event after this time (ignition off; the wheel stream runs on)."""
     states = integrate(speed, yaw, heading0, end, lat0, lon0)
     ns = lambda t: int(round(t * 1e9))
@@ -114,7 +114,7 @@ def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, 
                             "mode": 5, "assist_ready": False}, separators=(",", ":")) + "\n")
         events, seq = [], 0
         for k in range(100, int(end * 10) + 1):
-            t = k / 10.0 + 0.003
+            t = k / 10.0 + 0.003 + motion_offset
             for at, value in reverse_at:
                 if k == int(round(at * 10)):
                     seq += 1
@@ -302,6 +302,47 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertTrue(any(r["choice"] == 6 for r in sends["off"]))
             self.assertEqual(sends["on"], sends["off"])
 
+    def test_first_fix_and_movement_in_one_worker_tick(self):
+        # FIX at 40.370, then five low-speed fixes and another NO_FIX span.
+        # Both wheel receipts fall in the same tick as the first FIX.
+        for offset, moved_first in ((0.055, True), (0.075, False)):
+            with self.subTest(moved_first=moved_first), tempfile.TemporaryDirectory() as root:
+                write_trip(root, BOOT_B, lambda t: 9 if t >= 40.30 else 0, lambda t: 0,
+                           self.park_heading, 58, 40, None, reverse_at=((12, 1), (13, 0)),
+                           lat0=self.states_b[0][1], lon0=self.states_b[0][2], utc0=1700003600,
+                           motion_offset=offset)
+                polls = Path(root, "collector.0.jsonl")
+                data = rows(polls)
+                for r in data:
+                    if r.get("receipt_ns", 0) >= 46e9:
+                        r.update(utc_s=0, kmh=4)
+                    elif r.get("receipt_ns", 0) >= 40e9:
+                        r["kmh"] = 2
+                polls.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in data))
+                result = {}
+                for mode in ("off", "on"):
+                    store = Path(root, mode)
+                    store.mkdir()
+                    for filename, key in (("g3-heading.v1", "store"), ("g3-last-start", "token")):
+                        (store / filename).write_text(self.runs["on"]["a"][key])
+                    subprocess.run([base.TOOL, "--trip", root, "--real-only", "--g3", "on",
+                                    "--g3-garage", "on", "--g3-send", "on", "--garage-exit-hold", mode,
+                                    "--g3-store", store, "--g3-send-out", store / "sends",
+                                    "--g3-out", store / "journal"], check=True, capture_output=True)
+                    result[mode] = rows(store / "sends")
+                def later_carries(packets):
+                    return [r for r in packets if r["t_ns"] > 40.37e9 and
+                            (r["choice"] == 6 or r.get("g3_bearing"))]
+                control = later_carries(result["off"])
+                self.assertEqual({bool(r["utc"]) for r in control}, {False, True})
+                if moved_first:
+                    self.assertEqual(len(later_carries(result["on"])), 0, "bearing resumed after first FIX")
+                    ends = [r["why"] for r in rows(store / "journal")
+                            if r["kind"] == "g3_send" and r["event"] == "end"]
+                    self.assertEqual(ends, ["first_fix"])
+                else:
+                    self.assertEqual(result["on"], result["off"])
+
     def test_mark_diagnostics_follow_replay_policy(self):
         for mode in ("on", "packet"):
             row, = [r for r in self.runs[mode]["b"]["g3"] if r.get("mark") and r["event"] == "written"]
@@ -311,6 +352,17 @@ class G3GarageChainReplay(unittest.TestCase):
             else:
                 self.assertNotIn("trigger", row)
                 self.assertNotIn("turn_deg", row)
+            # The next S write can replace last_write. Keep the mark in the boot report.
+            park = next(r for r in reversed(self.runs["on"]["a"]["g3"])
+                        if r["event"] == "written" and r["st"] == "S")
+            auditor = analyze_logs.Auditor()
+            auditor.consume(row, "replay")
+            auditor.consume(dict(park, seq=row["seq"] + 1, mono_ns=row["mono_ns"] + int(10e9)), "replay")
+            boot, = auditor.report()["g3"]["boots"]
+            self.assertEqual(boot["last_write"]["st"], "S")
+            mark, = boot.get("departure_marks", [])
+            self.assertEqual((mark["seq"], mark["m_b"], mark["mono_ns"]), (row["seq"], row["m_b"], row["mono_ns"]))
+            self.assertEqual((mark.get("trigger"), mark.get("turn_deg")), (row.get("trigger"), row.get("turn_deg")))
 
     def test_analyzer_reads_generated_garage_ends(self):
         # A straight 10 m/s departure reaches the cap 100 s after moving.

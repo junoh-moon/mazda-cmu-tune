@@ -154,8 +154,15 @@ public:
         if(o.kind!=adapter::Observation::POSITION || phase_==G3_SEND_OFF)return;
         have_position_=true;last_class_=o.position_class;last_generation_=o.prediction_generation;
         last_call_=o.call_sequence;
+        if(garage_exit_hold_ && !first_fix_ns_) {
+            if(o.position_class==adapter::POSITION_NO_FIX_STALE)initial_nofix_=true;
+            if(o.position_class==adapter::POSITION_FIX)first_fix_ns_=o.mono_ns;
+        }
         if(!active() || o.position_class!=adapter::POSITION_FIX)return;
-        if(garage_move_ns_) { end(j,now,"fix","first_fix",true,NAN,NAN,NAN);return; }
+        if(garage_move_ns_) {
+            if(first_fix_ns_>=garage_move_ns_) { end(j,now,"fix","first_fix",true,NAN,NAN,NAN);return; }
+            garage_move_ns_=0;  // A parked FIX arrived before the first moving wheel.
+        }
         const adapter::PositionInput& p=o.position;
         const double kmh=p.velocity_kmh,course=p.heading_deg;
         if(!motion_ns_ && std::isfinite(kmh) && kmh>=G3_SEND_MIN_KMH)motion_ns_=now?now:1;
@@ -195,7 +202,7 @@ public:
         if(phase_==G3_SEND_OFF)return;
         if(phase_==G3_SEND_ENDED) { withdraw(v);return; }
         if(phase_==G3_SEND_IDLE && !try_open(j,g3,s,v))return;
-        const bool exit_eligible=garage_exit_hold_ && g3.garage_nofix_exit();
+        const bool exit_eligible=garage_exit_hold_ && !first_fix_ns_ && g3.garage_nofix_exit();
         const bool departing=exit_eligible && !garage_move_ns_ && s.motion.first_move_ns;
         if(departing)garage_move_ns_=s.motion.first_move_ns;
         // ACTIVE: fail closed first, then the other ends, then publish.
@@ -217,6 +224,10 @@ public:
         else if(garage_?(s.reverse==1 || (s.reverse<0 && s.motion.reverse_unsure)):s.reverse!=0) {
             reason="latch";why=s.reverse==1?"reverse":"unknown";
         }
+        // POSITION can be drained before the MODEL delivers an earlier wheel.
+        // Compare receipt times before publishing a FIX or a later NO_FIX bearing.
+        else if(initial_nofix_ && g3.garage_carry() && s.motion.first_move_ns &&
+                first_fix_ns_>=s.motion.first_move_ns) { reason="fix";why="first_fix"; }
         else if(g3.state()==G3_CONFIRMED) { reason="trusted";why="m_course"; }
         else if(g3.state()!=G3_CARRIED) { reason="rejected";why=g3.reason(); }
         else if(!garage_move_ns_ && !exit_eligible && v.now-open_ns_>=G3_SEND_STATIONARY_CAP_NS) { reason="cap";why="stationary_900s"; }
@@ -255,6 +266,7 @@ private:
     const char* end_reason_;
     const char* end_why_;
     uint64_t session_ns_,open_ns_,motion_ns_,garage_move_ns_,last_now_,last_count_,sent_,stock_,dropped_,fences_;
+    uint64_t first_fix_ns_;
     double travel_,unc_,session_m_;
     uint32_t breaks_,session_epoch_,source_epoch_,last_generation_,last_call_;
     unsigned gated_,agree_,conflict_,parked_breaks_;
@@ -262,7 +274,7 @@ private:
     double last_m_;
     // Garage carry: switch; IDLE break watch (breaks seen at the previous
     // tick, a break while not standing, the previous tick stood).
-    bool garage_,nofix_bearing_,garage_exit_hold_,idle_seen_,idle_moving_break_,idle_parked_;
+    bool garage_,nofix_bearing_,garage_exit_hold_,initial_nofix_,idle_seen_,idle_moving_break_,idle_parked_;
     uint32_t idle_breaks_;
     double idle_m_;
     // Garage carry: the last journaled wait reason and the wait rows so far.
@@ -276,7 +288,7 @@ private:
         travel_=unc_=session_m_=0;breaks_=session_epoch_=source_epoch_=last_generation_=last_call_=0;
         gated_=agree_=conflict_=parked_breaks_=0;
         have_position_=published_=withdraw_pending_=last_parked_=false;last_m_=0;
-        garage_exit_hold_=false;
+        first_fix_ns_=0;initial_nofix_=garage_exit_hold_=false;
         garage_=nofix_bearing_=idle_seen_=idle_moving_break_=idle_parked_=false;idle_breaks_=0;idle_m_=0;
         wait_why_="none";wait_rows_=0;
         last_class_=adapter::POSITION_UNDECODED;

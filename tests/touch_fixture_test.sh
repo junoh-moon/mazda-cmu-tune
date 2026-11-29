@@ -2043,6 +2043,14 @@ EOF
             grep -a 'logs saved\|logs not complete' "$DLOG" | tail -n 4
             fail_snapshot
         }
+        # The saved screen alone does not prove that the restart offer was
+        # shown: pressing the left button of a CLOSE / OK dialog would also
+        # leave the run going. The dialog record names both buttons.
+        grep -Fqx -- '--confirm|LATER|RESTART||0' "$F/dpress" || {
+            echo "save_snapshot $1: LATER / RESTART was not offered"
+            cat "$F/dpress"
+            fail_snapshot
+        }
         archive=
         for arc in "$U"/logs-*/aa-dr/mx5dr-logs-*.tar; do
             [ -f "$arc" ] || continue
@@ -2074,8 +2082,15 @@ EOF
     # assignment. Keep the original digest, as on the damaged stick.
     sed 's/^        prefix=/        prefiX=/' "$U/waa_save_snapshots.sh" > "$saved/damaged"
     mv "$saved/damaged" "$U/waa_save_snapshots.sh"
+    # A harmless write at source time. The digest no longer matches, so this
+    # line must never run. Moving the checksum below the source line runs it,
+    # while boot-id (which the freeze check used to look for) is still later.
+    printf ': > "%s"\n' "$saved/loaded-damaged-helper" >> "$U/waa_save_snapshots.sh"
     if (cd "$U" && sha256sum -c SHA256SUMS); then fail_snapshot; fi
     save_snapshot 17001
+    [ ! -e "$saved/loaded-damaged-helper" ] || {
+        echo 'changed helper was loaded before the checksum'; fail_snapshot
+    }
     [ ! -e "$saved/frozen" ] || { echo 'damaged helper was sourced during freeze'; fail_snapshot; }
     if tar -tf "$archive" | grep -Eq '/wireless/(inputs|video)$'; then
         echo 'damaged helper: the archive still carried a monitor member'; fail_snapshot

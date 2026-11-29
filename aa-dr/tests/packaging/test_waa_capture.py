@@ -22,6 +22,10 @@ QEMU = os.environ.get('QEMU_ARM') or shutil.which('qemu-arm')
 CAR_BUSYBOX = Path(os.environ.get('MX5DR_STOCK_ROOT', '/nonexistent')) / 'bin/busybox'
 CAR_SKIP = '' if QEMU and Path(QEMU).exists() and CAR_BUSYBOX.exists() else \
     'needs QEMU_ARM and MX5DR_STOCK_ROOT (the stock rootfs)'
+# A busy node can make a healthy SAVE slow, so wall time is not a verdict.
+# The watchdog only separates a run that stalled from one that finished; the
+# verdict below is the completed archive, its checksum and its member bytes.
+SAVE_WATCHDOG_S = 600
 
 
 class MonitorSave(unittest.TestCase):
@@ -70,8 +74,13 @@ class MonitorSave(unittest.TestCase):
     def save(self, **members):
         f = self.f
         before = set(f.usb.glob('mx5dr-logs-*.tar*'))
-        result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
-                                text=True, capture_output=True, env=f.env, timeout=90)
+        try:
+            result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
+                                    text=True, capture_output=True, env=f.env,
+                                    timeout=SAVE_WATCHDOG_S)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f'SAVE LOGS stalled after {SAVE_WATCHDOG_S}s watchdog '
+                      f'(stalled run, not a capacity verdict): {exc}')
         self.assertEqual(result.returncode, 0,
                          f'menu 3 exit={result.returncode}\n{result.stdout}{result.stderr}')
         # Synthetic firmware lacks parts of the startup evidence. Menu 3 must
@@ -198,6 +207,12 @@ printf '/dev/sdb1 4096 2048 2048 50%% /mnt/usb\n'
     def test_monitor_save_skips_helper_without_a_readable_digest(self):
         pinned = self.manifest.read_text()
         sha256sum = shlex.quote(shutil.which('sha256sum'))
+        # Change the helper after the manifest was pinned. The harmless write
+        # below runs only if a source happens before the checksum verdict;
+        # boot-id (used by the older fixture) is created much later instead.
+        sourced = self.f.root / 'helper-sourced'
+        with self.helper.open('a') as out:
+            out.write(f'\n: > {shlex.quote(str(sourced))}\n')
         # The fixture runs as root. Inject a failed read at the hash command
         # for this file only, leaving the archive checksum path untouched.
         self.tool('sha256sum', f'''
@@ -211,6 +226,8 @@ exec {sha256sum} "$@"
                 self.manifest.write_text('' if reason == 'missing entry' else pinned)
                 self.f.env['WAA_TEST_READ_ERROR'] = str(int(reason == 'read error'))
                 report = self.save(inputs=None, video=None)
+                self.assertFalse(sourced.exists(),
+                                 'trial sourced the changed helper before its checksum')
                 self.assertNotIn('wireless_snapshot.', report)
 
     def test_monitor_save_rechecks_helper_after_freezing(self):

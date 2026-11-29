@@ -4,7 +4,7 @@
 @ stock instruction after the one it displaced; the stock path's state, calls and bus traffic stay
 @ as they were (tests/wl12xx_diag_test.py runs stock and copy side by side).
 @
-@ Private tail: the driver's private area grows by 312 bytes (wl+3312; .devinit puts in the plan):
+@ Private tail: the driver's private area grows by 3392 bytes (wl+3312; .devinit puts in the plan):
 @   +0   status serial (one per AP status snapshot)   +4  jiffies of the latest snapshot
 @   +8   epoch (snapshots delivered)
 @   +12  interval: completions, +16/+20 completion value sum lo/hi, +24 its max, +28 invalid,
@@ -13,14 +13,15 @@
 @   +80  jiffies at allocation, one per TX id (16)
 @   +144 host residence sum lo/hi, +152 max, +156 the max's status|attempts<<8
 @   +160 airtime sum lo/hi, +168 max, +172 the longest frame's rate word
-@   +176 pending snapshot flag, +180..+311 pending 132-byte record
-@ Read-only debugfs node ieee80211/<phy>/wl12xx/txdiag_v2: 132 bytes per open (see reader).
+@   +176 pending snapshot flag, +180..+1851 pending 1672-byte record
+@   +1852 sole AP station mask, +1856..+3391 thirty-two 64-tick history bins
+@ Read-only debugfs node ieee80211/<phy>/wl12xx/txdiag_v2: 132-byte prefix or 1672 bytes, once per open.
 .syntax unified
 .arm
 .text
 .balign 4
 
-@ TX completion (stock .text 0xcb9c, r3 = result record - 8, r4 = wl, r5 = record base): fold the
+@ TX completion (stock .text 0xcb9c, r3 = result record - 8, r4 = wl, r5 = skb): fold the
 @ result into the interval and the host residence of its TX id.
 fold:
     add r8, r5, #24                @ the displaced stock instruction
@@ -92,6 +93,76 @@ bucket:
     add r5,r5,#1
     str r5,[r3,#40]
     pop {r3,r5}
+    @ Stock already checked id, skb and dummy. Its success path at +0xcbb4
+    @ sets IEEE80211_TX_STAT_ACK only if TX_CTL_NO_ACK (bit 2) is clear.
+    ldr r0,[r5,#24]
+    tst r0,#4
+    bne fold_done
+    ldr r0,[r5,#0xa8]              @ skb->data still starts with the 16-byte TX descriptor
+    ldrb r0,[r0,#14]               @ HLID written by stock at +0xd894
+    mov r1,#1
+    mov r1,r1,lsl r0
+    ldr r0,[ip,#1852]
+    cmp r1,#0
+    beq fold_done
+    cmp r1,r0
+    bne fold_done
+    push {r3,lr}
+    ldr r0,jiffies_ptr
+    ldr r0,[r0]
+    bl history_bin
+    ldr r3,[sp]
+    ldrb r2,[r3,#9]                @ severity: 3 retry exhaustion, 2 other failure, 1 success
+    cmp r2,#0
+    bne history_failure
+    and r3,r0,#32
+    add r3,r1,r3,lsr #3
+    and r2,r0,#31
+    mov ip,#1
+    ldr lr,[r3,#4]
+    orr lr,lr,ip,lsl r2
+    str lr,[r3,#4]
+    mov r2,#0
+    mov ip,#1
+    b history_result
+history_failure:
+    cmp r2,#3
+    moveq ip,#3
+    movne ip,#2
+history_result:
+    ldr r3,[sp]
+    ldrb r3,[r3,#21]
+    and r0,r0,#63
+    orr r0,r0,r2,lsl #8
+    orr r0,r0,r3,lsl #16
+    orr r0,r0,ip,lsl #24
+    ldr r2,[r1,#12]
+    cmp r0,r2
+    strhi r0,[r1,#12]
+    mov r2,r0,lsr #16
+    cmp r2,#0x100                   @ clean success already represented by the tick bitmap
+    beq history_finish
+    add r3,r1,#32
+    add lr,r1,#48
+history_detail:
+    ldr r2,[r3]
+    cmp r2,#0
+    beq history_put
+    eor ip,r2,r0
+    tst ip,#63                      @ several completions on one tick: keep the worst
+    beq history_same_tick
+    add r3,r3,#4
+    cmp r3,lr
+    blo history_detail
+    b history_finish                @ full: bin maximum still covers the complete bin
+history_same_tick:
+    cmp r2,r0
+    bhs history_finish
+history_put:
+    str r0,[r3]
+history_finish:
+    pop {r3,lr}
+fold_done:
     b stock_fold_return
 
 @ TX id allocation (stock .text 0xd65c, r4 = wl, r3 = slot, r5 = skb, r7 = id): stamp jiffies per id.
@@ -114,8 +185,99 @@ stamp:
     ldr r3,jiffies_ptr
     ldr r3,[r3]
     str r3,[ip,#4]
-    add r8,r7,#28                  @ the displaced stock instruction
+    add r8,r7,#28                  @ AP station_hlid_map; stock iterates its 12 bits next
+    push {r0-r2,lr}
+    ldr r1,[r8]
+    sub r2,r1,#1
+    tst r1,r2
+    movne r1,#0                    @ ambiguous peer
+    str r1,[ip,#1852]
+    cmp r1,#0
+    beq stamp_done
+    push {r4-r8,lr}
+    mov r0,r3
+    mov r6,r1
+    bl history_bin
+    @ Keep the latest status, including a fresh observation of an unchanged PS bit.
+    @ Coalesce same-tick reads: peer ages have 10 ms resolution.
+    ldr r3,[r4,#0xc68]
+    tst r3,r6
+    movne r7,#1
+    moveq r7,#0
+    add ip,r4,#3312
+    ldr r3,[ip]
+    str r3,[r1,#16]
+    ldr r2,[r1,#20]
+    cmp r2,r0
+    bne stamp_store
+    cmp r2,#0
+    beq stamp_store
+    ldr r3,[r1,#24]
+    cmp r3,r7
+    beq stamp_pop
+stamp_store:
+    str r0,[r1,#20]
+    str r7,[r1,#24]
+    add r2,r4,#0x1a8
+    ldr r5,[r4,#0x1f8]
+    add ip,ip,#80
+    mov r7,#0
+    mvn r8,#0                      @ -1: no outstanding peer frame
+stamp_oldest:
+    ldr r3,[r2,r7,lsl #2]
+    cmp r3,#0
+    cmpne r3,r5
+    beq stamp_next
+    ldr r3,[r3,#0xa8]
+    ldrb r3,[r3,#14]
+    mov r4,#1
+    mov r4,r4,lsl r3
+    cmp r4,r6
+    bne stamp_next
+    ldr r3,[ip,r7,lsl #2]
+    sub r3,r0,r3
+    cmn r8,#1
+    moveq r8,r3
+    cmp r8,r3
+    movlo r8,r3
+stamp_next:
+    add r7,r7,#1
+    cmp r7,#16
+    blo stamp_oldest
+    str r8,[r1,#28]
+stamp_pop:
+    pop {r4-r8,lr}
+stamp_done:
+    pop {r0-r2,lr}
     b stock_stamp_return
+
+@ r4=wl, r0=jiffies. Return r1=bin. A nonzero tag identifies its epoch
+@ across both slot reuse and jiffies rollover. All callers hold the mutex.
+history_bin:
+    mov r2,r0,lsr #6
+    and r1,r2,#31
+    add ip,r4,#3312
+    add ip,ip,#1856
+    add r1,r1,r1,lsl #1
+    add r1,ip,r1,lsl #4    @ 48 bytes per bin
+    add r2,r2,#1
+    ldr ip,[r1]
+    cmp ip,r2
+    bxeq lr
+    str r2,[r1]
+    mov r2,#0
+    str r2,[r1,#4]
+    str r2,[r1,#8]
+    str r2,[r1,#12]
+    str r2,[r1,#16]
+    str r2,[r1,#20]
+    str r2,[r1,#24]
+    str r2,[r1,#28]
+    str r2,[r1,#32]
+    str r2,[r1,#36]
+    str r2,[r1,#40]
+    str r2,[r1,#44]
+    bx lr
 
 @ debugfs setup (stock .text 0x1a1ac, r5 = wl, r6 = the driver's debugfs directory): one more
 @ read-only file; its failure is ignored (the stock init still succeeds).
@@ -130,7 +292,7 @@ register_diag:
     mov r4,#0
     b stock_init_return
 
-@ read(file, user, length, offset): one complete 132-byte record per open (offset 0 only), taken
+@ read(file, user, length, offset): one complete legacy or extended record per open (offset 0 only), taken
 @ and rotated under the driver mutex. A failed user copy leaves that snapshot pending while
 @ completions accumulate in the new interval. Short buffer: -EMSGSIZE, nothing lost.
 @ Record (little-endian words): magic "WTR2", the AP power-save bitmap (wl+0xc68), now (jiffies),
@@ -139,7 +301,7 @@ register_diag:
 @ the oldest outstanding TX id's age (jiffies), airtime sum lo/hi/max, the longest frame's rate.
 reader:
     push {r4-r10,lr}
-    sub sp,sp,#144
+    sub sp,sp,#1680
     mov r8,r1
     mov r9,r2
     mov r10,r3
@@ -217,6 +379,12 @@ next_id:
     ldm r0,{r1,r2,r4,r7}
     add r0,sp,#124
     stm r0,{r1,r2,r4,r7}
+    ldr r0,history_magic
+    str r0,[sp,#140]
+    add r0,r6,#1856
+    add r1,sp,#144
+    mov r2,#384
+    bl snapshot_word
     add r0,sp,#8
     add r1,r6,#180
     bl copy_snapshot
@@ -241,13 +409,15 @@ to_user:
     mov r0,r5
     bl mutex_unlock
     add r3,sp,#8
-    mov r0,#132
-    str r0,[sp]
+    movw r7,#1672
+    cmp r9,r7
+    movlo r7,#132
+    str r7,[sp]
     mov r0,r8
     mov r1,r9
     mov r2,r10
     bl simple_read_from_buffer
-    cmp r0,#132
+    cmp r0,r7
     bne finish
     mov r7,r0
     mov r0,r5
@@ -265,12 +435,12 @@ unlock:
     bl mutex_unlock
     mov r0,r7
 finish:
-    add sp,sp,#144
+    add sp,sp,#1680
     pop {r4-r10,pc}
 
 @ r0 = source, r1 = destination. Both are private or on the kernel stack.
 copy_snapshot:
-    mov r2,#33
+    movw r2,#418
 snapshot_word:
     ldr r3,[r0],#4
     str r3,[r1],#4
@@ -280,6 +450,7 @@ snapshot_word:
 .balign 4
 jiffies_ptr: .word jiffies
 magic: .ascii "WTR2"
+history_magic: .ascii "WSH1"
 node_name: .asciz "txdiag_v2"
 .balign 4
 ops:                               @ struct file_operations of 3.0: owner, llseek, read, ..., open

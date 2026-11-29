@@ -119,7 +119,7 @@ static size_t diag_pending;
    clock's pattern; diag_queries counts the sampler's lookups, fw_reads its driver_state reads */
 static struct {
     int on;
-    unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
+    unsigned state, retransmits, backoff, options, unacked, dr, ar, total, timer, expires, wqueue;
 } fx;
 static unsigned diag_queries, fw_reads;
 static int direct_fw_files, direct_ps_samples;
@@ -270,7 +270,11 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
         info[1] = retx;
         info[13] = info[14] = s == 10 || s == 11 ? (s - 9) * 1000 : 0;
         info[25] = (elapsed + 5) / 60 * 5 + (s > 41 ? 3 : s > 40 ? 2 : s > 39 ? 1 : 0);
-        if (getenv("FIXTURE_CAP_CROSSING")) {
+        if (getenv("FIXTURE_CENSUS")) {
+            info[0] = 1;
+            info[1] = 0;
+            info[13] = info[14] = elapsed % 2 ? 1000 : 0;
+        } else if (getenv("FIXTURE_CAP_CROSSING")) {
             /* Five three-second stalls consume ten reads. The sixth ends in the next minute. */
             int quiet = (elapsed < 50 && elapsed % 10 >= 3 && elapsed % 10 <= 5) ||
                         (elapsed >= 58 && elapsed <= 63);
@@ -289,6 +293,12 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     }
     if (fx.on) { /* struct tcp_info of 3.0: state, ca_state, retransmits, probes, backoff, options, ... */
         diag_reply[17] = (unsigned char)fx.state;
+        /* Linux 3.0.35 inet_diag_msg: timer at 2, expires at 52, wqueue at 60.
+           The stock-kernel VM returned type 1 with ms remaining, including
+           an overdue jiffy represented as a large unsigned value. */
+        diag_reply[18] = (unsigned char)fx.timer;
+        memcpy(diag_reply + 16 + 52, &fx.expires, 4);
+        memcpy(diag_reply + 16 + 60, &fx.wqueue, 4);
         info[0] = fx.state | fx.retransmits << 16;
         info[1] = fx.backoff | fx.options << 8;
         info[6] = fx.unacked;
@@ -400,6 +410,10 @@ static void car_video_state(int minute, int last)
                    clock_minute - !last, pairs, pairs);
     for (unsigned i = 0; i < 64; i++)
         at += snprintf(text + at, sizeof text - at, "%s3022", i ? "," : " lnear=");
+    if (getenv("FIXTURE_BOUNDARY_JOIN"))
+        snprintf(text + at, sizeof text - at, " pics=1000061050/2030");
+    if (getenv("FIXTURE_STALL_PATH"))
+        snprintf(text + at, sizeof text - at, " pics=1000010220/550,1000012040/1820,1000023550/3180,1000032550/2200");
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -437,6 +451,53 @@ static void car_rx(long long bytes)
         fclose(f);
     }
 }
+/* WSH1, as checked against the assembled hooks in wl12xx_diag_test.py.
+   Like the CMU's CONFIG_HZ=100, the timestamps wrap independently of the daemon clock. */
+static void path_history(const char *dbg, unsigned t)
+{
+    uint32_t w[418] = {0};
+    memcpy(w, "WTR2", 4);
+    memcpy(w + 33, "WSH1", 4);
+    const uint32_t origin = 0xfffffc00u;
+    w[2] = origin + t / 10;
+    const unsigned events[][6] = {
+        /* ms, status serial, peer PS, oldest ticks, completion (1 good, 3 excessive), failed ACKs */
+        {11000, 5, 1, 79, 0}, {11990, 0, 0, 0, 1},
+        /* Same 640 ms bin straddles onset. The stronger failure is outside. */
+        {20380, 0, 0, 0, 3, 12}, {20450, 0, 0, 0, 3, 7}, {21000, 9, 0, 58, 0}, {23400, 0, 0, 0, 1},
+        {31100, 21, 0, 0, 1},
+        /* A crowded boundary: only four detail ticks fit. The larger maximum
+           follows the cap, so the recorded in-stall retry count is a lower bound. */
+        {55900, 0, 0, 0, 1, 1}, {55910, 0, 0, 0, 1, 2}, {55920, 0, 0, 0, 1, 3},
+        {55930, 0, 0, 0, 1, 4}, {55940, 0, 0, 0, 1, 6}, {56010, 0, 0, 0, 3, 12}
+    };
+    for (unsigned i = 0; i < sizeof events / sizeof *events; i++) {
+        const unsigned *e = events[i];
+        if (t < e[0] || t - e[0] >= 19840) continue;
+        uint32_t tick = origin + e[0] / 10;
+        uint32_t *b = w + 34 + 12 * ((tick >> 6) % 32);
+        b[0] = (tick >> 6) + 1;
+        if (e[1]) {
+            b[4] = e[1]; b[5] = tick; b[6] = e[2]; b[7] = e[3];
+        }
+        if (e[4] == 1) b[1 + (tick >> 5 & 1)] |= 1u << (tick & 31);
+        if (e[4]) {
+            uint32_t result = (e[4] << 24) | (e[5] << 16) | (e[4] == 3 ? 3u << 8 : 0) | (tick & 63);
+            if (result > b[3]) b[3] = result;
+            if (e[5] || e[4] != 1)
+                for (unsigned k = 8; k < 12; k++)
+                    if (!b[k] || (b[k] & 63) == (tick & 63)) {
+                        if (result > b[k]) b[k] = result;
+                        break;
+                    }
+        }
+    }
+    char path[600];
+    snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/txdiag_v2", dbg);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(w, sizeof w, 1, f) != 1 || fclose(f)) abort();
+}
+
 /* The tcpstall mode's radio at moment t (ms since the session's start): a HELD stall 10.2-12.0 s (the
    firmware holds the phone in power save: its bit set, frames inside the firmware, no retransmission, no
    failed frame), a LOST one 20.4-23.5 s (retransmissions with backoff, frames failed after all retries, no
@@ -467,6 +528,25 @@ static void tcp_scenario(int64_t t, int stopped)
     } else if (quiet || tail) {
         fx.dr = fx.ar = (unsigned)(t - (tail ? 66000 : 40000));
         ps = 8, alloc = 1, flags = 0x800, inactive = fx.dr;
+    }
+    if (getenv("FIXTURE_STALL_PATH")) {
+        path_history(dbg, (unsigned)t);
+        fx.timer = held ? 4 : lost ? 1 : 0;
+        fx.expires = held ? 70 : lost ? 42949663 : 0;
+        fx.wqueue = 0;
+        if (t >= 30400 && t < 32500) {
+            fx.dr = (unsigned)(t - 30400);
+            fx.ar = t >= 31200 ? 0 : fx.dr; /* even a duplicate ACK refreshes this age */
+            fx.timer = t < 32300 ? 1 : 0;
+            fx.expires = fx.timer ? (unsigned)(32300 - t) : 0;
+            fx.unacked = fx.timer ? 2 : 0;
+            fx.wqueue = fx.timer ? 200 : 0;
+            fx.backoff = 1;
+        }
+    }
+    if (getenv("FIXTURE_BOUNDARY_JOIN") && t >= 40000) {
+        fx.dr = t >= 59000 && t < 61000 ? (unsigned)(t - 59000) : 0;
+        fx.wqueue = t >= 59000 && t < 62000 ? 200 : 0;
     }
     if (t >= 23500)
         retry = 1020, failed = 56;
@@ -1138,9 +1218,11 @@ int main(int argc, char **argv)
             tcp_run(start, marks[i], stopped);
             printf("t=%lld q=%u fw=%u\n", (long long)marks[i], diag_queries, fw_reads);
         }
-        tcp_run(start, 61000, stopped);
+        tcp_run(start, getenv("FIXTURE_BOUNDARY_JOIN") ? 61001 : 61000, stopped);
+        if (getenv("FIXTURE_STALL_PATH")) car_video_state(1, 0);
         resource_sample("wireless", SAMPLE_MINUTE);
         tcp_run(start, 69900, stopped);
+        if (getenv("FIXTURE_BOUNDARY_JOIN")) car_video_state(1, 0);
         now = start + 70000;
         tcp_scenario(70000, stopped);
         if (!stopped) { /* the phone's FIN: the car's side in CLOSE_WAIT, 1.5 s after the last data */

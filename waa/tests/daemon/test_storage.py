@@ -557,6 +557,23 @@ class Storage(unittest.TestCase):
         self.assertIn(" hfp_source exists=1 readable=1 first=access card=ok\n", good)
         self.assertIn(" hfp_source exists=1 readable=0 first=- card=mismatch\n", bad)
 
+    def test_hfp_tick_after_minute_boundary(self):
+        asound = self.root / "proc/asound"
+        pcm = asound / "card1/pcm0c/sub0/hw_params"
+        pcm.parent.mkdir(parents=True)
+        # Stock wl1285q ASoC driver supplies this short name. Linux v3.0
+        # sound/core/init.c prints it after " - " in /proc/asound/cards.
+        (asound / "cards").write_text(" 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n")
+        log = self.root / "daemon.log"
+        for scenario, expected in (("call", "1"), ("idle", "0")):
+            with self.subTest(scenario=scenario):
+                pcm.write_text("closed\n")
+                log.unlink(missing_ok=True)
+                self.run_fixture("hfp-after-boundary", scenario)
+                states = re.findall(r"^\d+ link .*? hfp=([01-])(?: |$)", log.read_text(), re.M)
+                print(f"SCO after boundary {scenario}: hfp={states}", flush=True)
+                self.assertEqual(states, ["0", expected])
+
     def test_temperature_only_at_the_minute_sample_in_either_unit(self):
         """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
         up to about half a second) on the daemon's only thread: read only at the minute sample, never at a
@@ -2205,20 +2222,19 @@ class Storage(unittest.TestCase):
         self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
         self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
 
-        # Key rows spend all event credit at one instant. Replay the same
-        # production input message there and again after refill.
-        spent = self.root / "road-spent"
-        spent.mkdir()
-        fill = ["finish reason=fill".ljust(350, "x")] * 150
-        subprocess.run([FIXTURE, "rows", "-"], cwd=spent, env=self.env, text=True, check=True,
-                       input="\n".join(fill + [input_row, "+180000", input_row, ""]), timeout=60)
-        written = (spent / "daemon.log").read_bytes().splitlines()
-        inputs = [int(row.split()[0]) for row in written if b" input " in row]
-        self.assertEqual(inputs, [int(written[0].split()[0]) + 180000],
-                         "input row bypassed exhausted writer credit")
-        print(f"combined road mix input={expected['input']} agap={expected['agap']}; "
-              f"input rows at exhausted credit=0, after refill={len(inputs)}", flush=True)
+        print(f"combined road mix input={expected['input']} agap={expected['agap']}", flush=True)
         return len(log) / 30
+
+    def test_pending_input_waits_for_writer_credit(self):
+        aac = self.root / "aac"
+        aac.mkdir()
+        # One completed result from the preload's input1 format.
+        (aac / "inputs").write_text("input1 4242 0\n1000001000 90 95 2 2 150 140\n")
+        self.run_fixture("input-credit")
+        rows = (self.root / "daemon.log").read_text().splitlines()
+        inputs = [int(row.split()[0]) for row in rows if " input " in row]
+        print(f"input journal timestamps={inputs}; spent=1000060000 refilled=1000240000", flush=True)
+        self.assertEqual(inputs, [1000240000], "pending input must be written once, after refill")
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer

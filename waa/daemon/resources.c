@@ -121,7 +121,7 @@ static void hfp_extend(struct hfp_history *history, long long from, long long to
     last->to = to;
 }
 
-static void hfp_sample(long long now, int session_start, int boundary)
+static void hfp_sample(long long now, int session_start, int force)
 {
     char marker[512];
     int report = 0, fd = -1;
@@ -148,7 +148,7 @@ static void hfp_sample(long long now, int session_start, int boundary)
     }
     if (!report && hfp.card != HFP_CARD_BT)
         return;
-    if (!report && !boundary && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
+    if (!report && !force && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
         return;
     const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
     FILE *fp = hfp.card == HFP_CARD_BT ? proc_file(pcm) : NULL;
@@ -1540,7 +1540,8 @@ void link_end_reason(const char *reason)
 
 static void link_second(int64_t now)
 {
-    hfp_sample(now, 0, 0);
+    /* The minute's boundary read can be less than a second before this tick. */
+    hfp_sample(now, 0, 1);
     long long rx = wlan_counter("rx_bytes");
     long kbps = -1;
     if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {

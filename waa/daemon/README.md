@@ -159,8 +159,8 @@ including timestamps and newlines. Video gap detail, worst seconds and output ga
 excludes all six families, while active-playback rows and wider ordinary fields make its base heavier.
 With a 219 B input row every minute and full audio gap observations, the combined road workload is
 about **2,783 B/min**, against a 2,352 B target and the 3,360 B/min sustained limit. A 2 MiB segment
-holds about 12.6 hours at that mean. Both test workloads keep every row. The same input row is refused
-when writer credit is exhausted and admitted after refill. Sampling `cpu` and
+holds about 12.6 hours at that mean. Both test workloads keep every row. A separate test drives the video
+sampler with exhausted writer credit and checks that the pending input is logged once, after refill. Sampling `cpu` and
 `task` on alternate minutes could save about 151 B/min with two-minute deltas. That would lose the CPU and
 process breakdown at one-minute resolution. The current cadence keeps that evidence.
 
@@ -734,6 +734,7 @@ carry-in and can count partial playback when the session starts inside an idle m
 The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
 samples and `hfp=-` for incomplete coverage without a witnessed overlap. Idle coverage ends at the last
 real sample. One read at the link boundary supplies the same coverage result to the row and radio score.
+The next scheduled second tick reads SCO even when that boundary read was less than a second ago.
 Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
 installs the `wl1285q-bt` PCM on the `wl1285q-audio` card. At each wireless session start the daemon checks
 that index 1 has that exact short name in `/proc/asound/cards`. The first line of

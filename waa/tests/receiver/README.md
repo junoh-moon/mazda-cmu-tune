@@ -29,3 +29,17 @@ later audio discovery to PCM-only while video still advertises FPS_60. A missing
 makes the adapter open the live file, so discovery has PCM and FPS_60. The test also checks the PCM
 guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
 cases for development.
+
+`three-then-gap` sends three AAC units, waits six seconds, then paces the remaining
+units with a 21.333 ms wait after each send. It requires at least 2.0 seconds of 1 kHz in the media-device
+capture. Each complete 100 ms window earns 0.1 seconds when its left channel has
+180–230 sign changes. Silence inside a window can lower that count.
+
+On failure the gate prints the measured phone intervals. `gap_ms` spans sends three
+and four. `post_ms` spans the first to last resumed send. The last two values are
+the median and maximum interval between resumed sends. For each non-silent complete
+capture window it prints the zero-based window index, number of nonzero samples
+(of 4,800), sign changes, and sign changes after omitting zeros. The latter two
+counts give the window frequency (`crossings × 5` Hz) and the frequency during
+sound (`nonzero_crossings × 24000 / nonzero` Hz). This distinguishes interrupted
+tone from a different frequency in windows counted as "other".

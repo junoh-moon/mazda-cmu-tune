@@ -145,7 +145,7 @@ def stream_to(link, channel, codec, asc, units, step=None, restart=None):
     link.pump(4)
 
 
-def play_script(link, channel, codec, ops, step=21333):
+def play_script(link, channel, codec, ops, step=21333, sent=None):
     """Open the channel, Setup(codec), Start, then ops: ("u", [units]) paced step us apart; ("gap", s): nothing for
     s seconds; ("burst", [units]): sent at once; ("restart",): a Stop (0x8002) and a Start (the phone's pause)."""
     link.pump(0.5)
@@ -163,6 +163,8 @@ def play_script(link, channel, codec, ops, step=21333):
         if op[0] in ("u", "burst"):
             for frame in op[1]:
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
+                if sent is not None:
+                    sent.append(time.monotonic())
                 index += 1
                 if op[0] == "u":
                     link.pump(step / 1e6)
@@ -185,6 +187,25 @@ def bands(raw):
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
     return g.bands(raw)
+
+
+def three_gap_detail(sent, raw):
+    """Failure evidence for the paced phone and the same 100 ms windows the capture check judged."""
+    if len(sent) > 4:
+        steps = sorted((b - a) * 1000 for a, b in zip(sent[3:], sent[4:]))
+        print(f"three-gap phone units={len(sent)} gap_ms={(sent[3]-sent[2])*1000:.0f} "
+              f"post_ms={(sent[-1]-sent[3])*1000:.0f} "
+              f"post_step_p50_max_ms={steps[len(steps)//2]:.0f}/{steps[-1]:.0f}", flush=True)
+    left = array.array("h", raw[:len(raw) // 4 * 4])[0::2]
+    windows = []
+    for start in range(0, len(left) - 4799, 4800):
+        block = left[start:start + 4800]
+        sounding = [x for x in block if x]
+        if sounding:
+            crossings = sum((a < 0) != (b < 0) for a, b in zip(block, block[1:]))
+            nz_crossings = sum((a < 0) != (b < 0) for a, b in zip(sounding, sounding[1:]))
+            windows.append(f"{start//4800}/{len(sounding)}/{crossings}/{nz_crossings}")
+    print("three-gap capture block/nonzero/crossings/nonzero_crossings=" + ",".join(windows), flush=True)
 
 
 def state(path):
@@ -413,7 +434,8 @@ def run(args, work, output):
                         play_script(link, ch, 2, [("u", units[:40]), ("restart",), ("u", units_b[:40]), ("restart",),
                                                   ("u", units[40:80]), ("restart",), ("u", units_b[40:])])
                     elif send == "three-gap":
-                        play_script(link, ch, 2, [("u", units[:3]), ("gap", 6), ("u", units[3:])])
+                        sent = []
+                        play_script(link, ch, 2, [("u", units[:3]), ("gap", 6), ("u", units[3:])], sent=sent)
                     elif send == "five":
                         play_script(link, ch, 2, [("u", units[:5]), ("restart",), ("u", units)])
                     elif send == "gap4":
@@ -444,7 +466,9 @@ def run(args, work, output):
                 out = (work / "out_player.raw").read_bytes() if (work / "out_player.raw").exists() else b""
                 (case / f"out_player.{n}.raw").write_bytes(out)
                 (case / f"state.{n}").write_text(" ".join(f"{k}={v}" for k, v in st.items()) + "\n")
-                cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
+                capture = work / "capture.raw"
+                raw = capture.read_bytes() if capture.exists() else None
+                cap = bands(raw) if raw is not None else {}
                 sec, hz = tone(out)
                 keys = ("offer", "offer_why", "advert", "path", "own_units", "own_pcm", "own_first_ms", "own_err",
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
@@ -453,6 +477,8 @@ def run(args, work, output):
                         "own_q_max", "stop_ms_max", "own_sched", "own_skip")
                 summary = " ".join(f"{k}={st.get(k)}" for k in keys if k in st)
                 if not check(sec, hz, st, sw, cap):
+                    if send == "three-gap":
+                        three_gap_detail(sent, raw or b"")
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "
                                        f"chswap {sw}, {summary}")
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "

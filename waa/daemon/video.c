@@ -37,7 +37,7 @@ static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "vdrop
                                          "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
                                          "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
                                          "out_at", "first_ms", "last_ms", "sec", "fin", "fout", "kib", "fmax",
-                                         "worst", "oworst", "burst"};
+                                         "worst", "oworst", "burst", "short"};
 enum { NKEYS = sizeof video_keys / sizeof *video_keys };
 static struct {
     int on;
@@ -53,6 +53,7 @@ static struct {
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
+    long long short_from, short_pid, short_sid, short_seen[3];
     long long lat_pid, lat_sid;
     int fallback_logged; /* the transition was written for this player record */
     char lat_seen[3][160]; /* complete clock-minute fields accepted by the writer, including revisions */
@@ -271,6 +272,67 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
     }
     return posted || note("%s", row);
 }
+static const char *short_uint(const char *p, long long max, long long *out)
+{
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) return NULL;
+    char *end;
+    errno = 0;
+    *out = strtoll(p, &end, 10);
+    return errno || *out > max ? NULL : end;
+}
+
+/* An open preload file may have been written on the first picture of its
+ * latest second. A later minute or the deinit's snapshot proves completeness. */
+static void short_rows(long long newest)
+{
+    const char *p = value("short"); /* earlier preload records have no histogram */
+    if (!p || *p == '-' || !own_record()) return;
+    long long pid = num("pid", -1), sid = num("sid", -1);
+    if (pid < 1 || sid < 1) return;
+    if (pid != vd.short_pid || sid != vd.short_sid) {
+        vd.short_pid = pid, vd.short_sid = sid;
+        memset(vd.short_seen, 0, sizeof vd.short_seen);
+    }
+    int ended = num("ended", 0) == 1;
+    const char *aged = !strcmp(vd.transport, "wireless") ? " aged=n/a why=stock-counter-unavailable" : "";
+    for (unsigned i = 0; i < 3; i++) {
+        long long minute, x;
+        p = short_uint(p, LLONG_MAX / 60000 - 1, &minute);
+        if (!p || *p != '/') return;
+        const char *hist = ++p;
+        for (unsigned b = 0; b < 8; b++) {
+            p = short_uint(p, 625, &x); /* even 96 ms gaps allow at most 625 in a minute */
+            if (!p || *p != (b == 7 ? ':' : '/')) return;
+            p++;
+        }
+        const char *samples = p;
+        if (*p == '-') p++;
+        else {
+            long long start = minute * 60000, prev = start - 1;
+            for (unsigned j = 0;; j++) {
+                long long at, ms;
+                p = short_uint(p, start + 59999, &at);
+                if (!p || *p != '/' || at <= prev) return;
+                p = short_uint(p + 1, 250, &ms);
+                if (!p || ms < 101) return;
+                if (*p != ',') break;
+                if (j == 3) return;
+                prev = at;
+                p++;
+            }
+        }
+        if (*p && *p != '\n' && *p != ' ' && *p != ';') return;
+        long long *seen = &vd.short_seen[minute % 3];
+        if (minute >= vd.short_from && minute <= newest / 60 &&
+            (minute < newest / 60 || ended) && *seen != minute + 1 &&
+            note("video_short transport=%s sid=%lld min=%lld hist=%.*s sample=%.*s%s",
+                 vd.transport, sid, minute, (int)(samples - hist - 1), hist, (int)(p - samples), samples, aged))
+            *seen = minute + 1;
+        if (*p != ';') return;
+        p++;
+    }
+}
+
 static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
@@ -291,6 +353,7 @@ static void minute_row(int end)
         return;
     }
     long long newest = num("sec", -1), limit = end ? newest : newest - 1, first = vd.done + 1;
+    short_rows(newest);
     int probe = num("probe", 0) > 0;
     if (now_s - 3 > limit)
         limit = now_s - 3; /* quiet since the newest publication: no frame in those seconds */
@@ -785,6 +848,7 @@ void video_sample(const char *transport, enum sample_point point)
         vd.on = 1;
         snprintf(vd.transport, sizeof vd.transport, "%s", transport);
         vd.input_from = wpp_now_ms();
+        vd.short_from = vd.input_from / 60000;
         vd.done = vd.input_from / 1000 - 1;
         vd.worst_at = 0;
         /* H6: a record already ended when this session starts is an earlier session's (a restarted

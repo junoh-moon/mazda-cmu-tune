@@ -233,6 +233,53 @@ it belongs to the paired hand-off nearest the reported second boundary. Missing 
 the field absent. SAVE LOGS copies the rows into `wireless/daemon.log` or its rotated segment and
 checks the archive bytes on readback. [Preload measurement details](../aacfix/README.md#input-to-sink-delay)
 
+### Short video arrival gaps
+
+`video_short transport= sid= min= hist= sample=` is one row per observed boot-clock
+minute per player record. `min` identifies the interval from `min*60000` through
+`(min+1)*60000-1` in monotonic milliseconds. The daemon waits for a publication in a
+later minute or an ended record before writing the row. A session can start or end partway
+through a clock minute. A minute with arrivals and zero qualifying gaps has an all-zero
+histogram. A missing row has no usable published histogram. The last three clock minutes
+fit in the preload's bounded ring.
+
+The eight inclusive `hist` bins in milliseconds are 96–99 / 100–101 / 102–103 /
+104–112 / 113–124 / 125–149 / 150–199 / 200–250. The adjacent bins show the shape
+around the stock 100 Hz reorder timer's nominal 100–110 ms hold. 111–112 ms allows
+a little scheduling delay. With millisecond timestamps, a nominal 102.4 ms beacon
+interval appears as 102 or 103 ms. The reorder timer can land in that same bin. Both
+mechanisms and later stages can move an interval outside their nominal ranges.
+
+`sample` holds up to four `end_ms/duration_ms` pairs in time order, or `-` when
+there are no 101–250 ms gaps. Each eligible interval has the same chance of remaining
+in the reservoir regardless of duration. The samples can be matched to independently
+timestamped releases on the same boot clock. Use the adjacent `link` rows' `hfp`,
+`ps` and `ps2` sample counts with the latest `radio_assoc rxba` observation at each end.
+The link and histogram intervals have different boundaries, so compare stable stretches
+and treat transitions or missing samples as unknown.
+
+The wireless row reports `aged=n/a why=stock-counter-unavailable`. In the stock
+3.0.35 kernel VM, `function_profile_enabled` and `kprobe_events` are absent and
+`perf_event_open` fails with errno 38 (ENOSYS), so there is no in-kernel call
+counter to read. Function tracing with `parent_ip ==` on
+`ieee80211_release_reorder_frame` does work: with a synthetic hole it printed
+three calls from the aged site (`reorder_release+0xc0`) and none from the
+in-order site (`+0x100`). Its measured cost is small: 20,000 reads of a stock
+sysfs parameter took a median 63.1 ms with `current_tracer=nop` and 70.1–72.4 ms
+with function tracing (about 0.35–0.47 microseconds more per read), the trace
+buffer is 16 KiB per CPU, and a bounded read of a 17,760-byte minute trace took
+less than the 10 ms clock resolution. But the tracer and filter are global: if
+the recorder exits without its cleanup, tracing stays on with the filter. One
+aged hole also emitted three release-helper calls sharing a timestamp, so a raw
+line count is not a hole count. This build therefore changes no kernel state:
+an independently captured, parent-filtered trace is needed to count and time
+aged releases.
+
+With complete aged-release coverage, frequent gaps with zero aged releases rule out
+the host reorder hold for those gaps. Similar numbers of releases and gaps, a peak
+in the nominal timer range, and both disappearing during a call support the timer
+explanation. The power-save sample counts help check the competing explanation.
+
 ### Video start rows
 
 `video_start p=0 c=7 in=s7+8,l5,M1,S1,S1,S1,S1,S1` is a synthetic example. The row timestamp is

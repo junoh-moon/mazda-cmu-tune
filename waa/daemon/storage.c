@@ -229,7 +229,7 @@ int log_key_row(const char *message)
                                         "tcp_accepted", "activation_fallback", "projection_activated",
                                         "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream-cush", "stream_late_gap", "stream_setup", "stream_setup_revoked", "stream_connect_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
                                         "stream_mode_write_failed", "stream_dirsync", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
-                                         "vwin", "video_session", "video_gap", "video_first", "video_start",
+                                         "vwin", "video_session", "video_gap", "video_first", "video_start", "video_short",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
                                         "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",

@@ -473,6 +473,13 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 The frame counts use monotonic one-second bins, and the display lag uses actual arrival and sink
 times. Both apply at 30 fps with the same gap thresholds, timestamps and `lag=` tuple.
 
+The arrival hook also keeps short-gap histograms for three boot-clock minutes in the same
+snapshot and keeps a reservoir of four 101–250 ms gaps per minute. It uses the same clock
+read and assigns each interval to the minute in which the next message arrived. Play resets
+the previous arrival, so an interval across Play is excluded. The state field
+`short=<minute>/<eight counts>:<end_ms>/<duration_ms>,…` uses semicolons between minutes
+and `-` for an empty sample. It is independent of the decoder and its sink probe.
+
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at play, at deinit, when catch-up switches off and when its timed hand-off is admitted (about 2 KB). Under the

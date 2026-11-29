@@ -94,6 +94,15 @@ struct gap { long long at, quiet, lag; unsigned gap, size, bf, bb, af, ab, key; 
 struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev; struct gap w[WORST]; };
 /* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span */
 struct burst { long long minute, at; unsigned frames, bytes, arrive; };
+enum { SHORT_MINUTES = 3, SHORT_BINS = 8, SHORT_SAMPLES = 4 };
+struct short_sample { unsigned short end_ms, gap_ms; }; /* end relative to its minute */
+struct short_minute {
+    long long minute;
+    unsigned bins[SHORT_BINS], n;
+    uint32_t random;
+    struct short_sample samples[SHORT_SAMPLES];
+};
+
 /* Three clock minutes cover a minute reader crossing a boundary in either direction.
  * A 60 Hz sink hands off at most 3600 frames/min. Never publish a percentile of a prefix. */
 enum { LAT_MINUTES = 3, LAT_FRAMES = 4096 };
@@ -126,6 +135,7 @@ struct vstate {
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
     unsigned near[SECS];             /* nearest sink hand-off to the second boundary, delay + 1 */
     struct burst b[2];               /* by clock minute parity */
+    struct short_minute short_gaps[SHORT_MINUTES];
     /* The lag samples below are copied incrementally. The input rings stay private. */
     struct { long long t; unsigned size; } recent[RECENT]; /* the latest arrivals */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
@@ -526,6 +536,39 @@ static struct gap *gap_locked(struct side *x, long long now)
     x->w[k].at = now, x->w[k].gap = g, x->w[k].lag = -1;
     return &x->w[k];
 }
+/* v_mx held. Check the wide interval before narrowing the saved duration. */
+static void short_gap(long long minute, long long now)
+{
+    struct short_minute *m = &V.short_gaps[(unsigned)minute % SHORT_MINUTES];
+    if (!m->random || m->minute != minute)
+        *m = (struct short_minute){.minute = minute, .random = (uint32_t)minute | UINT32_C(0x80000000)};
+    long long gap = V.in.prev ? now - V.in.prev : 0;
+    if (gap < 96 || gap > 250) return;
+    static const unsigned edge[] = {99, 101, 103, 112, 124, 149, 199};
+    unsigned bin = 0;
+    while (bin < sizeof edge / sizeof *edge && gap > edge[bin]) bin++;
+    m->bins[bin]++;
+    if (gap <= 100) return;
+
+    /* Reservoir sampling: after the first four, every eligible gap has
+     * the same chance of surviving, independent of its duration. */
+    unsigned n = ++m->n, i = n - 1;
+    if (n > SHORT_SAMPLES) {
+        uint32_t r = m->random;
+        r ^= r << 13, r ^= r >> 17, r ^= r << 5;
+        m->random = r;
+        i = (unsigned)(((uint64_t)r * n) >> 32);
+    }
+    if (i < SHORT_SAMPLES)
+        m->samples[i] = (struct short_sample){(unsigned short)(now - minute * 60000), (unsigned short)gap};
+}
+
+static int by_sample_end(const void *a, const void *b)
+{
+    const struct short_sample *x = a, *y = b;
+    return (int)x->end_ms - y->end_ms;
+}
+
 static int by_gap(const void *a, const void *b)
 {
     const struct gap *x = a, *y = b;
@@ -616,6 +659,26 @@ static void write_snap(void)
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
                        S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
     if (S.disabled) ADD(snprintf(b + at, sizeof b - at, " fallback=%c", S.disabled));
+    ADD(snprintf(b + at, sizeof b - at, " short="));
+    unsigned short_printed = 0;
+    long long latest = S.last_ms / 60000;
+    for (long long minute = latest - SHORT_MINUTES + 1; minute <= latest; minute++) {
+        if (minute < 0) continue;
+        const struct short_minute *m = &S.short_gaps[(unsigned)minute % SHORT_MINUTES];
+        if (!m->random || m->minute != minute) continue;
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld", short_printed++ ? ";" : "", minute));
+        for (unsigned i = 0; i < SHORT_BINS; i++)
+            ADD(snprintf(b + at, sizeof b - at, "/%u", m->bins[i]));
+        ADD(snprintf(b + at, sizeof b - at, ":%s", m->n ? "" : "-"));
+        struct short_sample sample[SHORT_SAMPLES];
+        unsigned n = m->n < SHORT_SAMPLES ? m->n : SHORT_SAMPLES;
+        memcpy(sample, m->samples, n * sizeof *sample);
+        qsort(sample, n, sizeof *sample, by_sample_end);
+        for (unsigned i = 0; i < n; i++)
+            ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u", i ? "," : "",
+                         minute * 60000 + sample[i].end_ms, (unsigned)sample[i].gap_ms));
+    }
+    if (!short_printed) ADD(snprintf(b + at, sizeof b - at, "-"));
     if (latency) {
         ADD(snprintf(b + at, sizeof b - at, " lnear="));
         ADD(list(b + at, sizeof b - at, S.near, 0));
@@ -992,6 +1055,7 @@ static uint64_t arrival(const uint8_t *d, size_t n)
     V.ri = (V.ri + 1) % RECENT;
     V.wframes++, V.wbytes += (unsigned)n;
     long long minute = now / 60000;
+    short_gap(minute, now);
     struct burst *bu = &V.b[minute % 2];
     if (bu->minute != minute) memset(bu, 0, sizeof *bu), bu->minute = minute;
     if (V.wbytes > bu->bytes) {

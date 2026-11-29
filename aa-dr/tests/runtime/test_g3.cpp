@@ -1797,6 +1797,7 @@ static void garage_store() {
       CHECK(st.written.size()==2 && g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && d.state=='M' && d.flags==G3_FLAG_DEPART &&
             d.heading_cdeg==0 && d.seq==2);
       CHECK(has(st.j.last("\"event\":\"written\""),"\"st\":\"M\",\"hv\":0") && st.t.disk_state()=='M');
+      CHECK(has(st.j.last("\"mark\":1"),"\"trigger\":\"distance\",\"turn_deg\":0.0"));
       { G3Tracker n=started_garage(d);CHECK(n.state()==G3_UNKNOWN && !strcmp(n.reason(),"moving_at_end")); }
       // Only once; the next park writes S again (heading valid, disk has none).
       for(unsigned k=14;k<=30;++k)st.tick(drive(k*S,51+k));
@@ -1808,7 +1809,12 @@ static void garage_store() {
       st.tick(drive(1*S,50));for(unsigned k=2;k<=6;++k)st.tick(park(k*S,50,1*S));
       G3Sample a=drive(12*S,50.1);a.motion.turn_rad=(20+1.5)*G3_PI/180;st.tick(a);CHECK(st.written.size()==1);
       G3Sample b=drive(13*S,50.1);b.motion.turn_rad=(20+2.5)*G3_PI/180;st.tick(b);
-      CHECK(st.written.size()==2 && st.t.disk_state()=='M'); }
+      CHECK(st.written.size()==2 && st.t.disk_state()=='M');
+      CHECK(has(st.j.last("\"mark\":1"),"\"trigger\":\"turn\",\"turn_deg\":2.5")); }
+    { Store st;st.dir=temp_dir();st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
+      st.tick(drive(S,50));for(unsigned k=2;k<=6;++k)st.tick(park(k*S,50,S));
+      G3Sample b=drive(13*S,51);b.motion.turn_rad=17*G3_PI/180;st.tick(b);
+      CHECK(has(st.j.last("\"mark\":1"),"\"trigger\":\"both\",\"turn_deg\":-3.0")); }
     // The mark waits for the rate limit and the idle rule; a cancelled mark is retried.
     { Store st;st.dir=temp_dir();st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
       st.tick(drive(1*S,50));for(unsigned k=2;k<=6;++k)st.tick(park(k*S,50,1*S));
@@ -1859,6 +1865,57 @@ static void garage_store() {
 }
 static G3Sample garage_sample(uint64_t now,double distance,bool moving,int reverse,uint32_t breaks=0) {
     G3Sample s=sample(now,distance,0,moving?now/S:0,moving,reverse);s.motion.breaks=breaks;return s;
+}
+// Exercise the kilometre bound even when the session opens after departure.
+static void garage_exit_distance() {
+    Rows j;G3Tracker t=started_garage(depart_record());G3Send g;g.start(true,true);
+    const uint64_t open=100*S;
+    t.send(location(open,true,0,0));
+    G3Sample s=garage_sample(open,120,true,0);s.motion.first_move_ns=21*S;
+    adapter::Observation o=fix(open,0,0,0);o.position_class=adapter::POSITION_NO_FIX_STALE;
+    t.position(j,o,s.motion);g.position(j,o,0,open);
+    t.tick(j,s,0,0);g.tick(j,t,s,view(open));CHECK(g.active());
+    s.now+=150*S;s.motion.distance_m=999.9;t.tick(j,s,0,0);g.tick(j,t,s,view(s.now));CHECK(g.active());
+    s.now+=S;s.motion.distance_m=1000;t.tick(j,s,0,0);g.tick(j,t,s,view(s.now));
+    CHECK(!g.active() && same(g.end_why(),"garage_1km"));
+}
+
+static long garage_packet() {
+    uint8_t position[72]={},original[48]={};put32le(position,1);
+    double lat=35.5,lon=139.5;
+    memcpy(position+16,&lat,8);memcpy(position+24,&lon,8);
+    put32le(original+8,355000000u);put32le(original+12,1395000000u);
+    original[32]=original[40]=1;put32le(original+36,5000);put32le(original+44,140000000);
+    adapter::VehicleData data={1,original,48};
+    adapter::position_enter(0,position);adapter::send_vehicle_data(0,&data);adapter::position_leave();
+    uint32_t bearing;memcpy(&bearing,oem_sent+44,4);return bearing;
+}
+
+// The adapter has already been configured by g3_send_adapter. Use real NO_FIX
+// callbacks before/after the parked cutoff and across the last worker lease.
+static void garage_exit_time() {
+    Rows j;G3Tracker t=started_garage(depart_record());G3Send g;g.start(true,true);
+    const uint64_t open=100*S,move=open+1000*S,deadline=move+900*S;
+    t.send(location(open,true,0,0));
+    adapter_now=open;garage_packet();
+    G3Sample s=garage_sample(open,0,false,0);s.motion.first_move_ns=0;
+    t.position(j,last_position_obs,s.motion);g.position(j,last_position_obs,0,open);
+    auto tick=[&](uint64_t now) {
+        adapter_now=s.now=now;t.tick(j,s,0,0);g.tick(j,t,s,view(now));
+        adapter::DrSnapshot speed=adapter::DrSnapshot();
+        speed.ready=speed.beta=speed.speed_only=true;
+        speed.prediction_generation=adapter::generation();speed.source_epoch=11;speed.session_epoch=12;
+        speed.frontier_mono_ns=now;speed.valid_until_mono_ns=now+G3_SEND_LEASE_NS;
+        CHECK(adapter::publish_snapshot(speed));
+    };
+    tick(open);CHECK(garage_packet()!=140000000);
+    tick(open+900*S);CHECK(garage_packet()==140000000);
+    s.motion.first_move_ns=move;s.motion.distance_m=0.1;s.wheels_moving=true;
+    tick(move);CHECK(garage_packet()!=140000000);
+    s.motion.distance_m=100;s.wheels_moving=false;
+    tick(deadline-20000000);CHECK(garage_packet()!=140000000);
+    adapter_now=deadline;CHECK(garage_packet()==140000000);
+    tick(deadline);CHECK(!g.active() && same(g.end_why(),"garage_900s"));
 }
 static void garage_send() {
     adapter::set_bearing_overlay(false);
@@ -2845,6 +2902,7 @@ int main(int argc,char** argv) {
     garage_stored_uncertainty();
     garage_store();
     garage_send();
+    garage_exit_distance();
     garage_latch_pipeline();
     last_start_token();
     token_codec();
@@ -2856,6 +2914,7 @@ int main(int argc,char** argv) {
     observation_end();
     stop_review_fixes();
     g3_send_adapter();   // configures the process-global adapter: last
+    garage_exit_time();
     std::printf("test_g3: %u checks passed\n",checks);
     return 0;
 }

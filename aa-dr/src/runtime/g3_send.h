@@ -26,8 +26,9 @@
 //  * On FIX the worker publishes a bearing_only candidate while BETA is
 //    ARMED and the newest POSITION is still of the current generation.
 //    In a garage window a current NO_FIX POSITION can get a bearing alongside
-//    wheel speed. Beyond the cumulative limit the stock bearing must be more
-//    than 120 degrees away. The adapter's bearing gate covers both modes.
+//    wheel speed. At standstill the cumulative budget and the 120-degree
+//    stock comparison select the packet as before. After first movement an
+//    admitted NO_FIX departure holds that source up to FIX, 1 km or 900 s.
 //    One send that read the gate just before it closed may still be overlaid.
 //    Rows: g3_send (start,
 //    none, count, end with the deciding call) and g3_send_conflict;
@@ -67,14 +68,15 @@
 namespace mx5 { namespace runtime {
 
 // ---- named constants (reasons in validation/G3_SEND_2026-10-13.md) ----------
-// Caps. While the car stands the carried heading is the restored parked
-// heading of the same car (wrong only if it was moved while off): up to
-// 900 s from the open. Once a stock fix reports walking speed the stock
-// course should become trustworthy within seconds (44-80 s after the session
-// start in the measured outdoor starts were mostly standing time): 60 s from
-// the first stock fix at >= G3_SEND_MIN_KMH.
+// The parked packet policy expires 900 s from open. An admitted NO_FIX
+// departure gets 900 s from the first moving wheel. The ordinary FIX window
+// gets 60 s from the first stock fix at or above G3_SEND_MIN_KMH.
 static const uint64_t G3_SEND_STATIONARY_CAP_NS=900000000000ULL;
 static const uint64_t G3_SEND_MOTION_CAP_NS=60000000000ULL;
+// A rotation while powered off is invisible to the yaw sensor. Bound a
+// GPS-less exit by the wheel distance since first movement, including any
+// distance driven before the session. Standing wheels add zero metres.
+static const double G3_SEND_GARAGE_EXIT_CAP_M=1000.0;
 // After the session start the window may wait this long (car standing) for
 // a known forward latch, fresh wheels and an observed send session.
 static const uint64_t G3_SEND_OPEN_WAIT_NS=30000000000ULL;
@@ -131,9 +133,10 @@ public:
     // Worker start. enabled: the G3 tracker is active (BETA, no g3-off marker).
     // garage: the garage carry rules (no g3-garage-off marker).
     // Replay can retain the 1.0.16 FIX-only window with garage carry still enabled.
-    void start(bool enabled,bool garage=false,bool nofix_bearing=true) {
+    void start(bool enabled,bool garage=false,bool nofix_bearing=true,bool garage_exit_hold=true) {
         clear();phase_=enabled?G3_SEND_IDLE:G3_SEND_OFF;garage_=enabled && garage;
         nofix_bearing_=garage_ && nofix_bearing;
+        garage_exit_hold_=nofix_bearing_ && garage_exit_hold;
     }
     G3SendPhase phase() const { return phase_; }
     bool active() const { return phase_==G3_SEND_ACTIVE; }
@@ -152,6 +155,7 @@ public:
         have_position_=true;last_class_=o.position_class;last_generation_=o.prediction_generation;
         last_call_=o.call_sequence;
         if(!active() || o.position_class!=adapter::POSITION_FIX)return;
+        if(garage_move_ns_) { end(j,now,"fix","first_fix",true,NAN,NAN,NAN);return; }
         const adapter::PositionInput& p=o.position;
         const double kmh=p.velocity_kmh,course=p.heading_deg;
         if(!motion_ns_ && std::isfinite(kmh) && kmh>=G3_SEND_MIN_KMH)motion_ns_=now?now:1;
@@ -191,6 +195,9 @@ public:
         if(phase_==G3_SEND_OFF)return;
         if(phase_==G3_SEND_ENDED) { withdraw(v);return; }
         if(phase_==G3_SEND_IDLE && !try_open(j,g3,s,v))return;
+        const bool exit_eligible=garage_exit_hold_ && g3.garage_nofix_exit();
+        const bool departing=exit_eligible && !garage_move_ns_ && s.motion.first_move_ns;
+        if(departing)garage_move_ns_=s.motion.first_move_ns;
         // ACTIVE: fail closed first, then the other ends, then publish.
         const bool parked=s.wheels_fresh && !s.wheels_moving && last_parked_ && std::isfinite(s.motion.distance_m) &&
             std::isfinite(last_m_) && fabs(s.motion.distance_m-last_m_)<G3_SEND_PARKED_BREAK_M;
@@ -212,11 +219,21 @@ public:
         }
         else if(g3.state()==G3_CONFIRMED) { reason="trusted";why="m_course"; }
         else if(g3.state()!=G3_CARRIED) { reason="rejected";why=g3.reason(); }
-        else if(v.now-open_ns_>=G3_SEND_STATIONARY_CAP_NS) { reason="cap";why="stationary_900s"; }
+        else if(!garage_move_ns_ && !exit_eligible && v.now-open_ns_>=G3_SEND_STATIONARY_CAP_NS) { reason="cap";why="stationary_900s"; }
+        else if(garage_move_ns_ && v.now<garage_move_ns_) { reason="fault";why="clock"; }
+        else if(garage_move_ns_ && v.now-garage_move_ns_>=G3_SEND_STATIONARY_CAP_NS) { reason="cap";why="garage_900s"; }
+        else if(garage_move_ns_ && s.motion.distance_m>=G3_SEND_GARAGE_EXIT_CAP_M) { reason="cap";why="garage_1km"; }
         else if(motion_ns_ && v.now>=motion_ns_ && v.now-motion_ns_>=G3_SEND_MOTION_CAP_NS) { reason="cap";why="motion_60s"; }
         if(reason) { end(j,v.now,reason,why,false,NAN,NAN,NAN);withdraw(v);return; }
         travel_=g3.carried_travel(s);unc_=g3.propagated_unc();
         if(!finite_heading()) { end(j,v.now,"fault","heading",false,NAN,NAN,NAN);withdraw(v);return; }
+        if(exit_eligible && !garage_move_ns_ && v.now-open_ns_>=G3_SEND_STATIONARY_CAP_NS) {
+            // The old parked window has expired. Keep its stock selection
+            // while still allowing a later departure its full motion budget.
+            adapter::set_bearing_overlay(false);
+            return;
+        }
+        if(departing)adapter::set_bearing_overlay(true);
         if(v.now-last_count_>=G3_SEND_COUNT_ROW_NS) {
             last_count_=v.now;
             row(j,",\"mono_ns\":%llu,\"event\":\"count\",\"t_s\":%.1f,\"sent\":%llu,\"stock\":%llu,\"h\":%ld,"
@@ -237,7 +254,7 @@ private:
     G3SendPhase phase_;
     const char* end_reason_;
     const char* end_why_;
-    uint64_t session_ns_,open_ns_,motion_ns_,last_now_,last_count_,sent_,stock_,dropped_,fences_;
+    uint64_t session_ns_,open_ns_,motion_ns_,garage_move_ns_,last_now_,last_count_,sent_,stock_,dropped_,fences_;
     double travel_,unc_,session_m_;
     uint32_t breaks_,session_epoch_,source_epoch_,last_generation_,last_call_;
     unsigned gated_,agree_,conflict_,parked_breaks_;
@@ -245,7 +262,7 @@ private:
     double last_m_;
     // Garage carry: switch; IDLE break watch (breaks seen at the previous
     // tick, a break while not standing, the previous tick stood).
-    bool garage_,nofix_bearing_,idle_seen_,idle_moving_break_,idle_parked_;
+    bool garage_,nofix_bearing_,garage_exit_hold_,idle_seen_,idle_moving_break_,idle_parked_;
     uint32_t idle_breaks_;
     double idle_m_;
     // Garage carry: the last journaled wait reason and the wait rows so far.
@@ -255,10 +272,11 @@ private:
 
     void clear() {
         phase_=G3_SEND_OFF;end_reason_=end_why_="none";
-        session_ns_=open_ns_=motion_ns_=last_now_=last_count_=sent_=stock_=dropped_=fences_=0;
+        session_ns_=open_ns_=motion_ns_=garage_move_ns_=last_now_=last_count_=sent_=stock_=dropped_=fences_=0;
         travel_=unc_=session_m_=0;breaks_=session_epoch_=source_epoch_=last_generation_=last_call_=0;
         gated_=agree_=conflict_=parked_breaks_=0;
         have_position_=published_=withdraw_pending_=last_parked_=false;last_m_=0;
+        garage_exit_hold_=false;
         garage_=nofix_bearing_=idle_seen_=idle_moving_break_=idle_parked_=false;idle_breaks_=0;idle_m_=0;
         wait_why_="none";wait_rows_=0;
         last_class_=adapter::POSITION_UNDECODED;
@@ -381,10 +399,15 @@ private:
         adapter::DrSnapshot c=adapter::DrSnapshot();
         c.prediction_generation=generation;c.source_epoch=source_epoch_;c.session_epoch=session_epoch_;
         c.frontier_mono_ns=v.now;c.valid_until_mono_ns=v.now+G3_SEND_LEASE_NS;
+        if(garage_move_ns_) {
+            // The adapter accepts the last nanosecond of a lease inclusively.
+            const uint64_t remaining=G3_SEND_STATIONARY_CAP_NS-(v.now-garage_move_ns_);
+            if(remaining<=G3_SEND_LEASE_NS)c.valid_until_mono_ns=v.now+remaining-1;
+        }
         c.travel_bearing_deg=g3_wrap360(travel_);
         // No position, speed or accuracy claim; qualified flags stay false.
         c.ready=true;c.beta=true;c.bearing_only=true;
-        c.require_distant_stock=nofix && unc_>G3_GARAGE_UNC_MAX_DEG;
+        c.require_distant_stock=!garage_move_ns_ && nofix && unc_>G3_GARAGE_UNC_MAX_DEG;
         if(nofix)adapter::publish_nofix_bearing(c);
         else if(adapter::publish_snapshot(c))published_=true;
     }

@@ -10,7 +10,7 @@ build/replay_beta runs the real Pipeline, BetaController, G3 tracker, G3 send
 window and adapter, with one store directory across both boots.
   --g3-garage on : boot A stores its final garage park (BETA replacing, no
                    fsync), boot B restores it as CARRIED/chain_depart and the
-                   NO_FIX speed overlays and first eligible exit FIXes carry the integrated heading.
+                   NO_FIX speed overlays carry the integrated heading up to the first FIX.
   --g3-garage off: beta.16 rules (no store while BETA replaces; nothing carried,
                    no overlay). The --g3-send-out record holds only the send's
                    bytes 40 and 44..47 (stock and sent) and the decoded fields,
@@ -24,11 +24,15 @@ Synthetic receipt-time data only: not vehicle, phone or DHU evidence.
 import json
 import math
 import os
+from pathlib import Path
+import sys
 import subprocess
 import tempfile
 import unittest
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import analyze_logs
 import test_replay_beta as base
 
 BOOT_A = "00000000-0000-4000-8000-00000000a001"
@@ -179,7 +183,7 @@ class G3GarageChainReplay(unittest.TestCase):
         # lag: garage on with a journal writer lag of 150 ms at every turn
         # (--writer-lag-ms; third review C3): the departure mark while BETA
         # replaces waits (> 100 ms), the parked S is not held (idle rule 300 ms).
-        for mode in ("on", "off", "gap", "broken", "lag", "nofix-off"):
+        for mode in ("on", "off", "gap", "broken", "lag", "nofix-off", "packet"):
             store = os.path.join(root, "store-" + mode)
             os.mkdir(store)
             out = {}
@@ -203,6 +207,7 @@ class G3GarageChainReplay(unittest.TestCase):
                      "--g3-send", "on", "--g3-out", prefix + ".g3.jsonl", "--g3-send-out", prefix + ".sends.jsonl"] +
                     (["--nofix-bearing", "off" if mode == "nofix-off" else "on"]
                      if mode in ("on", "nofix-off") else []) +
+                    (["--garage-exit-hold", "off"] if mode == "packet" else []) +
                     (["--check"] if mode == "on" and name == "b" else []) +
                     (["--writer-lag-ms", "150"] if mode == "lag" else []),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
@@ -249,7 +254,7 @@ class G3GarageChainReplay(unittest.TestCase):
         loaded = [r for r in a["g3"] if r["kind"] == "g3_store" and r["event"] == "missing"]
         self.assertEqual([(r["prev"], r["swap"]) for r in loaded], [("none", "lazy")])
 
-    def test_on_restores_chain_depart_and_overlays_the_exit_fixes(self):
+    def test_on_restores_chain_depart_until_the_first_exit_fix(self):
         b = self.runs["on"]["b"]
         loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
         self.assertEqual([(r["g3"], r["reason"], r["prev"]) for r in loaded], [("CARRIED", "chain_depart", BOOT_A[:8])])
@@ -258,13 +263,7 @@ class G3GarageChainReplay(unittest.TestCase):
         start = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"]
         self.assertEqual(len(start), 1)
         self.assertEqual((start[0]["garage"], start[0]["rev"]), (1, -1))
-        overlaid = [s for s in b["sends"] if s["choice"] == 6]
-        self.assertGreaterEqual(len(overlaid), 1, b["g3"])
-        for s in overlaid:
-            self.assertGreaterEqual(s["t_ns"], int(B_EXIT * 1e9))
-            self.assertEqual((s["mode"], s["sent"][0]), (1, 1))
-            err = wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))
-            self.assertLess(abs(err), 5.0, (s, self.truth_b(s["t_ns"])))
+        self.assertFalse(any(s["choice"] == 6 for s in b["sends"]))
         nofix = [s for s in b["sends"] if s["choice"] == 4 and s["sent"] != s["orig"]]
         self.assertGreater(len(nofix), 20, "NO_FIX speed sends must carry the propagated G3 bearing")
         for s in nofix:
@@ -272,30 +271,74 @@ class G3GarageChainReplay(unittest.TestCase):
             self.assertLess(s["t_ns"], int(B_EXIT * 1e9))
             self.assertEqual((s["utc"], s["sent"][0]), (0, 1))
             self.assertLess(abs(wrap180(s["sent"][1] / 1e6 - self.truth_b(s["t_ns"]))), 5.0, s)
-        # The first two FIX sends after the exit pass the original (BETA leaves
-        # SPEED_ENGAGED at the first FIX and the window needs a FIX POSITION of
-        # the current generation, as in beta.15); the third is overlaid.
-        fixes = [s for s in b["sends"] if s["mode"] == 1 and s["utc"] > 0]
-        self.assertEqual([s["choice"] for s in fixes[:3]], [0, 0, 6])
         end = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
-        self.assertEqual(len(end), 1)
-        self.assertIn(end[0]["reason"], ("trusted",))
-        # The FIX that closes the window can already have been sent when the
-        # worker handles its POSITION. Its SEND follows the end observation.
-        self.assertEqual(end[0]["by"], "fix")
-        self.assertEqual(end[0]["sent"], len(nofix) + len(overlaid) - 1)
-        self.assertGreater(end[0]["stock"], 0)
+        self.assertEqual([(r["by"], r["why"], r["sent"]) for r in end],
+                         [("fix", "first_fix", len(nofix))])
         # Departure mark: the restored S record was replaced by M when boot B left.
         marks = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "written" and r["st"] == "M"]
         self.assertEqual(len(marks), 1)
         self.assertGreaterEqual(marks[0]["mono_ns"], int(40e9))
         self.assertEqual(b["store"].split()[4], "M")
 
-    def test_near_limit_park_uses_only_distant_nofix_bearings(self):
+    def test_parked_packets_match_the_previous_policy(self):
+        # With an observed forward latch, NO_FIX can carry before moving.
+        # Even a FIX acquired at standstill must follow the original policy.
+        with tempfile.TemporaryDirectory() as root:
+            write_trip(root, BOOT_B, lambda t: 0, lambda t: 0, self.park_heading,
+                       60, 40, None, reverse_at=((12, 1), (13, 0)),
+                       lat0=self.states_b[0][1], lon0=self.states_b[0][2], utc0=1700003600)
+            sends = {}
+            for mode in ("off", "on"):
+                store = Path(root, mode)
+                store.mkdir()
+                for filename, key in (("g3-heading.v1", "store"), ("g3-last-start", "token")):
+                    (store / filename).write_text(self.runs["on"]["a"][key])
+                output = str(store / "sends")
+                subprocess.run([base.TOOL, "--trip", root, "--real-only", "--g3", "on",
+                                "--g3-send", "on", "--g3-garage", "on", "--garage-exit-hold", mode,
+                                "--g3-store", str(store), "--g3-send-out", output], check=True, capture_output=True)
+                sends[mode] = rows(output)
+            self.assertTrue(any(r.get("g3_bearing") for r in sends["off"]))
+            self.assertTrue(any(r["choice"] == 6 for r in sends["off"]))
+            self.assertEqual(sends["on"], sends["off"])
+
+    def test_mark_diagnostics_follow_replay_policy(self):
+        for mode in ("on", "packet"):
+            row, = [r for r in self.runs[mode]["b"]["g3"] if r.get("mark") and r["event"] == "written"]
+            if mode == "on":
+                self.assertEqual(row["trigger"], "distance")
+                self.assertEqual(row["turn_deg"], 0.0)
+            else:
+                self.assertNotIn("trigger", row)
+                self.assertNotIn("turn_deg", row)
+
+    def test_analyzer_reads_generated_garage_ends(self):
+        # A straight 10 m/s departure reaches the cap 100 s after moving.
+        with tempfile.TemporaryDirectory() as root:
+            write_trip(root, BOOT_B, lambda t: 36 if t >= 40 else 0, lambda t: 0,
+                       self.park_heading, 150, 200, None)
+            for filename, key in (("g3-heading.v1", "store"), ("g3-last-start", "token")):
+                Path(root, filename).write_text(self.runs["on"]["a"][key])
+            output = os.path.join(root, "g3.jsonl")
+            subprocess.run([base.TOOL, "--trip", root, "--real-only", "--g3", "on", "--g3-send", "on",
+                            "--g3-garage", "on", "--g3-store", root, "--g3-out", output],
+                           check=True, capture_output=True)
+            cap_rows = rows(output)
+        for reason, why, generated in (("fix", "first_fix", self.runs["on"]["b"]["g3"]),
+                                       ("cap", "garage_1km", cap_rows)):
+            with self.subTest(reason=reason):
+                auditor = analyze_logs.Auditor()
+                for row in generated:
+                    auditor.consume(row, "replay")
+                send = auditor.report()["g3"]["send"]
+                self.assertEqual(send["end_reasons"], {reason: 1})
+                self.assertEqual(send["boots"][0]["end"]["why"], why)
+
+    def test_near_limit_park_keeps_one_bearing_source(self):
         # Use the same synthetic descent and exit, with a previous drive that
         # spent nearly the whole admission budget. Keep its position and CRC valid.
-        for extended in (True, False):
-            with self.subTest(extended=extended), tempfile.TemporaryDirectory() as store:
+        for policy in ("stable", "packet", "cumulative"):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as store:
                 fields = self.runs["on"]["a"]["store"].split()[:-1]
                 fields[7] = "5990"
                 record = " ".join(fields)
@@ -306,31 +349,26 @@ class G3GarageChainReplay(unittest.TestCase):
                 output = os.path.join(store, "sends.jsonl")
                 args = [base.TOOL, "--trip", self.trip_b, "--real-only", "--g3", "on", "--g3-send", "on",
                         "--g3-garage", "on", "--g3-store", store, "--g3-send-out", output]
-                if not extended:
+                if policy != "stable":
+                    args += ["--garage-exit-hold", "off"]
+                if policy == "cumulative":
                     args += ["--garage-exit-budget", "off"]
                 result = subprocess.run(args, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr[:200])
                 sends = rows(output)
                 ramp = [r for r in sends if 51e9 < r["t_ns"] < B_EXIT * 1e9 and r["choice"] == 4]
-                if extended:
-                    update = [r for r in ramp if abs(r["t_ns"] // 10**9 - B_COURSE_UPDATE) <= 1]
-                    self.assertEqual([bool(r.get("g3_bearing")) for r in update], [True, False, True],
-                                     "compare the current NO_FIX packet on both course changes")
-                    self.assertEqual(update[1]["sent"], update[1]["orig"])
-                far, near = [], []
-                for r in ramp:
-                    separation = abs(wrap180(self.truth_b(r["t_ns"]) - r["orig"][1] / 1e6))
-                    if separation > 125:
-                        far.append(bool(r.get("g3_bearing")))
-                    if separation < 115:
-                        near.append(r["sent"] == r["orig"])
-                self.assertTrue(far and near)
-                self.assertEqual(set(far), {extended}, "distant stale bearing after cumulative 60 degrees")
-                self.assertTrue(all(near), "a nearby stale bearing must pass through")
+                self.assertTrue(ramp)
+                flags = [bool(r.get("g3_bearing")) for r in ramp]
+                if policy == "packet":
+                    update = [bool(r.get("g3_bearing")) for r in ramp
+                              if abs(r["t_ns"] // 10**9 - B_COURSE_UPDATE) <= 1]
+                    self.assertEqual(update, [True, False, True])
+                else:
+                    self.assertEqual(set(flags), {policy == "stable"}, "one bearing source on the ramp")
                 self.assertFalse(any(r["choice"] == 6 for r in sends if r["utc"]))
 
     def test_nofix_bearing_off_keeps_1016_garage_sends_and_counts(self):
-        on, off = self.runs["on"]["b"], self.runs["nofix-off"]["b"]
+        on, off = self.runs["packet"]["b"], self.runs["nofix-off"]["b"]
         self.assertTrue(any(s.get("g3_bearing") for s in on["sends"]))
         self.assertFalse(any("g3_bearing" in s for s in off["sends"]))
         self.assertEqual([s["choice"] for s in on["sends"]], [s["choice"] for s in off["sends"]])
@@ -465,18 +503,15 @@ class G3GarageIgnitionOffChain(unittest.TestCase):
         self.assertLess(abs(wrap180(stored - self.park_heading)), 3.0, (stored, self.park_heading))
         self.assertLessEqual(int(fields[7]), 6000)
 
-    def test_boot_b_carries_it_and_overlays_the_exit_fixes(self):
+    def test_boot_b_carries_the_ignition_off_heading_on_departure(self):
         b = self.out["b"]
         loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
         self.assertEqual([(r["g3"], r["reason"], r["prev"]) for r in loaded], [("CARRIED", "chain_depart", BOOT_A[:8])])
-        overlaid = [s for s in b["sends"] if s["choice"] == 6]
-        self.assertGreaterEqual(len(overlaid), 1, b["g3"])
-        for s in overlaid:
-            self.assertGreaterEqual(s["t_ns"], int(B_EXIT * 1e9))
+        carried = [s for s in b["sends"] if s.get("g3_bearing")]
+        self.assertTrue(carried)
+        for s in carried:
             err = wrap180(s["sent"][1] / 1e6 - self.states_b[int(round(s["t_ns"] / 1e9 / 0.01))][3])
             self.assertLess(abs(err), 5.0, s)
-        end = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
-        self.assertEqual([r["reason"] for r in end], ["trusted"])
         self.assertEqual(b["store"].split()[4], "M")          # departure mark when boot B left
 
 

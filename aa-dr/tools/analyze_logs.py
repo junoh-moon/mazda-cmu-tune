@@ -98,7 +98,7 @@ G3_FIRST_EVENTS = ("start", "t30", "course")
 # G3 bearing send (src/runtime/g3_send.h): one window per boot.
 # "wait": garage carry only (why the window has not opened yet, review C1).
 G3_SEND_EVENTS = ("start", "none", "count", "end", "wait")
-G3_SEND_END_REASONS = ("trusted", "conflict", "cap", "fault", "rejected", "session", "latch")
+G3_SEND_END_REASONS = ("fix", "trusted", "conflict", "cap", "fault", "rejected", "session", "latch")
 # Adapter PositionClass numbers carried as the send/position "class" field.
 POSITION_CLASS_NO_FIX, POSITION_CLASS_FIX, POSITION_CLASS_LOST = 1, 2, 3
 BETA_KINDS = ("beta_state", "beta_summary", "beta_hold", "beta_session_storage", "beta_anchor",

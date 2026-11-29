@@ -90,7 +90,8 @@ long receiver_rxq(void);
 struct tcp_now {
     int valid;
     unsigned retransmits, rto_us, unacked, lost, retrans, rtt_us, rttvar_us, cwnd, total_retrans;
-    unsigned backoff, options, last_data_recv, last_ack_recv;
+    unsigned backoff, options, last_data_recv, last_ack_recv, wqueue;
+    int expires_ms;  /* type 1 and within TCP_RTO_MAX, -1 otherwise */
 };
 const struct tcp_now *receiver_tcp(void);
 /* A wireless session's end as the receiver connection saw it, for the shim_ended row: one lookup now,

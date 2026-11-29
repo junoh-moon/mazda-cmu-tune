@@ -240,8 +240,7 @@ int log_key_row(const char *message)
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
                                         "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
-                                        "radio_arm", "radio_arm_retired", "radio_arm_migration", "radio_arm_image_mismatch", "radio_arm_selector_timeout",
-                                        "radio_identity", "radio_verdict", "radio_trial", "ap_restart"};
+                                        "radio_arm_selector_timeout"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

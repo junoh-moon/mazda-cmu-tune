@@ -83,8 +83,6 @@ static char g_state_line[4096]; /* H2/H3: this session's state line, for the add
 static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
 static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
-static long long base_rx, base_rx_pid, base_rx_sess;
-static char base_rx_gen[40];
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
@@ -748,11 +746,6 @@ int stream_offer_start(void)
 {
     long long s, p, g, u, w;
     counters(base, &s, &p, &g, &base_gap_at, &u, &w);
-    base_rx = 0;
-    base_rx_pid = base[0];
-    base_rx_sess = base[K_SESS];
-    field(g_state_line, "own_rx", &base_rx);
-    snprintf(base_rx_gen, sizeof base_rx_gen, "%s", g_words[W_GEN]);
     if (s > base_start) base_start = s;
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
@@ -1480,30 +1473,14 @@ void stream_early_sample(const char *session)
     miss_clear(0); /* H5 */
 }
 
-static int requested_playback;
-
-static int playback_requested(const struct stream_in *in, long long pid)
-{
-    long long rx_base = pid == base_rx_pid && in->sess == base_rx_sess && !strcmp(in->gen, base_rx_gen) ? base_rx : 0;
-    return in->wireless && !in->audio_ms &&
-           (in->starts || in->pcm_starts || in->rx > rx_base || in->own_units || in->pcm_media_pushes);
-}
-
-int stream_requested_playback(void)
-{
-    return requested_playback;
-}
-
 void stream_minute_row(const char *session)
 {
     struct stream_in in;
     long long v[NKEYS];
-    requested_playback = 0;
     g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
     stream_gap_rows();
     if (!gather(&in, v, 1, 1, session))
         return;
-    requested_playback = playback_requested(&in, v[0]);
     stream_aac_rows(&in, "minute", session);
     stream_aac3_row(&in, "minute", session);
     stream_setup_check(&in, session, 1);
@@ -1561,7 +1538,6 @@ void stream_session_end(int accepted, int connected, const char *session)
     long long v[NKEYS];
     stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
-    requested_playback = have && connected && playback_requested(&in, v[0]);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         in.strike_n = record_in(&in, session);
@@ -2042,69 +2018,34 @@ void stream_selftest_start(void)
  * agap r=<rseq>.<i> (at most 240 list characters on the first and 330 on each next; the histogram can
  * shorten the first part to fit the writer's 383-byte limit). lost= records the file no longer held. A restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
-static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
-/* Touch publishes the score boundary immediately. Consult it at scoring
- * time even while the stop helper is still collecting and has not fenced
- * daemon shutdown. Keep the fallback for stops without a touch dialog. */
-static long long radio_stop;
-static int radio_tail_missing;
+static struct { int pid; unsigned long long rseq; } g_gap;
+
+/* Preserve the touch timestamp when the daemon handles a stop marker. */
 void stream_radio_stop(long long at)
 {
-    if (radio_stop) return;
     char path[512], text[32], newline, extra;
     long long owner_at;
     if (snprintf(path, sizeof path, "%s/radio-stop", setting("WAA_AAC_DIR", "/tmp/waa-aac")) >= (int)sizeof path)
         return;
     if (read_text(path, text, sizeof text) > 0 &&
         sscanf(text, "%lld%c%c", &owner_at, &newline, &extra) == 2 && newline == '\n' && owner_at > 0 && owner_at <= wpp_now_ms()) {
-        radio_stop = owner_at;
-    } else if (at > 0) {
-        radio_stop = at;
-        snprintf(text, sizeof text, "%lld\n", at);
-        if (aac_dir_ready()) atomic_marker(path, text);
+        return;
     }
+    snprintf(text, sizeof text, "%lld\n", at);
+    if (at > 0 && aac_dir_ready()) atomic_marker(path, text);
 }
 
-long long stream_radio_duration(long long at, long long ms)
-{
-    stream_radio_stop(0);
-    if (!radio_stop) return ms;
-    if (at >= radio_stop) return 0;
-    return ms > radio_stop - at ? radio_stop - at : ms;
-}
-
-void (*gap_preview_hook)(int pid, unsigned long long r, long long from, long long to,
-                         unsigned n200, unsigned n1000);
-void (*gap_hook)(int pid, unsigned long long r, long long from, long long to,
-                 long long play_ms, unsigned n200, unsigned n1000);
-static void read_gap_rows(int changed_only)
+void stream_gap_rows(void)
 {
     static char text[16384];
-    static struct stat seen;
     char path[512];
     snprintf(path, sizeof path, "%s/gaps", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
-    struct stat file;
-    if (changed_only && (stat(path, &file) ||
-        (file.st_ino == seen.st_ino && file.st_mtim.tv_sec == seen.st_mtim.tv_sec &&
-         file.st_mtim.tv_nsec == seen.st_mtim.tv_nsec))) return;
-    g_gap.closed = 0;
     if (read_text(path, text, sizeof text) <= 0)
         return;
-    /* Read after taking the producer snapshot, before crediting any of it. */
-    stream_radio_stop(0);
     int pid = 0;
     char *save, *l = strtok_r(text, "\n", &save);
     if (!l || sscanf(l, "gaps=1 pid=%d", &pid) != 1)
         return;
-    unsigned long long published = 0;
-    unsigned closed = 0;
-    sscanf(l, "gaps=1 pid=%*d rseq=%llu closed=%u", &published, &closed);
-    unsigned partial2, partial1;
-    long long live_from = 0, live_to = 0;
-    char *live = strstr(l, " live=");
-    int preview = live && sscanf(live, " live=%u/%u live_at=%lld live_to=%lld",
-                                 &partial2, &partial1, &live_from, &live_to) >= 2;
-    if (changed_only) seen = file;
     if (pid != g_gap.pid)
         g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
     while ((l = strtok_r(NULL, "\n", &save))) {
@@ -2164,59 +2105,5 @@ static void read_gap_rows(int changed_only)
                      part ? " p=" : "", (int)part, pairs + pos);
         }
         g_gap.rseq = r;
-        if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;
-        if (radio_stop && to > radio_stop) {
-            const char *prefix = strstr(l + end, " score=");
-            long long at, play;
-            unsigned short_gaps, long_gaps;
-            if (!prefix || sscanf(prefix, " score=%lld/%lld/%u/%u", &at, &play, &short_gaps, &long_gaps) != 4 ||
-                at != radio_stop || play < 0 || play > ms || short_gaps > n2 || long_gaps > n3 || long_gaps > short_gaps) {
-                radio_tail_missing = 1;
-                continue;
-            }
-            ms = play;
-            to = radio_stop;
-            n2 = short_gaps;
-            n3 = long_gaps;
-        }
-        long long score_from, score_to;
-        const char *bounds = strstr(l + end, " bounds=");
-        if (bounds && sscanf(bounds, " bounds=%lld/%lld", &score_from, &score_to) == 2 &&
-            score_from >= 0 && score_to > score_from) {
-            from = score_from;
-            if (score_to < to) to = score_to;
-        }
-        if (gap_hook) gap_hook(pid, r, from, to, ms, n2, n3);
     }
-    if (g_gap.rseq == published) {
-        g_gap.closed = closed;
-        if (!radio_stop && preview && gap_preview_hook)
-            gap_preview_hook(pid, published, live_from, live_to, partial2, partial1);
-    }
-}
-
-void stream_gap_rows(void)
-{
-    read_gap_rows(0);
-}
-
-/* The preload publishes by atomic rename in tmpfs. Observe it on the
- * existing link tick. Open counts go to the preview hook; report minute completion separately. */
-int stream_radio_published(void)
-{
-    static long long consumed;
-    read_gap_rows(1);
-    if (g_gap.minute_end <= consumed) return 0;
-    consumed = g_gap.minute_end;
-    return 1;
-}
-
-/* A stop alone cannot prove that the audio producer published its partial minute. */
-int stream_radio_flushed(void)
-{
-    stream_gap_rows();
-    char pid[16];
-    snprintf(pid, sizeof pid, "%d", g_gap.pid);
-    return !radio_tail_missing && g_gap.closed && g_late.sess == g_gap.closed && !strcmp(g_late.gen, pid) &&
-           !strcmp(g_late.session, "wireless");
 }

@@ -104,32 +104,31 @@ static void detection(void)
           "Stop: %llu events", R.written);
 }
 
-/* SAVE observed at 10 s. Two players overlapped, and the first had paused.
- * The diagnostic record includes the 1.4 s probe gap. Only the pre-stop
- * prefix of play and measured gaps belongs to the radio trial. */
-static long long stop_at_10s(void) { return 10000; }
-
-static void score_cutoff(void)
+/* Only finished arrival-gap records are published. A second close in the
+ * same minute still reports its own play time and keeps its lower bounds. */
+static void finished_records(void)
 {
     reset();
-    P.read_radio_stop = stop_at_10s;
-    long long a = 0, b = 0;
-    gap_push(&R, &a, 5000, 1);
-    gap_push(&R, &a, 5300, 1);
-    gap_end(&R, &a, 5500, 1);
-    gap_push(&R, &a, 8900, 2);
-    gap_push(&R, &b, 9500, 3);
-    gap_push(&R, &a, 10200, 2);
-    gap_push(&R, &b, 10400, 3);
-    gap_push(&R, &a, 11600, 2); /* 1400 ms entirely after the request */
-    gap_end(&R, &b, 11800, 3);
-    gap_end(&R, &a, 12000, 2);
-    pass(12000, 1);
-    CHECK(strstr(P.keep[0], " score=10000/2100/3/1"), "stop prefix missing or incorrect: %s", P.keep[0]);
-    gap_push(&R, &a, 13000, 4);
-    gap_push(&R, &a, 14400, 4);
-    pass(14400, 1);
-    CHECK(strstr(P.keep[1], " score=10000/0/0/0"), "second close double-counted pre-stop audio: %s", P.keep[1]);
+    long long last = 0;
+    gap_push(&R, &last, 5000, 1);
+    gap_push(&R, &last, 5300, 1);
+    CHECK(!pass(5300, 0), "open gap requested a tmpfs publication");
+    gap_end(&R, &last, 5500, 1);
+    CHECK(pass(5500, 1), "first partial minute was not published");
+    CHECK(!strncmp(P.keep[0], "1 0 5500 500 1 1 0 ", sizeof "1 0 5500 500 1 1 0 " - 1),
+          "first partial minute: %s", P.keep[0]);
+    CHECK(!strstr(P.keep[0], " bounds=") && !strstr(P.keep[0], " score="),
+          "finished record retained radio scoring metadata: %s", P.keep[0]);
+
+    gap_push(&R, &last, 13000, 2);
+    gap_push(&R, &last, 14400, 2);
+    CHECK(pass(14400, 1), "second partial minute was not published");
+    CHECK(!strncmp(P.keep[1], "2 5500 14400 1400 1 1 1 ", sizeof "2 5500 14400 1400 1 1 1 " - 1),
+          "second partial minute: %s", P.keep[1]);
+
+    char header[128];
+    gap_header(&P, 42, header, sizeof header);
+    CHECK(!strcmp(header, "gaps=1 pid=42 rseq=2\n"), "gap header: %s", header);
 }
 
 static FILE *open_out(const char *dir, const char *name, const char *ext)
@@ -149,7 +148,10 @@ static void write_case(const char *dir, const char *name, const struct gap_ev *a
     FILE *f = open_out(dir, name, "gaps");
     int len = gap_text(&P, text, sizeof text);
     CHECK(len >= 0, "%s: no text", name);
-    fprintf(f, "gaps=1 pid=4242 rseq=%llu\n%s", P.rseq, len > 0 ? text : "");
+    char header[128];
+    gap_header(&P, 4242, header, sizeof header);
+    fputs(header, f);
+    if (len > 0) fputs(text, f);
     fclose(f);
     f = open_out(dir, name, "want");
     for (unsigned i = 0; i < n; i++) fprintf(f, "%lld %lld %u %d\n", all[i].from, all[i].until, all[i].gen, all[i].lb);
@@ -168,13 +170,6 @@ static void push(long long *last, long long t, unsigned gen)
 static void scenarios(const char *dir)
 {
     long long last;
-    /* The same publisher pass aacfix runs each second, before any completed minute. */
-    reset();
-    last = 0;
-    gap_push(&R, &last, 6000000, 1);
-    gap_push(&R, &last, 6001100, 1);
-    CHECK(pass(6002000, 0) && !P.rseq, "1.1 s gap did not publish before the minute");
-    CHECK(!pass(6003000, 0), "unchanged partial requested another publication");
     /* sparse: three gaps in a minute, one a Play later */
     reset(), NALL = 0, last = 0;
     unsigned gen = 1;
@@ -296,7 +291,7 @@ int main(int argc, char **argv)
     } else {
         upstream_lead();
         detection();
-        score_cutoff();
+        finished_records();
         if (argc > 1) scenarios(argv[1]);
     }
     printf(fails ? "GAP FAIL %d\n" : "GAP PASS\n", fails);

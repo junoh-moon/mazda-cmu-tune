@@ -40,6 +40,7 @@
  */
 #define _GNU_SOURCE
 #include "sha256.h"
+#include "receiver_pin.h"
 #include "waa_abi.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -188,7 +189,6 @@ static int from_blm(void *ra)
     return g_blm_base && dladdr(ra, &i) && (uintptr_t)i.dli_fbase == g_blm_base;
 }
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
-static long long g_act_ms = -1, g_hash_ms = -1;
 static void activate_once(void);
 static int pinned(void) /* every caller crosses the once boundary; PIN_OK only after it completed */
 {
@@ -2069,7 +2069,7 @@ static void *control_thread(void *arg)
     size_t have = 0;
     int discarding = 0, last_state = -1, lines_left = 0;
     unsigned written = ~0u;
-    lg("control thread up (activation %lld ms, hashing %lld ms)\n", g_act_ms, g_hash_ms);
+    lg("control thread up\n");
     for (;;) {
         /* work first, then sleep: every hook-side change writes a wake byte after it is visible */
         drain_ring();
@@ -2131,9 +2131,10 @@ static void *control_thread(void *arg)
 
 static void activate_once(void)
 {
-    char bp[256], ip[256], h[65];
+    char bp[256], ip[256];
     uintptr_t bb, ib;
     long long t0 = mono_ms();
+    long long hash_ms = -1;
     uintptr_t blo = 0, bhi = 0;
     if (!find_loaded("blmjciaapa.so", &bb, bp, sizeof bp) || (blo = g_found_lo, bhi = g_found_hi, 0) ||
         !find_loaded("libaap_interface.so", &ib, ip, sizeof ip)) {
@@ -2142,12 +2143,11 @@ static void activate_once(void)
     }
     const char *why = 0;
     if (strcmp(bp, WAA_BLM_PATH) || strcmp(ip, WAA_IFACE_PATH)) why = "unexpected path";
-    else if (!waa_sha256_file(bp, h) || strcmp(h, WAA_BLM_SHA256)) why = "blmjciaapa.so sha256 mismatch";
-    else if (!waa_sha256_file(ip, h) || strcmp(h, WAA_IFACE_SHA256)) why = "libaap_interface.so sha256 mismatch";
-    else if (*(uint32_t *)(ib + WAA_IFACE_PIN1_AT) != WAA_IFACE_PIN1_VAL ||
-             *(uint32_t *)(ib + WAA_IFACE_PIN2_AT) != WAA_IFACE_PIN2_VAL)
+    else why = receiver_pin_check(bb, ib, &hash_ms);
+    if (!why && (*(uint32_t *)(ib + WAA_IFACE_PIN1_AT) != WAA_IFACE_PIN1_VAL ||
+                 *(uint32_t *)(ib + WAA_IFACE_PIN2_AT) != WAA_IFACE_PIN2_VAL))
         why = "libaap_interface.so mapping mismatch";
-    g_hash_ms = mono_ms() - t0;
+    long long stock_pin_ms = mono_ms() - t0;
     for (int i = 0; i < R_COUNT; i++) real(i); /* hooks never resolve later */
     if (!why) rx_resolve(bb); /* R: the pinned BLM's words at every offset the recovery calls */
     g_iface_bias = ib;
@@ -2191,22 +2191,20 @@ static void activate_once(void)
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 512 * 1024); /* it runs the BLM's device callbacks (dispatcher) */
-        g_act_ms = mono_ms() - t0; /* A5: known before the thread logs it */
         if (pthread_create(&t, &a, control_thread, (void *)(intptr_t)fd)) why = "no control thread";
         pthread_attr_destroy(&a);
     }
     if (why) {
-        g_act_ms = mono_ms() - t0;
         g_pin = PIN_FAILED; /* published before any contender leaves the once boundary */
         if (fd >= 0) close(fd);
         if (keep >= 0) close(keep);
-        lg("pin failed (%s; blm=%s iface=%s, hashing %lld ms, activation %lld ms): pass-through for "
-           "the life of this process\n", why, bp, ip, g_hash_ms, g_act_ms);
+        lg("pin failed (%s; blm=%s iface=%s, verifier=daemon hashing %lld ms, stock_wait_ms=%lld, activation %lld ms): pass-through for "
+           "the life of this process\n", why, bp, ip, hash_ms, stock_pin_ms, mono_ms() - t0);
         if (dir_ok) write_state(); /* no control thread: single writer */
         return;
     }
-    lg("pinned blm bias=%#lx iface bias=%#lx (hashing %lld ms, activation %lld ms)\n", (unsigned long)bb,
-       (unsigned long)ib, g_hash_ms, g_act_ms);
+    lg("pinned blm bias=%#lx iface bias=%#lx (verifier=daemon files=2 hashing %lld ms, stock_wait_ms=%lld, activation %lld ms)\n", (unsigned long)bb,
+       (unsigned long)ib, hash_ms, stock_pin_ms, mono_ms() - t0);
     lg("recover %s\n", g_rx_off ? "off (fingerprint)" : "on");
     publish_pin_ok(); /* the control thread publishes the first state */
 }

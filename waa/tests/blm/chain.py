@@ -161,6 +161,9 @@ def start_stack(r, args, names, binds=()):
     q1 = st.enter_context(private_queue())
     q2 = st.enter_context(private_queue())
     svc_bus, hmi_bus = r.start_bus("service"), r.start_bus("hmi")
+    if "waa" in names:
+        # Pin the stock pair, even when the service will subsequently map the altered test file.
+        st.enter_context(r.rig.verifier())
     base = r.rig.cmd(list(binds))
     tag = r.rig.root.name
     r.logs["service"] = r.report / f"{tag}-aap_service.log"
@@ -520,11 +523,10 @@ def level2(r, ok, pin_fail=False, stock=False):
         raise Fail(f"L2: registrations not wrapped: {m.group(0)} / {c.group(0)}")
     st = r.wait_state(lambda s: s["pin"] == "ok" and s["ready"] == "1" and s.get("aap_session") == "1",
                       "ready with the AAP session published (aap_session=1)", 30)
-    # R5: the synchronous cost the first H1/H7 call adds to the BLM's init path (pthread_once: find
-    # objects, hash both files, resolve, directory/log/FIFO/pipe setup, control-thread creation)
-    act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
+    act = re.search(r"pinned .*verifier=daemon files=2 hashing (\d+) ms, stock_wait_ms=(\d+)",
+                    (r.rig.tmp / "waa/log").read_text())
     if not act:
-        raise Fail("L2: no activation timing in the shim log")
+        raise Fail("L2: no verifier hashing time and stock thread wait in the shim log")
     # E2-aac-repair lets the daemon repair before the receiver starts, so this start must be derived.
     want = (("derived", "aac", "ok") if getattr(r, "stream", False) else
             ("stock", "stock", "mode-stock") if getattr(r, "selftest_fail", False) else
@@ -536,7 +538,7 @@ def level2(r, ok, pin_fail=False, stock=False):
         raise Fail(f"L2: expected exactly one '{row}' row in the shim log")
     ok("L2", f"BLM service running: worker + AapProc up, aap_create_session=0, devmgr mirror table and CDRP "
        f"device callback wrapped (seen at the peers), settings ready; shim ready=1 gen={st['gen']}; "
-       f"synchronous activation on the BLM init thread {act.group(2)} ms (hashing {act.group(1)} ms, qemu)")
+       f"stock thread wait {act.group(2)} ms, daemon hashing {act.group(1)} ms (qemu)")
 
 
 def level3(r, ok, levels):

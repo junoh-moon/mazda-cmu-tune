@@ -2,6 +2,7 @@
 #include "daemon.h"
 #include "arm.h"
 #include "chsw.h"
+#include "receiver_pin.h"
 #include "fwread.h"
 #include "stream.h"
 #include "tune.h"
@@ -1537,6 +1538,7 @@ static pid_t wifi_boot_work(int *reader, enum wifi_boot_action action)
 
 static int run(void)
 {
+    int pin_fd = receiver_pin_start();
     int busfd = -1, worker_started = 0, ap_was_ready = 0, bus_attempts = 0;
     int64_t next_bus = 0, next_bds = 0, next_query = 0, boot = wpp_now_ms(), ap_until = 0;
     int64_t no_dial_at = 0, no_dial_ms = 0;
@@ -1972,11 +1974,15 @@ static int run(void)
                              {d.pty, pty_events, 0},
                              {ap_log_fd(), POLLIN, 0},
                              {watch, POLLIN, 0}, {address_watch_fd(), POLLIN, 0},
-                             {address_sync_fd(), POLLIN, 0}};
+                             {address_sync_fd(), POLLIN, 0}, {pin_fd, 0, 0}};
         int rc = poll(f, sizeof f / sizeof f[0], backlog ? 0 : wait);
         if (rc < 0 && errno != EINTR) {
             note("poll_failed errno=%d", errno);
             break;
+        }
+        if (f[6].revents) {
+            receiver_pin_stop();
+            pin_fd = -1;
         }
         if (f[2].revents)
             ap_logs();
@@ -2082,6 +2088,8 @@ static int startup_failed(int evidence, const char *stage, const char *message)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--receiver-pin"))
+        return receiver_pin_verify();
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--ch-switch-probe"))
@@ -2178,6 +2186,7 @@ int main(int argc, char **argv)
         return 1;
     unlink(d.session);
     int rc = run();
+    receiver_pin_stop();
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
     if (d.next_reread)
         stream_end_reread();

@@ -2,6 +2,13 @@
 
 `waa-daemon` is the root, foreground session coordinator for NA 74.00.324A. A single poll loop services the phone. A short-lived startup child checks Wi-Fi startup, fences any orphan arm and recovers the AP journal before new admission. Launch it as an independent background job. Stock boot, BDS, NMS and jciAAPA must have no dependency on its readiness or exit status. Use a single launcher with no automatic respawn on exit.
 
+At coordinator startup a separate `--receiver-pin` worker requests core 1 and verifies the
+two stock receiver libraries. It publishes the complete result in root-private tmpfs and
+sleeps holding read leases. A write request releases the leases by terminating the worker.
+The coordinator's existing poll loop reaps its exit, and coordinator death releases the
+worker and leases. A missing proof leaves jciAAPA available for stock wired use. The shim
+README describes the boot record, first-call checks and timing fields. [Receiver activation](../shim/README.md)
+
 The installer generates `/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml` from the pinned stock XML. It adds serial service 16 for wireless Android Auto and sets hands-free feature bit 9, “eSCO S4 settings supported” (`0x0000006F` → `0x0000026F`). Bluetooth voice shares the antenna with projection Wi-Fi during wireless AA. The bit invites the phone to request a more robust voice link. With wireless off, the IMU configuration in `bt/` adds only service 15 and keeps the stock hands-free word.
 
 INSTALL regenerates the wireless copy and its SHA-256 from stock on every upgrade, including an upgrade from the call-trace test build. The stock HCI trace switch stays off. REMOVE restores the stock BDS arguments for the next boot. The daemon adds no call rows. The service ID and UUIDs are defined in [service.h](service.h).

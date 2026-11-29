@@ -120,8 +120,28 @@ def level0(args, work, src, report):
     stream.mkdir(mode=0o700)
     shutil.copyfile(args.stock / "etc/aap_system_attributes_UCP.xml", stream / "live.xml")
     sys.path.insert(0, str(HERE.parent))
-    from stream_derive import derive
+    from stream_derive import derive, legacy_aac60, oem_video_layout, with_aac_header
     derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
+    (stream / "v166.xml").write_bytes(legacy_aac60((stream / "live.xml").read_bytes()))
+    oem = oem_video_layout((stream / "live.xml").read_bytes())
+    (stream / "oem-live.xml").write_bytes(oem)
+    derived = derive(stream / "oem-live.xml", "aac", stream / "oem-derived.xml").read_bytes()
+    declaration, _, rest = derived.split(b"\n", 2)
+    body = declaration + b"\n" + rest
+    assert b"<bps>16</bps>" in body
+    (stream / "oem-rehashed-audio.xml").write_bytes(with_aac_header(
+        oem, body.replace(b"<bps>16</bps>", b"<bps>24</bps>", 1)))
+    depth = b"<decoder_additional_depth>3</decoder_additional_depth>"
+    for name, live_field, body_field in (
+        ("nested-fps", b"<fps>60</fps>", b"<fps>30</fps>"),
+        ("nested-depth", depth, depth),
+    ):
+        # Model an old copy whose hashes are valid. The shim must reject its layout itself.
+        wrapper = b"<codec_profile>%s</codec_profile>"
+        live = oem.replace(live_field, wrapper % live_field, 1)
+        (stream / f"{name}-live.xml").write_bytes(live)
+        (stream / f"{name}-derived.xml").write_bytes(with_aac_header(
+            live, body.replace(body_field, wrapper % body_field, 1)))
     # The 1 s publication checks (F3c, R4) time the control thread's open/write/rename of the state
     # file; on the shared server's disk a metadata stall can exceed that (1/40 runs on /tmp, 0/60 on
     # tmpfs), so the state directory lives in memory when /dev/shm exists.

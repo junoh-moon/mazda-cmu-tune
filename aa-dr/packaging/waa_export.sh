@@ -106,7 +106,7 @@ waa_radio_file() {
                      if (NR>5 || length($0)>382 || (NF<9 || NF>11) || $1!="radio_verdict" || $2 !~ /^arm=n[1-4]$/ ||
                          seen[$2]++ || $3 !~ /^result=(pass|loss|inconclusive|insufficient)$/ || $4 !~ /^next=(old|n[1-4]|-)$/ ||
                          $7 !~ /^ident=(chip|claim|ap)$/ || $NF !~ /^final=[01]$/ ||
-                         ($3=="result=inconclusive" && $9 !~ /^why=(identity|minutes|tail)$/)) bad=1
+                         ($3=="result=inconclusive" && $9 !~ /^why=(identity|minutes|tail|hfp)$/)) bad=1
                      if ($NF=="final=1") delete missing[$2]
                      k=9+($3=="result=inconclusive")
                      if ($k ~ /^legs=(-|[coCOxX]+)$/ && length($k)<=13) k++
@@ -134,7 +134,7 @@ waa_radio_file() {
                          $i ~ /^boot=[0-9a-f-]+$/ || $i ~ /^(c|dec|next)=(n[1-4]|old|-)$/ ||
                          $i ~ /^(ask|side|last)=[ocx]$/ || $i ~ /^dropped=n[1-4](,n[1-4])*$/ ||
                          $i ~ /^(s|h|claim|before|chipmax|tail)=[0-9,\/]+$/ ||
-                         ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="end") continue
+                         ($i ~ /^legs=(-|[coCOxX]+)$/ && length($i)<=13) || $i ~ /^verdict=(pass|loss)$/ || $i=="score=1" || $i ~ /^hfp=[1-3]$/ || $i=="end") continue
                      bad=1
                  }} END {for (arm in missing) bad=1; exit (bad || !NR)}' "$2";;
     esac

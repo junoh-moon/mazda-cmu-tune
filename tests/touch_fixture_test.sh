@@ -1320,7 +1320,7 @@ no_choice() { rm -f "$G/waa-owner-off"; }
 wreset() {
     rm -f "$G/waa-on" "$G/waa-owner-off" "$G/waa-consumed" "$G/waa-last" "$G/waa-startup" "$G/waa-prepare" "$MX/bt-off" "$F/gs" "$F/gs.fail" \
           "$F/gs.hook" "$F/waa.calls" "$F/waa.hook" "$F/dialog.slow" "$F/trial3.extra" "$MX/pending" "$G/bt-fail" "$MX/logs/bt-fail"
-    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/tmp/waa" "$F/proc/4242" "$F/proc/4243" "$F/var/run/waa-ap" "$U"/logs-* "$U"/mx5dr-logs-*
+    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/tmp/waa" "$F/tmp/waa-aac" "$F/proc/4242" "$F/proc/4243" "$F/var/run/waa-ap" "$U"/logs-* "$U"/mx5dr-logs-*
     echo "123.45 100.00" > "$F/proc/uptime"; echo "$BOOT" > "$F/proc/sys/kernel/random/boot_id"; reset
 }
 wcalls() { cat "$F/waa.calls" 2>/dev/null | tr '\n' '|'; }
@@ -1659,11 +1659,15 @@ check 'this start, an unreadable stopped field: the running text as before' 'scr
 # replica e2e), then a restart for wired Android Auto is offered
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 printf '#!/bin/sh\necho stop >> "%s/stop.calls"\n[ ! -f "%s/stop.fail" ] || exit 1\necho waa_stop=stopped\n' "$F" "$F" > "$U/stop_waa.sh"
+echo "123.45 1.00" > "$F/proc/uptime"
 hold_lock; touch_run 1 2 0 0; drop_lock
+check 'TURN OFF writes the earliest stop time' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'TURN OFF in a wireless start: at once (no question), off, stopped now, restart offered (LATER)' '! seen "Turn wireless Android Auto off?" && [ "$(wcalls)" = "--cancel|" ] && [ "$(cat "$F/stop.calls")" = stop ] && flat | grep -q "Wireless Android Auto is off. Restart now for wired Android Auto?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted && [ ! -e "$G/waa-on" ]'
 check 'TURN OFF in a wireless start, LATER: the off screen keeps RESTART (BACK | REFRESH | RESTART)' 'flat | grep -q "To turn it on again, restart first." && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|0$" "$F/dpress"'
 : > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"
+echo "124.56 1.00" > "$F/proc/uptime"
 hold_lock; touch_run 1 2 0 2; drop_lock
+check 'a later TURN OFF or RESTART keeps the first cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'TURN OFF in a wireless start, LATER, then RESTART on the off screen: one restart' 'restarted && [ "$(grep -c "^restart: requested" "$LOG_U")" = 1 ] && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|2$" "$F/dpress"'
 : > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"; : > "$F/stop.fail"
 hold_lock; touch_run 1 2 1; drop_lock
@@ -1914,9 +1918,10 @@ done
 # 40h. SAVE LOGS with wireless: the warning, then the result in the same words
 wreset; waa_stick; prepared; mkdir -p "$WD"
 touch_run 2 0
-check 'save logs: the warning, CANCEL saves nothing' 'seen "SAVE LOGS stops wireless Android" && [ -z "$(kinds)" ]'
+check 'save logs: the warning, CANCEL saves nothing' 'seen "SAVE LOGS stops wireless Android" && [ -z "$(kinds)" ] && [ ! -e "$F/tmp/waa-aac/radio-stop" ]'
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.extra"
 touch_run 2 1 0
+check 'save logs: confirmation writes the 10 ms cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'save logs, verified: Wireless logs saved, RESTART offered (LATER)' 'seen "Wireless logs saved." && [ "$(kinds)" = "3 |" ] && ! restarted'
 # S3 (codex-a 5): a save meant to clear the reset latch says whether it did
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"

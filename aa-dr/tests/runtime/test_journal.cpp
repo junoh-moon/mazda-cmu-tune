@@ -438,6 +438,34 @@ static void writer_idle_and_health(const char* root,const std::string& logs) {
   clear_traces(logs);
   puts("Writer idle wakeups and health backlog fields passed");
 }
+// A health sample can become due between two persistent profile rows.
+static void persistent_health_memory(const char* root,const std::string& logs) {
+  arm_test_mode();clear_traces(logs);config.max_log_bytes=65536;
+  const uint64_t sec=1000000000ULL;
+  {
+    mx5::runtime::PersistentLog filter;
+    filter.init(0,N::research_model_profile());
+    Journal j(root);j.filter=&filter;
+    for(unsigned t=1;t<=56;t+=11)journal_health(j,t*sec,true,false);
+    journal_health(j,61*sec,true,false);
+    if(j.mem_ns!=sec)fprintf(stderr,"Persistent health spent the mem slot on a suppressed sample at %llu s\n",
+                              j.mem_ns/(unsigned long long)sec);
+    assert(j.mem_ns==sec);
+    journal_health(j,67*sec,true,false);
+    journal_health(j,68*sec,false,false);
+  }
+  std::vector<uint64_t> health,mem;
+  for(const std::string& row:trace_rows(logs)) {
+    if(row.find("{\"kind\":\"health\"")!=0)continue;
+    const uint64_t t=row_number(row,"mono_ns")/sec;
+    health.push_back(t);
+    if(row.find(",\"mem\":[")!=std::string::npos)mem.push_back(t);
+  }
+  assert((health==std::vector<uint64_t>{1,12,23,34,45,56,67,68}));
+  assert((mem==std::vector<uint64_t>{1,67}));
+  clear_traces(logs);
+  puts("Persistent health memory: kept at 1 s and 67 s, suppressed sample kept the slot");
+}
 // Storage stall with a healthy worker (F3-A): BETA provenance is withheld
 // within the 1.5 s lag bound, a beta_journal_lag row records it, and both
 // recover (hysteresis 0.5 s) once the writer catches up. A boot flush that
@@ -1924,6 +1952,7 @@ int main(int argc,char** argv) {
     writer_overflow(root,logs);
     writer_fail_closed(root,logs);
     writer_shutdown(root,logs);
+    persistent_health_memory(root,logs);
     writer_idle_and_health(root,logs);
     journal_lag_bound(root,logs);
     writer_lag_and_wakeups(root,logs);

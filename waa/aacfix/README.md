@@ -60,12 +60,12 @@ player, activation before play), L (the stock single-player behaviour), P (one p
 
 Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
 session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
-is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), AAC is
-offered (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the 30 fps copy
+and offers AAC (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
 passed: `/data_persist/mx5-aa-dr/waa/aac-selftest` begins with the word `pass` (SPEC.md "Interface"; written by the
 installer and the daemon), and (3) in aap_service, the AAC-only advert below is in force. Otherwise the live file it
 was derived from (`/etc/aap_system_attributes_UCP.xml`, `/etc/aap_system_attributes.xml`) is opened instead
-(`offer=stock`, `offer_why=slot-unarmed|selftest|advert`). The decision is taken at the first open and kept for the
+(`offer=stock`, `offer_why=slot-unarmed|selftest|advert`), so discovery keeps the live 60 fps. The decision is taken at the first open and kept for the
 process (the stock code opens the file twice: size, then parse). Every other path passes through. The installer
 derives the files only on the pinned `usr/lib/libaap_adplayer.so` (`aa-dr/packaging/common.sh` `WAA_PLAYER_SHA256`).
 Gate cases S (unarmed, host), O (armed, self-test passed), O2 O3 O4 (no marker, `fail ...`, `passed`: the live file).
@@ -205,7 +205,7 @@ advert after a verdict, the phone's PCM in an aac-mode start; gate cases P and M
 preload in every wireless start, stock mode or aac (`aa-dr/packaging/common.sh stage_waa_candidate`: the candidate
 configuration always carries it; the stream mode only chooses the attribute file); a start with wireless off never
 loads it, so a wired session has no state line. Per write: the device name and the zero scan, as before; the lock
-only for the one stamp. `dev_nz`: non-zero frames (reset at each AAC Start and at each play of the stock PCM media
+only for the one stamp; own AAC also samples the separate player meter. `dev_nz`: non-zero frames (reset at each AAC Start and at each play of the stock PCM media
 player, not at the rescue player's own play; gate case P2); `first_write_ms`: the session's first media push to the first non-zero write; `xrun`: writes answered -EPIPE.
 `own_fail`: the reason of the session's latest pipeline failure (`-` none), also when no verdict followed.
 `switch=0` and `switch_why=-` are constants (v3 has no second path; kept for the daemon's parser).
@@ -327,6 +327,69 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
+### Music lead and device silence
+
+This build keeps direct AAC music playback (media stream `0xa03`) because the 300 ms reserve
+reduced modelled silences of at least 50 ms only from 40.6 to 37.2 per playing hour on OLD
+and from 73.2 to 60.4 on N3, with the count at 200 ms unchanged on OLD.
+The reserve stays out of this build because a 1.3 s sink refusal silenced music until Stop in the stock-player test, while direct
+playback recovered and played 8.9 s of the second tone.
+A 1.8 s arrival hole during prefill moved the first audible write from 497 ms to 2,368 ms.
+
+On the next drive, match each minute’s worst device silence (`z`) to the timed arrival gaps.
+Use `p` and `q` to see how much decoded music still awaited an ALSA write.
+The device can hold additional frames after accepting the write. Use `tail` to measure the
+time from Stop to the last accepted write of old music.
+
+The stock advert sends guidance to its PCM alternate device. Assistant microphone capture uses the
+voice device. Hands-free calls use Bluetooth SCO. Only decoded music is metered here. Anything the
+phone mixes into that music shares its path.
+
+The following optional fields accompany a finished `agap` record. Times use the daemon's monotonic clock.
+
+- `p` holds two characters per listed interval in onset order, including terminal lower bounds.
+  The first samples decoded PCM still awaiting acceptance by ALSA at the preceding arrival.
+  The second samples it before feeding the returning unit, or on entry to Stop/deinit.
+  Concatenate the parts' `p` strings. Each character uses the gap alphabet below. Index 0
+  means unknown, 1 means less than 1 ms, and 2 through 62 give upper edges of 20 through
+  1,220 whole milliseconds. Index 63 means above 1,220 ms.
+- `q=<lead>/<cap drops>/<prefills>` gives the last upstream lead in the record and the direct
+  path's two zero counters. A closed player reports unknown lead. The meter counts 48 kHz stereo
+  frames handed to the rescue player and nonzero frames ALSA accepted. A later nonzero frame
+  confirms the earlier source zeros. Until then, a lead is known only if both possible counts
+  fall in the same bin. A retained refusal makes the lead unknown until the writer witnesses all
+  submitted sound and the retry prefix. An xrun or inconsistent counts invalidate it for this Start.
+- `ad=<offset ms>/<frames>` gives the last successful nonnegative delay returned by a stock
+  `snd_pcm_delay` call on the observed media handle. The offset runs from the record start to
+  the call's return. Zero frames is a measured zero. An absent field means device delay is
+  unknown. The sample applies only at that timestamp. Neither `p` nor `q` includes device
+  delay, undecoded AAC or amplifier latency.
+- `z=<count>[,<end offset>/<length>...]` counts consecutive runs of **all-zero accepted writes**
+  lasting at least 50 ms. Only the longest includes its closing clock offset in ms relative to this
+  record's start and its accepted frame count in ms. Shorter runs contribute to the count. A run belongs to the minute in which sound
+  resumes or the run closes at the stream boundary. Content silence also counts. The session histograms
+  keep their existing thresholds and reset rules.
+- `tail=<ms>` records the longest interval from an observed music Stop to a subsequent nonzero device
+  write for that Stop in this record. Zero means no later observed sound write at millisecond resolution.
+  Audio already accepted by the device can still play. Compare the field with `stop_ms`, which includes
+  the time for both stock stops to return.
+
+The meter examines one stereo word per frame at hand-off and accepted write (up to 192 kB/s
+per hook at 48 kHz). In the stock GStreamer audio sink, an audio-clock read calls the ALSA
+sink's delay method. In W37 under emulation, stock made four media delay calls over 7.46 s of
+writes, at startup and teardown. It made none during steady playback or the 1.5 s input gap.
+The delay hook forwards each stock call once and skips its observation if the meter lock is busy.
+The sink submits the original buffer, then posts its accepted-frame counts to a 256-entry ring.
+Hand-off, arrival, Stop and the once-per-second publisher read those counts inside their existing
+critical sections. At the observed 480-frame write size the ring holds 2.56 s of writes.
+If observations are lost, the affected unfinished music records omit the optional fields.
+The next Start measures again.
+
+Projecting one timed silence and a maximum-width `ad` on every music record adds 74 B/min on
+OLD and 50 B/min on N3 (2,522 and 2,511 B/min total). Those means exceed the 2,352 B/min
+ordinary-minute target and fit the sustained writer rate of 3,360 B/min. The largest projected
+rows occupy 379 and 378 bytes including the newline.
+
 ### Every arrival gap (`gaps.c`, file `/tmp/waa-aac/gaps`)
 
 Why: the first drive (2026-11-24) had 758 media arrival gaps of 200 ms or more in an hour, but only the longest one
@@ -339,12 +402,11 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   (CLOCK_MONOTONIC ms, the clock of the daemon's rows) and the Play generation. The first push
   after a Play is not a gap. A Stop or the deinit closes the interval since the player's last push and ends its
   playing time: when that silence is 100 ms or more it is kept as a LOWER BOUND (flag `lb`; the phone's next unit
-  never came). Longer lower bounds appear in the list and shorter ones in the histogram. The closed-gap counters
+  never came). Lower bounds of 200 ms or more can appear in the list. The closed-gap counters and histogram
   exclude lower bounds. The pause between a Stop and the next Play contributes no gap. A new
   player (a new session) never completes the previous one's gap.
 - Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it extends the continuous playback span and updates the closing minute's playing time. Gaps enter a
-  fixed ring of 1,024 events. There is no allocation, I/O or new
-  lock on the audio path. Play bumps the generation; Stop and deinit call `gap_end`.
+  fixed ring of 1,024 events. The own AAC path snapshots the player meter under its leaf mutex. Play bumps the generation; Stop and deinit call `gap_end`.
 - Publication: a thread of the library (`gap_main`: started at the process's first media push, SCHED_OTHER, every
   signal blocked, 64 KiB stack) wakes once a second, copies the new events out under `g_mx` (a few events; a full
   ring is 24 KiB, never reached at 10 gaps a second) and folds them into records of one CLOCK_MONOTONIC minute each
@@ -353,16 +415,18 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
   record too (counts 0). The file holds the newest 8 finished records. The publisher replaces it in
   tmpfs when a record finishes, when a measured gap changes the open counts, and at media deinit.
-- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000>`. The live counts belong to the record following rseq. A positive `closed` names the deinitialized
+- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000> live_at=<from>`. The live counts and start time belong to the record
+  following rseq. A zero `live_at` indicates no open record. A positive `closed` names the deinitialized
   session within this PID after all media arrivals have ended. Other publications carry zero. The daemon
   matches this witness to the wireless session at SAVE LOGS. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
   <n1000> <list threshold> <ov> <g0> <crc32> <list|-> h=<100-119>/<120-139>/<140-159>/<160-179>/<180-199>/<total ms>`.
-  The histogram counts all retained 100–199 ms intervals by length and records their combined duration in ms.
+  The histogram counts retained closed gaps of 100–199 ms by length and records their combined duration in ms.
   Older records have no `h=` field. `play_ms`: the intervals between pushes that closed in it
   (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
   more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the
   ring overwritten before the copy, or more than 1,200 in a record); `g0`: the record's reference generation.
-- At an owner stop, `radio-stop` in the same directory holds the monotonic cutoff. A record ending later can append
+- At an owner stop, touch publishes `radio-stop` in the same directory when it accepts the press.
+  The timestamp is the monotonic cutoff for this boot. A record ending later can append
   `score=<cutoff>/<play_ms>/<n200>/<n1000>` for the portion before the cutoff. The normal columns and encoded list
   still include the whole record. The publisher reads the stamp once per completed record. It omits the prefix if lost
   events or discarded playback spans prevent reconstruction. The daemon then leaves the radio leg cut.
@@ -371,7 +435,7 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   start in the minute before; then from the previous onset), `(length - 100) * 2 + lb`, the generation (zigzag,
   from the previous). The list starts at 200 ms, with the same exact onsets, lengths, generations and lower-bound
   flags as before. The existing 900-character cap raises the threshold to 500, 1000, 2000 or 5000 ms in a
-  dense record. The closed-gap counts and short-gap histogram still cover every event retained by the publisher.
+  dense record. The closed-gap counts and short-gap histogram still cover the retained closed gaps.
 - Proof: `waa/tests/aacfix/gap_test.c` (host): pushes every 21.333 ms with a stall of L ms at 1,000 onset phases:
   every stall of 200, 201, 300, 500, 1,000 and 4,062 ms is recorded once, its length L+1..L+22 ms (within one push
   interval); 100 and 199 ms too; an interval of 99 ms between two pushes is never recorded, of 100 ms always (a
@@ -414,6 +478,9 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
+The frame counts use monotonic one-second bins, and the display lag uses actual arrival and sink
+times. Both apply at 30 fps with the same gap thresholds, timestamps and `lag=` tuple.
+
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at play, at deinit, when catch-up switches off and when its timed hand-off is admitted (about 2 KB). Under the
@@ -445,7 +512,7 @@ libc; case VH measures the whole thread's high-water at about 11 KB of its 64 Ki
 x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
 again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
 the child would not wait on a lock held by the parent's publisher at the fork: no hook takes `p_mx` except with a
-try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during a stalled write and runs push, play
+try-lock; `v_mx` is held only for an update or a copy (VH forks during a stalled write and runs push, play
 and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
 start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
@@ -560,6 +627,43 @@ substitutes a counting sink chain for hardware rendering. With four accepted inp
 decoded pictures, only the third reaches that chain after silence. The deterministic display
 model uses 3 ms per decode and a 17 ms display slot. It admits the newest of eight 30 ms after
 the final arrival. Physical VPU return, V4L2 progress and visible panel timing require the car.
+### Driver input episodes
+
+On NA 74.00.324A, touch (screen or pad), bound keys including long presses, and
+absolute and relative controller movements all reach `InputSource::sendInputReport`.
+The stock executable serializes message 0x8001 before calling `queueOutgoing`.
+At the common exit of `InputReport::SerializeWithCachedSizes` the stock code
+calls the imported `std::string::data() const` with return address 0xc586c.
+`input_hook.c` forwards the original call and result and observes that one
+caller in the pinned service. It records the CMU monotonic time only. The hook
+reads no key, coordinates or string contents. The ARM gate verifies that both
+stock serializers preserve bytes and errno. In separate runs, Ack produces zero
+episodes and InputReport produces one during complete video silence.
+`std::string::data() const` remains interposed when the firmware pin fails,
+so the preload is safe only on the pinned build.
+
+Consecutive reports up to 500 ms apart form one episode, even across a minute
+boundary or during a continuous drag. Its window is the half-open second
+starting at the first report. The existing arrival and sink probes update at most
+two overlapping windows. They timestamp and count each picture under the
+same lock the publisher uses to close a window. The hand-off time belongs to the first admitted picture at or after the first
+arrival's serial in the same player record. It uses the same ordered match and limitations as the [input-to-sink delay](#input-to-sink-delay). Overall
+sink counts include earlier pictures handed off during the window. An episode
+starting before sink creation can count hand-offs once the probe is installed.
+A failed probe leaves the sink count and gap unavailable. The largest
+quiet interval includes the leading and trailing silence, reaching 1000 ms on
+an empty side. A report and the next picture can describe different map states.
+
+The video publisher wakes at the end of an open window even if no frame arrives.
+It atomically replaces the private tmpfs file `inputs` with completed windows from
+the past 72 s (144 slots) and the process's missed-observation count. An
+input that finds the video lock busy increments that count and returns. The
+input path never waits for the video lock or publisher, and writes no file. The daemon summarizes
+new complete windows at its minute and final samples. An episode crossing a
+sample is picked up on the next read. A session ending before the window is
+complete has no result for it. Wired USB projection served by the preloaded
+receiver uses the same probes. A stock-only process has no observer.
+See the [daemon row fields](../daemon/README.md#driver-input-row).
 
 ## Decoder display drop (`vidmon.c`)
 
@@ -651,7 +755,10 @@ State: `/tmp/waa-aac/vwin`, one line: `window=<n> pid=<pid>` | `stock why=<absen
 Value: 8, written by the installer (`aa-dr/packaging/common.sh` `waa_stream_prepare`, as for `stream-mode`): every
 INSTALL that leaves wireless on writes 8, also over the daemon's `stock`; TURN ON and a rebaseline keep a valid value
 (`stock` or 4..12) and write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE deletes it. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
-267 ms (4: 133 ms); the car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
+267 ms (4: 133 ms). At steady cadence, eight credits can therefore cover about twice as much
+time before a sender needs an ACK. Credits are still counted in frames and returned at the receiver's player
+handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 30 fps discovery.
+The car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
 about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the
 highest value a public receiver uses for wireless video with a hardware decoder (headunit-revived: 12 wireless, 16

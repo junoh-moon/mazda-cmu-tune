@@ -16,6 +16,7 @@
 #include <linux/netlink.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -70,6 +71,120 @@ static FILE *proc_file(const char *name)
         (int)sizeof path)
         return NULL;
     return fopen(path, "r");
+}
+
+/* Stock bluetoothSco and bluetoothScoWB capture both use hw:1,0.
+ * Keep recent coverage for link and producer windows with different boundaries. */
+enum { HFP_SPANS = 16, HFP_TICK_MS = 1000, HFP_MAX_STEP_MS = 2000, HFP_OPEN_GRACE_MS = 120000 };
+struct hfp_span { long long from, to; };
+struct hfp_history {
+    struct hfp_span span[HFP_SPANS];
+    unsigned last;
+};
+static struct {
+    long long sampled;
+    int state, reported;
+    struct hfp_history clear, open;
+} hfp = {.state = -1};
+
+static void hfp_extend(struct hfp_history *history, long long from, long long to)
+{
+    struct hfp_span *last = &history->span[history->last];
+    if (!last->to || last->to < from) {
+        history->last = (history->last + 1) % HFP_SPANS;
+        last = &history->span[history->last];
+        last->from = from;
+    }
+    last->to = to;
+}
+
+static void hfp_sample(long long now, int session_start)
+{
+    char marker[512];
+    int report = 0, fd = -1;
+    if (session_start && !hfp.reported) {
+        /* The shim directory is on the stock boot's /tmp tmpfs. */
+        if (snprintf(marker, sizeof marker, "%s/hfp-source-seen", setting("WAA_DIR", "/tmp/waa")) <
+            (int)sizeof marker) {
+            fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0)
+                close(fd);
+            else if (errno == EEXIST)
+                hfp.reported = 1;
+        }
+        report = !hfp.reported;
+    }
+    if (!report && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
+        return;
+    const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
+    FILE *fp = proc_file(pcm);
+    char line[40], exists = '?';
+    const char *first = "-";
+    int state = -1, readable = 0;
+    if (fp) {
+        exists = '1';
+        if (fgets(line, sizeof line, fp)) {
+            readable = 1;
+            if (!strcmp(line, "closed\n"))
+                state = 0, first = "closed";
+            else if (!strncmp(line, "access: ", 8))
+                state = 1, first = "access";
+            else if (!strcmp(line, "no setup\n"))
+                state = 1, first = "no-setup";
+            else
+                first = "other";
+        } else if (feof(fp)) {
+            readable = 1;
+            first = "empty";
+        }
+        fclose(fp);
+    } else if (report) {
+        char path[PATH_MAX];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", setting("WAA_PROC", "/proc"), pcm) < (int)sizeof path) {
+            if (!stat(path, &st))
+                exists = '1';
+            else if (errno == ENOENT || errno == ENOTDIR)
+                exists = '0';
+        }
+    }
+    if (report) {
+        hfp.reported = note("hfp_source exists=%c readable=%d first=%s", exists, readable, first);
+        if (!hfp.reported && fd >= 0)
+            unlink(marker);
+    }
+    int nearby = hfp.sampled && now - hfp.sampled <= HFP_MAX_STEP_MS;
+    if (state == 0) {
+        struct hfp_span *open = &hfp.open.span[hfp.open.last];
+        if (open->to > now)
+            open->to = now;
+        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now + HFP_TICK_MS);
+    } else if (hfp.state == 0) {
+        hfp.clear.span[hfp.clear.last].to = hfp.sampled;
+    }
+    if (state == 1)
+        hfp_extend(&hfp.open, nearby ? hfp.sampled : now - HFP_TICK_MS, now + HFP_OPEN_GRACE_MS);
+    hfp.state = state;
+    hfp.sampled = now;
+}
+
+/* A witnessed opening takes precedence. Idle requires coverage of the entire interval. */
+int hfp_window(long long from, long long to)
+{
+    hfp_sample(wpp_now_ms(), 0);
+    if (from >= to)
+        return -1;
+    for (unsigned i = 0; i < HFP_SPANS; i++) {
+        const struct hfp_span *span = &hfp.open.span[i];
+        if (span->to > from && span->from < to)
+            return 1;
+    }
+    for (unsigned i = 0; i < HFP_SPANS; i++) {
+        const struct hfp_span *span = &hfp.clear.span[i];
+        if (span->to && span->from <= from && span->to >= to)
+            return 0;
+    }
+    return -1;
 }
 
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
@@ -1102,6 +1217,8 @@ static struct {
     unsigned total0, total;
     long long sta0[3];
     struct stall s, kept[STALL_KEEP];
+    struct { int64_t at, end; } intervals[RING];
+    unsigned interval_next;
     unsigned nkept, count;
     long long sum_ms, max_ms;
 } st;
@@ -1172,6 +1289,9 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     st.on = st.fw_due = 0;
     long long end = t && !strcmp(why, "data") ? now - t->last_data_recv : now;
     s->ms = end > s->at ? end - s->at : 0;
+    st.intervals[st.interval_next].at = s->at;
+    st.intervals[st.interval_next].end = end;
+    st.interval_next = (st.interval_next + 1) % RING;
     s->end = why;
     s->rtx = st.total >= st.total0 ? st.total - st.total0 : 0;
     long long sta[3];
@@ -1381,6 +1501,7 @@ void link_end_reason(const char *reason)
 
 static void link_second(int64_t now)
 {
+    hfp_sample(now, 0);
     long long rx = wlan_counter("rx_bytes");
     long kbps = -1;
     if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
@@ -1431,6 +1552,38 @@ static void link_second(int64_t now)
     r->ps = wl.ps_now; r->bt = wl.bt_now; r->state_at = wl.state_at;
     if (q < 0)
         r->tcp.valid = 0;
+}
+
+/* The TCP counter is sampled, so a positive step straddling the input
+ * boundary cannot localize the retransmission. A sampled RTO inside can. */
+void video_input_link(long long at, char flags[3])
+{
+    long long end = at + 1000;
+    int stall = st.on && st.s.at < end && at < wpp_now_ms();
+    for (unsigned i = 0; i < RING && !stall; i++)
+        stall = st.intervals[i].at < end && st.intervals[i].end > at &&
+                st.intervals[i].at < st.intervals[i].end;
+    int covered = 0, missing = 0, ambiguous = 0, retrans = 0;
+    const struct second *prev = NULL;
+    for (unsigned i = 0; i < ring_n; i++) {
+        const struct second *s = &ring[(ring_head + RING - ring_n + i) % RING];
+        if (s->at >= at && s->at < end && s->tcp.valid && s->tcp.retransmits) retrans = 1;
+        if (prev && prev->at < end && s->at > at) {
+            if (prev->at <= at) covered = 1;
+            if (!prev->tcp.valid || !s->tcp.valid || s->at - prev->at > 1500 ||
+                s->tcp.total_retrans < prev->tcp.total_retrans) missing = 1;
+            else if (s->tcp.total_retrans > prev->tcp.total_retrans) {
+                if (prev->at >= at && s->at < end) retrans = 1;
+                else ambiguous = 1;
+            }
+        }
+        prev = s;
+        if (s->at >= end) break;
+    }
+    covered = covered && prev && prev->at >= end;
+    flags[0] = stall ? '1' : covered && !missing ? '0' : '?';
+    flags[1] = retrans ? '1' : covered && !missing && !ambiguous ? '0' : '?';
+    flags[2] = 0;
 }
 
 /* A field of three seconds, oldest first: "-" where the sample has no value. */
@@ -1591,8 +1744,12 @@ static void link_minute(int full)
     int64_t end = wpp_now_ms();
     /* Only a complete streaming minute with two readable endpoints.
      * The global MIB is already sampled here for the link row. */
-    if (full && link_minute_hook && wl.tcpx[TCPX_FAST_RETRANS] >= 0 && now[TCPX_FAST_RETRANS] >= wl.tcpx[TCPX_FAST_RETRANS])
-        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, now[TCPX_FAST_RETRANS] - wl.tcpx[TCPX_FAST_RETRANS]);
+    if (full && link_minute_hook) {
+        long long before = wl.tcpx[TCPX_FAST_RETRANS], after = now[TCPX_FAST_RETRANS];
+        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1);
+    }
+    int sco = hfp_window(wl.tcpx_at, end);
+    LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
@@ -1659,6 +1816,7 @@ static void link_start(void)
         fws.v[i] = fws.base[i] = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
+    hfp_sample(wl.last_ms, 1);
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
     wl.next_state = wl.last_ms;

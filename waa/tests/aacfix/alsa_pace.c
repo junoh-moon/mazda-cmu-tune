@@ -85,10 +85,23 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && (size_t)b <= sizeof z) buf = z;
     }
     long r = next(pcm, buf, frames);
+    struct timespec accepted;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("WAA_CAPTURE_STOP") != NULL;
+    if (trace) clock_gettime(CLOCK_MONOTONIC, &accepted);
     if (fd >= 0 && r > 0 && name && bytes && buf) {
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
-        if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && write(fd, buf, (size_t)b) < 0) { /* best effort */ }
+        if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0) {
+            if (trace) {
+                const unsigned char *p = buf;
+                long i = 0;
+                while (i < b && !p[i]) i++;
+                if (i < b) fprintf(stderr, "TEST sound write %lld us %ld frames\n",
+                                   (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r);
+            }
+            if (write(fd, buf, (size_t)b) < 0) { /* best effort */ }
+        }
     }
     return r;
 }

@@ -40,7 +40,8 @@ void gap_close(struct gap_ring *r, long long from, long long until, unsigned gen
     playing_span(&r->play.cur, from, until);
     if (len < GAP_MIN_MS) return;
     struct gap_ev *e = &r->ev[r->written % GAP_RING];
-    e->from = from, e->until = until, e->gen = gen, e->lb = lb;
+    e->from = from, e->until = until, e->gen = gen, e->lb = lb != 0;
+    e->before = e->after = 0;
     r->written++;
 }
 
@@ -138,6 +139,16 @@ static void radio_prefix(struct gap_pub *p, const struct gap_spans *spans, long 
     p->score_at = at, p->score_b = p->bucket, p->score_ms = before;
 }
 
+void gap_silence(struct gap_audio *a, long long end, unsigned ms)
+{
+    if (ms < 50) return;
+    a->runs++;
+    if (ms > a->worst.ms) {
+        a->worst.end = end;
+        a->worst.ms = ms;
+    }
+}
+
 static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
 {
     /* by onset (insertion: a record is at most GAP_REC_MAX, mostly in order already) */
@@ -151,7 +162,7 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
         const struct gap_ev *e = &p->ev[i];
         n100 += !e->lb;
         long long len = e->until - e->from;
-        if (len >= GAP_MIN_MS && len < 200) {
+        if (!e->lb && len >= GAP_MIN_MS && len < 200) {
             short_count[(len - GAP_MIN_MS) / 20]++;
             short_ms += (unsigned)len;
         }
@@ -179,6 +190,28 @@ static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
              ++p->rseq, p->from, to, ms_rec, n100, p->n200, p->n1000, thr, p->ov, g0, gap_crc32(list, (size_t)len),
              len ? list : "-", short_count[0], short_count[1], short_count[2], short_count[3], short_count[4], short_ms,
              prefix);
+    const struct gap_audio *a = &play->audio[p->bucket % 3];
+    if (a->active && !a->incomplete && a->bucket == p->bucket) {
+        char *row = p->keep[p->keep_n - 1];
+        size_t at = strlen(row);
+        at += (size_t)snprintf(row + at, GAP_LINE - at, " q=%c/0/0 z=%u", A64[a->lead], a->runs);
+        if (a->worst.ms)
+            at += (size_t)snprintf(row + at, GAP_LINE - at, ",%lld/%u", a->worst.end - p->from, a->worst.ms);
+        if (a->stopped)
+            at += (size_t)snprintf(row + at, GAP_LINE - at, " tail=%u", a->tail);
+        if (a->delay_at && a->delay_at >= p->from && a->delay_at <= to)
+            at += (size_t)snprintf(row + at, GAP_LINE - at, " ad=%lld/%u", a->delay_at - p->from, a->delay_frames);
+        if (len) {
+            memcpy(row + at, " p=", 3);
+            at += 3;
+            for (unsigned i = 0; i < p->n; i++) {
+                if (p->ev[i].until - p->ev[i].from < thr) continue;
+                row[at++] = A64[p->ev[i].before];
+                row[at++] = A64[p->ev[i].after];
+            }
+            row[at] = 0;
+        }
+    }
     p->open = 0, p->n = p->n200 = p->n1000 = 0, p->ov = 0;
 }
 

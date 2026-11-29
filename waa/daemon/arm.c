@@ -133,7 +133,7 @@ static int read_receipt_stat(const char *word, int base, struct arm_stat *s)
     return 0;
 }
 
-static const char *const reasons[] = {"", "", "", "minutes", "identity", "tail"};
+static const char *const reasons[] = {"", "", "", "minutes", "identity", "tail", "hfp"};
 static const char *const idents[] = {"chip", "claim", "ap"};
 
 static const char *result_name(enum arm_result result)
@@ -167,7 +167,7 @@ static int read_receipts(const char *line, struct arm_trial *t, unsigned missing
                    arm, result, next, stats[0], stats[1], ident, key, stats[2], stats[3], &n) != 9)
             return -1;
         enum arm_result outcome = ARM_OPEN;
-        for (int i = ARM_PASS; i <= ARM_TAIL; i++)
+        for (int i = ARM_PASS; i <= ARM_HFP; i++)
             if (!strcmp(result, result_name(i))) {
                 if (i <= ARM_LOSS) { outcome = i; break; }
                 char why[12];
@@ -408,6 +408,15 @@ int arm_parse(const char *text, struct arm_trial *t)
         t->before = t->totals;
         t->verdict = ARM_OPEN;
     }
+    if (!strncmp(text + at, " score=1", 8)) {
+        t->scoring = 1;
+        at += 8;
+        if (!strncmp(text + at, " hfp=", 5)) {
+            if (sscanf(text + at, " hfp=%1u%n", &t->hfp_missing, &n) != 1 || t->hfp_missing > 3)
+                return -1;
+            at += n;
+        }
+    }
     if (strncmp(text + at, " end\n", 5) || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     int receipts = read_receipts(text + at + 5, t, frozen);
@@ -584,7 +593,11 @@ void arm_format(const struct arm_trial *t, char *out, size_t cap)
             n += (size_t)snprintf(out + n, cap - n, ",%u/%u/%u", u->cuts, u->g200, u->g1000);
         }
     if (n < cap)
-        n += (size_t)snprintf(out + n, cap - n, " legs=%s end\n", *t->history ? t->history : "-");
+        n += (size_t)snprintf(out + n, cap - n, " legs=%s score=1", *t->history ? t->history : "-");
+    if (t->hfp_missing && n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " hfp=%u", t->hfp_missing);
+    if (n < cap)
+        n += (size_t)snprintf(out + n, cap - n, " end\n");
     for (unsigned i = 0; i < arm_count && n < cap; i++)
         if (t->final[i].result)
             n += write_receipt(out + n, cap - n, i, &t->final[i], 1);
@@ -670,6 +683,10 @@ static void close_leg(struct arm_trial *t)
         if (!t->flushed) {
             struct arm_tail *u = &t->past[i][t->boot_claim];
             struct arm_gap_rate r = t->boot_rate[i];
+            if (t->side == i && t->live) {
+                keep_peak(&r.short_gaps, scaled_rate(t->open200, 60000, 200));
+                keep_peak(&r.long_gaps, scaled_rate(t->open1000, 60000, 1000));
+            }
             /* A resumed predecessor can publish previews but still lack
              * saved rates for the earlier part of this same ignition. */
             unsigned window = t->live && r.short_gaps != UINT_MAX && r.long_gaps != UINT_MAX
@@ -694,6 +711,10 @@ static int high_loss(const struct arm_link *high, const struct arm_link *low)
 static enum arm_result comparison(const struct arm_trial *t)
 {
     struct arm_receipt r = current_receipt(t);
+    for (unsigned i = 0; i < 2; i++)
+        if ((t->hfp_missing & (1u << i)) &&
+            (r.inputs[i].play < ARM_MIN_PLAY_MS || r.link[i].minutes < 10))
+            return ARM_HFP;
     if (r.ident == IDENT_CLAIM) return ARM_IDENTITY;
     if (r.inputs[0].play < ARM_MIN_PLAY_MS || r.inputs[1].play < ARM_MIN_PLAY_MS)
         return t->legs >= ARM_LEGS && strpbrk(t->history, "xX") ? ARM_IDENTITY : ARM_MINUTES;
@@ -729,6 +750,7 @@ static void next_challenger(struct arm_trial *t)
     memset(&t->totals.claim[SIDE_CHAL], 0, sizeof t->totals.claim[SIDE_CHAL]);
     t->totals.chip_max[SIDE_CHAL] = 0;
     t->totals.link[SIDE_CHAL] = (struct arm_link){0};
+    t->hfp_missing &= ~(1u << SIDE_CHAL);
     t->last = SIDE_NONE;
     t->ub = t->na = t->np = 0;
     t->guard_play = t->guard_long = 0;
@@ -759,6 +781,10 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
             return SIDE_CHAL;
         }
         if (result == ARM_LOSS || final->result || t->legs >= ARM_LEGS) {
+            if (result == ARM_HFP) {
+                t->dec = (int)ARM_LIST; /* insufficient SCO coverage: stay on OLD until INSTALL */
+                return SIDE_OLD;
+            }
             *dropped |= 1u << t->c;
             continue;
         }
@@ -828,7 +854,7 @@ static const char *fw_name(unsigned parts)
 /* the challenger this boot's CHAL side means */
 static unsigned current(const struct arm_trial *t)
 {
-    return t->dec >= 0 && (unsigned)t->dec < ARM_LIST ? (unsigned)t->dec : t->c;
+    return t->dec >= 0 ? (unsigned)t->dec : t->c;
 }
 
 /* the challengers with a firmware image */
@@ -849,7 +875,7 @@ static void evaluate(struct arm_trial *t)
         return;
     if (!t->legs && !t->rd && !t->totals.s[SIDE_CHAL].play)
         return; /* OLD's inherited pool alone does not start the next challenger */
-    if (!t->totals.s[0].play && !t->totals.s[1].play && t->legs + t->rd < ARM_LEGS)
+    if (!t->totals.s[0].play && !t->totals.s[1].play && !t->hfp_missing && t->legs + t->rd < ARM_LEGS)
         return;
     struct arm_trial next = *t;
     close_leg(&next);
@@ -1194,7 +1220,7 @@ int arm_boot_pending(void)
     return g_wait;
 }
 
-static void read_fw(const char *boot, int timed_out)
+static int read_fw(const char *boot, int timed_out)
 {
     char line[200], path[PATH_MAX];
     const char *dir = setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio");
@@ -1208,12 +1234,14 @@ static void read_fw(const char *boot, int timed_out)
     char image[8];
     unsigned gen, pos;
     int used = 0;
-    if (read_text(path, line, sizeof line) > 0 &&
+    int n = read_text(path, line, sizeof line);
+    if (n > 0 &&
         sscanf(line, "fw=%7s gen=%u seq=%u%n", image, &gen, &pos, &used) == 3 && !strcmp(line + used, "\n") &&
         gen == ARM_GEN && pos < arm_count && !strcmp(image, fw_name(arm_list[pos].parts))) {
         g_asked = arm_list[pos].parts & PART_FW;
         g_asked_pos = pos;
     }
+    return !g_no_radio_dir && n < 0 && errno == ENOENT;
 }
 
 static void boot_trial(const char *boot, enum arm_action action)
@@ -1232,7 +1260,7 @@ static void boot_trial(const char *boot, enum arm_action action)
     int timed_out = action == ARM_BOOT_TIMEOUT;
     if (timed_out)
         note("radio_arm_selector_timeout fw=unknown");
-    read_fw(boot, timed_out);
+    int want_cleared = read_fw(boot, timed_out);
     int changed = retired_read();
     char ap_try[32];
     if (read_text("ap-tuned-try", ap_try, sizeof ap_try) > 0 && strtoul(ap_try, NULL, 10) >= 2)
@@ -1242,6 +1270,15 @@ static void boot_trial(const char *boot, enum arm_action action)
     int n = read_text(ARM_FILE, text, sizeof text);
     int parsed = n > 0 ? arm_parse(text, &old) : -1;
     changed |= parsed == ARM_LIST_CHANGED;
+    int score_changed = !parsed && !old.scoring && old.dec < 0 && old.c < arm_count &&
+                        old.final[old.c].result != ARM_PASS;
+    /* Touch INSTALL clears want after stopping the previous daemon. Retry
+     * only the comparison parked for SCO coverage, keeping any named drops. */
+    int retry_hfp = !parsed && want_cleared && strcmp(old.boot, boot) &&
+                    old.c < arm_count && !(old.dropped & (1u << old.c)) &&
+                    ((old.final[old.c].result == ARM_HFP && old.final[old.c].next == ARM_LIST) ||
+                     (old.verdict == ARM_HFP && old.next == ARM_LIST));
+    changed |= score_changed || retry_hfp;
     int have = !parsed && !changed;
     if (changed)
         note("radio_arm_migration saved=fresh");
@@ -1286,7 +1323,7 @@ static void boot_trial(const char *boot, enum arm_action action)
             g.flushed = 0;
             g_dirty = 1;
         }
-        if (g.verdict && !strstr(text, " final=0\n"))
+        if (!g.scoring || (g.verdict && !strstr(text, " final=0\n")))
             g_dirty = 1; /* upgrade a parked predecessor even without another sample */
         if (g.fw_bad)
             g_fw = FW_UNKNOWN;
@@ -1324,11 +1361,17 @@ static void boot_trial(const char *boot, enum arm_action action)
     } else {
         g.dec = -1;
         g.last = SIDE_NONE;
+        if (score_changed || retry_hfp) {
+            g.c = old.c;
+            memcpy(g.final, old.final, sizeof g.final);
+            if (retry_hfp)
+                memset(&g.final[g.c], 0, sizeof g.final[g.c]);
+        }
     }
     unsigned d = g_dropped | g_blocked;
     g.ask = arm_plan(&g, &d);
     if (d & ~(g_dropped | g_blocked))
-        drop(d & ~g_blocked, have && old.c < arm_count && old.final[old.c].result >= ARM_MINUTES ? "limit" : "lost", "", 0);
+        drop(d & ~g_blocked, (have || score_changed) && old.c < arm_count && old.final[old.c].result >= ARM_MINUTES ? "limit" : "lost", "", 0);
     unsigned want_fw = g.ask == SIDE_CHAL ? arm_list[current(&g)].parts & PART_FW : 0;
     unsigned missing = 0;
     if (g_fw == FW_UNKNOWN ||
@@ -1725,6 +1768,23 @@ static int arm_polling_enabled(void)
     return g_ok && (g.dec < 0 || (g_running == SIDE_CHAL && score_identified()));
 }
 
+/* Keep the reason if excluded intervals leave a side short of evidence. */
+static int hfp_clear(long long from, long long to)
+{
+    int sco = hfp_window(from, to);
+    if (sco < 0 && arm_comparing() && g_wireless && g.ready && g_running >= 0) {
+        unsigned side = 1u << g_running;
+        if (!(g.hfp_missing & side)) {
+            g.hfp_missing |= side;
+            g_dirty = g_adverse = 1;
+        }
+    }
+    return sco == 0;
+}
+
+static long long preview_from;
+static void skip_gap_preview(void);
+
 /* Observe new tmpfs records on the link tick. Its gap callback can retire
  * the radio, so defer that transaction as well as the ordinary sample. */
 void arm_poll_sample(int (*published)(void))
@@ -1732,6 +1792,9 @@ void arm_poll_sample(int (*published)(void))
     if (!arm_polling_enabled()) return;
     g_polling = 1;
     int minute = published();
+    /* SCO can start while the producer's open counts are unchanged. */
+    if (g.live && preview_from && !hfp_clear(preview_from, wpp_now_ms() + 1))
+        skip_gap_preview();
     if (arm_comparing() && g.ready && score_identified()) scoring_claim();
     if (minute) arm_checkpoint();
     g_polling = 0;
@@ -1784,8 +1847,9 @@ void arm_session_end(const char *reason, int no_media, int active)
 
 void arm_link_at(long long start, long long duration, long long retransmits)
 {
-    if (duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration) return;
-    if (!arm_comparing() || !g_wireless || !g.ready || g_running < 0 || !score_identified() ||
+    if (!arm_comparing() || !g_wireless || !g.ready || g_running < 0 ||
+        duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration ||
+        !hfp_clear(start, start + duration) || !score_identified() ||
         (scoring_claim() && !ap_only()) || retransmits < 0) return;
     struct arm_link *link = &g.totals.link[g_running];
     if (link->minutes >= INT_MAX || retransmits > INT_MAX - (long long)link->fr) return;
@@ -1818,7 +1882,7 @@ void arm_stall(long long ms)
 void arm_stall_at(long long at, long long ms)
 {
     long long observed = stream_radio_duration(at, ms);
-    if (observed > 0) arm_stall(observed);
+    if (observed > 0 && hfp_clear(at, at + observed)) arm_stall(observed);
 }
 
 static void observe_gap_rate(long long play, unsigned n200, unsigned n1000)
@@ -1859,7 +1923,6 @@ void arm_gap_preview(int pid, unsigned long long r, unsigned n200, unsigned n100
     if (n200 < g.open200 || n1000 < g.open1000) return;
     if (!g.live || n200 != g.open200 || n1000 != g.open1000) {
         credit(0, n200 - g.open200, n1000 - g.open1000);
-        observe_gap_rate(60000, n200, n1000);
         g.open200 = n200;
         g.open1000 = n1000;
         g.live = g_adverse = 1;
@@ -1919,6 +1982,57 @@ void arm_gaps(int pid, unsigned long long r, long long play_ms, unsigned n200, u
     } else {
         g_streak = 0;
     }
+}
+
+/* Undo provisional counts when the record loses known-clear coverage.
+ * Its cursor still advances, including when a daemon re-reads it on exit. */
+static void skip_gap_preview(void)
+{
+    if (!g.live || !arm_comparing() || g_running < 0)
+        return;
+    (void)scoring_claim();
+    struct arm_stat *s = &g.totals.s[g_running];
+    s->g200 -= g.open200;
+    s->g1000 -= g.open1000;
+    if (g.boot_claim) {
+        struct arm_stat *claim = &g.totals.claim[g_running];
+        claim->g200 -= g.open200;
+        claim->g1000 -= g.open1000;
+    }
+    g.open200 = g.open1000 = g.live = 0;
+    g_dirty = g_adverse = 1;
+}
+
+void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000)
+{
+    long long now = wpp_now_ms();
+    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, now + 1)) {
+        if (g.gp == pid && g.gr == r)
+            skip_gap_preview();
+        return;
+    }
+    arm_gap_preview(pid, r, n200, n1000);
+    if (g.live && g.gp == pid && g.gr == r)
+        preview_from = from;
+}
+
+void arm_gaps_at(int pid, unsigned long long r, long long from, long long to,
+                 long long play_ms, unsigned n200, unsigned n1000)
+{
+    if (to > from && hfp_clear(from, to)) {
+        arm_gaps(pid, r, play_ms, n200, n1000);
+        return;
+    }
+    if (!g_wireless || !g_ok || g_running < 0 || (pid == g.gp && r <= g.gr))
+        return;
+    if (pid == g.gp && r == g.gr + 1)
+        skip_gap_preview();
+    g.open200 = g.open1000 = g.live = 0;
+    g.gp = pid;
+    g.gr = r;
+    g_played |= play_ms > 0;
+    g_streak = 0;
+    g_dirty = 1;
 }
 
 void arm_transport(int wireless)

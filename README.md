@@ -78,6 +78,8 @@ node tests/meters_gui_test.js
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
 
+설치 제한으로, `INSTALL` 중 새 Android Auto 설정 파일을 쓴 직후 전원이 끊겨 이전 버전으로 부팅되면 설치를 다시 마칠 때까지 그 버전도 30 fps를 제안할 수 있습니다.
+
 ## mazda-aa-dr과 함께 쓰기
 
 mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. 그래서 `sm.conf`가 바뀌면 다시 등록해야 합니다.

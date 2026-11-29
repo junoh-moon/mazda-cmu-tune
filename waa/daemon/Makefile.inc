@@ -90,7 +90,8 @@ $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/stora
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
 .PHONY: test-storage
-test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/gap_test $(BUILD)/stream_fixture
+test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/gap_test $(BUILD)/stream_fixture \
+              $(BUILD)/waa-daemon $(BUILD)/fake_bca $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
 
@@ -106,7 +107,7 @@ test: test-stream
 
 # The arrival-gap ring and its records (aacfix/gaps.c) on the host: the detection table, then gaps.c -> the
 # daemon's agap rows -> the reader (tests/daemon/agap.py)
-$(BUILD)/gap_test: aacfix/gaps.c aacfix/gaps.h tests/aacfix/gap_test.c
+$(BUILD)/gap_test: aacfix/gaps.c aacfix/gaps.h aacfix/playmeter.h tests/aacfix/gap_test.c
 	@mkdir -p $(@D)
 	$(CC) -O2 -std=c99 -Wall -Wextra -Wconversion -Werror aacfix/gaps.c tests/aacfix/gap_test.c -o $@
 .PHONY: test-agap
@@ -133,12 +134,12 @@ test: test-vwin
 # cuts at every write (--wrap=rename) and an hour between boots (--wrap=wpp_now_ms)
 $(BUILD)/arm_fixture: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-radio-arm
 # The study fixture also exercises the two psi challengers.
 $(BUILD)/arm_fixture_psi: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
 test-radio-arm: $(BUILD)/arm_fixture $(BUILD)/arm_fixture_psi
 	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture
 	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture_psi

@@ -19,10 +19,11 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      adapter -> both configurations taken wherever they come (configs=2), never pushed as audio; every unit
      wrapped (the first ones with the advertised default, defaulted=1): no AAC-LC access unit begins with the
      five bits of object type 2, 5 or 29 (Fable F3)
-  P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
-     but the PCM media player, its pushes and their bytes, and the non-zero frames its sink writes to the media
-     device (dev_nz, first_write_ms: the device evidence of a PCM session). This is a stock-mode start (wireless on,
-     the adapter preloaded, one PCM media player): the adapter must be transparent there
+  P  PCM, with and without the adapter     -> all fixture pushes reach the player and every fixture byte plays
+     unchanged. A 440 Hz tone on the left and a 16-bit frame counter on the right distinguish all 10 ms periods.
+     The adapter counts only the PCM media player, its pushes and their bytes, and the non-zero
+     frames its sink writes to the media device (dev_nz, first_write_ms). The adapter must be transparent
+     on this stock-mode start (wireless on, the adapter preloaded, one PCM media player)
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
   H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
@@ -315,7 +316,8 @@ def gap_records(work):
     for line in p.read_text().splitlines()[1:] if p.exists() else ():
         w = line.split()
         out.append(dict(start=int(w[1]), end=int(w[2]), ms=int(w[3]), n=tuple(int(x) for x in w[4:7]), l=int(w[7]),
-                        ov=int(w[8]), gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
+                        ov=int(w[8]), obs=dict(x.split("=", 1) for x in w[12:]),
+                        gaps=agap.decode_list("" if w[11] == "-" else w[11], int(w[1]), int(w[9]))))
     return out
 
 
@@ -500,6 +502,28 @@ def host_patch(work, report):
     return r.returncode == 0 and "PATCH PASS" in r.stdout, r.stdout + r.stderr
 
 
+def stock_input(args, work):
+    """Run each stock protobuf serializer in its own process and state directory."""
+    subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", str(HERE / "input_report.c"),
+                    "-o", str(work / "input_report.so")], check=True)
+    (work / "input.sh").write_text("export LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib\n"
+                                  "export LD_PRELOAD=/tmp/input_report.so:/tmp/libwaa-aacfix.so\n"
+                                  'export WAA_TEST_SERIALIZER="$1"\n'
+                                  "exec /usr/bin/aap_service\n")
+    ok, output = True, []
+    for kind in ("Ack", "InputReport"):
+        run = work / kind
+        run.mkdir()
+        for name in ("input.sh", "input_report.so", "libwaa-aacfix.so"):
+            shutil.copyfile(work / name, run / name)
+        r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{run}:/tmp",
+                            "-b", "/proc", "-b", "/dev/null", "-q", args.qemu, "/bin/sh", "/tmp/input.sh", kind],
+                           capture_output=True, text=True, timeout=30)
+        ok &= r.returncode == 0
+        output.append((r.stdout + r.stderr).strip())
+    return ok, "\n".join(output)
+
+
 def host_video(work, report):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
@@ -560,6 +584,8 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    if adapter and "WAA_CAPTURE_STOP=1" in env:
+        pre = f"/tmp/{lib}:/tmp/alsa_pace.so"  # timestamp the write submitted by the adapter
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
                                  f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
@@ -767,9 +793,13 @@ def main():
         f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
         f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
                              + records(work / "resume2.frames", raw[70:]).read_bytes())
-        pcm = array.array("h", [int(8000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 2)
-                                for _ in (0, 1)]).tobytes()
-        f_pcm = records(work / "pcm.frames", [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)])
+        samples = array.array("h")
+        for frame in range(48000 * 2):
+            left = int(8000 * math.sin(2 * math.pi * 440 * frame / 48000))
+            samples.extend((left, (frame % 65536) - 32768))
+        pcm = samples.tobytes()
+        pcm_chunks = [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)]
+        f_pcm = records(work / "pcm.frames", pcm_chunks)
         fails = []
 
         def need(cond, what):
@@ -777,6 +807,13 @@ def main():
             if not cond:
                 fails.append(what)
 
+        period_bytes = 480 * 4  # 10 ms at 48 kHz, stereo s16
+        periods = [pcm[i:i + period_bytes] for i in range(0, len(pcm), period_bytes)]
+        distinct = len(set(periods))
+        need(distinct == len(periods), f"P PCM fixture: {distinct} distinct 10 ms periods of {len(periods)}")
+
+        ok, text = stock_input(args, work)
+        need(ok, "VI " + text)
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)
@@ -793,6 +830,11 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
+        sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
+        subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
+                        "-ldl", "-lpthread"], check=True)
+        meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=10)
+        need(meter_run.returncode == 0, "Media retry, passive stock delay and concurrent Stop: " + meter_run.stdout.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
@@ -926,25 +968,35 @@ def main():
              and st.get("no_config") == "0" and st.get("bad_config") == "0" and st.get("asc") == asc.hex(),
              f"F a configuration after units and again mid-stream: both taken, never pushed, all 40 units wrapped "
              f"(the first 10 with the advertised default): {st}")
-        plain, st0, _ = run_case(args, work, report, "P_pcm_stock", f_pcm, 3, False)
-        fixed, st1, _ = run_case(args, work, report, "P_pcm_aacfix", f_pcm, 3, True)
+        def pcm_output(name, adapter):
+            out, st, _ = run_case(args, work, report, f"P_pcm_{name}", f_pcm, 3, adapter)
+            appsrc = work / "appsrc.log"
+            sizes = [int(line.split()[1]) for line in appsrc.read_text().splitlines()] if appsrc.exists() else []
+            audio, tail = out[:len(pcm)], out[len(pcm):]
+            # After the last input sample plays, the stock sink writes 10 ms silence periods (1,920 bytes
+            # at 48 kHz stereo s16) until ALSA drops the stream during Stop. EOF starts a wall-clock wait.
+            # Require every input byte in order and allow only that zero tail. The appsrc sizes also rule out
+            # added silent pushes, which would be indistinguishable from sink silence in the ALSA file.
+            difference = next((i for i, (played, sent_byte) in enumerate(zip(audio, pcm)) if played != sent_byte),
+                              len(audio) if len(audio) < len(pcm) else -1)
+            tail_silent = not any(tail)
+            need(audio == pcm and tail_silent and sizes == [len(chunk) for chunk in pcm_chunks],
+                 f"P PCM {name}: every fixture push and byte reached playback "
+                 f"({len(sizes)} pushes, {sum(sizes)} bytes at appsrc, {len(out)} bytes captured, "
+                 f"first audio difference at {difference}, {len(tail)} tail bytes, silent={tail_silent})")
+            return st
+
+        pcm_output("stock", False)
+        st1 = pcm_output("aacfix", True)
         n1 = int(st1.get("pcm_media_pushes", 0))
         p_bytes = sent(pushes(work), [False], n1)
-        # The player stops 2 s after its last push, on the wall clock: whether the sink has written its last
-        # 10 ms period by then differs from run to run, with or without the adapter (MacBook, 24 runs at
-        # eight at once: 357120 or 359040 bytes on either side, never a differing byte). So: every byte both
-        # runs played is the same, and only that tail (under 0.1 s) may be missing from one of them.
-        short = min(len(plain), len(fixed))
-        need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
-             and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
-             and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0
+        need(st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
+             and st1.get("pcm_media_players", "1") == "1" and n1 > 0
              and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0"
              and st1.get("armed") == "1" and st1.get("slot_moved") == "0" and st1.get("pcm_starts") == "1"
              and int(st1.get("dev_nz", -1)) > 0 and 0 <= int(st1.get("first_write_ms", -1)) < 3000
              and int(st1.get("xrun", -1)) >= 0 and st1.get("stops") == "0" and st1.get("ls_n") == "0",
-             f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
-             f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
+             f"P PCM counters: only the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
              f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
              f"(one media player): {st1}")
         # P2 (Codex F9): the stock PCM media player resumed (Stop, Start) and sent silence: dev_nz belongs to the latest
@@ -1088,6 +1140,36 @@ def main():
         # the deinit adds no Start (ls_n == starts)
         latched = lambda st: num(st, "ls_n") == num(st, "starts") == num(st, "stops") and num(st, "ls_dur") > 0 \
             and num(st, "ls_stop") > 0 and num(st, "ls_act") == num(st, "act_ms")
+        wcase("W37_device_hole", [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
+              "libwaa-aacfix.so", "music either side of a device hole",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
+        stop_log = (report / "W37_device_hole.log").read_text()
+        offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
+        post = (work / "capture.raw").read_bytes()[offset:]
+        frames = sum(bool(x) for x in memoryview(post).cast("I"))
+        tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
+        stop_us = int(re.search(r"TEST capture at Stop \d+ time_us=(\d+)", stop_log)[1])
+        writes = [(int(us), int(n)) for us, n in re.findall(r"TEST sound write (\d+) us (\d+) frames", stop_log)]
+        last_ms = max(0, (max(us for us, _ in writes) - stop_us) // 1000)
+        period = max(n for _, n in writes) / 48
+        need(bool(tails) and abs(max(tails) - last_ms) <= period,
+             f"W37 direct Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
+        q = [r["obs"]["q"] for r in gap_records(work) if "q" in r["obs"]]
+        need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
+             f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
+        evidence, timed = [], []
+        for rec in gap_records(work):
+            pairs = rec["obs"].get("p", "")
+            for i, (start, end, _, lower_bound) in enumerate(rec["gaps"]):
+                if not lower_bound and end - start >= 1500:
+                    evidence.append((pairs[2*i:2*i+2], start, end))
+            for z in rec["obs"].get("z", "0").split(",")[1:]:
+                offset, length = map(int, z.split("/"))
+                timed.append((rec["start"] + offset, length))
+        need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
+                 and any(at >= start and at - length < end and length >= 500 for at, length in timed)
+                 for pair, start, end in evidence),
+             f"W37 upstream lead before and after starvation, timed device silence: {evidence} {timed}")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)
@@ -1371,7 +1453,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W36 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W37 V LQ", flush=True)
         return 0
 
 

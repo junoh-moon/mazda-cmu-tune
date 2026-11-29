@@ -2,28 +2,62 @@
  * post-hole arrival seconds at 66 fps and sink seconds at 60. Only the clock and
  * state-file destination are replaced here. No sleeps determine the expected lag. */
 #define _GNU_SOURCE
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 static long long stamp;
-static long fixture_clock(long call, int clock, struct timespec *t)
+static long fixture_syscall(long call, ...)
 {
-    if (call != SYS_clock_gettime || clock != CLOCK_MONOTONIC) abort();
+    va_list args;
+    va_start(args, call);
+    if (call == SYS_futex) {
+        (void)va_arg(args, int *);
+        if (va_arg(args, int) != FUTEX_WAKE_PRIVATE) abort();
+        va_end(args);
+        return 0; /* the fixture calls the publisher itself */
+    }
+    if (call != SYS_clock_gettime || va_arg(args, int) != CLOCK_MONOTONIC) abort();
+    struct timespec *t = va_arg(args, struct timespec *);
+    va_end(args);
     t->tv_sec = stamp / 1000;
     t->tv_nsec = (stamp % 1000) * 1000000;
     return 0;
 }
-#define syscall fixture_clock
+static int before_accounting(pthread_mutex_t *mutex);
+#define syscall fixture_syscall
+#define pthread_mutex_lock before_accounting
 #include "../../aacfix/vidmon.c"
+#undef pthread_mutex_lock
 #undef syscall
 
-static char line[4096];
+/* Advance to the deadline and let the publisher win the accounting lock. */
+static long long publish_at_lock;
+static int before_accounting(pthread_mutex_t *mutex)
+{
+    if (publish_at_lock && mutex == &v_mx) {
+        stamp = publish_at_lock;
+        publish_at_lock = 0;
+        publish_due();
+    }
+    return pthread_mutex_lock(mutex);
+}
+
+static char line[4096], episodes[12288];
 int waa_state_write(const char *name, const char *buf, size_t n)
 {
+    if (!strcmp(name, "inputs") && n < sizeof episodes) {
+        memcpy(episodes, buf, n);
+        episodes[n] = 0;
+        return 0;
+    }
     if (strcmp(name, "video") || n >= sizeof line) abort();
     memcpy(line, buf, n);
     line[n] = 0;
@@ -40,6 +74,7 @@ static void start(unsigned drop)
     begin_locked();
     g_vdrop = drop;
     g_probes = 1;
+    g_probe_failed = 0;
     g_sink_pad = NULL;
 }
 static void input(long long t)
@@ -53,7 +88,7 @@ static void output_pts(long long t, uint64_t pts)
 {
     struct { unsigned char header[24]; uint64_t pts; } buf = {{0}, pts};
     stamp = t;
-    if (shown(NULL, &buf, NULL) != 1) abort();
+    if (shown(g_sink_pad, &buf, NULL) != 1) abort();
 }
 static void output(long long t)
 {
@@ -157,10 +192,11 @@ static int push_ok(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uin
     return 0;
 }
 static char sink_pad;
+static int fail_probe;
 static unsigned long install_probe(void *pad, void *cb, void *user)
 {
     (void)user;
-    return pad == &sink_pad && cb == (void *)shown;
+    return !fail_probe && pad == &sink_pad && cb == (void *)shown;
 }
 static void *make_sink(const char *name, const char *id)
 {
@@ -206,7 +242,7 @@ static void cold(void)
     }
     start(VD_OFF);
     g_probes = 0;
-    q_timed = delivery_running = 1; /* ARM gate runs both real timers */
+    delivery_running = 1; /* ARM gate runs both real timers */
     n_make = make_sink; n_pad = pad_of; n_probe = install_probe; n_unref = unref_pad;
     n_event_probe = install_events; n_pad_ref = ref_pad; n_buf_ref = pin; n_buf_unref = unpin;
     gst_element_factory_make("mfw_v4lsink", "sink");
@@ -458,6 +494,167 @@ static int mismatch(void)
     printf("%s drop unconfirmed: no ordinal latency\n", off_only ? "ok" : "FAIL");
     return ok && off_only;
 }
+/* The same observation the stock InputReport serializer triggers. */
+static void press(long long t)
+{
+    stamp = t;
+    waa_driver_input();
+}
+static int catchup_press(void)
+{
+    warm(700000);
+    press(700010);
+    for (int i = 0; i < 4; i++) accepted(700020 + i);
+    for (int i = 0; i < 4; i++) if (displayed(700030 + i) != (i == 3)) return 0;
+    accepted(700040);
+    displayed(700045);
+    stamp = 701010;
+    publish_due();
+    int ok = strstr(episodes, "700010 10 23 5 2 970 965\n") != NULL;
+    printf("%s discarded first arrival: hand=%d shown=%d\n", ok ? "ok" : "FAIL",
+           inputs[input_head - 1].hand, inputs[input_head - 1].count[1]);
+
+    press(702000);
+    accepted(702010);
+    gst_media_video_player_deinit(NULL, 0, 0, 0);
+    warm(702020);
+    for (int i = 0; i < 8; i++) { accepted(702040 + 2*i); displayed(702041 + 2*i); }
+    int isolated = inputs[input_head - 1].hand == -1;
+    printf("%s next player cannot supply the missing hand-off\n", isolated ? "ok" : "FAIL");
+    return ok && isolated;
+}
+static int driver_episodes(void)
+{
+    start(VD_OFF);
+    stamp = 400000;
+    publish_due();
+    int ok = !episodes[0];
+    input(400050); /* already queued before the first press */
+    press(400100);
+    output(400130);
+    input(400181); output(400185);
+    for (int i = 0; i < 136; i++) press(400200 + i * 2);
+    input(400700); output(400720);
+    press(401200);
+    press(401750); /* distinct but overlaps the previous window */
+    input(402000); output(402005); /* inside both windows */
+    press(402250); /* exactly 500 ms after the previous report */
+    input(402300); output(402305);
+    stamp = 403250;
+    publish_due();
+    const char *want[] = {
+        "400100 81 85 2 3 519 535\n",
+        "401200 800 805 1 1 800 805\n",
+        "401750 250 255 2 2 450 445\n"
+    };
+    for (unsigned i = 0; i < sizeof want / sizeof *want; i++) {
+        int found = strstr(episodes, want[i]) != NULL;
+        printf("%s input episode %s", found ? "ok" : "FAIL", want[i]);
+        ok &= found;
+    }
+    unsigned lines = 0;
+    for (const char *p = episodes; *p; p++) lines += *p == '\n';
+    printf("%s 137 sends coalesce, both windows see overlap, 500 ms stays grouped: %u episodes\n",
+           lines == 4 ? "ok" : "FAIL", lines ? lines - 1 : 0);
+    return ok && lines == 4;
+}
+struct input_contention {
+    sem_t locked, returned;
+    int timed_out;
+};
+
+/* A different thread holds the real mutex until the observer returns. */
+static void *hold_video_lock(void *arg)
+{
+    struct input_contention *test = arg;
+    struct timespec deadline;
+    if (pthread_mutex_lock(&v_mx) || clock_gettime(CLOCK_REALTIME, &deadline)) abort();
+    deadline.tv_sec += 2;
+    if (sem_post(&test->locked)) abort();
+    if (sem_timedwait(&test->returned, &deadline)) {
+        if (errno != ETIMEDOUT) abort();
+        test->timed_out = 1;
+    }
+    if (pthread_mutex_unlock(&v_mx)) abort();
+    return NULL;
+}
+
+static int contended_input(void)
+{
+    struct input_contention test = {0};
+    pthread_t holder;
+    if (sem_init(&test.locked, 0, 0) || sem_init(&test.returned, 0, 0) ||
+        pthread_create(&holder, NULL, hold_video_lock, &test) || sem_wait(&test.locked)) abort();
+    press(500000);
+    if (sem_post(&test.returned) || pthread_join(holder, NULL) ||
+        sem_destroy(&test.locked) || sem_destroy(&test.returned)) abort();
+    if (test.timed_out) {
+        puts("FAIL driver input did not return before video lock timeout");
+        return 0;
+    }
+    stamp = 501000;
+    publish_due();
+    char want[64];
+    snprintf(want, sizeof want, "input1 %d 1\n", (int)getpid());
+    int ok = !strcmp(episodes, want);
+    printf("%s contended input reported as missed only: %s", ok ? "ok" : "FAIL", episodes);
+    return ok;
+}
+static int input_deadline(long long at, int sink, int publish_first)
+{
+    start(VD_OFF);
+    press(at);
+    if (sink) input(at + 500);
+    if (publish_first) publish_at_lock = at + 1000;
+    if (sink) output(at + 999);
+    else input(at + 999);
+    stamp = at + 1000;
+    publish_due();
+
+    const struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1) % INPUT_KEEP];
+    int first = sink ? 500 : publish_first ? -1 : 999;
+    int hand = sink && !publish_first ? 999 : -1;
+    char want[80];
+    snprintf(want, sizeof want, "%lld %d %d %d %d %d %d\n", at, first, hand,
+             first >= 0, hand >= 0, sink ? 500 : publish_first ? 1000 : 999, hand >= 0 ? 999 : 1000);
+    int ok = strstr(episodes, want) && e->first == first && e->hand == hand &&
+             e->count[0] == (first >= 0) && e->count[1] == (hand >= 0);
+    printf("%s %s deadline, %s first: first=%d hand=%d frames=%d shown=%d\n",
+           ok ? "ok" : "FAIL", sink ? "sink" : "arrival", publish_first ? "publisher" : "frame",
+           e->first, e->hand, e->count[0], e->count[1]);
+    return ok;
+}
+/* The factory and probe signatures match the stock calls in vidmon.c.
+ * Use the actual hook to move from absent sink to installed/failed probe. */
+static int cold_input_sink(long long at, int fail)
+{
+    start(VD_OFF);
+    g_probes = 0;
+    n_make = make_sink;
+    n_pad = pad_of;
+    n_probe = install_probe;
+    n_unref = unref_pad;
+    press(at);
+    stamp = at + 100;
+    fail_probe = fail;
+    if (gst_element_factory_make("mfw_v4lsink", NULL) != &sink_pad) abort();
+    if (fail) {
+        /* A later probe can see a hand-off without recovering full coverage. */
+        fail_probe = 0;
+        if (gst_element_factory_make("mfw_v4lsink", NULL) != &sink_pad) abort();
+    }
+    input(at + 200);
+    output(at + 204);
+    stamp = at + 1000;
+    publish_due();
+
+    char want[80];
+    snprintf(want, sizeof want, "%lld 200 204 1 %d 800 %d\n", at, fail ? -1 : 1, fail ? -1 : 796);
+    int ok = strstr(episodes, want) != NULL;
+    printf("%s cold sink, probe %s: %s", ok ? "ok" : "FAIL", fail ? "failed" : "installed", want);
+    if (!ok) printf("published: %s", episodes);
+    return ok;
+}
 static long long cpu_ns(void)
 {
     struct timespec t;
@@ -481,6 +678,15 @@ int main(void)
     ok &= mismatch();
     ok &= fallback_rows();
     ok &= catchup();
+    ok &= driver_episodes();
+    ok &= contended_input();
+    ok &= input_deadline(600000, 0, 1);
+    ok &= input_deadline(602000, 1, 1);
+    ok &= input_deadline(604000, 0, 0);
+    ok &= input_deadline(606000, 1, 0);
+    ok &= cold_input_sink(608000, 0);
+    ok &= cold_input_sink(610000, 1);
+    ok &= catchup_press();
     long long disabled = 0, enabled = 0;
     /* Alternate order. MacBook arm64 quick pod, -O2: 18 ns/pair disabled,
      * 24 ns enabled. The simulated clock excludes syscall and publisher time.

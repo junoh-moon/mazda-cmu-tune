@@ -256,6 +256,9 @@ class Trial(unittest.TestCase):
             os.environ,
             WAA_STATE=str(self.state),
             WAA_DIR=str(self.shim.path),
+            # Each fixture is a fresh boot, including the preload's tmpfs
+            # publications and any score cutoff left by an earlier daemon.
+            WAA_AAC_DIR=str(self.root / "waa-aac"),
             WAA_HMI_BUS=self.addr,
             WAA_PROC=str(self.proc.parent),
             WAA_BDS_XML="/private/bds.xml",
@@ -438,12 +441,22 @@ class Trial(unittest.TestCase):
     def hangup(self):
         self.bca_cmd("signal 16 6 7 104 -")
 
-    def happy(self, link):
+    def expect_start(self, link, timeout):
+        # A dial can arrive while the AP's ready checkpoint is in flight.
+        # Allow one empty WPP hold before the offer within the same deadline.
+        deadline = time.monotonic() + timeout
+        kind, payload = link.recv(timeout, "StartRequest")
+        if (kind, payload) == (9, b""):
+            return link.expect(1, deadline - time.monotonic())
+        self.assertEqual(kind, 1)
+        return phone.parse_pb(payload)
+
+    def happy(self, link, *, start_timeout=4):
         ssid, key = (self.state / "credentials").read_text().splitlines()
         ap = dict(
             ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"
         )
-        phone.check_start_request(link.expect(1, 4), ap)
+        phone.check_start_request(self.expect_start(link, start_timeout), ap)
         phone.handshake(link, ap)
         link.send(phone.frame(6, phone.pb([(1, 0)])))
         started = self.log().count("tcp_accepted source=starting")
@@ -1660,6 +1673,7 @@ class Trial(unittest.TestCase):
         # A real SAVE read the final audio record only after the channel probe.
         # Start OLD with a verifiable stock selector and one pre-request record.
         self.legacy_radio_debugfs()
+        self.idle_sco()
         (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
         _, state = self.aac_state()
         self.start()
@@ -1668,9 +1682,12 @@ class Trial(unittest.TestCase):
         self.happy(link)
         (self.ap / "chsw-row").write_text("chsw_probe fixture=1")
         self.assertTrue((self.ap / "session").exists())
-        self.logged("shim=active")
+        self.logged("resources transport=wireless sample=active")
+        start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active ", self.log())[1])
+        end = start + 1000
+        wait_for(lambda: time.monotonic_ns() // 1000000 >= end)
         (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n"
-                                           "1 100 30100 30000 1 1 0 100 0 1 0 -\n")
+                                           f"1 {start} {end} 1000 1 1 0 100 0 1 0 -\n")
         (self.ap / "probe-audio").touch()
         requested = int(time.monotonic() * 1000)
         (self.state / "daemon.stop").touch()
@@ -1685,7 +1702,7 @@ class Trial(unittest.TestCase):
         self.assertLess(log.index("ap chsw_probe fixture=1"), log.index("finish reason=stop-marker"))
 
         self.assertIn("agap r=2 ", log)
-        self.assertIn(" s=1/30000/1/0/0,0/0/0/0/0 ", (self.state / "radio-arm").read_text(),
+        self.assertIn(" s=1/1000/1/0/0,0/0/0/0/0 ", (self.state / "radio-arm").read_text(),
                       "stop-time 1400 ms gap or post-request play reached the comparison")
         observed = int((state.parent / "radio-stop").read_text())
         probe = int(re.search(r"agap r=2 t=(\d+)/", log)[1])
@@ -2054,16 +2071,6 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_boot_listen_restart_while_pending(self):
-        def expect_start(link):
-            # A dial can arrive while the recovered AP's ready checkpoint
-            # is in flight. Its one WPP hold is valid before the offer.
-            deadline = time.monotonic() + 7
-            first = link.recv(7, "StartRequest after the listener handoff")
-            if first == (9, b""):
-                link.expect(1, deadline - time.monotonic())
-            else:
-                self.assertEqual(first[0], 1)
-
         self.shim.hold_listen = True
         self.start()
         wait_for(lambda: self.shim.listens)
@@ -2077,13 +2084,13 @@ class Trial(unittest.TestCase):
         wait_for(lambda: self.log().count("ap_start bds=") == 2)
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        expect_start(link)
+        self.expect_start(link, 7)
         self.stop_daemon()
         self.start(bus=False)
         wait_for(lambda: self.log().count("ap_start bds=") == 3)
         m, link = self.connect(8)
         self.addCleanup(os.close, m)
-        expect_start(link)
+        self.expect_start(link, 7)
         self.assertEqual(len(self.shim.listens), 1)
 
     def test_stop_fences_pending_boot_listen(self):
@@ -2158,6 +2165,7 @@ class Trial(unittest.TestCase):
         (self.ap / "other.log").symlink_to(self.state / "credentials")
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(9), 0)
+        self.assertGreater(int((self.root / "waa-aac/radio-stop").read_text()), 0)
         self.assertEqual(self.shim.state, "idle")
         self.assertFalse((self.ap / "worker").exists())
         snap = (self.state / "volatile.snap").read_text()
@@ -2744,12 +2752,7 @@ class Trial(unittest.TestCase):
         (self.root / "stations").write_text("1")
         master, link = self.connect()
         try:
-            deadline = time.monotonic() + 6
-            message = link.recv(6, "guarded offer")
-            if message == (9, b""):
-                message = link.recv(deadline - time.monotonic(), "offer after hold")
-            self.assertEqual(message[0], 1)
-            phone.check_start_request(phone.parse_pb(message[1]), dict(ip="192.168.53.1", port=5288))
+            phone.check_start_request(self.expect_start(link, 6), dict(ip="192.168.53.1", port=5288))
             self.logged("first_frame_ms=")
             print(
                 "parked fixture",
@@ -3139,7 +3142,7 @@ class Trial(unittest.TestCase):
             f"gen=3 boot=00000000-0000-4000-8000-000000000003 c={name} dec=- ask=c side=c last=o "
             f"pend=0 rd=0 ready=0 ub=0 na=0 gp=0 gr=0 s={stats} h={hist} np=0 {identity} "
             f"before={stats} {identity} h={hist} bootclaim=0 peaks=0/0 "
-            "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- end\n")
+            "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- score=1 end\n")
         before = {"n1": [], "n3": [], "n4": ["n3"]}[name]
         if before:
             (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))
@@ -3293,8 +3296,14 @@ class Trial(unittest.TestCase):
         since = time.monotonic()
         master, link = self.connect()
         try:
-            self.assertEqual(link.recv(2.5, f"hold during {stage} checkpoint"), (9, b""))
-            self.assertLess(time.monotonic() - since, 2.5)
+            if stage == "ready":
+                self.logged("hold_write_ms=", 2.5)
+                self.assertLess(time.monotonic() - since, 2.5)
+                self.happy(link, start_timeout=7)
+                self.assertEqual(link.received[:2], [9, 1])
+            else:
+                self.assertEqual(link.recv(2.5, "hold during launch checkpoint"), (9, b""))
+                self.assertLess(time.monotonic() - since, 2.5)
         finally:
             os.close(master)
         self.stop_daemon()
@@ -3437,48 +3446,73 @@ class Trial(unittest.TestCase):
         self.assertIn(" ready=0 ", record.read_text())
         self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
 
+    def idle_sco(self):
+        # Stock asound.conf.LHD sets SCO capture to hw:1,0. The ALSA
+        # hw_params fixture explicitly supplies idle coverage for scoring.
+        sco = self.proc.parent / "asound/card1/pcm0c/sub0/hw_params"
+        sco.parent.mkdir(parents=True)
+        sco.write_text("closed\n")
+        return sco
+
+    def prepare_scoring_clock(self):
+        self.use_clock(stepped=True)
+        self.idle_sco()
+
+    def score_clock_start(self):
+        self.logged("resources transport=wireless sample=active")
+        row = next(r for r in self.log().splitlines() if "resources transport=wireless sample=active " in r)
+        self.score_baseline = int(row.split()[0]) - self.offset
+        return self.score_baseline + self.offset
+
+    def advance_scoring(self, seconds):
+        for _ in range(seconds):
+            self.advance(1)
+        return self.score_baseline + self.offset
+
     def test_radio_bucket_is_durable_at_the_producer_minute(self):
         self.challenger("n4")
-        self.use_clock()
+        self.prepare_scoring_clock()
         _, state = self.aac_state()
-        # WAA_TEST_CLOCK adds its offset to CLOCK_MONOTONIC.
         self.start()
-        self.advance((25 - time.monotonic() % 60) % 60)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        # The producer may publish just AFTER an aligned minute reader has
-        # woken. Its real gap_fold uses the monotonic minute end as "to".
-        self.advance((5 - (time.monotonic() + self.offset / 1000) % 60) % 60)
-        end = int((time.monotonic() + self.offset / 1000) // 60) * 60000
+        start = self.score_clock_start()
+        # The producer may publish just after an aligned minute reader woke.
+        end = (start + 89999) // 60000 * 60000
+        self.advance_scoring((end - start) // 1000 + 2)
         (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
                                            f"1 {end - 30000} {end} 30000 1 1 0 100 0 1 0 -\n")
+        self.advance_scoring(1)
         wait_for(lambda: ",1/30000/" in (self.state / "radio-arm").read_text(), 3)
 
     def test_radio_open_gap_counts_survive_until_the_minute_closes(self):
         self.challenger("n4")
+        self.prepare_scoring_clock()
         _, state = self.aac_state()
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
-        self.logged("shim=active")
+        start = self.score_clock_start()
         gaps = state.parent / "gaps"
         record = self.state / "radio-arm"
-        end = int(time.monotonic() // 60) * 60000
-        minute = f"1 {end-60000} {end} 60000 8 8 1 100 0 1 0 -\n"
-        gaps.write_text("gaps=1 pid=4242 rseq=1 closed=0 live=3/3\n" + minute)
+        end = self.advance_scoring(60)
+        minute = f"1 {start} {end} 60000 8 8 1 100 0 1 0 -\n"
+        gaps.write_text(f"gaps=1 pid=4242 rseq=1 closed=0 live=3/3 live_at={end}\n" + minute)
+        self.advance_scoring(1)
         wait_for(lambda: ",1/60000/11/4/" in record.read_text(), 5)
+        end2 = self.advance_scoring(59)
         gaps.write_text("gaps=1 pid=4242 rseq=2 closed=0 live=0/0\n" + minute +
-                        f"2 {end} {end+60000} 60000 5 5 3 100 0 1 0 -\n")
+                        f"2 {end} {end2} 60000 5 5 3 100 0 1 0 -\n")
+        self.advance_scoring(1)
         wait_for(lambda: ",1/120000/13/4/" in record.read_text(), 5)
 
     def check_slow_radio_sample(self, guard):
         self.challenger("n4")
-        self.use_clock()  # The fixture records the coordinator PID when it installs the clock.
+        self.prepare_scoring_clock()
         _, state = self.aac_state()
         syncs = self.root / "sample-syncs"
         self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
@@ -3487,26 +3521,37 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
-        self.logged("shim=active")
+        start = self.score_clock_start()
         gaps = state.parent / "gaps"
-        end = int(time.monotonic() // 60) * 60000
-        first = f"1 {end-30000} {end} 30000 1 1 0 100 0 1 0 -\n"
+        now = self.advance_scoring(48)
+        end = start + 30000
+        first = f"1 {start} {end} 30000 1 1 0 100 0 1 0 -\n"
         gaps.write_text("gaps=1 pid=4242 rseq=1\n" + first)
+        self.advance_scoring(1)
         wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
         self.assertTrue(syncs.read_text().startswith("worker begin "), "radio fsync ran on the coordinator")
         gaps.write_text("gaps=1 pid=4242 rseq=2\n" + first +
-                        f"2 {end} {end+18000} 18000 2 2 0 100 0 1 0 -\n")
+                        f"2 {end} {now} 18000 2 2 0 100 0 1 0 -\n")
         reason = "disconnected" if guard else "session-stopped"
         self.shim.save("idle", reason)
         self.logged("finish reason=" + reason)
         self.assertNotIn("worker end", syncs.read_text(), "session teardown waited for the radio disk")
-        self.stop_daemon()
-        record = (self.state / "radio-arm").read_text()
-        self.assertIn(" gr=2 ", record)
-        self.assertIn(",1/48000/3/0/0", record)
+        record = self.state / "radio-arm"
+
+        def second_checkpoint():
+            saved = record.read_text()
+            return " gr=2 " in saved and ",1/48000/3/0/0" in saved
+
+        try:
+            wait_for(second_checkpoint, 8)
+        except AssertionError:
+            cursor = record.read_text().split(" gp=", 1)[1].split(" h=", 1)[0]
+            self.fail(f"missing second live checkpoint (gr=2, play=48000, gaps=3): gp={cursor}")
+        self.assertIsNone(self.daemon.poll(), "daemon exited before the live checkpoint check")
         if guard:
             self.assertIn("n4 why=end", (self.state / "radio-arm-retired").read_text())
-            self.assertIn("n4", record.split(" dropped=")[1].split()[0])
+            self.assertIn("n4", record.read_text().split(" dropped=")[1].split()[0])
+        self.stop_daemon()
         print("slow radio sample preserved the later guard" if guard else
               "slow radio sample preserved the later partial minute", flush=True)
 
@@ -3517,7 +3562,7 @@ class Trial(unittest.TestCase):
         self.check_slow_radio_sample(True)
 
     def check_quiet_link_checkpoint(self, fail):
-        self.use_clock()
+        self.prepare_scoring_clock()
         self.challenger("n4")
         syncs = self.root / "sample-syncs"
         if not fail:
@@ -3529,11 +3574,11 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.addCleanup(self.happy(link).close)
-        self.logged("resources transport=wireless sample=active")
+        self.score_clock_start()
         if fail:
             (self.state / ".radio-arm.new").mkdir()
         netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 327\n")
-        self.advance(60)
+        self.advance_scoring(60)
         if fail:
             self.logged("radio_arm_save_failed")
             try:
@@ -3645,11 +3690,8 @@ class Trial(unittest.TestCase):
         self.assertIn("radio_checkpoint=stale", (self.state / "volatile.snap").read_text())
 
     def test_radio_final_gap_is_checkpointed_before_finish(self):
-        self.use_clock()
+        self.prepare_scoring_clock()
         self.challenger("n4")
-        netstat = self.proc.parent / "net/netstat"
-        netstat.parent.mkdir(exist_ok=True)
-        netstat.write_text("TcpExt: TCPTimeouts TCPFastRetrans\nTcpExt: 20 300\n")
         _, state = self.aac_state()
         self.start()
         master, link = self.connect()
@@ -3657,18 +3699,17 @@ class Trial(unittest.TestCase):
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
         self.logged("projection_activated")
-        self.logged("resources transport=wireless sample=active")
-        netstat.write_text("TcpExt: TCPTimeouts TCPFastRetrans\nTcpExt: 100 327\n")
-        self.advance(60)
-        self.logged(" fr=27 ")
+        start = self.score_clock_start()
+        # Finish before a link minute schedules its independent worker.
+        # The slow-sample tests cover final gaps with a worker already in flight.
+        end = self.advance_scoring(1)
         (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                            "1 100 101 1000 0 0 0 100 0 1 0 -\n")
+                                            f"1 {start} {end} 1000 0 0 0 100 0 1 0 -\n")
         # Stock reports the phone's orderly SessionStopped via the receiver state.
         self.shim.save("idle", "session-stopped")
         self.logged("finish reason=session-stopped")
         record = (self.state / "radio-arm").read_text()
         self.assertIn(",1/1000/", record)
-        self.assertIn(" chipmax=0/0/0/0/1/27 ", record)
 
     def test_radio_silent_session_does_not_strike_but_unplayed_requests_do(self):
         self.challenger("n4")
@@ -3795,21 +3836,23 @@ class Trial(unittest.TestCase):
         # N4 runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
         # inet_diag, then data again): resources.c's stall of 5 s or more drops N4 and the AP starts on OLD.
         self.challenger("n4")
+        self.prepare_scoring_clock()
         self.radio_session_fixture()
         self.start()
         self.assertEqual(self.arms(), ["b"])
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.happy(link)
-        self.logged("transport=wireless sample=active")
+        self.score_clock_start()
         diag = self.root / "diag"
         quiet = lambda ms: diag.write_text(f"192.168.53.1 5288 192.168.53.100 50000 0 {ms}\n")
         quiet(0)
-        time.sleep(1.5)
+        self.advance_scoring(8)
         self.assertNotIn("radio_arm_retired", self.log())  # data flows: no stall
         quiet(6000)
-        time.sleep(1.5)
+        self.advance_scoring(1)
         quiet(0)
+        self.advance_scoring(1)
         self.logged("radio_arm_retired arm=n4 why=stall pos=2 ms=", timeout=10)
         ms = int(re.search(r"radio_arm_retired arm=n4 why=stall pos=2 ms=(\d+)", self.log()).group(1))
         self.assertGreaterEqual(ms, 6000)
@@ -4172,11 +4215,33 @@ class Trial(unittest.TestCase):
         (self.root / "address").symlink_to(self.ap / "address")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
+    def road_radio_rows(self):
+        """Supply the storage budget with rows from the real BCA and radio probe."""
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("resources transport=wireless sample=active")
+        self.bca_cmd("signal 6 3 7 100 -")
+        self.logged("bca service=6 status=3")
+        self.advance(60)
+        self.logged("radio sta=1 ")
+        self.logged("radio_ap state=ENABLED ")
+        self.logged("radio_phy bands=1 ")
+        self.logged("radio_sta li=10 ")
+        self.logged("radio_coex bt_coex_state=1")
+        Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
+
     def test_wireless_link_rows(self):
         # The car session of 2026-11-22 ran at ~10 fps and its log could not
         # tell a link ceiling from a latency-bound sender or a slow reader.
         self.use_clock(stepped=True)
         self.radio_session_fixture()
+        # NA LHD asound.conf maps narrowband and wideband SCO to hw:1,0.
+        # The stock kernel's PCM hw_params first line changes on open.
+        sco = self.idle_sco()
         self.driver_state(8, 0x80a)  # first sample can be queued at activation
         samples = self.root / "driver-samples"
         samples.touch()
@@ -4186,6 +4251,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        self.logged("hfp_source exists=1 readable=1 first=closed\n")
         wait_for(lambda: samples.read_text().count("\n") == 1)
         # Once per association, from debugfs: values only, never the address.
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")
@@ -4197,7 +4263,7 @@ class Trial(unittest.TestCase):
         self.logged("bca service=6 status=3")
         # What the sampler opens: wlan0's rx_bytes each second, the interrupt counts at each power-save
         # sample (one a step of this stepped clock; the map and its freshness), last_signal
-        # every 10 s, nothing else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the
+        # every 10 s, and the HFP PCM's first line each second. The session opened /proc/net/tcp once to find the
         # connection. driver_state is not among them: the session's worker reads it (fwread.c: a read the
         # driver holds under its mutex never stops the loop), its samples are the ps2= below.
         opens = self.root / "opens"
@@ -4211,6 +4277,7 @@ class Trial(unittest.TestCase):
         # first second and again at the minute (10 s later or more): two samples.
         for second, (rx, rxq, ps, flags) in enumerate(((126000, 0x100, 8, 0x80a), (376000, 0x300, 0, 0xf7ff),
                                                        (751000, 0x200, 8, 0)), 1):
+            sco.write_text("access: MMAP_INTERLEAVED\n" if second == 2 else "closed\n")
             self.rx(rx)
             self.tcp(rxq)
             self.driver_state(ps, flags)
@@ -4219,7 +4286,7 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
@@ -4239,7 +4306,7 @@ class Trial(unittest.TestCase):
         # The first power-save read is queued at activation. Its result and
         # the next three are consumed on later wakes. Three have the bit set.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
-                    "ps2=3/4/1/0/0 ofo=3 dack=60 "
+                    "ps2=3/4/1/0/0 hfp=1 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")
@@ -4269,11 +4336,15 @@ class Trial(unittest.TestCase):
         (self.root / "station-dump-fails").touch()
         (self.root / "survey-fails").touch()
         (self.root / "ping-fails").touch()
+        sco.unlink()
         self.advance(60)
         self.logged("radio sta=n/a noise=n/a rtt=n/a\n", 12)
         calls = (self.root / "calls").read_text()
+        sco.write_text("closed\n")
         self.advance(60)
-        self.logged("link kbps=0/0/0", 6)
+        wait_for(lambda: self.log().count(" link kbps=") == 3)
+        last = [row for row in self.log().splitlines() if " link kbps=" in row][-1]
+        self.assertIn(" hfp=- ", last)  # the readable endpoint cannot fill the uncovered minute
         time.sleep(3)  # a third probe would have run by now
         later = (self.root / "calls").read_text()[len(calls):]
         self.assertNotIn("station dump", later)

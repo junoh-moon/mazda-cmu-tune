@@ -2043,29 +2043,39 @@ void stream_selftest_start(void)
  * shorten the first part to fit the writer's 383-byte limit). lost= records the file no longer held. A restarted daemon prints the
  * file's records again (the reader drops a record seen twice). */
 static struct { int pid; unsigned long long rseq; unsigned closed; long long minute_end; } g_gap;
-/* The owner's marker precedes the channel probe. Keep the full diagnostic
- * records, but ask the audio producer for the part belonging to the drive. */
+/* Touch publishes the score boundary immediately. Consult it at scoring
+ * time even while the stop helper is still collecting and has not fenced
+ * daemon shutdown. Keep the fallback for stops without a touch dialog. */
 static long long radio_stop;
 static int radio_tail_missing;
 void stream_radio_stop(long long at)
 {
     if (radio_stop) return;
-    radio_stop = at;
-    char path[512], text[32];
-    snprintf(path, sizeof path, "%s/radio-stop", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
-    snprintf(text, sizeof text, "%lld\n", at);
-    if (aac_dir_ready()) atomic_marker(path, text);
+    char path[512], text[32], newline, extra;
+    long long owner_at;
+    if (snprintf(path, sizeof path, "%s/radio-stop", setting("WAA_AAC_DIR", "/tmp/waa-aac")) >= (int)sizeof path)
+        return;
+    if (read_text(path, text, sizeof text) > 0 &&
+        sscanf(text, "%lld%c%c", &owner_at, &newline, &extra) == 2 && newline == '\n' && owner_at > 0 && owner_at <= wpp_now_ms()) {
+        radio_stop = owner_at;
+    } else if (at > 0) {
+        radio_stop = at;
+        snprintf(text, sizeof text, "%lld\n", at);
+        if (aac_dir_ready()) atomic_marker(path, text);
+    }
 }
 
 long long stream_radio_duration(long long at, long long ms)
 {
+    stream_radio_stop(0);
     if (!radio_stop) return ms;
     if (at >= radio_stop) return 0;
     return ms > radio_stop - at ? radio_stop - at : ms;
 }
 
-void (*gap_preview_hook)(int pid, unsigned long long r, unsigned n200, unsigned n1000);
-void (*gap_hook)(int pid, unsigned long long r, long long play_ms, unsigned n200, unsigned n1000);
+void (*gap_preview_hook)(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000);
+void (*gap_hook)(int pid, unsigned long long r, long long from, long long to,
+                 long long play_ms, unsigned n200, unsigned n1000);
 static void read_gap_rows(int changed_only)
 {
     static char text[16384];
@@ -2079,6 +2089,8 @@ static void read_gap_rows(int changed_only)
     g_gap.closed = 0;
     if (read_text(path, text, sizeof text) <= 0)
         return;
+    /* Read after taking the producer snapshot, before crediting any of it. */
+    stream_radio_stop(0);
     int pid = 0;
     char *save, *l = strtok_r(text, "\n", &save);
     if (!l || sscanf(l, "gaps=1 pid=%d", &pid) != 1)
@@ -2087,8 +2099,9 @@ static void read_gap_rows(int changed_only)
     unsigned closed = 0;
     sscanf(l, "gaps=1 pid=%*d rseq=%llu closed=%u", &published, &closed);
     unsigned partial2, partial1;
+    long long live_from = 0;
     char *live = strstr(l, " live=");
-    int preview = live && sscanf(live, " live=%u/%u", &partial2, &partial1) == 2;
+    int preview = live && sscanf(live, " live=%u/%u live_at=%lld", &partial2, &partial1, &live_from) >= 2;
     if (changed_only) seen = file;
     if (pid != g_gap.pid)
         g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
@@ -2110,16 +2123,43 @@ static void read_gap_rows(int changed_only)
         char head[320];
         int width = snprintf(head, sizeof head, "r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u%s",
                              r, from, to, ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, hist);
-        /* Reserve the timestamp, newline and the single-digit k field. */
-        size_t first = 383 - sizeof("00000000000 agap  k=1 c=12345678 d=") - (size_t)width;
+        /* Optional playback observations. The same list ordering applies to
+         * its endpoint pairs. Split both strings across the existing parts so
+         * older readers can still concatenate d and verify its CRC. */
+        char q[16], z[80], tail[16], pairs[601] = "";
+        const char *obs = strstr(l + end, " q=");
+        if (obs && sscanf(obs, " q=%15[0-9A-Za-z_/-] z=%79[0-9,/-]", q, z) == 2) {
+            width += snprintf(head + width, sizeof head - (size_t)width, " q=%s z=%s", q, z);
+            const char *t = strstr(obs, " tail="), *p = strstr(obs, " p=");
+            if ((size_t)width >= sizeof head) continue;
+            if (t && sscanf(t, " tail=%15[0-9]", tail) == 1)
+                width += snprintf(head + width, sizeof head - (size_t)width, " tail=%s", tail);
+            if ((size_t)width >= sizeof head) continue;
+            const char *ad = strstr(obs, " ad=");
+            unsigned offset, frames;
+            if (ad && sscanf(ad, " ad=%u/%u", &offset, &frames) == 2)
+                width += snprintf(head + width, sizeof head - (size_t)width, " ad=%u/%u", offset, frames);
+            if (p) sscanf(p, " p=%600[0-9A-Za-z_-]", pairs);
+        }
+        if (width < 0 || (size_t)width >= sizeof head) continue;
+        size_t len = strcmp(list, "-") ? strlen(list) : 0, plen = strlen(pairs);
+        size_t first = 383 - sizeof("00000000000 agap  k=1 c=12345678 d= p=") - (size_t)width;
         if (first > 240) first = 240;
-        size_t len = strcmp(list, "-") ? strlen(list) : 0;
-        if (first > len) first = len;
-        unsigned k = 1 + (unsigned)((len - first + 329) / 330);
-        note("agap %s k=%u c=%08x d=%.*s", head, k, crc, len ? (int)first : 1, len ? list : "-");
-        for (unsigned i = 2; i <= k; i++) {
-            size_t at = first + (size_t)(i - 2) * 330;
-            note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
+        size_t total = len + plen;
+        unsigned k = total <= first ? 1 : 1 + (unsigned)((total - first + 329) / 330);
+        for (unsigned i = 0; i < k; i++) {
+            size_t at = i ? first + (i - 1) * 330u : 0, cap = i ? 330 : first;
+            size_t d = at >= len ? 0 : len - at;
+            if (d > cap) d = cap;
+            size_t pos = at > len ? at - len : 0;
+            size_t part = plen - pos;
+            if (part > cap - d) part = cap - d;
+            if (!i)
+                note("agap %s k=%u c=%08x d=%.*s%s%.*s", head, k, crc, len ? (int)d : 1,
+                     len ? list : "-", part ? " p=" : "", (int)part, pairs + pos);
+            else
+                note("agap r=%llu.%u d=%.*s%s%.*s", r, i+1, (int)d, list + (at < len ? at : len),
+                     part ? " p=" : "", (int)part, pairs + pos);
         }
         g_gap.rseq = r;
         if (to > g_gap.minute_end && !(to % 60000)) g_gap.minute_end = to;
@@ -2133,14 +2173,15 @@ static void read_gap_rows(int changed_only)
                 continue;
             }
             ms = play;
+            to = radio_stop;
             n2 = short_gaps;
             n3 = long_gaps;
         }
-        if (gap_hook) gap_hook(pid, r, ms, n2, n3);
+        if (gap_hook) gap_hook(pid, r, from, to, ms, n2, n3);
     }
     if (g_gap.rseq == published) {
         g_gap.closed = closed;
-        if (!radio_stop && preview && gap_preview_hook) gap_preview_hook(pid, published, partial2, partial1);
+        if (!radio_stop && preview && gap_preview_hook) gap_preview_hook(pid, published, live_from, partial2, partial1);
     }
 }
 

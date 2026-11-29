@@ -757,6 +757,25 @@ int main(int argc, char **argv)
             if (minute % 10 == 2) /* the stock Bluetooth policy drops and restores profiles (7 rows) */
                 for (int i = 0; i < 7; i++)
                     car_row("bca", 63);
+            /* Input activity in nine clock minutes of the 38-minute OLD drive.
+               Its 137-send sampler minute contained 15 starts. Use synthetic timings. */
+            if (minute % 4 == 0) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/inputs", getenv("WAA_AAC_DIR"));
+                FILE *f = fopen(path, "w");
+                if (!f) return 1;
+                fprintf(f, "input1 3733\n%lld -1 -1 0 0 1000 1000\n"
+                           "%lld 206 211 16 16 245 241\n%lld 81 85 40 40 150 148\n",
+                        (long long)now - 49000, (long long)now - 31000, (long long)now - 18000);
+                for (int i = 0; i < 12; i++)
+                    fprintf(f, "%lld 54 58 22 22 150 152\n", (long long)now - 16000 + 1000 * i);
+                if (fclose(f)) return 1;
+                snprintf(path, sizeof path, "%s/vwin", getenv("WAA_AAC_DIR"));
+                f = fopen(path, "w");
+                if (!f) return 1;
+                fputs("window=8 pid=3733\n", f);
+                if (fclose(f)) return 1;
+            }
             car_video_state(minute, 0);
             car_proc(minute);
             resource_sample("wireless", SAMPLE_MINUTE);

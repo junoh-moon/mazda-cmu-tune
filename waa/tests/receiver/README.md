@@ -16,6 +16,15 @@ The host supplies two private SysV queues, empty audio-player handles, an empty 
 
 [ARM client and ABI](client.c) · [Peer and framing](peer.py) · [Gate assertions](gate.py) · [Firmware fingerprints](stock.sha256)
 
-Stream mode ([stream.py](stream.py)): for the stock UCP attribute file and oem-aa-mod 0.10.0's (`WAA_OEM_XML`), the file as it is (stock) and the installer's derivation (aac, `waa/tests/stream_derive.py` runs `aa-dr/packaging/common.sh waa_derive`) go through TLS and discovery. Asserted: no XML error; video FPS_60 in both; PCM media only (stock) or PCM and AAC_LC 48 kHz/16/2 (aac); every stock service byte-identical in aac (the AAC sink is the only addition); the derived file differs from the live one in its header line and the media type line only.
+Stream mode ([stream.py](stream.py)) sends the live and installer-derived XMLs for factory and
+oem-aa-mod 0.10.0 UCP through TLS and discovery. Both live files give FPS_60 and both derived files
+give FPS_30. Raw services and decoded video fields must match, allowing only the FPS field and the
+added AAC-LC media sink at 48 kHz, 16-bit stereo. This checks resolution, margins, density and the
+existing audio configurations. Undoing the XML edits must recover the source bytes.
 
-Media cases ([media.py](media.py), AAC first): the stock `aap_service` with the product AAC adapter (`waa/aacfix`, built by its Makefile) first in its preload and the REAL media player (`host_stubs.c` built with `-DWAA_REAL_PLAYER`: only the player's D-Bus link to the audio manager is replaced; the audio manager's `AudioActive` follows each play request 150 ms later). The client hands over the installer's derived attribute file at its car path (`client.c` mode `derived`, which also answers the receiver's audio setup as jciAAPA's RaceAap::AudioSetup does). GStreamer's plugin registry is built once before (`gst-inspect-0.10`). Asserted for a fake phone that picks the first media sink listed, the PCM sink, or the AAC sink: discovery lists AAC_LC on channel 4 before PCM on 15 (both MEDIA 48 kHz/16/2), guidance PCM 16 kHz mono on 5; the receiver logs the phone's codec (`Setup callback ... CodecType=2|1`); the tone comes out of the real player; the adapter's state says `offer=aac first=aac armed=1` with the AAC player started (`wrapped` all units) or the PCM player started through the slot repair (`slot_moved=1`); chswap's state says `aac-first`. `--media-only` runs these alone (development; the gate is the whole set). `media-first-oem` repeats `media-first` with oem-aa-mod 0.10.0's `libpatch-aap_service.so` (the package folder next to `WAA_OEM_XML`, fingerprint checked by `run.sh`) preloaded after the adapter with its `libpatch.conf`, as on the owner's car; its `use_protocol_v1_6` makes the receiver request GAL 1.6.
+Media cases ([media.py](media.py)) run the same receiver with the real audio adapter and real
+media player. The adapter's armed AAC-only offer has FPS_30. A same-process verdict can switch
+later audio discovery to PCM-only while video still advertises FPS_30. A missing self-test marker
+makes the adapter open the live file, so discovery has PCM and FPS_60. The test also checks the PCM
+guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
+cases for development.

@@ -22,7 +22,8 @@
 #   6B0ED3456B43, generated once for this entry and matching no known
 #   service): the stack uses it as its outgoing search pattern, and the CMU
 #   must not search phones for the AA UUID. Also refuses a used id 16, the
-#   name "AA Wireless" or either UUID already present.
+#   name "AA Wireless" or either UUID already present. Sets only eSCO S4
+#   (bit 9) in the single stock hands-free feature word.
 # what=args action=add|remove xml=<path>: input is a Service Manager
 #   configuration. Only the args value of the single process service "bds"
 #   (path /jci/bds/bds) changes: add appends " -configFilePath <path>" to the
@@ -47,7 +48,7 @@ END {
     else if (what=="args") args_edit()
     else die("bad what")
 }
-function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,waa_server,waa_client,add,tag) {
+function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,waa_server,waa_client,add,tag,hfp_attrs,hfp_edits) {
     uuid="FAE5777963AA4424BF7166CE5951B0BE"
     waa_server="4DE17A0052CB11E6BDF40800200C9A66"
     waa_client="2AC15DBD01BE4334A0F46B0ED3456B43"
@@ -59,10 +60,14 @@ function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,waa_server,waa_cl
         if (index(toupper(line[i]),uuid)) die("phone IMU UUID already present")
         if (index(line[i],"MX5DR")) die("MX5DR text already present")
         if (entry=="waa") {
+            hfp_attrs+=count_attr(line[i],"hfpSupportedFeatures")
+            if (line[i] ~ /^[ \t]*<hfpConfiguration /)
+                hfp_edits+=sub(/ hfpSupportedFeatures="0x0000006F"/," hfpSupportedFeatures=\"0x0000026F\"",line[i])
             if (index(toupper(line[i]),waa_server) || index(toupper(line[i]),waa_client)) die("wireless AA UUID already present")
             if (index(line[i],"AA Wireless")) die("wireless AA name already present")
         }
     }
+    if (entry=="waa" && (hfp_attrs!=1 || hfp_edits!=1)) die("expected exactly one stock hands-free feature word")
     if (!op || !cl || cl<=op+1) die("missing serviceConfiguration block")
     serial=0; indent=""
     for (i=op+1;i<cl;i++) {

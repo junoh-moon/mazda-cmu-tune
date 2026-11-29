@@ -558,6 +558,9 @@ if [ "$WAA" = 1 ]; then
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then
         waa_stream_prepare 0 ||
             echo 'Wireless AA: the stream settings could not be written; the next start may run the stock audio and video window.'
+        if [ "$waa_s_xml_fallback" = yes ]; then
+            echo 'Warning: Using stock settings for unsupported Android Auto XML.'
+        fi
     else
         waa_stream_remove keep-marker || echo 'Warning: an old wireless stream setting could not be removed (wireless is off).'
     fi

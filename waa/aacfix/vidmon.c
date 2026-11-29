@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -82,6 +83,7 @@ static gobj_fn n_set, n_get;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
 static void *g_sink_pad; /* identity only, owned by the sink */
 static int g_events; /* flush probe installed on this sink */
+static int g_probe_failed; /* a sink was created without a probe (v_mx) */
 /* the decoder's display drop since the last deinit (v_mx): no decoder made, framedrop set FALSE, no such property,
  * not done (a GObject call missing or the property still TRUE) */
 enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
@@ -102,7 +104,7 @@ struct lag_minute {
     unsigned ms[LAT_FRAMES], sorted;
 };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
-struct queued_input { long long at; unsigned gap; };
+struct queued_input { long long at; unsigned gap, serial; };
 struct picture_refs { void *pad, *buf; };
 /* v_mx. Only the delivery thread uses gst_pad_chain. Once it takes the references,
  * cancellation only invalidates its admission token; the chain consumes the buffer. */
@@ -146,10 +148,7 @@ static struct vstate V;
  * before v_mx; a hook takes it only with a try-lock, in the fallback without the thread) keeps one publication at a
  * time and S and the line with it. */
 static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t q_mx = PTHREAD_MUTEX_INITIALIZER; /* q_want: the publisher's wake-up */
-static pthread_cond_t q_cv;
-static int q_timed; /* publisher supports CLOCK_MONOTONIC deadlines */
-static int q_want;
+static int q_want; /* atomic futex word: publication requested */
 static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
 static struct vstate S, E;
@@ -162,6 +161,133 @@ static long long mono_ms(void)
     struct timespec t;
     syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* At a spacing of >500 ms only the latest two windows can still be
+ * open. 144 slots cover over 72 seconds even at that rate. v_mx protects
+ * the ring; the publisher alone owns the snapshot and formats outside it. */
+enum { INPUT_KEEP = 144, SINK_PENDING = -2 };
+struct input_episode {
+    long long at;
+    uint64_t picture; /* video record and serial of the first arrival */
+    int first, hand, count[2], gap[2], last[2];
+};
+static struct input_episode inputs[INPUT_KEEP];
+static unsigned input_head, input_n;
+static long long last_send = -1000, published_input = -1;
+static unsigned input_missed, published_missed;
+
+/* Setting the word before waking makes requests survive a racing wait.
+ * The stock input path never waits on a lock, the futex or the publisher. */
+static void publish_signal(void)
+{
+    if (!__atomic_exchange_n(&q_want, 1, __ATOMIC_RELEASE))
+        syscall(SYS_futex, &q_want, FUTEX_WAKE_PRIVATE, 1);
+}
+
+void waa_driver_input(void)
+{
+    if (pthread_mutex_trylock(&v_mx)) {
+        __atomic_fetch_add(&input_missed, 1, __ATOMIC_RELAXED);
+        publish_signal();
+        return;
+    }
+    long long now = mono_ms();
+    int start = now - last_send > 500;
+    last_send = now;
+    if (start) {
+        int sink = SINK_PENDING;
+        if (g_probe_failed || g_probes > 1) sink = -1;
+        else if (g_probes == 1) sink = 0;
+        inputs[input_head] = (struct input_episode){.at = now, .first = -1, .hand = -1,
+            .count = {0, sink}};
+        input_head = (input_head + 1) % INPUT_KEEP;
+        if (input_n < INPUT_KEEP) input_n++;
+    }
+    pthread_mutex_unlock(&v_mx);
+    if (start) publish_signal();
+}
+
+static void input_frame(long long now, int sink, uint64_t picture)
+{
+    if (!input_n || now - last_send >= 1000) return;
+    for (unsigned i = 0; i < input_n && i < 2; i++) {
+        struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1 - i) % INPUT_KEEP];
+        long long dt = now - e->at;
+        if (dt >= 1000) break;
+        if (dt < 0) continue;
+        if (!sink && !e->count[0]) {
+            e->first = (int)dt;
+            e->picture = picture;
+        }
+        if (sink && e->hand < 0 && e->picture && (picture >> 32) == (e->picture >> 32) &&
+            picture >= e->picture) e->hand = (int)dt;
+        if (e->count[sink] < 0) continue;
+        e->count[sink]++;
+        int gap = (int)dt - e->last[sink];
+        if (gap > e->gap[sink]) e->gap[sink] = gap;
+        e->last[sink] = (int)dt;
+    }
+}
+
+/* v_mx held. A sink arriving inside an open window completes its
+ * coverage only if every sink was observable. */
+static void input_sink_probe(unsigned long id)
+{
+    if (id) g_probes++;
+    else g_probe_failed = 1;
+    if (!input_n) return;
+    long long now = mono_ms();
+    for (unsigned i = 0; i < input_n && i < 2; i++) {
+        struct input_episode *e = &inputs[(input_head + INPUT_KEEP - 1 - i) % INPUT_KEEP];
+        if (now - e->at >= 1000) break;
+        if (g_probe_failed || g_probes > 1) e->count[1] = -1;
+        else if (e->count[1] == SINK_PENDING) e->count[1] = 0;
+    }
+}
+
+/* p_mx held. Publish completed windows only. The deadline wakes the existing
+ * worker once even when a button is followed by a completely silent player. */
+static long long publish_inputs(void)
+{
+    static struct input_episode snap[INPUT_KEEP];
+    static char text[INPUT_KEEP * 80 + 40];
+    unsigned n = 0;
+    long long next = 0;
+    pthread_mutex_lock(&v_mx);
+    unsigned missed = __atomic_load_n(&input_missed, __ATOMIC_RELAXED);
+    if (input_n) {
+        long long now = mono_ms();
+        unsigned count = input_n, oldest = (input_head + INPUT_KEEP - count) % INPUT_KEEP;
+        while (count) {
+            long long end = inputs[(oldest + count - 1) % INPUT_KEEP].at + 1000;
+            if (end <= now) break;
+            next = end;
+            count--;
+        }
+        if (count && (missed != published_missed ||
+                      inputs[(oldest + count - 1) % INPUT_KEEP].at > published_input))
+            for (unsigned i = 0; i < count; i++) {
+                const struct input_episode *e = &inputs[(oldest + i) % INPUT_KEEP];
+                if (now - e->at <= 72000) snap[n++] = *e;
+            }
+    }
+    pthread_mutex_unlock(&v_mx);
+    if (n || missed != published_missed) {
+        int pos = snprintf(text, sizeof text, "input1 %d %u\n", (int)getpid(), missed);
+        for (unsigned i = 0; i < n; i++) {
+            struct input_episode *e = &snap[i];
+            for (unsigned k = 0; k < 2; k++)
+                if (1000 - e->last[k] > e->gap[k]) e->gap[k] = 1000 - e->last[k];
+            pos += snprintf(text + pos, sizeof text - pos, "%lld %d %d %d %d %d %d\n",
+                            e->at, e->first, e->hand, e->count[0], e->count[1] < 0 ? -1 : e->count[1],
+                            e->gap[0], e->count[1] < 0 ? -1 : e->gap[1]);
+        }
+        if (!waa_state_write("inputs", text, (size_t)pos)) {
+            if (n) published_input = snap[n - 1].at;
+            published_missed = missed;
+        }
+    }
+    return next;
 }
 static void *next_of(const char *lib, const char *name)
 {
@@ -381,7 +507,7 @@ static void write_snap(void)
 /* p_mx held: everything due, oldest first: an ended record (E), then the current one when its second was not
  * published yet or a play asked. Each pass takes what is due under v_mx and writes it after; a hook that asks while
  * a write runs is seen by the next pass. */
-static void publish_due(void)
+static long long publish_due(void)
 {
     for (;;) {
         pthread_mutex_lock(&v_mx);
@@ -396,7 +522,7 @@ static void publish_due(void)
         } else
             due = 0;
         pthread_mutex_unlock(&v_mx);
-        if (!due) return;
+        if (!due) return publish_inputs();
         write_snap();
     }
 }
@@ -458,37 +584,38 @@ static void *deliver_latest(void *unused)
 static void *publisher(void *arg)
 {
     (void)arg;
+    long long next = 0;
     for (;;) {
-        pthread_mutex_lock(&q_mx);
-        while (!q_want) {
-            pthread_mutex_lock(&v_mx);
-            long long due = V.deadline;
-            if (due) {
-                long long now = mono_ms();
-                if (now >= due) {
-                    slot_locked(now / 1000);
-                    stop_catchup(lag_minute(now));
-                    q_want = 1;
-                }
+        while (!__atomic_exchange_n(&q_want, 0, __ATOMIC_ACQUIRE)) {
+            struct timespec wait, *timeout = NULL;
+            if (next) {
+                long long left = next - mono_ms();
+                if (left <= 0) break;
+                wait = (struct timespec){.tv_sec = (time_t)(left / 1000),
+                                         .tv_nsec = (long)(left % 1000) * 1000000};
+                timeout = &wait;
             }
-            pthread_mutex_unlock(&v_mx);
-            if (q_want) break;
-            if (due) {
-                struct timespec until = {due / 1000, (due % 1000) * 1000000};
-                pthread_cond_timedwait(&q_cv, &q_mx, &until);
-            } else pthread_cond_wait(&q_cv, &q_mx);
+            syscall(SYS_futex, &q_want, FUTEX_WAIT_PRIVATE, 0, timeout);
         }
-        q_want = 0;
-        pthread_mutex_unlock(&q_mx);
         int e = errno;
         pthread_mutex_lock(&p_mx);
-        publish_due();
+        pthread_mutex_lock(&v_mx);
+        long long due = V.deadline;
+        if (due && mono_ms() >= due) {
+            long long now = mono_ms();
+            slot_locked(now / 1000);
+            stop_catchup(lag_minute(now));
+            due = 0;
+        }
+        pthread_mutex_unlock(&v_mx);
+        next = publish_due();
+        if (due && (!next || due < next)) next = due;
         pthread_mutex_unlock(&p_mx);
         errno = e;
     }
     return 0;
 }
-static void start_publisher(void) /* once, at a hook's first request (after any daemon-style fork of aap_service) */
+static void start_publisher(void)
 {
     pthread_attr_t a;
     sigset_t all, old;
@@ -498,15 +625,10 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     size_t sink_stack = 0;
     pthread_attr_getstacksize(&a, &sink_stack);
     pthread_condattr_t ca;
-    int timed = 0, delivery_clock = 0;
+    int delivery_clock = 0;
     if (!pthread_condattr_init(&ca)) {
-        timed = !pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) && !pthread_cond_init(&q_cv, &ca);
-        delivery_clock = timed && !pthread_cond_init(&delivery_cv, &ca);
+        delivery_clock = !pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) && !pthread_cond_init(&delivery_cv, &ca);
         pthread_condattr_destroy(&ca);
-    }
-    if (!timed && pthread_cond_init(&q_cv, NULL)) {
-        pthread_attr_destroy(&a);
-        return;
     }
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     /* 64 KiB on the car (ARM glibc 2.11.1: PTHREAD_STACK_MIN is 16 KiB). A host whose minimum is larger
@@ -524,7 +646,6 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
         running = !pthread_create(&t, &a, publisher, 0);
     pthread_mutex_lock(&v_mx);
     q_running = running;
-    q_timed = running && timed;
     /* This worker calls the stock render chain. Give it the process default
      * thread stack and SCHED_OTHER, not the publisher's small formatting stack. */
     delivery_running = normal_policy && delivery_clock && n_stop && n_play && n_deinit &&
@@ -536,6 +657,13 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
 }
+/* The pinned service does not daemonize itself. Start up before its input
+ * serializer can call the observer, including when video has yet to play. */
+void waa_input_start(void)
+{
+    pthread_once(&q_once, start_publisher);
+}
+
 /* a hook asks for a publication (v_mx not held): it wakes the publisher. Without the thread (its creation failed:
  * the state says pub=edges) only play and deinit (edge) publish, here, with a try-lock, never waiting: a publication
  * running elsewhere sees the request after its write (publish_due), or this loop takes p_mx when that one has let it
@@ -544,10 +672,7 @@ static void publish_ask(int edge)
 {
     pthread_once(&q_once, start_publisher);
     if (q_running) {
-        pthread_mutex_lock(&q_mx);
-        q_want = 1;
-        pthread_cond_signal(&q_cv);
-        pthread_mutex_unlock(&q_mx);
+        publish_signal();
         return;
     }
     if (!edge) return;
@@ -600,6 +725,7 @@ static void queue_frame(long long now, struct gap *g)
     }
     unsigned i = (V.queue_head + V.queue_count++) % RECENT;
     V.queue[i].at = now;
+    V.queue[i].serial = V.in.frames;
     V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
     V.pushing = 1;
     if (V.deadline && V.queue_count > V.entry_depth) stop_catchup(m);
@@ -658,7 +784,7 @@ static void matched_hand_off(struct lag_minute *m, long long now, long long sec,
     }
     V.matched_at = now, V.matched_ms = delay, V.matched_sec = sec;
 }
-static void hand_off(struct lag_minute *m, long long now, long long sec, const void *buf)
+static unsigned hand_off(struct lag_minute *m, long long now, long long sec, const void *buf)
 {
     unsigned depth = V.queue_count + V.skipped_outputs;
     if (depth > m->peak) m->peak = depth; /* includes frames carried over a minute boundary */
@@ -666,16 +792,18 @@ static void hand_off(struct lag_minute *m, long long now, long long sec, const v
         if (V.skipped_outputs) V.skipped_outputs--;
         else m->unmatched++;
         V.matched_at = V.high_since = 0;
-        return;
+        return 0;
     }
-    matched_hand_off(m, now, sec, buf, pop_input());
+    struct queued_input pair = pop_input();
+    matched_hand_off(m, now, sec, buf, pair);
+    return pair.serial;
 }
 
 static uint64_t arrival(const uint8_t *d, size_t n)
 {
     int key = key_frame(d, n);
-    long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
+    long long now = mono_ms(); /* timestamp and account before a window can close */
     if (V.ended || !V.sid) begin_locked();
     unsigned s = slot_locked(now / 1000);
     V.fin[s]++;
@@ -719,6 +847,7 @@ static uint64_t arrival(const uint8_t *d, size_t n)
     if (watch) V.deadline = now + RECOVERY_MS;
     int wake = watch || (V.disabled && v_force);
     uint64_t id = ((uint64_t)V.sid << 32) | V.in.frames;
+    input_frame(now, 0, id);
     V.in.prev = now;
     pthread_mutex_unlock(&v_mx);
     if (wake) publish_ask(0); /* arm or report even if the stock push blocks */
@@ -835,7 +964,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
         e_pending = 1;
         V.pub_sec = V.sec, v_force = 0; /* E is this record's last publication */
     }
-    g_probes = 0, g_sink_pad = NULL, g_vdrop = VD_NONE;
+    g_probes = g_probe_failed = g_events = 0, g_sink_pad = NULL, g_vdrop = VD_NONE;
     pthread_mutex_unlock(&v_mx);
     release_picture(refs);
     if (due) publish_ask(1);
@@ -848,7 +977,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
 static int may_hold(struct lag_minute *m, long long now, int *wake)
 {
     unsigned depth = V.queue_count;
-    if (V.disabled || !q_timed || !delivery_running || !g_events || V.stopped || V.flushing || delivery_busy)
+    if (V.disabled || !delivery_running || !g_events || V.stopped || V.flushing || delivery_busy)
         return 0;
     if (V.skipped_outputs || !depth || V.queue[V.queue_head].at > now) {
         V.ready = 0;
@@ -908,11 +1037,12 @@ static void confirmed_drop(struct lag_minute *m)
 }
 /* One FIFO entry per real decode. A timed admission uses the original pair
  * and republishes its out/lag counts even if the last input is already past. */
-static int admit_picture(void *pad, void *buf, long long now, int replay, int *wake)
+static int admit_picture(void *pad, void *buf, long long now, int replay, int *wake, unsigned *serial)
 {
     struct lag_minute *m = lag_minute(now);
     if (replay) {
         matched_hand_off(m, now, now / 1000, buf, held.input);
+        *serial = held.input.serial;
         v_force = *wake = 1;
     } else {
         int hold = buf && pad && may_hold(m, now, wake);
@@ -927,7 +1057,7 @@ static int admit_picture(void *pad, void *buf, long long now, int replay, int *w
             pthread_cond_signal(&delivery_cv);
             return 0;
         }
-        hand_off(m, now, now / 1000, buf);
+        *serial = hand_off(m, now, now / 1000, buf);
     }
     m->run = 0;
     if (!V.queue_count && V.matched_at == now) V.ready = 1;
@@ -939,8 +1069,8 @@ static int shown(void *pad, void *buf, void *user)
 {
     (void)user;
     int e = errno, pass = 1, wake = 0;
-    long long now = mono_ms();
     pthread_mutex_lock(&v_mx);
+    long long now = mono_ms();
     int replay = held.chaining && pad == held.refs.pad && buf == held.refs.buf &&
                  pthread_equal(pthread_self(), delivery_thread);
     if (replay) {
@@ -959,14 +1089,17 @@ static int shown(void *pad, void *buf, void *user)
         release_picture(old);
         pthread_mutex_lock(&v_mx);
         if (V.sid != sid) goto done;
+        now = mono_ms();
     }
     if (pass && V.sid && !V.ended) {
         unsigned s = slot_locked(now / 1000);
+        unsigned serial = 0;
         if (g_vdrop == VD_OFF && g_probes == 1 && pad == g_sink_pad)
-            pass = admit_picture(pad, buf, now, replay, &wake);
+            pass = admit_picture(pad, buf, now, replay, &wake, &serial);
         if (pass) {
             V.fout[s]++;
             V.out.frames++;
+            input_frame(now, 1, serial ? ((uint64_t)V.sid << 32) | serial : 0);
             gap_locked(&V.out, now);
             V.out.prev = now;
         }
@@ -1030,21 +1163,26 @@ EXPORT void *gst_element_factory_make(const char *factory, const char *name)
         pthread_mutex_unlock(&v_mx);
         errno = e;
     }
-    if (el && factory && !strcmp(factory, "mfw_v4lsink") && n_pad && n_probe && n_unref) {
+    if (el && factory && !strcmp(factory, "mfw_v4lsink")) {
         int e = errno;
-        void *pad = n_pad(el, "sink"); /* a new reference: the probe stays with the pad, the element owns it */
-        if (pad) {
-            unsigned long id = n_probe(pad, (void *)shown, 0);
-            int events = id && n_event_probe && n_event_probe(pad, (void *)sink_event, 0);
-            n_unref(pad);
-            if (id) {
-                pthread_mutex_lock(&v_mx);
-                g_sink_pad = pad;
-                g_events = events;
-                g_probes++;
-                pthread_mutex_unlock(&v_mx);
+        unsigned long id = 0;
+        int events = 0;
+        void *pad = NULL;
+        if (n_pad && n_probe && n_unref) {
+            pad = n_pad(el, "sink");
+            if (pad) {
+                id = n_probe(pad, (void *)shown, 0);
+                events = id && n_event_probe && n_event_probe(pad, (void *)sink_event, 0);
+                n_unref(pad);
             }
         }
+        pthread_mutex_lock(&v_mx);
+        if (id) {
+            g_sink_pad = pad;
+            g_events = events;
+        }
+        input_sink_probe(id);
+        pthread_mutex_unlock(&v_mx);
         errno = e;
     }
     return el;

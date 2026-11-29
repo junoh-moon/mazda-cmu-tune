@@ -493,10 +493,10 @@ struct Journal {
     }
     written = 0;
   }
-  void line(const char *s) {
+  void line(const char *s,uint64_t now=0) {
     if (failed)
       return;
-    if (filter) { sync_filter(); filter->row(s, clock_ns(0), emit_to, this); return; }
+    if (filter) { sync_filter(); filter->row(s,now?now:clock_ns(0),emit_to,this); return; }
     emit(s);
   }
   // A formatted POSITION/SEND observation row (the profile needs its values).
@@ -1347,9 +1347,10 @@ void journal_health(Journal& j,uint64_t now,bool capture,bool computation,
   const A::SessionHealth s=A::session_hook_health();
   const A::BusHealth b=A::bus_hook_health();
   const JournalLag lag=journal_writer_lag(j.writer,now);
-  // The host process's memory (proc_mem.h): one small /proc read a minute.
+  // Read /proc at most once a minute, on a row the profile keeps.
   mx5::runtime::ProcMem mem;char mem_json[64]="";
-  if(mx5::runtime::proc_mem_due(now,&j.mem_ns))
+  if(!j.failed && (!j.filter || !capture || j.filter->health_due(now)) &&
+     mx5::runtime::proc_mem_due(now,&j.mem_ns))
     mx5::runtime::proc_mem_json(mx5::runtime::proc_statm_kb("/proc/self/statm",&mem),mem,mem_json,sizeof mem_json);
   char line[1800],source_status[420]="";
   if(source) {
@@ -1386,7 +1387,7 @@ void journal_health(Journal& j,uint64_t now,bool capture,bool computation,
       lag.thread?"thread":"inline",(unsigned long long)lag.unwritten_rows,
       (unsigned long long)(lag.oldest_ns/1000000ULL),(unsigned long long)lag.high_water,
       (unsigned long long)lag.dropped_rows,mem_json,source_status);
-  if(n<=0 || size_t(n)>=sizeof line)j.fail();else j.line(line);
+  if(n<=0 || size_t(n)>=sizeof line)j.fail();else j.line(line,now);
 }
 // Fail closed: anything except a definitely absent marker counts as present.
 bool disable_marker_present(const char* root) {

@@ -56,7 +56,8 @@ def check_report_export(r, label, payload, stale, partial):
         match = report.get('sm_reports_baseline', 'absent')
         verdict = report.get('diagnostic_partial')
         r.check(f'{label}: expected report scope and collection verdict',
-                (scope == 'stale') == stale and (match == 'matched') == stale and verdict == str(partial),
+                scope == ('stale' if stale else 'unresolved') and
+                match == ('matched' if stale else 'absent') and verdict == str(partial),
                 f'boot_scope={scope} sm_reports_baseline={match} diagnostic_partial={verdict} '
                 f'startup_diagnostics_exit={report.get("startup_diagnostics_exit")}')
 
@@ -143,6 +144,19 @@ def main():
             (st.get('fail_count'), st.get('previous')) == ('1', 'failed_reset'), str(st))
     (r.root / 'proc/uptime').write_text('86400.00 0.00\n')
     check_report_export(r, 'retained SM report', report_payload, stale=True, partial=0)
+    # Change only the USB copy, after staging and before the real fingerprint check.
+    exporter = r.root / 'tmp/mnt/sda1/export_logs.sh'
+    script = exporter.read_text()
+    classify = '    if sm_reports_retained $sm_truncated 2>/dev/null; then'
+    assert script.count(classify) == 1, 'cannot locate the staged SM report check'
+    damage = ('    printf q | /bin/busybox dd of="$stage/sm-reports/thread_info.out.txt" '
+              'bs=1 count=1 conv=notrunc 2>/dev/null || exit 1\n')
+    exporter.write_text(script.replace(classify, damage + classify))
+    try:
+        check_report_export(r, 'damaged staged SM report', b'q' + report_payload[1:], stale=False, partial=1)
+    finally:
+        exporter.write_text(script)
+    r.check('damaged staged SM report: live report unchanged', thread_report.read_bytes() == report_payload)
     # Only the unexported tail changes. Neither mtime, inode, size nor the
     # staged bytes alone establish that this report survived the boot.
     thread_report.write_bytes(report_payload[:-1] + b'y')

@@ -140,6 +140,7 @@ public:
     }
     G3SendPhase phase() const { return phase_; }
     bool active() const { return phase_==G3_SEND_ACTIVE; }
+    bool pending_or_active() const { return phase_==G3_SEND_IDLE || active(); }
     const char* end_reason() const { return end_reason_; }
     const char* end_why() const { return end_why_; }
     uint64_t overlaid() const { return sent_; }

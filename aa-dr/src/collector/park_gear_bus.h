@@ -23,18 +23,37 @@ private:
   bool started_=false;
   pthread_t thread_;
   int wake_[2], peer_=-1;
+  mx5::navigation::ParkGear latest_={0,0,0,0};
   uint32_t generation_=0,owner_query_=0,gear_query_=0;
   char owner_[256]={};
   static const char* bcm() { return "com.jci.vbs.bcm"; }
   static const char* path() { return "/com/jci/vbs/bcm"; }
   static void* run(void* arg) { static_cast<ParkGearBus*>(arg)->listen();return 0; }
   void publish(unsigned source,unsigned gear) {
-    if(peer_<0)peer_=mx5::runtime::gear_socket(root_,false);
-    if(peer_<0)return;
-    const mx5::navigation::ParkGear g={clock_ns(0),generation_,uint16_t(source),uint16_t(gear)};
-    if(send(peer_,&g,sizeof g,MSG_DONTWAIT|MSG_NOSIGNAL)!=sizeof g) {
+    latest_={clock_ns(0),generation_,uint16_t(source),uint16_t(gear)};
+    if(peer_>=0 && send(peer_,&latest_,sizeof latest_,MSG_DONTWAIT|MSG_NOSIGNAL)==sizeof latest_)return;
+    if(peer_>=0)close(peer_);
+    connect_worker();
+  }
+  void connect_worker() {
+    peer_=mx5::runtime::gear_socket(root_,false);
+    if(peer_>=0 && send(peer_,&latest_,sizeof latest_,MSG_DONTWAIT|MSG_NOSIGNAL)!=sizeof latest_) {
       close(peer_);peer_=-1;
     }
+  }
+  void worker_ready(int listener) {
+    int wake=accept(listener,0,0);
+    if(wake<0)return;
+    close(wake);
+    if(!latest_.ns)return;
+    if(peer_>=0) {
+      // If publish won the race it already delivered the level. A previous
+      // worker may instead have exited between observations.
+      char byte;
+      if(recv(peer_,&byte,1,MSG_PEEK|MSG_DONTWAIT)<0 && errno==EAGAIN)return;
+      close(peer_);
+    }
+    connect_worker();
   }
   uint32_t ask(DBusConnection* c,const char* dest,const char* object,const char* iface,
                const char* method,const char* arg=0) {
@@ -85,19 +104,23 @@ private:
     }
     int fd=-1;
     if(ok && dbus_connection_get_unix_fd(c,&fd)) {
+      int ready=mx5::runtime::gear_socket(root_,true,"g3-gear-ready");
       owner_query_=ask(c,DBUS_SERVICE_DBUS,DBUS_PATH_DBUS,DBUS_INTERFACE_DBUS,"GetNameOwner",bcm());
       while(dbus_connection_read_write(c,0)) {
         while(DBusMessage* m=dbus_connection_pop_message(c)) {
           message(c,m);dbus_message_unref(m);
         }
-        pollfd fds[]={{wake_[0],POLLIN,0},{fd,short(POLLIN|(dbus_connection_has_messages_to_send(c)?POLLOUT:0)),0}};
-        int n=poll(fds,2,-1);
+        pollfd fds[]={{wake_[0],POLLIN,0},{fd,short(POLLIN|(dbus_connection_has_messages_to_send(c)?POLLOUT:0)),0},
+                      {ready,POLLIN,0}};
+        int n=poll(fds,3,-1);
         if(n<0 && errno==EINTR)continue;
         if(n<0 || fds[0].revents)break;
+        if(fds[2].revents&POLLIN)worker_ready(ready);
       }
+      if(ready>=0)close(ready);
     }
     if(peer_>=0) { close(peer_);peer_=-1; }
-    owner_[0]=0;gear_query_=owner_query_=0;
+    latest_=mx5::navigation::ParkGear();owner_[0]=0;gear_query_=owner_query_=0;
     dbus_connection_close(c);dbus_connection_unref(c);
   }
 };

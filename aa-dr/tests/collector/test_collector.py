@@ -436,7 +436,6 @@ class CollectorTests(unittest.TestCase):
 
     def test_gear_notification_wins_over_query_on_each_owner(self):
         import select
-        import struct
         bus = self.root / 'bus'
         address = 'unix:path=' + str(bus)
         conf = self.root / 'bus.conf'
@@ -448,34 +447,55 @@ class CollectorTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.02)
         self.config.write_text(self.config.read_text().replace('OBSERVE', 'BETA'))
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.addCleanup(listener.close)
-        listener.bind('\0' + str(self.root) + '/g3-gear')
-        listener.listen(1)
-        listener.settimeout(5)
         p = self.spawn('--bus-address', address)
         self.wait_boot(p)
-        for i in range(2):
-            owner = subprocess.Popen([str(FAKE_BCA), address, '--gear'], stdin=subprocess.PIPE,
+
+        def worker():
+            proc = subprocess.Popen([str(BUILD / 'test_channel'), '--gear', str(self.root)],
+                                    stdout=subprocess.PIPE, bufsize=0)
+            self.addCleanup(proc.communicate)
+            self.addCleanup(proc.terminate)
+            return proc
+
+        def observation(proc):
+            while True:
+                self.assertTrue(select.select([proc.stdout], [], [], 4)[0],
+                                'no gear observation on worker attach')
+                line = proc.stdout.readline()
+                self.assertTrue(line, 'worker closed before a gear observation')
+                stamp, gen, src, value = map(int, line.split())
+                if src:
+                    return stamp, gen, src, value
+
+        for i, option in enumerate(('--gear', '--gear-cache', '--gear')):
+            owner = subprocess.Popen([str(FAKE_BCA), address, option], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, bufsize=0)
             try:
                 self.assertTrue(owner.stdout.readline().startswith(b'ready '))
                 self.assertTrue(select.select([owner.stdout], [], [], 5)[0], 'missing GetGearPos')
                 self.assertEqual(owner.stdout.readline(), b'gear query\n')
-                if i == 0:
-                    pipe, _ = listener.accept()
-                    self.addCleanup(pipe.close)
-                    pipe.settimeout(5)
-                while True:
-                    t, gen, src, value = struct.unpack('=QIHH', pipe.recv(16))
-                    if src:
-                        break
-                self.assertEqual((src, value), (2, 4))
-                if i:
+                if i < 2:
+                    # BCM has sent all its messages. Attach a worker later,
+                    # with no further publication to trigger the handoff.
+                    proc = worker()
+                stamp, gen, src, value = observation(proc)
+                self.assertEqual((src, value), (1, 14) if i == 1 else (2, 4))
+                if i < 2:
+                    # The first worker is a delivery barrier. The second
+                    # must receive the same observation with its exact stamp.
+                    proc.terminate()
+                    proc.communicate(timeout=5)
+                    proc = worker()
+                    stamp2, gen, src2, value2 = observation(proc)
+                    self.assertEqual((stamp2, src2, value2), (stamp, src, value))
+                if i == 2:
                     self.assertGreater(gen, previous)
                 previous = gen
-                self.assertFalse(select.select([pipe, owner.stdout], [], [], .2)[0],
+                self.assertFalse(select.select([proc.stdout, owner.stdout], [], [], .2)[0],
                                  'late cached reply or duplicate query')
+                if i == 0:
+                    proc.terminate()
+                    proc.communicate(timeout=5)
             finally:
                 owner.communicate(b'quit\n', timeout=5)
 

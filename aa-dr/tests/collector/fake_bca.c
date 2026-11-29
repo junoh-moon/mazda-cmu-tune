@@ -69,7 +69,8 @@ static void append_status(DBusMessageIter *it, int a, int b, int c, int d, const
 
 int main(int argc, char **argv) {
     if (argc < 2) return 64;
-    int gear = argc > 2 && !strcmp(argv[2], "--gear");
+    int cache_only = argc > 2 && !strcmp(argv[2], "--gear-cache");
+    int gear = cache_only || (argc > 2 && !strcmp(argv[2], "--gear"));
     int named = !(argc > 2 && !strcmp(argv[2], "--no-name"));
     no_object = argc > 2 && !strcmp(argv[2], "--no-object");
     lds = argc > 4 && !strcmp(argv[2], "--lds");
@@ -121,7 +122,8 @@ int main(int argc, char **argv) {
                 DBusMessage *s = dbus_message_new_signal("/com/jci/vbs/bcm", "com.jci.vbs.bcm", "GearPosNotification");
                 unsigned char current = 4, cached = 14;
                 dbus_message_append_args(s, DBUS_TYPE_BYTE, &current, DBUS_TYPE_INVALID);
-                dbus_connection_send(c, s, 0); dbus_message_unref(s);
+                if (!cache_only) dbus_connection_send(c, s, 0);
+                dbus_message_unref(s);
                 DBusMessage *r = dbus_message_new_method_return(m);
                 dbus_message_append_args(r, DBUS_TYPE_BYTE, &cached, DBUS_TYPE_INVALID);
                 dbus_connection_send(c, r, 0); dbus_message_unref(r);

@@ -94,6 +94,7 @@ struct Wheel { uint64_t t; double mps; };
 // input is available after it, its raw_since_ns and whether it reset the
 // pipeline (CHANGED).
 struct Boundary { uint64_t t, since; bool bus, available, reset; };
+struct GearObservation { uint64_t available; N::ParkGear gear; };
 struct Input {
     std::vector<Raw> raws;
     std::vector<Fix> calls;   // OEM POSITION callbacks in time order
@@ -102,7 +103,7 @@ struct Input {
     // shadow_session/shadow_bus rows for --reverse-fence runtime, sorted by
     // time across files (trace.1 then trace.0 are read in file order).
     std::vector<Boundary> boundaries;
-    std::vector<N::ParkGear> gears;
+    std::vector<GearObservation> gears;
     std::string boot_id, position_source;
     unsigned files, input_resets, motion_events;
 };
@@ -428,8 +429,11 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
         if (k == "g3_gear") {
             uint64_t t, gen, src, value;
             if (u64_field(l,"mono_ns",&t) && u64_field(l,"gen",&gen) && gen<=UINT32_MAX &&
-                u64_field(l,"src",&src) && src<=2 && u64_field(l,"gear",&value) && value<=255)
-                in->gears.push_back({t,uint32_t(gen),uint16_t(src),uint16_t(value)});
+                u64_field(l,"src",&src) && src<=2 && u64_field(l,"gear",&value) && value<=255) {
+                uint64_t at=t;
+                u64_field(l,"at_ns",&at);
+                in->gears.push_back({std::max(t,at),{t,uint32_t(gen),uint16_t(src),uint16_t(value)}});
+            }
         } else if (k == "motion_batch") {
             uint64_t epoch = 0;
             u64_field(l, "epoch", &epoch);
@@ -573,7 +577,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     std::stable_sort(in->boundaries.begin(), in->boundaries.end(),
                      [](const Boundary& a, const Boundary& b) { return a.t < b.t; });
     std::stable_sort(in->gears.begin(),in->gears.end(),
-        [](const N::ParkGear& a,const N::ParkGear& b) { return a.ns<b.ns; });
+        [](const GearObservation& a,const GearObservation& b) { return a.available<b.available; });
     std::stable_sort(in->raws.begin(), in->raws.end(),
                      [](const Raw& a, const Raw& b) { return a.t < b.t; });
     std::stable_sort(in->calls.begin(), in->calls.end(),
@@ -949,7 +953,7 @@ void worker_turn(uint64_t now) {
             record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
         }
         if (o.kind == A::Observation::SEND) beta->send(o);
-        if (o.kind == A::Observation::SEND && g3.active()) g3.location(g3_journal,o);
+        if (o.kind == A::Observation::SEND && g3.active()) g3.location(g3_journal,o,g3send.pending_or_active());
         if (o.kind == A::Observation::SEND && g3send.active()) g3send.send(g3_journal, o, now);
         if (o.kind == A::Observation::POSITION) {
             if (o.reason != A::CONTEXT_UNAVAILABLE) nav.enqueue_position(o);
@@ -972,14 +976,10 @@ void worker_turn(uint64_t now) {
         if (b.bus) { fence.bus_available = b.available; fence.bus_since = b.since; }
         else { fence.session_available = b.available; fence.session_since = b.since; }
     }
-    while (opt.park_heading && gear_index<in.gears.size() && in.gears[gear_index].ns<=now)
-    {
-        const N::ParkGear& g=in.gears[gear_index++];
-        nav.park_gear(g);
-        char line[128];
-        snprintf(line,sizeof line,"{\"kind\":\"g3_gear\",\"mono_ns\":%llu,\"gen\":%u,\"src\":%u,\"gear\":%u}",
-                 (unsigned long long)g.ns,g.generation,g.source,g.value);
-        g3_journal.line(line);
+    while (opt.park_heading && gear_index<in.gears.size() && in.gears[gear_index].available<=now) {
+        const GearObservation& obs=in.gears[gear_index++];
+        nav.park_gear(obs.gear);
+        R::g3_log_gear(g3_journal,obs.gear,obs.available);
     }
     while (raw_index < in.raws.size() && in.raws[raw_index].t <= now) {
         const Raw& r = in.raws[raw_index++];

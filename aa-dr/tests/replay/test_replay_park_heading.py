@@ -14,6 +14,28 @@ import unittest
 import test_replay_g3_garage as garage
 
 
+def trace_with_gap(trace, sensor):
+    """A 300 ms wheel or yaw hole after explicit reverse at 125 s."""
+    seq = 0
+    rows = [json.loads(line) for line in trace.splitlines()]
+    for row in rows:
+        if row["kind"] != "motion_batch":
+            continue
+        kept = []
+        for event in row["events"]:
+            if event[0] == sensor and 126e9 < event[2] < 126.2e9:
+                if sensor == 1 or event[2] > 126.1e9:
+                    continue
+                # An empty gyro window identifies the hole early. A silent
+                # timeout would also drop queued wheels and mask the yaw guard.
+                event[2], event[4], event[8] = 126060000000, 0, 0
+            seq += 1
+            event[1] = seq  # preserve transport continuity
+            kept.append(event)
+        row["events"] = kept
+    return "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+
+
 class ReversePark(unittest.TestCase):
     def test_chain_uses_previous_output_and_rejects_lost_evidence(self):
         tool = Path(garage.__file__).resolve().parents[2] / "tools/replay_garage_chain.py"
@@ -41,34 +63,43 @@ class ReversePark(unittest.TestCase):
                 result = subprocess.run(args, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 sends = garage.rows(out / "2" / "sends.jsonl")
-                loc = [r for r in garage.rows(out / "2" / "g3.jsonl") if r["kind"] == "g3_loc"]
-                self.assertTrue(loc, "departure must keep the selected and stock bearings")
+                rows = garage.rows(out / "2" / "g3.jsonl")
+                loc = [r for r in rows if r["kind"] == "g3_loc"]
+                if name == "confirmed":
+                    self.assertTrue(loc, "departure must keep the selected and stock bearings")
                 for row, packet in zip(loc, sends):
                     self.assertEqual(row["d"][0], packet["t_ns"] // 1000000)
                 return sum(bool(r.get("g3_bearing") or r["choice"] == 6) for r in sends if not r["utc"])
-            def gear(sec, gen, src, value):
+            def gear(sec, gen, src, value, **delivery):
                 with (first / "trace.0.jsonl").open("a") as trace:
                     print(json.dumps(dict(kind="g3_gear", mono_ns=sec*10**9, gen=gen,
-                                          src=src, gear=value), separators=(",", ":")), file=trace)
+                                          src=src, gear=value, **delivery), separators=(",", ":")), file=trace)
             gear(10, 1, 1, 4)  # cached forward only
             self.assertEqual(chain("cached"), 0)
+            trace = first / "trace.0.jsonl"
+            cached = trace.read_bytes()
+            # Same original timestamp as the positive control. A worker
+            # attaching after the last FIX cannot certify it retroactively.
+            gear(25, 1, 2, 4, at_ns=120*10**9)
+            self.assertEqual(chain("late-attach"), 0)
+            trace.write_bytes(cached)
+            for value in (0, 14):
+                with self.subTest(gear=value):
+                    gear(25, 1, 2, value)
+                    self.assertEqual(chain("gear-" + str(value)), 0)
+                trace.write_bytes(cached)
             gear(25, 1, 2, 4)
             carriers = chain("confirmed")
             self.assertGreater(carriers, 0)
             print(f"confirmed reverse park: {carriers} pre-FIX heading sends")
-            # A turn in the unobserved interval cannot be recovered. Remove
-            # the yaw samples from the moving spiral after the last GPS fix.
-            trace = first / "trace.0.jsonl"
             complete = trace.read_text()
-            edited = []
-            for line in complete.splitlines():
-                row = json.loads(line)
-                if row["kind"] == "motion_batch":
-                    row["events"] = [e for e in row["events"] if not
-                                     (e[0] == 2 and 123e9 < e[2] < 127e9)]
-                edited.append(json.dumps(row, separators=(",", ":")))
-            trace.write_text("\n".join(edited) + "\n")
-            self.assertEqual(chain("yaw-gap"), 0)
+            for sensor in (1, 2):
+                with self.subTest(missing_sensor=sensor):
+                    trace.write_text(trace_with_gap(complete, sensor))
+                    self.assertEqual(chain("gap-" + str(sensor)), 0)
+            trace.write_text(complete)
+            gear(145, 2, 0, 0)  # SAVE LOGS, collector exits at the same park
+            self.assertEqual(chain("parked-close"), carriers)
             trace.write_text(complete)
             gear(128, 2, 0, 0)  # service owner lost while the car turns
             self.assertEqual(chain("lost"), 0)
@@ -91,6 +122,23 @@ class ReversePark(unittest.TestCase):
                     if mode == "observation-ended":
                         token.write_text(f"mx5g3end 1 {garage.BOOT_A} observation_ended\n")
                     self.assertEqual(chain(mode, seed), 0)
+
+    def test_departure_rows_end_with_the_send_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trip = Path(tmp)
+            store = trip / "store"
+            store.mkdir()
+            garage.write_trip(trip, garage.BOOT_A, lambda t: 0, lambda t: 0,
+                              90, 40, 50, None)
+            subprocess.run([os.path.abspath(garage.base.TOOL), "--trip", str(trip),
+                            "--real-only", "--g3", "on", "--g3-garage", "on",
+                            "--g3-send", "on", "--g3-store", str(store), "--g3-out", "rows"],
+                           cwd=tmp, stdout=subprocess.DEVNULL, check=True)
+            rows = garage.rows(trip / "rows")
+            end = next(i for i, r in enumerate(rows)
+                       if r["kind"] == "g3_send" and r["event"] == "none")
+            self.assertFalse(any(r["kind"] == "g3_loc" for r in rows[end:]),
+                             "departure rows continued after garage carry was refused")
 
     def test_confirmed_course_survives_reverse_parking(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2006,7 +2006,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       }
       j.observation_line(line,o);
       if(o.kind==A::Observation::SEND)beta.send(o);
-      if(o.kind==A::Observation::SEND && g3.active())g3.location(j,o);
+      if(o.kind==A::Observation::SEND && g3.active())g3.location(j,o,g3_send.pending_or_active());
       if(o.kind==A::Observation::SEND && g3_send.active())g3_send.send(j,o,clock_ns(0));
       if(o.kind==A::Observation::POSITION && o.reason==A::CONTEXT_UNAVAILABLE) {
         // A pool miss keeps the raw input but cannot establish a usable
@@ -2221,11 +2221,9 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
     bool gear_ready=false;
     if(capture && !j.failed && motion.wait_for_input(wait_ms,gear_channel.fd(),&gear_ready)>=0) {
-      if(gear_ready)gear_channel.ready(clock_ns(0),[&](N::ParkGear g) {
+      if(gear_ready)gear_channel.ready(clock_ns(0),[&](N::ParkGear g,uint64_t available) {
         navigation.park_gear(g);
-        snprintf(line,sizeof line,"{\"kind\":\"g3_gear\",\"mono_ns\":%llu,\"gen\":%u,\"src\":%u,\"gear\":%u}",
-                 (unsigned long long)g.ns,g.generation,g.source,g.value);
-        j.line(line);
+        g3_log_gear(j,g,available);
       });
       continue;
     }

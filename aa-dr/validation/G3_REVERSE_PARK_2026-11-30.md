@@ -37,8 +37,45 @@ observer powered off leaves the same replay inputs as a stationary park.
 At first admission, boot 85 measured 70.8 m and −272.6° before the session;
 boot 87 measured 121.3 m and −32.1°. Both had 0 incomplete moving gyro
 intervals in the supplied stream. These measurements did not move the start
-position. Boot 87 used 192 LOCATION decision rows (9768 uncompressed bytes),
-139 gear rows (9398 bytes) and two first-sensor rows (156 bytes).
+position. In the reviewed build boot 87 used 192 LOCATION decision rows
+(9,768 uncompressed bytes). Ending the rows with the send decision leaves
+one row (51 bytes), 139 reconstructed gear rows (9,398 bytes) and two
+first-sensor rows (156 bytes).
+
+## SAVE LOGS and journal budget
+
+Boot 87's collector ended at 3221.94 s, before the capture stop at 3222.63 s.
+Replaying that loss at its observed time replaced S784 with heading-free
+S785 on the original branch. The corrected worker keeps S784 with the same
+heading and budget. The synthetic two-boot case keeps all 82 pre-FIX sends
+after a collector close at the park. Capture stop accepts the wheel watch in
+either order. A wheel gap during motion still invalidates the proof.
+
+Across the same 85 boots, incremental uncompressed bytes for new rows and
+fields were as follows. Each new row includes its newline. A field inside
+a new row is counted once. Percentiles use linear interpolation.
+
+| Build | Min | P25 | Median | P75 | P95 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| Before the fix | 0 | 0 | 3,718 | 11,515 | 32,786 | 102,100 |
+| After the fix | 0 | 0 | 227 | 2,463 | 12,193 | 20,435 |
+
+Boot 46 supplied the original maximum. Its 1,879 LOCATION rows took
+101,865 bytes. The two raw rows, one admission row and extra start field
+took the remaining 235 bytes. It now logs 31 LOCATION rows and adds
+1,652 bytes in total. The new maximum is boot 80. Boot 87 went from
+20,188 to 10,471 bytes. These replays reconstruct gear observations and
+do not include the optional live attach timestamp.
+
+The gyro rail allowance remains 12°/s of moving rail time (1.2° per
+100 ms), with clipping at about −77.2°/s and +77.3°/s. Of 61 raw rail
+windows, 18 had a fresh moving wheel. None fell within the 79 recorded
+reverse intervals (reverse lamp on or gear 14, 39 of 85 boots). This is
+limited to recorded direction evidence. In a synthetic reverse turn a rail
+sample substituted for a true 16°/s rate gave a 6.15° heading error.
+The existing allowance does not cover that increment. A single-sample
+allowance of at least 6.15° would cover this example. It is not a measured
+bound for a genuine clipped turn.
 
 ## Consecutive boots
 

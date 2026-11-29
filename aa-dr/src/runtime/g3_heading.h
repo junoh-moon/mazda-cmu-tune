@@ -105,6 +105,8 @@ static const double G3_STARTUP_DRIFT_DEG_S=2.5;
 static const double G3_STARTUP_DRIFT_WINDOW_S=60.0;
 // g3_first "t30" row: this long after the first LOCATION send.
 static const uint64_t G3_FIRST_WINDOW_NS=30000000000ULL;
+// A garage window can wait indefinitely for its first moving wheel.
+static const unsigned G3_LOCATION_ROWS_MAX=1024;
 // The first M-accepted course CONFIRMS a carried heading within this error.
 static const double G3_CONFIRM_MAX_DEG=30.0;
 // Store writes stop for the boot after this many consecutive failures.
@@ -939,6 +941,16 @@ inline void* g3_store_main(void* argument) {
     return 0;
 }
 
+// Both clocks matter on worker attach. Older journals have only mono_ns.
+template<class J> void g3_log_gear(J& j,const navigation::ParkGear& g,uint64_t available) {
+    char extra[40]="",line[160];
+    if(available>g.ns)
+        snprintf(extra,sizeof extra,",\"at_ns\":%llu",(unsigned long long)available);
+    snprintf(line,sizeof line,"{\"kind\":\"g3_gear\",\"mono_ns\":%llu,\"gen\":%u,\"src\":%u,\"gear\":%u%s}",
+             (unsigned long long)g.ns,g.generation,g.source,g.value,extra);
+    j.line(line);
+}
+
 // ---- tracker inputs ------------------------------------------------------------
 static const double G3_PI=3.14159265358979323846;
 inline double g3_wrap360(double d) { d=fmod(d,360.0);if(d<0)d+=360.0;return d>=360.0?0.0:d; }
@@ -1236,9 +1248,11 @@ public:
             else if(get32(o.original+44)==0)++stock_zero_;
         }
     }
-    template<class J> void location(J& j,const adapter::Observation& o) {
+    template<class J> void location(J& j,const adapter::Observation& o,bool departure_pending) {
         send(o);
-        if(!park_diagnostics_ || !garage_ || course_done_ || !o.has_payload || o.type!=1)return;
+        if(!park_diagnostics_ || !garage_ || !departure_pending || course_done_ ||
+           location_rows_>=G3_LOCATION_ROWS_MAX || !o.has_payload || o.type!=1)return;
+        ++location_rows_;
         row(j,",\"d\":[%llu,%u,%ld,%ld,%u,%u,%u,%d]}","g3_loc",(unsigned long long)(o.mono_ns/1000000),
             o.call_sequence,o.original[40]?lround(get32(o.original+44)/1e5):-1L,
             o.outgoing[40]?lround(get32(o.outgoing+44)/1e5):-1L,
@@ -1546,6 +1560,7 @@ private:
     double session_m0_;
     bool start_done_, t30_done_, course_done_;
     bool park_diagnostics_=true, pre_reported_=false;
+    unsigned location_rows_;
     bool t30_pre_, garage_exit_budget_, mark_diagnostics_, nofix_;
     bool stock_valid_, stock_has_;
     double stock_deg_, stock_speed_;
@@ -1588,8 +1603,9 @@ private:
         uint32_t gen, breaks, wheel_gaps;
         uint64_t stop;
         bool lost(const navigation::G3Motion& m,uint32_t generation) const {
-            return gen && (gen!=generation || wheel_gaps!=m.wheel_gaps ||
-                (breaks!=m.breaks-m.reverse_discards && (!stop || stop!=m.zero_since_ns)));
+            const bool same_stop=stop && stop==m.zero_since_ns;
+            return gen && (wheel_gaps!=m.wheel_gaps ||
+                (!same_stop && (gen!=generation || breaks!=m.breaks-m.reverse_discards)));
         }
         bool lost(const G3Sample& s) const { return lost(s.motion,s.gear_generation); }
     };
@@ -1629,7 +1645,7 @@ private:
         stored_=g3_record();
         start_ns_=age_s_=last_utc_s_=last_utc_mono_=0;
         carried_deg_=carried_unc_=prop_body_=prop_unc_=0;moved_m_=-1;
-        session_ns_=0;session_m0_=0;start_done_=t30_done_=course_done_=false;
+        session_ns_=0;session_m0_=0;start_done_=t30_done_=course_done_=false;location_rows_=0;
         stock_valid_=stock_has_=false;stock_deg_=0;stock_speed_=-1;stock_n_=stock_zero_=stock_none_=0;
         store_on_=pending_=in_flight_=written_=false;disk_=0;disk_flags_=0;disk_cdeg_=0;
         episode_id_=0;episode_needed_=episode_done_=episode_parked_=episode_stored_=false;episode_block_="none";
@@ -1693,7 +1709,7 @@ private:
             (stood_ && stood_body_ && m.breaks!=stood_at_.motion.breaks)) {
             // Ignition-off write: the break came while the car stood.
             if(stood_ && m.zero_since_ns==stood_at_.motion.zero_since_ns && !s.wheels_moving &&
-               (!stood_body_ || s.gear_generation==stood_at_.gear_generation) &&
+               (!stood_body_ || m.wheel_gaps==stood_at_.motion.wheel_gaps) &&
                m.discards==stood_at_.motion.discards && s.now>=stood_at_.now &&
                s.now-stood_at_.now<=G3_OFF_BLIND_MAX_NS) {
                 off_ref_=stood_ref_;off_body_=stood_body_;off_valid_=true;off_at_=stood_at_;off_deg_=stood_deg_;off_unc_=stood_unc_;
@@ -1724,8 +1740,12 @@ private:
             head_valid_=true;head_deg_=ref_deg_;head_unc_=ref_unc_;
         }
         const navigation::ParkBody& b=s.body;
+        // Once observed at this exact-zero stop, the parked body can keep
+        // that reference across a collector close, including the fsync write.
+        const bool same_stop=stood_ && stood_body_ && !s.wheels_moving && m.zero_since_ns &&
+            m.zero_since_ns==stood_at_.motion.zero_since_ns && b.fix_ns==stood_ref_.fix_ns;
         body_used_=garage_ && !head_valid_ && m.reverse_discards!=b.reverse_discards &&
-            b.continuous(m,s.gear_generation);
+            b.continuous(m,same_stop?stood_ref_.gear.generation:s.gear_generation);
         if(body_used_) {
             head_deg_=g3_wrap360((b.heading+turn-b.turn)*180/G3_PI);
             head_unc_=(b.uncertainty+time_coef(s,true)*(moving-b.moving)+
@@ -1968,7 +1988,7 @@ private:
         pending_discards_=m.discards;
         pending_proof_=ParkProof();
         if(head && (off?off_body_:body_used_))
-            pending_proof_={at.gear_generation,m.breaks-m.reverse_discards,m.wheel_gaps,at.motion.zero_since_ns};
+            pending_proof_={at.body.gear.generation,m.breaks-m.reverse_discards,m.wheel_gaps,at.motion.zero_since_ns};
         pending_ref_ns_=head?ref_ns:0;
         pending_audit_[0]=0;
         if(park_diagnostics_ && garage_ && head) {
@@ -2005,7 +2025,7 @@ private:
     bool off_store(const G3Sample& s,const char* io_block) {
         const navigation::G3Motion& m=s.motion;
         if(!store_on_ || s.wheels_moving || m.zero_since_ns!=off_at_.motion.zero_since_ns ||
-           (off_body_ && s.gear_generation!=off_at_.gear_generation) ||
+           (off_body_ && m.wheel_gaps!=off_at_.motion.wheel_gaps) ||
            m.discards!=off_at_.motion.discards || s.now<off_ns_ || s.now-off_ns_>G3_OFF_WRITE_MAX_NS) {
             off_valid_=false;return false;
         }

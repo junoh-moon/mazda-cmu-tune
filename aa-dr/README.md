@@ -11,15 +11,25 @@ Experimental **Android Auto (AA) / Dead Reckoning (DR)** research for first-gene
 
 In BETA with garage carry enabled, the collector subscribes to the BCM gear
 signal at service-bus startup. It requests the cached gear once per service
-owner. A later notification wins. Manual gear 1–6 from a notification can
+owner. A notification supersedes the cached reply and stays current until a
+change or loss of ownership. A worker attaching later receives the latest
+observation with its original monotonic time. A manual gear 1–6 notification can
 confirm an accepted outdoor GPS course when fresh wheels corroborate speed
 and the body estimate agrees with the course. A getter alone, neutral and
 the reverse lamp cannot establish this reference.
+
+BETA first needs three fixes at 20 km/h or more to assume forward travel,
+then an accepted course at 10 km/h or more within the smaller of its heading
+budget and 20° of the body estimate. This assumes the car does not travel
+backward through three such fast fixes with a forward gear engaged.
 
 On the first explicit reverse, BETA withdraws its assumed-forward position.
 G3 can still store the independently confirmed body direction, using signed
 gyro rotation in either gear and its existing uncertainty growth. A moving
 wheel or yaw gap, a sensor reset or a new gear owner invalidates that carry.
+Once all four wheels have stayed at zero in the same observed stop, a gear
+owner change or collector exit preserves the parked heading through SAVE LOGS.
+Wheel gaps, raw movement and the existing post-capture wheel watch still apply.
 The parked record can hold heading alone. Departure marks, previous-boot
 tokens and the 60° stored-budget limit still govern the next start.
 
@@ -39,14 +49,19 @@ initial budget degrees, moving seconds, signed and absolute rotation degrees,
 saturation allowance degrees, discontinuities, and last stopped wheel ms.
 Source 2 denotes a BCM notification. Zero source marks the ordinary BETA
 reference without a separate gear certificate. `g3_gear` records an owner
-boundary (0), cache reply (1) or notification (2). `g3_raw.v` holds the first
+boundary (0), cache reply (1) or notification (2). Its `mono_ns` is the
+observation time. A queued observation also carries `at_ns` when the worker
+accepted the connection later. Replay uses that time for delivery and the
+original time to compare against a fix. `g3_raw.v` holds the first
 four wheel counts or the first gyro sum and count. `pre` on the start and
 first wheel admission gives observed distance in metres, signed moving
 rotation in degrees and incomplete yaw intervals. These measurements do not
-authorize pre-session motion. Until the first accepted wheel-confirmed GPS
-course, `g3_loc.d` holds each LOCATION's receipt ms, call number, original
+authorize pre-session motion. While the garage send window is waiting or open,
+`g3_loc.d` holds each LOCATION's receipt ms, call number, original
 and outgoing bearing in tenths of a degree (−1 absent), adapter choice,
-reason, garage-bearing flag and send result. Join the window reason in
+reason, garage-bearing flag and send result. Logging ends at the first accepted
+wheel-confirmed course, a closed or refused window, or 1,024 rows per worker
+(81 KiB of uncompressed JSONL at the maximum field widths). Join the window reason in
 `g3_send`. All of these added fields are coordinate-free.
 
 

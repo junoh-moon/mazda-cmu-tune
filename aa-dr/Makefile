@@ -112,7 +112,7 @@ $(BUILD)/test_phone_imu: tests/collector/test_phone_imu.cpp $(COLLECTOR_HEADERS)
 	$(CXX) $(CXX_WARN) $(HOST_DBUS_FLAGS) tests/collector/test_phone_imu.cpp $(HOST_DBUS_LIBS) -lpthread -lrt -o $@
 $(BUILD)/fake_bca: tests/collector/fake_bca.c | $(BUILD)
 	$(CC) -std=gnu99 -O2 -Wall -Wextra -Werror $(HOST_DBUS_FLAGS) tests/collector/fake_bca.c $(HOST_DBUS_LIBS) -o $@
-test-collector: $(BUILD)/test_collector $(BUILD)/mx5dr-collector-host $(BUILD)/test_collector_journal $(BUILD)/test_journal $(BUILD)/test_adapter $(BUILD)/test_phone_imu $(BUILD)/fake_bca
+test-collector: $(BUILD)/test_channel $(BUILD)/test_collector $(BUILD)/mx5dr-collector-host $(BUILD)/test_collector_journal $(BUILD)/test_journal $(BUILD)/test_adapter $(BUILD)/test_phone_imu $(BUILD)/fake_bca
 	$(BUILD)/test_phone_imu
 	$(BUILD)/test_collector_journal
 	@set -e; for scenario in startup during query invalid healthy; do $(BUILD)/test_collector_journal --storage $$scenario; done

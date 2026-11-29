@@ -51,11 +51,12 @@ static void send_token_motion(N::MotionSender& sender,uint64_t& sequence,unsigne
     }
 }
 
+static const unsigned BETA_MOTION_YAW_PERIOD_MS=100;
 static void send_beta_motion(N::MotionSender& sender,uint64_t& sequence,unsigned ms,uint64_t now,
         unsigned pre_ms,double wheel_kmh,bool send_reverse,bool reverse,
         const FixtureMotionRetryObserver* observer=0) {
     for(unsigned kind=1;kind<=3;++kind) {
-        if(kind==N::YAW && ms%100)continue;
+        if(kind==N::YAW && ms%BETA_MOTION_YAW_PERIOD_MS)continue;
         // Before the session: 10 Hz, every event excluded.
         if(ms<pre_ms && ms%100)continue;
         if(kind==N::REVERSE && !send_reverse)continue;
@@ -718,7 +719,7 @@ int main(int argc,char** argv) {
     const uint64_t start=clock_ns(0);
     const bool g3_move=scenario=="g3_move";
     const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
-    uint64_t last_move_wheel_ns=0,move_wheel_gap_ns=0,move_wheel_gap_start=0;
+    uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
     bool motion=true;
     int g3_inject_t=-1;
     uint64_t abort_ns=0,abort_closed_ns=0;
@@ -766,12 +767,12 @@ int main(int argc,char** argv) {
         const bool send_reverse=contradict ? ms==8000+4400 :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
         if(motion) {
-            if(g3_move && !g3_injected) {
-                if(last_move_wheel_ns && now-last_move_wheel_ns>move_wheel_gap_ns) {
-                    move_wheel_gap_ns=now-last_move_wheel_ns;
-                    move_wheel_gap_start=last_move_wheel_ns;
+            if(g3_move && !g3_injected && ms%BETA_MOTION_YAW_PERIOD_MS==0) {
+                if(last_move_yaw_ns && now-last_move_yaw_ns>move_yaw_gap_ns) {
+                    move_yaw_gap_ns=now-last_move_yaw_ns;
+                    move_yaw_gap_start=last_move_yaw_ns;
                 }
-                last_move_wheel_ns=now;
+                last_move_yaw_ns=now;
             }
             send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,contradict || ms==pre_ms);
         }
@@ -1526,7 +1527,7 @@ int main(int argc,char** argv) {
             if(g3_move && missing_sensor_reset.empty() && line.find("{\"kind\":\"shadow_pipeline_reset\"")==0 &&
                line.find("\"reason\":\"MISSING_SENSOR\"")!=std::string::npos) {
                 const uint64_t reset=strtoull(line.c_str()+line.find("\"mono_ns\":")+10,0,10);
-                if(reset>=move_wheel_gap_start) { missing_sensor_ns=reset;missing_sensor_reset=line; }
+                if(reset>=move_yaw_gap_start) { missing_sensor_ns=reset;missing_sensor_reset=line; }
             }
             if(line.find("{\"kind\":\"g3_store\"")!=0)continue;
             if(line.find("\"event\":\"missing\"")!=std::string::npos &&
@@ -1625,8 +1626,8 @@ int main(int argc,char** argv) {
         } else if(g3_move) {
             // The car drove off (a wheel above zero) during the blocked fsync
             // step: cancelled before the rename, nothing stored.
-            printf("g3_move input: wheel_gap_ms=%.1f gap_start_ms=%.1f hook_calls=%d hook_seen_ms=%d "
-                   "capture_stop_ms=%.1f lagging=%d\n",move_wheel_gap_ns/1e6,(move_wheel_gap_start-start)/1e6,
+            printf("g3_move input: yaw_gap_ms=%.1f gap_start_ms=%.1f hook_calls=%d hook_seen_ms=%d "
+                   "capture_stop_ms=%.1f lagging=%d\n",move_yaw_gap_ns/1e6,(move_yaw_gap_start-start)/1e6,
                    hook_calls.load(),g3_inject_t<0?-1:g3_inject_t+int(PRELUDE),(stop_begin-start)/1e6,int(lagging));
             printf("g3_move: cancelled_at_rename=%u why=%s latency_ms=%.0f\n",cancelled_rename,cancel_why.c_str(),
                    cancel_latency_ms);
@@ -1635,7 +1636,7 @@ int main(int argc,char** argv) {
                 if(!missing_sensor_reset.empty())puts(missing_sensor_reset.c_str());
                 puts(early_off_write.c_str());
             }
-            if(move_wheel_gap_ns>N::G3_WHEEL_GAP_NS && missing_sensor_ns && off_begin>=missing_sensor_ns && g3_inject_t<0 &&
+            if(move_yaw_gap_ns>N::G3_YAW_HOLE_NS && missing_sensor_ns && off_begin>=missing_sensor_ns && g3_inject_t<0 &&
                hook_calls.load()==1 && !cancelled) {
                 // The authored stream broke the yaw chain while parked. The early ignition-off
                 // write synced the record, so the 60 s rewrite and drive-off were never exercised.

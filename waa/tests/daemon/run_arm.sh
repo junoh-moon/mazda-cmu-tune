@@ -19,6 +19,12 @@ echo "ARM daemon maximum required GLIBC_$newest"
 # the reader of the diagnostic wl12xx.ko (fwread.c) against its fake nl80211 peer, cross-built, the car's libc
 make build/arm/test_fwread ARM_CC="$cc" ARM_SYSROOT="$sysroot"
 "$qemu" -L "$root" build/arm/test_fwread
+# the reader of the hands-free voice link (calllink.c) beside the stock Bluetooth stack: the stock libbluego.so
+# loaded by the fixture, synthetic HCI events through the stock handlers, the library accepted by its pinned hash
+make build/arm/calllink_stack ARM_CC="$cc" ARM_SYSROOT="$sysroot"
+work=$(mktemp -d)
+"$qemu" -L "$root" -E LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib build/arm/calllink_stack "$work" || { rm -rf "$work"; exit 1; }
+rm -rf "$work"
 python3 tests/daemon/test_daemon.py "$qemu" -L "$root" "$exe"
 python3 tests/daemon/test_evidence.py "$qemu" -L "$root" "$exe"
 exec python3 tests/daemon/test_tune.py "$qemu" -L "$root" "$exe"

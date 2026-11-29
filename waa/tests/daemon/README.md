@@ -10,6 +10,8 @@ Both suites create a private bus, FIFO, shim state files, TCP sockets and real P
 
 Only tests calling `use_clock()` enable the offset. Each advance wakes the shipped daemon through its existing inotify watch. The preload applies the offset when its main poll returns and acknowledges on the next poll, after the loop has processed the step. The default mode includes real elapsed time within each pass. The listener tests use `stepped=True` to hold coordinator time fixed across fixture I/O. Once both sides have observed the edge, `run_poll_timeouts()` lets each real main-poll expiration advance the clock by the requested wait. Run `python3 waa/tests/daemon/clock_controls.py` to verify that 68 s, 32 s and 22 s mutations of the 80 s, 40 s and 15 s product windows each fail their designated test.
 
+The voice-link reader (`daemon/calllink.c`) has three gates. `make -C waa test-calllink` runs it against a constructed `/proc` tree: the rows of a call, unequal looks, each refusal (`hash`, `map`, `read`, `range`), a stack process that is gone or replaced, the row limit of one link, and a record of every read (how many a second, and that no read touches the bytes that can hold the phone's address). `run_arm.sh` runs the same reader beside the stock ARM `libbluego.so` under QEMU (`calllink_stack.c`): synthetic HCI events go through the stock handlers, every field has a value of its own, and the stock library must match the pinned hash. `test_call_link_refuses_another_library` and `test_call_link_rows_of_a_call` drive the daemon itself during a wireless session; the second needs the stock library (`MX5DR_STOCK_ROOT` or the ARM run's root) and is skipped without it.
+
 ## Negative controls
 
 | Removing this behavior | Regression that detects it |

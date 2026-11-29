@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#ifdef MX5DR_TEST_STEP_CLOCK
+#include <atomic>
+#endif
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -13,9 +16,22 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef MX5DR_TEST_STEP_CLOCK
+// Test-build ingress clock: the paced-drive fixture advances the same shared
+// monotonic clock as runtime.cpp. The product build compiles the real clock.
+extern "C" {
+extern std::atomic<uint64_t> mx5dr_test_clock_ns;
+extern std::atomic<unsigned> mx5dr_test_clock_on;
+}
+#endif
+
 namespace mx5 { namespace navigation {
 namespace {
 uint64_t checked_time() {
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))
+        return mx5dr_test_clock_ns.load(std::memory_order_acquire);
+#endif
     timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now) || now.tv_sec<0)return 0;
     return uint64_t(now.tv_sec)*1000000000ULL+now.tv_nsec;

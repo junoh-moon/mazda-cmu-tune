@@ -18,8 +18,18 @@
 #include <vector>
 #include "model_bus_fixture.h"
 #include "motion_sender_fixture.h"
+#include "stepped_clock_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
+// Defined once here for the test-only stepped clock shared with channel.cpp.
+extern "C" {
+std::atomic<uint64_t> mx5dr_test_clock_ns(0);
+std::atomic<unsigned> mx5dr_test_clock_on(0);
+std::atomic<uint64_t> mx5dr_test_turns(0);
+std::atomic<uint64_t> mx5dr_test_drains(0);
+void mx5dr_test_worker_turn() { mx5dr_test_turns.fetch_add(1,std::memory_order_release); }
+void mx5dr_test_drain_done() { mx5dr_test_drains.fetch_add(1,std::memory_order_release); }
+}
 static char motion_channel[80];
 static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
 static void until(uint64_t ns) {
@@ -54,8 +64,9 @@ static void send_token_motion(N::MotionSender& sender,uint64_t& sequence,unsigne
 static const unsigned BETA_MOTION_YAW_PERIOD_MS=100;
 static void send_beta_motion(N::MotionSender& sender,uint64_t& sequence,unsigned ms,uint64_t now,
         unsigned pre_ms,double wheel_kmh,bool send_reverse,bool reverse,
-        const FixtureMotionRetryObserver* observer=0) {
+        const FixtureMotionRetryObserver* observer=0,bool skip_wheels=false) {
     for(unsigned kind=1;kind<=3;++kind) {
+        if(skip_wheels && kind==N::WHEELS)continue;
         if(kind==N::YAW && ms%BETA_MOTION_YAW_PERIOD_MS)continue;
         // Before the session: 10 Hz, every event excluded.
         if(ms<pre_ms && ms%100)continue;
@@ -255,7 +266,8 @@ static bool token_scenario(const std::string& s) {
 static bool pre_session_scenario(const std::string& s) { return s=="g3_send_premove" || s=="g3_send_prestill"; }
 static const unsigned PRE_SESSION_MS=3000;
 static bool g3_nofix_scenario(const std::string& s) {
-    return s=="g3_send_nofix" || s=="g3_send_nofix_abort";
+    return s=="g3_send_nofix" || s=="g3_send_nofix_abort" || s=="g3_send_nofix_late" ||
+           s=="g3_send_nofix_stale";
 }
 static bool g3_send_scenario(const std::string& s) {
     return s=="g3_send" || s=="g3_send_conflict" || s=="g3_send_off" || s=="g3_send_abort" ||
@@ -720,7 +732,13 @@ int main(int argc,char** argv) {
                                 scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?63000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
-    const uint64_t start=clock_ns(0);
+    // Paced drives use the real clock only to space the fixture's offers.
+    // The product sees a stepped clock advanced by the authored 20 ms step
+    // after each offer, once the worker has taken its turn. A busy host can
+    // delay an offer without aging the product's input.
+    const bool paced=g3_send_case;
+    const uint64_t start=fixture_sender_clock_ns();
+    if(paced)stepped_begin(start);
     const bool g3_move=scenario=="g3_move";
     const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
     uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
@@ -743,7 +761,20 @@ int main(int argc,char** argv) {
     unsigned resume_a_ms=0,resume_b_ms=0;double resume_a_lat=0,resume_b_lat=0;
     unsigned cadence_phase[3]={0,0,0};
     for(unsigned ms=0;ms<=end_ms;ms+=20) {
-        until(start+uint64_t(ms)*1000000ULL);
+        const uint64_t due=start+uint64_t(ms)*1000000ULL;
+        until(due);
+        SteppedTurnAck ack(paced);
+        if(paced) {
+            if(scenario=="g3_send_nofix_late" && ms==5500) {
+                // Deliberate host stall: the fixture offers the next input
+                // 360 ms late in wall time. Stepped time must not age.
+                until(due+360000000ULL);
+                fprintf(stderr,"paced_wall_late ms=%u lateness_ns=%llu\n",ms,
+                        (unsigned long long)(fixture_sender_clock_ns()-due));
+                fflush(stderr);
+            }
+            stepped_set(due);
+        }
         const uint64_t now=clock_ns(0);
         // Scenario time t; prelude: forced 2 Hz mode-1 fixes, no scenario event.
         bool prelude=false;unsigned t=ms;
@@ -760,6 +791,12 @@ int main(int argc,char** argv) {
         // the begin row must precede the injected state change with a margin.
         const bool g3_injected=g3_inject_t>=0 && int(t)>=g3_inject_t+300;
         if(scenario=="silence" && !prelude && t==4000)motion=false;
+        // The stale-side control withholds wheels only (yaw continues) so the
+        // window ends on wheel_stale. The fresh side is the ordinary stepped
+        // drive: first_fix must still end it after a 360 ms wall pause.
+        // Exact 349/350/351 ms wheel-freshness and 249/250/251 ms ingress
+        // boundaries have their own pure decision tests.
+        const bool motion_gap=scenario=="g3_send_nofix_stale" && ms>=5400 && ms<5640;
         // nofix: the car drives, then stands still, all before the first fix.
         const double wheel_kmh=g3_send_case?(ms>=6000+pre_ms?kmh:
                                             scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
@@ -770,7 +807,7 @@ int main(int argc,char** argv) {
         // g3_fault (rule F v5): every G3 heading derives from the assumption.
         const bool send_reverse=contradict ? ms==8000+4400 :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
-        if(motion) {
+        if(motion && !motion_gap) {
             if(g3_move && !g3_injected && ms%BETA_MOTION_YAW_PERIOD_MS==0) {
                 if(last_move_yaw_ns && now-last_move_yaw_ns>move_yaw_gap_ns) {
                     move_yaw_gap_ns=now-last_move_yaw_ns;
@@ -778,7 +815,10 @@ int main(int argc,char** argv) {
                 }
                 last_move_yaw_ns=now;
             }
-            send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,contradict || ms==pre_ms);
+            // Gap cases withhold wheels only: yaw continues, so a yaw break
+            // cannot end the window before the wheel-staleness decision.
+            send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,
+                             contradict || ms==pre_ms,0,motion_gap);
         }
         if(prelude) {
             if(ms%500==0) {
@@ -968,6 +1008,10 @@ int main(int argc,char** argv) {
         if(scenario=="withdrawn_class" && t>=6000)assert(!replaced);
         if(scenario=="disable" && replaced && t>=5200)++replaced_after_disable;
     }
+    // The stop check is once per second of the product clock. Let that clock
+    // run in real time again before asking the worker to stop, or a frozen
+    // stepped clock would keep the join waiting forever.
+    if(paced)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
@@ -1027,12 +1071,17 @@ int main(int argc,char** argv) {
                scenario.c_str(),calls.size(),bearing,first_ms,last_ms,unsigned(e6),choice6,starts,ends,conflicts,
                start_row.c_str(),end_row.c_str());
         if(garage_nofix) {
+            // The stale-side control ends the window on the wheel gap, not on
+            // the first real fix; both sides use the same stepped drive.
+            const bool want_stale=scenario=="g3_send_nofix_stale";
             assert(has_text(restore,"\"reason\":\"chain_depart\""));
             assert(starts==1 && ends==1 && !choice6);
-            assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":"\"why\":\"first_fix\""));
+            assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":
+                   want_stale?"\"why\":\"wheel_stale\"":"\"why\":\"first_fix\""));
             assert(bearing>=2 && "NO_FIX speed sends must carry the restored G3 bearing");
             assert(garage_rows==bearing);
-            assert(first_ms>2000 && first_ms<6000 && last_ms<(garage_abort?9500u:garage_fix_ms));
+            assert(first_ms>2000 && first_ms<6000 &&
+                   last_ms<(want_stale?6000u:(garage_abort?9500u:garage_fix_ms)));
             assert(e6==2000000);
             printf("  combined NO_FIX journal rows=%u\n",garage_rows);
             const size_t sent_at=end_row.find("\"sent\":");
@@ -1042,8 +1091,13 @@ int main(int argc,char** argv) {
             assert(garage_rows==garage_rows_at_end ||
                    (garage_abort && last_ms==9000 && garage_rows==garage_rows_at_end+1));
             const size_t stock_at=end_row.find("\"stock\":");
-            assert(stock_at!=std::string::npos && strtoul(end_row.c_str()+stock_at+8,0,10)>=1);
+            assert(stock_at!=std::string::npos);
+            const unsigned stock_rows=strtoul(end_row.c_str()+stock_at+8,0,10);
+            // The stale window ends before the first real FIX, so it never
+            // sends stock while active; the healthy window ends on that FIX.
+            assert(want_stale?stock_rows==0:stock_rows>=1);
             for(const Call& c:calls) {
+                if(want_stale) { if(c.ms>6000)assert(!c.bearing);continue; }
                 if(c.ms==8000)assert(!c.overlay && !c.bearing && c.speed_e3==1111);
                 if(c.bearing && c.ms<6000)assert(c.speed_e3==0);
                 if(c.bearing && c.ms>6500)assert(c.speed_e3==10000);

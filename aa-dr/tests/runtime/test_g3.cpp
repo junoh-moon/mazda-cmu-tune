@@ -2200,7 +2200,10 @@ static void token_watch() {
     // Standing still for 10 min at 10 Hz: no trigger.
     { G3TokenWatch w;w.start(0,0.01,-100.0);raw_wheels(0,raw);
       bool any=false;for(uint64_t t=100*MS;t<=600*S;t+=100*MS) { w.wheel(t,raw);if(w.check(t))any=true; }
-      CHECK(!any && w.distance_m==0); }
+      // A fused multiply-add of the standstill count can leave a sub-picometre
+      // residual on ARM (3.47e-13 m, q19s/arm-fp-control.log). The contract is
+      // no 2 m trigger, not exact IEEE zero; keep a 1 nm tolerance.
+      CHECK(!any && w.distance_m<1e-9 && w.distance_m>-1e-9); }
     // Rolling 1.9 m (below 2 m): no trigger; 2 m: moved.
     { G3TokenWatch w;w.start(0,0.01,-100.0);raw_wheels(0.36,raw);    // 0.1 m/s
       uint64_t t=0;for(unsigned k=1;k<=191;++k) { t=k*100*MS;w.wheel(t,raw); }
@@ -2244,11 +2247,11 @@ static void moved_before_session() {
     // Standing before the admission: nothing.
     { G3TokenWatch w;w.start(0,0.01,-100.0);
       for(uint64_t t=0;t<60*S;t+=100*MS)w.wheel(t,still);
-      w.admit();CHECK(w.pre_m==0 && !w.pre_why); }
+      w.admit();CHECK(w.pre_m<1e-9 && !w.pre_why); }   // fused residual, not motion
     // A receipt gap above 2 s before the admission (also into the first
     // admitted event) is blind; one after it is not part of the view.
     { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.wheel(3*S+1*MS,still);
-      CHECK(same(w.pre_why,"blind_gap") && w.pre_m==0); }
+      CHECK(same(w.pre_why,"blind_gap") && w.pre_m<1e-9); }
     { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.admit();w.wheel(3*S+1*MS,still);
       CHECK(!w.pre_why && same(w.why,"blind_gap")); }
     { G3TokenWatch w;w.start(0,0.01,-100.0);uint16_t bad[4]={10000,10000,40001,10000};w.wheel(1*S,bad);
@@ -2873,6 +2876,31 @@ static void stop_review_fixes() {
       w.wheel(4500000000ULL,raw);
       const char* why=w.check(4500000000ULL);CHECK(why && !strcmp(why,"stop_blind_gap")); }
 }
+// The wheel-stream freshness rule uses the newest drained wheel, so its
+// 250 ms limit plus the 100 ms reorder allowance is 350 ms in product time.
+// Test both sides deliberately instead of relying on a host scheduler to
+// land inside the window (tests/.../stepped_clock_fixture.h drives the paced
+// sibling of this decision). test_channel.cpp covers ingress at 249/250/251.
+static void wheel_freshness_boundary() {
+    navigation::Pipeline p;mx5_dr_context x={1,1,1};
+    CHECK(p.init_model(navigation::research_model_profile(),mx5_dr_default_config(),x,false,false,true));
+    CHECK(p.enable_beta(beta_profile_tunnel()));
+    navigation::RawEvent y=raw(navigation::YAW,0,1);y.raw[0]=2048;
+    const navigation::PipelineResult yr=p.enqueue_raw(y);
+    CHECK(yr==navigation::PIPELINE_OK||yr==navigation::PIPELINE_WAITING);
+    navigation::RawEvent w=raw(navigation::WHEELS,0,2);
+    for(unsigned i=0;i<4;++i)w.raw[i]=10000;   // exactly zero km/h
+    CHECK(p.enqueue_raw(w)==navigation::PIPELINE_OK);
+    p.drain(T(1000));                         // past the reorder hold: the wheel is drained
+    CHECK(p.g3_motion().last_speed_ns==T(0));
+    const uint64_t limit=navigation::G3_WHEEL_GAP_NS+p.reorder_ns();
+    CHECK(limit==350000000ULL);
+    CHECK(g3_sample(p,T(0)+limit-1,RT).wheels_fresh);
+    CHECK(g3_sample(p,T(0)+limit,RT).wheels_fresh);    // inclusive boundary
+    CHECK(!g3_sample(p,T(0)+limit+1,RT).wheels_fresh);
+    puts("g3 wheel freshness: 349/350 fresh, 351 stale, reorder 100 ms");
+}
+
 int main(int argc,char** argv) {
     if(argc==3 && !strcmp(argv[1],"--two-boot"))return two_boot(argv[2]);
     codec();
@@ -2893,6 +2921,7 @@ int main(int argc,char** argv) {
     pipeline_motion();
     pipeline_park_detection();
     pipeline_boot_motion();
+    wheel_freshness_boundary();
     moving_at_boot();
     yaw_chain_breaks();
     rule_f_discard();

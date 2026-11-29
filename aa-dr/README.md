@@ -116,6 +116,7 @@ The original 0.1 baseline is retained in Git history. The subsequent loader, col
 | How were native NNG DR and sensor limits investigated? | [Native DR analysis](docs/native_dr_followup.md) |
 | Why were decisions made? | [Decision log](docs/DECISIONS_KO.md) |
 | How is an installation release built and published? | [Release procedure (Korean)](docs/RELEASING_KO.md) |
+| Why do paced tests not depend on host CPU load? | [Paced drives and staleness boundaries](tests/PACED_DRIVES_KO.md) |
 
 ## Development
 
@@ -126,6 +127,14 @@ make test
 ```
 
 The packaging identity tests require separately obtained matching stock firmware fixtures; they explicitly skip when fixtures are absent. Skips are not passes. See [contribution notes](CONTRIBUTING.md) for the expected path and [toolchain notes](docs/toolchain.md) for the pinned ARM build. Host tests and synthetic ARM QEMU tests do not establish CMU recovery or phone/app acceptance.
+
+The `g3_send*` runtime drives advance a test-only monotonic clock after each
+input is accepted, so an input's age is the authored step and not a scheduling
+delay. The seam is compiled only into the test binary; the production objects
+are byte-identical. Concurrency, durability, guard and physical-time checks stay
+on real clocks. See [paced drives](tests/PACED_DRIVES_KO.md) for the inventory,
+the 249/250/251 ms and 349/350/351 ms boundary tests, and the deliberate-break
+evidence.
 
 ## Public contents
 

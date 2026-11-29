@@ -51,6 +51,21 @@
 #include <time.h>
 #include <unistd.h>
 
+// MX5DR_TEST_STEP_CLOCK is a test-build seam only (test_worker_beta.cpp).
+// The fixture sets the shared monotonic clock to the authored input time and
+// advances it only after the worker has taken its turn. No product or ARM
+// build defines it, so the shipping object keeps the real clock below.
+#ifdef MX5DR_TEST_STEP_CLOCK
+#include <atomic>
+extern "C" {
+extern std::atomic<uint64_t> mx5dr_test_clock_ns;
+extern std::atomic<unsigned> mx5dr_test_clock_on;
+extern std::atomic<uint64_t> mx5dr_test_turns;
+void mx5dr_test_worker_turn();
+void mx5dr_test_drain_done();
+}
+#endif
+
 namespace {
 namespace A = mx5::adapter;
 namespace N = mx5::navigation;
@@ -141,6 +156,10 @@ uint64_t simulated_clock_ns = 0;
 uint64_t clock_ns(void *) { return simulated_clock_ns; }
 #else
 uint64_t clock_ns(void *) {
+#ifdef MX5DR_TEST_STEP_CLOCK
+  if (mx5dr_test_clock_on.load(std::memory_order_acquire))
+    return mx5dr_test_clock_ns.load(std::memory_order_acquire);
+#endif
   struct timespec t;
   if (clock_gettime(CLOCK_MONOTONIC, &t))
     return 0;
@@ -2084,6 +2103,10 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         shadow && model_session.available() && model_bus.available(),
         bus_boundary?model_bus.since_ns():model_session.since_ns(),bus_boundary,
         g3.token_wanted() || (g3.active() && g3.garage())?&g3_watch:0);
+#ifdef MX5DR_TEST_STEP_CLOCK
+    // Input acceptance, separately from the end of the whole calculation turn.
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_drain_done();
+#endif
     if(side_capture && !j.failed)drain_channels(j,side_channels);
     if(stopping) {
       lds.close_channel();
@@ -2215,6 +2238,11 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Merely gating it by elapsed time would shift the tick with input cadence.
     // A failed wait falls back to the bounded sleep, avoiding an error spin.
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
+#ifdef MX5DR_TEST_STEP_CLOCK
+    // Acknowledge the completed turn so the stepped fixture can advance only
+    // after this worker has drained and decided on the inputs just offered.
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_worker_turn();
+#endif
     if(capture && !j.failed && motion.wait_for_input(wait_ms)>=0)continue;
     struct timespec pause = {0, 50000000};
     nanosleep(&pause, 0);

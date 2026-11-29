@@ -273,10 +273,11 @@ current_status() {
 # Touch calls this before collecting CMU TUNE logs. Direct menu 3 calls it
 # before its own diagnostics. The subshell keeps optional failures isolated.
 waa_snapshot_freeze() (
+    [ -f "$HERE/waa_save_snapshots.sh" ] && [ ! -L "$HERE/waa_save_snapshots.sh" ] || exit 0
     validate_persist
     waa_recovery_helper waa_export.sh || exit 0
     . "$waa_helper"
-    command -v waa_snapshot_capture >/dev/null || exit 0
+    . "$HERE/waa_save_snapshots.sh"
     waa_snapshot_capture "$1"
 )
 if [ "$#" != 0 ]; then

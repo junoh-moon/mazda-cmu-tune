@@ -64,7 +64,7 @@ class MonitorSave(unittest.TestCase):
         f = self.f
         before = set(f.usb.glob('mx5dr-logs-*.tar*'))
         result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
-                                text=True, capture_output=True, env=f.env, timeout=30)
+                                text=True, capture_output=True, env=f.env, timeout=90)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # Synthetic firmware lacks parts of the startup evidence. Menu 3 must
         # still reach diagnostics, finish, export and write its final report.
@@ -189,15 +189,29 @@ printf '/dev/sdb1 4096 2048 2048 50%% /mnt/usb\n'
 
     @unittest.skipIf(CAR_SKIP, f'needs the stock BusyBox shell: {CAR_SKIP}')
     def test_monitor_save_accounts_for_large_stick_in_stock_ash(self):
-        # The car's BusyBox ash uses signed 32-bit shell arithmetic. Two
-        # GiB fits in df's KiB count, but multiplying that by 1024 wraps.
-        carsh = shlex.join([QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX), 'sh'])
-        self.tool('sh', f'exec {carsh} "$@"')
+        # The stock 1.19.2 ash wraps byte counts at 2 GiB. Run the real
+        # trial with its stock applets under PRoot, injecting only df's
+        # POSIX response to represent each size without a physical stick.
+        stock = CAR_BUSYBOX.parent.parent
+        arm = Path(os.environ['MX5DR_ARM_BUILD'])
+        shutil.copy2(arm / 'mx5dr-sha256', self.f.usb / 'mx5dr-sha256')
+        self.f.env['PROOT_NO_SECCOMP'] = '1'
+        self.shell = [os.environ['MX5DR_PROOT'], '-q', QEMU, '-r', str(stock),
+                      '-b', tempfile.gettempdir(), '-b', '/dev', '-b', '/proc', '-w', '/',
+                      '/usr/bin/env', f'PATH={self.bin}:/bin:/usr/bin:/sbin:/usr/sbin', '/bin/sh']
         self.tool('df', '''
+[ "$1" = -Pk ] || exit 7
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
-printf '/dev/sdb1 4194304 2097152 2097152 50%% /mnt/usb\n'
+printf '/dev/long-usb-device-name-to-check-posix-df %s 1024 %s 1%% /mnt/usb\n' \
+    "$((WAA_TEST_FREE_KIB + 1024))" "$WAA_TEST_FREE_KIB"
 ''')
-        self.save(inputs=self.INPUT, video=self.VIDEO)
+        for gib in (2, 16, 32, 64):
+            with self.subTest(free_gib=gib):
+                self.f.env['WAA_TEST_FREE_KIB'] = str(gib * 1024 * 1024)
+                (self.f.logs / 'trace.0.jsonl').write_bytes(b'retained raw evidence\n')
+                self.save(inputs=self.INPUT, video=self.VIDEO)
+                print(f'stock BusyBox SAVE: {gib} GiB free, archive and both snapshots verified',
+                      flush=True)
 
     def test_monitor_save_charges_both_members_against_one_space_budget(self):
         inputs = b'i' * 2048
@@ -387,20 +401,43 @@ exec /bin/cp "$@"
         (self.monitor / 'inputs').write_bytes(b'monitor-test-key\n')
         self.save(inputs=None, video=self.VIDEO)
 
-    def test_monitor_save_keeps_published_base_stick_recovery(self):
+    def test_monitor_save_pairs_published_and_candidate_installations_and_sticks(self):
         f = self.f
-        exporter = f.base / 'tools/waa_export.sh'
-        old = subprocess.check_output(
-            ['git', 'show', 'v1.6.9:aa-dr/packaging/waa_export.sh'],
-            cwd=Path(__file__).resolve().parent)
-        self.assertEqual(hashlib.sha256(old).hexdigest(),
-                         '00e145b2f3f7881812544f6c36dead9a819d367cead5a11ea88666b7ffd66dc6')
-        for name in ('waa_export.sh', 'stop_waa.sh'):
-            (f.usb / name).rename(f.base / 'tools' / name)
-            (f.base / 'tools' / name).chmod(0o644)
-        exporter.write_bytes(old)
-        # Both files are live, but the old helper has no freeze capability.
-        self.save(inputs=None, video=None)
+        helpers = ('waa_export.sh', 'stop_waa.sh')
+        scripts = ('trial', 'common.sh', 'export_logs.sh', 'waa-recovery.sha256', *helpers)
+        published = {name: subprocess.check_output(
+            ['git', 'show', f'v1.6.9:aa-dr/packaging/{name}'],
+            cwd=Path(__file__).resolve().parent) for name in scripts}
+        candidate = {name: (f.usb / name).read_bytes() for name in scripts}
+        snapshot_helper = f.usb / 'waa_save_snapshots.sh'
+        snapshot_source = snapshot_helper.read_bytes() if snapshot_helper.exists() else None
+        # These are the tool copies made by install.sh, also checked by
+        # test_waa_install. A base stick's own digest selects the flash copy.
+        for installed, flash in (('v1.6.9', published), ('candidate', candidate)):
+            for name in helpers:
+                tool = f.base / 'tools' / name
+                tool.write_bytes(flash[name])
+                tool.chmod(0o644)
+            for stick, usb in (('v1.6.9', published), ('candidate', candidate)):
+                for base_only in (False, True):
+                    with self.subTest(installed=installed, stick=stick, base_only=base_only):
+                        for name in scripts:
+                            path = f.usb / name
+                            if base_only and name in helpers:
+                                path.unlink(missing_ok=True)
+                            else:
+                                path.write_bytes(usb[name])
+                        if stick == 'candidate' and snapshot_source is not None:
+                            snapshot_helper.write_bytes(snapshot_source)
+                        else:
+                            snapshot_helper.unlink(missing_ok=True)
+                        (f.logs / 'trace.0.jsonl').write_bytes(b'retained raw evidence\n')
+                        snapshots = stick == 'candidate'
+                        self.save(inputs=self.INPUT if snapshots else None,
+                                  video=self.VIDEO if snapshots else None)
+                        kind = 'base-only' if base_only else 'full'
+                        print(f'installed={installed} stick={stick} ({kind}): '
+                              f'daemon.log verified, snapshots={snapshots}', flush=True)
 
 
 class WirelessEvidence(unittest.TestCase):

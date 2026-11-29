@@ -442,11 +442,11 @@ fi
 exclude=$stage/exclude-names
 printf '%s\n' credentials hostapd.conf dhcp.conf leases environ waa-arm '.waa-arm.*' > "$exclude"
 printf 'diagnostic_partial=%s\n'  "$diagnostic_partial" >> "$report"
-# Optional snapshots may use only the space beyond the complete legacy
-# archive and readback. Older pinned recovery helpers omit this step.
-if [ -n "$wireless" ] && [ "$wireless_complete" = yes ] &&
-    command -v waa_stage_snapshots >/dev/null; then
-    waa_stage_snapshots "$@" >/dev/null 2>&1 || :
+# The USB supplies optional snapshots after the verified recovery helper
+# has staged the legacy inputs. Keep optional failures inside the subshell.
+if [ -n "${MX5DR_WAA_SNAPSHOT:-}" ] && [ -n "$wireless" ] && [ "$wireless_complete" = yes ] &&
+    [ -f "$HERE/waa_save_snapshots.sh" ] && [ ! -L "$HERE/waa_save_snapshots.sh" ]; then
+    ( . "$HERE/waa_save_snapshots.sh" && waa_stage_snapshots "$@" ) >/dev/null 2>&1 || :
 fi
 if [ -n "$GZ" ]; then
     # ash has no pipefail: tar's own status goes through a file.

@@ -1968,7 +1968,7 @@ wreset; waa_stick; prepared
     mkdir -p "$saved" "$F/proc/self" "$MX/logs"
     cp "$U/trial" "$U/export_logs.sh" "$saved/"
     for f in trial common.sh startup_diagnostics.sh trial_status.sh finish_capture.sh stop_collector.sh \
-             export_logs.sh prune_logs.sh waa_export.sh stop_waa.sh waa-recovery.sha256; do
+             export_logs.sh prune_logs.sh waa_export.sh stop_waa.sh waa-recovery.sha256 waa_save_snapshots.sh; do
         cp "$PACK/$f" "$U/$f"
     done
     touch "$F/.mx5dr-fixture"
@@ -1978,12 +1978,10 @@ wreset; waa_stick; prepared
     cp "$F/proc/sys/kernel/random/boot_id" "$MX/logs/capture.done"
     mkdir -m 700 "$WD" "$F/tmp/waa-aac"
     printf 'wireless evidence\n' > "$WD/daemon.log"
-    printf 'input1 19 0\n10001 32 64 30 30 66 66\n' > "$saved/inputs"
     printf 'vidmon=1 pid=19 frames=30 bytes=3210\n' > "$saved/video"
     printf 'before confirmation\n' > "$F/tmp/waa-aac/inputs"
     printf 'before confirmation\n' > "$F/tmp/waa-aac/video"
-    printf '%s\n' 'SAVE LOGS' > "$F/dialog.hook.button"
-    cat > "$F/dialog.hook" <<EOF
+    cat > "$saved/publish" <<EOF
 set -e
 for member in inputs video; do
     cp "$saved/\$member" "$F/tmp/waa-aac/\$member.new"
@@ -2012,30 +2010,43 @@ fi
 exec /bin/sh "$U/cmutune/menu.real" "\$@"
 EOF
     export MX5DR_FIXTURE_ROOT="$F" MX5DR_FIXTURE_FINISH_WAIT=0
-    touch_run 2 1 0
     fail_snapshot() { tail -n 25 "$LOG_U"; exit 1; }
-    [ -f "$saved/dialog-published" ] || { echo 'confirmation hook did not publish'; fail_snapshot; }
-    seen 'Wireless logs saved.' && ! restarted || fail_snapshot
-    set -- "$U"/logs-*/aa-dr/mx5dr-logs-*.tar
-    [ "$#" = 1 ] && [ -f "$1" ] || fail_snapshot
-    (cd "${1%/*}" && sha256sum -c "${1##*/}.sha256") || fail_snapshot
-    for member in inputs video; do
-        grep -q '^new sample$' "$F/tmp/waa-aac/$member" || fail_snapshot
-        entry=$(tar -tf "$1" | grep "/wireless/$member\$") &&
-            tar -xOf "$1" "$entry" | cmp -s - "$saved/$member" || {
-                echo "wireless/$member differs from its confirmation sample"
-                fail_snapshot
-            }
+    prior=
+    for episode in 10001 90001; do
+        printf 'input1 19 0\n%s 32 64 30 30 66 66\n' "$episode" > "$saved/inputs"
+        rm -f "$saved/dialog-published"
+        cp "$saved/publish" "$F/dialog.hook"
+        printf '%s\n' 'SAVE LOGS' > "$F/dialog.hook.button"
+        touch_run 2 1 0
+        [ -f "$saved/dialog-published" ] || { echo 'confirmation hook did not publish'; fail_snapshot; }
+        seen 'Wireless logs saved.' && ! restarted || fail_snapshot
+        archive=
+        for arc in "$U"/logs-*/aa-dr/mx5dr-logs-*.tar; do
+            [ "$arc" != "$prior" ] || continue
+            [ -z "$archive" ] && [ -f "$arc" ] || fail_snapshot
+            archive=$arc
+        done
+        [ -n "$archive" ] || fail_snapshot
+        (cd "${archive%/*}" && sha256sum -c "${archive##*/}.sha256") || fail_snapshot
+        for member in inputs video; do
+            grep -q '^new sample$' "$F/tmp/waa-aac/$member" || fail_snapshot
+            entry=$(tar -tf "$archive" | grep "/wireless/$member\$") &&
+                tar -xOf "$archive" "$entry" | cmp -s - "$saved/$member" || {
+                    echo "wireless/$member differs from its confirmation sample, episode $episode"
+                    fail_snapshot
+                }
+        done
+        prior=$archive
     done
 ) > "$F/snapshot-result" 2>&1
 snapshot_rc=$?
-checkv 'save logs: real trial exports the confirmation samples and offers the usual restart' \
+checkv 'save logs: two real saves verify their own confirmation samples and offer restart' \
     '[ "$snapshot_rc" = 0 ]' 'cat "$F/snapshot-result"'
 for f in trial export_logs.sh; do cp "$F/snapshot-fixture/$f" "$U/$f"; done
 mv "$U/cmutune/menu.real" "$U/cmutune/menu"
 rm -f "$U/trial.real" "$U/common.sh" "$U/startup_diagnostics.sh" "$U/trial_status.sh" "$U/finish_capture.sh" \
       "$U/stop_collector.sh" "$U/prune_logs.sh" "$U/waa_export.sh" "$U/stop_waa.sh" "$U/waa-recovery.sha256" \
-      "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" "$F/.mx5dr-fixture" "$MX/logs/capture.done"
+      "$U/waa_save_snapshots.sh" "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" "$F/.mx5dr-fixture" "$MX/logs/capture.done"
 rmdir "$F/proc/self"
 rmdir "$MX/logs/capture.stop" "$MX/logs/collector.stop" 2>/dev/null
 

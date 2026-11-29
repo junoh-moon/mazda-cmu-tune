@@ -677,8 +677,11 @@ it omits both optional files and their status rows. With a budget,
 `collection.txt` reports `wireless_snapshot.inputs` and `wireless_snapshot.video`
 as `captured bytes=N`, `missing`, `withheld`, `no_space` or `copy_failed`.
 The first captured member counts against the allowance for the second.
-A base-only stick can still recover the evidence using the installed v1.6.9
-export helper, which leaves out the monitor files.
+The full and base-only USB bundles both carry the snapshot script. The stick
+running SAVE LOGS or menu 3 determines whether the monitor files are included.
+The recovery helper copied to flash stays byte-identical to v1.6.9, so a
+published v1.6.9 base-only stick can still verify it and save the wireless logs.
+The snapshot script stays on USB.
 
 ## Decoder display drop (`vidmon.c`)
 

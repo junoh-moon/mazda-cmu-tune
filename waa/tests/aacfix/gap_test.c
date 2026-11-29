@@ -276,7 +276,8 @@ static void budget(const char *dir)
         push(&at, end, 42);
     }
     struct gap_audio *a = &R.play.audio[R.play.cur_b % 3];
-    *a = (struct gap_audio){.bucket=R.play.cur_b, .active=1, .lead=12};
+    *a = (struct gap_audio){.bucket=R.play.cur_b, .active=1, .lead=12, .stopped=1, .tail=7,
+                            .delay_at=start + 59000, .delay_frames=4800};
     gap_silence(a, start + 31000, 50);
     gap_silence(a, start + 49000, 120);
     gap_silence(a, start + 58500, 220);

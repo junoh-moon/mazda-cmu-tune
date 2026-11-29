@@ -157,9 +157,10 @@ the 36 and 33 complete boot-clock minutes during projection. The actual means we
 including timestamps and newlines. Video gap detail, worst seconds and output gap rows contributed about
 306 and 435 B/min. Stall, archive and profile rows added 103 and 152 B/min. The ordinary formatter fixture
 excludes all six families, while active-playback rows and wider ordinary fields make its base heavier.
-The ordinary car minute is **2,462 B** against a 2,352 B target, which the 3,360 B/min writer can sustain
-with about 14 hours of retention in one segment against the owner's 10-hour requirement.
-Both test workloads keep every row. Sampling `cpu` and
+With a 219 B input row every minute and full audio gap observations, the combined road workload is
+about **2,783 B/min**, against a 2,352 B target and the 3,360 B/min sustained limit. A 2 MiB segment
+holds about 12.6 hours at that mean. Both test workloads keep every row. The same input row is refused
+when writer credit is exhausted and admitted after refill. Sampling `cpu` and
 `task` on alternate minutes could save about 151 B/min with two-minute deltas. That would lose the CPU and
 process breakdown at one-minute resolution. The current cadence keeps that evidence.
 

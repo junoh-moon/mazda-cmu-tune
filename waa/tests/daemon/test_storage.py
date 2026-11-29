@@ -1968,6 +1968,7 @@ class Storage(unittest.TestCase):
                 if b" agap " in row]
         self.assertIn(b" n=128/18/0 ", rows[0])
         self.assertRegex(rows[0], rb" q=[0-9A-Za-z_-]/0/0 z=3,58500/220 ")
+        self.assertIn(b" tail=7 ad=59000/4800 ", rows[0])
         self.assertEqual(len(b"".join(re.findall(rb" p=([0-9A-Za-z_-]+)", b"".join(rows)))), 36)
         path = self.root / "car-agap"
         path.write_bytes(b"".join(rows))
@@ -2147,7 +2148,7 @@ class Storage(unittest.TestCase):
         # sample. Price changes in its output against the observed car width.
         mix = (
             ("link", 30, 237, 225), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
-            ("stream-aac3", 30, 166, 153), ("agap", 25, 196, 236), ("task", 30, 160, 166),
+            ("stream-aac3", 30, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
             ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
             ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
             ("stream-aac2", 24, 114, 227), ("fwgate", 30, 88, 92), ("stall", 17, 149, 166),
@@ -2156,24 +2157,44 @@ class Storage(unittest.TestCase):
             ("txq", 6, 86, 75), ("bca", 6, 64, 68), ("stream_stop", 1, 191, 183),
             ("radio_assoc", 2, 95, 91), ("fwread", 3, 50, 54), ("radio_ap", 1, 170, 203),
             ("radio_phy", 1, 88, 92), ("radio_sta", 1, 70, 90), ("radio_coex", 1, 34, 38),
+            ("input", 30, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
+        input_row = samples["input"].decode()
+        full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines()}
         trace = []
+        expected = collections.Counter()
         for minute in range(30):
             trace.append("+60000")
             for family, count, car_width, reference in mix:
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
                 payload_width = car_width - reference + len(samples[family])
-                trace.extend([(family + " ").ljust(payload_width, "x")] * copies)
+                messages = full_rows.get(family, [(family + " ").ljust(payload_width, "x")])
+                trace.extend(messages * copies)
+                expected[family] += copies * len(messages)
         out = self.root / "road-mix"
         out.mkdir()
         subprocess.run([FIXTURE, "rows", "-"], cwd=out, env=self.env, text=True, check=True,
                        input="\n".join(trace) + "\n", timeout=60)
         log = (out / "daemon.log").read_bytes()
         self.assertNotIn(b" log_rate_limited ", log)
-        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()),
-                         {family: count for family, count, _, _ in mix})
+        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
+        self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
+
+        # Key rows spend all event credit at one instant. Replay the same
+        # production input message there and again after refill.
+        spent = self.root / "road-spent"
+        spent.mkdir()
+        fill = ["finish reason=fill".ljust(350, "x")] * 150
+        subprocess.run([FIXTURE, "rows", "-"], cwd=spent, env=self.env, text=True, check=True,
+                       input="\n".join(fill + [input_row, "+180000", input_row, ""]), timeout=60)
+        written = (spent / "daemon.log").read_bytes().splitlines()
+        inputs = [int(row.split()[0]) for row in written if b" input " in row]
+        self.assertEqual(inputs, [int(written[0].split()[0]) + 180000],
+                         "input row bypassed exhausted writer credit")
+        print(f"combined road mix input={expected['input']} agap={expected['agap']}; "
+              f"input rows at exhausted credit=0, after refill={len(inputs)}", flush=True)
         return len(log) / 30
 
     def test_car_session_fits_the_writer_budget(self):
@@ -2259,7 +2280,8 @@ class Storage(unittest.TestCase):
                     with self.subTest(minute=m, bytes=minute_bytes):
                         self.assertGreaterEqual(credit, 80 + reserve, "writer's detail reserve exhausted")
         # Full minutes from both v1.6.6 drives measured about 2,450 B/min.
-        # This workload includes video, firmware, stalls and archive receipts together.
+        # This workload includes video, full audio observations, input every minute,
+        # firmware, stalls and archive receipts together.
         road_mean = self.measured_road_mix(rows, [row.encode() for row in diag])
         target = self.BUDGET_PER_MINUTE * 70 // 100
         print(f"car mix {road_mean:.1f} B/min against {target} B/min (70% headroom line)", flush=True)

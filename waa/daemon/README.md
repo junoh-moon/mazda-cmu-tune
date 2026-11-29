@@ -77,6 +77,7 @@ Shim publications, bus traffic, PTY I/O, address changes and worker diagnostics 
 | Stall sampling | A wireless second's inet_diag answer shows no data from the phone for 300 ms or more, or a retransmission timeout running | Every 100 ms, `driver_state` every 500 ms (at most 20 reads), at most 15 s | Look up the receiver connection again; read the firmware's power-save and queue state | Data again, the connection gone, the session's end or the 15 s cap (then none until data flows) |
 | Power-save map | Wireless activation | On existing wakes, at least 500 ms apart (`PS_TICK_MS`) | Read `driver_state` and the `wl12xx` line of `/proc/interrupts` for the link row's `ps2=` | The session's end |
 | Chip statistics | Wireless activation (baseline), each minute row, a stall's start and end | Never twice within 1,050 ms; at most 10 stall reads a minute | Read `fw-statistics/isr_pci_pm`, `rx_fcs_err`, `event_tx_stuck`, `retry_count`, `excessive_retries` for `wlfw` and the stall's `fx=` | The session's end |
+| Voice link (`call_link`) | Wireless activation | On the wireless second | One read of 32 bytes of the Bluetooth stack's memory; two more of 2 bytes each while a voice link is connected. Once per stack process: its `maps`, and a helper process that hashes the stack library | The session's end; for good after one `n/a` row for that stack process |
 | Live snapshot | Previous snapshot during an ongoing attempt | 60 s | Compare current evidence, publish changes | New snapshot restarts interval. Attempt end stops live checks |
 | Deferred snapshot | First deferred probe or pre-admission end | 30 s | Publish the latest deferred event | Any intervening snapshot |
 | Lapse summaries | Previous lapse row | 30 s minimum | Report accumulated lapses on the next eligible lapse | Daemon exit |
@@ -265,6 +266,55 @@ map image. [Stock input and picture probes](../aacfix/README.md#driver-input-epi
 **Worked minute.** Suppose the wired aggregate CPU deltas sum to 12,000 ticks with 7,200 idle plus iowait. Busy share is 40%. Wireless with the same total and 6,840 idle plus iowait is 43%, a 3 percentage-point increase across the CMU. If aap_service used 480 user and 78 system ticks in 60,000 ms at 100 Hz, it used 9.3% of one core. A wlan0 RX increase of 30,000,000 bytes in that minute gives 4 Mbit/s. Check the next few matched minutes at the same workload. A repeatable 10-point CPU increase would exceed the VM estimate of 0.5–4 points and merits investigation, especially if drops, retransmits or SM ping delays also rise. RSS that keeps growing after repeated teardowns or a `memory_end` row merits stopping the trial. CPU share is an operator measurement.
 
 **What the logs can and cannot tell.** The stock receiver dropped a silent TCP peer after about five seconds in the VM. An accept followed by a disconnect at that interval is compatible with a silent peer. When the Mazda time service supplies no time, the verifier falls back to 2017-01-01 on wired and wireless paths. A later-issued phone certificate can then fail during TLS. Correlate the receiver's certificate-time message, phone traffic and SM events before attributing either failure to radio load. Projected video and on-road responsiveness require direct observation.
+
+### Voice-link row (`call_link`)
+
+`call_link st=3 lt=2 ti=12 w=2 lat=12 eff=2 pk=038d role=0 mode=0`
+
+The parameters of the hands-free voice link that are in force. The stock HCI trace cannot show them, because
+it loses the events that carry them. The stock Bluetooth stack keeps the result in its own memory, so the
+daemon reads it there: read-only, through `/proc/<pid>/mem` of the stack process, on the wireless second.
+The car's kernel gives that file to root without ptrace and without stopping the process. Nothing is loaded
+into the Bluetooth process and nothing is written to it. No handle, address or name is fetched or written.
+
+| Field | Meaning |
+| --- | --- |
+| `st` | State of the stack's one voice-link slot: `0` free, `2` a request is pending, `3` connected, `4` disconnecting. A row with a state other than 3 has no other field |
+| `lt` | Link type as requested: `0` SCO, `2` eSCO |
+| `ti` | Interval between voice packets, in slots of 0.625 ms (12 = 7.5 ms). eSCO only |
+| `w` | Retransmission window in slots: the room for repeats of a lost packet (2 = one repeat, 4 = two). eSCO only |
+| `lat`, `eff`, `pk` | What the car asked for or accepted with: longest latency in ms, retransmission effort (`0` none, `1` for power, `2` for quality), allowed packet types as the HCI bit mask in hex |
+| `role` | The car's role on the phone's Bluetooth link: `0` central, `1` peripheral |
+| `mode` | That link's power mode: `0` active, `2` sniff |
+
+A row is written when the state or the tuple changes, and only after two looks a second apart agree: a
+call is two to four rows (`st=0` once per stack process, `st=3 ...` at the start, another `st=3 ...` if the
+phone renegotiates, `st=0` at the end), 14 to 72 bytes each before the timestamp. One connected link writes
+at most eight rows. A row the log budget refuses is written at the next second.
+
+The hands-free settings S3 and S4 differ in the window: `ti=12 w=2` against `ti=12 w=4`. The row is also a
+second call-state source: `st=3` is the stack's own statement that the voice link is up, with no delay from
+the audio path (`hfp=` on the `link` row follows the audio device and opens about a second later).
+
+Limits:
+
+* The stack does not store the air mode or the packet type in use. With the stock packet mask an interval
+  of 12 slots at 64 kbit/s means 60-byte packets, which only 2-EV3 carries.
+* `ti` and `w` are absent for a plain SCO link (the stack stores other event bytes in their place) and when
+  the two bytes are not an even interval with an even window inside it.
+* The two packet lengths are never fetched. Until a "changed" event arrives their place holds a byte of the
+  phone's address and its device class, and for a voice link they say no more than the interval.
+* `lt` is the type of the request. A requested eSCO link that came up as SCO still reads `lt=2`.
+* The reader runs only during a wireless session. A call outside one writes no row.
+
+`call_link n/a why=<cause>` ends the reading for that stack process: `hash` (the mapped library file is not
+the pinned stock `libbluego.so` of NA 74.00.324A, or could not be hashed), `map` (no such mapping, or no ELF
+header at its address), `read` (the memory could not be read: the process is gone), `range` (values that
+cannot be, in two looks running). A new stack process gets one new attempt. The daemon runs on.
+
+The places in the stack's context were each filled by the stock handlers under qemu from events with a
+value of its own per field (`waa/tests/daemon/calllink_stack.c`, part of `run_arm.sh`); the list is at the
+top of `calllink.c`.
 
 ## Integration values and parked-trial assumptions
 

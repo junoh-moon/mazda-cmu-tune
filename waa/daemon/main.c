@@ -1964,7 +1964,10 @@ static int run(void)
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active) {
-            if (link_second) arm_poll_sample(stream_radio_published);
+            if (link_second) {
+                arm_poll_sample(stream_radio_published);
+                calllink_tick(d.record.pid, d.record.born);
+            }
             minute_sample("wireless", &d.next_wireless, &until);
         }
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).

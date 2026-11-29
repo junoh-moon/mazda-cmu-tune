@@ -4234,6 +4234,88 @@ class Trial(unittest.TestCase):
         self.logged("radio_coex bt_coex_state=1")
         Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
 
+    def stack_library(self, library, base=0x40a00000):
+        """The stock stack process as the reader of the voice link finds it (calllink.c): the library's
+        first mapping in the process's maps and a sparse memory file with an ELF header at that address."""
+        (self.proc / "maps").write_text(
+            "00008000-00064000 r-xp 00000000 b3:01 1337       /jci/bds/bds\n"
+            f"{base:08x}-{base + 0x1c8000:08x} r-xp 00000000 b3:01 4242       {library}\n"
+            f"{base + 0x1c8000:08x}-{base + 0x58e000:08x} rw-p 001c8000 b3:01 4242       {library}\n")
+        context = base + 0x214ba8
+        def poke(at, data):
+            with (self.proc / "mem").open("r+b" if (self.proc / "mem").exists() else "w+b") as f:
+                f.seek(context + at)
+                f.write(data)
+        with (self.proc / "mem").open("w+b") as f:
+            f.seek(base)
+            f.write(b"\x7fELF")
+        poke(0x2ec + 7 * 0x230, b"\0")
+        return poke, context
+
+    def wireless_seconds(self):
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.addCleanup(self.happy(link).close)
+        self.logged("transport=wireless sample=active")
+
+    def test_call_link_refuses_another_library(self):
+        """The voice-link row (calllink.c) on the wireless second, with the stack's pid of the boot record:
+        a library that is not the pinned stock one is never read: one n/a row for the stack process."""
+        self.use_clock(stepped=True)
+        library = self.root / "other/libbluego.so"
+        library.parent.mkdir()
+        library.write_bytes(b"another build of the stack")
+        poke, _ = self.stack_library(library)
+        poke(0x274 + 0x14, b"\x03")
+        self.wireless_seconds()
+        for _ in range(20):  # the hash is computed by a helper process
+            self.advance(1)
+            if " call_link " in self.log():
+                break
+            time.sleep(0.1)
+        self.logged("call_link n/a why=hash\n")
+        for _ in range(4):
+            self.advance(1)
+        self.assertEqual(self.log().count(" call_link "), 1, self.log())
+
+    def test_call_link_rows_of_a_call(self):
+        """With the stock library (the stock root of the ARM run or MX5DR_STOCK_ROOT): the daemon accepts it
+        by the pinned hash and writes the link the stack holds: idle, connected with its tuple, idle again."""
+        roots = [Path(root) for flag, root in zip(DAEMON, DAEMON[1:]) if flag == "-L"]
+        roots.append(Path(os.environ.get("MX5DR_STOCK_ROOT", "/nonexistent")))
+        library = next((r / "jci/lib/libbluego.so" for r in roots if (r / "jci/lib/libbluego.so").exists()), None)
+        if not library:
+            self.skipTest("SKIP the stock libbluego.so is not on this machine (MX5DR_STOCK_ROOT)")
+        self.use_clock(stepped=True)
+        poke, context = self.stack_library(library)
+        self.wireless_seconds()
+        for _ in range(60):
+            self.advance(1)
+            if " call_link " in self.log():
+                break
+            time.sleep(0.2)
+        self.logged("call_link st=0\n")
+        entry = context + 0x2ec + 2 * 0x230
+        poke(0x2ec + 2 * 0x230 + 0x1a, bytes([0, 0]))                          # role, mode
+        poke(0x274 + 0x16, struct.pack("<HI", 0x0141, entry) + b"\x02")        # handle, entry, eSCO
+        poke(0x274 + 0x2c, struct.pack("<HHBxH", 12, 0x60, 2, 0x038d))         # latency, voice, effort, packets
+        poke(0x274 + 0x68, bytes([12, 4]))                                    # interval, window
+        poke(0x274 + 0x14, b"\x03")
+        self.advance(1)
+        self.assertEqual(self.log().count(" call_link "), 1, "one look is not journaled")
+        self.advance(1)
+        self.logged("call_link st=3 lt=2 ti=12 w=4 lat=12 eff=2 pk=038d role=0 mode=0\n")
+        for _ in range(5):
+            self.advance(1)
+        poke(0x274 + 0x14, b"\x00")
+        self.advance(1)
+        self.advance(1)
+        self.logged("call_link st=0\n")
+        self.assertEqual([row.split(" ", 1)[1] for row in self.log().splitlines() if " call_link " in row],
+                         ["call_link st=0", "call_link st=3 lt=2 ti=12 w=4 lat=12 eff=2 pk=038d role=0 mode=0",
+                          "call_link st=0"])
+
     def test_wireless_link_rows(self):
         # The car session of 2026-11-22 ran at ~10 fps and its log could not
         # tell a link ceiling from a latency-bound sender or a slow reader.
@@ -4286,8 +4368,14 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["maps"] + ["rx_bytes"] * 3 +
+                         ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
+        # "maps": the voice-link reader looks for the stack's library once per stack process (calllink.c). This
+        # fixture's stack has none mapped: one n/a row, and the stack's memory is never opened.
+        self.assertEqual(self.log().count(" call_link "), 1)
+        self.assertIn(" call_link n/a why=map\n", self.log())
+        self.assertFalse(any(p.endswith("/mem") for p in sampled()), sampled())
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
         # read again once a minute and written when it changed.

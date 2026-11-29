@@ -2128,10 +2128,15 @@ class Storage(unittest.TestCase):
         self.look()
         oem = self.rows()[-1].encode()
         fwread = subprocess.check_output([FIXTURE.with_name("test_fwread"), "rows-breach"], timeout=30).splitlines()
+        # the voice-link reader's rows of one call (calllink_test.c "rows"): the widest row stands for all four
+        call = subprocess.check_output([FIXTURE.with_name("test_calllink"), "rows"], timeout=60).splitlines()
+        self.assertEqual(len(call), 4)
+        call = [max(call, key=len)]
+        self.assertRegex(call[0], rb"^call_link st=3 lt=2 ti=254 w=254 lat=65535 eff=255 pk=ffff role=1 mode=2$")
         samples = {}
         radio = [r for r in radio if r.startswith((b"radio sta=1 ", b"radio_ap ", b"radio_phy ",
                                                    b"radio_sta ", b"radio_coex ", b"bca service=6 status=3 "))]
-        for row in messages + fixtures + [oem] + fwread + driver_rows + radio:
+        for row in messages + fixtures + [oem] + fwread + driver_rows + radio + call:
             kind, _, fields = row.partition(b" ")
             if b"=" in fields:
                 # CPU milliseconds vary with the host. Use a fixed value width
@@ -2156,6 +2161,9 @@ class Storage(unittest.TestCase):
             ("txq", 6, 86, 75), ("bca", 6, 64, 68), ("stream_stop", 1, 191, 183),
             ("radio_assoc", 2, 95, 91), ("fwread", 3, 50, 54), ("radio_ap", 1, 170, 203),
             ("radio_phy", 1, 88, 92), ("radio_sta", 1, 70, 90), ("radio_coex", 1, 34, 38),
+            # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
+            # priced as the widest row the formatter can write.
+            ("call_link", 4, 82, 82),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")

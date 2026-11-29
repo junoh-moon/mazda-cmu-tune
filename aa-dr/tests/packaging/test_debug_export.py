@@ -243,7 +243,7 @@ class DebugExportTests(unittest.TestCase):
             self.assertIn('sm-reports/ps_info.out=missing', report)
             self.assertFalse(any('unrelated' in m.name for m in tar))
 
-    def test_only_this_boots_oversized_sm_report_makes_diagnostics_partial(self):
+    def test_sm_report_mtime_fallback_without_a_readable_guard_record(self):
         # The 2026-11-27 capture's SM thread report survived an earlier boot.
         # Its mtime was even ahead of the wall clock after the clock restarted.
         data = self.root / 'data'
@@ -256,9 +256,14 @@ class DebugExportTests(unittest.TestCase):
         (self.root / 'proc/self/mountinfo').write_text('1 0 0:1 / / rw - rootfs rootfs rw\n')
         export_root = self.dest.parent
         now = int(time.time())
-        for delta, stale in ((-3600, True), (3600, True), (-10, False)):
-            with self.subTest(mtime_offset=delta):
-                self.dest = export_root / f'usb-{delta}'
+        state = self.base / 'guard/persist-state'
+        cases = ((-3600, True, False), (3600, True, False), (-10, False, False),
+                 (3600, True, True), (-10, False, True))
+        for delta, stale, unreadable in cases:
+            with self.subTest(mtime_offset=delta, unreadable_state=unreadable):
+                if unreadable and not state.exists():
+                    state.mkdir()  # Cannot read a directory as a guard record, even as root.
+                self.dest = export_root / f'usb-{delta}-{unreadable}'
                 self.dest.mkdir()
                 os.utime(source, (now + delta, now + delta))
                 with self.archive(self.run_export()) as tar:
@@ -266,10 +271,10 @@ class DebugExportTests(unittest.TestCase):
                     self.assertEqual(payload[:131072],
                                      tar.extractfile(self.member(tar, 'sm-reports/thread_info.out.txt')).read())
                     self.assertIn('sm-reports/thread_info.out=truncated cut=end kept_bytes=131072', report)
-                    self.assertIn('startup_diagnostics_exit=0', report, tar.extractfile(
+                    self.assertIn(f'startup_diagnostics_exit={int(unreadable)}', report, tar.extractfile(
                         self.member(tar, 'startup-diagnostics.txt')).read().decode())
                     self.assertEqual(next(line for line in report.splitlines() if line.startswith('diagnostic_partial=')),
-                                     f'diagnostic_partial={int(not stale)}')
+                                     f'diagnostic_partial={int(not stale or unreadable)}')
                     self.assertEqual('sm-reports/thread_info.out.boot_scope=stale' in report, stale)
 
     def test_installed_oem_aa_mod_patch_is_identified_by_hash(self):

@@ -75,6 +75,7 @@ stock_resume_rows > "$stage/stock-resume.txt" 2>/dev/null || :
 # end a truncation cut.
 bounded_file() {
     capture_key=$1; capture_source=$2; capture_end=${3:-head}
+    capture_truncated=0
     mkdir -p "$stage/$(dirname -- "$capture_key")"
     if capture_stat=$(stat -c '%F uid=%u gid=%g mode=%a bytes=%s device=%d inode=%i' "$capture_source" 2>/dev/null); then
         printf '%s.metadata=%s\n' "$capture_key" "$capture_stat" >> "$report"
@@ -101,6 +102,7 @@ bounded_file() {
             rm -f "$stage/$capture_key.part"
             if [ "$capture_end" = tail ]; then capture_cut=start; else capture_cut=end; fi
             printf '%s=truncated cut=%s kept_bytes=131072\n' "$capture_key" "$capture_cut" >> "$report"
+            capture_truncated=1
             diagnostic_partial=1
         else
             mv "$stage/$capture_key.part" "$stage/$capture_key.txt"
@@ -226,6 +228,7 @@ sm_reports_dir=$ROOT/data
 sm_now=$(date +%s) || sm_now=
 # Round uptime up for a conservative lower bound with second-resolution mtime.
 sm_uptime=$(LC_ALL=C awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ {printf "%.0f\n", int($1)+1}' "$ROOT/proc/uptime" 2>/dev/null) || sm_uptime=
+sm_truncated=
 for sm_report in thread_info.out ps_info.out top_info.out meminfo.out free_info.out df_info.out dmesg.out; do
     sm_path=$sm_reports_dir/$sm_report
     if [ -f "$sm_path" ] && [ ! -L "$sm_path" ]; then
@@ -239,8 +242,44 @@ for sm_report in thread_info.out ps_info.out top_info.out meminfo.out free_info.
             continue
         fi
     fi
+    sm_previous_partial=$diagnostic_partial
     bounded_file "sm-reports/$sm_report" "$sm_path"
+    if [ "$capture_truncated" = 1 ]; then
+        sm_truncated="$sm_truncated $sm_report"
+        diagnostic_partial=$sm_previous_partial
+    fi
 done
+
+sm_reports_retained() (
+    # Use the already collected guard state and boot markers. The guard only
+    # publishes an attempt for this boot with its pre-SM report fingerprint.
+    sm_baseline=$(LC_ALL=C awk -F= '
+        $0=="boot_id.status=valid" {boot_ok=1}
+        $1=="boot_id.value" {boot=$2}
+        $0=="guard.last_boot.status=valid" {last_ok=1}
+        $1=="guard.last_boot.value" {last=$2}
+        $0=="guard.persist_state.status=valid" {state_ok=1}
+        $0=="guard.persist_state.line_1=mx5dr-persist-state-v2" {version_ok=1}
+        $1=="guard.persist_state.line_8" && $2=="attempt_boot" && NF==3 {attempt=$3}
+        $1=="guard.persist_state.line_9" && $2=="attempt_reports" && NF==3 {digest=$3}
+        $0=="guard.persist_state.line_14=tripped=no" {active=1}
+        $1=="guard.persist_state.line_15" {extended=1}
+        END {
+            if (!boot_ok || !last_ok || !state_ok || !version_ok || !active || extended ||
+                boot=="" || boot!=last || boot!=attempt || length(digest)!=64 || digest !~ /^[0-9a-f]+$/) exit 1
+            print digest
+        }' "$stage/startup-diagnostics.txt") || exit 1
+    # BusyBox stat drops mtime nanoseconds. The static helper reads the
+    # precise metadata and checks the staged prefixes against the source.
+    regular "$HERE/mx5dr-sha256"
+    sm_tmp=$(mktemp -d /tmp/mx5dr-sm-report.XXXXXX) || exit 1
+    trap 'rm -f "$sm_tmp/hash"; rmdir "$sm_tmp"' 0
+    cp "$HERE/mx5dr-sha256" "$sm_tmp/hash" && chmod 0700 "$sm_tmp/hash" || exit 1
+    set -- "$sm_tmp/hash" --sm-report-fingerprint "$sm_reports_dir" "$stage/sm-reports" "$@"
+    [ -n "$ROOT" ] || set -- /usr/bin/timeout -t 5 -s KILL "$@"
+    sm_current=$("$@") || exit 1
+    [ "$sm_baseline" = "$sm_current" ]
+)
 
 # The user's third-party AA patch (oem-aa-mod) interposes the BLM's session functions and decides
 # whether the AA hook can observe sessions. Record which files are installed (hash, size) and its
@@ -289,6 +328,15 @@ if sh "$HERE/startup_diagnostics.sh" > "$stage/startup-diagnostics.txt" 2>&1; th
     diagnostics_rc=0
 else diagnostics_rc=$?; diagnostic_partial=1; fi
 printf 'startup_diagnostics_exit=%s\n' "$diagnostics_rc" >> "$report"
+if [ -n "$sm_truncated" ]; then
+    # The list contains only the literal report names from the loop above.
+    if sm_reports_retained $sm_truncated 2>/dev/null; then
+        printf 'sm_reports_baseline=matched\n' >> "$report"
+        for sm_report in $sm_truncated; do
+            printf 'sm-reports/%s.boot_scope=stale\n' "$sm_report" >> "$report"
+        done
+    else diagnostic_partial=1; fi
+fi
 
 # Stock tar supports one -C and no append. Root-relative source paths let it
 # retain actual UID/GID/mode and link types without copying the installation

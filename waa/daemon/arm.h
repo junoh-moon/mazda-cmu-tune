@@ -77,6 +77,7 @@ struct arm_trial {
     unsigned fw_wait; /* the AP became ready while this boot awaited image identification */
     unsigned dropped; /* durable backup of the named retirement records */
     unsigned hfp_missing; /* sides with intervals excluded for unknown call coverage */
+    unsigned hfp_fallback; /* a qualifying unknown-state stall requests stock on the next boot */
     unsigned scoring; /* checkpoint uses call coverage and the owner stop cutoff */
     unsigned np;     /* playback requests with no play since the last successful session */
     long long guard_play, guard_long; /* verified winner exposure since the last rate decision */

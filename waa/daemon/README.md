@@ -742,7 +742,12 @@ The existing per-minute station check emits a changed `radio_assoc` alongside th
 The two recorded calls both coincided with a change to `rxba=-`.
 
 Only intervals fully covered by idle samples can score link minutes, audio records and stalls or trigger
-the live 5 s stall retirement. A missing, unreadable or unrecognized sample breaks idle coverage. A readable
+the live 5 s stall retirement. A qualifying stall with unknown call state on a running challenger requests
+OLD for the next ignition without scoring the stall or retiring the challenger. The checkpoint stores
+`hfp_fallback=1` for the rest of the ignition so a daemon restart preserves the request. It also selects OLD
+AP settings on the next ignition, including after a challenger that already used stock firmware. The following
+ignition can request the challenger again. A witnessed SCO overlap excludes the stall from both actions.
+A missing, unreadable or unrecognized sample breaks idle coverage. A readable
 opening expires 120 seconds after the last open sample if the source disappears. The controller removes
 preview counts for excluded audio records and keeps the diagnostic rows. `why=hfp` marks a comparison that
 still lacks enough scored play or link minutes on a side with unknown intervals, even if firmware identity

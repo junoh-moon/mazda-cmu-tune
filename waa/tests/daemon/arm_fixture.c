@@ -3121,6 +3121,58 @@ static void unknown_call_score(void)
     puts("ok absent SCO coverage excludes link, gaps and stalls; challenger remains incomplete");
 }
 
+static void unknown_stall_fallback(int decided, int ap_only)
+{
+    wipe();
+    const char *candidate = ap_only ? "n4" : winner_name;
+    if (ap_only) {
+        char retired[160];
+        size_t at = 0;
+        for (unsigned i = 0; i + 1 < arm_count; i++)
+            at += (size_t)snprintf(retired + at, sizeof retired - at, "gen=%u arm=%s why=stall\n",
+                                   ARM_GEN, arm_list[i].name);
+        put("radio-arm-retired", retired);
+    }
+    RUNS(boot(0, 12, 20, 1), "old");
+    RUNS(boot(0, decided ? 12 : 0, 10, 0), candidate);
+    start_play();
+    call_source();
+    put(sco_pcm, "closed\n");
+    call_ticks(g_clock + 2000);
+    const long long began = g_clock + 200;
+    g_clock += 6300;
+    CHECK(hfp_window(began, began + 6000) == -1, "sampling gap did not produce unknown SCO");
+    arm_stall_at(began, 4999);
+    arm_checkpoint();
+    CHECK(!strcmp(want_fw(), ap_only ? "stock" : winner_image), "subthreshold stall changed the want file");
+    arm_stall_at(began, 6000);
+    arm_checkpoint();
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved) &&
+          (decided ? saved.dec >= 0 && saved.dec < (int)arm_count : saved.dec < 0) &&
+          !dropped(candidate) && !saved.totals.s[SIDE_CHAL].smax,
+          "unknown stall affected the challenger score or retirement");
+    CHECK(!strcmp(want_fw(), "stock"), "unknown %s stall next=%s, expected stock",
+          decided ? "winner" : "trial", want_fw());
+    arm_boot(g_boot);
+    CHECK(!strcmp(want_fw(), "stock"), "same-boot daemon restart lost the stock request");
+    g_real_hfp = 0;
+    const char *next = boot(0, 0, 0, 0);
+    CHECK(!strcmp(next, "old"), "unknown %s %s stall: next AP=%s, expected old",
+          candidate, decided ? "winner" : "trial", next);
+    RUNS(boot(0, 0, 0, 0), candidate);
+    printf("ok unknown %s %s stall requests stock through relaunch, then challenger remains eligible\n",
+           candidate, decided ? "winner" : "trial");
+    g_real_hfp = 1;
+    const long long idle = g_clock + 1000;
+    call_ticks(idle + 5000);
+    arm_stall_at(idle, 5000);
+    arm_checkpoint();
+    CHECK(dropped(candidate), "idle-covered stall did not retire");
+    g_real_hfp = 0;
+    puts("ok known-idle 5 s stall retires the challenger");
+}
+
 static void missing_call_limit(int claim)
 {
     wipe();
@@ -3282,6 +3334,10 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "--stop-score")) { stop_score(!strcmp(argv[2], "chal")); return !!fails; }
     if (argc == 2 && !strcmp(argv[1], "--call-score")) {
         unknown_call_score();
+        unknown_stall_fallback(0, 0);
+        unknown_stall_fallback(1, 0);
+        unknown_stall_fallback(0, 1);
+        unknown_stall_fallback(1, 1);
         missing_call_limit(0);
         missing_call_limit(1);
         lost_call_source();

@@ -19,7 +19,7 @@ event, then N pictures; the pictures are numbered over the whole run.
   C/W  real decoder output step and display sink pad, a counting render chain in place of V4L2: no loss at 60 Hz,
      one display slot used for an eight-picture bunch, passage after a stock push failure or a silent decoded pad.
      The independent publisher must publish the silent failure before either pad moves again.
-  tail  four accepted inputs, three decoded outputs. Each owns one pool slot until superseded or delivered.
+  tail  the pinned receiver starts both workers from its preload constructors; four accepted inputs, three decoded outputs. Each owns one pool slot until superseded or delivered.
   successor/flush/stop/deinit  a serialized event blocks timeout delivery until a newer decoded picture or teardown
      has won. The pending picture must never render after that edge. All buffers must return to the decoder.
   held-flush/held-stop/held-deinit  cancel while the probe still owns the picture, before its timer is due.
@@ -39,12 +39,17 @@ LATE = (0, 2500000, 300000, -11000)  # us
 
 
 def run(args, work, preload, scenario=None):
+    libs = "/tmp/libwaa-aacfix.so" if preload else ""
+    program = "/tmp/fixture"
+    if scenario == "tail":
+        program = "/usr/bin/aap_service"
+        libs = "/tmp/receiver_fixture.so:" + libs
     (work / "env.sh").write_text(
         "export HOME=/tmp LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib GST_REGISTRY=/tmp/fixture.registry "
-        f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={'/tmp/libwaa-aacfix.so' if preload else ''}\n"
+        f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={libs}\n"
         'exec "$@"\n')
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null", "-b", "/proc",
-           "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/fixture",
+           "-q", args.qemu, "/bin/sh", "/tmp/env.sh", program,
            *([scenario] if scenario else [str(N), *map(str, LATE)])]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     out = [x for x in r.stdout.splitlines() if x.startswith("TEST ")]
@@ -71,12 +76,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="waa-vpudec-") as name:
         work = Path(name)
         lib = args.stock / "usr/lib"
-        subprocess.run([args.cross + "gcc", *ARM, "-rdynamic", "-o", str(work / "fixture"), str(HERE / "fixture.c"),
+        fixture = [str(HERE / "fixture.c"),
                         "-Wl,--no-as-needed", f"-L{lib}", "-laap_vdplayer",
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
                                                  "libgobject-2.0.so.0", "libglib-2.0.so.0")],
                         "-ldl", "-lpthread", "-lrt", "-Wl,--allow-shlib-undefined",
-                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
+                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"]
+        subprocess.run([args.cross + "gcc", *ARM, "-rdynamic", "-o", str(work / "fixture"), *fixture], check=True)
+        subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", "-DIN_RECEIVER", "-o",
+                        str(work / "receiver_fixture.so"), *fixture], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
 
         made, rows, text = run(args, work, False)
@@ -117,7 +125,7 @@ def main():
             row = dict(x.split("=") for x in result.split()[2:])
             if scenario == "tail":
                 elapsed = int(row.pop("elapsed_ms"))
-                need(row == dict(held="3", before="60", count="1", newest="63", busy="0", badpush="0", fallback="1")
+                need(row == dict(held="3", before="60", count="1", newest="63", busy="0", badpush="0", published="1", next="1")
                      and 0 <= elapsed < 150, f"{scenario} three decoded pictures, newest reaches sink after silence: {result}")
             else:
                 latest = {"successor": 62, "published": 61}.get(scenario, 60)

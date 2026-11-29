@@ -211,9 +211,10 @@ The optional `d=drops/run/before/after` belongs to the same clock minute as `lag
 A newer decoded picture confirms each discard. Its callback determines the clock minute. For
 the longest consecutive run, `before` and `after` give the FIFO depths recorded when the first
 and last discarded pictures retired their input entries. Seven discards from a bunch of eight add 10 bytes
-(` d=7/7/8/1`). A trailing `!` marks the minute catch-up switched to pass-through. With zero
-drops the same marker takes four bytes (` d=!`). It appears once when the daemon records that
-minute, including a late revision. Affected records also end with ` d=!` on `video_session`.
+(` d=7/7/8/1`). The suffix `!p` records a failed push, `!u` an output without input,
+and `!t` the 100 ms recovery timeout. With zero drops the field is five bytes
+(e.g. ` d=!t`). The daemon writes the cause on the transition minute and the session end row.
+Earlier snapshots can carry a bare `!` with no recorded cause.
 Later minutes and revisions omit a marker already written. The player stays in pass-through
 until deinit ends its record.
 

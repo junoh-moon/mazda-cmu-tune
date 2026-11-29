@@ -1583,7 +1583,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_session": [" d=!"],
+        "video_session": [" d=!p"],
         "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_worst": [" lag=4294967295o", " ", "x" * 80],
     }
 

@@ -251,12 +251,19 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
         struct display before_timeout = displayed();
         /* Three decoded pictures for four accepted messages. No fourth picture
          * or further input ever arrives. Only timeout delivery can show 63. */
-        int timed = wait_state(NULL);
+        int published = wait_state(" out=61 ");
         while (busy_buffers() && clock_ms() - start < 2000) usleep(1000);
         struct display after = displayed();
-        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u fallback=%d elapsed_ms=%lld\n",
-               held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, timed,
-               after.count > 60 ? after.at - start : -1LL);
+        /* Only three pictures so far. An idle screen may outlast the recovery
+         * interval. Complete the old queue, then exercise catch-up again. */
+        usleep(125000);
+        decoded(output, dec, 64);
+        for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
+        unsigned before = displayed().count;
+        for (unsigned i = 65; i <= 68; i++) decoded(output, dec, i);
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld\n",
+               held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
+               displayed().count - before, after.count > 60 ? after.at - start : -1LL);
     } else {
         edge.output = output;
         edge.dec = dec;
@@ -326,7 +333,7 @@ static int catchup(output_fn output, void *dec, void *src, const char *scenario)
             /* The previous newest reached the sink. Inputs now wait with no
              * decoded callback and no held picture. Only the 100 ms watchdog
              * can publish this fallback. */
-            disabled = wait_state(NULL);
+            disabled = wait_state(" fallback=t ");
         }
         for (unsigned i = next; i <= 8; i++)
             decoded(output, dec, 60 + batch * 8 + i);
@@ -342,7 +349,7 @@ static int catchup(output_fn output, void *dec, void *src, const char *scenario)
     return 0;
 }
 
-int main(int argc, char **argv)
+static int fixture_main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -393,3 +400,20 @@ int main(int argc, char **argv)
     printf("TEST end\n");
     return 0;
 }
+
+#ifdef IN_RECEIVER
+/* The pinned receiver enables the input observer from a preload constructor.
+ * Exercise its real initialization order before starting hardware services. */
+__attribute__((constructor)) static void receiver_tail(void)
+{
+    char *args[] = {"fixture", "tail", NULL};
+    int rc = fixture_main(2, args);
+    fflush(stdout);
+    _exit(rc);
+}
+#else
+int main(int argc, char **argv)
+{
+    return fixture_main(argc, argv);
+}
+#endif

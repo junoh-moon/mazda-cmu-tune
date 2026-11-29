@@ -183,6 +183,15 @@ static int own_record(void)
 }
 static void gap_rows(int end, int latency);
 
+/* Earlier preload records used a bare !. */
+static const char *fallback_end(const char *p)
+{
+    if (*p != '!') return p;
+    p++;
+    if (*p == 'p' || *p == 'u' || *p == 't') p++;
+    return p;
+}
+
 static size_t lag_word(const char *v, long long *minute, size_t *lag_len)
 {
     const char *p = v;
@@ -196,17 +205,19 @@ static size_t lag_word(const char *v, long long *minute, size_t *lag_len)
             return 0;
         if (!j) *minute = x;
         /* Seven fields in the first FIFO preload, nine with ordered/stamped.
-         * Only the latter can carry :drops/run/before/after[!] or :!. */
+         * The latter can carry discard counts and a fallback cause. */
         if ((j == 6 || j == 8) && strchr(", \n", *e))
             return *lag_len = (size_t)(e - v);
         if (j == 8) {
             if (*e != ':') return 0;
             *lag_len = (size_t)(e - v);
-            if (e[1] == '!')
-                return strchr(", \n", e[2]) ? *lag_len + 2 : 0;
+            if (e[1] == '!') {
+                p = fallback_end(e + 1);
+                return strchr(", \n", *p) ? (size_t)(p - v) : 0;
+            }
         } else if (j == 12) {
-            if (*e == '!') e++;
-            return strchr(", \n", *e) ? (size_t)(e - v) : 0;
+            p = fallback_end(e);
+            return strchr(", \n", *p) ? (size_t)(p - v) : 0;
         } else if (*e != '/') return 0;
         p = e + 1;
     }
@@ -232,9 +243,9 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
             if (!n || n + 4 >= sizeof vd.lat_seen[0]) break;
             char lag[sizeof vd.lat_seen[0]];
             int len = snprintf(lag, sizeof lag, "%.*so", (int)lag_len, v);
-            int fallback = v[n - 1] == '!';
+            const char *fallback = memchr(v + lag_len, '!', n - lag_len);
             size_t fields = n - lag_len;
-            if (fallback && vd.fallback_logged) fields--;
+            if (fallback && vd.fallback_logged) fields = (size_t)(fallback - (v + lag_len));
             if (fields > 1)
                 len += snprintf(lag + len, sizeof lag - len, " d=%.*s", (int)(fields - 1), v + lag_len + 1);
             char *seen = vd.lat_seen[minute % 3];
@@ -251,7 +262,7 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
                 if (wrote) {
                     memcpy(seen, v, n);
                     seen[n] = 0;
-                    vd.fallback_logged |= fallback;
+                    vd.fallback_logged |= fallback != NULL;
                 }
             }
             if (v[n] != ',') break;
@@ -619,6 +630,11 @@ static void session_rows(void)
         return;
     }
     memcpy(vd.rep, id, sizeof id);
+    char suffix[] = " d=!?";
+    const char *cause = value("fallback");
+    if (cause && *cause && strchr("put1", *cause) && strchr(" \n", cause[1]))
+        suffix[4] = *cause == '1' ? '\0' : *cause;
+    else suffix[0] = '\0';
     note("video_session transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
          "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
          "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s%s",
@@ -626,7 +642,7 @@ static void session_rows(void)
          num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
          num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
          num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
-         num("probe", -1), vdrop(), num("fallback", 0) == 1 ? " d=!" : "");
+         num("probe", -1), vdrop(), suffix);
 }
 
 /* G10: the first picture's stamp at the 20 s early sample, when the record has it already: a session

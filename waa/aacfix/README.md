@@ -486,7 +486,7 @@ walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/vid
 the first arrival of each new second, at play, at deinit, when catch-up switches off and when its timed hand-off is admitted (about 2 KB). Under the
 mutex both video hooks share, a publication copies the counters and the newly matched delay samples (four bytes per sample); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
-(started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
+(started at receiver initialization or the first video call: detached, 64 KiB stack, every signal blocked, waiting on a futex while
 idle, ending with the process). The hooks wake it for a due snapshot or a catch-up deadline: neither video thread
 formats or writes the file, so neither the display nor the receiver's acknowledgement of a frame to the phone waits
 for it (Codex A03); a publisher that falls behind misses a second. Play and deinit only ask the publisher too (hy4
@@ -584,9 +584,8 @@ the FIFO without yielding pictures. They can affect the decision to wait, but on
 successor retires a picture. The receiver acknowledges input at the stock push. Catch-up saves
 display service slots when several pictures arrive after a transport stall, including at 30 fps.
 
-The deadline is **34 ms from the first hold**, about two 60 Hz refresh periods. The entire burst
-shares that deadline. At expiry a dedicated thread switches the player to pass-through, takes a
-pad reference and waits for the sink's stream lock. A newer decode or teardown winning that lock
+Each held picture has its own **34 ms** deadline, about two 60 Hz refresh periods. At
+expiry a dedicated thread takes a pad reference and waits for the sink's stream lock. A newer decode or teardown winning that lock
 can immediately return the old VPU slot. Once inside, the worker rechecks the held picture and
 transfers its reference to `gst_pad_chain`. The public chain takes the same recursive lock and
 runs the probe before calling the sink. Stop, flush and deinit invalidate a pending delivery
@@ -609,24 +608,28 @@ three required frames and both extras. The sink normally retains one displayed b
 outstanding count rises after successful QBUF at 0x80f4 and falls after DQBUF at 0x5988.
 The probe holds at most one other picture, the newest generation already excluded from reclamation.
 
-After a burst, the publisher gives a pending input 100 ms to produce the next decoded callback.
-A failed push, growth beyond the starting depth during verification, lost pairing or a missed
-deadline latches pass-through through deinit. The latch does not change the decoder's
-`framedrop` property. A growing burst or a player transition can end catch-up early.
+The publisher allows 100 ms for a hand-off during catch-up and for the next decoded
+callback when input is pending after a normal target. A successful timed chain confirms
+its own return. A silent screen then needs no further picture. Queue growth keeps the
+original discard budget. Stop, flush and deinit cancel the pending run.
+Once catch-up has been tried, a failed push, an output without input, or expiry of the
+100 ms check selects pass-through until the player record ends.
 
 The affected minute's `lat` tuple adds `:drops/longest/before/after`. The confirming decode
 determines the minute. The two depths come from retiring the first and last held pictures'
 inputs in that minute's longest run. A held picture keeps its original arrival for a timed
 hand-off. An interrupted hold contributes one unmatched input at teardown. Only admitted pictures
-supply `out`, gaps and ordered lag. The transition minute carries `!` and the preload retains
-`fallback=1` for the session summary. The daemon writes the marker once at the transition and
-once at session end. An ordinary minute adds zero journal bytes. The suffix ` d=7/7/8/1` adds ten.
+supply `out`, gaps and ordered lag. The transition minute carries `!p` for a failed
+push, `!u` for output without input, or `!t` for the 100 ms recovery timeout. The snapshot
+keeps `fallback=p|u|t` for the end row. The daemon writes the cause once at the transition
+and once at session end. An ordinary minute adds zero journal bytes. ` d=!t` adds five.
 
 The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. It
 substitutes a counting sink chain for hardware rendering. With four accepted inputs and three
 decoded pictures, only the third reaches that chain after silence. The deterministic display
 model uses 3 ms per decode and a 17 ms display slot. It admits the newest of eight 30 ms after
 the final arrival. Physical VPU return, V4L2 progress and visible panel timing require the car.
+
 ### Driver input episodes
 
 On NA 74.00.324A, touch (screen or pad), bound keys including long presses, and

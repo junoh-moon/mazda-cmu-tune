@@ -333,10 +333,13 @@ static int catchup(void)
     printf("%s first held output has no confirmed discard\n", pending_only ? "ok" : "FAIL");
     ok &= pending_only;
     for (int i = 0; i < 3; i++) accepted(240061 + i); /* grows beyond entry depth */
-    for (int i = 0; i < 10; i++) ok &= displayed(240065 + i);
+    unsigned growing = 0, again = 0;
+    for (int i = 0; i < 10; i++) growing += displayed(240065 + i);
     for (int i = 0; i < 8; i++) accepted(240100 + i);
-    for (int i = 0; i < 8; i++) ok &= displayed(240110 + i);
-    ok &= expect("growing queue latches pass-through", ":1/1/8/7!");
+    for (int i = 0; i < 8; i++) again += displayed(240110 + i);
+    int resumed = growing == 4 && again == 1 && !V.disabled;
+    printf("%s growing queue: admitted=%u, next bunch=%u\n", resumed ? "ok" : "FAIL", growing, again);
+    ok &= resumed;
 
     warm(240000);
     for (int i = 0; i < 8; i++) accepted(240050 + i);
@@ -344,7 +347,7 @@ static int catchup(void)
     stamp = 240061;
     n_push = fail_push;
     ok &= gst_media_video_player_appsrc_push_buffer(NULL, 0, (const uint8_t *)"x", 1, 0, 0) != 0;
-    int pass_after_failure = displayed(240062) && V.disabled;
+    int pass_after_failure = displayed(240062) && expect("failed push cause", ":1/1/8/7!p");
     printf("%s failed push restores passage before either deadline\n", pass_after_failure ? "ok" : "FAIL");
     ok &= pass_after_failure;
 
@@ -353,7 +356,7 @@ static int catchup(void)
     for (int i = 0; i < 8; i++) ok &= displayed(240060 + i) == (i == 7);
     accepted(240500); /* silence was fine; this input now needs a hand-off */
     ok &= displayed(240601);
-    ok &= expect("late successor after the admitted target latches pass-through", ":7/7/8/1!");
+    ok &= expect("late successor after the admitted target latches pass-through", ":7/7/8/1!t");
 
     warm(240000);
     for (int i = 0; i < 8; i++) accepted(240050 + i);
@@ -364,14 +367,14 @@ static int catchup(void)
     ok &= displayed(240076) && displayed(240079);
     ok &= expect("newer arrivals leave the original target in place", ":7/7/8/3");
     ok &= displayed(240082); /* no matching input */
-    ok &= expect("loss of pairing after catch-up latches pass-through", ":7/7/8/3!");
+    ok &= expect("loss of pairing after catch-up latches pass-through", ":7/7/8/3!u");
 
     warm(240000);
     for (int i = 0; i < 8; i++) accepted(240050 + i);
-    int first = displayed(240060), early = displayed(240093), due = displayed(240094);
-    int bound = !first && !early && due && V.disabled;
-    printf("%s entire run has one 34 ms deadline: admitted=%d,%d,%d\n",
-           bound ? "ok" : "FAIL", first, early, due);
+    int first = displayed(240060), early = displayed(240093), next = displayed(240094);
+    int bound = !first && !early && !next && held.until == 240128 && !V.disabled;
+    printf("%s per-picture deadline: admitted=%d,%d,%d due=%lld\n",
+           bound ? "ok" : "FAIL", first, early, next, held.until);
     ok &= bound;
 
     warm(240000);
@@ -379,7 +382,7 @@ static int catchup(void)
     ok &= !displayed(240060);
     n_deinit = play_ok;
     gst_media_video_player_deinit(NULL, 0, 0, 0);
-    int ended = strstr(line, " ended=1 ") && strstr(line, "4/3/3/3/0/4/4/1/1:!");
+    int ended = strstr(line, " ended=1 ") && strstr(line, "4/3/3/3/0/4/4/1/1") && !strstr(line, "fallback=");
     printf("%s end retires the held pair and three unpaired inputs\n", ended ? "ok" : "FAIL");
     ok &= ended;
     warm(240000);
@@ -393,23 +396,79 @@ static int catchup(void)
     return ok;
 }
 
+static int stop_ok(void *p, int hi) { (void)p; (void)hi; return 0; }
+
+/* The worker owns both references from entry to n_chain through its probe.
+ * Stop can invalidate the token in this window without taking the stream lock. */
+static int cancelled_delivery(void)
+{
+    warm(250000);
+    for (int i = 0; i < 4; i++) accepted(250010 + i);
+    if (displayed(250020)) return 0;
+    void *buf = pinned;
+    held.chaining = delivery_busy = 1;
+    delivery_thread = pthread_self();
+    n_stop = stop_ok;
+    gst_media_video_player_stop(NULL, 0);
+    int owned = pinned == buf;
+    int admitted = shown(&sink_pad, buf, NULL);
+    printf("%s worker keeps reference through cancellation: owned=%d\n", owned ? "ok" : "FAIL", owned);
+    printf("%s cancelled worker probe: admitted=%d\n", !admitted ? "ok" : "FAIL", admitted);
+    if (pinned) unpin(buf); /* the chain consumes the reference even on probe FALSE */
+    memset(&held, 0, sizeof held);
+    delivery_busy = 0;
+    return owned && !admitted;
+}
+
+static int guarded_bunches(void)
+{
+    static const char *const guard[] = {"worker busy", "stopped", "flushing", "no event probe"};
+    int ok = 1;
+    for (int k = 0; k < 4; k++) {
+        warm(260000);
+        if (k == 0) delivery_busy = 1; /* worker still inside another sink */
+        if (k == 1) { n_stop = stop_ok; gst_media_video_player_stop(NULL, 0); }
+        if (k == 2) {
+            unsigned event[5] = {0, 0, 0, 0, 0x13};
+            sink_event(&sink_pad, event, NULL);
+        }
+        if (k == 3) { /* same factory as cold(), with no flush probe available */
+            g_probes = 0;
+            n_event_probe = NULL;
+            gst_element_factory_make("mfw_v4lsink", "sink");
+        }
+        accepted(260020);
+        displayed(260023); /* a clean callback while this guard is active */
+        for (int i = 0; i < 4; i++) accepted(260030 + i);
+        unsigned pass = 0;
+        for (int i = 0; i < 4; i++) pass += displayed(260040 + i);
+        printf("%s %s: admitted=%u/4\n", pass == 4 ? "ok" : "FAIL", guard[k], pass);
+        ok &= pass == 4;
+        delivery_busy = 0;
+    }
+    return ok;
+}
+
 static int fallback_rows(void)
 {
     start(VD_OFF);
     input(240000); output(240004);
-    stop_catchup(lag_minute(stamp));
+    stamp = 240010;
+    V.tried = 1;
+    n_push = fail_push;
+    gst_media_video_player_appsrc_push_buffer(NULL, 0, (const uint8_t *)"x", 1, 0, 0);
     input(300000); output(300004);
     snapshot();
-    int once = strstr(line, "4/4/4/4/0/1/0/1/1:!,5/") && !strstr(line, "5/4/4/4/0/1/0/1/1:!");
+    int once = strstr(line, "4/4/4/4/0/1/1/1/1:!p,5/") && !strstr(line, "5/4/4/4/0/1/0/1/1:!");
     printf("%s only the fallback minute has !\n", once ? "ok" : "FAIL");
     input(480000); output(480004); /* the fallback minute has left the publication ring */
     n_deinit = play_ok;
     if (gst_media_video_player_deinit(NULL, 0, 0, 0)) abort();
-    int end = strstr(line, " ended=1 ") && strstr(line, " fallback=1") && !strstr(line, ":!");
+    int end = strstr(line, " ended=1 ") && strstr(line, " fallback=p") && !strstr(line, ":!");
     printf("%s ended record keeps fallback after the minute expires\n", end ? "ok" : "FAIL");
     start(VD_OFF);
     snapshot();
-    return once && end && !strstr(line, " fallback=1");
+    return once && end && !strstr(line, " fallback=p");
 }
 
 static int mismatch(void)
@@ -678,6 +737,8 @@ int main(void)
     ok &= mismatch();
     ok &= fallback_rows();
     ok &= catchup();
+    ok &= cancelled_delivery();
+    ok &= guarded_bunches();
     ok &= driver_episodes();
     ok &= contended_input();
     ok &= input_deadline(600000, 0, 1);

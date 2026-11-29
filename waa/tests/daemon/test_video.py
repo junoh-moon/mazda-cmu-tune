@@ -212,15 +212,15 @@ class VideoRows(unittest.TestCase):
         clock1 = "1/4/4/4/0/8/0/30/30"
         clock2 = "2/5/5/5/0/1/0/50/50"
         a = state(119, {}, {}, {}, {}, vdrop="off", lat=clock1 + ":7/7/8/1")
-        b = state(150, {}, {}, {}, {}, vdrop="off", fallback=1, lat=clock1 + ":7/7/8/1!," + clock2)
+        b = state(150, {}, {}, {}, {}, vdrop="off", fallback="u", lat=clock1 + ":7/7/8/1!u," + clock2)
         clock1_final = "1/4/4/5/0/8/0/31/31"
-        c = state(160, {}, {}, {}, {}, vdrop="off", fallback=1, lat=clock1_final + ":7/7/8/1!," + clock2)
+        c = state(160, {}, {}, {}, {}, vdrop="off", fallback="u", lat=clock1_final + ":7/7/8/1!u," + clock2)
         rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161000", "s wireless minute",
                                 f"w {b}", "t 221000", "s wireless minute", f"w {c}", "s wireless end"])
         self.assertEqual([r.split(" lag=")[1] for _, r in rows if " lag=" in r],
-                         [clock1 + "o d=7/7/8/1", clock1 + "o d=7/7/8/1!", clock2 + "o",
+                         [clock1 + "o d=7/7/8/1", clock1 + "o d=7/7/8/1!u", clock2 + "o",
                           clock1_final + "o d=7/7/8/1"])
-        self.assertTrue(any(r.startswith("video_session ") and r.endswith(" d=!") for _, r in rows), rows)
+        self.assertTrue(any(r.startswith("video_session ") and r.endswith(" d=!u") for _, r in rows), rows)
 
     def test_wide_video_minute_keeps_complete_latency_and_first_picture(self):
         sec = 12345678
@@ -235,11 +235,11 @@ class VideoRows(unittest.TestCase):
         lag = f"{sec // 60 - 1}/5432/9876/4294967295/4294967295/4294967295/4294967295/4294967295/4294967295"
         v = state(sec, values, shown, {s: 99999 for s in values}, {s: 9999 for s in values},
                   vdrop="off", first_ms=at - 60000, keys=999, gap100=999, gap250=999, gap500=999,
-                  burst=f"{sec // 60}/{at - 10000}/999/99999/499,0/0/0/0/0", lat=lag + ":2468/126/128/2!")
+                  burst=f"{sec // 60}/{at - 10000}/999/99999/499,0/0/0/0/0", lat=lag + ":2468/126/128/2!t")
         rows = self.run_script([f"t {at - 60000}", "s wireless active", f"w {v}", f"t {at + 500}",
                                 "s wireless minute"])
         fields = " ".join(r for _, r in rows).split()
-        self.assertIn("video lag=" + lag + "o d=2468/126/128/2!", [r for _, r in rows])
+        self.assertIn("video lag=" + lag + "o d=2468/126/128/2!t", [r for _, r in rows])
         self.assertIn(f"first={at - 60000}", fields)
         self.assertIn(f"b500=999/99999@{at - 10000}/499", fields)
         widths = [len(t + " " + r + "\n") for t, r in rows]
@@ -255,10 +255,10 @@ class VideoRows(unittest.TestCase):
                                   "probe"), count)
         times = dict.fromkeys(("gap_max", "gap_at", "out_max", "out_at", "first_ms", "last_ms"), ms)
         v = state(ms // 1000, {}, {}, {}, {}, ended=1, bytes=999_999_999_999, vdrop="error",
-                  fallback=1, **counters, **times)
+                  fallback="p", **counters, **times)
         rows = self.run_script([f"t {ms - 1000}", "s wireless active", f"w {v}", f"t {ms}", "s wireless end"])
         [(stamp, row)] = [(s, r) for s, r in rows if r.startswith("video_session ")]
-        self.assertTrue(row.endswith(" vdrop=error d=!"), row)
+        self.assertTrue(row.endswith(" vdrop=error d=!p"), row)
         width = len(f"{stamp} {row}\n")
         print(f"wide fallback video_session on flash: {width} B")
         self.assertLessEqual(width, 383)

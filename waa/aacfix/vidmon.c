@@ -132,7 +132,7 @@ struct vstate {
     struct queued_input queue[RECENT];
     unsigned queue_head, queue_count, skipped_outputs, lag_slot;
     unsigned pushing, at_probe; /* one push in flight; accepted input ordinal at the last sink callback */
-    unsigned ready, remaining, entry_depth; /* saw an empty FIFO; stale outputs left before the fixed target */
+    unsigned ready, remaining; /* saw an empty FIFO; stale outputs left before the fixed target */
     unsigned tried, verify_next, stopped, flushing;
     long long deadline; /* nonzero while waiting for a decoded hand-off, CLOCK_MONOTONIC ms */
     long long high_since, matched_at, matched_sec;
@@ -299,7 +299,9 @@ static void *next_of(const char *lib, const char *name)
     }
     return p;
 }
-__attribute__((constructor)) static void vresolve(void)
+/* The pinned receiver starts the publisher from input_hook's default-priority
+ * constructor. Its one-time worker check needs the stock pad functions first. */
+__attribute__((constructor(200))) static void vresolve(void)
 {
     int e = errno;
     n_push = (vpush_fn)next_of(VD_LIB, "gst_media_video_player_appsrc_push_buffer");
@@ -472,7 +474,7 @@ static void write_snap(void)
     for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms */
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
                        S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
-    if (S.disabled) ADD(snprintf(b + at, sizeof b - at, " fallback=1"));
+    if (S.disabled) ADD(snprintf(b + at, sizeof b - at, " fallback=%c", S.disabled));
     if (latency) {
         ADD(snprintf(b + at, sizeof b - at, " lnear="));
         ADD(list(b + at, sizeof b - at, S.near, 0));
@@ -493,9 +495,9 @@ static void write_snap(void)
                          minute, p50, p95, m->n ? (long long)m->max : -1, m->stretch, m->peak, m->unmatched,
                          m->n, m->stamped));
             if (m->drops)
-                ADD(snprintf(b + at, sizeof b - at, ":%u/%u/%u/%u%s", m->drops, m->longest,
-                             m->before, m->after, m->off ? "!" : ""));
-            else if (m->off) ADD(snprintf(b + at, sizeof b - at, ":!"));
+                ADD(snprintf(b + at, sizeof b - at, ":%u/%u/%u/%u", m->drops, m->longest,
+                             m->before, m->after));
+            if (m->off) ADD(snprintf(b + at, sizeof b - at, "%s!%c", m->drops ? "" : ":", m->off));
         }
         if (!printed) ADD(snprintf(b + at, sizeof b - at, "-"));
     }
@@ -527,12 +529,16 @@ static long long publish_due(void)
     }
 }
 static struct lag_minute *lag_minute(long long now);
+static void end_run(void)
+{
+    V.deadline = V.remaining = V.verify_next = 0;
+}
 /* v_mx held. Latch for the whole player record, including pause and resume. */
-static void stop_catchup(struct lag_minute *m)
+static void stop_catchup(struct lag_minute *m, unsigned cause)
 {
     if (V.disabled) return;
-    V.disabled = m->off = 1;
-    V.deadline = V.remaining = V.verify_next = 0;
+    V.disabled = m->off = cause;
+    end_run();
     v_force = 1;
 }
 static void publish_ask(int edge);
@@ -551,12 +557,9 @@ static void *deliver_latest(void *unused)
             pthread_cond_timedwait(&delivery_cv, &v_mx, &until);
             continue;
         }
-        slot_locked(now / 1000);
-        stop_catchup(lag_minute(now));
         delivery_busy = 1; /* even a new player must pass until this worker is free */
         void *pad = n_pad_ref(held.refs.pad);
         pthread_mutex_unlock(&v_mx);
-        publish_ask(0);
         void *lock;
         /* GST_PAD_STREAM_LOCK on the pinned ARM core: gst_pad_chain loads
          * the GStaticRecMutex pointer at 0x55360 and locks it at 0x55378. */
@@ -566,10 +569,18 @@ static void *deliver_latest(void *unused)
         if (held.valid) {
             held.chaining = 1;
             struct picture_refs refs = held.refs;
+            unsigned sid = V.sid;
             pthread_mutex_unlock(&v_mx);
-            n_chain(refs.pad, refs.buf); /* recursively locks the pad and consumes the buffer */
+            int flow = n_chain(refs.pad, refs.buf); /* recursively locks the pad and consumes the buffer */
             n_unref(refs.pad);
             pthread_mutex_lock(&v_mx);
+            if (sid == V.sid && V.deadline) {
+                /* The chain returned. A queued codec header may never produce another picture. */
+                if (flow < 0) {
+                    stop_catchup(lag_minute(mono_ms()), 'p');
+                    publish_signal();
+                } else end_run();
+            }
             memset(&held, 0, sizeof held);
         }
         pthread_mutex_unlock(&v_mx);
@@ -580,7 +591,7 @@ static void *deliver_latest(void *unused)
     }
     return NULL;
 }
-/* Detached publisher. Its only timed wake is a pending catch-up check. */
+/* Wake for a driver input window or the independent catch-up recovery check. */
 static void *publisher(void *arg)
 {
     (void)arg;
@@ -604,7 +615,7 @@ static void *publisher(void *arg)
         if (due && mono_ms() >= due) {
             long long now = mono_ms();
             slot_locked(now / 1000);
-            stop_catchup(lag_minute(now));
+            stop_catchup(lag_minute(now), 't');
             due = 0;
         }
         pthread_mutex_unlock(&v_mx);
@@ -703,8 +714,8 @@ static struct lag_minute *lag_minute(long long now)
 }
 static void forget_pending(void)
 {
-    if (V.deadline) stop_catchup(&V.lat[V.lag_slot]);
-    V.ready = V.pushing = V.verify_next = 0;
+    end_run();
+    V.ready = V.pushing = V.tried = 0;
     V.at_probe = V.in.frames;
     V.lat[V.lag_slot].unmatched += V.queue_count; /* overwritten timestamps already counted */
     V.queue_count = V.skipped_outputs = 0;
@@ -718,7 +729,7 @@ static void queue_frame(long long now, struct gap *g)
     if ((V.queue_count || V.skipped_outputs) && now - V.in.prev >= 500 && now - V.out.prev >= 500)
         forget_pending();
     if (V.queue_count == RECENT) {
-        if (V.tried && !V.disabled) stop_catchup(m);
+        end_run();
         V.ready = 0;
         V.queue_head = (V.queue_head + 1) % RECENT;
         V.queue_count--, V.skipped_outputs++, m->unmatched++;
@@ -728,7 +739,6 @@ static void queue_frame(long long now, struct gap *g)
     V.queue[i].serial = V.in.frames;
     V.queue[i].gap = g ? 1 + (unsigned)(g - V.in.w) : 0;
     V.pushing = 1;
-    if (V.deadline && V.queue_count > V.entry_depth) stop_catchup(m);
     if (V.queue_count + V.skipped_outputs > m->peak) m->peak = V.queue_count + V.skipped_outputs;
 }
 static struct queued_input pop_input(void)
@@ -877,7 +887,7 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
                 V.high_since = 0;
             }
             if (r && V.tried && !V.ended && !V.disabled)
-                stop_catchup(&V.lat[V.lag_slot]);
+                stop_catchup(&V.lat[V.lag_slot], 'p');
         }
         int due = v_force || (V.sec != V.pub_sec && V.sec != V.asked);
         if (due) V.asked = V.sec;
@@ -909,6 +919,8 @@ static void release_picture(struct picture_refs refs)
 }
 static struct picture_refs abandon_held(void)
 {
+    end_run();
+    V.ready = V.tried = 0;
     if (held.valid) V.lat[V.lag_slot].unmatched++;
     return cancel_held();
 }
@@ -918,12 +930,9 @@ EXPORT int gst_media_video_player_stop(void *p, int hi)
     int e = errno;
     pthread_mutex_lock(&v_mx);
     V.stopped = 1;
-    int wake = V.deadline != 0;
-    if (wake) stop_catchup(lag_minute(mono_ms()));
     struct picture_refs refs = abandon_held();
     pthread_mutex_unlock(&v_mx);
     release_picture(refs);
-    if (wake) publish_ask(0);
     errno = e;
     return n_stop(p, hi);
 }
@@ -973,25 +982,24 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
 }
 
 /* The input FIFO sets a budget for lookahead. Only a newer decoded buffer can
- * confirm a discard. New input cannot extend either the budget or the timer. */
+ * confirm a discard. New input cannot extend the run. */
 static int may_hold(struct lag_minute *m, long long now, int *wake)
 {
     unsigned depth = V.queue_count;
-    if (V.disabled || !delivery_running || !g_events || V.stopped || V.flushing || delivery_busy)
+    if (V.disabled || !delivery_running || !g_events || V.stopped || V.flushing)
         return 0;
     if (V.skipped_outputs || !depth || V.queue[V.queue_head].at > now) {
         V.ready = 0;
-        if (V.tried) {
-            stop_catchup(m);
+        if (V.tried && !V.skipped_outputs) {
+            stop_catchup(m, 'u');
             *wake = 1;
         }
         return 0;
     }
     unsigned accepted = depth - V.pushing;
     if (V.deadline) {
-        if (now >= V.deadline || depth > V.entry_depth ||
-            (!V.verify_next && accepted <= V.remaining)) {
-            stop_catchup(m);
+        if (now >= V.deadline) {
+            stop_catchup(m, 't');
             *wake = 1;
             return 0;
         }
@@ -999,7 +1007,7 @@ static int may_hold(struct lag_minute *m, long long now, int *wake)
             /* A later decoded output proves that the target returned from the sink. */
             V.verify_next = 0;
             V.deadline = 0;
-        } else if (!V.remaining) {
+        } else if (!V.remaining || accepted <= V.remaining || delivery_busy) {
             V.verify_next = 1;
             /* With no pending input a static picture needs no successor yet. */
             V.deadline = depth > 1 ? now + RECOVERY_MS : 0;
@@ -1007,14 +1015,13 @@ static int may_hold(struct lag_minute *m, long long now, int *wake)
         }
     }
     if (!V.deadline) {
-        if (!V.ready || accepted < CATCH_MIN || accepted > CATCH_MAX) return 0;
+        if (delivery_busy || !V.ready || accepted < CATCH_MIN || accepted > CATCH_MAX) return 0;
         unsigned tail = V.queue_head + accepted - 1;
         if (V.in.frames - V.pushing - V.at_probe < CATCH_MIN &&
             V.queue[tail % RECENT].at - V.queue[(tail + 1 - CATCH_MIN) % RECENT].at > BUNCH_MS) return 0;
         V.ready = 0;
         V.tried = 1;
         V.remaining = accepted - 1;
-        V.entry_depth = depth;
         V.deadline = now + RECOVERY_MS;
         *wake = 1;
     }
@@ -1052,7 +1059,7 @@ static int admit_picture(void *pad, void *buf, long long now, int replay, int *w
             if (held.depth > m->peak) m->peak = held.depth;
             held.input = pop_input();
             held.refs = (struct picture_refs){n_pad_ref(pad), n_buf_ref(buf)};
-            held.until = V.deadline - RECOVERY_MS + HOLD_MS;
+            held.until = now + HOLD_MS;
             held.valid = 1;
             pthread_cond_signal(&delivery_cv);
             return 0;
@@ -1078,10 +1085,7 @@ static int shown(void *pad, void *buf, void *user)
         held.valid = 0;
     } else if (held.valid && held.refs.pad == pad && buf) {
         confirmed_drop(lag_minute(now));
-        if (now >= held.until) {
-            stop_catchup(lag_minute(now));
-            wake = 1;
-        }
+        if (now >= held.until) V.remaining = 0; /* admit the successor that beat the worker */
         unsigned sid = V.sid;
         struct picture_refs old = cancel_held();
         /* Before taking a reference to the successor, return the previous slot. */
@@ -1116,21 +1120,15 @@ static int sink_event(void *pad, void *event, void *user)
     unsigned type;
     memcpy(&type, (const char *)event + 0x10, sizeof type); /* pinned ARM GstEvent.type */
     if (type != 0x13 && type != 0x27) return 1; /* FLUSH_START / FLUSH_STOP */
-    int e = errno, wake = 0;
+    int e = errno;
     struct picture_refs old = {0};
     pthread_mutex_lock(&v_mx);
     if (pad == g_sink_pad) {
         V.flushing = type == 0x13;
-        V.ready = 0;
         old = abandon_held();
-        if (V.deadline) {
-            stop_catchup(lag_minute(mono_ms()));
-            wake = 1;
-        }
     }
     pthread_mutex_unlock(&v_mx);
     release_picture(old);
-    if (wake) publish_ask(0);
     errno = e;
     return 1;
 }

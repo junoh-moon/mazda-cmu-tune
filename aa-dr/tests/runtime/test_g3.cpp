@@ -1657,6 +1657,30 @@ static uint32_t stored_unc_cdeg(bool garage) {
     G3Record d;CHECK(st.written.size()==1 && g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && (d.flags&G3_FLAG_HEADING));
     return uint32_t(d.unc_cdeg);
 }
+// Synthetic standstill after an observed reverse. Exercise the record handoff
+// and a capture stop in the rate-limited interval after its provenance is lost.
+static void reverse_park_write_provenance() {
+    G3Sample s=park(8*S,60,2*S);
+    s.heading_valid=s.position_valid=false;
+    s.gear_generation=1;
+    s.motion.breaks=s.motion.reverse_discards=1;
+    s.body={{S,1,2,3},S,1.0,0.1,0,0,0,0,0,0,0};
+    G3Tracker t;Rows j;
+    t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
+    t.tick(j,s,0,0);
+    char b[G3_RECORD_MAX];size_t n;uint32_t seq;
+    CHECK(t.take_request(b,sizeof b,&n,&seq));
+    G3Sample lost=s;lost.gear_generation=2;
+    CHECK(same(t.discard_cancel(lost),"park_provenance"));
+    // A rename completed before the cancellation reached the store thread.
+    t.store_result(j,s.now,seq,G3IoResult{G3_IO_OK,0,0,G3_STEP_NONE,0,0});
+    lost.now+=S;t.tick(j,lost,0,0);
+    CHECK(!t.stop_needs_end(s.motion,0,false,1));
+    CHECK(t.stop_needs_end(lost.motion,0,false,2));
+    lost.now+=5*S;t.tick(j,lost,0,0);
+    CHECK(t.take_request(b,sizeof b,&n,&seq));
+    G3Record r;CHECK(g3_decode(b,n,&r)==G3_LOAD_OK && r.state=='S' && r.flags==4);
+}
 static void garage_stored_uncertainty() {
     const double on=5.0+0.0023*100*180/G3_PI+0.02*500,off=5.0+0.002*100*180/G3_PI+0.10*500;
     CHECK(fabs(stored_unc_cdeg(true)-on*100)<=1.0);
@@ -2899,6 +2923,7 @@ int main(int argc,char** argv) {
     rule_f_discard_in_flight();
     g3_send_rules();
     garage_codec_restore();
+    reverse_park_write_provenance();
     garage_stored_uncertainty();
     garage_store();
     garage_send();

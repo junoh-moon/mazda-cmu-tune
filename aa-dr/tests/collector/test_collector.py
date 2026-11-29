@@ -434,6 +434,51 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn('partial_record', [i['code'] for i in report['issues']])
         self.assertEqual(report['position_poll_modes'], {'2': 2})
 
+    def test_gear_notification_wins_over_query_on_each_owner(self):
+        import select
+        import struct
+        bus = self.root / 'bus'
+        address = 'unix:path=' + str(bus)
+        conf = self.root / 'bus.conf'
+        conf.write_text(BUS_CONF.format(path=bus))
+        daemon = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file', str(conf)])
+        self.addCleanup(lambda: (daemon.kill(), daemon.wait()))
+        deadline = time.monotonic() + 5
+        while not bus.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        self.config.write_text(self.config.read_text().replace('OBSERVE', 'BETA'))
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(listener.close)
+        listener.bind('\0' + str(self.root) + '/g3-gear')
+        listener.listen(1)
+        listener.settimeout(5)
+        p = self.spawn('--bus-address', address)
+        self.wait_boot(p)
+        for i in range(2):
+            owner = subprocess.Popen([str(FAKE_BCA), address, '--gear'], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, bufsize=0)
+            try:
+                self.assertTrue(owner.stdout.readline().startswith(b'ready '))
+                self.assertTrue(select.select([owner.stdout], [], [], 5)[0], 'missing GetGearPos')
+                self.assertEqual(owner.stdout.readline(), b'gear query\n')
+                if i == 0:
+                    pipe, _ = listener.accept()
+                    self.addCleanup(pipe.close)
+                    pipe.settimeout(5)
+                while True:
+                    t, gen, src, value = struct.unpack('=QIHH', pipe.recv(16))
+                    if src:
+                        break
+                self.assertEqual((src, value), (2, 4))
+                if i:
+                    self.assertGreater(gen, previous)
+                previous = gen
+                self.assertFalse(select.select([pipe, owner.stdout], [], [], .2)[0],
+                                 'late cached reply or duplicate query')
+            finally:
+                owner.communicate(b'quit\n', timeout=5)
+
     def test_parked_helpers_request_one_launch_and_cooperative_stop(self):
         fixture = self.root / 'fixture'
         fixture.mkdir()

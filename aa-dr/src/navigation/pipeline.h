@@ -1,6 +1,7 @@
 #ifndef MX5_NAVIGATION_PIPELINE_H
 #define MX5_NAVIGATION_PIPELINE_H
 #include "adapter/adapter.h"
+#include "park_gear.h"
 #include "navigation/gyro_bias.h"
 #include "navigation/gps_wheel.h"
 #include "navigation/tunnel_map.h"
@@ -193,6 +194,9 @@ struct G3Motion {
     // BETA reset/fault, cadence fence). Each one is also a yaw-chain break; G3
     // drops/cancels/rewrites a pending, in-flight or stored heading made before it.
     uint32_t discards;
+    // Only a Rule F reset on an explicit reverse leaves a confirmed body
+    // direction intact. Every other break invalidates both references.
+    uint32_t reverse_discards, wheel_gaps;
     // Yaw rail policy 1 (runtime::BETA_YAW_RAIL_EXCESS_DEG_S): the rail excess
     // allowance (rad) of the rail windows integrated while moving. The G3
     // heading uncertainty grows by it like by the rule-5 terms.
@@ -212,6 +216,18 @@ struct G3Motion {
     // runtime except excluded forward values. Observation only: no
     // pipeline decision reads it.
     uint32_t reverse_unsure;
+};
+// Stock manual gearbox (GearPosNotification byte, gears 1..6). Generation
+// changes on a new bus owner or delivery connection. A query alone is cached.
+struct ParkBody {
+    ParkGear gear;
+    uint64_t fix_ns;
+    double heading, uncertainty, turn, abs_turn, moving, rail;
+    uint32_t breaks, reverse_discards, wheel_gaps;
+    bool continuous(const G3Motion& m, uint32_t gen) const {
+        return fix_ns && gen==gear.generation && wheel_gaps==m.wheel_gaps &&
+            m.breaks-breaks==m.reverse_discards-reverse_discards;
+    }
 };
 // G3Motion::boot_motion flags. FIRST_MOVING: the first drained wheel event of
 // the boot already had a moving wheel. GAP_INTO_MOTION: the first moving
@@ -402,6 +418,9 @@ public:
     const WheelScaleStatus& wheel_calibration() const { return gps_wheel_.status(); }
     const FaultCalibration& fault_calibration() const { return fault_calibration_; }
     // G3 record-only inputs (read-only views; see G3Motion).
+    void park_gear(ParkGear gear) { park_gear_=gear; }
+    const ParkBody& park_body() const { return park_body_; }
+    uint32_t gear_generation() const { return park_gear_.generation; }
     const G3Motion& g3_motion() const { return g3_; }
     const YawRailCounts& yaw_rail() const { return yaw_rail_; }
     bool beta_seeded() const { return beta_enabled_&&beta_core_.configured&&beta_core_.seeded; }
@@ -411,6 +430,7 @@ public:
     double beta_heading_budget_rad() const {
         return beta_core_.estimate.heading_budget_rad+beta_.rotation_budget_per_rad*beta_rotation_rad_;
     }
+    double yaw_rad_per_count() const { return profile_.yaw_rad_per_count; }
     const runtime::BetaProfile& beta_profile_in_use() const { return beta_; }
     // v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): the same-drive
     // eps learner and the newest BETA GPS outage with its gyro shadow. Read
@@ -559,6 +579,8 @@ private:
     YawRecord beta_yaw_[HISTORY_CAPACITY];
     size_t beta_yaw_size_, beta_yaw_next_;
     G3Motion g3_;
+    ParkGear park_gear_{};
+    ParkBody park_body_{};
     // v1.0.7 outage heading: eps learner (process lifetime, never reset),
     // the gyro shadow core of the current outage and its episode record.
     WheelEps wheel_eps_;

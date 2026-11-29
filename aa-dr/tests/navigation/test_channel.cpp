@@ -1,4 +1,5 @@
 #include "navigation/channel.h"
+#include "runtime/park_gear_channel.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -51,6 +52,28 @@ static void wait_tests() {
     // scheduler outliers; this is a regression check, not a real-time promise.
     assert(fastest<40000000ULL);
     assert(receiver.wait_for_input(0)==0);
+    mx5::runtime::ParkGearChannel gear;
+    gear.open(name,getuid());
+    int publisher=mx5::runtime::gear_socket(name,false);
+    assert(publisher>=0);
+    ParkGear event={monotonic_ns(),17,2,4},seen={};
+    auto receive=[&](ParkGear g){seen=g;};
+    assert(send(publisher,&event,sizeof event,0)==sizeof event);
+    bool ready=false;
+    assert(receiver.wait_for_input(1000,gear.fd(),&ready)==1 && ready);
+    gear.ready(monotonic_ns(),receive);
+    assert(seen.ns==event.ns && seen.source==2 && seen.value==4 && seen.generation);
+    const uint32_t first=seen.generation;
+    // Another event can arrive while a ready socket is being drained.
+    const uint64_t wake=monotonic_ns();
+    event.ns=monotonic_ns();event.value=3;
+    assert(send(publisher,&event,sizeof event,0)==sizeof event);
+    gear.ready(wake,receive);
+    assert(seen.source==2 && seen.value==3 && seen.generation==first);
+    close(publisher);
+    assert(receiver.wait_for_input(1000,gear.fd(),&ready)==1 && ready);
+    gear.ready(monotonic_ns(),receive);
+    assert(seen.source==0 && seen.generation!=first);
     puts("motion wait: bounded idle, delayed wake, untouched packet, invalid descriptor/timeout passed");
 }
 static void inspect_tests() {

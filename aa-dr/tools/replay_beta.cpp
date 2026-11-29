@@ -102,6 +102,7 @@ struct Input {
     // shadow_session/shadow_bus rows for --reverse-fence runtime, sorted by
     // time across files (trace.1 then trace.0 are read in file order).
     std::vector<Boundary> boundaries;
+    std::vector<N::ParkGear> gears;
     std::string boot_id, position_source;
     unsigned files, input_resets, motion_events;
 };
@@ -424,7 +425,12 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
         if (!same_boot(rows[i].boot, boot, trace_boots.size())) continue;
         const std::string& l = rows[i].line;
         const std::string k = kind_of(l);
-        if (k == "motion_batch") {
+        if (k == "g3_gear") {
+            uint64_t t, gen, src, value;
+            if (u64_field(l,"mono_ns",&t) && u64_field(l,"gen",&gen) && gen<=UINT32_MAX &&
+                u64_field(l,"src",&src) && src<=2 && u64_field(l,"gear",&value) && value<=255)
+                in->gears.push_back({t,uint32_t(gen),uint16_t(src),uint16_t(value)});
+        } else if (k == "motion_batch") {
             uint64_t epoch = 0;
             u64_field(l, "epoch", &epoch);
             size_t p = l.find("\"events\":[");
@@ -566,6 +572,8 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     }
     std::stable_sort(in->boundaries.begin(), in->boundaries.end(),
                      [](const Boundary& a, const Boundary& b) { return a.t < b.t; });
+    std::stable_sort(in->gears.begin(),in->gears.end(),
+        [](const N::ParkGear& a,const N::ParkGear& b) { return a.ns<b.ns; });
     std::stable_sort(in->raws.begin(), in->raws.end(),
                      [](const Raw& a, const Raw& b) { return a.t < b.t; });
     std::stable_sort(in->calls.begin(), in->calls.end(),
@@ -582,7 +590,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
 // ------------------------------------------------------------ options ----
 struct Options {
     std::string trip, report, csv, boot_id, corrupt, journal, position_source, engagement;
-    bool strict_journal, pre_cap_budget;
+    bool strict_journal, pre_cap_budget, park_heading;
     // G3 record-only tracker (validation/G3_RECORD_ONLY_2026-10-11.md): off,
     // on (store results at once) or slow (each store write completes 3 s of
     // replay time later). g3_store: a directory holding the real store file
@@ -811,7 +819,7 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
     A::position_leave();
 }
 
-size_t raw_index;
+size_t raw_index, gear_index;
 // --reverse-fence runtime: the newest recorded session/bus boundary state.
 struct FenceState { bool session_available, bus_available; uint64_t session_since, bus_since; };
 FenceState fence = {true, true, 0, 0};
@@ -941,7 +949,7 @@ void worker_turn(uint64_t now) {
             record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
         }
         if (o.kind == A::Observation::SEND) beta->send(o);
-        if (o.kind == A::Observation::SEND && g3.active()) g3.send(o);
+        if (o.kind == A::Observation::SEND && g3.active()) g3.location(g3_journal,o);
         if (o.kind == A::Observation::SEND && g3send.active()) g3send.send(g3_journal, o, now);
         if (o.kind == A::Observation::POSITION) {
             if (o.reason != A::CONTEXT_UNAVAILABLE) nav.enqueue_position(o);
@@ -964,6 +972,15 @@ void worker_turn(uint64_t now) {
         if (b.bus) { fence.bus_available = b.available; fence.bus_since = b.since; }
         else { fence.session_available = b.available; fence.session_since = b.since; }
     }
+    while (opt.park_heading && gear_index<in.gears.size() && in.gears[gear_index].ns<=now)
+    {
+        const N::ParkGear& g=in.gears[gear_index++];
+        nav.park_gear(g);
+        char line[128];
+        snprintf(line,sizeof line,"{\"kind\":\"g3_gear\",\"mono_ns\":%llu,\"gen\":%u,\"src\":%u,\"gear\":%u}",
+                 (unsigned long long)g.ns,g.generation,g.source,g.value);
+        g3_journal.line(line);
+    }
     while (raw_index < in.raws.size() && in.raws[raw_index].t <= now) {
         const Raw& r = in.raws[raw_index++];
         if (r.reset) {
@@ -980,7 +997,9 @@ void worker_turn(uint64_t now) {
             if (motion_gap.accept(r.event, &missing, &span) == R::MotionGapTracker::TOO_LARGE)
                 nav.exclude_reverse(N::LATCH_CLEAR_INPUT_GAP);
             if (record_on) record.motion(r.event, N::research_model_profile());
-            if (g3_watch.active && r.event.kind == N::WHEELS) g3_watch.wheel(r.event.received_ns, r.event.raw);
+            if (g3_watch.active)
+                g3_watch.raw(g3_journal,r.event,nav.beta_profile_in_use().yaw_zero,
+                             nav.yaw_rad_per_count(),opt.park_heading);
             const bool reverse = r.event.kind == N::REVERSE;
             if (reverse ? opt.reverse_fence : opt.motion_fence) {
                 const uint64_t since = fence.bus_since > fence.session_since ? fence.bus_since : fence.session_since;
@@ -1103,6 +1122,7 @@ bool start_product(uint64_t t) {
         } else if (!opt.g3_store.empty()) R::g3_last_start_swap(opt.g3_store.c_str(), boot.c_str(), prev_boot);
         if (!opt.g3_store.empty()) load = R::g3_load(opt.g3_store.c_str(), &stored);
         g3.set_t30_pre(opt.t30_pre);
+        g3.set_park_diagnostics(opt.park_heading);
         g3.set_mark_diagnostics(opt.garage_exit_hold);
         g3.set_garage_exit_budget(opt.garage_exit_budget && opt.nofix_bearing);
         g3.start(t, true, "replay", boot.c_str(), "none", opt.g3_rt, load, stored, opt.g3_garage, prev_boot, swap);
@@ -1572,7 +1592,7 @@ void usage() {
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
-        "                   [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
+        "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1596,6 +1616,7 @@ int main(int argc, char** argv) {
     opt.nofix_bearing = true;
     opt.garage_exit_budget = true;
     opt.garage_exit_hold = true;
+    opt.park_heading = true;
     opt.old_names = false;
     opt.t30_pre = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
@@ -1636,6 +1657,11 @@ int main(int argc, char** argv) {
         else if (a == "--g3" && more) {
             opt.g3 = argv[++i];
             if (opt.g3 != "off" && opt.g3 != "on" && opt.g3 != "slow") { usage(); return 2; }
+        }
+        else if (a == "--park-heading" && more) {
+            const std::string v = argv[++i];
+            if (v!="off" && v!="on") { usage(); return 2; }
+            opt.park_heading = v=="on";
         }
         else if (a == "--g3-store" && more) opt.g3_store = argv[++i];
         else if (a == "--g3-out" && more) opt.g3_out = argv[++i];

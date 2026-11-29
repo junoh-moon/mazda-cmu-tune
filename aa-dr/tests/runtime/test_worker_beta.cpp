@@ -816,12 +816,16 @@ int main(int argc,char** argv) {
         // the begin row must precede the injected state change with a margin.
         const bool g3_injected=g3_inject_t>=0 && int(t)>=g3_inject_t+300;
         if(scenario=="silence" && !prelude && t==4000)motion=false;
-        // The stale-side control withholds wheels only (yaw continues) so the
-        // window ends on wheel_stale. The fresh side is the ordinary stepped
-        // drive: first_fix must still end it after a 360 ms wall pause.
-        // Exact 349/350/351 ms wheel-freshness and 249/250/251 ms ingress
+        // The stale-side control withholds wheels only for 320 authored ms;
+        // yaw keeps flowing through send_beta_motion's skip_wheels filter. The
+        // window must close on the first eligible tick (t=5.7 s) with the
+        // newest drained wheel 360 ms old and yaw 40 ms old, i.e. past the
+        // 250 ms wheel gap plus the 100 ms reorder allowance. A 400 ms cutoff
+        // would close one tick later (t=5.8 s) and must fail this control.
+        // The fresh side is the ordinary stepped drive: first_fix must still
+        // end it after a 360 ms wall pause. The exact 350 ms and 250 ms
         // boundaries have their own pure decision tests.
-        const bool motion_gap=scenario=="g3_send_nofix_stale" && ms>=5400 && ms<5640;
+        const bool motion_gap=scenario=="g3_send_nofix_stale" && ms>=5400 && ms<5720;
         // nofix: the car drives, then stands still, all before the first fix.
         const double wheel_kmh=g3_send_case?(ms>=6000+pre_ms?kmh:
                                             scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
@@ -832,7 +836,10 @@ int main(int argc,char** argv) {
         // g3_fault (rule F v5): every G3 heading derives from the assumption.
         const bool send_reverse=contradict ? ms==8000+4400 :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
-        if(motion && !motion_gap) {
+        // No outer gap guard: the sender always runs, and skip_wheels is the
+        // only filter. Suppressing all motion used to drop the yaw samples
+        // too, so substituting yaw age for wheel age still ended wheel_stale.
+        if(motion) {
             if(g3_move && !g3_injected && ms%BETA_MOTION_YAW_PERIOD_MS==0) {
                 if(last_move_yaw_ns && now-last_move_yaw_ns>move_yaw_gap_ns) {
                     move_yaw_gap_ns=now-last_move_yaw_ns;
@@ -1103,6 +1110,20 @@ int main(int argc,char** argv) {
             assert(starts==1 && ends==1 && !choice6);
             assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":
                    want_stale?"\"why\":\"wheel_stale\"":"\"why\":\"first_fix\""));
+            if(want_stale) {
+                // Closing ages, not just the end reason. The last wheel before
+                // the wheel-only gap was offered at 5.38 s and yaw keeps
+                // flowing through 5.7 s. The close must be past the 250 ms
+                // wheel gap + 100 ms reorder, but before a 400 ms cutoff would
+                // allow it (which closes the same reason one tick later).
+                const uint64_t close_ns=end_ns-start;
+                fprintf(stderr,"paced_stale_close wheel_age_ms=%.1f yaw_age_ms=%.1f\n",
+                        (close_ns-5380000000ULL)/1e6,(close_ns-5700000000ULL)/1e6);
+                assert(close_ns>5730000000ULL && close_ns<5780000000ULL &&
+                       "wheel_stale must close between the 350 and 400 ms cutoffs");
+                assert(close_ns>=5700000000ULL && close_ns-5700000000ULL<100000000ULL &&
+                       "yaw must still be fresh at the close");
+            }
             assert(bearing>=2 && "NO_FIX speed sends must carry the restored G3 bearing");
             assert(garage_rows==bearing);
             assert(first_ms>2000 && first_ms<6000 &&

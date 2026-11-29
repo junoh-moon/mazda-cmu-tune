@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import emu  # noqa: E402
@@ -34,6 +35,30 @@ def reset_reports(r, tag):
                  'free_info.out', 'df_info.out', 'dmesg.out'):
         (data / name).write_text(f'SM reset report {name} written during {tag}\n')
     r.emit(f'(authored SM reset: /data/*.out rewritten during {tag})')
+
+
+def check_report_export(r, label, payload, stale, partial):
+    usb = r.root / 'tmp/mnt/sda1'
+    before = set(usb.glob('mx5dr-logs-*.tar*'))
+    rc, _ = r.sh('sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1', label)
+    archives = [p for p in set(usb.glob('mx5dr-logs-*.tar*')) - before
+                if p.name.endswith(('.tar', '.tar.gz'))]
+    if not r.check(f'{label}: export created', rc == 0 and len(archives) == 1, f'rc={rc}'):
+        return
+    with tarfile.open(archives[0]) as archive:
+        collection, = [n for n in archive.getnames() if n.endswith('/collection.txt')]
+        report = dict(line.split('=', 1) for line in archive.extractfile(collection).read().decode().splitlines())
+        key = 'sm-reports/thread_info.out'
+        retained = archive.extractfile(str(Path(collection).parent / (key + '.txt'))).read()
+        r.check(f'{label}: capped report retained', retained == payload[:131072] and
+                report.get(key) == 'truncated cut=end kept_bytes=131072')
+        scope = report.get(key + '.boot_scope', 'unresolved')
+        match = report.get('sm_reports_baseline', 'absent')
+        verdict = report.get('diagnostic_partial')
+        r.check(f'{label}: expected report scope and collection verdict',
+                (scope == 'stale') == stale and (match == 'matched') == stale and verdict == str(partial),
+                f'boot_scope={scope} sm_reports_baseline={match} diagnostic_partial={verdict} '
+                f'startup_diagnostics_exit={report.get("startup_diagnostics_exit")}')
 
 
 def width_ok(r, tag, block):
@@ -102,11 +127,27 @@ def main():
 
     r.emit('\n#### 3. Two consecutive SM resets trip to stock')
     reset_reports(r, f'boot {r.boot_number}')
+    # The 2026-11-28 drive exports retain an oversized stock thread report
+    # with an mtime inside both recovery boots' apparent wall-clock windows.
+    # Use authored bytes and a fractional mtime to exercise the real guard's
+    # fingerprint beyond the archive cap and BusyBox stat's second resolution.
+    thread_report = r.root / 'tmp/mnt/data/thread_info.out'
+    report_payload = b'x' * (131072 + 17)
+    thread_report.write_bytes(report_payload)
+    stamp = thread_report.stat().st_mtime_ns // 10**9 * 10**9 + 123456789
+    os.utime(thread_report, ns=(stamp, stamp))
     chosen = r.autostart_boot('after one reset')
     r.check('after one reset: still product', r.selected(chosen), chosen)
     st = r.persist_state()
     r.check('after one reset: fail_count 1, previous failed_reset',
             (st.get('fail_count'), st.get('previous')) == ('1', 'failed_reset'), str(st))
+    (r.root / 'proc/uptime').write_text('86400.00 0.00\n')
+    check_report_export(r, 'retained SM report', report_payload, stale=True, partial=0)
+    # Only the unexported tail changes. Neither mtime, inode, size nor the
+    # staged bytes alone establish that this report survived the boot.
+    thread_report.write_bytes(report_payload[:-1] + b'y')
+    os.utime(thread_report, ns=(stamp, stamp))
+    check_report_export(r, 'current SM report', report_payload, stale=False, partial=1)
     reset_reports(r, f'boot {r.boot_number}')
     chosen = r.autostart_boot('after a second consecutive reset')
     r.check('after two resets: stock config (tripped)', chosen == '/jci/sm/sm.conf', chosen)

@@ -677,21 +677,21 @@ class WithGuard(unittest.TestCase):
         it turns wireless on; the touch screen's repair keeps the choice."""
         self.menu1()
         self.owner_off()
-        # the radio challenger (waa/daemon/arm.c): its record, its drops and its request to CMU TUNE's selector
-        # are kept by updates and the repair, cleared by REMOVE
-        retired = self.root / 'data_persist/waa/radio-arm-retired'
-        retired.write_text('gen=3 arm=n1 why=stall\n')
-        staged = retired.with_name('.radio-arm-retired.new')
-        staged.write_text('gen=3 arm=n3 why=stall\n')
-        record = self.root / 'data_persist/waa/radio-arm'
-        record.write_text('gen=3 x\n')
+        # The owner's wireless choice survives both update and repair.
+        # A v1.6.8 daemon may have left a tim request in CMU TUNE's directory.
         want = self.root / 'data_persist/cmu-tune/radio/want'
         want.parent.mkdir(parents=True, exist_ok=True)
-        want.write_text('fw=psi gen=3 seq=0\n')
+        requests = (want, want.with_name('.want.new'), want.with_name('want.seed'))
+        for request in requests:
+            request.write_text('fw=tim gen=3 seq=0\n')
         r = self.i.install(target=True)                      # an update
         self.assertIn('Wireless AA (optional) prepared; it stays off (turned off on the touch screen; TURN ON turns it on).', r.stdout)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        self.assertFalse(any(path.exists() for path in requests),
+                         'standalone AA DR update kept the old firmware request')
+        for request in requests:
+            request.write_text('fw=tim gen=3 seq=0\n')
         # the repair of an interrupted update (menu 4, then menu 1, MX5DR_REPAIR=1) keeps it
         r = subprocess.run(['sh', str(self.bundle / 'uninstall.sh')], env=dict(self.env, MX5DR_REPAIR='1'),
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -700,7 +700,7 @@ class WithGuard(unittest.TestCase):
             self.i.install(target=True)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
-        self.assertTrue(retired.is_file() and staged.is_file() and record.is_file() and want.is_file())
+        self.assertFalse(any(path.exists() for path in requests), 'AA DR repair kept the old firmware request')
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         r = self.i.install(target=True)                      # an update with it on
         self.assertIn('Wireless AA (optional) prepared; it stays on', r.stdout)
@@ -710,7 +710,6 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
-        self.assertFalse(any(os.path.lexists(path) for path in (retired, staged, record, want)))
         r = self.i.install(target=True)                      # INSTALL after REMOVE
         self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
         self.assertTrue((self.base / 'guard/waa-on').is_file())

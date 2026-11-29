@@ -537,7 +537,17 @@ automatic timestamping disabled. In a stock ARM src-pad probe the first timestam
 seven were NONE. The decoder obtains its output timestamp from the Freescale timestamp manager, which
 can advance the previous time by a frame interval. This path provides no per-frame identifier.
 
-Each sink hand-off takes the oldest arrival in a 128-entry FIFO. **Every delay is an order estimate.**
+The pinned receiver queues codec configuration as work kind 2 and picture data as kind 1.
+Both call the same player push with the original bytes and no kind argument
+(`aap_service` 0x42d00, 0x41958–0x41964 and 0x41ab4, `libaap_vdplayer.so` 0x2c2c).
+The monitor counts all messages in the arrival, byte, key and gap rows. An Annex B message
+containing only SPS/PPS NAL units (types 7 and 8) needs no decoded picture. It passes to
+stock as usual and contributes no pending input, unmatched input or recovery deadline.
+The monitor checks the whole sequence of NAL headers before excluding a message.
+An SPS/PPS followed by a slice is one picture input, even if the slice starts after byte 64.
+Unrecognised framing retains its ordinary place in the FIFO.
+
+Each sink hand-off takes the oldest picture input in a 128-entry FIFO. **Every delay is an order estimate.**
 The daemon marks each estimate with a trailing `o`, including estimates on individual gap and worst rows.
 The preload publishes `lat=minute/p50/p95/max/stretch/peak/unmatched/ordered/stamped,...` by the sink
 hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those pairs whose sink
@@ -549,7 +559,7 @@ Three clock minutes are retained. The percentiles use nearest rank and read −1
 samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs
 above 100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
 alignment, and also ends at a catch-up discard. A stretch crossing a minute boundary contributes its overlap to each observed minute.
-Peak includes the frame in the stock push. The gap tuple carries the ordered delay of its ending input
+Peak includes a picture input still in the stock push. The gap tuple carries the ordered delay of its ending input
 (−1 while unknown). `lnear` holds delay + 1 of the closest paired hand-off to each second boundary,
 or zero when unavailable.
 
@@ -571,17 +581,17 @@ cost on the i.MX6.
 ### Decoded-picture catch-up
 
 The default admits every picture until one decoded hand-off empties the arrival FIFO. A burst
-requires 4–11 accepted inputs pending. Four must have arrived since the last decoded callback,
-or the latest four accepted arrivals must span at most 33 ms. Four evenly spaced at 60 fps span
+requires 4–11 accepted picture inputs pending. Four must have arrived since the last decoded callback,
+or the latest four accepted picture inputs must span at most 33 ms. Four evenly spaced at 60 fps span
 50 ms. The stock push still in progress is excluded. Catch-up requires one monitored sink,
 confirmed `vdrop=off`, flush and Stop observation, and both timer threads running.
 
 The first eligible decoded picture stays available in one VPU buffer. Each newer decoded picture
 can replace the waiting one. Only that replacement counts as a discard. At most the initial
 burst depth minus one pictures can be discarded. New input cannot extend the run. A delivered
-picture and another empty FIFO are required before a new run. Configuration messages can occupy
-the FIFO without yielding pictures. They can affect the decision to wait, but only a real decoded
-successor retires a picture. The receiver acknowledges input at the stock push. Catch-up saves
+picture and another empty FIFO are required before a new run. After Play, separate parameter
+sets leave the first picture free to drain the FIFO and arm catch-up on that hand-off. No silence
+or fixed number of startup messages is needed. A newer decoded picture must still confirm every discard. The receiver acknowledges input at the stock push. Catch-up saves
 display service slots when several pictures arrive after a transport stall, including at 30 fps.
 
 Each held picture has its own **34 ms** deadline, about two 60 Hz refresh periods. At
@@ -624,7 +634,10 @@ push, `!u` for output without input, or `!t` for the 100 ms recovery timeout. Th
 keeps `fallback=p|u|t` for the end row. The daemon writes the cause once at the transition
 and once at session end. An ordinary minute adds zero journal bytes. ` d=!t` adds five.
 
-The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. It
+The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. Its
+player-start case sends parameter sets, thirteen paced pictures and a four-picture burst
+through the player push in the pinned receiver. It checks lag against the measured time
+from each paced push to decoder output and checks that the newest burst picture reaches the sink. It
 substitutes a counting sink chain for hardware rendering. With four accepted inputs and three
 decoded pictures, only the third reaches that chain after silence. The deterministic display
 model uses 3 ms per decode and a 17 ms display slot. It admits the newest of eight 30 ms after
@@ -714,7 +727,7 @@ will show it.
 State: `vdrop=` on the video state line, per session (reset at the deinit like `probe`): `off` (set FALSE and read
 back FALSE), `miss` (no such property: nothing done), `error` (a GObject call missing, or still TRUE after the
 set), `-` (the session made no decoder yet). The daemon prints it on `video_first` and `video_session`. With it,
-accounted outputs (admitted plus catch-up discards) should track inputs over a session. Before the decoder property change the ratio was 0.875.
+accounted outputs (admitted plus catch-up discards) should track picture inputs over a session. The input total also includes codec configuration. Before the decoder property change the ratio was 0.875.
 Gates: `waa/tests/vpudec/run.sh` (the real plugin under qemu-user: the stock element drops every 8th picture at
 lateness 0, every 4th above 2 s with skip mode 2, none when early; made through the preload: FALSE, every picture,
 skip mode never set; `gate.py` and `fixture.c` say what is substituted: no VPU, no decode); the hook on the host:

@@ -254,11 +254,115 @@ static void warm(long long t)
     accepted(t);
     if (!displayed(t + 3)) abort();
 }
+/* The pinned receiver pushes both a configuration work item and a data work
+ * item through the same player entry point. Model a Play that never goes idle. */
+static int start_pairing(void)
+{
+    static const uint8_t sps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0xf4, 0xf2};
+    static const uint8_t pps[] = {0, 0, 1, 0x68, 0xce, 0x3c, 0x80};
+    int ok = 1;
+    cold();
+    n_play = play_ok;
+    for (int play = 0; play < 2; play++) {
+        long long t = 299650 + 350 * play;
+        stamp = t;
+        if (gst_media_video_player_play(NULL, 0, 0, 0)) abort();
+        if (gst_media_video_player_appsrc_push_buffer(NULL, 0, sps, sizeof sps, 0, 0)) abort();
+        stamp = t + 33;
+        if (gst_media_video_player_appsrc_push_buffer(NULL, 0, pps, sizeof pps, 0, 0)) abort();
+        for (int i = 2; i < 10; i++) {
+            accepted(t + i * 33);
+            ok &= displayed(t + i * 33 + 4);
+        }
+        snapshot();
+        char want[48];
+        snprintf(want, sizeof want, "%u/4/4/4/0/1/0/8/8", 4u + play);
+        char *lat = strstr(line, " lat=");
+        if (lat) lat[strcspn(lat, "\n")] = 0;
+        int paired = lat && strstr(lat, want);
+        printf("%s Play %d steady%s\n", paired ? "ok" : "FAIL", play + 1, lat ? lat : " (no lag)");
+        unsigned admitted = 0;
+        for (int i = 0; i < 4; i++) accepted(t + 330 + i);
+        for (int i = 0; i < 4; i++)
+            if (displayed(t + 340 + i)) admitted |= 1u << i;
+        printf("%s Play %d burst admission mask=%#x at +343 ms\n",
+               admitted == 8 ? "ok" : "FAIL", play + 1, admitted);
+        ok &= paired && admitted == 8;
+    }
+    return ok;
+}
+
+static const uint8_t sets[] = {0,0,1,0x67,0x42,0,0,3,1,0x20,0,0,0,1,0x68,0xce};
+static void config(long long t)
+{
+    stamp = t;
+    if (gst_media_video_player_appsrc_push_buffer(NULL, 0, sets, sizeof sets, 0, 0)) abort();
+}
+static int parameter_sets(void)
+{
+    /* A slice beyond the key-frame observer's 64-byte window still makes
+     * this a picture. Unknown framing keeps its ordinary pairing too. */
+    uint8_t mixed[96];
+    memset(mixed, 0x55, sizeof mixed);
+    memcpy(mixed, sets, sizeof sets);
+    memcpy(mixed + 90, (uint8_t[]){0,0,1,0x65,0xac,0x80}, 6);
+    static const uint8_t unknown[] = {0x40,0,0,1,0x67,1};
+    const uint8_t *sample[] = {mixed, unknown};
+    size_t size[] = {sizeof mixed, sizeof unknown};
+    cold();
+    config(240000);
+    config(240003);
+    config(240006);
+    for (unsigned i = 0; i < 2; i++) {
+        stamp = 240020 + 20*i;
+        if (gst_media_video_player_appsrc_push_buffer(NULL, 0, sample[i], size[i], 0, 0) ||
+            !displayed(stamp + 4)) abort();
+    }
+    int ok = expect("mixed and unknown messages still pair", " lat=4/4/4/4/0/1/0/2/2");
+    ok &= expect("configuration still counted on the wire", " frames=5 out=2 ");
+
+    warm(240000);
+    accepted(240016);
+    accepted(240033);
+    accepted(240050);
+    if (!displayed(240051)) abort();
+    config(240060);
+    config(240061);
+    accepted(240066);
+    accepted(240083);
+    int pass = displayed(240085);
+    printf("%s configuration cannot turn two new pictures into four\n", pass ? "ok" : "FAIL");
+    ok &= pass;
+
+    warm(240000);
+    accepted(240016);
+    config(240900); /* first message after both probes went quiet */
+    accepted(240930);
+    ok &= displayed(240934);
+    ok &= expect("configuration at the quiet boundary clears the old picture", " lat=4/3/4/4/0/1/1/2/2");
+
+    warm(240000);
+    for (int i = 0; i < 4; i++) accepted(240010 + i);
+    for (int i = 0; i < 4; i++) ok &= displayed(240020 + i) == (i == 3);
+    config(240040); /* a static display does not owe a decode for these sets */
+    accepted(240200);
+    ok &= displayed(240204);
+    ok &= expect("configuration does not start the recovery timer", ":3/3/4/1\n");
+    accepted(240220);
+    stamp = 240230;
+    n_push = fail_push;
+    if (!gst_media_video_player_appsrc_push_buffer(NULL, 0, sets, sizeof sets, 0, 0)) abort();
+    ok &= displayed(240240);
+    ok &= expect("failed configuration preserves pending picture and fallback",
+                 "4/4/20/20/0/4/0/4/4:3/3/4/1!p");
+    return ok;
+}
+
 static int catchup(void)
 {
     int ok = 1;
     cold();
-    accepted(300000); /* codec configuration can enter the FIFO before any picture */
+    accepted(300000); /* an unidentified input has not produced a picture */
     for (int i = 0; i < 8; i++) accepted(300050 + i);
     unsigned passed = 0;
     for (int i = 0; i < 8; i++) passed += displayed(300060 + 3*i);
@@ -736,6 +840,8 @@ int main(void)
     int ok = burst();
     ok &= mismatch();
     ok &= fallback_rows();
+    ok &= start_pairing();
+    ok &= parameter_sets();
     ok &= catchup();
     ok &= cancelled_delivery();
     ok &= guarded_bunches();

@@ -41,12 +41,12 @@ LATE = (0, 2500000, 300000, -11000)  # us
 def run(args, work, preload, scenario=None):
     libs = "/tmp/libwaa-aacfix.so" if preload else ""
     program = "/tmp/fixture"
-    if scenario == "tail":
+    if scenario in ("tail", "start"):
         program = "/usr/bin/aap_service"
         libs = "/tmp/receiver_fixture.so:" + libs
     (work / "env.sh").write_text(
         "export HOME=/tmp LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib GST_REGISTRY=/tmp/fixture.registry "
-        f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={libs}\n"
+        f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={libs} VPUDEC_SCENARIO={scenario}\n"
         'exec "$@"\n')
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null", "-b", "/proc",
            "-q", args.qemu, "/bin/sh", "/tmp/env.sh", program,
@@ -112,6 +112,20 @@ def main():
         need(all(num(x, "pushed") == N and num(x, "dropped") == 0 and num(x, "config") == 0 for x in rows),
              f"P every picture out at lateness {', '.join(f'{x} us' for x in LATE)}, the skip mode never set: "
              f"{[(x.get('pushed'), x.get('config')) for x in rows]}")
+        _, _, text = run(args, work, True, "start")
+        print(text, flush=True)
+        row = dict(item.split("=") for item in next(x for x in text.splitlines()
+                   if x.startswith("TEST start ")).split()[2:])
+        lag = next(x.split("lat=")[1] for x in text.splitlines() if x.startswith("TEST ended "))
+        # If the burst crosses a clock minute, the busier minute still contains
+        # a majority of steady pictures. Each steady delay is bounded by its
+        # measured push-through-output time on this run, including scheduling.
+        minutes = [list(map(int, m.split(":")[0].split("/"))) for m in lag.split(",")]
+        busiest = max(minutes, key=lambda m: m[7])
+        need(0 <= busiest[1] <= int(row.pop("bound_ms")) and sum(m[6] for m in minutes) == 0,
+             f"start paired delay after parameter sets: {lag}")
+        need(row == dict(steady="13", burst="1", newest="17", busy="0", flow="0"),
+             f"start catch-up after parameter sets: {row}")
         for name, scenario in (("C", "catchup"), ("W", "watchdog")):
             _, _, text = run(args, work, True, scenario)
             print(text, flush=True)

@@ -341,6 +341,25 @@ static int key_frame(const uint8_t *d, size_t n)
     return 0;
 }
 
+/* The stock push has lost the receiver's codec-config work kind. Only exclude
+ * complete Annex B messages made entirely of parameter sets. In particular an
+ * IDR may follow an SPS/PPS well beyond the key-frame observer's 64 bytes. */
+static int parameter_sets_only(const uint8_t *d, size_t n)
+{
+    size_t i = 0;
+    while (i < n && !d[i]) i++;
+    if (i < 2) return 0;
+    for (;;) {
+        if (n - i < 3 || d[i] != 1) return 0; /* start code, header and payload */
+        unsigned header = d[i + 1], type = header & 31;
+        if ((header & 0x80) || !(header & 0x60) || (type != 7 && type != 8)) return 0;
+        i += 2;
+        while (n - i >= 3 && (d[i] || d[i + 1] || d[i + 2] != 1)) i++;
+        if (n - i < 3) return 1;
+        i += 2; /* the 1 of the next start code */
+    }
+}
+
 /* v_mx held: a new record after a deinit (or the first event) */
 static void begin_locked(void)
 {
@@ -721,13 +740,14 @@ static void forget_pending(void)
     V.queue_count = V.skipped_outputs = 0;
     V.high_since = V.matched_at = 0;
 }
-static void queue_frame(long long now, struct gap *g)
+static void queue_frame(long long now, struct gap *g, int picture)
 {
     struct lag_minute *m = lag_minute(now); /* charge a quiet reset where pairing resumes */
     /* Both sides silent for half a second: pending pre-hole inputs have no
      * identifiable output. A sink hand-off before the new input still matches. */
     if ((V.queue_count || V.skipped_outputs) && now - V.in.prev >= 500 && now - V.out.prev >= 500)
         forget_pending();
+    if (!picture) return;
     if (V.queue_count == RECENT) {
         end_run();
         V.ready = 0;
@@ -812,6 +832,7 @@ static unsigned hand_off(struct lag_minute *m, long long now, long long sec, con
 static uint64_t arrival(const uint8_t *d, size_t n)
 {
     int key = key_frame(d, n);
+    int picture = !parameter_sets_only(d, n);
     pthread_mutex_lock(&v_mx);
     long long now = mono_ms(); /* timestamp and account before a window can close */
     if (V.ended || !V.sid) begin_locked();
@@ -852,8 +873,8 @@ static uint64_t arrival(const uint8_t *d, size_t n)
         bu->arrive = (unsigned)(now - V.recent[V.wi].t);
     }
     if (n >= BIG) V.big_ms = now;
-    if (g_vdrop == VD_OFF && g_probes == 1) queue_frame(now, g);
-    int watch = V.verify_next && !V.deadline;
+    if (g_vdrop == VD_OFF && g_probes == 1) queue_frame(now, g, picture);
+    int watch = picture && V.verify_next && !V.deadline;
     if (watch) V.deadline = now + RECOVERY_MS;
     int wake = watch || (V.disabled && v_force);
     uint64_t id = ((uint64_t)V.sid << 32) | V.in.frames;
@@ -879,13 +900,13 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
         /* This worker has not begun its next push. A deinit/play may
          * already have retired the failed input while the stock push ran. */
         if (id == (((uint64_t)V.sid << 32) | V.in.frames)) {
-            V.pushing = 0;
-            if (r && V.queue_count) {
+            if (r && V.pushing && V.queue_count) {
                 V.ready = 0;
                 V.queue_count--;
                 V.lat[V.lag_slot].unmatched++;
                 V.high_since = 0;
             }
+            V.pushing = 0;
             if (r && V.tried && !V.ended && !V.disabled)
                 stop_catchup(&V.lat[V.lag_slot], 'p');
         }
@@ -1017,8 +1038,8 @@ static int may_hold(struct lag_minute *m, long long now, int *wake)
     if (!V.deadline) {
         if (delivery_busy || !V.ready || accepted < CATCH_MIN || accepted > CATCH_MAX) return 0;
         unsigned tail = V.queue_head + accepted - 1;
-        if (V.in.frames - V.pushing - V.at_probe < CATCH_MIN &&
-            V.queue[tail % RECENT].at - V.queue[(tail + 1 - CATCH_MIN) % RECENT].at > BUNCH_MS) return 0;
+        const struct queued_input *first = &V.queue[(tail + 1 - CATCH_MIN) % RECENT];
+        if (first->serial <= V.at_probe && V.queue[tail % RECENT].at - first->at > BUNCH_MS) return 0;
         V.ready = 0;
         V.tried = 1;
         V.remaining = accepted - 1;

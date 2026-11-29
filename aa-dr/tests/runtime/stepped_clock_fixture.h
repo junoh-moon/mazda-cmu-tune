@@ -7,24 +7,36 @@
 // any of this (the seam is behind MX5DR_TEST_STEP_CLOCK, defined only for the
 // test_worker_beta target in aa-dr/Makefile).
 //
-// A drive sets the clock to the authored input time, offers the input, and
-// advances it only after the worker has acknowledged a completed turn. Input
-// age is then the authored gap, never a host scheduling delay. The watchdog
-// below is wall time: a worker that never takes a turn is a test failure.
+// A drive sets the clock to the authored input time, offers the input, then
+// publishes the authored step and waits for the worker to acknowledge that
+// exact step with the newest input sequence it actually drained. Only after
+// that real drain and completed turn may the clock advance. A preceding or
+// empty turn cannot satisfy the wait: it carries a different step id, or a
+// drained sequence behind the one the fixture offered. The watchdog below is
+// wall time: a worker that never takes a turn is a test failure, and a stall
+// is reported with the awaited step and the last acknowledgement.
 
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <time.h>
 #include "datagram_sender_fixture.h"
 
 extern "C" {
 extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
-extern std::atomic<uint64_t> mx5dr_test_turns;
-extern std::atomic<uint64_t> mx5dr_test_drains;
-void mx5dr_test_worker_turn();
-void mx5dr_test_drain_done();
+// Fixture-published authored step and the last input sequence offered in it.
+extern std::atomic<uint64_t> mx5dr_test_step_id;
+extern std::atomic<uint64_t> mx5dr_test_last_offered_seq;
+// Worker-published progress: newest sequence really drained, and the last
+// completed turn's acknowledgement of (authored step, drained sequence).
+extern std::atomic<uint64_t> mx5dr_test_drained_seq;
+extern std::atomic<uint64_t> mx5dr_test_ack_step;
+extern std::atomic<uint64_t> mx5dr_test_ack_seq;
+void mx5dr_test_note_drain_seq(uint64_t seq);
+void mx5dr_test_ack_turn();
 }
 
 inline bool stepped_enabled() {
@@ -40,30 +52,51 @@ inline void stepped_set(uint64_t ns) {
 inline void stepped_end() {
     mx5dr_test_clock_on.store(0,std::memory_order_release);
 }
-inline uint64_t stepped_turns() {
-    return mx5dr_test_turns.load(std::memory_order_acquire);
-}
-inline void stepped_wait_turn(uint64_t drain_target,uint64_t turn_target,
-                              uint64_t watchdog_ns=2000000000ULL) {
+
+inline void stepped_wait_ack(uint64_t step,uint64_t need_seq,
+                             uint64_t watchdog_ns=2000000000ULL) {
     const uint64_t deadline=fixture_sender_clock_ns()+watchdog_ns;
-    while(mx5dr_test_drains.load(std::memory_order_acquire)<drain_target ||
-          mx5dr_test_turns.load(std::memory_order_acquire)<turn_target) {
-        assert(fixture_sender_clock_ns()<deadline);
+    for(;;) {
+        const uint64_t ack_step=mx5dr_test_ack_step.load(std::memory_order_acquire);
+        const uint64_t ack_seq=mx5dr_test_ack_seq.load(std::memory_order_acquire);
+        if(ack_step>=step && ack_seq>=need_seq)return;
+        if(fixture_sender_clock_ns()>=deadline) {
+            std::fprintf(stderr,
+                "fixture_step_stall awaited_step=%llu need_seq=%llu "
+                "ack_step=%llu ack_seq=%llu drained_seq=%llu published_step=%llu "
+                "elapsed_ns=%llu\n",
+                (unsigned long long)step,(unsigned long long)need_seq,
+                (unsigned long long)ack_step,(unsigned long long)ack_seq,
+                (unsigned long long)mx5dr_test_drained_seq.load(std::memory_order_acquire),
+                (unsigned long long)mx5dr_test_step_id.load(std::memory_order_acquire),
+                (unsigned long long)watchdog_ns);
+            std::fflush(stderr); // The runner must see the stall before abort().
+            std::abort();
+        }
         const timespec pause={0,1000000};
         nanosleep(&pause,0);
     }
 }
 
-// RAII: a `continue` in a paced loop still acknowledges the step. Capture the
-// counters before the offer; one drain completion and one completed turn after
-// it prove the product took the input before the clock can advance again.
+// RAII: publish the authored step once the step's offers are complete, then
+// wait for that step's real drain and completed turn. A `continue` in a paced
+// loop still acknowledges the step. The sequence counter is read at
+// destruction, i.e. after every offer the loop made for this step.
 struct SteppedTurnAck {
     bool armed;
-    uint64_t drain_target,turn_target;
-    explicit SteppedTurnAck(bool on):armed(on),
-        drain_target(on?mx5dr_test_drains.load(std::memory_order_acquire)+1:0),
-        turn_target(on?mx5dr_test_turns.load(std::memory_order_acquire)+1:0) {}
-    ~SteppedTurnAck() { if(armed)stepped_wait_turn(drain_target,turn_target); }
+    uint64_t step;
+    const uint64_t* sequence;
+    SteppedTurnAck(bool on,uint64_t step_id,const uint64_t* seq)
+        :armed(on),step(step_id),sequence(seq) {}
+    ~SteppedTurnAck() {
+        if(!armed)return;
+        const uint64_t last=sequence?*sequence:0;
+        mx5dr_test_last_offered_seq.store(last,std::memory_order_release);
+        // Publish the step id last: it arms the worker's acknowledgement of
+        // this step, so the wait below cannot be satisfied by an older turn.
+        mx5dr_test_step_id.store(step,std::memory_order_release);
+        stepped_wait_ack(step,last);
+    }
 };
 
 #endif

@@ -60,9 +60,8 @@
 extern "C" {
 extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
-extern std::atomic<uint64_t> mx5dr_test_turns;
-void mx5dr_test_worker_turn();
-void mx5dr_test_drain_done();
+void mx5dr_test_note_drain_seq(uint64_t seq);
+void mx5dr_test_ack_turn();
 }
 #endif
 
@@ -1279,6 +1278,12 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
     N::RawEvent raw=N::RawEvent();
     N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
     const N::ReceiveResult received=motion.receive(&raw,&d);
+#ifdef MX5DR_TEST_STEP_CLOCK
+    // Test-only: report the newest input sequence this worker actually
+    // drained, inside the real receive loop (not on an empty turn).
+    if(received==N::CHANNEL_EVENT && mx5dr_test_clock_on.load(std::memory_order_acquire))
+      mx5dr_test_note_drain_seq(raw.receive_seq);
+#endif
     if(received==N::CHANNEL_EMPTY)break;
     const bool enabled=compute && !__sync_fetch_and_add(&audit_fault,0);
     if(received==N::CHANNEL_EVENT && d.late)note_late(raw,d);
@@ -2103,10 +2108,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         shadow && model_session.available() && model_bus.available(),
         bus_boundary?model_bus.since_ns():model_session.since_ns(),bus_boundary,
         g3.token_wanted() || (g3.active() && g3.garage())?&g3_watch:0);
-#ifdef MX5DR_TEST_STEP_CLOCK
-    // Input acceptance, separately from the end of the whole calculation turn.
-    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_drain_done();
-#endif
     if(side_capture && !j.failed)drain_channels(j,side_channels);
     if(stopping) {
       lds.close_channel();
@@ -2239,9 +2240,10 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // A failed wait falls back to the bounded sleep, avoiding an error spin.
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
 #ifdef MX5DR_TEST_STEP_CLOCK
-    // Acknowledge the completed turn so the stepped fixture can advance only
-    // after this worker has drained and decided on the inputs just offered.
-    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_worker_turn();
+    // Acknowledge the completed turn with the authored step it processed and
+    // the newest input sequence it drained. Both are read from the shared
+    // fixture state; no product object depends on this seam.
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_ack_turn();
 #endif
     if(capture && !j.failed && motion.wait_for_input(wait_ms)>=0)continue;
     struct timespec pause = {0, 50000000};

@@ -25,10 +25,25 @@ namespace S=mx5::runtime::session_trace;
 extern "C" {
 std::atomic<uint64_t> mx5dr_test_clock_ns(0);
 std::atomic<unsigned> mx5dr_test_clock_on(0);
-std::atomic<uint64_t> mx5dr_test_turns(0);
-std::atomic<uint64_t> mx5dr_test_drains(0);
-void mx5dr_test_worker_turn() { mx5dr_test_turns.fetch_add(1,std::memory_order_release); }
-void mx5dr_test_drain_done() { mx5dr_test_drains.fetch_add(1,std::memory_order_release); }
+std::atomic<uint64_t> mx5dr_test_step_id(0);
+std::atomic<uint64_t> mx5dr_test_last_offered_seq(0);
+std::atomic<uint64_t> mx5dr_test_drained_seq(0);
+std::atomic<uint64_t> mx5dr_test_ack_step(0);
+std::atomic<uint64_t> mx5dr_test_ack_seq(0);
+void mx5dr_test_note_drain_seq(uint64_t seq) {
+    // Monotonic max: the newest input sequence this worker really drained.
+    uint64_t cur=mx5dr_test_drained_seq.load(std::memory_order_relaxed);
+    while(cur<seq && !mx5dr_test_drained_seq.compare_exchange_weak(
+              cur,seq,std::memory_order_release,std::memory_order_relaxed)) {}
+}
+void mx5dr_test_ack_turn() {
+    // Publish the drained sequence before the step id: seeing a new ack_step
+    // (acquire) then guarantees the matching ack_seq is visible.
+    mx5dr_test_ack_seq.store(mx5dr_test_drained_seq.load(std::memory_order_acquire),
+                             std::memory_order_release);
+    mx5dr_test_ack_step.store(mx5dr_test_step_id.load(std::memory_order_acquire),
+                              std::memory_order_release);
+}
 }
 static char motion_channel[80];
 static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
@@ -763,7 +778,7 @@ int main(int argc,char** argv) {
     for(unsigned ms=0;ms<=end_ms;ms+=20) {
         const uint64_t due=start+uint64_t(ms)*1000000ULL;
         until(due);
-        SteppedTurnAck ack(paced);
+        SteppedTurnAck ack(paced,ms,&sequence);
         if(paced) {
             if(scenario=="g3_send_nofix_late" && ms==5500) {
                 // Deliberate host stall: the fixture offers the next input
@@ -772,6 +787,16 @@ int main(int argc,char** argv) {
                 fprintf(stderr,"paced_wall_late ms=%u lateness_ns=%llu\n",ms,
                         (unsigned long long)(fixture_sender_clock_ns()-due));
                 fflush(stderr);
+            }
+            // The previous step's acknowledgement must cover every input it
+            // offered before this step is allowed to advance the clock.
+            const uint64_t consumed=mx5dr_test_ack_seq.load(std::memory_order_acquire);
+            if(sequence>consumed) {
+                fprintf(stderr,
+                    "stepped_premature_advance ms=%u offered_seq=%llu ack_seq=%llu\n",
+                    ms,(unsigned long long)sequence,(unsigned long long)consumed);
+                fflush(stderr);
+                std::abort();
             }
             stepped_set(due);
         }

@@ -32,7 +32,11 @@ stay on real primitives: stepping their clock would make the check meaningless.
 ## Stepped clock
 
 `MX5DR_TEST_STEP_CLOCK` is defined only on the `test_worker_beta` target in
-`aa-dr/Makefile`. Under that macro:
+`aa-dr/Makefile` and in the matching cross-build in `tests/run_arm_all.sh`.
+Both test builds must define it: the first ARM run went red because that
+second build lacked the macro, so the worker never acknowledged and the
+fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
+`stepped_clock_fixture.h:51`, load 0.66, three attempts). Under that macro:
 
 - `runtime.cpp::clock_ns` returns `mx5dr_test_clock_ns` while
   `mx5dr_test_clock_on` is set; otherwise it keeps the real `CLOCK_MONOTONIC`.

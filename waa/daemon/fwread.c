@@ -283,6 +283,7 @@ static struct {
     /* Twelve normal reads cover the previous minute, its boundary and a long stall. */
     struct history_read history[12];
     unsigned history_next;
+    int node_missing;
     struct fwr_diag last;
     int have_last;
     long long last_at;
@@ -534,7 +535,8 @@ void fwr_session_start(const char *debugfs, const char *phy)
     int node = -1;
     if (dir >= 0) {
         node = faccessat(dir, "txdiag_v2", R_OK, 0);
-        image_legacy = node && errno == ENOENT && !image_seen && !image_mismatch;
+        fr.node_missing = node && errno == ENOENT;
+        image_legacy = fr.node_missing && !image_seen && !image_mismatch;
         close(dir);
     }
     if (!node && read_text(path, text, sizeof text) > 0) {
@@ -952,6 +954,10 @@ long long fwr_history_until(void)
 void fwr_stall_path(long long at, long long detect, long long end, struct fwr_path *p)
 {
     *p = (struct fwr_path){.ps = -1, .oldest = -1, .status = -1, .retries = -1, .good = -1, .ps_at = -1, .serial = -1};
+    if (!fwr_history_until()) {
+        p->unavailable = fr.have_last ? "legacy-132" : fr.node_missing ? "no-node" : "no-read";
+        return;
+    }
     long long latest_ps = -1, first = -1, covered = at;
     uint32_t worst = 0, possible = 0;
     unsigned count = sizeof fr.history / sizeof *fr.history;

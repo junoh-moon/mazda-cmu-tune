@@ -64,11 +64,16 @@ enum { KEY_DEBT = 8192 };
    (about 50 bytes a minute at most, 0.8 B/s beside the 56): a refused finish leaves a trace, and a flood
    that never leaves room for the count beside a row still shows its drops. */
 enum { COUNT_ALONE_MS = 60000 };
+static int64_t alone_at = INT64_MIN / 2;
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
+/* Use only refill the main bucket would discard. This one small initial burst is
+   also included in the ten-hour retention bound. Keep room for a loss receipt. */
+enum { PATH_BURST = 1536, PATH_RECEIPT = 64 };
+static int64_t path_credit = PATH_BURST * 1000;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
 static int detail_key;                 /* log_detail_key */
 /* floor: the credit (bytes) that must remain after the row; negative: debt */
@@ -78,8 +83,12 @@ static int spend(size_t bytes, int64_t floor)
     int64_t now = wpp_now_ms();
     if (last >= 0) {
         credit += (now - last) * BYTES_PER_SEC;
-        if (credit > BURST_BYTES * 1000)
+        if (credit > BURST_BYTES * 1000) {
+            path_credit += credit - BURST_BYTES * 1000;
+            if (path_credit > PATH_BURST * 1000)
+                path_credit = PATH_BURST * 1000;
             credit = BURST_BYTES * 1000;
+        }
     }
     last = now;
     if (credit - (int64_t)bytes * 1000 < floor * 1000)
@@ -87,7 +96,7 @@ static int spend(size_t bytes, int64_t floor)
     credit -= bytes * 1000;
     return 1;
 }
-enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY, ROW_PATH };
 static int64_t row_floor(int kind)
 {
     return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
@@ -238,7 +247,7 @@ int log_key_row(const char *message)
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
-                                        "no_dial_archives", "stall", "stall_path", "stall_overflow", "tcp_end", "agap", "wlfw",
+                                        "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
                                         "radio_identity", "radio_arm_selector_timeout"};
     char kind[40];
@@ -263,6 +272,16 @@ static int vnote(int kind, const char *fmt, va_list ap)
     row_at = 0;
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
+    /* The preceding link/core rows refreshed credit at this flush. A path
+       cannot consume main credit, borrow, or clear a pending writer receipt. */
+    if (kind == ROW_PATH) {
+        int64_t cost = (int64_t)strlen(line) * 1000;
+        if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 || path_credit - cost < PATH_RECEIPT * 1000)
+            return 0;
+        path_credit -= cost;
+        append_log(line);
+        return 1;
+    }
     remember_decision(line, line + n);
     if ((kind == ROW_EVENT && log_key_row(line + n)) || (kind == ROW_BULK && detail_key))
         kind = ROW_KEY;
@@ -278,7 +297,6 @@ static int vnote(int kind, const char *fmt, va_list ap)
         append_log(count);
         dropped = dropped_bulk = 0;
     }
-    static int64_t alone_at = INT64_MIN / 2;
     int64_t now = wpp_now_ms();
     if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
@@ -328,6 +346,34 @@ void log_final(const char *end, int end_written)
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
     append_log(row);
     dropped = dropped_bulk = 0;
+}
+
+int note_stall_path(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int written = vnote(ROW_PATH, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
+int log_stall_overflow(unsigned total, unsigned budget, int final)
+{
+    static int64_t last_spare_receipt = INT64_MIN / 2;
+    char row[80];
+    int64_t now = wpp_now_ms();
+    int n = snprintf(row, sizeof row, "%lld stall_overflow n=%u budget=%u\n", (long long)now, total, budget);
+    if (path_credit >= n * 1000)
+        path_credit -= n * 1000;
+    /* The existing standalone count reserves the minute AFTER its write. Use
+       the minute BEFORE this flush only if it was unused, at most once.
+       Leave alone_at untouched: even an immediate ordinary refusal can report. */
+    else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
+        last_spare_receipt = now;
+    else if (!final)
+        return 0;
+    append_log(row);
+    return 1;
 }
 
 /* A per-minute detail row: written only while the event reserve stays free. */

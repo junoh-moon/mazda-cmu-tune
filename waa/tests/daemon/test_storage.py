@@ -665,9 +665,9 @@ class Storage(unittest.TestCase):
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
-    RECEIPT = {"stall_overflow", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
-    DYNAMIC = {("resources.c", ""): (6, ["stall", "radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
+    DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "radio_sta", "clock"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
@@ -679,9 +679,9 @@ class Storage(unittest.TestCase):
         generated from the note()/note_detail()/note_receipt() format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         # note_at(<time>, "...") is an event row stamped with the act's time
-        call = re.compile(r'\bnote(_detail|_receipt|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
+        call = re.compile(r'\bnote(_detail|_receipt|_stall_path|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
-        found = {"": set(), "_detail": set(), "_receipt": set()}
+        found = {"": set(), "_detail": set(), "_receipt": set(), "_stall_path": set()}
         sites = collections.Counter()
         for name, text in source.items():
             for m in call.finditer(text):
@@ -708,6 +708,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
         self.assertEqual(found["_detail"], self.BULK)
         self.assertEqual(found["_receipt"], self.RECEIPT)
+        self.assertEqual(found["_stall_path"], {"stall_path"})
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
@@ -1302,9 +1303,8 @@ class Storage(unittest.TestCase):
         (self.root / "sys/phy0/index").write_text("0\n")
         _, _, rows = self.tcp_stall_session("disconnected", {
             "FIXTURE_STALL_PATH": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
-        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall ")]
-        self.assertEqual(4, len(paths), "each long event needs a joined path")
-        self.assertFalse(any(r.startswith("stall_path ") for r in rows), "a normal event fits one journal row")
+        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall_path ")]
+        self.assertEqual(len(paths), 4, "each long event needs a joined path")
         held, lost, timer, capped = paths
         self.assertEqual((held["pm"], held["old"], held["good"]), ("1/5/800", "790", "1790"))
         self.assertEqual((lost["worst"], lost["good"]), ("3/7", "3000"))
@@ -1316,9 +1316,38 @@ class Storage(unittest.TestCase):
 
     def test_recovery_at_minute_flush_keeps_later_ack_and_picture(self):
         _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1"})
-        row, = [r for r in rows if r.startswith("stall at=1000059000 ")]
+        row, = [r for r in rows if " at=1000059000 " in r and " pic=" in r]
         self.assertIn(" pic=2050", row)
         self.assertIn(" ack_from=2000 ack=3000", row)
+        self.assertTrue(row.startswith("stall_path "))
+
+    def test_completed_stall_survives_power_off_at_minute_sync(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1", "FIXTURE_STOP_AT_SYNC": "1"})
+        core = [r for r in rows if r.startswith("stall at=1000059000 ")]
+        self.assertEqual(len(core), 1, "no completed core on flash at minute sync")
+        self.assertIn(" ms=2000 end=data ", core[0])
+        self.assertNotIn(" sock=", core[0])
+        self.assertFalse(any(r.startswith("stall_path at=1000059000 ") for r in rows))
+
+    def test_legacy_diag_stall_path_explains_missing_history(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_LEGACY_DIAG": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [r for r in rows if " sock=" in r]
+        self.assertEqual(len(paths), 4)
+        for row in paths:
+            self.assertIn(" history=n/a why=legacy-132", row)
+
+    def test_supported_empty_history_has_no_unsupported_reason(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_EMPTY_HISTORY": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [r for r in rows if r.startswith("stall_path ")]
+        self.assertEqual(len(paths), 4)
+        for row in paths:
+            self.assertNotRegex(row, r" (history|why|pm|good|worst)=")
 
     def test_stall_rows_tell_a_held_stall_from_a_lost_one(self):
         """The first drive's car->phone stalls (0.2-1.7 s, one of 4 s that ended the session) could be the
@@ -1347,7 +1376,14 @@ class Storage(unittest.TestCase):
         # statistics: read at the start, not again 1 s later (the driver's 1 s cache would answer): fx=-
         self.assertEqual((held["psi"], held["aps"], held["fx"]), ("00", "0", "-"), stalls[0])
         self.assertEqual(held["sta"].split("/")[1], "0")
-        self.assertEqual((held["sock"].split("/")[0], held["sock"].split("/")[-1]), ("800", "2"))
+        with self.subTest(contract="core fields"):
+            self.assertEqual({k: held.get(k) for k in ("dr", "ar", "una", "ina")},
+                             dict(dr="800/0", ar="800/0", una="2/1", ina="800/30"))
+        paths = [r for r in rows if " sock=" in r]
+        self.assertEqual(len(paths), 3)
+        self.assertIn("sock=800/205/0/2", paths[0])
+        for row in paths:
+            self.assertIn(" history=n/a why=no-node", row)
         # lost: silence 20.4-23.5 s, three timeouts with backoff, frames failed after all their retries, the
         # phone never in power save, nothing held in the firmware
         self.assertEqual({k: lost[k] for k in ("ms", "end", "tcp", "ps", "fw")},
@@ -1486,17 +1522,55 @@ class Storage(unittest.TestCase):
         self.env["FIXTURE_CENSUS"] = "1"
         _, rows = self.car_session(3)
         census = sum(int(r.split(b" stall=")[1].split(b"/")[0]) for r in rows if b" link " in r)
-        kept = sum(b" stall " in r for r in rows)
-        loss = [int(r.split(b" n=")[1]) for r in rows if b" stall_overflow " in r]
-        self.assertEqual(64, kept)
-        self.assertEqual([census - kept], loss[-1:])
-        self.assertGreater(loss[-1], 0)
+        kept = sum(b" stall_path " in r for r in rows)
+        receipt = [r for r in rows if b" stall_overflow " in r][-1]
+        match = re.search(rb" n=(\d+) budget=(\d+)", receipt)
+        self.assertIsNotNone(match, receipt)
+        n, budget = map(int, match.groups())
+        self.assertEqual(census, kept + n)
+        self.assertEqual(kept + budget, 64, "the first 64 were eligible for a path")
+
+    def test_busy_stall_paths_preserve_every_minute_of_core_and_bulk_rows(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        self.env.update(FIXTURE_BUSY_STALLS="1", WAA_IEEE80211_SYS=str(self.root / "sys"))
+        _, rows = self.car_session(24)
+        refused = [r.decode().strip() for r in rows if b" log_rate_limited " in r]
+        self.assertEqual(refused, [], "the feature displaced ordinary writer rows")
+        start = int(rows[0].split()[0])
+        saved_paths = omitted = 0
+        for minute in range(1, 25):
+            batch = per_minute_rows(rows, start, minute)
+            self.assertTrue(any(b" stall=14/9599/1653 " in r for r in batch))
+            pick = [int(re.search(rb" ms=(\d+)", r)[1]) for r in batch if b" stall " in r]
+            self.assertEqual(pick, [1258, 1236, 1653], minute)
+            saved_paths += sum(b" stall_path " in r for r in batch)
+            for r in batch:
+                if b" stall_overflow " in r:
+                    omitted = int(re.search(rb" n=(\d+)", r)[1])
+            self.assertEqual(saved_paths + omitted, minute * 7, f"missing loss count at minute {minute} sync")
+        counts = collections.Counter(r.split()[1] for r in rows)
+        for kind, count in ((b"video_gap", 72), (b"cpu", 25), (b"task", 25), (b"wlan", 26),
+                            (b"irq", 32), (b"tcp", 26), (b"memory", 26), (b"stall", 75)):
+            self.assertEqual(counts[kind], count, kind)
+        receipt = [r for r in rows if b" stall_overflow " in r][-1]
+        match = re.search(rb" n=(\d+) budget=(\d+)", receipt)
+        self.assertIsNotNone(match, receipt)
+        n, budget = map(int, match.groups())
+        self.assertGreater(budget, 0)
+        self.assertEqual(counts[b"stall_path"] + budget, 64)
+        # The session-end tail with 1 Hz samples also contributes long events.
+        tail, = [r for r in rows if b" link " in r and int(r.split()[0]) > start + 24 * 60000]
+        long_tail = int(tail.split(b" stall=")[1].split(b"/")[0])
+        self.assertEqual(counts[b"stall_path"] + n, 24 * 7 + long_tail)
+        self.assertLessEqual(max(map(len, rows)), 383)
+
 
     def test_one_second_stall_census_survives_minute_boundary(self):
         # Five completed long events before the minute, then the sixth crosses it.
         self.env["FIXTURE_CAP_CROSSING"] = "1"
         _, rows = self.car_session(2)
-        stalls = [row for row in rows if b" stall " in row]
+        stalls = [row for row in rows if b" stall_path " in row]
         self.assertEqual(6, len(stalls), "all six long events need their own record")
         self.assertEqual(6, len({r.split(b" at=")[1].split()[0] for r in stalls}))
 
@@ -1525,10 +1599,12 @@ class Storage(unittest.TestCase):
     def test_stall_at_an_orderly_stop(self):
         """A stall still running at the session's end gets its row (end=session); an orderly stop
         (session-stopped) writes no 15 s ring."""
-        marks, who, rows = self.tcp_stall_session("stopped")
+        marks, who, rows = self.tcp_stall_session("stopped", {"FIXTURE_TAIL_PIC": "1"})
         stalls = [r for r in rows if r.startswith("stall ")]
         self.assertEqual(len(stalls), 4, rows)
         self.assertIn(" ms=4000 end=session ", stalls[-1])
+        tail, = [r for r in rows if " at=1000066000 " in r and " pic=" in r]
+        self.assertIn(" pic=-1", tail)
         self.assertEqual([r for r in rows if r.startswith("tcp_end ")], [])
         self.assertEqual(who, " quiet_ms=4000 tcp=est")
 
@@ -1888,6 +1964,9 @@ class Storage(unittest.TestCase):
         # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
         alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
         count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
+        path_burst = re.search(r"PATH_BURST = (\d+)", source)
+        self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
+        sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
         hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
@@ -2251,7 +2330,7 @@ class Storage(unittest.TestCase):
             # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
-            ("input", 30, 0, 0), ("video_start", 5, 0, 0),
+            ("input", 30, 0, 0), ("video_start", 5, 0, 0), ("stall_path", 17, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
@@ -2320,12 +2399,12 @@ class Storage(unittest.TestCase):
         self.assertTrue(any(b" video_worst " in r and b" lag=3021o" in r for r in rows))
         self.assertEqual(sum(b" video lag=" in r for r in rows), 3)
         self.assertLessEqual(max(map(len, rows)), 383)
-        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall")
+        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall", "stall_path", "stall_overflow")
         ordinary = {m: sum(size for kind, size in per_minute[m].items() if kind not in events)
                     for m in range(3, 30)}
         average = sum(ordinary.values()) / len(ordinary)
-        gap_minute = sum(size for kind, size in per_minute[5].items() if kind not in ("oem_keep", "stall"))
-        bad_minute = gap_minute + per_minute[5]["stall"]
+        gap_minute = sum(size for kind, size in per_minute[5].items() if kind not in ("oem_keep", "stall", "stall_path", "stall_overflow"))
+        bad_minute = sum(per_minute[5].values()) - per_minute[5]["oem_keep"]
         print(f"car minute (ordinary) {average:.1f} B; with three "
               f"gaps {gap_minute}, and two stalls {bad_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
@@ -2390,7 +2469,10 @@ class Storage(unittest.TestCase):
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        self.assertLessEqual(max(0, bad_minute + max(busy) - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
+        # The two core rows draw ordinary credit for the entire hour. Paths can
+        # spend only the separate burst and refill that would otherwise expire.
+        required = gap_minute + per_minute[5]["stall"] + max(busy)
+        self.assertLessEqual(max(0, required - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

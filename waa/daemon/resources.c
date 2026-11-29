@@ -1227,9 +1227,9 @@ static void stat_idle(int out[2])
    station's mac80211 counters at its start and end; sampling ends with the data, the connection, the
    session, or after STALL_CAP_MS (then no new stall until data flows). Outside a stall nothing more is
    read than before. Each stall is counted on the minute's link row (stall=n/ms/longest); the
-   first 64 one-second events of a session and three shorter events per minute get individual rows. */
+   minute's three longest get core rows. The first 64 one-second events per session also qualify for path rows. */
 enum { STALL_QUIET_MS = 300, STALL_POLL_MS = 100, STALL_CAP_MS = 15000, STALL_FW_MS = 500, STALL_FW_READS = 20,
-       STALL_SHORT = 3, STALL_SESSION = 64, FW_MAX = 99999 };
+       STALL_KEEP = 3, STALL_SESSION = 64, FW_MAX = 99999 };
 struct stall {
     long long at, ms;        /* the silence's start (or the detection when data still flowed), its length */
     const char *end;         /* data, cap, gone (the connection), session */
@@ -1248,16 +1248,14 @@ struct stall {
     long long detected, socket_at, due, ack, ack_from;
     unsigned socket_rto, socket_bo, socket_una;
     long long pic;
-    char detail[320]; /* freeze the joined measurements if the flash budget defers the row */
-    int written;
 };
 static struct {
     int on, hold, fw_due;
     int64_t begin, next, next_fw;
     unsigned total0, total;
     long long sta0[3];
-    struct stall s, kept[STALL_SESSION + STALL_SHORT];
-    unsigned retained, overflow, reported_overflow;
+    struct stall s, kept[STALL_KEEP], paths[STALL_SESSION];
+    unsigned npaths, retained, overflow, budget_drops, reported_overflow;
     unsigned prev_queue;
     long long prev_at;
     struct { int64_t at, end; } intervals[RING];
@@ -1371,26 +1369,22 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     if (s->ms < STALL_QUIET_MS)
         return; /* counted on the link row only */
     if (s->ms >= 1000) {
-        if (st.retained == STALL_SESSION) {
+        if (st.retained < STALL_SESSION) {
+            st.paths[st.npaths++] = *s;
+            st.retained++;
+        } else
             st.overflow++;
-            return;
-        }
-        st.retained++;
-    } else {
-        unsigned count = 0, shortest = 0;
-        for (unsigned i = 0; i < st.nkept; i++)
-            if (st.kept[i].ms < 1000) {
-                if (!count || st.kept[i].ms < st.kept[shortest].ms) shortest = i;
-                count++;
-            }
-        if (count >= STALL_SHORT) {
-            if (st.kept[shortest].ms >= s->ms) return;
-            memmove(st.kept + shortest, st.kept + shortest + 1,
-                    (st.nkept - shortest - 1) * sizeof *st.kept);
-            st.nkept--;
-        }
     }
-    st.kept[st.nkept++] = *s;
+    unsigned k = st.nkept;
+    if (k == STALL_KEEP)
+        for (unsigned i = k = 0; i < STALL_KEEP; i++)
+            if (st.kept[i].ms < st.kept[k].ms)
+                k = i;
+    if (k < st.nkept && st.kept[k].ms >= s->ms)
+        return;
+    st.kept[k] = *s;
+    if (k == st.nkept)
+        st.nkept++;
 }
 
 /* A sample of the connection (each second's lookup, and every STALL_POLL_MS in a stall). t->valid: the
@@ -1425,10 +1419,10 @@ static void stall_sample(int64_t now, const struct tcp_now *t)
     /* A data-ended stall can recover before its first proven sender ACK. Use
        the same socket samples for one more second. A missing socket ends the join. */
     if (t->valid && st.prev_at && st.prev_queue > t->wqueue) {
-        for (unsigned i = st.nkept; i > 0; i--) {
-            struct stall *s = &st.kept[i - 1];
+        for (unsigned i = st.npaths; i > 0; i--) {
+            struct stall *s = &st.paths[i - 1];
             if (now - (s->at + s->ms) > 1000) break;
-            if (s->ms >= 1000 && s->ack < 0 && st.prev_at >= s->at && !strcmp(s->end, "data")) {
+            if (s->ack < 0 && st.prev_at >= s->at && !strcmp(s->end, "data")) {
                 s->ack = now - s->at;
                 s->ack_from = st.prev_at - s->at;
             }
@@ -1486,13 +1480,15 @@ static void stall_poll(int64_t now)
         stall_fw(now);
 }
 
-static void stall_detail(struct stall *s)
+static int stall_path_row(const struct stall *s)
 {
     struct fwr_path path;
     fwr_stall_path(s->at, s->detected, s->at + s->ms, &path);
-    char pm[112] = "", worst[32] = "", good[32] = "", ack[64] = "";
-    if (path.serial >= 0)
-        snprintf(pm, sizeof pm, " pm=%d/%lld/%lld age=%lld old=%d", path.ps, path.serial, path.ps_at,
+    char radio[112] = "", worst[32] = "", good[32] = "", ack[64] = "";
+    if (path.unavailable)
+        snprintf(radio, sizeof radio, " history=n/a why=%s", path.unavailable);
+    else if (path.serial >= 0)
+        snprintf(radio, sizeof radio, " pm=%d/%lld/%lld age=%lld old=%d", path.ps, path.serial, path.ps_at,
                  s->detected - s->at - path.ps_at, path.oldest);
     if (path.status >= 0)
         snprintf(worst, sizeof worst, " worst=%d/%d", path.status, path.retries);
@@ -1500,63 +1496,54 @@ static void stall_detail(struct stall *s)
         snprintf(good, sizeof good, " good=%d", path.good);
     if (s->ack >= 0)
         snprintf(ack, sizeof ack, " ack_from=%lld ack=%lld", s->ack_from, s->ack);
-    snprintf(s->detail, sizeof s->detail, "sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld",
-             s->socket_at - s->at, s->socket_rto, s->socket_bo, s->socket_una, s->due, pm, worst,
-             path.limited ? " wlim=1" : "", good, ack, s->pic);
+    return note_stall_path("stall_path at=%lld ms=%lld end=%s sock=%lld/%u/%u/%u due=%lld%s%s%s%s%s pic=%lld",
+                           s->at, s->ms, s->end, s->socket_at - s->at, s->socket_rto, s->socket_bo,
+                           s->socket_una, s->due, radio, worst, path.limited ? " wlim=1" : "", good, ack, s->pic);
 }
 
-static int stall_long_row(struct stall *s, long long now)
+static void stall_rows(void)
 {
-    char core[256], row[640];
-    snprintf(core, sizeof core, "stall at=%lld ms=%lld end=%s tcp=%u/%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
-             "sta=%lld/%lld psi=%s aps=%u", s->at, s->ms, s->end, s->bo, s->rtm, s->rtx,
-             *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
-             *s->psi ? s->psi : "-", s->aps);
-    int n = snprintf(row, sizeof row, "%s %s fx=%s gate=%s", core, s->detail, s->fx, s->gate);
-    if (n + snprintf(NULL, 0, "%lld ", now) + 1 <= 383)
-        return note_at(now, "%s", row);
-    /* Only split when a full-width record needs it. Keep both halves across a budget refusal. */
-    if (!s->written)
-        s->written = note("%s fx=%s gate=%s", core, s->fx, s->gate);
-    return s->written && note("stall_path at=%lld %s", s->at, s->detail);
+    for (unsigned i = 1; i < st.nkept; i++)
+        for (unsigned j = i; j > 0 && st.kept[j].at < st.kept[j - 1].at; j--) {
+            struct stall x = st.kept[j];
+            st.kept[j] = st.kept[j - 1];
+            st.kept[j - 1] = x;
+        }
+    for (unsigned i = 0; i < st.nkept; i++) {
+        const struct stall *s = &st.kept[i];
+        note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
+             "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s gate=%s",
+             s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
+             s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
+             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx, s->gate);
+    }
+    st.nkept = 0;
 }
 
-static void stall_rows(int full)
+/* A path may need the next existing socket, video or firmware snapshot. A core never waits for it. */
+static void stall_paths(int full)
 {
     unsigned pending = 0;
     long long now = wpp_now_ms();
     long long history = fwr_history_until();
-    for (unsigned i = 0; i < st.nkept; i++) {
-        struct stall *s = &st.kept[i];
-        if (s->ms < 1000) {
-            note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
-                 "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s gate=%s",
-                 s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
-                 s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
-                 s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx, s->gate);
-            continue;
-        }
+    for (unsigned i = 0; i < st.npaths; i++) {
+        struct stall *s = &st.paths[i];
         long long end = s->at + s->ms;
-        if (s->pic < 0) s->pic = video_stall_picture(s->at, end);
-        int wait_socket = now - end < 1000 && (s->ack < 0 || s->pic < 0);
+        int recovered = !strcmp(s->end, "data");
+        if (recovered && s->pic < 0)
+            s->pic = video_stall_picture(s->at, end);
+        int wait_socket = recovered && now - end < 1000 && (s->ack < 0 || s->pic < 0);
         int wait_driver = history && history < end + 1000 && now - end < 10000;
-        if (!full || (!wait_socket && !wait_driver)) {
-            if (!*s->detail) stall_detail(s);
-            if (stall_long_row(s, now)) continue;
-        }
-        if (full)
-            st.kept[pending++] = *s;
-        else
+        if (full && (wait_socket || wait_driver))
+            st.paths[pending++] = *s;
+        else if (!stall_path_row(s)) {
+            st.budget_drops++;
             st.overflow++;
+        }
     }
-    st.nkept = pending;
-    if (st.reported_overflow != st.overflow) {
-        if (!full)
-            note_receipt("stall_overflow n=%u", st.overflow);
-        else if (!note("stall_overflow n=%u", st.overflow))
-            return;
+    st.npaths = pending;
+    if (st.overflow != st.reported_overflow && log_stall_overflow(st.overflow, st.budget_drops, !full))
         st.reported_overflow = st.overflow;
-    }
 }
 
 /* An end that is not an orderly stop (the receiver's status 0, our own end, a USB or wired session taking
@@ -1911,7 +1898,8 @@ static void link_minute(int full)
     }
     note("%s", row);
 #undef LPRINT
-    stall_rows(full);
+    stall_rows();
+    stall_paths(full);
     fws_minute();
     st.count = 0;
     st.sum_ms = st.max_ms = 0;

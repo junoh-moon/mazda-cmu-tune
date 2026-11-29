@@ -181,14 +181,11 @@ static int own_record(void)
 {
     return num("pid", -1) != vd.before[0] || num("sid", -1) != vd.before[1];
 }
-/* A previously received picture may reach appsrc just after socket onset.
-   Prefer the picture silence spanning socket recovery. The last data time in
-   TCP_INFO can also follow the first recovered picture (several packets in
-   one poll interval), so accept a silence spanning onset with >=500 ms overlap. */
+/* A buffered picture can end an input gap inside the socket stall. Only a
+   silence spanning the observed socket recovery identifies the recovered picture. */
 long long video_stall_picture(long long onset, long long recovery)
 {
     if (vd.last || strcmp(vd.transport, "wireless") || !own_record()) return -1;
-    long long first = -1;
     const char *p = value("pics");
     while (p && *p >= '0' && *p <= '9') {
         char *end;
@@ -198,14 +195,11 @@ long long video_stall_picture(long long onset, long long recovery)
         long long ms = strtoll(p, &end, 10);
         if (p == end || (*end && !strchr(", \n", *end)) || ms < 500 || ms > at) break;
         long long start = at - ms;
-        long long overlap = (at < recovery ? at : recovery) - (start > onset ? start : onset);
-        if (overlap >= 500) {
-            if (start <= recovery && recovery <= at) return at - onset;
-            if (start <= onset) first = at - onset;
-        }
+        if (at >= recovery && recovery - (start > onset ? start : onset) >= 500)
+            return at - onset;
         p = *end == ',' ? end + 1 : NULL;
     }
-    return first;
+    return -1;
 }
 
 static void gap_rows(int end, int latency);

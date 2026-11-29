@@ -32,6 +32,8 @@ int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* note with the time of the act it reports, taken before the act (another process reacts to it) */
 int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* After a session's finish row or the daemon's exit row (written: that row's note result) */
 void log_final(const char *end, int written);

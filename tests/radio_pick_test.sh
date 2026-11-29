@@ -14,6 +14,7 @@
 # Usage: sh tests/radio_pick_test.sh <stock rootfs>   (after tools/build_package.py)
 #   QEMU_ARM and MX5DR_PROOT name qemu-arm and proot (release.conf has both).
 #   TEST_SHELL=sh: the host shell and tools instead.
+#   --base-update <bundle>: run the standalone packaging fixture's update and first boot.
 set -u
 REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 ROOTFS=$1
@@ -172,9 +173,39 @@ chmod +x "$M/insmod" "$M/ifconfig"
 
 # the edited stock scripts, their absolute paths mapped into the fixture root
 STOCKW=$ROOTFS/jci/scripts/start_wifi.sh; STOCKC=$ROOTFS/jci/scripts/check-config.sh
-awk -v RECIPE="$PKG/recipes/startwifi.txt" -f "$REPO/car/textedit.awk" "$STOCKW" > "$T/start_wifi.sh" || { echo 'FAIL start_wifi recipe'; exit 1; }
-awk -v RECIPE="$PKG/recipes/checkconfig.txt" -f "$REPO/car/textedit.awk" "$STOCKC" > "$T/check-config.sh" || { echo 'FAIL check-config recipe'; exit 1; }
-cmp -s "$T/start_wifi.sh" "$REPO/out/cmutune-oracle/start_wifi.sh" || bad 'start_wifi.sh recipe result is not the oracle'
+if [ "${2:-}" = --base-update ]; then
+    # The packaging fixture supplies its running wireless boot and a base-only stick.
+    # Install v1.6.8's radio files on the same flash the AA DR update will see.
+    set -e
+    F=${MX5DR_FIXTURE_ROOT:?}
+    [ -f "$F/.mx5dr-fixture" ] && [ -f "$F/data_persist/mx5-aa-dr/guard/waa-on" ] || exit 1
+    git -C "$REPO" archive -o "$T/v168.tar" v1.6.8 car patches tools/make_recipes.py profiles
+    tar -xf "$T/v168.tar" -C "$T"
+    PKG=$T/car
+    python3 -I "$T/tools/make_recipes.py" "$PKG/recipes" > /dev/null
+    module=lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+    firmware=lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
+    mkdir -p "$F/${module%/*}" "$F/${firmware%/*}" "$F/jci/scripts" "$F/config-mfg" "$F/proc/sys/net/ipv6/conf/wlan0"
+    cp "$ROOTFS/$module" "$F/$module"; cp "$ROOTFS/$firmware" "$F/$firmware"
+    : > "$F/config-mfg/wl1271-nvs.bin"
+    "${CROSS_COMPILE:-$REPO/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-}gcc" \
+        -c "$T/patches/wl12xx_diag.s" -o "$T/diag.o"
+    python3 -I "$T/patches/wl12xx_diag.py" "$F/$module" "$T/diag.o" "$PKG/recipes"
+    CMUTUNE_ROOT=$F HERE=$PKG "$SH_DIRECT" -c '. "$HERE/lib.sh"; radio_on'
+    rd=$F/data_persist/cmu-tune/radio
+    [ -s "$rd/fw-tim/ti-connectivity/wl128x-fw-4-sr.bin" ]
+    awk -v RECIPE="$PKG/recipes/startwifi.txt" -f "$PKG/textedit.awk" "$STOCKW" > "$F/jci/scripts/start_wifi.sh"
+    # Boot 85's pending request. A completed base update keeps the owner's wireless setting.
+    for name in want want.seed .want.new; do echo 'fw=tim gen=3 seq=0' > "$rd/$name"; done
+    "$SH_DIRECT" "$3/install.sh" --mode=BETA > "$T/install.log" || { cat "$T/install.log"; exit 1; }
+    grep 'waa_stop=' "$T/install.log" && grep 'install_end .*result=ok waa=no:' "$T/install.log" || exit 1
+    [ -f "$F/data_persist/mx5-aa-dr/guard/waa-on" ]
+    cp "$F/jci/scripts/start_wifi.sh" "$T/start_wifi.sh"
+else
+    awk -v RECIPE="$PKG/recipes/startwifi.txt" -f "$REPO/car/textedit.awk" "$STOCKW" > "$T/start_wifi.sh" || { echo 'FAIL start_wifi recipe'; exit 1; }
+    awk -v RECIPE="$PKG/recipes/checkconfig.txt" -f "$REPO/car/textedit.awk" "$STOCKC" > "$T/check-config.sh" || { echo 'FAIL check-config recipe'; exit 1; }
+    cmp -s "$T/start_wifi.sh" "$REPO/out/cmutune-oracle/start_wifi.sh" || bad 'start_wifi.sh recipe result is not the oracle'
+fi
 map() {   # file from to expected-count
     n=$(grep -cF -- "$2" "$1")
     [ "$n" = "$4" ] || { bad "map $2: $n lines, expected $4 (the stock script changed?)"; return; }
@@ -228,6 +259,17 @@ STOCK_SEQ='compat.ko cfg80211.ko mac80211.ko wl12xx.ko wl12xx_sdio.ko ifconfig w
 DIAG_SEQ='compat.ko cfg80211.ko mac80211.ko wl12xx-diag.ko wl12xx_sdio.ko ifconfig wlan0 up '
 ready() { [ -f "$F/var/run/start_wifi_ready" ] && [ "$(cat "$T/rc")" = 0 ]; }
 export CMUTUNE_PATH=$M   # the edited script runs the selector with the host environment
+
+if [ "${2:-}" = --base-update ]; then
+    boot 3
+    CMUTUNE_ROOT=$F "$T/carsh" "$W" > "$T/out" 2>&1 || { cat "$T/out"; exit 1; }
+    said
+    check 'base-only AA DR update: v1.6.8 launcher delivers stock bytes at SDIO' \
+        'cmp -s "$ROOTFS/$firmware" "$F/sdio-image" && [ "$(cat "$F/module-choice")" = wl12xx-diag.ko ] && [ -f "$F/var/run/start_wifi_ready" ]'
+    check 'base-only AA DR update clears all three request files' \
+        '[ ! -e "$rd/want" ] && [ ! -e "$rd/want.seed" ] && [ ! -e "$rd/.want.new" ]'
+    exit "$failn"
+fi
 
 matrix() {
     fresh; arm || return 1

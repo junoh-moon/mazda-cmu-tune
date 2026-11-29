@@ -1215,6 +1215,19 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.script('waa_arm.sh').returncode, 0)
         self.assertEqual(self.select(2), self.i.candidate())     # boot 2 runs the candidate
 
+    def test_base_stick_update_clears_the_v168_radio_request(self):
+        self.wireless_boot()
+        shutil.rmtree(self.bundle / 'waa')
+        for name in ('stop_waa.sh', 'waa_arm.sh'):
+            (self.bundle / name).unlink()
+        result = subprocess.run(['sh', str(REPO.parent / 'tests/radio_pick_test.sh'), str(test_packaging.STOCK),
+                                 '--base-update', str(self.bundle)],
+                                env=dict(self.env, TEST_SHELL='', MX5DR_FIXTURE_TARGET_GUARD=str(self.guard)),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(WAA_XML, self.select(3))
+        print(result.stdout, end='', flush=True)
+
     def test_base_stick_update_in_a_wireless_boot_keeps_its_runtime_files(self):
         """S1 (codex-a 3): INSTALL from a stick without the wireless payload in
         a wireless start. The running SM still names this start's private XML

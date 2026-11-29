@@ -1371,12 +1371,6 @@ waa_active_boot() {
 # this INSTALL forgets them all, by pattern (remove_entry skips the pattern
 # itself when nothing matches, and directories).
 provision_waa_state() {
-    # A standalone AA DR update can leave the earlier CMU TUNE selector on
-    # flash. After stopping the old daemon, discard its pending request.
-    waa_radio_dir=$persist/cmu-tune/radio
-    if [ -d "$waa_radio_dir" ] && [ ! -L "$persist/cmu-tune" ] && [ ! -L "$waa_radio_dir" ]; then
-        rm -f "$waa_radio_dir/want.seed" "$waa_radio_dir/.want.new" "$waa_radio_dir/want" || return 1
-    fi
     waa_state_dir=$persist/waa
     if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
         # Created 0700 in one step: a power cut never leaves a wider directory

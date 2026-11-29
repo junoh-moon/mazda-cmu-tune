@@ -429,6 +429,12 @@ mv -f "$BASE/guard/normal.trial.new.$$" "$BASE/guard/normal.trial"
 mv -f "$BASE/guard/wcp.trial.new.$$" "$BASE/guard/wcp.trial"
 mv -f "$BASE/guard/normal.source.sha256.new.$$" "$BASE/guard/normal.source.sha256"
 mv -f "$BASE/guard/wcp.source.sha256.new.$$" "$BASE/guard/wcp.source.sha256"
+# A base-only stick leaves the installed CMU TUNE selector in place. The old
+# daemon has stopped; clear its next-boot request before the transaction sync.
+waa_radio_dir=$persist/cmu-tune/radio
+if [ -d "$waa_radio_dir" ] && [ ! -L "$persist/cmu-tune" ] && [ ! -L "$waa_radio_dir" ]; then
+    rm -f "$waa_radio_dir/want.seed" "$waa_radio_dir/.want.new" "$waa_radio_dir/want" || fail 'Cannot clear the previous Wi-Fi firmware request'
+fi
 # Optional wireless AA: published with the templates it was built from, or
 # removed with any earlier copy. menu 2 reads guard/waa-prepare.
 if [ "$WAA" = 1 ] && ! publish_waa; then WAA=0; WAA_REASON=publish_failed; fi

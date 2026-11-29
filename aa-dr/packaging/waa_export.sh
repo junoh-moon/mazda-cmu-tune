@@ -72,20 +72,73 @@ waa_snapshot_capture() (
     source=$ROOT/tmp/waa-aac
     waa_snapshot_dir_ok "$snapshot" && waa_private_dir "$source" &&
         waa_private_dir "$persist/waa" || exit 0
-    rm -f "$snapshot/boot-id" "$snapshot/.boot-id" "$snapshot/inputs" "$snapshot/video" || exit 1
+    rm -f "$snapshot/boot-id" "$snapshot/.boot-id" "$snapshot/inputs" "$snapshot/video" \
+          "$snapshot/.pin-inputs" "$snapshot/.pin-video" || exit 1
     boot=$(head -c 38 "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" || exit 0
     umask 077
+    # Both directories are on CMU tmpfs. Pin each published inode before
+    # reading either file: a producer rename cannot replace either link.
+    for member in inputs video; do
+        file=$source/$member
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        ln "$file" "$snapshot/.pin-$member" || :
+    done
     for entry in $waa_snapshot_caps; do
         member=${entry%:*}; cap=${entry#*:}
-        file=$source/$member
+        file=$snapshot/.pin-$member
         [ -f "$file" ] && [ ! -L "$file" ] || continue
         head -c "$((cap + 1))" "$file" > "$snapshot/$member" &&
             waa_snapshot_size "$snapshot/$member" "$cap" >/dev/null && continue
         rm -f "$snapshot/$member" || exit 1
     done
+    rm -f "$snapshot/.pin-inputs" "$snapshot/.pin-video" || exit 1
     # The marker makes the completed set visible to the exporter.
     printf '%s\n' "$boot" > "$snapshot/.boot-id" &&
         mv "$snapshot/.boot-id" "$snapshot/boot-id"
+)
+# Check the finished legacy staging tree and the same root-relative inputs
+# tar will read. Staging is already paid for by df. Budget the archive,
+# including tar padding and long names, and the actual wireless readback.
+waa_snapshot_budget() (
+    free=$(storage_free_kib .) || exit 1
+    cluster=$(stat -f -c %S .) || exit 1
+    case "$cluster" in ''|*[!0-9]*) exit 1;; esac
+    [ "$cluster" -ge 512 ] || exit 1
+
+    stats=$(
+        cd / || exit 1
+        # An empty argument makes stat fail if find stopped partway.
+        { find "$@" -print0 || printf '\000'; } | xargs -0 stat -c '%s %n'
+    ) || exit 1
+    archive=$(printf '%s\n' "$stats" | LC_ALL=C awk '
+        function pad(n) {return int((n + 511) / 512) * 512}
+        $1 !~ /^[0-9]+$/ {bad=1; next}
+        {
+            name=length($0) - length($1) - 1
+            bytes += 1536 + pad($1)
+            if (name >= 99) bytes += 512 + pad(name + 2)
+        }
+        END {if (bad || !NR) exit 1; printf "%.0f\n", bytes + 16384}
+    ') || exit 1
+    # The per-entry allowance covers long link targets. The final 16 KiB
+    # covers end records, tar blocking and growth of collection.txt. Allow
+    # for incompressible gzip output from the default zlib stream.
+    [ -z "$GZ" ] || archive=$((archive + archive / 100 + 1024))
+    # Allow for the checksum, report growth and the new USB directory entries
+    # (including the verification directory and its wireless subdirectory).
+    reserve=$(((archive + cluster - 1) / cluster * cluster + 6 * cluster))
+    # Include both payload allocation and directory entries for readback.
+    sizes=$(stat -c %s "$wireless"/*) || exit 1
+    for size in $sizes; do
+        reserve=$((reserve + ((size + cluster - 1) / cluster + 2) * cluster))
+    done
+    prefix=$stage_path
+    while [ -n "$prefix" ]; do
+        reserve=$((reserve + 3 * cluster))
+        prefix=${prefix%/*}
+    done
+    [ "$((free * 1024))" -ge "$reserve" ] || exit 1
+    printf '%s %s\n' "$cluster" "$((free * 1024 - reserve))"
 )
 waa_stage_snapshots() (
     snapshot=${MX5DR_WAA_SNAPSHOT:-}
@@ -93,6 +146,8 @@ waa_stage_snapshots() (
     [ -f "$snapshot/boot-id" ] && [ ! -L "$snapshot/boot-id" ] || exit 0
     boot=$(head -c 38 "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" &&
         [ "$(head -c 38 "$snapshot/boot-id")" = "$boot" ] || exit 0
+    budget=$(waa_snapshot_budget "$@") || exit 0
+    cluster=${budget%% *}; space_left=${budget#* }
     for entry in $waa_snapshot_caps; do
         member=${entry%:*}; cap=${entry#*:}
         file=$snapshot/$member
@@ -101,10 +156,12 @@ waa_stage_snapshots() (
         elif ! size=$(waa_snapshot_size "$file" "$cap") || ! waa_public_file "$file"; then
             result=withheld
         else
-            # Keep the required evidence's 3-copy allowance. Add this member
-            # only if there is room for its bytes and its tar header/padding.
-            total=$((capture_bytes + size + 1024))
-            if [ "$free" -lt $(((3 * total + 1023) / 1024)) ]; then
+            # Charge USB staging, tar (with header, name and padding) and
+            # readback. The same allowance is shared by both members.
+            copies=$(((size + cluster - 1) / cluster + 1))
+            archive=$(((size + ${#stage_path} + 3072 + cluster - 1) / cluster))
+            charge=$(((2 * copies + archive) * cluster))
+            if [ "$space_left" -lt "$charge" ]; then
                 result=no_space
             else
                 result=copy_failed
@@ -113,7 +170,7 @@ waa_stage_snapshots() (
                     if cp "$file" "$tmp" && cmp -s "$file" "$tmp" &&
                         mv "$tmp" "$wireless/$member"; then
                         result="captured bytes=$size"
-                        capture_bytes=$total
+                        space_left=$((space_left - charge))
                     fi
                     rm -f "$tmp" || :
                 fi
@@ -349,7 +406,7 @@ waa_stage() {
             }
         ' > "$wireless/$member" || return 1
     done
-    waa_stage_snapshots >/dev/null 2>&1 || :
+    return 0
 }
 waa_verify_staged() (
     archive=$1

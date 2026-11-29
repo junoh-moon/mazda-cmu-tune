@@ -442,6 +442,12 @@ fi
 exclude=$stage/exclude-names
 printf '%s\n' credentials hostapd.conf dhcp.conf leases environ waa-arm '.waa-arm.*' > "$exclude"
 printf 'diagnostic_partial=%s\n'  "$diagnostic_partial" >> "$report"
+# Optional snapshots may use only the space beyond the complete legacy
+# archive and readback. Older pinned recovery helpers omit this step.
+if [ -n "$wireless" ] && [ "$wireless_complete" = yes ] &&
+    command -v waa_stage_snapshots >/dev/null; then
+    waa_stage_snapshots "$@" >/dev/null 2>&1 || :
+fi
 if [ -n "$GZ" ]; then
     # ash has no pipefail: tar's own status goes through a file.
     tar_status=${GZ_DIR:-$stage}/tar.rc

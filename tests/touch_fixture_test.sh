@@ -77,7 +77,11 @@ echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
 [ "\$kind" = --info ] && [ -f "$F/dialog.infofail" ] && exit 3
 if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
-if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
+if [ -f "$F/dialog.hook" ] && { [ ! -f "$F/dialog.hook.button" ] ||
+    [ "\$l2" = "\$(cat "$F/dialog.hook.button")" ]; }; then
+    sh "$F/dialog.hook"
+    rm -f "$F/dialog.hook" "$F/dialog.hook.button"
+fi
 if [ -f "$F/dialog.slow" ]; then u=\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1); echo "\$((u + 3)).00 1.00" > "$F/proc/uptime"; fi
 a=\$(head -n 1 "$ANS" 2>/dev/null); sed -i 1d "$ANS" 2>/dev/null
 [ -n "\$a" ] || { echo NO_ANSWER >> "$DLOG"; echo "\$kind|\$l1|\$l2|\$l3|9" >> "$F/dpress"; exit 9; }
@@ -1954,9 +1958,9 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; wreset; waa_stick; prepared; rm -rf "$WD";
 touch_run 2 1 1
 check 'save logs with only an attempt marker and an unusable guard: warning, not complete, no restart' 'seen "SAVE LOGS stops wireless Android" && seen "Wireless logs not complete" && ! restarted'
 
-# Run the real trial and its helpers. Replace the monitor files by rename at
-# the start of CMU TUNE log collection, before trial 3's startup diagnostics.
-# state.c publishes this way when a newer episode or video sample lands.
+# Run the real trial and its helpers. Publish samples while the confirmation
+# dialog is open, then again at the start of CMU TUNE log collection.
+# state.c publishes by rename when a newer episode or video sample lands.
 wreset; waa_stick; prepared
 (
     PACK=$REPO/aa-dr/packaging
@@ -1976,7 +1980,17 @@ wreset; waa_stick; prepared
     printf 'wireless evidence\n' > "$WD/daemon.log"
     printf 'input1 19 0\n10001 32 64 30 30 66 66\n' > "$saved/inputs"
     printf 'vidmon=1 pid=19 frames=30 bytes=3210\n' > "$saved/video"
-    cp "$saved/inputs" "$saved/video" "$F/tmp/waa-aac/"
+    printf 'before confirmation\n' > "$F/tmp/waa-aac/inputs"
+    printf 'before confirmation\n' > "$F/tmp/waa-aac/video"
+    printf '%s\n' 'SAVE LOGS' > "$F/dialog.hook.button"
+    cat > "$F/dialog.hook" <<EOF
+set -e
+for member in inputs video; do
+    cp "$saved/\$member" "$F/tmp/waa-aac/\$member.new"
+    mv "$F/tmp/waa-aac/\$member.new" "$F/tmp/waa-aac/\$member"
+done
+: > "$saved/dialog-published"
+EOF
     # Execute the real trial in the stock shell for either front-end shell.
     # The native bbsh prefers its own sh and tar applets regardless of PATH.
     trial_qemu=${QEMU_ARM:-$(command -v qemu-arm-static || command -v qemu-arm)}
@@ -2000,6 +2014,7 @@ EOF
     export MX5DR_FIXTURE_ROOT="$F" MX5DR_FIXTURE_FINISH_WAIT=0
     touch_run 2 1 0
     fail_snapshot() { tail -n 25 "$LOG_U"; exit 1; }
+    [ -f "$saved/dialog-published" ] || { echo 'confirmation hook did not publish'; fail_snapshot; }
     seen 'Wireless logs saved.' && ! restarted || fail_snapshot
     set -- "$U"/logs-*/aa-dr/mx5dr-logs-*.tar
     [ "$#" = 1 ] && [ -f "$1" ] || fail_snapshot

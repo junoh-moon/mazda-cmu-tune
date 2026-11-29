@@ -1,12 +1,15 @@
 """Wireless evidence boundaries alongside legacy synthetic-install tests."""
 import fcntl
+import gzip
 import hashlib
 import os
+import random
 import re
 import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,6 +29,8 @@ class MonitorSave(unittest.TestCase):
     INPUT = b'pid=19 missed=0\n10001 32 64 30 30 66 66\n'
     VIDEO = b'pid=19 frames=30 bytes=3210\n'
     DAEMON = b'wireless evidence\n'
+    INPUT_SOURCE = '*/waa-aac/inputs|*/mx5dr-waa-save.*/.pin-inputs'
+    VIDEO_SOURCE = '*/waa-aac/video|*/mx5dr-waa-save.*/.pin-video'
 
     def setUp(self):
         self.f = f = test_trial_menu.TrialMenuTests()
@@ -103,11 +108,26 @@ exec /bin/sh "$@"
         (self.monitor / 'video').unlink()
         self.save(inputs=updated, video=None)
 
+    def test_monitor_save_pins_both_files_before_copying_either(self):
+        # The producer replaces the inode by rename (vidmon.c/state.c).
+        video = shlex.quote(str(self.monitor / 'video'))
+        self.tool('head', f'''
+case "${{3:-}}" in
+    {self.INPUT_SOURCE})
+        printf 'pid=19 frames=31 bytes=3300\n' > {video}.new
+        mv {video}.new {video}
+        ;;
+esac
+exec {shlex.quote(shutil.which('head'))} "$@"
+''')
+        self.save(inputs=self.INPUT, video=self.VIDEO)
+        self.assertIn(b'frames=31', (self.monitor / 'video').read_bytes())
+
     def test_monitor_save_rejects_oversize_and_bounds_the_initial_read(self):
         (self.monitor / 'video').write_bytes(b'v' * 4096)
         self.tool('head', f'''
 case "${{3:-}}" in
-    */waa-aac/inputs)
+    {self.INPUT_SOURCE})
         # Grow after any preflight inspection, at the actual read.
         printf '%s' "$2" > {shlex.quote(str(self.monitor.parent / 'head.bytes'))}
         head_cmd={shlex.quote(shutil.which('head'))}
@@ -116,15 +136,25 @@ case "${{3:-}}" in
 esac
 exec {shlex.quote(shutil.which('head'))} "$@"
 ''')
+        # Mask only the staging cap. The real freeze still has to reject
+        # both over-cap reads before it publishes its marker.
+        self.tool('stat', f'''
+case "$*" in
+    "-c %s "*/mx5dr-waa-save.*/inputs|"-c %s "*/mx5dr-waa-save.*/video)
+        if [ -f "${{3%/*}}/boot-id" ]; then echo 1; exit 0; fi
+        ;;
+esac
+exec {shlex.quote(shutil.which('stat'))} "$@"
+''')
         self.save(inputs=None, video=None)
         count = self.monitor.parent / 'head.bytes'
         self.assertTrue(count.is_file(), 'inputs was not read with a byte limit')
         self.assertEqual(count.read_text(), '11561')
 
     def test_monitor_save_checks_marker_after_copy_and_rejects_previous_boot(self):
-        self.tool('head', '''
-case "${3:-}" in
-    */waa-aac/inputs|*/waa-aac/video)
+        self.tool('head', f'''
+case "${{3:-}}" in
+    {self.INPUT_SOURCE}|{self.VIDEO_SOURCE})
         for marker in "$MX5DR_FIXTURE_ROOT"/tmp/mx5dr-waa-save.*/boot-id; do
             if [ -e "$marker" ]; then : > "$MX5DR_FIXTURE_ROOT/tmp/early-marker"; fi
         done
@@ -146,18 +176,162 @@ exec /bin/sh "$@"
         self.assertTrue((self.monitor.parent / 'stale-marker').exists(), 'no boot marker was published')
         self.assertFalse((self.monitor.parent / 'early-marker').exists(), 'marker preceded the copy')
 
-    def test_monitor_save_leaves_space_for_daemon_log(self):
-        # 1537 KiB fits the existing 3x budget for 512 KiB plus daemon.log,
-        # but falls short when the optional source files add another 3 KiB.
-        (self.monitor / 'inputs').write_bytes(b'i' * 3614)
-        (self.monitor / 'video').write_bytes(b'v' * 1024)
+    def test_monitor_save_omits_optional_files_if_final_space_is_unknown(self):
         self.tool('df', '''
-printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
-printf '/dev/sdb1 4096 2559 1537 63%% /mnt/usb\\n'
+# The legacy wireless staging check succeeds. The final USB cwd check
+# cannot establish free space for the optional files.
+[ "$2" != . ] || exit 1
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/sdb1 4096 2048 2048 50%% /mnt/usb\n'
 ''')
         report = self.save(inputs=None, video=None)
-        self.assertIn('wireless_snapshot.inputs=no_space\n', report)
+        self.assertNotIn('wireless_snapshot.', report)
+
+    def test_monitor_save_charges_both_members_against_one_space_budget(self):
+        inputs = b'i' * 2048
+        (self.monitor / 'inputs').write_bytes(inputs)
+        video = self.monitor / 'video'
+        video.unlink()
+        free = self.bin / 'free-kib'
+        self.tool('df', f'''
+kib=2048
+[ "$2" != . ] || kib=$(cat {shlex.quote(str(free))})
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/sdb1 4096 2048 %s 50%% /mnt/usb\n' "$kib"
+''')
+
+        def save_at(kib, **members):
+            free.write_text(str(kib))
+            (self.f.logs / 'trace.0.jsonl').write_bytes(b'retained raw evidence\n')
+            return self.save(**members)
+
+        # Find the first KiB at which one 2 KiB member fits. At that same
+        # allowance a second member of equal size must be omitted.
+        low, high = 0, 2048
+        while low < high:
+            mid = (low + high) // 2
+            if 'wireless_snapshot.inputs=captured' in save_at(mid):
+                high = mid
+            else:
+                low = mid + 1
+        video.write_bytes(b'v' * len(inputs))
+        report = save_at(high, inputs=inputs, video=None)
+        self.assertIn('wireless_snapshot.inputs=captured bytes=2048\n', report)
         self.assertIn('wireless_snapshot.video=no_space\n', report)
+
+    @unittest.skipIf(CAR_SKIP, f'needs the stock BusyBox tar: {CAR_SKIP}')
+    def test_monitor_save_preserves_verified_release_archives_across_capacity_boundary(self):
+        # The low-space review used a retained ~2.6 MB compressed trace and
+        # stock tar/gzip readback. Reproduce it with synthetic, poorly
+        # compressible bytes and an actually full filesystem, no df stub.
+        rng = random.Random(55)
+        journal = gzip.compress(rng.randbytes(2_610_000), mtime=0)
+        legacy = {name: subprocess.check_output(
+            ['git', 'show', f'v1.6.9:aa-dr/packaging/{name}'],
+            cwd=Path(__file__).resolve().parent)
+            for name in ('trial', 'common.sh', 'export_logs.sh', 'waa_export.sh', 'waa-recovery.sha256')}
+        (self.monitor / 'inputs').write_bytes(self.INPUT * 125)
+        (self.monitor / 'video').write_bytes(self.VIDEO * 44)
+        free_at_readback = self.bin / 'free-at-readback'
+        qemu = [QEMU, '-L', str(CAR_BUSYBOX.parent.parent)]
+        stock_tar = shlex.join([*qemu, str(CAR_BUSYBOX), 'tar'])
+        self.tool('tar', f'''
+{stock_tar} "$@" || exit $?
+case "$1" in
+    -xf|-xzf) stat -f -c '%a %S' . > {shlex.quote(str(free_at_readback))};;
+esac
+''')
+        # Run the real ARM gzip helper when the gate's build is supplied.
+        # The packaging suite also runs without a build; its fixture gzip
+        # writer can feed the same stock tar/gzip readback in that case.
+        collector = Path(os.environ.get('MX5DR_ARM_BUILD', '/nonexistent')) / 'mx5dr-collector'
+        if collector.is_file():
+            gzip_cmd = 'exec ' + shlex.join([*qemu, str(collector)]) + ' "$@"'
+        else:
+            gzip_cmd = '[ "$*" = --gzip ]; exec gzip -c'
+        self.tool('gzip-helper', gzip_cmd)
+        f = self.f
+        trace = f.logs / 'trace.1.jsonl.gz'
+
+        def free(path):
+            info = os.statvfs(path)
+            return info.f_bavail * info.f_frsize
+
+        def save(published, compressed, kib=None):
+            trace.write_bytes(journal)
+            (f.logs / 'trace.0.jsonl').write_bytes(b'retained raw evidence\n')
+            for marker in ('capture.stop', 'collector.stop'):
+                path = f.logs / marker
+                if path.is_dir():
+                    path.rmdir()
+            free_at_readback.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='waa-save-') as d:
+                root = Path(d)
+                media = root / 'sdb1'
+                shutil.copytree(f.usb, media)
+                f.mounts.write_text(f'/dev/sdb1 {media} vfat rw 0 0\n')
+                if published:
+                    for name, contents in legacy.items():
+                        (media / name).write_bytes(contents)
+                env = f.env.copy()
+                if compressed:
+                    env['MX5DR_TEST_GZIP_HELPER'] = str(self.bin / 'gzip-helper')
+                else:
+                    env.pop('MX5DR_TEST_GZIP_HELPER', None)
+                if kib is not None:
+                    with (root / 'filler').open('wb') as filler:
+                        os.posix_fallocate(filler.fileno(), 0, free(media) - kib * 1024)
+                    self.assertEqual(free(media), kib * 1024)
+                before = free(media)
+                r = subprocess.run([*self.shell, str(media / 'trial')], input='3\n',
+                                   text=True, capture_output=True, env=env, timeout=60)
+                if 'wireless_export=verified' not in r.stdout or 'export_exit=0' not in r.stdout:
+                    return None, '\n'.join(line for line in (r.stdout + r.stderr).splitlines()
+                                           if any(tag in line for tag in ('export_exit=', 'failed', 'partial'))), None
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                archive, = media.glob('mx5dr-logs-*.tar.gz' if compressed else 'mx5dr-logs-*.tar')
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                                 Path(str(archive) + '.sha256').read_text().split()[0])
+                with tarfile.open(archive) as tar:
+                    members = {}
+                    for m in tar.getmembers():
+                        name = re.sub(r'^dev/shm/waa-save-[^/]+/sdb1/mx5dr-diagnostics-[^/]+',
+                                      'diagnostics', m.name)
+                        members[name] = m
+                    for suffix, value in (('/logs/trace.1.jsonl.gz', journal),
+                                          ('/logs/trace.0.jsonl', b'retained raw evidence\n'),
+                                          ('/wireless/daemon.log', self.DAEMON)):
+                        member, = [m for n, m in members.items() if n.endswith(suffix)]
+                        self.assertEqual(tar.extractfile(member).read(), value, suffix)
+                blocks, unit = map(int, free_at_readback.read_text().split())
+                return set(members), '', (before - blocks * unit) // 1024
+
+        for compressed in (True, False):
+            with self.subTest(compressed=compressed):
+                released, output, peak = save(True, compressed)
+                self.assertIsNotNone(released, output)
+                both, output, _ = save(False, compressed)
+                self.assertIsNotNone(both, output)
+                self.assertTrue(any(n.endswith('/wireless/inputs') for n in both))
+                self.assertTrue(any(n.endswith('/wireless/video') for n in both))
+                step = os.statvfs('/dev/shm').f_frsize // 1024
+                verified = []
+                regressions = []
+                for kib in range(peak - 2 * step, peak + 8 * step, step):
+                    old, _, _ = save(True, compressed, kib)
+                    new, output, _ = save(False, compressed, kib)
+                    if old is not None:
+                        verified.append(kib)
+                        if new is None:
+                            regressions.append(f'{kib} KiB: {output}')
+                        else:
+                            self.assertFalse(old - new, f'{kib} KiB omitted legacy members')
+                self.assertTrue(verified and min(verified) <= peak + step, verified)
+                mode = 'gzip' if compressed else 'tar'
+                print(f'{mode}: legacy verified at {verified} KiB (step {step} KiB), '
+                      f'candidate verified at {len(verified) - len(regressions)}/{len(verified)}',
+                      flush=True)
+                self.assertFalse(regressions, '\n'.join(regressions))
 
     def test_monitor_save_starts_clean_with_a_previous_boot_marker(self):
         (self.monitor / 'inputs').unlink()

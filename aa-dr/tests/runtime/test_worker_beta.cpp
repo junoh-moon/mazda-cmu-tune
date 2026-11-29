@@ -716,6 +716,9 @@ int main(int argc,char** argv) {
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
     const uint64_t start=clock_ns(0);
+    const bool g3_move=scenario=="g3_move";
+    const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
+    uint64_t last_move_wheel_ns=0,move_wheel_gap_ns=0,move_wheel_gap_start=0;
     bool motion=true;
     int g3_inject_t=-1;
     uint64_t abort_ns=0,abort_closed_ns=0;
@@ -747,7 +750,7 @@ int main(int argc,char** argv) {
         // inside its blocked fsync step (hook_active), not at a fixed simulated
         // time: under load the write can start late and a fixed 63 s injection
         // then missed it (the intermittent aborts of g3_cancel/g3_move).
-        if(g3_inject_t<0 && !prelude && t>=60000 && hook_active.load())g3_inject_t=int(t);
+        if(g3_inject_t<0 && !prelude && t>=fsync_watch_ms && hook_active.load())g3_inject_t=int(t);
         // 300 ms after the write is seen inside its blocked step (it blocks 3 s):
         // the begin row must precede the injected state change with a margin.
         const bool g3_injected=g3_inject_t>=0 && int(t)>=g3_inject_t+300;
@@ -755,14 +758,23 @@ int main(int argc,char** argv) {
         // nofix: the car drives, then stands still, all before the first fix.
         const double wheel_kmh=g3_send_case?(ms>=6000+pre_ms?kmh:
                                             scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
-                                  !(scenario=="g3_move" && g3_injected) && !(scenario=="g3_garage" && t>=67000))?0.0:kmh;
+                                  !(g3_move && g3_injected) && !(scenario=="g3_garage" && t>=67000))?0.0:kmh;
         // Change-only producer: reverse at boot, then forward (a 1->0
         // transition, BETA_DECISIONS 3.4), nothing else. The pre-session
         // scenarios send them when the session starts (admitted).
         // g3_fault (rule F v5): every G3 heading derives from the assumption.
         const bool send_reverse=contradict ? ms==8000+4400 :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
-        if(motion)send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,contradict || ms==pre_ms);
+        if(motion) {
+            if(g3_move && !g3_injected) {
+                if(last_move_wheel_ns && now-last_move_wheel_ns>move_wheel_gap_ns) {
+                    move_wheel_gap_ns=now-last_move_wheel_ns;
+                    move_wheel_gap_start=last_move_wheel_ns;
+                }
+                last_move_wheel_ns=now;
+            }
+            send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,contradict || ms==pre_ms);
+        }
         if(prelude) {
             if(ms%500==0) {
                 const bool replaced=oem_call(ms,1);
@@ -1482,9 +1494,10 @@ int main(int argc,char** argv) {
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         bool boot_field=false,missing=false,failed=false,armed_after_nofix=false,written_while_replacing=false;
         bool lagging=false,prev_row=false;
-        unsigned written=0,written_sync=0,cancelled_rename=0;double latency_ms=0,cancel_latency_ms=0;
+        unsigned written=0,written_sync=0,cancelled=0,cancelled_rename=0;double latency_ms=0,cancel_latency_ms=0;
         std::vector<std::string> garage_rows;
-        std::string cancel_why;
+        std::string cancel_why,early_off_write,missing_sensor_reset;
+        uint64_t off_begin=0,missing_sensor_ns=0;
         uint64_t lost_ns=0,cancel_end=0;
         uint64_t armed_ns=0,state_ns=0;
         uint64_t last_summary=0,max_summary_gap=0;
@@ -1510,6 +1523,11 @@ int main(int argc,char** argv) {
                 if(last_summary && t-last_summary>max_summary_gap)max_summary_gap=t-last_summary;
                 last_summary=t;
             }
+            if(g3_move && missing_sensor_reset.empty() && line.find("{\"kind\":\"shadow_pipeline_reset\"")==0 &&
+               line.find("\"reason\":\"MISSING_SENSOR\"")!=std::string::npos) {
+                const uint64_t reset=strtoull(line.c_str()+line.find("\"mono_ns\":")+10,0,10);
+                if(reset>=move_wheel_gap_start) { missing_sensor_ns=reset;missing_sensor_reset=line; }
+            }
             if(line.find("{\"kind\":\"g3_store\"")!=0)continue;
             if(line.find("\"event\":\"missing\"")!=std::string::npos &&
                line.find(garage_off?"\"seq\":0}":"\"seq\":0,\"prev\":\"cccccccc\",\"swap\":\"lazy\"}")!=std::string::npos)prev_row=true;
@@ -1519,15 +1537,26 @@ int main(int argc,char** argv) {
                 continue;
             }
             if(line.find("\"event\":\"failed\"")!=std::string::npos)failed=true;
-            if(line.find("\"event\":\"cancelled\"")!=std::string::npos &&
-               line.find("\"reason\":\"cancelled\",\"at\":\"rename\"")!=std::string::npos) {
-                ++cancelled_rename;
-                cancel_why=field(line,"why");
-                cancel_end=strtoull(line.c_str()+line.find("\"mono_ns\":")+10,0,10);
-                cancel_latency_ms=atof(line.c_str()+line.find("\"lat_ms\":")+9);
+            if(line.find("\"event\":\"cancelled\"")!=std::string::npos) {
+                ++cancelled;
+                if(line.find("\"reason\":\"cancelled\",\"at\":\"rename\"")!=std::string::npos) {
+                    ++cancelled_rename;
+                    cancel_why=field(line,"why");
+                    cancel_end=strtoull(line.c_str()+line.find("\"mono_ns\":")+10,0,10);
+                    cancel_latency_ms=atof(line.c_str()+line.find("\"lat_ms\":")+9);
+                }
             }
             if(line.find("\"event\":\"written\"")!=std::string::npos) {
                 ++written;
+                if(g3_move && line.find("\"off\":1")!=std::string::npos &&
+                   line.find("\"sync\":1")!=std::string::npos) {
+                    const size_t at=line.find("\"start_ns\":");
+                    assert(at!=std::string::npos);
+                    const uint64_t began=strtoull(line.c_str()+at+11,0,10);
+                    if(began>=start && began-start<uint64_t(PRELUDE+fsync_watch_ms)*1000000ULL) {
+                        off_begin=began;early_off_write=line;
+                    }
+                }
                 if(scenario=="g3_garage") {
                     // Garage carry: the first record is written while BETA
                     // overlays NO_FIX (no fsync), the departure mark while moving.
@@ -1593,14 +1622,30 @@ int main(int argc,char** argv) {
                                  g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME)));
             assert(now_load==mx5::runtime::G3_LOAD_OK && now_stored.seq==1 && temp_absent);
             timing_inconclusive=lag_check(scenario,lagging,max_summary_gap);
-        } else if(scenario=="g3_move") {
+        } else if(g3_move) {
             // The car drove off (a wheel above zero) during the blocked fsync
             // step: cancelled before the rename, nothing stored.
+            printf("g3_move input: wheel_gap_ms=%.1f gap_start_ms=%.1f hook_calls=%d hook_seen_ms=%d "
+                   "capture_stop_ms=%.1f lagging=%d\n",move_wheel_gap_ns/1e6,(move_wheel_gap_start-start)/1e6,
+                   hook_calls.load(),g3_inject_t<0?-1:g3_inject_t+int(PRELUDE),(stop_begin-start)/1e6,int(lagging));
             printf("g3_move: cancelled_at_rename=%u why=%s latency_ms=%.0f\n",cancelled_rename,cancel_why.c_str(),
                    cancel_latency_ms);
-            assert(cancelled_rename==1 && cancel_why=="wheels_moving" && cancel_latency_ms>=2900);
-            assert(written==1 && !written_sync && load==mx5::runtime::G3_LOAD_OK && stored.seq==1 &&
-                   access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
+            const bool temp_absent=access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0;
+            if(!early_off_write.empty()) {
+                if(!missing_sensor_reset.empty())puts(missing_sensor_reset.c_str());
+                puts(early_off_write.c_str());
+            }
+            if(move_wheel_gap_ns>N::G3_WHEEL_GAP_NS && missing_sensor_ns && off_begin>=missing_sensor_ns && g3_inject_t<0 &&
+               hook_calls.load()==1 && !cancelled) {
+                // The authored stream broke the yaw chain while parked. The early ignition-off
+                // write synced the record, so the 60 s rewrite and drive-off were never exercised.
+                assert(written==2 && written_sync==1 && load==mx5::runtime::G3_LOAD_OK && stored.seq==2 && temp_absent);
+                puts("g3_move: inconclusive sender gap led to an early ignition-off write");
+                timing_inconclusive=true;
+            } else {
+                assert(cancelled_rename==1 && cancel_why=="wheels_moving" && cancel_latency_ms>=2900);
+                assert(written==1 && !written_sync && load==mx5::runtime::G3_LOAD_OK && stored.seq==1 && temp_absent);
+            }
             assert(!lagging && max_summary_gap<1600000000ULL);
         } else if(scenario=="g3_stop") {
             assert(written==1 && !written_sync && load==mx5::runtime::G3_LOAD_OK && stored.seq==1);
@@ -1687,9 +1732,8 @@ int main(int argc,char** argv) {
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
     if(timing_inconclusive) {
-        // Every logic check passed; only the journal-writer/worker timing
-        // check failed (see lag_check): exit 77 for the bounded, logged retry
-        // of tests/runtime/run_worker_beta_timing.sh.
+        // The scenario explained which timing prerequisite failed. Exit 77
+        // for the bounded, logged retry of tests/runtime/run_worker_beta_timing.sh.
         printf("inconclusive host timing: %s (exit 77 for a bounded retry)\n",scenario.c_str());
         return 77;
     }

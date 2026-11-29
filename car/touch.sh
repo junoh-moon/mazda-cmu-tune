@@ -99,7 +99,10 @@ ask_two() {   # left returns 0 (safe), right returns 1
     case "$answer" in 0|1) ;; *) answer=9;; esac   # two buttons: any other code is no press (adv14c E4)
     answered=
     if [ "$answer" = 1 ]; then
-        case "${4:-}:$3" in stop:*|*:INSTALL|*:RESTART|*:FIX) radio_owner_stop;; esac
+        case "${4:-}:$3" in
+            save:*) radio_owner_stop; freeze_waa_save;;
+            stop:*|*:INSTALL|*:RESTART|*:FIX) radio_owner_stop;;
+        esac
     fi
     [ -n "$answered" ] || answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
@@ -1103,7 +1106,10 @@ not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++
 dr_field() { awk -v k="$1=" 'index($0, k) == 1 {n++; v = substr($0, length(k) + 1)} END {if (n == 1) print v}' "$OUT"; }
 mx5dr_export() {
     before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null)
+    # Stock ash does not export assignments prefixed to a function call.
+    export MX5DR_WAA_SNAPSHOT="${2:-}"
     run_trial 3 || :
+    unset MX5DR_WAA_SNAPSHOT
     DR_FIN=$(dr_field finish_exit); DR_EXP=$(dr_field export_exit); DR_PRUNE=$(dr_field prune_exit)
     log_line "save: aa-dr finish=${DR_FIN:-none} export=${DR_EXP:-none} prune=${DR_PRUNE:-none}"
     # a wireless save is complete only when trial 3 reports all three (stop joined, exported, verified)
@@ -1134,16 +1140,26 @@ save_eta() {
     se_s=$((se_kb * 9 / 1024))
     if [ "$se_s" -lt 60 ]; then echo 'Under a minute.'; else echo "About $(((se_s + 59) / 60)) min."; fi
 }
+# The trial freezes its monitors with its own storage and recovery checks.
+# Older trials reject the optional argument and still accept menu 3.
+freeze_waa_save() {
+    [ -f "$ROOT/tmp/waa-aac/inputs" ] || [ -f "$ROOT/tmp/waa-aac/video" ] || return 0
+    mx5dr_present || return 0
+    w_snapshot=$(mktemp -d "$ROOT/tmp/mx5dr-waa-save.XXXXXX" 2>/dev/null) || return 0
+    sh "$USB/trial" --freeze-waa "$w_snapshot" </dev/null >/dev/null 2>&1 || :
+}
 # SAVE LOGS: CMU TUNE (menu 5) and AA DR (trial 3) into one folder logs-<date>/ on the USB.
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
-    WAA_EV=no; WAA_SAVE=
+    WAA_EV=no; WAA_SAVE=; w_snapshot=
     # a reset latch that a verified save clears (prune_logs.sh): its outcome is shown
     w_reset=no; [ "$(waa_latch_word)" != reason=reset-in-wireless-boot ] || w_reset=yes
     if waa_evidence; then   # it also stops wireless AA: say so first
         WAA_EV=yes; answer=0
-        ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' stop || :
+        ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' save || :
         [ "$answer" = 1 ] || return 0
+    else
+        freeze_waa_save
     fi
     # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
     # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). A profiler of an
@@ -1171,7 +1187,12 @@ do_save_all() {
     rec_exp=no; { ls "$ROOT"/tmp/cmutune-profile.* || boot_logged; } >/dev/null 2>&1 && rec_exp=yes
     # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
     # press away again: the stick stays in
-    dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
+    if ! dir=$(logs_dir); then
+        [ -z "$w_snapshot" ] || rm -rf "$w_snapshot" 2>/dev/null || :
+        note 'Saving logs did not finish:\nthe USB is not writable.'
+        [ "$WAA_EV" = no ] || WAA_HELD=yes
+        return 0
+    fi
     ct=failed; dr=skipped; dr_ran=0
     # the window names the step under way and an honest time, renewed as the steps finish
     dr_todo=no; ! { mx5dr_installed && mx5dr_present; } || dr_todo=yes
@@ -1197,8 +1218,11 @@ do_save_all() {
         # saved: its archive is here and its export said it finished; unchecked: an archive came,
         # but the export did not say it finished
         dr_ran=1; dr=failed; DR_FIN=
-        if mx5dr_export "$dir"; then if [ "$DR_EXP" = 0 ]; then dr=saved; else dr=unchecked; fi; fi
+        # "-" records a completed touch attempt with no snapshot. Menu 3
+        # must not resample later in the same SAVE.
+        if mx5dr_export "$dir" "${w_snapshot:--}"; then if [ "$DR_EXP" = 0 ]; then dr=saved; else dr=unchecked; fi; fi
     fi
+    [ -z "$w_snapshot" ] || rm -rf "$w_snapshot" 2>/dev/null || :
     sync
     log_line "save: $dir cmu-tune=$ct aa-dr=$dr"
     case "$ct:$dr" in

@@ -1143,7 +1143,7 @@ waa_stream_remove() {
     remove_entry "$BASE/waa/aac-selftest"
 }
 # A current base stick has the two recovery digests, without the optional
-# scripts. Only use installed code of the revision this stick understands.
+# scripts. Only use installed code with a digest this stick recognizes.
 waa_recovery_helper() {
     case "$1" in stop_waa.sh|waa_export.sh) ;; *) return 1;; esac
     waa_helper=$HERE/$1
@@ -1163,7 +1163,11 @@ waa_recovery_helper() {
     waa_pins=$HERE/waa-recovery.sha256
     [ -f "$waa_pins" ] && [ ! -L "$waa_pins" ] || return 1
     waa_want=$(awk -v n="$1" '$2==n {v=$1; count++} END {if (count!=1) exit 1; print v}' "$waa_pins") || return 1
-    waa_have=$(hash "$waa_helper") && [ "$waa_have" = "$waa_want" ]
+    waa_have=$(hash "$waa_helper") || return 1
+    [ "$waa_have" = "$waa_want" ] ||
+        { [ "$1" = waa_export.sh ] &&
+          # The published v1.6.9 exporter predates the optional monitor snapshot.
+          [ "$waa_have" = 00e145b2f3f7881812544f6c36dead9a819d367cead5a11ea88666b7ffd66dc6 ]; }
 }
 waa_stop_capture() {
     waa_recovery_helper stop_waa.sh || fail 'Cannot verify the stop helper. Use the matching wireless trial USB stick.'

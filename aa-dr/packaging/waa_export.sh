@@ -55,6 +55,73 @@ waa_private_dir() {
     owner=$(id -u) || return 1
     case "$(stat -c '%u:%a' "$1")" in "$owner":700|"$owner":[1-7]700) return 0;; *) return 1;; esac
 }
+# vidmon.c publishes regular files by rename in the producer's private tmpfs.
+# inputs has a 144 * 80 + 40 byte buffer; video writes under VIDMON_LINE (4096).
+waa_snapshot_caps='inputs:11560 video:4095'
+waa_snapshot_dir_ok() {
+    case "${1##*/}" in mx5dr-waa-save.??????) ;; *) return 1;; esac
+    [ "${1%/*}" = "$ROOT/tmp" ] && waa_private_dir "$1"
+}
+waa_snapshot_size() (
+    [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+    size=$(stat -c %s "$1") && [ "$size" -le "$2" ] || exit 1
+    printf '%s\n' "$size"
+)
+waa_snapshot_capture() (
+    snapshot=$1
+    source=$ROOT/tmp/waa-aac
+    waa_snapshot_dir_ok "$snapshot" && waa_private_dir "$source" &&
+        waa_private_dir "$persist/waa" || exit 0
+    rm -f "$snapshot/boot-id" "$snapshot/.boot-id" "$snapshot/inputs" "$snapshot/video" || exit 1
+    boot=$(head -c 38 "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" || exit 0
+    umask 077
+    for entry in $waa_snapshot_caps; do
+        member=${entry%:*}; cap=${entry#*:}
+        file=$source/$member
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        head -c "$((cap + 1))" "$file" > "$snapshot/$member" &&
+            waa_snapshot_size "$snapshot/$member" "$cap" >/dev/null && continue
+        rm -f "$snapshot/$member" || exit 1
+    done
+    # The marker makes the completed set visible to the exporter.
+    printf '%s\n' "$boot" > "$snapshot/.boot-id" &&
+        mv "$snapshot/.boot-id" "$snapshot/boot-id"
+)
+waa_stage_snapshots() (
+    snapshot=${MX5DR_WAA_SNAPSHOT:-}
+    waa_snapshot_dir_ok "$snapshot" || exit 0
+    [ -f "$snapshot/boot-id" ] && [ ! -L "$snapshot/boot-id" ] || exit 0
+    boot=$(head -c 38 "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" &&
+        [ "$(head -c 38 "$snapshot/boot-id")" = "$boot" ] || exit 0
+    for entry in $waa_snapshot_caps; do
+        member=${entry%:*}; cap=${entry#*:}
+        file=$snapshot/$member
+        if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+            result=missing
+        elif ! size=$(waa_snapshot_size "$file" "$cap") || ! waa_public_file "$file"; then
+            result=withheld
+        else
+            # Keep the required evidence's 3-copy allowance. Add this member
+            # only if there is room for its bytes and its tar header/padding.
+            total=$((capture_bytes + size + 1024))
+            if [ "$free" -lt $(((3 * total + 1023) / 1024)) ]; then
+                result=no_space
+            else
+                result=copy_failed
+                # A failed temporary write stays outside the archived tree.
+                if tmp=$(mktemp ./mx5dr-waa-member.XXXXXX); then
+                    if cp "$file" "$tmp" && cmp -s "$file" "$tmp" &&
+                        mv "$tmp" "$wireless/$member"; then
+                        result="captured bytes=$size"
+                        capture_bytes=$total
+                    fi
+                    rm -f "$tmp" || :
+                fi
+            fi
+        fi
+        printf 'wireless_snapshot.%s=%s\n' "$member" "$result" >> "$report" || :
+    done
+)
 # The request lives outside the daemon directory. Its archive name is just
 # "want"; do not follow either parent through a link to unrelated evidence.
 waa_request_path() {
@@ -282,6 +349,7 @@ waa_stage() {
             }
         ' > "$wireless/$member" || return 1
     done
+    waa_stage_snapshots >/dev/null 2>&1 || :
 }
 waa_verify_staged() (
     archive=$1

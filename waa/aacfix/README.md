@@ -668,6 +668,22 @@ complete has no result for it. Wired USB projection served by the preloaded
 receiver uses the same probes. A stock-only process has no observer.
 See the [daemon row fields](../daemon/README.md#driver-input-row).
 
+Each confirmed SAVE LOGS freezes the current monitor files in private RAM
+before CMU TUNE collection. Direct trial menu 3 freezes them before startup
+diagnostics. The exporter checks the completed snapshot's boot ID and verifies
+each USB copy before archiving it as `wireless/inputs` or `wireless/video`.
+The caps are 11,560 and 4,095 bytes respectively, 15,655 bytes combined.
+`inputs` contains completed input episodes. `video` contains frame counts,
+sizes, timing and monitor state. Neither file contains pictures or control
+values. Saving adds zero bytes per minute to the journal.
+
+For a current snapshot, `collection.txt` reports `wireless_snapshot.inputs`
+and `wireless_snapshot.video` as `captured bytes=N`, `missing`, `withheld`,
+`no_space` or `copy_failed`. The existing wireless evidence has first claim
+on USB space. A missing or failed snapshot leaves the normal SAVE result and
+screens unchanged. A base-only stick can still recover the evidence using the
+installed v1.6.9 export helper, which leaves out the monitor files.
+
 ## Decoder display drop (`vidmon.c`)
 
 What it changes: one property of the stock decoder element, `framedrop` of `vpudec` (gst-fsl-plugins 3.0.5,

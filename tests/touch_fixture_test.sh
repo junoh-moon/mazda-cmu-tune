@@ -1954,6 +1954,76 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; wreset; waa_stick; prepared; rm -rf "$WD";
 touch_run 2 1 1
 check 'save logs with only an attempt marker and an unusable guard: warning, not complete, no restart' 'seen "SAVE LOGS stops wireless Android" && seen "Wireless logs not complete" && ! restarted'
 
+# Run the real trial and its helpers. Replace the monitor files by rename at
+# the start of CMU TUNE log collection, before trial 3's startup diagnostics.
+# state.c publishes this way when a newer episode or video sample lands.
+wreset; waa_stick; prepared
+(
+    PACK=$REPO/aa-dr/packaging
+    saved=$F/snapshot-fixture
+    mkdir -p "$saved" "$F/proc/self" "$MX/logs"
+    cp "$U/trial" "$U/export_logs.sh" "$saved/"
+    for f in trial common.sh startup_diagnostics.sh trial_status.sh finish_capture.sh stop_collector.sh \
+             export_logs.sh prune_logs.sh waa_export.sh stop_waa.sh waa-recovery.sha256; do
+        cp "$PACK/$f" "$U/$f"
+    done
+    touch "$F/.mx5dr-fixture"
+    printf '/dev/sda1 %s vfat rw 0 0\n' "$U" > "$F/proc/self/mounts"
+    ln -s self/mounts "$F/proc/mounts"
+    printf '%s\n' '12345678-1234-1234-1234-123456789abc' > "$F/proc/sys/kernel/random/boot_id"
+    cp "$F/proc/sys/kernel/random/boot_id" "$MX/logs/capture.done"
+    mkdir -m 700 "$WD" "$F/tmp/waa-aac"
+    printf 'wireless evidence\n' > "$WD/daemon.log"
+    printf 'input1 19 0\n10001 32 64 30 30 66 66\n' > "$saved/inputs"
+    printf 'vidmon=1 pid=19 frames=30 bytes=3210\n' > "$saved/video"
+    cp "$saved/inputs" "$saved/video" "$F/tmp/waa-aac/"
+    # Execute the real trial in the stock shell for either front-end shell.
+    # The native bbsh prefers its own sh and tar applets regardless of PATH.
+    trial_qemu=${QEMU_ARM:-$(command -v qemu-arm-static || command -v qemu-arm)}
+    [ -x "$trial_qemu" ] || { echo 'stock trial fixture requires QEMU_ARM'; exit 1; }
+    mv "$U/trial" "$U/trial.real"
+    cat > "$U/trial" <<EOF
+#!/bin/sh
+exec "$trial_qemu" -L "$ROOTFS" "$ROOTFS/bin/busybox" sh "$U/trial.real" "\$@"
+EOF
+    mv "$U/cmutune/menu" "$U/cmutune/menu.real"
+    cat > "$U/cmutune/menu" <<EOF
+#!/bin/sh
+if [ "\$1" = 5 ]; then
+    for member in inputs video; do
+        printf 'new sample\n' > "$F/tmp/waa-aac/\$member.new"
+        mv "$F/tmp/waa-aac/\$member.new" "$F/tmp/waa-aac/\$member"
+    done
+fi
+exec /bin/sh "$U/cmutune/menu.real" "\$@"
+EOF
+    export MX5DR_FIXTURE_ROOT="$F" MX5DR_FIXTURE_FINISH_WAIT=0
+    touch_run 2 1 0
+    fail_snapshot() { tail -n 25 "$LOG_U"; exit 1; }
+    seen 'Wireless logs saved.' && ! restarted || fail_snapshot
+    set -- "$U"/logs-*/aa-dr/mx5dr-logs-*.tar
+    [ "$#" = 1 ] && [ -f "$1" ] || fail_snapshot
+    (cd "${1%/*}" && sha256sum -c "${1##*/}.sha256") || fail_snapshot
+    for member in inputs video; do
+        grep -q '^new sample$' "$F/tmp/waa-aac/$member" || fail_snapshot
+        entry=$(tar -tf "$1" | grep "/wireless/$member\$") &&
+            tar -xOf "$1" "$entry" | cmp -s - "$saved/$member" || {
+                echo "wireless/$member differs from its confirmation sample"
+                fail_snapshot
+            }
+    done
+) > "$F/snapshot-result" 2>&1
+snapshot_rc=$?
+checkv 'save logs: real trial exports the confirmation samples and offers the usual restart' \
+    '[ "$snapshot_rc" = 0 ]' 'cat "$F/snapshot-result"'
+for f in trial export_logs.sh; do cp "$F/snapshot-fixture/$f" "$U/$f"; done
+mv "$U/cmutune/menu.real" "$U/cmutune/menu"
+rm -f "$U/trial.real" "$U/common.sh" "$U/startup_diagnostics.sh" "$U/trial_status.sh" "$U/finish_capture.sh" \
+      "$U/stop_collector.sh" "$U/prune_logs.sh" "$U/waa_export.sh" "$U/stop_waa.sh" "$U/waa-recovery.sha256" \
+      "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" "$F/.mx5dr-fixture" "$MX/logs/capture.done"
+rmdir "$F/proc/self"
+rmdir "$MX/logs/capture.stop" "$MX/logs/collector.stop" 2>/dev/null
+
 # 40i. INSTALL / REINSTALL / FIX wait (hold note) only while the reading is unsure; with wireless
 # simply on they go ahead (owner 2026-11-21: the update stops wireless for the rest of the start);
 # REMOVE stays parked

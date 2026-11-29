@@ -12,12 +12,209 @@ from pathlib import Path
 
 import test_debug_export
 import test_purge
+import test_trial_menu
 
 # The car's own BusyBox (its "timeout" applet), run under qemu-arm.
 QEMU = os.environ.get('QEMU_ARM') or shutil.which('qemu-arm')
 CAR_BUSYBOX = Path(os.environ.get('MX5DR_STOCK_ROOT', '/nonexistent')) / 'bin/busybox'
 CAR_SKIP = '' if QEMU and Path(QEMU).exists() and CAR_BUSYBOX.exists() else \
     'needs QEMU_ARM and MX5DR_STOCK_ROOT (the stock rootfs)'
+
+
+class MonitorSave(unittest.TestCase):
+    # The caps come from vidmon.c: publish_inputs and VIDMON_LINE.
+    INPUT = b'pid=19 missed=0\n10001 32 64 30 30 66 66\n'
+    VIDEO = b'pid=19 frames=30 bytes=3210\n'
+    DAEMON = b'wireless evidence\n'
+
+    def setUp(self):
+        self.f = f = test_trial_menu.TrialMenuTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.prepare_logs()
+        self.monitor = f.root / 'tmp/waa-aac'
+        self.monitor.mkdir(mode=0o700)
+        (self.monitor / 'inputs').write_bytes(self.INPUT)
+        (self.monitor / 'video').write_bytes(self.VIDEO)
+        self.state = f.base.parent / 'waa'
+        self.state.mkdir(mode=0o700)
+        (self.state / 'daemon.log').write_bytes(self.DAEMON)
+        self.bin = self.monitor.parent / 'tools'
+        self.bin.mkdir()
+        f.env['PATH'] = str(self.bin) + os.pathsep + f.env['PATH']
+        shell = os.environ.get('TEST_SHELL')
+        if shell:
+            self.shell = [shell]
+        elif not CAR_SKIP:
+            self.shell = [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX), 'sh']
+        else:
+            self.shell = ['sh']
+
+    def tool(self, name, body):
+        tool = self.bin / name
+        tool.write_text('#!/bin/sh\nset -eu\n' + body)
+        tool.chmod(0o755)
+
+    def save(self, **members):
+        f = self.f
+        before = set(f.usb.glob('mx5dr-logs-*.tar*'))
+        result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
+                                text=True, capture_output=True, env=f.env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Synthetic firmware lacks parts of the startup evidence. Menu 3 must
+        # still reach diagnostics, finish, export and write its final report.
+        self.assertRegex(result.stdout, r'diagnostics_exit=[01] ')
+        self.assertIn('finish_exit=0', result.stdout)
+        self.assertIn('wireless_export=verified', result.stdout, result.stdout + result.stderr)
+        self.assertIn('export_exit=0', (f.usb / 'trial-result.txt').read_text())
+        self.assertFalse(list(self.monitor.parent.glob('mx5dr-waa-save.*')))
+        archives = set(f.usb.glob('mx5dr-logs-*.tar*')) - before
+        archive, = [p for p in archives if p.suffix in ('.tar', '.gz')]
+        if f.env.get('MX5DR_TEST_GZIP_HELPER'):
+            self.assertTrue(archive.name.endswith('.tar.gz'), archive.name)
+        sidecar = Path(str(archive) + '.sha256')
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                         sidecar.read_text().split()[0])
+        self.assertEqual(archives, {archive, sidecar})
+        with tarfile.open(archive) as tar:
+            evidence = {Path(m.name).name: tar.extractfile(m).read()
+                        for m in tar.getmembers() if m.isfile() and '/wireless/' in m.name}
+            self.assertEqual(evidence.get('daemon.log'), self.DAEMON)
+            for name, expected in members.items():
+                self.assertEqual(evidence.get(name), expected, f'wireless/{name}')
+            self.assertFalse(any(name.startswith(('.', 'mx5dr-waa-member.')) for name in evidence),
+                             evidence.keys())
+            report, = [m for m in tar.getmembers() if m.name.endswith('/collection.txt')]
+            return tar.extractfile(report).read().decode()
+
+    def test_monitor_save_freezes_before_diagnostics_and_resamples_on_second_menu(self):
+        # Injection at startup_diagnostics.sh entry. The real trial and export
+        # both still run. vidmon.c/state.c publish by rename, as this hook does.
+        self.tool('sh', f'''
+if [ "${{1##*/}}" = startup_diagnostics.sh ]; then
+    printf 'pid=19 missed=0\\n90001 7 11 30 30 66 66\\n' > {shlex.quote(str(self.monitor / 'inputs.new'))}
+    mv {shlex.quote(str(self.monitor / 'inputs.new'))} {shlex.quote(str(self.monitor / 'inputs'))}
+fi
+exec /bin/sh "$@"
+''')
+        self.save(inputs=self.INPUT, video=self.VIDEO)
+        updated = (self.monitor / 'inputs').read_bytes()
+        self.assertIn(b'90001', updated)
+        (self.monitor / 'video').unlink()
+        self.save(inputs=updated, video=None)
+
+    def test_monitor_save_rejects_oversize_and_bounds_the_initial_read(self):
+        (self.monitor / 'video').write_bytes(b'v' * 4096)
+        self.tool('head', f'''
+case "${{3:-}}" in
+    */waa-aac/inputs)
+        # Grow after any preflight inspection, at the actual read.
+        printf '%s' "$2" > {shlex.quote(str(self.monitor.parent / 'head.bytes'))}
+        head_cmd={shlex.quote(shutil.which('head'))}
+        "$head_cmd" -c 32768 /dev/zero > "$3"
+        ;;
+esac
+exec {shlex.quote(shutil.which('head'))} "$@"
+''')
+        self.save(inputs=None, video=None)
+        count = self.monitor.parent / 'head.bytes'
+        self.assertTrue(count.is_file(), 'inputs was not read with a byte limit')
+        self.assertEqual(count.read_text(), '11561')
+
+    def test_monitor_save_checks_marker_after_copy_and_rejects_previous_boot(self):
+        self.tool('head', '''
+case "${3:-}" in
+    */waa-aac/inputs|*/waa-aac/video)
+        for marker in "$MX5DR_FIXTURE_ROOT"/tmp/mx5dr-waa-save.*/boot-id; do
+            if [ -e "$marker" ]; then : > "$MX5DR_FIXTURE_ROOT/tmp/early-marker"; fi
+        done
+        ;;
+esac
+exec /usr/bin/head "$@"
+''')
+        self.tool('sh', '''
+if [ "${1##*/}" = startup_diagnostics.sh ]; then
+    for marker in "$MX5DR_FIXTURE_ROOT"/tmp/mx5dr-waa-save.*/boot-id; do
+        [ -f "$marker" ] || continue
+        printf '00000000-0000-4000-8000-000000000001\\n' > "$marker"
+        : > "$MX5DR_FIXTURE_ROOT/tmp/stale-marker"
+    done
+fi
+exec /bin/sh "$@"
+''')
+        self.save(inputs=None, video=None)
+        self.assertTrue((self.monitor.parent / 'stale-marker').exists(), 'no boot marker was published')
+        self.assertFalse((self.monitor.parent / 'early-marker').exists(), 'marker preceded the copy')
+
+    def test_monitor_save_leaves_space_for_daemon_log(self):
+        # 1537 KiB fits the existing 3x budget for 512 KiB plus daemon.log,
+        # but falls short when the optional source files add another 3 KiB.
+        (self.monitor / 'inputs').write_bytes(b'i' * 3614)
+        (self.monitor / 'video').write_bytes(b'v' * 1024)
+        self.tool('df', '''
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+printf '/dev/sdb1 4096 2559 1537 63%% /mnt/usb\\n'
+''')
+        report = self.save(inputs=None, video=None)
+        self.assertIn('wireless_snapshot.inputs=no_space\n', report)
+        self.assertIn('wireless_snapshot.video=no_space\n', report)
+
+    def test_monitor_save_starts_clean_with_a_previous_boot_marker(self):
+        (self.monitor / 'inputs').unlink()
+        self.tool('mktemp', '''
+case "$*" in
+    */mx5dr-waa-save.XXXXXX)
+        dir=$(/usr/bin/mktemp "$@")
+        printf '00000000-0000-4000-8000-000000000001\\n' > "$dir/boot-id"
+        printf 'previous-boot episode\\n' > "$dir/inputs"
+        printf '%s\\n' "$dir"
+        ;;
+    *) exec /usr/bin/mktemp "$@";;
+esac
+''')
+        self.save(inputs=None, video=self.VIDEO)
+
+    def test_monitor_save_omits_short_and_same_size_wrong_usb_copies(self):
+        self.tool('cp', '''
+case "$1" in
+    */mx5dr-waa-save.*/inputs) printf 'pid=19\\n' > "$2"; exit 1;;
+    */mx5dr-waa-save.*/video) tr 0-9 9 < "$1" > "$2"; exit 0;;
+esac
+exec /bin/cp "$@"
+''')
+        report = self.save(inputs=None, video=None)
+        for member in ('inputs', 'video'):
+            self.assertIn(f'wireless_snapshot.{member}=copy_failed\n', report)
+
+    def test_monitor_save_withholds_optional_file_on_a_full_target(self):
+        self.tool('cp', '''
+case "$1" in
+    */mx5dr-waa-save.*/inputs) echo 'No space left on device' >&2; exit 1;;
+esac
+exec /bin/cp "$@"
+''')
+        report = self.save(inputs=None, video=self.VIDEO)
+        self.assertIn('wireless_snapshot.inputs=copy_failed\n', report)
+
+    def test_monitor_save_screens_frozen_bytes_before_usb(self):
+        (self.state / 'credentials').write_bytes(b'monitor-test-ssid\nmonitor-test-key\n')
+        (self.monitor / 'inputs').write_bytes(b'monitor-test-key\n')
+        self.save(inputs=None, video=self.VIDEO)
+
+    def test_monitor_save_keeps_published_base_stick_recovery(self):
+        f = self.f
+        exporter = f.base / 'tools/waa_export.sh'
+        old = subprocess.check_output(
+            ['git', 'show', 'v1.6.9:aa-dr/packaging/waa_export.sh'],
+            cwd=Path(__file__).resolve().parent)
+        self.assertEqual(hashlib.sha256(old).hexdigest(),
+                         '00e145b2f3f7881812544f6c36dead9a819d367cead5a11ea88666b7ffd66dc6')
+        for name in ('waa_export.sh', 'stop_waa.sh'):
+            (f.usb / name).rename(f.base / 'tools' / name)
+            (f.base / 'tools' / name).chmod(0o644)
+        exporter.write_bytes(old)
+        # Both files are live, but the old helper has no freeze capability.
+        self.save(inputs=None, video=None)
 
 
 class WirelessEvidence(unittest.TestCase):

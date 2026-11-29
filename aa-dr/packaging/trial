@@ -2,7 +2,6 @@
 # Shift-free USB entry. Explicit numeric actions; no action on Enter or EOF.
 HERE=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
 . "$HERE/common.sh"
-[ "$#" = 0 ] || fail 'Usage: sh /tmp/mnt/sda1/trial (while parked)'
 
 require_usb() {
     # A detached USB can leave its directory on CMU tmpfs. Never infer a mounted
@@ -271,8 +270,30 @@ current_status() {
     short_menu=1
 }
 
+# Touch calls this before collecting CMU TUNE logs. Direct menu 3 calls it
+# before its own diagnostics. The subshell keeps optional failures isolated.
+waa_snapshot_freeze() (
+    validate_persist
+    waa_recovery_helper waa_export.sh || exit 0
+    . "$waa_helper"
+    command -v waa_snapshot_capture >/dev/null || exit 0
+    waa_snapshot_capture "$1"
+)
+if [ "$#" != 0 ]; then
+    [ "$#" = 2 ] && [ "$1" = --freeze-waa ] || fail 'Usage: sh /tmp/mnt/sda1/trial (while parked)'
+    waa_snapshot_freeze "$2" >/dev/null 2>&1 || :
+    exit 0
+fi
+
 finish_and_export() {
     require_usb
+    save_snapshot=${MX5DR_WAA_SNAPSHOT:-}
+    if [ -z "$save_snapshot" ] && [ -d "$ROOT/tmp/waa-aac" ]; then
+        if save_snapshot=$(mktemp -d "$ROOT/tmp/mx5dr-waa-save.XXXXXX" 2>/dev/null); then
+            trap 'save_rc=$?; rm -rf "$save_snapshot" 2>/dev/null || :; cleanup "$save_rc"' 0
+            waa_snapshot_freeze "$save_snapshot" >/dev/null 2>&1 || :
+        else save_snapshot=; fi
+    fi
     echo 'Saving startup diagnostics and current status, finishing capture, then exporting to this USB.'
     scope_notice='Current status is not a verdict on the retained trial. A nonzero finish_exit leaves current-boot completion unconfirmed; export_exit reports retrieval separately.'
     echo "$scope_notice"
@@ -293,7 +314,8 @@ finish_and_export() {
     # evidence. Export it anyway, retaining the separate failure in the report.
     require_usb
     up_export=$(step_up)
-    if export_output=$(MX5DR_FINISH_RC=$finish_rc sh "$HERE/export_logs.sh" "$HERE" 2>&1); then export_rc=0; else export_rc=$?; fi
+    if export_output=$(MX5DR_FINISH_RC=$finish_rc MX5DR_WAA_SNAPSHOT=$save_snapshot \
+        sh "$HERE/export_logs.sh" "$HERE" 2>&1); then export_rc=0; else export_rc=$?; fi
     printf 'export_scope=all_retained_boots\n%s\nexport_exit=%s\n' "$export_output" "$export_rc"
     # Delete the exported journals from the CMU only after this boot's freeze
     # was acknowledged and the export completed (prune_logs.sh checks again).

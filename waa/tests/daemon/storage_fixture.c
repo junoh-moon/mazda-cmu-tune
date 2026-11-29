@@ -696,14 +696,21 @@ static void fixture_hfp_tick(int64_t at)
     link_tick(&until);
 }
 
-static int hfp_after_boundary(int call)
+static int hfp_after_boundary(const char *scenario)
 {
+    int call = !strcmp(scenario, "call");
     int64_t start = now;
     resource_sample("wireless", SAMPLE_ACTIVE);
     for (int i = 1; i <= 60; i++)
         fixture_hfp_tick(start + i * 1000);
+    /* The PCM opens between the last tick and the minute read. */
+    int at_boundary = !strcmp(scenario, "boundary");
+    if (at_boundary && fixture_pcm("access: MMAP_INTERLEAVED\n"))
+        return 1;
     now = start + 60006;
     resource_sample("wireless", SAMPLE_MINUTE);
+    if (at_boundary)
+        return 0;
 
     /* A 1.3 s call straddles only the tick that runs 2 ms after its deadline.
        The idle variant delays subsequent ticks by another 5 ms. */
@@ -734,7 +741,7 @@ int main(int argc, char **argv)
         *worker_time = now;
     }
     if (!strcmp(argv[1], "hfp-after-boundary"))
-        return hfp_after_boundary(!strcmp(argv[2], "call"));
+        return hfp_after_boundary(argv[2]);
     if (!strcmp(argv[1], "input-credit")) {
         video_sample("wireless", SAMPLE_ACTIVE);
         now += 60000;

@@ -565,14 +565,14 @@ class Storage(unittest.TestCase):
         # sound/core/init.c prints it after " - " in /proc/asound/cards.
         (asound / "cards").write_text(" 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n")
         log = self.root / "daemon.log"
-        for scenario, expected in (("call", "1"), ("idle", "0")):
+        for scenario, expected in (("boundary", ["1"]), ("call", ["0", "1"]), ("idle", ["0", "0"])):
             with self.subTest(scenario=scenario):
                 pcm.write_text("closed\n")
                 log.unlink(missing_ok=True)
                 self.run_fixture("hfp-after-boundary", scenario)
                 states = re.findall(r"^\d+ link .*? hfp=([01-])(?: |$)", log.read_text(), re.M)
                 print(f"SCO after boundary {scenario}: hfp={states}", flush=True)
-                self.assertEqual(states, ["0", expected])
+                self.assertEqual(states, expected)
 
     def test_temperature_only_at_the_minute_sample_in_either_unit(self):
         """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
@@ -1825,7 +1825,6 @@ class Storage(unittest.TestCase):
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
         widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
-        # arm_fixture.wide_receipt exercises the actual checkpoint writer and parser at full width.
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

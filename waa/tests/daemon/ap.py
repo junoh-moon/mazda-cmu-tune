@@ -17,21 +17,13 @@ if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
     signal.signal(signal.SIGTERM, lambda *_: (run / "stop").touch())
     (run / "worker").write_text(str(os.getpid()))
-    # the challenger's AP-start parts the daemon passed (daemon/arm.c: b the U-APSD line, c channel 1) and the
-    # channel, one a start
+    # Record the actual start arguments; ap/tests covers the generated hostapd file.
     arm = os.environ.get("WAA_AP_ARM", "-")
     with (run / "arms").open("a") as f:
         print(arm, file=f)
     with (run / "channels").open("a") as f:
         print(sys.argv[2], file=f)
     (run / "channel").write_text(sys.argv[2])
-    if arm != "a" and (run / "abandon").exists():  # ap.sh's challenger parts fell back to OLD within the start
-        (run / "channel").write_text("6")
-        print(f"waa-ap: radio_arm abandoned={arm} why=exited", flush=True)
-    # ap.sh starts hostapd with this file and reports ready only after ENABLED.
-    channel = (run / "channel").read_text()
-    enabled = "b" in arm and not (run / "abandon").exists()
-    (run / "hostapd.conf").write_text(f"channel={channel}\n" + ("uapsd_advertisement_enabled=1\n" if enabled else ""))
     # as ap.sh: the supervisor holds the session lock for the radio session, including its cleanup
     lock = open(run / "session.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)

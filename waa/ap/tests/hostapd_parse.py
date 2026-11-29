@@ -34,9 +34,8 @@ with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
     plain_c1 = (d / "plain-c1.conf").read_text()
     assert tuned_c1 == tuned.replace("\nchannel=6\n", "\nchannel=1\n") != tuned, tuned_c1
     assert plain_c1 == plain.replace("\nchannel=6\n", "\nchannel=1\n") != plain, plain_c1
-    # The U-APSD arm B (README "U-APSD arm"): exactly one line more than A, at the end, on either profile.
-    assert tuned_b == tuned + "uapsd_advertisement_enabled=1\n", tuned_b
-    assert plain_b == plain + "uapsd_advertisement_enabled=1\n", plain_b
+    assert "uapsd_advertisement_enabled" not in tuned_b and tuned_b == tuned
+    assert "uapsd_advertisement_enabled" not in plain_b and plain_b == plain
     # The phone's best-effort uplink (its video) gets a 3.008 ms transmit opportunity (94 x 32 us).
     assert tuned.endswith("\nwmm_ac_be_txop_limit=94\n"), tuned
 
@@ -55,12 +54,9 @@ with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
 
     assert reaches_driver(plain), "the stock hostapd refuses the plain file"
     assert reaches_driver(tuned), "the stock hostapd refuses the tuned file"
-    assert reaches_driver(tuned_b), "the stock hostapd refuses the tuned file with U-APSD (arm B)"
-    assert reaches_driver(plain_b), "the stock hostapd refuses the plain file with U-APSD (arm B)"
     assert reaches_driver(tuned_c1), "the stock hostapd refuses the tuned file on channel 1"
     assert reaches_driver(plain_c1), "the stock hostapd refuses the plain file on channel 1"
     # (no channel control: the parser takes any number, channel=15 too; the channel is checked at the driver)
-    assert not reaches_driver(tuned_b.replace("uapsd_advertisement_enabled=1", "uapsd_advertisement_enabeld=1"))
     for bad in ("wmm_ac_be_txop_limit=70000", "wmm_ac_be_txop_limt=94"):
         assert not reaches_driver(tuned.replace("wmm_ac_be_txop_limit=94", bad)), bad
-print("PASS stock hostapd 2.6 reads the plain and tuned files, each with the U-APSD line and on channel 1, and refuses a bad wmm_ac or uapsd line")
+print("PASS stock hostapd 2.6 reads the plain and tuned files, on channels 6 and 1 without U-APSD, and refuses a bad WMM setting")

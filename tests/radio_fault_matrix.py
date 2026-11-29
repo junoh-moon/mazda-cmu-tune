@@ -26,8 +26,8 @@ MODULE = "sys/module/wl12xx"
 MODES = ("stall", "release", "kill-selector", "kill-helper", "kill-child",
          "fail", "full-tmp", "failed-revocation")
 
-# The current worker stages one bounded RAM copy. Historical versions used
-# a bind mount, verified the bind and detached it on error.
+# The stock-only worker verifies the factory firmware. Historical selectors
+# staged RAM copies or used a bind mount.
 # Identify the actual operands, including the record fed to md5sum on stdin.
 WRAPPER = r'''#!/bin/sh
 name=${0##*/}
@@ -295,9 +295,6 @@ read() {
 }
 """
             watch += hook
-            launcher = launcher.replace("exec 6<&5", """launcher_tick launcher-publish/before
-    exec 6<&5
-    launcher_tick launcher-publish/after""", 1)
             launcher = launcher.replace("radio_result() {", """radio_result() {
     launcher_tick launcher-result/before
     radio_result_body
@@ -363,7 +360,7 @@ fi\n''' + marker)
                             (case / "release").touch()
                     if mode == "held-cleanup" and hit_at and not (case / "release").exists():
                         view = snapshot(root)
-                        expected_image = "image-stock" if scenario == "insert-failed" else "image-tim"
+                        expected_image = "image-stock"
                         assert view["ready"] and view["lock"] and view["image"] == expected_image, ("cleanup delayed tail", view)
                         if scenario == "insert-failed":
                             folder = root / "var/run/cmutune-radio-fw/active/ti-connectivity"
@@ -384,7 +381,7 @@ fi\n''' + marker)
                 if not args.history and not point:
                     events = read(case / "events").splitlines()
                     assert events.index("handoff-fsync/after") < events.index("insmod/before"), "insmod before durable handoff"
-                    control = ("wl12xx-diag.ko", "image-tim") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
+                    control = ("wl12xx-diag.ko", "image-stock") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
                     assert before["image"] == "image-stock", ("R2: abandoned request published", before)
@@ -443,9 +440,8 @@ fi\n''' + marker)
                     raise AssertionError(f"fault point never reached; events={read(case / 'events')}")
                 for view in (before, after):
                     live = view["state"] == "live"
-                    diag = view["driver"] == "wl12xx-diag.ko"
                     admitted = "driver=diag reason=armed " in view["row"] and "fw=tim" in view["row"]
-                    assert view["image"] == ("image-tim" if admitted else "image-stock"), ("R2", view)
+                    assert not admitted and view["image"] == "image-stock", ("R2", view)
                     if view["stock_image"]:
                         assert view["stock_image"] == "image-stock", ("R2 at literal stock insmod", view)
                     if before["ready"]:
@@ -453,8 +449,6 @@ fi\n''' + marker)
                         assert "ifconfig wlan0 up" in view["trace"], ("continuation", view)
                         assert read(root / "sdio-state") == "live" and read(root / "sdio-image") == view["image"], ("SDIO handoff", view)
                         assert read(root / "sdio-row") == view["row"], ("SDIO saw a different verdict", view)
-                        if admitted:
-                            assert diag, ("stock with challenger", view)
                     else:
                         assert init != "absent" and not view["ready"] and "wl12xx_sdio.ko" not in view["trace"], ("R3", view)
                         assert "fw=unknown" in view["row"] or (mode == "full-tmp" and not view["row"]), ("ambiguous outcome", view)
@@ -664,48 +658,36 @@ def main():
                      "36cd2a12": [("insmod/before", "release", "jump", "fail")]}[args.history]
         else:
             _, events = run_case(args, sources, "", "none")
-            steps = {"stock-hash", "diag-hash", "record-read-hash", "stage-hash", "record-write",
+            steps = {"stock-hash", "diag-hash", "record-read-hash", "record-write",
                      "record-checksum", "record-checksum-write", "record-fsync", "record-rename",
                      "boot-id", "read-record-body", "record-field", "checksum-field", "stock-field",
-                     "diag-field", "stage-field", "request-length", "check-mount", "lookup-pin",
-                     "ram-space", "ram-available", "ram-directory", "ram-image-directory", "stage-copy", "prepare-link",
-                     "check-updates", "check-version-link", "clear-record-temp", "admission-fsync", "handoff-rename",
-                     "handoff-fsync", "finish-rename", "directory-fsync", "insmod", "result-row"}
+                     "diag-field", "stock-image-pin", "stock-image-hash", "clear-record-temp",
+                     "admission-fsync", "handoff-rename", "handoff-fsync", "finish-rename",
+                     "directory-fsync", "insmod", "result-row"}
             expected = {f"{step}/{side}" for step in steps for side in ("before", "after")}
             if events != expected:
                 raise SystemExit(f"FAIL boundary inventory missing={expected-events} extra={events-expected}")
             cases = [(event, mode, "jump", "absent") for event in sorted(events) for mode in MODES]
-            # A rejected insmod takes a different branch: it debits the
-            # attempted driver, corrects the undelivered image and verifies
-            # the base bytes for the stock verdict. Exercise those actual
-            # boundaries independently of the first journal write.
+            # Both insert paths now verify the same stock image and commit
+            # the diagnostic debit. Neither path stages or corrects an image.
             _, rejected = run_case(args, sources, "", "none", scenario="insert-failed")
-            correction = {"clear-record-temp", "record-write", "record-checksum", "checksum-field",
-                          "record-checksum-write", "record-fsync", "record-rename", "admission-fsync"}
-            extra_steps = {"stock-image-pin", "stock-image-hash"} | {"correction-" + step for step in correction}
-            extra = {f"{step}/{side}" for step in extra_steps for side in ("before", "after")}
-            if rejected != expected | extra:
-                raise SystemExit(f"FAIL rejected inventory missing={(expected | extra)-rejected} extra={rejected-expected-extra}")
-            print(f"radio inventory: {len(steps)} normal steps, {len(extra_steps)} additional steps after a rejected insert; "
-                  f"before/after x {len(MODES)} faults", flush=True)
-            cases += [(event, mode, "jump", "absent", "insert-failed") for event in sorted(extra) for mode in MODES]
+            if rejected != expected:
+                raise SystemExit(f"FAIL rejected inventory missing={expected-rejected} extra={rejected-expected}")
+            print(f"radio inventory: {len(steps)} stock-only steps; before/after x {len(MODES)} faults", flush=True)
             cases += [("insmod/before", mode, "jump", state)
                       for mode in MODES for state in ("coming", "fail", "live")]
             cases += [("launcher-initstate/before", "held-read", "real", "absent")]
-            cases += [(step + "/" + side, "held-cleanup", "jump", "absent", scenario)
-                      for step, scenario in (("launcher-unlink", "insert-failed"), ("launcher-keep", "accepted"))
-                      for side in ("before", "after")]
             cases += [("stock-insert/" + side, "held-stock", "jump", "absent", "insert-failed")
                       for side in ("before", "after")]
             cases += [(step + "/" + side, mode, "jump", "absent")
                       for step in ("launcher-mkdir", "launcher-lock")
                       for side in ("before", "after") for mode in ("release", "fail")]
             cases += [(point + "/" + side, "clock-jump", clock, "absent")
-                      for point in ("launcher-live", "launcher-reply", "launcher-result", "launcher-publish") for side in ("before", "after")
+                      for point in ("launcher-live", "launcher-reply", "launcher-result") for side in ("before", "after")
                       for clock in ("forward", "backward")]
             cases += [("record-fsync/before", "release", "real", "absent"),
                       ("insmod/before", "release", "real", "coming"),
-                      ("stage-hash/before", "stall", "real", "absent"),
+                      ("stock-image-hash/before", "stall", "real", "absent"),
                       ("result-row/after", "stall", "real", "absent")]
         if selected:
             cases = [c for c in cases if ",".join(c) == selected]

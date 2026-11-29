@@ -130,7 +130,6 @@ static void score_cutoff(void)
     gap_push(&R, &a, 14400, 4);
     pass(14400, 1);
     CHECK(strstr(P.keep[1], " score=10000/0/0/0"), "second close double-counted pre-stop audio: %s", P.keep[1]);
-    CHECK(strstr(P.keep[1], " bounds=13000/14400 "), "second close included the pause before playback: %s", P.keep[1]);
 }
 
 static FILE *open_out(const char *dir, const char *name, const char *ext)

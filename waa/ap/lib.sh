@@ -44,8 +44,7 @@ validate() {
 # instead of 1 Mbit/s (the driver's 2.4 GHz table has all eight). The stock
 # hostapd 2.6 parses these three lines (qemu-user, 2026-11-22). Left out:
 # beacon_int=50 (no stock profile uses it; it doubles the beacons the
-# Bluetooth coexistence protects). U-APSD is the arm B below, never part of
-# this profile.
+# Bluetooth coexistence protects). The profile keeps U-APSD off.
 # The fourth line is for the phone's uplink, its video: hostapd's WMM
 # parameter element (always sent, wmm_enabled=1; it carries all four access
 # classes, the other three keep hostapd 2.6's defaults) tells the phone a
@@ -59,13 +58,8 @@ tuned_config() {
         "wmm_ac_be_txop_limit=$txop_be"
 }
 
-# The U-APSD line, a radio challenger's part (README "Challenger parts in the AP start"; daemon/arm.c): the AP advertises
-# U-APSD, so a dozing phone's own QoS frames release what the firmware holds for it even while its beacons
-# carry an empty TIM. One line; the stock hostapd 2.6 reads it (tests/hostapd_parse.py).
-uapsd_config() { printf '%s\n' uapsd_advertisement_enabled=1; }
-
 # Plain pins the stock hostapd station-liveness defaults on both profiles.
-# Tuned adds tuned_config's lines at the end. $arm b appends the U-APSD line.
+# Tuned adds tuned_config's lines at the end.
 write_configs() {
     case ${1:-} in tuned|plain) ;; *) return 1;; esac
     cat > "$s/hostapd.conf" <<CONFIG || return 1
@@ -90,7 +84,6 @@ wpa_pairwise=CCMP
 wpa_passphrase=$key
 CONFIG
     [ "$1" = plain ] || tuned_config >> "$s/hostapd.conf" || return 1
-    [ "${arm:-a}" != b ] || uapsd_config >> "$s/hostapd.conf" || return 1
     cat > "$s/dhcp.conf" <<CONFIG
 interface wlan0
 start $prefix.100
@@ -109,15 +102,8 @@ drop_config() {
     awk 'NR == FNR {drop[$0] = 1; next} !($0 in drop)' - "$s/hostapd.conf" > "$s/hostapd.plain" &&
         mv "$s/hostapd.plain" "$s/hostapd.conf"
 }
-# The plain file from the tuned one; arm A from B.
+# The plain file from the tuned one.
 plain_config() { tuned_config | drop_config; }
-arm_off() { uapsd_config | drop_config; }
-# The start channel in force becomes $1 (a channel arm's fallback to 6)
-chan_config() {
-    awk -v c="$1" '/^channel=/ {$0 = "channel=" c} {print}' "$s/hostapd.conf" > "$s/hostapd.plain" &&
-        mv "$s/hostapd.plain" "$s/hostapd.conf"
-}
-
 tcp_rule() {
     iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport "$port" -m state --state NEW -j ACCEPT
 }

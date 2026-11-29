@@ -61,24 +61,8 @@ radio_work() {
     mkdir "$FW_RAM" && cd "$FW_RAM" || return 1
     exec "$radio_pick" prepare "$radio_owner" > "reply.$radio_owner"
 }
-radio_enable() {
-    # fd 5 is already open on the verified tmpfs directory. Only this
-    # builtin can make the prepared proc link resolve in the helper.
-    radio_in_time || return 1
-    exec 6<&5
-    if radio_in_time && radio_note; then return 0; fi
-    exec 6<&-
-    return 1
-}
 radio_finish() {
     [ -e "$FW_RAM/reply.$$" ] || return 0
-    if [ "$radio_enabled" = yes ]; then
-        # The stock tail has used the pinned RAM file through fd 6. Rename
-        # at the same directory inode for later requests and release the fd.
-        mv -f "/proc/$$/fd/6/.bytes.$$" "/proc/$$/fd/6/wl128x-fw-4-sr.bin"
-    else
-        radio_discard
-    fi
     rm -f "$FW_RAM/reply.$$" "$FW_RAM/enter.$$"
     rmdir "$FW_RAM" 2>/dev/null || :
 }
@@ -107,11 +91,7 @@ radio_attempt() {
     IFS= read -r radio_reply 2>/dev/null < "$FW_RAM/reply.$$" || radio_reply=
     radio_live accept || radio_rc=1
     radio_result
-    if ! radio_in_time; then radio_line=; return; fi
-    if [ "$radio_trial" = yes ]; then
-        if radio_enable 5< "$radio_dir"; then radio_enabled=yes
-        else radio_line='radio_pick driver=existing reason=late out=- fw=unknown'; fi
-    fi
+    if ! radio_in_time; then radio_line=; fi
 }
 radio_stock() { @STOCK_INSERT@; }
 radio_follow() {
@@ -156,10 +136,9 @@ radio_follow() {
     done
 }
 radio_lock=/tmp/.mx5dr-mount.lock
-radio_owner=$$; radio_paths
+radio_owner=$$
 radio_pid=; radio_rc=1; radio_late=
-radio_enabled=; radio_line=; radio_last=0; radio_started=
-exec 6<&-
+radio_line=; radio_last=0; radio_started=
 if radio_clock; then
     radio_start_s=$radio_s; radio_start_cs=$radio_cs; radio_started=yes
 fi
@@ -171,15 +150,10 @@ else
         if [ ! -e "$radio_lock" ]; then (umask 077; : >> "$radio_lock") 2>/dev/null || :; fi
         if [ -f "$radio_lock" ] && [ ! -L "$radio_lock" ]; then radio_attempt 9>> "$radio_lock"; fi
     fi
-    # Stock insmod can wait in the kernel. Give rejected pages back before
-    # entering it, even if an abandoned hash still has the inode open.
-    if [ "$radio_enabled" != yes ] && [ -f "$FW_RAM/reply.$$" ] && [ -f "$radio_bytes" ]; then
-        : > "$radio_bytes"
-    fi
-    if [ "$radio_enabled" != yes ] && ! radio_follow; then
+    if ! radio_follow; then
         radio_line='radio_pick driver=existing reason=init-unavailable out=- fw=unknown'
         radio_note
         exit 1
     fi
 fi
-[ "$radio_enabled" = yes ] || radio_note
+radio_note

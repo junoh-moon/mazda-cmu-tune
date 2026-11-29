@@ -162,15 +162,8 @@ put('data_persist/cmu-tune/radio/pick', open(os.path.join(PKG, 'radio-pick'), 'r
 put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
 put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
-# the tim firmware image as INSTALL makes it (bin_edit from the stock image), and the daemon's wish for it
-fwstock = os.path.join(ROOTFS, 'lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin')
-made = os.path.join(OUT, 'fw-tim.bin')
-r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4"', 'b', os.path.join(PKG, 'lib.sh'),
-                    os.path.join(PKG, 'recipes/fw-tim.bin'), fwstock, made], capture_output=True, text=True)
-tim = open(made, 'rb').read() if os.path.exists(made) else b''
-os.unlink(made) if os.path.exists(made) else None
-if r.returncode or md5(tim) != wl128x_fw.IMAGES['tim'][1]:
-    raise SystemExit(f'FAIL the tim image was not made: {r.stdout} {r.stderr}')
+# Synthetic leftover with a matching old pin: the stock helper must never see it.
+tim = b"legacy tim fixture"
 put('data_persist/cmu-tune/radio/fw-tim/ti-connectivity/wl128x-fw-4-sr.bin', tim, 0o644)
 put('data_persist/cmu-tune/radio/fw.pins', f'stock {wl128x_fw.STOCK_MD5}\ntim {md5(tim)}\n'.encode(), 0o644)
 want = 'data_persist/cmu-tune/radio/want'
@@ -237,7 +230,7 @@ def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     passed, failed = passed + bool(cond), failed + (not cond)
 # The VM uses the stock BusyBox and the stock kernel's /proc/uptime.
-timing = r" ms=(?:[0-9]+/){6}-/[0-9]+\n"
+timing = r" ms=[0-9]+/[0-9]+/-/(?:[0-9]+/){3}-/[0-9]+\n"
 
 
 def timed_pick(log, label, image):
@@ -262,19 +255,19 @@ check('first start without want selects the stock image with the diagnostic modu
 check('first start finishes Wi-Fi startup with live SDIO and stock firmware at interface-up',
       'START_WIFI rc=0' in first_log and re.search(r'^wl12xx_sdio .* Live', first_log, re.M) and
       f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in first_log)
-check('the selector chose the copy with the tim image requested by the daemon',
+check('the selector chose the diagnostic copy with stock despite a pinned tim request',
       'FW_WANT fw=tim gen=1 seq=1\n' in log and
-      timed_pick(log, 'PICK_LINE', 'tim'))
-check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=tim)',
-      f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=tim bad=- ' in log)
-check('live sysfs state and pinned tim at the helper path with no boot-time mount',
+      timed_pick(log, 'PICK_LINE', 'stock'))
+check('the attempt recorded with this boot and its image before the insertion (state boot, out=1, fw=stock)',
+      f'STATE cmutune-radio 2 boot={boot} out=1 retired=- ' in log and ' fw=stock bad=- ' in log)
+check('live sysfs state and no versioned override with no boot-time mount',
       'INITSTATE live' in log and 'FW_MOUNT 0' in log and
-      f'FW_LOADABLE {wl128x_fw.IMAGES["tim"][1]}  /lib/firmware/3.0.35/' in log)
-check('stock firmware helper delivers pinned tim on acceptance, stock on fallback and ENOSPC',
-      'PERSIST_HIDDEN 0' in log and f'HANDOFF 0 {wl128x_fw.IMAGES["tim"][1]}' in log and
+      'FW_LOADABLE md5sum:' in log)
+check('stock firmware helper delivers stock on acceptance, fallback and ENOSPC',
+      'PERSIST_HIDDEN 0' in log and f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in log and
       all(f'HANDOFF 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 check('stock helper at interface-up with all flash sources hidden',
-      f'AT_INTERFACE 0 {wl128x_fw.IMAGES["tim"][1]}' in log and
+      f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in log and
       all(f'AT_INTERFACE 0 {wl128x_fw.STOCK_MD5}' in text for text in (stock_log, full_log)))
 mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
 wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
@@ -288,7 +281,7 @@ check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 # txdiag_v2 node either: that node and the fixed reads are checked by wl12xx_diag_test.py and fwread_test)
 check('no card in the VM: the ieee80211 debugfs directory is empty (no wiphy)', bool(re.search(r'^DEBUGFS $', log, re.M)))
 check('a second selector run keeps the first admission witness',
-      'PICK_AGAIN rc=1' in log and timed_pick(log, 'PICK_AGAIN_LINE', 'tim'))
+      'PICK_AGAIN rc=1' in log and timed_pick(log, 'PICK_AGAIN_LINE', 'stock'))
 # an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the
 # display driver's ipu_task_thread at about 0.9 s, before any module (vm3 stock control, 2026-11-25): not ours
 def clean(text):

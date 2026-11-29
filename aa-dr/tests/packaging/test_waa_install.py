@@ -299,17 +299,16 @@ class Install(unittest.TestCase):
         # none at all (the pattern matches nothing): no warning
         r = self.i.install()
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        # (the radio challenger's record radio-arm and its drops radio-arm-retired, waa/daemon/arm.c, are kept:
-        # a decision survives updates; only REMOVE clears them)
+        # INSTALL discards checkpoints from the retired comparison, including staged writes.
         for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'ap-a-later-record', 'other',
-                     'radio-arm', 'radio-arm-retired'):
+                     'radio-arm', 'radio-arm-retired', '.radio-arm.new', '.radio-arm-retired.new'):
             (state / name).write_text('x\n')
         (state / 'ap-dir').mkdir()
         r = self.i.install()
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other', 'radio-'))),
-                         ['ap-dir', 'other', 'radio-arm', 'radio-arm-retired'])
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other', 'radio-', '.radio-'))),
+                         ['ap-dir', 'other'])
         self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
         # an install that prepares no wireless leaves the state directory as it is
         for name in ('ap-tuned-try', 'ap-tuned-refused'):
@@ -678,21 +677,21 @@ class WithGuard(unittest.TestCase):
         it turns wireless on; the touch screen's repair keeps the choice."""
         self.menu1()
         self.owner_off()
-        # the radio challenger (waa/daemon/arm.c): its record, its drops and its request to CMU TUNE's selector
-        # are kept by updates and the repair, cleared by REMOVE
-        retired = self.root / 'data_persist/waa/radio-arm-retired'
-        retired.write_text('gen=3 arm=n1 why=stall\n')
-        staged = retired.with_name('.radio-arm-retired.new')
-        staged.write_text('gen=3 arm=n3 why=stall\n')
-        record = self.root / 'data_persist/waa/radio-arm'
-        record.write_text('gen=3 x\n')
+        # The owner's wireless choice survives both update and repair.
+        # A v1.6.8 daemon may have left a tim request in CMU TUNE's directory.
         want = self.root / 'data_persist/cmu-tune/radio/want'
         want.parent.mkdir(parents=True, exist_ok=True)
-        want.write_text('fw=psi gen=3 seq=0\n')
+        requests = (want, want.with_name('.want.new'), want.with_name('want.seed'))
+        for request in requests:
+            request.write_text('fw=tim gen=3 seq=0\n')
         r = self.i.install(target=True)                      # an update
         self.assertIn('Wireless AA (optional) prepared; it stays off (turned off on the touch screen; TURN ON turns it on).', r.stdout)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        self.assertFalse(any(path.exists() for path in requests),
+                         'standalone AA DR update kept the old firmware request')
+        for request in requests:
+            request.write_text('fw=tim gen=3 seq=0\n')
         # the repair of an interrupted update (menu 4, then menu 1, MX5DR_REPAIR=1) keeps it
         r = subprocess.run(['sh', str(self.bundle / 'uninstall.sh')], env=dict(self.env, MX5DR_REPAIR='1'),
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -701,7 +700,7 @@ class WithGuard(unittest.TestCase):
             self.i.install(target=True)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
-        self.assertTrue(retired.is_file() and staged.is_file() and record.is_file() and want.is_file())
+        self.assertFalse(any(path.exists() for path in requests), 'AA DR repair kept the old firmware request')
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         r = self.i.install(target=True)                      # an update with it on
         self.assertIn('Wireless AA (optional) prepared; it stays on', r.stdout)
@@ -711,7 +710,6 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
-        self.assertFalse(any(os.path.lexists(path) for path in (retired, staged, record, want)))
         r = self.i.install(target=True)                      # INSTALL after REMOVE
         self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
         self.assertTrue((self.base / 'guard/waa-on').is_file())
@@ -1216,6 +1214,19 @@ class WithGuard(unittest.TestCase):
         self.boot(1)
         self.assertEqual(self.script('waa_arm.sh').returncode, 0)
         self.assertEqual(self.select(2), self.i.candidate())     # boot 2 runs the candidate
+
+    def test_base_stick_update_clears_the_v168_radio_request(self):
+        self.wireless_boot()
+        shutil.rmtree(self.bundle / 'waa')
+        for name in ('stop_waa.sh', 'waa_arm.sh'):
+            (self.bundle / name).unlink()
+        result = subprocess.run(['sh', str(REPO.parent / 'tests/radio_pick_test.sh'), str(test_packaging.STOCK),
+                                 '--base-update', str(self.bundle)],
+                                env=dict(self.env, TEST_SHELL='', MX5DR_FIXTURE_TARGET_GUARD=str(self.guard)),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(WAA_XML, self.select(3))
+        print(result.stdout, end='', flush=True)
 
     def test_base_stick_update_in_a_wireless_boot_keeps_its_runtime_files(self):
         """S1 (codex-a 3): INSTALL from a stick without the wireless payload in

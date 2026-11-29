@@ -60,16 +60,62 @@ cpu_stat() {
         echo "cpu_stat $1 $(up) unavailable"
     fi
 }
-# At the middle read also every process's CPU so far (utime stime, USER_HZ ticks): who used core 0 in the
-# boot (the snapshot's ticks at 180 s are cumulative). One pass over /proc/*/stat, on core 1 (car/boot.sh).
-# Rows "ticks_mid <pid> <comm> <utime> <stime>" (spaces in comm as "_").
-proc_ticks_mid() {
-    for d in "$ROOT"/proc/[0-9]*; do
-        awk '{n = $0; sub(/^[0-9]+ \(/, "", n); sub(/\) [^)]*$/, "", n); gsub(/ /, "_", n)
-              r = $0; sub(/.*\) /, "", r); split(r, f, " "); print "ticks_mid", $1, n, f[12], f[13]}' "$d/stat" 2>/dev/null
-    done
+# Use the same PID-directory glob as the per-process reads did. With explicit
+# getline, a vanished file cannot stop awk from reading the later PIDs.
+proc_ticks() {
+    awk -v sample="$1" '
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                file = ARGV[i] "/stat"
+                while ((getline < file) > 0) {
+                    if (sample == "mid") {
+                        n = $0
+                        sub(/^[0-9]+ \(/, "", n)
+                        sub(/\) [^)]*$/, "", n)
+                        gsub(/ /, "_", n)
+                        r = $0
+                        sub(/.*\) /, "", r)
+                        split(r, f, " ")
+                        print "ticks_mid", $1, n, f[12], f[13]
+                    } else {
+                        print $1, $2, $14, $15
+                    }
+                }
+                close(file)
+            }
+            exit
+        }' "$ROOT"/proc/[0-9]* 2>/dev/null
 }
-cpu_mid() { cpu_stat mid; echo "ticks_mid_at=$(up)"; proc_ticks_mid; }
+
+proc_rss() {
+    awk '
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                file = ARGV[i] "/status"
+                rss = name = ""
+                while ((getline < file) > 0) {
+                    if (/^Name:/) name = $2
+                    if (/^VmRSS:/) rss = $2
+                }
+                close(file)
+                if (rss != "") {
+                    pid = ARGV[i]
+                    sub(/^.*\//, "", pid)
+                    print rss, pid, name
+                }
+            }
+            exit
+        }' "$ROOT"/proc/[0-9]* 2>/dev/null | sort -rn
+}
+
+# At the middle read, record each process's CPU time so far in USER_HZ ticks.
+# The wall time of the sweep comes from the two uptime readings around it.
+cpu_mid() {
+    cpu_stat mid
+    echo "ticks_mid_at=$(up)"
+    proc_ticks mid
+    echo "ticks_mid_end=$(up)"
+}
 cpu_mid=0
 cpu_stat start >> "$tmp"
 # The profiler's own CPU (its process is always in the real /proc): utime stime of the shell, and
@@ -182,14 +228,9 @@ snapshot() {
         echo "--- meminfo"; head -8 "$ROOT/proc/meminfo"
         echo "--- free"; free 2>/dev/null
         echo "--- rss_kb pid name"
-        for d in "$ROOT"/proc/[0-9]*; do
-            awk '/^Name:/ {n=$2} /^VmRSS:/ {r=$2} END {if (r != "") print r, n}' "$d/status" 2>/dev/null |
-                sed "s#^#$(basename "$d") #"
-        done | awk '{print $2, $1, $3}' | sort -rn
+        proc_rss
         echo "--- cpu_ticks pid comm utime stime"
-        for d in "$ROOT"/proc/[0-9]*; do
-            awk '{print $1, $2, $14, $15}' "$d/stat" 2>/dev/null
-        done
+        proc_ticks snapshot
         # interrupts per CPU (which core serves which device) and each IRQ's allowed cores
         echo "--- interrupts"; head -c 16384 "$ROOT/proc/interrupts" 2>/dev/null
         echo "--- smp_affinity irq mask"

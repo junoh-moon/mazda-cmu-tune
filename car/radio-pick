@@ -138,9 +138,10 @@ fw_unbind() {
                     if [ "$src" != "$FW_SLOT" ] && { [ -e "$src/$FW_FILE" ] || [ -L "$src/$FW_FILE" ]; }; then
                         mv -f "$src/$FW_FILE" "$src/$FW_FILE.kept" || return 1
                     fi
-                    [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ] &&
-                        : > "$BOUND" && [ "${1:-}" != remove ]
-                    return
+                    if [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ]; then
+                        : > "$BOUND"
+                    fi
+                    return 1
                 fi;;
             1) ;;   # foreign mount
             *) return 1;;
@@ -345,9 +346,7 @@ case "${1:-}" in
         case "${2:-}" in ''|*[!0-9]*) exit 1;; esac
         radio_owner=$2
         pick prepare;;
-    tmpfs-bound) [ "$(fw_source)" = "$FW_SLOT" ];;
-    unbind) fw_unbind;;
-    unbind-remove) fw_unbind remove;;
+    unbind-remove) fw_unbind;;
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }

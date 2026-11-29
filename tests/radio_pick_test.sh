@@ -713,8 +713,11 @@ for base in replaced unreadable; do
     check "primary firmware $base: fw=unknown" 'said | grep -q "driver=diag.*fw=unknown$"' 'said'
 done
 fresh
-CMUTUNE_ROOT=$F "$SH_DIRECT" "$PICK_SCRIPT" invalid > "$T/out"; rc=$?
-check 'usage advertises unbind-remove' '[ "$rc" = 2 ] && grep -q " | unbind-remove]" "$T/out"' 'cat "$T/out"'
+for verb in invalid tmpfs-bound unbind; do
+    CMUTUNE_ROOT=$F "$SH_DIRECT" "$PICK_SCRIPT" "$verb" > "$T/out"; rc=$?
+    check "unsupported selector verb $verb: usage advertises unbind-remove" \
+        '[ "$rc" = 2 ] && grep -q " | unbind-remove]" "$T/out"' 'cat "$T/out"'
+done
 fresh; arm; echo 'fw=stock gen=1 seq=1' > "$WANT"; pick
 check 'want stock: the stock image' 'grep -q "fw=stock$" "$T/out" && [ -z "$(loaded)" ]' 'cat "$T/out"'
 # a version 1 record (before the images) still reads

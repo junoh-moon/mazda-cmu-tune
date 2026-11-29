@@ -70,8 +70,8 @@ show_progress() {
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
     PROG_PID=$!; PROG_TEXT=$1
 }
-# Freeze the radio comparison before logging the press or starting any USB work.
-# This boot's private tmpfs marker is shared by the daemon and the audio producer.
+# Preserve when the owner accepted the stop, before any USB work.
+# The daemon keeps the first timestamp in this boot's private tmpfs.
 radio_owner_stop() {
     sc_up=; { read -r sc_up sc_rest < "$ROOT/proc/uptime"; } 2>/dev/null
     answered=${sc_up%%.*}; answered=${answered:-0}

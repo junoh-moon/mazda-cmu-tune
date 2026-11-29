@@ -289,7 +289,6 @@ enum { WAA_ADVERT_STOCK, WAA_ADVERT_AAC, WAA_ADVERT_PCM }; /* as in chswap.c */
 static const char *const g_advert_name[] = {"stock", "aac", "pcm"};
 int waa_advert(int mode);  /* chswap.c */
 int waa_aap_exe(void);     /* chswap.c */
-long long waa_radio_stop(void); /* state.c */
 int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 
 static long long mono_ms(void)
@@ -599,11 +598,11 @@ static unsigned g_gap_gen;
 static int g_gap_thread;
 static pthread_mutex_t g_pub_mx = PTHREAD_MUTEX_INITIALIZER; /* the records (gap_publish); g_mx only inside it */
 /* g_mx NOT held: the new events copied out under g_mx (a few; never an allocation, never I/O under it), folded into
- * minute records; the file also publishes changed open gap counts. cut: the session's end (the deinit), 0 none */
-static void gap_publish(long long cut, unsigned session)
+ * minute records. cut: the session's end (the deinit), 0 none */
+static void gap_publish(long long cut)
 {
     static struct gap_ev buf[GAP_RING];
-    static struct gap_pub pub = {.read_radio_stop = waa_radio_stop};
+    static struct gap_pub pub;
     static char text[GAP_KEEP * GAP_LINE + 192];
     static int retry;
     static unsigned long long cursor;
@@ -617,12 +616,9 @@ static void gap_publish(long long cut, unsigned session)
     meter_drain();
     memcpy(play.audio, meter.minute, sizeof play.audio);
     if (cut) memset(meter.minute, 0, sizeof meter.minute);
-    unsigned closed = cut && session == S.sess && !S.open ? session : 0;
-    for (unsigned i = 0; closed && i < SLOTS; i++)
-        if (g_p[i].last) closed = 0;
     pthread_mutex_unlock(&g_mx);
     if (gap_fold(&pub, buf, n, lost, &play, mono_ms(), cut) || cut || retry) {
-        int h = gap_header(&pub, (int)getpid(), closed, text, sizeof text);
+        int h = gap_header(&pub, (int)getpid(), text, sizeof text);
         int m = gap_text(&pub, text + h, sizeof text - (size_t)h);
         retry = m < 0 || waa_state_write("gaps", text, (size_t)(h + m));
     }
@@ -636,7 +632,7 @@ static void *gap_main(void *arg)
     for (;;) {
         struct timespec t = {1, 0};
         while (nanosleep(&t, &t) && errno == EINTR) {}
-        gap_publish(0, 0);
+        gap_publish(0);
     }
     return 0;
 }
@@ -1678,7 +1674,7 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
         if (session == S.sess) S.open = 0;
         publish_locked();
         pthread_mutex_unlock(&g_mx);
-        gap_publish(cut, session); /* the session's record ends here, in the file before the stock deinit returns */
+        gap_publish(cut); /* the session's record ends here, in the file before the stock deinit returns */
     }
     errno = e;
     return n_deinit(p, hi);

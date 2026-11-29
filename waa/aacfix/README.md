@@ -679,6 +679,11 @@ as `captured bytes=N`, `missing`, `withheld`, `no_space` or `copy_failed`.
 The first captured member counts against the allowance for the second.
 The full and base-only USB bundles both carry the snapshot script. The stick
 running SAVE LOGS or menu 3 determines whether the monitor files are included.
+The trial and exporter each check the script against the stick's `SHA256SUMS`
+before loading it. A missing entry, unreadable file or checksum mismatch omits
+the monitor files and their rows. SAVE continues with the ordinary archive
+and its verification. The space check also omits the snapshots if accounting
+for a path component fails to shorten the path.
 The recovery helper copied to flash stays byte-identical to v1.6.9, so a
 published v1.6.9 base-only stick can still verify it and save the wireless logs.
 The snapshot script stays on USB.

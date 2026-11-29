@@ -62,7 +62,9 @@ waa_snapshot_budget() (
     prefix=$stage_path
     while [ -n "$prefix" ]; do
         fixed_clusters=$((fixed_clusters + 3))
+        prefix_len=${#prefix}
         prefix=${prefix%/*}
+        [ "${#prefix}" -lt "$prefix_len" ] || exit 1
     done
 
     reserve_kib=$(printf '%s\n' "$stats" | LC_ALL=C awk \

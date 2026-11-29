@@ -60,6 +60,13 @@ verify_bundle_manifest() {
     done < "$HERE/SHA256SUMS"
     [ "$entries" -gt 0 ] || fail 'Empty bundle manifest'
 }
+# Optional USB code must match its own entry without checking unrelated files.
+verify_bundle_file() (
+    regular "$HERE/SHA256SUMS"
+    regular "$HERE/$1"
+    expected=$(awk -v n="$1" '$2==n {v=$1; count++} END {if (count!=1) exit 1; print v}' "$HERE/SHA256SUMS") || exit 1
+    actual=$(hash "$HERE/$1") && [ "$actual" = "$expected" ]
+)
 regular() { [ -f "$1" ] && [ ! -L "$1" ] || fail "Not a regular non-symlink file: $1"; }
 # gzip helper (validation/LOG_COMPRESSION_2026-11-04.md): the bundle's own
 # collector in --gzip/--gunzip mode (stdin -> stdout through the CMU's zlib),

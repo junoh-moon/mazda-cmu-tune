@@ -444,9 +444,9 @@ printf '%s\n' credentials hostapd.conf dhcp.conf leases environ waa-arm '.waa-ar
 printf 'diagnostic_partial=%s\n'  "$diagnostic_partial" >> "$report"
 # The USB supplies optional snapshots after the verified recovery helper
 # has staged the legacy inputs. Keep optional failures inside the subshell.
-if [ -n "${MX5DR_WAA_SNAPSHOT:-}" ] && [ -n "$wireless" ] && [ "$wireless_complete" = yes ] &&
-    [ -f "$HERE/waa_save_snapshots.sh" ] && [ ! -L "$HERE/waa_save_snapshots.sh" ]; then
-    ( . "$HERE/waa_save_snapshots.sh" && waa_stage_snapshots "$@" ) >/dev/null 2>&1 || :
+if [ -n "${MX5DR_WAA_SNAPSHOT:-}" ] && [ -n "$wireless" ] && [ "$wireless_complete" = yes ]; then
+    ( verify_bundle_file waa_save_snapshots.sh &&
+      . "$HERE/waa_save_snapshots.sh" && waa_stage_snapshots "$@" ) >/dev/null 2>&1 || :
 fi
 if [ -n "$GZ" ]; then
     # ash has no pipefail: tar's own status goes through a file.

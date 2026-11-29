@@ -37,6 +37,9 @@ class MonitorSave(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         f.prepare_logs()
+        self.helper = f.usb / 'waa_save_snapshots.sh'
+        self.manifest = f.usb / 'SHA256SUMS'
+        self.pin_snapshot_helper()
         self.monitor = f.root / 'tmp/waa-aac'
         self.monitor.mkdir(mode=0o700)
         (self.monitor / 'inputs').write_bytes(self.INPUT)
@@ -55,6 +58,10 @@ class MonitorSave(unittest.TestCase):
         else:
             self.shell = ['sh']
 
+    def pin_snapshot_helper(self):
+        digest = hashlib.sha256(self.helper.read_bytes()).hexdigest()
+        self.manifest.write_text(f'{digest}  {self.helper.name}\n')
+
     def tool(self, name, body):
         tool = self.bin / name
         tool.write_text('#!/bin/sh\nset -eu\n' + body)
@@ -65,7 +72,8 @@ class MonitorSave(unittest.TestCase):
         before = set(f.usb.glob('mx5dr-logs-*.tar*'))
         result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
                                 text=True, capture_output=True, env=f.env, timeout=90)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0,
+                         f'menu 3 exit={result.returncode}\n{result.stdout}{result.stderr}')
         # Synthetic firmware lacks parts of the startup evidence. Menu 3 must
         # still reach diagnostics, finish, export and write its final report.
         self.assertRegex(result.stdout, r'diagnostics_exit=[01] ')
@@ -184,6 +192,57 @@ exec /bin/sh "$@"
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
 printf '/dev/sdb1 4096 2048 2048 50%% /mnt/usb\n'
 ''')
+        report = self.save(inputs=None, video=None)
+        self.assertNotIn('wireless_snapshot.', report)
+
+    def test_monitor_save_skips_helper_without_a_readable_digest(self):
+        pinned = self.manifest.read_text()
+        sha256sum = shlex.quote(shutil.which('sha256sum'))
+        # The fixture runs as root. Inject a failed read at the hash command
+        # for this file only, leaving the archive checksum path untouched.
+        self.tool('sha256sum', f'''
+case "$1" in
+    */waa_save_snapshots.sh) [ "${{WAA_TEST_READ_ERROR:-0}}" = 0 ] || exit 1;;
+esac
+exec {sha256sum} "$@"
+''')
+        for reason in ('missing entry', 'read error'):
+            with self.subTest(reason=reason):
+                self.manifest.write_text('' if reason == 'missing entry' else pinned)
+                self.f.env['WAA_TEST_READ_ERROR'] = str(int(reason == 'read error'))
+                report = self.save(inputs=None, video=None)
+                self.assertNotIn('wireless_snapshot.', report)
+
+    def test_monitor_save_rechecks_helper_after_freezing(self):
+        quoted = shlex.quote(str(self.helper))
+        frozen = self.bin / 'frozen'
+        # Change the file after the real trial has frozen both inputs. The
+        # appended marker would run if the exporter sourced it unchecked.
+        sourced = self.bin / 'sourced'
+        self.tool('sh', f'''
+if [ "${{1##*/}}" = startup_diagnostics.sh ]; then
+    for marker in "$MX5DR_FIXTURE_ROOT/tmp"/mx5dr-waa-save.*/boot-id; do
+        [ -f "$marker" ] || continue
+        : > {shlex.quote(str(frozen))}
+    done
+    printf ': > "%s"\n' {shlex.quote(str(sourced))} >> {quoted}
+fi
+exec /bin/sh "$@"
+''')
+        report = self.save()
+        self.assertTrue(frozen.exists(), 'trial did not freeze the inputs')
+        self.assertFalse(sourced.exists(), 'exporter sourced the changed helper')
+        self.assertNotIn('wireless_snapshot.', report)
+
+    def test_monitor_save_budget_stops_if_path_does_not_shrink(self):
+        # Same stuck-prefix mutation as the touch test, with a matching
+        # digest so this exercises the budget loop independently.
+        original = self.helper.read_bytes()
+        assignment = b'\n        prefix=${prefix%/*}'
+        self.assertEqual(original.count(assignment), 1)
+        self.helper.write_bytes(original.replace(assignment, assignment.replace(b'prefix=', b'prefiX=')))
+        self.pin_snapshot_helper()
+        self.shell = ['timeout', '-k', '2', '30', *self.shell]
         report = self.save(inputs=None, video=None)
         self.assertNotIn('wireless_snapshot.', report)
 

@@ -1971,6 +1971,7 @@ wreset; waa_stick; prepared
              export_logs.sh prune_logs.sh waa_export.sh stop_waa.sh waa-recovery.sha256 waa_save_snapshots.sh; do
         cp "$PACK/$f" "$U/$f"
     done
+    (cd "$U" && sha256sum waa_save_snapshots.sh > SHA256SUMS)
     touch "$F/.mx5dr-fixture"
     printf '/dev/sda1 %s vfat rw 0 0\n' "$U" > "$F/proc/self/mounts"
     ln -s self/mounts "$F/proc/mounts"
@@ -2002,6 +2003,9 @@ EOF
     cat > "$U/cmutune/menu" <<EOF
 #!/bin/sh
 if [ "\$1" = 5 ]; then
+    for marker in "$F/tmp"/mx5dr-waa-save.*/boot-id; do
+        [ ! -f "\$marker" ] || : > "$saved/frozen"
+    done
     for member in inputs video; do
         printf 'new sample\n' > "$F/tmp/waa-aac/\$member.new"
         mv "$F/tmp/waa-aac/\$member.new" "$F/tmp/waa-aac/\$member"
@@ -2011,23 +2015,52 @@ exec /bin/sh "$U/cmutune/menu.real" "\$@"
 EOF
     export MX5DR_FIXTURE_ROOT="$F" MX5DR_FIXTURE_FINISH_WAIT=0
     fail_snapshot() { tail -n 25 "$LOG_U"; exit 1; }
-    prior=
-    for episode in 10001 90001; do
-        printf 'input1 19 0\n%s 32 64 30 30 66 66\n' "$episode" > "$saved/inputs"
-        rm -f "$saved/dialog-published"
+    # touch_run is called with SHELL_BIN=timed-shell, and a preceding assignment
+    # to a function is exported to its children: keep the real shell under test.
+    real_shell=$SHELL_BIN
+    cat > "$saved/timed-shell" <<EOF
+#!/bin/sh
+timeout -k 2 60 $real_shell "\$@"
+rc=\$?
+echo "\$rc" > "$saved/touch-exit"
+exit "\$rc"
+EOF
+    chmod +x "$saved/timed-shell"
+    : > "$saved/archives"
+    save_snapshot() {
+        printf 'input1 19 0\n%s 32 64 30 30 66 66\n' "$1" > "$saved/inputs"
+        rm -f "$saved/dialog-published" "$saved/frozen" "$saved/touch-exit"
         cp "$saved/publish" "$F/dialog.hook"
         printf '%s\n' 'SAVE LOGS' > "$F/dialog.hook.button"
-        touch_run 2 1 0
+        SHELL_BIN=$saved/timed-shell touch_run 2 1 0
+        [ "$(cat "$saved/touch-exit")" = 0 ] || {
+            echo "touch SAVE ($1) exit=$(cat "$saved/touch-exit"); expected saved screen and verified archive"
+            fail_snapshot
+        }
         [ -f "$saved/dialog-published" ] || { echo 'confirmation hook did not publish'; fail_snapshot; }
-        seen 'Wireless logs saved.' && ! restarted || fail_snapshot
+        seen 'Wireless logs saved.' && ! restarted || {
+            echo "save_snapshot $1: no saved screen or a restart was requested"
+            grep -a 'logs saved\|logs not complete' "$DLOG" | tail -n 4
+            fail_snapshot
+        }
         archive=
         for arc in "$U"/logs-*/aa-dr/mx5dr-logs-*.tar; do
-            [ "$arc" != "$prior" ] || continue
-            [ -z "$archive" ] && [ -f "$arc" ] || fail_snapshot
+            [ -f "$arc" ] || continue
+            grep -Fqx -- "$arc" "$saved/archives" && continue
+            [ -z "$archive" ] || { echo "save_snapshot $1: more than one new archive"; fail_snapshot; }
             archive=$arc
         done
-        [ -n "$archive" ] || fail_snapshot
-        (cd "${archive%/*}" && sha256sum -c "${archive##*/}.sha256") || fail_snapshot
+        [ -n "$archive" ] || { echo "save_snapshot $1: no new archive"; fail_snapshot; }
+        (cd "${archive%/*}" && sha256sum -c "${archive##*/}.sha256") || {
+            echo "save_snapshot $1: archive checksum failed"; fail_snapshot; }
+        entry=$(tar -tf "$archive" | grep '/wireless/daemon.log$') &&
+            tar -xOf "$archive" "$entry" | cmp -s - "$WD/daemon.log" || {
+            echo "save_snapshot $1: daemon.log is not the original"; fail_snapshot; }
+        echo "save_snapshot $1: saved screen, verified archive, original daemon.log"
+        printf '%s\n' "$archive" >> "$saved/archives"
+    }
+    for episode in 10001 90001; do
+        save_snapshot "$episode"
         for member in inputs video; do
             grep -q '^new sample$' "$F/tmp/waa-aac/$member" || fail_snapshot
             entry=$(tar -tf "$archive" | grep "/wireless/$member\$") &&
@@ -2036,17 +2069,27 @@ EOF
                     fail_snapshot
                 }
         done
-        prior=$archive
     done
+    # Stock carsh reproduced a read error changing the X case bit in this
+    # assignment. Keep the original digest, as on the damaged stick.
+    sed 's/^        prefix=/        prefiX=/' "$U/waa_save_snapshots.sh" > "$saved/damaged"
+    mv "$saved/damaged" "$U/waa_save_snapshots.sh"
+    if (cd "$U" && sha256sum -c SHA256SUMS); then fail_snapshot; fi
+    save_snapshot 17001
+    [ ! -e "$saved/frozen" ] || { echo 'damaged helper was sourced during freeze'; fail_snapshot; }
+    if tar -tf "$archive" | grep -Eq '/wireless/(inputs|video)$'; then
+        echo 'damaged helper: the archive still carried a monitor member'; fail_snapshot
+    fi
 ) > "$F/snapshot-result" 2>&1
 snapshot_rc=$?
-checkv 'save logs: two real saves verify their own confirmation samples and offer restart' \
-    '[ "$snapshot_rc" = 0 ]' 'cat "$F/snapshot-result"'
+checkv 'save logs: two real saves verify their own samples; a damaged helper still verifies daemon.log and offers restart' \
+    '[ "$snapshot_rc" = 0 ]' 'grep -a -E "save_snapshot|damaged|touch SAVE|no saved screen|confirmation hook|no new archive|checksum failed|daemon.log is" "$F/snapshot-result"; tail -n 8 "$F/snapshot-result"'
 for f in trial export_logs.sh; do cp "$F/snapshot-fixture/$f" "$U/$f"; done
 mv "$U/cmutune/menu.real" "$U/cmutune/menu"
 rm -f "$U/trial.real" "$U/common.sh" "$U/startup_diagnostics.sh" "$U/trial_status.sh" "$U/finish_capture.sh" \
       "$U/stop_collector.sh" "$U/prune_logs.sh" "$U/waa_export.sh" "$U/stop_waa.sh" "$U/waa-recovery.sha256" \
-      "$U/waa_save_snapshots.sh" "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" "$F/.mx5dr-fixture" "$MX/logs/capture.done"
+      "$U/waa_save_snapshots.sh" "$U/SHA256SUMS" "$U/trial-result.txt" "$F/proc/mounts" "$F/proc/self/mounts" \
+      "$F/.mx5dr-fixture" "$MX/logs/capture.done"
 rmdir "$F/proc/self"
 rmdir "$MX/logs/capture.stop" "$MX/logs/collector.stop" 2>/dev/null
 

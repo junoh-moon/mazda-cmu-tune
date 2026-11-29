@@ -26,7 +26,7 @@
  *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
  *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
  *                                        activated the session (`activated`)
- *   H12 aap_create_session               stream mode: the installer's derived attribute XML (AAC-LC
+ *   H12 aap_create_session               stream mode: the installer's derived attribute XML (30 fps and AAC-LC
  *                                        media advertised) instead of the stock path, when safe
  *   H13 aap_send_key_input               recovery (R, CONTROL.md v3.7): one MEDIA_PLAY pair past a later
  *                                        preloaded key filter after the shim's ResumeLastMode call (H10)
@@ -1431,7 +1431,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  * RaceAap::Init (BLM 0x9c64c) hands one of two constant attribute XML paths to
  * aap_create_session once per jciAAPA lifetime (retried on 0x104); aap_service parses that file
  * once into the attributes of every session of this start. In a wireless start the shim hands
- * on the installer's derived copy (AAC-LC media advertised with the live video offer) instead, only when all of
+ * on the installer's derived copy (AAC-LC media and 30 fps advertised) instead, only when all of
  * this holds, else the caller's own path:
  *   - the caller is the pinned BLM and the path is one of the two stock paths;
  *   - $STREAM/stream-mode is a private regular file whose first line is aac (read once per start:
@@ -1439,7 +1439,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  *   - $STREAM/<aap-ucp|aap-plain>.<mode>.xml is a private regular file of 256 B..64 KiB whose
  *     header (aa-dr/packaging/common.sh WAA_DERIVE_AWK) names that mode, the SHA-256 of the live stock file
  *     and the SHA-256 of the file without the header line, and both match now;
- *   - undoing the media edit produces the source hash again.
+ *   - undoing the media and video edits produces the source hash again.
  * Chaining: RTLD_NEXT first (oem-aa-mod's libpatch-blmjciaapa.so exports the same symbol and is
  * preloaded after the shim), else libaap_interface; exactly one call per call. The first call's
  * decision is kept for the retries and logged once (`create-session ...`) by the control thread. */
@@ -1492,21 +1492,24 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
 {
     static const char oem_video[] =
         "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n"
-        "<real_density>141</real_density>\n<par>10670</par>\n<fps>60</fps>\n"
+        "<real_density>141</real_density>\n<par>10670</par>\n<fps>30</fps>\n"
         "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
         "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char factory_video[] =
-        "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n</resolution>\n"
-        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n<decoder_additional_depth>3</decoder_additional_depth>\n"
-        "</codec_profile>\n<fps>60</fps>\n</video>";
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>160</density>\n<fps>30</fps>\n"
+        "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
+        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char aac[] = "<type>AAC_LC_48KHZ_2</type>", pcm[] = "<type>PCM_48KHZ_2</type>";
     char *app = strstr(xml, "<application>");
     if (!app || xml_in_comment(xml, app)) return 0;
     char *video = app + strlen("<application>");
-    if (!xml_video_matches(video, oem_video) && !xml_video_matches(video, factory_video)) return 0;
+    int oem = xml_video_matches(video, oem_video);
+    if (!oem && !xml_video_matches(video, factory_video)) return 0;
 
-    char *end = strstr(video, "</video>");
-    char *fps = strstr(video, "<fps>60</fps>");
+    char *res = strstr(video, "<resolution>");
+    char *res_end = strstr(res, "</resolution>");
+    char *end = strstr(res_end, "</video>");
+    char *fps = strstr(res, "<fps>30</fps>");
     if (strstr(xml, "<fps") != fps || strstr(fps + 1, "<fps")) return 0;
 
     char *type = strstr(end, "<stream_media>");
@@ -1516,7 +1519,28 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
     if (strncmp(type, aac, sizeof aac - 1) || xml_in_comment(xml, type)) return 0;
 
     size = replace_xml(xml, size, type, sizeof aac - 1, pcm);
+    fps[5] = '6';
     char got[65];
+    if (oem) {
+        waa_sha256_bytes(xml, size, got);
+        return !strcmp(got, src);
+    }
+
+    /* Undo the exact factory-layout translation. The first replacement
+     * shrinks the scratch buffer before the second one lengthens it. */
+    static const char resolution[] = "<density>160</density>\n                <fps>60</fps>\n"
+        "                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>";
+    static const char codec[] = "\n            </codec_profile>\n        </video>";
+    char *line = strstr(res, resolution);
+    char *profile = strstr(res_end, codec);
+    if (!line || line >= fps || fps >= line + sizeof resolution - 1 ||
+        !profile || profile >= end) return 0;
+    const char *orig_res = "<density>141</density>\n            </resolution>";
+    size = replace_xml(xml, size, line, sizeof resolution - 1, orig_res);
+    profile -= sizeof resolution - 1 - strlen(orig_res);
+    size = replace_xml(xml, size, profile, sizeof codec - 1,
+        "\n                <decoder_additional_depth>3</decoder_additional_depth>\n"
+        "            </codec_profile>\n            <fps>60</fps>\n        </video>");
     waa_sha256_bytes(xml, size, got);
     return !strcmp(got, src);
 }

@@ -19,13 +19,13 @@ The host supplies two private SysV queues, empty audio-player handles, an empty 
 
 Stream mode ([stream.py](stream.py)) sends the live and installer-derived XMLs for factory and
 oem-aa-mod 0.10.0 UCP through TLS and discovery. Both live files give FPS_60 and both derived files
-give FPS_60. Raw services and decoded video fields must match, allowing only the
+give FPS_30. Raw services and decoded video fields must match, allowing only the FPS field and the
 added AAC-LC media sink at 48 kHz, 16-bit stereo. This checks resolution, margins, density and the
 existing audio configurations. Undoing the XML edits must recover the source bytes.
 
 Media cases ([media.py](media.py)) run the same receiver with the real audio adapter and real
-media player. The adapter's armed AAC-only offer has FPS_60. A same-process verdict can switch
-later audio discovery to PCM-only while video still advertises FPS_60. A missing self-test marker
+media player. The adapter's armed AAC-only offer has FPS_30. A same-process verdict can switch
+later audio discovery to PCM-only while video still advertises FPS_30. A missing self-test marker
 makes the adapter open the live file, so discovery has PCM and FPS_60. The test also checks the PCM
 guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
 cases for development.

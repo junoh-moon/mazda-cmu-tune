@@ -60,7 +60,7 @@ player, activation before play), L (the stock single-player behaviour), P (one p
 
 Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
 session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
-is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the derived copy
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the 30 fps copy
 and offers AAC (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
 passed: `/data_persist/mx5-aa-dr/waa/aac-selftest` begins with the word `pass` (SPEC.md "Interface"; written by the
 installer and the daemon), and (3) in aap_service, the AAC-only advert below is in force. Otherwise the live file it
@@ -788,7 +788,7 @@ INSTALL that leaves wireless on writes 8, also over the daemon's `stock`; TURN O
 (`stock` or 4..12) and write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE deletes it. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
 267 ms (4: 133 ms). At steady cadence, eight credits can therefore cover about twice as much
 time before a sender needs an ACK. Credits are still counted in frames and returned at the receiver's player
-handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 60 fps discovery.
+handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 30 fps discovery.
 The car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
 about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the

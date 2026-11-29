@@ -45,17 +45,41 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    live `/etc/aap_system_attributes_UCP.xml` or `/etc/aap_system_attributes.xml`. It checks the pinned
    caller, a private regular `stream-mode` file whose first line is `aac`, and a private regular copy
    of 256 B to 64 KiB. The header `<!-- waa-derived mode=aac src-sha256=<live> body-sha256=<body> -->`
-   must have the current mode and both hashes must match. Undoing the media edit must
-   recover the live hash, including after upgrading from a v1.6.8 copy.
+   must have the current mode and both hashes must match. Undoing the media and video edits must
+   recover the live hash, including on an upgrade from a v1.6.6 copy.
 
-   The installer derives the copy while wireless is on and the media player is pinned.
-   Both supported factory and oem-aa-mod layouts keep their live video bytes and 60 fps
-   offer. Only the media type changes to AAC-LC. The shim checks the supported layout and
-   both digests. A stale 30 fps copy gives `why=derived-corrupt` and selects the live file.
-   The receiver opens the derived copy when the slot repair and AAC advert are armed and
-   the self-test marker starts with `pass`. Otherwise it opens live
-   (`offer_why=slot-unarmed|selftest|advert`). A later PCM rescue or `next=stock`
-   changes audio selection. Both files advertise the same video settings.
+   The installer derives the copy from live bytes while wireless is on and the media player is
+   pinned. It replaces the media type with AAC-LC and the video offer with **30 fps**. In oem-aa-mod's
+   XML this is a direct change to `resolution/fps`. The supported factory 800×480 XML places fps and decoder depth
+   outside the resolution where the receiver uses them. Putting both under `resolution` makes fps
+   effective. The same exact edit spells out the factory offer's effective density of 160 and depth
+   of 3, which the receiver otherwise gets from defaults. The installer accepts the two supported
+   video layouts for both plain and UCP. The shim requires fps and depth directly under
+   `resolution` in either derived layout. An unsupported live layout produces no copy for that
+   path and the installer logs the derivation reason. A supplied copy with an unsupported layout
+   gives `why=derived-corrupt`. The discovery gate checks all video fields and audio configs
+   before and after. The protocol's video enum has `FPS_60=1` and `FPS_30=2`.
+   The stock attribute validator at `aap_service:0x1d794` accepts 60 and 30. There is no 45 fps offer.
+
+   A 30 fps offer requires the shim to choose the derived copy and the receiver's AAC offer guard
+   to open it. The guard checks that the slot repair is armed, the self-test marker starts with
+   `pass`, and the AAC-only advert is armed. It publishes `offer=aac` when it opens the copy.
+   For these supported live files, the live path offers **60 fps** in the following cases.
+
+   - Wireless OFF or REMOVE on the next start, including a stock selection or shim pass-through.
+   - Missing, invalid or `stock` stream mode. When selecting a default, the installer uses stock for
+     a failed, missing, invalid or stale-build self-test. TURN ON can retain a saved `aac` selection.
+     If the marker's first word is `pass`, the receiver guard accepts it even with a stale build ID,
+     so that start can offer 30 fps. A timeout retains the copies for the once-per-boot repair, with
+     60 fps while the start still selects stock. A successful repair can give 30 only if it wins
+     before the receiver makes its selection. Otherwise it takes effect on a later start.
+   - Missing, unsafe, corrupt, wrong-mode, legacy 60 fps or source-mismatched copy. An unsupported
+     player or XML can leave the copy absent. The shim passes unknown paths through untouched.
+   - The AAC offer guard opens live instead of derived, with `offer=stock` and
+     `offer_why=slot-unarmed|selftest|advert`.
+   - A daemon lowering that is in force when the next start makes its selection. During a start
+     already on the derived file, sending or rescuing PCM, switching later media discovery to PCM,
+     or saving `next=stock` leaves the current 30 fps video offer in force.
 
    The next definition (oem-aa-mod's own hook when preloaded after the shim, else libaap_interface) is called
    exactly once per call with the chosen path and its result is returned; the first call's decision is kept

@@ -77,11 +77,12 @@ static void start(unsigned drop)
     g_probe_failed = 0;
     g_sink_pad = NULL;
 }
+/* P slice from a synthetic 16x16 black baseline stream (libx264). */
+static const uint8_t p_slice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xea};
 static void input(long long t)
 {
-    static const uint8_t slice[] = {0, 0, 1, 0x41};
     stamp = t;
-    arrival(slice, sizeof slice);
+    arrival(p_slice, sizeof p_slice);
 }
 /* Stock ARM GstBuffer timestamp at +0x18 (vdplayer push and vpudec output). */
 static void output_pts(long long t, uint64_t pts)
@@ -145,7 +146,8 @@ static int burst(void)
     snprintf(want, sizeof want, " lat=2/%d/%d/%d/%d/%d/0/193/193", sorted[N / 2],
              sorted[((N + 1) * 95 + 99) / 100 - 1], sorted[N], stretch, peak);
     int ok = expect("burst p50/p95/max/over100/peak/unmatched", want);
-    ok &= expect("the frame ending the hole", " worst=121000/1000/4/1/1/");
+    snprintf(want, sizeof want, " worst=121000/1000/%zu/1/1/", sizeof p_slice);
+    ok &= expect("the frame ending the hole", want);
     ok &= expect("gap endpoint delay", "/0/-1/4 ");
     const char *samples = strstr(line, " lnear=");
     int have = samples != NULL;
@@ -219,7 +221,7 @@ static void unpin(void *buf) { if (pinned != buf) abort(); pinned = NULL; }
 static void accepted(long long t)
 {
     stamp = t;
-    if (gst_media_video_player_appsrc_push_buffer(NULL, 0, (const uint8_t *)"x", 1, 0, 0)) abort();
+    if (gst_media_video_player_appsrc_push_buffer(NULL, 0, p_slice, sizeof p_slice, 0, 0)) abort();
 }
 static int displayed(long long t)
 {

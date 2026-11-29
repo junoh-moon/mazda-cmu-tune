@@ -151,7 +151,7 @@ static void decoded(output_fn output, void *dec, uint8_t number)
 
 static int arrive(void *player)
 {
-    const uint8_t slice[] = {0, 0, 0, 1, 0x41};
+    const uint8_t slice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xea};
     return gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
 }
 
@@ -299,6 +299,12 @@ static int player_start(output_fn output, void *dec, void *player)
 {
     const uint8_t sps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0xf4, 0xf2};
     const uint8_t pps[] = {0, 0, 1, 0x68, 0xce, 0x3c, 0x80};
+    /* One picture push. Annex B trailing zeros put its IDR past byte 64. */
+    const uint8_t first_picture[] = {
+        0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0xf4, 0xf2,
+        0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        [80] = 1, 0x65, 0xac, 0x80
+    };
     if (gst_media_video_player_play(player, 0) ||
         gst_media_video_player_appsrc_push_buffer(player, 0, sps, sizeof sps, 0, 0)) return 1;
     usleep(33000);
@@ -307,7 +313,9 @@ static int player_start(output_fn output, void *dec, void *player)
     for (unsigned i = 1; i <= 13; i++) {
         usleep(33000);
         long long begin = clock_ms();
-        if (arrive(player)) return 1;
+        if (i == 1) {
+            if (gst_media_video_player_appsrc_push_buffer(player, 0, first_picture, sizeof first_picture, 0, 0)) return 1;
+        } else if (arrive(player)) return 1;
         decoded(output, dec, i);
         long long elapsed = clock_ms() - begin;
         if (elapsed > bound) bound = elapsed;

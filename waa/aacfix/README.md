@@ -554,6 +554,10 @@ hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those
 timestamp differs from the NONE written by the stock push. Even a zero timestamp counts as stamped.
 This cross-check shows how often a timestamp appeared downstream. Equal counts cannot establish identity.
 
+The car recorded no payloads for its two excess start inputs, so a start minute with unmatched 0
+and p50 near the true hand-off delay suggests both contained only parameter sets, while unmatched 1
+and p50 about one frame interval high suggests only one did.
+
 Times are whole milliseconds. The publisher copies new samples and sorts its copy outside the frame mutex.
 Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096
 samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs

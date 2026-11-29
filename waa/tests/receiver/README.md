@@ -1,6 +1,6 @@
 # Stock Android Auto receiver TCP gate
 
-Run `waa/tests/receiver/run.sh` on a Linux development host. It starts the pinned NA 74.00.324A service at its own entry point and a separate ARM client linked to the pinned AAP interface. The phone peer connects to loopback. Exit 0 means all five cases, the stream-mode cases and the media cases passed, 77 means a required input or tool is absent, and other nonzero exits are failures.
+Run `waa/tests/receiver/run.sh` on a Linux development host. It starts the pinned NA 74.00.324A service at its own entry point and a separate ARM client linked to the pinned AAP interface. The phone peer connects to loopback. Exit 0 means all six cases, the stream-mode cases and the media cases passed, 77 means a required input or tool is absent, and other nonzero exits are failures.
 
 | Case | Assertion |
 |---|---|
@@ -9,6 +9,7 @@ Run `waa/tests/receiver/run.sh` on a Linux development host. It starts the pinne
 | Fixture CA, stock subscriptions | Verified TLS, encrypted discovery, Bluetooth on 9, WifiProjection absent. After the peer closes, explicit stop enables a second Wi-Fi start and VersionRequest |
 | Fixture CA, navigation subscribed | Discovery adds navigation and WifiProjection on 8 and 14. After stop, a type-1 start reaches stock AOA enumeration on an empty USB bus |
 | Expired fixture phone | The receiver rejects the phone certificate at the supplied verification time. The CA and receiver certificates are still current |
+| Video startup | A single SPS+PPS configuration reaches the platform player stand-in as one byte-exact push before the phone sends its first IDR. The IDR arrives in a separate byte-exact push. |
 
 The runner locates the private rootfs, qemu-arm, PRoot and ARM toolchain relative to the main Git checkout. Set `WAA_STOCK`, `QEMU_ARM`, `WAA_PROOT` or `CROSS_COMPILE` to override their locations. Python 3 and its `cryptography` package are required. To retain the two raw ServiceDiscoveryResponse protobufs and both process logs per case, pass `--output /path/to/new-directory`. The default uses temporary storage.
 

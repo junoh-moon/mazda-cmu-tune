@@ -98,7 +98,7 @@ G3_FIRST_EVENTS = ("start", "t30", "course")
 # G3 bearing send (src/runtime/g3_send.h): one window per boot.
 # "wait": garage carry only (why the window has not opened yet, review C1).
 G3_SEND_EVENTS = ("start", "none", "count", "end", "wait")
-G3_SEND_END_REASONS = ("trusted", "conflict", "cap", "fault", "rejected", "session", "latch")
+G3_SEND_END_REASONS = ("fix", "trusted", "conflict", "cap", "fault", "rejected", "session", "latch")
 # Adapter PositionClass numbers carried as the send/position "class" field.
 POSITION_CLASS_NO_FIX, POSITION_CLASS_FIX, POSITION_CLASS_LOST = 1, 2, 3
 BETA_KINDS = ("beta_state", "beta_summary", "beta_hold", "beta_session_storage", "beta_anchor",
@@ -4606,6 +4606,9 @@ def g3_report(rows, boots, events=(), overlays=0, states=()):
                 b["writes"] += 1
                 b["last_write"] = dict(seq=row["seq"], st=row["st"], hv=row["hv"], heading_deg=_deci(row["h"]),
                                        unc_deg=_deci(row["unc"]), m_b=row.get("m_b"))
+                if row.get("mark") == 1:
+                    mark = {k: row[k] for k in ("seq", "mono_ns", "m_b", "trigger", "turn_deg") if k in row}
+                    b.setdefault("departure_marks", []).append(mark)
             elif event == "failed":
                 b["failures"] += 1
             elif event == "unavailable":
@@ -4754,6 +4757,9 @@ def print_g3_data(g3):
                f(c["err_prop_deg"]) if c else "-", f(c["err_stock_deg"]) if c else "-",
                f(c["t_s"]) if c else "-", f(c["m_s"]) if c else "-", c["rev"] if c else "-",
                b["final_state"] or "-"))
+        for mark in b.get("departure_marks", []):
+            print("    departure mark %d at %s m, trigger %s, turn %s deg" %
+                  (mark["seq"], f(mark.get("m_b")), mark.get("trigger", "-"), f(mark.get("turn_deg"))))
 
 
 def chan_row_valid(row):

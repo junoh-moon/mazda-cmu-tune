@@ -395,7 +395,7 @@ rows occupy 379 and 378 bytes including the newline.
 Why: the first drive (2026-11-24) had 758 media arrival gaps of 200 ms or more in an hour, but only the longest one
 was timed (`gap_max`/`gap_at`) and the daemon's TCP stall detector saw 0 of 1,000 stalls of 200-300 ms (private
 research stall-20261125, SYNTHESIS.md 5 A1). With longer gaps timed and shorter ones counted by duration, gaps can be compared by minute,
-by session, with the radio rows of the same moment and (later) by place: the score of every radio comparison.
+by session and aligned with the radio rows from the same interval.
 
 - What: every interval of 100 ms or more between consecutive media pushes of one playing media player (the same
   pushes as `audio_ms`: AAC units, PCM media buffers). Each interval enters the ring with its start, its end
@@ -405,7 +405,7 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   never came). Lower bounds of 200 ms or more can appear in the list. The closed-gap counters and histogram
   exclude lower bounds. The pause between a Stop and the next Play contributes no gap. A new
   player (a new session) never completes the previous one's gap.
-- Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it extends the continuous playback span and updates the closing minute's playing time. Gaps enter a
+- Where: `arrival_locked` calls `gap_push` under `g_mx`, the lock it already holds: it updates the closing minute's playing time. Gaps enter a
   fixed ring of 1,024 events. The own AAC path snapshots the player meter under its leaf mutex. Play bumps the generation; Stop and deinit call `gap_end`.
 - Publication: a thread of the library (`gap_main`: started at the process's first media push, SCHED_OTHER, every
   signal blocked, 64 KiB stack) wakes once a second, copies the new events out under `g_mx` (a few events; a full
@@ -414,22 +414,14 @@ by session, with the radio rows of the same moment and (later) by place: the sco
   minute arrives, or at the deinit, which publishes on its own thread (aap_service's session end; cancellation off)
   so the session's last record is in the file before the stock deinit returns. A playing minute without a gap is a
   record too (counts 0). The file holds the newest 8 finished records. The publisher replaces it in
-  tmpfs when a record finishes, when a measured gap changes the open counts, and at media deinit.
-- File: `gaps=1 pid=<pid> rseq=<newest> closed=<session> live=<n200>/<n1000> live_at=<from>`. The live counts and start time belong to the record
-  following rseq. A zero `live_at` indicates no open record. A positive `closed` names the deinitialized
-  session within this PID after all media arrivals have ended. Other publications carry zero. The daemon
-  matches this witness to the wireless session at SAVE LOGS. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
+  tmpfs when a record finishes and at media deinit.
+- File: `gaps=1 pid=<pid> rseq=<newest>`. Each following line holds one record: `<rseq> <from> <to> <play_ms> <n100> <n200>
   <n1000> <list threshold> <ov> <g0> <crc32> <list|-> h=<100-119>/<120-139>/<140-159>/<160-179>/<180-199>/<total ms>`.
   The histogram counts retained closed gaps of 100–199 ms by length and records their combined duration in ms.
   Older records have no `h=` field. `play_ms`: the intervals between pushes that closed in it
   (an interval longer than the minute counts whole in the minute it ended in; `-1` unknown when the publisher was
   more than a minute late); `n100/n200/n1000`: closed gaps of 100, 200, 1000 ms and more; `ov`: events lost (the
   ring overwritten before the copy, or more than 1,200 in a record); `g0`: the record's reference generation.
-- At an owner stop, touch publishes `radio-stop` in the same directory when it accepts the press.
-  The timestamp is the monotonic cutoff for this boot. A record ending later can append
-  `score=<cutoff>/<play_ms>/<n200>/<n1000>` for the portion before the cutoff. The normal columns and encoded list
-  still include the whole record. The publisher reads the stamp once per completed record. It omits the prefix if lost
-  events or discarded playback spans prevent reconstruction. The daemon then leaves the radio leg cut.
 - List: per gap three values, each written as 5-bit groups least significant first, one character a group from
   `0-9A-Za-z-_`, every group but the last + 32: the onset (the first relative to `from`, zigzag, since a gap can
   start in the minute before; then from the previous onset), `(length - 100) * 2 + lb`, the generation (zigzag,

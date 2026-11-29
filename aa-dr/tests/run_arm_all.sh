@@ -478,7 +478,7 @@ build_worker_beta() {
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
     worker_beta_built=1
 }
-for scenario in g3_park g3_garage g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do
+for scenario in motion_backpressure g3_park g3_garage g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do
     run_worker_case "worker-beta-test $scenario" build_worker_beta qemu-arm -L "$QEMU_SYSROOT" "$build/worker-beta-test" "$scenario"
 done
 # The runtime-assist cases drive the real worker thread and poll its output

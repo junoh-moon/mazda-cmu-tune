@@ -177,7 +177,7 @@ class G3InstallChainReplay(unittest.TestCase):
         self.assertEqual(loaded(b), [("CARRIED", "chain_depart", garage.BOOT_A[:8])])
         start = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"]
         self.assertEqual(len(start), 1)
-        overlaid = [s for s in b["sends"] if s["choice"] == 6]
+        overlaid = [s for s in b["sends"] if s.get("g3_bearing")]
         self.assertGreaterEqual(len(overlaid), 1, b["g3"])
         for s in overlaid:
             err = garage.wrap180(s["sent"][1] / 1e6 - self.states_b[int(round(s["t_ns"] / 1e9 / 0.01))][3])
@@ -190,7 +190,7 @@ class G3InstallChainReplay(unittest.TestCase):
         b = run["b"]
         self.assertEqual(loaded(b)[0][1:], (reason, prev))
         self.assertNotEqual(loaded(b)[0][0], "CARRIED")
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["choice"] == 6 or s.get("g3_bearing")])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
 
     def test_first_install_removes_the_token(self):
@@ -217,7 +217,7 @@ class G3InstallChainReplay(unittest.TestCase):
         self.assertNotIn("Kept the garage heading chain", run["out"])
         self.assertIsNone(run["token"])
         self.assertNotEqual(loaded(run["b"])[0][0], "CARRIED")
-        self.assertFalse([s for s in run["b"]["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in run["b"]["sends"] if s["choice"] == 6 or s.get("g3_bearing")])
 
 
 if __name__ == "__main__":

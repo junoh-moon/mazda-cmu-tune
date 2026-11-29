@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #include "daemon.h"
-#include "arm.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -64,13 +63,13 @@ static pid_t launch(const char *action, int out)
             if (n <= 0 || n >= (ssize_t)sizeof self - 1)
                 _exit(126);
             self[n] = 0;
-            if (setenv("WAA_GUARD", self, 1) || (up && setenv("WAA_AP_ARM", arm_word(), 1)))
+            if (setenv("WAA_GUARD", self, 1) || (up && setenv("WAA_AP_ARM", "a", 1)))
                 _exit(126);
-            char channel[4];
-            snprintf(channel, sizeof channel, "%u", arm_channel()); /* OLD channel 6 or N1 channel 1 */
-            if (up)
+            if (up) {
+                char channel[4];
+                snprintf(channel, sizeof channel, "%u", AP_DEFAULT_CHANNEL);
                 execl(script, script, "up", channel, "5288", (char *)NULL);
-            else
+            } else
                 execl(script, script, action, (char *)NULL);
         } else
             execl(script, script, action, (char *)NULL);
@@ -204,8 +203,6 @@ static ssize_t read_logs(void)
                 note("ap %s", line + 8);
                 if (!strncmp(line + 8, "starting radio", 14))
                     ap_log_sync();
-                else if (!strncmp(line + 8, "radio_arm ", 10))
-                    arm_ap_row(line + 8); /* arm.c: B fell back within the start, or was not applied */
             }
             used = 0;
         } else if (used + 1 < sizeof line)

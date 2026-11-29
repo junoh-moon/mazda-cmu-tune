@@ -62,7 +62,6 @@ void sync_due_retry(void);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);
-void snapshot_radio_stale(void);
 int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key);
 void snapshot_first_next(void);
 int keep_oem_archives(const char *why, const char *boot);
@@ -104,16 +103,6 @@ void link_end_reason(const char *reason);
    they may borrow like key rows. */
 void log_detail_key(int on);
 void radio_probe_stop(void);
-/* The radio challenger's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
-   finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
-   of 1 s or more) */
-extern void (*link_minute_hook)(long long start, long long duration, long long fr, int sco);
-extern void (*stall_hook)(long long at, long long ms);
-extern void (*gap_preview_hook)(int pid, unsigned long long r, long long from, long long to,
-                                unsigned n200, unsigned n1000);
-extern void (*gap_hook)(int pid, unsigned long long r, long long from, long long to,
-                        long long play_ms, unsigned n200, unsigned n1000);
-int hfp_window(long long from, long long to);
 /* calllink.c: the hands-free voice link as the stock Bluetooth stack holds it, read on the wireless second.
    pid and born name the stack process (the boot record's); 0 while none is known. */
 void calllink_tick(long pid, unsigned long long born);
@@ -159,6 +148,7 @@ int nms_radio_idle(void);
 int ap_start(void);
 #define AP_STATUS_DIAL_MS 5000   /* the daemon's loop waits for it at a dial */
 #define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
+enum { AP_DEFAULT_CHANNEL = 6, AP_DEFAULT_MHZ = 2407 + 5 * AP_DEFAULT_CHANNEL };
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout, unsigned expected_mhz);
 int ap_down(void);
 int ap_down_needed(void);

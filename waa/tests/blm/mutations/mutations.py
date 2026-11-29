@@ -153,8 +153,7 @@ MUTATIONS = {
     55: ("recovery: the resume call is not made", ["L0"], [
         ("    g_rx.resume(acm, (unsigned)v, (unsigned)a, 0);\n", "    if (0) g_rx.resume(acm, (unsigned)v, (unsigned)a, 0);\n")]),
     56: ("H12: a rehashed OEM copy bypasses the reverse source hash", ["L0"], [
-        ("    if (oem) {\n        waa_sha256_bytes(xml, size, got);\n        return !strcmp(got, src);\n    }",
-         "    if (oem) return 1;")]),
+        ("    return !strcmp(got, src);", "    return xml_video_matches(video, oem_video) || !strcmp(got, src);")]),
     # caught by the joined gate (car profile, --negative-controls), not by this gate's levels
     48: ("R5: the shim drops its activation evidence row", ["joined"], [
         ("            push(EV_ACTIVATED, (uint32_t)mine, 0);\n", "")]),

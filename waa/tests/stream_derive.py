@@ -60,8 +60,13 @@ def with_aac_header(live, body):
     return declaration + b"\n" + header.encode() + rest
 
 
-def legacy_aac60(live):
-    """The complete bytes v1.6.6 wrote (WAA_DERIVE_AWK at 43061924)."""
-    old = b"<type>PCM_48KHZ_2</type>"
-    assert live.count(old) == 1
-    return with_aac_header(live, live.replace(old, b"<type>AAC_LC_48KHZ_2</type>", 1))
+def legacy_aac30(live):
+    """v1.6.8's factory XML layout, from c174bf72."""
+    depth = b"<decoder_additional_depth>3</decoder_additional_depth>"
+    body = (live.replace(b"<type>PCM_48KHZ_2</type>", b"<type>AAC_LC_48KHZ_2</type>", 1)
+            .replace(b"\n            <fps>60</fps>", b"", 1)
+            .replace(b"\n                " + depth, b"", 1)
+            .replace(b"<density>141</density>", b"<density>160</density>", 1)
+            .replace(b"\n            </resolution>",
+                     b"\n                <fps>30</fps>\n                " + depth + b"\n            </resolution>", 1))
+    return with_aac_header(live, body)

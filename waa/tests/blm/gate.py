@@ -120,9 +120,9 @@ def level0(args, work, src, report):
     stream.mkdir(mode=0o700)
     shutil.copyfile(args.stock / "etc/aap_system_attributes_UCP.xml", stream / "live.xml")
     sys.path.insert(0, str(HERE.parent))
-    from stream_derive import derive, legacy_aac60, oem_video_layout, with_aac_header
+    from stream_derive import derive, legacy_aac30, oem_video_layout, with_aac_header
     derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
-    (stream / "v166.xml").write_bytes(legacy_aac60((stream / "live.xml").read_bytes()))
+    (stream / "v168.xml").write_bytes(legacy_aac30((stream / "live.xml").read_bytes()))
     oem = oem_video_layout((stream / "live.xml").read_bytes())
     (stream / "oem-live.xml").write_bytes(oem)
     derived = derive(stream / "oem-live.xml", "aac", stream / "oem-derived.xml").read_bytes()
@@ -133,7 +133,7 @@ def level0(args, work, src, report):
         oem, body.replace(b"<bps>16</bps>", b"<bps>24</bps>", 1)))
     depth = b"<decoder_additional_depth>3</decoder_additional_depth>"
     for name, live_field, body_field in (
-        ("nested-fps", b"<fps>60</fps>", b"<fps>30</fps>"),
+        ("nested-fps", b"<fps>60</fps>", b"<fps>60</fps>"),
         ("nested-depth", depth, depth),
     ):
         # Model an old copy whose hashes are valid. The shim must reject its layout itself.

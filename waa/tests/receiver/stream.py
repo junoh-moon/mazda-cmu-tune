@@ -5,7 +5,7 @@ For each base attribute XML (the stock UCP file and oem-aa-mod 0.10.0's UCP file
 runs: aa-dr/private-data/vehicle-logs/cmu-20261025 jci/sm/sm.conf preloads oem-aa-mod), the base itself
 (stock) and the installer's own derivation (aac; waa/tests/stream_derive.py runs aa-dr/packaging/common.sh
 waa_derive) go through the real aap_service: TLS with fixture identities, then ServiceDiscoveryResponse.
-The cases compare FPS_60 with FPS_30, keep PCM 48 kHz/16/2 and add only the expected AAC_LC
+The cases require FPS_60 on both paths, keep PCM 48 kHz/16/2 and add only the expected AAC_LC
 media sink with the same audio config. The remaining discovery fields must match, including all
 other fields in the video config. Reversing the XML changes must recover the live bytes.
 
@@ -99,19 +99,10 @@ PCM_MEDIA = ("PCM", "MEDIA", [((1, 48000), (2, 16), (3, 2))])
 AAC_MEDIA = ("AAC_LC", "MEDIA", [((1, 48000), (2, 16), (3, 2))])
 
 
-def video_fields(service, fps):
-    """Decode the video config, normalizing only field 2 (frame-rate enum)."""
-    def sink_fields(sink):
-        return [(n, [(f, fps if f == 2 else v) for f, v in _fields(value)] if n == 4 else value)
-                for n, value in _fields(sink)]
-
-    return [(n, sink_fields(value) if n == 3 else value) for n, value in _fields(service)]
-
-
 def check(label, mode, sinks, raw, stock_raw):
     media = sorted((c, s, a) for _, c, s, a, _ in sinks if s == "MEDIA")
     video = [f for _, c, _, _, f in sinks if c == "H264_BP"]
-    want_fps = "FPS_30" if mode == "aac" else "FPS_60"
+    want_fps = "FPS_60"
     want_media = sorted([PCM_MEDIA] + ([AAC_MEDIA] if mode == "aac" else []))
     if video != [[want_fps]]:
         raise RuntimeError(f"{label}: video frame rates {video}, expected [[{want_fps}]]")
@@ -119,13 +110,7 @@ def check(label, mode, sinks, raw, stock_raw):
         raise RuntimeError(f"{label}: media sinks {media}, expected {want_media}")
     if stock_raw is not None:
         extra = sorted(set(raw) - set(stock_raw))
-        video_ch, = [ch for ch, c, _, _, _ in sinks if c == "H264_BP"]
-        changed = sorted(c for c in raw if c in stock_raw and c != video_ch and raw[c] != stock_raw[c])
-        if video_ch in stock_raw:
-            expected = video_fields(stock_raw[video_ch], 2)
-            actual = video_fields(raw[video_ch], 2)
-            if actual != expected:
-                raise RuntimeError(f"{label}: video fields other than FPS changed: {actual} != {expected}")
+        changed = sorted(c for c in raw if c in stock_raw and raw[c] != stock_raw[c])
         gone = sorted(set(stock_raw) - set(raw))
         aac_ch = [c for c, k, s, *_ in sinks if k == "AAC_LC"]
         if gone or changed or extra != (aac_ch if mode == "aac" else []):
@@ -166,14 +151,6 @@ def run(args, work, output, run_session):
                 body = b"".join(line for line in (work / f"{label}.xml").read_bytes().splitlines(keepends=True)
                                 if not line.startswith(b"<!-- waa-derived "))
                 restored = body.replace(b"<type>AAC_LC_48KHZ_2</type>", b"<type>PCM_48KHZ_2</type>", 1)
-                if name == "stock-ucp":
-                    depth = b"\n                <decoder_additional_depth>3</decoder_additional_depth>"
-                    restored = restored.replace(b"\n                <fps>30</fps>" + depth, b"", 1)
-                    restored = restored.replace(b"<density>160</density>", b"<density>141</density>", 1)
-                    restored = restored.replace(b"\n            </codec_profile>",
-                                                depth + b"\n            </codec_profile>\n            <fps>60</fps>", 1)
-                else:
-                    restored = restored.replace(b"<fps>30</fps>", b"<fps>60</fps>", 1)
                 if restored != live.read_bytes():
-                    raise RuntimeError(f"{label}: undoing the two edits did not restore the live bytes")
+                    raise RuntimeError(f"{label}: undoing the media edit did not restore the live bytes")
             print(f"PASS {label} {what}; no XML error; all other discovery fields unchanged", flush=True)

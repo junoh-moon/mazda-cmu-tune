@@ -387,7 +387,7 @@ def run(args, work, output):
                     (case / f"ServiceDiscoveryResponse.{n}.pb").write_bytes(response)
                     _, sinks = stream.services(response)
                     fps = [rate for _, codec, _, _, rate in sinks if codec == "H264_BP"]
-                    want_fps = "FPS_30" if marker == PASS else "FPS_60"
+                    want_fps = "FPS_60"
                     if fps != [[want_fps]]:
                         raise RuntimeError(f"{label}/{n}: video frame rates {fps}, expected [[{want_fps}]]")
                     media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]

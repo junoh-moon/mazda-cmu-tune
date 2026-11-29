@@ -1645,7 +1645,7 @@ static void h12_create_session(const char *dir)
         {"truncated.xml", 0600, 0, "derived-corrupt"},   /* a power cut while it was written */
         {"flipped.xml", 0600, 0, "derived-corrupt"},     /* one body byte changed */
         {"small.xml", 0600, 0, "derived-unsafe"},        /* below 256 bytes */
-        {"v166.xml", 0600, 0, "derived-corrupt"},        /* valid old header and hashes, 60 fps */
+        {"v168.xml", 0600, 0, "derived-corrupt"},        /* valid v1.6.8 header and hashes, 30 fps */
         {"changed-body.xml", 0600, 0, "derived-corrupt"}, /* recomputed hash after another edit */
         {"othermode.xml", 0600, 0, "derived-mode"},      /* its header names another mode */
     };

@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "model_bus_fixture.h"
+#include "motion_sender_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
 static char motion_channel[80];
@@ -25,6 +26,42 @@ static void until(uint64_t ns) {
     struct timespec t={static_cast<time_t>(ns/1000000000ULL),static_cast<long>(ns%1000000000ULL)};
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
     assert(!result);
+}
+
+static void motion_backpressure() {
+    char name[80];
+    snprintf(name,sizeof name,"mx5dr.worker.beta.backpressure.%ld",long(getpid()));
+    N::MotionReceiver receiver;
+    N::MotionSender sender;
+    assert(receiver.open_channel(name) && sender.open_channel(name));
+
+    N::RawEvent event=N::RawEvent();
+    event.kind=N::WHEELS;event.epoch=1;event.count=1;event.raw[0]=13600;
+    event.received_ns=clock_ns(0);
+    for(event.receive_seq=1;event.receive_seq<=10000 && sender.send_event(event);++event.receive_seq) {}
+    assert(event.receive_seq>1 && event.receive_seq<=10000 && errno==EAGAIN);
+    printf("motion fixture queue full: queued=%llu errno=%d\n",
+           (unsigned long long)(event.receive_seq-1),errno);
+
+    pthread_t drainer;
+    assert(!pthread_create(&drainer,0,[](void* context)->void* {
+        until(clock_ns(0)+20000000ULL);
+        N::RawEvent first;
+        assert(static_cast<N::MotionReceiver*>(context)->receive(&first)==N::CHANNEL_EVENT);
+        return 0;
+    },&receiver));
+    const bool sent=send_fixture_motion(sender,event);
+    if(!sent)fprintf(stderr,"motion fixture did not deliver: errno=%d\n",errno);
+    assert(sent);
+    assert(!pthread_join(drainer,0));
+    for(uint64_t seq=2;seq<=event.receive_seq;++seq) {
+        N::RawEvent received;
+        assert(receiver.receive(&received)==N::CHANNEL_EVENT);
+        assert(received.receive_seq==seq && received.received_ns==event.received_ns && received.raw[0]==event.raw[0]);
+    }
+    N::RawEvent extra;
+    assert(receiver.receive(&extra)==N::CHANNEL_EMPTY);
+    puts("motion fixture delivered the original datagram exactly once");
 }
 
 // ---- authored OEM endpoint ------------------------------------------------
@@ -318,6 +355,7 @@ static bool timing_inconclusive=false;
 int main(int argc,char** argv) {
     setvbuf(stdout,0,_IOLBF,0);   // a failing assert must not lose the scenario's result line
     assert(argc==2);
+    if(!strcmp(argv[1],"motion_backpressure")) { motion_backpressure();return 0; }
     // main_no_reverse (rule F, validation/REVERSE_GATE_ASSUMED_FORWARD_2026-10-11.md):
     // the main scenario without any REVERSE message; BETA seeds from the
     // assumed forward state and journals the assumption before the seed.
@@ -501,7 +539,7 @@ int main(int argc,char** argv) {
                 }
                 if(scenario=="g3_token_dir" && kind==N::WHEELS && ms<4000)
                     for(unsigned i=0;i<4;++i)r.raw[i]=uint16_t(10720);   // 7.2 km/h, admitted
-                assert(sender.send_event(r));
+                assert(send_fixture_motion(sender,r));
             }
         }
         { std::ifstream tf(token_file.c_str());std::stringstream b;b<<tf.rdbuf();token_mid=b.str(); }
@@ -675,7 +713,7 @@ int main(int argc,char** argv) {
             if(ms<pre_ms)r.source_mono_ms=1;   // before the session: excluded from the MODEL
             // The BETA yaw zero is 2048 (straight); the MODEL keeps its own.
             for(unsigned i=0;i<4;++i)r.raw[i]=kind==N::WHEELS?uint16_t(lround(wheel_kmh*100+10000)):2048;
-            if(!sender.send_event(r)) { fprintf(stderr,"motion send failed at %u errno=%d\n",ms,errno);assert(0); }
+            if(!send_fixture_motion(sender,r)) { fprintf(stderr,"motion send failed at %u errno=%d\n",ms,errno);assert(0); }
         }
         if(prelude) {
             if(ms%500==0) {

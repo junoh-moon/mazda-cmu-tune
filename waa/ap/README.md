@@ -102,3 +102,8 @@ lacks fails while parsing. To lower the floor the car's rows would need to show 
 All failure-path
 evidence that echoes a command's output (`oneline`) or kernel lines (`start_evidence`)
 masks MAC addresses and IPv4 addresses before `log()` forwards them to `daemon.log`.
+
+The teardown and stock-shell channel-switch tests inject centisecond uptime
+at the regulatory lookup. The sender must run with exactly 1,000 ms of
+preflight and return the slow row at 1,010 ms. The coupled hostapd and
+control-socket fixtures report the same startup state during refusals.

@@ -586,10 +586,13 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
             end = r.wait_for_row(r"^(\d+) activation_timeout btstart=1 handsfree=not-connected pairreq=0\b", dm,
                                  ACTIVATION_DEADLINE_MS / 1000 + 5)
             at = int(end[1]) - connected
-            require(not rows(r"^\d+ activation_fallback sent=") and calls() == 0 and
-                    ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS and
-                    any(svc == 1 and t >= withdrawn and reply[1] == 6 for svc, t, reply, _ in r.bca_queries),
+            require(not rows(r"^\d+ activation_fallback sent=") and calls() == 0,
                     "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
+            require(any(svc == 1 and t >= withdrawn and reply[1] == 6 for svc, t, reply, _ in r.bca_queries),
+                    "no withdrawn Handsfree reply after the fixture changed state")
+            require(ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS,
+                    f"Handsfree activation timeout at CONNECTED+{at} ms, expected "
+                    f"{ACTIVATION_DEADLINE_MS}..{ACTIVATION_DEADLINE_MS + SLACK_MS} ms")
             print(f"ACTIVATION {gateprofile.name()}: Handsfree withdrawn before video -> no fallback, "
                   f"activation_timeout btstart=1 handsfree=not-connected at CONNECTED+{at} ms", flush=True)
             return

@@ -558,15 +558,7 @@ class Trial(unittest.TestCase):
         node.write_bytes(struct.pack("<4s32I", b"WTR2", 1, 1000, 0x103, *([0] * 29)))
 
     def test_session_sleeps_with_stock_radio_debugfs(self):
-        self.check_radio_wakeups(diagnostic=False)
-
-    def test_session_sleeps_with_diagnostic_radio_replies(self):
-        self.check_radio_wakeups(diagnostic=True)
-
-    def check_radio_wakeups(self, diagnostic):
         self.radio_session_fixture()
-        if diagnostic:
-            self.diagnostic_radio()
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -575,14 +567,45 @@ class Trial(unittest.TestCase):
         self.logged("shim=active")
         time.sleep(2)
         rate = self.wakeups(6)
-        print(f"radio diagnostic={diagnostic} active wakeups/s {rate:.2f} cpu_ms/s {self.cpu_ms}", flush=True)
+        print(f"stock radio active wakeups/s {rate:.2f} cpu_ms/s {self.cpu_ms}", flush=True)
         self.assertLessEqual(rate, 1.5, "active session with radio debugfs")
         self.assert_cpu(self.cpu_ms, "radio active session")
-        if diagnostic:
-            tcp.close()
-            self.logged("fwgate n=")
-            row = re.search(r"fwgate n=(\d+)/", self.log())
-            self.assertGreaterEqual(int(row[1]), 12, "worker did not sample the gate at 2 Hz")
+
+    def diagnostic_projection(self, stepped):
+        self.use_clock(stepped=stepped)
+        self.radio_session_fixture()
+        self.diagnostic_radio()
+        work = self.root / "radio-work"
+        work.write_bytes(bytes(12))
+        self.env["WAA_TEST_RADIO_WORK"] = str(work)
+        self.start()
+        self.addCleanup(self.resume_wall_clock)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        return work, tcp
+
+    def test_session_sleeps_with_diagnostic_radio_replies(self):
+        work, _ = self.diagnostic_projection(stepped=True)
+        self.advance(1)  # the initial TCP connection lookup precedes the steady window
+        opens = self.root / "opens"
+        offset = opens.stat().st_size
+        waits = []
+        for _ in range(6):
+            self.advance(1)
+            waits.append(struct.unpack("=III", work.read_bytes())[0])
+            with opens.open("rb") as log:
+                log.seek(offset)
+                paths = [Path(path.decode().strip()).name for path in log]
+                offset = log.tell()
+            self.assertEqual(paths.count("tcp"), 0, "recurring full TCP table scans")
+            self.assertEqual(paths.count("rx_bytes"), 1, "one WLAN sample per coordinator tick")
+            self.assertEqual(paths.count("txdiag_v2"), 0, "worker owns radio diagnostics")
+        self.assertEqual(waits, [1000] * 6, "coordinator requested waits (ms)")
+
+        print(f"radio work ticks=6 waits_ms={waits} tcp_scans=0", flush=True)
 
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""
@@ -905,6 +928,7 @@ class Trial(unittest.TestCase):
         link.send(phone.frame(8))
         link.expect(9, 2)
         (self.ap / "ready").touch()
+        self.logged("reply=listen-ok", 20)
         tcp = self.happy(link)
         self.hangup()
         m2, replacement = self.connect(8)
@@ -4201,6 +4225,34 @@ class Trial(unittest.TestCase):
             self.assertEqual((self.state / "credentials").stat().st_mode & 0o777, 0o600)
         finally:
             os.close(m)
+
+
+    def test_radio_worker_cadence_and_replies(self):
+        step = self.root / "radio-step"
+        os.mkfifo(step)
+        self.env["WAA_TEST_RADIO_STEP"] = str(step)
+        work, tcp = self.diagnostic_projection(stepped=False)
+
+        def worker_wait():
+            return struct.unpack("=III", work.read_bytes())[1:]
+
+        # Acknowledge each elapsed wait at the worker's next poll, after its real
+        # socket send. The final fwgate row counts the replies the parent took.
+        radio_waits = []
+        wait_for(lambda: worker_wait()[1] == 1)
+        with os.fdopen(os.open(step, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as permit:
+            for tick in range(13):
+                wait_for(lambda: worker_wait()[1] == tick + 1)
+                radio_waits.append(worker_wait()[0])
+                if tick < 12:
+                    permit.write(b"+")
+        self.assertEqual(radio_waits[1:], [500] * 12, "radio worker requested waits (ms)")
+        self.assertTrue(0 < radio_waits[0] <= 500, radio_waits)
+        tcp.close()
+        self.logged("fwgate n=")
+        replies = int(re.search(r"fwgate n=(\d+)/", self.log())[1])
+        self.assertGreaterEqual(replies, 12, "radio replies collected")
+        print(f"radio worker waits_ms={radio_waits} replies={replies}", flush=True)
 
 
 def no_fixture_leftovers():

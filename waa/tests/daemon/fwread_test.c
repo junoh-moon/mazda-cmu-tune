@@ -89,6 +89,7 @@ static unsigned value = 0x1800;
 static pid_t worker_pid;
 static long long read_cost_us;
 static int wait_budget_ms, fail_socketpair, recv_timeout;
+static int confirm_pass;
 static uint32_t sent_seq;
 
 /* Only the forked reader's measured netlink cost is synthetic. The parent's
@@ -115,6 +116,10 @@ int poll(struct pollfd *fds, nfds_t count, int ms)
         ms = 1; /* poll the fixture's virtual clock without real half-second waits */
     if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
         wait_budget_ms += ms;
+    /* Confirmation grades the returned witness. Give the fixture worker a
+       separate hang watchdog while it serves these ordinary file reads. */
+    if (confirm_pass && getpid() == fixture_pid && count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
+        ms = 5000;
     return real(fds, count, ms);
 }
 static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
@@ -931,14 +936,18 @@ int main(int argc, char **argv)
         fwr_confirm("sta2", c2);
         CHECK("confirm: a stock witness cannot confirm the selector's TIM image",
               access(confirm, F_OK) && !count_rows("radio_confirm"));
+        confirm_pass = 1;
         node(0x203, 5, 0);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", "short", 5);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         fwr_confirm("sta2", (long long[2]){400, 300});
         CHECK("confirm: an unreadable node cannot reuse an earlier witness",
               access(confirm, F_OK) && !count_rows("radio_confirm"));
         node(0x203, 5, 0);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         fwr_confirm("sta2", (long long[2]){500, 400});
         CHECK("confirm: rx and tx risen with the selector's TIM witness: boot= written, one row",
@@ -946,6 +955,7 @@ int main(int argc, char **argv)
               count_rows("radio_confirm witness=200") == 1 && !fwr_confirm_due());
         fwr_confirm("sta2", (long long[2]){600, 500});
         CHECK("confirm: once a boot", count_rows("radio_confirm") == 1);
+        confirm_pass = 0;
     }
     char gate[64];
     CHECK("stall: the gate samples of its seconds", fwr_stall_gate(gate, sizeof gate, now_ms - 3000, now_ms) >= 5 && strchr(gate, '1'));

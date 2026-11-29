@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 
-from radio_fixture import radio_fixture
+from radio_fixture import probe_clock, radio_fixture
 
 qemu, stock = sys.argv[1:]
 shell = [qemu, "-L", stock, stock + "/bin/busybox", "sh"]
@@ -85,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     (d / "net/arp").write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
                                "192.168.53.100   0x1         0x2         7a:11:22:33:44:55     *        wlan0\n")
     owner = dict(env, WAA_GUARD=str(d / "bin/waa-daemon"), WAA_STATE=str(d / "chsw-state"))
+    probe_script = probe_clock(d, Path(ap[-1]))
     for step, want in (("follows", ("chsw_probe set=1 update=1 req=0 req_ms=40 event=1 event_ms=620 from=2437 to=2412 "
                                     "count=5 event_freq=2412 clear=1 ht=1 hostapd_freq=2412 sta_before=1 sta_after=1 "
                                     "inactive_ms=304 signal=-45 sta_events=0/0 ms=",
@@ -102,7 +103,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
                 assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
                 time.sleep(0.05)
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
-            probe = subprocess.run(ap + ["chsw"], env=owner, text=True, capture_output=True, timeout=40)
+            (d / "probe-uptime").write_text("100.00 0.00\n")
+            probe = subprocess.run(shell + [str(probe_script), "chsw"], env=dict(owner, PROBE_PREFLIGHT_CS="100"),
+                                   text=True, capture_output=True, timeout=40)
             r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
             assert r.returncode == 0, r
             rows = worker.stderr.read()

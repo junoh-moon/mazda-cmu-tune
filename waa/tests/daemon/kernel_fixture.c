@@ -39,6 +39,13 @@ enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS };
 static struct timespec clock_origin;
 static unsigned expired_ms;
 static const char *driver_sample_log;
+/* Optional radio-work drive. The two processes share the requested waits and
+   the number of worker ticks acknowledged by reentering its poll. */
+static volatile unsigned *radio_work;
+static unsigned worker_ticks;
+static long long worker_ms;
+static int worker_stepped;
+static int step_fd = -1;
 
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
@@ -46,6 +53,19 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     if (!real_send)
         real_send = dlsym(RTLD_NEXT, "send");
     ssize_t n = real_send(fd, buf, len, flags);
+    /* fwread's periodic reply starts with field=FWR_GATE (0), seq=0,
+       rc=0. Other forked helpers also use poll; only step this worker. */
+    unsigned header[3];
+    if (radio_work && getenv("WAA_TEST_RADIO_STEP") && !worker_stepped && getpid() != coordinator &&
+        flags == (MSG_DONTWAIT | MSG_NOSIGNAL) && n >= (ssize_t)sizeof header) {
+        memcpy(header, buf, sizeof header);
+        if (!header[0] && !header[1] && !header[2]) {
+            struct timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            worker_ms = (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+            worker_stepped = 1;
+        }
+    }
     if (n >= 0 && driver_sample_log) {
         int saved_errno = errno;
         FILE *log = fopen(driver_sample_log, "a");
@@ -65,8 +85,31 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
     int main_loop = clock_words && count == 6 && getpid() == coordinator;
-    if (main_loop)
+    if (main_loop) {
+        if (radio_work)
+            radio_work[0] = timeout;
         clock_words[1] = offset_ms;
+    }
+    if (worker_stepped && count == 1 && timeout > 0) {
+        /* The worker closes inherited descriptors. Open the clock input here.
+           Real requests (including EOF) always take priority over a tick. */
+        if (step_fd < 0) {
+            step_fd = open(getenv("WAA_TEST_RADIO_STEP"), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (step_fd < 0) abort();
+        }
+        struct pollfd both[] = {fds[0], {step_fd, POLLIN, 0}};
+        radio_work[1] = timeout;
+        __atomic_store_n(&radio_work[2], worker_ticks + 1, __ATOMIC_RELEASE);
+        int ready = real_poll(both, 2, -1);
+        if (ready < 0) return ready;
+        fds[0].revents = both[0].revents;
+        if (fds[0].revents) return 1;
+        char tick;
+        if (read(step_fd, &tick, 1) != 1 || tick != '+') abort();
+        worker_ms += timeout;
+        worker_ticks++;
+        return 0;
+    }
     int rc = real_poll(fds, count, timeout);
     if (main_loop) {
         offset_ms = clock_words[0];
@@ -89,6 +132,10 @@ int clock_gettime(clockid_t id, struct timespec *ts)
         long ns = ts->tv_nsec + (long)(ms % 1000) * 1000000;
         ts->tv_sec += ms / 1000 + ns / 1000000000;
         ts->tv_nsec = ns % 1000000000;
+    }
+    if (!rc && worker_stepped && id == CLOCK_MONOTONIC) {
+        ts->tv_sec = worker_ms / 1000;
+        ts->tv_nsec = (worker_ms % 1000) * 1000000;
     }
     return rc;
 }
@@ -343,6 +390,14 @@ __attribute__((constructor)) static void private_fixture(void)
             abort();
         close(fd);
         coordinator = getpid();
+        const char *work = getenv("WAA_TEST_RADIO_WORK");
+        if (work) {
+            fd = open(work, O_RDWR);
+            if (fd < 0) abort();
+            radio_work = mmap(NULL, 3 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (radio_work == MAP_FAILED) abort();
+            close(fd);
+        }
         unsetenv("WAA_TEST_CLOCK");
     }
     unsetenv("LD_PRELOAD");

@@ -138,6 +138,12 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
+        # The chsw preflight reads the regulatory frequencies before it
+        # decides whether enough uptime budget remains to launch the sender.
+        if "PROBE_PREFLIGHT_CS" in os.environ:
+            cs = int(os.environ["PROBE_PREFLIGHT_CS"])
+            (d / "probe-uptime").write_text(f"{100 + cs // 100}.{cs % 100:02} 0.00\n")
+
         if (d / "stop-at-phy").exists():  # a stop request while radio_reg reads the phy
             (d / "ap/stop").touch()
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
@@ -265,7 +271,7 @@ elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
               "rx_packets=1200\ntx_packets=900\nrx_bytes=40000\ntx_bytes=80000\ninactive_msec=40\nconnected_time=12")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
-    if (d / "no-beacon").exists():
+    if (d / "no-beacon").exists() or (d / "fail-hostapd").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
     state = refused() or state

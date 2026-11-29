@@ -33,3 +33,10 @@ The v3.2 listener tests drive separate shim readiness, wlan0 IPv4 assignment, AP
 The v3.4 cases track receiver availability, receiver CONNECTED, the in-session pairing request and projection activation independently. The no-accept watch starts with the completed StartRequest. It allows 68 s for a responding peer, or 80 s once credentials have been written. The first successful ConnectStatus sets a 40 s socket deadline. The close-before-status and late-connect tests exercise these deadlines across loss of RFCOMM. After TCP accept the shim owns the 30 s starting deadline. A same-device replacement PTY can advance from a hold to its own offer after the previous attempt times out and the receiver retires it. The activation fallback first queries Handsfree at CONNECTED +2 s, then polls at one-second intervals until +15 s. Sending requires the matching Handsfree peer and the same attempt’s v3.5 StartBtConnection latch. The HMI fixture records each pairing result and returns the stock connected result (100).
 
 On stop, the receiver may publish idle before its terminal callback. The tests require AP release during that interval. They accept the shim's documented fallback only after teardown clears and the daemon records unconfirmed cleanup. Killing the coordinator exercises the AP supervisor's parent-death signal, shell traps and journal cleanup.
+
+The diagnostic-radio projection tests count six acknowledged coordinator ticks,
+one WLAN sample and one 1,000 ms wait per tick, and zero steady TCP table scans.
+The separate worker drive observes twelve 500 ms waits and the real gate replies
+collected by the parent. The firmware-confirmation fixture starts each standalone
+witness sample with its own pass budget. The redial-counter test waits for the
+listener's acknowledgement before driving the first successful connection.

@@ -78,3 +78,15 @@ def wait_worker(worker, predicate, label, timeout=30):
             raise AssertionError("timed out waiting for " + label)
         time.sleep(0.05)
     raise AssertionError(f"AP worker exited {worker.returncode} waiting for {label}")
+
+
+def probe_clock(d, ap):
+    """Exercise the shipped chsw command with a private /proc/uptime input."""
+    copy = d / "probe" / "ap.sh"
+    copy.parent.mkdir()
+    (copy.parent / "lib.sh").symlink_to(ap.with_name("lib.sh"))
+    source = ap.read_text()
+    assert source.count("< /proc/uptime") == 1, "probe uptime input changed"
+    copy.write_text(source.replace("< /proc/uptime", '< "$FIXTURE/probe-uptime"'))
+    copy.chmod(0o700)
+    return copy

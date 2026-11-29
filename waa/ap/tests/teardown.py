@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from radio_fixture import radio_fixture, wait_worker
+from radio_fixture import probe_clock, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 PHONE = "7a:11:22:33:44:55"
@@ -136,11 +136,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     mark, told = d / "ap/chsw.done", d / "ap/chsw.freq"
     got = {}
 
-    def chsw(e=owner):
+    probe = probe_clock(d, ap)
+
+    def chsw(e=owner, preflight_cs=100):
         def hook(p):
             since = len((d / "calls").read_text())
             began = time.monotonic()
-            r = subprocess.run([ap, "chsw"], env=e, capture_output=True, text=True, timeout=30)
+            (d / "probe-uptime").write_text("100.00 0.00\n")
+            r = subprocess.run([probe, "chsw"], env=dict(e, PROBE_PREFLIGHT_CS=str(preflight_cs)),
+                               capture_output=True, text=True, timeout=30)
             got.update(rc=r.returncode, rows=r.stderr, took=time.monotonic() - began,
                        calls=(d / "calls").read_text()[since:])
         return hook
@@ -166,7 +170,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
                                "from": "2437", "to": "2412", "count": "5", "event_freq": "2412", "clear": "1",
                                "ht": "1", "hostapd_freq": "2412", "sta_before": "1", "sta_after": "1",
                                "inactive_ms": "304", "signal": "-45", "sta_events": "0/0"}, c
-    assert 0 <= int(ms) < 8000, ms
+    assert int(ms) == 1000, ms
     assert c["chsw_link"] == {"ping_gap_ms": "180", "ping_lost": "0/131", "tcp0": "1/0/0/12/0",
                               "tcp1": "1/0/0/40/0"}, c
     assert (f"waa-daemon --ch-switch-probe wlan0 2412 5 {d}/ap/control/wlan0 {PHONE_IP} 192.168.53.1:5288"
@@ -184,6 +188,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     (d / "freq").unlink()
     rows, _ = session(d, owner, [stop, arp], before_down=chsw())
     assert got["rc"] == 0 and "chsw_" not in got["rows"] and "--ch-switch-probe" not in got["calls"], got
+
+    # The kernel reports uptime in centiseconds. At the very next tick
+    # there is no room for the sender and its one-second reserve.
+    reset()
+    rows, _ = session(d, owner, [stop, arp], before_down=chsw(preflight_cs=101))
+    assert probe_rows() == {"chsw_probe": {"n/a": "", "why": "slow", "ms": "1010"}}, got
+    assert not mark.exists() and "--ch-switch-probe" not in got["calls"], got
 
     # No station: one n/a row, the try kept for a later stop; two stations: the same.
     for phones, why in ((False, "why=no-station"), (True, "why=stations sta=2")):

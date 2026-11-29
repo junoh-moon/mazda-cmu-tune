@@ -249,11 +249,20 @@ static int interrupted_event(void *pad, void *ev)
 static void last_picture(output_fn output, void *dec, void *pad, void *player, const char *scenario)
 {
     unsigned bad_push = 0, held = 0, returned = 0;
-    for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
+    long long input_span = 0, decode_gap = 0, returned_at = clock_ms();
+    for (unsigned i = 0; i < 4; i++) {
+        long long gap = clock_ms() - returned_at;
+        if (i) input_span += gap;
+        bad_push += arrive(player) != 0;
+        returned_at = clock_ms();
+    }
     if (!strcmp(scenario, "tail")) {
         long long start = clock_ms();
         for (unsigned i = 61; i <= 63; i++) {
+            long long gap = clock_ms() - returned_at;
+            if (i > 61 && gap > decode_gap) decode_gap = gap;
             decoded(output, dec, i);
+            returned_at = clock_ms();
             if (!gst_mini_object_is_writable(pool[i]) && busy_buffers() == 1) held++;
         }
         struct display before_timeout = displayed();
@@ -266,12 +275,24 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
          * interval. Complete the old queue, then exercise catch-up again. */
         usleep(125000);
         decoded(output, dec, 64);
-        for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
+        long long first_input = input_span, first_decode = decode_gap;
+        input_span = decode_gap = 0;
+        for (unsigned i = 0; i < 4; i++) {
+            long long gap = clock_ms() - returned_at;
+            if (i) input_span += gap;
+            bad_push += arrive(player) != 0;
+            returned_at = clock_ms();
+        }
         unsigned before = displayed().count;
-        for (unsigned i = 65; i <= 68; i++) decoded(output, dec, i);
-        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld\n",
+        for (unsigned i = 65; i <= 68; i++) {
+            long long gap = clock_ms() - returned_at;
+            if (i > 65 && gap > decode_gap) decode_gap = gap;
+            decoded(output, dec, i);
+            returned_at = clock_ms();
+        }
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld first_input_ms=%lld first_decode_ms=%lld next_input_ms=%lld next_decode_ms=%lld\n",
                held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
-               displayed().count - before, after.count > 60 ? after.at - start : -1LL);
+               displayed().count - before, after.count > 60 ? after.at - start : -1LL, first_input, first_decode, input_span, decode_gap);
     } else {
         edge.output = output;
         edge.dec = dec;

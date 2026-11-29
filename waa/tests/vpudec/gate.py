@@ -134,14 +134,36 @@ def main():
                            f"badpush=0 silent_record={int(scenario == 'watchdog')}",
                  f"{name} one refresh slot for newest of eight, writable buffers and session fallback: {result}")
         for scenario in ("tail", "published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
-            _, _, text = run(args, work, True, scenario)
-            result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
-            row = dict(x.split("=") for x in result.split()[2:])
-            if scenario == "tail":
+            for attempt in range(1, 4):
+                _, _, text = run(args, work, True, scenario)
+                result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
+                row = dict(x.split("=") for x in result.split()[2:])
+                if scenario != "tail":
+                    break
                 elapsed = int(row.pop("elapsed_ms"))
-                need(row == dict(held="3", before="60", count="1", newest="63", busy="0", badpush="0", published="1", next="1")
-                     and 0 <= elapsed < 150, f"{scenario} three decoded pictures, newest reaches sink after silence: {result}")
-            else:
+                print(f"physical tail attempt={attempt} {result}", flush=True)
+                first_valid, next_valid = [int(row[f"{part}_input_ms"]) <= 33 and
+                                           int(row[f"{part}_decode_ms"]) <= 34 for part in ("first", "next")]
+                # Each burst has its own input-span and decode-to-decode limit.
+                # Work inside the product cannot disqualify the fixture.
+                intact = row["busy"] == row["badpush"] == "0"
+                first_ok = (row["held"], row["before"], row["count"], row["newest"], row["published"]) == (
+                    "3", "60", "1", "63", "1")
+                if first_valid and not 0 <= elapsed < 150:
+                    need(False, f"tail physical sink latency {elapsed} ms (limit 150)")
+                    break
+                if not intact or (first_valid and not first_ok) or (next_valid and row["next"] != "1"):
+                    need(False, f"tail delivery and next burst: {result}")
+                    break
+                if not first_valid or not next_valid:
+                    print(f"INCONCLUSIVE tail attempt={attempt} first_valid={first_valid} "
+                          f"next_valid={next_valid}", flush=True)
+                    if attempt == 3:
+                        need(False, "tail stimulus inconclusive on all three attempts")
+                    continue
+                need(True, f"tail delivery and physical sink latency: {result}")
+                break
+            if scenario != "tail":
                 latest = {"successor": 62, "published": 61}.get(scenario, 60)
                 need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
                                  edge="1", count=str(int(latest != 60)),

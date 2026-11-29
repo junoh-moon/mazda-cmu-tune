@@ -550,8 +550,10 @@ A Play also starts a short observation at entry to the stock call. A successful 
 callbacks that happened during the call. A refused Play discards its observation. For the first
 eight nonempty pushes, vidmon reads the Annex B headers across the whole message, keeps the set
 of NAL types and a size class, and marks any real decoded callback on the sink pad before the next
-push. A buffer held by catch-up counts on its original callback only. A timed delivery cannot
-count it twice. Decoder callbacks before input one have their own count.
+push. The trace also counts each decoded callback observed from input one until the trace
+closes (`c` on the journal row), including several callbacks between the same two pushes.
+A held picture counts on its original callback. Timed redelivery adds zero. Callbacks
+before input one have their own count (`p`).
 
 The eighth interval closes on its first decode or the ninth arrival. Stop, deinit or another
 Play closes a shorter trace. An unfinished last interval with no observed decode is unknown.

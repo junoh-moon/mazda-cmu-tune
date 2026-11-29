@@ -83,18 +83,19 @@ class VideoRows(unittest.TestCase):
         # Same serialization as the producer test in vidmon_latency.c. The first
         # Play can precede the daemon's report of activation. Stamp the act itself.
         slots = ",".join(["L000003c0"] * 8)
-        data = f"99000 0 {slots}\n121000 2 S5\n"
+        data = f"99000 0 {slots} 9\n121000 2 S5 1\n"
         early = ["t 100000", "s wired active", "fill", "t 100001", "e wired"]
         self.assertFalse(any(row.startswith("video_start ") for _, row in self.run_script(early, starts=data)))
         rows = self.run_script(early + ["t 161000", "s wired minute", "s wired end"], starts=data,
                                restart_lines=["t 162000", "s wired active", "s wired end"])
         self.assertEqual([(t, r) for t, r in rows if r.startswith("video_start ")], [
-            ("99000", f"video_start p=0 in={slots}"), ("121000", "video_start p=2 in=S5")])
+            ("99000", f"video_start p=0 c=9 in={slots}"), ("121000", "video_start p=2 c=1 in=S5")])
 
     def test_player_start_at_early_sample_before_power_cut(self):
         self.assertEqual(self.run_script(["t 100000", "s wireless active", "t 120000", "e wireless"],
-                                         starts="100101 -1 u-\n"), [
-            ["100101", "video_start p=-1 in=u-"]])
+                                         starts="100100 0 S5\n100101 -1 u- 0\n100102 0 s1 -1\n100103 0 s1 6"), [
+            ["100100", "video_start p=0 in=S5"],  # older producer had no callback count
+            ["100101", "video_start p=-1 c=0 in=u-"]])
 
     def test_input_summary_and_worst_three_on_both_transports(self):
         # Times are synthetic. Each producer tuple is checked against the real

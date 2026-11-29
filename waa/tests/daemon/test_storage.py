@@ -2023,7 +2023,7 @@ class Storage(unittest.TestCase):
         # One wide synthetic startup read. Cost five such rows in the half-hour
         # road mix; the drive under investigation had five Plays per session.
         (self.root / "aac/video-starts").write_text(
-            "9000001500 2147483647 " + ",".join(["Lffffffff"] * 8) + "\n")
+            "9000001500 2147483647 " + ",".join(["Lffffffff"] * 8) + " 2147483647\n")
         base = self.root / "car-proc"
         dbg = self.root / "debug"
         (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
@@ -2215,7 +2215,8 @@ class Storage(unittest.TestCase):
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
         start_bytes = 12 + len(samples["video_start"]) + 1  # 11-digit uptime + space + LF
-        self.assertLessEqual(start_bytes, 120)
+        self.assertIn(b" c=2147483647 ", samples["video_start"])
+        self.assertLessEqual(start_bytes, 133)
         input_row = samples["input"].decode()
         full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines(),
                      "video_start": [samples["video_start"].decode()]}

@@ -664,11 +664,15 @@ static void start_rows(void)
     long long now = wpp_now_ms();
     while (fgets(line, sizeof line, f)) {
         long long at;
-        int pre;
-        char slots[80], end;
-        if (sscanf(line, "%lld %d %79[0123456789abcdef+smlSMLuvw,-]%c", &at, &pre, slots, &end) != 4 ||
-            end != '\n' || at <= last || at > now || pre < -1) continue;
-        if (!note_at(at, "video_start p=%d in=%s", pre, slots)) break;
+        int pre, callbacks;
+        char slots[80], sep, end, count[16] = "";
+        int fields = sscanf(line, "%lld %d %79[0123456789abcdef+smlSMLuvw,-]%c%d%c",
+                            &at, &pre, slots, &sep, &callbacks, &end);
+        if (fields < 4 || at <= last || at > now || pre < -1) continue;
+        if (fields == 6 && sep == ' ' && end == '\n' && callbacks >= 0)
+            snprintf(count, sizeof count, " c=%d", callbacks);
+        else if (sep != '\n') continue; /* older rows end just after the input list */
+        if (!note_at(at, "video_start p=%d%s in=%s", pre, count, slots)) break;
         last = at;
     }
     fclose(f);

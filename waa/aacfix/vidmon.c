@@ -189,7 +189,7 @@ static void publish_signal(void)
 enum { START_INPUTS = 8, START_KEEP = 16 };
 struct start_trace {
     long long at;
-    int pre;
+    int pre, callbacks;
     unsigned n;
     struct { uint32_t types; unsigned char size, outcome; } input[START_INPUTS];
 };
@@ -251,6 +251,7 @@ static void start_decode(void)
     if (!current_start.n) {
         if (current_start.pre >= 0) current_start.pre++;
     } else {
+        current_start.callbacks++;
         current_start.input[current_start.n - 1].outcome = 1;
         if (current_start.n == START_INPUTS) close_start();
     }
@@ -295,7 +296,7 @@ static void publish_starts(void)
             buf[len++] = "smlSMLuvw"[3 * s->input[j].outcome + s->input[j].size];
             len += format_types(buf + len, s->input[j].types);
         }
-        buf[len++] = '\n';
+        len += sprintf(buf + len, " %d\n", s->callbacks);
     }
     if (!waa_state_write("video-starts", buf, (size_t)len)) starts_published = saved;
 }

@@ -198,25 +198,25 @@ static int push_ok(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uin
     (void)p; (void)hi; (void)d; (void)n; (void)lo; (void)th;
     return 0;
 }
-static char sink_pad;
+static char sink_pad, second_sink_pad;
 static int fail_probe;
 static unsigned long install_probe(void *pad, void *cb, void *user)
 {
     (void)user;
-    return !fail_probe && pad == &sink_pad && cb == (void *)shown;
+    return !fail_probe && (pad == &sink_pad || pad == &second_sink_pad) && cb == (void *)shown;
 }
 static void *make_sink(const char *name, const char *id)
 {
-    (void)id;
-    return !strcmp(name, "mfw_v4lsink") ? &sink_pad : NULL;
+    if (strcmp(name, "mfw_v4lsink")) return NULL;
+    return id && !strcmp(id, "second") ? &second_sink_pad : &sink_pad;
 }
 static void *pad_of(void *el, const char *name) { return !strcmp(name, "sink") ? el : NULL; }
-static void unref_pad(void *pad) { if (pad != &sink_pad) abort(); }
+static void unref_pad(void *pad) { if (pad != &sink_pad && pad != &second_sink_pad) abort(); }
 static void *ref_pad(void *pad) { if (pad != &sink_pad) abort(); return pad; }
 static unsigned long install_events(void *pad, void *cb, void *user)
 {
     (void)user;
-    return pad == &sink_pad && cb == (void *)sink_event;
+    return (pad == &sink_pad || pad == &second_sink_pad) && cb == (void *)sink_event;
 }
 /* Only the clock is simulated in the decision tests. Enforce the ARM gate's
  * one-extra-reference contract whenever the sink probe holds a picture. */
@@ -316,6 +316,97 @@ static int refused_play(void *p, int hi, int a, int b)
 {
     return !play_ok(p, hi, a, b);
 }
+static int stop_ok(void *p, int hi) { (void)p; (void)hi; return 0; }
+
+static void trace_play(long long at)
+{
+    cold();
+    stamp = at;
+    n_play = play_ok;
+    if (gst_media_video_player_play(NULL, 0, 0, 0)) abort();
+}
+
+static int trace_row(const char *label, long long at, const char *expected)
+{
+    publish_due();
+    char key[32];
+    snprintf(key, sizeof key, "%lld ", at);
+    const char *row = strstr(start_rows, key);
+    if (row) row += strlen(key);
+    size_t len = row ? strcspn(row, "\n") : 0;
+    int ok = row && strlen(expected) == len && !strncmp(row, expected, len);
+    printf("%s %s: %.*s\n", ok ? "ok" : "FAIL", label,
+           row ? (int)len : 6, row ? row : "absent");
+    return ok;
+}
+
+/* Feed the real push and probe in clock order. One decoder takes 10 or 80 ms
+ * for the IDR and 4 ms per P slice. A P slice arrives every 33 ms. */
+static int startup_decode_table(void)
+{
+    static const uint8_t sps[] = {0,0,1,0x67}, pps[] = {0,0,1,0x68}, sei[] = {0,0,1,6};
+    static const uint8_t idr[4096] = {0,0,1,0x65}, mixed[4096] = {0,0,1,7,0,0,1,8,0,0,1,5};
+    static const uint8_t slice[256] = {0,0,1,0x41};
+    enum { PAIR, EXTRA_SEI, SPLIT_SETS, MIXED_IDR };
+    enum { HEALTHY, MISSING_IDR, ONE_LATE };
+    static const struct {
+        const char *name;
+        int config, decoder, pre, callbacks;
+        const char *slots[2];
+    } cases[] = {
+        {"healthy", PAIR, HEALTHY, 0, 7, {"s7+8,L5,M1,M1,M1,M1,M1,M1", "s7+8,l5,m1,M1,M1,M1,M1,M1"}},
+        {"missing IDR", PAIR, MISSING_IDR, 0, 6, {"s7+8,l5,M1,M1,M1,M1,M1,M1", "s7+8,l5,m1,M1,M1,M1,M1,M1"}},
+        {"one picture late", PAIR, ONE_LATE, 0, 6, {"s7+8,l5,M1,M1,M1,M1,M1,M1", "s7+8,l5,m1,M1,M1,M1,M1,M1"}},
+        {"SEI before IDR", EXTRA_SEI, HEALTHY, 0, 6, {"s7+8,s6,L5,M1,M1,M1,M1,M1", "s7+8,s6,l5,m1,M1,M1,M1,M1"}},
+        {"split sets", SPLIT_SETS, HEALTHY, 0, 6, {"s7,s8,L5,M1,M1,M1,M1,M1", "s7,s8,l5,m1,M1,M1,M1,M1"}},
+        {"sets with IDR", MIXED_IDR, HEALTHY, 0, 7, {"s7+8,L5+7+8,M1,M1,M1,M1,M1,M1", "s7+8,l5+7+8,m1,M1,M1,M1,M1,M1"}},
+        {"pre-input picture", PAIR, HEALTHY, 1, 7, {"s7+8,L5,M1,M1,M1,M1,M1,M1", "s7+8,l5,m1,M1,M1,M1,M1,M1"}},
+        {"pre-input and missing IDR", PAIR, MISSING_IDR, 1, 6, {"s7+8,l5,M1,M1,M1,M1,M1,M1", "s7+8,l5,m1,M1,M1,M1,M1,M1"}},
+    };
+    int ok = 1;
+    long long at = 620000;
+    for (int col = 0; col < 2; col++) {
+        int first_ms = col ? 80 : 10;
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++, at += 1000) {
+            trace_play(at);
+            if (cases[i].pre) displayed(at + 50);
+            stamp = at + 200;
+            if (cases[i].config == SPLIT_SETS) {
+                gst_media_video_player_appsrc_push_buffer(NULL, 0, sps, sizeof sps, 0, 0);
+                stamp++;
+                gst_media_video_player_appsrc_push_buffer(NULL, 0, pps, sizeof pps, 0, 0);
+            } else {
+                config(stamp);
+                if (cases[i].config == EXTRA_SEI) {
+                    stamp++;
+                    gst_media_video_player_appsrc_push_buffer(NULL, 0, sei, sizeof sei, 0, 0);
+                }
+            }
+            long long idr_at = ++stamp;
+            gst_media_video_player_appsrc_push_buffer(NULL, 0, cases[i].config == MIXED_IDR ? mixed : idr,
+                                                     sizeof idr, 0, 0);
+            long long done = idr_at + first_ms;
+            int decoded = 0;
+            for (int p = 1; p <= 7; p++) {
+                long long next = idr_at + p * 33;
+                while (done < next) {
+                    int picture = decoded - (cases[i].decoder == ONE_LATE);
+                    if (picture >= 0 && !(picture == 0 && cases[i].decoder == MISSING_IDR)) displayed(done);
+                    long long queued = idr_at + ++decoded * 33;
+                    done = (done > queued ? done : queued) + 4;
+                }
+                stamp = next;
+                gst_media_video_player_appsrc_push_buffer(NULL, 0, slice, sizeof slice, 0, 0);
+            }
+            char label[64], expected[100];
+            snprintf(label, sizeof label, "%s, first decode %d ms", cases[i].name, first_ms);
+            snprintf(expected, sizeof expected, "%d %s %d", cases[i].pre, cases[i].slots[col], cases[i].callbacks);
+            ok &= trace_row(label, at, expected);
+        }
+    }
+    return ok;
+}
+
 static int startup_trace(void)
 {
     cold();
@@ -358,12 +449,48 @@ static int startup_trace(void)
     n_deinit = play_ok;
     gst_media_video_player_deinit(NULL, 0, 0, 0);
     publish_due();
-    ok &= strstr(start_rows, "610000 1 s7+8,L5+7+8,m1,S1,s1,s1,s1,s1\n") != NULL;
-    ok &= strstr(start_rows, "613000 0 s-,s000003c0,s1,s1,s1,s1,s1,s1\n") != NULL;
-    ok &= strstr(start_rows, "611000 0 u-\n") != NULL && !strstr(start_rows, "612000 ");
+    ok &= strstr(start_rows, "610000 1 s7+8,L5+7+8,m1,S1,s1,s1,s1,s1 2\n") != NULL;
+    ok &= strstr(start_rows, "613000 0 s-,s000003c0,s1,s1,s1,s1,s1,s1 0\n") != NULL;
+    ok &= strstr(start_rows, "611000 0 u- 0\n") != NULL && !strstr(start_rows, "612000 ");
     printf("%s first eight Play inputs, pre-input decode, partial and refused Play\n",
            ok ? "ok" : "FAIL");
     if (!ok) printf("published video-starts: %s\n", start_rows);
+
+    trace_play(614000);
+    config(614020);
+    accepted(614021);
+    n_stop = stop_ok;
+    gst_media_video_player_stop(NULL, 0);
+    ok &= trace_row("Stop before decode", 614000, "0 s7+8,u1 0");
+
+    trace_play(615000);
+    accepted(615010);
+    ok &= displayed(615014);
+    for (int i = 0; i < 4; i++) accepted(615030 + i);
+    ok &= !displayed(615040);         /* first of the bunch is held */
+    accepted(615045);
+    if (!pinned) return 0;
+    stamp = held.until;
+    held.chaining = delivery_busy = 1;
+    delivery_thread = pthread_self();
+    ok &= shown(&sink_pad, pinned, NULL);
+    release_picture(held.refs);       /* the worker's chain consumed the reference */
+    memset(&held, 0, sizeof held);
+    delivery_busy = 0;
+    accepted(stamp + 1);
+    gst_media_video_player_stop(NULL, 0);
+    ok &= trace_row("timed redelivery", 615000, "0 S1,s1,s1,s1,S1,s1,u1 2");
+
+    trace_play(616000);
+    accepted(616010);
+    ok &= displayed(616014);
+    accepted(616043);
+    gst_element_factory_make("mfw_v4lsink", "second");
+    accepted(616076);
+    output(616080);                   /* callback on the second pad, ambiguous coverage */
+    accepted(616109);
+    gst_media_video_player_stop(NULL, 0);
+    ok &= trace_row("second sink during trace", 616000, "0 S1,u1,u1,u1 1");
     return ok;
 }
 
@@ -568,8 +695,6 @@ static int catchup(void)
     ok &= displayed(240064); /* its successor wins */
     return ok;
 }
-
-static int stop_ok(void *p, int hi) { (void)p; (void)hi; return 0; }
 
 /* The worker owns both references from entry to n_chain through its probe.
  * Stop can invalidate the token in this window without taking the stream lock. */
@@ -910,6 +1035,7 @@ int main(void)
     ok &= mismatch();
     ok &= fallback_rows();
     ok &= startup_trace();
+    ok &= startup_decode_table();
     ok &= start_pairing();
     ok &= parameter_sets();
     ok &= catchup();

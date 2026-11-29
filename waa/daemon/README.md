@@ -235,9 +235,11 @@ checks the archive bytes on readback. [Preload measurement details](../aacfix/RE
 
 ### Video start rows
 
-`video_start p=0 in=s7+8,l5,M1,S1,S1,S1,S1,S1` is a synthetic example. The row timestamp is
+`video_start p=0 c=7 in=s7+8,l5,M1,S1,S1,S1,S1,S1` is a synthetic example. The row timestamp is
 Play entry in monotonic milliseconds. `p` counts decoded callbacks between Play and the first
-input. Each comma-separated entry describes one of the first eight inputs in arrival order.
+input. `c` counts decoded callbacks observed from the first input until the trace closes.
+Timed redelivery adds zero. Incomplete probe coverage makes this count a lower bound.
+Older rows omit `c`. Each comma-separated entry describes one of the first eight inputs in arrival order.
 
 | Field | Reading |
 | --- | --- |
@@ -248,14 +250,16 @@ input. Each comma-separated entry describes one of the first eight inputs in arr
 | `p=-1` or `in=-` | Pre-input coverage was incomplete, or the Play ended with no inputs, respectively. |
 
 In the example, the decoder supplied no output between the configuration and IDR pushes or
-between the IDR and the first P slice. Its first output arrived after that P slice. Uppercase
-records an observed callback within an interval. The stock path provides no frame identifier.
+between the IDR and the first P slice. Its first output arrived after that P slice. The six
+uppercase entries and `c=7` show that one interval contained two callbacks. A missing IDR
+picture and a decoder running one picture late can both give `c=6` with the same entries.
+The stock path provides no frame identifier.
 A separate configuration repeat would occupy another entry. Parameter sets sent with the IDR
 would appear together as `5+7+8`.
 
 Starts are key rows. The reader retries a refused row at its next sample and remembers the last
 admitted Play time in tmpfs across daemon restarts. The road budget prices five starts per half
-hour at up to 120 bytes apiece, including an 11-digit row timestamp and newline.
+hour at up to 133 bytes apiece, including an 11-digit row timestamp and newline.
 
 ### Driver input row
 
@@ -816,7 +820,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait ag zr session` | A finished Start. A jump in `n` folds several Starts into one row. The session's `ag` and `zr` buckets begin at 200, 300, 500, 700, 1000 and 2000 ms. A missing counter reads as −1. | Start | 1 s poll when `ls_n` grows, ≤6/minute (a row the writer refused is tried again at the next poll and spends none of the six) | a Start unfinished at the cut, and finished Starts after the last early/minute sync: an ordinary row, on flash only with the next early/minute sync |
 | `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |
 | `stream selftest ... / stream_selftest ...` | boot's saved mode and why, strike+PCM state, `strike_boot=same\|other` | boot | daemon start | nothing (durable files); the boot of the mode write is not known (no boot stamp in `stream-mode`) |
-| `video_start p in` | Play entry, pre-input decoded count and first eight input intervals (see Video start rows) | Play | early, minute or end | up to 16 completed starts retained in tmpfs |
+| `video_start p c in` | Play entry, decoded callbacks before and during the first eight input intervals, and the intervals themselves (see Video start rows) | Play | early, minute or end | up to 16 completed starts retained in tmpfs |
 | `video_first transport sid first_ms vdrop` | the first picture of a preload record, with the record's decoder display drop (`vdrop=`, as on `video_session`), at the 20 s early sample when it is there already (G10: a 20–60 s session ended by a power cut keeps it); never for a record already ended when the session started (H6: a restarted daemon finds the previous session's on disk; also not as `first=`) | session | early | nothing after the early sync |
 | `video ... g=<over100>/<250>/<500> keys=<n> [first=<ms>]` | `first=`: the first picture of a preload record, once, on the first admitted row that has it (C12/G10: the early `video_first`, else the first minute row; a row the writer refused does not count; also on `video_session` at the end); arrival-gap deltas and key frames since the previous minute of the same preload record (a new sid or pid counts from zero) | session | each minute | the current minute |
 | `video_worst sid at in out kib <context>` | one sub-10-fps non-idle second (arrival, or display when the probe measures it), context capped at 80 B at a field boundary, its `idle=` kept | minute | at most one per minute | the current minute's stutter second |

@@ -238,7 +238,7 @@ int log_key_row(const char *message)
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
-                                        "no_dial_archives", "stall", "stall_path", "stall_overflow", "tcp_end", "agap", "wlfw",
+                                        "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
                                         "radio_identity", "radio_arm_selector_timeout"};
     char kind[40];

@@ -665,9 +665,9 @@ class Storage(unittest.TestCase):
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
-    RECEIPT = {"stall_overflow", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
-    DYNAMIC = {("resources.c", ""): (6, ["stall", "radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
+    DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "radio_sta", "clock"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
@@ -1297,29 +1297,6 @@ class Storage(unittest.TestCase):
         flags = [word.rsplit("/", 1)[1] for word in result.split("worst=")[1].split(",")]
         self.assertEqual(flags, ["00", "10", "11"])  # quiet, held without retransmit, lost
 
-    def test_stall_path_distinguishes_peer_hold_exhaustion_and_local_timer(self):
-        (self.root / "sys/phy0").mkdir(parents=True)
-        (self.root / "sys/phy0/index").write_text("0\n")
-        _, _, rows = self.tcp_stall_session("disconnected", {
-            "FIXTURE_STALL_PATH": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
-        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall ")]
-        self.assertEqual(4, len(paths), "each long event needs a joined path")
-        self.assertFalse(any(r.startswith("stall_path ") for r in rows), "a normal event fits one journal row")
-        held, lost, timer, capped = paths
-        self.assertEqual((held["pm"], held["old"], held["good"]), ("1/5/800", "790", "1790"))
-        self.assertEqual((lost["worst"], lost["good"]), ("3/7", "3000"))
-        self.assertNotIn("wlim", lost, "the 12-retry failure just before onset belongs to another interval")
-        self.assertEqual((capped["wlim"], capped["worst"]), ("1", "0/4"))
-        self.assertEqual((held["due"], lost["due"]), ("-1", "-1"))  # probe timer and overdue wrap
-        self.assertEqual((timer["good"], timer["due"], timer["ack"]), ("700", "1900", "1900"))
-        self.assertEqual([r["pic"] for r in paths], ["1840", "3150", "2150", "-1"])
-
-    def test_recovery_at_minute_flush_keeps_later_ack_and_picture(self):
-        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1"})
-        row, = [r for r in rows if r.startswith("stall at=1000059000 ")]
-        self.assertIn(" pic=2050", row)
-        self.assertIn(" ack_from=2000 ack=3000", row)
-
     def test_stall_rows_tell_a_held_stall_from_a_lost_one(self):
         """The first drive's car->phone stalls (0.2-1.7 s, one of 4 s that ended the session) could be the
         radio firmware HOLDING frames for a phone it thinks asleep or frames LOST with TCP's backoff on top;
@@ -1347,7 +1324,7 @@ class Storage(unittest.TestCase):
         # statistics: read at the start, not again 1 s later (the driver's 1 s cache would answer): fx=-
         self.assertEqual((held["psi"], held["aps"], held["fx"]), ("00", "0", "-"), stalls[0])
         self.assertEqual(held["sta"].split("/")[1], "0")
-        self.assertEqual((held["sock"].split("/")[0], held["sock"].split("/")[-1]), ("800", "2"))
+        self.assertEqual((held["dr"], held["una"]), ("800/0", "2/1"))
         # lost: silence 20.4-23.5 s, three timeouts with backoff, frames failed after all their retries, the
         # phone never in power save, nothing held in the firmware
         self.assertEqual({k: lost[k] for k in ("ms", "end", "tcp", "ps", "fw")},
@@ -1481,24 +1458,6 @@ class Storage(unittest.TestCase):
         _, rows = self.car_session(2)
         stall, = [r for r in rows if b" stall " in r]
         self.assertEqual(stall.split(b" fx=")[1].split(b"/")[1], b"-", stall)
-
-    def test_session_stall_overflow_counts_every_omitted_long_event(self):
-        self.env["FIXTURE_CENSUS"] = "1"
-        _, rows = self.car_session(3)
-        census = sum(int(r.split(b" stall=")[1].split(b"/")[0]) for r in rows if b" link " in r)
-        kept = sum(b" stall " in r for r in rows)
-        loss = [int(r.split(b" n=")[1]) for r in rows if b" stall_overflow " in r]
-        self.assertEqual(64, kept)
-        self.assertEqual([census - kept], loss[-1:])
-        self.assertGreater(loss[-1], 0)
-
-    def test_one_second_stall_census_survives_minute_boundary(self):
-        # Five completed long events before the minute, then the sixth crosses it.
-        self.env["FIXTURE_CAP_CROSSING"] = "1"
-        _, rows = self.car_session(2)
-        stalls = [row for row in rows if b" stall " in row]
-        self.assertEqual(6, len(stalls), "all six long events need their own record")
-        self.assertEqual(6, len({r.split(b" at=")[1].split()[0] for r in stalls}))
 
     def test_stall_start_skipped_at_cap(self):
         self.env["FIXTURE_CAP_CROSSING"] = "1"

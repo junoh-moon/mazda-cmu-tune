@@ -514,7 +514,10 @@ out_gap500 out_max out_at first_ms last_ms starts sid ended probe vdrop`), the p
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
 (`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
-a sliding window over the latest 128 arrivals, a few additions per frame). The optional `pics=<arrival ms>/<preceding picture gap ms>,…` records up to 128 recent picture gaps of at least 500 ms, in time order. It covers 90 seconds subject to that capacity. Codec parameter sets do not end a picture gap. The daemon joins these monotonic times to socket recoveries from the existing publication. The complete line must fit the 8 KiB buffer. An oversized publication is skipped (`VIDMON_LINE` in the small-buffer test). Frames after the latest publication in the same second reach the
+a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
+CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
+per-second counts) can exceed the daemon's 4095 bytes, so a line that does not fit the 4096-byte buffer is
+not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 

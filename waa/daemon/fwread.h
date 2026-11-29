@@ -85,14 +85,6 @@ void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
 enum { FWR_FILE_MAX = 4096 };
 int fwr_read_file(const char *path, char *buf, size_t cap);
 int fwr_read_state(const char *path, char *buf, size_t cap);
-/* Jiffies on the pinned kernel are 10 ms. Missing observations are -1.
-   Offsets are measured from the backdated socket onset. */
-struct fwr_path {
-    int ps, oldest, status, retries, good, limited;
-    long long ps_at, serial;
-};
-long long fwr_history_until(void); /* latest extended snapshot, 0 without one */
-void fwr_stall_path(long long at, long long detect, long long end, struct fwr_path *path);
 void fwr_minute_rows(int full); /* full: a streaming minute, not a session-end row */
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);

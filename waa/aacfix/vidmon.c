@@ -54,7 +54,7 @@
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
 enum { CATCH_MIN = 4, CATCH_MAX = 11, BUNCH_MS = 33, HOLD_MS = 34, RECOVERY_MS = 100 };
 #ifndef VIDMON_LINE /* the state line's buffer; only the host test (waa/tests/aacfix/host_video.c) makes it smaller */
-#define VIDMON_LINE 8192
+#define VIDMON_LINE 4096
 #endif
 
 typedef int (*vpush_fn)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
@@ -123,10 +123,6 @@ struct vstate {
     unsigned long long bytes;
     long long first_ms, last_ms, big_ms, sec, pub_sec, asked; /* asked: the second the publisher was asked for */
     struct side in, out;
-    /* Picture gaps at least 500 ms. 128 cover a full minute even at the threshold. */
-    long long prev_picture;
-    struct { long long at; unsigned gap; } pictures[128];
-    unsigned picture_next, picture_count;
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
     unsigned near[SECS];             /* nearest sink hand-off to the second boundary, delay + 1 */
     struct burst b[2];               /* by clock minute parity */
@@ -577,7 +573,10 @@ static void write_snap(void)
 {
     static char b[VIDMON_LINE];
     struct gap w[WORST];
-    /* The daemon parses a complete state line. Skip this publication if any field would be cut. */
+    /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
+     * daemon, which reads up to 4095 bytes). Every field is a count or a CLOCK_MONOTONIC time: ten long gaps make
+     * about 1.2 KB (host_video.c); only the types' extremes (20-digit times, 10-digit per-second
+     * counts) would not fit. */
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
     ADD(snprintf(b, sizeof b,
@@ -642,13 +641,6 @@ static void write_snap(void)
             if (m->off) ADD(snprintf(b + at, sizeof b - at, "%s!%c", m->drops ? "" : ":", m->off));
         }
         if (!printed) ADD(snprintf(b + at, sizeof b - at, "-"));
-    }
-    unsigned printed_pics = 0;
-    for (unsigned j = 0; j < S.picture_count; j++) {
-        unsigned i = (S.picture_next + 128 - S.picture_count + j) % 128;
-        if (S.last_ms - S.pictures[i].at <= 90000)
-            ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u", printed_pics++ ? "," : " pics=",
-                         S.pictures[i].at, S.pictures[i].gap));
     }
 #undef ADD
     b[at++] = '\n';
@@ -983,16 +975,6 @@ static uint64_t arrival(const uint8_t *d, size_t n)
             V.in.w[i].af++, V.in.w[i].ab += (unsigned)n;
             V.in.w[i].key |= (unsigned)key;
         }
-    if (picture) {
-        if (V.prev_picture && now - V.prev_picture >= 500) {
-            unsigned i = V.picture_next;
-            V.pictures[i].at = now;
-            V.pictures[i].gap = (unsigned)(now - V.prev_picture);
-            V.picture_next = (i + 1) % 128;
-            if (V.picture_count < 128) V.picture_count++;
-        }
-        V.prev_picture = now;
-    }
     struct gap *g = gap_locked(&V.in, now);
     if (g) { /* rare: a gap over 100 ms among the ten longest so far */
         g->size = (unsigned)n, g->key = (unsigned)key, g->af = 1, g->ab = (unsigned)n;

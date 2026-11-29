@@ -21,5 +21,4 @@ void video_session_begin(void);
    either end, records skipped, present then gone, an open record with pub=edges, an open play-only record whose
    play was published less than 5 s before) */
 int video_session_count(struct video_count *c);
-long long video_stall_picture(long long onset, long long recovery);
 #endif

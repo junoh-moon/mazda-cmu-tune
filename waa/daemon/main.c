@@ -207,7 +207,7 @@ static int stop_requested(void)
     struct stat st;
     if (lstat("daemon.stop", &st) && errno == ENOENT)
         return 0;
-    if (!marker_stop && gap_hook) stream_radio_stop(wpp_now_ms());
+    if (!marker_stop) stream_radio_stop(wpp_now_ms());
     marker_stop = stopping = 1;
     return 1;
 }
@@ -1569,10 +1569,6 @@ static int run(void)
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     stream_setup_joined(); /* G1: no session's offer: nothing is followed until one */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
-    link_minute_hook = arm_link_at;
-    stall_hook = arm_stall_at;
-    gap_hook = arm_gaps_at;
-    gap_preview_hook = arm_gap_preview_at;
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();

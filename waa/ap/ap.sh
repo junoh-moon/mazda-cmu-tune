@@ -713,8 +713,8 @@ start_ap() {
         identity dhcp || die 'DHCP exited during readiness'
     done
     # The readiness check below names everything else (and a plain file that
-    # never enabled): only a tuned or U-APSD hostapd that never enabled falls back.
-    [ "$enabled" != yes ] && { [ "$profile" = tuned ] || arm_any; } || return 0
+    # never enabled): only a tuned hostapd that never enabled falls back.
+    [ "$enabled" != yes ] && [ "$profile" = tuned ] || return 0
     fell="tuned-not-enabled state=$raw_state"
     return 1
 }
@@ -844,30 +844,7 @@ if [ -f "$refused" ]; then profile=plain; reason=remembered
 elif [ "$retry" = yes ]; then profile=tuned; reason=tuned-retry
 elif [ "$had_mark" = 1 ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
-# The arms of this start (README "Challenger parts in the AP start"): the daemon passes them (daemon/arm.c) in WAA_AP_ARM:
-# b adds the U-APSD line, c says the requested channel (1: challenger N1) is an arm that falls back to 6. Not on a recovery
-# start (the last tuned start did not finish): that start runs what the car has run. The row tells the daemon,
-# which counts the start as A.
-arm=a; arm_ch=no
-case ${WAA_AP_ARM:-a} in *b*) arm=b;; esac
-case ${WAA_AP_ARM:-a} in *c*) [ "$channel" = 6 ] || arm_ch=yes;; esac
-arm_any() { [ "$arm" = b ] || [ "$arm_ch" = yes ]; }
-arm_letters=
-[ "$arm" != b ] || arm_letters=b
-[ "$arm_ch" != yes ] || arm_letters=${arm_letters}c
-# Back to A within this start: the U-APSD line out, channel 6 (the request journal follows).
-arms_off() {
-    if [ "$arm" = b ]; then arm_off || return 1; arm=a; fi
-    if [ "$arm_ch" = yes ]; then
-        channel=6; arm_ch=no
-        chan_config 6 && printf '%s %s %s\n' "$channel" "$port" "$ap_ip" > "$s/request" || return 1
-    fi
-}
 write_configs "$profile" || die 'cannot write private AP configuration'
-if [ "$reason" = tuned-unfinished ] && arm_any; then
-    arms_off || die 'cannot write private AP configuration'
-    log 'radio_arm applied=a why=recovery'
-fi
 unset key
 : > "$s/leases" || die 'cannot create lease file'
 flock -u 8 || die 'cannot release control lock'
@@ -893,10 +870,6 @@ if [ "$profile" = tuned ]; then
         fi
         plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
         profile=plain; reason=no-try-record
-        if arm_any; then   # nor an arm, which the mark covers too
-            arms_off || die 'cannot write private AP configuration'
-            log 'radio_arm applied=a why=no-try-record'
-        fi
     fi
 fi
 radio_reg
@@ -921,19 +894,6 @@ diag=start_evidence
 log "hostapd_config profile=$profile reason=$reason"
 fallen=no
 start_ap || fallen=yes
-if [ "$fallen" = yes ] && arm_any; then
-    # The arms' own same-start fallback first (README "Challenger parts in the AP start"): the same profile without the
-    # U-APSD line, on channel 6. The row makes the daemon retire those factors for good; the tuned lines are not
-    # blamed (no refusal record). Stopped like the tuned fallback below: no station can be joined to an AP that
-    # exited or never enabled.
-    report_exit hostapd "${host_pid:-}"
-    start_evidence
-    stop_child dhcp && stop_child hostapd 8 || die 'could not stop the AP of the arm'
-    arms_off || die 'cannot write private AP configuration'
-    log "radio_arm abandoned=$arm_letters why=${fell#tuned-}"
-    fallen=no
-    start_ap || fallen=yes
-fi
 if [ "$fallen" = yes ]; then
     [ "$profile" = tuned ] || die "$failed"
     # Same-start fallback, once. No station can be joined to an AP that exited
@@ -1001,8 +961,7 @@ be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP th
 # leave the field of the zero-allocated configuration alone, and the low-ack handler tests that field
 # before it disassociates. Both profiles pin the stock default; the row names the value in force.
 low_ack=$(sed -n 's/^disassoc_low_ack=//p' "$s/hostapd.conf" 2>/dev/null); [ -n "$low_ack" ] || low_ack=0
-ua=0; [ "$arm" != b ] || ua=1   # the U-APSD line in force (arm B)
-log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=$ua"
+log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=0"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

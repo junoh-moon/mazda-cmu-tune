@@ -1,9 +1,6 @@
 #ifndef WAA_ARM_H
 #define WAA_ARM_H
-/* The radio challenger (daemon/README.md "Radio challenger"): OLD (channel 6, stock firmware, no U-APSD line)
- * against one challenger at a time from a short ordered list of whole sets, OLD first, then the challenger,
- * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. A challenger with a link advantage
- * that passes the audio and stall checks stays for good; one that loses or trips the guard is dropped and the next one comes. */
+/* Startup coordination and historical comparison record layout. The active list is empty. */
 #include <stddef.h>
 enum { SIDE_OLD, SIDE_CHAL, SIDE_NONE }; /* SIDE_NONE: a loaded image this boot must not count */
 #define PART_U 1u   /* the U-APSD line (ap.sh) */

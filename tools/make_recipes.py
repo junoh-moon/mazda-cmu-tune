@@ -4,7 +4,7 @@ apply on the car. Built from the same definitions as the host patchers, which st
 (tests/recipe_test.sh requires byte-identical results).
 Usage: make_recipes.py <out dir>
 """
-import hashlib, json, os, sys
+import json, os, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'patches'))
@@ -109,13 +109,6 @@ def usbquiet_recipe():
     return bin_recipe('bounded root-hub recovery: three tries, then one line, in svcjciusbmgr.so', ub.EDITS, ub.STOCK_MD5, ub.NEW_MD5)
 
 
-def fw_recipe(name):
-    edits, result = wf.IMAGES[name]
-    return lambda: bin_recipe(f'item radio: the Wi-Fi firmware image "{name}" from the stock wl128x-fw-4-sr.bin '
-                              '(patches/wl128x_fw.py)', [(o, a, b) for o, a, b in edits], wf.STOCK_MD5, result)
-
-
-FW_IMAGES = wf.release_images()
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
            'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
@@ -125,8 +118,7 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
            'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
-                                           rs.CFG_OLD, rs.CFG_NEW),
-           **{f'fw-{n}.bin': fw_recipe(n) for n in FW_IMAGES}}
+                                           rs.CFG_OLD, rs.CFG_NEW)}
 
 if __name__ == '__main__':
     out = sys.argv[1]
@@ -138,6 +130,3 @@ if __name__ == '__main__':
     # The ZIP replaces this file even on a USB that still has older recipes.
     with open(os.path.join(out, 'fw-images.txt'), 'w', encoding='ascii', newline='') as manifest:
         manifest.write(f'stock {wf.STOCK_MD5}\n')
-        for name in FW_IMAGES:
-            with open(os.path.join(out, f'fw-{name}.bin'), 'rb') as recipe:
-                manifest.write(f'{name} {hashlib.md5(recipe.read()).hexdigest()}\n')

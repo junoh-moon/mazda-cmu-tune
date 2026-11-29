@@ -10,17 +10,13 @@ DBUS_CFLAGS ?= -I$(DBUS_CACHE)/usr/include/dbus-1.0 -I$(DBUS_CACHE)/usr/lib/x86_
 DBUS_LIBS ?= -l:libdbus-1.so.3
 endif
 DAEMON_FLAGS = -Os -std=c99 -Wall -Wextra -Werror -Iwpp
-ifeq ($(ARM_WITH_PSI),1)
-DAEMON_FLAGS += -DARM_WITH_PSI
-endif
-$(BUILD)/waa-daemon-psi $(ARM_BUILD)/waa-daemon-psi: DAEMON_FLAGS += -DARM_WITH_PSI
-$(BUILD)/waa-daemon $(BUILD)/waa-daemon-psi: $(DAEMON_SRC) $(DAEMON_HEADERS)
+$(BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(DAEMON_SRC) $(DBUS_LIBS) -lrt -o $@
 $(BUILD)/fake_bca: ../aa-dr/tests/collector/fake_bca.c
 	@mkdir -p $(@D)
 	$(CC) -O2 -std=c99 $(DBUS_CFLAGS) $< $(DBUS_LIBS) -o $@
-$(ARM_BUILD)/waa-daemon $(ARM_BUILD)/waa-daemon-psi: $(DAEMON_SRC) $(DAEMON_HEADERS)
+$(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -lrt -o $@
 
@@ -30,19 +26,11 @@ $(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemo
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldbus-1 -lrt -o $@
 
-.PHONY: daemon daemon-psi test-daemon test-daemon-arm test-psi-option
+.PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
-daemon-psi: $(BUILD)/waa-daemon-psi
-test: test-daemon test-psi-option
-# One option for a study package: ARM_WITH_PSI=1 in the environment gives the packaged daemon the psi
-# list (the packager builds the ordinary target names) and the package the psi recipe (patches/wl128x_fw.py).
-test-psi-option:
-	@ARM_WITH_PSI=1 $(MAKE) -s -n -B $(BUILD)/waa-daemon ARM_BUILD=$(BUILD)/arm-n $(BUILD)/arm-n/waa-daemon | grep -c -- -DARM_WITH_PSI | grep -qx 2 || { echo 'FAIL ARM_WITH_PSI=1 builds the packaged daemon names with the psi list'; exit 1; }
-	@! env -u ARM_WITH_PSI $(MAKE) -s -n -B $(BUILD)/waa-daemon ARM_BUILD=$(BUILD)/arm-n $(BUILD)/arm-n/waa-daemon | grep -q -- -DARM_WITH_PSI || { echo 'FAIL the default daemon carries the psi list'; exit 1; }
-	@echo 'ok ARM_WITH_PSI=1 selects the psi list for the packaged daemon; the default build does not'
-test-daemon: daemon daemon-psi $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
+test: test-daemon
+test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
-	WAA_TESTS="Trial.test_radio_first_challenger_survives_native_guard_status Trial.test_radio_psi_session_follows_the_built_list" $(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon-psi
 	$(PYTHON) tests/daemon/test_evidence.py $(abspath $(BUILD))/waa-daemon
 	$(PYTHON) tests/daemon/test_tune.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
@@ -129,18 +117,3 @@ $(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.
 test-vwin: $(BUILD)/vwin_fixture
 	$(PYTHON) tests/daemon/test_vwin.py $(abspath $(BUILD))/vwin_fixture
 test: test-vwin
-
-# The U-APSD arm (daemon/arm.c): the boot's choice, the guard and the decision across simulated boots, with power
-# cuts at every write (--wrap=rename) and an hour between boots (--wrap=wpp_now_ms)
-$(BUILD)/arm_fixture: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
-	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
-.PHONY: test-radio-arm
-# The study fixture also exercises the two psi challengers.
-$(BUILD)/arm_fixture_psi: tests/daemon/arm_fixture.c aacfix/gaps.c aacfix/gaps.h daemon/stream.c daemon/arm.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
-	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -DARM_WITH_PSI -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=rename,--wrap=wpp_now_ms,--wrap=fsync,--wrap=fwr_firmware_unverified,--wrap=fwr_firmware_claim,--wrap=hfp_window $(DBUS_LIBS) -lrt -o $@
-test-radio-arm: $(BUILD)/arm_fixture $(BUILD)/arm_fixture_psi
-	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture
-	$(PYTHON) tests/daemon/test_arm.py $(abspath $(BUILD))/arm_fixture_psi
-test: test-radio-arm

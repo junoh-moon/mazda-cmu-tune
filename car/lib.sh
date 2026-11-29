@@ -593,64 +593,35 @@ radio_disarm() {
     fi
     sync
 }
+# May also run after AA DR joined the previous daemon on an update.
 radio_clear_want() {
-    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
-    rm -f "$RADIO/want.seed" "$RADIO/.want.new" "$RADIO/want" && sync
-}
-# v1.6.5 retained the psi image under both its name and its digest.
-# Keep the source directory of any legacy bind so REMOVE can still identify it.
-radio_drop_psi() {
-    rp_pin=bb705395618f99b2496bc090a64c1f1a
-    rp_name=${RADIO_FW#/lib/firmware/}
-    rp_image=$RADIO/fw-psi/$rp_name
-    rp_stage=$RADIO/images/$rp_pin
-    rm -f "$rp_image" "$rp_image.kept" "$rp_image.new" "$RADIO/fw-psi.bin" &&
-        rm -rf "$rp_stage" || return 1
-    if [ "$(readlink "$ROOT$RADIO_ACTIVE")" = "$rp_stage" ]; then
-        rm -f "$ROOT$RADIO_ACTIVE" || return 1
+    rc_state=$ROOT/data_persist/waa
+    if [ -d "$rc_state" ] && [ ! -L "$rc_state" ]; then
+        rm -f "$rc_state/radio-arm" "$rc_state/radio-arm-retired" \
+            "$rc_state/.radio-arm.new" "$rc_state/.radio-arm-retired.new" || return 1
     fi
-    for rp_file in "$ROOT$RADIO_ACTIVE/$rp_name" "$ROOT/tmp/cmutune-radio-fw/$rp_name" \
-                   "$ROOT/tmp/cmutune-radio-fw.revoked/$rp_name"; do
-        if [ -f "$rp_file" ] && [ "$(md5 "$rp_file")" = "$rp_pin" ]; then
-            rm -f "$rp_file" || return 1
-        fi
-    done
+    if [ -d "$RADIO" ] && [ ! -L "$RADIO" ]; then
+        rm -f "$RADIO/want.seed" "$RADIO/.want.new" "$RADIO/want" || return 1
+    fi
     sync
 }
 radio_on() {
-    { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
+    [ ! -L "$RADIO" ] && mkdir -p "$RADIO" && chmod 0700 "$RADIO" || return 1
+    # Revoke the old selector's inputs before attempting any optional copy.
+    # The stock-only package never interprets recipes left on a reused stick.
+    if ! radio_clear_want || ! radio_clean_images; then
+        echo 'WARN: radio: previous firmware cleanup pending'
+        return 1
+    fi
+    { cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
-        { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+        { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed'; return 0; }
     if [ -d "$RADIO_SAVED" ]; then
-        # Publish state last: the selector must see its pending marker first.
-        radio_move_history "$RADIO_SAVED" "$RADIO" initializing confirm want state &&
+        # Publish diagnostic state last. A previous install may have saved want.
+        [ ! -L "$RADIO_SAVED" ] && rm -f "$RADIO_SAVED/want" &&
+            radio_move_history "$RADIO_SAVED" "$RADIO" initializing confirm state &&
             rmdir "$RADIO_SAVED" && sync ||
-            { echo 'WARN: radio: cannot restore Wi-Fi trial history'; return 0; }
-    fi
-    # A reused USB can still hold recipes absent from this ZIP. Accept only
-    # the images named in this package's list with matching recipe bytes.
-    rf_images=' '
-    rf_stock=
-    rf_manifest=$HERE/recipes/fw-images.txt
-    if [ -f "$rf_manifest" ]; then
-        while read -r rf_n rf_hash; do
-            case "$rf_n" in
-                stock) rf_stock=$rf_hash;;
-                tim|psi)
-                    if [ "${#rf_hash}" = 32 ] && [ "$(md5 "$HERE/recipes/fw-$rf_n.bin")" = "$rf_hash" ]; then
-                        rf_images="$rf_images$rf_n "
-                    else
-                        echo "WARN: radio: firmware recipe fw-$rf_n.bin differs from the package"
-                    fi;;
-            esac
-        done < "$rf_manifest"
-    fi
-    if ! { radio_clear_want && {
-        case "$rf_images" in *' psi '*) :;; *) radio_drop_psi;; esac
-    }; }; then
-        radio_disarm || :
-        echo 'WARN: radio: firmware search folder unavailable (old request or image could not be cleared)'
-        return 0
+            { echo 'WARN: radio: cannot restore Wi-Fi admission history'; return 0; }
     fi
     # the diagnostic module, made here from this car's own stock module; then the admission record
     # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
@@ -669,62 +640,6 @@ radio_on() {
     # steps can still fail or be interrupted after Phase 1 returns.
     [ "${CMUTUNE_RADIO_REARM:-0}" != 1 ] || echo "radio-rearm $rm_pins"
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
-    # A legacy live bind can still point into the persistent image tree. A neutralized
-    # file in that tree must stay hidden until the mount has actually disappeared.
-    rf_tmpfs=0
-    if radio_updates_mounted; then
-        if [ -f "$RADIO/updates-ours" ] && "$RADIO/pick" tmpfs-bound; then rf_tmpfs=1
-        else echo 'WARN: radio: firmware search folder unavailable (mounted)'; return 0; fi
-    fi
-    # Stage by inode at INSTALL. The digest name keeps this boot's image
-    # stable when a later package atomically replaces fw-psi or fw-tim.
-    rf_pins=
-    if [ "${#rf_stock}" = 32 ]; then rf_pins="stock $rf_stock
-"; fi
-    for rf_n in $rf_images; do
-        rf_rec=$HERE/recipes/fw-$rf_n.bin
-        rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
-        rf_file=$RADIO/fw-$rf_n/${RADIO_FW#/lib/firmware/}
-        if [ ! -e "$rf_file" ] && [ "$(md5 "$rf_file.kept")" = "$rf_want" ]; then
-            mv -f "$rf_file.kept" "$rf_file" && sync ||
-                { echo "WARN: radio: firmware image $rf_n could not be restored"; continue; }
-        fi
-        if [ "$(md5 "$rf_file")" != "$rf_want" ]; then
-            mkdir -p "${rf_file%/*}" || { echo "WARN: radio: cannot prepare image folder $rf_n"; continue; }
-            rm -f "$rf_file.new"
-            rf_why=$(bin_edit "$rf_rec" "$ROOT$RADIO_FW" "$rf_file.new" 2>&1) ||
-                { rm -f "$rf_file.new"; echo "WARN: radio: firmware image $rf_n not made ($rf_why)"; continue; }
-            { sync && mv -f "$rf_file.new" "$rf_file" && sync; } 2>/dev/null ||
-                { rm -f "$rf_file.new"; echo "WARN: radio: firmware image $rf_n not stored"; continue; }
-        fi
-        rf_stage=$RADIO/images/$rf_want/${RADIO_FW#/lib/firmware/}
-        if [ ! "$rf_file" -ef "$rf_stage" ]; then
-            { mkdir -p "${rf_stage%/*}" && rm -f "$rf_stage.new" && ln "$rf_file" "$rf_stage.new" &&
-              mv -f "$rf_stage.new" "$rf_stage" && sync; } ||
-                { rm -f "$rf_stage.new"; echo "WARN: radio: firmware image $rf_n could not be staged"; continue; }
-        fi
-        rm -f "$RADIO/fw-$rf_n.bin"   # the unused flat copy from an older install
-        rf_label=$rf_n; [ "$rf_n" != psi ] || rf_label=psi-enabled
-        rf_pins="$rf_pins$rf_label $rf_want
-"
-    done
-    { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
-        { rm -f "$RADIO/fw.pins.new"; echo 'WARN: radio: firmware pins not written (every boot loads the stock image)'; }
-    if [ "$rf_tmpfs" = 0 ] && ! radio_claim_updates; then
-        echo 'WARN: radio: firmware search folder unavailable (trial skipped)'
-        return 0
-    fi
-    # The stock udev helper searches this versioned base before the base
-    # image. With no volatile active link it falls through to stock.
-    if [ "$(readlink "$ROOT$RADIO_VERSION")" != "$ROOT$RADIO_ACTIVE" ]; then
-        if [ -e "$ROOT$RADIO_VERSION" ] || [ -L "$ROOT$RADIO_VERSION" ]; then
-            echo 'WARN: radio: firmware search folder unavailable (version directory)'
-        else
-            root_rw
-            ln -s "$ROOT$RADIO_ACTIVE" "$ROOT$RADIO_VERSION" && sync ||
-                echo 'WARN: radio: firmware search folder unavailable (version link)'
-        fi
-    fi
 }
 # Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
 # "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
@@ -766,23 +681,16 @@ opt_state() {
 radio_updates_mounted() {
     awk -v d="$ROOT$RADIO_UPDATES" '$2 == d {found=1} END {exit !found}' "$ROOT/proc/mounts" 2>/dev/null
 }
-radio_claim_updates() {
-    ru_dir=$ROOT$RADIO_UPDATES
-    if [ ! -e "$ru_dir" ] && [ ! -L "$ru_dir" ]; then
-        root_rw
-        # Write ownership before creating the directory so REMOVE also handles a cut here.
-        { : > "$RADIO/updates-ours" && sync && mkdir "$ru_dir" && sync; } 2>/dev/null
-    else
-        [ -d "$ru_dir" ] && [ ! -L "$ru_dir" ] &&
-            ru_entries=$(ls -A "$ru_dir" 2>/dev/null) && [ -z "$ru_entries" ] || return 1
-        [ -f "$RADIO/updates-ours" ] ||
-            { printf 'borrowed\n' > "$RADIO/updates-ours.new" && sync &&
-              mv -f "$RADIO/updates-ours.new" "$RADIO/updates-ours" && sync; } 2>/dev/null
-    fi
-}
-radio_clean() {
-    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
-    radio_drop_psi || { err 'radio: psi image cleanup pending'; return 1; }
+# Remove the images and lookup paths installed by older releases. Keep legacy
+# bind source directories until detach can be confirmed by device and inode.
+radio_clean_images() {
+    for rc_tree in fw-tim fw-psi fwroot; do
+        rc_image=$RADIO/$rc_tree/${RADIO_FW#/lib/firmware/}
+        rm -f "$rc_image" "$rc_image.new" "$rc_image.kept" || return 1
+    done
+    rm -f "$RADIO/fw-tim.bin" "$RADIO/fw-psi.bin" || return 1
+    rm -rf "$RADIO/images" || return 1
+    rm -f "$RADIO/fw.pins" "$RADIO/fw.pins.new" || return 1
     if [ "$(readlink "$ROOT$RADIO_VERSION")" = "$ROOT$RADIO_ACTIVE" ]; then
         root_rw
         rc_active=$ROOT$RADIO_ACTIVE
@@ -823,7 +731,12 @@ radio_clean() {
             fi
         fi
     fi
-    rm -rf "$RADIO" && sync
+    rm -rf "$RADIO/fw-tim" "$RADIO/fw-psi" "$RADIO/fwroot" || return 1
+    rm -f "$RADIO/updates-ours" "$RADIO/updates-ours.new"
+}
+radio_clean() {
+    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    radio_clean_images && rm -rf "$RADIO" && sync
 }
 
 # All or nothing: after the precheck, every file is backed up (first install) and replaced by the

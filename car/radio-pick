@@ -2,18 +2,17 @@
 # CMU TUNE item radio: which wl12xx module this boot loads (BusyBox 1.19.2 ash on the CMU).
 # Installed as /data_persist/cmu-tune/radio/pick. The stock /jci/scripts/start_wifi.sh, edited by the
 # item (patches/radio_select.py), starts the prepare worker. Its original shell owns the deadline,
-# the literal stock insertion and publication through the versioned firmware directory. If a
+# the literal stock insertion and the diagnostic admission report. If a
 # pending init still owns the name, the original shell follows it before SDIO.
 #
-#   pick prepare OWNER_PID     boot worker: stage, insert and submit a proposal to the original shell
+#   pick prepare OWNER_PID     boot worker: record admission, insert and report to the original shell
 #   pick                       synchronous entry for earlier launchers
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
-#   pick seed                  at INSTALL: publish the first request only if absent
 #   pick unbind-remove         on REMOVE: hide our image; fail while our mount is still attached
 #
 # The diagnostic copy ($D/wl12xx-diag.ko, made on the car at INSTALL from the car's own stock module)
-# is chosen only when everything below holds; otherwise this boot is stock and unscored (nothing
+# is chosen only when everything below holds; otherwise the stock driver runs (nothing
 # written but the line for this boot, /tmp/cmutune-radio):
 #   wl12xx not loaded yet (never unloaded), wireless Android Auto on (AA DR's guard/waa-on: only its
 #   daemon can confirm), not a calibration boot (check-config.sh's first-check witness, else the
@@ -166,94 +165,21 @@ fw_stock() {
     [ "${stock_sum%% *}" = "$stock_pin" ]
 }
 
-# The firmware image the daemon asks for (radio/want, one line "fw=stock|psi|tim gen=<n> seq=<n>"): stock unless
-# the line is exactly that, the image is there with the md5 INSTALL pinned (radio/fw.pins), it never failed to
-# come up (bad) and the helper's first search folder is ours and empty. Sets w_fw and w_why.
-want_fw() {
-    w_fw=stock; w_why=-
-    [ -f "$D/want" ] && [ ! -L "$D/want" ] || return 0
-    IFS= read -r wl < "$D/want" 2>/dev/null || { w_why=want-unreadable; return 0; }
-    # read strips the newline and can discard NUL bytes. Check the byte count of the entire file.
-    want_len=$(wc -c < "$D/want" 2>/dev/null) || { w_why=want-unreadable; return 0; }
-    [ "$want_len" -eq "$((${#wl} + 1))" ] || { w_why=want-unknown; return 0; }
-    case "$wl" in fw=*\ gen=*\ seq=*) ;; *) w_why=want-unknown; return 0;; esac
-    wn=${wl#fw=}; wn=${wn%% *}; wr=${wl#* gen=}
-    wg=${wr%% seq=*}; ws=${wr#* seq=}
-    case "$wg" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
-    case "$ws" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
-    [ "$wl" = "fw=$wn gen=$wg seq=$ws" ] || { w_why=want-unknown; return 0; }
-    case "$wn" in
-        stock) return 0;;
-        tim) pin_name=tim;;
-        psi) pin_name=psi-enabled;;   # v1.6.5's plain psi pin does not opt in
-        *) w_why=want-unknown; return 0;;
-    esac
-    wp=$(awk -v n="$pin_name" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
-    [ "$wn" != psi ] || [ -n "$wp" ] || { w_why=not-shipped; return 0; }
-    case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
-    wi=$D/fw-$wn/$FW_FILE
-    [ -f "$wi" ] || wi=$wi.kept
-    [ -f "$wi" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
-    [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && ! fw_mounted &&
-        fw_entries=$(ls -A "$UPDATES" 2>/dev/null) && [ -z "$fw_entries" ] ||
-        { w_why=updates-not-ours; return 0; }
-    # INSTALL hard-linked these bytes into the digest directory. A repair
-    # that replaces fw-$wn cannot redirect an already selected digest.
-    image=$D/images/$wp/$FW_FILE
-    [ "$(readlink "$ROOT/lib/firmware/3.0.35")" = "$ROOT/var/run/cmutune-radio-fw/active" ] &&
-        [ "$image" -ef "$wi" ] || { w_why=stage-failed; return 0; }
-    # The pinned car image is 373172 bytes. Read it in one block so a
-    # stalled flash read cannot pin a partly written tmpfs file.
-    stat -f -c '%a %S' "$FW_RAM" | awk 'END {exit !($1 * $2 >= 393216)}' &&
-        mkdir "$FW_RAM/active" && mkdir "$radio_dir" ||
-        { w_why=stage-failed; return 0; }
-    if ! dd if="$image" bs=393216 count=1 > "$radio_bytes" 2>/dev/null; then
-        rm -f "$radio_bytes"; w_why=stage-failed; return 0
-    fi
-    [ "$(md5sum "$radio_bytes" 2>/dev/null | cut -c1-32)" = "$wp" ] ||
-        { rm -f "$radio_bytes"; w_why=$wn-md5; return 0; }
-    # This link is dormant until the original stock shell opens fd 6 on
-    # this directory. No worker can publish by resuming a delayed syscall.
-    ln -s "/proc/$radio_owner/fd/6/.bytes.$radio_owner" "$radio_file" ||
-        { rm -f "$radio_bytes"; w_why=stage-failed; return 0; }
-    w_fw=$wn; w_pin=$wp
-}
-
 # Shared with the pinned start_wifi.sh recipe. Only the owner of the decision
 # calls this function. A worker can submit a digest and a row on stdout.
 # begin radio result
-radio_paths() {
-    radio_dir=$FW_RAM/active/ti-connectivity
-    radio_file=$radio_dir/wl128x-fw-4-sr.bin
-    radio_bytes=$radio_dir/.bytes.$radio_owner
-}
-radio_discard() {
-    if [ -d "$radio_dir" ] && [ ! -L "$FW_RAM/active" ]; then
-        # Release the pages even if an abandoned hash still has the inode open.
-        [ ! -f "$radio_bytes" ] || : > "$radio_bytes"
-        rm -f "$radio_bytes"
-        if [ "$(readlink "$radio_file" 2>/dev/null)" = "/proc/$radio_owner/fd/6/.bytes.$radio_owner" ]; then
-            rm -f "$radio_file"
-        fi
-        rmdir "$radio_dir" "$FW_RAM/active" 2>/dev/null || :
-    fi
-}
 radio_result() {
-    radio_trial=
-    radio_pin=${radio_reply%% *}
+    # Legacy workers prefix their line with a digest. Only a stock/unknown
+    # firmware report can accompany an admitted diagnostic driver.
     radio_line=${radio_reply#* }
     case "$radio_line" in
         'radio_pick driver=stock '*|'radio_pick driver=existing '*) return;;
-        'radio_pick driver=diag reason=armed '*) ;;
-        *) radio_line=; return;;
+        'radio_pick driver=diag reason=armed '*)
+            if [ "$radio_rc" = 0 ]; then
+                case " $radio_line " in *' fw=stock '*|*' fw=unknown '*) return;; esac
+            fi;;
     esac
-    [ "$radio_rc" = 0 ] || { radio_line=; return; }
-    case " $radio_line " in *' fw=psi '*|*' fw=tim '*) ;; *) return;; esac
-    case "$radio_pin" in ''|*[!0-9a-f]*) radio_line=; return;; esac
-    if [ "${#radio_pin}" != 32 ] || [ ! -f "$radio_bytes" ] || [ ! -L "$radio_file" ]; then
-        radio_line='radio_pick driver=diag reason=publish-failed out=- fw=unknown'
-    else radio_trial=yes
-    fi
+    radio_line=
 }
 radio_note() {
     [ -n "$radio_line" ] || return 0
@@ -287,10 +213,10 @@ said() {
     reported_fw=${3:-stock}
     if [ "$reported_fw" = stock ] && ! fw_stock; then reported_fw=unknown; fi
     sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=$reported_fw"
-    [ "${4:--}" = - ] || sl="$sl fwwhy=$4"
-    steps="$hash_stock_ms/$hash_diag_ms/$want_ms/$prepare_ms/$insert_times/$correct_ms/$commit_ms"
+    # Keep the eight timing columns. Firmware staging and correction are retired.
+    steps="$hash_stock_ms/$hash_diag_ms/-/$prepare_ms/$insert_times/-/$commit_ms"
     [ "$steps" = -/-/-/-/-/-/-/- ] || sl="$sl ms=$steps"
-    printf '%s %s\n' "${w_pin:--}" "$sl"
+    printf '%s %s\n' "-" "$sl"
 }
 
 insert_candidate() {
@@ -312,8 +238,8 @@ insert_candidate() {
 }
 
 pick() {
-    hash_stock_ms=-; hash_diag_ms=-; want_ms=-; prepare_ms=-
-    insert_times=-/-; correct_ms=-; commit_ms=-
+    hash_stock_ms=-; hash_diag_ms=-; prepare_ms=-
+    insert_times=-/-; commit_ms=-
     [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded unknown; return 1; }
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
@@ -354,12 +280,10 @@ pick() {
     module_sum=$(md5sum "$CAND" 2>/dev/null | cut -c1-32)
     radio_elapsed; hash_diag_ms=$radio_lap
     [ "$module_sum" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
-    want_fw
-    radio_elapsed; want_ms=$radio_lap
     j_out=$((j_out + 1))
     # Durable preparation is harmless until the kernel has seen an attempt.
     STATE=./prepared
-    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad"; written=$?
+    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad"; written=$?
     radio_elapsed; prepare_ms=$radio_lap
     [ "$written" = 0 ] || { said stock state-unwritable; return 1; }
     cut_here 6
@@ -373,12 +297,6 @@ pick() {
         if [ "$inserted" -gt 128 ] || [ -d "$ROOT/sys/module/wl12xx" ]; then
             said existing init-unavailable unknown; return 1
         fi
-        if [ "$w_fw" != stock ]; then
-            w_why=-
-            radio_clock; radio_start=$radio_now
-            j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || w_why=state-unwritable
-            radio_elapsed; correct_ms=$radio_lap
-        fi
     elif [ "${1:-}" = prepare ]; then
         IFS= read -r state 2>/dev/null < "$ROOT/sys/module/wl12xx/initstate" && [ "$state" = live ] ||
             { said existing init-unavailable unknown; return 1; }
@@ -390,16 +308,16 @@ pick() {
     written=$?
     radio_elapsed; commit_ms=$radio_lap
     [ "$written" = 0 ] || { said existing state-unwritable unknown; return 1; }
-    [ "$inserted" = 0 ] || { said stock insert-failed stock "$w_why"; return 1; }
-    said diag armed "$w_fw" "$w_why"
+    [ "$inserted" = 0 ] || { said stock insert-failed stock; return 1; }
+    said diag armed stock
 }
 
 # Older launchers call pick synchronously with no arguments. Keep that entry
-# point: it owns the lock and can publish only after insmod returns success.
+# point: it owns the lock and can publish the diagnostic report after insmod returns success.
 # A killed caller leaves only a prepare process, which cannot publish.
 direct_pick() {
     radio_report=$ROOT/tmp/cmutune-radio
-    radio_owner=$$; radio_paths
+    radio_owner=$$
     if [ -d "$ROOT/sys/module/wl12xx" ]; then
         if [ ! -s "$radio_report" ]; then
             radio_line='radio_pick driver=existing reason=loaded out=- fw=unknown'
@@ -412,20 +330,8 @@ direct_pick() {
         radio_note; echo "$radio_line"; return 1
     fi
     (umask 077; mkdir -p "$FW_RAM") || return 1
-    # No core is loaded. The previous synchronous caller could have left
-    # its completed publication here; remove it before classifying stock.
-    if [ -L "$FW_RAM/active" ]; then
-        rm -f "$FW_RAM/active" || return 1
-    elif [ -d "$radio_dir" ] && [ ! -L "$radio_dir" ]; then
-        rm -f "$radio_file" || return 1
-        radio_discard
-    fi
     radio_reply=$(exec 9>&-; pick); radio_rc=$?
     radio_result
-    if [ "$radio_trial" = yes ]; then
-        mv -f "$radio_bytes" "$radio_file" || radio_line='radio_pick driver=diag reason=publish-failed out=- fw=unknown'
-    else radio_discard
-    fi
     rm -f "$FW_RAM/enter.$$"
     radio_note
     [ -z "$radio_line" ] || echo "$radio_line"
@@ -437,7 +343,7 @@ case "${1:-}" in
     prepare)
         # An older launcher omits the owner and cannot publish this proposal.
         case "${2:-}" in ''|*[!0-9]*) exit 1;; esac
-        radio_owner=$2; radio_paths
+        radio_owner=$2
         pick prepare;;
     tmpfs-bound) [ "$(fw_source)" = "$FW_SLOT" ];;
     unbind) fw_unbind;;

@@ -674,9 +674,6 @@ ct_apply() {
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     unset CMUTUNE_RADIO_REARM
-    if grep -q '^WARN: radio: firmware search folder unavailable' "$OUT"; then
-        CT_RADIO_NOTE='\nWi-Fi firmware setup skipped.'
-    fi
     CT_REARM_PINS=$(sed -n 's/^radio-rearm //p' "$OUT")
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
@@ -815,7 +812,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     fi
     # An AA DR update joins the old daemon, which may have published a request
     # on exit after Phase 1 cleared it. Clear that request before any restart.
-    if [ -d "$RADIO" ] && ! (lock_mounts && radio_clear_want) > "$OUT" 2>&1; then
+    if ! (lock_mounts && radio_clear_want) > "$OUT" 2>&1; then
         log_block 'radio: clearing the request' "$OUT"
         step_fail CMU_TUNE 'Wi-Fi request not cleared'; return 0
     fi

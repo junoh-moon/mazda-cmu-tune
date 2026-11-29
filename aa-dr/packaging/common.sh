@@ -1379,7 +1379,8 @@ provision_waa_state() {
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
     [ -d "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ] || return 0
-    for waa_record in "$waa_state_dir"/ap-*; do
+    for waa_record in "$waa_state_dir"/ap-* "$waa_state_dir/radio-arm" "$waa_state_dir/.radio-arm.new" \
+                      "$waa_state_dir/radio-arm-retired" "$waa_state_dir/.radio-arm-retired.new"; do
         remove_entry "$waa_record" || {
             echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
             break

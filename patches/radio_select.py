@@ -8,8 +8,8 @@ cannot order it). Two exact text edits, made on the car by car/textedit.awk from
 (tools/make_recipes.py); this module is the host oracle for them:
 
 1. start_wifi.sh: replace the stock wl12xx.ko insertion line. Run only optional work in a child.
-   The original shell owns the deadline, verifies live initialization and publishes
-   the accepted firmware or runs the literal stock insertion.
+   The original shell owns the deadline, verifies live initialization and records
+   the accepted driver or runs the literal stock insertion. The chip firmware stays stock.
    A loaded module is never unloaded. The surrounding module and interface setup stays.
 2. check-config.sh: before its calibration test, one line leaves a witness of the boot's FIRST
    check in tmpfs: the directory /tmp/cmutune-radio-cfg, with a file "nvs" in it when the

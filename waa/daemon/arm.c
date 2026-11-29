@@ -1,25 +1,5 @@
-/* The radio challenger (daemon/README.md "Radio challenger", waa/ap/README.md "Challenger parts in the AP start").
- *
- * Why: the first drive's multi-second one-way stalls and audio gaps have car-side suspects (private stall-20261125
- * SYNTHESIS, radio-load-20261125): the firmware's empty TIM under the Bluetooth coexistence gate, the phone's
- * power-save announcement, the channel. The countermeasures run as whole sets, one challenger at a time, against
- * OLD (today's start: channel 6, stock firmware, no U-APSD line):
- *   Study option only: N1 firmware psi, channel 1      N2 firmware psi, channel 6
- *   N3 firmware tim + U-APSD line   N4 U-APSD line only (also where the list lands without a loadable image)
- * OLD boots first. Ten playing minutes per side may still leave the trial inconclusive.
- * arm_plan keeps a winner or advances after a loss or eight inconclusive ready ignitions.
- * OLD's minutes carry over to the next challenger. An exhausted list stays on OLD.
- *
- * The firmware is chosen by the stock Wi-Fi start, which can follow daemon startup: want (CMU TUNE's radio directory) always says
- * what the next eligible boot needs, and the selector's result line (fw=) says what was really loaded; a boot
- * counts for what really ran (asked for an image, got stock: an OLD boot; twice: the image challengers go).
- *
- * The guard (a challenger in force): the AP start's own fallback (ap.sh), the AP lost, no media after the
- * credentials, an end nobody asked for, a stall of 5 s or more, after selection two playing minutes above both 30 gaps of 200 ms and
- * twice the OLD minutes' median, two challenger boots in a row whose AP start was launched and never became ready.
- * Each drops the challenger for good (radio-arm-retired; want never names it again). Its AP-start parts (the line,
- * channel 1) restart the AP on OLD inside the boot; a loaded image cannot be unloaded: the session goes on, want
- * stops asking for it, nothing more of that boot is counted. */
+/* Boot coordination for the diagnostic radio selector. No challenger is shipped.
+ * The historical controller below also handles the startup worker handoff. */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
@@ -37,13 +17,9 @@
 static const char ARM_FILE[] = "radio-arm", RETIRED_FILE[] = "radio-arm-retired";
 /* Startup recovery writes these while the coordinator can checkpoint a dial. */
 static const char ARM_STAGE[] = ".radio-arm.new", RETIRED_STAGE[] = ".radio-arm-retired.new";
-/* The challengers, in order: name, firmware image (CMU TUNE's selector), channel 1, the U-APSD line. */
-const struct arm_set arm_list[] = {
-#ifdef ARM_WITH_PSI
-    {"n1", PART_PSI | PART_C1}, {"n2", PART_PSI},
-#endif
-    {"n3", PART_TIM | PART_U}, {"n4", PART_U}};
-const unsigned arm_count = sizeof arm_list / sizeof *arm_list;
+/* The sentinel is not an eligible setting. */
+const struct arm_set arm_list[] = {{NULL, 0}};
+const unsigned arm_count = sizeof arm_list / sizeof *arm_list - 1;
 #define ARM_LIST arm_count
 
 /* a list position's name; past the list: "old" */
@@ -841,7 +817,7 @@ static int g_running = -1;    /* the side whose totals this boot's data feed; -1
 static int g_restart, g_wireless, g_streak, g_dirty;
 static int g_played, g_play_requested, g_play_observed, g_booting, g_retire_pending, g_wait;
 enum { FW_UNKNOWN = PART_FW + 1 };
-static unsigned g_fw;          /* the image the selector really loaded (PART_PSI, PART_TIM, 0 stock) */
+static unsigned g_fw = FW_UNKNOWN; /* the image the selector really loaded (PART_PSI, PART_TIM, 0 stock) */
 static unsigned g_asked, g_asked_pos;       /* the image want asked for at this boot's Wi-Fi start (as on flash at the boot) */
 static int g_no_radio_dir;     /* there is no selector directory to put a request in */
 static char g_want[8] = "n/a"; /* what want says now */
@@ -1260,6 +1236,15 @@ static void boot_trial(const char *boot, enum arm_action action)
     int timed_out = action == ARM_BOOT_TIMEOUT;
     if (timed_out)
         note("radio_arm_selector_timeout fw=unknown");
+    if (!arm_count) {
+        /* Still wait for Wi-Fi startup. Never read a previous trial, create a
+           checkpoint, or ask the selector for next boot's firmware. */
+        g.dec = (int)arm_count;
+        g.side = SIDE_NONE;
+        g_fw = FW_UNKNOWN;
+        g_booting = 0;
+        return;
+    }
     int want_cleared = read_fw(boot, timed_out);
     int changed = retired_read();
     char ap_try[32];
@@ -1585,6 +1570,7 @@ int arm_cancel_start(void)
 
 const char *arm_start(void)
 {
+    if (!arm_count) return "a";
     prepare_start();
     const char *reason = !g_ok ? "no-record" : g.dec == (int)ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
     g_streak = 0;

@@ -299,17 +299,16 @@ class Install(unittest.TestCase):
         # none at all (the pattern matches nothing): no warning
         r = self.i.install()
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        # (the radio challenger's record radio-arm and its drops radio-arm-retired, waa/daemon/arm.c, are kept:
-        # a decision survives updates; only REMOVE clears them)
+        # INSTALL discards checkpoints from the retired comparison, including staged writes.
         for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'ap-a-later-record', 'other',
-                     'radio-arm', 'radio-arm-retired'):
+                     'radio-arm', 'radio-arm-retired', '.radio-arm.new', '.radio-arm-retired.new'):
             (state / name).write_text('x\n')
         (state / 'ap-dir').mkdir()
         r = self.i.install()
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         self.assertNotIn('cannot forget the access point start records', r.stdout)
-        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other', 'radio-'))),
-                         ['ap-dir', 'other', 'radio-arm', 'radio-arm-retired'])
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other', 'radio-', '.radio-'))),
+                         ['ap-dir', 'other'])
         self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
         # an install that prepares no wireless leaves the state directory as it is
         for name in ('ap-tuned-try', 'ap-tuned-refused'):

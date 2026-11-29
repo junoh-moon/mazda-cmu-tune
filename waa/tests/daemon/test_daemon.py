@@ -28,7 +28,6 @@ sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
 from radio_fixture import radio_fixture
 
 DAEMON = sys.argv[1:]
-PSI_STUDY = DAEMON[-1].endswith("-psi")
 del sys.argv[1:]
 
 
@@ -585,66 +584,6 @@ class Trial(unittest.TestCase):
             row = re.search(r"fwgate n=(\d+)/", self.log())
             self.assertGreaterEqual(int(row[1]), 12, "worker did not sample the gate at 2 Hz")
 
-    def test_radio_stock_chip_never_confirms_tim(self):
-        self.radio_session_fixture()
-        self.diagnostic_radio()
-        self.challenger("n3")
-        self.use_clock()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        # The first word can retire the AP before the other reply arrives.
-        self.logged("fwid=80caf080/", 12)
-        sta = self.root / "debug/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
-        for n in range(3):
-            for counter in ("rx_bytes", "tx_bytes"):
-                (sta / counter).write_text(f"{100 * n}\n")
-            self.advance(11)
-            time.sleep(.3)
-        self.assertFalse((self.root / "radio/confirm").exists(), "the stock chip confirmed tim")
-        self.logged("radio_arm_image_mismatch")
-        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
-
-    def test_radio_unreadable_node_withholds_trial_totals(self):
-        self.check_radio_unresolved_node(admitted=None)
-
-    def test_radio_unadmitted_node_withholds_trial_totals(self):
-        self.check_radio_unresolved_node(admitted=False)
-
-    def check_radio_unresolved_node(self, admitted):
-        self.radio_session_fixture()
-        self.diagnostic_radio()
-        self.challenger("n3")
-        self.use_clock()
-        _, state = self.aac_state()
-        node = self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2"
-        healthy = node.read_bytes()
-        node.write_bytes(b"" if admitted is None else
-                         struct.pack("<4s32I", b"WTR2", 1, 1000, 3, *([0] * 29)))
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                           "1 100 60099 60000 6 6 0 100 0 1 0 -\n")
-        self.advance(61)
-        self.logged("agap r=1 ")
-        self.logged("fwgate ")
-        pending = (self.state / "radio-arm").read_text()
-        node.write_bytes(healthy)
-        self.advance(11)
-        self.logged("radio_arm_image_mismatch", 12)
-        resolved = (self.state / "radio-arm").read_text()
-        print(f"unresolved node feat={admitted}: {pending.split(' s=')[-1].strip()} "
-              f"after mismatch: {resolved.split(' s=')[-1].strip()}", flush=True)
-        for record in (pending, resolved):
-            self.assertRegex(record, r",\d+/0/0/0/0(?: |$)", "unresolved image banked playing time or gaps")
-
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""
         d = self.root / "dp/mx5-aa-dr/waa"
@@ -807,33 +746,6 @@ class Trial(unittest.TestCase):
                       "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "
                       "verdict_why=- offer_why=- session=wired", self.log())
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
-
-    def test_early_dial_gets_a_hold_during_slow_radio_boot_writes(self):
-        syncs = self.root / "trial-syncs"
-        self.env["WAA_TEST_ARM_START_DELAY"] = str(syncs)
-        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
-        (self.ap / "ready-on-up").touch()
-        self.bus()
-        master, link = self.connect(query=True)
-        self.addCleanup(os.close, master)
-        self.bca_barrier()  # the dial is pending for the first BCA query
-        since = time.monotonic()
-        self.launch_daemon(trace=self.root / "trial-trace")
-        kind, payload = link.recv(7, "first frame")
-        first = time.monotonic() - since
-        if kind == 9:
-            self.assertEqual(payload, b"")
-            link.expect(1, 8)
-        offer = time.monotonic() - since
-        self.logged("ap_start bds=")
-        lines = syncs.read_text().splitlines()
-        print(f"slow radio boot: {lines}; first type={kind} +{first:.3f} s; offer +{offer:.3f} s", flush=True)
-        self.assertEqual([line.rsplit(" ", 1)[0] for line in lines],
-                         ["record begin", "record end", "want begin", "want end"])
-        self.assertLess(first, 2.5, f"first frame waited {first:.3f} s for radio boot writes")
-        self.assertEqual(kind, 9, "a pending boot must hold the early dial")
-        started = int(re.search(r"^(\d+) ap_start ", self.log(), re.M)[1])
-        self.assertLessEqual(int(lines[-1].rsplit(" ", 1)[1]), started)
 
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
         """Measured with strace: the poll adds one openat of the adapter's state per second while an aac
@@ -1010,6 +922,16 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected")
         self.assertRegex(self.log(), r"finish reason=disconnected .*pre_offer_frames=8:1")
 
+    @staticmethod
+    def write_video(aac, sid, ended, starts, frames):
+        lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))
+        (aac / "video.t").write_text(
+            f"vidmon=1 pid=4242 resolved=1 pub=thread probe=1 vdrop=off sid={sid} ended={ended} starts={starts} frames={frames} "
+            f"out={frames} bytes=0 keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 "
+            "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=10 "
+            f"{lists} worst=- oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n")
+        (aac / "video.t").rename(aac / "video")
+
     def test_video_window_row_counts_this_sessions_video(self):
         """main.c finish -> vwin.c: the frame count is this session's (video.c video_session_count, from the
         record at CONNECTED to the end), never the earlier session's record of the same aap_service."""
@@ -1021,23 +943,14 @@ class Trial(unittest.TestCase):
         (inst / "video-window").chmod(0o600)
         (aac / "vwin").write_text("window=8 pid=4242\n")
 
-        def video(sid, ended, starts, frames):
-            lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))
-            (aac / "video.t").write_text(
-                f"vidmon=1 pid=4242 resolved=1 pub=thread probe=1 vdrop=off sid={sid} ended={ended} starts={starts} frames={frames} "
-                f"out={frames} bytes=0 keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 "
-                "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=10 "
-                f"{lists} worst=- oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n")
-            (aac / "video.t").rename(aac / "video")
-
-        video(1, 1, 2, 900)  # an earlier session's record of this aap_service, deinit done
+        self.write_video(aac, 1, 1, 2, 900)  # an earlier session's record of this aap_service, deinit done
         self.env.update(WAA_AAC_DIR=str(aac), WAA_VIDEO_WINDOW=str(inst / "video-window"))
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         tcp = self.happy(link)
         self.logged("tcp_accepted source=active")
-        video(2, 0, 1, 30)  # this session's record: played, 30 frames
+        self.write_video(aac, 2, 0, 1, 30)  # this session's record: played, 30 frames
         tcp.close()
         self.logged("finish reason=disconnected")
         self.assertRegex(self.log(), r"vwin state=window=8 file=8 frames=30 starts=1 connected_ms=\d+ next=8 why=- "
@@ -1702,8 +1615,7 @@ class Trial(unittest.TestCase):
         self.assertLess(log.index("ap chsw_probe fixture=1"), log.index("finish reason=stop-marker"))
 
         self.assertIn("agap r=2 ", log)
-        self.assertIn(" s=1/1000/1/0/0,0/0/0/0/0 ", (self.state / "radio-arm").read_text(),
-                      "stop-time 1400 ms gap or post-request play reached the comparison")
+        self.assertFalse((self.state / "radio-arm").exists())
         observed = int((state.parent / "radio-stop").read_text())
         probe = int(re.search(r"agap r=2 t=(\d+)/", log)[1])
         self.assertLessEqual(requested, observed)
@@ -2636,7 +2548,6 @@ class Trial(unittest.TestCase):
     def test_stock_radio_owner_releases_held_dial(self):
         self.use_clock()
         self.prepare_guard()
-        self.challenger("n4")
         (self.root / "guard-error").unlink()
         for mode in ("mode", "guard-mode"):
             (self.root / mode).write_text("1")
@@ -2648,8 +2559,7 @@ class Trial(unittest.TestCase):
         self.logged("ap NMS is using wlan0")
         self.logged("ap_retry requires=eligible-dial")
         self.logged("ap_retry waiting=stock-owner")
-        record = self.state / "radio-arm"
-        self.assertIn(" pend=0 ", record.read_text(), "stock ownership left an unfinished challenger charge")
+        self.assertFalse((self.state / "radio-arm").exists())
         self.advance(15)
         self.assertEqual(self.log().count("ap_start bds="), 1)
         self.assertEqual((self.root / "rules").read_text(), "")
@@ -3130,25 +3040,24 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("rfcomm source=query"), 2)
         self.assertEqual(sum(l.startswith("arm ") for l in self.shim.lines), 2)
 
-    def challenger(self, name):
-        """The radio challenger (daemon/arm.c) in force at this boot: the drops of the ones before it, the image
-        CMU TUNE's selector loaded at the Wi-Fi start (/tmp/cmutune-radio fw=) and the want that asked for it."""
+    def legacy_trial(self, name, decision="-"):
+        """Persist the v1.6.8 checkpoint, retirements and next firmware request."""
         self.state.mkdir(mode=0o700, exist_ok=True)
-        # The current controller's empty checkpoint at the next challenger start.
+        # v1.6.8 arm_format, with an empty checkpoint at the next start.
         hist = ",".join(["0"] * 65)
         stats = "0/0/0/0/0,0/0/0/0/0"
         identity = f"claim={stats} chipmax=0/0/0/0/0/0"
         (self.state / "radio-arm").write_text(
-            f"gen=3 boot=00000000-0000-4000-8000-000000000003 c={name} dec=- ask=c side=c last=o "
+            f"gen=3 boot=00000000-0000-4000-8000-000000000003 c={name} dec={decision} ask=c side=c last=o "
             f"pend=0 rd=0 ready=0 ub=0 na=0 gp=0 gr=0 s={stats} h={hist} np=0 {identity} "
             f"before={stats} {identity} h={hist} bootclaim=0 peaks=0/0 "
             "tail=0/0/0/0/0/0/0/0/0/1/0/0,0/0/0,0/0/0,0/0/0,0/0/0 legs=- score=1 end\n")
-        before = {"n1": [], "n3": [], "n4": ["n3"]}[name]
+        before = {"n3": [], "n4": ["n3"]}[name]
         if before:
             (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))
             (self.state / "radio-arm-retired").chmod(0o600)
-        fw = {"n1": "psi", "n3": "tim", "n4": "stock"}[name]
-        pos = int(name[1]) - (1 if PSI_STUDY else 3)
+        fw = {"n3": "tim", "n4": "stock"}[name]
+        pos = int(name[1]) - 3
         (self.root / "radio/want").write_text(f"fw={fw} gen=3 seq={pos}\n")
         driver = "stock" if name == "n4" else "diag"
         (self.root / "cmutune-radio").write_text(f"radio_pick driver={driver} reason=armed out=1 fw={fw}\n")
@@ -3248,19 +3157,15 @@ class Trial(unittest.TestCase):
         (self.ap / "blm").touch()
         if not daemon_first:
             self.start()
-        self.logged("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6")
-        record = self.state / "radio-arm"
-        wait_for(lambda: " rd=1 " in record.read_text())
-        self.assertIn(" ask=o side=o ", record.read_text())
-        self.assertIn(" na=0 ", record.read_text())
-        self.assertNotIn("uapsd_advertisement_enabled", (self.ap / "hostapd.conf").read_text())
+        self.logged("ap_start bds=")
+        self.assertFalse((self.state / "radio-arm").exists())
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
         self.shim.save("idle", "session-stopped")
         self.logged("finish reason=session-stopped")
-        wait_for(lambda: (radio / "want").read_text() == "fw=tim gen=3 seq=0\n")
+        self.assertFalse((radio / "want").exists())
         self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
 
         self.stop_daemon()
@@ -3274,71 +3179,9 @@ class Trial(unittest.TestCase):
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
         self.shim.restart("fixture-2")
         self.start(bus=False)
-        self.logged("radio_arm arm=n3 pos=1 side=chal reason=trial fw=tim ch=6")
-        wait_for(lambda: self.arms() == ["a", "b"] and self.channels() == ["6", "6"])
-        self.assertIn("uapsd_advertisement_enabled=1", (self.ap / "hostapd.conf").read_text())
-
-    def test_radio_slow_launch_checkpoint_leaves_dial_responsive(self):
-        self.check_slow_ap_checkpoint("launch")
-
-    def test_radio_slow_ready_checkpoint_leaves_dial_responsive(self):
-        self.check_slow_ap_checkpoint("ready")
-
-    def check_slow_ap_checkpoint(self, stage):
-        self.challenger("n3")
-        syncs = self.root / "ap-phase-syncs"
-        self.env["WAA_TEST_ARM_AP_DELAY"] = str(syncs)
-        self.start(ready=False)
-        if stage == "ready":
-            self.logged("ap_start bds=", 10)
-            (self.ap / "ready").touch()
-        wait_for(lambda: syncs.exists() and f"{stage} begin" in syncs.read_text(), 10)
-        since = time.monotonic()
-        master, link = self.connect()
-        try:
-            if stage == "ready":
-                self.logged("hold_write_ms=", 2.5)
-                self.assertLess(time.monotonic() - since, 2.5)
-                self.happy(link, start_timeout=7)
-                self.assertEqual(link.received[:2], [9, 1])
-            else:
-                self.assertEqual(link.recv(2.5, "hold during launch checkpoint"), (9, b""))
-                self.assertLess(time.monotonic() - since, 2.5)
-        finally:
-            os.close(master)
-        self.stop_daemon()
-
-    def test_radio_withdrawn_launch_clears_pending_before_stop(self):
-        self.challenger("n4")
-        syncs = self.root / "ap-phase-syncs"
-        self.env["WAA_TEST_ARM_AP_DELAY"] = str(syncs)
-        self.start(ready=False)
-        wait_for(lambda: syncs.exists() and "launch begin" in syncs.read_text())
-        self.memory(1)
-        self.logged("memory_block decision=ap")
-        record = self.state / "radio-arm"
-        # The cancellation uses the same asynchronous flash checkpoint path.
-        try:
-            wait_for(lambda: " pend=0 " in record.read_text(), 2)
-        except AssertionError:
-            pass
-        withdrawn = record.read_text()
-        self.stop_daemon()
-        self.assertEqual(self.daemon.returncode, 0, self.log())
-        self.assertEqual(self.arms(), [])
-        self.assertIn(" pend=0 ", record.read_text(), "clean stop retained a prepared charge")
-        self.assertIn(" pend=0 ", withdrawn, "withdrawn admission retained a prepared charge")
-
-    def test_radio_stop_during_launch_checkpoint_clears_pending(self):
-        self.challenger("n4")
-        syncs = self.root / "ap-phase-syncs"
-        self.env["WAA_TEST_ARM_AP_DELAY"] = str(syncs)
-        self.start(ready=False)
-        wait_for(lambda: syncs.exists() and "launch begin" in syncs.read_text())
-        self.stop_daemon()
-        self.assertEqual(self.daemon.returncode, 0, self.log())
-        self.assertEqual(self.arms(), [])
-        self.assertIn(" pend=0 ", (self.state / "radio-arm").read_text())
+        wait_for(lambda: self.arms() == ["a", "a"] and self.channels() == ["6", "6"])
+        self.assertIn("fw=stock", pick.read_text())
+        self.assertFalse((radio / "want").exists())
 
     def ap_start_ms(self):
         def stamp(event):
@@ -3358,7 +3201,7 @@ class Trial(unittest.TestCase):
         self.advance(.5)
         self.assertEqual(self.arms(), [])
         # Boot 73: daemon at 33.915 s, selector at about 36 s, BLM at 40.875 s.
-        self.challenger("n3")
+        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
         self.advance(1.6)
         try:
             self.logged("ap_start bds=", 2)
@@ -3369,7 +3212,6 @@ class Trial(unittest.TestCase):
             self.logged("ap_start bds=")
             self.fail(f"untagged selector waited for BLM: AP start +{self.ap_start_ms()} ms")
         print(f"selector at +2100 ms, AP start +{self.ap_start_ms()} ms, BLM absent", flush=True)
-        self.logged("radio_arm arm=n3")
         self.assertLessEqual(self.ap_start_ms(), 2100)
 
     def test_radio_no_selector_uses_stock_wifi_completion(self):
@@ -3382,7 +3224,6 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.arms(), [])
         (self.ap / "start_wifi_ready").touch()
         self.advance(2)
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown")
         self.logged("ap_start bds=")
         self.assertNotIn("radio_arm_selector_timeout", self.log())
 
@@ -3406,7 +3247,6 @@ class Trial(unittest.TestCase):
             late.symlink_to(self.shim.path, target_is_directory=True)
         finally:
             self.daemon.send_signal(signal.SIGCONT)
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown")
         self.logged("ap_start bds=")
 
     def test_radio_no_selector_or_markers_has_deadline(self):
@@ -3419,32 +3259,43 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.arms(), [])
         self.advance(2)
         self.logged("radio_arm_selector_timeout", 2)
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown")
         self.logged("ap_start bds=")
         self.advance(120)
         self.assertEqual(self.log().count("radio_arm_selector_timeout"), 1)
 
-    def test_radio_first_challenger_survives_native_guard_status(self):
-        self.prepare_guard()
-        name, channel = ("n1", 1) if PSI_STUDY else ("n3", 6)
-        self.challenger(name)
-        (self.root / "guard-error").unlink()
-        self.start(bus=False, ready=False)
-        self.logged(f"radio_arm arm={name}")
-        self.logged("ap ready at uptime ", 25)
-        self.assertIn(f"channel={channel}", next(row for row in self.log().splitlines() if "ap ready at uptime " in row))
-        # The guard checks status before its first NMS sample on the chosen channel.
-        wait_for(lambda: (self.root / "guard-samples").exists(), 12)
-        self.assertNotIn("initial AP facts unavailable", self.log())
+    def check_old_trial(self, name, decision="-"):
+        # Model the predecessor's pending checkpoint, request and named drops.
+        # Even if those files outlive INSTALL, the daemon must never consult them.
+        self.legacy_trial(name, decision)
+        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
+        prior = (self.state / "radio-arm").read_bytes()
+        want = self.root / "radio/want"
+        want.unlink()  # the selector INSTALL clears it before restart
+        boot = self.root / "boot-for-upgrade"
+        self.env["WAA_TEST_BOOT_ID"] = str(boot)
+        for ignition in (1, 2):
+            boot.write_text(f"00000000-0000-4000-8000-{ignition:012d}\n")
+            if ignition == 2:
+                self.shim.restart("next-ignition")
+            self.start(bus=ignition == 1)
+            wait_for(lambda: len(self.arms()) == ignition)
+            self.assertEqual((self.arms()[-1], self.channels()[-1]), ("a", "6"))
+            self.stop_daemon()
+            self.assertFalse(want.exists(), "retired comparison published a new request")
+            self.assertEqual((self.state / "radio-arm").read_bytes(), prior)
+            self.assertNotRegex(self.log(), r" radio_(?:trial|verdict|arm_retired) ")
 
-    def test_radio_unknown_boot_requests_stock_without_scoring(self):
-        self.start()
-        self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown ch=6 want=stock")
-        record = self.state / "radio-arm"
-        wait_for(lambda: " rd=1 " in record.read_text())
-        self.assertIn(" ready=0 ", record.read_text())
-        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
+    def test_mid_trial_upgrade_stays_old(self):
+        self.check_old_trial("n3")
+
+    def test_selected_n3_upgrade_stays_old(self):
+        self.check_old_trial("n3", "n3")
+
+    def test_selected_n4_with_retired_n3_upgrade_stays_old(self):
+        self.check_old_trial("n4", "n4")
+
+    def test_parked_upgrade_stays_old(self):
+        self.check_old_trial("n4", "old")
 
     def idle_sco(self):
         # Stock asound.conf.LHD sets SCO capture to hw:1,0. The ALSA
@@ -3453,413 +3304,6 @@ class Trial(unittest.TestCase):
         sco.parent.mkdir(parents=True)
         sco.write_text("closed\n")
         return sco
-
-    def prepare_scoring_clock(self):
-        self.use_clock(stepped=True)
-        self.idle_sco()
-
-    def score_clock_start(self):
-        self.logged("resources transport=wireless sample=active")
-        row = next(r for r in self.log().splitlines() if "resources transport=wireless sample=active " in r)
-        self.score_baseline = int(row.split()[0]) - self.offset
-        return self.score_baseline + self.offset
-
-    def advance_scoring(self, seconds):
-        for _ in range(seconds):
-            self.advance(1)
-        return self.score_baseline + self.offset
-
-    def test_radio_bucket_is_durable_at_the_producer_minute(self):
-        self.challenger("n4")
-        self.prepare_scoring_clock()
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        start = self.score_clock_start()
-        # The producer may publish just after an aligned minute reader woke.
-        end = (start + 89999) // 60000 * 60000
-        self.advance_scoring((end - start) // 1000 + 2)
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                           f"1 {end - 30000} {end} 30000 1 1 0 100 0 1 0 -\n")
-        self.advance_scoring(1)
-        wait_for(lambda: ",1/30000/" in (self.state / "radio-arm").read_text(), 3)
-
-    def test_radio_open_gap_counts_survive_until_the_minute_closes(self):
-        self.challenger("n4")
-        self.prepare_scoring_clock()
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        start = self.score_clock_start()
-        gaps = state.parent / "gaps"
-        record = self.state / "radio-arm"
-        end = self.advance_scoring(60)
-        minute = f"1 {start} {end} 60000 8 8 1 100 0 1 0 -\n"
-        gaps.write_text(f"gaps=1 pid=4242 rseq=1 closed=0 live=3/3 live_at={end}\n" + minute)
-        self.advance_scoring(1)
-        wait_for(lambda: ",1/60000/11/4/" in record.read_text(), 5)
-        end2 = self.advance_scoring(59)
-        gaps.write_text("gaps=1 pid=4242 rseq=2 closed=0 live=0/0\n" + minute +
-                        f"2 {end} {end2} 60000 5 5 3 100 0 1 0 -\n")
-        self.advance_scoring(1)
-        wait_for(lambda: ",1/120000/13/4/" in record.read_text(), 5)
-
-    def check_slow_radio_sample(self, guard):
-        self.challenger("n4")
-        self.prepare_scoring_clock()
-        _, state = self.aac_state()
-        syncs = self.root / "sample-syncs"
-        self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        start = self.score_clock_start()
-        gaps = state.parent / "gaps"
-        now = self.advance_scoring(48)
-        end = start + 30000
-        first = f"1 {start} {end} 30000 1 1 0 100 0 1 0 -\n"
-        gaps.write_text("gaps=1 pid=4242 rseq=1\n" + first)
-        self.advance_scoring(1)
-        wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
-        self.assertTrue(syncs.read_text().startswith("worker begin "), "radio fsync ran on the coordinator")
-        gaps.write_text("gaps=1 pid=4242 rseq=2\n" + first +
-                        f"2 {end} {now} 18000 2 2 0 100 0 1 0 -\n")
-        reason = "disconnected" if guard else "session-stopped"
-        self.shim.save("idle", reason)
-        self.logged("finish reason=" + reason)
-        self.assertNotIn("worker end", syncs.read_text(), "session teardown waited for the radio disk")
-        record = self.state / "radio-arm"
-
-        def second_checkpoint():
-            saved = record.read_text()
-            return " gr=2 " in saved and ",1/48000/3/0/0" in saved
-
-        try:
-            wait_for(second_checkpoint, 8)
-        except AssertionError:
-            cursor = record.read_text().split(" gp=", 1)[1].split(" h=", 1)[0]
-            self.fail(f"missing second live checkpoint (gr=2, play=48000, gaps=3): gp={cursor}")
-        self.assertIsNone(self.daemon.poll(), "daemon exited before the live checkpoint check")
-        if guard:
-            self.assertIn("n4 why=end", (self.state / "radio-arm-retired").read_text())
-            self.assertIn("n4", record.read_text().split(" dropped=")[1].split()[0])
-        self.stop_daemon()
-        print("slow radio sample preserved the later guard" if guard else
-              "slow radio sample preserved the later partial minute", flush=True)
-
-    def test_slow_radio_sample_keeps_the_session_responsive(self):
-        self.check_slow_radio_sample(False)
-
-    def test_guard_survives_an_inflight_radio_sample(self):
-        self.check_slow_radio_sample(True)
-
-    def check_quiet_link_checkpoint(self, fail):
-        self.prepare_scoring_clock()
-        self.challenger("n4")
-        syncs = self.root / "sample-syncs"
-        if not fail:
-            self.env["WAA_TEST_ARM_SAMPLE_DELAY"] = str(syncs)
-        netstat = self.proc.parent / "net/netstat"
-        netstat.parent.mkdir(exist_ok=True)
-        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 300\n")
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        self.addCleanup(self.happy(link).close)
-        self.score_clock_start()
-        if fail:
-            (self.state / ".radio-arm.new").mkdir()
-        netstat.write_text("TcpExt: TCPFastRetrans\nTcpExt: 327\n")
-        self.advance_scoring(60)
-        if fail:
-            self.logged("radio_arm_save_failed")
-            try:
-                wait_for(lambda: self.arms() == ["b", "a"], 8)
-            finally:
-                print("AP launches after quiet-link save failure:", self.arms(), flush=True)
-            self.assertIn("fw=stock ", (self.root / "radio/want").read_text())
-        else:
-            wait_for(lambda: syncs.exists() and " begin " in syncs.read_text())
-            first = syncs.read_text().splitlines()[0]
-            self.assertEqual(first.split()[:2], ["worker", "begin"], first)
-            print("quiet-link radio checkpoint fsync:", first, flush=True)
-
-    def test_quiet_link_checkpoint_runs_on_worker(self):
-        self.check_quiet_link_checkpoint(False)
-
-    def test_failed_quiet_link_checkpoint_releases_the_challenger_ap(self):
-        self.check_quiet_link_checkpoint(True)
-
-    def test_failed_minute_write_releases_the_challenger_ap(self):
-        self.challenger("n4")
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        (self.state / ".radio-arm.new").mkdir()
-        end = int(time.monotonic() // 60) * 60000
-        (state.parent / "gaps").write_text(f"gaps=1 pid=4242 rseq=1\n"
-                                           f"1 {end-30000} {end} 30000 1 1 0 100 0 1 0 -\n")
-        self.logged("radio_arm_save_failed")
-        wait_for(lambda: self.arms()[-1:] == ["a"], 8)
-        self.assertIn("fw=stock ", (self.root / "radio/want").read_text())
-        self.stop_daemon()
-        self.assertIn("radio_checkpoint=stale", (self.state / "volatile.snap").read_text())
-
-    def check_final_bucket(self, closed):
-        self.challenger("n4")
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        state.write_text("pid=4242 gen=4242 sess=7 advert=aac path=own own_rx=10\n")
-        # The preload numbers sessions within its PID and publishes on deinit.
-        witness = "" if closed is None else f" closed={closed}"
-        (state.parent / "gaps").write_text(f"gaps=1 pid=4242 rseq=1{witness}\n"
-                                           "1 100 30100 30000 1 1 0 100 0 1 0 -\n")
-        self.daemon.terminate()
-        self.daemon.wait(18)
-        self.assertIn(f" tail=0/{int(closed == 7)}/", (self.state / "radio-arm").read_text())
-
-    def test_n4_requires_the_ap_configuration_in_force(self):
-        self.challenger("n4")
-        self.start(ready=False)
-        wait_for(lambda: (self.ap / "hostapd.conf").exists())
-        (self.ap / "hostapd.conf").write_text("channel=6\n")
-        (self.ap / "ready").touch()
-        record = self.state / "radio-arm"
-        wait_for(lambda: " rd=1 " in record.read_text())
-        self.assertIn(" side=o ", record.read_text())
-        self.assertIn(" s=1/0/0/0/0,0/0/0/0/0 ", record.read_text())
-
-    def test_same_ignition_n4_rechecks_restarted_ap(self):
-        self.challenger("n4")
-        self.start()
-        record = self.state / "radio-arm"
-        wait_for(lambda: " ready=1 " in record.read_text())
-        self.assertIn(" side=c ", record.read_text())
-        self.stop_daemon()
-        conf = self.ap / "hostapd.conf"
-        conf.unlink()
-        self.launch_daemon()
-        wait_for(conf.exists)
-        conf.write_text("channel=6\n")
-        (self.ap / "ready").touch()
-        wait_for(lambda: " side=o " in record.read_text())
-        self.assertIn(" s=0/0/0/0/0,1/0/0/0/0 ", record.read_text())
-
-    def test_matching_final_bucket_closes_leg(self):
-        self.check_final_bucket(7)
-
-    def test_previous_session_flush_leaves_leg_cut(self):
-        self.check_final_bucket(6)
-
-    def test_missing_preload_close_witness_leaves_leg_cut(self):
-        self.check_final_bucket(None)
-
-    def test_failed_radio_checkpoint_is_stale_in_exit_capture(self):
-        self.challenger("n4")
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        previous = (self.state / "radio-arm").read_bytes()
-        (self.state / ".radio-arm.new").mkdir()
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                          "1 100 30100 30000 1 1 0 100 0 1 0 -\n")
-        self.daemon.terminate()
-        self.daemon.wait(18)
-        self.assertEqual((self.state / "radio-arm").read_bytes(), previous)
-        self.assertIn("radio_checkpoint=stale", (self.state / "volatile.snap").read_text())
-
-    def test_radio_final_gap_is_checkpointed_before_finish(self):
-        self.prepare_scoring_clock()
-        self.challenger("n4")
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("projection_activated")
-        start = self.score_clock_start()
-        # Finish before a link minute schedules its independent worker.
-        # The slow-sample tests cover final gaps with a worker already in flight.
-        end = self.advance_scoring(1)
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                            f"1 {start} {end} 1000 0 0 0 100 0 1 0 -\n")
-        # Stock reports the phone's orderly SessionStopped via the receiver state.
-        self.shim.save("idle", "session-stopped")
-        self.logged("finish reason=session-stopped")
-        record = (self.state / "radio-arm").read_text()
-        self.assertIn(",1/1000/", record)
-
-    def test_radio_silent_session_does_not_strike_but_unplayed_requests_do(self):
-        self.challenger("n4")
-        _, state = self.aac_state()
-        self.start()
-        state.write_text("pid=4242 gen=4242 sess=1 advert=aac path=own own_rx=47 verdict=-\n")
-        # The preload resets C.own_rx in session_open (aacfix.c). Same PID/gen,
-        # first two offers see the unchanged old record, next two new arrivals.
-        for sess, rx in ((1, 47), (1, 47), (2, 3), (3, 3)):
-            mark = len(self.log())
-            master, link = self.connect()
-            self.addCleanup(os.close, master)
-            tcp = self.happy(link)
-            self.addCleanup(tcp.close)
-            state.write_text(f"pid=4242 gen=4242 sess={sess} advert=aac path=own own_rx={rx} verdict=-\n")
-            self.shim.save("idle", "session-stopped")
-            wait_for(lambda: "finish reason=session-stopped" in self.log()[mark:])
-            tcp.close()
-            if sess < 3:
-                self.assertNotIn("why=no-play", self.log())
-        self.logged("radio_arm_retired arm=n4 why=no-play")
-
-    def test_radio_minute_checkpoint_survives_cut_after_playback_request(self):
-        self.challenger("n3")
-        self.use_clock()
-        _, state = self.aac_state()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        self.addCleanup(tcp.close)
-        self.logged("shim=active")
-        state.write_text("pid=4242 gen=4242 sess=1 advert=aac path=own starts=1 own_rx=1 verdict=-\n")
-        self.advance(62)
-        record = self.state / "radio-arm"
-        wait_for(lambda: " np=1 " in record.read_text())
-        self.daemon.kill()
-        self.daemon.wait(3)
-        self.assertIn(" np=1 ", record.read_text())
-        self.assertNotIn("finish reason=", self.log())
-
-    def test_radio_psi_session_follows_the_built_list(self):
-        if PSI_STUDY:
-            self.challenger("n1")
-            self.start()
-            self.assertEqual((self.arms(), self.channels()), (["c"], ["1"]))
-            self.logged("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1 want=psi")
-            master, link = self.connect()
-            self.addCleanup(os.close, master)
-            tcp = self.happy(link)
-            self.addCleanup(tcp.close)
-            self.logged("ap_ready ip=192.168.53.1 bssid=02:11:22:33:44:55 frequency=2412 dhcp=up")
-            self.shim.save("idle", "session-stopped")
-            self.logged("finish reason=session-stopped")
-            wait_for(lambda: " ready=1 " in (self.state / "radio-arm").read_text())
-            wait_for(lambda: (self.root / "radio/want").read_text() == "fw=stock gen=3 seq=0\n")
-            return
-        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=psi\n")
-        self.legacy_radio_debugfs()
-        self.start()
-        self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=psi ch=6 want=stock")
-        wait_for(lambda: " rd=1 " in (self.state / "radio-arm").read_text())
-        self.assertIn(" ready=0 ", (self.state / "radio-arm").read_text())
-
-    def test_radio_n3_guard_trip_restarts_the_ap_on_old_in_the_same_boot(self):
-        # N3 (tim + the U-APSD line) runs; a session that ends in a way nobody asked for drops N3 for good: the
-        # AP starts again at once without the line (the image stays loaded: nothing more of the boot counts),
-        # want stops asking for tim; the phone's next dial is served.
-        self.challenger("n3")
-        self.start()
-        self.assertEqual(self.arms(), ["b"])
-        self.logged("radio_arm arm=n3 pos=1 side=chal reason=trial fw=tim ch=6 want=tim")
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        tcp = self.happy(link)
-        tcp.close()
-        self.logged("finish reason=disconnected")
-        self.logged("radio_arm_retired arm=n3 why=end pos=1 end=disconnected restart=yes want=stock")
-        self.logged("ap_restart why=radio-arm")
-        wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=tim ch=6 want=stock")
-        self.assertIn("gen=3 arm=n3 why=end\n", (self.state / "radio-arm-retired").read_text())
-        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
-        self.assertNotIn("offers_stopped", self.log())
-        self.assertNotIn("ap_retry remaining=0", self.log())  # the retry budget is not spent
-        (self.ap / "ready").touch()  # the OLD start becomes ready
-        m2, l2 = self.connect()
-        self.addCleanup(os.close, m2)
-        self.happy(l2)
-        # never again in this boot, nor after a relaunch of the daemon
-        self.stop_daemon()
-        self.start(bus=False)
-        wait_for(lambda: len(self.arms()) == 3, 20)
-        self.assertEqual(self.arms()[-1], "a")
-
-    def test_radio_n4_start_fallback_drops_without_a_restart(self):
-        # ap.sh's own fallback already runs OLD's parts within the start: dropped, no second start.
-        self.challenger("n4")
-        (self.ap / "abandon").touch()
-        self.start()
-        self.logged("ap radio_arm abandoned=b why=exited")
-        self.logged("radio_arm_retired arm=n4 why=start-exited pos=2 restart=no")
-        time.sleep(1.5)
-        self.assertEqual(self.arms(), ["b"])
-        self.assertNotIn("ap_restart", self.log())
-
-    def test_radio_n4_no_media_after_credentials_drops(self):
-        # the phone got the credentials and never connected (TCP deadline): N4 dropped, the AP restarts on OLD
-        self.challenger("n4")
-        self.use_clock()
-        self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        link.expect(1, 4)
-        link.send(phone.frame(2))  # the phone asks for the credentials (test_pre_active_limit)
-        link.expect(3, 2)
-        self.advance(81)
-        self.logged("finish reason=tcp-timeout")
-        self.logged("radio_arm_retired arm=n4 why=no-media pos=2 end=tcp-timeout restart=yes")
-        wait_for(lambda: self.arms() == ["b", "a"], 20)
-
-    def test_radio_n4_stall_restarts_the_ap_on_old(self):
-        # N4 runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
-        # inet_diag, then data again): resources.c's stall of 5 s or more drops N4 and the AP starts on OLD.
-        self.challenger("n4")
-        self.prepare_scoring_clock()
-        self.radio_session_fixture()
-        self.start()
-        self.assertEqual(self.arms(), ["b"])
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        self.happy(link)
-        self.score_clock_start()
-        diag = self.root / "diag"
-        quiet = lambda ms: diag.write_text(f"192.168.53.1 5288 192.168.53.100 50000 0 {ms}\n")
-        quiet(0)
-        self.advance_scoring(8)
-        self.assertNotIn("radio_arm_retired", self.log())  # data flows: no stall
-        quiet(6000)
-        self.advance_scoring(1)
-        quiet(0)
-        self.advance_scoring(1)
-        self.logged("radio_arm_retired arm=n4 why=stall pos=2 ms=", timeout=10)
-        ms = int(re.search(r"radio_arm_retired arm=n4 why=stall pos=2 ms=(\d+)", self.log()).group(1))
-        self.assertGreaterEqual(ms, 6000)
-        self.logged("ap_restart why=radio-arm")
-        self.logged("finish reason=radio-arm")
-        wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=old pos=2 side=old reason=trial fw=stock ch=6")
 
     def test_active_resets_and_quiet_link_stays_serviced(self):
         self.start()
@@ -4214,6 +3658,42 @@ class Trial(unittest.TestCase):
         # With FIXTURE set the address fixture is the radio's; this AP is ap.py's.
         (self.root / "address").symlink_to(self.ap / "address")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
+
+    def test_old_radio_keeps_session_measurements(self):
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.diagnostic_radio()
+        self.idle_sco()
+        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
+        _, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("resources transport=wireless sample=active")
+        self.logged("hfp_source exists=1 readable=1 first=closed")
+        self.logged("radio_assoc flags=")
+        self.bca_cmd("signal 6 3 7 100 -")
+        self.logged("bca service=6 status=3")
+        self.write_video(state.parent, 1, 0, 1, 30)
+        start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active", self.log())[1])
+        (state.parent / "gaps").write_text(
+            f"gaps=1 pid=4242 rseq=1 closed=0 live=0/0\n1 {start} {start+1000} 1000 1 1 0 100 0 1 0 -\n")
+        self.advance(1)
+        self.advance(60)
+        self.logged("wlfw fx=")
+        self.logged("radio_coex bt_coex_state=")
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.logged("fwgate n=")
+        log = self.log()
+        self.assertRegex(log, r" link kbps=[^\n]* hfp=")
+        self.assertIn(" agap r=1 ", log)
+        self.assertIn(" video_session transport=wireless sid=1 ended=0 starts=1 frames=30/30", log)
+        self.assertNotRegex(log, r" radio_(?:arm|trial|verdict)\b")
+        self.assertFalse((self.state / "radio-arm").exists())
+        self.assertFalse((self.root / "radio/want").exists())
 
     def road_radio_rows(self):
         """Supply the storage budget with rows from the real BCA and radio probe."""

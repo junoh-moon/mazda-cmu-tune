@@ -96,41 +96,6 @@ class WirelessEvidence(unittest.TestCase):
                 self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read().decode(), text, name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
 
-    def test_trip_receipts_in_verified_archive(self):
-        # Same entry points as the two-leg C controller fixture. SAVE LOGS
-        # stages the exact checkpoint the stopped daemon left behind.
-        fixture = Path(__file__).resolve().parents[3] / 'waa/build/arm_fixture'
-        subprocess.run(['make', '-s', '-C', str(fixture.parents[1]), 'build/arm_fixture'], check=True)
-        for scenario, old, chal, outcome, reason in [
-                ('clear-win', '720000/240', '720000/120', 'pass next=n3', ''),
-                ('clear-loss', '720000/120', '720000/300', 'loss next=n4', ''),
-                ('plain', '600000/120', '600000/99', 'pass next=n3', ''),
-                ('stop', '600000/120', '630000/99', 'pass next=n3', ''),
-                ('mid', '600000/120', '300000/49', 'inconclusive next=-', ' why=minutes'),
-                ('outbound-cut', '660000/100', '660000/125', 'inconclusive next=-', ' why=tail'),
-                ('claim', '660000/100', '660000/70', 'inconclusive next=-', ' why=identity')]:
-            with self.subTest(scenario=scenario):
-                f = self.fixture(test_debug_export.DebugExportTests)
-                state = f.base.parent / 'waa'
-                state.mkdir(mode=0o700)
-                radio = f.base.parent / 'cmu-tune/radio'
-                radio.mkdir(parents=True, exist_ok=True)
-                ready = f.root / 'ready'
-                ready.touch()
-                env = dict(os.environ, WAA_STATE=str(state), WAA_RADIO_DIR=str(radio),
-                           WAA_RADIO_PICK=str(f.root / 'pick'), WAA_WIFI_READY=str(ready))
-                subprocess.run([fixture, '--upload', scenario], env=env, check=True)
-                with f.archive(f.run_export()) as tar:
-                    record = tar.extractfile(f.member(tar, 'wireless/radio-arm')).read()
-                    self.assertEqual(record, (state / 'radio-arm').read_bytes())
-                    rows = [line for line in record.decode().splitlines() if line.startswith('radio_verdict ')]
-                    ident = 'claim' if scenario == 'claim' else 'chip'
-                    claim = '1/660000/70/0/0' if scenario == 'claim' else '0/0/0/0/0'
-                    self.assertEqual(rows, [f'radio_verdict arm=n3 result={outcome} old=1/{old}/0/0 '
-                                            f'chal=1/{chal}/0/0 ident={ident} claim=0/0/0/0/0,{claim}{reason} '
-                                            f'legs={"oC" if scenario in ("outbound-cut", "clear-loss") else "oc"} final=0'])
-                    print(scenario, rows[0])
-
     @unittest.skipIf(CAR_SKIP, f'SKIP exporter checkpoint check on the car BusyBox: {CAR_SKIP}')
     def test_export_checkpoint_check_on_stock_busybox_grep(self):
         """The car's BusyBox 1.19.2 grep has no -x. The exporter's blank-line

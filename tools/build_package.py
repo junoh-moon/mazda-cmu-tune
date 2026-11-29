@@ -186,29 +186,10 @@ def main():
     else:
         print('WARNING: no --arm-cc: package without the diagnostic Wi-Fi module recipe (not releasable)')
 
-    # item radio: the Wi-Fi firmware images, made on the car by bin_edit from its stock image (patches/wl128x_fw.py);
-    # the host edit is the oracle (tests only), the car-side function must give the same bytes
-    sys.path.insert(0, os.path.join(REPO, 'patches'))
-    import wl128x_fw
     fwsrc = os.path.join(a.rootfs, 'lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin')
-    for name, (edits, result_md5) in wl128x_fw.release_images().items():
-        img = bytearray(open(fwsrc, 'rb').read())
-        if hashlib.md5(img).hexdigest() != wl128x_fw.STOCK_MD5:
+    with open(os.path.join(out, 'recipes/fw-images.txt')) as manifest:
+        if manifest.read() != f'stock {md5(fwsrc)}\n':
             raise SystemExit('the stock Wi-Fi firmware is not the pinned one')
-        for off, old, new in edits:
-            if img[off:off + len(old) // 2] != bytes.fromhex(old):
-                raise SystemExit(f'fw-{name}: old bytes differ at {off:#x}')
-            img[off:off + len(new) // 2] = bytes.fromhex(new)
-        if hashlib.md5(img).hexdigest() != result_md5:
-            raise SystemExit(f'fw-{name}: not the pinned result')
-        with open(os.path.join(oracle, f'fw-{name}.bin'), 'wb') as f:
-            f.write(img)
-        res = os.path.join(oracle, f'fw-{name}.recipe-result')
-        r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4" >&2', 'bin_edit', os.path.join(out, 'lib.sh'),
-                            os.path.join(out, f'recipes/fw-{name}.bin'), fwsrc, res], capture_output=True)
-        if r.returncode or md5(res) != result_md5:
-            raise SystemExit(f'bin_edit does not reproduce fw-{name}: {r.stderr.decode()[:300]}')
-        os.unlink(res)
 
     # Meters: GUI files as they are, the daemon built for the CMU (glibc 2.11, ARMv7 softfp)
     shutil.copytree(os.path.join(REPO, 'meters/gui'), os.path.join(out, 'meters/gui'))

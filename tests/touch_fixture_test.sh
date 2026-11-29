@@ -312,9 +312,9 @@ done
 mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/initializing"
 mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
-checkv 'install with a foreign firmware search folder: warning in existing restart window' \
-    'grep -A1 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi firmware setup skipped" && left' 'tails "$DLOG"'
-checkv 'paused Wi-Fi trial appears in the existing restart window' \
+checkv 'foreign search folder: no challenger setup notice' \
+    '! grep -q "Wi-Fi firmware setup skipped" "$DLOG" && left' 'tails "$DLOG"'
+checkv 'paused diagnostic driver appears in the existing restart window' \
     'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused" && left' 'tails "$DLOG"'
 # Other cases start with the original fixture, which has no radio target scripts.
 rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
@@ -462,7 +462,7 @@ mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/i
 touch_run 0 0
 check 'update: AA DR row says UPDATE' 'grep -qE "AA DR +1\.0\.4 > 1\.0\.6 +UPDATE" "$DLOG"'
 touch_run 1
-check 'AA DR-only update shows the existing paused Wi-Fi trial in its result' \
+check 'AA DR-only update shows the existing paused diagnostic driver in its result' \
     'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
 check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kinds)" = "1 0 |" ] && [ "$(car_v)" = 1.0.6 ] && pin_ok && restarted && [ ! -f "$F/tt.calls" ]'
 reset

@@ -1810,7 +1810,7 @@ void arm_poll_sample(int (*published)(void))
     g_polling = 1;
     int minute = published();
     /* SCO can start while the producer's open counts are unchanged. */
-    if (g.live && preview_from && !hfp_clear(preview_from, wpp_now_ms() + 1))
+    if (g.live && preview_from && !hfp_clear(preview_from, 0))
         skip_gap_preview();
     if (arm_comparing() && g.ready && score_identified()) scoring_claim();
     if (minute) arm_checkpoint();
@@ -1862,11 +1862,11 @@ void arm_session_end(const char *reason, int no_media, int active)
     g_played = g_play_requested = g_play_observed = 0;
 }
 
-void arm_link_at(long long start, long long duration, long long retransmits)
+void arm_link_at(long long start, long long duration, long long retransmits, int sco)
 {
     if (!arm_comparing() || !g_wireless || !g.ready || g_running < 0 ||
         duration < 59000 || duration > 61000 || stream_radio_duration(start, duration) != duration ||
-        !hfp_clear(start, start + duration) || !score_identified() ||
+        score_hfp(sco) != 0 || !score_identified() ||
         (scoring_claim() && !ap_only()) || retransmits < 0) return;
     struct arm_link *link = &g.totals.link[g_running];
     if (link->minutes >= INT_MAX || retransmits > INT_MAX - (long long)link->fr) return;
@@ -2029,7 +2029,7 @@ static void skip_gap_preview(void)
 void arm_gap_preview_at(int pid, unsigned long long r, long long from, unsigned n200, unsigned n1000)
 {
     long long now = wpp_now_ms();
-    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, now + 1)) {
+    if (!hfp_clear(from > 0 ? from : now / 60000 * 60000, 0)) {
         if (g.gp == pid && g.gr == r)
             skip_gap_preview();
         return;

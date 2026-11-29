@@ -725,7 +725,8 @@ If that share is unavailable, the daemon keeps the preceding evidence and treats
 stall diagnostics continue through the channel probe.
 
 The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
-samples and `hfp=-` for incomplete coverage without a witnessed overlap.
+samples and `hfp=-` for incomplete coverage without a witnessed overlap. Idle coverage ends at the last
+real sample. One read at the link boundary supplies the same coverage result to the row and radio score.
 Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
 installs the `wl1285q-bt` PCM on the second sound card. The first line of
 `/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.

@@ -98,7 +98,7 @@ static void hfp_extend(struct hfp_history *history, long long from, long long to
     last->to = to;
 }
 
-static void hfp_sample(long long now, int session_start)
+static void hfp_sample(long long now, int session_start, int boundary)
 {
     char marker[512];
     int report = 0, fd = -1;
@@ -114,7 +114,7 @@ static void hfp_sample(long long now, int session_start)
         }
         report = !hfp.reported;
     }
-    if (!report && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
+    if (!report && !boundary && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
         return;
     const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
     FILE *fp = proc_file(pcm);
@@ -158,9 +158,7 @@ static void hfp_sample(long long now, int session_start)
         struct hfp_span *open = &hfp.open.span[hfp.open.last];
         if (open->to > now)
             open->to = now;
-        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now + HFP_TICK_MS);
-    } else if (hfp.state == 0) {
-        hfp.clear.span[hfp.clear.last].to = hfp.sampled;
+        hfp_extend(&hfp.clear, nearby && hfp.state == 0 ? hfp.sampled : now, now);
     }
     if (state == 1)
         hfp_extend(&hfp.open, nearby ? hfp.sampled : now - HFP_TICK_MS, now + HFP_OPEN_GRACE_MS);
@@ -169,9 +167,8 @@ static void hfp_sample(long long now, int session_start)
 }
 
 /* A witnessed opening takes precedence. Idle requires coverage of the entire interval. */
-int hfp_window(long long from, long long to)
+static int hfp_coverage(long long from, long long to)
 {
-    hfp_sample(wpp_now_ms(), 0);
     if (from >= to)
         return -1;
     for (unsigned i = 0; i < HFP_SPANS; i++) {
@@ -185,6 +182,12 @@ int hfp_window(long long from, long long to)
             return 0;
     }
     return -1;
+}
+
+int hfp_window(long long from, long long to)
+{
+    hfp_sample(wpp_now_ms(), 0, 0);
+    return hfp_coverage(from, to ? to : hfp.sampled);
 }
 
 /* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
@@ -1223,7 +1226,7 @@ static struct {
     long long sum_ms, max_ms;
 } st;
 static char end_reason[32];
-void (*link_minute_hook)(long long start, long long duration, long long fr);
+void (*link_minute_hook)(long long start, long long duration, long long fr, int sco);
 void (*stall_hook)(long long at, long long ms);
 
 /* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
@@ -1501,7 +1504,7 @@ void link_end_reason(const char *reason)
 
 static void link_second(int64_t now)
 {
-    hfp_sample(now, 0);
+    hfp_sample(now, 0, 0);
     long long rx = wlan_counter("rx_bytes");
     long kbps = -1;
     if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
@@ -1742,13 +1745,14 @@ static void link_minute(int full)
     long long now[NTCPX];
     tcpx_read(now);
     int64_t end = wpp_now_ms();
+    hfp_sample(end, 0, 1);
+    int sco = hfp_coverage(wl.tcpx_at, end);
     /* Only a complete streaming minute with two readable endpoints.
      * The global MIB is already sampled here for the link row. */
     if (full && link_minute_hook) {
         long long before = wl.tcpx[TCPX_FAST_RETRANS], after = now[TCPX_FAST_RETRANS];
-        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1);
+        link_minute_hook(wl.tcpx_at, end - wl.tcpx_at, before >= 0 && after >= before ? after - before : -1, sco);
     }
-    int sco = hfp_window(wl.tcpx_at, end);
     LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
@@ -1816,7 +1820,7 @@ static void link_start(void)
         fws.v[i] = fws.base[i] = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
-    hfp_sample(wl.last_ms, 1);
+    hfp_sample(wl.last_ms, 1, 0);
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
     wl.next_state = wl.last_ms;

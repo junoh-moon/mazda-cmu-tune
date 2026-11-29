@@ -88,6 +88,7 @@ int fwr_read_state(const char *path, char *buf, size_t cap);
 /* Jiffies on the pinned kernel are 10 ms. Missing observations are -1.
    Offsets are measured from the backdated socket onset. */
 struct fwr_path {
+    const char *unavailable; /* reason when no extended snapshot has been read */
     int ps, oldest, status, retries, good, limited;
     long long ps_at, serial;
 };

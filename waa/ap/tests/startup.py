@@ -19,8 +19,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
     (d / "state").mkdir(mode=0o700)
     tried = d / "state/ap-tuned-try"
     dd = d / "bin/dd"
-    dd.write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
+    dd.write_text("""#!/bin/sh
+echo "dd $*" >> "$FIXTURE/calls"
+if [ -f "$FIXTURE/other-daemon-at-mark" ]; then touch "$FIXTURE/other-daemon"; fi
+sleep 0.40
+exec /bin/dd "$@"
+""")
     dd.chmod(0o755)
+    # Put 400 ms waits between the reported events: flush the try after
+    # restore, wait for STATUS after forking, and set the route before ready.
+    (d / "hostapd-status-delay").write_text("0.40")
+    (d / "route-change-delay").write_text("0.40")
     # Boot startup records show the managed scan took roughly 2 s. Inject a
     # slow scan inside the old 3 s cap so its absence is measurable.
     (d / "scan-sleep").write_text("2.5")
@@ -59,18 +68,37 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
     ready = re.search(r"ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
     assert restore and ready, "AP startup timestamps are missing"
     published, spawned, enabled = map(float, ready.groups())
-    assert float(restore[1]) <= float(start[1]) <= spawned <= enabled <= published, (start[0], ready[0])
+    restored, starting = float(restore[1]), float(start[1])
+    assert restored <= starting <= spawned <= enabled <= published, (start[0], ready[0])
+    gaps = {"restore-to-start": round(1000 * (starting - restored)),
+            "fork-to-ENABLED": round(1000 * (enabled - spawned)),
+            "ENABLED-to-ready": round(1000 * (published - enabled))}
+    short = {gap: ms for gap, ms in gaps.items() if ms < 390}  # /proc/uptime has 10 ms resolution.
+    assert not short, f"startup timing lost a 400 ms delay: {short}"
     assert all(len(line.removeprefix("waa-ap: ")) < 248 for line in rows.splitlines()), rows
-    print(f"PASS routine AP startup pre_ms={pre_ms} (<2500), no radio diagnostics, ordered timestamps, clean down")
+    print(f"PASS routine AP startup pre_ms={pre_ms} (<2500), no radio diagnostics, clean down, gaps_ms={gaps}")
 
-    # BLM was idle during preflight and takes wlan0 before the final ownership
-    # check. WIFI_GetMode 0,1 is the stock station-mode reply (ap.sh mode_query).
-    (d / "blm-script").write_text("0 0\n0 1\n")
-    (d / "calls").write_text("")
-    busy = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS,
-                          capture_output=True, text=True, timeout=30)
-    calls = (d / "calls").read_text().splitlines()
-    assert busy.returncode == 1 and "waa-ap: NMS is using wlan0\n" in busy.stderr, busy.stderr
-    assert not any(line.startswith(("ip addr add", "iptables -A", "hostapd ", "udhcpd ")) for line in calls), calls
-    assert not tried.exists() and "try=cleared reason=exit rc=1" in busy.stderr, busy.stderr
-    print("PASS ownership recheck refused stock station before changing networking and cleared the try mark")
+    # WIFI_GetMode 0,1 is the stock station-mode reply (ap.sh mode_query).
+    # Also cover a stock daemon taking over in the mark flush while BLM still
+    # reports idle (the late pidof case from the former scan.py).
+    (d / "stop-on-status").touch()  # Cleanly end a start that missed the refusal.
+    for marker, value, why in (
+        ("blm-script", "0 0\n0 1\n", "NMS is using wlan0"),
+        ("other-daemon-at-mark", "", "an AP, station or DHCP daemon already owns networking"),
+    ):
+        (d / marker).write_text(value)
+        (d / "calls").write_text("")
+        busy = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS,
+                              capture_output=True, text=True, timeout=30)
+        calls = (d / "calls").read_text().splitlines()
+        changed = [line.split()[0] for line in calls
+                   if line.startswith(("ip addr add", "iptables -A", "hostapd ", "udhcpd "))]
+        assert not changed, f"ownership recheck {marker} changed networking: {changed}"
+        assert busy.returncode == 1 and f"waa-ap: {why}\n" in busy.stderr, busy.stderr
+        assert not tried.exists() and "try=cleared reason=exit rc=1" in busy.stderr, busy.stderr
+        (d / marker).unlink()
+        print(f"PASS ownership recheck {marker} refused before changing networking and cleared the try mark")
+
+    address_fields = sorted(set(re.findall(r"\b(bssid|ip)=", ready[0])))
+    assert not address_fields, f"ready log row contains address fields: {address_fields}"
+    print("PASS ready log row has no address fields")

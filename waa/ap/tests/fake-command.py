@@ -101,6 +101,8 @@ elif name == "ip":
         if (d / "route-change-fails").exists():
             print("RTNETLINK answers: No such process", file=sys.stderr)
             sys.exit(2)
+        if (d / "route-change-delay").exists():
+            time.sleep(float((d / "route-change-delay").read_text()))
     elif "add" in args:
         address.write_text(args[args.index("add") + 1])
     elif "del" in args:
@@ -139,8 +141,13 @@ elif name == "iw":
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
         delay = d / "phy-delay"
+        releasing = (d / "guard-release-at-phy").exists()
+        if releasing:
+            (d / "guard-release").touch()
         if delay.exists():
             time.sleep(float(delay.read_text()))
+        if releasing:
+            assert not (d / "ap/ready").exists(), "guard did not withdraw ready during iw phy"
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
@@ -232,6 +239,8 @@ elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
               "rx_packets=1200\ntx_packets=900\nrx_bytes=40000\ntx_bytes=80000\ninactive_msec=40\nconnected_time=12")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
+    if (d / "hostapd-status-delay").exists():
+        time.sleep(float((d / "hostapd-status-delay").read_text()))
     if (d / "no-beacon").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"

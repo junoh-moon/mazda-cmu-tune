@@ -205,6 +205,23 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
             assert c["why"] == "slow" and took_ms > 1500, c
         print(f"PASS SAVE LOGS probe delay={delay}s sender_ran={sender_ran} ms={took_ms}")
 
+    # Release starts inside the same admissible preflight delay. Keep hostapd
+    # alive through the preflight, as during the slow teardown seen on the car.
+    reset()
+    rows, _ = session(d, owner, [stop, arp, ("phy-delay", "1.02"),
+                                 ("guard-release-at-phy", ""),
+                                 ("hostapd-exit-delay", "2")],
+                      before_down=chsw(), worker_rc=1)
+    (d / "guard-release").unlink()
+    assert "guard releasing AP" in rows, rows
+    sender_ran = "--ch-switch-probe" in got["calls"]
+    assert got["rc"] == 0 and not got["rows"] and not sender_ran and not mark.exists() and not told.exists(), (
+        f"SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()} "
+        f"probe={got['rows'].strip()}"
+    )
+    print(f"PASS SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()} "
+          f"elapsed_ms={round(1000 * got['took'])}")
+
     # No station: one n/a row, the try kept for a later stop; two stations: the same.
     for phones, why in ((False, "why=no-station"), (True, "why=stations sta=2")):
         reset()

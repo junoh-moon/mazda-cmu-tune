@@ -315,6 +315,8 @@ chsw_probe() {
         index($1, p) == 1 && $1 != me {print $1; exit}' "$net/arp" 2>/dev/null)
     chsw_left "$((chsw_sender_s * 1000 + 1000))" || { chsw_na slow; return 0; }
     # The one try is spent before anything changes: a CMU that dies inside it never repeats it.
+    # Recheck admission because release can start during preflight.
+    [ -f "$s/ready" ] && [ ! -f "$s/stop" ] || return 0
     { printf '' > "$s/chsw.done"; } 2>/dev/null || { chsw_na mark; return 0; }
     # The guard compares hostapd's frequency: it takes this one too from now on.
     { printf '%s\n' "$chsw_to" > "$s/chsw.freq"; } 2>/dev/null || { chsw_na guard; return 0; }
@@ -827,7 +829,7 @@ be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP th
 # leave the field of the zero-allocated configuration alone, and the low-ack handler tests that field
 # before it disassociates. Both profiles pin the stock default; the row names the value in force.
 low_ack=$(sed -n 's/^disassoc_low_ack=//p' "$s/hostapd.conf" 2>/dev/null); [ -n "$low_ack" ] || low_ack=0
-log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=0 hostapd_up=${hostapd_up:--} enabled_up=${enabled_up:--}"
+log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=0 hostapd_up=${hostapd_up:--} enabled_up=${enabled_up:--}"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

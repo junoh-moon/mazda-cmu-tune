@@ -630,6 +630,20 @@ class Storage(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
 
+    def test_paths_first_leave_ordinary_credit_at_the_event_floor(self):
+        def row(message, size):
+            return (message + " pad=").ljust(size - len("1000000000 \n"), "x")
+
+        seed = row("link seed=1", 100)
+        paths = [row(f"stall_path at={i}", 200) for i in range(8)]
+        detail = row("cpu sample=1", 100)
+        # At a fixed clock, fill the 32 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
+        rows = self.rows_at([seed, *paths, "!detail " + detail, *events, row("bca beyond_floor=1", 100)])
+        self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
+        self.assertEqual(rows, [seed, *paths[:7], detail, *events, "log_rate_limited detail=volatile.snap"])
+
     def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
         """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
         borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
@@ -1321,13 +1335,53 @@ class Storage(unittest.TestCase):
         self.assertIn(" ack_from=2000 ack=3000", row)
         self.assertTrue(row.startswith("stall_path "))
 
+    def test_stall_paths_join_to_their_cores_after_a_missed_socket_sample(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_ONE_DIAG_MISS": "1"})
+
+        def records(kind):
+            return [dict(field.split("=", 1) for field in r.split()[1:]) for r in rows
+                    if r.startswith(kind + " ") and " at=1000040000 " in r]
+
+        def key(record):
+            return record["at"], record["ms"], record["end"]
+
+        cores, paths = records("stall"), records("stall_path")
+        self.assertEqual((len(cores), len(paths)), (2, 2))
+        sockets = {key(p): p["sock"] for p in paths}
+        self.assertEqual(len(sockets), 2, "join key collapsed two paths during the same silence")
+        self.assertCountEqual([(c["ms"], c["end"], sockets[key(c)]) for c in cores],
+                              [("2100", "gone", "1000/205/0/1"), ("18000", "cap", "3000/205/0/1")])
+
+    def check_completed_stall_sync(self, rotate=False, previous=False):
+        active, sealed = self.root / "daemon.log", self.root / "daemon.log.1"
+        if rotate:
+            # Replayed boundary: the core fits and later minute rows trigger rotation.
+            active.write_bytes(b" " * (self.SEG - 3248 - 1) + b"\n")
+        if previous:
+            with sealed.open("wb") as f:
+                f.truncate(self.SEG)
+        trace = self.root / "synced-log"
+        trace.touch()
+        self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1", "FIXTURE_STOP_AT_SYNC": "1"})
+        found = [(segment, row) for segment in (active, sealed) if segment.exists()
+                 for row in segment.read_bytes().splitlines() if b" at=1000059000 " in row]
+        self.assertEqual(len(found), 1, "only the completed core is due at this minute sync")
+        segment, core = found[0]
+        self.assertEqual(segment, sealed if rotate else active)
+        self.assertIn(b" stall at=1000059000 ms=2000 end=data ", core)
+        self.assertNotIn(b" sock=", core)
+        st = segment.stat()
+        self.assertIn(f"{st.st_ino} {st.st_size}", trace.read_text().splitlines(),
+                      f"{segment.name} containing the completed core was not synced through its last byte")
+
     def test_completed_stall_survives_power_off_at_minute_sync(self):
-        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1", "FIXTURE_STOP_AT_SYNC": "1"})
-        core = [r for r in rows if r.startswith("stall at=1000059000 ")]
-        self.assertEqual(len(core), 1, "no completed core on flash at minute sync")
-        self.assertIn(" ms=2000 end=data ", core[0])
-        self.assertNotIn(" sock=", core[0])
-        self.assertFalse(any(r.startswith("stall_path at=1000059000 ") for r in rows))
+        self.check_completed_stall_sync()
+
+    def test_completed_stall_synced_on_first_rotation(self):
+        self.check_completed_stall_sync(rotate=True)
+
+    def test_completed_stall_synced_when_replacing_old_segment(self):
+        self.check_completed_stall_sync(rotate=True, previous=True)
 
     def test_legacy_diag_stall_path_explains_missing_history(self):
         (self.root / "sys/phy0").mkdir(parents=True)

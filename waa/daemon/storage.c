@@ -149,17 +149,29 @@ void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms)
     log_stalls[i] = 0;
     log_max_ms[i] = 0;
 }
+static int sync_log_file(void)
+{
+    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (log < 0)
+        return -1;
+    int rc = fsync(log), err = errno;
+    close(log);
+    errno = err;
+    return rc;
+}
 /* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
 int log_sync(void)
 {
     int64_t since = wpp_now_ms();
-    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    int rc = log < 0 || fsync(log) ? -1 : 0, err = errno;
-    if (log >= 0)
-        close(log);
+    int rc = sync_log_file(), err = errno;
     log_timed(since);
     errno = err;
     return rc;
+}
+/* The minute sync will open the new segment. The enclosing append already times this sync. */
+static int seal_log(int dir)
+{
+    return sync_log_file() || rename("daemon.log", "daemon.log.1") || fsync(dir);
 }
 static void append_log_untimed(const char *line);
 static void append_log(const char *line)
@@ -186,8 +198,7 @@ static void append_log_untimed(const char *line)
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
         if (exists && errno == ENOENT) {
-            if (st.st_size > LOG_SEGMENT - reserve &&
-                (rename("daemon.log", "daemon.log.1") || fsync(dir)))
+            if (st.st_size > LOG_SEGMENT - reserve && seal_log(dir))
                 goto done;
         } else {
             /* A sealed segment stays byte-identical; the active log gets the
@@ -203,7 +214,7 @@ static void append_log_untimed(const char *line)
                one, never no log and never more than the cap; only the
                marker row after it can be lost. */
             if (st.st_size > cap - reserve) {
-                if (rename("daemon.log", "daemon.log.1") || fsync(dir))
+                if (seal_log(dir))
                     goto done;
                 snprintf(dropped, sizeof dropped, "%lld log_rotated_unexported bytes=%lld\n",
                          (long long)wpp_now_ms(), exists ? -1LL : (long long)old.st_size);

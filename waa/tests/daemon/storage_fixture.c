@@ -50,9 +50,19 @@ int __wrap_fsync(int fd)
     if (slow)
         now += atoi(slow);
     struct stat st;
-    int dir = !fstat(fd, &st) && S_ISDIR(st.st_mode);
+    int have_stat = fstat(fd, &st) == 0;
+    int dir = have_stat && S_ISDIR(st.st_mode);
     boundary(dir ? "before-dir-sync" : "before-sync");
     int rc = __real_fsync(fd);
+    if (!rc && have_stat && S_ISREG(st.st_mode) && getenv("FIXTURE_STOP_AT_SYNC")) {
+        struct stat active;
+        if (!stat("daemon.log", &active) && active.st_dev == st.st_dev && active.st_ino == st.st_ino) {
+            FILE *trace = fopen("synced-log", "a");
+            if (!trace || fprintf(trace, "%llu %lld\n", (unsigned long long)st.st_ino, (long long)st.st_size) < 0 ||
+                fclose(trace))
+                abort();
+        }
+    }
     boundary(dir ? "after-dir-sync" : "after-sync");
     return rc;
 }
@@ -226,7 +236,8 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     const char *peer = getenv("FIXTURE_DIAG_PEER");
     uint32_t dst;
     memcpy(&dst, q + 40, 4);
-    if (getenv("FIXTURE_DIAG_FAIL") || (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
+    if (getenv("FIXTURE_DIAG_FAIL") || (getenv("FIXTURE_ONE_DIAG_MISS") && now == 1000042100) ||
+        (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
         uint32_t len = 16 + 20;
         int32_t err = -ENOENT;
         uint16_t etype = 2;
@@ -1421,6 +1432,8 @@ int main(int argc, char **argv)
                 now += atoll(line + 1);
             else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
                 log_final(line + 7, written);
+            else if (!strncmp(line, "!detail ", 8))
+                written = note_detail("%s", line + 8);
             else if (!strncmp(line, "stall_path ", 11))
                 written = note_stall_path("%s", line);
             else

@@ -169,6 +169,7 @@ and 2,367.6 B/min before diagnostic rows for `154/49/0`. Both measurements excee
 and fall below the sustained 3,360 B/min limit.
 
 The audio minute rows still report changed fields, with the minute's arrival gaps carried by `agap`.
+Pass rotated segments to `agap.py` oldest first so a record spanning two files is decoded together.
 On the ten complete captured session minutes, re-encoding the `agap` rows reduced the mean from 683 to
 200 B/min and the total mean from 3,430 to 2,947 B/min. Connection and end rows share the byte limit.
 

@@ -57,6 +57,29 @@ extern void AudioActive(uint32_t stream, int active);
 
 static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
 static long long mono_us(void);
+
+/* Wait for accepted writes before Stop flushes the pipeline. The gate scores
+ * the closed ALSA file and checks the frequency independently. */
+static void wait_content(unsigned goal)
+{
+    FILE *capture = NULL;
+    unsigned heard = 0;
+    long long until = mono_us() + 35000000;
+    while (heard < goal && mono_us() < until) {
+        if (!capture) capture = fopen(getenv("WAA_CAPTURE"), "rb");
+        if (capture) {
+            int16_t stereo[1024][2];
+            size_t n;
+            while ((n = fread(stereo, sizeof stereo[0], 1024, capture)) != 0)
+                for (size_t i = 0; i < n; ++i) heard += stereo[i][0] != 0;
+            clearerr(capture);
+        }
+        if (heard < goal) usleep(20000);
+    }
+    if (capture) fclose(capture);
+    printf("TEST content frames=%u goal=%u\n", heard, goal);
+}
+
 static void *g_h[2]; /* the data player for the threads below */
 static void *stop_thread(void *a) /* the other of two Stops at once */
 {
@@ -230,8 +253,12 @@ int main(int argc, char **argv)
         g_pusher_run = 1;
         pthread_create(&pt, 0, push_thread, 0);
         usleep(300000);
-    } else
-        deinit_race = 0, sleep(2);
+    } else if (getenv("WAA_CONTENT_FRAMES")) {
+        wait_content((unsigned)atoi(getenv("WAA_CONTENT_FRAMES")));
+    } else {
+        deinit_race = 0;
+        sleep(2);
+    }
     long long t0 = mono_us();
     rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
     printf("TEST stop rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);

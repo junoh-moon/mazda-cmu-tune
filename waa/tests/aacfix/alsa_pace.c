@@ -8,6 +8,7 @@
  * adapter's own) appends "<parent pipeline> <bytes>" to that file. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -88,17 +89,28 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     struct timespec accepted;
     static int trace = -1;
     if (trace < 0) trace = getenv("WAA_CAPTURE_STOP") != NULL;
-    if (trace) clock_gettime(CLOCK_MONOTONIC, &accepted);
+    static int device_trace = -2;
+    if (device_trace == -2) {
+        const char *path = getenv("WAA_DEVICE_TRACE");
+        device_trace = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+        if (path && device_trace < 0) abort();
+    }
+    if (trace || device_trace >= 0) clock_gettime(CLOCK_MONOTONIC, &accepted);
     if (fd >= 0 && r > 0 && name && bytes && buf) {
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0) {
-            if (trace) {
+            if (device_trace >= 0 || trace) {
                 const unsigned char *p = buf;
                 long i = 0;
                 while (i < b && !p[i]) i++;
-                if (i < b) fprintf(stderr, "TEST sound write %lld us %ld frames\n",
-                                   (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r);
+                if (trace && i < b) fprintf(stderr, "TEST sound write %lld us %ld frames\n",
+                        (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r);
+                if (device_trace >= 0) {
+                    struct { uint64_t us; uint32_t frames, sound; } event = {
+                        (uint64_t)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, (uint32_t)r, i != b};
+                    if (write(device_trace, &event, sizeof event) != sizeof event) abort();
+                }
             }
             if (write(fd, buf, (size_t)b) < 0) { /* best effort */ }
         }

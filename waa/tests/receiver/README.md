@@ -30,16 +30,23 @@ makes the adapter open the live file, so discovery has PCM and FPS_60. The test 
 guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
 cases for development.
 
-`three-then-gap` sends three AAC units, waits six seconds, then paces the remaining
-units with a 21.333 ms wait after each send. It requires at least 2.0 seconds of 1 kHz in the media-device
-capture. Each complete 100 ms window earns 0.1 seconds when its left channel has
-180–230 sign changes. Silence inside a window can lower that count.
+The stop-start, pause-early, mute-x3, three-then-gap, first-start-5 and
+gap-burst cases run twice. The functional drive requires matching nonzero
+samples at the routed stereo device for each Start. It waits for the required
+samples and the completed Stop before starting the next tone. The five-unit
+priming Start may end silently. In mute-x3 the first contribution is proportional
+to the units offered in that Start. The next Start of the same tone must supply
+the remaining original quota, with at least 1,024 matching frames of its own. The encoded-silence case requires device writes
+containing zero samples in both channels.
 
-On failure the gate prints the measured phone intervals. `gap_ms` spans sends three
-and four. `post_ms` spans the first to last resumed send. The last two values are
-the median and maximum interval between resumed sends. For each non-silent complete
-capture window it prints the zero-based window index, number of nonzero samples
-(of 4,800), sign changes, and sign changes after omitting zeros. The latter two
-counts give the window frequency (`crossings × 5` Hz) and the frequency during
-sound (`nonzero_crossings × 24000 / nonzero` Hz). This distinguishes interrupted
-tone from a different frequency in windows counted as "other".
+The physical drive retains the original Stop schedule, including the three
+immediate Stops in mute-x3. It checks continuity in 100 ms device windows,
+time to first routed sound (under 3 s from the first usable input), and time
+to finish Stop (at most 1.5 s before the next Start). In three-then-gap, the
+startup clock begins when sending resumes after the six-second gap. A phone
+offer late by one AAC unit invalidates the timed drive when the named decoder
+queue loses a net 1,024 frames while the phone holds the offer, or a sounding
+device drains 1,024 silent frames beyond what its outstanding offers could
+supply. After a missed offer the phone resumes the original cadence. The log records every attempt. Three inconclusive attempts
+fail the gate. With --output, each attempt has its own offer and receipt histories, signed codec-frame events, and binary
+device-write trace (monotonic microseconds, frame count, sound present).

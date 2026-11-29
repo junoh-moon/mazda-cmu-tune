@@ -31,6 +31,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE.parent / "blm"))  # last: blm/gate.py must not shadow receiver/gate.py (run() imports it)
+from audio_drive import FLOORS, Inconclusive, Playback
+from gate import fields
 from phone import pb  # noqa: E402  (waa/tests/blm/phone.py)
 from stream_derive import derive  # noqa: E402
 
@@ -43,7 +45,9 @@ class Link:
     def __init__(self, peer, tls, incoming, outgoing):
         self.peer, self.tls, self.incoming, self.outgoing = peer, tls, incoming, outgoing
         self.buffer = b""
-        self.acks = 0
+        self.acks = {}
+        self.receipts = []
+        self.ack_channel = None
         self.config = None
         self.opened = {}
 
@@ -77,8 +81,11 @@ class Link:
                     self.incoming.write(body)
                     body = self.tls.read()
                 msg = int.from_bytes(body[:2], "big")
-                if msg == 0x8004:
-                    self.acks += 1
+                if msg == 0x8004 and channel == self.ack_channel:
+                    ack = dict(fields(body[2:]))
+                    key = (channel, ack[1])
+                    self.acks[key] = self.acks.get(key, 0) + ack[2]
+                    self.receipts.append((time.monotonic(), *key, self.acks[key]))
                 elif channel == 0 and msg == 0x000b:  # PingRequest -> PingResponse
                     self.send(0, 0x0b, struct.pack(">H", 0x000c) + body[2:])
                 elif msg == 0x8003:
@@ -145,7 +152,7 @@ def stream_to(link, channel, codec, asc, units, step=None, restart=None):
     link.pump(4)
 
 
-def play_script(link, channel, codec, ops, step=21333, sent=None):
+def play_script(link, channel, codec, ops, step=21333, drive=None):
     """Open the channel, Setup(codec), Start, then ops: ("u", [units]) paced step us apart; ("gap", s): nothing for
     s seconds; ("burst", [units]): sent at once; ("restart",): a Stop (0x8002) and a Start (the phone's pause)."""
     link.pump(0.5)
@@ -156,27 +163,56 @@ def play_script(link, channel, codec, ops, step=21333, sent=None):
     if link.config is None:
         raise RuntimeError(f"no media Config on channel {channel} after Setup({codec})")
     session = 1
+    if drive and drive.physical:
+        link.ack_channel = channel
+    if drive:
+        drive.start()
     link.send(channel, 0x0b, struct.pack(">H", 0x8001) + pb((1, session), (2, 0)))  # Start
     link.pump(1.5)
     stamp, index = int(time.time() * 1e6), 0
+    first_index = 0
     for op in ops:
         if op[0] in ("u", "burst"):
+            due = time.monotonic()
             for frame in op[1]:
+                actual = time.monotonic()
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
-                if sent is not None:
-                    sent.append(time.monotonic())
+                if drive and drive.physical:
+                    drive.offers.append((index - first_index, session, due, actual,
+                                         link.acks.get((channel, session), 0), time.monotonic(), int(op[0] == "u")))
                 index += 1
                 if op[0] == "u":
-                    link.pump(step / 1e6)
+                    if drive and drive.physical and actual - due >= step / 1e6:
+                        due = actual  # resume the requested cadence after a missed offer
+                    due += step / 1e6
+                    link.pump(max(0, due - time.monotonic()) if drive and drive.physical else step / 1e6)
         elif op[0] == "gap":
             link.pump(op[1])
         elif op[0] == "restart":
+            if drive and not drive.physical:
+                drive.wait_for_tone(link)
             link.pump(1)
             link.send(channel, 0x0b, struct.pack(">H", 0x8002))  # Stop
-            link.pump(1.5)
+            if drive:
+                if drive.physical:
+                    link.pump(1.5)  # original immediate Stop/Start sequence
+                else:
+                    deadline = time.monotonic() + 35
+                    while int(state(drive.capture.parent / "waa-aac/state").get("ls_n", 0)) < session:
+                        if time.monotonic() >= deadline:
+                            raise AssertionError(f"Stop {session} completion watchdog")
+                        link.pump(.05)
+                stopped = state(drive.capture.parent / "waa-aac/state")
+                drive.stops.append(int(stopped["ls_stop"]) if int(stopped.get("ls_n", 0)) == session else -1)
+                drive.start()
+            else:
+                link.pump(1.5)
             session += 1
+            first_index = index
             link.send(channel, 0x0b, struct.pack(">H", 0x8001) + pb((1, session), (2, 0)))  # Start
             link.pump(1.5)
+    if drive and not drive.physical:
+        drive.wait_for_tone(link)
     link.pump(4)
 
 
@@ -187,25 +223,6 @@ def bands(raw):
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
     return g.bands(raw)
-
-
-def three_gap_detail(sent, raw):
-    """Failure evidence for the paced phone and the same 100 ms windows the capture check judged."""
-    if len(sent) > 4:
-        steps = sorted((b - a) * 1000 for a, b in zip(sent[3:], sent[4:]))
-        print(f"three-gap phone units={len(sent)} gap_ms={(sent[3]-sent[2])*1000:.0f} "
-              f"post_ms={(sent[-1]-sent[3])*1000:.0f} "
-              f"post_step_p50_max_ms={steps[len(steps)//2]:.0f}/{steps[-1]:.0f}", flush=True)
-    left = array.array("h", raw[:len(raw) // 4 * 4])[0::2]
-    windows = []
-    for start in range(0, len(left) - 4799, 4800):
-        block = left[start:start + 4800]
-        sounding = [x for x in block if x]
-        if sounding:
-            crossings = sum((a < 0) != (b < 0) for a, b in zip(block, block[1:]))
-            nz_crossings = sum((a < 0) != (b < 0) for a, b in zip(sounding, sounding[1:]))
-            windows.append(f"{start//4800}/{len(sounding)}/{crossings}/{nz_crossings}")
-    print("three-gap capture block/nonzero/crossings/nonzero_crossings=" + ",".join(windows), flush=True)
 
 
 def state(path):
@@ -270,22 +287,20 @@ CASES = [
          "audible music decoded while the media device gets only zeros: verdict not-routed")]),
     ("stop-start", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-stop-start", lambda sec, hz, st, sw, cap: aac_only(st, sw) and OWN2(st)
-         and st.get("starts") == "2" and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 2.0,
+         and st.get("starts") == "2",
          "a Stop and Start mid-stream on the own path: 1 kHz before, 1.5 kHz after, both heard")]),
     ("pause-early", "plain", PASS, [
-        ([(4, "AAC_LC")], "pause-early", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 0.5
-         and cap.get("b", 0) >= 2.0, "a pause 1 s after the start: both tones heard")]),
+        ([(4, "AAC_LC")], "pause-early", lambda sec, hz, st, sw, cap: OWN2(st), "a pause 1 s after the start: both tones heard")]),
     ("mute-x3", "plain", PASS, [
-        ([(4, "AAC_LC")], "x3", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("starts") == "4"
-         and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 1.5, "Stop/Start three times, alternating tones")]),
+        ([(4, "AAC_LC")], "x3", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("starts") == "4", "Stop/Start three times, alternating tones")]),
     ("three-then-gap", "plain", PASS, [
-        ([(4, "AAC_LC")], "three-gap", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
+        ([(4, "AAC_LC")], "three-gap", lambda sec, hz, st, sw, cap: OWN2(st),
          "three units, 6 s without media, then the rest: nothing judged")]),
     ("first-start-5", "plain", PASS, [
-        ([(4, "AAC_LC")], "five", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
+        ([(4, "AAC_LC")], "five", lambda sec, hz, st, sw, cap: OWN2(st),
          "a first Start of 5 units, a Stop, then the rest")]),
     ("gap-burst", "plain", PASS, [
-        ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 3.0
+        ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st)
          and int(st.get("own_q_max", 999)) <= 141, "a 4 s gap, then 188 units at once: no failure, sound resumes")]),
     ("quiet", "plain", PASS, [
         ([(4, "AAC_LC")], "quiet", lambda sec, hz, st, sw, cap: OWN2(st) and int(st.get("own_pcm", 0)) > 800000,
@@ -317,6 +332,8 @@ def run(args, work, output):
                             "-o", str(work / "host_stubs_player.so"), "-ldl", "-lpthread"], check=True)
     subprocess.run(flags + ["-shared", "-fPIC", str(HERE.parent / "aacfix/alsa_pace.c"),
                             "-o", str(work / "alsa_pace.so"), "-ldl", "-lpthread"], check=True)
+    subprocess.run(flags + ["-shared", "-fPIC", str(HERE / "codec_trace.c"),
+                            "-o", str(work / "codec_trace.so"), "-ldl"], check=True)
     (work / "data").mkdir(exist_ok=True)
     (work / "data/asound.conf").write_text(ASOUND)
     waa = work / "waa"
@@ -363,8 +380,10 @@ def run(args, work, output):
                        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=900)
     if "aacparse" not in r.stdout:
         raise RuntimeError(f"GStreamer registry: {r.stdout[-500:]} {r.stderr[-500:]}")
-    for label, kind, marker, sessions in CASES:
-        case = output / label
+    def exercise(label, kind, marker, sessions, attempt=0):
+        case = output / (f"{label}-timed-{attempt}" if attempt else label)
+        (work / "device-writes").unlink(missing_ok=True)
+        (work / "codec-events").unlink(missing_ok=True)
         case.mkdir()
         (waa / "aac-selftest").unlink(missing_ok=True)
         if marker:
@@ -374,6 +393,12 @@ def run(args, work, output):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
+        setup_script = work / f"env_{kind}.sh"
+        if attempt:
+            setup_script = work / "env_timed.sh"
+            setup_script.write_text("export WAA_DEVICE_TRACE=/tmp/device-writes\n" +
+                                    (work / f"env_{kind}.sh").read_text().replace(
+                                        "LD_PRELOAD=", "LD_PRELOAD=/tmp/codec_trace.so:"))
         arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/dev:/dev",
                "-b", "/dev/null", "-b", "/dev/urandom", "-b", f"{work}/data:/data",
                "-b", f"{waa}:/data_persist/mx5-aa-dr/waa",
@@ -383,7 +408,7 @@ def run(args, work, output):
             env = {"PATH": os.defpath, "LC_ALL": "C", "WAA_REQUEST_Q": stack.enter_context(private_queue()),
                    "WAA_EVENT_Q": stack.enter_context(private_queue())}
             service_log, client_log = case / "service.log", case / "client.log"
-            service = stack.enter_context(child(arm + ["/bin/sh", f"/tmp/env_{kind}.sh", "/usr/bin/aap_service",
+            service = stack.enter_context(child(arm + ["/bin/sh", f"/tmp/{setup_script.name}", "/usr/bin/aap_service",
                                                        "disable_hm"], env, service_log))
             wait_log(service, service_log, "waiting for thread exit")
             client_env = dict(env, QEMU_SET_ENV="LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib,LD_PRELOAD=/tmp/host_stubs.so")
@@ -418,6 +443,7 @@ def run(args, work, output):
                         raise RuntimeError(f"{label}/{n}: media sinks {media} {audio}, guidance {guidance}; want {want}")
                     link = Link(peer, tls, incoming, outgoing)
                     ch = want[0][0]
+                    drive = Playback(work, send, bool(attempt)) if send in FLOORS else None
                     if send == "pcm":
                         stream_to(link, ch, 1, None, pcm[:60])
                     elif send == "aac-cfg":
@@ -427,17 +453,16 @@ def run(args, work, output):
                     elif send == "pcm-into-aac":  # a phone that sets up PCM on the AAC-only sink
                         stream_to(link, ch, 1, None, pcm[:60])
                     elif send == "aac-stop-start":  # the phone pauses mid-stream and resumes (distinct tones)
-                        play_script(link, ch, 2, [("u", units[:70]), ("restart",), ("u", units_b)])
+                        play_script(link, ch, 2, [("u", units[:70]), ("restart",), ("u", units_b)], drive=drive)
                     elif send == "pause-early":
-                        play_script(link, ch, 2, [("u", units[:47]), ("restart",), ("u", units_b)])
+                        play_script(link, ch, 2, [("u", units[:47]), ("restart",), ("u", units_b)], drive=drive)
                     elif send == "x3":
                         play_script(link, ch, 2, [("u", units[:40]), ("restart",), ("u", units_b[:40]), ("restart",),
-                                                  ("u", units[40:80]), ("restart",), ("u", units_b[40:])])
+                                                  ("u", units[40:80]), ("restart",), ("u", units_b[40:])], drive=drive)
                     elif send == "three-gap":
-                        sent = []
-                        play_script(link, ch, 2, [("u", units[:3]), ("gap", 6), ("u", units[3:])], sent=sent)
+                        play_script(link, ch, 2, [("u", units[:3]), ("gap", 6), ("u", units[3:])], drive=drive)
                     elif send == "five":
-                        play_script(link, ch, 2, [("u", units[:5]), ("restart",), ("u", units)])
+                        play_script(link, ch, 2, [("u", units[:5]), ("restart",), ("u", units)], drive=drive)
                     elif send == "gap4":
                         play_script(link, ch, 2, [("u", units[:20]), ("gap", 4), ("u", units[20:])])
                     elif send == "silence":
@@ -450,7 +475,7 @@ def run(args, work, output):
                         play_script(link, ch, 2, [("u", units * 6)])
                     elif send == "burst188":
                         play_script(link, ch, 2, [("u", units[:20]), ("gap", 4), ("burst", (units * 2)[20:208]),
-                                                  ("u", units)])
+                                                  ("u", units)], drive=drive)
                     elif send == "quiet":
                         play_script(link, ch, 2, [("u", quiet)])
                 finally:
@@ -469,6 +494,8 @@ def run(args, work, output):
                 capture = work / "capture.raw"
                 raw = capture.read_bytes() if capture.exists() else None
                 cap = bands(raw) if raw is not None else {}
+                if send == "silence9":
+                    assert raw and len(raw) >= 4 * 4800 and not any(raw), "encoded silence at routed device"
                 sec, hz = tone(out)
                 keys = ("offer", "offer_why", "advert", "path", "own_units", "own_pcm", "own_first_ms", "own_err",
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
@@ -476,11 +503,30 @@ def run(args, work, output):
                         "own_drop", "own_cpu_ms", "first_write_ms", "own_aff", "own_rebuild", "own_nz", "dev_nz",
                         "own_q_max", "stop_ms_max", "own_sched", "own_skip")
                 summary = " ".join(f"{k}={st.get(k)}" for k in keys if k in st)
+                if drive and attempt:
+                    (case / "offers.txt").write_text("\n".join(" ".join(map(str, x)) for x in drive.offers))
+                    (case / "receipts.txt").write_text("\n".join(" ".join(map(str, x)) for x in link.receipts))
+                    shutil.copy(drive.trace, case / "device-writes")
+                    shutil.copy(work / "codec-events", case / "codec-events")
                 if not check(sec, hz, st, sw, cap):
-                    if send == "three-gap":
-                        three_gap_detail(sent, raw or b"")
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "
                                        f"chswap {sw}, {summary}")
+                if drive and attempt:
+                    drive.physical_result(raw or b"", bands, st)
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)
+
+    for label, kind, marker, sessions in CASES:
+        exercise(label, kind, marker, sessions)
+        if any(send in FLOORS for _, send, _, _ in sessions):
+            for attempt in range(1, 4):
+                print(f"physical {label} attempt={attempt}", flush=True)
+                try:
+                    exercise(label, kind, marker, sessions, attempt)
+                except Inconclusive as exc:
+                    print(f"INCONCLUSIVE {label} attempt={attempt}: {exc}", flush=True)
+                    if attempt == 3:
+                        raise
+                else:
+                    break

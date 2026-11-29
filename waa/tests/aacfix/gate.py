@@ -616,8 +616,16 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    content = name in ("B_raw_aacfix", "C_adts_stock", "D_adts_aacfix", "E_noconfig_aacfix",
+                       "M2_stock", "M2_aacfix")
+    if content:
+        pre = "/tmp/content_sink.so:" + pre
+        goal = 120001 if name == "C_adts_stock" else 72001  # original >2.5 or >1.5 seconds
+        env += f" WAA_CONTENT_FRAMES={goal}"
     if adapter and "WAA_CAPTURE_STOP=1" in env:
         pre = f"/tmp/{lib}:/tmp/alsa_pace.so"  # timestamp the write submitted by the adapter
+    if name == "W37_device_hole":
+        pre = "/tmp/w37_source.so:" + pre
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
                                  f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
@@ -632,6 +640,13 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
                            f"{r.stdout[-1500:]}")
     if "TEST stop" not in r.stdout:
         raise RuntimeError(f"{name}: the player did not finish (rc={r.returncode})\n{r.stdout[-1500:]}")
+    if content:
+        if "TEST content alsasink sync=0" not in r.stderr:
+            raise RuntimeError(f"{name}: missing sample-domain ALSA sink")
+        observation = re.search(r"TEST content frames=(\d+) goal=(\d+)", r.stdout)
+        if not observation or int(observation[2]) != goal:
+            raise RuntimeError(f"{name}: missing device observation before Stop")
+        print(f"{name} {observation[0]}", flush=True)
     out = (work / "out.raw").read_bytes() if (work / "out.raw").exists() else b""
     return out, state(work), r.stdout
 
@@ -792,6 +807,9 @@ def main():
             shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
                         "-ldl"], check=True)
+        for helper in ("content_sink", "w37_source"):
+            subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / f"{helper}.so"),
+                            str(HERE / f"{helper}.c"), "-ldl"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
                         f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
@@ -1176,6 +1194,7 @@ def main():
               "libwaa-aacfix.so", "music either side of a device hole",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
         stop_log = (report / "W37_device_hole.log").read_text()
+        need("TEST W37 marked source PCM" in stop_log, "W37 source frames identifiable at device")
         offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
         post = (work / "capture.raw").read_bytes()[offset:]
         frames = sum(bool(x) for x in memoryview(post).cast("I"))

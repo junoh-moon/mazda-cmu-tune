@@ -76,11 +76,14 @@ class Evidence(test_daemon.Trial):
         return oem
 
     def rotate_and_stop(self, oem):
+        # The daemon logs finish before it publishes the first-failure snapshot.
+        first_path = self.state / "volatile.first"
+        wait_for(first_path.exists)
         # The OEM segment rotates (16-60 s early in a boot), then an orderly stop.
         oem.write_text("00:21:00.000 BLM_AAPA[1] Info (a.c:1 f) later segment\n")
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(15), 0)
-        first = (self.state / "volatile.first").read_text()
+        first = first_path.read_text()
         self.assertIn("certificate is not yet valid", first)
         self.assertNotIn("certificate is not yet valid", (self.state / "volatile.snap").read_text())
         return first

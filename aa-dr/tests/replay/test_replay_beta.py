@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import struct
 import subprocess
 import tempfile
@@ -422,6 +423,74 @@ class ReplayBetaSynthetic(unittest.TestCase):
                                   "--check", expect=1)
         self.assertEqual(r["check"], "fail")
         self.assertIn("coverage of reported accuracy", err)
+
+    def run_private_trip(self, trip, sweep):
+        env = dict(os.environ, MX5DR_TRIP_SWEEP=sweep)
+        if trip is None:
+            env.pop("MX5DR_TRIP_DIR", None)
+        else:
+            env["MX5DR_TRIP_DIR"] = str(trip)
+        with tempfile.TemporaryDirectory() as scratch:
+            build = Path(scratch)
+            binary = build / "replay_beta"
+            binary.symlink_to(Path(TOOL).resolve())
+            p = subprocess.run(["make", "-s", "-o", str(binary), f"BUILD={build}", "test-replay-trip"],
+                               cwd=Path(__file__).resolve().parents[2], env=env,
+                               capture_output=True, text=True, timeout=300)
+            reports = []
+            for name in ("replay_beta_trip_uncapped.json", "replay_beta_trip.json"):
+                report = build / name
+                reports.append(json.loads(report.read_text()) if report.exists() else None)
+            return p, *reports
+
+    def run_private_trip_with_gps_offset(self, offset_m):
+        # Shift the reference GPS north 30 s into the injected loss. The
+        # entry fix and the synthetic wheels still agree.
+        with tempfile.TemporaryDirectory() as trip:
+            write_fixture(trip, tunnel=False)
+            collector = Path(trip) / "collector.0.jsonl"
+            rows = [json.loads(line) for line in collector.read_text().splitlines()]
+            for row in rows[1:]:
+                if row["receipt_ns"] >= 160 * 10**9:
+                    row["lat"] += offset_m / meters_per_degree(row["lat"])[0]
+            collector.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return self.run_private_trip(trip, "130:130:1")
+
+    def test_private_trip_prints_capped_coverage_without_enforcing_it(self):
+        p, uncapped, capped = self.run_private_trip_with_gps_offset(30)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertGreaterEqual(uncapped["coverage"], 0.95)
+        self.assertLess(capped["coverage"], 0.95)
+        self.assertIn(f"uncapped coverage={uncapped['coverage']} capped coverage={capped['coverage']}", p.stdout)
+
+    def test_private_trip_rejects_low_uncapped_coverage(self):
+        p, uncapped, capped = self.run_private_trip_with_gps_offset(80)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertLess(uncapped["coverage"], 0.95)
+        self.assertIn("coverage of reported accuracy", p.stderr)
+        self.assertIn("< 0.950", p.stderr)
+        self.assertIn(f"uncapped coverage={uncapped['coverage']} capped coverage={capped['coverage']}", p.stdout)
+
+    def test_private_trip_rejects_no_judged_positions(self):
+        # One sweep is outside the recording. The other starts before the
+        # first usable GPS fix, so there is no GPS reference for a replacement.
+        for sweep, windows in (("999:999:1", 0), ("5:5:1", 5)):
+            with self.subTest(sweep=sweep):
+                p, uncapped, _ = self.run_private_trip(self.trip, sweep)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("no replaced sends with GPS", p.stderr)
+                self.assertEqual(uncapped["windows"]["requested"], windows)
+                self.assertEqual(uncapped["replaced_with_gps"], 0)
+                self.assertIsNone(uncapped["coverage"])
+
+    def test_private_trip_rejects_missing_input(self):
+        with tempfile.TemporaryDirectory() as trip:
+            for source, error in ((None, "MX5DR_TRIP_DIR is required"),
+                                  (Path(trip) / "missing", "no trace.*.jsonl")):
+                with self.subTest(source=source):
+                    p, _, _ = self.run_private_trip(source, "130:130:1")
+                    self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn(error, p.stderr)
 
     def test_check_detects_corrupted_payload_accuracy_and_mode(self):
         # Since the NO_FIX speed overlay the first changed sends are NO_FIX

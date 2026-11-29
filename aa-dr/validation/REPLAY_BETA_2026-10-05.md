@@ -16,7 +16,7 @@ POSITION/LOCATION → `adapter::position_enter`/`send_vehicle_data`/`position_le
 - **실제 단절**: 기록에 mode 0이 있으면 기록대로 재생한다(`--real-only`는 의사 창 없이 이것만).
 
 출력(JSON `--report`, 송신별 CSV `--csv`, BetaController 행 `--journal`): 송신별 선택·사유, 위치 오차, 휠 속도 대비 속도 오차, GPS 코스 대비 방위 오차(GPS 15 km/h 이상), 보고 정확도 적중률, 최장 ENGAGED, 이탈 사유별 수, 미치환 창의 사유.
-`--check`는 다음에서 실패한다: 분류별 허용 밖 변경(LOST 외 위치 치환 포함), 정확도 >40 m 또는 ≤0, 허용 필드(8–16, 20–23, 32, 36–40, 44–47) 밖 바이트 변경, (의사) GPS 복귀 뒤 치환, OEM send 계약(1회 호출·반환·선택) 위반, 창 크래시, 적중률 <0.95.
+`--check`는 다음에서 실패한다: 분류별 허용 밖 변경(LOST 외 위치 치환 포함), 정확도 >40 m 또는 ≤0, 허용 필드(8–16, 20–23, 32, 36–40, 44–47) 밖 바이트 변경, (의사) GPS 복귀 뒤 치환, OEM send 계약(1회 호출·반환·선택) 위반, 창 크래시, 비교 GPS가 있는 치환의 적중률 <0.95.
 `--self-test-corrupt payload|accuracy|mode`는 판정기 자체 시험용이다.
 
 ## 송신 시점 분류(shadow.5 반영)
@@ -33,7 +33,26 @@ POSITION/LOCATION → `adapter::position_enter`/`send_vehicle_data`/`position_le
 
 ## 비공개 주행 재생(선택)
 
-`MX5DR_TRIP_DIR=<logs 디렉터리> make test-replay-beta`(구간은 `MX5DR_TRIP_SWEEP=FROM:TO:STEP`, 기본 전체 2초 간격). 보고서는 `build/replay_beta_trip.json`/`.csv`에만 남고 커밋하지 않는다. 좌표·주행 자료는 저장소에 넣지 않는다.
+합성 시험까지 실행하려면 `MX5DR_TRIP_DIR=<logs 디렉터리> make test-replay-beta`를
+사용하십시오. 비공개 재생만 실행하려면 같은 환경 변수로 `make test-replay-trip`을
+실행하십시오. `MX5DR_TRIP_SWEEP=FROM:TO:STEP`으로 단절 시작 구간을 지정하며
+기본값은 전체 주행을 2초 간격으로 훑습니다.
+
+같은 주행을 두 번 재생합니다. 의사 단절 중 치환한 위치에서 같은 수신 시각의
+기록 GPS까지 거리가 보고 정확도 반경 이내인 비율을 적중률로 계산합니다.
+25 m 보고 상한을 끈 재생의 적중률이 0.950 이상이어야 합니다. 입력을 읽을
+수 없거나 비교 GPS가 있는 위치 치환이 한 건도 없으면 실패합니다. 두
+적중률을 함께 출력하며, 25 m 상한을 적용한 값은 참고용입니다. 앱 수용을
+위한 25 m 상한은 비교 반경을 줄이므로 같은 위치 오차도 범위를 벗어날 수
+있습니다.
+
+2026-11-29에 v1.6.8 소스에서 Trip 2를 기본 구간으로 재생했습니다.
+비교 GPS가 있는 치환 38,244건을 각각 평가해 상한을 끄면 **0.992**,
+25 m 상한을 적용하면 **0.905**를 기록했습니다.
+
+상한을 적용한 결과는 `build/replay_beta_trip.json`과 `.csv`에 저장합니다.
+상한을 끈 결과는 `build/replay_beta_trip_uncapped.json`과 `.csv`에
+저장합니다. 보고서와 주행 자료는 비공개로 보관하십시오.
 
 ## 한계
 

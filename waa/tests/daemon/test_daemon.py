@@ -3049,20 +3049,38 @@ class Trial(unittest.TestCase):
         self.trace_snapshots(0)
         self.start()
         self.expect_start(self.dial_link(), 6)
-        (self.ap / "stop").touch()
-        self.logged("finish reason=ap-lost")
+        stop = self.ap / "stop"
+        stop.touch()
+        self.logged("ap_retry requires=eligible-dial")
         first = self.state / "volatile.first"
-        wait_for(first.exists)
         fault = first.read_bytes()
         self.assertEqual((self.state / "volatile.snap").read_bytes(), fault)
-        self.stop_daemon()
+        wait_for(lambda: not stop.exists())  # the first worker's down has finished
+        (self.ap / "ready-on-up").touch()
+        self.hangup()
+        self.bca_barrier()
+        self.expect_start(self.dial_link(), 10)
+        stop.touch()
+        self.logged("offers_stopped reason=ap-retry-exhausted")
+        wait_for(lambda: not stop.exists())  # down follows all captures for this loss
+        self.daemon.kill()
+        self.daemon.wait(5)
+
+        stamps = re.findall(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) ", self.log().encode(), re.M)
+        self.assertEqual(len(stamps), 2)
+        self.assertNotEqual(stamps[0], stamps[1])
         with export.archive(export.run_export()) as tar:
-            saved = tar.extractfile(export.member(tar, "wireless/volatile.first")).read()
-        self.assertEqual(saved, fault)
-        self.assertIn(b"\nevent=ap-lost\n", saved)
-        self.assertTrue(re.search(rb"\nap_ready_ms=\d+\n", saved), "exported ap-lost lacks ap_ready_ms")
-        self.assertTrue(saved.endswith(b"[end]\n"))
-        self.assertFalse(any(s.startswith("ap-unavailable ") for s in self.snapshot_syncs()))
+            saved_first = tar.extractfile(export.member(tar, "wireless/volatile.first")).read()
+            rolling = tar.extractfile(export.member(tar, "wireless/volatile.snap")).read()
+        self.assertEqual(saved_first, fault)
+        for saved, stamp in zip((saved_first, rolling), stamps):
+            self.assertEqual(re.findall(rb"^ap_ready_ms=(\d+)$", saved, re.M), [stamp],
+                             "exported snapshot lost its worker's readiness stamp")
+            self.assertIn(b"\nevent=ap-lost\n", saved)
+            self.assertTrue(saved.endswith(b"[end]\n"))
+        self.assertIn(b" offers_stopped reason=ap-retry-exhausted\n", rolling)
+        kinds = [r.split()[0] for r in self.snapshot_syncs() if " begin " in r]
+        self.assertEqual(kinds, ["ap-lost"] * 3)  # both slots on the first loss, rolling on the retry
 
     def checkpoint_first_probe(self):
         self.use_clock(stepped=True)

@@ -310,6 +310,14 @@ static int recover_shim(pid_t parent)
     return -1;
 }
 
+static void record_offers_stopped(const char *reason)
+{
+    d.record.stopped = 1;
+    snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
+    persist();
+    note("offers_stopped reason=%s", reason);
+}
+
 static void stop_offers(const char *reason)
 {
     if (!strcmp(reason, "pin-failed") && !pin_latched) {
@@ -325,12 +333,9 @@ static void stop_offers(const char *reason)
         } else
             note("bt_fail_marker=present");
     }
-    if (!d.record.stopped) {
-        d.record.stopped = 1;
-        snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
-        persist();
-        note("offers_stopped reason=%s", reason);
-    } else if (!new_bds)
+    if (!d.record.stopped)
+        record_offers_stopped(reason);
+    else if (!new_bds)
         return;
     snapshot_first_next(); /* an unrecoverable incident: volatile.first (adv3 D1) */
     if (!snapshot(reason) && new_bds && !incident_saved) {
@@ -462,8 +467,14 @@ static void finish(const char *reason, int failed)
             d.next_lapse = wpp_now_ms() + 30000;
         }
     }
-    if (charged)
-        snapshot_first_next(); /* the charged failure itself, whatever its name (adv3 D1) */
+    /* Either the session or the worker check can observe this loss first.
+       Include the retry decision in the loss capture before worker cleanup. */
+    int retry_exhausted = offered && d.record.radio == AP_RETRY_USED &&
+                          !d.record.stopped && !strcmp(reason, "ap-lost");
+    if (retry_exhausted)
+        record_offers_stopped("ap-retry-exhausted");
+    if (charged || retry_exhausted)
+        snapshot_first_next();
     if ((offered && strcmp(reason, "probe")) || (failed && d.pending_ready_ms))
         snapshot(reason);
     else

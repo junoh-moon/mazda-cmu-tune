@@ -106,8 +106,8 @@ def main():
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on --garage-exit-budget off|v1.0.17',
-          'release.conf sets the 1.0.19 G11 arguments against v1.0.17 (%r)' % tracked)
+    check(tracked == '--g3-garage on|--g3-garage on|v1.0.19',
+          'release.conf sets the 1.0.20 G11 arguments against v1.0.19 (%r)' % tracked)
     r = subprocess.run(['./release.sh', 'aadr', '--stages', 'replay'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     out = r.stdout + r.stderr

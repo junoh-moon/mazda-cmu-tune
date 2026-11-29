@@ -56,7 +56,8 @@ static void wait_tests() {
     gear.open(name,getuid());
     int publisher=mx5::runtime::gear_socket(name,false);
     assert(publisher>=0);
-    ParkGear event={monotonic_ns(),17,2,4},seen={};
+    ParkGear event={monotonic_ns(),17,2,4};
+    ParkGear seen=ParkGear();
     auto receive=[&](ParkGear g){seen=g;};
     assert(send(publisher,&event,sizeof event,0)==sizeof event);
     bool ready=false;

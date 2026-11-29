@@ -645,12 +645,47 @@ static void session_rows(void)
          num("probe", -1), vdrop(), suffix);
 }
 
+/* The producer retains several completed Plays, including one that preceded
+ * activation. Use the Play clock even if a later sample gets the log credit.
+ * The tmpfs cursor also covers a daemon restart during the same receiver run. */
+static void start_rows(void)
+{
+    static long long last = -1, saved;
+    const char *dir = setting("WAA_AAC_DIR", "/tmp/waa-aac");
+    char path[256], cursor[256], line[128];
+    snprintf(path, sizeof path, "%s/video-starts", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    snprintf(cursor, sizeof cursor, "%s/video-starts.seen", dir);
+    if (last < 0) {
+        last = 0;
+        if (read_text(cursor, line, sizeof line) > 0) last = saved = atoll(line);
+    }
+    long long now = wpp_now_ms();
+    while (fgets(line, sizeof line, f)) {
+        long long at;
+        int pre;
+        char slots[80], end;
+        if (sscanf(line, "%lld %d %79[0123456789abcdef+smlSMLuvw,-]%c", &at, &pre, slots, &end) != 4 ||
+            end != '\n' || at <= last || at > now || pre < -1) continue;
+        if (!note_at(at, "video_start p=%d in=%s", pre, slots)) break;
+        last = at;
+    }
+    fclose(f);
+    if (last != saved) {
+        snprintf(path, sizeof path, "%s/video-starts.seen.tmp", dir);
+        snprintf(line, sizeof line, "%lld\n", last);
+        if (!atomic_file_staged(path, cursor, line)) saved = last;
+    }
+}
+
 /* G10: the first picture's stamp at the 20 s early sample, when the record has it already: a session
  * that ends by a power cut between 20 and 60 s keeps it. Marked shown only when the row was admitted. */
 void video_early(const char *transport)
 {
-    if (!vd.on || strcmp(vd.transport, transport) || read_state())
-        return;
+    if (!vd.on || strcmp(vd.transport, transport)) return;
+    start_rows();
+    if (read_state()) return;
     long long first_ms = num("first_ms", -1);
     if (first_ms > 0 && first_ms != vd.first_shown && own_record() &&
         note("video_first transport=%s sid=%lld first_ms=%lld vdrop=%s", vd.transport, num("sid", -1), first_ms,
@@ -757,6 +792,7 @@ void video_sample(const char *transport, enum sample_point point)
     }
     if (!vd.on || strcmp(vd.transport, transport))
         return;
+    start_rows();
     input_row();
     minute_row(point == SAMPLE_END);
     if (point == SAMPLE_END) {

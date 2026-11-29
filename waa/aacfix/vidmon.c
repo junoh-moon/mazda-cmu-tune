@@ -184,6 +184,122 @@ static void publish_signal(void)
         syscall(SYS_futex, &q_want, FUTEX_WAKE_PRIVATE, 1);
 }
 
+/* The two callbacks share v_mx. Count real decoder callbacks here, before
+ * catch-up may hold a buffer; a timed second visit of that buffer is not a decode. */
+enum { START_INPUTS = 8, START_KEEP = 16 };
+struct start_trace {
+    long long at;
+    int pre;
+    unsigned n;
+    struct { uint32_t types; unsigned char size, outcome; } input[START_INPUTS];
+};
+static struct start_trace current_start, start_history[START_KEEP];
+static unsigned starts_saved, starts_published;
+static int start_accepted, start_closed;
+
+static void close_start(void)
+{
+    if (!current_start.at) return;
+    start_closed = 1;
+    if (start_accepted) {
+        start_history[starts_saved++ % START_KEEP] = current_start;
+        current_start.at = 0;
+        publish_signal();
+    }
+}
+
+/* A short Play has no next input to close its last interval. A positive
+ * callback is certain already; distinguish a truncated interval from a zero. */
+static void end_start(void)
+{
+    if (current_start.at && !start_closed && current_start.n &&
+        !current_start.input[current_start.n - 1].outcome)
+        current_start.input[current_start.n - 1].outcome = 2;
+    close_start();
+}
+
+/* Search the entire message only for the first eight inputs. Both Annex B
+ * prefixes end in 00 00 01. An escaped 00 00 03 01 is payload. */
+static uint32_t start_types(const uint8_t *d, size_t n)
+{
+    size_t i = 0;
+    while (i < n && !d[i]) i++;
+    if (i < 2 || i == n || d[i] != 1) return 0;
+    uint32_t types = 0;
+    for (; i + 1 < n; i++)
+        if (d[i] == 1 && !d[i - 1] && !d[i - 2])
+            types |= UINT32_C(1) << (d[++i] & 31);
+    return types;
+}
+
+static void start_input(const uint8_t *d, size_t n)
+{
+    if (!current_start.at || start_closed) return;
+    if (current_start.n == START_INPUTS) {
+        close_start();
+        return;
+    }
+    unsigned i = current_start.n++;
+    current_start.input[i].types = start_types(d, n);
+    current_start.input[i].size = n < 256 ? 0 : n < 4096 ? 1 : 2;
+    current_start.input[i].outcome = g_probes == 1 && !g_probe_failed ? 0 : 2;
+}
+
+static void start_decode(void)
+{
+    if (!current_start.at || start_closed) return;
+    if (!current_start.n) {
+        if (current_start.pre >= 0) current_start.pre++;
+    } else {
+        current_start.input[current_start.n - 1].outcome = 1;
+        if (current_start.n == START_INPUTS) close_start();
+    }
+}
+
+/* Keep the usual NAL sets readable. Dense sets take exactly eight hex digits
+ * (a decimal list of up to three types always has either a plus or <=2 digits). */
+static int format_types(char *out, uint32_t mask)
+{
+    if (!mask) { *out = '-'; return 1; }
+    if (__builtin_popcount(mask) > 3) return sprintf(out, "%08x", (unsigned)mask);
+    int len = 0;
+    while (mask) {
+        int type = __builtin_ctz(mask);
+        len += sprintf(out + len, "%s%d", len ? "+" : "", type);
+        mask &= mask - 1;
+    }
+    return len;
+}
+
+/* Existing publisher, outside the player callbacks. A single atomic tmpfs
+ * replacement retains rapid Plays for the daemon's next sample. */
+static void publish_starts(void)
+{
+    struct start_trace snap[START_KEEP];
+    pthread_mutex_lock(&v_mx);
+    unsigned saved = starts_saved;
+    unsigned count = saved < START_KEEP ? saved : START_KEEP;
+    if (saved != starts_published)
+        for (unsigned i = 0; i < count; i++)
+            snap[i] = start_history[(saved - count + i) % START_KEEP];
+    pthread_mutex_unlock(&v_mx);
+    if (saved == starts_published) return;
+    char buf[START_KEEP * 128];
+    int len = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const struct start_trace *s = &snap[i];
+        len += sprintf(buf + len, "%lld %d ", s->at, s->pre);
+        if (!s->n) buf[len++] = '-';
+        for (unsigned j = 0; j < s->n; j++) {
+            if (j) buf[len++] = ',';
+            buf[len++] = "smlSMLuvw"[3 * s->input[j].outcome + s->input[j].size];
+            len += format_types(buf + len, s->input[j].types);
+        }
+        buf[len++] = '\n';
+    }
+    if (!waa_state_write("video-starts", buf, (size_t)len)) starts_published = saved;
+}
+
 void waa_driver_input(void)
 {
     if (pthread_mutex_trylock(&v_mx)) {
@@ -235,6 +351,11 @@ static void input_sink_probe(unsigned long id)
 {
     if (id) g_probes++;
     else g_probe_failed = 1;
+    if (current_start.at && !start_closed && (g_probe_failed || g_probes > 1)) {
+        if (!current_start.n) current_start.pre = -1;
+        else if (!current_start.input[current_start.n - 1].outcome)
+            current_start.input[current_start.n - 1].outcome = 2;
+    }
     if (!input_n) return;
     long long now = mono_ms();
     for (unsigned i = 0; i < input_n && i < 2; i++) {
@@ -543,7 +664,10 @@ static long long publish_due(void)
         } else
             due = 0;
         pthread_mutex_unlock(&v_mx);
-        if (!due) return publish_inputs();
+        if (!due) {
+            publish_starts();
+            return publish_inputs();
+        }
         write_snap();
     }
 }
@@ -837,6 +961,7 @@ static uint64_t arrival(const uint8_t *d, size_t n)
     long long now = mono_ms(); /* timestamp and account before a window can close */
     if (V.ended || !V.sid) begin_locked();
     unsigned s = slot_locked(now / 1000);
+    start_input(d, n);
     V.fin[s]++;
     V.bsec[s] += (unsigned)n;
     if (n > V.msec[s]) V.msec[s] = (unsigned)n;
@@ -950,6 +1075,7 @@ EXPORT int gst_media_video_player_stop(void *p, int hi)
     if (!n_stop) return 1;
     int e = errno;
     pthread_mutex_lock(&v_mx);
+    end_start();
     V.stopped = 1;
     struct picture_refs refs = abandon_held();
     pthread_mutex_unlock(&v_mx);
@@ -964,6 +1090,10 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     pthread_mutex_lock(&v_mx);
     if (V.ended || !V.sid) begin_locked();
     forget_pending();
+    end_start();
+    long long play_at = mono_ms();
+    current_start = (struct start_trace){.at = play_at, .pre = g_probes == 1 && !g_probe_failed ? 0 : -1};
+    start_accepted = start_closed = 0;
     V.stopped = 0;
     V.in.prev = V.out.prev = 0; /* a pause and resume is not a stall */
     pthread_mutex_unlock(&v_mx);
@@ -971,6 +1101,13 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     int r = n_play(p, hi, a, b);
     e = errno;
     pthread_mutex_lock(&v_mx);
+    if (current_start.at == play_at) {
+        if (r) current_start.at = 0;
+        else {
+            start_accepted = 1;
+            if (start_closed) close_start();
+        }
+    }
     V.starts += !r; /* a play the stock refused is no start */
     v_force = 1;
     pthread_mutex_unlock(&v_mx);
@@ -984,6 +1121,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     if (!n_deinit) return 1;
     int e = errno;
     pthread_mutex_lock(&v_mx);
+    end_start();
     int due = V.sid && !V.ended;
     struct picture_refs refs = abandon_held();
     if (due) { /* this record, before a next frame can start the next one; published by the publisher */
@@ -1101,6 +1239,8 @@ static int shown(void *pad, void *buf, void *user)
     long long now = mono_ms();
     int replay = held.chaining && pad == held.refs.pad && buf == held.refs.buf &&
                  pthread_equal(pthread_self(), delivery_thread);
+    if (!replay && pad == g_sink_pad && buf && g_probes == 1 && !g_probe_failed)
+        start_decode();
     if (replay) {
         pass = held.valid;
         held.valid = 0;

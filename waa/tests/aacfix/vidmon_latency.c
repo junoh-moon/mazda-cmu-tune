@@ -50,9 +50,14 @@ static int before_accounting(pthread_mutex_t *mutex)
     return pthread_mutex_lock(mutex);
 }
 
-static char line[4096], episodes[12288];
+static char line[4096], episodes[12288], start_rows[4096];
 int waa_state_write(const char *name, const char *buf, size_t n)
 {
+    if (!strcmp(name, "video-starts") && n < sizeof start_rows) {
+        memcpy(start_rows, buf, n);
+        start_rows[n] = 0;
+        return 0;
+    }
     if (!strcmp(name, "inputs") && n < sizeof episodes) {
         memcpy(episodes, buf, n);
         episodes[n] = 0;
@@ -300,6 +305,68 @@ static void config(long long t)
     stamp = t;
     if (gst_media_video_player_appsrc_push_buffer(NULL, 0, sets, sizeof sets, 0, 0)) abort();
 }
+/* The stock work item is one Annex B message. Simulate callback order, including
+ * one decoded buffer during Play itself and an IDR after a long configuration. */
+static int during_play(void *p, int hi, int a, int b)
+{
+    displayed(stamp);
+    return play_ok(p, hi, a, b);
+}
+static int refused_play(void *p, int hi, int a, int b)
+{
+    return !play_ok(p, hi, a, b);
+}
+static int startup_trace(void)
+{
+    cold();
+    stamp = 610000;
+    accepted(stamp);                  /* before Play, outside its observation */
+    n_play = during_play;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    config(610001);                   /* no intervening output */
+    uint8_t mixed[4096] = {0};
+    memcpy(mixed, sets, sizeof sets);
+    memcpy(mixed + 4090, (uint8_t[]){0,0,1,0x65,0xac,0x80}, 6);
+    arrival(mixed, sizeof mixed);
+    displayed(610009);
+    uint8_t mid[256] = {0,0,1,0x41,0x9a,0,0,1,0x41};
+    arrival(mid, sizeof mid);
+    input(610020);                    /* input three had no output */
+    displayed(610021);
+    for (int i = 0; i < 4; i++) input(610030+i);
+    publish_due();                    /* eighth interval is still open */
+    int ok = !strstr(start_rows, "610000 ");
+    input(610080);                    /* closes the eighth interval */
+    displayed(610081);                /* belongs to input nine */
+    n_play = play_ok;
+    stamp = 611000;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    arrival((uint8_t[]){0x40}, 1);   /* unknown framing, then a short play */
+    stamp = 612000;
+    n_play = refused_play;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    stamp = 613000;
+    n_play = play_ok;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    /* A length prefix/payload can contain the bytes of a start code. */
+    const uint8_t unknown[] = {0x46,0,0,1,0x68,1};
+    arrival(unknown, sizeof unknown);
+    const uint8_t dense[] = {0,0,1,9,0x10, 0,0,1,6,0x80, 0,0,1,7,0x42, 0,0,1,8,0xce};
+    arrival(dense, sizeof dense);     /* AUD, SEI and both sets */
+    for (int i = 2; i < 8; i++) input(613000+i);
+    input(613009);                    /* ninth arrival closes the eighth zero */
+    n_deinit = play_ok;
+    gst_media_video_player_deinit(NULL, 0, 0, 0);
+    publish_due();
+    ok &= strstr(start_rows, "610000 1 s7+8,L5+7+8,m1,S1,s1,s1,s1,s1\n") != NULL;
+    ok &= strstr(start_rows, "613000 0 s-,s000003c0,s1,s1,s1,s1,s1,s1\n") != NULL;
+    ok &= strstr(start_rows, "611000 0 u-\n") != NULL && !strstr(start_rows, "612000 ");
+    printf("%s first eight Play inputs, pre-input decode, partial and refused Play\n",
+           ok ? "ok" : "FAIL");
+    if (!ok) printf("published video-starts: %s\n", start_rows);
+    return ok;
+}
+
 static int parameter_sets(void)
 {
     /* A slice beyond the key-frame observer's 64-byte window still makes
@@ -842,6 +909,7 @@ int main(void)
     int ok = burst();
     ok &= mismatch();
     ok &= fallback_rows();
+    ok &= startup_trace();
     ok &= start_pairing();
     ok &= parameter_sets();
     ok &= catchup();

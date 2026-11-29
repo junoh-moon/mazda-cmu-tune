@@ -57,21 +57,44 @@ def without_receiver_clock(line):
 
 
 class VideoRows(unittest.TestCase):
-    def run_script(self, lines, out=None, inputs=None):
+    def run_script(self, lines, out=None, inputs=None, starts=None, restart_lines=None):
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
             root = Path(name)
             (root / "aac").mkdir(mode=0o700)
+            if starts is not None:
+                (root / "aac/video-starts").write_text(starts)
             if inputs is not None:
                 (root / "aac/inputs").write_text(inputs)
                 (root / "aac/vwin").write_text("window=8 pid=4242\n")
             env = dict(os.environ, WAA_AAC_DIR=str(root / "aac"))
-            r = subprocess.run([FIXTURE], input="\n".join(lines) + "\n", cwd=root, env=env, capture_output=True,
-                               text=True, timeout=60)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            if out is not None:
-                out.extend(r.stdout.splitlines())
+            runs = [lines]
+            if restart_lines:
+                runs.append(restart_lines)
+            for run in runs:
+                r = subprocess.run([FIXTURE], input="\n".join(run) + "\n", cwd=root, env=env, capture_output=True,
+                                   text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                if out is not None:
+                    out.extend(r.stdout.splitlines())
             log = root / "daemon.log"
             return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def test_player_start_history_survives_a_refused_row_and_two_plays_between_reads(self):
+        # Same serialization as the producer test in vidmon_latency.c. The first
+        # Play can precede the daemon's report of activation. Stamp the act itself.
+        slots = ",".join(["L000003c0"] * 8)
+        data = f"99000 0 {slots}\n121000 2 S5\n"
+        early = ["t 100000", "s wired active", "fill", "t 100001", "e wired"]
+        self.assertFalse(any(row.startswith("video_start ") for _, row in self.run_script(early, starts=data)))
+        rows = self.run_script(early + ["t 161000", "s wired minute", "s wired end"], starts=data,
+                               restart_lines=["t 162000", "s wired active", "s wired end"])
+        self.assertEqual([(t, r) for t, r in rows if r.startswith("video_start ")], [
+            ("99000", f"video_start p=0 in={slots}"), ("121000", "video_start p=2 in=S5")])
+
+    def test_player_start_at_early_sample_before_power_cut(self):
+        self.assertEqual(self.run_script(["t 100000", "s wireless active", "t 120000", "e wireless"],
+                                         starts="100101 -1 u-\n"), [
+            ["100101", "video_start p=-1 in=u-"]])
 
     def test_input_summary_and_worst_three_on_both_transports(self):
         # Times are synthetic. Each producer tuple is checked against the real

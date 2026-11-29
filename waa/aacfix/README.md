@@ -554,9 +554,26 @@ hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those
 timestamp differs from the NONE written by the stock push. Even a zero timestamp counts as stamped.
 This cross-check shows how often a timestamp appeared downstream. Equal counts cannot establish identity.
 
-The car recorded no payloads for its two excess start inputs, so a start minute with unmatched 0
-and p50 near the true hand-off delay suggests both contained only parameter sets, while unmatched 1
-and p50 about one frame interval high suggests only one did.
+A Play also starts a short observation at entry to the stock call. A successful Play keeps
+callbacks that happened during the call. A refused Play discards its observation. For the first
+eight nonempty pushes, vidmon reads the Annex B headers across the whole message, keeps the set
+of NAL types and a size class, and marks any real decoded callback on the sink pad before the next
+push. A buffer held by catch-up counts on its original callback only. A timed delivery cannot
+count it twice. Decoder callbacks before input one have their own count.
+
+The eighth interval closes on its first decode or the ninth arrival. Stop, deinit or another
+Play closes a shorter trace. An unfinished last interval with no observed decode is unknown.
+The publisher retains the last 16 completed starts in `/tmp/waa-aac/video-starts`. It writes on
+completion and retries a failed write on its next publication. Only the first eight inputs incur
+the diagnostic NAL scan. The state contains no payload, exact frame size or sender timestamp.
+The daemon writes one `video_start` key row per retained Play at its next early, minute or end
+sample. See the [wire format and an example](../daemon/README.md#video-start-rows).
+
+The stock receiver gate passes one SPS+PPS work item as one push. The i.MX plugin's
+`low-latency` setting permits another decode iteration with the same input consumed.
+The hardware wrapper's display-ready result controls when the first decoded buffer can leave.
+A startup lag tuple alone cannot distinguish a delayed picture from a push with no picture.
+Compare the new row with that minute's lag and key counts.
 
 Times are whole milliseconds. The publisher copies new samples and sorts its copy outside the frame mutex.
 Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096

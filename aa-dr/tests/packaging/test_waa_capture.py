@@ -187,6 +187,18 @@ printf '/dev/sdb1 4096 2048 2048 50%% /mnt/usb\n'
         report = self.save(inputs=None, video=None)
         self.assertNotIn('wireless_snapshot.', report)
 
+    @unittest.skipIf(CAR_SKIP, f'needs the stock BusyBox shell: {CAR_SKIP}')
+    def test_monitor_save_accounts_for_large_stick_in_stock_ash(self):
+        # The car's BusyBox ash uses signed 32-bit shell arithmetic. Two
+        # GiB fits in df's KiB count, but multiplying that by 1024 wraps.
+        carsh = shlex.join([QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX), 'sh'])
+        self.tool('sh', f'exec {carsh} "$@"')
+        self.tool('df', '''
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/sdb1 4194304 2097152 2097152 50%% /mnt/usb\n'
+''')
+        self.save(inputs=self.INPUT, video=self.VIDEO)
+
     def test_monitor_save_charges_both_members_against_one_space_budget(self):
         inputs = b'i' * 2048
         (self.monitor / 'inputs').write_bytes(inputs)

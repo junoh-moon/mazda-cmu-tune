@@ -110,35 +110,45 @@ waa_snapshot_budget() (
         # An empty argument makes stat fail if find stopped partway.
         { find "$@" -print0 || printf '\000'; } | xargs -0 stat -c '%s %n'
     ) || exit 1
-    archive=$(printf '%s\n' "$stats" | LC_ALL=C awk '
-        function pad(n) {return int((n + 511) / 512) * 512}
+    sizes=$(stat -c %s "$wireless"/*) || exit 1
+    # Account for the verification path, checksum, report growth and new
+    # directory entries in allocation units on the stick.
+    fixed_clusters=6
+    prefix=$stage_path
+    while [ -n "$prefix" ]; do
+        fixed_clusters=$((fixed_clusters + 3))
+        prefix=${prefix%/*}
+    done
+
+    reserve_kib=$(printf '%s\n' "$stats" | LC_ALL=C awk \
+        -v cluster="$cluster" -v fixed_clusters="$fixed_clusters" -v readback="$sizes" \
+        -v gzip="$GZ" '
+        function pad(n, unit) {return int((n + unit - 1) / unit) * unit}
         $1 !~ /^[0-9]+$/ {bad=1; next}
         {
             name=length($0) - length($1) - 1
-            bytes += 1536 + pad($1)
-            if (name >= 99) bytes += 512 + pad(name + 2)
+            # Include the member header and an allowance for long links.
+            archive += 1536 + pad($1, 512)
+            if (name >= 99) archive += 512 + pad(name + 2, 512)
         }
-        END {if (bad || !NR) exit 1; printf "%.0f\n", bytes + 16384}
+        END {
+            if (bad || !NR || readback=="") exit 1
+            # End records, tar blocking, report growth and gzip expansion.
+            archive += 16384
+            if (gzip!="") archive += int(archive / 100) + 1024
+            reserve=pad(archive, cluster) + fixed_clusters * cluster
+            count=split(readback, sizes, "\n")
+            for (i=1; i<=count; i++) {
+                if (sizes[i] !~ /^[0-9]+$/) exit 1
+                reserve += pad(sizes[i], cluster) + 2 * cluster
+            }
+            printf "%.0f\n", pad(reserve, 1024) / 1024
+        }
     ') || exit 1
-    # The per-entry allowance covers long link targets. The final 16 KiB
-    # covers end records, tar blocking and growth of collection.txt. Allow
-    # for incompressible gzip output from the default zlib stream.
-    [ -z "$GZ" ] || archive=$((archive + archive / 100 + 1024))
-    # Allow for the checksum, report growth and the new USB directory entries
-    # (including the verification directory and its wireless subdirectory).
-    reserve=$(((archive + cluster - 1) / cluster * cluster + 6 * cluster))
-    # Include both payload allocation and directory entries for readback.
-    sizes=$(stat -c %s "$wireless"/*) || exit 1
-    for size in $sizes; do
-        reserve=$((reserve + ((size + cluster - 1) / cluster + 2) * cluster))
-    done
-    prefix=$stage_path
-    while [ -n "$prefix" ]; do
-        reserve=$((reserve + 3 * cluster))
-        prefix=${prefix%/*}
-    done
-    [ "$((free * 1024))" -ge "$reserve" ] || exit 1
-    printf '%s %s\n' "$cluster" "$((free * 1024 - reserve))"
+    # Stock ash arithmetic is signed 32-bit. Keep df's KiB throughout:
+    # even 2 GiB free would overflow if converted to bytes here.
+    [ "$free" -ge "$reserve_kib" ] || exit 1
+    printf '%s %s\n' "$cluster" "$((free - reserve_kib))"
 )
 waa_stage_snapshots() (
     snapshot=${MX5DR_WAA_SNAPSHOT:-}
@@ -147,7 +157,7 @@ waa_stage_snapshots() (
     boot=$(head -c 38 "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" &&
         [ "$(head -c 38 "$snapshot/boot-id")" = "$boot" ] || exit 0
     budget=$(waa_snapshot_budget "$@") || exit 0
-    cluster=${budget%% *}; space_left=${budget#* }
+    cluster=${budget%% *}; space_left_kib=${budget#* }
     for entry in $waa_snapshot_caps; do
         member=${entry%:*}; cap=${entry#*:}
         file=$snapshot/$member
@@ -160,8 +170,8 @@ waa_stage_snapshots() (
             # readback. The same allowance is shared by both members.
             copies=$(((size + cluster - 1) / cluster + 1))
             archive=$(((size + ${#stage_path} + 3072 + cluster - 1) / cluster))
-            charge=$(((2 * copies + archive) * cluster))
-            if [ "$space_left" -lt "$charge" ]; then
+            charge_kib=$((((2 * copies + archive) * cluster + 1023) / 1024))
+            if [ "$space_left_kib" -lt "$charge_kib" ]; then
                 result=no_space
             else
                 result=copy_failed
@@ -170,7 +180,7 @@ waa_stage_snapshots() (
                     if cp "$file" "$tmp" && cmp -s "$file" "$tmp" &&
                         mv "$tmp" "$wireless/$member"; then
                         result="captured bytes=$size"
-                        space_left=$((space_left - charge))
+                        space_left_kib=$((space_left_kib - charge_kib))
                     fi
                     rm -f "$tmp" || :
                 fi

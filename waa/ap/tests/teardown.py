@@ -185,6 +185,43 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     rows, _ = session(d, owner, [stop, arp], before_down=chsw())
     assert got["rc"] == 0 and "chsw_" not in got["rows"] and "--ch-switch-probe" not in got["calls"], got
 
+    # The car aborted before the sender at preflight ms=1010 and ms=1120.
+    # Inject that aggregate delay into one command (the logs have no per-command
+    # breakdown). Just over the old 1000 ms ceiling still leaves room for the
+    # full sender and its watchdog. An over-budget preflight still skips it.
+    for delay, runs in (("1.02", True), ("1.55", False)):
+        reset()
+        rows, _ = session(d, owner, [stop, arp, ("phy-delay", delay)], before_down=chsw())
+        c = probe_rows()["chsw_probe"]
+        took_ms = int(c["ms"])
+        assert got["rc"] == 0 and took_ms > 1000, got["rows"]
+        sender_ran = "--ch-switch-probe" in got["calls"]
+        assert sender_ran == runs and mark.exists() == runs, (
+            f"SAVE LOGS preflight delay={delay}s sender_ran={sender_ran}, {got['rows'].strip()}"
+        )
+        if runs:
+            assert c["event"] == "1", c
+        else:
+            assert c["why"] == "slow" and took_ms > 1500, c
+        print(f"PASS SAVE LOGS probe delay={delay}s sender_ran={sender_ran} ms={took_ms}")
+
+    # Release starts inside the same admissible preflight delay. Keep hostapd
+    # alive through the preflight, as during the slow teardown seen on the car.
+    reset()
+    rows, _ = session(d, owner, [stop, arp, ("phy-delay", "1.02"),
+                                 ("guard-release-at-phy", ""),
+                                 ("hostapd-exit-delay", "2")],
+                      before_down=chsw(), worker_rc=1)
+    (d / "guard-release").unlink()
+    assert "guard releasing AP" in rows, rows
+    sender_ran = "--ch-switch-probe" in got["calls"]
+    assert got["rc"] == 0 and not got["rows"] and not sender_ran and not mark.exists() and not told.exists(), (
+        f"SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()} "
+        f"probe={got['rows'].strip()}"
+    )
+    print(f"PASS SAVE LOGS during guard release: sender_ran={sender_ran} attempt_spent={mark.exists()} "
+          f"elapsed_ms={round(1000 * got['took'])}")
+
     # No station: one n/a row, the try kept for a later stop; two stations: the same.
     for phones, why in ((False, "why=no-station"), (True, "why=stations sta=2")):
         reset()
@@ -294,7 +331,7 @@ assert 2 * daemon_ms + cleanup_wait_ms + 1000 <= entry * 1000, (daemon_ms, clean
 # shim's retirement come after it).
 chsw_ms = int(re.search(r"AP_CHSW_MS = (\d+)", ap_c)[1])
 budget = int(re.search(r"^chsw_budget=(\d+)$", ap.read_text(), re.M)[1])
-assert budget + 1000 <= chsw_ms, (budget, chsw_ms)
+assert budget + 500 <= chsw_ms, (budget, chsw_ms)
 assert chsw_ms + 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 + 5000 <= limit * 1000, (chsw_ms, daemon_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
       " an owner's stop sends no bare channel switch; the probe (ap.sh chsw) runs once at an owner's stop of a"

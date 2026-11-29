@@ -2670,7 +2670,7 @@ class Trial(unittest.TestCase):
                     row for row in self.log().splitlines() if "first_frame_ms=" in row
                 ),
             )
-            self.logged("bssid=02:10:20:30:40:50")
+            self.logged("ap_ready ip=192.168.53.1 bssid=02:10:20:30:40:50")
             # The AP's config row reaches the daemon log (the AP reads WAA_STATE for its record).
             self.logged("ap hostapd_config profile=tuned reason=first-choice")
             self.assertFalse((self.state / "ap-tuned-refused").exists())

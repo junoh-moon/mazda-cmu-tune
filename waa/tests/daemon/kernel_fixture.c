@@ -28,7 +28,7 @@
 #include <time.h>
 
 /* Aligned 32-bit words also work on the ARMv7 guest. Apply requests only
-   on return from the coordinator's six-descriptor poll. Acknowledge on its
+   on return from the coordinator's main poll. Acknowledge on its
    next poll, after that pass has processed timers, I/O and helper results. */
 static volatile unsigned *clock_words;
 static unsigned offset_ms;
@@ -64,7 +64,7 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     static int (*real_poll)(struct pollfd *, nfds_t, int);
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
-    int main_loop = clock_words && count == 6 && getpid() == coordinator;
+    int main_loop = clock_words && count == COORDINATOR_POLL_FDS && getpid() == coordinator;
     if (main_loop)
         clock_words[1] = offset_ms;
     int rc = real_poll(fds, count, timeout);

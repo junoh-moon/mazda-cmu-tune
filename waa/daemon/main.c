@@ -1975,7 +1975,8 @@ static int run(void)
                              {ap_log_fd(), POLLIN, 0},
                              {watch, POLLIN, 0}, {address_watch_fd(), POLLIN, 0},
                              {address_sync_fd(), POLLIN, 0}, {pin_fd, 0, 0}};
-        int rc = poll(f, sizeof f / sizeof f[0], backlog ? 0 : wait);
+        _Static_assert(sizeof f / sizeof f[0] == COORDINATOR_POLL_FDS, "coordinator poll descriptor count");
+        int rc = poll(f, COORDINATOR_POLL_FDS, backlog ? 0 : wait);
         if (rc < 0 && errno != EINTR) {
             note("poll_failed errno=%d", errno);
             break;

@@ -240,7 +240,7 @@ static void refused_case(const char *name, const char *library, const char *why,
     pid++;
     nrows = 0;
     process(pid, library);
-    if (!strcmp(why, "map")) {
+    if (!strcmp(name, "not mapped")) {
         char path[400];
         snprintf(path, sizeof path, "%s/proc/%ld/maps", root, pid);
         write_file(path, "00008000-00064000 r-xp 00000000 b3:01 1337       /jci/bds/bds\n"
@@ -264,6 +264,10 @@ static void refused_case(const char *name, const char *library, const char *why,
             poke8(pid, SLOT + 0x1c, 7);
         if (!strcmp(name, "entry"))
             poke32(pid, SLOT + 0x18, BASE + ACL + 3 * ACL_SIZE + 4);
+        if (!strcmp(name, "past the table")) { /* aligned, readable, role and mode in range: only the bounds refuse it */
+            poke32(pid, SLOT + 0x18, BASE + ACL + 7 * ACL_SIZE);
+            acl_set(pid, 7, 0, 0);
+        }
         if (!strcmp(name, "handle"))
             poke16(pid, SLOT + 0x16, 0x1f00);
         if (!strcmp(name, "role"))
@@ -338,11 +342,16 @@ static void fields_case(void)
     ready(pid);
     tick(pid);
     acl_set(pid, 6, 1, 0);
+    unsigned plain = nreads;
     link_set(pid, 3, 6, 0, 0xa4, 0xa5, 7, 0, 0x03c5); /* plain SCO: the two bytes are not interval and window */
     tick(pid);
     tick(pid);
     CHECK("a plain SCO link has no interval and window", nrows == 2 &&
           row_is(1, "call_link st=3 lt=0 lat=7 eff=0 pk=03c5 role=1 mode=0"));
+    int fetched = 0;
+    for (unsigned i = plain; i < nreads; i++)
+        fetched |= reads[i].at - BASE < SLOT + 0x6a && reads[i].at - BASE + (long long)reads[i].n > SLOT + 0x68;
+    CHECK("a plain SCO link's bytes at the interval's place are not fetched", !fetched && nreads - plain == 4);
     link_set(pid, 3, 6, 2, 1, 0xa5, 12, 2, 0x038d); /* not an eSCO interval: even, window inside it */
     tick(pid);
     tick(pid);
@@ -468,6 +477,7 @@ int main(int argc, char **argv)
         refused_case("state", "good", "range", 3);
         refused_case("type", "good", "range", 3);
         refused_case("entry", "good", "range", 3);
+        refused_case("past the table", "good", "range", 3);
         refused_case("handle", "good", "range", 3);
         refused_case("role", "good", "range", 3);
         gone_case();

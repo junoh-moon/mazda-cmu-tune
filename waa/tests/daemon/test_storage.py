@@ -2186,7 +2186,8 @@ class Storage(unittest.TestCase):
                                                    b"radio_sta ", b"radio_coex ", b"bca service=6 status=3 "))]
         for row in messages + fixtures + [oem] + fwread + driver_rows + radio + call:
             kind, _, fields = row.partition(b" ")
-            if b"=" in fields:
+            # video_short's compact fields have no '=': it is a production row too.
+            if b"=" in fields or kind == b"video_short":
                 # CPU milliseconds vary with the host. Use a fixed value width
                 # for timing fields while keeping the formatter's field names.
                 row = re.sub(rb"(?<= cpu_ms=)\d+|(?<= self_ms=)\d+", b"9", row)

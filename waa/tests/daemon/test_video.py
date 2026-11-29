@@ -107,7 +107,7 @@ class VideoRows(unittest.TestCase):
         rows = self.run_script(["t 120000", "s wireless active", f"w {record}", "t 181000", "s wireless minute"],
                                restart_lines=["t 182000", "s wireless active", f"w {after}",
                                               "t 241000", "s wireless minute"])
-        minutes = [r.split()[2] for _, r in rows if r.startswith("video_short ")]
+        minutes = [r.split()[1] for _, r in rows if r.startswith("video_short ")]
         self.assertEqual(minutes, ["2", "3"], rows)
 
     def test_short_gap_histogram_ignores_missing_invalid_and_old_records(self):
@@ -141,7 +141,7 @@ class VideoRows(unittest.TestCase):
         self.assertEqual(row, "video_short 2 01000000 2t", row)
         self.assertNotIn("aged=", row)
         readme = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
-        self.assertIn("no in-kernel call counter", readme)
+        self.assertIn("so there is no in-kernel call", readme)
 
     def test_player_start_history_survives_a_refused_row_and_two_plays_between_reads(self):
         # Same serialization as the producer test in vidmon_latency.c. The first

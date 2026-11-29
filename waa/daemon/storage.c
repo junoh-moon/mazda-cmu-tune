@@ -217,7 +217,8 @@ done:
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
    for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
-   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). Kinds ending
+   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). The short-gap
+   measurement row is deliberately not here: it yields to these when the writer is short. Kinds ending
    in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
    listen retries, the keeper's) stay ordinary events; test_storage.py
    test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
@@ -229,7 +230,7 @@ int log_key_row(const char *message)
                                         "tcp_accepted", "activation_fallback", "projection_activated",
                                         "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream-cush", "stream_late_gap", "stream_setup", "stream_setup_revoked", "stream_connect_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
                                         "stream_mode_write_failed", "stream_dirsync", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
-                                         "vwin", "video_session", "video_gap", "video_first", "video_start", "video_short",
+                                         "vwin", "video_session", "video_gap", "video_first", "video_start",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
                                         "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",

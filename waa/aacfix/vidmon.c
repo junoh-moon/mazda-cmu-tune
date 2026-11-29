@@ -94,7 +94,8 @@ struct gap { long long at, quiet, lag; unsigned gap, size, bf, bb, af, ab, key; 
 struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev; struct gap w[WORST]; };
 /* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span */
 struct burst { long long minute, at; unsigned frames, bytes, arrive; };
-enum { SHORT_MINUTES = 3, SHORT_BINS = 8, SHORT_SAMPLES = 4 };
+/* A power-of-two ring: one mask per arrival, no hardware unsigned divide on the Cortex-A9. */
+enum { SHORT_MINUTES = 4, SHORT_BINS = 8, SHORT_SAMPLES = 4 };
 struct short_sample { unsigned short end_ms, gap_ms; }; /* end relative to its minute */
 struct short_minute {
     long long minute;
@@ -539,9 +540,13 @@ static struct gap *gap_locked(struct side *x, long long now)
 /* v_mx held. Check the wide interval before narrowing the saved duration. */
 static void short_gap(long long minute, long long now)
 {
-    struct short_minute *m = &V.short_gaps[(unsigned)minute % SHORT_MINUTES];
-    if (!m->random || m->minute != minute)
-        *m = (struct short_minute){.minute = minute, .random = (uint32_t)minute | UINT32_C(0x80000000)};
+    struct short_minute *m = &V.short_gaps[(unsigned)minute & (SHORT_MINUTES - 1)];
+    if (!m->random || m->minute != minute) {
+        /* A multiplicative hash of the minute: adjacent small boot minutes land in different parts
+         * of the xorshift stream. The old minute | 0x80000000 always evicted the third arrival. */
+        uint32_t seed = (uint32_t)(minute + 1) * UINT32_C(2654435761);
+        *m = (struct short_minute){.minute = minute, .random = seed ? seed : UINT32_C(0x9e3779b9)};
+    }
     long long gap = V.in.prev ? now - V.in.prev : 0;
     if (gap < 96 || gap > 250) return;
     static const unsigned edge[] = {99, 101, 103, 112, 124, 149, 199};
@@ -664,7 +669,7 @@ static void write_snap(void)
     long long latest = S.last_ms / 60000;
     for (long long minute = latest - SHORT_MINUTES + 1; minute <= latest; minute++) {
         if (minute < 0) continue;
-        const struct short_minute *m = &S.short_gaps[(unsigned)minute % SHORT_MINUTES];
+        const struct short_minute *m = &S.short_gaps[(unsigned)minute & (SHORT_MINUTES - 1)];
         if (!m->random || m->minute != minute) continue;
         ADD(snprintf(b + at, sizeof b - at, "%s%lld", short_printed++ ? ";" : "", minute));
         for (unsigned i = 0; i < SHORT_BINS; i++)

@@ -235,30 +235,36 @@ checks the archive bytes on readback. [Preload measurement details](../aacfix/RE
 
 ### Short video arrival gaps
 
-`video_short transport= sid= min= hist= sample=` is one row per observed boot-clock
-minute per player record. `min` identifies the interval from `min*60000` through
-`(min+1)*60000-1` in monotonic milliseconds. The daemon waits for a publication in a
-later minute or an ended record before writing the row. A session can start or end partway
-through a clock minute. A minute with arrivals and zero qualifying gaps has an all-zero
-histogram. A missing row has no usable published histogram. The last three clock minutes
-fit in the preload's bounded ring.
+`video_short <min> <hist> <sample>` is one row per observed boot-clock minute per player
+record. All three fields are unsigned base36. `min*60000` is the interval's start in
+monotonic milliseconds; a reader adds it to each `sample` offset to get a gap's end time.
+The daemon waits for a publication in a later minute or an ended record before writing
+the row. A minute whose histogram is all zero writes no row; a missing row means no
+usable published histogram. The last four clock minutes fit in the preload's ring.
 
-The eight inclusive `hist` bins in milliseconds are 96–99 / 100–101 / 102–103 /
-104–112 / 113–124 / 125–149 / 150–199 / 200–250. The adjacent bins show the shape
+The eight `hist` characters are the counts in the inclusive bins 96–99 / 100–101 /
+102–103 / 104–112 / 113–124 / 125–149 / 150–199 / 200–250 ms, one base36 digit each
+(0–35). If a bin reaches 36 the field begins with `A` and each count takes two base36
+digits, up to the producer's 625-per-minute cap. The adjacent bins show the shape
 around the stock 100 Hz reorder timer's nominal 100–110 ms hold. 111–112 ms allows
 a little scheduling delay. With millisecond timestamps, a nominal 102.4 ms beacon
-interval appears as 102 or 103 ms. The reorder timer can land in that same bin. Both
-mechanisms and later stages can move an interval outside their nominal ranges.
+interval appears as 102 or 103 ms. The reorder timer can land in that same bin: the
+histogram alone cannot attribute an individual gap in 102–103 ms to either mechanism,
+while 100–101 ms is below the beacon and 104–112 ms above it. Both mechanisms and later
+stages can move an interval outside their nominal ranges.
 
-`sample` holds up to four `end_ms/duration_ms` pairs in time order, or `-` when
-there are no 101–250 ms gaps. Each eligible interval has the same chance of remaining
-in the reservoir regardless of duration. The samples can be matched to independently
-timestamped releases on the same boot clock. Use the adjacent `link` rows' `hfp`,
-`ps` and `ps2` sample counts with the latest `radio_assoc rxba` observation at each end.
-The link and histogram intervals have different boundaries, so compare stable stretches
-and treat transitions or missing samples as unknown.
+`sample` is up to four comma-separated base36 offsets from the minute in time order,
+or `-` when there are no 101–250 ms gaps. Each eligible interval has the same chance
+of remaining in the reservoir regardless of duration; the seed is a multiplicative
+hash of the minute, so a small boot minute does not always evict the same arrival.
+An individual sample's duration is not repeated in the journal row: the histogram
+carries the bin distribution. The samples can be matched to independently timestamped
+releases on the same boot clock. Use the adjacent `link` rows' `hfp`, `ps` and `ps2`
+sample counts with the latest `radio_assoc rxba` observation at each end. The link and
+histogram intervals have different boundaries, so compare stable stretches and treat
+transitions or missing samples as unknown.
 
-The wireless row reports `aged=n/a why=stock-counter-unavailable`. In the stock
+No aged counter appears in the row: omission means unavailable. In the stock
 3.0.35 kernel VM, `function_profile_enabled` and `kprobe_events` are absent and
 `perf_event_open` fails with errno 38 (ENOSYS), so there is no in-kernel call
 counter to read. Function tracing with `parent_ip ==` on
@@ -274,6 +280,14 @@ aged hole also emitted three release-helper calls sharing a timestamp, so a raw
 line count is not a hole count. This build therefore changes no kernel state:
 an independently captured, parent-filtered trace is needed to count and time
 aged releases.
+
+`video_short` is a measurement row, not a session record: `storage.c` writes it as an
+ordinary event, so it is the first class the writer drops when credit is short, and the
+drop is counted by `log_rate_limited`. The three-gap car fixture writes rows of at most
+49 B including the timestamp and newline; the largest form (four samples, a wide
+histogram and a four-character minute) is 66 B. In the road-mix fixture one row per
+minute adds 49 B/min, or 2,940 B/hour; with the stall-record branch's 2,812.8 B/min
+alone, that leaves 498.2 B/min of the 3,360 B/min budget.
 
 With complete aged-release coverage, frequent gaps with zero aged releases rule out
 the host reorder hold for those gaps. Similar numbers of releases and gaps, a peak

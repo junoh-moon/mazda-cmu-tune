@@ -56,7 +56,7 @@ static struct {
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
-    long long short_from, short_pid, short_sid, short_seen[3];
+    long long short_from, short_pid, short_sid, short_seen[4];
     long long lat_pid, lat_sid;
     int fallback_logged; /* the transition was written for this player record */
     char lat_seen[3][160]; /* complete clock-minute fields accepted by the writer, including revisions */
@@ -284,6 +284,18 @@ static const char *short_uint(const char *p, long long max, long long *out)
     return errno || *out > max ? NULL : end;
 }
 
+/* The journal allows 3,360 B a minute for every row. A short-gap row is a measurement, not a session
+ * record: it is the first class the writer drops. Fixed-width base36 fields and minute-relative sample
+ * offsets keep a typical three-sample row at about 50 B including the timestamp and newline. */
+static const char short_b36[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+static char *short36(char *at, unsigned long long v)
+{
+    char rev[16];
+    unsigned n = 0;
+    do { rev[n++] = short_b36[v % 36]; v /= 36; } while (v);
+    while (n) *at++ = rev[--n];
+    return at;
+}
 /* An open preload file may have been written on the first picture of its
  * latest second. A later minute or the deinit's snapshot proves completeness. */
 static void short_rows(long long newest)
@@ -297,40 +309,62 @@ static void short_rows(long long newest)
         memset(vd.short_seen, 0, sizeof vd.short_seen);
     }
     int ended = num("ended", 0) == 1;
-    const char *aged = !strcmp(vd.transport, "wireless") ? " aged=n/a why=stock-counter-unavailable" : "";
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 4; i++) {
         long long minute, x;
         p = short_uint(p, LLONG_MAX / 60000 - 1, &minute);
         if (!p || *p != '/') return;
-        const char *hist = ++p;
+        ++p;
+        unsigned bins[8], max = 0, nonzero = 0;
         for (unsigned b = 0; b < 8; b++) {
             p = short_uint(p, 625, &x); /* even 96 ms gaps allow at most 625 in a minute */
             if (!p || *p != (b == 7 ? ':' : '/')) return;
+            bins[b] = (unsigned)x;
+            if (bins[b] > max) max = bins[b];
+            nonzero |= bins[b];
             p++;
         }
-        const char *samples = p;
+        unsigned off[4], ns = 0;
         if (*p == '-') p++;
         else {
             long long start = minute * 60000, prev = start - 1;
-            for (unsigned j = 0;; j++) {
+            for (;;) {
                 long long at, ms;
                 p = short_uint(p, start + 59999, &at);
                 if (!p || *p != '/' || at <= prev) return;
                 p = short_uint(p + 1, 250, &ms);
                 if (!p || ms < 101) return;
+                if (ns < 4) off[ns++] = (unsigned)(at - start);
                 if (*p != ',') break;
-                if (j == 3) return;
+                if (ns == 4) return;
                 prev = at;
                 p++;
             }
         }
         if (*p && *p != '\n' && *p != ' ' && *p != ';') return;
-        long long *seen = &vd.short_seen[minute % 3];
-        if (minute >= vd.short_from && minute <= newest / 60 &&
-            (minute < newest / 60 || ended) && *seen != minute + 1 &&
-            note("video_short transport=%s sid=%lld min=%lld hist=%.*s sample=%.*s%s",
-                 vd.transport, sid, minute, (int)(samples - hist - 1), hist, (int)(p - samples), samples, aged))
-            *seen = minute + 1;
+        long long *seen = &vd.short_seen[minute & 3];
+        if (nonzero && minute >= vd.short_from && minute <= newest / 60 &&
+            (minute < newest / 60 || ended) && *seen != minute + 1) {
+            char mb[8], hb[20], sb[24];
+            char *m = short36(mb, minute);
+            *m = 0;
+            char *h = hb;
+            if (max < 36) /* one base36 digit per bin; 36 or more uses the wide form below */
+                for (unsigned b = 0; b < 8; b++) *h++ = short_b36[bins[b]];
+            else {
+                *h++ = 'A'; /* marker: two base36 digits per bin, up to the producer's 625 cap */
+                for (unsigned b = 0; b < 8; b++) h = short36(h, bins[b]);
+            }
+            *h = 0;
+            char *s = sb;
+            if (!ns) *s++ = '-';
+            else for (unsigned j = 0; j < ns; j++) {
+                if (j) *s++ = ',';
+                s = short36(s, off[j]);
+            }
+            *s = 0;
+            if (note("video_short %s %s %s", mb, hb, sb))
+                *seen = minute + 1;
+        }
         if (*p != ';') return;
         p++;
     }

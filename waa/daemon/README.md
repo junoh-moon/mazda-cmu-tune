@@ -688,7 +688,26 @@ From the first boot after INSTALL or REINSTALL, wireless Android Auto starts on 
 
 The installer discards the previous comparison records and firmware request. It removes the package-owned firmware overrides from flash and ignores recipes left on reused USB media. REMOVE restores the original Wi-Fi scripts. The diagnostic kernel module has a separate admission record. Two unconfirmed starts retire that module. An unresolved initialization also keeps the original driver in use. In either case INSTALL can show **Wi-Fi changes paused.** TOOLS → REINSTALL can grant a fresh diagnostic attempt when the Wi-Fi scripts still belong to CMU TUNE. When another tool owns a script, the screen only reports the pause. There is no firmware trial setup dialog or trial-driven reconnect.
 
-The journal still records the selector and chip identity (`radio_pick` with `fwid=`), chip gate and firmware counters (`fwgate` and `wlfw`), Bluetooth service changes (`bca`), coexistence and association (`radio_coex` and `radio_assoc`), link minutes with `hfp=`, the call-state source (`hfp_source`), audio gaps (`agap`), and video session and gap rows. Availability follows the corresponding driver, stream or event. The selector timeout still reports missing Wi-Fi startup. No boot, AP start or minute writes a comparison score or verdict. The previous per-minute checkpoint was a separate flash file, `radio-arm`. The combined journal workload measures 2,513 B/min against the sustained 3,360 B/min allowance.
+The journal still records the selector and chip identity (`radio_pick` with `fwid=`), chip gate and firmware counters (`fwgate` and `wlfw`), Bluetooth service changes (`bca`), coexistence and association (`radio_coex` and `radio_assoc`), link minutes with `hfp=`, the call-state source (`hfp_source`), audio gaps (`agap`), and video session and gap rows. Availability follows the corresponding driver, stream or event. No boot, AP start or minute writes a comparison score or verdict. The previous per-minute checkpoint was a separate flash file, `radio-arm`.
+
+When the selector directory exists, the daemon waits for this boot's selector report or the stock `/var/run/start_wifi_ready` marker. If neither arrives within 60 seconds of daemon startup, it writes `radio_arm_selector_timeout fw=unknown` once and continues on OLD. The diagnostic worker samples two identification words on the chip. Two matches give `ident=chip`. A contradictory word gives `ident=refuted` and prevents driver confirmation. After bounded retries, a matching driver witness can give `ident=claim` when a word is unavailable. Confirmation also requires traffic in both directions at the same station.
+
+The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval fully covered by idle
+samples and `hfp=-` for incomplete coverage without a witnessed overlap.
+Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
+installs the `wl1285q-bt` PCM on the second sound card. The first line of
+`/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.
+`no setup` indicates an open capture that is still being configured. The daemon reads one small proc file on
+its existing wireless second tick and at the session baseline. There is no extra wake, D-Bus query or radio read.
+The observation is the stock audio path opening, with second-scale resolution. The drive with a call showed
+that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
+(`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
+
+At the first wireless session of the Linux boot, `hfp_source` records the source as found. `exists=0|1|?`
+reports absence, presence or an inconclusive lookup. `readable=0|1` describes the read, and
+`first=closed|access|no-setup|other|empty|-` classifies the first line without retaining its text.
+The existing per-minute station check emits a changed `radio_assoc` alongside that minute's `link` row.
+The two recorded calls both coincided with a change to `rxba=-`.
 
 ## Measurement completeness (phase 8): rows, scope and power-cut loss
 

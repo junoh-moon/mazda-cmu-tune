@@ -425,7 +425,7 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertEqual(r["check"], "fail")
         self.assertIn("coverage of reported accuracy", err)
 
-    def run_private_trip(self, trip, sweep, capped_extra_args=()):
+    def run_private_trip(self, trip, sweep, fault_args=(), *, fault_cap="on"):
         env = dict(os.environ, MX5DR_TRIP_SWEEP=sweep)
         if trip is None:
             env.pop("MX5DR_TRIP_DIR", None)
@@ -434,17 +434,17 @@ class ReplayBetaSynthetic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             build = Path(scratch)
             binary = build / "replay_beta"
-            if not capped_extra_args:
+            if not fault_args:
                 binary.symlink_to(Path(TOOL).resolve())
             else:
-                # Inject a fault in the capped invocation and still run the real checker.
+                # Inject a fault in one invocation and still run the real checker.
                 binary.write_text(
                     "#!/usr/bin/env python3\n"
                     "import os, sys\n"
                     "args = sys.argv[1:]\n"
                     "cap = args[args.index('--acc-cap') + 1]\n"
                     "assert cap in ('on', 'off'), cap\n"
-                    f"if cap == 'on': args.extend({capped_extra_args!r})\n"
+                    f"if cap == {fault_cap!r}: args.extend({fault_args!r})\n"
                     f"os.execv({str(Path(TOOL).resolve())!r}, ['replay_beta', *args])\n"
                 )
                 binary.chmod(0o700)
@@ -469,10 +469,10 @@ class ReplayBetaSynthetic(unittest.TestCase):
         collector.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return collector
 
-    def run_private_trip_with_gps_offset(self, offset_m, capped_extra_args=()):
+    def run_private_trip_with_gps_offset(self, offset_m, fault_args=(), *, fault_cap="on"):
         with tempfile.TemporaryDirectory() as trip:
             self.write_private_trip_with_gps_offset(trip, offset_m)
-            return self.run_private_trip(trip, "130:130:1", capped_extra_args)
+            return self.run_private_trip(trip, "130:130:1", fault_args, fault_cap=fault_cap)
 
     def test_private_trip_labels_25m_tunnel_cap_off_with_40m_ceiling_in_force(self):
         p, ceiling, shipped = self.run_private_trip_with_gps_offset(30)
@@ -514,13 +514,16 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertEqual(shipped["check"], "fail")
         self.assertIn("OEM send contract (one call, result, choice) broken", p.stderr)
 
-    def test_private_trip_rejects_no_judged_sends_in_capped_run(self):
-        p, ceiling, shipped = self.run_private_trip_with_gps_offset(
-            0, ("--sweep", "999:999:1"))
-        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("no replaced sends with GPS", p.stderr)
-        self.assertEqual(shipped["replaced_with_gps"], 0)
-        self.assertGreater(ceiling["replaced_with_gps"], 0)
+    def test_private_trip_rejects_no_judged_sends_in_either_run(self):
+        for cap in ("on", "off"):
+            with self.subTest(cap=cap):
+                p, ceiling, shipped = self.run_private_trip_with_gps_offset(
+                    0, ("--sweep", "999:999:1"), fault_cap=cap)
+                empty, populated = (shipped, ceiling) if cap == "on" else (ceiling, shipped)
+                self.assertEqual(empty["replaced_with_gps"], 0)
+                self.assertGreater(populated["replaced_with_gps"], 0)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("no replaced sends with GPS", p.stderr)
 
     def test_private_trip_rejects_damaged_newest_collector_rotation(self):
         # Reproduce the review fixture: losing the newest rotation removes

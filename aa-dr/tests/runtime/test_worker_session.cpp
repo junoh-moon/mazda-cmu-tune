@@ -64,6 +64,22 @@ static uint64_t number(const std::string& line,const char* name) {
     const size_t at=line.find(key);assert(at!=std::string::npos);
     return strtoull(line.c_str()+at+key.size(),0,10);
 }
+// The ARM retry wrapper retains stderr for every attempt. Copy the authored
+// trace prefix there before asserting, up to the end of the reset-search window.
+static void log_pre_boundary_trace(const std::string& logs,uint64_t start,uint64_t reset) {
+    const uint64_t cutoff=start+2200000000ULL;
+    fprintf(stderr,"worker_session_pre_boundary_begin start_ns=%llu cutoff_ns=%llu reset_ns=%llu\n",
+            (unsigned long long)start,(unsigned long long)cutoff,(unsigned long long)reset);
+    std::ifstream trace((logs+"/trace.0.jsonl").c_str());
+    std::string row;unsigned rows=0;
+    while(std::getline(trace,row)) {
+        if(row.find("\"mono_ns\":")!=std::string::npos&&number(row,"mono_ns")>=cutoff)break;
+        fprintf(stderr,"%s\n",row.c_str());
+        ++rows;
+    }
+    fprintf(stderr,"worker_session_pre_boundary_end rows=%u\n",rows);
+    fflush(stderr);
+}
 static void* bus_inflight(void*) { mx5_bus_disconnect(&bus_fixture::handles[0]);return 0; }
 static void* bus_free_inflight(void*) { mx5_bus_free(&bus_fixture::handles[0]);return 0; }
 int main(int argc,char** argv) {
@@ -314,8 +330,9 @@ int main(int argc,char** argv) {
     }
     printf("%s: raw_positions=%u holdout_begin=%u session_abort=%u invalid=%u stale_valid=%u recovered=%u log=%s\n",
            argv[1],positions,begins,reset_aborts,invalid,stale_valid,recovered,logs.c_str());fflush(stdout);
-    assert(positions==(pre_gap?10u:9u) && begins>=1 && recovered>=2); // Positive controls, including GAP continuation.
     printf("pre_boundary_ready=%u pre_boundary_begin=%u raw_rows=%zu accepted=%zu\n",pre_ready,pre_begin,raw_rows,raw_expected.size());fflush(stdout);
+    if(pre_ready<2||pre_begin<1)log_pre_boundary_trace(logs,start,reset_since);
+    assert(positions==(pre_gap?10u:9u) && begins>=1 && recovered>=2); // Positive controls, including GAP continuation.
     assert(pre_ready>=2&&pre_begin>=1);
     assert(linked_holdout_references>=begins);
     assert(raw_rows==raw_expected.size()&&raw_rows==sequence);

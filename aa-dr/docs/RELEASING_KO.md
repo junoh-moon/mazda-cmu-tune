@@ -95,6 +95,7 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 - 어느 게이트든 SKIP(종료 77)은 통과가 아닙니다. 순정 단계에서 게이트가 하나라도 종료 77을 반환하면 단계 전체를 실패로 판정합니다.
 - `make test` 종료 코드만으로 판정하지 않습니다. fixture 누락에 따른 packaging skip과 소켓 금지 환경의 exit 77은 전체 명령에서 성공처럼 보일 수 있습니다. 실제 PASS/FAIL/SKIP과 이유를 기록합니다.
 - **시간 계열 ARM 시험과 flaky 보고**: 벽시계로 제품 시간 계약(기록 스레드 250 ms 자체 flush·50 ms 이하 잔여, 1.5 s 지연 가드, 워커 턴·idle 게이트 기한)을 단언하는 시험만 `tests/run_arm_timing.sh`로 최대 3회 실행합니다. 한 번이라도 통과하면 통과, 세 번 모두 실패하면 스위트 실패입니다. 임계값은 바꾸지 않으며 다른 ARM 시험은 재시도하지 않습니다. 로그 끝의 `== ARM timing-class flaky report` 블록과 `ARM_TIMING_RETRIES=n`, `ARM_TIMING_FAILED=n`을 확인하고, 릴리즈 노트에는 `ARM_TIMING_RETRIES` 값을 항상 적고 **1 이상이면** 재시도한 시험 이름·첫 실패 단언·부하를 함께 적습니다. 같은 시험이 연속 릴리즈에서 재시도되거나 부하 약 2 이하에서 재시도되면 실제 경쟁 조건일 수 있으므로 릴리즈 전에 원인을 조사합니다. 4코어에서 nice 0 작업이 코어를 모두 점유한 채 nice 10으로 돌리면 재시도해도 결정적으로 실패합니다(`journal_lag_bound` 미회복, `worker-session-test` 20 s alarm). 이때는 임계값을 바꾸지 말고 호스트가 조용할 때 다시 실행합니다. 근거: [ARM 시간 시험 안정화 기록](../validation/ARM_TIMING_STABILISATION_2026-10-10.md). 호스트 `test_worker_beta`의 같은 부류(`g3_garage`, `g3_cancel`)는 `tests/runtime/run_worker_beta_timing.sh`가 같은 규칙으로 재시도합니다.
+- `worker-session-test destroy`가 경계 이전 READY 또는 holdout BEGIN 단언에 실패하면, 첫 시도의 `worker_session_pre_boundary_begin`과 `worker_session_pre_boundary_end` 사이를 확인하십시오. 합성 입력과 워커의 JSONL 행을 경계 탐색 구간 끝까지 기록합니다. 재시도가 통과해도 첫 시도의 행은 ARM 로그에 남습니다.
 - G10 soak의 짧은 부팅에서 종료 77(시간 단언 불확정)은 실패로 셉니다. 부하가 높았던 실행은 부하 기록과 함께 다시 실행합니다.
 
 ### 단계별 확인 사항

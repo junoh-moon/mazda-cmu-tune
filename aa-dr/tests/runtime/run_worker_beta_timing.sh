@@ -1,13 +1,9 @@
 #!/bin/sh
-# Run one test_worker_beta scenario whose journal-writer/worker timing check
-# (no beta_journal_lag "lagging" row, beta_summary rows at most 1.6 s apart)
-# depends on the host giving those threads CPU (g3_cancel, g3_garage; see
-# validation/G3_GARAGE_EXIT_FIX_2026-10-17.md, third fix round). Exit 77
-# from the test means every logic assertion passed and only that timing
-# check failed. Retry it at most 2 more times, logging the host load of each
-# attempt, and fail if every attempt is inconclusive. Any other failure fails
-# immediately. Thresholds are not changed (same philosophy as
-# tests/run_arm_timing.sh).
+# Retry exit 77 for a measured timing problem in test_worker_beta: journal
+# lag or a long summary interval (g3_cancel, g3_garage), or a sender gap
+# that caused an early ignition-off write before the drive-off (g3_move).
+# Allow at most two more attempts and log the load on each retry. Fail if
+# no attempt passes or if an attempt fails with any other code.
 attempts=3
 n=1
 while :; do

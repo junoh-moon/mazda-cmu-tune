@@ -89,18 +89,40 @@ class VideoRows(unittest.TestCase):
                   f"w {after}", "t 181000", "s wireless minute", "t 181200", "s wireless minute",
                   f"w {ended}", "t 181300", "s wireless end"]
         rows = [r for r in self.run_script(script) if r[1].startswith("video_short ")]
+        # Compact journal grammar (S123b): base36 minute, eight base36 bin counts, base36 offsets
+        # from the minute, no unavailable age counter. A reader adds min*60000 to each offset.
         self.assertEqual(rows, [
-            ["181000", "video_short transport=wireless sid=1 min=2 hist=0/1/0/1/0/0/0/1 sample=120101/101,120206/105,179850/250 aged=n/a why=stock-counter-unavailable"],
-            ["181300", "video_short transport=wireless sid=1 min=3 hist=0/0/0/0/0/0/0/1 sample=180050/200 aged=n/a why=stock-counter-unavailable"],
+            ["181000", "video_short 2 01010001 2t,5q,1a6i"],
+            ["181300", "video_short 3 00000001 1e"],
         ])
 
+    def test_short_gap_minute_is_not_repeated_after_a_daemon_restart(self):
+        # short_from (video.c:329) keeps an old minute left in the preload's ring from being written
+        # twice when a restarted daemon adopts a session already in progress.
+        hist = "/0/0/0/1/0/0/0/0"
+        short = f"2{hist}:120101/105;3{hist}:180101/105"
+        later = short + f";4{hist}:240101/105"
+        record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
+        after = state(240, {}, {}, {}, {}, frames=4, first_ms=120000, last_ms=240000, short=later)
+        rows = self.run_script(["t 120000", "s wireless active", f"w {record}", "t 181000", "s wireless minute"],
+                               restart_lines=["t 182000", "s wireless active", f"w {after}",
+                                              "t 241000", "s wireless minute"])
+        minutes = [r.split()[2] for _, r in rows if r.startswith("video_short ")]
+        self.assertEqual(minutes, ["2", "3"], rows)
+
     def test_short_gap_histogram_ignores_missing_invalid_and_old_records(self):
-        # An older preload has no short key. Malformed sample data must never be logged.
+        # An older preload has no short key. A malformed sample must be rejected by the parser, not
+        # merely skipped because the record was already ended at activation: use a fresh identity and
+        # a later-minute snapshot that makes the malformed minute complete.
+        ended = state(120, {}, {}, {}, {}, pid=9, sid=7, frames=1, first_ms=120000,
+                      short="2/0/0/0/0/0/0/0/0:-", ended=1)
         old = state(120, {}, {}, {}, {}, frames=1, first_ms=120000)
-        invalid = state(120, {}, {}, {}, {}, frames=1, first_ms=120000, short="2/0/1/0/0/0/0/0/0:120101/private")
-        ended = state(120, {}, {}, {}, {}, frames=1, first_ms=120000, short="2/0/0/0/0/0/0/0/0:-", ended=1)
+        bad = "3/0/1/0/0/0/0/0/0:180101/private"
+        invalid = state(180, {}, {}, {}, {}, pid=4243, sid=2, frames=1, first_ms=180000, short=bad)
+        later = state(240, {}, {}, {}, {}, pid=4243, sid=2, frames=1, first_ms=180000, short=bad)
         script = ["t 120000", f"w {ended}", "s wired active", "t 181000", "s wired minute",
-                  f"w {old}", "s wired minute", f"w {invalid}", "s wired end"]
+                  f"w {old}", "s wired minute", f"w {invalid}", "t 241000", "s wired minute",
+                  f"w {later}", "s wired end"]
         self.assertFalse(any(r.startswith("video_short ") for _, r in self.run_script(script)))
 
     def test_short_gap_histogram_rejects_a_padded_numeric_field(self):
@@ -110,12 +132,16 @@ class VideoRows(unittest.TestCase):
         script = ["t 120000", "s wired active", f"w {record}", "t 181000", "s wired minute"]
         self.assertFalse(any(r.startswith("video_short ") for _, r in self.run_script(script)))
 
-    def test_short_gap_age_counter_is_unavailable_without_a_stock_counter(self):
+    def test_short_gap_row_omits_the_unavailable_age_counter(self):
+        # No stock counter exists (daemon/README.md); omission, not a constant tail, means unavailable.
         short = "2/0/1/0/0/0/0/0/0:120101/101"
         record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
         script = ["t 120000", "s wireless active", f"w {record}", "t 181000", "s wireless minute"]
         row, = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
-        self.assertTrue(row.endswith(" aged=n/a why=stock-counter-unavailable"), row)
+        self.assertEqual(row, "video_short 2 01000000 2t", row)
+        self.assertNotIn("aged=", row)
+        readme = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
+        self.assertIn("no in-kernel call counter", readme)
 
     def test_player_start_history_survives_a_refused_row_and_two_plays_between_reads(self):
         # Same serialization as the producer test in vidmon_latency.c. The first

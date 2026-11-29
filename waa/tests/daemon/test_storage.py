@@ -663,7 +663,9 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
+                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input",
+                 # a measurement row: it yields to the session's key rows when the writer is short (S123b)
+                 "video_short"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -2211,6 +2213,9 @@ class Storage(unittest.TestCase):
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
             ("input", 30, 0, 0), ("video_start", 5, 0, 0),
+            # Not on the car yet: one compact short-gap row per minute, priced at the width the daemon
+            # actually writes (car_width 0 => the sample's own length), once per minute of the mix.
+            ("video_short", 30, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
@@ -2239,8 +2244,13 @@ class Storage(unittest.TestCase):
         self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
         self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
 
+        short_per_min = sum(len(r) for r in log.splitlines(keepends=True)
+                            if b" video_short " in r) // 30
         print(f"combined road mix input={expected['input']} agap={expected['agap']} "
               f"video_start={expected['video_start']} (widest {start_bytes} B)", flush=True)
+        print(f"video_short road mix {short_per_min} B/min, {short_per_min * 60} B/hour; "
+              f"stall branch 2812.8 B/min alone + short = {2812.8 + short_per_min:.1f} B/min, "
+              f"{self.BUDGET_PER_MINUTE - 2812.8 - short_per_min:.1f} B/min left", flush=True)
         return len(log) / 30
 
     def test_pending_input_waits_for_writer_credit(self):
@@ -2287,6 +2297,10 @@ class Storage(unittest.TestCase):
         bad_minute = gap_minute + per_minute[5]["stall"]
         print(f"car minute (ordinary) {average:.1f} B; with three "
               f"gaps {gap_minute}, and two stalls {bad_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
+        shorts = [r for r in rows if b" video_short " in r]
+        self.assertGreaterEqual(len(shorts), 29, "the budget must charge the short-gap rows")
+        self.assertGreater(per_minute[5]["video_short"], 0, "the three-gap minute must price its short row")
+        print(f"video_short rows {len(shorts)} (widest {max(map(len, shorts))} B)", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
@@ -2358,6 +2372,9 @@ class Storage(unittest.TestCase):
         two starts within two minutes after a long car session, with the stall rows and the end's 15 s ring,
         lose no row; the steady rate to flash stays 56 B/s (test_one_segment_holds_ten_hours_at_the_limit)."""
         log, rows = self.car_session(30, reconnect=True)
+        shorts = sum(b" video_short " in r for r in rows)
+        self.assertGreaterEqual(shorts, 29, "the replay must price the short-gap rows")
+        print(f"reconnect short rows {shorts}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertEqual(sum(b" resources transport=wireless sample=end " in r for r in rows), 3)
         self.assertEqual(sum(b" tcp_end why=disconnected " in r for r in rows), 3)

@@ -400,6 +400,15 @@ static void car_video_state(int minute, int last)
                    clock_minute - !last, pairs, pairs);
     for (unsigned i = 0; i < 64; i++)
         at += snprintf(text + at, sizeof text - at, "%s3022", i ? "," : " lnear=");
+    /* Three eligible short gaps in each of the last three complete minutes: the histogram the owner's
+       preload publishes, at absolute boot-clock end times. The writer's budget tests must charge the
+       video_short rows this produces; a fixture without short= would price them at zero. */
+    for (int off = 2; off >= 0; off--) {
+        long long m = clock_minute - off, base = m * 60000;
+        if (m < CAR_START_MS / 60000 || m > sec / 60) continue;
+        at += snprintf(text + at, sizeof text - at, "%s%lld/0/0/0/1/0/1/0/1:%lld/105,%lld/125,%lld/200",
+                       strstr(text, " short=") ? ";" : " short=", m, base + 10105, base + 25125, base + 40200);
+    }
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);

@@ -8,6 +8,7 @@ v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026
 
 입력 전달이 필요한 시험에서는 `tests/runtime/motion_sender_fixture.h` 또는 같은 정책을 쓰는 LDS·VIM 헬퍼를 사용하십시오.
 같은 데이터그램의 순번과 수신 시각을 유지하고, 일시적 오류에 한해 최대 100 ms 동안 재시도하며 첫 성공에서 멈추십시오.
+기한이 지나면 채널, `errno`, 경과 시간(`elapsed_ns`)을 `fixture_<channel>_retry_failed` 행에 기록하고 즉시 출력한 뒤 송신의 `errno`를 복원합니다.
 큐 포화와 송신 손실을 검증하는 대조군에서는 제품의 단발 송신을 직접 호출하십시오.
 
 ## 공통 환경 변수

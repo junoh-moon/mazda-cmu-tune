@@ -20,6 +20,7 @@ inline bool send_fixture_motion(mx5::navigation::MotionSender& sender,
     fprintf(stderr,"fixture_motion_failure seq=%llu sensor=%u errno=%d received_ns=%llu now_ns=%llu\n",
         (unsigned long long)raw.receive_seq,unsigned(raw.kind),error,
         (unsigned long long)raw.received_ns,(unsigned long long)fixture_sender_clock_ns());
+    fflush(stderr);
     errno=error;
     return false;
 }

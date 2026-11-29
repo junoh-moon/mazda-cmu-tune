@@ -21,6 +21,7 @@ bool send_fixture_datagram(const char* channel,Send send,OnFull on_full,
     const uint64_t start=fixture_sender_clock_ns(),budget=100000000ULL;
     unsigned retries=0;
     int error;
+    bool retryable;
     do {
         errno=0;
         if(send()) {
@@ -31,15 +32,20 @@ bool send_fixture_datagram(const char* channel,Send send,OnFull on_full,
         }
         error=errno;
         const bool full=error==EAGAIN || error==EWOULDBLOCK;
+        retryable=full || error==EINTR;
         if(full)on_full();
-        if((!full && error!=EINTR) || fixture_sender_clock_ns()-start>=budget)break;
+        if(!retryable || fixture_sender_clock_ns()-start>=budget)break;
         ++retries;
         const timespec pause={0,1000000};
         nanosleep(&pause,0);
     } while(fixture_sender_clock_ns()-start<budget);
-    if(retries)fprintf(log,"fixture_%s_retry_failed seq=%llu errno=%d retries=%u elapsed_ns=%llu\n",
-        channel,(unsigned long long)sequence,error,retries,
-        (unsigned long long)(fixture_sender_clock_ns()-start));
+    if(retries || retryable) {
+        fprintf(log,"fixture_%s_retry_failed seq=%llu errno=%d retries=%u elapsed_ns=%llu\n",
+            channel,(unsigned long long)sequence,error,retries,
+            (unsigned long long)(fixture_sender_clock_ns()-start));
+        // The caller can abort before a buffered stream is flushed.
+        fflush(log);
+    }
     errno=error;
     return false;
 }

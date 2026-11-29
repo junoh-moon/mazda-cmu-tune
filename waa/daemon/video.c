@@ -32,12 +32,15 @@ enum { SECS = 64, WINDOW = 128, IDLE_RUN = 5, WORST = 10, MINUTE_GAPS = 3 };
    came 0.11-0.27 s after a play (cmu-20261123-f7c4); 5 s is 18 times that, above the 3 s after which the minute
    rows call a second without publication quiet, with 2 s more for a publisher thread the CPU delays. */
 enum { PLAY_FRAME_MS = 5000 };
-/* Every key read here: the aacfix gate checks that the real preload writes each of them. */
+/* Every required key read here: the aacfix gate checks that the real preload writes each of them.
+ * short= is optional (older records, including the storage fixtures, have no histogram): the
+ * vidmon_latency producer test checks that the current preload writes it. */
+
 static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "vdrop", "sid", "ended", "starts", "frames", "out",
                                          "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
                                          "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
                                          "out_at", "first_ms", "last_ms", "sec", "fin", "fout", "kib", "fmax",
-                                         "worst", "oworst", "burst", "short"};
+                                         "worst", "oworst", "burst"};
 enum { NKEYS = sizeof video_keys / sizeof *video_keys };
 static struct {
     int on;

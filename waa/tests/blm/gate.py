@@ -466,6 +466,9 @@ def pin_failures(args, work, b, shim, report):
                 replacement.replace(iface)
             if case == "written":
                 flip_last_byte(iface)
+                # The write broke the lease. Let the verifier's PRoot finish removing
+                # its bind placeholders before another PRoot starts the guest loader.
+                verifier.wait(timeout=15)
             mode = "bind-restored" if case == "mapping" else "bind"
             r = subprocess.run(rig.cmd(binds) + ["/data_persist/blm_host", mode],
                                env=guest_env(preload(["waa"])), capture_output=True, text=True, timeout=30)
@@ -474,7 +477,8 @@ def pin_failures(args, work, b, shim, report):
             state = rig.tmp / "waa/state"
             if not state.exists() or "pin=failed" not in state.read_text() or (rig.tmp / "waa/ctl").exists():
                 reason = state.read_text().split(" pin=")[-1].split()[0] if state.exists() else "no state"
-                raise Fail(f"L1 {case}: expected failed pin, no FIFO and stock callbacks; got {reason}")
+                raise Fail(f"L1 {case}: expected failed pin, no FIFO and stock callbacks; "
+                           f"got {reason}, guest rc={r.returncode}\n{r.stderr[-1000:]}")
             for api in ("CDRP_ConnectedDeviceSignal_enable cb", "eDevMgrRegisterProcess(mask 8) r=1 enabled"):
                 if not re.search(rf"^IDENTITY {re.escape(api)} same=1", out, re.M):
                     raise Fail(f"L1 {case}: {api} substituted under failed pin")

@@ -712,8 +712,8 @@ class Storage(unittest.TestCase):
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives", "stream-aac3", "stream_setup"):
-            self.assertEqual(cls[kind], "key", kind)
+                     "no_dial_archives", "stream-aac3", "stream_setup", "video_start"):
+            self.assertEqual(cls.get(kind), "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
         """adv14b2 codex L4, Fable F3: with the borrow spent, a refused finish and the pending dropped count
@@ -2020,6 +2020,10 @@ class Storage(unittest.TestCase):
         663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
         with memory rows) and the counters' growth per minute as the car showed them; synthetic values."""
         (self.root / "aac").mkdir(mode=0o700)
+        # One wide synthetic startup read. Cost five such rows in the half-hour
+        # road mix; the drive under investigation had five Plays per session.
+        (self.root / "aac/video-starts").write_text(
+            "9000001500 2147483647 " + ",".join(["Lffffffff"] * 8) + " 2147483647\n")
         base = self.root / "car-proc"
         dbg = self.root / "debug"
         (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
@@ -2206,12 +2210,16 @@ class Storage(unittest.TestCase):
             # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
-            ("input", 30, 0, 0),
+            ("input", 30, 0, 0), ("video_start", 5, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
+        start_bytes = 12 + len(samples["video_start"]) + 1  # 11-digit uptime + space + LF
+        self.assertIn(b" c=2147483647 ", samples["video_start"])
+        self.assertLessEqual(start_bytes, 133)
         input_row = samples["input"].decode()
-        full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines()}
+        full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines(),
+                     "video_start": [samples["video_start"].decode()]}
         trace = []
         expected = collections.Counter()
         for minute in range(30):
@@ -2231,7 +2239,8 @@ class Storage(unittest.TestCase):
         self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
         self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
 
-        print(f"combined road mix input={expected['input']} agap={expected['agap']}", flush=True)
+        print(f"combined road mix input={expected['input']} agap={expected['agap']} "
+              f"video_start={expected['video_start']} (widest {start_bytes} B)", flush=True)
         return len(log) / 30
 
     def test_pending_input_waits_for_writer_credit(self):

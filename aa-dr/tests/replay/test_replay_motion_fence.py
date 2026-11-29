@@ -128,7 +128,7 @@ class MotionFence(unittest.TestCase):
         self.assertEqual((first["g3"], first["reason"]), ("REJECTED", "moved_before_session"))
         self.assertGreater(first["m_pre"], 5.5)
         self.assertLess(first["m_pre"], 6.5)
-        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([s for s in b["sends"] if s["choice"] == 6 or s.get("g3_bearing")])
         self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
 
     def test_standing_before_the_session_still_sends_the_heading(self):
@@ -136,10 +136,10 @@ class MotionFence(unittest.TestCase):
         first = self.first(b)
         self.assertEqual((first["g3"], first["reason"], first["m_pre"]), ("CARRIED", "chain_depart", 0.0))
         self.assertFalse([r for r in b["g3"] if r.get("reason") == "moved_before_session"])
-        overlaid = [s for s in b["sends"] if s["choice"] == 6]
+        overlaid = [s for s in b["sends"] if s.get("g3_bearing")]
         self.assertGreaterEqual(len(overlaid), 1, b["g3"])
         for s in overlaid:
-            self.assertGreaterEqual(s["t_ns"], int(garage.B_EXIT * 1e9))
+            self.assertLess(s["t_ns"], int(garage.B_EXIT * 1e9))
 
 
 if __name__ == "__main__":

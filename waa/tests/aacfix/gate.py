@@ -524,6 +524,35 @@ def stock_input(args, work):
     return ok, "\n".join(output)
 
 
+def player_start_controls(host, compiler):
+    """Each fault must compile and fail its specific host latency assertion."""
+    fixture = host / "vidmon_latency.c"
+    fixture.write_text((HERE / fixture.name).read_text().replace('"../../aacfix/vidmon.c"', '"vidmon.c"'))
+    source = (AACFIX / "vidmon.c").read_text()
+    controls = [
+        ("queue parameter sets", "if (n - i < 3) return 1;", "if (n - i < 3) return 0;", "Play 1 steady"),
+        ("trust first NAL", "if (n - i < 3) return 1;", "return 1;", "mixed and unknown messages still pair"),
+        ("count config in burst", "first->serial <= V.at_probe", "V.in.frames - V.pushing - V.at_probe < CATCH_MIN",
+         "configuration cannot turn two new pictures into four"),
+        ("arm timer on config", "picture && V.verify_next", "V.verify_next", "configuration does not start the recovery timer"),
+        ("pop neighbour on failed config", "r && V.pushing && V.queue_count", "r && V.queue_count",
+         "failed configuration preserves pending picture and fallback"),
+    ]
+    lines = []
+    for name, before, after, assertion in controls:
+        if source.count(before) != 1:
+            raise RuntimeError(f"stale player-start control: {name}")
+        (host / "vidmon.c").write_text(source.replace(before, after))
+        exe = host / "control"
+        subprocess.run([*compiler, "-o", str(exe), str(fixture), "-ldl", "-lpthread"], check=True)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        caught = run.returncode == 1 and any(line.startswith("FAIL " + assertion) for line in run.stdout.splitlines())
+        lines.append(f"{'CAUGHT' if caught else 'MISSED'} player-start control: {name}")
+        if not caught:
+            raise RuntimeError(lines[-1] + "\n" + run.stdout + run.stderr)
+    return "\n".join(lines) + "\n"
+
+
 def host_video(work, report):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
@@ -533,10 +562,13 @@ def host_video(work, report):
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
     latency = host / "vidmon_latency"
-    subprocess.run(["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(latency),
+    compiler = ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror"]
+    subprocess.run([*compiler, "-o", str(latency),
                     str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
     measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
     ok, text = measured.returncode == 0, measured.stdout + measured.stderr
+    if ok:
+        text += player_start_controls(host, compiler)
     (report / "VH_latency.log").write_text(text)
     # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
     # without the publisher thread (its creation fails)

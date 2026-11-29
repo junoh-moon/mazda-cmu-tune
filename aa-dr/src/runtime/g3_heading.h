@@ -996,12 +996,14 @@ inline const char* g3_state_name(G3State s) {
 
 class G3Tracker {
 public:
-    G3Tracker() : t30_pre_(true), garage_exit_budget_(true) { clear(); }
+    G3Tracker() : t30_pre_(true), garage_exit_budget_(true), mark_diagnostics_(true) { clear(); }
     // Replay/test hook (replay_beta --t30-pre off, the G11 comparison with
     // 1.0.15): the t30 row without m_pre, as before 19cda0f. Kept by clear().
     void set_t30_pre(bool on) { t30_pre_=on; }
     // Replay can reproduce the cumulative 60 degree cutoff of 1.0.17.
     void set_garage_exit_budget(bool on) { garage_exit_budget_=on; }
+    // Replay compatibility for the departure-mark row before trigger and turn_deg.
+    void set_mark_diagnostics(bool on) { mark_diagnostics_=on; }
     G3State state() const { return state_; }
     const char* reason() const { return reason_; }
     bool active() const { return state_!=G3_OFF; }
@@ -1023,6 +1025,7 @@ public:
     // heading came from a departure-marked record (its own limit).
     bool garage() const { return garage_; }
     bool garage_carry() const { return garage_carry_; }
+    bool garage_nofix_exit() const { return garage_carry_ && nofix_ && !first_fix_; }
     double unc_max() const { return garage_carry_?G3_GARAGE_UNC_MAX_DEG:G3_UNC_MAX_DEG; }
     // Lazy previous-product-boot token (G3_TOKEN_*): this boot rewrites it
     // later (lazy), it still has to (wanted: no write landed and no terminal
@@ -1205,7 +1208,7 @@ public:
         // The store admission and all FIX paths use the cumulative budget.
         // Only an admitted garage park that still has NO_FIX can spend 60
         // degrees of new motion before it loses the carried heading.
-        const bool exit_budget=garage_exit_budget_ && garage_carry_ && state_==G3_CARRIED && nofix_ && !first_fix_;
+        const bool exit_budget=garage_exit_budget_ && state_==G3_CARRIED && garage_nofix_exit();
         const double limit=unc_max()+(exit_budget?carried_unc_:0);
         if((state_==G3_CARRIED || state_==G3_CARRIED_UNVERIFIED) && prop_unc_>limit) {
             state_=G3_REJECTED;reason_="unc_grew";
@@ -1372,13 +1375,21 @@ public:
                                    cancel_why_?cancel_why_:"unknown",store_on_?"":",\"disabled\":true");
         else snprintf(extra,sizeof extra,",\"stage\":\"%s\",\"errno\":%d%s",g3_io_stage_name(r.stage),
                       r.error,store_on_?"":",\"disabled\":true");
+        char mark[96]=",\"garage\":1,\"mark\":1";
+        if(pending_mark_ && mark_diagnostics_) {
+            const double turn_deg=(pending_turn_-turn_ref_)*180.0/G3_PI;
+            char turn[32]="null";
+            if(std::isfinite(turn_deg))snprintf(turn,sizeof turn,"%.1f",turn_deg);
+            snprintf(mark,sizeof mark,",\"garage\":1,\"mark\":1,\"trigger\":\"%s\",\"turn_deg\":%s",
+                     pending_trigger_,turn);
+        }
         row(j,",\"mono_ns\":%llu,\"event\":\"%s\",\"seq\":%lu,\"st\":\"%c\",\"hv\":%u,\"h\":%ld,\"unc\":%ld,"
               "\"sync\":%d,\"m_b\":%.1f,\"wait_s\":%.1f,\"lat_ms\":%.1f,\"start_ns\":%llu,\"end_ns\":%llu%s%s%s}",
             "g3_store",(unsigned long long)now,published?"written":cancelled?"cancelled":"failed",(unsigned long)seq,
             pending_rec_.state,pending_rec_.flags&G3_FLAG_HEADING,lround(pending_rec_.heading_cdeg/10.0),
             lround(pending_rec_.unc_cdeg/10.0),pending_sync_?1:0,pending_m_,pending_wait_s_,r.latency_ns/1e6,
             (unsigned long long)r.start_ns,(unsigned long long)r.end_ns,ref,extra,
-            garage_?(pending_mark_?",\"garage\":1,\"mark\":1":pending_off_?",\"garage\":1,\"off\":1":",\"garage\":1"):
+            garage_?(pending_mark_?mark:pending_off_?",\"garage\":1,\"off\":1":",\"garage\":1"):
                 pending_off_?",\"off\":1":"");
         pending_off_=false;
     }
@@ -1458,6 +1469,7 @@ public:
 private:
     G3State state_;
     bool garage_, garage_carry_, pending_mark_;
+    const char* pending_trigger_;
     // Lazy token: this boot writes it; it landed (or nothing to write); a
     // terminal attempt was made; the request in flight is the token line.
     bool token_lazy_, token_done_, token_closed_, pending_token_;
@@ -1482,7 +1494,7 @@ private:
     uint64_t session_ns_;
     double session_m0_;
     bool start_done_, t30_done_, course_done_;
-    bool t30_pre_, garage_exit_budget_, nofix_;
+    bool t30_pre_, garage_exit_budget_, mark_diagnostics_, nofix_;
     bool stock_valid_, stock_has_;
     double stock_deg_, stock_speed_;
     unsigned stock_n_, stock_zero_, stock_none_;
@@ -1553,7 +1565,7 @@ private:
         store_on_=pending_=in_flight_=written_=false;disk_=0;disk_flags_=0;disk_cdeg_=0;
         episode_id_=0;episode_needed_=episode_done_=episode_parked_=episode_stored_=false;episode_block_="none";
         pending_sync_=episode_synced_=disk_synced_=false;cancel_why_=0;
-        pending_wait_s_=0;turn_ref_=aturn_ref_=pending_turn_=pending_aturn_=0;written_ns_=0;
+        pending_trigger_=0;pending_wait_s_=0;turn_ref_=aturn_ref_=pending_turn_=pending_aturn_=0;written_ns_=0;
         m_ref_=pending_m_=0;last_request_ns_=last_s_request_ns_=0;next_seq_=1;failures_=0;writes_=dropped_=0;
         pending_rec_=g3_record();pending_line_[0]=0;pending_len_=0;
         ref_valid_=head_valid_=pending_beta_valid_=false;
@@ -1967,6 +1979,7 @@ private:
         copy(r.chain,sizeof r.chain,chain_now_);
         const size_t n=g3_encode(r,pending_line_,sizeof pending_line_);
         if(!n)return;
+        pending_trigger_=moved?(turned?"both":"distance"):"turn";
         pending_len_=n;pending_rec_=r;pending_=true;pending_mark_=true;pending_token_=false;pending_off_=false;
         pending_sync_=false;
         pending_m_=m.distance_m;pending_turn_=m.turn_rad;pending_aturn_=m.abs_turn_rad;pending_wait_s_=0;

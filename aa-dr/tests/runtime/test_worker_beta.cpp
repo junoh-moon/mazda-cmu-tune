@@ -794,10 +794,10 @@ int main(int argc,char** argv) {
             if(scenario=="g3_send_abort" && abort_ns && !abort_closed_ns && !A::bearing_overlay())abort_closed_ns=clock_ns(0);
             // g3_send_fence: no POSITION/SEND for 4 s (a dongle reconnect) at 2.5-6.5 s.
             if(scenario=="g3_send_fence" && t>=2500 && t<6500)continue;
-            if(garage_abort && t==4000)audit_fault=1;
+            if(garage_abort && t==9000)audit_fault=1;
             // An unmatched LOCATION in the open garage window keeps stock speed and bearing.
             if(ms>=pre_ms && t%500==0)
-                oem_call(ms,1,garage_nofix && (garage_abort || t<garage_fix_ms),garage_nofix && t==3000);
+                oem_call(ms,1,garage_nofix && (garage_abort || t<garage_fix_ms),garage_nofix && t==8000);
             continue;
         }
         if(scenario=="g3_cancel" || scenario=="g3_move" || scenario=="g3_stop" || scenario=="g3_fault") {
@@ -1025,27 +1025,27 @@ int main(int argc,char** argv) {
         if(garage_nofix) {
             assert(has_text(restore,"\"reason\":\"chain_depart\""));
             assert(starts==1 && ends==1 && !choice6);
-            assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":"\"why\":\"unc_grew\""));
+            assert(has_text(end_row,garage_abort?"\"reason\":\"fault\"":"\"why\":\"first_fix\""));
             assert(bearing>=2 && "NO_FIX speed sends must carry the restored G3 bearing");
             assert(garage_rows==bearing);
-            assert(first_ms>2000 && last_ms<(garage_abort?4500u:10000u));
+            assert(first_ms>2000 && first_ms<6000 && last_ms<(garage_abort?9500u:garage_fix_ms));
             assert(e6==2000000);
             printf("  combined NO_FIX journal rows=%u\n",garage_rows);
             const size_t sent_at=end_row.find("\"sent\":");
             assert(sent_at!=std::string::npos && strtoul(end_row.c_str()+sent_at+7,0,10)==garage_rows_at_end);
-            // At 4 s the fault and the OEM call coincide. An overlay already selected
+            // At 9 s the fault and the OEM call coincide. An overlay already selected
             // by that call can reach the worker after it wrote the end row.
             assert(garage_rows==garage_rows_at_end ||
-                   (garage_abort && last_ms==4000 && garage_rows==garage_rows_at_end+1));
+                   (garage_abort && last_ms==9000 && garage_rows==garage_rows_at_end+1));
             const size_t stock_at=end_row.find("\"stock\":");
             assert(stock_at!=std::string::npos && strtoul(end_row.c_str()+stock_at+8,0,10)>=1);
             for(const Call& c:calls) {
-                if(c.ms==3000)assert(!c.overlay && !c.bearing && c.speed_e3==1111);
+                if(c.ms==8000)assert(!c.overlay && !c.bearing && c.speed_e3==1111);
                 if(c.bearing && c.ms<6000)assert(c.speed_e3==0);
                 if(c.bearing && c.ms>6500)assert(c.speed_e3==10000);
                 if(c.ms>=11000 && c.ms<garage_fix_ms) {
-                    // After cumulative 60 degrees the close stock bearing stays.
-                    assert(!c.bearing && c.bearing_e6==335000000);
+                    assert(c.bearing==!garage_abort);
+                    assert(c.bearing_e6==(garage_abort?335000000u:2000000u));
                     if(!garage_abort)assert(c.overlay && c.speed_e3==10000 && c.sent_ns<end_ns);
                 }
                 if(c.ms>=garage_fix_ms)assert(!c.bearing);

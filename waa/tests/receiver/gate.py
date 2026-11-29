@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -15,6 +16,9 @@ from fixture_pki import create_pki
 from peer import authenticate, client_hello, connect, discovery, version_request
 
 HERE = Path(__file__).resolve().parent
+sys.path.append(str(HERE.parent))
+from blm.phone import Phone, pb
+from stream import services
 
 
 @contextmanager
@@ -128,6 +132,27 @@ def check_rejection(auth, mode, log, process):
     raise ValueError("unexpected certificate verification error")
 
 
+def video_start(phone, response, service_log):
+    channel, = [ch for ch, codec, *_ in services(response)[1] if codec == "H264_BP"]
+    phone.open_channel(channel)
+    phone.video_setup(channel)
+    phone.send(channel, 0x8001, pb((1, 1), (2, 0)))  # Start
+    # SPS, PPS and first IDR from a synthetic 16x16 black libx264 baseline stream.
+    sets = bytes.fromhex("00000001 6742c00ad91ec044000003000400000300f03c489920 00000001 68cb83cb20")
+    idr = bytes.fromhex("000001 6588840af2628000a7be")
+    expected = []
+    for msg, body, payload in ((1, sets, sets), (0, (33333).to_bytes(8, "big") + idr, idr)):
+        phone.send(channel, msg, body)
+        phone.expect(channel, 0x8004)  # stock acknowledges after the player takes the input
+        expected.append(payload.hex())
+        pushes = [line.split(" data=")[-1] for line in service_log.read_text(errors="replace").splitlines()
+                  if line.startswith("vplayer push ")]
+        if pushes != expected:
+            raise RuntimeError(f"video message {msg}: player pushes {pushes}, expected {expected}")
+    print(f"PASS stock video: before first IDR, one SPS+PPS push ({len(sets)} bytes); "
+          f"after first IDR, two pushes total (IDR {len(idr)} bytes), both byte-exact", flush=True)
+
+
 def run_case(args, work, output, mode):
     navigation = mode == "usb"
     case = output / mode
@@ -149,6 +174,8 @@ def run_case(args, work, output, mode):
         env = {"PATH": os.defpath, "LC_ALL": "C", "WAA_REQUEST_Q": stack.enter_context(private_queue()),
                "WAA_EVENT_Q": stack.enter_context(private_queue()),
                "QEMU_SET_ENV": "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib,LD_PRELOAD=/tmp/host_stubs.so"}
+        if mode == "video":
+            env["QEMU_SET_ENV"] += ":/tmp/vplayer_stub.so"
         service_log = case / "service.log"
         client_log = case / "client.log"
         service = stack.enter_context(child(arm + ["/usr/bin/aap_service", "disable_hm"], env, service_log))
@@ -172,6 +199,12 @@ def run_case(args, work, output, mode):
                     (case / "ServiceDiscoveryResponse.pb").write_bytes(response)
                     check_services(response, navigation)
                     wait_log(client, client_log, "status 0x302 detail 0\n")
+                    if mode == "video":
+                        phone = Phone(peer, tls, incoming, outgoing)
+                        try:
+                            video_start(phone, response, service_log)
+                        finally:
+                            phone.stop = True
         if mode in ("reconnect", "usb"):
             wait_log(client, client_log, "status 0 detail 0\n")
             if mode == "reconnect":
@@ -257,7 +290,9 @@ def main():
         create_pki(work, args.stock / "etc/aap_system_attributes.xml")
         (work / "fixture.xml").rename(work / "baseline.xml")
         if not args.media_only:
-            for mode in ("stock", "stock-ca", "reconnect", "usb", "expired"):
+            subprocess.run(flags + ["-shared", "-fPIC", str(HERE.parent / "vwin/vplayer_stub.c"),
+                                    "-o", str(work / "vplayer_stub.so")], check=True)
+            for mode in ("stock", "stock-ca", "reconnect", "usb", "expired", "video"):
                 run_case(args, work, output, mode)
             import stream
             stream.run(args, work, output, lambda label, text: stream_session(args, work, output, label, text))

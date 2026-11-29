@@ -102,12 +102,12 @@ def check_stock_skip():
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
-    # Both sides keep the 1.0.17 garage carry, wheel evidence and no-fix bearing; the candidate switches its new exit budget off.
+    # Only the candidate needs the compatibility switch for the garage exit hold.
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on|v1.0.19',
-          'release.conf sets the 1.0.20 G11 arguments against v1.0.19 (%r)' % tracked)
+    check(tracked == '--g3-garage on|--g3-garage on --garage-exit-hold off|v1.0.19',
+          'release.conf sets the candidate G11 arguments against v1.0.19 (%r)' % tracked)
     r = subprocess.run(['./release.sh', 'aadr', '--stages', 'replay'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     out = r.stdout + r.stderr

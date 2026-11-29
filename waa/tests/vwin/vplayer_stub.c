@@ -26,7 +26,12 @@ int aap_plat_vplayer_init(unsigned *handle, void *callback, void *user, const vo
 int aap_plat_vplayer_process_data(unsigned handle, const uint8_t *data, unsigned size, uint64_t ts)
 {
     (void)ts;
-    printf("vplayer push handle=%#x size=%u first=%02x\n", handle, size, data && size ? data[0] : 0);
+    /* Receiver gate compares each small startup payload after its stock Ack. */
+    char hex[2 * 64 + 1] = "";
+    if (data && size <= 64)
+        for (unsigned i = 0; i < size; i++) sprintf(hex + 2 * i, "%02x", data[i]);
+    printf("vplayer push handle=%#x size=%u first=%02x data=%s\n",
+           handle, size, data && size ? data[0] : 0, hex);
     fflush(stdout);
     return handle == HANDLE ? 0 : -1;
 }

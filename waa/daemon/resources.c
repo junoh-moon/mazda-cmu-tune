@@ -76,6 +76,8 @@ static FILE *proc_file(const char *name)
 /* Stock bluetoothSco and bluetoothScoWB capture both use hw:1,0.
  * Keep recent coverage for link and producer windows with different boundaries. */
 enum { HFP_SPANS = 16, HFP_TICK_MS = 1000, HFP_MAX_STEP_MS = 2000, HFP_OPEN_GRACE_MS = 120000 };
+enum hfp_card { HFP_CARD_UNKNOWN, HFP_CARD_BT, HFP_CARD_OTHER };
+static const char *const hfp_card_name[] = {"unknown", "ok", "mismatch"};
 struct hfp_span { long long from, to; };
 struct hfp_history {
     struct hfp_span span[HFP_SPANS];
@@ -84,8 +86,29 @@ struct hfp_history {
 static struct {
     long long sampled;
     int state, reported;
+    enum hfp_card card;
     struct hfp_history clear, open;
 } hfp = {.state = -1};
+
+static enum hfp_card hfp_card_read(void)
+{
+    FILE *fp = proc_file("asound/cards");
+    if (!fp)
+        return HFP_CARD_UNKNOWN;
+    char line[256];
+    enum hfp_card card = HFP_CARD_UNKNOWN;
+    while (fgets(line, sizeof line, fp)) {
+        int index, at = 0;
+        if (sscanf(line, " %d [%*[^]]]:%n", &index, &at) != 1 || !at || index != 1)
+            continue;
+        const char *name = strstr(line + at, " - ");
+        if (name && strchr(name, '\n'))
+            card = !strcmp(name + 3, "wl1285q-audio\n") ? HFP_CARD_BT : HFP_CARD_OTHER;
+        break;
+    }
+    fclose(fp);
+    return card;
+}
 
 static void hfp_extend(struct hfp_history *history, long long from, long long to)
 {
@@ -102,9 +125,18 @@ static void hfp_sample(long long now, int session_start, int boundary)
 {
     char marker[512];
     int report = 0, fd = -1;
+    if (session_start) {
+        enum hfp_card card = hfp_card_read();
+        if (hfp.card != card) {
+            memset(&hfp, 0, sizeof hfp);
+            hfp.card = card;
+            hfp.state = -1;
+        }
+    }
     if (session_start && !hfp.reported) {
         /* The shim directory is on the stock boot's /tmp tmpfs. */
-        if (snprintf(marker, sizeof marker, "%s/hfp-source-seen", setting("WAA_DIR", "/tmp/waa")) <
+        if (snprintf(marker, sizeof marker, "%s/hfp-source-seen-%s", setting("WAA_DIR", "/tmp/waa"),
+                     hfp_card_name[hfp.card]) <
             (int)sizeof marker) {
             fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
             if (fd >= 0)
@@ -114,10 +146,12 @@ static void hfp_sample(long long now, int session_start, int boundary)
         }
         report = !hfp.reported;
     }
+    if (!report && hfp.card != HFP_CARD_BT)
+        return;
     if (!report && !boundary && hfp.sampled && now - hfp.sampled < HFP_TICK_MS)
         return;
     const char *pcm = "asound/card1/pcm0c/sub0/hw_params";
-    FILE *fp = proc_file(pcm);
+    FILE *fp = hfp.card == HFP_CARD_BT ? proc_file(pcm) : NULL;
     char line[40], exists = '?';
     const char *first = "-";
     int state = -1, readable = 0;
@@ -149,7 +183,8 @@ static void hfp_sample(long long now, int session_start, int boundary)
         }
     }
     if (report) {
-        hfp.reported = note("hfp_source exists=%c readable=%d first=%s", exists, readable, first);
+        hfp.reported = note("hfp_source exists=%c readable=%d first=%s card=%s",
+                            exists, readable, first, hfp_card_name[hfp.card]);
         if (!hfp.reported && fd >= 0)
             unlink(marker);
     }
@@ -169,7 +204,7 @@ static void hfp_sample(long long now, int session_start, int boundary)
 /* A witnessed opening takes precedence. Idle requires coverage of the entire interval. */
 static int hfp_coverage(long long from, long long to)
 {
-    if (from >= to)
+    if (hfp.card != HFP_CARD_BT || from >= to)
         return -1;
     for (unsigned i = 0; i < HFP_SPANS; i++) {
         const struct hfp_span *span = &hfp.open.span[i];

@@ -3079,8 +3079,11 @@ static void call_source(void)
     mkdir("asound/card1", 0700);
     mkdir("asound/card1/pcm0c", 0700);
     mkdir("asound/card1/pcm0c/sub0", 0700);
+    /* Linux v3.0 /proc/asound/cards, with the stock ASoC card short name. */
+    put("asound/cards", " 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n");
     setenv("WAA_PROC", ".", 1);
     g_real_hfp = 1;
+    resource_sample("wireless", SAMPLE_ACTIVE);
 }
 
 static void call_ticks(long long to)

@@ -735,15 +735,18 @@ The `link` row uses `hfp=1` for a witnessed SCO overlap, `hfp=0` for an interval
 samples and `hfp=-` for incomplete coverage without a witnessed overlap. Idle coverage ends at the last
 real sample. One read at the link boundary supplies the same coverage result to the row and radio score.
 Stock `bluetoothSco` and `bluetoothScoWB` both map capture to `hw:1,0` in `asound.conf.LHD`. The stock kernel
-installs the `wl1285q-bt` PCM on the second sound card. The first line of
+installs the `wl1285q-bt` PCM on the `wl1285q-audio` card. At each wireless session start the daemon checks
+that index 1 has that exact short name in `/proc/asound/cards`. The first line of
 `/proc/asound/card1/pcm0c/sub0/hw_params` is `closed` when idle and starts with `access:` once configured.
 `no setup` indicates an open capture that is still being configured. The daemon reads one small proc file on
-its existing wireless second tick and at the session baseline. There is no extra wake, D-Bus query or radio read.
+its existing wireless second tick and at the session baseline. The card list is read only at session start.
 The observation is the stock audio path opening, with second-scale resolution. The drive with a call showed
 that opening about a second after BDS reported the SCO bearer. The Wi-Fi driver's sampled soft-Gemini bit
 (`bt=`) stayed clear and the BCA connection states (`bca=`) stayed constant while audio was connected.
 
-At the first wireless session of the Linux boot, `hfp_source` records the source as found. `exists=0|1|?`
+At session start, `hfp_source` records the source once per card verification result per Linux boot.
+`card=ok|mismatch|unknown` identifies a matching card, a different card at index 1, or an unavailable identity.
+The daemon only reads the PCM state for `card=ok`. `exists=0|1|?`
 reports absence, presence or an inconclusive lookup. `readable=0|1` describes the read, and
 `first=closed|access|no-setup|other|empty|-` classifies the first line without retaining its text.
 The existing per-minute station check emits a changed `radio_assoc` alongside that minute's `link` row.

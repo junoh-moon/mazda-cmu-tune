@@ -522,7 +522,7 @@ class Storage(unittest.TestCase):
         (self.root / "shim").mkdir(mode=0o700)
         log = self.root / "daemon.log"
         self.run_fixture("temp")
-        expected = b" hfp_source exists=0 readable=0 first=-\n"
+        expected = b" hfp_source exists=0 readable=0 first=- card=unknown\n"
         self.assertIn(expected, log.read_bytes())
 
         pcm = self.root / "proc/asound/card1/pcm0c/sub0/hw_params"
@@ -533,6 +533,29 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(b" resources transport=wireless sample=active " in row for row in rows), 2)
         self.assertEqual([row.split(b" ", 1)[1] for row in rows if b" hfp_source " in row],
                          [expected.lstrip()])
+
+    def test_hfp_source_refuses_reordered_card(self):
+        (self.root / "shim").mkdir(mode=0o700)
+        asound = self.root / "proc/asound"
+        pcm = asound / "card1/pcm0c/sub0/hw_params"
+        pcm.parent.mkdir(parents=True)
+        pcm.write_text("access: MMAP_INTERLEAVED\n")
+        # Stock snd-soc-imx-wl1285q.ko names its card wl1285q-audio.
+        # Linux v3.0 sound/core/init.c prints the short name after " - ".
+        bluetooth = " [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n"
+        cards = asound / "cards"
+        log = self.root / "daemon.log"
+        cards.write_text(" 1" + bluetooth)
+        self.run_fixture("temp")
+        good = log.read_text()
+        cards.write_text(" 1 [Device         ]: USB-Audio - USB Audio\n 2" + bluetooth)
+        self.run_fixture("temp")
+        bad = log.read_text()[len(good):]
+        aid = [row.split(" hfp=")[1].split()[0] for row in bad.splitlines() if " link " in row]
+        print(f"reordered card link hfp={aid}", flush=True)
+        self.assertEqual(aid, ["-", "-"])
+        self.assertIn(" hfp_source exists=1 readable=1 first=access card=ok\n", good)
+        self.assertIn(" hfp_source exists=1 readable=0 first=- card=mismatch\n", bad)
 
     def test_temperature_only_at_the_minute_sample_in_either_unit(self):
         """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,

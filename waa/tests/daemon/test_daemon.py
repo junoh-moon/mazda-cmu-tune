@@ -3451,6 +3451,9 @@ class Trial(unittest.TestCase):
         # hw_params fixture explicitly supplies idle coverage for scoring.
         sco = self.proc.parent / "asound/card1/pcm0c/sub0/hw_params"
         sco.parent.mkdir(parents=True)
+        # Linux v3.0 card list format and the stock wl1285q module's card name.
+        (self.proc.parent / "asound/cards").write_text(
+            " 1 [wl1285qaudio   ]: wl1285q_audio - wl1285q-audio\n")
         sco.write_text("closed\n")
         return sco
 
@@ -4251,7 +4254,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
-        self.logged("hfp_source exists=1 readable=1 first=closed\n")
+        self.logged("hfp_source exists=1 readable=1 first=closed card=ok\n")
         wait_for(lambda: samples.read_text().count("\n") == 1)
         # Once per association, from debugfs: values only, never the address.
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")
@@ -4270,6 +4273,7 @@ class Trial(unittest.TestCase):
         sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
         sampled = lambda: [p for p in opens.read_text().splitlines() if p.startswith(sources)]
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
+        self.assertEqual(sum(p.endswith("/asound/cards") for p in sampled()), 1, sampled())
         before = len(sampled())
         # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch. Bit 11
         # of the driver's flags (Bluetooth sensed) in the first second only;
@@ -4313,6 +4317,7 @@ class Trial(unittest.TestCase):
         # this driver has no fw-statistics files: the chip statistics row says so, the session goes on
         self.logged("wlfw fx=-/-/-/-/- rd=0/0\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
+        self.assertEqual(sum(p.endswith("/asound/cards") for p in sampled()), 1, sampled())
         self.assertIn("irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
         self.logged("irq transport=wireless d=33:1800\n")
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")

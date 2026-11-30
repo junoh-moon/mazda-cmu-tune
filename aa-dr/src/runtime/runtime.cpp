@@ -63,8 +63,9 @@ extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
 extern std::atomic<uint64_t> mx5dr_test_step_id;
 void mx5dr_test_note_drain_seq(uint64_t seq);
-void mx5dr_test_begin_journal_wait();
-void mx5dr_test_end_journal_wait();
+void mx5dr_test_journal_target(uint64_t next,bool flush);
+void mx5dr_test_journal_progress(uint64_t next,bool flushed);
+void mx5dr_test_journal_unavailable();
 void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
 }
 #endif
@@ -728,7 +729,6 @@ bool journal_writer_pending(void* argument) {
 #ifdef MX5DR_TEST_G3_HELD_FSYNC
 void test_g3_stop_writer_begin();
 void test_g3_stop_writer_end();
-bool test_g3_held_fsync();
 #endif
 void* journal_writer_main(void* argument) {
 #ifdef MX5DR_TEST_G3_HELD_FSYNC
@@ -775,6 +775,9 @@ void* journal_writer_main(void* argument) {
         // (stdio may also have written it earlier; the lag then over-, never
         // under-states).
         w.ring.row_written();
+#ifdef MX5DR_TEST_STEP_CLOCK
+        mx5dr_test_journal_progress(expected,false);
+#endif
         if(bulk)w.busy_since.store(0,std::memory_order_release);
         // End the batch when a prompt row in the stdio buffer is due for
         // its age flush (2026-10-08): with a slow writer 64 rows can take
@@ -807,7 +810,13 @@ void* journal_writer_main(void* argument) {
         w.busy_since.store(0,std::memory_order_release);
         if(file.failed)w.ok.store(0,std::memory_order_release);
         w.flushed.store(expected,std::memory_order_release);
+#ifdef MX5DR_TEST_STEP_CLOCK
+        mx5dr_test_journal_progress(expected,true);
+#endif
       }
+#ifdef MX5DR_TEST_STEP_CLOCK
+      if(file.failed)mx5dr_test_journal_unavailable();
+#endif
       if(stop && !batch) {
         const mx5::runtime::JournalRing::Stats stats=w.ring.stats();
         if(expected<stats.next_seq) {
@@ -842,6 +851,9 @@ void* journal_writer_main(void* argument) {
   if(numeric)freelocale(numeric);
 #ifdef MX5DR_TEST_G3_HELD_FSYNC
   test_g3_stop_writer_end();
+#endif
+#ifdef MX5DR_TEST_STEP_CLOCK
+  mx5dr_test_journal_unavailable();
 #endif
   return 0;
 }
@@ -933,21 +945,14 @@ bool journal_writer_flush_wait(JournalWriter* w,uint64_t timeout_ns) {
 }
 
 #ifdef MX5DR_TEST_STEP_CLOCK
-// The stepped driver must give the real writer a chance to consume this
-// turn's rows and perform any age-triggered flush before their authored age
-// grows again. Exclude only this fixture wait from in-flight input age.
-void test_settle_journal(JournalWriter* writer) {
-  if(!writer)return;
+// Publish the progress needed at this authored time. Only the feeder waits
+// for it, with the worker free to keep handling input.
+void test_mark_journal(JournalWriter* writer) {
+  if(!writer || !journal_writer_ok(writer))return;
   const uint64_t next=writer->ring.stats().next_seq;
   const bool aged=journal_writer_lag(writer,clock_ns(0)).oldest_ns>=JOURNAL_FLUSH_MAX_AGE_NS;
   if(aged)journal_writer_request_flush(writer);
-  const std::atomic<uint64_t>& acknowledged=aged?writer->flushed:writer->written;
-  const timespec pause={0,1000000};
-  if(acknowledged.load(std::memory_order_acquire)>=next || !journal_writer_ok(writer))return;
-  mx5dr_test_begin_journal_wait();
-  while(acknowledged.load(std::memory_order_acquire)<next && journal_writer_ok(writer))
-    nanosleep(&pause,0);
-  mx5dr_test_end_journal_wait();
+  mx5dr_test_journal_target(next,aged);
 }
 #endif
 
@@ -2242,11 +2247,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       mx5::runtime::G3Sample g3_sample_now=
           mx5::runtime::g3_sample(navigation,g3_now,mx5::runtime::g3_realtime_s());
       g3_sample_now.beta_replacing=g3_beta_replacing(beta.state());
-#ifdef MX5DR_TEST_G3_HELD_FSYNC
-      // This tick can enqueue rows before G3 checks for an idle writer.
-      // Hold authored time until those rows have reached the writer too.
-      if(stepped_turn && test_g3_held_fsync())test_settle_journal(j.writer);
-#endif
       g3_sample_now.writer_lag_ns=journal_writer_lag(j.writer,g3_now).oldest_ns;
       if(g3.token_wanted())g3_sample_now.token_why=g3_watch.check(g3_now);
       mx5::runtime::g3_pre_session(g3_sample_now,g3_watch);
@@ -2315,7 +2315,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // the newest input sequence it drained. Neither can credit a step that
     // was published after this turn began. No product object uses this seam.
     if(stepped_turn) {
-      test_settle_journal(j.writer);
+      test_mark_journal(j.writer);
       mx5dr_test_ack_turn(turn_step);
     }
 #endif

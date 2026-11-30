@@ -1,31 +1,44 @@
 // The shared state is linked only by the BETA and SHADOW worker test builds.
 #include "stepped_clock_fixture.h"
 #include "physical_timing_fixture.h"
-#include <algorithm>
 #include <mutex>
 
 namespace PT=physical_timing;
 namespace {
 const uint64_t motion_limit_ns=200000000ULL;
 const uint64_t probe_sequence=UINT64_MAX;
-// One stepped offer contains at most three datagrams. The driver waits for
-// their drain before offering the next step. Failed sends re-stamp the slot.
+// One stepped offer contains at most three authored datagrams. The driver
+// waits for their drain and for its single outstanding probe before offering
+// the next step. That leaves room in the 10-slot socket queue.
 const unsigned motion_slots=16;
 struct Stamp {
     PT::ThreadClock::Stamp worker,feeder;
     uint64_t wall;
 };
 struct Offer {
-    uint64_t seq,excluded_wall,excluded_cpu,excluded_queue;
+    uint64_t seq;
     Stamp sent;
 };
 std::mutex motion_mutex;
 PT::ThreadClock worker_clock(PT::lane_enabled()),feeder_clock(PT::lane_enabled());
 Offer offers[motion_slots],probe_offer;
 std::atomic<bool> probe_read(false);
-Stamp journal_wait;
+// The journal checkpoint, off the worker: the worker only marks the ring
+// sequence its completed turn reached (and whether a flush is due); the
+// writer thread publishes its progress here and the feeder thread waits
+// for it before the authored clock advances. The worker never waits, so a
+// worker blocked on the writer is charged in full to the input ages.
+std::atomic<uint64_t> journal_target(0),journal_flush_target(0);
+std::atomic<uint64_t> journal_written(0),journal_flushed(0);
+std::atomic<bool> journal_unavailable(false);
 PT::MaxSample input_age(motion_limit_ns);
-uint64_t measured=0,probes=0,max_excluded=0;
+uint64_t measured=0,probes=0;
+
+bool journal_ready() {
+    return journal_unavailable.load(std::memory_order_acquire) ||
+        (journal_written.load(std::memory_order_acquire)>=journal_target.load(std::memory_order_acquire) &&
+         journal_flushed.load(std::memory_order_acquire)>=journal_flush_target.load(std::memory_order_acquire));
+}
 
 Stamp motion_stamp(bool on_worker) {
     Stamp stamp;
@@ -42,8 +55,8 @@ void stepped_bind_feeder() { feeder_clock.bind(true); }
 int stepped_motion_result(uint64_t offered) {
     assert(measured==offered && measured && "each motion input must have a socket read stamp");
     assert(!probe_offer.seq && "motion age probe must be read before the drive finishes");
-    printf("stepped motion inputs=%llu probes=%llu max_checkpoint_overlap=%.3fms\n",
-           (unsigned long long)measured,(unsigned long long)probes,max_excluded/1e6);
+    printf("stepped motion inputs=%llu probes=%llu\n",
+           (unsigned long long)measured,(unsigned long long)probes);
     const PT::Verdict verdict=input_age.verdict("motion input age");
     assert(verdict!=PT::FAIL && "motion input age exceeded 200 ms");
     return verdict==PT::INCONCLUSIVE?77:0;
@@ -51,19 +64,25 @@ int stepped_motion_result(uint64_t offered) {
 
 void stepped_wait_ack(uint64_t step,uint64_t need_seq,mx5::navigation::MotionSender& sender) {
     const uint64_t started=fixture_sender_clock_ns();
+    uint64_t idle_since=started;
     bool offered_probe=false,reported=false;
     for(;;) {
         const uint64_t ack_step=mx5dr_test_ack_step.load(std::memory_order_acquire);
         const uint64_t ack_seq=mx5dr_test_ack_seq.load(std::memory_order_acquire);
         const bool acknowledged=ack_step>=step && ack_seq>=need_seq;
-        if(acknowledged && (!offered_probe || probe_read.load(std::memory_order_acquire)))return;
-        const uint64_t elapsed=fixture_sender_clock_ns()-started;
-        const uint64_t drained=mx5dr_test_drained_seq.load(std::memory_order_acquire);
-        // At 50 Hz the next wheel input can arrive while the worker finishes
-        // a turn. Keep one real datagram in flight if the authored input was
-        // already read but the feeder is still waiting for the turn's ack.
-        // The receiver consumes this probe before decoding authored input.
-        if(!acknowledged && !offered_probe && drained>=need_seq && elapsed>=20000000ULL) {
+        const uint64_t now=fixture_sender_clock_ns();
+        if(offered_probe && probe_read.load(std::memory_order_acquire)) {
+            offered_probe=false;
+            idle_since=now;
+        }
+        if(acknowledged && !offered_probe && journal_ready())return;
+        const uint64_t elapsed=now-started;
+        // Fixture waits run only on fixture threads; no interval of a product
+        // thread is ever subtracted from a physical score; while the worker
+        // owes an acknowledgement, a probe datagram is always in flight.
+        // Offer/re-arm after one 20 ms wheel period. Keep probing during the
+        // feeder's journal checkpoint to also expose a blocked worker there.
+        if(!offered_probe && now-idle_since>=20000000ULL) {
             mx5::navigation::RawEvent probe=mx5::navigation::RawEvent();
             probe.kind=mx5::navigation::WHEELS;
             probe.epoch=1;probe.receive_seq=probe_sequence;probe.count=1;
@@ -79,7 +98,8 @@ void stepped_wait_ack(uint64_t step,uint64_t need_seq,mx5::navigation::MotionSen
                 "drained_seq=%llu published_step=%llu probe_pending=%d elapsed_ns=%llu\n",
                 expired?"fixture_step_stall":"fixture_step_waiting",
                 (unsigned long long)step,(unsigned long long)need_seq,
-                (unsigned long long)ack_step,(unsigned long long)ack_seq,(unsigned long long)drained,
+                (unsigned long long)ack_step,(unsigned long long)ack_seq,
+                (unsigned long long)mx5dr_test_drained_seq.load(std::memory_order_acquire),
                 (unsigned long long)mx5dr_test_step_id.load(std::memory_order_acquire),
                 offered_probe && !probe_read.load(std::memory_order_acquire),(unsigned long long)elapsed);
             if(expired)std::abort();
@@ -121,10 +141,6 @@ bool mx5dr_test_motion_read(uint64_t seq) {
     end.worker.wall=read_wall;
     PT::Sample age(offer.sent.worker,end.worker);
     age.include_scheduler(offer.sent.feeder,end.feeder);
-    age.wall-=std::min(age.wall,offer.excluded_wall);
-    age.cpu-=std::min(age.cpu,offer.excluded_cpu);
-    age.queued-=std::min(age.queued,offer.excluded_queue);
-    max_excluded=std::max(max_excluded,offer.excluded_wall);
     offer.seq=0;
     if(probe)++probes;else ++measured;
     input_age.add(age);
@@ -136,25 +152,17 @@ bool mx5dr_test_motion_read(uint64_t seq) {
     return probe;
 }
 
-void mx5dr_test_begin_journal_wait() {
-    const std::lock_guard<std::mutex> lock(motion_mutex);
-    journal_wait=motion_stamp(true);
+void mx5dr_test_journal_target(uint64_t next,bool flush) {
+    journal_target.store(next,std::memory_order_release);
+    if(flush)journal_flush_target.store(next,std::memory_order_release);
 }
-void mx5dr_test_end_journal_wait() {
-    const std::lock_guard<std::mutex> lock(motion_mutex);
-    const Stamp end=motion_stamp(true);
-    // A send can land before or during the checkpoint. Exclude only the
-    // overlap of its in-flight interval with this fixture wait.
-    const auto exclude=[&](Offer& offer) {
-        if(!offer.seq)return;
-        const Stamp& begin=offer.sent.wall>journal_wait.wall?offer.sent:journal_wait;
-        offer.excluded_wall+=end.wall-begin.wall;
-        offer.excluded_cpu+=end.worker.cpu-begin.worker.cpu;
-        offer.excluded_queue+=end.worker.queued-begin.worker.queued;
-        offer.excluded_queue+=end.feeder.queued-begin.feeder.queued;
-    };
-    for(Offer& offer:offers)exclude(offer);
-    exclude(probe_offer);
+
+void mx5dr_test_journal_progress(uint64_t next,bool flushed) {
+    (flushed?journal_flushed:journal_written).store(next,std::memory_order_release);
+}
+
+void mx5dr_test_journal_unavailable() {
+    journal_unavailable.store(true,std::memory_order_release);
 }
 
 void mx5dr_test_note_drain_seq(uint64_t seq) {

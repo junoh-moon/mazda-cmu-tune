@@ -35,8 +35,6 @@ PT::ThreadClock stop_writer_clock(PT::lane_enabled());
 PT::ThreadClock::Stamp stop_writer_finished;
 std::atomic<bool> stop_writer_ready(false);
 
-bool test_g3_held_fsync() { return hold_fsync; }
-
 void test_g3_stop_writer_begin() {
     if(!measure_stop)return;
     stop_writer_clock.bind(true);

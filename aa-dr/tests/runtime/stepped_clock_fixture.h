@@ -12,12 +12,18 @@
 // exact step with the newest input sequence it actually drained. The worker
 // samples the published step before it starts a turn, so a turn that begins
 // before publication acknowledges the older step; an empty turn is no
-// exception. Only after that real drain and completed turn may the clock
-// advance. A preceding or empty turn cannot satisfy the wait: it carries a
-// different step id, or a drained sequence behind the one the fixture offered.
-// A fixture watchdog names the awaited acknowledgement if progress stops.
-// Real motion input age has a separate physical verdict, measured from each
-// offer to the socket read.
+// exception. Only after that real drain, the completed turn and the journal
+// writer's progress may the clock advance. A preceding or empty turn cannot
+// satisfy the wait: it carries a different step id, or a drained sequence
+// behind the one the fixture offered. Every wait runs on a fixture thread,
+// never on the worker. A fixture watchdog names the awaited acknowledgement
+// if progress stops. Real motion input age has a separate physical verdict,
+// measured from each offer to the socket read.
+//
+// One rule governs the fixture: fixture waits run only on fixture threads;
+// no interval of a product thread is ever subtracted from a physical score;
+// while the worker owes an acknowledgement, a probe datagram is always in
+// flight.
 
 #include <atomic>
 #include <cassert>

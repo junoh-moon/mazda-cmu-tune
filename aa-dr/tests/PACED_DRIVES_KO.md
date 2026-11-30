@@ -59,11 +59,14 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
 - The worker measures wall time from the start of each active turn through
   the end of its work, before the next socket wait. The fixture reports
   the maximum against 200 ms, the input time covered by ten 50 Hz motion
-  datagrams. Its wait for the writer to consume that turn's rows or complete
-  a due flush precedes the step acknowledgement. The two held-fsync drives
-  also confirm writer progress before the G3 eligibility check, which can
-  follow new rows on the same tick. Both fixture waits are outside the
-  worker's scored time.
+  datagrams. The worker performs no fixture wait. After the step
+  acknowledgement the feeder waits, on its own thread, until the journal
+  writer has consumed every row the completed turn enqueued and completed
+  a due flush, and only then advances the authored clock. One rule governs
+  this and every later fixture change: fixture waits run only on fixture
+  threads; no interval of a product thread is ever subtracted from a
+  physical score; while the worker owes an acknowledgement, a probe
+  datagram is always in flight.
 
 The shipping object is unchanged: with the same `-std=c++11 -O2 -Wall -Wextra
 -Werror -Isrc` flags, the current production objects of `runtime.cpp` and
@@ -198,15 +201,20 @@ after the exit measurement.
 | Stepped motion inputs | Both modes print each drive's maximum real send-to-read age. The lane first fails an undisturbed age at 200 ms, about ten input periods at 50 Hz. Every stepped BETA drive, all eleven G3 send cases, G3 stop, and all SHADOW drives and variants run in the lane. |
 
 The motion feeder stamps each datagram before `sendto` and the worker stamps
-it after `recvmsg`. If the input has been read and a step acknowledgement
-is still pending after one 20 ms wheel period, the feeder puts one probe on
-the same socket. This keeps a datagram in flight during work after the drain,
-including cadence withdrawal. The receiver stamps and consumes the probe
-before decoding the authored stream. A probe must be read before the next
-step advances. Only the overlapping part of the fixture's journal wait is
-subtracted from wall time, worker CPU time and both threads' run-queue time.
-The motion poll, gear-ready handling, and product work on either side of the
-checkpoint all remain in the send-to-read interval when a datagram is queued.
+it after `recvmsg`. While a step acknowledgement is owed, a probe datagram is
+always in flight: the feeder puts one on the same socket after one 20 ms
+wheel period, and whenever that probe has been read and the acknowledgement
+is still owed 20 ms later, it sends the next one. A datagram therefore waits
+through product work after the drain, including the credential check, the
+decode of the last datagram of a step, the journal pump and the road to the
+acknowledgement, including cadence withdrawal. The receiver stamps and
+consumes each probe before decoding the authored stream, so product logic
+never sees it; at most one probe is queued at a time beside a step's at most
+three authored datagrams, inside the socket's ten slots. A probe must be
+read before the next step advances. The feeder's journal wait runs on the
+feeder thread, and nothing is ever subtracted from a physical score. The
+motion poll, gear-ready handling, and product work anywhere in the turn all
+remain in the send-to-read interval of a queued datagram.
 
 The physical jobs use the same Make targets as the shared runtime tests.
 

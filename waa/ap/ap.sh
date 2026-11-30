@@ -892,9 +892,11 @@ log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$m
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'
+    guard_output=/dev/null
+    [ "$fast_dhcp" != yes ] || guard_output=$s/dhcp.control
+    WAA_DHCP_FAST="$fast_dhcp" "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" > "$guard_output" &
+    guard_pid=$!
     if [ "$fast_dhcp" = yes ]; then
-        WAA_DHCP_FAST=yes "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" > "$s/dhcp.control" &
-        guard_pid=$!
         # The guard's existing poll loop emits only a failure and its recovery.
         # A guard exit also closes the pipe and wakes this read.
         while IFS= read -r event; do
@@ -908,9 +910,6 @@ if [ -n "${WAA_GUARD:-}" ]; then
                     fi;;
             esac
         done < "$s/dhcp.control"
-    else
-        WAA_DHCP_FAST=no "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" &
-        guard_pid=$!
     fi
     wait "$guard_pid"
     guard_rc=$?

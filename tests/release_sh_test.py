@@ -99,15 +99,19 @@ def check_stock_skip():
               f'a stock gate skip fails the stage even with REL_ALLOW_SKIP (rc {run.returncode})')
 
 
-def main():
-    env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
-    base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
-    # Only the candidate needs the compatibility switch for the garage exit hold.
+def check_tracked_g11():
+    # Only the candidate needs the compatibility switch for the garage exit hold and confirmed park heading.
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on --garage-exit-hold off|v1.0.19',
+    check(tracked == '--g3-garage on|--g3-garage on --garage-exit-hold off --park-heading off|v1.0.19',
           'release.conf sets the candidate G11 arguments against v1.0.19 (%r)' % tracked)
+
+
+def main():
+    env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
+    base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
+    check_tracked_g11()
     r = subprocess.run(['./release.sh', 'aadr', '--stages', 'replay'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     out = r.stdout + r.stderr

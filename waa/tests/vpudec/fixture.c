@@ -54,6 +54,7 @@ extern int gst_mini_object_is_writable(void *object);
 extern void g_object_get(void *object, const char *first, ...);
 extern int gst_media_video_player_appsrc_push_buffer(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
 
+extern int gst_media_video_player_play(void *, int);
 extern int gst_media_video_player_stop(void *, int);
 extern int gst_media_video_player_deinit(void *, int);
 extern void *gst_pipeline_new(const char *);
@@ -150,7 +151,7 @@ static void decoded(output_fn output, void *dec, uint8_t number)
 
 static int arrive(void *player)
 {
-    const uint8_t slice[] = {0, 0, 0, 1, 0x41};
+    const uint8_t slice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xea};
     return gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
 }
 
@@ -166,8 +167,15 @@ static int wait_state(const char *field)
             int read_line = fgets(line, sizeof line, state) != NULL;
             fclose(state);
             if (read_line && strstr(line, identity)) {
-                if (field && strstr(line, field)) return 1;
                 char *lag = strstr(line, " lat=");
+                if (field && strstr(line, field)) {
+                    if (!strcmp(field, " ended=1 ") && lag) {
+                        lag += 5;
+                        lag[strcspn(lag, " \n")] = 0;
+                        printf("\nTEST ended lat=%s\n", lag);
+                    }
+                    return 1;
+                }
                 if (!field && lag) {
                     lag += 5;
                     lag[strcspn(lag, " \n")] = 0;
@@ -284,6 +292,45 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
     }
 }
 
+/* Boot 85 had two excess inputs per Play. Supply synthetic Annex B parameter
+ * sets through the stock push, then call the stock output step only for pictures.
+ * The real VPU and display hardware are absent (see file header). */
+static int player_start(output_fn output, void *dec, void *player)
+{
+    const uint8_t sps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0xf4, 0xf2};
+    const uint8_t pps[] = {0, 0, 1, 0x68, 0xce, 0x3c, 0x80};
+    /* One picture push. Annex B trailing zeros put its IDR past byte 64. */
+    const uint8_t first_picture[] = {
+        0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0xf4, 0xf2,
+        0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        [80] = 1, 0x65, 0xac, 0x80
+    };
+    if (gst_media_video_player_play(player, 0) ||
+        gst_media_video_player_appsrc_push_buffer(player, 0, sps, sizeof sps, 0, 0)) return 1;
+    usleep(33000);
+    if (gst_media_video_player_appsrc_push_buffer(player, 0, pps, sizeof pps, 0, 0)) return 1;
+    long long bound = 0;
+    for (unsigned i = 1; i <= 13; i++) {
+        usleep(33000);
+        long long begin = clock_ms();
+        if (i == 1) {
+            if (gst_media_video_player_appsrc_push_buffer(player, 0, first_picture, sizeof first_picture, 0, 0)) return 1;
+        } else if (arrive(player)) return 1;
+        decoded(output, dec, i);
+        long long elapsed = clock_ms() - begin;
+        if (elapsed > bound) bound = elapsed;
+    }
+    unsigned before = displayed().count;
+    for (unsigned i = 0; i < 4; i++) if (arrive(player)) return 1;
+    for (unsigned i = 14; i <= 17; i++) decoded(output, dec, i);
+    struct display after = displayed();
+    if (gst_media_video_player_deinit(player, 0) || !wait_state(" ended=1 ")) return 1;
+    printf("TEST start steady=%u bound_ms=%lld burst=%u newest=%u busy=%u flow=%u\n",
+           before, bound, after.count - before, after.latest, busy_buffers(), flow_errors);
+    puts("TEST end");
+    return 0;
+}
+
 static int catchup(output_fn output, void *dec, void *src, const char *scenario)
 {
     if (!gst_plugin_load_file("/usr/lib/gstreamer-0.10/libmfw_gst_v4lsink.so", NULL) ||
@@ -301,6 +348,7 @@ static int catchup(output_fn output, void *dec, void *src, const char *scenario)
     if (!player) return 1;
     player[0] = gst_pipeline_new("stock-stop");
     player[1] = app;
+    if (!strcmp(scenario, "start")) return player_start(output, dec, player);
     if (!strcmp(scenario, "stop") || !strcmp(scenario, "held-stop")) player[7] = g_main_loop_new(NULL, 0);
     unsigned bad_push = 0;
     for (unsigned i = 1; i <= 60; i++) {
@@ -404,9 +452,9 @@ static int fixture_main(int argc, char **argv)
 #ifdef IN_RECEIVER
 /* The pinned receiver enables the input observer from a preload constructor.
  * Exercise its real initialization order before starting hardware services. */
-__attribute__((constructor)) static void receiver_tail(void)
+__attribute__((constructor)) static void receiver_scenario(void)
 {
-    char *args[] = {"fixture", "tail", NULL};
+    char *args[] = {"fixture", getenv("VPUDEC_SCENARIO"), NULL};
     int rc = fixture_main(2, args);
     fflush(stdout);
     _exit(rc);

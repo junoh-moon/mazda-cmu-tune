@@ -60,6 +60,13 @@ verify_bundle_manifest() {
     done < "$HERE/SHA256SUMS"
     [ "$entries" -gt 0 ] || fail 'Empty bundle manifest'
 }
+# Optional USB code must match its own entry without checking unrelated files.
+verify_bundle_file() (
+    regular "$HERE/SHA256SUMS"
+    regular "$HERE/$1"
+    expected=$(awk -v n="$1" '$2==n {v=$1; count++} END {if (count!=1) exit 1; print v}' "$HERE/SHA256SUMS") || exit 1
+    actual=$(hash "$HERE/$1") && [ "$actual" = "$expected" ]
+)
 regular() { [ -f "$1" ] && [ ! -L "$1" ] || fail "Not a regular non-symlink file: $1"; }
 # gzip helper (validation/LOG_COMPRESSION_2026-11-04.md): the bundle's own
 # collector in --gzip/--gunzip mode (stdin -> stdout through the CMU's zlib),
@@ -782,14 +789,14 @@ remove_waa() {
     rmdir "$BASE/waa" 2>/dev/null || :
 }
 # Wireless stream mode (waa/shim/CONTROL.md "Stream mode"): the aac copies advertise AAC-LC
-# media with the live 60 fps video offer, and leave the live /etc files alone. WAA_DERIVE_AWK checks the media edit
+# media and 30 fps, and leave the live /etc files alone. WAA_DERIVE_AWK checks the two edits
 # and records the source and body SHA-256 for the shim to verify. An unsupported source
 # leaves no copy for that path, so the receiver uses the live file.
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
 # Match the complete video block in the supported factory and oem-aa-mod layouts.
-# Video stays byte for byte as supplied by the live file.
-# Count candidates in the whole input including comments,
-# and edit only the media field. Keep the other bytes, indentation and XML declaration.
+# Only the factory layout needs its legacy fps and depth moved into resolution.
+# Count candidates in the whole input including comments, and edit the actual video
+# block and media field. Keep the other bytes, indentation and XML declaration.
 WAA_DERIVE_AWK='
 function die(s) { print "derive_aap: " s > "/dev/stderr"; bad=1; exit 3 }
 { all=all $0 "\n" }
@@ -830,7 +837,18 @@ END {
     codec="<codec_profile><value>H.264_BP_L3.1</value>"
     oem=start "<real_density>141</real_density><par>10670</par><fps>60</fps>" depth "</resolution>" codec "</codec_profile></video>"
     factory=start "</resolution>" codec depth "</codec_profile><fps>60</fps></video>"
-    if (layout != oem && layout != factory) die("expected supported video layout")
+    video_len=length(video)
+    if (layout == oem) {
+        sub(/<fps>60<\/fps>/, "<fps>30</fps>", video)
+    } else if (layout == factory) {
+        # Move both fields and spell out the density the factory receiver offers (160).
+        if (!sub(/<density>141<\/density>\n            <\/resolution>/,
+                 "<density>160</density>\n                <fps>30</fps>\n                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>", video) ||
+            !sub(/\n                <decoder_additional_depth>3<\/decoder_additional_depth>\n            <\/codec_profile>\n            <fps>60<\/fps>\n        $/,
+                 "\n            </codec_profile>\n        ", video))
+            die("expected factory video layout")
+    } else die("expected supported video layout")
+    all=substr(all,1,video_at-1) video substr(all,video_at+video_len)
     match(all, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
     at=RSTART; len=RLENGTH
     seg=substr(all,at,len); sub(/PCM_48KHZ_2/,"AAC_LC_48KHZ_2",seg)

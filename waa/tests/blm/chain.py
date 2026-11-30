@@ -155,12 +155,15 @@ class Run:
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def start_stack(r, args, names, binds=()):
+def start_stack(r, args, names, binds=(), verifier="valid"):
     """dbus x2, aap_service, BLM host. Returns bus addresses."""
     st = r.stack
     q1 = st.enter_context(private_queue())
     q2 = st.enter_context(private_queue())
     svc_bus, hmi_bus = r.start_bus("service"), r.start_bus("hmi")
+    if "waa" in names and verifier:
+        # Pin the stock pair, even when the service will subsequently map the altered test file.
+        st.enter_context(r.rig.verifier(case=verifier))
     base = r.rig.cmd(list(binds))
     tag = r.rig.root.name
     r.logs["service"] = r.report / f"{tag}-aap_service.log"
@@ -481,7 +484,7 @@ def rm_init_stall(text):
             + (race or "block dump does not show the libdbus reply race (cause not established)"))
 
 
-def level2(r, ok, pin_fail=False, stock=False):
+def level2(r, ok, pin_fail=False, stock=False, self_pin=False):
     Fail = r.Fail
     r.wait("blm", r"^LOG \d ServiceRun: AAPA running", 60)
     r.wait("blm", r"aap_create_session returns 0", 90)
@@ -520,11 +523,12 @@ def level2(r, ok, pin_fail=False, stock=False):
         raise Fail(f"L2: registrations not wrapped: {m.group(0)} / {c.group(0)}")
     st = r.wait_state(lambda s: s["pin"] == "ok" and s["ready"] == "1" and s.get("aap_session") == "1",
                       "ready with the AAP session published (aap_session=1)", 30)
-    # R5: the synchronous cost the first H1/H7 call adds to the BLM's init path (pthread_once: find
-    # objects, hash both files, resolve, directory/log/FIFO/pipe setup, control-thread creation)
-    act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
+    source = "self" if self_pin else "daemon"
+    reason = " fallback=no verifier record," if self_pin else ""
+    act = re.search(rf"pinned .*verifier={source}{reason} files=2 hashing (\d+) ms, stock_wait_ms=(\d+)",
+                    (r.rig.tmp / "waa/log").read_text())
     if not act:
-        raise Fail("L2: no activation timing in the shim log")
+        raise Fail("L2: no verifier hashing time and stock thread wait in the shim log")
     # E2-aac-repair lets the daemon repair before the receiver starts, so this start must be derived.
     want = (("derived", "aac", "ok") if getattr(r, "stream", False) else
             ("stock", "stock", "mode-stock") if getattr(r, "selftest_fail", False) else
@@ -536,7 +540,7 @@ def level2(r, ok, pin_fail=False, stock=False):
         raise Fail(f"L2: expected exactly one '{row}' row in the shim log")
     ok("L2", f"BLM service running: worker + AapProc up, aap_create_session=0, devmgr mirror table and CDRP "
        f"device callback wrapped (seen at the peers), settings ready; shim ready=1 gen={st['gen']}; "
-       f"synchronous activation on the BLM init thread {act.group(2)} ms (hashing {act.group(1)} ms, qemu)")
+       f"stock thread wait {act.group(2)} ms, {source} hashing {act.group(1)} ms (qemu)")
 
 
 def level3(r, ok, levels):
@@ -841,7 +845,8 @@ CHAINS = {"shim-only": ["waa"], "product": ["waa", "mx5dr", "libpatch"]}
 def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok):
     only = os.environ.get("WAA_ONLY_CHAIN")  # debugging aid: run one named chain
     if only:
-        names = {"shutdown-stock": [], "shutdown-stock-product": ["mx5dr", "libpatch"], "pin-fail": ["waa"],
+        names = {"wired-no-daemon": CHAINS["product"], "pin-race": CHAINS["product"],
+                 "shutdown-stock": [], "shutdown-stock-product": ["mx5dr", "libpatch"], "pin-fail": ["waa"],
                  "product": ["waa", "mx5dr", "libpatch"], "recover-product": ["waa", "mx5dr", "libpatch"]}.get(only, ["waa"])
         return run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, only, names)
     if gateprofile.car():  # adv1 A9: the product chain in the owner's car configuration
@@ -858,6 +863,9 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
     if "L2" in levels:
         print("== chain stream: stream-mode aac, the installer's derived attribute file, product preloads", flush=True)
         run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "stream", CHAINS["product"])
+        for label in ("pin-race", "wired-no-daemon"):
+            print(f"== chain {label}", flush=True)
+            run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, label, CHAINS["product"])
         print("== chain pin-fail: altered libaap_interface.so", flush=True)
         run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "pin-fail", ["waa"])
     if "L4" in levels:
@@ -911,7 +919,7 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
         from fixture_pki import create_pki
         create_pki(r.rig.tmp, gateprofile.attributes_xml(args.stock))
         binds = [(r.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
-        r.stream = label == "stream"
+        r.stream = label in ("stream", "wired-no-daemon")
         if r.stream:  # H12: the installer's derivation of the live (bound) file, mode aac (CONTROL.md v3.6)
             import sys as _sys
             _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -934,10 +942,36 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
             from recover import install_block_conf
             install_block_conf(r)
             r.as_launcher = True
-        r.svc_bus, r.hmi_bus, r.service, r.blm = start_stack(r, args, names, binds)
+        verifier = {"wired-no-daemon": None, "pin-race": "racing"}.get(label, "valid")
+        r.svc_bus, r.hmi_bus, r.service, r.blm = start_stack(r, args, names, binds, verifier)
         if label == "shutdown-noinit":
             return stop_without_init(r, ok)
-        level2(r, ok, pin_fail=label == "pin-fail", stock="waa" not in names)
+        level2(r, ok, pin_fail=label == "pin-fail", stock="waa" not in names,
+               self_pin=label in ("wired-no-daemon", "pin-race"))
+        if label == "wired-no-daemon":
+            r.peer("usb-aa-attach")
+            r.wait("blm", r"IPC devinfo transport=1 ", 15)
+            r.wait_state(lambda s: s["wired_busy"] == "1", "wired session up")
+            r.peer("usb-aa-detach")
+            r.wait_state(lambda s: s["wired_busy"] == "0", "wired session ended")
+            return ok("L2", "daemon absent: derived AAC XML, wired transport 1, USB attach and detach")
+        if label == "pin-race":
+            ready = r.rig.tmp / "waa-receiver-pin/ready"
+            gen = r.state()["gen"]
+            if ready.exists():
+                raise Fail("L2 pin-race: verifier published before the receiver pinned itself")
+            # Keep the token queued even if the child was descheduled between its
+            # mid-hash marker and opening the FIFO. The publication has a deadline.
+            gate = r.stack.enter_context((r.rig.tmp / "resume-hash").open("r+b", buffering=0))
+            gate.write(b"1")
+            r.logs["coordinator"] = r.rig.dp / "pin-daemon/daemon.log"
+            r.wait("coordinator", rf"listen_ready gen={re.escape(gen)}")
+            deadline = time.monotonic() + 15
+            while not ready.is_file() and time.monotonic() < deadline:
+                time.sleep(.02)
+            if not ready.is_file() or (r.rig.dp / "pin-daemon/disable-next-start").exists() or r.state()["pin"] != "ok":
+                raise Fail("L2 pin-race: late publication or durable latch mismatch")
+            return ok("L2", "receiver ready while daemon verifier was mid-hash; late publication, pin=ok, latch absent")
         if os.environ.get("WAA_NEG_HANG") and label == "shim-only":
             # gate negative control: a genuine 40 s worker hang (mutex, not libdbus) must fail the
             # waiting step; it must not be credited as the stock race nor extended
@@ -995,7 +1029,7 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
 def level2_stream(r, ok):
     """The receiver, given the derived file by the shim through oem-aa-mod's own aap_create_session hook
     (libpatch-blmjciaapa.so is preloaded after the shim in this chain), advertises what that file says:
-    video FPS_60 plus PCM and AAC_LC media sinks."""
+    video FPS_30 plus PCM and AAC_LC media sinks."""
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "receiver"))
     from peer import connect, version_request, client_hello, authenticate, discovery

@@ -26,7 +26,7 @@
  *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
  *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
  *                                        activated the session (`activated`)
- *   H12 aap_create_session               stream mode: the installer's derived attribute XML (AAC-LC
+ *   H12 aap_create_session               stream mode: the installer's derived attribute XML (30 fps and AAC-LC
  *                                        media advertised) instead of the stock path, when safe
  *   H13 aap_send_key_input               recovery (R, CONTROL.md v3.7): one MEDIA_PLAY pair past a later
  *                                        preloaded key filter after the shim's ResumeLastMode call (H10)
@@ -40,6 +40,7 @@
  */
 #define _GNU_SOURCE
 #include "sha256.h"
+#include "receiver_pin.h"
 #include "waa_abi.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -188,7 +189,6 @@ static int from_blm(void *ra)
     return g_blm_base && dladdr(ra, &i) && (uintptr_t)i.dli_fbase == g_blm_base;
 }
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
-static long long g_act_ms = -1, g_hash_ms = -1;
 static void activate_once(void);
 static int pinned(void) /* every caller crosses the once boundary; PIN_OK only after it completed */
 {
@@ -1431,7 +1431,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  * RaceAap::Init (BLM 0x9c64c) hands one of two constant attribute XML paths to
  * aap_create_session once per jciAAPA lifetime (retried on 0x104); aap_service parses that file
  * once into the attributes of every session of this start. In a wireless start the shim hands
- * on the installer's derived copy (AAC-LC media advertised with the live video offer) instead, only when all of
+ * on the installer's derived copy (AAC-LC media and 30 fps advertised) instead, only when all of
  * this holds, else the caller's own path:
  *   - the caller is the pinned BLM and the path is one of the two stock paths;
  *   - $STREAM/stream-mode is a private regular file whose first line is aac (read once per start:
@@ -1439,7 +1439,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  *   - $STREAM/<aap-ucp|aap-plain>.<mode>.xml is a private regular file of 256 B..64 KiB whose
  *     header (aa-dr/packaging/common.sh WAA_DERIVE_AWK) names that mode, the SHA-256 of the live stock file
  *     and the SHA-256 of the file without the header line, and both match now;
- *   - undoing the media edit produces the source hash again.
+ *   - undoing the media and video edits produces the source hash again.
  * Chaining: RTLD_NEXT first (oem-aa-mod's libpatch-blmjciaapa.so exports the same symbol and is
  * preloaded after the shim), else libaap_interface; exactly one call per call. The first call's
  * decision is kept for the retries and logged once (`create-session ...`) by the control thread. */
@@ -1492,21 +1492,24 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
 {
     static const char oem_video[] =
         "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n"
-        "<real_density>141</real_density>\n<par>10670</par>\n<fps>60</fps>\n"
+        "<real_density>141</real_density>\n<par>10670</par>\n<fps>30</fps>\n"
         "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
         "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char factory_video[] =
-        "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n</resolution>\n"
-        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n<decoder_additional_depth>3</decoder_additional_depth>\n"
-        "</codec_profile>\n<fps>60</fps>\n</video>";
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>160</density>\n<fps>30</fps>\n"
+        "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
+        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char aac[] = "<type>AAC_LC_48KHZ_2</type>", pcm[] = "<type>PCM_48KHZ_2</type>";
     char *app = strstr(xml, "<application>");
     if (!app || xml_in_comment(xml, app)) return 0;
     char *video = app + strlen("<application>");
-    if (!xml_video_matches(video, oem_video) && !xml_video_matches(video, factory_video)) return 0;
+    int oem = xml_video_matches(video, oem_video);
+    if (!oem && !xml_video_matches(video, factory_video)) return 0;
 
-    char *end = strstr(video, "</video>");
-    char *fps = strstr(video, "<fps>60</fps>");
+    char *res = strstr(video, "<resolution>");
+    char *res_end = strstr(res, "</resolution>");
+    char *end = strstr(res_end, "</video>");
+    char *fps = strstr(res, "<fps>30</fps>");
     if (strstr(xml, "<fps") != fps || strstr(fps + 1, "<fps")) return 0;
 
     char *type = strstr(end, "<stream_media>");
@@ -1516,7 +1519,28 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
     if (strncmp(type, aac, sizeof aac - 1) || xml_in_comment(xml, type)) return 0;
 
     size = replace_xml(xml, size, type, sizeof aac - 1, pcm);
+    fps[5] = '6';
     char got[65];
+    if (oem) {
+        waa_sha256_bytes(xml, size, got);
+        return !strcmp(got, src);
+    }
+
+    /* Undo the exact factory-layout translation. The first replacement
+     * shrinks the scratch buffer before the second one lengthens it. */
+    static const char resolution[] = "<density>160</density>\n                <fps>60</fps>\n"
+        "                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>";
+    static const char codec[] = "\n            </codec_profile>\n        </video>";
+    char *line = strstr(res, resolution);
+    char *profile = strstr(res_end, codec);
+    if (!line || line >= fps || fps >= line + sizeof resolution - 1 ||
+        !profile || profile >= end) return 0;
+    const char *orig_res = "<density>141</density>\n            </resolution>";
+    size = replace_xml(xml, size, line, sizeof resolution - 1, orig_res);
+    profile -= sizeof resolution - 1 - strlen(orig_res);
+    size = replace_xml(xml, size, profile, sizeof codec - 1,
+        "\n                <decoder_additional_depth>3</decoder_additional_depth>\n"
+        "            </codec_profile>\n            <fps>60</fps>\n        </video>");
     waa_sha256_bytes(xml, size, got);
     return !strcmp(got, src);
 }
@@ -2045,7 +2069,7 @@ static void *control_thread(void *arg)
     size_t have = 0;
     int discarding = 0, last_state = -1, lines_left = 0;
     unsigned written = ~0u;
-    lg("control thread up (activation %lld ms, hashing %lld ms)\n", g_act_ms, g_hash_ms);
+    lg("control thread up\n");
     for (;;) {
         /* work first, then sleep: every hook-side change writes a wake byte after it is visible */
         drain_ring();
@@ -2107,9 +2131,10 @@ static void *control_thread(void *arg)
 
 static void activate_once(void)
 {
-    char bp[256], ip[256], h[65];
+    char bp[256], ip[256], verifier[80] = "none";
     uintptr_t bb, ib;
     long long t0 = mono_ms();
+    long long hash_ms = -1;
     uintptr_t blo = 0, bhi = 0;
     if (!find_loaded("blmjciaapa.so", &bb, bp, sizeof bp) || (blo = g_found_lo, bhi = g_found_hi, 0) ||
         !find_loaded("libaap_interface.so", &ib, ip, sizeof ip)) {
@@ -2118,12 +2143,22 @@ static void activate_once(void)
     }
     const char *why = 0;
     if (strcmp(bp, WAA_BLM_PATH) || strcmp(ip, WAA_IFACE_PATH)) why = "unexpected path";
-    else if (!waa_sha256_file(bp, h) || strcmp(h, WAA_BLM_SHA256)) why = "blmjciaapa.so sha256 mismatch";
-    else if (!waa_sha256_file(ip, h) || strcmp(h, WAA_IFACE_SHA256)) why = "libaap_interface.so sha256 mismatch";
-    else if (*(uint32_t *)(ib + WAA_IFACE_PIN1_AT) != WAA_IFACE_PIN1_VAL ||
-             *(uint32_t *)(ib + WAA_IFACE_PIN2_AT) != WAA_IFACE_PIN2_VAL)
+    else {
+        struct pin_check pin = receiver_pin_check(bb, ib, &hash_ms);
+        why = pin.mismatch;
+        if (pin.fallback) {
+            char h[65];
+            long long start = mono_ms();
+            if (!waa_sha256_file(bp, h) || strcmp(h, WAA_BLM_SHA256)) why = "blmjciaapa.so sha256 mismatch";
+            else if (!waa_sha256_file(ip, h) || strcmp(h, WAA_IFACE_SHA256)) why = "libaap_interface.so sha256 mismatch";
+            hash_ms = mono_ms() - start;
+            snprintf(verifier, sizeof verifier, "self fallback=%s,", pin.fallback);
+        } else strcpy(verifier, "daemon");
+    }
+    if (!why && (*(uint32_t *)(ib + WAA_IFACE_PIN1_AT) != WAA_IFACE_PIN1_VAL ||
+                 *(uint32_t *)(ib + WAA_IFACE_PIN2_AT) != WAA_IFACE_PIN2_VAL))
         why = "libaap_interface.so mapping mismatch";
-    g_hash_ms = mono_ms() - t0;
+    long long stock_pin_ms = mono_ms() - t0;
     for (int i = 0; i < R_COUNT; i++) real(i); /* hooks never resolve later */
     if (!why) rx_resolve(bb); /* R: the pinned BLM's words at every offset the recovery calls */
     g_iface_bias = ib;
@@ -2167,22 +2202,20 @@ static void activate_once(void)
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 512 * 1024); /* it runs the BLM's device callbacks (dispatcher) */
-        g_act_ms = mono_ms() - t0; /* A5: known before the thread logs it */
         if (pthread_create(&t, &a, control_thread, (void *)(intptr_t)fd)) why = "no control thread";
         pthread_attr_destroy(&a);
     }
     if (why) {
-        g_act_ms = mono_ms() - t0;
         g_pin = PIN_FAILED; /* published before any contender leaves the once boundary */
         if (fd >= 0) close(fd);
         if (keep >= 0) close(keep);
-        lg("pin failed (%s; blm=%s iface=%s, hashing %lld ms, activation %lld ms): pass-through for "
-           "the life of this process\n", why, bp, ip, g_hash_ms, g_act_ms);
+        lg("pin failed (%s; blm=%s iface=%s, verifier=%s hashing %lld ms, stock_wait_ms=%lld, activation %lld ms): pass-through for "
+           "the life of this process\n", why, bp, ip, verifier, hash_ms, stock_pin_ms, mono_ms() - t0);
         if (dir_ok) write_state(); /* no control thread: single writer */
         return;
     }
-    lg("pinned blm bias=%#lx iface bias=%#lx (hashing %lld ms, activation %lld ms)\n", (unsigned long)bb,
-       (unsigned long)ib, g_hash_ms, g_act_ms);
+    lg("pinned blm bias=%#lx iface bias=%#lx (verifier=%s files=2 hashing %lld ms, stock_wait_ms=%lld, activation %lld ms)\n", (unsigned long)bb,
+       (unsigned long)ib, verifier, hash_ms, stock_pin_ms, mono_ms() - t0);
     lg("recover %s\n", g_rx_off ? "off (fingerprint)" : "on");
     publish_pin_ok(); /* the control thread publishes the first state */
 }

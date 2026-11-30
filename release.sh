@@ -527,16 +527,18 @@ cmd_unified() {
     [ "$DRY" = 1 ] || SF=$R/CI_SUMMARY.txt
     put "zip $(cat "$ZIP.sha256" 2>/dev/null)"
     x mkdir -p "$L/bin" "$L/unzip"
-    bbsh='exec busybox sh "$@"'
-    carsh="exec $(q "$QEMU_ARM" -L "$RF" "$RF/bin/busybox") sh \"\$@\""
-    if [ "$DRY" = 1 ]; then
-        echo "would write $L/bin/bbsh: $bbsh"
-        echo "would write $L/bin/carsh: $carsh"
-    else
-        printf '#!/bin/sh\n%s\n' "$bbsh" > "$L/bin/bbsh"
-        printf '#!/bin/sh\n%s\n' "$carsh" > "$L/bin/carsh"
-        chmod +x "$L/bin/bbsh" "$L/bin/carsh"
-    fi
+    for applet in sh awk; do
+        bb="exec busybox $applet \"\$@\""
+        car="exec $(q "$QEMU_ARM" -L "$RF" "$RF/bin/busybox") $applet \"\$@\""
+        if [ "$DRY" = 1 ]; then
+            echo "would write $L/bin/bb$applet: $bb"
+            echo "would write $L/bin/car$applet: $car"
+        else
+            printf '#!/bin/sh\n%s\n' "$bb" > "$L/bin/bb$applet"
+            printf '#!/bin/sh\n%s\n' "$car" > "$L/bin/car$applet"
+            chmod +x "$L/bin/bb$applet" "$L/bin/car$applet"
+        fi
+    done
     U=$L/unzip
     x unzip -q "$ZIP" -d "$U"
 
@@ -576,8 +578,8 @@ cmd_unified() {
     t usbquiet python3 -I tests/usbquiet_test.py "$RF" "$QEMU_ARM" "$ARM_CC"
     for f in car_fixture touch_fixture; do
         t "$f-sh" sh "tests/${f}_test.sh" "$SM" "$RF"
-        t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" sh "tests/${f}_test.sh" "$SM" "$RF"
-        t "$f-car" env "TEST_SHELL=$L/bin/carsh" sh "tests/${f}_test.sh" "$SM" "$RF"
+        t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" "TEST_AWK=$L/bin/bbawk" sh "tests/${f}_test.sh" "$SM" "$RF"
+        t "$f-car" env "TEST_SHELL=$L/bin/carsh" "TEST_AWK=$L/bin/carawk" sh "tests/${f}_test.sh" "$SM" "$RF"
     done
     # the wireless touch entry with the CMU's own BusyBox utilities (PRoot + qemu-arm over the stock root)
     t touch_wireless_stock env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/touch_wireless_stock.sh "$SM" "$RF"

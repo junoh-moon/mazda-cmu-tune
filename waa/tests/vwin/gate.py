@@ -13,7 +13,7 @@ Full sessions (TLS, discovery, video channel 1 and the audio channels opened, Se
                                                 to U; state "window=8"; the phone sends 8 frames without waiting
                                                 and gets 8 acknowledgements (no 9th frame needed)
   D  preload, video-window "8", installer's derived XML
-                                                video FPS_60; the same Config and 8 acknowledgements as P
+                                                video FPS_30; the same Config and 8 acknowledgements as P
   S  preload, video-window "stock"              byte-identical to U; state "stock why=stock"
   A  preload, no video-window file              byte-identical to U; state "stock why=absent"
   M  preload, video-window "8", aap_service copy with the immediate at 0x400a0 changed from 4 to 5 (another
@@ -278,14 +278,14 @@ def main():
             live.write_text(fixture_text(args.stock / "etc/aap_system_attributes.xml"))
             try:
                 derive(live, "aac", fixture)
-                got = session(args, work, output, "D", True, b"8\n", frames=8, fps=60)
+                got = session(args, work, output, "D", True, b"8\n", frames=8, fps=30)
             finally:
                 fixture.write_bytes(original)
             _, sinks = services(got["discovery"])
             fps = [f for ch, _, _, _, f in sinks if ch == VIDEO]
             cfg = dict(config_fields(got[f"config{VIDEO}"]))
             acked, _ = got["acks"]
-            check("D", fps == [["FPS_60"]] and cfg.get(2) == 8 and acked == {0: 1, 1: 8},
+            check("D", fps == [["FPS_30"]] and cfg.get(2) == 8 and acked == {0: 1, 1: 8},
                   f"discovery={fps}, max_unacked={cfg.get(2)}, acknowledgements={acked}")
         for label, mode, why in (("S", b"stock\n", "stock"), ("A", None, "absent")):
             if label not in args.cases:

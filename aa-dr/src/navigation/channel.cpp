@@ -170,16 +170,18 @@ bool MotionReceiver::open_channel(const char* name) {
        bind(fd,reinterpret_cast<sockaddr*>(&a),n)){close(fd);return false;}
     fd_=fd;return true;
 }
-int MotionReceiver::wait_for_input(unsigned timeout_ms) const {
+int MotionReceiver::wait_for_input(unsigned timeout_ms,int extra_fd,bool* extra_ready) const {
+    if(extra_ready)*extra_ready=false;
     if(fd_<0 || timeout_ms>INT_MAX) {
         errno=fd_<0?EBADF:EINVAL;return -1;
     }
-    pollfd waiting={fd_,POLLIN,0};
-    const int result=poll(&waiting,1,static_cast<int>(timeout_ms));
+    pollfd waiting[]={{fd_,POLLIN,0},{extra_fd,POLLIN,0}};
+    const int result=poll(waiting,extra_fd<0?1:2,static_cast<int>(timeout_ms));
     if(result<0)return errno==EINTR?0:-1;
     if(!result)return 0;
-    if(waiting.revents&POLLIN)return 1;
-    errno=(waiting.revents&POLLNVAL)?EBADF:EIO;return -1;
+    if(extra_ready && waiting[1].revents) { *extra_ready=true;return 1; }
+    if(waiting[0].revents&POLLIN)return 1;
+    errno=(waiting[0].revents&POLLNVAL)?EBADF:EIO;return -1;
 }
 ReceiveResult MotionReceiver::receive(RawEvent* out,ReceiveDiagnostic* diagnostic) {
     if(diagnostic)*diagnostic=ReceiveDiagnostic();

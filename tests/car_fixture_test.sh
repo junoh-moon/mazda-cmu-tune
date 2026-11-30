@@ -581,6 +581,9 @@ check 'firmware mismatch: refused' 'echo "$o" | grep -q "firmware is not NA 74.0
 check 'firmware mismatch: sm.conf untouched' 'same jci/sm/sm.conf'
 cp "$VERSION_INI" "$F/jci/version.ini"
 
+# The large procfs fixture uses the packaged profiler and the same shell as this suite.
+checkv 'profiler: batched process sweeps' 'TEST_SHELL=$SHELL_BIN sh "$REPO/tests/profiler_sweeps_test.sh" "$PKG/profiler.sh" > "$F/profiler-sweeps.log" 2>&1' 'cat "$F/profiler-sweeps.log"'
+
 # profiler run (no waiting in the fixture); boot records of earlier boots are gzipped
 L=$F/data_persist/cmu-tune/logs
 echo 10 > "$F/data_persist/cmu-tune/bootcount"
@@ -937,7 +940,7 @@ check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 p
 check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
 # the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
 # interrupts per CPU and each IRQ's allowed cores (shapes of the car's /proc: kernel 3.0 stat, interrupts)
-checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && grep -q "^ticks_mid_at=" "$log" && [ "$(grep -n -e "^cpu_stat mid" -e "^ticks_mid 4242" "$log" | cut -d: -f2 | cut -d" " -f1 | tr "\n" " ")" = "cpu_stat ticks_mid " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
+checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && [ "$(sed -n -e "s/^cpu_stat mid .*/mid/p" -e "s/^ticks_mid_at=.*/start/p" -e "s/^ticks_mid 4242 .*/row/p" -e "s/^ticks_mid_end=.*/end/p" "$log" | tr "\n" " ")" = "mid start row end " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
 checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- ps/p" "$log"'
 # boot.sh moves itself (the profiler, the Meters daemon) off the stock service's core 0 to core 1
 # (BusyBox 1.19.2 taskset -p, run under qemu: the child keeps nice 19 and gets core 1); the record

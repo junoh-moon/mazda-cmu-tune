@@ -60,7 +60,7 @@ player, activation before play), L (the stock single-player behaviour), P (one p
 
 Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
 session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
-is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the derived copy
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), it opens the 30 fps copy
 and offers AAC (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
 passed: `/data_persist/mx5-aa-dr/waa/aac-selftest` begins with the word `pass` (SPEC.md "Interface"; written by the
 installer and the daemon), and (3) in aap_service, the AAC-only advert below is in force. Otherwise the live file it
@@ -514,10 +514,7 @@ out_gap500 out_max out_at first_ms last_ms starts sid ended probe vdrop`), the p
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
 (`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
-a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
-CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
-per-second counts) can exceed the daemon's 4095 bytes, so a line that does not fit the 4096-byte buffer is
-not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
+a sliding window over the latest 128 arrivals, a few additions per frame). The optional `pics=<arrival ms>/<preceding picture gap ms>,…` records up to 128 recent picture gaps of at least 500 ms, in time order. It covers 90 seconds subject to that capacity. Codec parameter sets do not end a picture gap. The daemon joins these monotonic times to socket recoveries from the existing publication. The complete line must fit the 8 KiB buffer. An oversized publication is skipped (`VIDMON_LINE` in the small-buffer test). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 
@@ -529,19 +526,52 @@ automatic timestamping disabled. In a stock ARM src-pad probe the first timestam
 seven were NONE. The decoder obtains its output timestamp from the Freescale timestamp manager, which
 can advance the previous time by a frame interval. This path provides no per-frame identifier.
 
-Each sink hand-off takes the oldest arrival in a 128-entry FIFO. **Every delay is an order estimate.**
+The pinned receiver queues codec configuration as work kind 2 and picture data as kind 1.
+Both call the same player push with the original bytes and no kind argument
+(`aap_service` 0x42d00, 0x41958–0x41964 and 0x41ab4, `libaap_vdplayer.so` 0x2c2c).
+The monitor counts all messages in the arrival, byte, key and gap rows. An Annex B message
+containing only SPS/PPS NAL units (types 7 and 8) needs no decoded picture. It passes to
+stock as usual and contributes no pending input, unmatched input or recovery deadline.
+The monitor checks the whole sequence of NAL headers before excluding a message.
+An SPS/PPS followed by a slice is one picture input, even if the slice starts after byte 64.
+Unrecognised framing retains its ordinary place in the FIFO.
+
+Each sink hand-off takes the oldest picture input in a 128-entry FIFO. **Every delay is an order estimate.**
 The daemon marks each estimate with a trailing `o`, including estimates on individual gap and worst rows.
 The preload publishes `lat=minute/p50/p95/max/stretch/peak/unmatched/ordered/stamped,...` by the sink
 hand-off's clock minute. `ordered` counts the pairs used. `stamped` counts those pairs whose sink
 timestamp differs from the NONE written by the stock push. Even a zero timestamp counts as stamped.
 This cross-check shows how often a timestamp appeared downstream. Equal counts cannot establish identity.
 
+A Play also starts a short observation at entry to the stock call. A successful Play keeps
+callbacks that happened during the call. A refused Play discards its observation. For the first
+eight nonempty pushes, vidmon reads the Annex B headers across the whole message, keeps the set
+of NAL types and a size class, and marks any real decoded callback on the sink pad before the next
+push. The trace also counts each decoded callback observed from input one until the trace
+closes (`c` on the journal row), including several callbacks between the same two pushes.
+A held picture counts on its original callback. Timed redelivery adds zero. Callbacks
+before input one have their own count (`p`).
+
+The eighth interval closes on its first decode or the ninth arrival. Stop, deinit or another
+Play closes a shorter trace. An unfinished last interval with no observed decode is unknown.
+The publisher retains the last 16 completed starts in `/tmp/waa-aac/video-starts`. It writes on
+completion and retries a failed write on its next publication. Only the first eight inputs incur
+the diagnostic NAL scan. The state contains no payload, exact frame size or sender timestamp.
+The daemon writes one `video_start` key row per retained Play at its next early, minute or end
+sample. See the [wire format and an example](../daemon/README.md#video-start-rows).
+
+The stock receiver gate passes one SPS+PPS work item as one push. The i.MX plugin's
+`low-latency` setting permits another decode iteration with the same input consumed.
+The hardware wrapper's display-ready result controls when the first decoded buffer can leave.
+A startup lag tuple alone cannot distinguish a delayed picture from a push with no picture.
+Compare the new row with that minute's lag and key counts.
+
 Times are whole milliseconds. The publisher copies new samples and sorts its copy outside the frame mutex.
 Three clock minutes are retained. The percentiles use nearest rank and read −1 with zero or over 4,096
 samples. The maximum reads −1 with zero samples. Stretch is the longest span of consecutive hand-offs
 above 100 ms while frames remain outstanding. It ends on a delay of 100 ms or less, an empty queue, or lost
 alignment, and also ends at a catch-up discard. A stretch crossing a minute boundary contributes its overlap to each observed minute.
-Peak includes the frame in the stock push. The gap tuple carries the ordered delay of its ending input
+Peak includes a picture input still in the stock push. The gap tuple carries the ordered delay of its ending input
 (−1 while unknown). `lnear` holds delay + 1 of the closest paired hand-off to each second boundary,
 or zero when unavailable.
 
@@ -563,17 +593,17 @@ cost on the i.MX6.
 ### Decoded-picture catch-up
 
 The default admits every picture until one decoded hand-off empties the arrival FIFO. A burst
-requires 4–11 accepted inputs pending. Four must have arrived since the last decoded callback,
-or the latest four accepted arrivals must span at most 33 ms. Four evenly spaced at 60 fps span
+requires 4–11 accepted picture inputs pending. Four must have arrived since the last decoded callback,
+or the latest four accepted picture inputs must span at most 33 ms. Four evenly spaced at 60 fps span
 50 ms. The stock push still in progress is excluded. Catch-up requires one monitored sink,
 confirmed `vdrop=off`, flush and Stop observation, and both timer threads running.
 
 The first eligible decoded picture stays available in one VPU buffer. Each newer decoded picture
 can replace the waiting one. Only that replacement counts as a discard. At most the initial
 burst depth minus one pictures can be discarded. New input cannot extend the run. A delivered
-picture and another empty FIFO are required before a new run. Configuration messages can occupy
-the FIFO without yielding pictures. They can affect the decision to wait, but only a real decoded
-successor retires a picture. The receiver acknowledges input at the stock push. Catch-up saves
+picture and another empty FIFO are required before a new run. After Play, separate parameter
+sets leave the first picture free to drain the FIFO and arm catch-up on that hand-off. No silence
+or fixed number of startup messages is needed. A newer decoded picture must still confirm every discard. The receiver acknowledges input at the stock push. Catch-up saves
 display service slots when several pictures arrive after a transport stall, including at 30 fps.
 
 Each held picture has its own **34 ms** deadline, about two 60 Hz refresh periods. At
@@ -616,7 +646,10 @@ push, `!u` for output without input, or `!t` for the 100 ms recovery timeout. Th
 keeps `fallback=p|u|t` for the end row. The daemon writes the cause once at the transition
 and once at session end. An ordinary minute adds zero journal bytes. ` d=!t` adds five.
 
-The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. It
+The ARM gate exercises the pinned decoder output step, pad, flush and player lifecycle. Its
+player-start case sends parameter sets, thirteen paced pictures and a four-picture burst
+through the player push in the pinned receiver. It checks lag against the measured time
+from each paced push to decoder output and checks that the newest burst picture reaches the sink. It
 substitutes a counting sink chain for hardware rendering. With four accepted inputs and three
 decoded pictures, only the third reaches that chain after silence. The deterministic display
 model uses 3 ms per decode and a 17 ms display slot. It admits the newest of eight 30 ms after
@@ -659,6 +692,34 @@ sample is picked up on the next read. A session ending before the window is
 complete has no result for it. Wired USB projection served by the preloaded
 receiver uses the same probes. A stock-only process has no observer.
 See the [daemon row fields](../daemon/README.md#driver-input-row).
+
+After the SAVE LOGS confirmation and before CMU TUNE collection, the trial
+pins both published monitor files in private RAM before copying either.
+Direct trial menu 3 does this before startup diagnostics. The exporter checks
+the completed snapshot's boot ID and verifies each USB copy before archiving
+it as `wireless/inputs` or `wireless/video`.
+The caps are 11,560 and 4,095 bytes respectively, 15,655 bytes combined.
+`inputs` contains completed input episodes. `video` contains frame counts,
+sizes, timing and monitor state. Neither file contains pictures or control
+values. Saving adds zero bytes per minute to the journal.
+
+After staging the legacy diagnostics, the exporter reserves USB space for
+all existing archive inputs and the wireless readback. If it cannot establish
+that budget, or if the legacy archive and readback take the available space,
+it omits both optional files and their status rows. With a budget,
+`collection.txt` reports `wireless_snapshot.inputs` and `wireless_snapshot.video`
+as `captured bytes=N`, `missing`, `withheld`, `no_space` or `copy_failed`.
+The first captured member counts against the allowance for the second.
+The full and base-only USB bundles both carry the snapshot script. The stick
+running SAVE LOGS or menu 3 determines whether the monitor files are included.
+The trial and exporter each check the script against the stick's `SHA256SUMS`
+before loading it. A missing entry, unreadable file or checksum mismatch omits
+the monitor files and their rows. SAVE continues with the ordinary archive
+and its verification. The space check also omits the snapshots if accounting
+for a path component fails to shorten the path.
+The recovery helper copied to flash stays byte-identical to v1.6.9, so a
+published v1.6.9 base-only stick can still verify it and save the wireless logs.
+The snapshot script stays on USB.
 
 ## Decoder display drop (`vidmon.c`)
 
@@ -706,7 +767,7 @@ will show it.
 State: `vdrop=` on the video state line, per session (reset at the deinit like `probe`): `off` (set FALSE and read
 back FALSE), `miss` (no such property: nothing done), `error` (a GObject call missing, or still TRUE after the
 set), `-` (the session made no decoder yet). The daemon prints it on `video_first` and `video_session`. With it,
-accounted outputs (admitted plus catch-up discards) should track inputs over a session. Before the decoder property change the ratio was 0.875.
+accounted outputs (admitted plus catch-up discards) should track picture inputs over a session. The input total also includes codec configuration. Before the decoder property change the ratio was 0.875.
 Gates: `waa/tests/vpudec/run.sh` (the real plugin under qemu-user: the stock element drops every 8th picture at
 lateness 0, every 4th above 2 s with skip mode 2, none when early; made through the preload: FALSE, every picture,
 skip mode never set; `gate.py` and `fixture.c` say what is substituted: no VPU, no decode); the hook on the host:
@@ -752,7 +813,7 @@ INSTALL that leaves wireless on writes 8, also over the daemon's `stock`; TURN O
 (`stock` or 4..12) and write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE deletes it. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
 267 ms (4: 133 ms). At steady cadence, eight credits can therefore cover about twice as much
 time before a sender needs an ACK. Credits are still counted in frames and returned at the receiver's player
-handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 60 fps discovery.
+handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 30 fps discovery.
 The car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
 about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the

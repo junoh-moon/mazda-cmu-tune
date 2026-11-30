@@ -1107,6 +1107,8 @@ void Pipeline::g3_speed(const Event& e) {
             if (gap>G3_BOOT_GAP_MAX_NS) g3_.boot_motion|=G3_BOOT_LONG_GAP;
         }
     }
+    if (g3_.last_speed_ns && e.time>g3_.last_speed_ns+G3_WHEEL_GAP_NS &&
+        (e.wheel_max>0 || g3_.last_moving_ns==g3_.last_speed_ns)) ++g3_.wheel_gaps;
     // Exact-zero stop run: restarts after any gap above G3_WHEEL_GAP_NS (a
     // single zero sample after a gap does not continue a stop).
     if (e.wheel_max==0.0) {
@@ -1875,6 +1877,24 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     if (record.course_weight>0&&speed_check==adapter::SPEED_CHECK_IN_BAND&&
         o.position.velocity_kmh>=WheelEps::min_kmh())
         record.measured_course_deg=o.position.heading_deg;
+    // Only a new, accepted outdoor course under an assumed direction can
+    // need this backup. Use the integral at the fix, not a later worker tick.
+    if (!record.reverse_assumed || !finite(record.measured_course_deg) ||
+        park_gear_.source!=2 || park_gear_.value<1 || park_gear_.value>6 ||
+        !park_gear_.generation || park_gear_.ns>o.mono_ns ||
+        !g3_.last_speed_ns || g3_.last_speed_ns>o.mono_ns ||
+        o.mono_ns-g3_.last_speed_ns>G3_WHEEL_GAP_NS ||
+        fabs(record.kmh-record.wheel_kmh)>beta_.wheel_gps_speed_max_diff_kmh ||
+        std::fabs(::remainder(heading-record.measured_course_deg*PI/180,2*PI))>
+            fmin(heading_error,runtime::BETA_RESYNC_MIN_DEG*PI/180)) return;
+    // Choose the lower honest budget at this instant. Both references then
+    // grow by the same G3 garage terms. No position or send reads this state.
+    const double growth=fmax(runtime::G3_GARAGE_YAW_ERROR_RAD_S,beta_.yaw_error_rad_s)*(g3_.moving_s-park_body_.moving)+
+        runtime::G3_GARAGE_ROTATION_PER_RAD*(g3_.abs_turn_rad-park_body_.abs_turn)+(g3_.rail_excess_rad-park_body_.rail);
+    if (park_body_.continuous(g3_,park_gear_.generation) &&
+        park_body_.uncertainty+growth<heading_error) return;
+    park_body_={park_gear_,o.mono_ns,heading,heading_error,g3_.turn_rad,g3_.abs_turn_rad,
+                g3_.moving_s,g3_.rail_excess_rad,g3_.breaks,g3_.reverse_discards,g3_.wheel_gaps};
 }
 PipelineResult Pipeline::drain(uint64_t watermark) {
     if (!configured_) return PIPELINE_BAD_INPUT;
@@ -1974,7 +1994,10 @@ PipelineResult Pipeline::drain(uint64_t watermark) {
                 const bool contradicted=seed_from_assumption_&&int(e.value)==1;
                 assumed_forward_=false; af_count_=0; af_last_ns_=0; af_blocked_=false;
                 if(int(e.value)==0) end_assumed_origin(true);
-                if(contradicted) discard_assumed_seed(e.received,"reverse_message");
+                if(contradicted) {
+                    ++g3_.reverse_discards;
+                    discard_assumed_seed(e.received,"reverse_message");
+                }
             }
             gps_wheel_.reverse(e.time,e.received,int(e.value)); break;
         case YAW_EVENT:

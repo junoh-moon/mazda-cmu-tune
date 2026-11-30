@@ -71,7 +71,7 @@ public:
     bool open_channel(const char* name=MOTION_CHANNEL_NAME);
     // Bounded readiness wait only: 1=input, 0=timeout/interrupted, -1=error.
     // Does not consume records, alter their receipt times, or advance the cursor.
-    int wait_for_input(unsigned timeout_ms) const;
+    int wait_for_input(unsigned timeout_ms,int extra_fd=-1,bool* extra_ready=0) const;
     // Sample the consumer check clock after recvmsg. A packet may arrive
     // after the caller's earlier clock read; that is not a future timestamp.
     ReceiveResult receive(RawEvent*, ReceiveDiagnostic* = 0);

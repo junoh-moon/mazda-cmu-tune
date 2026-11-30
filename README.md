@@ -33,6 +33,12 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 
 목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
 
+## 부팅 기록
+
+부팅 약 60초에 기록기는 awk 한 번으로 프로세스별 누적 CPU tick을 읽습니다. `ticks_mid_at=`와 `ticks_mid_end=`는 앞뒤의 가동 시간(초)입니다. 두 값의 차이로 읽는 데 걸린 시간을 구하십시오. 사이에 `ticks_mid <pid> <comm> <utime> <stime>`을 PID 디렉터리의 글로브 순서대로 기록하며, 이름의 공백은 `_`로 적습니다. 약 180초 스냅숏의 CPU와 RSS도 각각 awk 한 번으로 읽습니다. CPU는 같은 PID 순서로, RSS는 내림차순으로 기록합니다. 도중에 사라진 프로세스는 건너뜁니다.
+
+중간 읽기의 awk가 실패하면 `ticks_mid_end=` 앞에 `ticks_mid_failed=<status>`를 기록합니다. 스냅숏에서도 같은 방식으로 해당 섹션에 `rss_kb_failed=<status>` 또는 `cpu_ticks_failed=<status>`를 기록합니다. `<status>`는 셸이 받은 awk 종료 상태입니다. 실패한 섹션에는 중단 전까지 읽은 행이 남을 수 있습니다.
+
 ## Android Auto에서 순정 화면으로 나올 때
 
 `INSTALL`은 `uiprobe`와 `aafade`를 함께 적용합니다. `REMOVE`는 원본 세 파일을 복원합니다. `aafade`는 Android Auto에서 홈, 엔터테인먼트, 애플리케이션 또는 통화 화면으로 갈 때 순정 `Fadeover`를 선택합니다. 목적 화면이 처음부터 200 ms 동안 나타납니다. 이전 `FastCrossfade`에서는 처음 200 ms 동안 목적 화면이 투명했습니다. 이 시간은 화면을 준비한 뒤에 시작합니다. 종료 대기 화면으로 가는 전환은 순정 그대로입니다.
@@ -78,7 +84,9 @@ node tests/meters_gui_test.js
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
 
-이 브랜치에서는 Android Auto에 60 fps를 제안합니다. 화면 출력이 밀리면 뒤이어 디코딩된 프레임으로 따라잡습니다. 배포된 v1.6.8은 30 fps를 제안하며 이 프레임 생략 기능을 사용하지 않습니다.
+무선을 켠 차는 Android Auto에 30 fps를 제안합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다(30 fps에서는 드물게 동작합니다).
+
+설치 제한으로, `INSTALL` 중 새 Android Auto 설정 파일을 쓴 직후 전원이 끊겨 이전 버전으로 부팅되면 설치를 다시 마칠 때까지 그 버전도 30 fps를 제안할 수 있습니다.
 
 ## mazda-aa-dr과 함께 쓰기
 

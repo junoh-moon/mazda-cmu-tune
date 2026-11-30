@@ -124,6 +124,10 @@ int main(int argc, char **argv)
         printf("SLOT %s %s %s\n", slots[i].name, file, sym);
     }
     if (!run) {
+        /* The verifier saw /tmp/pin-good. Map the other inode, then put the verified
+         * directory back before the hook. Neither regular file's ctime changes. */
+        if (argc > 1 && !strcmp(argv[1], "bind-restored") &&
+            (rename("/tmp/pin-live", "/tmp/pin-old") || rename("/tmp/pin-good", "/tmp/pin-live"))) return 5;
         int bad = passthrough(bias);
         printf("PASS-THROUGH %s\n", bad ? "MISMATCH" : "ok");
         sleep(argc > 2 ? atoi(argv[2]) : 0); /* let a product worker write its boot row */

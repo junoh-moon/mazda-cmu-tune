@@ -746,7 +746,7 @@ int main(int argc,char** argv) {
     const bool shifted=!nofix && !cadence && scenario!="no_anchor" && !g3_send_case;
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
                                 scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
-                                scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?63000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
+                                scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
     // Paced drives use the real clock only to space the fixture's offers.
@@ -757,6 +757,8 @@ int main(int argc,char** argv) {
     const uint64_t start=fixture_sender_clock_ns();
     if(paced)stepped_begin(start);
     const bool g3_move=scenario=="g3_move";
+    // A later park makes the capture-stop test depend on the actual fsync.
+    const unsigned park_at_ms=scenario=="g3_stop"?6000:2000;
     const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
     uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
     bool motion=true;
@@ -817,6 +819,9 @@ int main(int argc,char** argv) {
         // 300 ms after the write is seen inside its blocked step (it blocks 3 s):
         // the begin row must precede the injected state change with a margin.
         const bool g3_injected=g3_inject_t>=0 && int(t)>=g3_inject_t+300;
+        // Leave a bounded deadline for a restarted stop to qualify. Shutdown
+        // tests the worker while its store is inside the fsync hook.
+        if(scenario=="g3_stop" && g3_injected)break;
         if(scenario=="silence" && !prelude && t==4000)motion=false;
         // The stale-side control withholds wheels only for 320 authored ms;
         // yaw keeps flowing through send_beta_motion's skip_wheels filter. The
@@ -830,7 +835,7 @@ int main(int argc,char** argv) {
         const bool motion_gap=scenario=="g3_send_nofix_stale" && ms>=5400 && ms<5720;
         // nofix: the car drives, then stands still, all before the first fix.
         const double wheel_kmh=g3_send_case?(ms>=6000+pre_ms?kmh:
-                                            scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
+                                            scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=park_at_ms &&
                                   !(g3_move && g3_injected) && !(scenario=="g3_garage" && t>=67000))?0.0:kmh;
         // Change-only producer: reverse at boot, then forward (a 1->0
         // transition, BETA_DECISIONS 3.4), nothing else. The pre-session
@@ -879,12 +884,10 @@ int main(int argc,char** argv) {
             continue;
         }
         if(scenario=="g3_cancel" || scenario=="g3_move" || scenario=="g3_stop" || scenario=="g3_fault") {
-            // Parked from 2 s with real fixes (ARMED): the 15 s write (no
-            // fsync) at about 17 s, then the 60 s write at about 62 s blocks
-            // 3 s in its fsync step. g3_cancel: GPS lost from 63 s (BETA
-            // GPS_LOST/ENGAGED while it runs); g3_move: driving from 63 s;
-            // g3_stop: capture stop at 63 s.
-            if(t==2000)frozen_ms=int(ms);
+            // Real fixes while parked (ARMED): the 15 s write has no fsync.
+            // The 60 s write blocks 3 s in its fsync step. During that step
+            // inject GPS loss, drive-off or capture stop, as selected.
+            if(t==park_at_ms)frozen_ms=int(ms);
             const bool lost=scenario=="g3_cancel" && g3_injected;
             if(lost ? t%200==0 : t%500==0)oem_call(ms,lost?0:1);
             continue;
@@ -1042,6 +1045,9 @@ int main(int argc,char** argv) {
         if(scenario=="withdrawn_class" && t>=6000)assert(!replaced);
         if(scenario=="disable" && replaced && t>=5200)++replaced_after_disable;
     }
+    // A gap after the feed ends can itself start an ignition-off fsync.
+    // The long-stop write must already be in progress before capture.stop.
+    if(scenario=="g3_stop")assert(g3_inject_t>=0 && hook_active.load());
     // The stop check is once per second of the product clock. Let that clock
     // run in real time again before asking the worker to stop, or a frozen
     // stepped clock would keep the join waiting forever.

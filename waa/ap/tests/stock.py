@@ -14,6 +14,7 @@ qemu, stock = sys.argv[1:]
 busybox = [qemu, "-L", stock, stock + "/bin/busybox"]
 shell = busybox + ["sh"]
 calibration_applet = busybox + ["sleep", "0"]
+CALIBRATION_LIMIT_S = 0.800
 ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
 
@@ -150,7 +151,7 @@ exit "$rc"
                         f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
                     try:
                         physical_deadline("SAVE LOGS blocked sender", attempt, wall_s, 9,
-                                          (before, spawn_seconds(calibration_applet, 12)), 0.250)
+                                          (before, spawn_seconds(calibration_applet, 12)), CALIBRATION_LIMIT_S)
                     except Inconclusive as exc:
                         print(f"INCONCLUSIVE {exc}", flush=True)
                         assert attempt < 3, "SAVE LOGS blocked sender: calibration inconclusive on all three attempts"

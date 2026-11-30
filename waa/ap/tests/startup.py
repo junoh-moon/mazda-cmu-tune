@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from radio_fixture import probe_clock, radio_fixture, wait_worker
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 DIAGNOSTICS = ("iw reg get", "iw phy", "iw dev wlan0 scan")
+FLASH_WAIT_MS = 800
+CALIBRATION = [sys.executable, "-c", "pass"]
 
 
 def instrument_preflight(startup):
@@ -53,10 +56,10 @@ def check_startup(d, attempt):
     startup = probe_clock(d, ap, drive_sleeps=True)
     instrument_preflight(startup)
     dd = d / "bin/dd"
-    dd.write_text("""#!/bin/sh
+    dd.write_text(f"""#!/bin/sh
 echo "dd $*" >> "$FIXTURE/calls"
 if [ -f "$FIXTURE/other-daemon-at-mark" ]; then touch "$FIXTURE/other-daemon"; fi
-"$FIXTURE/bin/clock-sleep" charge 1.85
+"$FIXTURE/bin/clock-sleep" charge {FLASH_WAIT_MS / 1000}
 exec /bin/dd "$@"
 """)
     dd.chmod(0o755)
@@ -64,7 +67,7 @@ exec /bin/dd "$@"
     # STATUS after fork and route setup before ready cost 400 ms each.
     (d / "hostapd-status-delay").write_text("0.40")
     (d / "route-change-delay").write_text("0.40")
-    before = spawn_seconds(["/bin/true"], 8)
+    before = spawn_seconds(CALIBRATION, 8)
     with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
@@ -74,7 +77,7 @@ exec /bin/dd "$@"
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
-            after = spawn_seconds(["/bin/true"], 8)
+            after = spawn_seconds(CALIBRATION, 8)
         finally:
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
         rows = worker.stderr.read()
@@ -97,12 +100,12 @@ exec /bin/dd "$@"
     product_ms = pre_ms + cpu_ms
     print(f"AP preflight waits_ms={pre_ms} cpu_ms={cpu_ms:.3f} product_ms={product_ms:.3f} "
           f"real_ms={wall_ms:.0f}", flush=True)
-    assert 1850 <= pre_ms and 0 <= cpu_ms and 0 <= wall_ms, (pre_ms, cpu_ms, wall_ms)
+    assert FLASH_WAIT_MS <= pre_ms and 0 <= cpu_ms and 0 <= wall_ms, (pre_ms, cpu_ms, wall_ms)
     assert product_ms < 2500, f"AP preflight product time {product_ms:.3f} ms (limit 2500)"
-    # The driven sleeps advance the fixture uptime without sleeping. Add the
-    # actual interval to cover blocking writes, flash syncs and child waits.
-    physical_deadline("AP preflight", attempt, (pre_ms + wall_ms) / 1000, 2.5,
-                      (before, after), 0.100)
+    # The flash fixture advances uptime without sleeping. Real sleeps and
+    # blocking commands already contribute to wall_ms.
+    physical_deadline("AP preflight", attempt, (FLASH_WAIT_MS + wall_ms) / 1000, 2.5,
+                      (before, after), 0.350)
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"
     )

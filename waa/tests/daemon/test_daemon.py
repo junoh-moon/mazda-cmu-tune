@@ -3230,9 +3230,10 @@ class Trial(unittest.TestCase):
         self.checkpoint_first_probe()
         self.advance(61)
         before = self.snapshot_syncs()
+        offset = self.responses.stat().st_size
         dial = self.response_start()
         self.expect_start(self.dial_link(), 6)
-        self.response_budget("later offer", dial, 1)
+        self.response_budget("later offer", dial, 1, offset)
         self.assertEqual(self.snapshot_syncs(), before)
 
     def check_credentials_at_snapshot_deadline(self, seconds):

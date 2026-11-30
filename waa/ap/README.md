@@ -118,9 +118,9 @@ The hostapd and control-socket fixtures report the same startup state during ref
 
 The startup test checks the command list and journal for routine diagnostics.
 The worker reads private kernel uptime in 10 ms ticks. The flash operation
-advances it by 1,850 ms. Preflight waits plus shell and reaped-child CPU must
+advances it by 800 ms. Preflight waits plus shell and reaped-child CPU must
 finish below 2,500 ms. A separate qualified measurement adds the physical
-elapsed time to the driven waits and uses the same ceiling. STATUS and
+elapsed time to the simulated flash wait and uses the same ceiling. STATUS and
 route setup each advance it by 400 ms between their own journal timestamps.
 The blocked SAVE LOGS run charges 1,500 ms through the regulatory lookup,
 then six seconds when stock BusyBox returns from killing the blocked sender.

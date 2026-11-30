@@ -1922,7 +1922,8 @@ static void recovery_reference_window() {
             if(guard!=NO_CHORD || ms<=13410)lat+=v/3.6/111320;
             const double gps=ms==12410 && guard!=NO_REJECTION?initial+30:
                 guard==WHEEL_DIFF?v+5:v;
-            plan.fixes.push_back(fix_at(ms,lat,gps,guard==CHORD_DIFF?9:0));
+            const double course=guard==CHORD_DIFF?9:guard==IN_WINDOW?1.70:0;
+            plan.fixes.push_back(fix_at(ms,lat,gps,course));
         }
         plan.each=[=](Pipeline& q,unsigned ms) {
             if(ms==last/100*100)q.park_gear({T(ms),1,2,4});
@@ -1936,6 +1937,14 @@ static void recovery_reference_window() {
         if((guard==IN_WINDOW)!=p.park_body().recovery)
             std::fprintf(stderr,"garage reference window guard %d: recovery=%d\n",int(guard),p.park_body().recovery);
         CHECK((guard==IN_WINDOW)==p.park_body().recovery);
+        if(guard==IN_WINDOW) {
+            // At 36 km/h the 10 degree floor applies. The chord points
+            // north and yaw is zero, so the course disagreement adds 1.70.
+            const double budget=p.park_body().uncertainty*180/std::acos(-1.0);
+            if(std::fabs(budget-11.70)>0.01)
+                std::fprintf(stderr,"garage reference budget: %.2f expected 11.70\n",budget);
+            CHECK(std::fabs(budget-11.70)<=0.01);
+        }
     }
 }
 static void assume_forward_seeds_without_reverse_message() {

@@ -1705,15 +1705,17 @@ static void garage_recovery_reference() {
     const double rad=G3_PI/180;
     struct Case {
         const char* name;
-        double heading,budget,before_reverse,after_reverse;
+        double heading,budget,before_reverse,after_reverse,selected_budget;
         bool previous_recovery;
     };
     const Case cases[] = {
-        {"tighter",201,4,201,201,false},
-        {"wider",201,16,200,195,false},
-        {"disjoint",260,4,200,195,false},
-        {"disjoint from selected",220,3,195,195,true},
-        {"wider than selected",196,5,195,195,true},
+        {"tighter",201,4,201,201,15,false},
+        {"wider",201,16,200,195,15,false},
+        {"disjoint",260,4,200,195,15,false},
+        {"disjoint from selected",220,3,195,195,100,true},
+        {"wider than selected",196,5,195,195,100,true},
+        // Boot 55 shape: the selected budget already clears the 60 degree limit.
+        {"marginal gain",210.76,57.20,200,195,58.96,false},
     };
     for(const Case& c:cases) {
         for(bool reverse:{false,true}) {
@@ -1721,7 +1723,7 @@ static void garage_recovery_reference() {
             G3Tracker t;
             t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
             G3Sample s=drive(S,30,200);
-            s.unc_deg=c.previous_recovery?100:15;
+            s.unc_deg=c.selected_budget;
             s.gear_generation=1;
             s.body={{S,1,2,4},S,195*rad,(c.previous_recovery?4:20)*rad,s.motion.turn_rad,s.motion.abs_turn_rad,
                     s.motion.moving_s,0,0,0,0,c.previous_recovery};

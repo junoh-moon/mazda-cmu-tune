@@ -1767,7 +1767,9 @@ private:
         // stop, which can itself be a confirmed recovery.
         if (new_body && proposal.recovery && head_valid_ && proposal.continuous(m,s.gear_generation)) {
             double deg,unc;
-            if (body_choice(s,proposal,&deg,&unc)) {
+            // The carry budget must fall by more than this fix's initial budget.
+            if (body_choice(s,proposal,&deg,&unc) &&
+                unc+proposal.uncertainty*180/G3_PI<head_unc_) {
                 body_ref_=proposal;body_used_=true;head_deg_=deg;head_unc_=unc;
             }
         }

@@ -28,10 +28,11 @@ existing BETA gate must accept the later FIX and use its course. The same
 forward notification and fresh wheels must corroborate it. Both speeds must
 be at least 15 km/h and agree within 4 km/h. Quiet, continuous yaw and a GPS
 displacement within 8° of the course must corroborate the direction. G3
-adopts the course when it reduces the current park budget and the two ranges
-overlap. The budget charges course, displacement and gyro alignment
-uncertainty. The existing `g3_store.ref` fields report the selected fix and
-its gear provenance. [Wheel-rejection validation](validation/G3_GARAGE_REFERENCE_2026-11-30.md)
+adopts the course when the two ranges overlap and the park budget falls by
+more than the recovery's initial budget. That budget charges course,
+displacement and gyro alignment uncertainty. The existing `g3_store.ref`
+fields report the selected fix and its gear provenance.
+[Wheel-rejection validation](validation/G3_GARAGE_REFERENCE_2026-11-30.md)
 
 On the first explicit reverse, BETA withdraws its assumed-forward position.
 G3 can still store the independently confirmed body direction, using signed

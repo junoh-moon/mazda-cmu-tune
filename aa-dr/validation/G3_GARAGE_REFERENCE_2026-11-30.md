@@ -4,12 +4,12 @@ Replayed against local master `b34d2a00`. The existing WHEEL decision still
 protects the BETA position and speed. The four approach fixes around
 451.507–454.555 s reported 21–23 km/h with wheels at 10.37–14.60 km/h.
 Their courses differed from the gyro projection by −3.82°, −3.57°,
-−21.09° and −77.62°. G3 used the later accepted course at 461.565 s,
-7.010 s after the last rejection. GPS read 29.00 km/h, the wheels 27.19 km/h,
-the displacement difference was 1.70°, and the peak yaw in the preceding
-fix interval was 0.041 rad/s. A current manual gear 2 notification supplied
-the forward evidence. The initial budget was 14.15°. The gyro carried it
-through 156.12 moving seconds and 1142.5° of absolute rotation to the stop.
+−21.09° and −77.62°. G3 used the accepted course at 460.56 s, 6.005 s
+after the last rejection. GPS read 29.00 km/h, the wheels 28.55 km/h,
+the displacement difference was 2.39°, and the peak yaw in the preceding
+fix interval was 0.031 rad/s. A current manual gear 2 notification supplied
+the forward evidence. The initial budget was 14.0°. The gyro carried it
+through 157.14 moving seconds and 1143.7° of absolute rotation to the stop.
 
 ## Choosing the limits
 
@@ -25,14 +25,13 @@ limits. These are sensitivity checks on the recorded drives.
 | Speed difference | 3 km/h: 118 | 4 km/h: 139 | 5 km/h: 142 |
 | Course to displacement | 7°: 137 | 8°: 139 | 9°: 141 |
 
-- **10 s.** A 7 s interval misses the selected boot 78 fix by 0.010 s.
-  A limit of 8 s keeps it and 9 s gives 121 eligible fixes. Ten seconds
-  leaves about 3 s for receiver cadence variation and the clean pair and
-  chord to form. Twelve seconds admits 28 more fixes farther from the
-  rejection. Boot 78 already has a later near-boundary comparison at
-  10.007 s. The 7 s control selected an earlier fix and stored
-  100.92° ±57.60°. The 8, 9, 11 and 12 s controls matched the chosen
-  values for boots 55, 78 and 87.
+- **10 s.** The selected boot 78 fix is 6.005 s after the rejection.
+  A 7 s window admits 84 fixes and retains that reference. Nine seconds
+  admits 121 fixes. Ten seconds allows time for the receiver to deliver
+  a clean pair and chord. Twelve seconds admits 28 more fixes farther
+  from the rejection. Boot 78 already has a comparison at 10.007 s.
+  The 7, 8, 9, 11 and 12 s controls matched the chosen values for
+  boots 55, 78 and 87.
 - **15 km/h.** This matches the existing BETA previous-fix speed floor.
   At 1 Hz it gives about 4.17 m of travel against the 3 m chord minimum.
   At 14 km/h the margin falls to 0.89 m and the speed-dependent part of
@@ -55,7 +54,8 @@ limits. These are sensitivity checks on the recorded drives.
   error formula. Keep a 10° floor for a single receiver course. Add the
   measured course-to-displacement difference and the gyro turn from the
   fix to the closed yaw frontier. G3 then applies its existing time,
-  rotation and rail terms.
+  rotation and rail terms. The projected ranges must overlap, and the
+  current budget must fall by more than the recovery’s initial budget.
 
 ## Chained replay
 
@@ -69,40 +69,47 @@ gyro yield proxies for the heading error.
 
 | Boot | Master | Candidate | Pre-FIX heading sends | INSTALL |
 |---:|---|---|---:|---|
-| 78 | 114.24° ±90.17° | 100.70° ±57.58° | 151 → 151 | — |
-| 79 | 114.24° ±90.17° | 100.70° ±57.58° | 0 → 0 | Keep |
+| 55 | 271.84° ±58.96° | 271.84° ±58.96° | 0 → 0 | — |
+| 78 | 114.24° ±90.17° | 100.92° ±57.60° | 151 → 151 | — |
+| 79 | 114.24° ±90.17° | 100.92° ±57.60° | 0 → 0 | Keep |
 | 80 | 38.66° ±13.63° | 38.66° ±13.63° | 0 → 193 | — |
 | 87 | 282.81° ±70.34° | 282.81° ±70.34° | 0 → 0 | — |
 
 Exactly 193 of 51,243 LOCATION packets changed, all on boot 80 and all
 at byte offsets 44–47. With historically seeded individual replays, all
 51,243 were identical. That comparison supplies boot 80 with the historical
-incoming park record and answers the same-input question.
+incoming park record and answers the same-input question. Of 282 parked
+writes per build, only boot 78’s final write changed. Boot 79 carried it
+forward through the standing INSTALL.
 
-The independent outdoor proxy uses the first post-FIX GPS displacement chord
-of at least 60 m with a proxy budget at most 15° before inverse gyro transport.
-The three-course comparison uses three clean outdoor courses. At boot 80 the
-193 affected packets had a median error of 16.09° against the chord and
-16.01° against the three courses. The stock medians were 126.36° and
-126.27°. The two projections back to the park were 116.80° and 116.72°,
-with proxy allowances of 59.85° and 53.92°. The candidate park error was
-16.10° against the former, within its 57.58° budget. The same projection
-gives master a 2.56° error for the park orientation. Its 90.17° stored
-budget prevents those bearings from being sent at all.
+The independent outdoor proxies use the next exit's first post-FIX GPS
+displacement chord of at least 60 m with a budget at most 15° before inverse
+gyro transport, and the next exit's first three clean outdoor courses.
+The two projections back to the park were 116.80° and 116.72°, with proxy
+allowances of 59.85° and 53.92°.
 
-| Park boot | Master proxy error | Candidate proxy error | Candidate budget |
-|---:|---:|---:|---:|
-| 55 | 12.45° | 23.21° | 57.20° |
-| 78 | 12.96° | 0.58° | 57.58° |
+| Boot 78 next-exit proxy | Master error | Candidate error |
+|---|---:|---:|
+| Displacement chord | 2.56° | 15.88° |
+| Three outdoor courses | 2.48° | 15.80° |
 
-Twelve newly written headings had a usable park-side proxy. Zero
-exceeded their budgets. Boot 55's later
-reference improved the stored budget by 1.76° because the gyro transport
-fell from 202.8 s and 1251.4° absolute rotation to 134.03 s and 1026.9°.
-The initial budget grew from 7.2° to 19.0°. The resulting heading moved
-10.76° farther from the 284.29° park-side proxy. This is a worse measured
-heading, within the budget. Boot 56 has no recorded departure to grade.
-Boot 79 inherits boot 78's record, so the boot 78 grade applies to both.
+Boot 78's 57.60° budget makes the record usable under the 60° startup
+limit. The heading sent on boot 80 stayed within that budget against
+both proxies. Master was about 2.5° off with a 90.17° budget, which
+prevented sending. On unchanged records with both proxies available,
+park-side and next-exit estimates differed by about 5–26°. The data
+do not show a more accurate park heading for boot 78.
+
+On boot 80 the 193 affected packets had median errors of 15.87° against
+the chord and 15.79° against the three courses. The stock medians were
+126.36° and 126.27°. Stock was closer on three packets against both
+proxies.
+
+Boot 55 kept master's 271.84° ±58.96° record, which already cleared
+the startup limit. The earlier rule had accepted a 10.76° heading
+shift for a 1.76° budget reduction. Against the independent park-side
+chord the retained record was 12.45° off. Boot 56 has no recorded
+departure to grade.
 
 Boot 87 kept the original gear-confirmed reference at 2882.242 s.
 Its initial 5.4° budget grew through 259.59 moving seconds and 1537.2°
@@ -113,24 +120,27 @@ limit. There is no captured next departure for that record.
 
 `--garage-reference off` reproduced all master LOCATION bytes, send decisions,
 anchors, G3 rows, final stores and tokens when both binaries used the same
-fixed clock for store timing. The direct comparison used all 85 individually
-seeded boots and the 11-boot recent sequence. The 48 chained groups also
-matched with the switch off for packets, send decisions, records and tokens.
-Normal replay measures store timing with the host clock.
+fixed clock for store timing. The comparison used the 85 individually
+seeded boots and all 48 chained groups. Normal replay measures store
+timing with the host clock.
 
 The synthetic chain uses 16 WHEEL rejections, a later accepted course, a park,
 a standing INSTALL, and a no-FIX departure. It exercises the same recorded
 gear codes, wheel cadence and GPS admission as the private replay. The recovery
 has controls for no forward notification, a cached reply alone, a later
 neutral gear, 5 km/h instantaneous disagreement, a 9° displacement
-disagreement, nonquiet yaw, a wheel gap and a gyro hole. On the next boot it
+disagreement, nonquiet yaw, a wheel gap and a gyro hole. The selection
+test models boot 55’s small budget gain with a reference already under
+60°. The budget test expects 11.70° from the 10° floor and a 1.70°
+chord disagreement in a straight synthetic drive. On the next boot the chain
 checks rejection of an M record, the wrong previous-boot token, an ended
 observation and a 60.01° budget.
 
 ## Single-guard mutations
 
-Each mutation ran in a separate build of the MacBook pod snapshot. The
-production build passed the assertions below.
+Each mutation ran in a separate build of a MacBook pod snapshot. The
+window, speed floor and chord limit were also checked with widened
+constants that compile. The budget control removes both added charges.
 
 | Guard removed or loosened | Assertion that detected it |
 |---|---|
@@ -145,7 +155,8 @@ production build passed the assertions below.
 | Fresh wheel at the fix | A stale G3 wheel sample created a reference |
 | Quiet closed yaw windows | Oscillating yaw produced 82 sends |
 | 8° displacement agreement | Guard 6 admitted 9° disagreement |
-| Strictly smaller budget | Stored 201° instead of 200° |
+| Recovery margin | Marginal gain stored 210.76° instead of 200° |
+| Course disagreement and yaw tail charges | Budget was 10.00° instead of 11.70° |
 | Overlapping bounds | Stored 260° instead of 200° |
 | Wheel continuity | Wheel hole produced 82 sends |
 | Yaw continuity | Gyro hole after reverse produced 82 sends |
@@ -153,6 +164,15 @@ production build passed the assertions below.
 | Refuse M | Reported `no_heading`, expected `moving_at_end` |
 | Previous-boot token | Wrong-token refusal failed |
 | 60° stored budget | The over-budget switch-off chain produced 82 sends |
+
+## Writer-stall fixture
+
+On master, a deliberate 220 ms pause before the observer drained the
+queue produced a maximum receive age of 222.96 ms and a maximum worker
+turn of 0.81 ms. All 80 events arrived with zero late or rejected events.
+The 200 ms assertion failed on receive age. The earlier shard lost its
+timing output, so the cause of that failure remains unknown. Fixture work
+belongs on the AA DR test branch.
 
 ## Final store state and LOCATION comparison
 
@@ -189,7 +209,7 @@ budgets are degrees. U labels identify separate unnumbered captures.
 | 52 | S378 — | S378 — | 280 | 0 |
 | 53 | S378 — | S378 — | 334 | 0 |
 | 54 | S380 — | S380 — | 51 | 0 |
-| 55 | S407 271.84 ±58.96 | S407 261.08 ±57.20 | 1,900 | 0 |
+| 55 | S407 271.84 ±58.96 | S407 271.84 ±58.96 | 1,900 | 0 |
 | 58 | S456 271.84 ±58.96 | S456 271.84 ±58.96 | 470 | 0 |
 | 61 | S456 271.84 ±58.96 | S456 271.84 ±58.96 | 1,009 | 0 |
 | 64 | S456 271.84 ±58.96 | S456 271.84 ±58.96 | 204 | 0 |
@@ -203,8 +223,8 @@ budgets are degrees. U labels identify separate unnumbered captures.
 | 74 | S629 43.42 ±81.54 | S629 43.42 ±81.54 | 1,398 | 0 |
 | 76 | S661 84.27 ±51.80 | S661 84.27 ±51.80 | 1,555 | 0 |
 | 77 | S661 84.27 ±51.80 | S661 84.27 ±51.80 | 199 | 0 |
-| 78 | S666 114.24 ±90.17 | S666 100.70 ±57.58 | 611 | 0 |
-| 79 | S666 114.24 ±90.17 | S666 100.70 ±57.58 | 59 | 0 |
+| 78 | S666 114.24 ±90.17 | S666 100.92 ±57.60 | 611 | 0 |
+| 79 | S666 114.24 ±90.17 | S666 100.92 ±57.60 | 59 | 0 |
 | 80 | S703 38.66 ±13.63 | S703 38.66 ±13.63 | 2,206 | 193 |
 | 81 | S730 250.03 ±59.94 | S730 250.03 ±59.94 | 2,024 | 0 |
 | 82 | S730 250.03 ±59.94 | S730 250.03 ±59.94 | 32 | 0 |

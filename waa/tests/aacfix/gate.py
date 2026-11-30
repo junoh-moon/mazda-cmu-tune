@@ -965,6 +965,7 @@ def main():
         def w37_verdict():
             def measure(attempt):
                 name = f"W37_device_hole-{attempt.number}"
+                (work / "waa-aac/gaps").unlink(missing_ok=True)
                 watch = wcase(name, [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
                               "libwaa-aacfix.so", "music either side of a device hole",
                               lambda sec, hz, st, cap: st.get("path") == "own" and st.get("switch") == "0"

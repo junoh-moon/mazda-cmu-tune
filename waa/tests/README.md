@@ -18,6 +18,9 @@ delay, process continuations and stopped states, cgroup throttled time and
 guest steal ticks. A 1 ms canary also measures wake lateness. Run-queue
 delay and canary lateness use an 8 ms threshold. Missing counter sources
 are reported once. Product sleeps and CPU count toward the raw score.
+A SAVE LOGS retry starts a fresh AP supervisor. A W37 retry starts a new
+player with an empty gap-record file path so its functional checks use
+only that attempt's records.
 
 ## Physical measurements
 

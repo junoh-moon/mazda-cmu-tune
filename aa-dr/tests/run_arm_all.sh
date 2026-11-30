@@ -294,7 +294,7 @@ run_worker_case() {
     if arm_case "$label"; then
         "$builder"
         case $label in
-            "worker-beta-test g3_send"* | "worker-beta-test g3_stop") "$@" ;;
+            "worker-beta-test g3_send"* | "worker-beta-test g3_stop" | "worker-beta-test g3_fault") "$@" ;;
             "worker-beta-test g3_"*) $timing "$label" "$@" ;;
             *) "$@" ;;
         esac

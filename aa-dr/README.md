@@ -199,9 +199,9 @@ make test
 
 The packaging identity tests require separately obtained matching stock firmware fixtures; they explicitly skip when fixtures are absent. Skips are not passes. See [contribution notes](CONTRIBUTING.md) for the expected path and [toolchain notes](docs/toolchain.md) for the pinned ARM build. Host tests and synthetic ARM QEMU tests do not establish CMU recovery or phone/app acceptance.
 
-The tunnel, cadence, `g3_send*`, `g3_stop`, and SHADOW lifecycle drives
-hold an authored timestamp until the worker acknowledges the published
-step and every offered motion record. The `g3_stop` fixture holds the real store fsync
+The tunnel, cadence, `g3_send*`, `g3_stop`, `g3_fault`, and SHADOW lifecycle
+drives hold an authored timestamp until the worker acknowledges the
+published step and every offered motion record. The `g3_stop` fixture holds the real store fsync
 step until the worker exits, then checks that the original record survived.
 
 Shared runs print `PHYSICAL ok` or `PHYSICAL not-judged` for each wall-clock

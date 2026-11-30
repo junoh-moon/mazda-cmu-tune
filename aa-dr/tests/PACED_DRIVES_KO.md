@@ -161,6 +161,9 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   worker exits. A test-only linker wrapper counts the successful fsync
   after release. The stop gate prevents the rename and the 15 s record
   must still be on disk.
+- **`g3_fault`.** The authored drive withdraws the assumed heading while
+  the fsync hook is held. The driver releases it after the worker sets the
+  mailbox stop flag, then checks cancellation and the retained record.
 
 ## Shared runs and physical lane
 
@@ -178,7 +181,7 @@ An overrun backed by thread CPU time fails immediately.
 | ASSIST `source_fault` | The empty publication must land within 150 ms on the authored clock. The native lane applies the same bound to wall time. Withdrawal and generation retirement are mandatory. |
 | G3 store | The lane requires a mailbox post under 50 ms and pending and completed reads under 5 ms. The shared test exercises real storage with reads during a blocked fsync and checks the store, cancel, stale request, epoch, and stop outcomes. |
 | G3 capture stop | The worker exits with the fsync hook still held within the original 3 s stall window. The rename is stopped and the original record and its sequence survive. |
-| Journal writer | The lane checks receive age, worker drain, and observer turn under 200 ms. The fixture sends one datagram at a time and requires all 80 events, zero late or rejected inputs, contiguous journal rows, and no drops. |
+| Journal writer | The lane checks receive age, worker drain, and observer turn under 200 ms. The existing injected stall is held through observed worker progress for at least one second. The fixture sends one datagram at a time and requires all 80 events, zero late or rejected inputs, contiguous journal rows, and no drops. |
 | Journal ring | The lane checks both ready paths under 20 ms. The ordinary case also runs the request stress loop and checks the consumer acknowledgements. |
 
 ```text
@@ -190,7 +193,7 @@ g3-stop-fsync-physical|960|cd aa-dr && make build/test_worker_beta && MX5_PHYSIC
 ```
 
 The ARM runner always uses shared semantics for the physical fixture.
-Converted SHADOW cases, `g3_send*`, `g3_stop`, G3 store, writer isolation,
+Converted SHADOW cases, `g3_send*`, `g3_stop`, `g3_fault`, G3 store, writer isolation,
 and the event-driven LDS socket and motion backpressure cases run once.
 The legacy retry wrapper logs each attempt and starts immediately.
 

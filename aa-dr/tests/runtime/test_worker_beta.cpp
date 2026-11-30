@@ -229,8 +229,8 @@ static void slow_fsync() {
     struct timespec t={3,0};nanosleep(&t,0);
     hook_active.store(0);
 }
-// Capture stop must exit without waiting for the store. Hold its real
-// fsync step until after the join so scheduling cannot close this window.
+// Hold the real fsync step until the worker handles stop or audit fault.
+// The driver advances the authored clock while this hold is in place.
 static pthread_mutex_t fsync_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fsync_released=PTHREAD_COND_INITIALIZER;
 static bool release_fsync;
@@ -245,7 +245,7 @@ extern "C" int __wrap_fsync(int fd) {
     }
     return result;
 }
-static void hold_stop_fsync() {
+static void hold_g3_fsync() {
     assert(!pthread_mutex_lock(&fsync_mutex));
     hook_calls.fetch_add(1);
     hook_active.store(1);
@@ -254,7 +254,7 @@ static void hold_stop_fsync() {
     hook_active.store(0);
     assert(!pthread_mutex_unlock(&fsync_mutex));
 }
-static void release_stop_fsync() {
+static void release_g3_fsync() {
     assert(!pthread_mutex_lock(&fsync_mutex));
     release_fsync=true;
     assert(!pthread_cond_signal(&fsync_released));
@@ -511,10 +511,10 @@ int main(int argc,char** argv) {
     // is lost during it (cancel before the rename); g3_stop: the capture
     // stops during it (stop flag before the rename, no wait).
     measure_stop=scenario=="g3_stop";
-    if(measure_stop) {
-        PT::observe_suspension();
-        g3_fsync_hook=hold_stop_fsync;
-    } else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
+    const bool hold_fsync=measure_stop || scenario=="g3_fault";
+    if(measure_stop)PT::observe_suspension();
+    if(hold_fsync)g3_fsync_hook=hold_g3_fsync;
+    else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
     g3_after_stop_limit_ns=2500000000ULL;
     alarm(measure_stop?300:scenario=="budget"?80:scenario=="main"?80:g3_scenario(scenario)?150:60);
@@ -773,11 +773,11 @@ int main(int argc,char** argv) {
     // The product sees an authored 20 ms step after each offer and worker
     // acknowledgement. A delayed offer cannot age the product's input.
     // The legacy store drives still compare real I/O timestamps to drive rows.
-    const bool paced=!g3_scenario(scenario) || measure_stop;
+    const bool paced=!g3_scenario(scenario) || hold_fsync;
     const uint64_t start=fixture_sender_clock_ns();
-    if(measure_stop) {
-        // The store thread still uses its own real clock. This case exercises
-        // shutdown during fsync, not the mailbox expiry test in test_g3.
+    if(hold_fsync) {
+        // The store thread uses its own real clock. These cases exercise
+        // stop and fault delivery during fsync. test_g3 covers expiry.
         // Publish this setting before the first authored turn can post a write.
         g3_mailbox.stale_ns=UINT64_MAX;
     }
@@ -810,7 +810,9 @@ int main(int argc,char** argv) {
         if(!paced || g3_send_case)until(due);
         // Time must stay at the posting step while the real store completes
         // the short write or enters the held fsync step of the long write.
-        if(measure_stop) {
+        if(hold_fsync) {
+            if(!measure_stop && !release_fsync && hook_active.load() &&
+               g3_mailbox.stop.load())release_g3_fsync();
             while(g3_mailbox.pending.load() && !hook_active.load())usleep(1000);
         }
         SteppedTurnAck ack(paced,ms,&sequence);
@@ -1078,7 +1080,8 @@ int main(int argc,char** argv) {
     }
     // A gap after the feed ends can itself start an ignition-off fsync.
     // The long-stop write must already be in progress before capture.stop.
-    if(scenario=="g3_stop")assert(g3_inject_t>=0 && hook_active.load());
+    if(measure_stop)assert(g3_inject_t>=0 && hook_active.load());
+    if(scenario=="g3_fault")assert(g3_inject_t>=0 && release_fsync);
     // The stop check is once per second of the product clock. Let that clock
     // run in real time again before asking the worker to stop, or a frozen
     // stepped clock would keep the join waiting forever.
@@ -1137,7 +1140,7 @@ int main(int argc,char** argv) {
                stop_sample.wall/1e6,active,runs);
         assert(active==1 && hook_calls.load()==1 && runs==1 && g3_mailbox.stop.load());
         stepped_end();
-        release_stop_fsync();
+        release_g3_fsync();
         // The write ends after its real fsync without a rename. Observe
         // pending (released after all result fields), not the run counter.
         while(g3_mailbox.pending.load())usleep(1000);

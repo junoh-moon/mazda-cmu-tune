@@ -158,7 +158,7 @@ def tx_run(e, ours):
             calls.append(n)
             a, c, o, b = (rd(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))
             size = get(u, rd(UC_ARM_REG_SP))
-            assert size == 132 and c >= size and get(u, o) == 0
+            assert size in (132, 1672) and c >= size and get(u, o) == 0
             if ok_read[0]:
                 u.mem_write(a, bytes(u.mem_read(b, size)))
                 put(u, o, size)
@@ -191,7 +191,7 @@ def tx_run(e, ours):
             context = u.context_save()
             result = R + 512
             u.mem_write(result, struct.pack('<BBHIIBBBB', 2, 0, 27, 53, 0, 0, 3, 1, 0))
-            for key, value in ((UC_ARM_REG_R3, result - 8), (UC_ARM_REG_R4, W), (UC_ARM_REG_R5, result)):
+            for key, value in ((UC_ARM_REG_R3, result - 8), (UC_ARM_REG_R4, W), (UC_ARM_REG_R5, SK + 2 * 0x200)):
                 reg(key, value)
             reg(UC_ARM_REG_SP, W + 0x3e000)
             u.emu_start(LOC['fold'], DONE, count=200)
@@ -203,8 +203,20 @@ def tx_run(e, ours):
         return rd(UC_ARM_REG_R0)
     put(u, W + 0x354, R); put(u, W + 0x108, H); put(u, W + 0x344, H + 0x80)
     put(u, W + 0x10, H + 0x90); put(u, H + 0x90, IO); put(u, H + 0x94, IO + 4); put(u, W + 0x118, first)
+    # AP station_hlid_map at vif+28 (stock .text+0x3aac). The TX descriptor
+    # starts at skb->data until skb_pull(16); .text+0xd894 writes its HLID.
+    vif = H + 0x400
+    put(u, vif + 28, 8)
+    if ours:
+        reg(UC_ARM_REG_R4, W); reg(UC_ARM_REG_R7, vif)
+        call(0x3aac, end=0x3ab0)
     for i in range(16):
         sk = SK + i * 0x200
+        put(u, sk + 0x50, 64)
+        put(u, sk + 0xa8, sk + 0x100)
+        put(u, sk + 0x100 + 14, 3, 1)
+        if i == 2:
+            put(u, sk + 24, 4)  # IEEE80211_TX_CTL_NO_ACK
         if ours:   # the allocation hook stamps each id's jiffies (wrapping)
             put(u, entries['jiffies'], (0xfffffff0 + i) & 0xffffffff)
             for k, v in ((UC_ARM_REG_R3, 106 + i), (UC_ARM_REG_R4, W), (UC_ARM_REG_R5, sk), (UC_ARM_REG_R7, i)):
@@ -223,11 +235,16 @@ def tx_run(e, ours):
     reg(UC_ARM_REG_R5, W); reg(UC_ARM_REG_R6, H)
     call(0x1a1ac, end=0x1a1b0)
     out['register'] = calls[-1] == 'debugfs_create_file' and rd(UC_ARM_REG_R4) == 0
-    reg(UC_ARM_REG_R4, W); reg(UC_ARM_REG_R7, 0); put(u, entries['jiffies'], 115)
+    reg(UC_ARM_REG_R4, W); reg(UC_ARM_REG_R7, vif); put(u, entries['jiffies'], 115)
+    put(u, W + 0xc68, 8)
     call(0x3aac, end=0x3ab0)
+    put(u, entries['jiffies'], 118)
+    call(0x3aac, end=0x3ab0)  # identical map, newer observation just before radio silence
     put(u, entries['jiffies'], 119)
     put(u, FIL + 128, W); put(u, W + 0xc68, 4)
 
+    # A larger read of the same node carries a 32-bin host history along with
+    # the same rotating interval. Old binaries still request the WTR2 prefix.
     def read(size=132):
         return call(LOC['reader'], FIL, USER, size, POS)
     out['short'] = read(131) == 0xffffffa6
@@ -255,6 +272,15 @@ def tx_run(e, ours):
     u.mem_write(0x700000 + 0x19324, COMPARATOR)
     put(u, POS, 0); read()
     out['witness_cmp'] = struct.unpack('<I', u.mem_read(USER + 12, 4))[0]
+    put(u, POS, 0)
+    out['history_len'] = read(1672)
+    out['history'] = bytes(u.mem_read(USER + 132, 1540))
+    bins = list(struct.iter_unpack('<12I', out['history'][4:]))
+    # The 16 results at tick 12 include retry exhaustion at retry 11.
+    # The unacknowledged frame at tick 119 must not count as a good exchange.
+    out['fold_bin'] = bins[0][:4]
+    out['ps_bin'] = bins[1][:8]
+    out['exceptions'] = bins[0][8:]
     out['steps'] = steps[0]
     return observed, out
 
@@ -268,10 +294,17 @@ check('node: copy to userspace runs outside the mutex, with a second lock only a
       r['fault_calls'] == ['mutex_lock', 'mutex_unlock', 'simple_read_from_buffer']
       and r['read_calls'] == ['mutex_lock', 'mutex_unlock', 'simple_read_from_buffer', 'mutex_lock', 'mutex_unlock'],
       (r['fault_calls'], r['read_calls']))
+check('node: extended read includes the 20-second stall history',
+      r['history_len'] == 1672 and r['history'][:4] == b'WSH1', r['history_len'])
+check('history: exact good ticks, exhausted retries, peer PS and oldest outstanding across wrap',
+      r['fold_bin'] == (1, 1 << 12, 0, (3 << 24) | (11 << 16) | (3 << 8) | 12)
+      and r['ps_bin'] == (2, 0, 0, 0, 3, 118, 1, 134), (r['fold_bin'], r['ps_bin']))
+check('history: failures and retried successes at one tick keep its worst in one detail slot',
+      r['exceptions'] == ((3 << 24) | (11 << 16) | (3 << 8) | 12, 0, 0, 0), r['exceptions'])
 w = r['words']
 check('node: short buffer -EMSGSIZE, fault -EFAULT (interval kept), one record per open', r['short'] and r['fault'] and r['once'])
 check('node: header: magic, power-save bitmap, now, features (no witness without a cached image), serial, its time',
-      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 3, 1, 115, 0, 16), w[:8])
+      w[:8] == (int.from_bytes(b'WTR2', 'little'), 4, 119, 3, 3, 118, 0, 16), w[:8])
 check('node: host residence across the jiffies wrap (sum, max) and the oldest outstanding id age',
       w[24:29] == (sum(range(13, 29)), 0, 28, 0, 135), w[24:29])
 check('node: completion buckets, value sum, max/invalid/ACKs', list(w[14:24]) == [[0, 1, 3, 8, 9, 4, 2, 5, 6, 7, 0, 3, 0, 0, 0, 0].count(i) for i in range(9)] + [1]

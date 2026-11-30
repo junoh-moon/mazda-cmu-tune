@@ -3987,6 +3987,7 @@ class Trial(unittest.TestCase):
         self.logged("radio_phy bands=1 ")
         self.logged("radio_sta li=10 ")
         self.logged("radio_coex bt_coex_state=1")
+        self.logged("ap_snapshot ")
         Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
 
     def stack_library(self, library, base=0x40a00000):

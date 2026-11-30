@@ -244,6 +244,15 @@ struct rep {
 };
 enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
 enum { ID_ATTEMPTS = 3 };
+enum { HISTORY_BINS = 32, BIN_TICKS = 64, HISTORY_LEN = 136 + HISTORY_BINS * 48 };
+struct history_bin {
+    uint32_t tag, good[2], result, serial, status_tick, ps, oldest, detail[4];
+};
+struct history_read {
+    long long at;
+    uint32_t tick;
+    struct history_bin bin[HISTORY_BINS];
+};
 static struct {
     int on, fd, stuck, ready, want, gate_on, retry_on_health; /* want: a worker is due (it waits for the previous one to be reaped) */
     pid_t pid;
@@ -271,6 +280,10 @@ static struct {
     unsigned rh, rn;
     /* node: the minute's records */
     unsigned means[TXQ_MINUTES * 6 + 2], nmeans, n, buckets[10], res_max, old_max, reads, bad, minutes;
+    /* Twelve normal reads cover the previous minute, its boundary and a long stall. */
+    struct history_read history[12];
+    unsigned history_next;
+    int node_missing;
     struct fwr_diag last;
     int have_last;
     long long last_at;
@@ -522,7 +535,8 @@ void fwr_session_start(const char *debugfs, const char *phy)
     int node = -1;
     if (dir >= 0) {
         node = faccessat(dir, "txdiag_v2", R_OK, 0);
-        image_legacy = node && errno == ENOENT && !image_seen && !image_mismatch;
+        fr.node_missing = node && errno == ENOENT;
+        image_legacy = fr.node_missing && !image_seen && !image_mismatch;
         close(dir);
     }
     if (!node && read_text(path, text, sizeof text) > 0) {
@@ -798,13 +812,26 @@ void fwr_diag_sample(long long now)
 {
     if (!fr.on)
         return;
-    uint8_t b[FWR_DIAG_LEN + 2]; /* a longer record is not ours */
+    uint8_t b[HISTORY_LEN + 1]; /* a longer record is not ours */
     struct fwr_diag d;
     int n = fwr_read_file(fr.node, (char *)b, sizeof b);
-    if (n != FWR_DIAG_LEN || fwr_diag_parse(b, (size_t)n, &d)) {
+    int extended = n == HISTORY_LEN && !memcmp(b + FWR_DIAG_LEN, "WSH1", 4);
+    if ((!extended && n != FWR_DIAG_LEN) || fwr_diag_parse(b, FWR_DIAG_LEN, &d)) {
         fr.bad++;
         image_admitted = fr.ready = 0;
         return;
+    }
+    if (extended) {
+        unsigned count = sizeof fr.history / sizeof *fr.history;
+        struct history_read *h = &fr.history[fr.history_next % count];
+        const struct history_read *prev = &fr.history[(fr.history_next + count - 1) % count];
+        /* Project from the previous successful snapshot when clocks agree. This also
+           keeps a pending snapshot delivered after a failed copy at its original time. */
+        long long mapped = prev->at + (int32_t)(d.now - prev->tick) * 10LL;
+        h->at = prev->at && mapped <= now + 10 && mapped >= now - 60000 ? mapped : now;
+        h->tick = d.now;
+        memcpy(h->bin, b + 136, sizeof h->bin); /* little-endian ARM */
+        fr.history_next = (fr.history_next + 1) % count;
     }
     fr.reads++;
     image_admitted = pick_witness && (d.feat & 0x300) == pick_witness;
@@ -913,6 +940,86 @@ void fwr_minute_rows(int full)
     if (fr.cost.mode != FWR_OFF)
         fr.queue |= 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM |
                     (fr.cost.mode == FWR_SLOW ? 1u << FWR_GATE | 1u << FWR_STREAK : 0);
+}
+
+long long fwr_history_until(void)
+{
+    unsigned count = sizeof fr.history / sizeof *fr.history;
+    return fr.history[(fr.history_next + count - 1) % count].at;
+}
+
+/* Merge overlapping RAM snapshots from the existing 10 s reads. Each bit is
+   one successful peer exchange tick. A hole before a candidate makes "first"
+   unknown. A bin's worst result is credited only at its own recorded tick. */
+void fwr_stall_path(long long at, long long detect, long long end, struct fwr_path *p)
+{
+    *p = (struct fwr_path){.ps = -1, .oldest = -1, .status = -1, .retries = -1, .good = -1, .ps_at = -1, .serial = -1};
+    if (!fwr_history_until()) {
+        p->unavailable = fr.have_last ? "legacy-132" : fr.node_missing ? "no-node" : "no-read";
+        return;
+    }
+    long long latest_ps = -1, first = -1, covered = at;
+    uint32_t worst = 0, possible = 0;
+    unsigned count = sizeof fr.history / sizeof *fr.history;
+    for (unsigned i = 0; i < count; i++) {
+        const struct history_read *h = &fr.history[(fr.history_next + i) % count];
+        if (!h->at || h->at < at - 20000) continue;
+        /* The current bin need not be full; the oldest 31 complete bins are safe. */
+        long long from = h->at - (31 * BIN_TICKS + (h->tick & 63)) * 10LL;
+        if (from > end + 1000) continue;
+        if (from <= covered && h->at > covered) covered = h->at;
+        for (unsigned j = 0; j < HISTORY_BINS; j++) {
+            const struct history_bin *b = &h->bin[j];
+            if (!b->tag) continue;
+            uint32_t base = (b->tag - 1) << 6;
+            uint32_t age = h->tick - base;
+            if (age >= HISTORY_BINS * BIN_TICKS) continue;
+            long long start = h->at - age * 10LL;
+            if (b->serial && b->ps <= 1 && b->status_tick - base < 64) {
+                long long ps = start + (b->status_tick - base) * 10LL;
+                if (ps >= latest_ps && ps <= detect && ps <= h->at) {
+                    latest_ps = ps;
+                    p->ps_at = ps - at;
+                    p->serial = b->serial;
+                    p->ps = (int)b->ps;
+                    p->oldest = b->oldest <= INT_MAX / 10 ? (int)b->oldest * 10 : -1;
+                }
+            }
+            if (start > end + 1000 || start + 630 < at) continue;
+            if (start <= end && start + 630 >= at && b->result) {
+                uint32_t v = b->result;
+                long long t = start + (v & 63) * 10LL;
+                if (t >= at && t <= end && t <= h->at) {
+                    if (v > worst) worst = v;
+                } else {
+                    /* A busier instant outside the stall won this bin. Resolve
+                       the boundary from its individually timed exceptions. */
+                    for (unsigned k = 0; k < 4 && b->detail[k]; k++) {
+                        v = b->detail[k];
+                        t = start + (v & 63) * 10LL;
+                        if (t >= at && t <= end && t <= h->at && v > worst) worst = v;
+                    }
+                    if (b->detail[3] && b->result > possible) possible = b->result;
+                }
+            }
+            for (unsigned k = 0; k < 2; k++) {
+                long long low = start + k * 320;
+                if (low + 310 < at) continue;
+                unsigned skip = low < at ? (unsigned)(at - low + 9) / 10 : 0;
+                uint32_t bits = b->good[k] & (~0u << skip);
+                if (!bits) continue;
+                long long good = low + __builtin_ctz(bits) * 10LL;
+                if (good <= h->at && good <= end && worst < 1u << 24) worst = 1u << 24;
+                if (good <= h->at && good <= end + 1000 && (first < 0 || good < first)) first = good;
+            }
+        }
+    }
+    if (worst) {
+        p->status = (worst >> 8) & 255;
+        p->retries = (worst >> 16) & 255;
+    }
+    p->limited = fwr_history_until() && (covered < end || (possible >> 6) > (worst >> 6));
+    if (first >= at && first <= covered) p->good = (int)(first - at);
 }
 
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to)

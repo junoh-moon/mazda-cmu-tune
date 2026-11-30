@@ -1657,6 +1657,48 @@ static uint32_t stored_unc_cdeg(bool garage) {
     G3Record d;CHECK(st.written.size()==1 && g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && (d.flags&G3_FLAG_HEADING));
     return uint32_t(d.unc_cdeg);
 }
+// SAVE LOGS stops the collector and capture independently. The exact-zero
+// wheel interval identifies the same parked body on both sides of the close.
+static void reverse_park_write_provenance() {
+    G3Sample s=park(8*S,60,2*S);
+    s.heading_valid=s.position_valid=false;
+    s.gear_generation=1;
+    s.motion.breaks=s.motion.reverse_discards=1;
+    s.motion.abs_turn_rad=3.0;
+    s.body={{S,1,2,3},S,1.0,0.1,0,0,0,0,0,0,0};
+    G3Tracker t;Rows j;
+    t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
+    t.tick(j,s,0,0);
+    char b[G3_RECORD_MAX];size_t n;uint32_t seq;
+    CHECK(t.take_request(b,sizeof b,&n,&seq));
+    G3Record parked;
+    CHECK(g3_decode(b,n,&parked)==G3_LOAD_OK && parked.flags==5);
+    const double expected=0.1+G3_GARAGE_ROTATION_PER_RAD*3.0+
+        G3_GARAGE_YAW_ERROR_RAD_S*s.motion.moving_s;
+    CHECK(parked.unc_cdeg==lround(expected*18000/G3_PI));
+    G3Sample lost=s;lost.gear_generation=2;
+    G3Sample gap=lost;++gap.motion.wheel_gaps;
+    CHECK(same(t.discard_cancel(gap),"park_provenance"));
+    G3Sample moved=lost;moved.motion.zero_since_ns=0;
+    CHECK(same(t.discard_cancel(moved),"park_provenance"));
+    CHECK(!t.discard_cancel(lost));
+    t.store_result(j,s.now,seq,G3IoResult{G3_IO_OK,0,0,G3_STEP_NONE,0,0});
+    CHECK(!t.stop_needs_end(s.motion,0,false,1)); // capture first
+    CHECK(!t.stop_needs_end(lost.motion,0,false,2)); // collector first, before next tick
+    lost.now+=6*S;t.tick(j,lost,0,0);
+    CHECK(!t.stop_needs_end(lost.motion,0,false,2));
+    CHECK(!t.take_request(b,sizeof b,&n,&seq));
+    CHECK(t.stop_needs_end(gap.motion,0,false,2));
+    CHECK(t.stop_needs_end(moved.motion,0,false,2));
+    CHECK(t.stop_needs_end(lost.motion,0,true,2));
+    // The existing 60-second fsync can fall between the two stop events.
+    lost.motion.last_speed_ns=lost.now=lost.motion.zero_since_ns+60*S;
+    t.tick(j,lost,0,0);
+    CHECK(t.take_request(b,sizeof b,&n,&seq));
+    G3Record synced;
+    CHECK(g3_decode(b,n,&synced)==G3_LOAD_OK && synced.flags==parked.flags &&
+          synced.heading_cdeg==parked.heading_cdeg && synced.unc_cdeg==parked.unc_cdeg);
+}
 static void garage_stored_uncertainty() {
     const double on=5.0+0.0023*100*180/G3_PI+0.02*500,off=5.0+0.002*100*180/G3_PI+0.10*500;
     CHECK(fabs(stored_unc_cdeg(true)-on*100)<=1.0);
@@ -2899,6 +2941,7 @@ int main(int argc,char** argv) {
     rule_f_discard_in_flight();
     g3_send_rules();
     garage_codec_restore();
+    reverse_park_write_provenance();
     garage_stored_uncertainty();
     garage_store();
     garage_send();

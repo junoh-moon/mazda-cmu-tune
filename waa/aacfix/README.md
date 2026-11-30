@@ -482,6 +482,9 @@ the previous arrival, so an interval across Play is excluded. The state field
 `short=<minute>/<eight counts>:<end_ms>/<duration_ms>,…` uses semicolons between minutes
 and `-` for an empty sample. It is independent of the decoder and its sink probe. The daemon
 writes a compact `video_short` row from it; see the daemon README's "Short video arrival gaps".
+That row is a surplus-funded measurement: if the writer has no spare refill after the stall
+paths, the minute has no row and no loss report either; only the session-end
+`short_overflow` receipt says how many minutes were refused.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
@@ -524,10 +527,7 @@ out_gap500 out_max out_at first_ms last_ms starts sid ended probe vdrop`), the p
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
 (`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
-a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
-CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
-per-second counts) can exceed the daemon's 4095 bytes, so a line that does not fit the 4096-byte buffer is
-not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
+a sliding window over the latest 128 arrivals, a few additions per frame). The optional `pics=<arrival ms>/<preceding picture gap ms>,…` records up to 128 recent picture gaps of at least 500 ms, in time order. It covers 90 seconds subject to that capacity. Codec parameter sets do not end a picture gap. The daemon joins these monotonic times to socket recoveries from the existing publication. The complete line must fit the 8 KiB buffer. An oversized publication is skipped (`VIDMON_LINE` in the small-buffer test). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 
@@ -705,6 +705,34 @@ sample is picked up on the next read. A session ending before the window is
 complete has no result for it. Wired USB projection served by the preloaded
 receiver uses the same probes. A stock-only process has no observer.
 See the [daemon row fields](../daemon/README.md#driver-input-row).
+
+After the SAVE LOGS confirmation and before CMU TUNE collection, the trial
+pins both published monitor files in private RAM before copying either.
+Direct trial menu 3 does this before startup diagnostics. The exporter checks
+the completed snapshot's boot ID and verifies each USB copy before archiving
+it as `wireless/inputs` or `wireless/video`.
+The caps are 11,560 and 4,095 bytes respectively, 15,655 bytes combined.
+`inputs` contains completed input episodes. `video` contains frame counts,
+sizes, timing and monitor state. Neither file contains pictures or control
+values. Saving adds zero bytes per minute to the journal.
+
+After staging the legacy diagnostics, the exporter reserves USB space for
+all existing archive inputs and the wireless readback. If it cannot establish
+that budget, or if the legacy archive and readback take the available space,
+it omits both optional files and their status rows. With a budget,
+`collection.txt` reports `wireless_snapshot.inputs` and `wireless_snapshot.video`
+as `captured bytes=N`, `missing`, `withheld`, `no_space` or `copy_failed`.
+The first captured member counts against the allowance for the second.
+The full and base-only USB bundles both carry the snapshot script. The stick
+running SAVE LOGS or menu 3 determines whether the monitor files are included.
+The trial and exporter each check the script against the stick's `SHA256SUMS`
+before loading it. A missing entry, unreadable file or checksum mismatch omits
+the monitor files and their rows. SAVE continues with the ordinary archive
+and its verification. The space check also omits the snapshots if accounting
+for a path component fails to shorten the path.
+The recovery helper copied to flash stays byte-identical to v1.6.9, so a
+published v1.6.9 base-only stick can still verify it and save the wireless logs.
+The snapshot script stays on USB.
 
 ## Decoder display drop (`vidmon.c`)
 

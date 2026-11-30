@@ -55,9 +55,19 @@ int __wrap_fsync(int fd)
     if (slow)
         now += atoi(slow);
     struct stat st;
-    int dir = !fstat(fd, &st) && S_ISDIR(st.st_mode);
+    int have_stat = fstat(fd, &st) == 0;
+    int dir = have_stat && S_ISDIR(st.st_mode);
     boundary(dir ? "before-dir-sync" : "before-sync");
     int rc = __real_fsync(fd);
+    if (!rc && have_stat && S_ISREG(st.st_mode) && getenv("FIXTURE_STOP_AT_SYNC")) {
+        struct stat active;
+        if (!stat("daemon.log", &active) && active.st_dev == st.st_dev && active.st_ino == st.st_ino) {
+            FILE *trace = fopen("synced-log", "a");
+            if (!trace || fprintf(trace, "%llu %lld\n", (unsigned long long)st.st_ino, (long long)st.st_size) < 0 ||
+                fclose(trace))
+                abort();
+        }
+    }
     boundary(dir ? "after-dir-sync" : "after-sync");
     return rc;
 }
@@ -124,7 +134,7 @@ static size_t diag_pending;
    clock's pattern; diag_queries counts the sampler's lookups, fw_reads its driver_state reads */
 static struct {
     int on;
-    unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
+    unsigned state, retransmits, backoff, options, unacked, dr, ar, total, timer, expires, wqueue;
 } fx;
 static unsigned diag_queries, fw_reads;
 static int direct_fw_files, direct_ps_samples;
@@ -147,6 +157,9 @@ int __wrap_fwr_read_state(const char *path, char *buf, size_t cap)
         return read_text(path, buf, cap);
     return __real_fwr_read_state(path, buf, cap);
 }
+/* Boot 87 worst-minute aggregate 14/9599/1653. Synthetic timing and WSH1 events from the review replay. */
+static const unsigned replay_length[] = {1258, 1236, 1653, 1000, 1000, 1000, 1000,
+                                         400, 400, 400, 63, 63, 63, 63};
 static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
 /* FIXTURE_NL80211: the stock 3.0.35 nl80211 with the diagnostic wl12xx.ko's testmode, as fwread_test.c's peer
    answers it when every read succeeds (its comment names the formats): the family "nl80211" (id 0x1c) with its
@@ -228,7 +241,8 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     const char *peer = getenv("FIXTURE_DIAG_PEER");
     uint32_t dst;
     memcpy(&dst, q + 40, 4);
-    if (getenv("FIXTURE_DIAG_FAIL") || (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
+    if (getenv("FIXTURE_DIAG_FAIL") || (getenv("FIXTURE_ONE_DIAG_MISS") && now == 1000042100) ||
+        (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
         uint32_t len = 16 + 20;
         int32_t err = -ENOENT;
         uint16_t etype = 2;
@@ -275,7 +289,11 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
         info[1] = retx;
         info[13] = info[14] = s == 10 || s == 11 ? (s - 9) * 1000 : 0;
         info[25] = (elapsed + 5) / 60 * 5 + (s > 41 ? 3 : s > 40 ? 2 : s > 39 ? 1 : 0);
-        if (getenv("FIXTURE_CAP_CROSSING")) {
+        if (getenv("FIXTURE_CENSUS")) {
+            info[0] = 1;
+            info[1] = 0;
+            info[13] = info[14] = elapsed % 2 ? 1000 : 0;
+        } else if (getenv("FIXTURE_CAP_CROSSING")) {
             /* Five three-second stalls consume ten reads. The sixth ends in the next minute. */
             int quiet = (elapsed < 50 && elapsed % 10 >= 3 && elapsed % 10 <= 5) ||
                         (elapsed >= 58 && elapsed <= 63);
@@ -292,8 +310,34 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
             info[13] = info[14] = quiet ? 1000 : 0;
         }
     }
+    if (car && getenv("FIXTURE_BUSY_STALLS")) {
+        unsigned elapsed = (unsigned)(now - CAR_START_MS), phase = elapsed % 60000;
+        info[0] = 1;
+        info[1] = info[13] = info[14] = 0;
+        if (phase >= 4000) {
+            unsigned i = phase / 4000 - 1, since = phase % 4000, ms = replay_length[i];
+            if (since < ms) {
+                info[0] |= 1 << 16;
+                info[13] = info[14] = since;
+                if (ms >= 1000) {
+                    diag_reply[18] = 1;
+                    uint32_t expires = ms + 70 - since, wqueue = 200;
+                    memcpy(diag_reply + 16 + 52, &expires, 4);
+                    memcpy(diag_reply + 16 + 60, &wqueue, 4);
+                    info[6] = 2;
+                }
+            } else if (since - ms < 100)
+                info[13] = info[14] = since - ms;
+        }
+    }
     if (fx.on) { /* struct tcp_info of 3.0: state, ca_state, retransmits, probes, backoff, options, ... */
         diag_reply[17] = (unsigned char)fx.state;
+        /* Linux 3.0.35 inet_diag_msg: timer at 2, expires at 52, wqueue at 60.
+           The stock-kernel VM returned type 1 with ms remaining, including
+           an overdue jiffy represented as a large unsigned value. */
+        diag_reply[18] = (unsigned char)fx.timer;
+        memcpy(diag_reply + 16 + 52, &fx.expires, 4);
+        memcpy(diag_reply + 16 + 60, &fx.wqueue, 4);
         info[0] = fx.state | fx.retransmits << 16;
         info[1] = fx.backoff | fx.options << 8;
         info[6] = fx.unacked;
@@ -450,6 +494,21 @@ static void car_video_state(int minute, int last)
                                base + offs[used[k]], dts[used[k]]);
         }
     }
+    if (getenv("FIXTURE_BUSY_STALLS")) {
+        unsigned minute = (unsigned)(now - CAR_START_MS - 1) / 60000;
+        for (unsigned i = 0; i < 7; i++) {
+            unsigned ms = replay_length[i];
+            at += snprintf(text + at, sizeof text - at, "%s%lld/%u", i ? "," : " pics=",
+                           CAR_START_MS + minute * 60000 + 4000 * (i + 1) + ms + 50, ms + 80);
+        }
+    }
+    if (getenv("FIXTURE_BOUNDARY_JOIN"))
+        snprintf(text + at, sizeof text - at, "%s", now < 1000061050LL ?
+                 " pics=1000059600/650" : " pics=1000059600/650,1000061050/1450");
+    if (getenv("FIXTURE_STALL_PATH"))
+        snprintf(text + at, sizeof text - at, " pics=1000010220/550,1000012040/1820,1000023550/3180,1000032550/2200");
+    if (getenv("FIXTURE_TAIL_PIC") && now >= 1000066900LL)
+        snprintf(text + at, sizeof text - at, " pics=1000066900/950");
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -487,6 +546,74 @@ static void car_rx(long long bytes)
         fclose(f);
     }
 }
+/* WSH1, as checked against the assembled hooks in wl12xx_diag_test.py.
+   Like the CMU's CONFIG_HZ=100, the timestamps wrap independently of the daemon clock. */
+static void path_history(const char *dbg, unsigned t)
+{
+    uint32_t w[418] = {0};
+    memcpy(w, "WTR2", 4);
+    memcpy(w + 33, "WSH1", 4);
+    const uint32_t origin = 0xfffffc00u;
+    w[2] = origin + t / 10;
+    if (getenv("FIXTURE_LEGACY_DIAG")) w[3] = 3;
+    const unsigned events[][6] = {
+        /* ms, status serial, peer PS, oldest ticks, completion (1 good, 3 excessive), failed ACKs */
+        {11000, 5, 1, 79, 0}, {11990, 0, 0, 0, 1},
+        /* Same 640 ms bin straddles onset. The stronger failure is outside. */
+        {20380, 0, 0, 0, 3, 12}, {20450, 0, 0, 0, 3, 7}, {21000, 9, 0, 58, 0}, {23400, 0, 0, 0, 1},
+        {31100, 21, 0, 0, 1},
+        /* A crowded boundary: only four detail ticks fit. The larger maximum
+           follows the cap, so the recorded in-stall retry count is a lower bound. */
+        {55900, 0, 0, 0, 1, 1}, {55910, 0, 0, 0, 1, 2}, {55920, 0, 0, 0, 1, 3},
+        {55930, 0, 0, 0, 1, 4}, {55940, 0, 0, 0, 1, 6}, {56010, 0, 0, 0, 3, 12}
+    };
+    unsigned replay[42][6] = {{0}};
+    const unsigned (*use)[6] = events;
+    unsigned count = getenv("FIXTURE_EMPTY_HISTORY") ? 0 : sizeof events / sizeof *events;
+    if (getenv("FIXTURE_BUSY_STALLS")) {
+        use = replay;
+        count = 0;
+        unsigned m = t / 60000;
+        for (unsigned minute = m ? m - 1 : m; minute <= m; minute++) {
+            for (unsigned i = 0; i < 7; i++) {
+                unsigned onset = minute * 60000 + (i + 1) * 4000;
+                const unsigned samples[3][6] = {
+                    {onset - 10, 5000 + minute * 7 + i, 1, 30, 0, 0},
+                    {onset + 200, 0, 0, 0, 3, 7},
+                    {onset + 700, 0, 0, 0, 1, 0}
+                };
+                memcpy(replay + count, samples, sizeof samples);
+                count += 3;
+            }
+        }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        const unsigned *e = use[i];
+        if (t < e[0] || t - e[0] >= 19840) continue;
+        uint32_t tick = origin + e[0] / 10;
+        uint32_t *b = w + 34 + 12 * ((tick >> 6) % 32);
+        b[0] = (tick >> 6) + 1;
+        if (e[1]) {
+            b[4] = e[1]; b[5] = tick; b[6] = e[2]; b[7] = e[3];
+        }
+        if (e[4] == 1) b[1 + (tick >> 5 & 1)] |= 1u << (tick & 31);
+        if (e[4]) {
+            uint32_t result = (e[4] << 24) | (e[5] << 16) | (e[4] == 3 ? 3u << 8 : 0) | (tick & 63);
+            if (result > b[3]) b[3] = result;
+            if (e[5] || e[4] != 1)
+                for (unsigned k = 8; k < 12; k++)
+                    if (!b[k] || (b[k] & 63) == (tick & 63)) {
+                        if (result > b[k]) b[k] = result;
+                        break;
+                    }
+        }
+    }
+    char path[600];
+    snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/txdiag_v2", dbg);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(w, getenv("FIXTURE_LEGACY_DIAG") ? 132 : sizeof w, 1, f) != 1 || fclose(f)) abort();
+}
+
 /* The tcpstall mode's radio at moment t (ms since the session's start): a HELD stall 10.2-12.0 s (the
    firmware holds the phone in power save: its bit set, frames inside the firmware, no retransmission, no
    failed frame), a LOST one 20.4-23.5 s (retransmissions with backoff, frames failed after all retries, no
@@ -517,6 +644,25 @@ static void tcp_scenario(int64_t t, int stopped)
     } else if (quiet || tail) {
         fx.dr = fx.ar = (unsigned)(t - (tail ? 66000 : 40000));
         ps = 8, alloc = 1, flags = 0x800, inactive = fx.dr;
+    }
+    if (getenv("FIXTURE_STALL_PATH")) {
+        path_history(dbg, (unsigned)t);
+        fx.timer = held ? 4 : lost ? 1 : 0;
+        fx.expires = held ? 70 : lost ? 42949663 : 0;
+        fx.wqueue = 0;
+        if (t >= 30400 && t < 32500) {
+            fx.dr = (unsigned)(t - 30400);
+            fx.ar = t >= 31200 ? 0 : fx.dr; /* even a duplicate ACK refreshes this age */
+            fx.timer = t < 32300 ? 1 : 0;
+            fx.expires = fx.timer ? (unsigned)(32300 - t) : 0;
+            fx.unacked = fx.timer ? 2 : 0;
+            fx.wqueue = fx.timer ? 200 : 0;
+            fx.backoff = 1;
+        }
+    }
+    if (getenv("FIXTURE_BOUNDARY_JOIN") && t >= 40000) {
+        fx.dr = t >= 59000 && t < 61000 ? (unsigned)(t - 59000) : 0;
+        fx.wqueue = t >= 59000 && t < 62000 ? 200 : 0;
     }
     if (t >= 23500)
         retry = 1020, failed = 56;
@@ -622,6 +768,8 @@ static void fixture_link_tick(int64_t *until)
         usleep(2500);
     }
     car_fwstats();
+    if (getenv("FIXTURE_BUSY_STALLS"))
+        path_history(getenv("WAA_DEBUGFS"), (unsigned)(now - CAR_START_MS));
     fwr_begin_pass(0);
     link_tick(until);
     if (worker_time && *until > now + 500)
@@ -843,6 +991,8 @@ int main(int argc, char **argv)
         int minutes = atoi(argv[2]);
         long long rx = 12733;
         note("first_session_row");
+        if (getenv("FIXTURE_AP_CHECKPOINT"))
+            note_checkpoint("%s", getenv("FIXTURE_AP_CHECKPOINT"));
         /* the self-test rows at their widest (test_storage.test_no_row_can_be_cut: 93 and 63 bytes) */
         car_row("stream_selftest", 93);
         car_row("stream_selftest_result", 63);
@@ -855,6 +1005,8 @@ int main(int argc, char **argv)
         car_proc(0);
         car_rx(rx);
         car_fwstats();
+        if (getenv("FIXTURE_BUSY_STALLS"))
+            path_history(getenv("WAA_DEBUGFS"), 0);
         resource_sample("wireless", SAMPLE_ACTIVE);
         for (int minute = 1; minute <= minutes; minute++) {
             for (int second = 0; second < 60; second++) {
@@ -862,6 +1014,14 @@ int main(int argc, char **argv)
                 now += 1000;
                 rx += 400000 + (second % 9) * 70000;
                 car_rx(rx);
+                if (getenv("FIXTURE_BUSY_STALLS")) {
+                    int64_t target = now;
+                    for (now = target - 900; now < target; now += 100) {
+                        until = INT64_MAX;
+                        fixture_link_tick(&until);
+                    }
+                    until = INT64_MAX;
+                }
                 fixture_link_tick(&until);
                 if (second == 20 || second == 50) /* the stock segments' keeper: receipt rows */
                     note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
@@ -907,6 +1067,8 @@ int main(int argc, char **argv)
             car_gap_rows();
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
+            if (minute == 1 && getenv("FIXTURE_AP_SNAPSHOT"))
+                note("%s", getenv("FIXTURE_AP_SNAPSHOT"));
         }
         /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
            this build's stream rows and the channel-switch probe's two rows (and its ap_cmd row: it takes
@@ -919,6 +1081,9 @@ int main(int argc, char **argv)
                 now += 1000;
                 fixture_link_tick(&until);
             }
+        /* One more Bluetooth status row, as a slightly busier drive sends it. */
+        if (getenv("FIXTURE_EXTRA_BCA"))
+            car_row("bca", 63);
         car_row("ap", 51);
         car_row("shim=idle", 35);
         car_row("shim_ended", 78); /* with this build's quiet_ms= tcp= */
@@ -955,7 +1120,8 @@ int main(int argc, char **argv)
             for (int second = 0; second < 8; second++)
                 car_second(&rx);
             car_reconnect(minutes + 2, 58, &rx);
-            for (int second = 0; second < 8; second++)
+            /* The second reconnect a second early is an ordinary drive-to-drive variation. */
+            for (int second = 0; second < (getenv("FIXTURE_SEVEN_SECONDS") ? 7 : 8); second++)
                 car_second(&rx);
             car_reconnect(minutes + 4, 190, &rx);
         }
@@ -1190,9 +1356,15 @@ int main(int argc, char **argv)
             tcp_run(start, marks[i], stopped);
             printf("t=%lld q=%u fw=%u\n", (long long)marks[i], diag_queries, fw_reads);
         }
-        tcp_run(start, 61000, stopped);
+        tcp_run(start, getenv("FIXTURE_BOUNDARY_JOIN") ? 61001 : 61000, stopped);
+        if (getenv("FIXTURE_STALL_PATH") || getenv("FIXTURE_BOUNDARY_JOIN")) car_video_state(1, 0);
         resource_sample("wireless", SAMPLE_MINUTE);
+        if (getenv("FIXTURE_STOP_AT_SYNC")) {
+            puts("who=[minute sync]");
+            return log_sync() != 0;
+        }
         tcp_run(start, 69900, stopped);
+        if (getenv("FIXTURE_BOUNDARY_JOIN") || getenv("FIXTURE_TAIL_PIC")) car_video_state(1, 0);
         now = start + 70000;
         tcp_scenario(70000, stopped);
         if (!stopped) { /* the phone's FIN: the car's side in CLOSE_WAIT, 1.5 s after the last data */
@@ -1320,6 +1492,12 @@ int main(int argc, char **argv)
                 now += atoll(line + 1);
             else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
                 log_final(line + 7, written);
+            else if (!strncmp(line, "!detail ", 8))
+                written = note_detail("%s", line + 8);
+            else if (!strncmp(line, "ap_checkpoint ", 14))
+                written = note_checkpoint("%s", line);
+            else if (!strncmp(line, "stall_path ", 11))
+                written = note_stall_path("%s", line);
             else
                 written = note("%s", line);
         }
@@ -1372,7 +1550,7 @@ int main(int argc, char **argv)
         event += 6;
     }
     int rc = snapshot_save("fixture-boot", event, "Mazda-AA-12345678",
-                           "0123456789abcdef0123456789abcdef") != 0;
+                           "0123456789abcdef0123456789abcdef", 0) != 0;
     const char *look = oem_keep_requested(); /* a trigger asks the coordinator for a look */
     if (look)
         printf("look=%s\n", look);

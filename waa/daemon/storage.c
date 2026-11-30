@@ -64,12 +64,23 @@ enum { KEY_DEBT = 8192 };
    (about 50 bytes a minute at most, 0.8 B/s beside the 56): a refused finish leaves a trace, and a flood
    that never leaves room for the count beside a row still shows its drops. */
 enum { COUNT_ALONE_MS = 60000 };
+static int64_t alone_at = INT64_MIN / 2;
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
+/* Use only refill the main bucket would discard. This one small initial burst is
+   also included in the ten-hour retention bound. Keep room for a loss receipt.
+   Paths are filled first: a short-gap row may spend only the surplus left after
+   the path budget is full, so a busy minute's paths are never starved by one. */
+enum { PATH_BURST = 1536, SHORT_BURST = 1536, PATH_RECEIPT = 64 };
+static int64_t path_credit = PATH_BURST * 1000;
+static int64_t short_credit; /* no initial burst: only discarded refill funds it */
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
+/* A refused short-gap row is reported once per gap minute, never once per retry. */
+static unsigned short_overflow;
+static int64_t short_counted[4]; /* gap minutes already counted (the preload's ring size) */
 static int detail_key;                 /* log_detail_key */
 /* floor: the credit (bytes) that must remain after the row; negative: debt */
 static int spend(size_t bytes, int64_t floor)
@@ -78,8 +89,17 @@ static int spend(size_t bytes, int64_t floor)
     int64_t now = wpp_now_ms();
     if (last >= 0) {
         credit += (now - last) * BYTES_PER_SEC;
-        if (credit > BURST_BYTES * 1000)
+        if (credit > BURST_BYTES * 1000) {
+            int64_t spare = credit - BURST_BYTES * 1000;
+            int64_t want = PATH_BURST * 1000 - path_credit;
+            int64_t take = spare < want ? spare : want;
+            path_credit += take;
+            spare -= take;
+            short_credit += spare;
+            if (short_credit > SHORT_BURST * 1000)
+                short_credit = SHORT_BURST * 1000;
             credit = BURST_BYTES * 1000;
+        }
     }
     last = now;
     if (credit - (int64_t)bytes * 1000 < floor * 1000)
@@ -87,17 +107,12 @@ static int spend(size_t bytes, int64_t floor)
     credit -= bytes * 1000;
     return 1;
 }
-/* The measurement row (video_short) must never displace a row master writes. In
- * the first drive's two reconnects a full 32,768 B bucket is drawn down to about
- * 5,800 B before a last 5,351 B burst: the small credit left is all the ordinary
- * rows of a reconnect have, so 30,000 B is the lowest floor at which the replay
- * keeps every master row (28,000 B still lost one task row). */
-enum { SHORT_ROW_FLOOR = 30000 };
-enum { ROW_MEASURE, ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY, ROW_CHECKPOINT, ROW_PATH, ROW_SHORT };
+/* row_minute: the gap minute of a video_short row, for its one-per-minute refusal count. */
+static int64_t row_minute;
 static int64_t row_floor(int kind)
 {
-    return kind == ROW_MEASURE ? SHORT_ROW_FLOOR :
-           kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
+    return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
 }
 /* extra: the pending count row's bytes, written before this row only when both fit the row's floor (*with
    set); otherwise the row alone, and the count waits for the next written row (hy4 F1: charged after the
@@ -116,11 +131,6 @@ static int admit_row(size_t bytes, size_t extra, int kind, int *with)
         return 0;
     }
     dropped++;
-    /* A measurement row refused by its own floor is counted by the uncharged
-       count row, not by spending 80 B like a refused session event would: that
-       penalty would itself take the credit a reconnect's ordinary rows need. */
-    if (kind == ROW_MEASURE)
-        return 0;
     if (!limited && credit >= 80000) {
         credit -= 80000;
         limited = 1;
@@ -152,36 +162,40 @@ void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms)
     log_stalls[i] = 0;
     log_max_ms[i] = 0;
 }
+static int sync_log_file(void)
+{
+    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (log < 0)
+        return -1;
+    int rc = fsync(log), err = errno;
+    close(log);
+    errno = err;
+    return rc;
+}
 /* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
 int log_sync(void)
 {
     int64_t since = wpp_now_ms();
-    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    int rc = log < 0 || fsync(log) ? -1 : 0, err = errno;
-    if (log >= 0)
-        close(log);
+    int rc = sync_log_file(), err = errno;
     log_timed(since);
     errno = err;
     return rc;
 }
-static void append_log_untimed(const char *line);
-static void append_log(const char *line)
+/* The minute sync will open the new segment. The enclosing append already times this sync. */
+static int seal_log(int dir)
 {
-    int64_t since = wpp_now_ms();
-    append_log_untimed(line);
-    log_timed(since);
+    return sync_log_file() || rename("daemon.log", "daemon.log.1") || fsync(dir);
 }
-static void append_log_untimed(const char *line)
+static int append_log_untimed(const char *line, int durable)
 {
     struct stat st;
+    int rc = -1;
     int dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dir < 0)
-        return;
+        return -1;
     /* The startup recovery child can log concurrently with its parent. */
-    if (flock(dir, LOCK_EX)) {
-        close(dir);
-        return;
-    }
+    if (flock(dir, LOCK_EX))
+        goto done;
     char dropped[80] = "";
     size_t len = strlen(line);
     const off_t reserve = 384;
@@ -189,8 +203,7 @@ static void append_log_untimed(const char *line)
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
         if (exists && errno == ENOENT) {
-            if (st.st_size > LOG_SEGMENT - reserve &&
-                (rename("daemon.log", "daemon.log.1") || fsync(dir)))
+            if (st.st_size > LOG_SEGMENT - reserve && seal_log(dir))
                 goto done;
         } else {
             /* A sealed segment stays byte-identical; the active log gets the
@@ -206,7 +219,7 @@ static void append_log_untimed(const char *line)
                one, never no log and never more than the cap; only the
                marker row after it can be lost. */
             if (st.st_size > cap - reserve) {
-                if (rename("daemon.log", "daemon.log.1") || fsync(dir))
+                if (seal_log(dir))
                     goto done;
                 snprintf(dropped, sizeof dropped, "%lld log_rotated_unexported bytes=%lld\n",
                          (long long)wpp_now_ms(), exists ? -1LL : (long long)old.st_size);
@@ -220,18 +233,29 @@ static void append_log_untimed(const char *line)
             perror("daemon.log rotation row");
         if (write(fd, line, len) != (ssize_t)len)
             perror("daemon.log");
+        else if (!durable || (!fsync(fd) && !fsync(dir)))
+            rc = 0; /* the current name may have just been created by rotation */
         close(fd);
     } else
         perror("daemon.log");
 done:
     close(dir);
+    return rc;
+}
+
+static int append_log(const char *line, int durable)
+{
+    int64_t since = wpp_now_ms();
+    int rc = append_log_untimed(line, durable);
+    log_timed(since);
+    return rc;
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
    for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
    (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). The short-gap
-   measurement row is deliberately not here: note_measurement gives it its own floor, so it yields
-   to a reconnect's ordinary rows when the writer is short. Kinds ending
+   measurement row is deliberately not here: note_measurement spends only surplus the full bucket discards,
+   so it yields to every row master writes. Kinds ending
    in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
    listen retries, the keeper's) stay ordinary events; test_storage.py
    test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
@@ -246,7 +270,7 @@ int log_key_row(const char *message)
                                          "vwin", "video_session", "video_gap", "video_first", "video_start",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
-                                        "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
+                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy", "hfp_source", "call_link",
                                         "radio_coex", "radio_sta", "chsw_probe", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
@@ -277,7 +301,38 @@ static int vnote(int kind, const char *fmt, va_list ap)
     row_at = 0;
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
+    /* The preceding link/core rows refreshed credit at this flush. A path
+       cannot consume main credit, borrow, or clear a pending writer receipt. */
+    if (kind == ROW_PATH) {
+        int64_t cost = (int64_t)strlen(line) * 1000;
+        if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 || path_credit - cost < PATH_RECEIPT * 1000)
+            return 0;
+        path_credit -= cost;
+        append_log(line, 0);
+        return 1;
+    }
+    if (kind == ROW_SHORT) {
+        int64_t cost = (int64_t)strlen(line) * 1000;
+        /* The same rule as a path, but on the surplus left after paths were topped
+           up: never main credit, never a borrow, never a log_rate_limited row. */
+        if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 ||
+            short_credit - cost < PATH_RECEIPT * 1000) {
+            for (unsigned i = 0; i < 4; i++)
+                if (short_counted[i] == row_minute + 1)
+                    break;
+                else if (i == 3) {
+                    short_counted[row_minute & 3] = row_minute + 1;
+                    short_overflow++;
+                }
+            return 0;
+        }
+        short_credit -= cost;
+        append_log(line, 0);
+        return 1;
+    }
     remember_decision(line, line + n);
+    if (kind == ROW_CHECKPOINT)
+        return append_log(line, 1) == 0;
     if ((kind == ROW_EVENT && log_key_row(line + n)) || (kind == ROW_BULK && detail_key))
         kind = ROW_KEY;
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
@@ -289,21 +344,20 @@ static int vnote(int kind, const char *fmt, va_list ap)
     int with = kind == ROW_RECEIPT && *count;
     int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
     if (admit > 0 && with) {
-        append_log(count);
+        append_log(count, 0);
         dropped = dropped_bulk = 0;
     }
-    static int64_t alone_at = INT64_MIN / 2;
     int64_t now = wpp_now_ms();
     if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        append_log(count);
+        append_log(count, 0);
         dropped = dropped_bulk = 0;
         alone_at = now;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
-        append_log(line);
+        append_log(line, 0);
     return admit > 0;
 }
 
@@ -340,8 +394,36 @@ void log_final(const char *end, int end_written)
     char row[160];
     snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
-    append_log(row);
+    append_log(row, 0);
     dropped = dropped_bulk = 0;
+}
+
+int note_stall_path(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int written = vnote(ROW_PATH, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
+int log_stall_overflow(unsigned total, unsigned budget, int final)
+{
+    static int64_t last_spare_receipt = INT64_MIN / 2;
+    char row[80];
+    int64_t now = wpp_now_ms();
+    int n = snprintf(row, sizeof row, "%lld stall_overflow n=%u budget=%u\n", (long long)now, total, budget);
+    if (path_credit >= n * 1000)
+        path_credit -= n * 1000;
+    /* The existing standalone count reserves the minute AFTER its write. Use
+       the minute BEFORE this flush only if it was unused, at most once.
+       Leave alone_at untouched: even an immediate ordinary refusal can report. */
+    else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
+        last_spare_receipt = now;
+    else if (!final)
+        return 0;
+    append_log(row, 0);
+    return 1;
 }
 
 /* A per-minute detail row: written only while the event reserve stays free. */
@@ -354,15 +436,38 @@ int note_detail(const char *fmt, ...)
     return written;
 }
 
-/* A measurement row uses its own floor: the short-gap histogram yields to the
-   reconnect burst, and a refused one is counted like any other dropped event. */
-int note_measurement(const char *fmt, ...)
+/* The short-gap histogram is a surplus-funded measurement, like a stall path.
+   A refusal leaves no log_rate_limited row; it is counted once per gap minute
+   and reported by log_short_overflow at the session end. */
+int note_measurement(int64_t minute, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    int written = vnote(ROW_MEASURE, fmt, ap);
+    row_minute = minute;
+    int written = vnote(ROW_SHORT, fmt, ap);
     va_end(ap);
     return written;
+}
+
+int log_short_overflow(int final)
+{
+    static int64_t last_spare_receipt = INT64_MIN / 2;
+    char row[80];
+    if (!short_overflow)
+        return 0;
+    int64_t now = wpp_now_ms();
+    int n = snprintf(row, sizeof row, "%lld short_overflow n=%u\n", (long long)now, short_overflow);
+    if (short_credit >= n * 1000)
+        short_credit -= n * 1000;
+    /* The same receipt rule as a stall path: its own credit first, then a minute
+       the standalone count did not use, then the guaranteed teardown receipt. */
+    else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
+        last_spare_receipt = now;
+    else if (!final)
+        return 0;
+    append_log(row, 0);
+    short_overflow = 0;
+    return 1;
 }
 
 /* The one receipt row of an archive keep, the only record of what was
@@ -374,6 +479,17 @@ void note_receipt(const char *fmt, ...)
     va_start(ap, fmt);
     vnote(ROW_RECEIPT, fmt, ap);
     va_end(ap);
+}
+
+/* One small receipt per AP readiness edge. Sync the bytes and their name
+   under the writer lock, even if this append crossed a segment boundary. */
+int note_checkpoint(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int written = vnote(ROW_CHECKPOINT, fmt, ap);
+    va_end(ap);
+    return written;
 }
 
 /* A mode file of the installer directory (stream-mode, video-window: absent means stock): its first line as

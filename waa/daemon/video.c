@@ -64,7 +64,7 @@ static struct {
     long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
     int end_read; /* the end sample's read is in text, for video_session_count */
 } vd;
-static char text[4096];
+static char text[8192];
 
 static const char *value(const char *key)
 {
@@ -185,6 +185,27 @@ static int own_record(void)
 {
     return num("pid", -1) != vd.before[0] || num("sid", -1) != vd.before[1];
 }
+/* A buffered picture can end an input gap inside the socket stall. Only a
+   silence spanning the observed socket recovery identifies the recovered picture. */
+long long video_stall_picture(long long onset, long long recovery)
+{
+    if (vd.last || strcmp(vd.transport, "wireless") || !own_record()) return -1;
+    const char *p = value("pics");
+    while (p && *p >= '0' && *p <= '9') {
+        char *end;
+        long long at = strtoll(p, &end, 10);
+        if (*end != '/') break;
+        p = end + 1;
+        long long ms = strtoll(p, &end, 10);
+        if (p == end || (*end && !strchr(", \n", *end)) || ms < 500 || ms > at) break;
+        long long start = at - ms;
+        if (at >= recovery && recovery - (start > onset ? start : onset) >= 500)
+            return at - onset;
+        p = *end == ',' ? end + 1 : NULL;
+    }
+    return -1;
+}
+
 static void gap_rows(int end, int latency);
 
 /* Earlier preload records used a bare !. */
@@ -368,7 +389,7 @@ static void short_rows(long long newest)
                 s = short36(s, off[j]);
             }
             *s = 0;
-            if (note_measurement("video_short %s %s %s", mb, hb, sb))
+            if (note_measurement(minute, "video_short %s %s %s", mb, hb, sb))
                 *seen = minute + 1;
         }
         if (*p != ';') return;
@@ -908,6 +929,7 @@ void video_sample(const char *transport, enum sample_point point)
     minute_row(point == SAMPLE_END);
     if (point == SAMPLE_END) {
         session_rows();
+        log_short_overflow(1);
         vd.on = 0;
         vd.end_read = 1;
     }

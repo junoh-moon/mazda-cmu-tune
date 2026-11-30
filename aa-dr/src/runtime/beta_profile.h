@@ -80,6 +80,9 @@ static const double BETA_ASSUME_FORWARD_MIN_KMH=20.0;
 // windows. MODEL heuristic, not a qualified bound.
 static const double BETA_YAW_RAIL_EXCESS_DEG_S=12.0;
 
+static const double G3_GARAGE_ROTATION_PER_RAD=0.02;
+static const double G3_GARAGE_YAW_ERROR_RAD_S=0.0023;
+
 struct BetaProfile {
     // Rule 1 / decision 3: reported accuracy =
     //   e0 + sv*t + h0*D + k*integral(v*tau) (the core budget with these inputs).

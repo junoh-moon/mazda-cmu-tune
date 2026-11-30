@@ -284,14 +284,20 @@ class Trial(unittest.TestCase):
         self.env["WAA_TEST_CLOCK"] = str(self.clock)
         self.offset = 0
 
-    def advance(self, seconds):
+    def request_advance(self, seconds):
         self.offset += round(seconds * 1000)
         with self.clock.open("r+b") as f:
             f.write(struct.pack("=I", self.offset))
         wake = self.shim.path / ".clock"
         wake.touch()
         wake.replace(self.shim.path / "clock")
-        wait_for(lambda: struct.unpack("=III", self.clock.read_bytes())[1] == self.offset)
+
+    def clock_applied(self):
+        return struct.unpack("=III", self.clock.read_bytes())[1] == self.offset
+
+    def advance(self, seconds):
+        self.request_advance(seconds)
+        wait_for(self.clock_applied)
 
     def run_poll_timeouts(self):
         # Release the stepped clock without waking the daemon or publishing state.
@@ -1433,14 +1439,32 @@ class Trial(unittest.TestCase):
             self.assertNotIn("end", self.shim.lines)
 
     def test_live_redial_is_hold_only(self):
+        self.trace_snapshots(1500)
+        self.use_clock(stepped=True)
         self.start()
-        m, link = self.connect()
-        self.addCleanup(os.close, m)
-        tcp = self.happy(link)
+        tcp = self.happy(self.dial_link())
         self.hangup()
-        m2, link2 = self.connect(8)
-        self.addCleanup(os.close, m2)
+        self.logged("bca service=16 status=6")
+        self.advance(59.999)
+        # Queue the new BCA dial at the minute boundary. Both the hold and
+        # the ongoing session's live capture are due on the next loop pass.
+        self.daemon.send_signal(signal.SIGSTOP)
+        try:
+            with self.clock.open("r+b") as f:
+                f.write(struct.pack("=I", self.offset + 1))
+            m2, link2 = self.connect(8)
+            self.addCleanup(os.close, m2)
+            self.bca_barrier()
+        finally:
+            started = time.monotonic()
+            self.daemon.send_signal(signal.SIGCONT)
+        self.logged("dial=2")
+        self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
+        elapsed = round((time.monotonic() - started) * 1000)
+        print(f"active redial to hold={elapsed} ms", flush=True)
+        self.assertLess(elapsed, 1000)
+        wait_for(lambda: any(r.startswith("live end ") for r in self.snapshot_syncs()))
         link2.send(phone.frame(2))
         link2.quiet(.3)
         tcp.close()
@@ -2183,17 +2207,15 @@ class Trial(unittest.TestCase):
         self.logged("rfcomm_down held_link_ms=")
         row = next(r for r in self.log().splitlines() if "rfcomm_down" in r)
         self.assertIn("pre_offer_bytes=0 pre_offer_frames=2:1,7:1", row)
-        # The first non-idle pass writes the "live" checkpoint; lapses do not.
-        before = snap.stat().st_ino
+        # Pre-admission lapses coalesce; no dial takes a live snapshot.
+        self.assertFalse(snap.exists())
         for _ in range(5):
             master, link = self.connect()
             self.expect_hold(link)
             os.close(master)
             self.hangup()
             wait_for(lambda: self.log().count("rfcomm_down") > _ + 1)
-        self.assertEqual(snap.stat().st_ino if snap.exists() else None, before,
-                         "a pre-admission lapse rewrote the snapshot at once: "
-                         + (snap.read_text()[:200] if snap.exists() else ""))
+        self.assertFalse(snap.exists(), "a pre-admission lapse wrote the snapshot at once")
         log = self.log()
         self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source="), 1)
         self.assertIn("bca service=16 status=6 device=7", log)
@@ -2670,7 +2692,7 @@ class Trial(unittest.TestCase):
                     row for row in self.log().splitlines() if "first_frame_ms=" in row
                 ),
             )
-            self.logged("bssid=02:10:20:30:40:50")
+            self.logged("ap_ready ip=192.168.53.1 bssid=02:10:20:30:40:50")
             # The AP's config row reaches the daemon log (the AP reads WAA_STATE for its record).
             self.logged("ap hostapd_config profile=tuned reason=first-choice")
             self.assertFalse((self.state / "ap-tuned-refused").exists())
@@ -2878,6 +2900,274 @@ class Trial(unittest.TestCase):
         calls = (self.ap / "calls").read_text().split()
         self.assertEqual(calls[calls.index("up") + 1:].count("status"), 1, calls)
 
+    def trace_snapshots(self, delay_ms):
+        self.sync = self.root / "snapshot-sync"
+        self.env.update(WAA_TEST_SNAPSHOT_SYNC=str(self.sync), WAA_TEST_SNAPSHOT_MS=str(delay_ms))
+
+    def snapshot_syncs(self):
+        return self.sync.read_text().splitlines() if self.sync.exists() else []
+
+    def dial_link(self):
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        return link
+
+    def boot_listener_before_ready(self):
+        # On boots 80/81/85/87, the stock listener and the first dial preceded readiness.
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        (self.ap / "assigned").touch()
+        self.shim.save()
+        self.logged("reply=listen-ok", 12)
+
+    def test_first_hold_precedes_slow_snapshot(self):
+        self.trace_snapshots(1500)
+        self.boot_listener_before_ready()
+        link = self.dial_link()
+        self.expect_hold(link)
+        hold = int(re.search(r"hold_write_ms=\d+ since_seen_ms=(\d+)", self.log())[1])
+        print(f"first dial to hold={hold} ms", flush=True)
+        self.assertEqual(self.snapshot_syncs(), [])
+        self.assertLess(hold, 1000)
+        published = time.monotonic_ns() // 1000000
+        (self.ap / "ready").touch()
+        self.shim.save()
+        self.expect_start(link, 6)
+        self.logged("pty_write_ms=")
+        offer = int(re.search(r" pty_write_ms=(\d+)", self.log())[1])
+        calls = (self.ap / "calls").read_text().split().count("status")
+        print(f"ready marker to offer={offer-published} ms status={calls}", flush=True)
+        self.assertEqual(calls, 1)
+        self.assertLess(offer - published, 1000)
+        self.logged("sample=ap-ready")
+        self.assertLess(self.log().index("pty_write_ms="), self.log().index("sample=ap-ready"))
+
+    def test_first_live_snapshot_waits_a_minute_after_activation(self):
+        self.trace_snapshots(1500)
+        self.use_clock(stepped=True)
+        self.boot_listener_before_ready()
+        link = self.dial_link()
+        self.expect_hold(link)
+        self.advance(0.001)  # readiness comes strictly after the dial
+        (self.ap / "ready").touch()
+        self.shim.save()
+        self.happy(link)
+        self.logged("projection_activated")
+        ping = time.monotonic()
+        link.send(phone.frame(8, phone.pb([(1, 123)])))
+        self.assertEqual(phone.one(link.expect(9, 4), 1, 0), 123)
+        elapsed = round((time.monotonic() - ping) * 1000)
+        calls = (self.ap / "calls").read_text().split().count("status")
+        print(f"AP status calls={calls} activation ping={elapsed} ms", flush=True)
+        self.assertLess(elapsed, 1000)
+        self.assertEqual(calls, 1)
+        self.advance(59.999)
+        self.assertEqual(self.snapshot_syncs(), [])
+        self.advance(0.001)
+        self.logged("result=combined")
+        ready, start, end = map(int, re.search(
+            r" ap_snapshot ready_ms=(\d+) start_ms=(\d+) end_ms=(\d+) result=combined", self.log()).groups())
+        ack = int(re.search(r" arm_ack_ms=(\d+)", self.log())[1])
+        offer = int(re.search(r" pty_write_ms=(\d+)", self.log())[1])
+        active = int(re.search(r"^(\d+) projection_activated ", self.log(), re.M)[1])
+        self.assertLessEqual(ready, ack)
+        self.assertLessEqual(ack, offer)
+        self.assertLessEqual(offer, active)
+        self.assertEqual(start - active, 60000)
+        self.assertEqual(self.snapshot_syncs(), [f"live begin {start}", f"live end {end}"])
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertIn(f"\nap_ready_ms={ready}\n", snap)
+        self.assertIn("\nevent=live\n", snap)
+        self.assertTrue(snap.endswith("[end]\n"))
+
+    def test_readiness_checkpoint_survives_sigkill(self):
+        self.use_clock()  # identify coordinator syncs while its monotonic clock runs normally
+        synced = self.root / "log-sync-size"
+        times = self.root / "log-times"
+        self.env.update(WAA_TEST_LOG_SYNC=str(synced), WAA_TEST_LOG_TIMES=str(times))
+        self.trace_snapshots(0)
+        self.start()
+        self.logged("sample=ap-ready")
+        self.daemon.kill()
+        self.daemon.wait(5)
+        durable = (self.state / "daemon.log").read_bytes()[:int(synced.read_text()) if synced.exists() else 0]
+        row = re.search(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) dial=0\n", durable, re.M)
+        self.assertIsNotNone(row, "ap_ready_ms absent from the synced journal")
+        ready = int(row[1])
+        syncs = [r.split() for r in times.read_text().splitlines() if int(r.split()[2]) >= ready]
+        data = next(i for i, r in enumerate(syncs) if r[0] == "journal")
+        self.assertEqual(syncs[data + 1][0], "directory")
+        end = int(syncs[data + 1][2])
+        print(f"readiness checkpoint={len(row[0])} bytes write+sync={end-ready} ms", flush=True)
+        self.assertEqual(self.snapshot_syncs(), [])
+
+    def test_ready_marker_on_poll_return_precedes_status(self):
+        self.use_clock()
+        publish = self.ap / "ready-on-poll"
+        self.env["WAA_TEST_READY_ON_POLL"] = str(publish)
+        self.boot_listener_before_ready()
+        link = self.dial_link()
+        self.expect_hold(link)
+        (self.ap / "slow-status").touch()
+        published = time.monotonic_ns() // 1000000
+        publish.touch()
+        self.shim.save()
+        self.expect_start(link, 6)
+        self.stop_daemon()
+        ready = int(re.search(r" ap_snapshot ready_ms=(\d+)", self.log())[1])
+        status = int((self.ap / "status-start").read_text())
+        offer = int(re.search(r" pty_write_ms=(\d+)", self.log())[1])
+        print(f"ready minus status start={ready-status} ms marker to offer={offer-published} ms", flush=True)
+        self.assertLessEqual(published, ready)
+        self.assertLessEqual(ready, status)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+
+    def test_ready_removed_after_offer_keeps_one_fault_capture(self):
+        # ap.sh cleanup removes ready before its supervisor exits. The PTY
+        # wakes session_tick, which can see the missing marker before the worker check.
+        self.trace_snapshots(0)
+        self.start()
+        link = self.dial_link()
+        self.expect_start(link, 6)
+        (self.ap / "ready").unlink()
+        link.send(phone.frame(8, phone.pb([(1, 123)])))
+        self.logged("ap_retry requires=eligible-dial")
+        kinds = [r.split()[0] for r in self.snapshot_syncs() if " begin " in r]
+        self.assertEqual(kinds, ["ap-lost", "ap-lost"])  # rolling and first, one capture
+        saved = (self.state / "volatile.snap").read_bytes()
+        self.assertEqual(saved, (self.state / "volatile.first").read_bytes())
+        self.assertRegex(saved, rb"\nap_ready_ms=\d+\n")
+
+    def test_worker_loss_preserves_ready_in_exported_fault(self):
+        sys.path.insert(0, str(HERE.parents[2] / "aa-dr/tests/packaging"))
+        from test_debug_export import DebugExportTests
+        export = DebugExportTests()
+        self.addCleanup(export.doCleanups)
+        export.setUp()
+        self.state = export.base.parent / "waa"
+        self.env["WAA_STATE"] = str(self.state)
+        self.trace_snapshots(0)
+        self.start()
+        self.expect_start(self.dial_link(), 6)
+        stop = self.ap / "stop"
+        stop.touch()
+        self.logged("ap_retry requires=eligible-dial")
+        first = self.state / "volatile.first"
+        fault = first.read_bytes()
+        self.assertEqual((self.state / "volatile.snap").read_bytes(), fault)
+        wait_for(lambda: not stop.exists())  # the first worker's down has finished
+        (self.ap / "ready-on-up").touch()
+        self.hangup()
+        self.bca_barrier()
+        self.expect_start(self.dial_link(), 10)
+        stop.touch()
+        self.logged("offers_stopped reason=ap-retry-exhausted")
+        wait_for(lambda: not stop.exists())  # down follows all captures for this loss
+        self.daemon.kill()
+        self.daemon.wait(5)
+
+        stamps = re.findall(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) ", self.log().encode(), re.M)
+        self.assertEqual(len(stamps), 2)
+        self.assertNotEqual(stamps[0], stamps[1])
+        with export.archive(export.run_export()) as tar:
+            saved_first = tar.extractfile(export.member(tar, "wireless/volatile.first")).read()
+            rolling = tar.extractfile(export.member(tar, "wireless/volatile.snap")).read()
+        self.assertEqual(saved_first, fault)
+        for saved, stamp in zip((saved_first, rolling), stamps):
+            self.assertEqual(re.findall(rb"^ap_ready_ms=(\d+)$", saved, re.M), [stamp],
+                             "exported snapshot lost its worker's readiness stamp")
+            self.assertIn(b"\nevent=ap-lost\n", saved)
+            self.assertTrue(saved.endswith(b"[end]\n"))
+        self.assertIn(b" offers_stopped reason=ap-retry-exhausted\n", rolling)
+        kinds = [r.split()[0] for r in self.snapshot_syncs() if " begin " in r]
+        self.assertEqual(kinds, ["ap-lost"] * 3)  # both slots on the first loss, rolling on the retry
+
+    def checkpoint_first_probe(self):
+        self.use_clock(stepped=True)
+        self.start()
+        self.expect_start(self.dial_link(), 6)
+        self.hangup()
+        self.logged("finish reason=probe")
+        self.advance(30)
+        self.logged("result=combined")
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertIn("\nevent=probe\n", snap)
+        self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
+
+    def test_redial_after_probe_checkpoint_precedes_due_live_snapshot(self):
+        self.trace_snapshots(1500)
+        self.checkpoint_first_probe()
+        self.advance(61)
+        before = self.snapshot_syncs()
+        dial = time.monotonic()
+        self.expect_start(self.dial_link(), 6)
+        elapsed = round((time.monotonic() - dial) * 1000)
+        print(f"later dial to offer={elapsed} ms", flush=True)
+        self.assertEqual(self.snapshot_syncs(), before)
+        self.assertLess(elapsed, 1000)
+
+    def check_credentials_at_snapshot_deadline(self, seconds):
+        link = self.dial_link()
+        self.expect_start(link, 6)
+        before = self.snapshot_syncs()
+        self.request_advance(seconds)
+        # Send while a regressed coordinator is inside fsync. On the healthy
+        # path the next poll acknowledges this clock step immediately.
+        wait_for(lambda: self.clock_applied() or self.snapshot_syncs() != before)
+        sent = time.monotonic()
+        link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
+        link.expect(3, 5)
+        elapsed = round((time.monotonic() - sent) * 1000)
+        print(f"credential reply at +{seconds}s={elapsed} ms", flush=True)
+        self.assertEqual(self.snapshot_syncs(), before)
+        self.assertLess(elapsed, 1000)
+
+    def test_live_deadline_crossing_offer_serves_credentials(self):
+        self.trace_snapshots(3200)
+        self.checkpoint_first_probe()
+        self.advance(59)
+        self.check_credentials_at_snapshot_deadline(1)
+
+    def test_deferred_probe_deadline_crossing_offer_serves_credentials(self):
+        self.trace_snapshots(3200)
+        self.checkpoint_first_probe()
+        self.expect_start(self.dial_link(), 6)
+        self.hangup()
+        wait_for(lambda: self.log().count("finish reason=probe") == 2)
+        self.advance(29)
+        self.check_credentials_at_snapshot_deadline(1)
+
+    def test_shutdown_keeps_pending_ready_in_exit_snapshot(self):
+        self.start()
+        self.logged("sample=ap-ready")
+        self.stop_daemon()
+        self.assertEqual(self.daemon.returncode, 0)
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertIn("\nevent=exit\n", snap)
+        self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
+        self.assertRegex(self.log(), r" ap_snapshot .* result=combined\n")
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_pin_fault_captures_pending_ready_before_offer(self):
+        self.start()
+        self.logged("sample=ap-ready")
+        self.shim.pin = "failed"
+        self.shim.save()
+        first = self.state / "volatile.first"
+        wait_for(first.exists)
+        self.shim.pin = "ok"
+        self.shim.save()
+        self.stop_daemon()
+        snap = first.read_text()
+        self.assertIn("\nevent=pin-failed\n", snap)
+        self.assertIn(" pin=failed ", snap)
+        self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
+        self.assertTrue(snap.endswith("[end]\n"))
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_deferred_probe_keeps_pending_ready(self):
+        self.checkpoint_first_probe()
+
     def test_live_facts_changed_at_ack(self):
         """An arm answered after more than a second (a cold arm: jciAAPA's worker and the receiver's listener
         setup): the AP facts are read again before the offer."""
@@ -2893,6 +3183,11 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.quiet(0.2)
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 2)
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: snap.exists() and "event=ap-lost-before-offer\n" in snap.read_text())
+        self.assertRegex(snap.read_text(), r"\nap_ready_ms=\d+\n")
+        self.assertNotIn("pty_write_ms=", self.log())
 
     def test_hangup_while_held_and_fresh_dial(self):
         self.start(ready=False)
@@ -3505,18 +3800,18 @@ class Trial(unittest.TestCase):
         self.shim.busy = 0
         self.shim.save()
         self.logged("transport=wired sample=end")
+        snap = self.state / "volatile.snap"
+        before = snap.stat().st_ino if snap.exists() else None
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
         self.logged("memory transport=wireless sample=active kib=")
         (service / "status").write_text("VmRSS: 8400 kB\nVmHWM: 8600 kB\n")
-        snap = self.state / "volatile.snap"
-        initial = snap.stat().st_ino
         (self.shim.path / "log").write_text("123 state active\n")
         counters(25)
         time.sleep(0.2)
-        self.assertEqual(snap.stat().st_ino, initial)
+        self.assertEqual(snap.stat().st_ino if snap.exists() else None, before)
         minute("wireless")
         self.assertIn("memory transport=wireless rss_kib=aap_service.456:8400\n", self.log())
         self.assertNotIn("memory transport=wired rss_kib=", self.log())
@@ -3692,6 +3987,7 @@ class Trial(unittest.TestCase):
         self.logged("radio_phy bands=1 ")
         self.logged("radio_sta li=10 ")
         self.logged("radio_coex bt_coex_state=1")
+        self.logged("ap_snapshot ")
         Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
 
     def stack_library(self, library, base=0x40a00000):

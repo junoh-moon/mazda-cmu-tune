@@ -82,6 +82,9 @@ elif action == "down":
     (run / "address").unlink(missing_ok=True)
     (run / "stop").unlink(missing_ok=True)
 elif action == "status":
+    if (run / "slow-status").exists():
+        (run / "status-start").write_text(str(time.monotonic_ns() // 1000000))
+        time.sleep(1.4)
     if (run / "block-status").exists():
         (run / "delay-waitpid").write_text(str(os.getpid()))
         time.sleep(15)

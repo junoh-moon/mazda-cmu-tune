@@ -1,4 +1,4 @@
-/* Minimal SHA-256 (FIPS 180-4) for whole-file pinning. Control thread only. */
+/* SHA-256 (FIPS 180-4) for file and buffer verification. */
 #define _GNU_SOURCE
 #include "sha256.h"
 #include <fcntl.h>
@@ -82,17 +82,23 @@ void waa_sha256_bytes(const void *data, size_t len, char hex[65])
     final(&c, hex);
 }
 
-int waa_sha256_file(const char *path, char hex[65])
+int waa_sha256_fd(int fd, char hex[65])
 {
     uint8_t b[4096];
     ctx_t c;
     ssize_t r;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
     init(&c);
     while ((r = read(fd, b, sizeof b)) > 0) update(&c, b, (size_t)r);
-    close(fd);
     if (r < 0) return 0;
     final(&c, hex);
     return 1;
+}
+
+int waa_sha256_file(const char *path, char hex[65])
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = waa_sha256_fd(fd, hex);
+    close(fd);
+    return ok;
 }

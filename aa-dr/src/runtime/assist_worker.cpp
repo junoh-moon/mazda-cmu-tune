@@ -1,13 +1,9 @@
 #include "assist_worker.h"
 #include <cmath>
-// MX5DR_TEST_ASSIST_REVOKE is a test-build seam only (runtime_assist_test.cpp).
-// It records the worker's own revocation time on the clock the worker was
-// given, so a late observer cannot inflate what the product actually did.
+// Host fixture observes the successful empty publication on the authored
+// clock. Neither the hook nor its clock is present in a product object.
 #ifdef MX5DR_TEST_ASSIST_REVOKE
-#include <atomic>
-extern "C" {
-extern std::atomic<uint64_t> mx5dr_test_assist_revoke_ns;
-}
+extern "C" void mx5dr_test_assist_published_empty();
 #endif
 
 namespace mx5 { namespace runtime {
@@ -57,7 +53,12 @@ void AssistWorker::withdraw() {
     empty.prediction_generation=adapter::generation();
     // A generation race already revokes the previous ready candidate. Never
     // retag ready output or consume another generation just to clear it.
-    if(adapter::publish_snapshot(empty))++status_.withdrawn;
+    if(adapter::publish_snapshot(empty)) {
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+        if(status_.state==ASSIST_SOURCE_FAULT)mx5dr_test_assist_published_empty();
+#endif
+        ++status_.withdrawn;
+    }
 }
 void AssistWorker::revoke(AssistState state,uint64_t now,bool require_begin) {
     // An independent GPS/mode transition has already invalidated the last
@@ -74,18 +75,6 @@ void AssistWorker::revoke(AssistState state,uint64_t now,bool require_begin) {
         if(now>recovery_after_ns_)recovery_after_ns_=now;
     }
     publication_live_=false;
-#ifdef MX5DR_TEST_ASSIST_REVOKE
-    // The supplied clock is authored by the test; `now` is the product's own
-    // time for this revocation, sampled before withdrawal is published.
-    if(state==ASSIST_SOURCE_FAULT) {
-        // The fault persists, so every later tick revokes again. Keep the
-        // first one: that is the product's withdrawal time for this fault.
-        uint64_t prior=mx5dr_test_assist_revoke_ns.load(std::memory_order_acquire);
-        while((prior==0 || now<prior) &&
-              !mx5dr_test_assist_revoke_ns.compare_exchange_weak(
-                  prior,now,std::memory_order_release,std::memory_order_relaxed)) {}
-    }
-#endif
     status_.state=state;withdraw();
 }
 bool AssistWorker::consume(const AssistInput& in,uint64_t now,const AssistReadiness& ready) {

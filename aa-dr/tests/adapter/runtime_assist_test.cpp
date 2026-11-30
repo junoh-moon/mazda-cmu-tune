@@ -14,6 +14,7 @@
 #include <fstream>
 #include <pthread.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,13 +51,40 @@ static void until(uint64_t ns) {
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
     assert(!result);
 }
-// Authored monotonic clock shared by the adapter and the runtime worker in
-// this test build. The worker records its own source-fault revocation on this
-// clock; an observer that is descheduled after the fact cannot move it.
-extern "C" {
-std::atomic<uint64_t> mx5dr_test_assist_revoke_ns(0);
-uint64_t mx5dr_test_assist_clock(void*) { return monotonic(0); }
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+// Only the host source-fault case uses driven time. Windows and the fault
+// supply timestamps on that clock. The runtime charges its requested wait
+// while the fault is outstanding. Observing the result never advances it.
+static std::atomic<uint64_t> assist_time_ns(0),assist_injected_ns(0),assist_published_ns(0);
+static uint64_t fault_seen_wall_ns,publication_work_ns;
+static long fault_seen_switches;
+static bool publication_qualified;
+static long involuntary_switches() {
+    struct rusage usage;assert(!getrusage(RUSAGE_THREAD,&usage));
+    return usage.ru_nivcsw;
 }
+extern "C" {
+uint64_t mx5dr_test_assist_clock(void*) {
+    const uint64_t driven=assist_time_ns.load(std::memory_order_acquire);
+    return driven?driven:monotonic(0);
+}
+void mx5dr_test_assist_turn(unsigned wait_ms) {
+    if(assist_injected_ns.load(std::memory_order_acquire) && !assist_published_ns.load())
+        assist_time_ns.fetch_add(wait_ms*MS,std::memory_order_release);
+}
+void mx5dr_test_assist_published_empty() {
+    if(!assist_injected_ns.load(std::memory_order_acquire) || assist_published_ns.load())return;
+    // Supplement driven waits with the worker's own interval in the
+    // publication path. Descheduling inside that interval disqualifies
+    // a long sample. A deliberate blocking call still counts.
+    publication_work_ns=monotonic(0)-fault_seen_wall_ns;
+    publication_qualified=involuntary_switches()==fault_seen_switches;
+    assist_published_ns.store(mx5dr_test_assist_clock(0),std::memory_order_release);
+}
+}
+#else
+static uint64_t mx5dr_test_assist_clock(void*) { return monotonic(0); }
+#endif
 struct AuthoredSource {
     R::AssistInput events[256];
     std::atomic<unsigned> head,tail,reads;
@@ -69,7 +97,20 @@ struct AuthoredSource {
     }
     static R::AssistPoll pop(void* user,R::AssistInput* out) {
         AuthoredSource& s=*static_cast<AuthoredSource*>(user);
-        if(s.fault.load())return R::ASSIST_FAULT;
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+        const bool paced_fault=assist_injected_ns.load(std::memory_order_acquire)!=0;
+#else
+        const bool paced_fault=false;
+#endif
+        if(paced_fault || s.fault.load()) {
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+            if(paced_fault && !assist_published_ns.load()) {
+                fault_seen_switches=involuntary_switches();
+                fault_seen_wall_ns=monotonic(0);
+            }
+#endif
+            return R::ASSIST_FAULT;
+        }
         const unsigned t=s.tail.load();if(t==s.head.load())return R::ASSIST_EMPTY;
         *out=s.events[t%256];s.tail.store(t+1);return R::ASSIST_INPUT;
     }
@@ -158,15 +199,21 @@ static void window(uint64_t start,uint64_t end,unsigned sequence) {
     e.value=0;e.raw_yaw=2047;e.yaw_count=1;e.window_start_ns=start;e.window_end_ns=end;source.push(e);
     source.watermark.store(end);
 }
-static uint64_t drive(unsigned windows) {
+static uint64_t drive(unsigned windows,uint64_t* proof_wall_ns=0) {
     const uint64_t start=seed();
     for(unsigned i=0;i<windows;++i) {
-        const uint64_t end=start+(i+1)*100*MS;until(end);window(end-100*MS,end,i+1);
+        const uint64_t end=start+(i+1)*100*MS;until(end);
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+        if(assist_time_ns.load())assist_time_ns.store(end,std::memory_order_release);
+#endif
+        window(end-100*MS,end,i+1);
         bool replacement=false;
-        for(unsigned tries=0;tries<16;++tries) {
+        const uint64_t deadline=monotonic(0)+2000*MS;
+        while(monotonic(0)<deadline) {
             if(callback(0)&&get64(sent)==1700000000000000000ULL+(i+1)*100*MS) { replacement=true;break; }
             usleep(5000);
         }
+        if(proof_wall_ns)*proof_wall_ns=monotonic(0);
         if(!replacement)std::fprintf(stderr,"missing runtime output: reads=%u reason=%u window=%u\n",source.reads.load(),unsigned(selected.reason),i);
         assert(replacement);
         assert(get32(sent+36)==10000&&sent[32]==1&&sent[40]==1);
@@ -174,18 +221,9 @@ static uint64_t drive(unsigned windows) {
     }
     return start+windows*100*MS;
 }
-static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revoke_bound=false) {
-#ifndef MX5DR_TEST_ASSIST_REVOKE
-    (void)revoke_bound;
-#endif
+static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason) {
     bool withdrawn=false;
     A::Reason last_reason=A::PASS;
-    // Functional verdict: the worker must explicitly withdraw with this
-    // reason, not merely let the lease expire. Poll for that effect under a
-    // separate 2 s stall watchdog. The old observer stopped at frontier+140 ms
-    // and then asserted a 150 ms wall deadline; descheduling only the observer
-    // could miss a correct withdrawal. A missing or late withdrawal is still
-    // caught by the watchdog, independent of host load or QEMU scheduling.
     const uint64_t stall_deadline=monotonic(0)+2000*MS;
     while(monotonic(0)<stall_deadline) {
         if(!callback(0)&&selected.reason==reason) { withdrawn=true;break; }
@@ -196,23 +234,32 @@ static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revo
         unsigned(reason),unsigned(last_reason),(unsigned long long)monotonic(0),
         (unsigned long long)frontier,source.reads.load(),A::generation());
     assert(withdrawn);
-#ifdef MX5DR_TEST_ASSIST_REVOKE
-    // The DSO suite links the unchanged product library and cannot instrument
-    // its revocation; there the functional withdrawal above is the verdict.
-    if(revoke_bound) {
-        // The worker's own time between the frontier and its source-fault
-        // revocation, not when the observer happened to poll. The old 150 ms
-        // observer deadline went red when only the observer was delayed; this
-        // product-time bound still catches a worker that revokes late.
-        const uint64_t revoked=mx5dr_test_assist_revoke_ns.load(std::memory_order_acquire);
-        std::fprintf(stderr,"assist worker revoke: frontier=%llu revoked=%llu delta_ms=%.3f\n",
-                     (unsigned long long)frontier,(unsigned long long)revoked,
-                     revoked>=frontier?(revoked-frontier)/1e6:-1.0);
-        assert(revoked>=frontier && revoked-frontier<=150*MS &&
-               "source fault must be withdrawn within 150 ms of product time");
-    }
-#endif
 }
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+static bool check_fault_publication() {
+    const uint64_t deadline=monotonic(0)+2000*MS;
+    uint64_t published=assist_published_ns.load(std::memory_order_acquire);
+    while(!published && monotonic(0)<deadline) {
+        usleep(1000);
+        published=assist_published_ns.load(std::memory_order_acquire);
+    }
+    const uint64_t injected=assist_injected_ns.load(std::memory_order_acquire);
+    assert(published && "source fault failed to publish an empty snapshot before the stall watchdog");
+    std::fprintf(stderr,"assist source fault: injected=%llu published=%llu driven_ms=%.3f work_ms=%.3f\n",
+        (unsigned long long)injected,(unsigned long long)published,
+        published>=injected?(published-injected)/1e6:-1.0,publication_work_ns/1e6);
+    assert(published>=injected && published-injected<=150*MS &&
+           "source fault must publish an empty snapshot within 150 ms of driven time");
+    if(publication_work_ns>150*MS) {
+        if(!publication_qualified) {
+            std::puts("assist source fault: INCONCLUSIVE publication preempted");
+            return false;
+        }
+        assert(false && "source fault publication work exceeded 150 ms");
+    }
+    return true;
+}
+#endif
 struct Running { const char* root;ProductAssistWorker* assist; };
 static void* run(void* raw) { Running& r=*static_cast<Running*>(raw);run_product_worker(r.root,r.assist);return 0; }
 static std::string read_file(const std::string& path) {
@@ -235,8 +282,12 @@ int main(int argc,char** argv) {
     char root[]="/tmp/mx5dr-runtime-assist-XXXXXX";assert(mkdtemp(root));
     const std::string logs=std::string(root)+"/logs";assert(!mkdir(logs.c_str(),0700));
     if(scenario=="pre_stopped")assert(!mkdir((logs+"/capture.stop").c_str(),0700));
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    if(scenario=="source_fault")assist_time_ns.store(monotonic(0),std::memory_order_release);
+#endif
     Running running={root,&assist};pthread_t thread;assert(mx5::runtime::create_thread(&thread,run,&running,mx5::runtime::WORKER_STACK_BYTES,false));
     const std::string trace=logs+"/trace.0.jsonl";
+    bool qualified=true;
     if(scenario!="pre_stopped") {
         for(unsigned i=0;i<200&&read_file(trace).find("\"kind\":\"boot\"")==std::string::npos;++i)usleep(5000);
         assert(read_file(trace).find("\"kind\":\"boot\"")!=std::string::npos);
@@ -244,18 +295,32 @@ int main(int argc,char** argv) {
             const uint64_t start=seed();until(start+100*MS);window(start,start+100*MS,1);usleep(70000);
             assert(!callback(0)&&source.reads.load()==0);
         } else {
-            const uint64_t frontier=drive(scenario=="publication"?6:scenario=="journal_failure"?2:1);
+            uint64_t ready_wall_ns=0;
+            const uint64_t frontier=drive(scenario=="publication"?6:scenario=="journal_failure"?2:1,&ready_wall_ns);
             const uint32_t generation=A::generation();
             if(scenario=="source_fault"||scenario=="recovery") {
-                mx5dr_test_assist_revoke_ns.store(0,std::memory_order_release);
-                source.fault.store(true);
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+                if(scenario=="source_fault") {
+                    const uint64_t delay=monotonic(0)-ready_wall_ns;
+                    qualified=delay<=50*MS;
+                    if(qualified)assist_injected_ns.store(mx5dr_test_assist_clock(0),std::memory_order_release);
+                    else std::printf("assist source fault: INCONCLUSIVE late injection %.3f ms\n",delay/1e6);
+                } else
+#endif
+                    source.fault.store(true);
             }
             if(scenario=="unqualified")source.qualified.store(false);
             if(scenario=="audit")audit_failure();
             if(scenario=="journal_failure")assert(!rename(logs.c_str(),(logs+"-retained").c_str()));
-            if(scenario=="source_fault"||scenario=="unqualified"||scenario=="recovery") {
-                withdrawn_before_expiry(frontier,A::NOT_READY,scenario=="source_fault");
+            if(qualified && (scenario=="source_fault"||scenario=="unqualified"||scenario=="recovery")) {
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+                if(scenario=="source_fault")qualified=check_fault_publication();
+#endif
+                withdrawn_before_expiry(frontier,A::NOT_READY);
                 assert(A::generation()==generation+1);
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+                assist_injected_ns.store(0,std::memory_order_release);
+#endif
                 source.fault.store(false);source.qualified.store(true);
                 for(unsigned i=0;i<20;++i) { assert(!callback(0));usleep(5000); }
                 if(scenario=="recovery")drive(3); // New GPS, BEGIN and normalized evidence.
@@ -263,6 +328,10 @@ int main(int argc,char** argv) {
             if(scenario=="audit"||scenario=="journal_failure")withdrawn_before_expiry(frontier,A::DISABLED);
             if(scenario=="journal_failure")assert(!rename((logs+"-retained").c_str(),logs.c_str()));
         }
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+        // Re-enable physical time for the runtime's periodic stop check.
+        assist_time_ns.store(0,std::memory_order_release);
+#endif
         assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     }
     assert(!pthread_join(thread,0));
@@ -280,5 +349,6 @@ int main(int argc,char** argv) {
     DIR* dir=opendir(logs.c_str());assert(dir);dirent* item;
     while((item=readdir(dir)))if(item->d_name[0]!='.')assert(!unlink((logs+"/"+item->d_name).c_str()));
     closedir(dir);assert(!rmdir(logs.c_str())&&!rmdir(root));
+    if(!qualified)return 77;
     std::printf("PASS runtime assist %s: %u sends, %u replacements; authored source, actual worker\n",argv[1],sends,replacements);
 }

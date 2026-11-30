@@ -199,18 +199,22 @@ make test
 
 The packaging identity tests require separately obtained matching stock firmware fixtures; they explicitly skip when fixtures are absent. Skips are not passes. See [contribution notes](CONTRIBUTING.md) for the expected path and [toolchain notes](docs/toolchain.md) for the pinned ARM build. Host tests and synthetic ARM QEMU tests do not establish CMU recovery or phone/app acceptance.
 
-The `g3_send*` drives and the SHADOW `bus_reuse` lifecycle fixture advance a
-test-only monotonic clock after each input is accepted, so an input's age is
-the authored step and not a scheduling delay. A turn acknowledges only the step
-published before it began. The G3 store poll and the host ASSIST source-fault
-withdrawal assert product-side timestamps on that authored clock; the journal
-ring's ready-predicate wait and the writer-stall fixture use named stall
-watchdogs and a product-side turn timer instead of a short observer wall bound.
-Every seam is compiled only into the test binary; the production objects are
-byte-identical. Concurrency, durability, guard and physical-time checks stay on
-real clocks. See [paced drives](tests/PACED_DRIVES_KO.md) for the inventory, the
-boundary tests, the qualified physical verdicts and the deliberate-break
-evidence.
+The `g3_send*` and SHADOW lifecycle drives hold an authored timestamp until
+the worker acknowledges the published step and every offered motion record.
+Host ASSIST measures from fault injection to the first successful empty
+snapshot publication on its authored clock. A separate worker measurement
+covers time spent publishing. The writer-stall fixture keeps one datagram
+in flight and drains until the sender finishes. Its longest product drain
+must stay under 200 ms.
+
+Shared runs report an unqualified physical sample as `INCONCLUSIVE`.
+With `MX5_PHYSICAL_LANE=1`, a physical case needs one qualified attempt
+out of three. A qualified over-limit sample fails immediately. The G3
+mailbox post and blocked-fsync poll lane checks the 50 ms and 5 ms
+ceilings on a fresh mailbox each attempt. The shared G3 suite exercises
+the filesystem outcomes and checks the product's own qualified poll
+measurements throughout the wait. Authored deadlines and functional
+counts apply in both modes. See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents
 

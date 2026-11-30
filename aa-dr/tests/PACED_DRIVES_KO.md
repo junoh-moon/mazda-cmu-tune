@@ -31,8 +31,8 @@ stay on real primitives: stepping their clock would make the check meaningless.
 
 ## Stepped clock
 
-`MX5DR_TEST_STEP_CLOCK` is defined only on the `test_worker_beta` target in
-`aa-dr/Makefile` and in the matching cross-build in `tests/run_arm_all.sh`.
+`MX5DR_TEST_STEP_CLOCK` is defined only for the `test_worker_beta` and
+`test_worker_session` builds in `aa-dr/Makefile` and `tests/run_arm_all.sh`.
 Both test builds must define it: the first ARM run went red because that
 second build lacked the macro, so the worker never acknowledged and the
 fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
@@ -172,13 +172,36 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   late and zero rejected inputs remain positive controls. A product stalled
   250 ms inside `drain_motion` fails.
 
-## The separate `destroy` cause
+## S125d shared runs and physical lane
 
-S114 left this open after 25 focused passes (one-sided 95% upper bound 11.3%).
-This branch does not touch `test_worker_session` and does not step its clock.
-Six more focused attempts under six same-core burners passed (6/6,
-`mba-runs/q-1130-025837-825366`). That adds no cause; the earlier failure is
-still unexplained and is not declared flaky. It was not chased further.
+Set `MX5_PHYSICAL_LANE=1` for the three commands below, one at a time on
+the reserved machine. The default shared run takes each case once.
+Exit 77 means the test completed its available functional checks and the
+physical sample was inconclusive. `run_fixture_case.sh` accepts that result
+in shared mode. In the lane it repeats only exit 77, up to twice, and names
+the failed case if all three attempts are inconclusive. G3 does the same
+within its lane command. Assertions and watchdog failures propagate on
+the attempt that observed them.
+
+| Case | Qualification and verdict |
+| --- | --- |
+| Host ASSIST `source_fault` | The replacement callback proves the live snapshot. More than 50 ms from that proof to fault injection makes the stimulus inconclusive. The test advances the worker clock with authored input and charges the runtime's requested wait while the fault is pending. The first successful empty publication must be within 150 ms of injection, inclusive. A separate worker-side interval from the fault read through publication catches blocking in that path. An over-limit worker interval with an involuntary context switch is inconclusive. The fixture also checks explicit withdrawal and generation retirement. |
+| G3 shared store | During the blocked fsync the fixture must receive at least two pending reads. It checks every eligible read until completion, including reads after an inconclusive sample. The product's pending read must stay below 5 ms. An over-limit measurement with an involuntary context switch is inconclusive. Store, cancel, stale request, epoch and stop outcomes remain mandatory. |
+| G3 physical store | A fresh mailbox and held fsync per attempt. The measured post must stay below 50 ms and the pending read below 5 ms. An outer interval more than 5 ms longer than the measured call is inconclusive. The post measurement runs in this job. |
+| Writer isolation | At most one datagram awaits the receiver, which drains for at least 1.8 s and until the sender completes. Three seconds without sender progress fails with `fixture_writer_sender_stall`. Authored ingress, all 80 records, and a product drain below 200 ms remain mandatory. Physical receive age and observer turn must stay below 200 ms to qualify. The observation of the stalled writer must land between 500 and 750 ms. |
+| SHADOW lifecycle | Each step acknowledges the matching turn and all offered records, including the bus revision boundary. A stall beyond the turn watchdog names the pending step and newest drained sequence. The bus reset and input fences are checked on authored time. |
+
+```text
+g3-store-poll-physical|180|cd aa-dr && make build/test_g3 && MX5_PHYSICAL_LANE=1 build/test_g3 --store-poll-physical
+assist-source-fault-physical|180|cd aa-dr && make build/test_runtime_assist && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_runtime_assist source_fault
+journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal --writer-isolation
+```
+
+The ARM shard runs converted SHADOW, paced `g3_send*`, G3 store and writer
+isolation cases once. The legacy retry list is `runtime-lds-association-test`,
+`worker-lds-test`, `worker-lds-source-test`, `journal-test --writer-other`,
+the other `worker-beta-test` cases, and `run_unwind_dso runtime-assist`
+against the release library. ARM reports those retries by case.
 
 ## Standstill arithmetic
 

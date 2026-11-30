@@ -62,12 +62,11 @@ verify_inputs() {
             --cross-prefix "$CROSS_COMPILE" --sysroot "$QEMU_SYSROOT"
     fi
 }
-# Timing-class tests assert real product timing contracts (journal writer
-# age flush and 1.5 s lag guard, worker turn and idle-gate deadlines) against
-# the wall clock, which qemu-arm on a shared host can stall. They run through
-# tests/run_arm_timing.sh: at most 3 attempts, every attempt logged, passed if
-# any attempt passes. Every other test runs exactly once. The flaky report at
-# the end lists each retried test; release notes state ARM_TIMING_RETRIES
+# Legacy physical cases run through tests/run_arm_timing.sh. These are the
+# LDS runtime/worker fixtures, writer age/lag cases, unpaced BETA worker
+# cases, and runtime ASSIST against the uninstrumented release DSO.
+# Converted cases run once. Their hard failures reach the shard directly.
+# The report lists each legacy retry as ARM_TIMING_RETRIES
 # (docs/RELEASING_KO.md, validation/ARM_TIMING_STABILISATION_2026-10-10.md).
 timing="sh $project/tests/run_arm_timing.sh"
 timing_report() {
@@ -75,7 +74,7 @@ timing_report() {
     set +e
     retried=$(grep -c '^RETRIED' "$MX5DR_TIMING_LEDGER" 2>/dev/null)
     failed=$(grep -c '^FAILED' "$MX5DR_TIMING_LEDGER" 2>/dev/null)
-    echo '== ARM timing-class flaky report'
+    echo '== ARM legacy timing retry report'
     if [ "${retried:-0}" -eq 0 ] && [ "${failed:-0}" -eq 0 ]; then
         echo 'No timing-class test needed more than one attempt.'
     else
@@ -272,7 +271,8 @@ fi
 if arm_case journal-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_JOURNAL_TURN src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_journal.cpp -ldl -pthread -lrt -lm -o "$build/journal-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test"
-    $timing "journal-test --writer" qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer
+    sh tests/runtime/run_fixture_case.sh qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-isolation
+    $timing "journal-test --writer-other" qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-other
     for scenario in startup during query invalid healthy; do
         qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --storage "$scenario"
     done
@@ -290,7 +290,11 @@ run_worker_case() {
     shift 2
     if arm_case "$label"; then
         "$builder"
-        $timing "$label" "$@"
+        case $label in
+            "worker-session-test "*) sh tests/runtime/run_fixture_case.sh "$@" ;;
+            "worker-beta-test g3_send"*) "$@" ;;
+            *) $timing "$label" "$@" ;;
+        esac
     fi
 }
 worker_session_built=0
@@ -445,14 +449,11 @@ if arm_case shadow-log-and-calibration-logs; then
         python3 -m unittest discover -s tests/journal -p test_calibration_logs.py -v
 fi
 
-# G3 record-only heading store (validation/G3_RECORD_ONLY_2026-10-11.md).
-# test_g3 includes the dedicated store thread with a 3 s fsync-step hook and
-# wall-clock assertions (post < 50 ms, polling < 5 ms): timing class. The
-# worker_beta G3 scenarios drive the real worker, journal writer and store
-# thread against the wall clock (summary cadence, lag guard): timing class.
+# G3 store functional and product read measurements. The mailbox physical
+# lane is a separate native-host job.
 if arm_case g3-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STORE_POLL tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
-    $timing "g3-test" env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-test"
+    env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-test"
 fi
 # Map-steered tunnel heading and the cadence resume (validation/TUNNEL_MAP_STEER_2026-11-14.md):
 # the loader and matcher, the BETA pipeline cases (steering, release, chain end) and the controller's

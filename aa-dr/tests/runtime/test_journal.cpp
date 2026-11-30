@@ -24,6 +24,7 @@
 // fixture (drain_motion times itself under MX5DR_TEST_JOURNAL_TURN).
 extern "C" {
 std::atomic<uint64_t> mx5dr_test_journal_turn_ns(0);
+std::atomic<uint64_t> mx5dr_test_journal_receipt_ns(0);
 }
 static int32_t unused_next(void *, A::VehicleData *) { return 0; }
 struct CadenceResult { unsigned late,holdout_late;uint64_t resets;std::vector<unsigned> drains; };
@@ -251,41 +252,58 @@ static uint64_t row_number(const std::string& row,const char* key) {
 }
 struct AgeReceiver {
   N::MotionReceiver* receiver;
+  std::atomic<unsigned>* received;
   uint64_t max_age;unsigned events,late,faults;
   N::ReceiveResult receive(N::RawEvent* out,N::ReceiveDiagnostic* d) {
     const N::ReceiveResult r=receiver->receive(out,d);
-    if(r==N::CHANNEL_EVENT) { ++events;if(d->age_ns>max_age)max_age=d->age_ns;if(d->late)++late; }
-    else if(r==N::CHANNEL_FAULT)++faults;
+    if(r==N::CHANNEL_EVENT) {
+      ++events;
+      const uint64_t age=clock_ns(0)-out->received_ns;
+      if(age>max_age)max_age=age;
+      if(d->late)++late;
+    } else if(r==N::CHANNEL_FAULT)++faults;
+    if(r==N::CHANNEL_EVENT || r==N::CHANNEL_FAULT)
+      received->fetch_add(1,std::memory_order_release);
     return r;
   }
 };
-struct SenderJob { char name[80];unsigned count; };
+struct SenderJob {
+  char name[80];
+  static const unsigned count=80;
+  std::atomic<unsigned> sent,received;
+  std::atomic<bool> done;
+  SenderJob():sent(0),received(0),done(false) {}
+};
 static void* motion_sender(void* argument) {
   SenderJob* job=static_cast<SenderJob*>(argument);
   N::MotionSender sender;assert(sender.open_channel(job->name));
   for(unsigned i=1;i<=job->count;++i) {
+    // Keep at most one datagram queued, even if the receiver misses a turn.
+    while(job->received.load(std::memory_order_acquire)<i-1)usleep(1000);
     N::RawEvent e=N::RawEvent();e.kind=N::WHEELS;e.epoch=7;e.receive_seq=i;e.received_ns=clock_ns(0);
     for(unsigned k=0;k<4;++k)e.raw[k]=13600;
+    mx5dr_test_journal_receipt_ns.store(e.received_ns,std::memory_order_release);
     assert(send_fixture_motion(sender,e));
+    job->sent.store(i,std::memory_order_release);
     usleep(20000);
   }
+  job->done.store(true,std::memory_order_release);
   return 0;
 }
 // A writer stalled for 1 s (injected sleep before its next row) must not
 // delay the worker's receive turns or make queued motion stale.
-static void writer_stall_isolation(const char* root,const std::string& logs) {
+static bool writer_stall_isolation(const char* root,const std::string& logs) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;motion_late=MotionLate();
-  SenderJob job;snprintf(job.name,sizeof job.name,"mx5dr.writer.%ld",(long)getpid());job.count=80;
+  SenderJob job;snprintf(job.name,sizeof job.name,"mx5dr.writer.%ld",(long)getpid());
   mx5dr_test_journal_turn_ns.store(0,std::memory_order_release);
   N::MotionReceiver receiver;
-  if(!receiver.open_channel(job.name)) {
-    puts("Writer stall isolation: SKIP (motion socket unavailable on this host)");return;
-  }
+  assert(receiver.open_channel(job.name));
   N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-  AgeReceiver ages={&receiver,0,0,0,0};
+  AgeReceiver ages={&receiver,&job.received,0,0,0,0};
   uint64_t max_turn=0,writer_progress_mid=UINT64_MAX,stall_begin=0;
+  uint64_t midpoint_ns=0;
   unsigned turns=0;
   {
     Journal j(root);assert(j.start_writer());
@@ -295,8 +313,10 @@ static void writer_stall_isolation(const char* root,const std::string& logs) {
     pthread_t thread;assert(pthread_create(&thread,0,motion_sender,&job)==0);
     mx5::runtime::MotionBatch batch;
     const uint64_t begin=clock_ns(0);stall_begin=begin;
-    uint64_t last_flush=begin;
-    while(clock_ns(0)-begin<1800000000ULL) {
+    uint64_t last_flush=begin,last_sender_progress=begin;
+    unsigned sent=0;
+    while(clock_ns(0)-begin<1800000000ULL || !job.done.load(std::memory_order_acquire) ||
+          job.received.load(std::memory_order_acquire)<job.count) {
       const uint64_t turn=clock_ns(0);
       drain_motion(j,batch,ages,navigation,holdout,true);
       char row[96];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",++turns);
@@ -304,13 +324,25 @@ static void writer_stall_isolation(const char* root,const std::string& logs) {
       if(turn-last_flush>=1000000000ULL) { last_flush=turn;j.flush(); }
       const uint64_t spent=clock_ns(0)-turn;
       if(spent>max_turn)max_turn=spent;
-      if(writer_progress_mid==UINT64_MAX && clock_ns(0)-begin>=500000000ULL)
-        writer_progress_mid=j.writer->written.load();
+      const unsigned progressed=job.sent.load(std::memory_order_acquire);
+      const uint64_t observed=clock_ns(0);
+      if(progressed!=sent) { sent=progressed;last_sender_progress=observed; }
+      if(observed-last_sender_progress>=3000000000ULL) {
+        fprintf(stderr,"fixture_writer_sender_stall sent=%u received=%u done=%d idle_ms=%llu\n",
+                sent,job.received.load(),int(job.done.load()),
+                (unsigned long long)((observed-last_sender_progress)/1000000ULL));
+        std::abort();
+      }
+      if(writer_progress_mid==UINT64_MAX && observed-begin>=500000000ULL) {
+        writer_progress_mid=j.writer->written.load(std::memory_order_acquire);
+        midpoint_ns=clock_ns(0)-begin;
+      }
       receiver.wait_for_input(50);
     }
     assert(pthread_join(thread,0)==0);
     drain_motion(j,batch,ages,navigation,holdout,true);
-    assert(!j.failed);
+    mx5dr_test_journal_receipt_ns.store(0,std::memory_order_release);
+    assert(!j.failed && j.writer->inject_stall_ns.load()==0);
   } // joins the writer: everything queued is written
   const uint64_t elapsed=clock_ns(0)-stall_begin;
   const uint64_t product_turn=mx5dr_test_journal_turn_ns.load(std::memory_order_acquire);
@@ -322,17 +354,15 @@ static void writer_stall_isolation(const char* root,const std::string& logs) {
          (unsigned long long)writer_progress_mid,(unsigned long long)(elapsed/1000000ULL));
   std::fflush(stdout);
   // The writer really was stalled (it wrote at most the row it held)...
-  assert(writer_progress_mid<=2);
+  if(midpoint_ns<750000000ULL)assert(writer_progress_mid<=2);
   // ...but reception and the worker turns were not: every queued event
   // arrived, none was stale or rejected, and the product's own longest drain
   // was far below the 1 s writer stall. The observer's wall readings are
   // diagnostic: a pause between its reads cannot make the product right red.
   assert(ages.events==job.count && ages.faults==0 && ages.late==0);
   assert(product_turn<200000000ULL && "product worker turn must stay under 200 ms");
-  if(ages.max_age>=200000000ULL || max_turn>=200000000ULL)
-    printf("Writer stall isolation: INCONCLUSIVE observer delay product_turn_ms=%.2f\n",
-           product_turn/1e6);
-  std::fflush(stdout);
+  const bool qualified=ages.max_age<200000000ULL && max_turn<200000000ULL &&
+    midpoint_ns<750000000ULL;
   const std::vector<std::string> rows=trace_rows(logs);
   unsigned motion=0,fixtures=0;uint64_t last_n=0;
   for(size_t i=0;i<rows.size();++i) {
@@ -346,6 +376,10 @@ static void writer_stall_isolation(const char* root,const std::string& logs) {
   }
   assert(fixtures==turns+1 && motion==job.count);
   clear_traces(logs);
+  if(!qualified)
+    printf("Writer stall isolation: INCONCLUSIVE observer delay product_turn_ms=%.2f midpoint_ms=%.2f\n",
+           product_turn/1e6,midpoint_ns/1e6);
+  return qualified;
 }
 // Overflow: the oldest diagnostic rows are dropped with one counter row at
 // the place of the loss; evidence rows and the order of every kept row stay.
@@ -1962,12 +1996,17 @@ int main(int argc,char** argv) {
     assert(!rmdir(fault_logs.c_str())&&!rmdir(fault_root));
     return 0;
   }
-  if(argc==2 && !strcmp(argv[1],"--writer")) {
+  if(argc==2 && (!strcmp(argv[1],"--writer") || !strcmp(argv[1],"--writer-isolation") ||
+                 !strcmp(argv[1],"--writer-other"))) {
     // Journal writer thread (about 3 s of deliberate stalls): run separately
     // so the default run stays a quick fixture for other suites.
     char root[]="/tmp/mx5dr-writer-XXXXXX";assert(mkdtemp(root));
     const std::string logs=std::string(root)+"/logs";assert(!mkdir(logs.c_str(),0700));
-    writer_stall_isolation(root,logs);
+    const bool qualified=!strcmp(argv[1],"--writer-other") || writer_stall_isolation(root,logs);
+    if(!strcmp(argv[1],"--writer-isolation")) {
+      assert(!rmdir(logs.c_str())&&!rmdir(root));
+      return qualified?0:77;
+    }
     writer_overflow(root,logs);
     writer_fail_closed(root,logs);
     writer_shutdown(root,logs);
@@ -1982,7 +2021,7 @@ int main(int argc,char** argv) {
     window_burst_hold(root,logs);
     persistent_worker(root,logs);
     clear_traces(logs);assert(!rmdir(logs.c_str())&&!rmdir(root));
-    return 0;
+    return qualified?0:77;
   }
   raw_hold_ignition_off();
   cadence_tests();

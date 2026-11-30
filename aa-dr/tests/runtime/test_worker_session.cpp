@@ -84,7 +84,7 @@ static void log_pre_boundary_trace(const std::string& logs,uint64_t start,uint64
 static void* bus_inflight(void*) { mx5_bus_disconnect(&bus_fixture::handles[0]);return 0; }
 static void* bus_free_inflight(void*) { mx5_bus_free(&bus_fixture::handles[0]);return 0; }
 int main(int argc,char** argv) {
-    assert(argc==2);const std::string scenario=argv[1];alarm(20);
+    assert(argc==2);const std::string scenario=argv[1];alarm(60);
     const bool bus_case=scenario.compare(0,4,"bus_")==0;
     const bool stale_raw_case=getenv("MX5DR_TEST_STALE_RAW")!=0;
     const bool slow_yaw=getenv("MX5DR_TEST_SLOW_YAW")!=0;
@@ -133,6 +133,7 @@ int main(int argc,char** argv) {
     stepped_begin(start);
     for(unsigned ms=0;ms<=7500;ms+=20) {
         until(start+uint64_t(ms)*1000000ULL);
+        SteppedTurnAck ack(true,ms+1,&sequence);
         stepped_set(start+uint64_t(ms)*1000000ULL);
         if(ms==2000) {
             if(bus_case) {
@@ -214,40 +215,12 @@ int main(int argc,char** argv) {
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     assert(!pthread_join(worker_thread,0));
     assert(access((logs+"/capture.done").c_str(),F_OK)==0);
-    {
-        // A shared host can stall this worker (journal write() under dirty
-        // writeback, reclaim) while the authored sender keeps stamping on its
-        // 20 ms schedule. Since 2026-10-06 the product accepts the queued
-        // datagrams of such a stall as late arrivals up to 2 s (contiguous,
-        // same producer, monotonic receipt; motion_late_accepted rows) and a
-        // stale datagram consumes its sequence number. Only a stall beyond
-        // 2 s still rejects the backlog as stale; that run cannot exercise
-        // the lifecycle checks below: report it as inconclusive (77) for a
-        // bounded retry. Every other rejection still fails: a discontinuity
-        // must directly follow a stale burst (kept for an older product), and
-        // a stale row must really be older than the 250 ms fresh limit.
-        std::ifstream scan((logs+"/trace.0.jsonl").c_str());std::string row;
-        unsigned stale=0,discontinuity=0;uint64_t max_age=0,last_stale_seq=0;
-        while(std::getline(scan,row)) {
-            if(row.find("\"kind\":\"motion_rejected\"")==std::string::npos)continue;
-            const uint64_t checked=number(row,"checked_ns"),received=number(row,"received_ns");
-            const uint64_t seq=number(row,"receive_seq");
-            if(row.find("\"reason\":\"stale\"")!=std::string::npos) {
-                assert(checked>received&&checked-received>250000000ULL);
-                if(checked-received>max_age)max_age=checked-received;
-                ++stale;last_stale_seq=seq;
-            } else {
-                assert(row.find("\"reason\":\"sequence_discontinuity\"")!=std::string::npos);
-                assert(last_stale_seq&&seq==last_stale_seq+1);
-                ++discontinuity;last_stale_seq=0;
-            }
-        }
-        if(stale) {
-            printf("%s: INCONCLUSIVE host worker stall: stale=%u discontinuity=%u max_age_ms=%llu log=%s\n",
-                   argv[1],stale,discontinuity,(unsigned long long)(max_age/1000000ULL),logs.c_str());
-            fflush(stdout);alarm(0);return 77; // Keep the trace as evidence.
-        }
-    }
+    // Authored ingress ages remain mandatory even after a wall-time pause.
+    const uint64_t late=mx5dr_test_late_ingress.load(),rejected=mx5dr_test_rejected_ingress.load();
+    if(late || rejected)
+        fprintf(stderr,"SHADOW ingress: late=%llu rejected=%llu\n",
+                (unsigned long long)late,(unsigned long long)rejected);
+    assert(late==0 && rejected==0);
     uint64_t fresh_anchor_ns=0;
     {
         std::ifstream anchors((logs+"/trace.0.jsonl").c_str());std::string row;

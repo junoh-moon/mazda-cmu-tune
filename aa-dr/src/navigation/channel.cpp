@@ -6,7 +6,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
-#ifdef MX5DR_TEST_STEP_CLOCK
+#if defined(MX5DR_TEST_STEP_CLOCK) || defined(MX5DR_TEST_JOURNAL_TURN)
 #include <atomic>
 #endif
 #include <poll.h>
@@ -29,12 +29,22 @@ extern std::atomic<uint64_t> mx5dr_test_rejected_ingress;
 }
 #endif
 
+#ifdef MX5DR_TEST_JOURNAL_TURN
+extern "C" std::atomic<uint64_t> mx5dr_test_journal_receipt_ns;
+#endif
+
 namespace mx5 { namespace navigation {
 namespace {
 uint64_t checked_time() {
 #ifdef MX5DR_TEST_STEP_CLOCK
     if(mx5dr_test_clock_on.load(std::memory_order_acquire))
         return mx5dr_test_clock_ns.load(std::memory_order_acquire);
+#endif
+#ifdef MX5DR_TEST_JOURNAL_TURN
+    // The one-in-flight writer fixture authors ingress time. It measures
+    // physical receive age separately, including any observer pause.
+    const uint64_t receipt=mx5dr_test_journal_receipt_ns.load(std::memory_order_acquire);
+    if(receipt)return receipt;
 #endif
     timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now) || now.tv_sec<0)return 0;

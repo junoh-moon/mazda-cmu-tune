@@ -69,6 +69,7 @@ void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
 // The ASSIST revocation test authors the monotonic clock the worker uses.
 #ifdef MX5DR_TEST_ASSIST_REVOKE
 extern "C" uint64_t mx5dr_test_assist_clock(void*);
+extern "C" void mx5dr_test_assist_turn(unsigned wait_ms);
 #endif
 // The journal writer-stall test needs a turn duration measured inside the
 // product: a descheduled observer outside drain_motion cannot inflate it.
@@ -2277,6 +2278,9 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Merely gating it by elapsed time would shift the tick with input cadence.
     // A failed wait falls back to the bounded sleep, avoiding an error spin.
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    if(assist)mx5dr_test_assist_turn(wait_ms);
+#endif
 #ifdef MX5DR_TEST_STEP_CLOCK
     // Acknowledge the completed turn with the step sampled at its start and
     // the newest input sequence it drained. Neither can credit a step that

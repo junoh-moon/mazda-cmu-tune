@@ -17,10 +17,10 @@
 #   - attempts are MX5DR_TIMING_RETRY_PAUSE (default 5) seconds apart, and
 #     each attempt line records the host load average at its start;
 #   - a test that needed more than one attempt, or failed every attempt, is
-#     appended to MX5DR_TIMING_LEDGER for the flaky report printed by
+#     appended to MX5DR_TIMING_LEDGER for the legacy timing retry report printed by
 #     tests/run_arm_all.sh (ARM_TIMING_RETRIES=n).
 # Exit 77 (a test's own "inconclusive host stall", as in
-# tests/runtime/run_worker_session.sh) counts as a failed attempt.
+# tests/runtime/run_fixture_case.sh) counts as a failed attempt.
 # Only tests listed as timing class in tests/run_arm_all.sh use this
 # wrapper; every other ARM test runs once.
 [ "$#" -ge 2 ] || { echo "usage: $0 <name> <command> [args...]" >&2; exit 2; }

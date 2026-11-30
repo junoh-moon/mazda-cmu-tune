@@ -195,7 +195,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_stale_speed
 	@set -e; for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do $(BUILD)/test_runtime_lds_association $$scenario; done
 	$(BUILD)/test_assist_worker
-	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do $(BUILD)/test_runtime_assist $$scenario; done
+	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_runtime_assist $$scenario; done
 	$(BUILD)/test_runtime
 	$(BUILD)/test_request_trace
 	$(BUILD)/test_request_observer
@@ -211,20 +211,21 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_journal
 	$(BUILD)/test_journal --adapter-fault
 	$(BUILD)/test_journal --late-adapter-fault
-	$(BUILD)/test_journal --writer
+	sh tests/runtime/run_fixture_case.sh $(BUILD)/test_journal --writer-isolation
+	$(BUILD)/test_journal --writer-other
 	@set -e; for scenario in startup during query invalid healthy; do $(BUILD)/test_journal --storage $$scenario; done
 	$(BUILD)/test_model_session
 	$(BUILD)/test_model_session_reset
 	$(BUILD)/test_model_session_reset bus
 	$(BUILD)/test_model_session_input
-	@set -e; for case in destroy recreate status failed_create ambiguous inflight bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight bus_free_inflight bus_late_same; do sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session $$case; done
-	MX5DR_TEST_STALE_RAW=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session bus_reuse
+	@set -e; for case in destroy recreate status failed_create ambiguous inflight bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight bus_free_inflight bus_late_same; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session $$case; done
+	MX5DR_TEST_STALE_RAW=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session bus_reuse
 	$(BUILD)/test_worker_beta motion_backpressure
 	@set -e; for case in main main_no_reverse contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed g3_park g3_stop g3_fault g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir g3_stop_moved; do $(BUILD)/test_worker_beta $$case; done
 	@set -e; for case in g3_garage g3_cancel g3_move; do sh tests/runtime/run_worker_beta_timing.sh $(BUILD)/test_worker_beta $$case; done
 	@MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_on.txt $(BUILD)/test_worker_beta g3_send && MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_off.txt $(BUILD)/test_worker_beta g3_send_off && python3 tests/runtime/g3_send_identity.py $(BUILD)/g3_send_on.txt $(BUILD)/g3_send_off.txt
-	MX5DR_TEST_SLOW_YAW=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session bus_reuse
-	@set -e; for case in bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight; do MX5DR_TEST_PREGAP=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session $$case; done
+	MX5DR_TEST_SLOW_YAW=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session bus_reuse
+	@set -e; for case in bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight; do MX5DR_TEST_PREGAP=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session $$case; done
 test-journal-boundaries:
 	@result=0; MX5DR_JOURNAL_BOUNDARY_BUILD=$(BUILD)/journal-boundaries CXX="$(CXX)" CC="$(CC)" sh tests/runtime/run_journal_boundaries.sh || result=$$?; [ "$$result" -eq 0 ] || [ "$$result" -eq 77 ]
 test-request-publication:

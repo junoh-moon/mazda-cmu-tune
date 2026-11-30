@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -246,12 +247,24 @@ int fsync(int fd)
     const char *path = getenv("WAA_TEST_LOG_SYNC");
     const char *times = getenv("WAA_TEST_LOG_TIMES");
     struct stat file, log;
-    if (!rc && times && !fstat(fd, &file) && S_ISDIR(file.st_mode) && getpid() == coordinator)
-        trial_sync_mark(times, "directory", "synced");
+    if (!rc && times && !fstat(fd, &file) && S_ISDIR(file.st_mode) && getpid() == coordinator) {
+        /* The checkpoint syncs the directory under the writer lock. Other
+           state-file syncs can share its timestamp and directory inode. */
+        int probe = openat(fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+        if (probe >= 0) {
+            int locked = flock(probe, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK;
+            close(probe);
+            if (locked)
+                trial_sync_mark(times, "directory", "synced");
+        }
+    }
     if (!rc && path && !fstat(fd, &file) && !stat("daemon.log", &log) &&
         file.st_dev == log.st_dev && file.st_ino == log.st_ino) {
-        if (times && getpid() == coordinator)
-            trial_sync_mark(times, "journal", "synced");
+        if (times && getpid() == coordinator) {
+            char edge[40];
+            snprintf(edge, sizeof edge, "bytes=%lld", (long long)file.st_size);
+            trial_sync_mark(times, "journal", edge);
+        }
         FILE *f = fopen(path, "w");
         if (f) {
             fprintf(f, "%ld", (long)file.st_size);

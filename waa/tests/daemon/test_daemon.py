@@ -2981,7 +2981,8 @@ class Trial(unittest.TestCase):
         self.assertTrue(snap.endswith("[end]\n"))
 
     def test_readiness_checkpoint_survives_sigkill(self):
-        self.use_clock()  # identify coordinator syncs while its monotonic clock runs normally
+        # Let unrelated AP start syncs and the checkpoint share a clock tick.
+        self.use_clock(stepped=True)
         synced = self.root / "log-sync-size"
         times = self.root / "log-times"
         self.env.update(WAA_TEST_LOG_SYNC=str(synced), WAA_TEST_LOG_TIMES=str(times))
@@ -2994,9 +2995,11 @@ class Trial(unittest.TestCase):
         row = re.search(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) dial=0\n", durable, re.M)
         self.assertIsNotNone(row, "ap_ready_ms absent from the synced journal")
         ready = int(row[1])
-        syncs = [r.split() for r in times.read_text().splitlines() if int(r.split()[2]) >= ready]
-        data = next(i for i, r in enumerate(syncs) if r[0] == "journal")
-        self.assertEqual(syncs[data + 1][0], "directory")
+        syncs = [r.split() for r in times.read_text().splitlines()]
+        data = next((i for i, (kind, size, _) in enumerate(syncs)
+                     if kind == "journal" and int(size.removeprefix("bytes=")) >= row.end()), None)
+        self.assertIsNotNone(data, f"missing checkpoint journal sync: {syncs}")
+        self.assertEqual([r[0] for r in syncs[data + 1:data + 2]], ["directory"], syncs)
         end = int(syncs[data + 1][2])
         print(f"readiness checkpoint={len(row[0])} bytes write+sync={end-ready} ms", flush=True)
         self.assertEqual(self.snapshot_syncs(), [])

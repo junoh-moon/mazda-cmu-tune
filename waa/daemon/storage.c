@@ -70,11 +70,18 @@ static int64_t alone_at = INT64_MIN / 2;
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
-/* Use only refill the main bucket would discard. This one small initial burst is
-   also included in the ten-hour retention bound. Keep room for a loss receipt. */
-enum { PATH_BURST = 1536, PATH_RECEIPT = 64 };
+/* Use only refill the main bucket would discard. The path burst is included in
+   the ten-hour retention bound; short credit starts empty and is never drawn
+   again on a same-boot restart. Keep room for a loss receipt. Paths are filled
+   first: a short-gap row may spend only the surplus left after the path budget
+   is full, so a busy minute's paths are never starved by one. */
+enum { PATH_BURST = 1536, SHORT_BURST = 1536, PATH_RECEIPT = 64 };
 static int64_t path_credit = PATH_BURST * 1000;
+static int64_t short_credit;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
+/* A refused short-gap row is reported once per gap minute, never once per retry. */
+static unsigned short_overflow;
+static int64_t short_counted[4]; /* gap minutes already counted (the preload's ring size) */
 static int detail_key;                 /* log_detail_key */
 /* floor: the credit (bytes) that must remain after the row; negative: debt */
 static int spend(size_t bytes, int64_t floor)
@@ -84,9 +91,14 @@ static int spend(size_t bytes, int64_t floor)
     if (last >= 0) {
         credit += (now - last) * BYTES_PER_SEC;
         if (credit > BURST_BYTES * 1000) {
-            path_credit += credit - BURST_BYTES * 1000;
-            if (path_credit > PATH_BURST * 1000)
-                path_credit = PATH_BURST * 1000;
+            int64_t spare = credit - BURST_BYTES * 1000;
+            int64_t want = PATH_BURST * 1000 - path_credit;
+            int64_t take = spare < want ? spare : want;
+            path_credit += take;
+            spare -= take;
+            short_credit += spare;
+            if (short_credit > SHORT_BURST * 1000)
+                short_credit = SHORT_BURST * 1000;
             credit = BURST_BYTES * 1000;
         }
     }
@@ -96,7 +108,9 @@ static int spend(size_t bytes, int64_t floor)
     credit -= bytes * 1000;
     return 1;
 }
-enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY, ROW_CHECKPOINT, ROW_PATH };
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY, ROW_CHECKPOINT, ROW_PATH, ROW_SHORT };
+/* row_minute: the gap minute of a video_short row, for its one-per-minute refusal count. */
+static int64_t row_minute;
 static int64_t row_floor(int kind)
 {
     return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
@@ -240,7 +254,9 @@ static int append_log(const char *line, int durable)
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
    for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
-   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). Kinds ending
+   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). The short-gap
+   measurement row is deliberately not here: note_measurement spends only surplus the full bucket discards,
+   so it yields to every row master writes. Kinds ending
    in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
    listen retries, the keeper's) stay ordinary events; test_storage.py
    test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
@@ -293,6 +309,25 @@ static int vnote(int kind, const char *fmt, va_list ap)
         if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 || path_credit - cost < PATH_RECEIPT * 1000)
             return 0;
         path_credit -= cost;
+        append_log(line, 0);
+        return 1;
+    }
+    if (kind == ROW_SHORT) {
+        int64_t cost = (int64_t)strlen(line) * 1000;
+        /* The same rule as a path, but on the surplus left after paths were topped
+           up: never main credit, never a borrow, never a log_rate_limited row. */
+        if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 ||
+            short_credit - cost < PATH_RECEIPT * 1000) {
+            for (unsigned i = 0; i < 4; i++)
+                if (short_counted[i] == row_minute + 1)
+                    break;
+                else if (i == 3) {
+                    short_counted[row_minute & 3] = row_minute + 1;
+                    short_overflow++;
+                }
+            return 0;
+        }
+        short_credit -= cost;
         append_log(line, 0);
         return 1;
     }
@@ -400,6 +435,38 @@ int note_detail(const char *fmt, ...)
     int written = vnote(ROW_BULK, fmt, ap);
     va_end(ap);
     return written;
+}
+
+/* The short-gap histogram is a surplus-funded measurement, like a stall path.
+   A refusal leaves no log_rate_limited row; it is counted once per gap minute
+   and reported by log_short_overflow at the first session end whose budget can
+   pay for that receipt. */
+int note_measurement(int64_t minute, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    row_minute = minute;
+    int written = vnote(ROW_SHORT, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
+int log_short_overflow(int final)
+{
+    (void)final;
+    char row[80];
+    if (!short_overflow)
+        return 0;
+    int64_t now = wpp_now_ms();
+    int n = snprintf(row, sizeof row, "%lld short_overflow n=%u\n", (long long)now, short_overflow);
+    /* A receipt is a surplus-funded row like any other. If the budget cannot
+       pay, write nothing and keep the count for a later teardown that can. */
+    if (short_credit < n * 1000)
+        return 0;
+    short_credit -= n * 1000;
+    append_log(row, 0);
+    short_overflow = 0;
+    return 1;
 }
 
 /* The one receipt row of an archive keep, the only record of what was

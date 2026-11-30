@@ -21,6 +21,11 @@
 #include <unistd.h>
 
 #define CAR_START_MS 9000000000LL
+/* S123c: a fresh preload record on each reconnect. The old fixture reused sid=1,
+   so every short row came from the first session and a displaced master row
+   could not be seen. */
+static unsigned review_sid = 1;
+static long long review_start = CAR_START_MS;
 static int64_t now = 1000000000;
 static volatile int64_t *worker_time;
 static pid_t fixture_pid;
@@ -388,6 +393,16 @@ static void video_state(int last)
         at += snprintf(text + at, sizeof text - at, "%s%lld/%u", i ? "," : "", 1000200000LL + i, 2345 - i);
     at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
                    (long long)now - 30000);
+    /* S123c: publish a completed nonzero histogram every minute, including the
+       wide four-sample form. Without this the ten-hour fixture priced
+       video_short at zero bytes: both the row-enabled and row-disabled runs
+       passed with no row written at all. */
+    if (!getenv("FIXTURE_NO_SHORT") && sec / 60 > 0) {
+        long long base = (long long)(sec / 60 - 1) * 60000;
+        at += snprintf(text + at, sizeof text - at,
+                       " short=%lld/40/1/0/0/0/0/0/1:%lld/105,%lld/125,%lld/200,%lld/160",
+                       sec / 60 - 1, base + 10105, base + 25125, base + 40200, base + 55160);
+    }
     char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/video", dir);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -407,11 +422,12 @@ static void car_video_state(int minute, int last)
     int quiet = !last && minute % 10 == 1;
     long long sec = now / 1000 - quiet;
     int at = snprintf(text, sizeof text,
-        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 vdrop=off sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 vdrop=off sid=%u ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
         "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=%lld last_ms=%lld sec=%lld",
-        last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 6 * minute, 6 * minute, (long long)now - 9000,
-        9 * minute, 6 * minute, 6 * minute, (long long)now - 8900, CAR_START_MS + 1500, sec * 1000, sec);
+        review_sid, last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 6 * minute, 6 * minute,
+        (long long)now - 9000, 9 * minute, 6 * minute, 6 * minute, (long long)now - 8900,
+        review_start + 1500, sec * 1000, sec);
     const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
     for (unsigned k = 0; k < 4; k++) {
         at += snprintf(text + at, sizeof text - at, "%s", names[k]);
@@ -444,6 +460,40 @@ static void car_video_state(int minute, int last)
                    clock_minute - !last, pairs, pairs);
     for (unsigned i = 0; i < 64; i++)
         at += snprintf(text + at, sizeof text - at, "%s3022", i ? "," : " lnear=");
+    /* Eligible short gaps in each of the last three complete minutes, at absolute
+       boot-clock end times. A minute that began before this player record existed
+       publishes no sample of it, and no sample from the future. Four samples and
+       a padded wide histogram are the normal case (158 of 166 owner-recorded
+       minutes had four); FIXTURE_SHORT_SAMPLES=3 prices the narrow, three-sample
+       row too. FIXTURE_NO_SHORT reproduces the master daemon (no short= key). */
+    if (!getenv("FIXTURE_NO_SHORT")) {
+        int samples = getenv("FIXTURE_SHORT_SAMPLES") ? atoi(getenv("FIXTURE_SHORT_SAMPLES")) : 4;
+        if (samples != 3) samples = 4;
+        const int offs[] = {10105, 25125, 40200, 55160};
+        const int dts[] = {105, 125, 200, 160};
+        const int bin[] = {3, 5, 6, 7};
+        for (int off = 2; off >= 0; off--) {
+            long long m = clock_minute - off, base = m * 60000;
+            if (m < CAR_START_MS / 60000 || m > sec / 60 || (m + 1) * 60000 <= review_start) continue;
+            int used[4], n = 0;
+            for (int k = 0; k < samples; k++)
+                if (base + offs[k] - dts[k] >= review_start && base + offs[k] <= (long long)sec * 1000)
+                    used[n++] = k;
+            if (!n) continue;
+            unsigned counts[8] = {0};
+            if (samples == 4) counts[3] = 40; /* two base36 digits per bin in the wide form */
+            for (int k = 0; k < n; k++)
+                if (bin[used[k]] != 3 || samples != 4) counts[bin[used[k]]] = 1;
+            at += snprintf(text + at, sizeof text - at, "%s%lld/",
+                           strstr(text, " short=") ? ";" : " short=", m);
+            for (int i = 0; i < 8; i++)
+                at += snprintf(text + at, sizeof text - at, "%s%u", i ? "/" : "", counts[i]);
+            at += snprintf(text + at, sizeof text - at, ":");
+            for (int k = 0; k < n; k++)
+                at += snprintf(text + at, sizeof text - at, "%s%lld/%d", k ? "," : "",
+                               base + offs[used[k]], dts[used[k]]);
+        }
+    }
     if (getenv("FIXTURE_BUSY_STALLS")) {
         unsigned minute = (unsigned)(now - CAR_START_MS - 1) / 60000;
         for (unsigned i = 0; i < 7; i++) {
@@ -787,6 +837,8 @@ static void car_reconnect(int m, int seconds, long long *rx)
     for (unsigned i = 0; i < sizeof start / sizeof *start; i++)
         car_row(start[i].kind, start[i].length);
     car_proc(m);
+    ++review_sid;
+    review_start = now;
     resource_sample("wireless", SAMPLE_ACTIVE);
     for (int second = 1; second <= seconds; second++) {
         car_second(rx);
@@ -1035,6 +1087,9 @@ int main(int argc, char **argv)
                 now += 1000;
                 fixture_link_tick(&until);
             }
+        /* One more Bluetooth status row, as a slightly busier drive sends it. */
+        if (getenv("FIXTURE_EXTRA_BCA"))
+            car_row("bca", 63);
         car_row("ap", 51);
         car_row("shim=idle", 35);
         car_row("shim_ended", 78); /* with this build's quiet_ms= tcp= */
@@ -1071,7 +1126,8 @@ int main(int argc, char **argv)
             for (int second = 0; second < 8; second++)
                 car_second(&rx);
             car_reconnect(minutes + 2, 58, &rx);
-            for (int second = 0; second < 8; second++)
+            /* The second reconnect a second early is an ordinary drive-to-drive variation. */
+            for (int second = 0; second < (getenv("FIXTURE_SEVEN_SECONDS") ? 7 : 8); second++)
                 car_second(&rx);
             car_reconnect(minutes + 4, 190, &rx);
         }
@@ -1448,6 +1504,14 @@ int main(int argc, char **argv)
                 written = note_checkpoint("%s", line);
             else if (!strncmp(line, "stall_path ", 11))
                 written = note_stall_path("%s", line);
+            else if (!strncmp(line, "short_path ", 11)) {
+                /* The real measurement writer with an explicit gap minute, so a test can drive
+                   its refusals at a fixed clock (no refill) and see the one-per-minute receipt. */
+                char *end;
+                long long minute = strtoll(line + 11, &end, 10);
+                written = note_measurement(minute, "%s", end + (*end == ' '));
+            } else if (!strcmp(line, "!short_final"))
+                log_short_overflow(1);
             else
                 written = note("%s", line);
         }

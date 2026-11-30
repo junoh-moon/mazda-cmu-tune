@@ -254,6 +254,96 @@ it belongs to the paired hand-off nearest the reported second boundary. Missing 
 the field absent. SAVE LOGS copies the rows into `wireless/daemon.log` or its rotated segment and
 checks the archive bytes on readback. [Preload measurement details](../aacfix/README.md#input-to-sink-delay)
 
+### Short video arrival gaps
+
+`video_short <min> <hist> <sample>` is one row per observed boot-clock minute per player
+record. All three fields are unsigned base36. `min*60000` is the interval's start in
+monotonic milliseconds; a reader adds it to each `sample` offset to get a gap's end time.
+The daemon waits for a publication in a later minute or an ended record before writing
+the row. A minute whose histogram is all zero writes no row; a missing row means no
+usable published histogram or no surplus left at the writer (see below). The last four
+clock minutes fit in the preload's ring.
+
+The eight `hist` characters are the counts in the inclusive bins 96–99 / 100–101 /
+102–103 / 104–112 / 113–124 / 125–149 / 150–199 / 200–250 ms, one base36 digit each
+(0–35). If a bin reaches 36 the field begins with `A` and the wide form follows with
+exactly two base36 digits per bin (high digit first, `00` for zero), up to the
+producer's 625-per-minute cap; a reader reads `A` plus sixteen digits, two at a
+time, and never a shortest-form digit. The adjacent bins show the shape
+around the stock 100 Hz reorder timer's nominal 100–110 ms hold. 111–112 ms allows
+a little scheduling delay. With millisecond timestamps, a nominal 102.4 ms beacon
+interval appears as 102 or 103 ms. The reorder timer can land in that same bin: the
+histogram alone cannot attribute an individual gap in 102–103 ms to either mechanism,
+while 100–101 ms is below the beacon and 104–112 ms above it. Both mechanisms and later
+stages can move an interval outside their nominal ranges.
+
+`sample` is up to four comma-separated base36 offsets from the minute in time order,
+or `-` when there are no 101–250 ms gaps. Each eligible interval has the same chance
+of remaining in the reservoir regardless of duration; the seed is a multiplicative
+hash of the minute, so a small boot minute does not always evict the same arrival.
+An individual sample's duration is not repeated in the journal row: the histogram
+carries the bin distribution. The samples can be matched to independently timestamped
+releases on the same boot clock. Use the adjacent `link` rows' `hfp`, `ps` and `ps2`
+sample counts with the latest `radio_assoc rxba` observation at each end. The link and
+histogram intervals have different boundaries, so compare stable stretches and treat
+transitions or missing samples as unknown.
+
+No aged counter appears in the row: omission means unavailable. In the stock
+3.0.35 kernel VM, `function_profile_enabled` and `kprobe_events` are absent and
+`perf_event_open` fails with errno 38 (ENOSYS), so there is no in-kernel call
+counter to read. Function tracing with `parent_ip ==` on
+`ieee80211_release_reorder_frame` does work: with a synthetic hole it printed
+three calls from the aged site (`reorder_release+0xc0`) and none from the
+in-order site (`+0x100`). Its measured cost is small: 20,000 reads of a stock
+sysfs parameter took a median 63.1 ms with `current_tracer=nop` and 70.1–72.4 ms
+with function tracing (about 0.35–0.47 microseconds more per read), the trace
+buffer is 16 KiB per CPU, and a bounded read of a 17,760-byte minute trace took
+less than the 10 ms clock resolution. But the tracer and filter are global: if
+the recorder exits without its cleanup, tracing stays on with the filter. One
+aged hole also emitted three release-helper calls sharing a timestamp, so a raw
+line count is not a hole count. This build therefore changes no kernel state:
+an independently captured, parent-filtered trace is needed to count and time
+aged releases.
+
+`video_short` is a measurement row, not a session record. `storage.c` writes it through
+the same surplus-funded mechanism as `stall_path`: it has its own budget (capped at
+1,536 B) that **starts empty** and is filled only with refill the full 32 KiB ordinary
+bucket would otherwise discard, after the path budget is full. There is no bootstrap:
+a daemon restart within a boot cannot draw the same bytes again, and the ten-hour
+retention bound stays intact. Stall paths are filled first, so a short-gap row can
+never take bytes a path needs, and it never spends ordinary credit or borrows. A row
+is admitted only while the ordinary bucket still holds at least the bulk floor plus
+its own width, and the short budget keeps 64 B for its receipt. A refused row writes
+**no** `log_rate_limited` row and costs no penalty; it is counted once per gap minute,
+never once per writer retry. Its `short_overflow n=<refused gap minutes>` receipt is
+charged to the same budget and is written only at a teardown the budget can pay for;
+otherwise the count waits for a later teardown. The three-gap car fixture writes rows
+of at most 49 B including the timestamp and newline; the largest form (four samples,
+a wide histogram and a four-character minute) is 68 B, or 69 B with a five-character
+minute, still below the 383 B row limit.
+
+A minute without a row has either no usable published histogram (an all-zero or absent
+`short=` field) or no surplus left after the stall paths. It is not a lost session
+record, and no reader should infer a zero-gap minute from it. Coverage depends on
+surplus, which exists only while the ordinary bucket is full: the measured road-mix
+fixture writes a row in **30/30 minutes** (63 B/min, 3,780 B/hour), and the ordinary
+30-minute car fixture in **20/30 minutes**. Replaying the owner's journal suffixes from
+boots 85 and 87 through the credit model (short-row admission checked before the
+flush's first ordinary spend, as in `storage.c`) gives **46/52 regular flushes on boot
+85** and **44/52 on boot 87**, plus the session-end flush on each boot. For the
+minutes this measurement exists for — a 40–120 ms gap count — that is **42/44 on boot
+85 and 9/13 on boot 87, 51/57 together**: the first minutes after a start have no
+surplus yet. The lowest ordinary credit before a flush is 28,032 B (boot 85) and
+27,813 B (boot 87); the short budget is 0 at the first flush. The earlier 52/52 and
+57/57 figures assumed the removed 1,536 B bootstrap. Those journals predate
+`video_short`, so the replay measures admission capacity: it assumes each completed
+minute had a nonzero histogram.
+
+With complete aged-release coverage, frequent gaps with zero aged releases rule out
+the host reorder hold for those gaps. Similar numbers of releases and gaps, a peak
+in the nominal timer range, and both disappearing during a call support the timer
+explanation. The power-save sample counts help check the competing explanation.
+
 ### Video start rows
 
 `video_start p=0 c=7 in=s7+8,l5,M1,S1,S1,S1,S1,S1` is a synthetic example. The row timestamp is

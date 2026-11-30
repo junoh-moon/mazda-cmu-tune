@@ -143,14 +143,6 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
-        delay = d / "phy-delay"
-        releasing = (d / "guard-release-at-phy").exists()
-        if releasing:
-            (d / "guard-release").touch()
-        if delay.exists():
-            time.sleep(float(delay.read_text()))
-        if releasing:
-            assert not (d / "ap/ready").exists(), "guard did not withdraw ready during iw phy"
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
@@ -253,12 +245,9 @@ elif name == "hostapd_cli":
         (d / "enable-on-second-status").replace(d / "initial-disabled")
         state = "HT_SCAN"
     state = refused() or state
-    # After a channel switch hostapd 2.6 takes the frequency of the kernel's
-    # CH_SWITCH_NOTIFY (hostapd_event_ch_switch): the fixture's "freq" file.
-    # (else the channel of the configuration in force, as hostapd 2.6 reports it)
     conf = d / "ap/hostapd.conf"
     chan = next((int(l[8:]) for l in conf.read_text().splitlines() if l.startswith("channel=")), 6) if conf.exists() else 6
-    freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2407 + 5 * chan
+    freq = 2407 + 5 * chan
     bssid = (d / "bssid").read_text().strip() if (d / "bssid").exists() else "02:10:20:30:40:50"
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.

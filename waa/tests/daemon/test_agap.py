@@ -102,7 +102,10 @@ class Agap(unittest.TestCase):
         recs, rows = self.check("dense")
         record = recs[0]
         older, newer = self.root / "daemon.log.1", self.root / "daemon.log"
-        older.write_text("0 startup boot=first\n" + rows[0] + "\n")
+        # v1.6.4–v1.6.9 AP rows can sit between parts of an audio record.
+        older.write_text("0 startup boot=first\n" + rows[0] + "\n"
+                         "101 ap chsw_probe n/a why=no-station ms=50\n"
+                         "102 ap chsw_link ping_gap_ms=800 ping_lost=6/148 tcp0=- tcp1=-\n")
         newer.write_text("\n".join(rows[1:record["k"]]) + "\n")
         output = subprocess.check_output([sys.executable, agap.__file__, older, newer], text=True, timeout=30)
         print(output.splitlines()[0], flush=True)

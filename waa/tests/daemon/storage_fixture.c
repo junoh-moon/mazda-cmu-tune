@@ -1072,8 +1072,7 @@ int main(int argc, char **argv)
                 note("%s", getenv("FIXTURE_AP_SNAPSHOT"));
         }
         /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
-           this build's stream rows and the channel-switch probe's two rows (and its ap_cmd row: it takes
-           more than a second) before the session's end; 42 s after the last minute. */
+           this build's stream rows before the session's end, 42 s after the last minute. */
         /* FIXTURE_SHORT_END: the session ends within the driver's 1 s statistics copy of its minute row,
            so the end wlfw has no fresh read and must print -, never a snapshot subtracted from itself. */
         if (!getenv("FIXTURE_SHORT_END"))
@@ -1101,9 +1100,6 @@ int main(int argc, char **argv)
         car_row("stream-aac", 202);
         car_row("stream_verdict", 95);
         car_row("stream_lowered", 80);
-        car_row("ap chsw_probe", 228);
-        car_row("ap chsw_link", 82);
-        car_row("ap_cmd", 38);
         car_row("finish", 182);
         for (int i = 0; i < 7; i++)
             car_row("bca", 63);

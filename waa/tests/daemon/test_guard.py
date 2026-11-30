@@ -318,44 +318,34 @@ for owner_alive in (False, True):
 print("PASS native guard records a death seen through stop first; a living owner's stop stays orderly")
 
 
-# The channel-switch probe (waa/ap/README.md "Channel switch probe") moves hostapd to another
-# frequency while the guard runs: ap.sh writes the target to chsw.freq first, and the guard takes
-# that frequency as hostapd's too. Any other frequency is still a definite mismatch.
-for told in (True, False):
-    with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
-        d = Path(root)
-        (d / "control").mkdir()
-        (d / "session").touch()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
-            socket.AF_INET, socket.SOCK_DGRAM
-        ) as dhcp:
-            inode = os.fstat(dhcp.fileno()).st_ino
-            (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
-            sock.bind(str(d / "control/wlan0"))
-            sock.settimeout(6)
-            ap = Hostapd(sock)
-            with guard(root) as p:
-                try:
-                    _, peer = ap.recv()
-                    ap.sock.sendto(STATUS, peer)
-                    _, peer = ap.recv()  # first loop sample
-                    ap.sock.sendto(STATUS, peer)
-                    if told:
-                        (d / "chsw.freq").write_text("2412\n")  # its creation wakes the guard
-                    else:
-                        (d / "chsw.other").touch()
-                    for _ in range(3 if told else 1):
-                        _, peer = ap.recv()
-                        ap.sock.sendto(STATUS.replace(b"freq=2437", b"freq=2412"), peer)
-                    if told:
-                        (d / "stop").touch()
-                    _, err = p.communicate(timeout=8)
-                finally:
-                    if p.poll() is None:
-                        p.kill()
-        text = err.decode()
-        if told:
-            assert p.returncode == 0 and "guard releasing AP" not in text, text
-        else:
-            assert p.returncode == 1 and "hostapd STATUS" in text, text
-print("PASS native guard takes the probe's announced frequency as hostapd's, and no other")
+# An INSTALL can replace the payload in the same boot and leave an old marker on the RAM disk.
+# The guard still checks the configured frequency.
+with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    (d / "session").touch()
+    (d / "chsw.freq").write_text("2412\n")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM
+    ) as dhcp:
+        inode = os.fstat(dhcp.fileno()).st_ino
+        (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
+        sock.bind(str(d / "control/wlan0"))
+        sock.settimeout(6)
+        ap = Hostapd(sock)
+        with guard(root) as p:
+            _, peer = ap.recv()
+            ap.sock.sendto(STATUS, peer)
+            _, peer = ap.recv()  # first loop sample
+            ap.sock.sendto(STATUS, peer)
+            (d / "wake").touch()
+            _, peer = ap.recv()
+            ap.sock.sendto(STATUS.replace(b"freq=2437", b"freq=2412"), peer)
+            try:
+                _, err = p.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                (d / "stop").touch()
+                _, err = p.communicate(timeout=8)
+    text = err.decode()
+    assert p.returncode == 1 and "hostapd STATUS" in text, (p.returncode, text)
+print("PASS native guard rejects a frequency mismatch despite a stale chsw.freq")

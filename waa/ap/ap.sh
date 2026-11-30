@@ -298,114 +298,16 @@ drain_stations() {
     fi
 }
 
-# Channel-switch probe (README "Channel switch probe"): "ap.sh chsw", run by the daemon at an
-# owner's stop (stop_waa.sh's daemon.stop: SAVE LOGS, TURN OFF, INSTALL, REMOVE) before it ends the
-# projection, while the supervisor, hostapd and the guard still run. Once per CMU start (the mark is
-# on the RAM disk). The sender (waa-daemon --ch-switch-probe, daemon/chsw.c) puts the switch
-# announcement into the beacon through hostapd's control socket, sends TI's command 103, and takes
-# the announcement out after the completion; it pings the phone and reads the projection's
-# connection around it. Two rows, numbers only; nothing that names the phone or the network.
-# Anything missing: one "n/a" row (or none, as before, when it is not an owner's stop of a ready AP
-# of ours), and the stop goes on exactly as without it.
-# Budget 8.5 s inside the daemon's 9 s limit (daemon/ap.c AP_CHSW_MS).
-# Reserve the sender's 6 s and a second for the stock timeout watcher. This
-# leaves 1.5 s for preflight, which took 1.01–1.12 s on the car. The optional
-# station read after the sender needs 2 s plus its own watcher second.
-chsw_budget=8500
-chsw_sender_s=6
-chsw_left() { now; [ "$((chsw_start + chsw_budget - now_ms))" -ge "$1" ]; }
-chsw_na() { now; log "chsw_probe n/a why=$1${2:+ $2} ms=$((now_ms - chsw_start))"; }
-chsw_probe() {
-    now && chsw_start=$now_ms || return 0
-    [ -f "$s/request" ] && read -r channel port saved_ip < "$s/request" &&
-        set_network "${saved_ip:-192.168.53.1}" || return 0
-    # A ready AP whose stop has not begun, stopped by an owner, hostapd ours, not yet tried this
-    # CMU start: else no row (as at a fault, a shutdown or the daemon's own releases).
-    [ -f "$s/ready" ] && [ ! -f "$s/stop" ] && [ ! -e "$s/chsw.done" ] &&
-        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ] && identity hostapd || return 0
-    chsw_sta=$(count_stations)
-    case $chsw_sta in
-        0) chsw_na no-station; return 0;;
-        1) ;;
-        ''|*[!0-9]*) chsw_na stations; return 0;;
-        *) chsw_na stations "sta=$chsw_sta"; return 0;;
-    esac
-    chsw_sender=${WAA_GUARD:-}
-    [ -n "$chsw_sender" ] || { chsw_na no-sender; return 0; }
-    # hostapd ENABLED and its frequency
-    chsw_from=$(bounded hostapd_cli -p "$s/control" -i wlan0 status | awk -F= '$1 == "state" {st = $2}
-        $1 == "freq" && $2 ~ /^[0-9]+$/ {f = $2} END {if (st != "ENABLED" || f == "") exit 1; print f}') ||
-        { chsw_na status; return 0; }
-    # Channel 1 from 6 or 11, 6 from 1: 1 is open in every regulatory table and away from 12/13,
-    # whose flags hostapd and the kernel treat apart. Not a disabled channel (the kernel would refuse
-    # the request only after the announcement is on air).
-    case $chsw_from in 2412) chsw_to=2437;; *) chsw_to=2412;; esac
-    iw phy | awk -v f="$chsw_to" '$1 == "*" && $2 == f && $3 == "MHz" {n = 1; if (index($0, "(disabled)")) n = 2}
-        END {exit n != 1}' || { chsw_na target "to=$chsw_to"; return 0; }
-    # The count in beacon intervals: at least 5, and a dozing phone (it wakes for each DTIM beacon:
-    # DTIM 1 tuned, hostapd's 2 plain) sees at least one beacon with the announcement.
-    chsw_dtim=2
-    if grep -qx 'dtim_period=1' "$s/hostapd.conf" 2>/dev/null; then chsw_dtim=1; fi
-    chsw_count=$((2 * chsw_dtim + 1)); [ "$chsw_count" -ge 5 ] || chsw_count=5
-    # The phone's address for the pings, the receiver's for its connection (kept in this shell).
-    chsw_peer=$(awk -v p="$prefix." -v me="$ap_ip" 'NR > 1 && $6 == "wlan0" && $3 == "0x2" &&
-        index($1, p) == 1 && $1 != me {print $1; exit}' "$net/arp" 2>/dev/null)
-    chsw_left "$((chsw_sender_s * 1000 + 1000))" || { chsw_na slow; return 0; }
-    # The one try is spent before anything changes: a CMU that dies inside it never repeats it.
-    # Recheck admission because release can start during preflight.
-    [ -f "$s/ready" ] && [ ! -f "$s/stop" ] || return 0
-    { printf '' > "$s/chsw.done"; } 2>/dev/null || { chsw_na mark; return 0; }
-    # The guard compares hostapd's frequency: it takes this one too from now on.
-    { printf '%s\n' "$chsw_to" > "$s/chsw.freq"; } 2>/dev/null || { chsw_na guard; return 0; }
-    chsw_out=$(busybox timeout -t "$chsw_sender_s" -s KILL "$chsw_sender" --ch-switch-probe wlan0 "$chsw_to" \
-        "$chsw_count" "$s/control/wlan0" "${chsw_peer:--}" "$ap_ip:$port" 2>/dev/null 8>&- 9>&-)
-    chsw_rc=$?
-    [ "$chsw_rc" != 137 ] || { chsw_na timeout; return 0; }
-    [ "$chsw_rc" = 0 ] || { chsw_na sender; return 0; }
-    # Words of letters, digits, "_", "=", "/" and "-" only (no glob in "set --").
-    case $chsw_out in *[!a-z0-9_=/\ -]*) chsw_na output; return 0;; esac
-    set -- $chsw_out
-    [ "${1:-}" = chsw ] || { chsw_na output; return 0; }
-    shift
-    for chsw_key in setup set update req req_ms event event_ms event_freq clear ht hostapd_freq sta_events \
-        ping_gap_ms ping_lost tcp0 tcp1; do eval "chsw_$chsw_key="; done
-    for chsw_field do
-        chsw_key=${chsw_field%%=*}
-        case $chsw_key in
-            setup|set|update|req|req_ms|event|event_ms|event_freq|clear|ht|hostapd_freq|sta_events|ping_gap_ms|ping_lost|tcp0|tcp1)
-                eval "chsw_$chsw_key=\${chsw_field#*=}";;
-        esac
-    done
-    for chsw_key in setup set update req req_ms event event_ms event_freq clear ht hostapd_freq sta_events \
-        ping_gap_ms ping_lost tcp0 tcp1; do
-        eval "[ -n \"\$chsw_$chsw_key\" ]" || { chsw_na output; return 0; }
-    done
-    [ "$chsw_setup" = 0 ] || { chsw_na not-sent "req=$chsw_setup"; return 0; }
-    chsw_after=n/a; chsw_inactive=n/a; chsw_signal=n/a
-    # Is the station still listed, how long since it was heard, at what signal (numbers only).
-    if chsw_left 3000 && chsw_dump=$(iw dev wlan0 station dump); then
-        set -- $(printf '%s\n' "$chsw_dump" | awk '$1=="Station" {n++}
-            n==1 && $1=="inactive" && $3 ~ /^[0-9]+$/ {ina=$3} n==1 && $1=="signal:" && $2 ~ /^-?[0-9]+$/ {sig=$2}
-            END {printf "%d %s %s\n", n, ina == "" ? "n/a" : ina, sig == "" ? "n/a" : sig}')
-        [ "$#" != 3 ] || { chsw_after=$1; chsw_inactive=$2; chsw_signal=$3; }
-    fi
-    now
-    log "chsw_probe set=$chsw_set update=$chsw_update req=$chsw_req req_ms=$chsw_req_ms event=$chsw_event event_ms=$chsw_event_ms from=$chsw_from to=$chsw_to count=$chsw_count event_freq=$chsw_event_freq clear=$chsw_clear ht=$chsw_ht hostapd_freq=$chsw_hostapd_freq sta_before=$chsw_sta sta_after=$chsw_after inactive_ms=$chsw_inactive signal=$chsw_signal sta_events=$chsw_sta_events ms=$((now_ms - chsw_start))"
-    log "chsw_link ping_gap_ms=$chsw_ping_gap_ms ping_lost=$chsw_ping_lost tcp0=$chsw_tcp0 tcp1=$chsw_tcp1"
-}
-
 # "down" waits this long for the supervisor's lock after its stop request (whose time it
 # writes into the stop file): the teardown at its documented worst (with the phone, both rules
-# and the address about 23 bounded calls and 22 s) and 10 s of margin. The channel-switch probe
-# no longer runs inside it (the daemon calls "chsw" before "down"); it was 35 s while it did.
+# and the address about 23 bounded calls and 22 s) and 10 s of margin.
 # The daemon bounds "down" at 37 s (waa/daemon/ap.c: this wait, ap.sh's start and its own
 # cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and the
-# daemon's exit 120 s (tests/teardown.py checks the order and the 5 s left of the 120 s).
+# daemon's exit 120 s (tests/teardown.py checks the order and at least 5 s of margin).
 down_wait=32
 
 # $1: the supervisor's exit status, from its EXIT trap only ("down" and the
-# start of "up" give none). Nothing here asks for a channel switch (README
-# "Channel switch probe": v1.6.4's bare request left the transmit queues stopped).
+# start of "up" give none).
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
@@ -735,17 +637,13 @@ case $action in
         # The credentials file is stdin: no child may inherit it (opus-a F7).
         exec 0</dev/null
         validate || exit 1;;
-    down|status|chsw) [ "$#" = 1 ] || die 'unexpected arguments';;
-    *) die 'usage: ap.sh up CHANNEL PORT | down | status | chsw';;
+    down|status) [ "$#" = 1 ] || die 'unexpected arguments';;
+    *) die 'usage: ap.sh up CHANNEL PORT | down | status';;
 esac
 if [ ! -d "$s" ]; then mkdir -m 700 "$s" 2>/dev/null || [ -d "$s" ] || die 'cannot create private run directory'; fi
 [ ! -L "$s" ] && [ "$(stat -c '%u:%a' "$s")" = "$(id -u):700" ] || die 'unsafe run directory owner or permissions'
 if [ "$action" = status ]; then
     status; exit $?
-fi
-# Lock-free like status: it runs beside the supervisor, before the daemon's "down".
-if [ "$action" = chsw ]; then
-    chsw_probe; exit 0
 fi
 # Serialize admitting a worker and requesting stop. The second lock lasts
 # for the radio session, including cleanup. A crashed worker releases it.

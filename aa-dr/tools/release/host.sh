@@ -20,7 +20,7 @@ echo "unittest totals: $(grep -E '^Ran [0-9]+ tests' "$out" | awk '{s+=$2} END {
 echo "WORKER_BETA_TIMING_RETRY lines: $(grep -c WORKER_BETA_TIMING_RETRY "$out")"
 evidence host-tests.txt
 # The wireless parts' own host suites: `make -k -C waa test` (daemon, evidence, guard, storage,
-# stream, video, video window, channel switch, TCP tune, e2e) and the AP script's suite
+# stream, video, video window, TCP tune, e2e) and the AP script's suite
 # (host fixtures, the stock ash, stock BusyBox and stock hostapd). Until 1.0.15 only the
 # per-change gates ran them; a link error in one of their fixtures went unnoticed that way.
 # About 20 minutes on the release server (2026-11-23: 05:50-06:10 for both).

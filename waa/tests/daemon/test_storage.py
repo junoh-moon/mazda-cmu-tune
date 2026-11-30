@@ -2612,10 +2612,14 @@ class Storage(unittest.TestCase):
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        # The two core rows draw ordinary credit for the entire hour. Paths can
-        # spend only the separate burst and refill that would otherwise expire.
-        required = gap_minute + per_minute[5]["stall"] + max(busy)
-        self.assertLessEqual(max(0, required - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
+        # The core rows draw ordinary credit for the entire hour. Paths and
+        # short-gap rows (including their receipt) spend surplus credit.
+        # The replay above still prices all of them in its total flash traffic.
+        ordinary_gap_minute = gap_minute - per_minute[5]["video_short"] - per_minute[5]["short_overflow"]
+        required = ordinary_gap_minute + per_minute[5]["stall"] + max(busy)
+        hour_credit = max(0, required - self.BUDGET_PER_MINUTE) * 60
+        print(f"core hour uses {hour_credit}/{burst - reserve} B of ordinary burst credit", flush=True)
+        self.assertLessEqual(hour_credit, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

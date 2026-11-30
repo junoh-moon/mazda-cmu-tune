@@ -644,6 +644,23 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
         self.assertEqual(rows, [seed, *paths[:7], detail, *events, "log_rate_limited detail=volatile.snap"])
 
+    # The short budget is separate from the ordinary burst and the path budget.
+    # Keep these expectations literal: raising the product constant tenfold must
+    # fail these tests rather than rewrite what the budget is allowed to spend.
+    SHORT_BURST = 1536  # storage.c SHORT_BURST
+    SHORT_ROW = 69      # the widest video_short form (waa/daemon/README.md)
+    SHORT_RECEIPT = len("1000000000 short_overflow n=1\n")
+    PATH_RECEIPT = 64   # storage.c PATH_RECEIPT, kept in both spill budgets
+
+    def short_row(self, minute, size=SHORT_ROW):
+        text = f"video_short {minute} 01000000 2t pad="
+        return text + "x" * (size - len("1000000000 ") - len(text) - 1)
+
+    def surplus_lines(self, ms=600000):
+        """Seed the writer's clock, then let an idle interval's discarded refill
+        top up the path budget and fill the short budget to its cap."""
+        return ["link seed=1", f"+{ms}", "bca warm=1"]
+
     def test_short_row_never_spends_ordinary_credit(self):
         """The central rule: a short-gap row is funded only by surplus. Admit one
         while the ordinary bucket is high, then spend the ordinary rows exactly
@@ -653,7 +670,7 @@ class Storage(unittest.TestCase):
 
         seed = row("link seed=1", 100)
         warm = row("bca warm=1", 100)  # the row that takes the discarded refill
-        short = "short_path 1 " + row("video_short 1 01000000 2t", 100)
+        short = "short_path 1 " + row("video_short 1 01000000 2t", self.SHORT_ROW)
         detail = row("cpu sample=1", 100)
         # At a fixed clock fill the 32 KiB ordinary bucket to its 80-byte floor.
         full, tail = divmod(32768 - 100 - 100 - 80, 200)
@@ -664,6 +681,57 @@ class Storage(unittest.TestCase):
                         "the surplus row must be admitted")
         self.assertEqual(sum(r.startswith("bca i=") for r in rows), len(events),
                          "a short row must not spend ordinary credit")
+
+    def test_short_rows_spend_their_budget_and_stop_at_its_cap(self):
+        """Fixed clock: one idle minute's discarded refill fills the short budget.
+        Every admitted row must pay for itself, and no more than the cap (less the
+        receipt reserve) may be admitted; the rest are refused without touching
+        ordinary credit."""
+        want = (self.SHORT_BURST - self.PATH_RECEIPT) // self.SHORT_ROW
+        lines = self.surplus_lines() + [f"short_path {m} " + self.short_row(m)
+                                       for m in range(1, want + 60)]
+        rows = self.rows_at(lines)
+        admitted = [r for r in rows if r.startswith("video_short ")]
+        self.assertEqual(len(admitted), want, "a short row must spend its budget")
+        self.assertLessEqual(sum(11 + len(r) for r in admitted), self.SHORT_BURST - self.PATH_RECEIPT)
+        self.assertNotIn("log_rate_limited", "".join(rows), "a surplus refusal wrote a loss row")
+
+    def test_short_overflow_receipt_spends_the_budget(self):
+        """The loss receipt is a surplus-funded row too. Give the budget one
+        teardown more than it can pay for: the last receipt must stay pending,
+        so a product that writes receipts for free writes one too many."""
+        admitted = (self.SHORT_BURST - self.PATH_RECEIPT) // self.SHORT_ROW
+        fit = (self.SHORT_BURST - admitted * self.SHORT_ROW) // self.SHORT_RECEIPT
+        # Drain the budget with rows first; every row after that is a refusal and
+        # each teardown tries to report it with one receipt.
+        lines = self.surplus_lines() + [f"short_path {m} " + self.short_row(m)
+                                       for m in range(1, admitted + 1)]
+        for minute in range(admitted + 1, admitted + fit + 3):
+            lines += [f"short_path {minute} " + self.short_row(minute), "!short_final"]
+        rows = self.rows_at(lines)
+        receipts = [r for r in rows if r.startswith("short_overflow ")]
+        self.assertEqual(len(receipts), fit, "each receipt must spend its bytes")
+        self.assertEqual(set(receipts), {"short_overflow n=1"}, receipts)
+
+    def test_surplus_tops_up_paths_before_short_rows(self):
+        """When surplus is smaller than the path budget's shortfall, paths take
+        all of it: a short row must not be admitted before the path is funded."""
+        def path(i, row=200):
+            # the fixture re-adds the 11-byte "stall_path " kind after its prefix
+            text = f"at={i} pad="
+            return text + "x" * (row - 11 - len("stall_path ") - len(text) - 1)
+
+        # Seven 200 B paths leave 136 B of the 1,536 B path budget. 20 s of idle
+        # discards 1,020 B from the full ordinary bucket - less than the path's
+        # 1,400 B shortfall, so no byte reaches the short budget.
+        lines = ["link seed=1"] + ["stall_path " + path(i) for i in range(7)]
+        lines += ["+20000", "bca warm=1", "stall_path " + path(7),
+                  f"short_path 9 {self.short_row(9)}"]
+        rows = self.rows_at(lines)
+        self.assertEqual(sum(r.startswith("stall_path ") for r in rows), 8,
+                         "discarded refill must top up the path budget first")
+        self.assertFalse([r for r in rows if r.startswith("video_short ")],
+                         "a short row took bytes the path budget needed")
 
     def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
         """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
@@ -2052,17 +2120,19 @@ class Storage(unittest.TestCase):
         path_burst = re.search(r"PATH_BURST = (\d+)", source)
         self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
         sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
-        # Every one-off burst the writer can emit at start must be charged here.
-        # A 1,536 B short-credit bootstrap breaks this bound by 1,127 B (v123a4):
-        # the writer must start from zero and fill only from discarded refill.
+        # Every one-off burst the writer can hold must be charged here, not just
+        # one it starts with: the short budget fills from discarded refill at any
+        # time in the session, so it can be full when a 10-hour window begins.
+        # A bootstrap is still forbidden: it would spend the same flash twice.
         seed = re.search(r"static int64_t short_credit(?:\s*=\s*([^;]+))?;", source)
         self.assertIsNotNone(seed, "charge the short credit to retention")
-        if seed[1] and seed[1].strip() not in ("0", "0LL"):
-            short_burst = re.search(r"SHORT_BURST = (\d+)", source)
-            self.assertIsNotNone(short_burst, "price the short-credit bootstrap")
-            sealed -= int(short_burst[1])
+        self.assertTrue(not seed[1] or seed[1].strip() in ("0", "0LL"),
+                        "a short-credit bootstrap spends flash twice")
+        short_burst = re.search(r"SHORT_BURST = (\d+)", source)
+        self.assertIsNotNone(short_burst, "price the short burst to retention")
+        sealed -= int(short_burst[1])
         hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
-        self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
+        self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.4f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
         # The installer's flash budget counts both segments.
         space = (Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_space.sh").read_text()

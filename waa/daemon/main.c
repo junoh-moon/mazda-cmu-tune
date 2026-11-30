@@ -1640,6 +1640,7 @@ static int run(void)
         ? watch_wifi_file(watch, setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), &blm_name,
                           IN_CREATE | IN_MOVED_TO)
         : -1;
+    int check_blm = 1; /* Check after subscribing, including an already-published marker. */
     d.ready_ms = -1; /* ignore stale markers until our own worker starts */
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -1681,12 +1682,23 @@ static int run(void)
                                           IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
             next_wifi = 0; /* check after watching, including an already-published row */
         } else if (wifi_watched && wifi_checked && !wifi_boot_pending()) {
-            if (pick_watch >= 0 && pick_watch != shim_watch)
+            /* The selector and BLM marker normally share the /tmp watch. */
+            if (pick_watch >= 0 && pick_watch != shim_watch && pick_watch != blm_watch)
                 inotify_rm_watch(watch, pick_watch);
-            if (wifi_watch >= 0 && wifi_watch != pick_watch && wifi_watch != shim_watch)
+            if (wifi_watch >= 0 && wifi_watch != pick_watch && wifi_watch != shim_watch && wifi_watch != blm_watch)
                 inotify_rm_watch(watch, wifi_watch);
             pick_watch = wifi_watch = -1;
             wifi_watched = 0;
+        }
+        if (check_blm && blm_watch >= 0) {
+            check_blm = 0;
+            if (radio_boot_ready()) {
+                if (worker_started)
+                    ap_wake_waiter("marker.wait");
+                if (blm_watch != pick_watch && blm_watch != wifi_watch && blm_watch != shim_watch)
+                    inotify_rm_watch(watch, blm_watch);
+                blm_watch = -1;
+            }
         }
         if (!d.recovery && !d.record.stopped && wifi_boot_pending() &&
             (now >= next_wifi || now >= wifi_deadline)) {
@@ -2061,9 +2073,8 @@ static int run(void)
                         inotify_rm_watch(watch, shim_watch);
                     shim_watch = -1; /* keep selector and stock Wi-Fi watches alive */
                 }
-                if (worker_started && e->len && e->wd == blm_watch && !strcmp(e->name, blm_name) &&
-                    radio_boot_ready())
-                    ap_wake_marker_wait();
+                if ((e->mask & IN_Q_OVERFLOW) || (e->len && e->wd == blm_watch && !strcmp(e->name, blm_name)))
+                    check_blm = 1;
                 if (e->len && e->wd == pick_watch && !strcmp(e->name, pick_name))
                     next_wifi = 0;
                 if (e->len && e->wd == wifi_watch && !strcmp(e->name, wifi_name)) {

@@ -249,11 +249,11 @@ int ap_start(void)
     return 0;
 }
 
-void ap_wake_marker_wait(void)
+void ap_wake_waiter(const char *file)
 {
     char path[512], value[32];
     if (worker <= 1 ||
-        snprintf(path, sizeof path, "%s/marker.wait", setting("WAA_AP_RUN", "/var/run/waa-ap")) >= (int)sizeof path ||
+        snprintf(path, sizeof path, "%s/%s", setting("WAA_AP_RUN", "/var/run/waa-ap"), file) >= (int)sizeof path ||
         read_text(path, value, sizeof value) <= 0)
         return;
     char *end;

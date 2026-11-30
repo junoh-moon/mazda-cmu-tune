@@ -409,7 +409,7 @@ down_wait=32
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
-    rm -f "$s/ready" "$s/marker.wait" || return 1
+    rm -f "$s/ready" "$s/marker.wait" "$s/carrier.wait" || return 1
     clean_rc=0
     drained=no
     if identity hostapd; then
@@ -487,22 +487,24 @@ radio_evidence() {
     log "uptime $(uptime_s)"
 }
 
-# The daemon's inotify event can end the one-second sleep. Publish our PID
-# only after arming the trap, then recheck the marker on both sides of the
-# launch. In ash, a trapped signal interrupts wait even if the child is alive.
-marker_wait_wake() {
-    if [ -n "$marker_sleep" ] && [ -f "$marker" ]; then
-        kill "$marker_sleep" 2>/dev/null || :
+stock_marker_ready() { [ -f "$marker" ]; }
+
+# Publish the waiter's PID only after arming USR1. Check the condition on
+# both sides of the sleep launch, in case the edge races its PID assignment.
+# A trapped signal interrupts ash's wait even if the child is still alive.
+wake_radio_tick() {
+    if [ -n "$radio_sleep" ] && "$1"; then
+        kill "$radio_sleep" 2>/dev/null || :
     fi
 }
 
-wait_marker_tick() {
-    [ -f "$marker" ] && return 0
+wait_radio_tick() {
+    "$1" && return 0
     sleep 1 8>&- 9>&- &
-    marker_sleep=$!
-    marker_wait_wake
-    wait "$marker_sleep" || wait "$marker_sleep" || :
-    marker_sleep=
+    radio_sleep=$!
+    wake_radio_tick "$1"
+    wait "$radio_sleep" || wait "$radio_sleep" || :
+    radio_sleep=
 }
 
 # The worker starts at ~25 s of uptime and the BLM reaches STARTED at 37-42 s
@@ -512,7 +514,7 @@ preflight() {
     elapsed=0; owner=; mode_reply=; why=
     marker_up=; marker_polls=0; owner_rounds=0
     diag=preflight_evidence
-    marker_sleep=; marker_waiting=no
+    radio_sleep=; marker_waiting=no
     while :; do
         [ ! -f "$s/stop" ] || exit 0
         if markers; then
@@ -537,11 +539,11 @@ preflight() {
         [ "$elapsed" -lt 60 ] || die "$why after 60 s"
         if [ -n "$missing" ]; then
             if [ "$marker_waiting" = no ]; then
-                trap marker_wait_wake USR1
+                trap 'wake_radio_tick stock_marker_ready' USR1
                 printf '%s\n' "$$" > "$s/marker.wait"
                 marker_waiting=yes
             fi
-            wait_marker_tick
+            wait_radio_tick stock_marker_ready
         else
             sleep 1
         fi
@@ -648,21 +650,31 @@ start_stop_check() {
     exit 0
 }
 
-# Give the driver one second to raise carrier before starting the existing
-# readiness rounds. Only the ordinary rounds query hostapd, once per round.
+carrier_ready() {
+    carrier=
+    { read -r carrier < "$sys/carrier"; } 2>/dev/null || :
+    [ "$carrier" = 1 ]
+}
+
+# Start the ordinary readiness rounds at the carrier edge or after a single
+# fallback tick. Those rounds alone query hostapd.
 wait_link() {
     [ -e "$sys/carrier" ] || return 0
     for attempt in first second; do
         start_stop_check
         kill -0 "$host_pid" 2>/dev/null || return 0
         link_polls=$((link_polls+1))
-        carrier=
-        { read -r carrier < "$sys/carrier"; } 2>/dev/null || :
-        if [ "$carrier" = 1 ]; then
+        if carrier_ready; then
             now; carrier_up=$now_up
             return 0
         fi
-        [ "$attempt" != first ] || sleep 1
+        if [ "$attempt" = first ]; then
+            trap 'wake_radio_tick carrier_ready' USR1
+            printf '%s\n' "$$" > "$s/carrier.wait"
+            wait_radio_tick carrier_ready
+            trap '' USR1
+            : > "$s/carrier.wait"
+        fi
     done
 }
 

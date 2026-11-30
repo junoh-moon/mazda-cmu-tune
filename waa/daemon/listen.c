@@ -3,7 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <net/if.h>
+#include <linux/if.h>
 #include <poll.h>
 #include <linux/rtnetlink.h>
 #include <signal.h>
@@ -119,7 +119,7 @@ static int transient(const struct receiver *s)
 
 static int address_watch(void)
 {
-    struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR};
+    struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_LINK};
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof addr)) {
         close(fd);
@@ -185,6 +185,23 @@ void address_health(void)
 int address_watch_fd(void) { return addr.watch; }
 int address_sync_fd(void) { return addr.result; }
 
+static void carrier_event(const struct nlmsghdr *h)
+{
+    if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+        return;
+    const struct ifinfomsg *link = NLMSG_DATA(h);
+    if (!(link->ifi_flags & IFF_LOWER_UP))
+        return;
+    int len = IFLA_PAYLOAD(h);
+    for (struct rtattr *r = IFLA_RTA(link); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
+        if (r->rta_type == IFLA_IFNAME && RTA_PAYLOAD(r) == sizeof "wlan0" &&
+            !memcmp("wlan0", RTA_DATA(r), sizeof "wlan0")) {
+            ap_wake_waiter("carrier.wait");
+            return;
+        }
+    }
+}
+
 /* The watch is subscribed before the snapshot starts. A matching notification
    after that point is authoritative, including a delete followed by an add. */
 static int address_events(void)
@@ -206,6 +223,10 @@ static int address_events(void)
     for (struct nlmsghdr *h = &buf.header; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
         if (h->nlmsg_type == NLMSG_OVERRUN)
             return -1;
+        if (h->nlmsg_type == RTM_NEWLINK) {
+            carrier_event(h);
+            continue;
+        }
         if ((h->nlmsg_type != RTM_NEWADDR && h->nlmsg_type != RTM_DELADDR) ||
             h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
             continue;

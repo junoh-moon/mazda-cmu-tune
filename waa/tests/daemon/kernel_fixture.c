@@ -74,6 +74,14 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
         clock_words[1] = offset_ms;
     int rc = real_poll(fds, count, timeout);
     if (main_loop) {
+        const char *wakes = getenv("WAA_TEST_INOTIFY_RETURNS");
+        if (wakes && (fds[3].revents & POLLIN)) {
+            FILE *log = fopen(wakes, "a");
+            if (!log)
+                abort();
+            fputc('w', log);
+            fclose(log);
+        }
         /* Publish the AP marker on poll return, so a held dial observes it in
            session_tick before the next worker check. */
         const char *publish = getenv("WAA_TEST_READY_ON_POLL");
@@ -144,6 +152,14 @@ int open(const char *path, int flags, ...)
         va_end(args);
     }
     note_open(path);
+    /* Race the already-published proof: the IPv4 event must be drained
+       between the coordinator's sysfs read and its admission decision. */
+    const char *drop = getenv("WAA_TEST_DROP_ADDRESS_AT_PROOF");
+    if (drop && getpid() == coordinator && !strcmp(path, drop)) {
+        if (unlink(getenv("WAA_TEST_ROUTE_ADDR")))
+            abort();
+        unsetenv("WAA_TEST_DROP_ADDRESS_AT_PROOF");
+    }
     /* A stepped test can wait until the worker's next send has queued its
        read result before changing the driver_state fixture or its clock. */
     const char *samples = getenv("WAA_TEST_DRIVER_SAMPLES");
@@ -530,7 +546,7 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
 #ifdef TEST_PRELOAD
 /* The AP fixture changes a file instead of configuring wlan0. Convert its
    ordered inotify edges to the IPv4 devinet notifications from Linux 3.0.35. */
-static int route_fd = -1;
+static int route_fd = -1, route_link_wd = -1;
 static char route_leaf[NAME_MAX + 1];
 
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
@@ -540,8 +556,16 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len)
         return 0;
     if (fd != route_fd || addr->sa_family != AF_NETLINK)
         return real(fd, addr, len);
-    if (((const struct sockaddr_nl *)addr)->nl_groups != RTMGRP_IPV4_IFADDR)
+    unsigned groups = ((const struct sockaddr_nl *)addr)->nl_groups;
+    if (groups != RTMGRP_IPV4_IFADDR && groups != (RTMGRP_IPV4_IFADDR | RTMGRP_LINK))
         abort();
+    route_link_wd = -1;
+    const char *sysfs = getenv("WAA_WLAN_SYS");
+    if ((groups & RTMGRP_LINK) && sysfs) {
+        route_link_wd = inotify_add_watch(fd, sysfs, IN_MOVED_TO);
+        if (route_link_wd < 0)
+            abort();
+    }
     char path[PATH_MAX];
     const char *assigned = getenv("WAA_TEST_ROUTE_ADDR");
     if (!assigned)
@@ -575,6 +599,33 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
         if (e->mask & IN_Q_OVERFLOW || (e->len && !strcmp(e->name, ".address-loss"))) {
             errno = ENOBUFS;
             return -1;
+        }
+        if (e->wd == route_link_wd && e->len && !strcmp(e->name, "carrier")) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof path, "%s/carrier", getenv("WAA_WLAN_SYS"));
+            FILE *carrier = fopen(path, "r");
+            if (!carrier)
+                abort();
+            int up = fgetc(carrier) == '1';
+            fclose(carrier);
+            /* Stock Linux 3.0.35 linkwatch reports carrier in ifi_flags and
+               rtnl_fill_ifinfo supplies IFLA_IFNAME (net/core/rtnetlink.c). */
+            struct {
+                struct nlmsghdr header;
+                struct ifinfomsg link;
+                struct rtattr ifname;
+                char name[8];
+            } row = {
+                .header = {.nlmsg_len = sizeof row, .nlmsg_type = RTM_NEWLINK},
+                .link = {.ifi_index = 2, .ifi_flags = up ? IFF_LOWER_UP : 0},
+                .ifname = {.rta_len = RTA_LENGTH(sizeof "wlan0"), .rta_type = IFLA_IFNAME},
+                .name = "wlan0",
+            };
+            if (used + sizeof row > msg->msg_iov->iov_len)
+                abort();
+            memcpy((char *)msg->msg_iov->iov_base + used, &row, sizeof row);
+            used += sizeof row;
+            continue;
         }
         if (!e->len || strcmp(e->name, route_leaf))
             continue;

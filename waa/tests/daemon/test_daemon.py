@@ -3169,27 +3169,69 @@ class Trial(unittest.TestCase):
     def test_deferred_probe_keeps_pending_ready(self):
         self.checkpoint_first_probe()
 
-    def test_stock_marker_wakes_waiting_ap_worker(self):
-        self.prepare_guard()
-        marker = Path(self.env["WAA_BLM_BOOT"])
-        marker.unlink()
+    def block_ap_sleep(self, condition):
         sleep = self.root / "bin/sleep"
-        sleep.write_text('''#!/bin/sh
-if [ ! -f "$WAA_BLM_BOOT" ]; then
+        sleep.write_text(f"""#!/bin/sh
+if [ "$1" = 1 ] && {{ {condition}; }}; then
     echo "$$" > "$FIXTURE/waiting-sleep"
     exec /bin/sleep 20
 fi
 exec /bin/sleep "$@"
-''')
+""")
         sleep.chmod(0o700)
-        self.start(bus=False, ready=False)
+
+    def waiting_ap_sleep(self):
         waiting = self.root / "waiting-sleep"
-        wait_for(lambda: waiting.exists() and waiting.stat().st_size)
+        try:
+            wait_for(lambda: waiting.exists() and waiting.stat().st_size, 12)
+        except AssertionError:
+            self.fail(f"AP worker did not enter its one-second wait\n{self.log()}")
         pid = int(waiting.read_text())
         self.addCleanup(self.kill_fixture_sleep, pid)
+        return pid
+
+    def test_stock_marker_wakes_waiting_ap_worker(self):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.use_clock()
+        marker = Path(self.env["WAA_BLM_BOOT"])
+        # On the CMU both boot files live in /tmp and share an inotify descriptor.
+        self.env["WAA_RADIO_PICK"] = str(marker.with_name("cmutune-radio"))
+        wakes = self.root / "inotify-wakes"
+        self.env["WAA_TEST_INOTIFY_RETURNS"] = str(wakes)
+        marker.unlink()
+        self.block_ap_sleep('[ ! -f "$WAA_BLM_BOOT" ]')
+        self.start(bus=False, ready=False)
+        pid = self.waiting_ap_sleep()
         marker.touch()
-        self.logged("starting radio at uptime", 6)
+        self.logged("starting radio at uptime", 8)
         self.assertFalse(Path(f"/proc/{pid}").exists(), "marker wait sleep was not reaped")
+        self.logged("reply=listen-ok")
+        self.logged("sample=ap-ready")
+        self.assertGreater(wakes.stat().st_size, 0, "the fixture saw no inotify wake")
+        before = wakes.stat().st_size
+        for i in range(16):
+            marker.with_name(f"tmp-noise-{i}").write_text("noise")
+        self.bca_cmd("signal 16 6 7 104 -")
+        self.logged("bca_signal_seen service=16")
+        wakes_after_ready = wakes.stat().st_size - before
+        self.assertEqual(wakes_after_ready, 0, "/tmp noise woke the ready daemon")
+        print(f"ready daemon inotify wakes from 16 /tmp creations={wakes_after_ready}", flush=True)
+
+    def test_wlan_carrier_wakes_waiting_ap_worker(self):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        carrier = self.root / "sys/carrier"
+        carrier.write_text("0\n")
+        (self.root / "carrier-gated").touch()
+        self.block_ap_sleep('read -r link < "$WAA_WLAN_SYS/carrier" && [ "$link" = 0 ]')
+        self.start(bus=False, ready=False)
+        pid = self.waiting_ap_sleep()
+        up = carrier.with_name("carrier-up")
+        up.write_text("1\n")
+        up.replace(carrier)
+        self.logged("ready at uptime", 8)
+        self.assertFalse(Path(f"/proc/{pid}").exists(), "carrier wait sleep was not reaped")
 
     @staticmethod
     def kill_fixture_sleep(pid):
@@ -3226,8 +3268,8 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         link = self.dial_link()
         self.logged("rfcomm source=signal")
         marker.touch()
-        self.logged("reply=listen-ok")
-        wait_for((self.root / "at-publication").exists, 12)
+        self.logged("reply=listen-ok", 15)
+        wait_for((self.root / "at-publication").exists, 15)
         self.daemon.send_signal(signal.SIGSTOP)
         try:
             status = Path(f"/proc/{self.daemon.pid}/status")
@@ -3244,6 +3286,29 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         wait_for(lambda: "ap_cmd action=status" in self.log() or "pty_write_ms=" in self.log(), 10)
         self.assertRegex(self.log(), r"ap_cmd action=status ms=\d+ rc=1",
                          "DHCP death after publication must trigger failed live status")
+        self.expect_hold(link)
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_fresh_proof_hostapd_died_at_arm(self):
+        link = self.change_real_ap_at_publication(
+            'read -r pid born < "$WAA_AP_RUN/hostapd.child" && kill -KILL "$pid" || exit\n'
+            'while read -r _ _ state _ < "/proc/$pid/stat" 2>/dev/null && [ "$state" != Z ]; '
+            'do sleep 0.01; done')
+        wait_for(lambda: "ap_cmd action=status" in self.log() or "pty_write_ms=" in self.log(), 10)
+        self.assertRegex(self.log(), r"ap_cmd action=status ms=\d+ rc=1",
+                         "hostapd death after publication must trigger failed live status at arm")
+        self.expect_hold(link)
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_fresh_proof_ipv4_removed_after_publication(self):
+        self.use_clock()
+        self.env["WAA_TEST_DROP_ADDRESS_AT_PROOF"] = str(self.root / "sys/carrier")
+        link = self.change_real_ap_at_publication(":")
+        wait_for(lambda: "ap_cmd action=status" in self.log() or "pty_write_ms=" in self.log(), 10)
+        self.assertFalse((self.root / "address").exists(), "fixture did not remove IPv4 at proof check")
+        self.assertNotIn("source=worker", self.log(), "queued IPv4 removal must reject the proof at arm")
+        self.assertRegex(self.log(), r"ap_cmd action=status ms=\d+ rc=1",
+                         "queued IPv4 removal must trigger failed live status before arm")
         self.expect_hold(link)
         self.assertNotIn("pty_write_ms=", self.log())
 
@@ -3309,6 +3374,24 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.expect_start(self.dial_with_ap_proof("99.75", born_offset=1), 10)
         self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
         self.assertIn("source=status", self.log())
+
+    def test_fresh_ap_proof_rechecks_native_facts_before_start(self):
+        self.use_clock(stepped=True)
+        self.shim.hold = True
+        link = self.dial_with_ap_proof("99.25")
+        self.addCleanup(self.resume_wall_clock)
+        try:
+            wait_for(lambda: self.shim.lines)
+            self.assertIn("source=worker proof_age_ms=750", self.log())
+            (self.root / "sys/address").write_text("02:11:22:33:44:56\n")
+            (self.ap / "different-bssid").touch()
+        finally:
+            self.shim.hold = False
+        wait_for(lambda: "ap-lost-before-offer" in self.log() or "pty_write_ms=" in self.log(), 6)
+        self.assertIn("ap-lost-before-offer", self.log(), "fresh proof must be rechecked before StartRequest")
+        self.expect_hold(link)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertNotIn("pty_write_ms=", self.log())
 
     def test_ap_proof_expiry_preserves_identity_check_at_ack(self):
         self.use_clock(stepped=True)

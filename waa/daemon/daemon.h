@@ -169,7 +169,7 @@ void ap_chsw(void);
 void ap_log_sync(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);
-void ap_wake_marker_wait(void);
+void ap_wake_waiter(const char *file);
 void ap_logs(void);
 int ap_log_fd(void);
 void ap_reap_pending(void);

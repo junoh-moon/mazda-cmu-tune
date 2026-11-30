@@ -47,8 +47,9 @@ startup clock begins when sending resumes after the six-second gap. A phone
 offer late by one AAC unit invalidates the timed drive when the named decoder
 queue loses a net 1,024 frames while the phone holds the offer, or a sounding
 device drains 1,024 silent frames beyond what its outstanding offers could
-supply and the measured interval exceeds its wait and CPU allowance. After a
-missed offer the phone resumes the original cadence. See the
+supply and the measured interval exceeds its wait and CPU allowance. Measure
+from the return of the previous send through the return of the current send.
+After a missed offer the phone resumes the original cadence. See the
 [WAA test guide](../README.md) for shared and reserved worker verdicts.
 With `--output`, each attempt has its own offer and receipt histories, signed
 codec-frame events, Stop timing windows and binary device-write trace. A

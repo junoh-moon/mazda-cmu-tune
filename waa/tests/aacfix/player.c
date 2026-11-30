@@ -181,7 +181,9 @@ int main(int argc, char **argv)
     static uint8_t buf[65536];
     int sync_probe = getenv("WAA_SYNC_PROBE") != NULL;
     int stop_probe = getenv("WAA_CAPTURE_STOP") != NULL;
-    long long wait_from = 0, wait_cpu = 0, wait_us = 0;
+    long long wait_from = sync_probe ? mono_us() : 0;
+    long long wait_cpu = sync_probe ? physical_cpu_us() : 0;
+    long long wait_us = 0;
     long long worst_wall = 0, worst_wait = 0, worst_cpu = 0, worst_excess = -10000000;
     long long gap_wall = 0, gap_wait = 0, gap_cpu = 0;
     int gap_sample = 0;
@@ -239,9 +241,12 @@ int main(int argc, char **argv)
         }
         if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
         long long before = mono_us();
-        if (sync_probe && wait_from) {
-            long long wall = before - wait_from;
-            long long cpu = physical_cpu_us() - wait_cpu;
+        rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
+        long long after = mono_us();
+        long long offer_cpu = sync_probe || stop_probe ? physical_cpu_us() : 0;
+        if (sync_probe) {
+            long long wall = after - wait_from;
+            long long cpu = offer_cpu - wait_cpu;
             long long excess = wall - wait_us - cpu;
             if (excess > worst_excess) {
                 worst_excess = excess;
@@ -252,13 +257,17 @@ int main(int argc, char **argv)
             scheduled++;
         }
         if (gap_sample) {
-            gap_wall = before - wait_from;
-            gap_cpu = physical_cpu_us() - wait_cpu;
+            gap_wall = after - wait_from;
+            gap_cpu = offer_cpu - wait_cpu;
             gap_wait = wait_us;
             gap_sample = 0;
         }
-        rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
-        fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
+        if (sync_probe || stop_probe) {
+            wait_from = after;
+            wait_cpu = offer_cpu;
+            wait_us = 0;
+        }
+        fprintf(log, "p %lld %lld %u\n", before, after, size);
         if (size <= sizeof g_unit) memcpy(g_unit, buf, size), g_unit_n = size;
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;
@@ -268,15 +277,10 @@ int main(int argc, char **argv)
         else {
             long long now = mono_us();
             due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333) : due + 21333;
-            /* Charge lateness outside the call to the driver. Product work
-             * that runs past the next deadline cannot excuse a short tone. */
             gap_sample = stop_probe && pause_ms > 0;
-            if (sync_probe || gap_sample) {
-                wait_from = now;
-                wait_us = due > now ? due - now : 0;
-                wait_cpu = physical_cpu_us();
-            }
-            if (due > now) usleep((useconds_t)(due - now));
+            /* Credit the requested driver wait only if it completed. */
+            if (due > now && !usleep((useconds_t)(due - now)) && (sync_probe || gap_sample))
+                wait_us = due - now;
         }
         pause_ms = 0;
     }

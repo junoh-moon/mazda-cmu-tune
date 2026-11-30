@@ -898,10 +898,10 @@ def main():
                     name = f"{label}-sync-{attempt}"
                     out, _, rows = run_case(args, work, report, name, frames, 1, adapter, extra, env="WAA_SYNC_PROBE=1")
                     stimulus = re.search(r"TEST stimulus offers=(\d+) wall_us=(\d+) wait_us=(\d+) cpu_us=(\d+)", rows)
-                    expected = len(raw) if frames == f_raw else len(raw) - 1
+                    expected = len(raw) + (frames == f_raw)
                     assert stimulus and int(stimulus[1]) == expected, f"{name} incomplete stimulus trace"
                     assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
-                    assert f"TEST pushed={expected + 1} failed=0" in rows, name
+                    assert f"TEST pushed={expected} failed=0" in rows, name
                     sec, hz = tone(out)
                     print(f"physical {name} tone={sec:.2f}s hz={hz:.0f}", flush=True)
                     if not interval_qualifies(label + " sync", attempt, *(int(n) / 1e6 for n in stimulus.groups()[1:]), .021333):

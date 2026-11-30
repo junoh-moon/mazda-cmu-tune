@@ -181,8 +181,10 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                 actual = time.monotonic()
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
                 if drive and drive.physical:
+                    sent = time.monotonic()
                     drive.offers.append((index - first_index, session, due, actual,
-                                         link.acks.get((channel, session), 0), time.monotonic(), int(op[0] == "u"), cpu))
+                                         link.acks.get((channel, session), 0), sent,
+                                         int(op[0] == "u"), cpu, drive.cpu_seconds()))
                 index += 1
                 if op[0] == "u":
                     if drive and drive.physical and actual - due >= step / 1e6:

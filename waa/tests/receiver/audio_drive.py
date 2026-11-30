@@ -112,30 +112,31 @@ class Playback:
         changed = []
         first_invalid = {}
         for prev, offer in zip(self.offers, self.offers[1:]):
-            seq, epoch, due, actual, acked, _, paced, cpu = offer
+            seq, epoch, due, _, acked, sent, paced, _, sent_cpu = offer
             if not paced or not prev[6]:
                 continue
-            held_since = max(due, prev[3])
+            previous_sent = prev[5]
+            held_since = max(due, previous_sent)
             scheduled = abs(due - prev[2] - UNIT) < .001 or abs(due - prev[3] - UNIT) < .001
-            if actual - held_since < UNIT or prev[1] != epoch or not scheduled:
+            if sent - held_since < UNIT or prev[1] != epoch or not scheduled:
                 continue
             # Count the change in queued frames during the withheld offer.
             # The device can also run dry after the codec queue is already empty.
-            drained = -sum(n for at, n in codec if held_since < at / 1e6 <= actual)
+            drained = -sum(n for at, n in codec if held_since < at / 1e6 <= sent)
             epoch_start = self.start_times[epoch - 1]
             last_sound = max((at / 1e6 for at, _, _, _, nz in records
-                              if nz and max(epoch_start, due - 2 * UNIT) <= at / 1e6 < actual), default=None)
+                              if nz and max(epoch_start, due - 2 * UNIT) <= at / 1e6 < sent), default=None)
             silence = sum(frames for at, _, _, frames, nz in records
-                          if last_sound is not None and max(held_since, last_sound) < at / 1e6 <= actual and not nz)
+                          if last_sound is not None and max(held_since, last_sound) < at / 1e6 <= sent and not nz)
             pending = seq - acked
             assert pending >= 0, f"Start {epoch} acknowledged {acked} of {seq} offers"
             if drained >= 1024 or silence >= (pending + 1) * 1024:
-                wall = actual - prev[3]
-                waits = min(UNIT, max(0, due - prev[3]))
+                wall = sent - previous_sent
+                waits = min(UNIT, max(0, due - previous_sent))
                 if not interval_qualifies(f"{label} late offer Start {epoch} unit {seq}", attempt,
-                                          wall, waits, cpu - prev[7], UNIT):
+                                          wall, waits, sent_cpu - prev[8], UNIT):
                     first_invalid.setdefault(epoch, held_since)
-                changed.append((epoch, seq, round((actual - due) * 1000), drained, silence, pending))
+                changed.append((epoch, seq, round((sent - due) * 1000), drained, silence, pending))
 
         startup = {}
         qualified = True

@@ -98,21 +98,18 @@ def main():
                 row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
                 print(f"physical tail attempt={attempt} {result}", flush=True)
                 assert row["badpush"] == 0, result
-                burst = {}
-                for name in ("first", "next"):
-                    qualified = []
-                    for part, bound in (("input", .033), ("decode", .034)):
-                        key = f"{name}_{part}"
-                        wall = row[key + "_ms"] / 1000
-                        cpu = row[key + "_cpu_us"] / 1e6
-                        valid = interval_qualifies(f"video tail {name} {part}", attempt, wall, 0, cpu, .010)
-                        if valid:
-                            assert wall <= bound, f"video tail {name} {part}: {wall:.3f} s (limit {bound:.3f})"
-                        qualified.append(valid)
-                    burst[name] = all(qualified)
+                first_qualified = True
+                for part, bound in (("input", .033), ("decode", .034)):
+                    key = f"first_{part}"
+                    wall = row[key + "_ms"] / 1000
+                    cpu = row[key + "_cpu_us"] / 1e6
+                    valid = interval_qualifies(f"video tail first {part}", attempt, wall, 0, cpu, .010)
+                    if valid:
+                        assert wall <= bound, f"video tail first {part}: {wall:.3f} s (limit {bound:.3f})"
+                    first_qualified &= valid
                 # The delivery worker's programmed hold is 34 ms (vidmon.c).
                 # A first burst altered by the fixture cannot establish the tail.
-                if burst["first"]:
+                if first_qualified:
                     qualified_tail = physical_deadline("video tail sink", attempt, row["tail_wall_ms"] / 1000,
                                                        .034, row["tail_cpu_us"] / 1e6, .015, .150)
                     if qualified_tail:
@@ -120,9 +117,13 @@ def main():
                             3, 60, 1, 63, 1), result
                 else:
                     qualified_tail = False
-                if burst["next"]:
-                    assert row["next"] == 1 and row["busy"] == 0, result
-                return qualified_tail and burst["next"]
+                # The successor has no programmed hold. Include the stock
+                # pushes and decoder calls through the real sink admission.
+                qualified_next = physical_deadline("video tail successor", attempt, row["next_wall_ms"] / 1000,
+                                                   0, row["next_cpu_us"] / 1e6, .010, .100)
+                if qualified_next:
+                    assert (row["next"], row["next_newest"], row["busy"]) == (1, 68, 0), result
+                return qualified_tail and qualified_next
 
             physical_attempts("video tail", measure)
 

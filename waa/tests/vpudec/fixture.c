@@ -252,20 +252,15 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
 {
     unsigned bad_push = 0, held = 0, returned = 0;
     int tail = !strcmp(scenario, "tail");
-    long long input_span = 0, decode_gap = 0, returned_at = clock_ms();
-    long long input_cpu = 0, decode_cpu = 0, returned_cpu = tail ? physical_cpu_us() : 0;
-    for (unsigned i = 0; i < 4; i++) {
-        long long gap = clock_ms() - returned_at;
-        if (i) {
-            input_span += gap;
-            if (tail) input_cpu += physical_cpu_us() - returned_cpu;
-        }
-        bad_push += arrive(player) != 0;
-        returned_at = clock_ms();
-        if (tail) returned_cpu = physical_cpu_us();
-    }
+    long long first_input_start = tail ? clock_ms() : 0;
+    long long first_input_start_cpu = tail ? physical_cpu_us() : 0;
+    for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
     if (tail) {
         long long start = clock_ms(), start_cpu = physical_cpu_us();
+        long long first_input = start - first_input_start;
+        long long first_input_cpu = start_cpu - first_input_start_cpu;
+        long long decode_gap = 0, decode_cpu = 0;
+        long long returned_at = start, returned_cpu = start_cpu;
         for (unsigned i = 61; i <= 63; i++) {
             long long gap = clock_ms() - returned_at;
             if (i > 61) {
@@ -292,39 +287,21 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
          * interval. Complete the old queue, then exercise catch-up again. */
         usleep(125000);
         decoded(output, dec, 64);
-        long long first_input = input_span, first_decode = decode_gap;
-        long long first_input_cpu = input_cpu, first_decode_cpu = decode_cpu;
-        input_span = decode_gap = input_cpu = decode_cpu = 0;
-        for (unsigned i = 0; i < 4; i++) {
-            long long gap = clock_ms() - returned_at;
-            if (i) {
-                input_span += gap;
-                input_cpu += physical_cpu_us() - returned_cpu;
-            }
-            bad_push += arrive(player) != 0;
-            returned_at = clock_ms();
-            returned_cpu = physical_cpu_us();
-        }
         unsigned before = displayed().count;
-        for (unsigned i = 65; i <= 68; i++) {
-            long long gap = clock_ms() - returned_at;
-            if (i > 65) {
-                long long cpu = physical_cpu_us() - returned_cpu;
-                if (gap * 1000 - cpu > decode_gap * 1000 - decode_cpu) {
-                    decode_gap = gap;
-                    decode_cpu = cpu;
-                }
-            }
-            decoded(output, dec, i);
-            returned_at = clock_ms();
-            returned_cpu = physical_cpu_us();
-        }
-        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld first_input_ms=%lld first_decode_ms=%lld next_input_ms=%lld next_decode_ms=%lld"
-               " first_input_cpu_us=%lld first_decode_cpu_us=%lld next_input_cpu_us=%lld next_decode_cpu_us=%lld"
-               " tail_wall_ms=%lld tail_cpu_us=%lld\n",
+        long long next_start = clock_ms(), next_start_cpu = physical_cpu_us();
+        for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
+        for (unsigned i = 65; i <= 68; i++) decoded(output, dec, i);
+        struct display successor = displayed();
+        int shown = successor.count > before;
+        long long next_wall = (shown ? successor.at : clock_ms()) - next_start;
+        long long next_cpu = (shown ? successor.cpu : physical_cpu_us()) - next_start_cpu;
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u"
+               " next_newest=%u first_input_ms=%lld first_decode_ms=%lld"
+               " first_input_cpu_us=%lld first_decode_cpu_us=%lld"
+               " tail_wall_ms=%lld tail_cpu_us=%lld next_wall_ms=%lld next_cpu_us=%lld\n",
                held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
-               displayed().count - before, after.count > 60 ? after.at - start : -1LL, first_input, first_decode, input_span, decode_gap,
-               first_input_cpu, first_decode_cpu, input_cpu, decode_cpu, tail_wall, tail_cpu);
+               successor.count - before, successor.latest, first_input, decode_gap,
+               first_input_cpu, decode_cpu, tail_wall, tail_cpu, next_wall, next_cpu);
     } else {
         edge.output = output;
         edge.dec = dec;

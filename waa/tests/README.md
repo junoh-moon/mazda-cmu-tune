@@ -26,8 +26,8 @@ that attempt in either mode.
 | AP SAVE LOGS, blocked sender | Stock BusyBox kills the blocked process after at least 6 s. Assert the driven helper-exit and timeout row bounds and require real end-to-end exit before the daemon’s 9 s cutoff. Add the unelapsed 1.5 s of modeled preflight to real helper time. The real stock kill is already in wall time. |
 | Coordinator first hold, ready offer, later offer, active redial hold, ping and both credential replies | From each stimulus through the PTY write, require driven waits plus process CPU below 1 s, and real elapsed time below 1 s. |
 | AP startup preflight | From worker entry through address and rule setup, require driven waits plus shell and waited-child CPU below 2.5 s, and simulated flash wait plus physical elapsed time below 2.5 s. |
-| Video decoder, tail | Newest pending picture at the sink within 150 ms and one displayed successor from the next qualified burst |
-| AAC B, C, D, E, M2 stock and M2 adapter | Stock ALSA sink with sync enabled. Every driver offer must arrive within one AAC unit (21,333 µs) of its scheduled delivery after product work returns. Score the recorded tone at 900–1,150 Hz for more than 1.5 s, or more than 2.5 s for C. |
+| Video decoder, tail | Newest pending picture at the sink within 150 ms. The next burst must admit only picture 68 within 100 ms of its first stock push and release all held buffers. |
+| AAC B, C, D, E, M2 stock and M2 adapter | Stock ALSA sink with sync enabled. Qualify each interval through return from the offer call with a one-unit excess tolerance (21,333 µs). Score the recorded tone at 900–1,150 Hz for more than 1.5 s, or more than 2.5 s for C. |
 | Daemon idle, held dial, projection and stock radio | Completed waits per second at most 3, 7, 3 and 1.5 respectively. Native CPU at most 0.8 ms/s. |
 | Daemon diagnostic radio | At most nine completed waits in six driven seconds at one event/s. The 0.8 native CPU ms/s ceiling uses a qualified physical window. The 10 CPU ms/s coarse ceiling also applies before qualification, including under ARM emulation. |
 
@@ -50,15 +50,19 @@ those waits advance the driven clock without consuming wall time.
 
 Receiver timing reads device, offer and Stop stamps on the same monotonic
 clock. A late offer that changes the playback queue uses a one-unit excess
-tolerance. Startup uses 50 ms and subtracts the requested offer cadence
-and the remaining part of the first device period. Stop uses 75 ms and
-counts completed timed waits on the Stop thread. The synchronized AAC
-driver scores the worst excess from product return through the next offer,
-with one AAC unit of tolerance. W37 measures the 1.5 s pause at the
-driver and the pacer's deadline at the last sounding write. The tolerances
-are one AAC unit and one device period respectively. The video tail
-qualifies each burst independently at 10 ms excess and the sink interval
-at 15 ms excess after the programmed 34 ms hold.
+tolerance from the previous send's return through the current send's return.
+Startup uses 50 ms and subtracts the requested offer cadence and the
+remaining part of the first device period. Stop uses 75 ms and counts
+completed timed waits on the Stop thread. For synchronized AAC the driver
+scores the worst excess between completed offers, including the first call
+from the start of the drive. It credits the requested duration of a completed
+driver sleep and CPU through the offer's return. W37 measures the 1.5 s
+pause through the return of the resumed offer and measures the Stop tail
+at the last sounding write. The tolerances are one AAC unit and one device
+period respectively. The video tail qualifies the first burst's input and
+decoder spacing at 10 ms excess, and its sink interval at 15 ms excess after
+the programmed 34 ms hold. The successor uses 10 ms excess from the first
+push through admission to the sink. That burst has no programmed hold.
 
 These blocking paths are covered by the physical verdicts.
 

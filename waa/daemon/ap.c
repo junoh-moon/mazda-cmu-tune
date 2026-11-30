@@ -2,19 +2,22 @@
 #include "daemon.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t worker = -1;
 static int logs = -1;
-static int nms_refusal, preflight_owner;
+static int nms_refusal, preflight_owner, marker_wait_expired;
 /* Each action has at most one killed child awaiting reap. A late status
    helper must never prevent a down command from releasing the radio. */
 static pid_t pending_up, pending_down, pending_status;
@@ -180,6 +183,8 @@ void ap_log_sync(void)
 
 static ssize_t read_logs(void)
 {
+    /* ap.sh reports the terminal missing-marker reason before diagnostics. */
+    static const char marker_timeout[] = "waa-ap: stock network or BLM restore incomplete, missing:";
     static char line[256];
     static size_t used;
     if (logs < 0)
@@ -198,6 +203,8 @@ static ssize_t read_logs(void)
                 nms_refusal = 1;
             else if (nms_refusal && !strncmp(line, "waa-ap: preflight blm owner=", 28))
                 preflight_owner = 1;
+            else if (!strncmp(line, marker_timeout, sizeof marker_timeout - 1))
+                marker_wait_expired = 1;
             /* Only the helper's own diagnostics; never log child output or configs. */
             if (!strncmp(line, "waa-ap: ", 8)) {
                 note("ap %s", line + 8);
@@ -221,6 +228,11 @@ int ap_preflight_owner(void)
     return preflight_owner;
 }
 
+int ap_marker_wait_expired(void)
+{
+    return marker_wait_expired;
+}
+
 int ap_start(void)
 {
     /* A guard can yield just before its last diagnostic pipe reaches EOF. */
@@ -230,7 +242,7 @@ int ap_start(void)
             close(logs);
         logs = -1;
     }
-    nms_refusal = preflight_owner = 0;
+    nms_refusal = preflight_owner = marker_wait_expired = 0;
     reap_pending(&pending_up);
     int f[2];
     if (pending_up || pipe2(f, O_CLOEXEC | O_NONBLOCK))
@@ -244,6 +256,19 @@ int ap_start(void)
         return -1;
     }
     return 0;
+}
+
+void ap_wake_waiter(const char *file)
+{
+    char path[512], value[32];
+    if (worker <= 1 ||
+        snprintf(path, sizeof path, "%s/%s", setting("WAA_AP_RUN", "/var/run/waa-ap"), file) >= (int)sizeof path ||
+        read_text(path, value, sizeof value) <= 0)
+        return;
+    char *end;
+    long pid = strtol(value, &end, 10);
+    if (pid == worker && !strcmp(end, "\n"))
+        kill(worker, SIGUSR1);
 }
 
 int ap_worker_alive(void)
@@ -362,6 +387,103 @@ int ap_down(void)
         logs = -1;
     }
     return rc;
+}
+
+/* First line is the same ownership journal read by ap.sh status. Only the
+   current supervisor can publish a reusable proof. */
+static unsigned long long ready_generation(const char *path, char *buf, size_t cap, const char **proof)
+{
+    char stop[512], owner_major[11], owner_minor[11], pid[11], born[20];
+    int end = 0, n;
+    if (worker <= 1 ||
+        snprintf(stop, sizeof stop, "%s/stop", setting("WAA_AP_RUN", "/var/run/waa-ap")) >= (int)sizeof stop ||
+        !access(stop, F_OK) || errno != ENOENT ||
+        (n = read_text(path, buf, cap)) <= 0 || memchr(buf, 0, (size_t)n) ||
+        sscanf(buf, ":%10[0-9].%10[0-9] %10[0-9] %19[0-9]%n", owner_major, owner_minor, pid, born, &end) != 4 ||
+        buf[end] != '\n' || strtoll(pid, NULL, 10) != (long long)worker)
+        return 0;
+    *proof = buf + end + 1;
+    return strtoull(born, NULL, 10);
+}
+
+int ap_ready_same(const char *path, unsigned long long generation)
+{
+    char buf[192];
+    const char *proof;
+    return ready_generation(path, buf, sizeof buf, &proof) == generation;
+}
+
+static int process_generation_live(long long pid, unsigned long long generation)
+{
+    char path[64], buf[512], *pos;
+    if (pid <= 1 || pid > INT_MAX || !generation)
+        return 0;
+    snprintf(path, sizeof path, "/proc/%lld/stat", pid);
+    if (read_text(path, buf, sizeof buf) <= 0 || !(pos = strrchr(buf, ')')) || strncmp(pos, ") ", 2) ||
+        (pos[2] == 'Z' || pos[2] == 'X'))
+        return 0;
+    for (int field = 3; field <= 22; field++) {
+        pos = strchr(pos, ' ');
+        if (!pos)
+            return 0;
+        pos++;
+    }
+    return strtoull(pos, NULL, 10) == generation;
+}
+
+static int wlan_matches(const char *bssid)
+{
+    char path[512], value[32];
+    const char *sys = setting("WAA_WLAN_SYS", "/sys/class/net/wlan0");
+    if (snprintf(path, sizeof path, "%s/address", sys) >= (int)sizeof path ||
+        read_text(path, value, sizeof value) != 18 || value[17] != '\n' ||
+        strncasecmp(value, bssid, 17) ||
+        snprintf(path, sizeof path, "%s/carrier", sys) >= (int)sizeof path ||
+        read_text(path, value, sizeof value) != 2 || strcmp(value, "1\n"))
+        return 0;
+    return address_current();
+}
+
+int ap_ready_proof(const char *path, char ip[16], char mac[18], unsigned *freq,
+                   unsigned long long *generation, unsigned expected_mhz, int freshness_ms)
+{
+    char buf[192], seconds[11], fraction[3], address[16], bssid[18], mhz[6];
+    char host_pid[11], host_born[20], dhcp_pid[11], dhcp_born[20];
+    const char *proof;
+    unsigned long long born = ready_generation(path, buf, sizeof buf, &proof);
+    int end = 0;
+    if (!born ||
+        sscanf(proof, "v2 %10[0-9].%2[0-9] %15[0-9.] %17[0-9a-fA-F:] %5[0-9] up %10[0-9] %19[0-9] %10[0-9] %19[0-9]%n",
+               seconds, fraction, address, bssid, mhz, host_pid, host_born, dhcp_pid, dhcp_born, &end) != 9 ||
+        !end || strcmp(proof + end, "\n") || strlen(fraction) != 2 ||
+        strcmp(address, setting("WAA_AP_IP", "192.168.53.1")) ||
+        strtoul(mhz, NULL, 10) != expected_mhz || strlen(bssid) != 17 ||
+        !strchr("02468aceACE", bssid[1]) || !strcmp(bssid, "00:00:00:00:00:00"))
+        return -1;
+    for (int i = 0; i < 17; i++)
+        if ((i % 3 == 2) != (bssid[i] == ':'))
+            return -1;
+
+    /* /proc/uptime and CLOCK_BOOTTIME share the suspend-aware boot clock.
+       Convert the age to the coordinator's monotonic timeline in arm(). */
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+    struct timespec boot;
+    int64_t sample = strtoll(seconds, NULL, 10) * 1000 + atoi(fraction) * 10;
+    if (!sample || clock_gettime(CLOCK_BOOTTIME, &boot))
+        return -1;
+    int64_t age = (int64_t)boot.tv_sec * 1000 + boot.tv_nsec / 1000000 - sample;
+    if (age < 0 || age > freshness_ms || !process_generation_live(worker, born) ||
+        !process_generation_live(strtoll(host_pid, NULL, 10), strtoull(host_born, NULL, 10)) ||
+        !process_generation_live(strtoll(dhcp_pid, NULL, 10), strtoull(dhcp_born, NULL, 10)) ||
+        !wlan_matches(bssid))
+        return -1;
+    strcpy(ip, address);
+    strcpy(mac, bssid);
+    *freq = expected_mhz;
+    *generation = born;
+    return (int)age;
 }
 
 /* `timeout` in ms. One status is about 30 short processes and two bus calls:

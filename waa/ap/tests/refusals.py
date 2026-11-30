@@ -24,6 +24,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
             timeout=25,
         )
 
+    dd = d / "bin/dd"
+    dd.write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
+    dd.chmod(0o755)
     for marker, value, why in [
         ("other-daemon", "1", "already owns"),
         ("kind", "AP", "managed mode"),
@@ -31,10 +34,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
         ("policy", "ACCEPT", "INPUT policy"),
     ]:
         (d / marker).write_text(value)
+        (d / "calls").write_text("")
         r = call("up", "6", "5288")
         assert r.returncode and why in r.stderr, (marker, r.stderr)
         assert not (d / "rules").read_text() and not (d / "ap/hostapd.child").exists()
+        assert "dd " not in (d / "calls").read_text(), f"{marker}: attempted a durable write"
         (d / marker).unlink()
+    dd.unlink()
     # adv1 C6 (opus-a F5): IPv6 on wlan0 would expose the stock anonymous D-Bus.
     v6 = d / "procsys/net/ipv6/conf/wlan0/disable_ipv6"
     v6.unlink()                      # the fixture's link to a kernel file reading 1

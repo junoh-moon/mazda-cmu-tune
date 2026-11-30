@@ -8,6 +8,7 @@
 #define RECEIVER_PORT 5288
 #define ADMIT_KIB (150 * 1024)
 #define FAILURE_LIMIT 3
+enum { COORDINATOR_POLL_FDS = 7 };
 
 enum radio_budget { AP_INITIAL, AP_WAIT_DIAL, AP_RETRY_USED };
 
@@ -33,6 +34,8 @@ int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int note_checkpoint(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* After a session's finish row or the daemon's exit row (written: that row's note result) */
 void log_final(const char *end, int written);
@@ -91,7 +94,8 @@ long receiver_rxq(void);
 struct tcp_now {
     int valid;
     unsigned retransmits, rto_us, unacked, lost, retrans, rtt_us, rttvar_us, cwnd, total_retrans;
-    unsigned backoff, options, last_data_recv, last_ack_recv;
+    unsigned backoff, options, last_data_recv, last_ack_recv, wqueue;
+    int expires_ms;  /* type 1 and within TCP_RTO_MAX, -1 otherwise */
 };
 const struct tcp_now *receiver_tcp(void);
 /* A wireless session's end as the receiver connection saw it, for the shim_ended row: one lookup now,

@@ -49,20 +49,22 @@ first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
 reads the readiness checkpoint at status entry. At arm acknowledgement the
 tests require one status call for 1,000 ms old facts and a second at 1,001 ms.
 
-The response tests timestamp the coordinator's actual PTY writes on its
-stepped monotonic clock. Completed sleep and timed-out waits in the response
-path advance that clock, including the injected flash delay. Both holds,
-ready-to-offer, the activation ping, a later offer and both credential
-replies must each take less than 1,000 ms.
+The response tests timestamp the actual PTY writes. Both holds, ready-to-offer,
+the activation ping, a later offer and both credential replies each have a
+strict 1,000 ms ceiling on driven waits plus process CPU. The separate qualified
+wall verdict includes blocked I/O and child completion during the same interval.
+See [the WAA test guide](../README.md) for the calibration and blocking paths.
 
 During the diagnostic radio count the fixture delivers twelve half-second
-inputs. It counts every coordinator poll, select, nanosleep, usleep and
-clock_nanosleep return. At most 18 returns may occur. The six-second
-schedstat measurement also enforces a 10 CPU ms/s ceiling on every attempt.
-With eight burners the healthy coordinator used 0.143 ms/s and the inserted
-100 ms wall-clock spin used 38.203 ms/s. The calibrated native check keeps
-the original 0.8 CPU ms/s ceiling. The physical measurement table and retry
-rules are in [the WAA test guide](../README.md).
+inputs. It counts coordinator poll, select, nanosleep, usleep and
+clock_nanosleep returns and allows at most 18. The six-second process CPU
+interval includes worker threads and enforces a 10 CPU ms/s ceiling on every
+attempt. The calibrated native check keeps the 0.8 CPU ms/s ceiling.
+
+The held-link HUP case uses a stepped clock to exercise a fresh dial in the
+same millisecond. Its second RFComm row must carry a zero redial interval.
+The accelerated storage scenarios reserve the fixture's real PID for the
+daemon alias. Synthetic process IDs are above the kernel allocation range.
 
 The storage and radio-row tests wait for the final radio_coex row. The
 coordinator drains the low-priority child's output at EOF. Its own alarm

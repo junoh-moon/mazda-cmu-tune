@@ -35,16 +35,48 @@ also cleared by a later session's progress; the hold queue counts live entries a
 of a store a departure cancelled; ring events carry their own time; the log rotates once (`log`, `log.1`).
 Caller checks on hot hooks (every ping, every signal) test the BLM's cached segment range (adv2).
 
-**Activation.** Nothing happens at load time. The first H1/H7 call (jciAAPA's init path) pins
-`/jci/aapa/blmjciaapa.so` and `/usr/lib/libaap_interface.so` by whole-file SHA-256 plus two literal
-words, synchronously, then creates the control directory, log, FIFO, wake pipe and control thread; the
-whole synchronous activation is reported by L2 (`activation N ms`; see the round-2 report for the
-measured value under qemu). `pin=ok` is published only after the control thread exists; every caller
-crosses the `pthread_once` boundary, so no caller substitutes callbacks before the outcome is final. A process that never loads the BLM gets no files and no thread; a failed
-pin leaves a `pin=failed` state file, no FIFO, and every hook forwarding the caller's own arguments.
-errno is preserved across shim-side work; real functions are resolved once during activation from
-the defining library's handle (`dlopen(RTLD_NOLOAD)` + `dlsym`, because the BLM's dependencies are not
-in the global scope).
+**Activation.** INSTALL checks the full SHA-256 of both stock libraries against
+`aa-dr/packaging/firmware.sha256`. On each wireless boot the daemon starts one verifier
+before radio recovery. It requests CPU 1, takes kernel read leases on the two open files and
+hashes those same descriptors against the shim's compiled pins. It publishes a completed verdict at
+`/tmp/waa-receiver-pin/ready` by rename. Only a complete match authorizes activation.
+The directory is private to root on the CMU's tmpfs. The verifier holds the record lock and
+sleeps with the leases until daemon exit or a writer asks for either file.
+
+On its first H12, H1 or H7 call the shim checks the full boot ID, compiled pins, live record
+lock, and both paths' device, inode, size, mtime and ctime. It matches each loaded base to the
+backing device and inode the verifier mapped from its leased descriptor, checks both active
+read leases in `/proc/locks`, then checks the two interface words in memory. Checking the
+backing mapping catches a replacement even if the verified path was restored before the hook.
+The leases also cover same-timestamp writes. A writable open or shared writable mapping
+already in use prevents the verifier obtaining its read lease. A later write-open breaks it.
+
+If the first hook arrives before publication, the verifier has died, the record is invalid
+or from an earlier boot, or the leases, file metadata or mappings cannot be checked, the
+calling thread hashes both stock paths itself. It compares the full SHA-256 digests against
+the same compiled pins and performs the same mapped-word checks. This also applies to a
+wired start with the daemon absent. A match preserves the usual callback wrappers and H12
+attribute selection, including a valid derived AAC file. The shim makes the decision once
+per process. A later publication does not change an active session.
+
+A digest mismatch, a change to a verified file, a different mapped inode, or a failed
+interface word check leaves the stock callbacks and XML in place. Failure to read a file
+during the shim's own hash also refuses activation. When the daemon observes `pin=failed`,
+it writes `disable-next-start`. A successful self-check publishes `pin=ok` and leaves later
+boots enabled. A process without the BLM creates no shim files or thread.
+
+Successful activation resolves the real functions and creates the FIFO, wake pipe and control
+thread before publishing `pin=ok`. The existing pin row reports `verifier=daemon` for a
+daemon decision or `verifier=self fallback=<reason>,` for a synchronous hash. On either
+path, `hashing N ms` comes from the process that did the verification, `stock_wait_ms=N`
+measures the first hook through the pin checks, and `activation N ms` includes synchronous
+setup. An unexpected library path is refused before either verifier runs (`verifier=none`,
+hashing −1 ms). These fields contain no device or network identifiers.
+
+As before, the admission decision applies to the mapped libraries at activation. Subsequent
+changes to process memory or writes to its backing files after admission are outside that
+check. The boot ID, record lock and kernel leases prevent reusing yesterday's proof or a dead
+verifier's record. The OS, the privileged verifier and the shim are trusted.
 
 **Ownership record** (round 3 replaced the post-after-unlock scheme with the delivery queue below). One mutex protects the attempt state and its token, who owns the receiver
 session (wireless attempt *n* or wired, set in `aap_start_session`), teardown/unconfirmed/detach debt,

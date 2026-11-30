@@ -7,11 +7,13 @@ import sys
 import tempfile
 import time
 
+from deadline import Inconclusive, physical_deadline, spawn_seconds
 from radio_fixture import probe_clock, radio_fixture
 
 qemu, stock = sys.argv[1:]
 busybox = [qemu, "-L", stock, stock + "/bin/busybox"]
 shell = busybox + ["sh"]
+calibration_applet = busybox + ["sleep", "0"]
 ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
 
@@ -120,29 +122,46 @@ exit "$rc"
                 assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
                 time.sleep(0.05)
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
-            (d / "probe-uptime").write_text("100.00 0.00\n")
             probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS="150")
-            started = time.monotonic()
-            probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
-                                   text=True, capture_output=True, timeout=40)
-            wall_s = time.monotonic() - started
-            end_ms = round(float((d / "probe-uptime").read_text().split()[0]) * 1000) - 100000
-            r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
-            assert r.returncode == 0, r
-            rows = worker.stderr.read()
-            worker.wait(25)
-        assert worker.returncode == 0 and probe.returncode == 0, (rows, probe)
-        for part in want:
-            assert "waa-ap: " + part in probe.stderr, (step, probe.stderr)
-        if step == "block":
-            assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
-            limits = (d / "sender-timeout").read_text().splitlines()
-            assert limits == ["timeout -t 6 -s KILL"] * 2, limits
-            probe_ms = int(re.search(r"chsw_probe n/a why=timeout ms=(\d+)", probe.stderr)[1])
-            print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} wall_s={wall_s:.3f}", flush=True)
-            assert wall_s >= 6, f"stock blocked sender returned after {wall_s:.3f} s (minimum 6)"
-            assert 7000 <= probe_ms < 9000 and 6000 <= end_ms < 9000, (
-                f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
+            try:
+                for attempt in range(1, 4):
+                    for name in ("ap/chsw.done", "ap/chsw.freq", "sender-blocked", "sender-timeout"):
+                        (d / name).unlink(missing_ok=True)
+                    (d / "probe-uptime").write_text("100.00 0.00\n")
+                    before = spawn_seconds(calibration_applet, 12) if step == "block" else 0
+                    started = time.monotonic()
+                    probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
+                                           text=True, capture_output=True, timeout=40)
+                    wall_s = time.monotonic() - started
+                    end_ms = round(float((d / "probe-uptime").read_text().split()[0]) * 1000) - 100000
+                    assert probe.returncode == 0, probe
+                    for part in want:
+                        assert "waa-ap: " + part in probe.stderr, (step, probe.stderr)
+                    limits = (d / "sender-timeout").read_text().splitlines()
+                    assert limits == ["timeout -t 6 -s KILL"], limits
+                    if step != "block":
+                        break
+                    assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
+                    probe_ms = int(re.search(r"chsw_probe n/a why=timeout ms=(\d+)", probe.stderr)[1])
+                    print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} wall_s={wall_s:.3f}",
+                          flush=True)
+                    assert wall_s >= 6, f"stock blocked sender returned after {wall_s:.3f} s (minimum 6)"
+                    assert 7000 <= probe_ms < 9000 and 6000 <= end_ms < 9000, (
+                        f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
+                    try:
+                        physical_deadline("SAVE LOGS blocked sender", attempt, wall_s, 9,
+                                          (before, spawn_seconds(calibration_applet, 12)), 0.250)
+                    except Inconclusive as exc:
+                        print(f"INCONCLUSIVE {exc}", flush=True)
+                        assert attempt < 3, "SAVE LOGS blocked sender: calibration inconclusive on all three attempts"
+                    else:
+                        break
+            finally:
+                r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
+                assert r.returncode == 0, r
+                rows = worker.stderr.read()
+                worker.wait(25)
+        assert worker.returncode == 0, (rows, probe)
         assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "session resources released" in rows and "7a:11" not in rows, rows

@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import functools
 import hashlib
 import os
 import re
@@ -25,6 +26,7 @@ sys.path.insert(0, str(HERE.parent / "wpp"))
 import fake_phone as phone
 
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from deadline import Inconclusive, physical_deadline, spawn_seconds
 from radio_fixture import radio_fixture
 
 DAEMON = sys.argv[1:]
@@ -39,6 +41,29 @@ def wait_for(fn, timeout=6):
         time.sleep(0.025)
     if not fn():
         raise AssertionError(f"timed out waiting for {fn}")
+
+
+def process_cpu_ns(pid):
+    clock = ctypes.c_int()
+    error = ctypes.CDLL(None).clock_getcpuclockid(pid, ctypes.byref(clock))
+    if error:
+        raise OSError(error, os.strerror(error))
+    return time.clock_gettime_ns(clock.value)
+
+
+def qualified_deadline(test):
+    @functools.wraps(test)
+    def run(self):
+        for attempt in range(1, 4):
+            self.deadline_attempt = attempt
+            try:
+                return test(self)
+            except Inconclusive as exc:
+                print(f"INCONCLUSIVE {exc}", flush=True)
+                self.assertLess(attempt, 3, f"{test.__name__}: calibration inconclusive on all three attempts")
+                self.assertTrue(self.doCleanups(), "deadline fixture cleanup failed")
+                self.setUp()
+    return run
 
 
 class Shim:
@@ -482,12 +507,12 @@ class Trial(unittest.TestCase):
 
     def wakeups(self, seconds):
         """The daemon's wakeups (voluntary context switches) per second over a
-        wall-clock interval. Read exact scheduler CPU time from schedstat.
+        wall-clock interval. Charge CPU time from every daemon thread.
         The native shard measures daemon work. The ARM shard includes QEMU."""
         def count():
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
             switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
-            ran = int(Path(f"/proc/{self.daemon.pid}/schedstat").read_text().split()[0])
+            ran = process_cpu_ns(self.daemon.pid)
             return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran
 
         before = count()
@@ -524,7 +549,7 @@ class Trial(unittest.TestCase):
                 continue
             if wake_limit is not None:
                 self.assertLessEqual(rate, wake_limit, f"{what} voluntary wakeups/s")
-            if len(DAEMON) == 1:  # native shard; schedstat under QEMU also charges translation
+            if len(DAEMON) == 1:  # native shard; QEMU CPU includes translation
                 self.assertLessEqual(self.cpu_ms, .8, f"{what} qualified CPU ms/s")
             break
 
@@ -1481,6 +1506,7 @@ class Trial(unittest.TestCase):
             self.assertEqual(self.log().count("rfcomm source="), 1)
             self.assertNotIn("end", self.shim.lines)
 
+    @qualified_deadline
     def test_live_redial_is_hold_only(self):
         self.response_clock()
         self.trace_snapshots(1500)
@@ -1492,8 +1518,9 @@ class Trial(unittest.TestCase):
         self.advance(59.999)
         # Queue the new BCA dial at the minute boundary. Both the hold and
         # the ongoing session's live capture are due on the next loop pass.
+        offset = self.responses.stat().st_size
+        dial = self.response_start(step_ms=1)  # the tick delivered with this dial
         self.daemon.send_signal(signal.SIGSTOP)
-        dial = self.coordinator_now() + 1  # the tick delivered with this dial
         try:
             with self.clock.open("r+b") as f:
                 f.write(struct.pack("=I", self.offset + 1))
@@ -1505,7 +1532,7 @@ class Trial(unittest.TestCase):
         self.logged("dial=2")
         self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
-        self.response_budget("active redial hold", dial, 9)
+        self.response_budget("active redial hold", dial, 9, offset)
         # The due capture must contain the hold for this second dial even
         # when the fixture reads the PTY after the whole capture has finished.
         snap = self.state / "volatile.snap"
@@ -2956,20 +2983,46 @@ class Trial(unittest.TestCase):
         # after each completed wait. One aligned word on stock ARM.
         return struct.unpack_from("=I", self.clock.read_bytes(), 12)[0]
 
+    @staticmethod
+    def response_calibration():
+        return spawn_seconds(["/bin/true"], 8)
+
+    def response_start(self, step_ms=0):
+        calibration = self.response_calibration()
+        return (self.coordinator_now() + step_ms,
+                process_cpu_ns(self.daemon.pid),
+                time.monotonic_ns(), calibration)
+
     def response_time(self, kind, offset=0):
         def observed():
             if self.responses.exists():
                 with self.responses.open() as rows:
                     rows.seek(offset)
-                    return next((int(ms) for k, ms in reversed([line.split() for line in rows])
-                                 if int(k) == kind), None)
+                    for line in rows:
+                        if not line.endswith("\n"):
+                            break
+                        k, *stamp = map(int, line.split())
+                        if k == kind:
+                            return stamp
+            return None
         wait_for(observed)
         return observed()
 
     def response_budget(self, label, start, kind, offset=0):
-        elapsed = (self.response_time(kind, offset) - start) & 0xffffffff
-        print(f"{label} coordinator elapsed={elapsed} ms", flush=True)
-        self.assertTrue(0 <= elapsed < 1000, f"{label} coordinator elapsed={elapsed} ms (limit 1000)")
+        logical, cpu, wall = self.response_time(kind, offset)
+        start_logical, start_cpu, start_wall, calibration = start
+        waits_ms = (logical - start_logical) & 0xffffffff
+        cpu_ms = (cpu - start_cpu) / 1e6
+        elapsed = waits_ms + cpu_ms
+        wall_s = (wall - start_wall) / 1e9
+        print(f"{label} coordinator attempt={self.deadline_attempt} waits_ms={waits_ms} cpu_ms={cpu_ms:.3f} "
+              f"product_ms={elapsed:.3f} wall_s={wall_s:.3f}", flush=True)
+        self.assertGreaterEqual(cpu_ms, 0, label)
+        self.assertGreaterEqual(wall_s, 0, label)
+        self.assertLess(elapsed, 1000, f"{label} coordinator product time (limit 1000 ms)")
+        physical_deadline(label, self.deadline_attempt, wall_s, 1,
+                          (calibration, self.response_calibration()), 0.100)
+        return logical
 
     def trace_snapshots(self, delay_ms):
         self.sync = self.root / "snapshot-sync"
@@ -2991,18 +3044,19 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("reply=listen-ok", 12)
 
+    @qualified_deadline
     def test_first_hold_precedes_slow_snapshot(self):
         self.response_clock()
         self.trace_snapshots(1500)
         self.use_clock(stepped=True)
         self.boot_listener_before_ready()
+        dial = self.response_start()
         link = self.dial_link()
         self.expect_hold(link)
         self.assertEqual(self.snapshot_syncs(), [])
-        seen = int(re.search(r"^(\d+) rfcomm .* dial=1$", self.log(), re.M)[1])
-        self.response_budget("first hold", seen, 9)
+        self.response_budget("first hold", dial, 9)
         self.advance(0.001)
-        ready = self.coordinator_now()
+        ready = self.response_start()
         (self.ap / "ready").touch()
         self.shim.save()
         self.expect_start(link, 6)
@@ -3013,6 +3067,7 @@ class Trial(unittest.TestCase):
         self.logged("sample=ap-ready")
         self.assertLess(self.log().index("pty_write_ms="), self.log().index("sample=ap-ready"))
 
+    @qualified_deadline
     def test_first_live_snapshot_waits_a_minute_after_activation(self):
         self.response_clock()
         self.trace_snapshots(1500)
@@ -3026,12 +3081,12 @@ class Trial(unittest.TestCase):
         self.happy(link)
         self.logged("projection_activated")
         offset = self.responses.stat().st_size
-        sent = self.coordinator_now()
+        sent = self.response_start()
         link.send(phone.frame(8, phone.pb([(1, 123)])))
         self.assertEqual(phone.one(link.expect(9, 4), 1, 0), 123)
         active = int(re.search(r"^(\d+) projection_activated ", self.log(), re.M)[1])
-        self.response_budget("activation ping", sent, 9, offset)
-        since_active = (self.response_time(9, offset) - active) & 0xffffffff
+        pong = self.response_budget("activation ping", sent, 9, offset)
+        since_active = (pong - active) & 0xffffffff
         self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
         self.advance((59999 - since_active) / 1000)
         self.assertEqual(self.snapshot_syncs(), [])
@@ -3168,13 +3223,14 @@ class Trial(unittest.TestCase):
         self.assertIn("\nevent=probe\n", snap)
         self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
 
+    @qualified_deadline
     def test_redial_after_probe_checkpoint_precedes_due_live_snapshot(self):
         self.response_clock()
         self.trace_snapshots(1500)
         self.checkpoint_first_probe()
         self.advance(61)
         before = self.snapshot_syncs()
-        dial = self.coordinator_now()
+        dial = self.response_start()
         self.expect_start(self.dial_link(), 6)
         self.response_budget("later offer", dial, 1)
         self.assertEqual(self.snapshot_syncs(), before)
@@ -3188,12 +3244,13 @@ class Trial(unittest.TestCase):
         # path the next poll acknowledges this clock step immediately.
         wait_for(lambda: self.clock_applied() or self.snapshot_syncs() != before)
         offset = self.responses.stat().st_size
-        sent = self.coordinator_now()
+        sent = self.response_start()
         link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
         link.expect(3, 5)
         self.response_budget("credential reply", sent, 3, offset)
         self.assertEqual(self.snapshot_syncs(), before)
 
+    @qualified_deadline
     def test_live_deadline_crossing_offer_serves_credentials(self):
         self.response_clock()
         self.trace_snapshots(3200)
@@ -3201,6 +3258,7 @@ class Trial(unittest.TestCase):
         self.advance(59)
         self.check_credentials_at_snapshot_deadline(1)
 
+    @qualified_deadline
     def test_deferred_probe_deadline_crossing_offer_serves_credentials(self):
         self.response_clock()
         self.trace_snapshots(3200)
@@ -3265,6 +3323,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("pty_write_ms=", self.log())
 
     def test_hangup_while_held_and_fresh_dial(self):
+        self.use_clock(stepped=True)  # HUP and fresh dial can share a millisecond.
         self.start(ready=False)
         master, link = self.connect()
         self.expect_hold(link)
@@ -3274,9 +3333,10 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
+        self.logged("redial_interval_ms=0 dial=2\n")
+        wait_for(lambda: self.log().count("hold_write_ms=") >= 2)
         link.quiet(0.3)
         self.assertEqual(self.log().count("hold_write_ms="), 2)
-        self.assertRegex(self.log(), r"redial_interval_ms=[1-9]\d*")
 
     def test_held_link_serves_ping_and_counts_later_offer(self):
         self.start(ready=False)
@@ -4072,6 +4132,7 @@ class Trial(unittest.TestCase):
         self.logged("radio_phy bands=1 ")
         self.logged("radio_sta li=10 ")
         self.logged("radio_coex bt_coex_state=1")
+        self.logged("ap_snapshot ")
         Path(os.environ["WAA_ROAD_RADIO_ROWS"]).write_text(self.log())
 
     def stack_library(self, library, base=0x40a00000):

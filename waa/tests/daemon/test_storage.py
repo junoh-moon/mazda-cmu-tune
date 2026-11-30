@@ -13,6 +13,10 @@ import unittest
 
 FIXTURE = Path(sys.argv.pop()).resolve()
 
+# These only exist in a synthetic proc tree. Keep the real fixture PID free
+# for the daemon alias, even on a pod where Linux allocates the car's PID.
+LINUX_PID_LIMIT = 4194304
+
 
 def body(snapshot):
     """Snapshot bytes without the clock anchor row, which changes per write."""
@@ -630,6 +634,20 @@ class Storage(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
 
+    def test_paths_first_leave_ordinary_credit_at_the_event_floor(self):
+        def row(message, size):
+            return (message + " pad=").ljust(size - len("1000000000 \n"), "x")
+
+        seed = row("link seed=1", 100)
+        paths = [row(f"stall_path at={i}", 200) for i in range(8)]
+        detail = row("cpu sample=1", 100)
+        # At a fixed clock, fill the 32 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
+        rows = self.rows_at([seed, *paths, "!detail " + detail, *events, row("bca beyond_floor=1", 100)])
+        self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
+        self.assertEqual(rows, [seed, *paths[:7], detail, *events, "log_rate_limited detail=volatile.snap"])
+
     def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
         """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
         borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
@@ -679,9 +697,9 @@ class Storage(unittest.TestCase):
         generated from the event, detail and receipt format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         # note_at(<time>, "...") is an event row stamped with the act's time
-        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
+        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_stall_path|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
-        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set()}
+        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set(), "_stall_path": set()}
         sites = collections.Counter()
         for name, text in source.items():
             for m in call.finditer(text):
@@ -708,6 +726,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
         self.assertEqual(found["_detail"], self.BULK)
         self.assertEqual(found["_receipt"] | found["_checkpoint"], self.RECEIPT)
+        self.assertEqual(found["_stall_path"], {"stall_path"})
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
@@ -743,25 +762,26 @@ class Storage(unittest.TestCase):
         """aap_service grows 1 MiB in a minute whose detail rows the spent credit refuses, then stays: the
         step must appear in the next minute that has room (the remembered value moves only with a written
         row; before, the refused row had already moved it and the plateau was never reported)."""
+        service = LINUX_PID_LIMIT + 3733
         base = self.root / "procs"
         for m, rss in ((0, 7496), (1, 8520), (2, 8520)):
             proc = base / str(m)
-            for pid, comm in ((3733, "aap_service"), ("daemon", "waa-daemon")):
+            for pid, comm in ((service, "aap_service"), ("daemon", "waa-daemon")):
                 task = proc / str(pid)
                 task.mkdir(parents=True)
                 fields = ["S"] + ["0"] * 19
                 fields[19] = "499"
                 (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
                 (task / "cmdline").write_bytes(b"x\0")
-                (task / "status").write_text(f"VmRSS: {rss if pid == 3733 else 1100} kB\nVmHWM: 9000 kB\n")
+                (task / "status").write_text(f"VmRSS: {rss if pid == service else 1100} kB\nVmHWM: 9000 kB\n")
         r = subprocess.run([FIXTURE, "memstep", "-"], cwd=self.root, env=dict(self.env, FIXTURE_PROC=str(base)),
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = [x.split(" ", 1)[1] for x in (self.root / "daemon.log").read_text().splitlines()]
         memory = [x for x in rows if x.startswith("memory ")]
         self.assertTrue(memory[0].startswith("memory transport=wireless sample=active kib="), memory)
-        self.assertIn("aap_service.3733:7496/9000", memory[0])
-        self.assertEqual(memory[1:], ["memory transport=wireless rss_kib=aap_service.3733:8520"], rows[-12:])
+        self.assertIn(f"aap_service.{service}:7496/9000", memory[0])
+        self.assertEqual(memory[1:], [f"memory transport=wireless rss_kib=aap_service.{service}:8520"], rows[-12:])
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
@@ -1297,6 +1317,97 @@ class Storage(unittest.TestCase):
         flags = [word.rsplit("/", 1)[1] for word in result.split("worst=")[1].split(",")]
         self.assertEqual(flags, ["00", "10", "11"])  # quiet, held without retransmit, lost
 
+    def test_stall_path_distinguishes_peer_hold_exhaustion_and_local_timer(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [dict(x.split("=", 1) for x in r.split()[1:]) for r in rows if r.startswith("stall_path ")]
+        self.assertEqual(len(paths), 4, "each long event needs a joined path")
+        held, lost, timer, capped = paths
+        self.assertEqual((held["pm"], held["old"], held["good"]), ("1/5/800", "790", "1790"))
+        self.assertEqual((lost["worst"], lost["good"]), ("3/7", "3000"))
+        self.assertNotIn("wlim", lost, "the 12-retry failure just before onset belongs to another interval")
+        self.assertEqual((capped["wlim"], capped["worst"]), ("1", "0/4"))
+        self.assertEqual((held["due"], lost["due"]), ("-1", "-1"))  # probe timer and overdue wrap
+        self.assertEqual((timer["good"], timer["due"], timer["ack"]), ("700", "1900", "1900"))
+        self.assertEqual([r["pic"] for r in paths], ["1840", "3150", "2150", "-1"])
+
+    def test_recovery_at_minute_flush_keeps_later_ack_and_picture(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1"})
+        row, = [r for r in rows if " at=1000059000 " in r and " pic=" in r]
+        self.assertIn(" pic=2050", row)
+        self.assertIn(" ack_from=2000 ack=3000", row)
+        self.assertTrue(row.startswith("stall_path "))
+
+    def test_stall_paths_join_to_their_cores_after_a_missed_socket_sample(self):
+        _, _, rows = self.tcp_stall_session("disconnected", {"FIXTURE_ONE_DIAG_MISS": "1"})
+
+        def records(kind):
+            return [dict(field.split("=", 1) for field in r.split()[1:]) for r in rows
+                    if r.startswith(kind + " ") and " at=1000040000 " in r]
+
+        def key(record):
+            return record["at"], record["ms"], record["end"]
+
+        cores, paths = records("stall"), records("stall_path")
+        self.assertEqual((len(cores), len(paths)), (2, 2))
+        sockets = {key(p): p["sock"] for p in paths}
+        self.assertEqual(len(sockets), 2, "join key collapsed two paths during the same silence")
+        self.assertCountEqual([(c["ms"], c["end"], sockets[key(c)]) for c in cores],
+                              [("2100", "gone", "1000/205/0/1"), ("18000", "cap", "3000/205/0/1")])
+
+    def check_completed_stall_sync(self, rotate=False, previous=False):
+        active, sealed = self.root / "daemon.log", self.root / "daemon.log.1"
+        if rotate:
+            # Replayed boundary: the core fits and later minute rows trigger rotation.
+            active.write_bytes(b" " * (self.SEG - 3248 - 1) + b"\n")
+        if previous:
+            with sealed.open("wb") as f:
+                f.truncate(self.SEG)
+        trace = self.root / "synced-log"
+        trace.touch()
+        self.tcp_stall_session("disconnected", {"FIXTURE_BOUNDARY_JOIN": "1", "FIXTURE_STOP_AT_SYNC": "1"})
+        found = [(segment, row) for segment in (active, sealed) if segment.exists()
+                 for row in segment.read_bytes().splitlines() if b" at=1000059000 " in row]
+        self.assertEqual(len(found), 1, "only the completed core is due at this minute sync")
+        segment, core = found[0]
+        self.assertEqual(segment, sealed if rotate else active)
+        self.assertIn(b" stall at=1000059000 ms=2000 end=data ", core)
+        self.assertNotIn(b" sock=", core)
+        st = segment.stat()
+        self.assertIn(f"{st.st_ino} {st.st_size}", trace.read_text().splitlines(),
+                      f"{segment.name} containing the completed core was not synced through its last byte")
+
+    def test_completed_stall_survives_power_off_at_minute_sync(self):
+        self.check_completed_stall_sync()
+
+    def test_completed_stall_synced_on_first_rotation(self):
+        self.check_completed_stall_sync(rotate=True)
+
+    def test_completed_stall_synced_when_replacing_old_segment(self):
+        self.check_completed_stall_sync(rotate=True, previous=True)
+
+    def test_legacy_diag_stall_path_explains_missing_history(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_LEGACY_DIAG": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [r for r in rows if " sock=" in r]
+        self.assertEqual(len(paths), 4)
+        for row in paths:
+            self.assertIn(" history=n/a why=legacy-132", row)
+
+    def test_supported_empty_history_has_no_unsupported_reason(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        _, _, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_STALL_PATH": "1", "FIXTURE_EMPTY_HISTORY": "1", "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        paths = [r for r in rows if r.startswith("stall_path ")]
+        self.assertEqual(len(paths), 4)
+        for row in paths:
+            self.assertNotRegex(row, r" (history|why|pm|good|worst)=")
+
     def test_stall_rows_tell_a_held_stall_from_a_lost_one(self):
         """The first drive's car->phone stalls (0.2-1.7 s, one of 4 s that ended the session) could be the
         radio firmware HOLDING frames for a phone it thinks asleep or frames LOST with TCP's backoff on top;
@@ -1324,7 +1435,14 @@ class Storage(unittest.TestCase):
         # statistics: read at the start, not again 1 s later (the driver's 1 s cache would answer): fx=-
         self.assertEqual((held["psi"], held["aps"], held["fx"]), ("00", "0", "-"), stalls[0])
         self.assertEqual(held["sta"].split("/")[1], "0")
-        self.assertEqual((held["dr"], held["una"]), ("800/0", "2/1"))
+        with self.subTest(contract="core fields"):
+            self.assertEqual({k: held.get(k) for k in ("dr", "ar", "una", "ina")},
+                             dict(dr="800/0", ar="800/0", una="2/1", ina="800/30"))
+        paths = [r for r in rows if " sock=" in r]
+        self.assertEqual(len(paths), 3)
+        self.assertIn("sock=800/205/0/2", paths[0])
+        for row in paths:
+            self.assertIn(" history=n/a why=no-node", row)
         # lost: silence 20.4-23.5 s, three timeouts with backoff, frames failed after all their retries, the
         # phone never in power save, nothing held in the firmware
         self.assertEqual({k: lost[k] for k in ("ms", "end", "tcp", "ps", "fw")},
@@ -1459,6 +1577,63 @@ class Storage(unittest.TestCase):
         stall, = [r for r in rows if b" stall " in r]
         self.assertEqual(stall.split(b" fx=")[1].split(b"/")[1], b"-", stall)
 
+    def test_session_stall_overflow_counts_every_omitted_long_event(self):
+        self.env["FIXTURE_CENSUS"] = "1"
+        _, rows = self.car_session(3)
+        census = sum(int(r.split(b" stall=")[1].split(b"/")[0]) for r in rows if b" link " in r)
+        kept = sum(b" stall_path " in r for r in rows)
+        receipt = [r for r in rows if b" stall_overflow " in r][-1]
+        match = re.search(rb" n=(\d+) budget=(\d+)", receipt)
+        self.assertIsNotNone(match, receipt)
+        n, budget = map(int, match.groups())
+        self.assertEqual(census, kept + n)
+        self.assertEqual(kept + budget, 64, "the first 64 were eligible for a path")
+
+    def test_busy_stall_paths_preserve_every_minute_of_core_and_bulk_rows(self):
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        self.env.update(FIXTURE_BUSY_STALLS="1", WAA_IEEE80211_SYS=str(self.root / "sys"))
+        self.capture_road_ap()
+        _, rows = self.car_session(24)
+        refused = [r.decode().strip() for r in rows if b" log_rate_limited " in r]
+        self.assertEqual(refused, [], "the feature displaced ordinary writer rows")
+        start = int(rows[0].split()[0])
+        saved_paths = omitted = 0
+        for minute in range(1, 25):
+            batch = per_minute_rows(rows, start, minute)
+            self.assertTrue(any(b" stall=14/9599/1653 " in r for r in batch))
+            pick = [int(re.search(rb" ms=(\d+)", r)[1]) for r in batch if b" stall " in r]
+            self.assertEqual(pick, [1258, 1236, 1653], minute)
+            saved_paths += sum(b" stall_path " in r for r in batch)
+            for r in batch:
+                if b" stall_overflow " in r:
+                    omitted = int(re.search(rb" n=(\d+)", r)[1])
+            self.assertEqual(saved_paths + omitted, minute * 7, f"missing loss count at minute {minute} sync")
+        counts = collections.Counter(r.split()[1] for r in rows)
+        for kind, count in ((b"ap_checkpoint", 1), (b"ap_snapshot", 1), (b"video_gap", 72), (b"cpu", 25), (b"task", 25), (b"wlan", 26),
+                            (b"irq", 32), (b"tcp", 26), (b"memory", 26), (b"stall", 75)):
+            self.assertEqual(counts[kind], count, kind)
+        receipt = [r for r in rows if b" stall_overflow " in r][-1]
+        match = re.search(rb" n=(\d+) budget=(\d+)", receipt)
+        self.assertIsNotNone(match, receipt)
+        n, budget = map(int, match.groups())
+        self.assertGreater(budget, 0)
+        self.assertEqual(counts[b"stall_path"] + budget, 64)
+        # The session-end tail with 1 Hz samples also contributes long events.
+        tail, = [r for r in rows if b" link " in r and int(r.split()[0]) > start + 24 * 60000]
+        long_tail = int(tail.split(b" stall=")[1].split(b"/")[0])
+        self.assertEqual(counts[b"stall_path"] + n, 24 * 7 + long_tail)
+        self.assertLessEqual(max(map(len, rows)), 383)
+
+
+    def test_one_second_stall_census_survives_minute_boundary(self):
+        # Five completed long events before the minute, then the sixth crosses it.
+        self.env["FIXTURE_CAP_CROSSING"] = "1"
+        _, rows = self.car_session(2)
+        stalls = [row for row in rows if b" stall_path " in row]
+        self.assertEqual(6, len(stalls), "all six long events need their own record")
+        self.assertEqual(6, len({r.split(b" at=")[1].split()[0] for r in stalls}))
+
     def test_stall_start_skipped_at_cap(self):
         self.env["FIXTURE_CAP_CROSSING"] = "1"
         _, rows = self.car_session(2)
@@ -1484,10 +1659,12 @@ class Storage(unittest.TestCase):
     def test_stall_at_an_orderly_stop(self):
         """A stall still running at the session's end gets its row (end=session); an orderly stop
         (session-stopped) writes no 15 s ring."""
-        marks, who, rows = self.tcp_stall_session("stopped")
+        marks, who, rows = self.tcp_stall_session("stopped", {"FIXTURE_TAIL_PIC": "1"})
         stalls = [r for r in rows if r.startswith("stall ")]
         self.assertEqual(len(stalls), 4, rows)
         self.assertIn(" ms=4000 end=session ", stalls[-1])
+        tail, = [r for r in rows if " at=1000066000 " in r and " pic=" in r]
+        self.assertIn(" pic=-1", tail)
         self.assertEqual([r for r in rows if r.startswith("tcp_end ")], [])
         self.assertEqual(who, " quiet_ms=4000 tcp=est")
 
@@ -1847,6 +2024,9 @@ class Storage(unittest.TestCase):
         # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
         alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
         count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
+        path_burst = re.search(r"PATH_BURST = (\d+)", source)
+        self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
+        sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
         hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
@@ -2015,6 +2195,20 @@ class Storage(unittest.TestCase):
         path.write_bytes(b"".join(rows))
         return str(path)
 
+    def capture_road_ap(self):
+        # Feed the accelerated writer the coordinator's actual messages. The workload
+        # clock supplies the journal timestamps at readiness and the first live snapshot.
+        wanted = self.root / "road-radio.log"
+        probe = subprocess.run([sys.executable, str(Path(__file__).with_name("test_daemon.py")),
+                                str(FIXTURE.with_name("waa-daemon"))],
+                               env=dict(os.environ, WAA_TESTS="Trial.road_radio_rows", WAA_ROAD_RADIO_ROWS=str(wanted)),
+                               capture_output=True, text=True, timeout=100)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        rows = wanted.read_text().splitlines()
+        for kind in ("ap_checkpoint", "ap_snapshot"):
+            message, = [row.split(" ", 1)[1] for row in rows if row.split()[1] == kind]
+            self.env["FIXTURE_" + kind.upper()] = message
+
     def car_session(self, minutes, extra=(), idle=False, reconnect=False, short_end=False):
         """A car session with the car's row mix (cmu-20261123-f7c4, the v1.6.3 session, daemon.log lines
         663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
@@ -2079,12 +2273,13 @@ class Storage(unittest.TestCase):
                 f"{n:3}: {start + step * m:10} {0:10}       {name}\n" for n, name, step in irqs
                 for start in (1013,)))
             for pid, comm, user, system in tasks:
-                task = proc / str(pid)
+                proc_id = LINUX_PID_LIMIT + pid if isinstance(pid, int) else pid
+                task = proc / str(proc_id)
                 task.mkdir()
                 fields = ["S"] + ["0"] * 19
                 fields[11:13] = [str(user * m), str(system * m)]
                 fields[19] = "499"
-                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                (task / "stat").write_text(f"{proc_id} ({comm}) {' '.join(fields)}\n")
                 argv = (b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else
                         b"/jci/sm/sm_svclauncher\0-l\0other\0/jci/other.so\0" if comm == "sm_svclauncher" else b"x\0")
                 (task / "cmdline").write_bytes(argv)
@@ -2145,13 +2340,7 @@ class Storage(unittest.TestCase):
                     b"fwread", b"fwgate", b"txq"}
         messages = [row.split(b" ", 1)[1].rstrip(b"\n") for row in rows
                     if row.split()[1] not in external and (row.split()[1] != b"resources" or b"sample=minute " in row)]
-        wanted = self.root / "road-radio.log"
-        probe = subprocess.run([sys.executable, str(Path(__file__).with_name("test_daemon.py")),
-                                str(FIXTURE.with_name("waa-daemon"))],
-                               env=dict(os.environ, WAA_TESTS="Trial.road_radio_rows", WAA_ROAD_RADIO_ROWS=str(wanted)),
-                               capture_output=True, text=True, timeout=100)
-        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
-        radio = [row.split(b" ", 1)[1] for row in wanted.read_bytes().splitlines()]
+        radio = [row.split(b" ", 1)[1] for row in (self.root / "road-radio.log").read_bytes().splitlines()]
 
         stream = self.root / "road-stream"
         stream.mkdir()
@@ -2210,7 +2399,8 @@ class Storage(unittest.TestCase):
             # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
-            ("input", 30, 0, 0), ("video_start", 5, 0, 0),
+            ("input", 30, 0, 0), ("video_start", 5, 0, 0), ("stall_path", 17, 0, 0),
+            ("ap_checkpoint", 1, 0, 0), ("ap_snapshot", 1, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
@@ -2219,13 +2409,17 @@ class Storage(unittest.TestCase):
         self.assertLessEqual(start_bytes, 133)
         input_row = samples["input"].decode()
         full_rows = {"input": [input_row], "agap": (self.root / "car-agap").read_text().splitlines(),
-                     "video_start": [samples["video_start"].decode()]}
+                     "video_start": [samples["video_start"].decode()],
+                     "ap_checkpoint": [samples["ap_checkpoint"].decode()],
+                     "ap_snapshot": [samples["ap_snapshot"].decode()]}
         trace = []
         expected = collections.Counter()
         for minute in range(30):
             trace.append("+60000")
             for family, count, car_width, reference in mix:
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
+                if family in ("ap_checkpoint", "ap_snapshot"):
+                    copies = int(minute == 0)  # one AP start in this half hour
                 payload_width = car_width - reference + len(samples[family])
                 messages = full_rows.get(family, [(family + " ").ljust(payload_width, "x")])
                 trace.extend(messages * copies)
@@ -2259,6 +2453,7 @@ class Storage(unittest.TestCase):
         allows 3,360 B a minute (and a 32 KiB burst). A 30-minute car session with every row of this build
         and three long video gaps every minute must lose no row. Price the ordinary input-bearing
         minutes individually and charge the full minutes, including the diagnostic rows, to the burst."""
+        self.capture_road_ap()
         log, rows = self.car_session(30)
         per_minute = collections.defaultdict(collections.Counter)
         start = int(rows[0].split()[0])
@@ -2279,12 +2474,12 @@ class Storage(unittest.TestCase):
         self.assertTrue(any(b" video_worst " in r and b" lag=3021o" in r for r in rows))
         self.assertEqual(sum(b" video lag=" in r for r in rows), 3)
         self.assertLessEqual(max(map(len, rows)), 383)
-        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall")
+        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep", "stall", "stall_path", "stall_overflow")
         ordinary = {m: sum(size for kind, size in per_minute[m].items() if kind not in events)
                     for m in range(3, 30)}
         average = sum(ordinary.values()) / len(ordinary)
-        gap_minute = sum(size for kind, size in per_minute[5].items() if kind not in ("oem_keep", "stall"))
-        bad_minute = gap_minute + per_minute[5]["stall"]
+        gap_minute = sum(size for kind, size in per_minute[5].items() if kind not in ("oem_keep", "stall", "stall_path", "stall_overflow"))
+        bad_minute = sum(per_minute[5].values()) - per_minute[5]["oem_keep"]
         print(f"car minute (ordinary) {average:.1f} B; with three "
               f"gaps {gap_minute}, and two stalls {bad_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
@@ -2341,7 +2536,8 @@ class Storage(unittest.TestCase):
         # firmware, stalls and archive receipts together.
         road_mean = self.measured_road_mix(rows, [row.encode() for row in diag])
         target = self.BUDGET_PER_MINUTE * 70 // 100
-        print(f"car mix {road_mean:.1f} B/min against {target} B/min (70% headroom line)", flush=True)
+        print(f"car mix {road_mean:.1f} B/min against {self.BUDGET_PER_MINUTE} B/min "
+              f"(70% target {target} B/min)", flush=True)
         self.assertLessEqual(road_mean, self.BUDGET_PER_MINUTE)
         # the largest minute (the session end) writes more than the sustained rate: the writer is a token
         # bucket, so the check that no row is lost is the log_rate_limited count above, not a per-minute cap
@@ -2349,7 +2545,10 @@ class Storage(unittest.TestCase):
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        self.assertLessEqual(max(0, bad_minute + max(busy) - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
+        # The two core rows draw ordinary credit for the entire hour. Paths can
+        # spend only the separate burst and refill that would otherwise expire.
+        required = gap_minute + per_minute[5]["stall"] + max(busy)
+        self.assertLessEqual(max(0, required - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

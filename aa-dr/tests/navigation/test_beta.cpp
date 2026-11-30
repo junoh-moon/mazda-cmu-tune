@@ -1863,6 +1863,46 @@ static Plan fast_plan(unsigned end_ms,double kmh,double wheel_kmh) {
     for(unsigned ms=410;ms+200<=end_ms;ms+=1000) plan.fixes.push_back(fix(ms,1,kmh));
     return plan;
 }
+// Put a single qualifying notification around the last drained fix. Rule F
+// already has its three fixes. No earlier reference can hide this decision.
+static void reverse_park_reference_checks() {
+    enum Case { FORWARD, FUTURE_GEAR, BACKWARD, STALE_WHEEL };
+    for(Case scenario:{FORWARD,FUTURE_GEAR,BACKWARD,STALE_WHEEL}) {
+        Pipeline p;tunnel(p);
+        Plan plan=fast_plan(10900,36,36);
+        if(scenario==BACKWARD) {
+            // Travel south after the last northbound fix. Two southbound
+            // courses let the blend run, before the five-fix resync.
+            for(size_t i=8;i<plan.fixes.size();++i) {
+                plan.fixes[i].lat=2*plan.fixes[7].lat-plan.fixes[i].lat;
+                plan.fixes[i].heading=180;
+            }
+        }
+        const unsigned fix_ms=plan.fixes.back().ms;
+        plan.each=[&](Pipeline& q,unsigned ms) {
+            if(ms==fix_ms/100*100)
+                q.park_gear({T(fix_ms)+(scenario==FUTURE_GEAR?1:0),1,2,4});
+            if(scenario==STALE_WHEEL && ms==fix_ms/100*100+100) {
+                // Fault injection between drains. Normally the causal speed
+                // history has the same 250 ms lease as the G3 wheel stream.
+                // Age only G3 so the other gate cannot mask its deletion.
+                G3Motion& motion=const_cast<G3Motion&>(q.g3_motion());
+                CHECK(motion.last_speed_ns==T(fix_ms/100*100));
+                motion.last_speed_ns=T(fix_ms)-G3_WHEEL_GAP_NS-1;
+            }
+        };
+        run(p,plan);
+        BetaAnchorRecord last;CHECK(p.beta_anchor_record(p.beta_anchor_sequence(),&last));
+        CHECK(last.reverse_assumed && last.course_weight>0 && std::isfinite(last.measured_course_deg));
+        if(scenario==FORWARD)CHECK(p.park_body().fix_ns==T(fix_ms));
+        if(scenario==FUTURE_GEAR)CHECK(!p.park_body().fix_ns && "gear observed after fix");
+        if(scenario==STALE_WHEEL)CHECK(!p.park_body().fix_ns && "stale G3 wheel at fix");
+        if(scenario==BACKWARD) {
+            CHECK(angle_error(last.heading_deg,last.measured_course_deg)>150);
+            CHECK(!p.park_body().fix_ns && "backward course disagrees with body");
+        }
+    }
+}
 static void assume_forward_seeds_without_reverse_message() {
     Pipeline p; tunnel(p);
     Plan plan=fast_plan(16000,36,36);
@@ -3176,6 +3216,7 @@ int main() {
     reverse_latch_contradiction_withdraws();
     pending_gps_caps_and_hides();
     shadow_diagnostic_unchanged_by_beta();
+    reverse_park_reference_checks();
     assume_forward_seeds_without_reverse_message();
     assume_forward_needs_three_fast_consistent_fixes();
     assume_forward_course_must_follow_motion_and_yaw();

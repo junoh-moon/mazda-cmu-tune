@@ -7,6 +7,7 @@
 #include "../runtime/zlib_dyn.h"
 #include "phone_imu_rx.h"
 #include "bus_register.h"
+#include "../runtime/park_gear_channel.h"
 #include <dbus/dbus.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -334,6 +335,7 @@ DBusMessage *call(DBusConnection *c, const char *dest, const char *path,
   dbus_error_free(&e);
   return r;
 }
+#include "park_gear_bus.h"
 void owner_log(Journal &j, DBusConnection *c) {
   DBusMessage *r =
       call(c, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -607,6 +609,7 @@ int main(int argc, char **argv) {
            config.sample_ms, boot_id, session_seconds, unsigned(config.max_log_bytes), config.max_log_files);
   journal.line(line);
   journal.flush();
+  ParkGearBus park_gear(root);
   DBusConnection *connection = 0;
   uint64_t serial = 0, started = clock_ns(0), last_poll = 0;
   // Without the receiver the wait is one sleep per sample: an inotify watch
@@ -629,9 +632,13 @@ int main(int argc, char **argv) {
     mx5::runtime::Config current = mx5::runtime::read_config(cfg);
     if (!current.valid || current.mode == 0) { reason = "config_disabled"; break; }
     if (connection && !dbus_connection_get_is_connected(connection)) {
+      park_gear.stop();
       dbus_connection_close(connection); dbus_connection_unref(connection); connection = 0;
     }
-    if (!connection) connection = connect_bus();
+    if (!connection) {
+      connection = connect_bus();
+      if(connection && config.mode==5)park_gear.start();
+    }
     sensor_log(journal, connection, serial++, &last_poll);
     journal.flush();
 #ifdef MX5_COLLECTOR_TESTING

@@ -16,9 +16,9 @@ FORBIDDEN_IMPORTS = alarm gettimeofday nanosleep sleep time usleep
 
 all: $(OUT)/libwaa-jciaapa.so
 
-$(OUT)/libwaa-jciaapa.so: waa_shim.c sha256.c sha256.h waa_abi.h Makefile
+$(OUT)/libwaa-jciaapa.so: waa_shim.c check_pin.c receiver_pin.h sha256.c sha256.h waa_abi.h Makefile
 	mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-jciaapa.so -o $@ waa_shim.c sha256.c -ldl -lpthread
+	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-jciaapa.so -o $@ waa_shim.c check_pin.c sha256.c -ldl -lpthread
 	@! $(READELF) -d $@ | grep -q TEXTREL || { echo 'TEXTREL in $@'; rm -f $@; exit 1; }
 	@needed=$$($(READELF) -d $@ | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' '); \
 	  [ "$$needed" = "libc.so.6 libdl.so.2 libpthread.so.0 " ] || { echo "unexpected NEEDED: $$needed"; rm -f $@; exit 1; }

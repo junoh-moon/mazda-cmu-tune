@@ -29,7 +29,7 @@
 #include <time.h>
 
 /* Aligned 32-bit words also work on the ARMv7 guest. Apply requests only
-   on return from the coordinator's six-descriptor poll. Acknowledge on its
+   on return from the coordinator's main poll. Acknowledge on its
    next poll, after that pass has processed timers, I/O and helper results. */
 static volatile unsigned *clock_words;
 static unsigned offset_ms;
@@ -51,7 +51,7 @@ static int step_fd = -1;
 static int response_clock;
 
 /* Count completed waits in the coordinator, including calls outside its
- * six-fd event loop. A forked worker has its own wakeup budget. */
+ * main event loop. A forked worker has its own wakeup budget. */
 static void completed_wait(unsigned ms)
 {
     if (getpid() != coordinator) return;
@@ -149,7 +149,7 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     static int (*real_poll)(struct pollfd *, nfds_t, int);
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
-    int main_loop = clock_words && count == 6 && getpid() == coordinator;
+    int main_loop = clock_words && count == COORDINATOR_POLL_FDS && getpid() == coordinator;
     if (main_loop) {
         if (radio_work)
             radio_work[0] = timeout;
@@ -409,12 +409,16 @@ ssize_t write(int fd, const void *buf, size_t n)
     int saved_errno = errno;
     if (response_clock && getpid() == coordinator && rc >= 4 && isatty(fd)) {
         const unsigned char *frame = buf;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
+        struct timespec now, cpu, wall;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) ||
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) ||
+            syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &wall))
+            abort();
         FILE *f = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
         if (!f) abort();
-        fprintf(f, "%u %lld\n", frame[2] * 256u + frame[3],
-                (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+        fprintf(f, "%u %u %lld %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
+                (long long)cpu.tv_sec * 1000000000 + cpu.tv_nsec,
+                (long long)wall.tv_sec * 1000000000 + wall.tv_nsec);
         fclose(f);
     }
     errno = saved_errno;

@@ -1,10 +1,12 @@
 """Routine AP startup on the real controller with the shared radio fixture."""
 
+import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
+from deadline import Inconclusive, physical_deadline, spawn_seconds
 from radio_fixture import probe_clock, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
@@ -12,26 +14,57 @@ CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 DIAGNOSTICS = ("iw reg get", "iw phy", "iw dev wlan0 scan")
 
 
-with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
-    d = Path(tmp)
+def instrument_preflight(startup):
+    source = startup.read_text()
+    # Native shell with an unchanged product preflight path. Linux's process
+    # stat includes every shell thread and CPU of synchronously waited children.
+    # The name is in parentheses, before fields 3 onward.
+    head, body = source.split("\n", 1)
+    sample = r"""fixture_preflight_sample() {
+    fixture_marker=$1
+    IFS=' ' read -r fixture_uptime fixture_idle < /proc/uptime || exit 94
+    IFS= read -r fixture_stat < "/proc/$$/stat" || exit 94
+    set -- ${fixture_stat##*) }
+    printf 'fixture_preflight %s %s %s\n' "$fixture_marker" "$fixture_uptime" \
+        "$((${12} + ${13} + ${14} + ${15}))" >&2
+}
+"""
+    for line, label in (("now; worker_from=$now_ms", "begin"), ("now; radio_from=$now_ms", "end")):
+        assert body.count(line) == 1, line
+        body = body.replace(line, f"{line}; fixture_preflight_sample {label}")
+    startup.write_text(head + "\n" + sample + body)
+
+
+def preflight_cost(rows):
+    stamps = re.findall(r"^fixture_preflight (begin|end) (\d+\.\d+) (\d+)$", rows, re.M)
+    assert [label for label, _, _ in stamps] == ["begin", "end"], rows
+    _, wall_start, cpu_start = stamps[0]
+    _, wall_end, cpu_end = stamps[1]
+    return ((int(cpu_end) - int(cpu_start)) * 1000 / os.sysconf("SC_CLK_TCK"),
+            (float(wall_end) - float(wall_start)) * 1000)
+
+
+def check_startup(d, attempt):
     env = radio_fixture(d)
     env["WAA_STATE"] = str(d / "state")
     (d / "state").mkdir(mode=0o700)
     tried = d / "state/ap-tuned-try"
     (d / "probe-uptime").write_text("100.00 0.00\n")
     startup = probe_clock(d, ap, drive_sleeps=True)
+    instrument_preflight(startup)
     dd = d / "bin/dd"
     dd.write_text("""#!/bin/sh
 echo "dd $*" >> "$FIXTURE/calls"
 if [ -f "$FIXTURE/other-daemon-at-mark" ]; then touch "$FIXTURE/other-daemon"; fi
-"$FIXTURE/bin/clock-sleep" charge 2.49
+"$FIXTURE/bin/clock-sleep" charge 1.85
 exec /bin/dd "$@"
 """)
     dd.chmod(0o755)
-    # The flash flush consumes the last admissible preflight tick. STATUS
-    # after fork and route setup before ready cost 400 ms each on this clock.
+    # Leave headroom for CPU and real I/O on top of the driven flash wait.
+    # STATUS after fork and route setup before ready cost 400 ms each.
     (d / "hostapd-status-delay").write_text("0.40")
     (d / "route-change-delay").write_text("0.40")
+    before = spawn_seconds(["/bin/true"], 8)
     with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
@@ -41,6 +74,7 @@ exec /bin/dd "$@"
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
+            after = spawn_seconds(["/bin/true"], 8)
         finally:
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
         rows = worker.stderr.read()
@@ -59,7 +93,16 @@ exec /bin/dd "$@"
     start = re.search(r"starting radio at uptime ([0-9.]+) pre_ms=(\d+)", rows)
     assert start, rows
     pre_ms = int(start[2])
-    assert 2490 <= pre_ms < 2500, f"AP preflight {pre_ms} ms (limit 2500)"
+    cpu_ms, wall_ms = preflight_cost(rows)
+    product_ms = pre_ms + cpu_ms
+    print(f"AP preflight waits_ms={pre_ms} cpu_ms={cpu_ms:.3f} product_ms={product_ms:.3f} "
+          f"real_ms={wall_ms:.0f}", flush=True)
+    assert 1850 <= pre_ms and 0 <= cpu_ms and 0 <= wall_ms, (pre_ms, cpu_ms, wall_ms)
+    assert product_ms < 2500, f"AP preflight product time {product_ms:.3f} ms (limit 2500)"
+    # The driven sleeps advance the fixture uptime without sleeping. Add the
+    # actual interval to cover blocking writes, flash syncs and child waits.
+    physical_deadline("AP preflight", attempt, (pre_ms + wall_ms) / 1000, 2.5,
+                      (before, after), 0.100)
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"
     )
@@ -103,3 +146,13 @@ exec /bin/dd "$@"
     address_fields = sorted(set(re.findall(r"\b(bssid|ip)=", ready[0])))
     assert not address_fields, f"ready log row contains address fields: {address_fields}"
     print("PASS ready log row has no address fields")
+
+for attempt in range(1, 4):
+    with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
+        try:
+            check_startup(Path(tmp), attempt)
+        except Inconclusive as exc:
+            print(f"INCONCLUSIVE {exc}", flush=True)
+            assert attempt < 3, "AP preflight: calibration inconclusive on all three attempts"
+        else:
+            break

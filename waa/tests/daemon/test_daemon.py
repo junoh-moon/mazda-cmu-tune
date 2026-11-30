@@ -27,7 +27,7 @@ import fake_phone as phone
 
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
 from deadline import (interval_qualifies, physical_attempts, physical_deadline,
-                      process_cpu_ns, reaped_cpu_ns)
+                      process_cpu_ns)
 from radio_fixture import radio_fixture
 
 DAEMON = sys.argv[1:]
@@ -299,7 +299,7 @@ class Trial(unittest.TestCase):
 
     def use_clock(self, stepped=False):
         self.clock = self.root / "clock"
-        self.clock.write_bytes(struct.pack("=IIII", 0, 0, int(stepped), 0))
+        self.clock.write_bytes(struct.pack("=IIIII", 0, 0, int(stepped), 0, 0))
         self.env["WAA_TEST_CLOCK"] = str(self.clock)
         self.offset = 0
 
@@ -499,6 +499,23 @@ class Trial(unittest.TestCase):
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
 
+    def account_child_cpu(self):
+        self.reap_times = self.root / "reaped-cpu"
+        self.env["WAA_TEST_REAP_CPU"] = str(self.reap_times)
+
+    def child_cpu_ns_at(self, stamp):
+        # /proc reports reaped CPU in ticks (10 ms here). A single rounding
+        # step would exceed the entire six-second native CPU allowance.
+        total = 0
+        if self.reap_times.exists():
+            for line in self.reap_times.read_text().splitlines(keepends=True):
+                if not line.endswith("\n"):
+                    continue
+                when_us, total_us = map(int, line.split())
+                if when_us * 1000 <= stamp:
+                    total = max(total, total_us * 1000)
+        return total
+
     def wakeups(self, seconds):
         """The daemon's wakeups (voluntary context switches) per second over a
         wall-clock interval. Charge CPU time from every daemon thread.
@@ -506,15 +523,17 @@ class Trial(unittest.TestCase):
         def count():
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
             switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
-            ran = process_cpu_ns(self.daemon.pid) + reaped_cpu_ns(self.daemon.pid)
-            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic()
+            ran = process_cpu_ns(self.daemon.pid)
+            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic_ns()
 
         before = count()
         time.sleep(seconds)
         after = count()
-        elapsed = after[3] - before[3]
+        elapsed = (after[3] - before[3]) / 1e9
         self.preemptions = (after[1] - before[1]) / elapsed
-        self.cpu_s = (after[2] - before[2]) / 1e9
+        child_cpu = self.child_cpu_ns_at(after[3]) - self.child_cpu_ns_at(before[3])
+        self.child_cpu_ms = child_cpu / 1e6
+        self.cpu_s = (after[2] - before[2] + child_cpu) / 1e9
         self.cpu_ms = self.cpu_s * 1000 / seconds
         return (after[0] - before[0]) / seconds, elapsed
 
@@ -522,7 +541,7 @@ class Trial(unittest.TestCase):
         def measure(attempt):
             rate, elapsed = self.wakeups(seconds)
             print(f"physical {what} attempt={attempt} wakeups/s={rate:.2f} cpu_ms/s={self.cpu_ms:.3f} "
-                  f"preemptions/s={self.preemptions:.2f}", flush=True)
+                  f"reaped_cpu_ms={self.child_cpu_ms:.3f} preemptions/s={self.preemptions:.2f}", flush=True)
             if diagnostic:
                 self.assertLessEqual(self.cpu_ms, 10, "diagnostic coordinator coarse CPU ms/s")
             if not interval_qualifies(what, attempt, elapsed, seconds, self.cpu_s, .050):
@@ -540,6 +559,7 @@ class Trial(unittest.TestCase):
         # a second at most (its periodic BCA query, the timers). (The car's
         # v1.6.3 log has no CPU row of the daemon before a session; `self_ms`
         # on the resources rows now records it.)
+        self.account_child_cpu()
         self.start()
         time.sleep(1)
         self.physical_cost("idle", 4, 3)
@@ -547,6 +567,7 @@ class Trial(unittest.TestCase):
     def test_session_daemon_sleeps(self):
         # The same on the car during the session (~690 ticks a minute): a held
         # dial waiting for the AP, then a running projection, both sleep.
+        self.account_child_cpu()
         self.start(ready=False)
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -568,6 +589,7 @@ class Trial(unittest.TestCase):
         node.write_bytes(struct.pack("<4s32I", b"WTR2", 1, 1000, 0x103, *([0] * 29)))
 
     def test_session_sleeps_with_stock_radio_debugfs(self):
+        self.account_child_cpu()
         self.radio_session_fixture()
         self.start()
         master, link = self.connect()
@@ -595,6 +617,7 @@ class Trial(unittest.TestCase):
         return work, tcp
 
     def test_session_sleeps_with_diagnostic_radio_replies(self):
+        self.account_child_cpu()
         work, _ = self.diagnostic_projection(stepped=True)
         self.advance(1)  # the initial TCP connection lookup precedes the steady window
         opens = self.root / "opens"
@@ -1498,6 +1521,7 @@ class Trial(unittest.TestCase):
         self.use_clock(stepped=True)
         self.start()
         tcp = self.happy(self.dial_link())
+        first_seen = int(re.search(r"^(\d+) rfcomm .* dial=1$", self.log(), re.M)[1])
         self.hangup()
         self.logged("bca service=16 status=6")
         self.advance(59.999)
@@ -1507,14 +1531,24 @@ class Trial(unittest.TestCase):
         dial = self.response_start(step_ms=1)  # the tick delivered with this dial
         self.daemon.send_signal(signal.SIGSTOP)
         try:
+            proc = Path(f"/proc/{self.daemon.pid}/status")
+            wait_for(lambda: re.search(r"^State:\s+T", proc.read_text(), re.M))
             with self.clock.open("r+b") as f:
+                f.seek(16)
+                f.write(struct.pack("=I", 1))  # apply the requested step on BCA readiness
+                f.seek(0)
                 f.write(struct.pack("=I", self.offset + 1))
             m2, link2 = self.connect(8)
             self.addCleanup(os.close, m2)
             self.bca_barrier()
         finally:
             self.daemon.send_signal(signal.SIGCONT)
-        self.logged("redial_interval_ms=60010 dial=2\n")
+        # The AP status helper can complete several 10 ms polls before
+        # activation. Compare the exact driven stimulus to the first dial.
+        interval = (dial[0] - first_seen) & 0xffffffff
+        self.assertGreaterEqual(interval, 60000)
+        self.logged(f"redial_interval_ms={interval} dial=2\n")
+        print(f"driven redial_interval_ms={interval} dial=2", flush=True)
         self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
         self.response_budget("active redial hold", dial, 9, offset)
@@ -2960,6 +2994,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(calls[calls.index("up") + 1:].count("status"), 1, calls)
 
     def response_clock(self):
+        self.account_child_cpu()
         self.responses = self.root / "response-times"
         self.env["WAA_TEST_RESPONSE_CLOCK"] = str(self.responses)
 
@@ -2969,10 +3004,10 @@ class Trial(unittest.TestCase):
         return struct.unpack_from("=I", self.clock.read_bytes(), 12)[0]
 
     def response_start(self, step_ms=0):
-        return (self.coordinator_now() + step_ms,
-                process_cpu_ns(self.daemon.pid),
-                reaped_cpu_ns(self.daemon.pid),
-                time.monotonic_ns())
+        logical = self.coordinator_now() + step_ms
+        cpu = process_cpu_ns(self.daemon.pid)
+        stamp = time.monotonic_ns()
+        return logical, cpu, self.child_cpu_ns_at(stamp), stamp
 
     def response_time(self, kind, offset=0):
         def observed():
@@ -3002,7 +3037,7 @@ class Trial(unittest.TestCase):
                 if len(fields) == 3 and fields[0] == "0" and row.endswith("\n"):
                     begin, due = map(int, fields[1:])
                     poll_ms += max(0, min(wall, due) - max(start_wall, begin)) / 1e6
-        cpu_ms = (cpu - start_cpu + reaped * 10**9 / os.sysconf("SC_CLK_TCK") - start_reaped) / 1e6
+        cpu_ms = (cpu - start_cpu + reaped - start_reaped) / 1e6
         elapsed = waits_ms + poll_ms + cpu_ms
         wall_s = (wall - start_wall) / 1e9
         print(f"{label} coordinator attempt={self.deadline_attempt} waits_ms={waits_ms} main_poll_ms={poll_ms:.3f} cpu_ms={cpu_ms:.3f} "

@@ -66,7 +66,11 @@ physical windows, so all three possible attempts measure steady work before the 
 
 The held-link HUP case uses a stepped clock to exercise a fresh dial in the
 same millisecond. Its second RFComm row must carry a zero redial interval.
-The live redial at the minute boundary must log 60,010 ms.
+The live redial steps to the minute boundary on BCA readiness and compares
+the logged interval with the exact difference from the first observation.
+One completed AP status poll before activation yields 60,010 ms.
+The fixture records precise reaped-child CPU on completed waits. Linux's
+10 ms procfs ticks are too coarse for the 0.8 CPU ms/s verdict.
 The accelerated storage scenarios reserve the fixture's real PID for the
 daemon alias. Synthetic process IDs are above the kernel allocation range.
 

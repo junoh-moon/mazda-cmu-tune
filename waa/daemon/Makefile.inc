@@ -79,11 +79,11 @@ test-calllink: $(BUILD)/test_calllink
 	./$(BUILD)/test_calllink
 test: test-calllink
 
-$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
+$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tests/physical_clock.h
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 
-$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
+$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tests/physical_clock.h
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 

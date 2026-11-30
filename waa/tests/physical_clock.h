@@ -16,13 +16,17 @@ static inline long long physical_clock_us(clockid_t id)
     return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-static inline long long physical_cpu_us(void)
+static inline long long physical_children_cpu_us(void)
 {
-    long long cpu = physical_clock_us(CLOCK_PROCESS_CPUTIME_ID);
     struct rusage children;
     if (getrusage(RUSAGE_CHILDREN, &children)) abort();
-    return cpu + ((long long)children.ru_utime.tv_sec + children.ru_stime.tv_sec) * 1000000
+    return ((long long)children.ru_utime.tv_sec + children.ru_stime.tv_sec) * 1000000
         + children.ru_utime.tv_usec + children.ru_stime.tv_usec;
+}
+
+static inline long long physical_cpu_us(void)
+{
+    return physical_clock_us(CLOCK_PROCESS_CPUTIME_ID) + physical_children_cpu_us();
 }
 
 #endif

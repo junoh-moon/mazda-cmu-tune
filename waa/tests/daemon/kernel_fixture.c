@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #ifdef TEST_PRELOAD
+#include "../physical_clock.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/rtnetlink.h>
@@ -49,6 +50,8 @@ static long long worker_ms;
 static int worker_stepped;
 static int step_fd = -1;
 static int response_clock;
+static const char *reap_trace;
+static pid_t reap_owner;
 
 /* Count completed waits in the coordinator, including calls outside its
  * main event loop. A forked worker has its own wakeup budget. */
@@ -211,7 +214,12 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
         } else if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS) {
             expired_ms += timeout;
         }
-        offset_ms = clock_words[0];
+        /* Deliver the minute-boundary step with the BCA socket readiness,
+           even if a timer or the fixture file notification woke us first. */
+        if (!response_clock || !clock_words[4] || (rc > 0 && (fds[0].revents & POLLIN))) {
+            offset_ms = clock_words[0];
+            if (response_clock) clock_words[4] = 0;
+        }
         if (response_clock)
             clock_words[3] = duration_ms(&clock_origin) + offset_ms + expired_ms;
     }
@@ -318,7 +326,17 @@ pid_t waitpid(pid_t pid, int *status, int options)
         if (held == pid)
             return 0;
     }
-    return real_wait(pid, status, options);
+    pid_t result = real_wait(pid, status, options);
+    if (result > 0 && reap_trace && getpid() == reap_owner) {
+        int saved_errno = errno;
+        long long cpu = physical_children_cpu_us();
+        long long now = physical_clock_us(CLOCK_MONOTONIC);
+        FILE *trace = fopen(reap_trace, "a");
+        if (!trace || fprintf(trace, "%lld %lld\n", now, cpu) < 0 || fclose(trace))
+            abort();
+        errno = saved_errno;
+    }
+    return result;
 }
 
 static void trial_sync_mark(const char *path, const char *file, const char *edge)
@@ -423,21 +441,14 @@ ssize_t write(int fd, const void *buf, size_t n)
             clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) ||
             syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &wall))
             abort();
-        /* Match the driver's /proc stat sample of reaped child CPU. */
-        char stat[4096];
-        FILE *self = fopen("/proc/self/stat", "r");
-        if (!self || !fgets(stat, sizeof stat, self) || fclose(self)) abort();
-        const char *field = strrchr(stat, ')');
-        if (!field) abort();
-        unsigned long child_user, child_sys;
-        if (sscanf(field + 2, "%*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lu %lu",
-                   &child_user, &child_sys) != 2)
-            abort();
+        /* QEMU may synthesize /proc/self/stat inside the guest.
+           getrusage reports the real usage accumulated at wait. */
+        long long reaped_ns = physical_children_cpu_us() * 1000;
         FILE *f = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
         if (!f) abort();
-        fprintf(f, "%u %u %lld %lu %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
+        fprintf(f, "%u %u %lld %lld %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
                 (long long)cpu.tv_sec * 1000000000 + cpu.tv_nsec,
-                child_user + child_sys,
+                reaped_ns,
                 (long long)wall.tv_sec * 1000000000 + wall.tv_nsec);
         fclose(f);
     }
@@ -519,6 +530,8 @@ int umount(const char *target)
    subprocesses should inherit their normal host or guest loader settings. */
 __attribute__((constructor)) static void private_fixture(void)
 {
+    reap_trace = getenv("WAA_TEST_REAP_CPU");
+    if (reap_trace) reap_owner = getpid();
     const char *clock = getenv("WAA_TEST_CLOCK");
     if (clock) {
         int fd = open(clock, O_RDWR);
@@ -526,7 +539,7 @@ __attribute__((constructor)) static void private_fixture(void)
             abort();
         clock_gettime(CLOCK_MONOTONIC, &clock_origin);
         response_clock = getenv("WAA_TEST_RESPONSE_CLOCK") != NULL;
-        clock_words = mmap(NULL, (response_clock ? 4 : 3) * sizeof(unsigned),
+        clock_words = mmap(NULL, (response_clock ? 5 : 3) * sizeof(unsigned),
                            PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (clock_words == MAP_FAILED)
             abort();

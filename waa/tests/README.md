@@ -68,8 +68,8 @@ and the end of the stand-in's capture work. The worst excess must fit
 one AAC unit. W37 qualifies the 1.5 s starvation through return from the
 resumed offer and its Stop tail through the last sounding write. Starvation and Stop each qualify the accepted
 writes that intersect their own intervals. Stop uses a tolerance of one
-observed device period. The upstream lead comparison across starvation
-also requires both paced passages to qualify.
+observed device period. Comparing the starvation records also requires
+both paced passages to qualify.
 
 Video qualifies driver work outside the calls in each burst and the
 stand-in's time around display admission, both at 10 ms excess.

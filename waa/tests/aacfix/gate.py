@@ -993,7 +993,9 @@ def main():
                               and row.begin_us <= gap_start + gap_wall]
                 if gap_writes:
                     gap_qualified &= audio_device_qualifies("W37 starvation device", attempt, gap_writes, .021333)
-                if gap_qualified:
+                # The starvation duration has its own clock. Comparing
+                # its records also needs the playback that brackets it.
+                if gap_qualified and passages_qualified:
                     evidence, timed = [], []
                     for rec in records:
                         pairs = rec["obs"].get("p", "")
@@ -1006,7 +1008,7 @@ def main():
                     overlapping = [pair for pair, start, end in evidence
                                    if any(min(end, at) - max(start, at - length) >= 500 for at, length in timed)]
                     need(bool(overlapping), f"W37 timed device silence overlaps starvation: {evidence} {timed}")
-                    if passages_qualified:
+                    if overlapping:
                         need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1" for pair in overlapping),
                              f"W37 upstream lead before and after starvation: {evidence}")
                 return passages_qualified and tail_qualified and gap_qualified

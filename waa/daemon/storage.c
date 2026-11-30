@@ -70,13 +70,14 @@ static int64_t alone_at = INT64_MIN / 2;
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
-/* Use only refill the main bucket would discard. These two small initial bursts
-   are included in the ten-hour retention bound. Keep room for a loss receipt.
-   Paths are filled first: a short-gap row may spend only the surplus left after
-   the path budget is full, so a busy minute's paths are never starved by one. */
+/* Use only refill the main bucket would discard. The path burst is included in
+   the ten-hour retention bound; short credit starts empty and is never drawn
+   again on a same-boot restart. Keep room for a loss receipt. Paths are filled
+   first: a short-gap row may spend only the surplus left after the path budget
+   is full, so a busy minute's paths are never starved by one. */
 enum { PATH_BURST = 1536, SHORT_BURST = 1536, PATH_RECEIPT = 64 };
 static int64_t path_credit = PATH_BURST * 1000;
-static int64_t short_credit = SHORT_BURST * 1000;
+static int64_t short_credit;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
 /* A refused short-gap row is reported once per gap minute, never once per retry. */
 static unsigned short_overflow;
@@ -438,7 +439,8 @@ int note_detail(const char *fmt, ...)
 
 /* The short-gap histogram is a surplus-funded measurement, like a stall path.
    A refusal leaves no log_rate_limited row; it is counted once per gap minute
-   and reported by log_short_overflow at the session end. */
+   and reported by log_short_overflow at the first session end whose budget can
+   pay for that receipt. */
 int note_measurement(int64_t minute, const char *fmt, ...)
 {
     va_list ap;
@@ -451,20 +453,17 @@ int note_measurement(int64_t minute, const char *fmt, ...)
 
 int log_short_overflow(int final)
 {
-    static int64_t last_spare_receipt = INT64_MIN / 2;
+    (void)final;
     char row[80];
     if (!short_overflow)
         return 0;
     int64_t now = wpp_now_ms();
     int n = snprintf(row, sizeof row, "%lld short_overflow n=%u\n", (long long)now, short_overflow);
-    if (short_credit >= n * 1000)
-        short_credit -= n * 1000;
-    /* The same receipt rule as a stall path: its own credit first, then a minute
-       the standalone count did not use, then the guaranteed teardown receipt. */
-    else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
-        last_spare_receipt = now;
-    else if (!final)
+    /* A receipt is a surplus-funded row like any other. If the budget cannot
+       pay, write nothing and keep the count for a later teardown that can. */
+    if (short_credit < n * 1000)
         return 0;
+    short_credit -= n * 1000;
     append_log(row, 0);
     short_overflow = 0;
     return 1;

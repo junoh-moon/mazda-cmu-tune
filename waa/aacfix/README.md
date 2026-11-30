@@ -483,8 +483,8 @@ the previous arrival, so an interval across Play is excluded. The state field
 and `-` for an empty sample. It is independent of the decoder and its sink probe. The daemon
 writes a compact `video_short` row from it; see the daemon README's "Short video arrival gaps".
 That row is a surplus-funded measurement: if the writer has no spare refill after the stall
-paths, the minute has no row and no loss report either; only the session-end
-`short_overflow` receipt says how many minutes were refused.
+paths, the minute has no row and no loss report either; only a `short_overflow` receipt at
+a teardown the surplus can pay for says how many minutes were refused.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at

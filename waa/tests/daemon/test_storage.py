@@ -644,6 +644,27 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
         self.assertEqual(rows, [seed, *paths[:7], detail, *events, "log_rate_limited detail=volatile.snap"])
 
+    def test_short_row_never_spends_ordinary_credit(self):
+        """The central rule: a short-gap row is funded only by surplus. Admit one
+        while the ordinary bucket is high, then spend the ordinary rows exactly
+        down to the 80 B event floor; the last ordinary row must still be written."""
+        def row(message, size):
+            return (message + " pad=").ljust(size - len("1000000000 \n"), "x")
+
+        seed = row("link seed=1", 100)
+        warm = row("bca warm=1", 100)  # the row that takes the discarded refill
+        short = "short_path 1 " + row("video_short 1 01000000 2t", 100)
+        detail = row("cpu sample=1", 100)
+        # At a fixed clock fill the 32 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
+        rows = self.rows_at([seed, "+600000", warm, short, "!detail " + detail, *events,
+                             row("bca beyond_floor=1", 100)])
+        self.assertTrue(any(r.startswith("video_short 1 01000000 2t") for r in rows),
+                        "the surplus row must be admitted")
+        self.assertEqual(sum(r.startswith("bca i=") for r in rows), len(events),
+                         "a short row must not spend ordinary credit")
+
     def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
         """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
         borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
@@ -2031,6 +2052,15 @@ class Storage(unittest.TestCase):
         path_burst = re.search(r"PATH_BURST = (\d+)", source)
         self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
         sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
+        # Every one-off burst the writer can emit at start must be charged here.
+        # A 1,536 B short-credit bootstrap breaks this bound by 1,127 B (v123a4):
+        # the writer must start from zero and fill only from discarded refill.
+        seed = re.search(r"static int64_t short_credit(?:\s*=\s*([^;]+))?;", source)
+        self.assertIsNotNone(seed, "charge the short credit to retention")
+        if seed[1] and seed[1].strip() not in ("0", "0LL"):
+            short_burst = re.search(r"SHORT_BURST = (\d+)", source)
+            self.assertIsNotNone(short_burst, "price the short-credit bootstrap")
+            sealed -= int(short_burst[1])
         hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
@@ -2667,32 +2697,42 @@ class Storage(unittest.TestCase):
             return collections.Counter((r.split()[0], r.split()[1]) for r in rows
                                        if r.split()[1] not in (b"video_short", b"short_overflow",
                                                               b"log_rate_limited"))
-        master = master_kinds(self._busy_rows(no_short=True))
+        def stall_rows(rows):
+            # split()[1] has no trailing space, so compare the whole receipts.
+            return [r for r in rows if r.split()[1] in (b"stall", b"stall_path", b"stall_overflow")]
+        master_rows = self._busy_rows(no_short=True)
+        master = master_kinds(master_rows)
         branch_rows = self._busy_rows()
         branch = master_kinds(branch_rows)
         self.assertEqual(master - branch, collections.Counter(), "a master row was lost")
-        for kind in (b"stall ", b"stall_path ", b"stall_overflow "):
-            self.assertEqual(sum(v for (_, k), v in master.items() if k == kind),
-                             sum(v for (_, k), v in branch.items() if k == kind), kind)
+        self.assertGreater(sum(v for (_, k), v in master.items() if k == b"stall_path"), 0,
+                           "the baseline must contain stall paths")
+        self.assertEqual(stall_rows(master_rows), stall_rows(branch_rows),
+                         "a stall path, core or receipt changed")
         self.assertNotIn(b" log_rate_limited ", b"".join(branch_rows), "a short refusal wrote a loss report")
 
     def test_refused_short_rows_are_counted_once_a_minute(self):
-        """At a fixed clock there is no refill, so after the small bootstrap budget every
-        short row is refused and retried. A refusal must not write a log_rate_limited row;
-        it is counted once per gap minute in the surplus mechanism's own receipt, never
-        once per writer retry."""
-        lines = [f"short_path 2 video_short 2 01000000 2t pad={i}" for i in range(60)]
-        lines += ["+60000"]
-        lines += [f"short_path 3 video_short 3 01000000 2t pad={i}" for i in range(60)]
-        lines += ["!short_final"]
+        """At a fixed clock there is no refill, so every short row is refused and
+        retried. A refusal writes no log_rate_limited row; it is counted once per
+        gap minute in the surplus mechanism's own receipt, never once per retry.
+        A teardown whose budget cannot pay for the receipt writes nothing and
+        keeps the count for the first teardown that can pay."""
+        lines = ["bca seed=1"]  # establish spend()'s clock; short credit starts at zero
+        for minute in (2, 3, 4):
+            lines += [f"short_path {minute} video_short {minute} 01000000 2t pad={i}"
+                      for i in range(20)]
+            lines += ["!short_final"]  # unfunded: no bytes outside the surplus budget
+            lines += ["+60000"]
+        lines += ["+600000", "bca refill=1", "!short_final"]  # discarded refill pays
         rows = self.rows_at(lines)
         self.assertEqual([r for r in rows if r.startswith("log_rate_limited")], [],
                          "a refused measurement wrote a loss report")
-        self.assertEqual([r for r in rows if r.startswith("short_overflow ")],
-                         [rows[-1]], "one receipt at the end")
-        n = int(re.search(r" n=(\d+)", rows[-1])[1])
-        self.assertEqual(n, 2, "two gap minutes, not sixty retries")
-        print(f"fixed-clock refusals: 120 retries, short_overflow n={n}", flush=True)
+        receipts = [r for r in rows if r.startswith("short_overflow ")]
+        self.assertEqual(len(receipts), 1, "only the funded teardown writes a receipt")
+        n = int(re.search(r" n=(\d+)", receipts[0])[1])
+        self.assertEqual(n, 3, "three gap minutes kept across three unfunded teardowns")
+        print(f"fixed-clock refusals: 60 retries, 3 unfunded teardowns, "
+              f"one short_overflow n={n}", flush=True)
 
 
 def per_minute_rows(rows, start, minute):

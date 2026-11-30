@@ -85,9 +85,11 @@ class VideoRows(unittest.TestCase):
         before = state(179, {}, {}, {}, {}, first_ms=120000, last_ms=179850, frames=4, short=short.split(";")[0])
         after = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short)
         ended = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short, ended=1)
-        script = ["t 120000", "s wireless active", f"w {before}", "t 180100", "s wireless minute",
-                  f"w {after}", "t 181000", "s wireless minute", "t 181200", "s wireless minute",
-                  f"w {ended}", "t 181300", "s wireless end"]
+        # The writer's clock must be set before the first long jump: its first
+        # row cannot claim the refill of a minute that passed before it started.
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active", f"w {before}",
+                  "t 180100", "s wireless minute", f"w {after}", "t 181000", "s wireless minute",
+                  "t 181200", "s wireless minute", f"w {ended}", "t 181300", "s wireless end"]
         rows = [r for r in self.run_script(script) if r[1].startswith("video_short ")]
         # Compact journal grammar (S123b): base36 minute, eight base36 bin counts, base36 offsets
         # from the minute, no unavailable age counter. A reader adds min*60000 to each offset.
@@ -106,9 +108,9 @@ class VideoRows(unittest.TestCase):
                        short=short.split(";")[0])
         after = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short)
         ended = state(240, {}, {}, {}, {}, first_ms=120000, last_ms=240050, frames=7, short=short, ended=1)
-        script = ["t 120000", "s wireless active", f"w {before}", "t 180100", "s wireless minute",
-                  f"w {after}", "t 181000", "s wireless minute", "t 181200", "s wireless minute",
-                  f"w {ended}", "t 181300", "s wireless end"]
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active", f"w {before}",
+                  "t 180100", "s wireless minute", f"w {after}", "t 181000", "s wireless minute",
+                  "t 181200", "s wireless minute", f"w {ended}", "t 181300", "s wireless end"]
         rows = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
         self.assertEqual([r.split()[1] for r in rows], ["2", "3", "4"], rows)
         def decode(hist):
@@ -137,8 +139,12 @@ class VideoRows(unittest.TestCase):
         later = short + f";4{hist}:240101/105"
         record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
         after = state(240, {}, {}, {}, {}, frames=4, first_ms=120000, last_ms=240000, short=later)
-        rows = self.run_script(["t 120000", "s wireless active", f"w {record}", "t 181000", "s wireless minute"],
-                               restart_lines=["t 182000", "s wireless active", f"w {after}",
+        # A surplus row is checked before the flush's first ordinary spend, so
+        # each run needs one ordinary minute row after its clock is established.
+        rows = self.run_script(["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                                "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"],
+                               restart_lines=["t 182000", "s wireless active", "s wireless minute", "rm",
+                                              "t 240100", "s wireless minute", f"w {after}",
                                               "t 241000", "s wireless minute"])
         minutes = [r.split()[1] for _, r in rows if r.startswith("video_short ")]
         self.assertEqual(minutes, ["2", "3"], rows)
@@ -169,7 +175,8 @@ class VideoRows(unittest.TestCase):
         # No stock counter exists (daemon/README.md); omission, not a constant tail, means unavailable.
         short = "2/0/1/0/0/0/0/0/0:120101/101"
         record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
-        script = ["t 120000", "s wireless active", f"w {record}", "t 181000", "s wireless minute"]
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                  "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"]
         row, = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
         self.assertEqual(row, "video_short 2 01000000 2t", row)
         self.assertNotIn("aged=", row)

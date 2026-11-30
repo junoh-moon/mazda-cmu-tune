@@ -306,19 +306,21 @@ an independently captured, parent-filtered trace is needed to count and time
 aged releases.
 
 `video_short` is a measurement row, not a session record. `storage.c` writes it through
-the same surplus-funded mechanism as `stall_path`: it has its own budget (1,536 B,
-the same one-off bootstrap as the path budget, inside the ten-hour bound) that is
-refilled only with refill the full 32 KiB ordinary bucket would otherwise discard.
-Stall paths are filled first, so a short-gap row can never take bytes
-a path needs, and it never spends ordinary credit or borrows. A row is admitted only
-while the ordinary bucket still holds at least the bulk floor plus its own width, and
-the short budget keeps 64 B for its receipt. A refused row writes **no**
-`log_rate_limited` row and costs no penalty; it is counted once per gap minute, never
-once per writer retry, and reported at the session end as
-`short_overflow n=<refused gap minutes>`. The three-gap car fixture writes rows of at
-most 49 B including the timestamp and newline; the largest form (four samples, a wide
-histogram and a four-character minute) is 68 B, or 69 B with a five-character minute,
-still below the 383 B row limit.
+the same surplus-funded mechanism as `stall_path`: it has its own budget (capped at
+1,536 B) that **starts empty** and is filled only with refill the full 32 KiB ordinary
+bucket would otherwise discard, after the path budget is full. There is no bootstrap:
+a daemon restart within a boot cannot draw the same bytes again, and the ten-hour
+retention bound stays intact. Stall paths are filled first, so a short-gap row can
+never take bytes a path needs, and it never spends ordinary credit or borrows. A row
+is admitted only while the ordinary bucket still holds at least the bulk floor plus
+its own width, and the short budget keeps 64 B for its receipt. A refused row writes
+**no** `log_rate_limited` row and costs no penalty; it is counted once per gap minute,
+never once per writer retry. Its `short_overflow n=<refused gap minutes>` receipt is
+charged to the same budget and is written only at a teardown the budget can pay for;
+otherwise the count waits for a later teardown. The three-gap car fixture writes rows
+of at most 49 B including the timestamp and newline; the largest form (four samples,
+a wide histogram and a four-character minute) is 68 B, or 69 B with a five-character
+minute, still below the 383 B row limit.
 
 A minute without a row has either no usable published histogram (an all-zero or absent
 `short=` field) or no surplus left after the stall paths. It is not a lost session
@@ -326,11 +328,16 @@ record, and no reader should infer a zero-gap minute from it. Coverage depends o
 surplus, which exists only while the ordinary bucket is full: the measured road-mix
 fixture writes a row in **30/30 minutes** (63 B/min, 3,780 B/hour), and the ordinary
 30-minute car fixture in **20/30 minutes**. Replaying the owner's journal suffixes from
-boots 85 and 87 through the credit model gives **52/52 regular flushes (100%) plus the
-session-end flush on each boot**, with the lowest ordinary credit after a row at 31,105 B
-(boot 85) and 31,312 B (boot 87); the short budget stood at least at 1,467 B at every
-flush. Those journals predate `video_short`, so the replay measures admission capacity:
-it assumes each completed minute had a nonzero histogram.
+boots 85 and 87 through the credit model (short-row admission checked before the
+flush's first ordinary spend, as in `storage.c`) gives **46/52 regular flushes on boot
+85** and **44/52 on boot 87**, plus the session-end flush on each boot. For the
+minutes this measurement exists for — a 40–120 ms gap count — that is **42/44 on boot
+85 and 9/13 on boot 87, 51/57 together**: the first minutes after a start have no
+surplus yet. The lowest ordinary credit before a flush is 28,032 B (boot 85) and
+27,813 B (boot 87); the short budget is 0 at the first flush. The earlier 52/52 and
+57/57 figures assumed the removed 1,536 B bootstrap. Those journals predate
+`video_short`, so the replay measures admission capacity: it assumes each completed
+minute had a nonzero histogram.
 
 With complete aged-release coverage, frequent gaps with zero aged releases rule out
 the host reorder hold for those gaps. Similar numbers of releases and gaps, a peak

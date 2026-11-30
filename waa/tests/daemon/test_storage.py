@@ -647,7 +647,7 @@ class Storage(unittest.TestCase):
     # The short budget is separate from the ordinary burst and the path budget.
     # Keep these expectations literal: raising the product constant tenfold must
     # fail these tests rather than rewrite what the budget is allowed to spend.
-    SHORT_BURST = 1536  # storage.c SHORT_BURST
+    SHORT_BURST = 384   # storage.c SHORT_BURST; the ten-hour bound allows at most 409 B
     SHORT_ROW = 69      # the widest video_short form (waa/daemon/README.md)
     SHORT_RECEIPT = len("1000000000 short_overflow n=1\n")
     PATH_RECEIPT = 64   # storage.c PATH_RECEIPT, kept in both spill budgets

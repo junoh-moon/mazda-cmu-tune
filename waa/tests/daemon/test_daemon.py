@@ -2739,7 +2739,10 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.state.mkdir(mode=0o700)
-        (self.state / "daemon.log").write_bytes(b"x" * (2048 * 1024 - 8))
+        storage = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        size = re.search(r"LOG_SEGMENT = (\d+) \* (\d+)", storage)
+        segment = int(size[1]) * int(size[2])
+        (self.state / "daemon.log").write_bytes(b"x" * (segment - 8))
         self.start()
         master, link = self.connect()
         try:
@@ -2756,7 +2759,7 @@ class Trial(unittest.TestCase):
             link.quiet(0.5)
             self.assertFalse(self.shim.lines)
             self.assertTrue((self.state / "daemon.log.1").exists())
-            self.assertLess((self.state / "daemon.log").stat().st_size, 2048 * 1024)
+            self.assertLess((self.state / "daemon.log").stat().st_size, segment)
         finally:
             os.close(master)
 
@@ -2981,7 +2984,8 @@ class Trial(unittest.TestCase):
         self.assertTrue(snap.endswith("[end]\n"))
 
     def test_readiness_checkpoint_survives_sigkill(self):
-        self.use_clock()  # identify coordinator syncs while its monotonic clock runs normally
+        # Let unrelated AP start syncs and the checkpoint share a clock tick.
+        self.use_clock(stepped=True)
         synced = self.root / "log-sync-size"
         times = self.root / "log-times"
         self.env.update(WAA_TEST_LOG_SYNC=str(synced), WAA_TEST_LOG_TIMES=str(times))
@@ -2994,9 +2998,11 @@ class Trial(unittest.TestCase):
         row = re.search(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) dial=0\n", durable, re.M)
         self.assertIsNotNone(row, "ap_ready_ms absent from the synced journal")
         ready = int(row[1])
-        syncs = [r.split() for r in times.read_text().splitlines() if int(r.split()[2]) >= ready]
-        data = next(i for i, r in enumerate(syncs) if r[0] == "journal")
-        self.assertEqual(syncs[data + 1][0], "directory")
+        syncs = [r.split() for r in times.read_text().splitlines()]
+        data = next((i for i, (kind, size, _) in enumerate(syncs)
+                     if kind == "journal" and int(size.removeprefix("bytes=")) >= row.end()), None)
+        self.assertIsNotNone(data, f"missing checkpoint journal sync: {syncs}")
+        self.assertEqual([r[0] for r in syncs[data + 1:data + 2]], ["directory"], syncs)
         end = int(syncs[data + 1][2])
         print(f"readiness checkpoint={len(row[0])} bytes write+sync={end-ready} ms", flush=True)
         self.assertEqual(self.snapshot_syncs(), [])
@@ -3190,6 +3196,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("pty_write_ms=", self.log())
 
     def test_hangup_while_held_and_fresh_dial(self):
+        self.use_clock(stepped=True)
         self.start(ready=False)
         master, link = self.connect()
         self.expect_hold(link)
@@ -3201,7 +3208,9 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.quiet(0.3)
         self.assertEqual(self.log().count("hold_write_ms="), 2)
-        self.assertRegex(self.log(), r"redial_interval_ms=[1-9]\d*")
+        dials = re.findall(r"^\d+ rfcomm .* redial_interval_ms=(-?\d+) dial=(\d+)$",
+                           self.log(), re.M)
+        self.assertEqual(dials, [("-1", "1"), ("0", "2")])
 
     def test_held_link_serves_ping_and_counts_later_offer(self):
         self.start(ready=False)

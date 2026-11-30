@@ -198,7 +198,8 @@ journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal && MX5
 ```
 
 The ARM shard runs converted SHADOW, paced `g3_send*`, G3 store and writer
-isolation cases once. The legacy retry list is `runtime-lds-association-test`,
+isolation cases once, using shared semantics for writer isolation even if
+the caller exported the physical lane flag. The legacy retry list is `runtime-lds-association-test`,
 `worker-lds-test`, `worker-lds-source-test`, `journal-test --writer-other`,
 the other `worker-beta-test` cases, and `run_unwind_dso runtime-assist`
 against the release library. ARM reports those retries by case.

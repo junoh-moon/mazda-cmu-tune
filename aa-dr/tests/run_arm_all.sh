@@ -271,7 +271,7 @@ fi
 if arm_case journal-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_JOURNAL_TURN src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" tests/runtime/test_journal.cpp -ldl -pthread -lrt -lm -o "$build/journal-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test"
-    sh tests/runtime/run_fixture_case.sh qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-isolation
+    MX5_PHYSICAL_LANE=0 sh tests/runtime/run_fixture_case.sh qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-isolation
     $timing "journal-test --writer-other" qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --writer-other
     for scenario in startup during query invalid healthy; do
         qemu-arm -L "$QEMU_SYSROOT" "$build/journal-test" --storage "$scenario"
@@ -291,8 +291,7 @@ run_worker_case() {
     if arm_case "$label"; then
         "$builder"
         case $label in
-            "worker-session-test "*) sh tests/runtime/run_fixture_case.sh "$@" ;;
-            "worker-beta-test g3_send"*) "$@" ;;
+            "worker-session-test "* | "worker-beta-test g3_send"*) "$@" ;;
             *) $timing "$label" "$@" ;;
         esac
     fi

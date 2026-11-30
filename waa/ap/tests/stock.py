@@ -62,9 +62,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             r = call("down")
             assert r.returncode == 0, r
             worker.wait(25)
-            rows = worker.stderr.read()
-            if not re.search(r"waa-ap: ready at uptime", rows):
-                print(rows, file=sys.stderr)
+        rows = worker.stderr.read()
         assert worker.returncode == 0, rows
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
@@ -195,12 +193,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert [l for l in (d / "calls").read_text()[len(before):].splitlines()
             if l.startswith("dbus-send") and "WIFI_GetMode" in l].__len__() == 1
     del env["WAA_GUARD"]
-    (d / "bin/sleep").symlink_to("/bin/true")
+    sleep = d / "bin/sleep"
+    sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$FIXTURE/marker-sleeps"\n')
+    sleep.chmod(0o755)
     (d / "var/blmnms_bootjdg").unlink()
     before = (d / "calls").read_text()
     r = up()
     assert r.returncode == 1 and r.stderr.count("restore incomplete, missing: blmnms_bootjdg after 60 s") == 1, r
     assert "preflight missing: blmnms_bootjdg" in r.stderr, r
+    launches = (d / "marker-sleeps").read_text().splitlines()
+    assert launches == ["1"] * 60, f"stock ash marker sleep budget: {len(launches)} launches"
+    print("PASS stock ash marker refusal after 60 one-second sleeps")
     assert "dbus-send" not in (d / "calls").read_text()[len(before):]
 
     (d / "result").write_text("0")

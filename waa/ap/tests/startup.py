@@ -43,7 +43,7 @@ if [ ! -f "$WAA_BLM_BOOT" ]; then
     printf '%s\n' "$1" > "$FIXTURE/marker-wait"
 elif [ -f "$FIXTURE/carrier-gated" ] && [ -f "$FIXTURE/hostapd-configs" ] &&
      [ -s "$WAA_PROC_NET/udp" ] && [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; then
-    touch "$FIXTURE/carrier-wait"
+    printf '%s\n' "$1" > "$FIXTURE/carrier-wait"
     while [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; do /bin/sleep 0.02; done
 fi
 exec /bin/sleep "$@"
@@ -72,6 +72,7 @@ exec /bin/sleep "$@"
             marker.touch()
             wait_worker(worker, (d / "carrier-wait").exists, "carrier wait")
             before = (d / "calls").read_text()
+            assert "hostapd_cli " not in before, "worker queried STATUS before carrier"
             (d / "sys/carrier").write_text("1\n")
             wait_worker(worker, (d / "ap/ready").exists, "AP ready")
             proof = (d / "ap/ready").read_text().splitlines()
@@ -79,10 +80,9 @@ exec /bin/sleep "$@"
             if "retry" in argv:
                 assert (d / "first-facts-missed").exists(), "fixture did not deny the first facts pass"
             else:
-                assert interval == "0.1", f"stock marker wait used sleep {interval}"
-                assert "hostapd_cli " not in before, "worker queried STATUS before carrier"
+                assert (d / "carrier-wait").read_text().strip() == "1", "carrier wait used subsecond sleep"
                 assert len(proof) == 2 and re.fullmatch(
-                    r"v1 [0-9]+\.[0-9]{2} 192\.168\.53\.1 02:10:20:30:40:50 2437 up", proof[1]
+                    r"v2 [0-9]+\.[0-9]{2} 192\.168\.53\.1 02:10:20:30:40:50 2437 up(?: [0-9]+){4}", proof[1]
                 ), "worker did not publish its proven facts"
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
@@ -142,6 +142,7 @@ exec /bin/sleep "$@"
         (d / marker).unlink()
         print(f"PASS ownership recheck {marker} refused before changing networking and cleared the try mark")
 
+    assert interval == "1", f"stock marker wait used sleep {interval}"
     address_fields = sorted(set(re.findall(r"\b(bssid|ip)=", ready[0])))
     assert not address_fields, f"ready log row contains address fields: {address_fields}"
     print("PASS ready log row has no address fields")

@@ -303,7 +303,8 @@ elif name == "hostapd":
     # hostapd 2.6 exits without removing its stations (radio-claude/REPORT.md):
     # TERM here leaves station-list as it is.
     (d / "kind").write_text("AP")
-    (d / "sys/address").write_text("02:10:20:30:40:51\n")
+    bssid = d / "bssid"
+    (d / "sys/address").write_text(bssid.read_text() if bssid.exists() else "02:10:20:30:40:51\n")
     ctrl = d / "ap/control"
     ctrl.mkdir(exist_ok=True)
     endpoint = ctrl / "wlan0"

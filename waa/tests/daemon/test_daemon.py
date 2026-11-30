@@ -1446,24 +1446,24 @@ class Trial(unittest.TestCase):
         self.hangup()
         self.logged("bca service=16 status=6")
         self.advance(59.999)
-        # Put a real pending hold ahead of the live capture deadline. A BCA
-        # barrier only proves the peer sent the signal, not that the daemon
-        # observed it before the clock edge.
-        master, slave = os.openpty()
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, slave)
-        link2 = phone.Link(master)
-        termios.tcflow(slave, termios.TCOOFF)
+        # Queue the new BCA dial at the minute boundary. Both the hold and
+        # the ongoing session's live capture are due on the next loop pass.
+        self.daemon.send_signal(signal.SIGSTOP)
         try:
-            self.bca_cmd(f"signal 16 3 8 100 {os.ttyname(slave)}")
-            self.logged("rfcomm source=signal device=8")
-            self.advance(0.001)
-            self.assertFalse(any(row.startswith("live begin ") for row in self.snapshot_syncs()),
-                             "live capture began while the redial hold was pending")
+            with self.clock.open("r+b") as f:
+                f.write(struct.pack("=I", self.offset + 1))
+            m2, link2 = self.connect(8)
+            self.addCleanup(os.close, m2)
+            self.bca_barrier()
         finally:
-            termios.tcflow(slave, termios.TCOON)
-            self.shim.save()  # wake the poll serving the new PTY
+            started = time.monotonic()
+            self.daemon.send_signal(signal.SIGCONT)
+        self.logged("dial=2")
+        self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
+        elapsed = round((time.monotonic() - started) * 1000)
+        print(f"active redial to hold={elapsed} ms", flush=True)
+        self.assertLess(elapsed, 1000)
         wait_for(lambda: any(r.startswith("live end ") for r in self.snapshot_syncs()))
         link2.send(phone.frame(2))
         link2.quiet(.3)
@@ -2425,6 +2425,7 @@ class Trial(unittest.TestCase):
         # Keep stock commands and kernel interfaces inside the existing fixtures.
         # The AP and daemon share the real worker, live status output and journal.
         self.env.update(radio_fixture(self.root))
+        (self.root / "bssid").write_text("02:10:20:30:40:50\n")
         self.state.mkdir(mode=0o700)
         (self.state / "udp").symlink_to(self.root / "net/udp")
         self.bus()
@@ -3168,16 +3169,113 @@ class Trial(unittest.TestCase):
     def test_deferred_probe_keeps_pending_ready(self):
         self.checkpoint_first_probe()
 
-    def dial_with_ap_proof(self, stamp, dhcp="up", pid_offset=0):
-        self.env["WAA_TEST_BOOT_S"] = "100"
+    def test_stock_marker_wakes_waiting_ap_worker(self):
+        self.prepare_guard()
+        marker = Path(self.env["WAA_BLM_BOOT"])
+        marker.unlink()
+        sleep = self.root / "bin/sleep"
+        sleep.write_text('''#!/bin/sh
+if [ ! -f "$WAA_BLM_BOOT" ]; then
+    echo "$$" > "$FIXTURE/waiting-sleep"
+    exec /bin/sleep 20
+fi
+exec /bin/sleep "$@"
+''')
+        sleep.chmod(0o700)
+        self.start(bus=False, ready=False)
+        waiting = self.root / "waiting-sleep"
+        wait_for(lambda: waiting.exists() and waiting.stat().st_size)
+        pid = int(waiting.read_text())
+        self.addCleanup(self.kill_fixture_sleep, pid)
+        marker.touch()
+        self.logged("starting radio at uptime", 6)
+        self.assertFalse(Path(f"/proc/{pid}").exists(), "marker wait sleep was not reaped")
+
+    @staticmethod
+    def kill_fixture_sleep(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+
+    def change_real_ap_at_publication(self, change):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        (self.root / "sys/carrier").write_text("1\n")
+        marker = Path(self.env["WAA_BLM_BOOT"])
+        marker.unlink()
+        # Freeze publication until the coordinator is stopped at the same
+        # boundary as the v129s real-worker probe. Keep the guard out until
+        # we have exercised admission itself.
+        ap = Path(self.env["WAA_AP"])
+        guard = '    # In daemon mode this single long-lived native guard performs no periodic forks.'
+        source = ap.read_text()
+        self.assertEqual(source.count(guard), 1)
+        ap.write_text(source.replace(guard, guard +
+                                      '\n    while [ ! -f "$FIXTURE/run-guard" ]; do sleep 0.02; done'))
+        mv = self.root / "bin/mv"
+        mv.write_text('''#!/bin/sh
+if [ "${1:-}" != "$WAA_AP_RUN/ready.tmp" ]; then exec /bin/mv "$@"; fi
+: > "$FIXTURE/at-publication"
+while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
+/bin/mv "$@" || exit
+''' + change + '\n: > "$FIXTURE/publication-changed"\n')
+        mv.chmod(0o700)
+        self.start(bus=False, ready=False)
+        self.addCleanup((self.root / "run-guard").touch)
+        self.addCleanup((self.root / "publish-now").touch)
+        self.logged("bca_ready")
+        link = self.dial_link()
+        self.logged("rfcomm source=signal")
+        marker.touch()
+        self.logged("reply=listen-ok")
+        wait_for((self.root / "at-publication").exists, 12)
+        self.daemon.send_signal(signal.SIGSTOP)
+        try:
+            status = Path(f"/proc/{self.daemon.pid}/status")
+            wait_for(lambda: re.search(r"^State:\s+T", status.read_text(), re.M))
+            (self.root / "publish-now").touch()
+            wait_for((self.root / "publication-changed").exists)
+        finally:
+            self.daemon.send_signal(signal.SIGCONT)
+        return link
+
+    def test_fresh_proof_dhcp_died_at_publication(self):
+        link = self.change_real_ap_at_publication(
+            'read -r pid born < "$WAA_AP_RUN/dhcp.child" && kill -KILL "$pid" || exit')
+        wait_for(lambda: "ap_cmd action=status" in self.log() or "pty_write_ms=" in self.log(), 10)
+        self.assertRegex(self.log(), r"ap_cmd action=status ms=\d+ rc=1",
+                         "DHCP death after publication must trigger failed live status")
+        self.expect_hold(link)
+        self.assertNotIn("pty_write_ms=", self.log())
+
+    def test_fresh_proof_bssid_changed_at_publication(self):
+        link = self.change_real_ap_at_publication(
+            'printf "%s\\n" 02:10:20:30:40:52 > "$FIXTURE/bssid" && '
+            'printf "%s\\n" 02:10:20:30:40:52 > "$WAA_WLAN_SYS/address" || exit')
+        phone.check_start_request(self.expect_start(link, 10), dict(ip="192.168.53.1", port=5288))
+        link.send(phone.frame(2))
+        self.assertEqual(phone.one(link.expect(3, 6), 3, 2), b"02:10:20:30:40:52",
+                         "InfoResponse carried the previous BSSID")
+        self.assertIn("source=status", self.log())
+
+    def dial_with_ap_proof(self, stamp, dhcp="up", pid_offset=0, born_offset=0):
+        sysfs = self.root / "sys"
+        sysfs.mkdir()
+        (sysfs / "address").write_text("02:11:22:33:44:55\n")
+        (sysfs / "carrier").write_text("1\n")
+        self.env.update(WAA_TEST_BOOT_S="100", WAA_WLAN_SYS=str(sysfs))
+
+        def start_ticks(pid):
+            return int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19])
+
+        children = [self.launch(["/bin/sleep", "60"]).pid for _ in range(2)]
+        identities = " ".join(f"{pid} {start_ticks(pid)}" for pid in children)
         self.start(ready=False)
         (self.ap / "assigned").touch()
         self.logged("reply=listen-ok")
         pid = int((self.ap / "worker").read_text())
-        born = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
         staged = self.ap / "staged"
-        staged.write_text(f":1.22 {pid + pid_offset} {born}\n"
-                          f"v1 {stamp} 192.168.53.1 02:11:22:33:44:55 2437 {dhcp}\n")
+        staged.write_text(f":1.22 {pid + pid_offset} {start_ticks(pid) + born_offset}\n"
+                          f"v2 {stamp} 192.168.53.1 02:11:22:33:44:55 2437 {dhcp} {identities}\n")
         staged.replace(self.ap / "ready")
         return self.dial_link()
 
@@ -3203,6 +3301,12 @@ class Trial(unittest.TestCase):
     def test_ap_proof_from_other_worker_runs_status(self):
         self.use_clock(stepped=True)
         self.expect_start(self.dial_with_ap_proof("99.75", pid_offset=1), 10)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertIn("source=status", self.log())
+
+    def test_ap_proof_with_wrong_worker_start_ticks_runs_status(self):
+        self.use_clock(stepped=True)
+        self.expect_start(self.dial_with_ap_proof("99.75", born_offset=1), 10)
         self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
         self.assertIn("source=status", self.log())
 

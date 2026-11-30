@@ -231,16 +231,20 @@ static int address_events(void)
     return 0;
 }
 
+static void address_lost(void)
+{
+    /* Drop queued events from before the loss. The next snapshot covers
+       the gap between the two watches. */
+    close(addr.watch);
+    addr.watch = -1;
+    addr.present = addr.accept_result = 0;
+}
+
 void address_update(int watch_ready, int sync_ready)
 {
     int lost = watch_ready && address_events();
-    if (lost) {
-        /* Drop queued events from before the loss. Subscribe again, then
-           take a fresh snapshot to cover the gap between the two watches. */
-        close(addr.watch);
-        addr.watch = -1;
-        addr.present = addr.accept_result = 0;
-    }
+    if (lost)
+        address_lost();
     if (sync_ready) {
         int present;
         ssize_t n = read(addr.result, &present, sizeof present);
@@ -257,6 +261,28 @@ void address_update(int watch_ready, int sync_ready)
     }
     if (lost)
         address_health();
+}
+
+/* Drain pending IPv4 changes before reusing a proof. The watched snapshot
+   and ordered kernel changes identify the address on wlan0 without an
+   SIOCGIFADDR on the coordinator (which can block on stock RTNL). */
+int address_current(void)
+{
+    if (addr.watch < 0)
+        return 0;
+    struct pollfd p = {addr.watch, POLLIN, 0};
+    for (int batch = 0; batch < 4; batch++) {
+        int ready = poll(&p, 1, 0);
+        if (!ready)
+            return addr.present;
+        if (ready < 0)
+            return 0;
+        if (address_events()) {
+            address_lost();
+            return 0;
+        }
+    }
+    return 0;
 }
 
 void address_stop(void)

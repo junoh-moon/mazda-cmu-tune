@@ -1020,6 +1020,11 @@ static int prepare_start(void)
     char ip[16], mac[18];
     unsigned freq;
     int recheck = wpp_now_ms() - d.ap_facts_at > AP_FACTS_FRESH_MS;
+    if (!recheck && d.ap_generation) {
+        unsigned long long generation;
+        recheck = ap_ready_proof(d.ready, ip, mac, &freq, &generation, AP_DEFAULT_MHZ, AP_FACTS_FRESH_MS) < 0 ||
+                  strcmp(ip, d.ip) || strcmp(mac, d.mac) || freq != d.freq;
+    }
     if ((d.ap_generation && !ap_ready_same(d.ready, d.ap_generation)) ||
         (recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
                      freq != d.freq)) ||
@@ -1588,7 +1593,7 @@ static int run(void)
     int no_dial_kept = 0;
     int last_query = INT_MIN, watch = -1, shim_watch = -1, read_bus = 1;
     int wifi_checked = 0, wifi_watched = 0, pick_watch = -1, wifi_watch = -1, wifi_finished = 0;
-    const char *pick_name = NULL, *wifi_name = NULL;
+    const char *pick_name = NULL, *wifi_name = NULL, *blm_name = NULL;
     /* Recovery checks Wi-Fi startup and fences old AP/receiver ownership
        before the AP starts, while the parent can hold a pending dial. */
     struct receiver initial;
@@ -1631,6 +1636,10 @@ static int run(void)
     int64_t next_memory = 0, next_wifi = 0, wifi_deadline = boot + 60000;
     int cleaning_worker = 0;
     watch_shim(&watch, &shim_watch);
+    int blm_watch = watch >= 0
+        ? watch_wifi_file(watch, setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), &blm_name,
+                          IN_CREATE | IN_MOVED_TO)
+        : -1;
     d.ready_ms = -1; /* ignore stale markers until our own worker starts */
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -2052,6 +2061,9 @@ static int run(void)
                         inotify_rm_watch(watch, shim_watch);
                     shim_watch = -1; /* keep selector and stock Wi-Fi watches alive */
                 }
+                if (worker_started && e->len && e->wd == blm_watch && !strcmp(e->name, blm_name) &&
+                    radio_boot_ready())
+                    ap_wake_marker_wait();
                 if (e->len && e->wd == pick_watch && !strcmp(e->name, pick_name))
                     next_wifi = 0;
                 if (e->len && e->wd == wifi_watch && !strcmp(e->name, wifi_name)) {

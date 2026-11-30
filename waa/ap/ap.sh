@@ -165,13 +165,12 @@ STATUS
 
 facts() {
     ip=unknown; dhcp=down
-    if [ "${2:-}" = reuse ]; then
-        identity hostapd || enabled=no
-    else
-        bssid=unknown; actual_chan=unknown; freq=unknown; enabled=no; raw_state=none
-        if identity hostapd && read_beacon && [ "${1:-}" = start ] && [ -z "$enabled_up" ]; then
-            now; enabled_up=$now_up
-        fi
+    bssid=unknown; actual_chan=unknown; freq=unknown; enabled=no; raw_state=none
+    identity hostapd && read_beacon
+    if [ "${1:-}" = start ]; then
+        [ "$enabled" = yes ] || return 1
+        if [ -z "$enabled_up" ]; then now; enabled_up=$now_up; fi
+        facts_rounds=$((facts_rounds+1))
     fi
     have_addr && ip=$ap_ip
     dhcp_live && dhcp=up
@@ -410,7 +409,7 @@ down_wait=32
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
-    rm -f "$s/ready" || return 1
+    rm -f "$s/ready" "$s/marker.wait" || return 1
     clean_rc=0
     drained=no
     if identity hostapd; then
@@ -488,6 +487,24 @@ radio_evidence() {
     log "uptime $(uptime_s)"
 }
 
+# The daemon's inotify event can end the one-second sleep. Publish our PID
+# only after arming the trap, then recheck the marker on both sides of the
+# launch. In ash, a trapped signal interrupts wait even if the child is alive.
+marker_wait_wake() {
+    if [ -n "$marker_sleep" ] && [ -f "$marker" ]; then
+        kill "$marker_sleep" 2>/dev/null || :
+    fi
+}
+
+wait_marker_tick() {
+    [ -f "$marker" ] && return 0
+    sleep 1 8>&- 9>&- &
+    marker_sleep=$!
+    marker_wait_wake
+    wait "$marker_sleep" || wait "$marker_sleep" || :
+    marker_sleep=
+}
+
 # The worker starts at ~25 s of uptime and the BLM reaches STARTED at 37-42 s
 # (adv1 fable-b F2): an indeterminate answer is retried inside the 60 s boot
 # grace; only "NMS is using wlan0" is a definite refusal.
@@ -495,13 +512,17 @@ preflight() {
     elapsed=0; owner=; mode_reply=; why=
     marker_up=; marker_polls=0; owner_rounds=0
     diag=preflight_evidence
+    marker_sleep=; marker_waiting=no
     while :; do
         [ ! -f "$s/stop" ] || exit 0
-        poll_delay=0.1; ticks=1
         if markers; then
+            if [ "$marker_waiting" = yes ]; then
+                trap '' USR1
+                : > "$s/marker.wait"
+                marker_waiting=no
+            fi
             if [ -z "$marker_up" ]; then now; marker_up=$now_up; fi
             owner_rounds=$((owner_rounds+1))
-            poll_delay=1; ticks=10
             if owner=$(blm_owner); then
                 mode_query; mode_rc=$?
                 if [ "$mode_rc" = 0 ]; then now; restore_up=$now_up; break; fi
@@ -513,9 +534,18 @@ preflight() {
             marker_polls=$((marker_polls+1))
             why="stock network or BLM restore incomplete, missing:$missing"
         fi
-        [ "$elapsed" -lt 600 ] || die "$why after 60 s"
-        sleep "$poll_delay"
-        elapsed=$((elapsed+ticks))
+        [ "$elapsed" -lt 60 ] || die "$why after 60 s"
+        if [ -n "$missing" ]; then
+            if [ "$marker_waiting" = no ]; then
+                trap marker_wait_wake USR1
+                printf '%s\n' "$$" > "$s/marker.wait"
+                marker_waiting=yes
+            fi
+            wait_marker_tick
+        else
+            sleep 1
+        fi
+        elapsed=$((elapsed+1))
     done
     if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
@@ -618,27 +648,22 @@ start_stop_check() {
     exit 0
 }
 
-# The driver's carrier edge precedes ENABLED. Reuse the first ENABLED reply in
-# the first full pass. If sysfs or the control socket never comes up, let the
-# full checks and their existing retry/fallback diagnose it.
+# Give the driver one second to raise carrier before starting the existing
+# readiness rounds. Only the ordinary rounds query hostapd, once per round.
 wait_link() {
-    [ -e "$sys/carrier" ] || return 1
-    while [ "$link_polls" -lt 12 ]; do
+    [ -e "$sys/carrier" ] || return 0
+    for attempt in first second; do
         start_stop_check
-        kill -0 "$host_pid" 2>/dev/null || return 1
+        kill -0 "$host_pid" 2>/dev/null || return 0
         link_polls=$((link_polls+1))
         carrier=
         { read -r carrier < "$sys/carrier"; } 2>/dev/null || :
         if [ "$carrier" = 1 ]; then
-            if [ -z "$carrier_up" ]; then now; carrier_up=$now_up; fi
-            if [ -S "$s/control/wlan0" ] && read_beacon; then
-                now; enabled_up=$now_up
-                return 0
-            fi
+            now; carrier_up=$now_up
+            return 0
         fi
-        sleep 0.1
+        [ "$attempt" != first ] || sleep 1
     done
-    return 1
 }
 
 # 30 rounds, not 60: a round costs about 2.3 s on the car (about 60 ms a
@@ -660,13 +685,12 @@ start_ap() {
     # The same for a stop that came while hostapd journalled itself: no DHCP.
     [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
-    reuse=
-    if wait_link; then reuse=reuse; fi
-    while [ "$facts_rounds" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
+    wait_link
+    rounds=0
+    while [ "$rounds" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
         start_stop_check
-        facts_rounds=$((facts_rounds+1))
-        if facts start "$reuse"; then ready_facts=yes; return 0; fi
-        reuse=
+        rounds=$((rounds+1))
+        if facts start; then ready_facts=yes; return 0; fi
         sleep 1
         identity hostapd || { failed='hostapd exited during readiness'; fell=tuned-exited; return 1; }
         identity dhcp || die 'DHCP exited during readiness'
@@ -863,7 +887,7 @@ if [ "$fallen" = yes ]; then
 fi
 # (facts just ended start_ap's wait: not read again, 1-2 s of spawns on the car)
 [ "$(blm_owner)" = "$owner" ] &&
-    { [ "$ready_facts" = yes ] || { facts_rounds=$((facts_rounds+1)); facts start; }; } && idle_mode ||
+    { [ "$ready_facts" = yes ] || facts start; } && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 now; facts_up=$now_up
 # Remembered only once the plain file has proved itself on this start.
@@ -908,8 +932,12 @@ else
     log "tcp_tune rto_min=failed rc=$?"
 fi
 [ ! -f "$s/stop" ] || exit 0
-printf '%s %s %s\nv1 %s %s %s %s %s\n' \
-    "$owner" "$$" "$supervisor_born" "${facts_up:--}" "$ip" "$bssid" "$freq" "$dhcp" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
+{
+    printf '%s %s %s\n' "$owner" "$$" "$supervisor_born" &&
+    if read -r host_id < "$s/hostapd.child" && read -r dhcp_id < "$s/dhcp.child"; then
+        printf 'v2 %s %s %s %s %s %s %s\n' "${facts_up:--}" "$ip" "$bssid" "$freq" "$dhcp" "$host_id" "$dhcp_id"
+    fi
+} > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises

@@ -1446,24 +1446,24 @@ class Trial(unittest.TestCase):
         self.hangup()
         self.logged("bca service=16 status=6")
         self.advance(59.999)
-        # Queue the new BCA dial at the minute boundary. Both the hold and
-        # the ongoing session's live capture are due on the next loop pass.
-        self.daemon.send_signal(signal.SIGSTOP)
+        # Put a real pending hold ahead of the live capture deadline. A BCA
+        # barrier only proves the peer sent the signal, not that the daemon
+        # observed it before the clock edge.
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        link2 = phone.Link(master)
+        termios.tcflow(slave, termios.TCOOFF)
         try:
-            with self.clock.open("r+b") as f:
-                f.write(struct.pack("=I", self.offset + 1))
-            m2, link2 = self.connect(8)
-            self.addCleanup(os.close, m2)
-            self.bca_barrier()
+            self.bca_cmd(f"signal 16 3 8 100 {os.ttyname(slave)}")
+            self.logged("rfcomm source=signal device=8")
+            self.advance(0.001)
+            self.assertFalse(any(row.startswith("live begin ") for row in self.snapshot_syncs()),
+                             "live capture began while the redial hold was pending")
         finally:
-            started = time.monotonic()
-            self.daemon.send_signal(signal.SIGCONT)
-        self.logged("dial=2")
-        self.shim.save()  # wake the poll serving the new PTY
+            termios.tcflow(slave, termios.TCOON)
+            self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
-        elapsed = round((time.monotonic() - started) * 1000)
-        print(f"active redial to hold={elapsed} ms", flush=True)
-        self.assertLess(elapsed, 1000)
         wait_for(lambda: any(r.startswith("live end ") for r in self.snapshot_syncs()))
         link2.send(phone.frame(2))
         link2.quiet(.3)

@@ -1,10 +1,12 @@
 #include "navigation/channel.h"
+#include "runtime/park_gear_channel.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <climits>
 #include <pthread.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef MX5DR_CHANNEL_RECVMSG_WRAP
@@ -51,6 +53,39 @@ static void wait_tests() {
     // scheduler outliers; this is a regression check, not a real-time promise.
     assert(fastest<40000000ULL);
     assert(receiver.wait_for_input(0)==0);
+    mx5::runtime::ParkGearChannel gear;
+    gear.open(name,getuid());
+    int publisher=mx5::runtime::gear_socket(name,false);
+    assert(publisher>=0);
+    ParkGear event={monotonic_ns(),17,2,4};
+    ParkGear seen=ParkGear();
+    uint64_t available=0;
+    auto receive=[&](ParkGear g,uint64_t at){seen=g;available=at;};
+    assert(send(publisher,&event,sizeof event,0)==sizeof event);
+    bool ready=false;
+    assert(receiver.wait_for_input(1000,gear.fd(),&ready)==1 && ready);
+    gear.ready(monotonic_ns(),receive);
+    assert(seen.ns==event.ns && seen.source==2 && seen.value==4 && seen.generation);
+    const uint32_t first=seen.generation;
+    // Another event can arrive while a ready socket is being drained.
+    const uint64_t wake=monotonic_ns();
+    event.ns=monotonic_ns();event.value=3;
+    assert(send(publisher,&event,sizeof event,0)==sizeof event);
+    gear.ready(wake,receive);
+    assert(seen.source==2 && seen.value==3 && seen.generation==first);
+    close(publisher);
+    // A replacement collector publishes while EOF from the old one is
+    // still queued. The observation predates detection of that EOF.
+    publisher=mx5::runtime::gear_socket(name,false);
+    event.ns=monotonic_ns();event.value=5;
+    assert(publisher>=0 && send(publisher,&event,sizeof event,0)==sizeof event);
+    assert(receiver.wait_for_input(1000,gear.fd(),&ready)==1 && ready);
+    gear.ready(monotonic_ns(),receive);
+    assert(seen.source==0 && seen.generation!=first);
+    assert(receiver.wait_for_input(1000,gear.fd(),&ready)==1 && ready);
+    gear.ready(monotonic_ns(),receive);
+    assert(seen.ns==event.ns && seen.value==5 && seen.source==2 && available>seen.ns);
+    close(publisher);
     puts("motion wait: bounded idle, delayed wake, untouched packet, invalid descriptor/timeout passed");
 }
 static void inspect_tests() {
@@ -179,7 +214,21 @@ static void late_arrival_tests() {
     puts("motion late arrival: 250/251 ms and 2000/2001 ms bounds, gap, pid/epoch change, "
          "monotonic receipt and stale sequence advance passed");
 }
-int main() {
+// Run the real worker endpoint against the separate collector process.
+static int gear_receiver(const char* root) {
+    mx5::runtime::ParkGearChannel gear;
+    gear.open(root,getuid());
+    for (;;) {
+        pollfd fd={gear.fd(),POLLIN,0};
+        if(poll(&fd,1,5000)!=1)return 1;
+        gear.ready(monotonic_ns(),[](ParkGear g,uint64_t) {
+            printf("%llu %u %u %u\n",(unsigned long long)g.ns,g.generation,g.source,g.value);
+            fflush(stdout);
+        });
+    }
+}
+int main(int argc,char** argv) {
+    if(argc==3 && !strcmp(argv[1],"--gear"))return gear_receiver(argv[2]);
     inspect_tests();
     late_arrival_tests();
     char name[80];snprintf(name,sizeof name,"mx5dr.test.%ld",(long)getpid());

@@ -280,6 +280,19 @@ class G3GarageChainReplay(unittest.TestCase):
         self.assertGreaterEqual(marks[0]["mono_ns"], int(40e9))
         self.assertEqual(b["store"].split()[4], "M")
 
+    def test_departure_row_budget_while_waiting_for_movement(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_trip(root, BOOT_B, lambda t: 0, lambda t: 0, self.park_heading,
+                       1050, 1100, None)
+            for filename, key in (("g3-heading.v1", "store"), ("g3-last-start", "token")):
+                Path(root, filename).write_text(self.runs["on"]["a"][key])
+            subprocess.run([base.TOOL, "--trip", root, "--real-only", "--g3", "on",
+                            "--g3-send", "on", "--g3-garage", "on", "--g3-store", root,
+                            "--g3-out", str(Path(root, "rows"))], check=True, capture_output=True)
+            journal = rows(Path(root, "rows"))
+            self.assertTrue(any(r.get("event") == "wait" for r in journal))
+            self.assertEqual(sum(r["kind"] == "g3_loc" for r in journal), 1024)
+
     def test_parked_packets_match_the_previous_policy(self):
         # With an observed forward latch, NO_FIX can carry before moving.
         # Even a FIX acquired at standstill must follow the original policy.

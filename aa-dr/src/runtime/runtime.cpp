@@ -26,6 +26,7 @@
 #include "beta_controller.h"
 #include "g3_heading.h"
 #include "g3_send.h"
+#include "park_gear_channel.h"
 #include "acc_cap.h"
 #include "tunnel_map_switch.h"
 #include "motion_gap.h"
@@ -1301,7 +1302,7 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
     } else {
       // Lazy G3 token: every received wheel event, admitted or not (without
       // an AA session no wheel event reaches the pipeline).
-      if(watch && raw.kind==N::WHEELS)watch->wheel(raw.received_ns,raw.raw);
+      if(watch)watch->raw(j,raw,navigation.beta_profile_in_use().yaw_zero,navigation.yaw_rad_per_count(),true);
       if(raw.kind==N::YAW && raw.received_ns>raw_last_yaw_ns)raw_last_yaw_ns=raw.received_ns;
       // The existing MODEL pipeline uses a positive transport timestamp as
       // event time. A later receipt cannot make a pre-boundary event new.
@@ -1828,6 +1829,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   struct G3StopOnExit { ~G3StopOnExit() { g3_mailbox.stop.store(1,std::memory_order_release);
                                           A::set_bearing_overlay(false); } } g3_stop_on_exit;
   (void)g3_stop_on_exit;
+  ParkGearChannel gear_channel;
   if(beta_requested) {
     const bool g3_on=beta_core && mx5::runtime::g3_switch_on(root);
     mx5::runtime::G3Record stored=mx5::runtime::g3_record();
@@ -1839,6 +1841,8 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Garage carry (G3_GARAGE_*, validation/G3_GARAGE_EXIT_FIX_2026-10-17.md):
     // default on with the tracker; <root>/g3-garage-off restores beta.16.
     const bool g3_garage=g3_on && mx5::runtime::g3_garage_on(root);
+    struct stat logs_stat;
+    if(g3_garage && dir_ok && !stat(dir,&logs_stat))gear_channel.open(root,logs_stat.st_uid);
     // Previous-product-boot token (review P1), read before the record. With
     // either marker or without the BETA core: swapped at this start exactly
     // as before (a boot that does not mark departures always makes the next
@@ -1969,7 +1973,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         // stop drops a store/token write (stop_needs_end): then it ends now.
         if(g3.active() && g3.garage() && capture &&
            !g3.stop_needs_end(navigation.g3_motion(),g3.token_wanted()?g3_watch.check(cutoff):0,
-                              g3_watch.moved_since_ref())) {
+                              g3_watch.moved_since_ref(),navigation.gear_generation())) {
           post_stop_watch=true;
           const mx5::runtime::G3IoResult none={mx5::runtime::G3_IO_OK,0,0,mx5::runtime::G3_STEP_NONE,0,0};
           g3.observation_end(j,cutoff,"capture_stop",none,0,"watch_wheels");
@@ -2002,7 +2006,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       }
       j.observation_line(line,o);
       if(o.kind==A::Observation::SEND)beta.send(o);
-      if(o.kind==A::Observation::SEND && g3.active())g3.send(o);
+      if(o.kind==A::Observation::SEND && g3.active())g3.location(j,o,g3_send.pending_or_active());
       if(o.kind==A::Observation::SEND && g3_send.active())g3_send.send(j,o,clock_ns(0));
       if(o.kind==A::Observation::POSITION && o.reason==A::CONTEXT_UNAVAILABLE) {
         // A pool miss keeps the raw input but cannot establish a usable
@@ -2215,7 +2219,14 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Merely gating it by elapsed time would shift the tick with input cadence.
     // A failed wait falls back to the bounded sleep, avoiding an error spin.
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
-    if(capture && !j.failed && motion.wait_for_input(wait_ms)>=0)continue;
+    bool gear_ready=false;
+    if(capture && !j.failed && motion.wait_for_input(wait_ms,gear_channel.fd(),&gear_ready)>=0) {
+      if(gear_ready)gear_channel.ready(clock_ns(0),[&](N::ParkGear g,uint64_t available) {
+        navigation.park_gear(g);
+        g3_log_gear(j,g,available);
+      });
+      continue;
+    }
     struct timespec pause = {0, 50000000};
     nanosleep(&pause, 0);
   }

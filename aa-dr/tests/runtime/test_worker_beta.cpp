@@ -1135,7 +1135,9 @@ int main(int argc,char** argv) {
     if(g3_send_case)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);
-    PT::ThreadClock::Stamp stop_started={},stop_driver_started={},stop_writer_started={};
+    PT::ThreadClock::Stamp stop_started=PT::ThreadClock::Stamp();
+    PT::ThreadClock::Stamp stop_driver_started=PT::ThreadClock::Stamp();
+    PT::ThreadClock::Stamp stop_writer_started=PT::ThreadClock::Stamp();
     if(measure_stop) {
         assert(stop_writer_ready.load(std::memory_order_acquire));
         stop_writer_started=stop_writer_clock.counters(false);

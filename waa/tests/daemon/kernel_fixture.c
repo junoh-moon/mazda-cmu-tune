@@ -179,7 +179,16 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
        Host time spent waiting for the next input cannot expire a logical
        timer. The requested interval remains visible in radio_work[0]. */
     int driven = main_loop && radio_work && radio_work[4] && timeout > 0;
+    struct timespec poll_begin;
+    int trace_poll = response_clock && main_loop && !driven && timeout > 0;
+    if (trace_poll && syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &poll_begin)) abort();
     int rc = real_poll(fds, count, driven ? -1 : timeout);
+    if (trace_poll && !rc) {
+        long long begin = (long long)poll_begin.tv_sec * 1000000000 + poll_begin.tv_nsec;
+        FILE *log = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
+        if (!log || fprintf(log, "0 %lld %lld\n", begin, begin + timeout * 1000000LL) < 0 || fclose(log))
+            abort();
+    }
     completed_wait(!main_loop && !rc && timeout > 0 ? (unsigned)timeout : 0);
     if (main_loop) {
         /* Publish the AP marker on poll return, so a held dial observes it in
@@ -414,10 +423,21 @@ ssize_t write(int fd, const void *buf, size_t n)
             clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) ||
             syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &wall))
             abort();
+        /* Match the driver's /proc stat sample of reaped child CPU. */
+        char stat[4096];
+        FILE *self = fopen("/proc/self/stat", "r");
+        if (!self || !fgets(stat, sizeof stat, self) || fclose(self)) abort();
+        const char *field = strrchr(stat, ')');
+        if (!field) abort();
+        unsigned long child_user, child_sys;
+        if (sscanf(field + 2, "%*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lu %lu",
+                   &child_user, &child_sys) != 2)
+            abort();
         FILE *f = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
         if (!f) abort();
-        fprintf(f, "%u %u %lld %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
+        fprintf(f, "%u %u %lld %lu %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
                 (long long)cpu.tv_sec * 1000000000 + cpu.tv_nsec,
+                child_user + child_sys,
                 (long long)wall.tv_sec * 1000000000 + wall.tv_nsec);
         fclose(f);
     }

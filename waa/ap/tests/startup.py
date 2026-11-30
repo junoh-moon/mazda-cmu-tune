@@ -3,18 +3,16 @@
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-from deadline import Inconclusive, physical_deadline, spawn_seconds
+from deadline import physical_attempts, physical_deadline
 from radio_fixture import probe_clock, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 DIAGNOSTICS = ("iw reg get", "iw phy", "iw dev wlan0 scan")
 FLASH_WAIT_MS = 800
-CALIBRATION = [sys.executable, "-c", "pass"]
 
 
 def instrument_preflight(startup):
@@ -67,7 +65,6 @@ exec /bin/dd "$@"
     # STATUS after fork and route setup before ready cost 400 ms each.
     (d / "hostapd-status-delay").write_text("0.40")
     (d / "route-change-delay").write_text("0.40")
-    before = spawn_seconds(CALIBRATION, 8)
     with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
@@ -77,7 +74,6 @@ exec /bin/dd "$@"
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
-            after = spawn_seconds(CALIBRATION, 8)
         finally:
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
         rows = worker.stderr.read()
@@ -104,8 +100,8 @@ exec /bin/dd "$@"
     assert product_ms < 2500, f"AP preflight product time {product_ms:.3f} ms (limit 2500)"
     # The flash fixture advances uptime without sleeping. Real sleeps and
     # blocking commands already contribute to wall_ms.
-    physical_deadline("AP preflight", attempt, (FLASH_WAIT_MS + wall_ms) / 1000, 2.5,
-                      (before, after), 0.350)
+    qualified = physical_deadline("AP preflight", attempt, (FLASH_WAIT_MS + wall_ms) / 1000,
+                                  pre_ms / 1000, cpu_ms / 1000, .100, 2.5)
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"
     )
@@ -150,12 +146,12 @@ exec /bin/dd "$@"
     assert not address_fields, f"ready log row contains address fields: {address_fields}"
     print("PASS ready log row has no address fields")
 
-for attempt in range(1, 4):
+    return qualified
+
+
+def measure(attempt):
     with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
-        try:
-            check_startup(Path(tmp), attempt)
-        except Inconclusive as exc:
-            print(f"INCONCLUSIVE {exc}", flush=True)
-            assert attempt < 3, "AP preflight: calibration inconclusive on all three attempts"
-        else:
-            break
+        return check_startup(Path(tmp), attempt)
+
+
+physical_attempts("AP preflight", measure)

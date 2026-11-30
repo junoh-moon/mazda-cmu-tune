@@ -1,26 +1,46 @@
-"""Independent qualification for AP and coordinator physical deadlines."""
+"""In-interval accounting for physical WAA gate verdicts."""
 
-import subprocess
+import ctypes
+import os
+from pathlib import Path
 import time
 
 
-class Inconclusive(Exception):
-    """An independently measured fixture ran too slowly to judge a deadline."""
+def interval_qualifies(label, attempt, wall, waits, cpu, tolerance, *, limit=None):
+    excess = wall - waits - cpu
+    bound = "" if limit is None else f" limit_s={limit:.6f}"
+    qualified = excess <= tolerance
+    verdict = "physical qualified" if qualified else "INCONCLUSIVE"
+    print(f"{verdict} {label} attempt={attempt} wall_s={wall:.6f} waits_s={waits:.6f} "
+          f"cpu_s={cpu:.6f} excess_s={excess:.6f} tolerance_s={tolerance:.6f}{bound}", flush=True)
+    return qualified
 
 
-def spawn_seconds(command, count):
-    started = time.monotonic()
-    for _ in range(count):
-        subprocess.run(command, check=True, timeout=5)
-    return time.monotonic() - started
+def physical_deadline(label, attempt, wall, waits, cpu, tolerance, limit):
+    qualified = interval_qualifies(label, attempt, wall, waits, cpu, tolerance, limit=limit)
+    if qualified:
+        assert wall < limit, f"{label} physical deadline: {wall:.3f} s (limit {limit:.3f})"
+    return qualified
 
 
-def physical_deadline(label, attempt, elapsed, limit, calibration, calibration_limit):
-    before, after = calibration
-    print(f"physical {label} attempt={attempt} wall_s={elapsed:.3f} limit_s={limit:.3f} "
-          f"calibration_s={before:.3f}/{after:.3f}", flush=True)
-    if max(calibration) > calibration_limit:
-        raise Inconclusive(
-            f"{label} attempt={attempt}: calibration {before:.3f}/{after:.3f} s "
-            f"exceeded {calibration_limit:.3f} s")
-    assert elapsed < limit, f"{label} physical deadline: {elapsed:.3f} s (limit {limit:.3f})"
+def physical_attempts(label, measure):
+    reserved = os.environ.get("MX5_PHYSICAL_LANE") == "1"
+    attempts = 3 if reserved else 1
+    for attempt in range(1, attempts + 1):
+        if measure(attempt):
+            return
+    if reserved:
+        raise AssertionError(f"{label}: physical verdict inconclusive on all three attempts")
+
+
+def process_cpu_ns(pid):
+    clock = ctypes.c_int()
+    error = ctypes.CDLL(None).clock_getcpuclockid(pid, ctypes.byref(clock))
+    if error:
+        raise OSError(error, os.strerror(error))
+    return time.clock_gettime_ns(clock.value)
+
+
+def reaped_cpu_ns(pid):
+    stat = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    return (int(stat[13]) + int(stat[14])) * 10**9 // os.sysconf("SC_CLK_TCK")

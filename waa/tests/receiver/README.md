@@ -47,9 +47,13 @@ startup clock begins when sending resumes after the six-second gap. A phone
 offer late by one AAC unit invalidates the timed drive when the named decoder
 queue loses a net 1,024 frames while the phone holds the offer, or a sounding
 device drains 1,024 silent frames beyond what its outstanding offers could
-supply. After a missed offer the phone resumes the original cadence. The log records every attempt. Three inconclusive attempts
-fail the gate. With --output, each attempt has its own offer and receipt histories, signed codec-frame events, and binary
-device-write trace (monotonic microseconds, frame count, sound present).
+supply and the measured interval exceeds its wait and CPU allowance. After a
+missed offer the phone resumes the original cadence. See the
+[WAA test guide](../README.md) for shared and reserved worker verdicts.
+With `--output`, each attempt has its own offer and receipt histories, signed
+codec-frame events, Stop timing windows and binary device-write trace. A
+device row contains monotonic, process CPU and pacer due times in microseconds,
+then the accepted frame count and whether the write contains sound.
 
 In mute-x3 the functional drive sends six more units after the tone quota.
 It holds one tagged device write until the real stock PCM Stop enters, then

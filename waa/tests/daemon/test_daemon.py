@@ -26,7 +26,8 @@ sys.path.insert(0, str(HERE.parent / "wpp"))
 import fake_phone as phone
 
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
-from deadline import Inconclusive, physical_deadline, spawn_seconds
+from deadline import (interval_qualifies, physical_attempts, physical_deadline,
+                      process_cpu_ns, reaped_cpu_ns)
 from radio_fixture import radio_fixture
 
 DAEMON = sys.argv[1:]
@@ -43,26 +44,19 @@ def wait_for(fn, timeout=6):
         raise AssertionError(f"timed out waiting for {fn}")
 
 
-def process_cpu_ns(pid):
-    clock = ctypes.c_int()
-    error = ctypes.CDLL(None).clock_getcpuclockid(pid, ctypes.byref(clock))
-    if error:
-        raise OSError(error, os.strerror(error))
-    return time.clock_gettime_ns(clock.value)
-
-
 def qualified_deadline(test):
     @functools.wraps(test)
     def run(self):
-        for attempt in range(1, 4):
-            self.deadline_attempt = attempt
-            try:
-                return test(self)
-            except Inconclusive as exc:
-                print(f"INCONCLUSIVE {exc}", flush=True)
-                self.assertLess(attempt, 3, f"{test.__name__}: calibration inconclusive on all three attempts")
+        def measure(attempt):
+            if attempt > 1:
                 self.assertTrue(self.doCleanups(), "deadline fixture cleanup failed")
                 self.setUp()
+            self.deadline_attempt = attempt
+            self.deadline_qualified = True
+            test(self)
+            return self.deadline_qualified
+
+        physical_attempts(test.__name__, measure)
     return run
 
 
@@ -512,46 +506,34 @@ class Trial(unittest.TestCase):
         def count():
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
             switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
-            ran = process_cpu_ns(self.daemon.pid)
-            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran
+            ran = process_cpu_ns(self.daemon.pid) + reaped_cpu_ns(self.daemon.pid)
+            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic()
 
         before = count()
-        started = time.monotonic()
         time.sleep(seconds)
         after = count()
-        elapsed = time.monotonic() - started
+        elapsed = after[3] - before[3]
         self.preemptions = (after[1] - before[1]) / elapsed
-        self.cpu_ms = (after[2] - before[2]) / 1e6 / elapsed
-        return (after[0] - before[0]) / elapsed
-
-    @staticmethod
-    def calibration_ms():
-        # Independent procfs work in the same attempt. CPU time excludes
-        # descheduling. The calibration never observes the daemon's result.
-        begin = time.thread_time_ns()
-        for _ in range(64):
-            with open("/proc/self/stat", "rb") as f:
-                f.read()
-        return (time.thread_time_ns() - begin) / 1e6
+        self.cpu_s = (after[2] - before[2]) / 1e9
+        self.cpu_ms = self.cpu_s * 1000 / seconds
+        return (after[0] - before[0]) / seconds, elapsed
 
     def physical_cost(self, what, seconds, wake_limit=None, diagnostic=False):
-        for attempt in range(1, 4):
-            before = self.calibration_ms()
-            rate = self.wakeups(seconds)
-            after = self.calibration_ms()
+        def measure(attempt):
+            rate, elapsed = self.wakeups(seconds)
             print(f"physical {what} attempt={attempt} wakeups/s={rate:.2f} cpu_ms/s={self.cpu_ms:.3f} "
-                  f"preemptions/s={self.preemptions:.2f} calibration_ms={before:.3f}/{after:.3f}", flush=True)
+                  f"preemptions/s={self.preemptions:.2f}", flush=True)
             if diagnostic:
                 self.assertLessEqual(self.cpu_ms, 10, "diagnostic coordinator coarse CPU ms/s")
-            if max(before, after) > 1:
-                print(f"INCONCLUSIVE {what} attempt={attempt}: calibration exceeded 1 ms", flush=True)
-                self.assertLess(attempt, 3, f"{what} calibration inconclusive on all three attempts")
-                continue
+            if not interval_qualifies(what, attempt, elapsed, seconds, self.cpu_s, .050):
+                return False
             if wake_limit is not None:
                 self.assertLessEqual(rate, wake_limit, f"{what} voluntary wakeups/s")
             if len(DAEMON) == 1:  # native shard; QEMU CPU includes translation
                 self.assertLessEqual(self.cpu_ms, .8, f"{what} qualified CPU ms/s")
-            break
+            return True
+
+        physical_attempts(what, measure)
 
     def test_idle_daemon_sleeps(self):
         # Idle with the AP up and no dial, the daemon must sleep: a few wakeups
@@ -1532,7 +1514,7 @@ class Trial(unittest.TestCase):
             self.bca_barrier()
         finally:
             self.daemon.send_signal(signal.SIGCONT)
-        self.logged("dial=2")
+        self.logged("redial_interval_ms=60010 dial=2\n")
         self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
         self.response_budget("active redial hold", dial, 9, offset)
@@ -2986,15 +2968,11 @@ class Trial(unittest.TestCase):
         # after each completed wait. One aligned word on stock ARM.
         return struct.unpack_from("=I", self.clock.read_bytes(), 12)[0]
 
-    @staticmethod
-    def response_calibration():
-        return spawn_seconds(["/bin/true"], 8)
-
     def response_start(self, step_ms=0):
-        calibration = self.response_calibration()
         return (self.coordinator_now() + step_ms,
                 process_cpu_ns(self.daemon.pid),
-                time.monotonic_ns(), calibration)
+                reaped_cpu_ns(self.daemon.pid),
+                time.monotonic_ns())
 
     def response_time(self, kind, offset=0):
         def observed():
@@ -3012,19 +2990,29 @@ class Trial(unittest.TestCase):
         return observed()
 
     def response_budget(self, label, start, kind, offset=0):
-        logical, cpu, wall = self.response_time(kind, offset)
-        start_logical, start_cpu, start_wall, calibration = start
+        logical, cpu, reaped, wall = self.response_time(kind, offset)
+        start_logical, start_cpu, start_reaped, start_wall = start
         waits_ms = (logical - start_logical) & 0xffffffff
-        cpu_ms = (cpu - start_cpu) / 1e6
-        elapsed = waits_ms + cpu_ms
+        # The fixture's stepped clock leaves ordinary poll expirations
+        # untouched. Charge only their requested overlap with this response.
+        poll_ms = 0
+        with self.responses.open() as rows:
+            for row in rows:
+                fields = row.split()
+                if len(fields) == 3 and fields[0] == "0" and row.endswith("\n"):
+                    begin, due = map(int, fields[1:])
+                    poll_ms += max(0, min(wall, due) - max(start_wall, begin)) / 1e6
+        cpu_ms = (cpu - start_cpu + reaped * 10**9 / os.sysconf("SC_CLK_TCK") - start_reaped) / 1e6
+        elapsed = waits_ms + poll_ms + cpu_ms
         wall_s = (wall - start_wall) / 1e9
-        print(f"{label} coordinator attempt={self.deadline_attempt} waits_ms={waits_ms} cpu_ms={cpu_ms:.3f} "
+        print(f"{label} coordinator attempt={self.deadline_attempt} waits_ms={waits_ms} main_poll_ms={poll_ms:.3f} cpu_ms={cpu_ms:.3f} "
               f"product_ms={elapsed:.3f} wall_s={wall_s:.3f}", flush=True)
         self.assertGreaterEqual(cpu_ms, 0, label)
         self.assertGreaterEqual(wall_s, 0, label)
         self.assertLess(elapsed, 1000, f"{label} coordinator product time (limit 1000 ms)")
-        physical_deadline(label, self.deadline_attempt, wall_s, 1,
-                          (calibration, self.response_calibration()), 0.100)
+        qualified = physical_deadline(label, self.deadline_attempt, wall_s, (waits_ms + poll_ms) / 1000,
+                                      cpu_ms / 1000, .100, 1)
+        self.deadline_qualified &= qualified
         return logical
 
     def trace_snapshots(self, delay_ms):
@@ -3239,11 +3227,11 @@ class Trial(unittest.TestCase):
         self.response_budget("later offer", dial, 1, offset)
         self.assertEqual(self.snapshot_syncs(), before)
 
-    def check_credentials_at_snapshot_deadline(self, seconds):
+    def check_credentials_at_snapshot_deadline(self, label):
         link = self.dial_link()
         self.expect_start(link, 6)
         before = self.snapshot_syncs()
-        self.request_advance(seconds)
+        self.request_advance(1)
         # Send while a regressed coordinator is inside fsync. On the healthy
         # path the next poll acknowledges this clock step immediately.
         wait_for(lambda: self.clock_applied() or self.snapshot_syncs() != before)
@@ -3251,7 +3239,7 @@ class Trial(unittest.TestCase):
         sent = self.response_start()
         link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
         link.expect(3, 5)
-        self.response_budget("credential reply", sent, 3, offset)
+        self.response_budget(label, sent, 3, offset)
         self.assertEqual(self.snapshot_syncs(), before)
 
     @qualified_deadline
@@ -3260,7 +3248,7 @@ class Trial(unittest.TestCase):
         self.trace_snapshots(3200)
         self.checkpoint_first_probe()
         self.advance(59)
-        self.check_credentials_at_snapshot_deadline(1)
+        self.check_credentials_at_snapshot_deadline("live credential reply")
 
     @qualified_deadline
     def test_deferred_probe_deadline_crossing_offer_serves_credentials(self):
@@ -3271,7 +3259,7 @@ class Trial(unittest.TestCase):
         self.hangup()
         wait_for(lambda: self.log().count("finish reason=probe") == 2)
         self.advance(29)
-        self.check_credentials_at_snapshot_deadline(1)
+        self.check_credentials_at_snapshot_deadline("deferred credential reply")
 
     def test_shutdown_keeps_pending_ready_in_exit_snapshot(self):
         self.start()

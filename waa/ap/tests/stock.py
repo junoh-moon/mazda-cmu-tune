@@ -1,22 +1,29 @@
 """Stock ash executes the controller and the child-journaling shell under QEMU."""
 from pathlib import Path
 import re
+import resource
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
 
-from deadline import Inconclusive, physical_deadline, spawn_seconds
+from deadline import physical_attempts, physical_deadline
 from radio_fixture import probe_clock, radio_fixture
 
-qemu, stock = sys.argv[1:]
+qemu, stock, *options = sys.argv[1:]
+assert options in ([], ["--physical-only"]), options
+physical_only = bool(options)
 busybox = [qemu, "-L", stock, stock + "/bin/busybox"]
 shell = busybox + ["sh"]
-calibration_applet = busybox + ["sleep", "0"]
-CALIBRATION_LIMIT_S = 0.800
 ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
+PREFLIGHT_CS = 150
+
+
+def children_cpu():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
 
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
@@ -38,47 +45,48 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     def up():
         return call("up", "6", "5288")
 
-    with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE,
-                          env=env, text=True, stderr=subprocess.PIPE) as worker:
-        try:
-            worker.stdin.write(creds)
-            worker.stdin.close()
-            deadline = time.monotonic() + 25
-            while not (d / "ap/ready").exists():
-                assert worker.poll() is None, worker.stderr.read()
-                assert time.monotonic() < deadline, "AP readiness deadline"
-                time.sleep(0.05)
-            r = call("status")
-            assert r.returncode == 0 and "ready=yes" in r.stdout and "dhcp=up" in r.stdout, r
-            assert (d / "rules").read_text().splitlines() == [
-                "INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT",
-                "INPUT -i wlan0 -s 192.168.53.0/24 -d 192.168.53.1 -p tcp --dport 5288 -m state --state NEW -j ACCEPT",
-            ]
-            assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
-            # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
-            assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
-            # The phone still joined at "down": the car's ash drains it first
-            # (fractional sleep, uptime arithmetic, the bounded hostapd_cli).
-            (d / "station-list").write_text("7a:11:22:33:44:55\n")
-        finally:
-            r = call("down")
-            assert r.returncode == 0, r
-            worker.wait(25)
-        rows = worker.stderr.read()
-        assert worker.returncode == 0, rows
-        assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
-        assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
-        assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
-        assert "7a:11" not in rows, rows
-        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ restore_up=([0-9.]+) tuned_mark=0 refused=0\n", rows)
-        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
-        assert start and ready, "stock ash startup timestamps are missing"
-        launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
-        assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
-    assert call("status").returncode == 1
-    assert not (d / "address").exists() and not (d / "rules").read_text()
-    assert (d / "kind").read_text() == "managed"
-    assert not list((d / "ap").glob("*.child"))
+    if not physical_only:
+        with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE,
+                              env=env, text=True, stderr=subprocess.PIPE) as worker:
+            try:
+                worker.stdin.write(creds)
+                worker.stdin.close()
+                deadline = time.monotonic() + 25
+                while not (d / "ap/ready").exists():
+                    assert worker.poll() is None, worker.stderr.read()
+                    assert time.monotonic() < deadline, "AP readiness deadline"
+                    time.sleep(0.05)
+                r = call("status")
+                assert r.returncode == 0 and "ready=yes" in r.stdout and "dhcp=up" in r.stdout, r
+                assert (d / "rules").read_text().splitlines() == [
+                    "INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT",
+                    "INPUT -i wlan0 -s 192.168.53.0/24 -d 192.168.53.1 -p tcp --dport 5288 -m state --state NEW -j ACCEPT",
+                ]
+                assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
+                # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
+                assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
+                # The phone still joined at "down": the car's ash drains it first
+                # (fractional sleep, uptime arithmetic, the bounded hostapd_cli).
+                (d / "station-list").write_text("7a:11:22:33:44:55\n")
+            finally:
+                r = call("down")
+                assert r.returncode == 0, r
+                worker.wait(25)
+            rows = worker.stderr.read()
+            assert worker.returncode == 0, rows
+            assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
+            assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
+            assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
+            assert "7a:11" not in rows, rows
+            start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ restore_up=([0-9.]+) tuned_mark=0 refused=0\n", rows)
+            ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
+            assert start and ready, "stock ash startup timestamps are missing"
+            launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
+            assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
+        assert call("status").returncode == 1
+        assert not (d / "address").exists() and not (d / "rules").read_text()
+        assert (d / "kind").read_text() == "managed"
+        assert not list((d / "ap").glob("*.child"))
 
     applet = shlex.join(busybox) + ' "$@"'
     timeout_wrapper = '#!/bin/sh\nexec ' + applet + '\n'
@@ -111,6 +119,8 @@ exit "$rc"
                                     "inactive_ms=304 signal=-45 sta_events=0/0 ms=",
                                     "chsw_link ping_gap_ms=180 ping_lost=0/131 tcp0=1/0/0/12/0 tcp1=1/0/0/40/0\n")),
                        ("block", ("chsw_probe n/a why=timeout ms=",))):
+        if physical_only and step != "block":
+            continue
         (d / "chsw").write_text(step)
         for name in ("ap/chsw.done", "ap/chsw.freq", "freq"):
             (d / name).unlink(missing_ok=True)
@@ -123,49 +133,53 @@ exit "$rc"
                 assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
                 time.sleep(0.05)
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
-            probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS="150")
+            probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS=str(PREFLIGHT_CS))
             try:
-                for attempt in range(1, 4):
+                def measure(attempt):
                     for name in ("ap/chsw.done", "ap/chsw.freq", "sender-blocked", "sender-timeout"):
                         (d / name).unlink(missing_ok=True)
                     (d / "probe-uptime").write_text("100.00 0.00\n")
-                    before = spawn_seconds(calibration_applet, 12) if step == "block" else 0
+                    cpu_before = children_cpu()
                     started = time.monotonic()
                     probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
                                            text=True, capture_output=True, timeout=40)
                     wall_s = time.monotonic() - started
+                    cpu_s = children_cpu() - cpu_before
                     end_ms = round(float((d / "probe-uptime").read_text().split()[0]) * 1000) - 100000
                     assert probe.returncode == 0, probe
                     for part in want:
                         assert "waa-ap: " + part in probe.stderr, (step, probe.stderr)
-                    limits = (d / "sender-timeout").read_text().splitlines()
-                    assert limits == ["timeout -t 6 -s KILL"], limits
+                    assert (d / "sender-timeout").read_text().splitlines() == ["timeout -t 6 -s KILL"]
+                    assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
                     if step != "block":
-                        break
+                        return True
                     assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
                     probe_ms = int(re.search(r"chsw_probe n/a why=timeout ms=(\d+)", probe.stderr)[1])
-                    print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} wall_s={wall_s:.3f}",
-                          flush=True)
+                    # iw phy advances the clock without sleeping. The stock
+                    # kill is already in elapsed wall time and in the driven clock.
+                    adjusted = wall_s + PREFLIGHT_CS / 100
+                    print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} "
+                          f"wall_s={wall_s:.3f} adjusted_s={adjusted:.3f}", flush=True)
                     assert wall_s >= 6, f"stock blocked sender returned after {wall_s:.3f} s (minimum 6)"
                     assert 7000 <= probe_ms < 9000 and 6000 <= end_ms < 9000, (
                         f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
-                    try:
-                        physical_deadline("SAVE LOGS blocked sender", attempt, wall_s, 9,
-                                          (before, spawn_seconds(calibration_applet, 12)), CALIBRATION_LIMIT_S)
-                    except Inconclusive as exc:
-                        print(f"INCONCLUSIVE {exc}", flush=True)
-                        assert attempt < 3, "SAVE LOGS blocked sender: calibration inconclusive on all three attempts"
-                    else:
-                        break
+                    assert end_ms + cpu_s * 1000 < 9000, (
+                        f"SAVE LOGS product time: waits={end_ms} ms cpu={cpu_s:.3f} s (limit 9000 ms)")
+                    return physical_deadline("SAVE LOGS blocked sender", attempt, adjusted,
+                                             end_ms / 1000, cpu_s, .150, 9)
+
+                physical_attempts("SAVE LOGS blocked sender", measure)
             finally:
                 r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
                 assert r.returncode == 0, r
                 rows = worker.stderr.read()
                 worker.wait(25)
-        assert worker.returncode == 0, (rows, probe)
-        assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
+        assert worker.returncode == 0, rows
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "session resources released" in rows and "7a:11" not in rows, rows
+    if physical_only:
+        sys.exit(0)
+
     for name in ("chsw", "freq", "net/arp", "ap/chsw.done", "ap/chsw.freq"):
         (d / name).unlink(missing_ok=True)
 

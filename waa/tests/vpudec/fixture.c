@@ -31,6 +31,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "../physical_clock.h"
 
 #define PLUGIN "/usr/lib/gstreamer-0.10/libmfw_vpu.so"
 #define OUTPUT_AT 0x3524u /* the output step: (element, GstBuffer **, frame) -> 0 */
@@ -98,7 +99,7 @@ typedef int (*output_fn)(void *, void **, void *);
 static unsigned flow_errors;
 static void *pool[128]; /* Keep the decoder's own reference until all downstream paths have returned it. */
 static pthread_mutex_t display_mx = PTHREAD_MUTEX_INITIALIZER;
-struct display { unsigned count, latest; long long at; };
+struct display { unsigned count, latest; long long at, cpu; };
 static struct display panel;
 static struct display displayed(void)
 {
@@ -131,6 +132,7 @@ static int display_slot(void *pad, void *buf)
     panel.latest = *data;
     panel.count++;
     panel.at = clock_ms();
+    panel.cpu = physical_cpu_us();
     pthread_mutex_unlock(&display_mx);
     gst_mini_object_unref(buf);
     return 0;
@@ -249,20 +251,33 @@ static int interrupted_event(void *pad, void *ev)
 static void last_picture(output_fn output, void *dec, void *pad, void *player, const char *scenario)
 {
     unsigned bad_push = 0, held = 0, returned = 0;
+    int tail = !strcmp(scenario, "tail");
     long long input_span = 0, decode_gap = 0, returned_at = clock_ms();
+    long long input_cpu = 0, decode_cpu = 0, returned_cpu = tail ? physical_cpu_us() : 0;
     for (unsigned i = 0; i < 4; i++) {
         long long gap = clock_ms() - returned_at;
-        if (i) input_span += gap;
+        if (i) {
+            input_span += gap;
+            if (tail) input_cpu += physical_cpu_us() - returned_cpu;
+        }
         bad_push += arrive(player) != 0;
         returned_at = clock_ms();
+        if (tail) returned_cpu = physical_cpu_us();
     }
-    if (!strcmp(scenario, "tail")) {
-        long long start = clock_ms();
+    if (tail) {
+        long long start = clock_ms(), start_cpu = physical_cpu_us();
         for (unsigned i = 61; i <= 63; i++) {
             long long gap = clock_ms() - returned_at;
-            if (i > 61 && gap > decode_gap) decode_gap = gap;
+            if (i > 61) {
+                long long cpu = physical_cpu_us() - returned_cpu;
+                if (gap * 1000 - cpu > decode_gap * 1000 - decode_cpu) {
+                    decode_gap = gap;
+                    decode_cpu = cpu;
+                }
+            }
             decoded(output, dec, i);
             returned_at = clock_ms();
+            returned_cpu = physical_cpu_us();
             if (!gst_mini_object_is_writable(pool[i]) && busy_buffers() == 1) held++;
         }
         struct display before_timeout = displayed();
@@ -271,28 +286,45 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
         int published = wait_state(" out=61 ");
         while (busy_buffers() && clock_ms() - start < 2000) usleep(1000);
         struct display after = displayed();
+        long long tail_wall = (after.count > 60 ? after.at : clock_ms()) - start;
+        long long tail_cpu = (after.count > 60 ? after.cpu : physical_cpu_us()) - start_cpu;
         /* Only three pictures so far. An idle screen may outlast the recovery
          * interval. Complete the old queue, then exercise catch-up again. */
         usleep(125000);
         decoded(output, dec, 64);
         long long first_input = input_span, first_decode = decode_gap;
-        input_span = decode_gap = 0;
+        long long first_input_cpu = input_cpu, first_decode_cpu = decode_cpu;
+        input_span = decode_gap = input_cpu = decode_cpu = 0;
         for (unsigned i = 0; i < 4; i++) {
             long long gap = clock_ms() - returned_at;
-            if (i) input_span += gap;
+            if (i) {
+                input_span += gap;
+                input_cpu += physical_cpu_us() - returned_cpu;
+            }
             bad_push += arrive(player) != 0;
             returned_at = clock_ms();
+            returned_cpu = physical_cpu_us();
         }
         unsigned before = displayed().count;
         for (unsigned i = 65; i <= 68; i++) {
             long long gap = clock_ms() - returned_at;
-            if (i > 65 && gap > decode_gap) decode_gap = gap;
+            if (i > 65) {
+                long long cpu = physical_cpu_us() - returned_cpu;
+                if (gap * 1000 - cpu > decode_gap * 1000 - decode_cpu) {
+                    decode_gap = gap;
+                    decode_cpu = cpu;
+                }
+            }
             decoded(output, dec, i);
             returned_at = clock_ms();
+            returned_cpu = physical_cpu_us();
         }
-        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld first_input_ms=%lld first_decode_ms=%lld next_input_ms=%lld next_decode_ms=%lld\n",
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld first_input_ms=%lld first_decode_ms=%lld next_input_ms=%lld next_decode_ms=%lld"
+               " first_input_cpu_us=%lld first_decode_cpu_us=%lld next_input_cpu_us=%lld next_decode_cpu_us=%lld"
+               " tail_wall_ms=%lld tail_cpu_us=%lld\n",
                held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
-               displayed().count - before, after.count > 60 ? after.at - start : -1LL, first_input, first_decode, input_span, decode_gap);
+               displayed().count - before, after.count > 60 ? after.at - start : -1LL, first_input, first_decode, input_span, decode_gap,
+               first_input_cpu, first_decode_cpu, input_cpu, decode_cpu, tail_wall, tail_cpu);
     } else {
         edge.output = output;
         edge.dec = dec;

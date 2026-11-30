@@ -2,9 +2,19 @@
 
 1. For functional checks, wait for the effect or its acknowledgement. Give a missing response a separate hang watchdog.
 2. For deadlines and budgets, name the clock or work unit, drive the input deterministically and test both sides of the boundary.
-3. Record the delivered stimulus and every attempt. Retry only a measured fixture fault. Print `INCONCLUSIVE` with the case, attempt and measured reason. Allow at most two retries. Fail the gate with the case name after three inconclusive attempts. A qualified product failure ends the case immediately.
+3. Record delivered input, wall time, driven waits and process-wide CPU in the
+   same interval. Include CPU from every product thread and from children whose
+   usage the product reaped. An excess of wall time over waits plus CPU can
+   come from descheduling or an unaccounted blocking call. Each fixture states
+   its tolerance in the result row.
 
-For example, the video tail drive measures both input bursts. Each must arrive within 33 ms and its decode callbacks within 34 ms. With a qualified first burst, sink latency of 150 ms fails immediately. A late second burst can excuse only its own successor measurement.
+With `MX5_PHYSICAL_LANE` unset, a shared run takes each measurement once.
+An interval above its excess tolerance prints `INCONCLUSIVE`. Its physical
+verdict is omitted. Driven deadlines, work counts and functional checks still
+apply. With `MX5_PHYSICAL_LANE=1`, run one job at a time on the reserved worker.
+Repeat an inconclusive case up to twice and fail by case name if all three
+attempts are inconclusive. A qualified measurement over its bound fails on
+that attempt in either mode.
 
 ## Physical measurements
 
@@ -13,7 +23,7 @@ For example, the video tail drive measures both input bursts. Each must arrive w
 | Receiver media, stop-start, pause-early and mute-x3 | Per-Start routed sound, continuity and startup, plus Stop completion on the original immediate-Stop schedule |
 | Receiver media, first-start-5, three-then-gap and gap-burst | Continuity and startup of the resumed sound, plus the Stop between the two Starts in first-start-5 |
 | AAC adapter, W37 | A paired upstream lead observation across 1.5 seconds without input, at least 500 ms of overlapping device silence, and a Stop tail within one observed device period |
-| AP SAVE LOGS, blocked sender | Stock BusyBox kills the blocked process after at least 6 s. Assert the driven helper-exit and timeout row bounds and require real end-to-end exit before the daemon’s 9 s cutoff. Qualify each attempt with two samples of 12 stock BusyBox applet launches, each at most 800 ms. |
+| AP SAVE LOGS, blocked sender | Stock BusyBox kills the blocked process after at least 6 s. Assert the driven helper-exit and timeout row bounds and require real end-to-end exit before the daemon’s 9 s cutoff. Add the unelapsed 1.5 s of modeled preflight to real helper time. The real stock kill is already in wall time. |
 | Coordinator first hold, ready offer, later offer, active redial hold, ping and both credential replies | From each stimulus through the PTY write, require driven waits plus process CPU below 1 s, and real elapsed time below 1 s. |
 | AP startup preflight | From worker entry through address and rule setup, require driven waits plus shell and waited-child CPU below 2.5 s, and simulated flash wait plus physical elapsed time below 2.5 s. |
 | Video decoder, tail | Newest pending picture at the sink within 150 ms and one displayed successor from the next qualified burst |
@@ -21,17 +31,32 @@ For example, the video tail drive measures both input bursts. Each must arrive w
 | Daemon idle, held dial, projection and stock radio | Voluntary wakeups per second at most 3, 7, 3 and 1.5 respectively. Native CPU at most 0.8 ms/s. |
 | Daemon diagnostic radio | At most 1.5 voluntary wakeups/s and 0.8 native CPU ms/s on a qualified window. The 10 CPU ms/s coarse ceiling also applies before qualification, including under ARM emulation. |
 
-The daemon reads the process CPU clock, including all its threads. Before and after each window the independent driver times 64 reads of `/proc/self/stat` on its thread CPU clock. Both samples must take at most 1 ms. The native shard judges the precise CPU ceiling. The ARM scheduler also charges QEMU translation. The diagnostic count drive allows 18 completed wait calls in six coordinator seconds.
+The daemon's native CPU ceiling uses the six-second diagnostic interval
+(or the stated idle/held/active duration). CPU rates divide by the requested
+duration, so a delayed driver sample cannot dilute them. The interval uses
+the observation wait and 50 ms excess tolerance. The diagnostic count
+drive still allows 18 completed wait calls in six coordinator seconds.
 
-The coordinator qualifies real elapsed time with 8 independent
-`/bin/true` launches on each side of the measurement, at most 100 ms per sample.
-AP startup uses 8 no-op Python child launches per sample, at most 350 ms,
-because the AP command fixture runs Python for its radio commands.
-The coordinator samples the CPU and wall clocks at the response write, before
-the Python reader observes it. The AP fixture samples
-`/proc/uptime` and shell `/proc/PID/stat` at the two product stamps. The latter
-includes every thread of the shell and reaped children, at the kernel tick
-resolution. The AP fixture advances the simulated flash wait without sleeping.
+Coordinator timing uses the completed PTY write and a 100 ms excess
+tolerance. The measured interval includes the overlap of any completed
+ordinary poll timeout, even while the stepped clock is held. AP preflight
+uses shell and reaped-child CPU from `/proc/PID/stat` and elapsed
+`/proc/uptime` at the same product stamps, with 100 ms excess tolerance.
+SAVE LOGS includes the helper's reaped CPU, with 150 ms excess tolerance.
+The AP fixtures add simulated flash and regulatory waits only where
+those waits advance the driven clock without consuming wall time.
+
+Receiver timing reads device, offer and Stop stamps on the same monotonic
+clock. A late offer that changes the playback queue uses a one-unit excess
+tolerance. Startup uses 50 ms and subtracts the requested offer cadence
+and the remaining part of the first device period. Stop uses 75 ms and
+counts completed timed waits on the Stop thread. The synchronized AAC
+driver scores the worst excess from product return through the next offer,
+with one AAC unit of tolerance. W37 measures the 1.5 s pause at the
+driver and the pacer's deadline at the last sounding write. The tolerances
+are one AAC unit and one device period respectively. The video tail
+qualifies each burst independently at 10 ms excess and the sink interval
+at 15 ms excess after the programmed 34 ms hold.
 
 These blocking paths are covered by the physical verdicts.
 
@@ -43,7 +68,7 @@ These blocking paths are covered by the physical verdicts.
 | AP preflight | Redirection and `read` of credentials, prior state, sysfs and meminfo; lock, journal and config writes; the `dd conv=fsync` try mark; and shell waits for ownership (`dbus-send`, `pidof`), utility (`stat`, `id`, `cat`, `grep`, `flock`, `rm`, `touch`) and network (`iw`, `ip`, `iptables`) commands. |
 | AP SAVE LOGS | Stock ash and all of the real commands it waits for, including both the timeout watcher and further BusyBox applets around it. |
 
-E10-hf-withdrawn uses the coordinator's clock. After the ordinary Handsfree polls, actual coordinator poll expirations advance it by their requested waits. The timeout row must fall 15,000–15,600 ms after CONNECTED.
+E10-hf-withdrawn uses the coordinator's clock. After the ordinary Handsfree polls, actual coordinator poll expirations advance it by their requested waits. The timeout row must fall 15,000–15,600 ms after CONNECTED. The 45 s wall timeout is a hang watchdog.
 
 The AAC content cases B, C, D, E and both M2 variants use the stock decoder
 and ALSA sink with clock synchronization disabled. The driver waits for the

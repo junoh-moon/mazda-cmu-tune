@@ -125,7 +125,11 @@ route setup each advance it by 400 ms between their own journal timestamps.
 The blocked SAVE LOGS run charges 1,500 ms through the regulatory lookup,
 then six seconds when stock BusyBox returns from killing the blocked sender.
 The controller's own sleeps advance the same clock. The stock kill must also
-take at least six real seconds. End-to-end wall time includes all the stock
-shell's real children and must stay below the daemon's 9 s cutoff on a
-qualified attempt. The timeout row must
+take at least six real seconds. The end-to-end measurement adds the unelapsed
+1,500 ms of preflight to the helper's real elapsed time. The real kill is
+already in that elapsed time. The adjusted time must stay below the daemon's
+9 s cutoff on a qualified attempt. Both AP tests qualify inside the measured
+interval using its driven waits and shell and reaped-child CPU. See the
+[WAA test guide](../tests/README.md) for the shared and reserved worker modes.
+The timeout row must
 fall in [7,000, 9,000) ms and helper exit in [6,000, 9,000) ms.

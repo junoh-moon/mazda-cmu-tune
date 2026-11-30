@@ -56,6 +56,8 @@ extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, ui
 extern void AudioActive(uint32_t stream, int active);
 
 static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+#include "../physical_clock.h"
+
 static long long mono_us(void);
 
 /* Wait for accepted writes before Stop flushes the pipeline. The gate scores
@@ -117,6 +119,8 @@ static void *push_thread(void *a) /* deinitrace: the last unit again and again *
     printf("TEST pusher pushed=%u\n", n);
     return 0;
 }
+#include "../physical_clock.h"
+
 static long long mono_us(void)
 {
     struct timespec t;
@@ -175,17 +179,23 @@ int main(int argc, char **argv)
     if (!f || !log) return 1;
     uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0;
     static uint8_t buf[65536];
-    long long next_offer = 0, worst_late = 0;
+    int sync_probe = getenv("WAA_SYNC_PROBE") != NULL;
+    int stop_probe = getenv("WAA_CAPTURE_STOP") != NULL;
+    long long wait_from = 0, wait_cpu = 0, wait_us = 0;
+    long long worst_wall = 0, worst_wait = 0, worst_cpu = 0, worst_excess = -10000000;
+    long long gap_wall = 0, gap_wait = 0, gap_cpu = 0;
+    int gap_sample = 0;
     unsigned scheduled = 0;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffbu) { if (fread(&burst, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffau) { /* a Stop without a Start after it (data queued behind it may follow) */
-            if (getenv("WAA_CAPTURE_STOP")) {
+            if (stop_probe) {
                 struct stat st;
                 if (stat("/tmp/capture.raw", &st)) return 1;
-                printf("TEST capture at Stop %lld time_us=%lld\n", (long long)st.st_size, mono_us());
+                printf("TEST capture at Stop %lld time_us=%lld cpu_us=%lld\n",
+                       (long long)st.st_size, mono_us(), physical_cpu_us());
             } else usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST stop-only rc=%d\n", rc);
@@ -229,10 +239,23 @@ int main(int argc, char **argv)
         }
         if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
         long long before = mono_us();
-        if (next_offer) {
-            long long late = before - next_offer;
-            if (late > worst_late) worst_late = late;
+        if (sync_probe && wait_from) {
+            long long wall = before - wait_from;
+            long long cpu = physical_cpu_us() - wait_cpu;
+            long long excess = wall - wait_us - cpu;
+            if (excess > worst_excess) {
+                worst_excess = excess;
+                worst_wall = wall;
+                worst_wait = wait_us;
+                worst_cpu = cpu;
+            }
             scheduled++;
+        }
+        if (gap_sample) {
+            gap_wall = before - wait_from;
+            gap_cpu = physical_cpu_us() - wait_cpu;
+            gap_wait = wait_us;
+            gap_sample = 0;
         }
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
         fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
@@ -247,13 +270,21 @@ int main(int argc, char **argv)
             due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333) : due + 21333;
             /* Charge lateness outside the call to the driver. Product work
              * that runs past the next deadline cannot excuse a short tone. */
-            next_offer = due > now ? due : now;
+            gap_sample = stop_probe && pause_ms > 0;
+            if (sync_probe || gap_sample) {
+                wait_from = now;
+                wait_us = due > now ? due - now : 0;
+                wait_cpu = physical_cpu_us();
+            }
             if (due > now) usleep((useconds_t)(due - now));
         }
         pause_ms = 0;
     }
-    if (getenv("WAA_SYNC_PROBE"))
-        printf("TEST stimulus offers=%u worst_late_us=%lld\n", scheduled, worst_late);
+    if (sync_probe)
+        printf("TEST stimulus offers=%u wall_us=%lld wait_us=%lld cpu_us=%lld\n",
+               scheduled, worst_wall, worst_wait, worst_cpu);
+    if (stop_probe)
+        printf("TEST starvation wall_us=%lld wait_us=%lld cpu_us=%lld\n", gap_wall, gap_wait, gap_cpu);
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);

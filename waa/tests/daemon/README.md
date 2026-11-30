@@ -51,20 +51,22 @@ tests require one status call for 1,000 ms old facts and a second at 1,001 ms.
 
 The response tests timestamp the actual PTY writes. Both holds, ready-to-offer,
 the activation ping, a later offer and both credential replies each have a
-strict 1,000 ms ceiling on driven waits plus process CPU. The separate qualified
-wall verdict includes blocked I/O and child completion during the same interval.
-See [the WAA test guide](../README.md) for the calibration and blocking paths.
+strict 1,000 ms ceiling on driven waits plus process-wide and reaped-child CPU.
+The physical verdict qualifies on the same interval, from stimulus through the
+actual PTY write. See [the WAA test guide](../README.md) for the accounted waits
+and the blocking paths.
 
 During the diagnostic radio count the fixture delivers twelve half-second
 inputs. It counts coordinator poll, select, nanosleep, usleep and
 clock_nanosleep returns and allows at most 18. The six-second process CPU
 interval includes worker threads and enforces a 10 CPU ms/s ceiling on every
-attempt. The calibrated native check keeps the 0.8 CPU ms/s ceiling. The
+attempt. The qualified native check keeps the 0.8 CPU ms/s ceiling. The
 fixture steps through the one-off early sample and journal sync before the
 physical windows, so all three possible attempts measure steady work before the first minute sample.
 
 The held-link HUP case uses a stepped clock to exercise a fresh dial in the
 same millisecond. Its second RFComm row must carry a zero redial interval.
+The live redial at the minute boundary must log 60,010 ms.
 The accelerated storage scenarios reserve the fixture's real PID for the
 daemon alias. Synthetic process IDs are above the kernel allocation range.
 

@@ -272,6 +272,7 @@ def main():
     parser.add_argument("--oem-xml", required=True, help="oem-aa-mod 0.10.0's aap_system_attributes_UCP.xml")
     parser.add_argument("--oem-pkg", required=True, help="oem-aa-mod 0.10.0's package folder (libpatch-aap_service.so)")
     parser.add_argument("--media-only", action="store_true", help="development: the media cases only (not the gate)")
+    parser.add_argument("--physical-only", action="store_true", help="run the six paced media cases")
     args = parser.parse_args()
     args.stock = args.stock.resolve()
     with tempfile.TemporaryDirectory(prefix="waa-receiver-") as name:
@@ -289,7 +290,7 @@ def main():
                                 f"-Wl,-rpath-link,{lib}:{args.stock}/lib"], check=True)
         create_pki(work, args.stock / "etc/aap_system_attributes.xml")
         (work / "fixture.xml").rename(work / "baseline.xml")
-        if not args.media_only:
+        if not (args.media_only or args.physical_only):
             subprocess.run(flags + ["-shared", "-fPIC", str(HERE.parent / "vwin/vplayer_stub.c"),
                                     "-o", str(work / "vplayer_stub.so")], check=True)
             for mode in ("stock", "stock-ca", "reconnect", "usb", "expired", "video"):

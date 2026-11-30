@@ -8,6 +8,7 @@ python3 "$tests/lifecycle.py"
 python3 "$tests/refusals.py"
 python3 "$tests/teardown.py"
 python3 "$tests/fallback.py"
+python3 "$tests/deadline_test.py"
 python3 "$tests/startup.py"
 python3 "$tests/rto.py"
 common=$(git -C "$tests" rev-parse --path-format=absolute --git-common-dir)

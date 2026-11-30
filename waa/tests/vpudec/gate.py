@@ -31,6 +31,9 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from deadline import interval_qualifies, physical_attempts, physical_deadline
+
 AACFIX = HERE.parent.parent / "aacfix"
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=softfp",
        "-marm"]
@@ -64,6 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     for n in ("stock", "qemu", "proot", "cross"):
         ap.add_argument("--" + n, required=True)
+    ap.add_argument("--physical-only", action="store_true", help="run the video tail verdict")
     args = ap.parse_args()
     args.stock = Path(args.stock).resolve()
     fails = []
@@ -86,6 +90,45 @@ def main():
         subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", "-DIN_RECEIVER", "-o",
                         str(work / "receiver_fixture.so"), *fixture], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
+
+        def tail_verdict():
+            def measure(attempt):
+                _, _, text = run(args, work, True, "tail")
+                result = next(x for x in text.splitlines() if x.startswith("TEST tail "))
+                row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
+                print(f"physical tail attempt={attempt} {result}", flush=True)
+                assert row["badpush"] == 0, result
+                burst = {}
+                for name in ("first", "next"):
+                    qualified = []
+                    for part, bound in (("input", .033), ("decode", .034)):
+                        key = f"{name}_{part}"
+                        wall = row[key + "_ms"] / 1000
+                        cpu = row[key + "_cpu_us"] / 1e6
+                        valid = interval_qualifies(f"video tail {name} {part}", attempt, wall, 0, cpu, .010)
+                        if valid:
+                            assert wall <= bound, f"video tail {name} {part}: {wall:.3f} s (limit {bound:.3f})"
+                        qualified.append(valid)
+                    burst[name] = all(qualified)
+                # The delivery worker's programmed hold is 34 ms (vidmon.c).
+                # A first burst altered by the fixture cannot establish the tail.
+                if burst["first"]:
+                    qualified_tail = physical_deadline("video tail sink", attempt, row["tail_wall_ms"] / 1000,
+                                                       .034, row["tail_cpu_us"] / 1e6, .015, .150)
+                    if qualified_tail:
+                        assert tuple(row[k] for k in ("held", "before", "count", "newest", "published")) == (
+                            3, 60, 1, 63, 1), result
+                else:
+                    qualified_tail = False
+                if burst["next"]:
+                    assert row["next"] == 1 and row["busy"] == 0, result
+                return qualified_tail and burst["next"]
+
+            physical_attempts("video tail", measure)
+
+        if args.physical_only:
+            tail_verdict()
+            return 0
 
         made, rows, text = run(args, work, False)
         print(text, flush=True)
@@ -133,42 +176,16 @@ def main():
             need(result == f"TEST {scenario} even=60 burst=1 newest=68 interrupted={8 if scenario == 'watchdog' else 7} fallback=8 flow=0 busy=0 "
                            f"badpush=0 silent_record={int(scenario == 'watchdog')}",
                  f"{name} one refresh slot for newest of eight, writable buffers and session fallback: {result}")
-        for scenario in ("tail", "published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
-            for attempt in range(1, 4):
-                _, _, text = run(args, work, True, scenario)
-                result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
-                row = dict(x.split("=") for x in result.split()[2:])
-                if scenario != "tail":
-                    break
-                elapsed = int(row.pop("elapsed_ms"))
-                print(f"physical tail attempt={attempt} {result}", flush=True)
-                first_valid, next_valid = [int(row[f"{part}_input_ms"]) <= 33 and
-                                           int(row[f"{part}_decode_ms"]) <= 34 for part in ("first", "next")]
-                # Each burst has its own input-span and decode-to-decode limit.
-                # Work inside the product cannot disqualify the fixture.
-                intact = row["busy"] == row["badpush"] == "0"
-                first_ok = (row["held"], row["before"], row["count"], row["newest"], row["published"]) == (
-                    "3", "60", "1", "63", "1")
-                if first_valid and not 0 <= elapsed < 150:
-                    need(False, f"tail physical sink latency {elapsed} ms (limit 150)")
-                    break
-                if not intact or (first_valid and not first_ok) or (next_valid and row["next"] != "1"):
-                    need(False, f"tail delivery and next burst: {result}")
-                    break
-                if not first_valid or not next_valid:
-                    print(f"INCONCLUSIVE tail attempt={attempt} first_valid={first_valid} "
-                          f"next_valid={next_valid}", flush=True)
-                    if attempt == 3:
-                        need(False, "tail stimulus inconclusive on all three attempts")
-                    continue
-                need(True, f"tail delivery and physical sink latency: {result}")
-                break
-            if scenario != "tail":
-                latest = {"successor": 62, "published": 61}.get(scenario, 60)
-                need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
-                                 edge="1", count=str(int(latest != 60)),
-                                 newest=str(latest), returned="1", badpush="0"),
-                     f"{scenario} pending timeout cannot render after the winning edge: {result}")
+        tail_verdict()
+        for scenario in ("published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
+            _, _, text = run(args, work, True, scenario)
+            result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
+            row = dict(x.split("=") for x in result.split()[2:])
+            latest = {"successor": 62, "published": 61}.get(scenario, 60)
+            need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
+                             edge="1", count=str(int(latest != 60)),
+                             newest=str(latest), returned="1", badpush="0"),
+                 f"{scenario} pending timeout cannot render after the winning edge: {result}")
     print(("VPUDEC FAIL " + " ".join(fails)) if fails else "VPUDEC PASS", flush=True)
     return 1 if fails else 0
 

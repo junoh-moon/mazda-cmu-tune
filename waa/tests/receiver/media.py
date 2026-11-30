@@ -31,7 +31,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE.parent / "blm"))  # last: blm/gate.py must not shadow receiver/gate.py (run() imports it)
-from audio_drive import FLOORS, Inconclusive, Playback
+from audio_drive import FLOORS, Playback
+from deadline import physical_attempts
 from gate import fields
 from phone import pb  # noqa: E402  (waa/tests/blm/phone.py)
 from stream_derive import derive  # noqa: E402
@@ -176,11 +177,12 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
             due = time.monotonic()
             tail_units = op[1][-6:]
             for frame in op[1]:
+                cpu = drive.cpu_seconds() if drive and drive.physical else 0
                 actual = time.monotonic()
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
                 if drive and drive.physical:
                     drive.offers.append((index - first_index, session, due, actual,
-                                         link.acks.get((channel, session), 0), time.monotonic(), int(op[0] == "u")))
+                                         link.acks.get((channel, session), 0), time.monotonic(), int(op[0] == "u"), cpu))
                 index += 1
                 if op[0] == "u":
                     if drive and drive.physical and actual - due >= step / 1e6:
@@ -214,10 +216,13 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                     link.pump(.025)
                 held = (work / "held-tail").read_bytes()
                 offset = drive.capture.stat().st_size
+            if drive and drive.physical:
+                stop_cpu, stop_at = drive.cpu_seconds(), time.monotonic()
             link.send(channel, 0x0b, struct.pack(">H", 0x8002))  # Stop
             if drive:
                 if drive.physical:
                     link.pump(1.5)  # original immediate Stop/Start sequence
+                    drive.stop_times.append((stop_at, stop_cpu, time.monotonic(), drive.cpu_seconds()))
                 else:
                     deadline = time.monotonic() + 35
                     while int(state(drive.capture.parent / "waa-aac/state").get("ls_n", 0)) < session:
@@ -240,6 +245,8 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
     if drive and not drive.physical:
         drive.wait_for_tone(link)
     link.pump(4)
+    if drive and drive.physical:
+        drive.end = time.monotonic(), drive.cpu_seconds()
 
 
 def bands(raw):
@@ -360,6 +367,8 @@ def run(args, work, output):
                             "-o", str(work / "alsa_pace.so"), "-ldl", "-lpthread"], check=True)
     subprocess.run(flags + ["-shared", "-fPIC", str(HERE / "codec_trace.c"),
                             "-o", str(work / "codec_trace.so"), "-ldl"], check=True)
+    subprocess.run(flags + ["-shared", "-fPIC", str(HERE / "stop_trace.c"),
+                            "-o", str(work / "stop_trace.so"), "-ldl"], check=True)
     (work / "data").mkdir(exist_ok=True)
     (work / "data/asound.conf").write_text(ASOUND)
     waa = work / "waa"
@@ -410,6 +419,9 @@ def run(args, work, output):
         case = output / (f"{label}-timed-{attempt}" if attempt else label)
         (work / "device-writes").unlink(missing_ok=True)
         (work / "codec-events").unlink(missing_ok=True)
+        (work / "media-pid").unlink(missing_ok=True)
+        (work / "media-stop-windows").unlink(missing_ok=True)
+        qualified = True
         case.mkdir()
         (waa / "aac-selftest").unlink(missing_ok=True)
         if marker:
@@ -425,9 +437,12 @@ def run(args, work, output):
             for leaf in ("rescue-stops", "hold-tail", "held-tail"):
                 (work / leaf).unlink(missing_ok=True)
             setup_script.write_text(("export WAA_TEST_TAIL=1\n" if label == "mute-x3" else "") +
-                                    "export WAA_DEVICE_TRACE=/tmp/device-writes\n" +
+                                    ("export WAA_DEVICE_TRACE=/tmp/device-writes\n" if attempt else "") +
                                     (work / f"env_{kind}.sh").read_text().replace(
                                         "/tmp/host_stubs_player.so", "/tmp/codec_trace.so:/tmp/host_stubs_player.so"))
+            if attempt:
+                setup_script.write_text(setup_script.read_text().replace(
+                    "LD_PRELOAD=", "LD_PRELOAD=/tmp/stop_trace.so:"))
         arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/dev:/dev",
                "-b", "/dev/null", "-b", "/dev/urandom", "-b", f"{work}/data:/data",
                "-b", f"{waa}:/data_persist/mx5-aa-dr/waa",
@@ -539,25 +554,23 @@ def run(args, work, output):
                         shutil.copy(work / "rescue-stops", case / "rescue-stops")
                     shutil.copy(drive.trace, case / "device-writes")
                     shutil.copy(work / "codec-events", case / "codec-events")
-                if not check(sec, hz, st, sw, cap):
+                    if (work / "media-stop-windows").exists():
+                        shutil.copy(work / "media-stop-windows", case / "media-stop-windows")
+                if drive and attempt:
+                    qualified = drive.physical_result(label, attempt, raw or b"", bands, st)
+                if qualified and not check(sec, hz, st, sw, cap):
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "
                                        f"chswap {sw}, {summary}")
-                if drive and attempt:
-                    drive.physical_result(raw or b"", bands, st)
+                if not qualified:
+                    continue
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)
 
+        return qualified
+
     for label, kind, marker, sessions in CASES:
-        exercise(label, kind, marker, sessions)
+        if not args.physical_only:
+            exercise(label, kind, marker, sessions)
         if any(send in FLOORS for _, send, _, _ in sessions):
-            for attempt in range(1, 4):
-                print(f"physical {label} attempt={attempt}", flush=True)
-                try:
-                    exercise(label, kind, marker, sessions, attempt)
-                except Inconclusive as exc:
-                    print(f"INCONCLUSIVE {label} attempt={attempt}: {exc}", flush=True)
-                    if attempt == 3:
-                        raise AssertionError(f"{label}: stimulus inconclusive on all three attempts") from exc
-                else:
-                    break
+            physical_attempts(label, lambda attempt: exercise(label, kind, marker, sessions, attempt))

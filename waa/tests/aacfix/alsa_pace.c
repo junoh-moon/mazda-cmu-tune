@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "../physical_clock.h"
 typedef long (*wfn)(void *, const void *, unsigned long);
 typedef const char *(*nfn)(void *);
 typedef long (*bfn)(void *, long);
@@ -104,11 +105,13 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
                 const unsigned char *p = buf;
                 long i = 0;
                 while (i < b && !p[i]) i++;
-                if (trace && i < b) fprintf(stderr, "TEST sound write %lld us %ld frames\n",
-                        (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r);
+                if (trace && i < b) fprintf(stderr, "TEST sound write %lld us %ld frames cpu_us=%lld paced_until_us=%lld\n",
+                        (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r,
+                        physical_cpu_us(), due / 1000);
                 if (device_trace >= 0) {
-                    struct { uint64_t us; uint32_t frames, sound; } event = {
-                        (uint64_t)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, (uint32_t)r, i != b};
+                    struct { uint64_t us, cpu_us, due_us; uint32_t frames, sound; } event = {
+                        (uint64_t)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000,
+                        (uint64_t)physical_cpu_us(), due / 1000, (uint32_t)r, i != b};
                     if (write(device_trace, &event, sizeof event) != sizeof event) abort();
                 }
             }

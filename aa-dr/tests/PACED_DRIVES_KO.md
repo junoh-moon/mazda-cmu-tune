@@ -15,7 +15,7 @@ per file, not per assertion, because one shared assertion serves many cases.
 
 | File (B rows) | Disposition | Reason |
 | --- | --- | --- |
-| `runtime/test_worker_beta.cpp` (10) | **Three converted.** Only the three B rows in the stepped `g3_send*` cases use test time. The other seven stay real: two `nofix_rearm` rows and five G3 store scenarios. | Their verdict depends on a fresh wheel stream and on the POSITION cadence; these were the S117b red. The seven are re-arm, store-cancel and journal timing. |
+| `runtime/test_worker_beta.cpp` (10) | `g3_send*`, tunnel and cadence drives, `g3_stop`, and `g3_fault` use authored input time. The other store and token drives keep real time. | Freshness and POSITION cadence follow acknowledged steps. The remaining store and token drives correlate live file operations or post-stop samples with the live worker clock. |
 | `runtime/test_g3.cpp` (3) | Kept real; one exact boundary test added. | The store-thread rows measure a real 3 s fsync and a separate thread. `g3_clock_ns(CLOCK_MONOTONIC)` in the store thread is deliberately not the runtime clock. |
 | `runtime/test_journal.cpp` (24), `runtime/test_journal_ring.cpp` (4) | Kept real. | Writer thread, ring condition waits, stdio backlog and file durability. The pure 250 ms flush decision was measured separately in Q17a's journal prototype; changing these live tests would stop testing the real writer. |
 | `collector/test_collector.py` (7), `collector/test_phone_imu_rx.py` (11), `phone_imu/interop/rig.py` (8) | Kept real. | These assert the product's own wall-clock heartbeat, PING, poll and quiesce deadlines under real sockets and a hung peer; input staleness is not the verdict. |
@@ -23,7 +23,7 @@ per file, not per assertion, because one shared assertion serves many cases.
 | `recovery/test_guard.py` (1), `test_guard_persistent.py` (1), `test_guard_waa.py` (5) | Kept real. | A hung selection must release startup within a real deadline. |
 | `packaging/test_waa_stream.py` (7), `test_waa_selftest_timeout_qemu.py` (3) | Kept real. | Stock-`ash` timeout and install budget; a stepped test clock cannot move the shell or QEMU guest. |
 | `navigation/test_live_pipeline.cpp` (1) | Already stepped. | It injects an authored clock through `clock_fn`; no change needed. |
-| `adapter/runtime_assist_test.cpp` (1) | Kept real, wall-clock paced. | The observer polls until 140 ms and must see the explicit withdrawal before 150 ms. This is a real deadline, not a pure decision test; it is converted in the last section. |
+| `adapter/runtime_assist_test.cpp` (1) | Host source fault uses authored time and a physical lane. | The host observes the authored 150 ms publication deadline and measures the real handoff independently. The release DSO uses its real clock. |
 
 The socket queue-full/loss, motion backpressure, `destroy`, fsync, journal-durability
 and gate timing tests are real concurrency or physical-time measurements. They
@@ -47,14 +47,15 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
   processed and the newest input sequence it really drained (inside the
   receive loop, never on an empty turn). The fixture advances the clock by
   one authored 20 ms step only after that step's drain reached the last
-  offered sequence and the turn completed. A preceding or empty turn cannot
-  satisfy the wait. A 2 s wall watchdog fails a worker that never makes
-  progress and prints `fixture_step_stall` with the awaited step, the last
-  acknowledgement, and expected versus observed progress before aborting.
-- The paced drive spaces its offers in real time and sets the product clock to
-  the authored time of each offer. The product therefore sees a 20 ms input cadence
-  no matter how late the host was. Before `pthread_join` the switch is turned
-  off so the worker's once-per-second stop check runs on real time again.
+  offered sequence and the turn completed. Each step requires its own
+  acknowledgement, including a step with no input. After 2 s of wall time
+  the fixture prints `fixture_step_waiting` once for that step. The case
+  watchdog handles a turn that never completes.
+- The product sees the authored timestamp of each 20 ms step. The G3 send
+  and SHADOW lifecycle fixtures can space offers in real time. The BETA
+  tunnel, cadence, fault, and stop drives advance after acknowledgement.
+  Capture stop either resumes the real clock or advances the authored clock
+  to the next stop check.
 
 The shipping object is unchanged: with the same `-std=c++11 -O2 -Wall -Wextra
 -Werror -Isrc` flags, the current production objects of `runtime.cpp` and

@@ -15,9 +15,9 @@
 // exception. Only after that real drain and completed turn may the clock
 // advance. A preceding or empty turn cannot satisfy the wait: it carries a
 // different step id, or a drained sequence behind the one the fixture offered.
-// The watchdog below is wall time: a worker that never takes a turn is a test
-// failure, and a stall is reported with the awaited step and the last
-// acknowledgement.
+// The caller's case watchdog handles a worker that never completes. A
+// delayed step reports the awaited acknowledgement and keeps waiting for
+// it. Wall time cannot make an otherwise valid step fail.
 
 #include <atomic>
 #include <cassert>
@@ -59,24 +59,26 @@ inline void stepped_end() {
 }
 
 inline void stepped_wait_ack(uint64_t step,uint64_t need_seq,
-                             uint64_t watchdog_ns=2000000000ULL) {
-    const uint64_t deadline=fixture_sender_clock_ns()+watchdog_ns;
+                             uint64_t report_after_ns=2000000000ULL) {
+    const uint64_t started=fixture_sender_clock_ns();
+    bool reported=false;
     for(;;) {
         const uint64_t ack_step=mx5dr_test_ack_step.load(std::memory_order_acquire);
         const uint64_t ack_seq=mx5dr_test_ack_seq.load(std::memory_order_acquire);
         if(ack_step>=step && ack_seq>=need_seq)return;
-        if(fixture_sender_clock_ns()>=deadline) {
+        const uint64_t elapsed=fixture_sender_clock_ns()-started;
+        if(!reported && elapsed>=report_after_ns) {
             std::fprintf(stderr,
-                "fixture_step_stall awaited_step=%llu need_seq=%llu "
+                "fixture_step_waiting awaited_step=%llu need_seq=%llu "
                 "ack_step=%llu ack_seq=%llu drained_seq=%llu published_step=%llu "
                 "elapsed_ns=%llu\n",
                 (unsigned long long)step,(unsigned long long)need_seq,
                 (unsigned long long)ack_step,(unsigned long long)ack_seq,
                 (unsigned long long)mx5dr_test_drained_seq.load(std::memory_order_acquire),
                 (unsigned long long)mx5dr_test_step_id.load(std::memory_order_acquire),
-                (unsigned long long)watchdog_ns);
-            std::fflush(stderr); // The runner must see the stall before abort().
-            std::abort();
+                (unsigned long long)elapsed);
+            std::fflush(stderr); // Preserve the awaited step if the case watchdog expires.
+            reported=true;
         }
         const timespec pause={0,1000000};
         nanosleep(&pause,0);

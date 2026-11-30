@@ -1008,8 +1008,9 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     CHECK(!unlink((dir+"/"+G3_STORE_NAME).c_str()) && !rmdir(dir.c_str()));
 
     const bool qualified=post_verdict==PT::PASS && poll.pending && poll.completed && !poll.inconclusive;
+    const char* status=PT::lane_enabled()?(qualified?"PASS":"INCONCLUSIVE"):"FUNCTIONAL";
     std::printf("g3-store-poll-physical: %s attempt=%u post_ms=%.3f pending_ms=%.3f completed_ms=%.3f\n",
-                qualified?"PASS":"INCONCLUSIVE",attempt,
+                status,attempt,
                 post_sample.wall/1e6,poll.max_pending/1e6,poll.max_completed/1e6);
     return qualified;
 }
@@ -1077,9 +1078,11 @@ static void store_thread() {
     CHECK(wait_result(m,7,1,&r,&poll));
     CHECK(r.stage==G3_IO_OK && r.latency_ns>=2900000000ULL && mono()-t0>=2900000000ULL);
     CHECK(g3_reads_during_fsync>=2);
+    const char* status=PT::lane_enabled()?
+        (poll.pending && poll.completed && !poll.inconclusive?"PASS":"INCONCLUSIVE"):"FUNCTIONAL";
     std::printf("g3 store poll: %s pending_ms=%.3f completed_ms=%.3f "
-                "qualified_pending=%u qualified_completed=%u inconclusive=%u reads=%u\n",
-                poll.pending && poll.completed && !poll.inconclusive?"PASS":"INCONCLUSIVE",
+                "pending=%u completed=%u inconclusive=%u reads=%u\n",
+                status,
                 poll.max_pending/1e6,poll.max_completed/1e6,
                 poll.pending,poll.completed,poll.inconclusive,g3_reads_during_fsync.load());
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }

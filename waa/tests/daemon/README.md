@@ -48,3 +48,24 @@ already contain that dial's hold. The stepped coordinator clock checks the
 first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
 reads the readiness checkpoint at status entry. At arm acknowledgement the
 tests require one status call for 1,000 ms old facts and a second at 1,001 ms.
+
+The response tests timestamp the coordinator's actual PTY writes on its
+stepped monotonic clock. Completed sleep and timed-out waits in the response
+path advance that clock, including the injected flash delay. Both holds,
+ready-to-offer, the activation ping, a later offer and both credential
+replies must each take less than 1,000 ms.
+
+During the diagnostic radio count the fixture delivers twelve half-second
+inputs. It counts every coordinator poll, select, nanosleep, usleep and
+clock_nanosleep return. At most 18 returns may occur. The six-second
+schedstat measurement also enforces a 10 CPU ms/s ceiling on every attempt.
+With eight burners the healthy coordinator used 0.143 ms/s and the inserted
+100 ms wall-clock spin used 38.203 ms/s. The calibrated native check keeps
+the original 0.8 CPU ms/s ceiling. The physical measurement table and retry
+rules are in [the WAA test guide](../README.md).
+
+The storage and radio-row tests wait for the final radio_coex row. The
+coordinator drains the low-priority child's output at EOF. Its own alarm
+is 50 seconds. The test's 55-second watchdog leaves room for the final
+drain. The earlier station, access point, PHY and co-existence row
+assertions still inspect the same batch.

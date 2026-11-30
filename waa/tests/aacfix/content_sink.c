@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void *gst_element_factory_make(const char *factory, const char *name)
@@ -14,7 +15,7 @@ void *gst_element_factory_make(const char *factory, const char *name)
         void (*set)(void *, const char *, ...) = dlsym(RTLD_DEFAULT, "g_object_set");
         int sync = 1;
         void (*get)(void *, const char *, ...) = dlsym(RTLD_DEFAULT, "g_object_get");
-        set(element, "sync", 0, NULL);
+        set(element, "sync", getenv("WAA_SYNC_PROBE") != NULL, NULL);
         get(element, "sync", &sync, NULL);
         fprintf(stderr, "TEST content alsasink sync=%d\n", sync);
     }

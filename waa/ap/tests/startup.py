@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from radio_fixture import radio_fixture, wait_worker
+from radio_fixture import probe_clock, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
@@ -18,19 +18,21 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
     env["WAA_STATE"] = str(d / "state")
     (d / "state").mkdir(mode=0o700)
     tried = d / "state/ap-tuned-try"
+    (d / "probe-uptime").write_text("100.00 0.00\n")
+    startup = probe_clock(d, ap, drive_sleeps=True)
     dd = d / "bin/dd"
     dd.write_text("""#!/bin/sh
 echo "dd $*" >> "$FIXTURE/calls"
 if [ -f "$FIXTURE/other-daemon-at-mark" ]; then touch "$FIXTURE/other-daemon"; fi
-sleep 0.40
+"$FIXTURE/bin/clock-sleep" charge 2.49
 exec /bin/dd "$@"
 """)
     dd.chmod(0o755)
-    # Put 400 ms waits between the reported events: flush the try after
-    # restore, wait for STATUS after forking, and set the route before ready.
+    # The flash flush consumes the last admissible preflight tick. STATUS
+    # after fork and route setup before ready cost 400 ms each on this clock.
     (d / "hostapd-status-delay").write_text("0.40")
     (d / "route-change-delay").write_text("0.40")
-    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+    with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
             worker.stdin.write(CREDS)
@@ -57,6 +59,7 @@ exec /bin/dd "$@"
     start = re.search(r"starting radio at uptime ([0-9.]+) pre_ms=(\d+)", rows)
     assert start, rows
     pre_ms = int(start[2])
+    assert 2490 <= pre_ms < 2500, f"AP preflight {pre_ms} ms (limit 2500)"
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"
     )

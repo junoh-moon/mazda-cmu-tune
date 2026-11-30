@@ -1,5 +1,6 @@
 """Observe each media Start at the routed stereo device (ALSA capture)."""
 import array
+import itertools
 import math
 import struct
 import time
@@ -47,6 +48,7 @@ class Playback:
         self.starts = []
         self.offers = []
         self.stops = []
+        self.planned_gaps = []
         self.script = send
         self.start_times = []
 
@@ -93,6 +95,11 @@ class Playback:
         codec = list(struct.iter_unpack("<Qi4x", (self.capture.parent / "codec-events").read_bytes()))
         if not any(n > 0 for _, n in codec) or not any(n < 0 for _, n in codec):
             raise AssertionError("missing accepted AAC units or decoded PCM frames")
+        rescue_stops = []
+        if self.script == "x3":
+            trace = self.capture.parent / "rescue-stops"
+            rescue_stops = [tuple(map(int, line.split())) for line in trace.read_text().splitlines()] if trace.exists() else []
+            assert len(rescue_stops) >= len(self.stops), f"missing stock rescue Stops: {rescue_stops}"
         segments = []
         changed = []
         first_invalid = {}
@@ -123,6 +130,27 @@ class Playback:
         for i, (offset, (band, sec)) in enumerate(zip(self.starts, self.floors)):
             end = self.starts[i + 1] if i + 1 < len(self.starts) else len(raw)
             audio = raw[offset:end]
+            if self.script == "x3":
+                right = array.array("h", audio)[1::2]
+                if i < len(self.stops):
+                    last = rescue_stops[i][1]
+                    assert last > 0 and last in right, f"Stop {i+1}: decoded tail {last}, last device tag {max(right, default=0)}"
+            # Device sample time. Split at deliberate phone pauses, then
+            # exclude priming and trailing drain in each continuous passage.
+            edges = [offset]
+            for before, after in self.planned_gaps:
+                if offset <= before <= after <= end:
+                    edges.extend((before, after))
+            edges.append(end)
+            longest = 0
+            for left, right in zip(edges[::2], edges[1::2]):
+                samples = array.array("h", raw[left:right])[::2]
+                zeros = itertools.groupby(samples, key=bool)
+                runs = [(nz, sum(1 for _ in group)) for nz, group in zeros]
+                longest = max(longest, max((n for nz, n in runs[1:-1] if not nz), default=0))
+            print(f"Start {i + 1} longest unplanned gap {longest/RATE*1000:.1f} ms", flush=True)
+            if i + 1 not in first_invalid:
+                assert longest <= BLOCK, f"Start {i + 1}: unplanned gap {longest/RATE*1000:.1f} ms (limit 100)"
             if sec:
                 # Three access units cannot prime this decoder. Start its
                 # latency clock at the first resumed unit in that drive.

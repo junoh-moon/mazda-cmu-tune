@@ -50,3 +50,12 @@ device drains 1,024 silent frames beyond what its outstanding offers could
 supply. After a missed offer the phone resumes the original cadence. The log records every attempt. Three inconclusive attempts
 fail the gate. With --output, each attempt has its own offer and receipt histories, signed codec-frame events, and binary
 device-write trace (monotonic microseconds, frame count, sound present).
+
+In mute-x3 the functional drive sends six more units after the tone quota.
+It holds one tagged device write until the real stock PCM Stop enters, then
+checks the exact queued bytes in the ALSA capture. In the physical drive
+each decoded buffer carries a sequence number on the right channel. The
+last decoded tag at each rescue Stop must reach the device. Within each
+continuous passage the left channel may have at most 4,800 consecutive
+silent frames between sounding samples (100 ms at 48 kHz). The scorer splits
+the capture at deliberately scheduled phone pauses.

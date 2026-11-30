@@ -2149,7 +2149,7 @@ class Storage(unittest.TestCase):
         probe = subprocess.run([sys.executable, str(Path(__file__).with_name("test_daemon.py")),
                                 str(FIXTURE.with_name("waa-daemon"))],
                                env=dict(os.environ, WAA_TESTS="Trial.road_radio_rows", WAA_ROAD_RADIO_ROWS=str(wanted)),
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=100)
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         radio = [row.split(b" ", 1)[1] for row in wanted.read_bytes().splitlines()]
 

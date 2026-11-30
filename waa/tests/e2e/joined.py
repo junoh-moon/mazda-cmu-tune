@@ -333,6 +333,12 @@ class Actor(wpp.AppPhone):
     def session(self):
         self.credentials()
         r = self.r
+        if hasattr(r, "hf_clock"):
+            # The offer uses wall time shared with the shim. After that
+            # exchange, give each CONNECTED pass a single sampled time.
+            with r.hf_clock.open("r+b") as f:
+                f.seek(8)
+                f.write((4).to_bytes(4, sys.byteorder))
         connect_begin = time.monotonic_ns() // 1000000
         sock = socket.create_connection(self.endpoint, timeout=5)
         r.stack.callback(sock.close)
@@ -395,6 +401,12 @@ class Actor(wpp.AppPhone):
             except AssertionError:  # the daemon keeps polling once a second while the start is missing
                 raise AssertionError("late video: the daemon stopped polling Handsfree before the start")
             if plan in ("hf-withdrawn", "hf-recovers"):
+                if plan == "hf-withdrawn":
+                    with r.hf_clock.open("r+b") as f:
+                        f.seek(8)
+                        f.write((3).to_bytes(4, sys.byteorder))
+                    wait_for(lambda: int.from_bytes(r.hf_clock.read_bytes()[8:], sys.byteorder) == 2,
+                             "coordinator acknowledged the Handsfree timeout clock", 10)
                 n = len(r.bca_states)
                 r.bca_state("state 1 6 0 104 -")
                 wait_for(lambda: any(x[0] == 1 and x[2] == 6 for x in r.bca_states[n:]), "BCA row withdrawn", 5)
@@ -584,7 +596,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
                 "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
         if plan == "hf-withdrawn":
             end = r.wait_for_row(r"^(\d+) activation_timeout btstart=1 handsfree=not-connected pairreq=0\b", dm,
-                                 ACTIVATION_DEADLINE_MS / 1000 + 5)
+                                 45)  # hang watchdog; only coordinator poll expirations count
             at = int(end[1]) - connected
             require(not rows(r"^\d+ activation_fallback sent=") and calls() == 0,
                     "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
@@ -593,6 +605,9 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
             require(ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS,
                     f"Handsfree activation timeout at CONNECTED+{at} ms, expected "
                     f"{ACTIVATION_DEADLINE_MS}..{ACTIVATION_DEADLINE_MS + SLACK_MS} ms")
+            with r.hf_clock.open("r+b") as f:
+                f.seek(8)
+                f.write(bytes(4))
             print(f"ACTIVATION {gateprofile.name()}: Handsfree withdrawn before video -> no fallback, "
                   f"activation_timeout btstart=1 handsfree=not-connected at CONNECTED+{at} ms", flush=True)
             return
@@ -820,6 +835,10 @@ def exercise(r, args, product, scenario):
         print("STREAM E2-aac-repair: boot re-run passed, mode aac for next start", flush=True)
     if not cold:
         r.stock(args, scenario == "E5a")
+    if scenario == "E10-hf-withdrawn":
+        r.hf_clock = r.private / "clock-input"
+        r.hf_clock.write_bytes(bytes(12))
+        r.env["WAA_TEST_CLOCK"] = str(r.hf_clock)
     if not r.repair:
         r.start_daemon()
     if not cold and scenario != "E5a" and r.fault != "early-offer":

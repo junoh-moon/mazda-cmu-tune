@@ -174,6 +174,7 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
     for op in ops:
         if op[0] in ("u", "burst"):
             due = time.monotonic()
+            tail_units = op[1][-6:]
             for frame in op[1]:
                 actual = time.monotonic()
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
@@ -187,11 +188,32 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                     due += step / 1e6
                     link.pump(max(0, due - time.monotonic()) if drive and drive.physical else step / 1e6)
         elif op[0] == "gap":
+            if drive and drive.physical:
+                before = drive.capture.stat().st_size if drive.capture.exists() else 0
             link.pump(op[1])
+            if drive and drive.physical:
+                after = drive.capture.stat().st_size if drive.capture.exists() else 0
+                drive.planned_gaps.append((before, after))
         elif op[0] == "restart":
             if drive and not drive.physical:
                 drive.wait_for_tone(link)
             link.pump(1)
+            held = None
+            if drive and drive.script == "x3" and not drive.physical:
+                # Queue one more tail after the quota check. Hold a real
+                # PCM write at the sink until the stock rescue Stop enters.
+                work = drive.capture.parent
+                (work / "held-tail").unlink(missing_ok=True)
+                (work / "hold-tail").touch()
+                for frame in tail_units:
+                    link.send(channel, 0x0b, struct.pack(">HQ", 0, stamp + index * step) + frame)
+                    index += 1
+                until = time.monotonic() + 10
+                while not (work / "held-tail").exists():
+                    assert time.monotonic() < until, f"Start {session}: no known PCM tail queued at Stop"
+                    link.pump(.025)
+                held = (work / "held-tail").read_bytes()
+                offset = drive.capture.stat().st_size
             link.send(channel, 0x0b, struct.pack(">H", 0x8002))  # Stop
             if drive:
                 if drive.physical:
@@ -204,6 +226,10 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                         link.pump(.05)
                 stopped = state(drive.capture.parent / "waa-aac/state")
                 drive.stops.append(int(stopped["ls_stop"]) if int(stopped.get("ls_n", 0)) == session else -1)
+                if held is not None:
+                    actual = drive.capture.read_bytes()[offset:offset + len(held)]
+                    assert actual == held, f"Stop {session}: lost {len(held)//4} queued device frames"
+                    print(f"Stop {session} queued tail delivered {len(held)//4} frames", flush=True)
                 drive.start()
             else:
                 link.pump(1.5)
@@ -394,11 +420,14 @@ def run(args, work, output):
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         setup_script = work / f"env_{kind}.sh"
-        if attempt:
+        if attempt or label == "mute-x3":
             setup_script = work / "env_timed.sh"
-            setup_script.write_text("export WAA_DEVICE_TRACE=/tmp/device-writes\n" +
+            for leaf in ("rescue-stops", "hold-tail", "held-tail"):
+                (work / leaf).unlink(missing_ok=True)
+            setup_script.write_text(("export WAA_TEST_TAIL=1\n" if label == "mute-x3" else "") +
+                                    "export WAA_DEVICE_TRACE=/tmp/device-writes\n" +
                                     (work / f"env_{kind}.sh").read_text().replace(
-                                        "LD_PRELOAD=", "LD_PRELOAD=/tmp/codec_trace.so:"))
+                                        "/tmp/host_stubs_player.so", "/tmp/codec_trace.so:/tmp/host_stubs_player.so"))
         arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/dev:/dev",
                "-b", "/dev/null", "-b", "/dev/urandom", "-b", f"{work}/data:/data",
                "-b", f"{waa}:/data_persist/mx5-aa-dr/waa",
@@ -506,6 +535,8 @@ def run(args, work, output):
                 if drive and attempt:
                     (case / "offers.txt").write_text("\n".join(" ".join(map(str, x)) for x in drive.offers))
                     (case / "receipts.txt").write_text("\n".join(" ".join(map(str, x)) for x in link.receipts))
+                    if send == "x3" and (work / "rescue-stops").exists():
+                        shutil.copy(work / "rescue-stops", case / "rescue-stops")
                     shutil.copy(drive.trace, case / "device-writes")
                     shutil.copy(work / "codec-events", case / "codec-events")
                 if not check(sec, hz, st, sw, cap):
@@ -527,6 +558,6 @@ def run(args, work, output):
                 except Inconclusive as exc:
                     print(f"INCONCLUSIVE {label} attempt={attempt}: {exc}", flush=True)
                     if attempt == 3:
-                        raise
+                        raise AssertionError(f"{label}: stimulus inconclusive on all three attempts") from exc
                 else:
                     break

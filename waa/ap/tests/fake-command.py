@@ -102,7 +102,8 @@ elif name == "ip":
             print("RTNETLINK answers: No such process", file=sys.stderr)
             sys.exit(2)
         if (d / "route-change-delay").exists():
-            time.sleep(float((d / "route-change-delay").read_text()))
+            from clock_sleep import advance
+            advance(d, (d / "route-change-delay").read_text())
     elif "add" in args:
         address.write_text(args[args.index("add") + 1])
     elif "del" in args:
@@ -238,7 +239,8 @@ elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "hostapd-status-delay").exists():
-        time.sleep(float((d / "hostapd-status-delay").read_text()))
+        from clock_sleep import advance
+        advance(d, (d / "hostapd-status-delay").read_text())
     if (d / "no-beacon").exists() or (d / "fail-hostapd").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"

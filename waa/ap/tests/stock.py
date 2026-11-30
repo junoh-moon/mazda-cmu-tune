@@ -77,13 +77,21 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert (d / "kind").read_text() == "managed"
     assert not list((d / "ap").glob("*.child"))
 
-    timeout_wrapper = ('#!/bin/sh\nif [ "$7" = --ch-switch-probe ]; then '
-                       'echo "$1 $2 $3 $4 $5" >> "$FIXTURE/sender-timeout"; fi\n'
-                       + 'exec ' + shlex.join(busybox) + ' "$@"\n')
+    applet = shlex.join(busybox) + ' "$@"'
+    timeout_wrapper = '#!/bin/sh\nexec ' + applet + '\n'
     stock_bin = d / "stock-bin"
     stock_bin.mkdir()
     stock_timeout = stock_bin / "busybox"
-    stock_timeout.write_text(timeout_wrapper)
+    # Charge the real applet's completed wait only after its kill. The
+    # shell's own waits before or after it advance the same uptime device.
+    stock_timeout.write_text(f"""#!/bin/sh
+if [ "$7" != --ch-switch-probe ]; then exec {applet}; fi
+echo "$1 $2 $3 $4 $5" >> "$FIXTURE/sender-timeout"
+{applet}
+rc=$?
+if [ "$rc" = 137 ]; then "$FIXTURE/bin/clock-sleep" charge "$3"; fi
+exit "$rc"
+""")
     stock_timeout.chmod(0o755)
 
     # The channel-switch probe ("ap.sh chsw") under the car's ash (its parsing, eval, arithmetic and
@@ -94,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     (d / "net/arp").write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
                                "192.168.53.100   0x1         0x2         7a:11:22:33:44:55     *        wlan0\n")
     owner = dict(env, WAA_GUARD=str(d / "bin/waa-daemon"), WAA_STATE=str(d / "chsw-state"))
-    probe_script = probe_clock(d, Path(ap[-1]))
+    probe_script = probe_clock(d, Path(ap[-1]), drive_sleeps=True)
     for step, want in (("follows", ("chsw_probe set=1 update=1 req=0 req_ms=40 event=1 event_ms=620 from=2437 to=2412 "
                                     "count=5 event_freq=2412 clear=1 ht=1 hostapd_freq=2412 sta_before=1 sta_after=1 "
                                     "inactive_ms=304 signal=-45 sta_events=0/0 ms=",
@@ -114,8 +122,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
             (d / "probe-uptime").write_text("100.00 0.00\n")
             probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS="150")
+            started = time.monotonic()
             probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
                                    text=True, capture_output=True, timeout=40)
+            wall_s = time.monotonic() - started
+            end_ms = round(float((d / "probe-uptime").read_text().split()[0]) * 1000) - 100000
             r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
             assert r.returncode == 0, r
             rows = worker.stderr.read()
@@ -127,7 +138,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
             limits = (d / "sender-timeout").read_text().splitlines()
             assert limits == ["timeout -t 6 -s KILL"] * 2, limits
-            print("PASS stock BusyBox killed the blocked sender at its configured six-second timeout")
+            probe_ms = int(re.search(r"chsw_probe n/a why=timeout ms=(\d+)", probe.stderr)[1])
+            print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} wall_s={wall_s:.3f}", flush=True)
+            assert wall_s >= 6, f"stock blocked sender returned after {wall_s:.3f} s (minimum 6)"
+            assert 7000 <= probe_ms < 9000 and 6000 <= end_ms < 9000, (
+                f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
         assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "session resources released" in rows and "7a:11" not in rows, rows

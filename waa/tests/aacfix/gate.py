@@ -618,8 +618,9 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
     content = name in ("B_raw_aacfix", "C_adts_stock", "D_adts_aacfix", "E_noconfig_aacfix",
                        "M2_stock", "M2_aacfix")
-    if content:
+    if content or "WAA_SYNC_PROBE=1" in env:
         pre = "/tmp/content_sink.so:" + pre
+    if content:
         goal = 120001 if name == "C_adts_stock" else 72001  # original >2.5 or >1.5 seconds
         env += f" WAA_CONTENT_FRAMES={goal}"
     if adapter and "WAA_CAPTURE_STOP=1" in env:
@@ -640,6 +641,8 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
                            f"{r.stdout[-1500:]}")
     if "TEST stop" not in r.stdout:
         raise RuntimeError(f"{name}: the player did not finish (rc={r.returncode})\n{r.stdout[-1500:]}")
+    if "WAA_SYNC_PROBE=1" in env and r.returncode:
+        raise RuntimeError(f"{name}: synchronized player exit {r.returncode}")
     if content:
         if "TEST content alsasink sync=0" not in r.stderr:
             raise RuntimeError(f"{name}: missing sample-domain ALSA sink")
@@ -1102,6 +1105,27 @@ def main():
                  f"reactivated={react}: {st}")
 
         pair("M2", f_adts, 1, ("0xa03", "shared-before"), True, "0")
+        for label, frames, adapter, extra in (
+                ("B_raw_aacfix", f_raw, True, ()), ("C_adts_stock", f_adts, False, ()),
+                ("D_adts_aacfix", f_adts, True, ()), ("E_noconfig_aacfix", f_nocfg, True, ()),
+                ("M2_stock", f_adts, False, ("0xa03", "shared-before")),
+                ("M2_aacfix", f_adts, True, ("0xa03", "shared-before"))):
+            for attempt in range(1, 4):
+                name = f"{label}-sync-{attempt}"
+                out, _, text = run_case(args, work, report, name, frames, 1, adapter, extra, env="WAA_SYNC_PROBE=1")
+                stimulus = re.search(r"TEST stimulus offers=(\d+) worst_late_us=(\d+)", text)
+                assert stimulus and int(stimulus[1]) >= n - 1, f"{name} incomplete stimulus trace"
+                assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
+                sec, hz = tone(out)
+                print(f"physical {name} {stimulus[0]} tone={sec:.2f}s hz={hz:.0f}", flush=True)
+                if int(stimulus[2]) > 21333:
+                    print(f"INCONCLUSIVE {name}: driver missed an entire AAC unit", flush=True)
+                    if attempt == 3:
+                        need(False, f"{label} sync stimulus inconclusive on all three attempts")
+                    continue
+                need(sec > (2.5 if label == "C_adts_stock" else 1.5) and 900 < hz < 1150,
+                     f"{name} synchronized tone {sec:.2f} s at {hz:.0f} Hz")
+                break
         pair("M3", f_adts, 1, ("0xa03", "shared"), False, "1")
         pair("M4", f_pcm, 3, ("0xa03", "shared-before"), True, "0", lo=380, hi=520)
         out, _, _ = run_case(args, work, report, "L_late_stock", f_pcm, 3, False, ("0xa03", "alone", "late"))
@@ -1194,9 +1218,16 @@ def main():
               "libwaa-aacfix.so", "music either side of a device hole",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
         stop_log = (report / "W37_device_hole.log").read_text()
-        need("TEST W37 marked source PCM" in stop_log, "W37 source frames identifiable at device")
+        captured = (work / "capture.raw").read_bytes()
+        # The marked right channel is odd even when the left source sample
+        # is zero. The stock sink contributes all-zero frames on underrun.
+        stereo = memoryview(captured).cast("I")
+        marked = sum(1 for frame in stereo if frame & 0x10000)
+        sounding = sum(1 for frame in stereo if frame)
+        need(marked == sounding and marked > 0,
+             f"W37 source frames identifiable at device: marked={marked}/{sounding}")
         offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
-        post = (work / "capture.raw").read_bytes()[offset:]
+        post = captured[offset:]
         frames = sum(bool(x) for x in memoryview(post).cast("I"))
         tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
         stop_us = int(re.search(r"TEST capture at Stop \d+ time_us=(\d+)", stop_log)[1])
@@ -1218,7 +1249,7 @@ def main():
                 offset, length = map(int, z.split("/"))
                 timed.append((rec["start"] + offset, length))
         need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
-                 and any(at >= start and at - length < end and length >= 500 for at, length in timed)
+                 and any(min(end, at) - max(start, at - length) >= 500 for at, length in timed)
                  for pair, start, end in evidence),
              f"W37 upstream lead before and after starvation, timed device silence: {evidence} {timed}")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",

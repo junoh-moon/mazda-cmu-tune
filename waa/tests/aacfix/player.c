@@ -175,6 +175,8 @@ int main(int argc, char **argv)
     if (!f || !log) return 1;
     uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0;
     static uint8_t buf[65536];
+    long long next_offer = 0, worst_late = 0;
+    unsigned scheduled = 0;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
@@ -227,6 +229,11 @@ int main(int argc, char **argv)
         }
         if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
         long long before = mono_us();
+        if (next_offer) {
+            long long late = before - next_offer;
+            if (late > worst_late) worst_late = late;
+            scheduled++;
+        }
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
         fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
         if (size <= sizeof g_unit) memcpy(g_unit, buf, size), g_unit_n = size;
@@ -238,10 +245,15 @@ int main(int argc, char **argv)
         else {
             long long now = mono_us();
             due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333) : due + 21333;
+            /* Charge lateness outside the call to the driver. Product work
+             * that runs past the next deadline cannot excuse a short tone. */
+            next_offer = due > now ? due : now;
             if (due > now) usleep((useconds_t)(due - now));
         }
         pause_ms = 0;
     }
+    if (getenv("WAA_SYNC_PROBE"))
+        printf("TEST stimulus offers=%u worst_late_us=%lld\n", scheduled, worst_late);
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);

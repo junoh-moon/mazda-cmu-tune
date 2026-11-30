@@ -117,6 +117,10 @@ car's six-second BusyBox timeout against a blocked sender and checks its timeout
 The hostapd and control-socket fixtures report the same startup state during refusals.
 
 The startup test checks the command list and journal for routine diagnostics.
-Its restore-to-start, fork-to-ENABLED and ENABLED-to-ready intervals must each
-contain the 400 ms wait injected between those events, allowing one 10 ms uptime tick.
-It reports the total preflight duration for observation.
+The worker reads private kernel uptime in 10 ms ticks. The flash operation
+advances it by 2,490 ms and preflight must finish below 2,500 ms. STATUS and
+route setup each advance it by 400 ms between their own journal timestamps.
+The blocked SAVE LOGS run charges 1,500 ms through the regulatory lookup,
+then six seconds when stock BusyBox returns from killing the blocked sender.
+The controller's own sleeps advance the same clock. The stock kill must also take at least six real seconds. The timeout row must
+fall in [7,000, 9,000) ms and helper exit in [6,000, 9,000) ms.

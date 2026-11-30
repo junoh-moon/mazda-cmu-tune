@@ -380,15 +380,13 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   printf("Writer stall isolation: injected writer stall 1000 ms; worker turns=%u "
          "observer_max_turn_ms=%.2f product_max_turn_ms=%.2f "
          "motion events=%u max_receive_age_ms=%.2f late=%u rejected=%u writer_rows_at_500ms=%llu elapsed_ms=%llu\n",
-         turns,max_turn.wall/1e6,product_turn/1e6,ages.events,ages.max_age.wall/1e6,ages.late,ages.faults,
+         turns,max_turn.wall()/1e6,product_turn/1e6,ages.events,ages.max_age.wall()/1e6,ages.late,ages.faults,
          (unsigned long long)writer_progress_mid,(unsigned long long)(elapsed/1000000ULL));
   std::fflush(stdout);
   // The writer really was stalled (it wrote at most the row it held)...
   if(midpoint_ns<750000000ULL)assert(writer_progress_mid<=2);
-  // ...but reception and the worker turns were not: every queued event
-  // arrived, none was stale or rejected, and the product's own longest drain
-  // was far below the 1 s writer stall. The observer's wall readings are
-  // diagnostic: a pause between its reads cannot make the product right red.
+  // Every queued event must arrive without a late or rejected record.
+  // Apply the physical lane only to the drain, receive age and turn bounds.
   assert(ages.events==job.count && ages.faults==0 && ages.late==0);
   const PT::Verdict drain=timing.samples.verdict("journal writer product drain");
   assert(drain!=PT::FAIL && "journal writer product drain exceeded 200 ms");

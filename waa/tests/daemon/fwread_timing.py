@@ -10,9 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ap/tests"))
 from physical_timing import STALL_SECONDS, physical_attempts
 
 
-def measure(attempt):
+def measure(attempt, command):
     with attempt.watch() as watch:
-        run = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=STALL_SECONDS)
+        run = subprocess.run([*command, "--blocked-only"], capture_output=True, text=True, timeout=STALL_SECONDS)
     print(run.stdout, end="", flush=True)
     print(run.stderr, end="", file=sys.stderr, flush=True)
     run.check_returncode()
@@ -25,4 +25,8 @@ def measure(attempt):
 
 
 if __name__ == "__main__":
-    physical_attempts(measure)
+    physical_only = sys.argv[1] == "--physical-only"
+    command = sys.argv[2 if physical_only else 1:]
+    if not physical_only:
+        subprocess.run([*command, "--skip-blocked"], check=True, timeout=STALL_SECONDS)
+    physical_attempts(lambda attempt: measure(attempt, command))

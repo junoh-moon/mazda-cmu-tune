@@ -499,9 +499,13 @@ class Trial(unittest.TestCase):
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
 
-    def account_child_cpu(self):
+    def account_child_cpu(self, count_waits=False):
         self.reap_times = self.root / "reaped-cpu"
         self.env["WAA_TEST_REAP_CPU"] = str(self.reap_times)
+        if count_waits:
+            self.physical_waits = self.root / "physical-waits"
+            self.physical_waits.write_bytes(bytes(4))
+            self.env["WAA_TEST_PHYSICAL_WAITS"] = str(self.physical_waits)
 
     def child_cpu_ns_at(self, stamp):
         # /proc reports reaped CPU in ticks (10 ms here). A single rounding
@@ -524,13 +528,15 @@ class Trial(unittest.TestCase):
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
             switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
             ran = process_cpu_ns(self.daemon.pid)
-            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic_ns()
+            waits, = struct.unpack("=I", self.physical_waits.read_bytes())
+            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic_ns(), waits
 
         before = count()
         time.sleep(seconds)
         after = count()
         elapsed = (after[3] - before[3]) / 1e9
         self.preemptions = (after[1] - before[1]) / elapsed
+        self.wait_rate = (after[4] - before[4]) / elapsed
         child_cpu = self.child_cpu_ns_at(after[3]) - self.child_cpu_ns_at(before[3])
         self.child_cpu_ms = child_cpu / 1e6
         self.cpu_s = (after[2] - before[2] + child_cpu) / 1e9
@@ -541,13 +547,14 @@ class Trial(unittest.TestCase):
         def measure(attempt):
             rate, elapsed = self.wakeups(seconds)
             print(f"physical {what} attempt={attempt} wakeups/s={rate:.2f} cpu_ms/s={self.cpu_ms:.3f} "
-                  f"reaped_cpu_ms={self.child_cpu_ms:.3f} preemptions/s={self.preemptions:.2f}", flush=True)
+                  f"reaped_cpu_ms={self.child_cpu_ms:.3f} waits/s={self.wait_rate:.2f} "
+                  f"preemptions/s={self.preemptions:.2f}", flush=True)
+            if wake_limit is not None:
+                self.assertLessEqual(self.wait_rate, wake_limit, f"{what} completed waits/s")
             if diagnostic:
                 self.assertLessEqual(self.cpu_ms, 10, "diagnostic coordinator coarse CPU ms/s")
             if not interval_qualifies(what, attempt, elapsed, seconds, self.cpu_s, .050):
                 return False
-            if wake_limit is not None:
-                self.assertLessEqual(rate, wake_limit, f"{what} voluntary wakeups/s")
             if len(DAEMON) == 1:  # native shard; QEMU CPU includes translation
                 self.assertLessEqual(self.cpu_ms, .8, f"{what} qualified CPU ms/s")
             return True
@@ -559,7 +566,7 @@ class Trial(unittest.TestCase):
         # a second at most (its periodic BCA query, the timers). (The car's
         # v1.6.3 log has no CPU row of the daemon before a session; `self_ms`
         # on the resources rows now records it.)
-        self.account_child_cpu()
+        self.account_child_cpu(count_waits=True)
         self.start()
         time.sleep(1)
         self.physical_cost("idle", 4, 3)
@@ -567,7 +574,7 @@ class Trial(unittest.TestCase):
     def test_session_daemon_sleeps(self):
         # The same on the car during the session (~690 ticks a minute): a held
         # dial waiting for the AP, then a running projection, both sleep.
-        self.account_child_cpu()
+        self.account_child_cpu(count_waits=True)
         self.start(ready=False)
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -589,7 +596,7 @@ class Trial(unittest.TestCase):
         node.write_bytes(struct.pack("<4s32I", b"WTR2", 1, 1000, 0x103, *([0] * 29)))
 
     def test_session_sleeps_with_stock_radio_debugfs(self):
-        self.account_child_cpu()
+        self.account_child_cpu(count_waits=True)
         self.radio_session_fixture()
         self.start()
         master, link = self.connect()
@@ -617,7 +624,7 @@ class Trial(unittest.TestCase):
         return work, tcp
 
     def test_session_sleeps_with_diagnostic_radio_replies(self):
-        self.account_child_cpu()
+        self.account_child_cpu(count_waits=True)
         work, _ = self.diagnostic_projection(stepped=True)
 
         def waits_done():

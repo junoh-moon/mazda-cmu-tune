@@ -59,7 +59,9 @@ and the blocking paths.
 The radio count drives six one-second inputs and twelve half-second inputs.
 It counts coordinator poll, select, nanosleep, usleep and clock_nanosleep
 returns and allows at most nine and 18 respectively. The physical diagnostic
-window reports Linux voluntary context switches for reference. The six-second process CPU
+window reports Linux voluntary context switches for reference. Idle, held
+dial, active projection and stock radio samples judge product wait returns
+at their existing rate limits. The six-second process CPU
 interval includes worker threads and enforces a 10 CPU ms/s ceiling on every
 attempt. The qualified native check keeps the 0.8 CPU ms/s ceiling. The
 fixture steps through the one-off early sample and journal sync before the

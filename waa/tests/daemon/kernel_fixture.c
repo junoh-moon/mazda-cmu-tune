@@ -52,12 +52,16 @@ static int step_fd = -1;
 static int response_clock;
 static const char *reap_trace;
 static pid_t reap_owner;
+static volatile unsigned *physical_waits;
 
 /* Count completed waits in the coordinator, including calls outside its
  * main event loop. A forked worker has its own wakeup budget. */
 static void completed_wait(unsigned ms)
 {
-    if (getpid() != coordinator) return;
+    pid_t owner = getpid();
+    if (physical_waits && owner == reap_owner)
+        __atomic_add_fetch(physical_waits, 1, __ATOMIC_RELAXED);
+    if (owner != coordinator) return;
     if (radio_work)
         __atomic_add_fetch(&radio_work[3], 1, __ATOMIC_RELAXED);
     if (response_clock && clock_words[2] == STEPPED) {
@@ -532,6 +536,14 @@ __attribute__((constructor)) static void private_fixture(void)
 {
     reap_trace = getenv("WAA_TEST_REAP_CPU");
     if (reap_trace) reap_owner = getpid();
+    const char *waits = getenv("WAA_TEST_PHYSICAL_WAITS");
+    if (waits) {
+        int fd = open(waits, O_RDWR);
+        if (fd < 0) abort();
+        physical_waits = mmap(NULL, sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (physical_waits == MAP_FAILED) abort();
+        close(fd);
+    }
     const char *clock = getenv("WAA_TEST_CLOCK");
     if (clock) {
         int fd = open(clock, O_RDWR);

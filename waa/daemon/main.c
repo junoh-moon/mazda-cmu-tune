@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "arm.h"
-#include "chsw.h"
 #include "receiver_pin.h"
 #include "fwread.h"
 #include "stream.h"
@@ -2065,11 +2064,6 @@ static int run(void)
     }
     if (d.wired)
         resource_sample("wired", SAMPLE_END);
-    /* An owner's stop (stop_waa.sh: SAVE LOGS, TURN OFF, INSTALL, REMOVE): the channel-switch probe
-       while the projection is still up, so its row also says whether the session's connection
-       survives the move (waa/ap/README.md "Channel switch probe"). Never at a signal or a fault. */
-    if (marker_stop && worker_started && !d.fatal && !d.shim_exit)
-        ap_chsw();
     if (d.phase != IDLE)
         finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
     if (worker_started && ap_down())
@@ -2139,8 +2133,6 @@ int main(int argc, char **argv)
         return receiver_pin_verify();
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
-    if (argc > 1 && !strcmp(argv[1], "--ch-switch-probe"))
-        return ch_switch_probe(argc, argv);
     int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");
     if (argc != 1 && !reconcile)
         return 64;

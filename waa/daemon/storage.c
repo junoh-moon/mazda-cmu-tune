@@ -273,7 +273,7 @@ int log_key_row(const char *message)
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
                                         "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy", "hfp_source", "call_link",
-                                        "radio_coex", "radio_sta", "chsw_probe", "stream_lowered", "memory_end",
+                                        "radio_coex", "radio_sta", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",

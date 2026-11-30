@@ -5,10 +5,9 @@
    command 10, status 1, address, width, value), or misbehaves as a case asks: a netlink error, another
    sequence, another family, a short message, a wrong echo, a duplicated attribute, no answer, a slow
    answer. The worker is the real one (forked by fwr_session_start); the clock is the test's.
-   Build: cc -std=c99 -I../../daemon -I../../wpp fwread_test.c ../../daemon/fwread.c ../../daemon/chsw.c */
+   Build: cc -std=c99 -I../../daemon -I../../wpp fwread_test.c ../../daemon/fwread.c */
 #define _GNU_SOURCE
 #include "../../daemon/fwread.h"
-#include "../../daemon/chsw.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

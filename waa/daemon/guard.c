@@ -126,24 +126,7 @@ static int hostapd_socket(const char *dir)
     return fd;
 }
 
-/* The channel-switch probe's target (ap.sh writes chsw.freq before it moves hostapd, README
-   "Channel switch probe"): hostapd's frequency may be that one too. "" without one. */
-static void switch_target(const char *dir, char *out, size_t cap)
-{
-    char path[512];
-    *out = 0;
-    if (snprintf(path, sizeof path, "%s/chsw.freq", dir) >= (int)sizeof path)
-        return;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return;
-    if (!fgets(out, (int)cap, f))
-        *out = 0;
-    fclose(f);
-    out[strspn(out, "0123456789")] = 0;
-}
-
-static int beacon(int fd, const char *mac, const char *freq, const char *target, int *stations)
+static int beacon(int fd, const char *mac, const char *freq, int *stations)
 {
     char buf[4096], wanted[64];
     struct pollfd p = {fd, POLLIN, 0};
@@ -173,10 +156,7 @@ static int beacon(int fd, const char *mac, const char *freq, const char *target,
     if (!strstr(buf, wanted))
         return 0;
     snprintf(wanted, sizeof wanted, "\nfreq=%s\n", freq);
-    if (strstr(buf, wanted))
-        return 1;
-    snprintf(wanted, sizeof wanted, "\nfreq=%s\n", target);
-    return *target && strstr(buf, wanted) != NULL;
+    return strstr(buf, wanted) != NULL;
 }
 
 static int dhcp_socket(DIR *d)
@@ -594,9 +574,7 @@ int ap_guard(int argc, char **argv)
             ctrl = hostapd_socket(dir);
         if (ev < 0)
             ev = hostapd_events(dir);
-        char target[16];
-        switch_target(dir, target, sizeof target);
-        int enabled = beacon(ctrl, mac, freq, target, &stations);
+        int enabled = beacon(ctrl, mac, freq, &stations);
         if (enabled < 0 && ctrl >= 0) {
             close(ctrl); /* discard a late datagram from this sample */
             ctrl = -1;

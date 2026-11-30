@@ -43,7 +43,7 @@ static pid_t launch(const char *action, int out)
     if (!p) {
         if (setpgid(0, 0))
             _exit(126);
-        int up = !strcmp(action, "up"), chsw = !strcmp(action, "chsw");
+        int up = !strcmp(action, "up");
         /* Also cover the interval before ap.sh starts the native guard.
            Its TERM trap requests release and its EXIT trap unwinds the journal. */
         if (up) {
@@ -56,21 +56,18 @@ static pid_t launch(const char *action, int out)
             _exit(126);
         close(input);
         close(out);
-        if (up || chsw) {
-            /* the native guard (up) and the channel-switch sender (chsw) are this executable */
+        if (up) {
+            /* The native AP guard is this executable. */
             char self[1024];
             ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
             if (n <= 0 || n >= (ssize_t)sizeof self - 1)
                 _exit(126);
             self[n] = 0;
-            if (setenv("WAA_GUARD", self, 1) || (up && setenv("WAA_AP_ARM", "a", 1)))
+            if (setenv("WAA_GUARD", self, 1) || setenv("WAA_AP_ARM", "a", 1))
                 _exit(126);
-            if (up) {
-                char channel[4];
-                snprintf(channel, sizeof channel, "%u", AP_DEFAULT_CHANNEL);
-                execl(script, script, "up", channel, "5288", (char *)NULL);
-            } else
-                execl(script, script, action, (char *)NULL);
+            char channel[4];
+            snprintf(channel, sizeof channel, "%u", AP_DEFAULT_CHANNEL);
+            execl(script, script, "up", channel, "5288", (char *)NULL);
         } else
             execl(script, script, action, (char *)NULL);
         _exit(127);
@@ -268,33 +265,13 @@ int ap_release_journal(void)
        address about 23 bounded calls and 22 s); 5 s more for its start and its own cleanup. A teardown whose utilities hang
        outlasts that wait: "down" fails and ap_down waits for the cleanup while it holds its lock
        (AP_CLEANUP_WAIT_MS) before retiring it. stop_waa.sh waits 100 s for the stop entry and 120 s
-       for the daemon; ap_down's worst case fits the first with a second to spare (adv14 B-2, adv14c
-       opus O3): down 37 s + its retirement 0.5 s + the worker's 0.5 s + the wait 16 s + 0.5 s after
-       it + the worker's retirement 0.5 s + down again 37 s + its retirement 0.5 s = 92.5 s. With the
-       channel-switch probe in front (AP_CHSW_MS) and the 14 s offer retirement after it, the daemon's
-       stop leaves 6 s of stop_waa.sh's 120 s (tests/teardown.py). */
+       for the daemon. The AP teardown budget is 92.5 s (adv14 B-2, adv14c opus O3): two 37 s
+       down calls, a 16 s cleanup wait, three 0.5 s retirements and two 0.5 s worker exit waits.
+       With 14 s for offer retirement, that is 106.5 s of stop_waa.sh's 120 s (tests/teardown.py). */
     int rc = command("down", 37000, output, sizeof output);
     if (rc)
         note("ap_down_failed rc=%d", rc);
     return rc;
-}
-
-/* The channel-switch probe (waa/ap/README.md "Channel switch probe"): ap.sh decides whether it runs
-   (an owner's stop of a ready AP with one phone, once per CMU start) and budgets 8.5 s including time for
-   the car's timeout watcher. Before the session ends and before "down"; its rows go to the log. */
-enum { AP_CHSW_MS = 9000 };
-void ap_chsw(void)
-{
-    char output[1024];
-    command("chsw", AP_CHSW_MS, output, sizeof output);
-    for (char *line = output, *end; *line; line = end) {
-        end = line + strcspn(line, "\n");
-        if (*end)
-            *end++ = 0;
-        /* only the helper's own rows, as read_logs */
-        if (!strncmp(line, "waa-ap: ", 8))
-            note("ap %s", line + 8);
-    }
 }
 
 /* At a cold boot the AP's private run directory does not exist (/var is /tmp/var, a RAM disk on

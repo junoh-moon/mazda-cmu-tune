@@ -1603,55 +1603,22 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.daemon.wait(4), 0)
         self.logged("shim_end_fallback cleanup=unconfirmed")
 
-    def test_owner_stop_runs_switch_probe_while_session_up(self):
-        """waa/ap/README.md "Channel switch probe": at an owner's stop (daemon.stop) the daemon runs
-        "ap.sh chsw" while the projection is still up: before the shim is told to end the session,
-        before "down"; its rows reach the log. A stop by signal (shutdown) runs none."""
-        # A real SAVE read the final audio record only after the channel probe.
-        # Start OLD with a verifiable stock selector and one pre-request record.
-        self.legacy_radio_debugfs()
-        self.idle_sco()
-        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
-        _, state = self.aac_state()
+    def test_owner_stop_goes_directly_to_ap_down(self):
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
-        (self.ap / "chsw-row").write_text("chsw_probe fixture=1")
         self.assertTrue((self.ap / "session").exists())
-        self.logged("resources transport=wireless sample=active")
-        start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active ", self.log())[1])
-        end = start + 1000
-        wait_for(lambda: time.monotonic_ns() // 1000000 >= end)
-        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
-                                           f"1 {start} {end} 1000 1 1 0 100 0 1 0 -\n")
-        (self.ap / "probe-audio").touch()
-        requested = int(time.monotonic() * 1000)
+        calls_file = self.ap / "calls"
+        before = len(calls_file.read_text().splitlines())
         (self.state / "daemon.stop").touch()
         self.assertEqual(self.daemon.wait(30), 0)
-        calls = (self.ap / "calls").read_text().split()
-        self.assertEqual(calls.count("chsw"), 1, calls)
-        self.assertEqual(calls[calls.index("chsw") + 1:].count("down"), 1, calls)
-        # the fake ap.sh saw the session still up (no "end" sent to the shim yet)
-        self.assertEqual((self.ap / "chsw-saw").read_text(), "session-up", self.log())
+        calls = calls_file.read_text().splitlines()[before:]
+        self.assertEqual(calls, ["down"])
         log = self.log()
-        self.assertIn("ap chsw_probe fixture=1", log)
-        self.assertLess(log.index("ap chsw_probe fixture=1"), log.index("finish reason=stop-marker"))
-
-        self.assertIn("agap r=2 ", log)
-        self.assertFalse((self.state / "radio-arm").exists())
-        observed = int((state.parent / "radio-stop").read_text())
-        probe = int(re.search(r"agap r=2 t=(\d+)/", log)[1])
-        self.assertLessEqual(requested, observed)
-        self.assertLessEqual(observed, probe)
-
-    def test_signal_stop_runs_no_switch_probe(self):
-        self.start()
-        m, link = self.connect()
-        self.addCleanup(os.close, m)
-        self.happy(link)
-        self.stop_daemon()
-        self.assertNotIn("chsw", (self.ap / "calls").read_text().split())
+        self.assertNotIn("chsw_probe", log)
+        self.assertNotIn("chsw_link", log)
+        self.assertIn("finish reason=stop-marker", log)
 
     def test_bds_after_breaker(self):
         self.start()
@@ -3220,7 +3187,7 @@ class Trial(unittest.TestCase):
 
     def test_down_bound_covers_the_supervisors_teardown(self):
         # adv14 B-2: ap.sh "down" waits up to 32 s for the supervisor's teardown at an owner's
-        # stop (the slowest teardown, about 22 s; the channel-switch probe now runs before "down").
+        # stop (the slowest teardown, about 22 s).
         # The daemon's bound on "down" must not end it first: a timeout kills the worker's group
         # mid-stop. 30 s here: past the old 24 s bound, inside the 37 s one.
         self.start()

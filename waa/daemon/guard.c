@@ -627,6 +627,7 @@ int ap_guard(int argc, char **argv)
     if (why)
         goto done;
     memcpy(baseline, table.bytes, size);
+    unsigned dhcp_misses = 0;
     unsigned initial = 0;
     int counted = 0;
     while (ap_status(ip, actual, &mhz, AP_STATUS_GUARD_MS, expected_mhz)) {
@@ -634,7 +635,11 @@ int ap_guard(int argc, char **argv)
             why = "initial AP facts unavailable";
             goto done;
         }
-        if (fast_dhcp && !dhcp_deadline && (life < 0 || !dhcp || dhcp_socket(dhcp) != 1) &&
+        /* A definite loss (the FIFO hung up, the child gone) falls back at
+           once; an unreadable sample gets the stock-mode tolerance of three
+           consecutive misses before it replaces a healthy child. */
+        if (fast_dhcp && !dhcp_deadline &&
+            (life < 0 || !dhcp || lost(dhcp_socket(dhcp), &dhcp_misses, 3, "DHCP")) &&
             start_dhcp_fallback(&life, &dhcp_deadline)) {
             why = "DHCP supervisor unavailable";
             goto done;
@@ -659,7 +664,7 @@ int ap_guard(int argc, char **argv)
         why = "initial AP facts mismatch";
         goto done;
     }
-    unsigned nms_misses = 0, beacon_misses = 0, dhcp_misses = 0, addr_misses = 0, filter_misses = 0;
+    unsigned nms_misses = 0, beacon_misses = 0, addr_misses = 0, filter_misses = 0;
     int stations = -1;
     for (;;) {
         if (!access(stop, F_OK)) {
@@ -667,12 +672,18 @@ int ap_guard(int argc, char **argv)
             break;
         }
         int socket_live = dhcp ? dhcp_socket(dhcp) : 0;
-        if (fast_dhcp && !dhcp_deadline && (socket_live != 1 || life < 0) &&
-            start_dhcp_fallback(&life, &dhcp_deadline)) {
-            why = "DHCP supervisor unavailable";
-            break;
-        }
-        if (dhcp_deadline) {
+        if (fast_dhcp && !dhcp_deadline) {
+            /* The same tolerance as the stock-mode check below: a definite
+               loss (the socket gone, the lifetime FIFO hung up) falls back
+               at once, an unreadable sample only on the third consecutive
+               miss, and a valid sample resets the streak. */
+            if (life < 0 || lost(socket_live, &dhcp_misses, 3, "DHCP")) {
+                if (start_dhcp_fallback(&life, &dhcp_deadline)) {
+                    why = "DHCP supervisor unavailable";
+                    break;
+                }
+            }
+        } else if (dhcp_deadline) {
             DIR *next = dhcp_replacement(dir, &dhcp_pid);
             if (next) {
                 if (dhcp)

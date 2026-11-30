@@ -610,10 +610,9 @@ echo "$(install_uptime) $install_end"
 # and no SAVE LOGS: the front end that started the install says what happens
 # next. aa-dr/tests/packaging/test_persistent_beta.py runs this block.
 if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]; then
-    echo 'Install steps finished. The touch screen restarts the CMU, and the product starts by itself on that boot and every boot after it. Stay parked with the engine running and this USB connected until the restart is done.'
-    echo 'After the restart the first screen comes back: it shows what is installed, and SAVE LOGS keeps the records of the first boot.'
-    if [ "$WAA" = 1 ]; then
-        echo 'Wireless Android Auto starts with it, from the car itself: no AA dongle is plugged in, and a dongle used before stays unplugged.'
+    echo 'Install steps finished. Stay parked with the engine running and this USB connected; the screen or menu that started this install says what happens next.'
+    if [ "$WAA" = 1 ] && [ -f "$BASE/guard/waa-on" ]; then
+        echo 'Wireless Android Auto is on: no AA dongle is needed, and a dongle used before stays unplugged.'
     fi
 fi
 # install-final-end

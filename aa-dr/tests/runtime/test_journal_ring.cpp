@@ -72,23 +72,46 @@ static void held_and_unflushed() {
 // wait(): a request stored before notify() but after the consumer's own
 // check must not be slept through (2026-10-07 re-review).
 namespace PT=physical_timing;
+static const uint64_t ack_bound_ns=2000000000ULL;
+static const uint64_t consumer_wait_ns=5000000000ULL;
 struct Requests {
     JournalRing* ring;
-    std::atomic<uint64_t> target,done;
+    std::atomic<uint64_t> target,done,posted_ns;
     std::atomic<unsigned> stop,gap;
     std::atomic<bool> ready;
     PT::ThreadClock clock;
     PT::ThreadClock::Stamp exit_stamp;
 
     explicit Requests(JournalRing& ring):
-        ring(&ring),target(0),done(0),stop(0),gap(0),ready(false),clock(PT::lane_enabled()) {}
+        ring(&ring),target(0),done(0),posted_ns(0),stop(0),gap(0),ready(false),clock(PT::lane_enabled()) {}
 };
+static thread_local Requests* stress_consumer;
+
+extern "C" int __real_pthread_cond_timedwait(pthread_cond_t*,pthread_mutex_t*,const timespec*);
+extern "C" int __wrap_pthread_cond_timedwait(pthread_cond_t* cond,pthread_mutex_t* mutex,
+                                            const timespec* until) {
+    const int rc=__real_pthread_cond_timedwait(cond,mutex,until);
+    if(rc==ETIMEDOUT && stress_consumer &&
+       stress_consumer->target.load()>stress_consumer->done.load()) {
+        const uint64_t deadline=uint64_t(until->tv_sec)*1000000000ULL+until->tv_nsec;
+        const uint64_t posted=stress_consumer->posted_ns.load();
+        // A new request racing with an idle timeout did not miss a wake.
+        // A long-pending request still asleep when the wait expires did.
+        if(posted && deadline>=posted && deadline-posted>=ack_bound_ns) {
+            fprintf(stderr,"journal ring request acknowledgement needed the full 5 s wait timeout (request %llu)\n",
+                    (unsigned long long)stress_consumer->target.load());
+            std::abort();
+        }
+    }
+    return rc;
+}
 static bool requests_pending(void* p) {
     Requests& r=*static_cast<Requests*>(p);
     return r.stop.load() || r.target.load()>r.done.load();
 }
 static void* request_consumer(void* p) {
     Requests& r=*static_cast<Requests*>(p);
+    stress_consumer=&r;
     r.clock.bind(true);
     r.ready.store(true,std::memory_order_release);
     for(unsigned i=0;;++i) {
@@ -99,7 +122,7 @@ static void* request_consumer(void* p) {
         // Injected interleaving: widen the window between the check above
         // and wait() taking the mutex.
         if(r.gap.load() && i%3==0) { if(i%2)sched_yield();else { const struct timespec g={0,20000};nanosleep(&g,0); } }
-        r.ring->wait(5000000000ULL,requests_pending,&r);
+        r.ring->wait(consumer_wait_ns,requests_pending,&r);
     }
     r.exit_stamp=r.clock.finish();
     return 0;
@@ -156,12 +179,12 @@ static int wait_requests() {
         assert(now_ns()-launch<watchdog_ns && "journal ring consumer did not start");
         nanosleep(&pause,0);
     }
-    const uint64_t bound_ns=2000000000ULL;
-    PT::MaxSample ack(bound_ns),stop_join(bound_ns);
+    PT::MaxSample ack(ack_bound_ns),stop_join(ack_bound_ns);
     const unsigned N=3000;
     for(unsigned i=1;i<=N;++i) {
         PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
         const PT::ThreadClock::Stamp t0=clock.start();
+        r.posted_ns.store(t0.wall);
         r.target.store(i);ring.notify();
         while(r.done.load()<i) {
             assert(now_ns()-t0.wall<watchdog_ns && "journal ring consumer did not acknowledge request");
@@ -174,6 +197,10 @@ static int wait_requests() {
         PT::Sample sample(consumer_start,consumer_end);
         sample.include_scheduler(t0,finish);
         ack.add(sample);
+        if(sample.classify(ack_bound_ns)==PT::FAIL) {
+            ack.verdict("journal ring request acknowledgement");
+            assert(false && "journal ring request acknowledgement exceeded 2 s");
+        }
     }
     PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
     const PT::ThreadClock::Stamp t0=clock.start();
@@ -190,7 +217,6 @@ static int wait_requests() {
     stop_join.add(sample);
     const PT::Verdict a=ack.verdict("journal ring request acknowledgement");
     const PT::Verdict j=stop_join.verdict("journal ring consumer join");
-    assert(a!=PT::FAIL && "journal ring request acknowledgement exceeded 2 s");
     assert(j!=PT::FAIL && "journal ring consumer join exceeded 2 s");
     if(a==PT::INCONCLUSIVE || j==PT::INCONCLUSIVE)inconclusive=true;
     printf("journal ring stress: %u requests acknowledged\n",N);

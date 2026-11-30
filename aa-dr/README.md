@@ -213,11 +213,19 @@ The limit applies on the first undisturbed attempt. Three disturbed
 overruns fail the case with its name.
 
 The lane covers G3 mailbox post, pending and completed reads, G3 worker
-exit during fsync, ASSIST fault withdrawal, journal writer isolation,
-journal ring waits and acknowledgement stress, and real worker turns in
-stepped drives. A step advances after the worker drains the offered inputs
-and the writer acknowledges its pending work. The fixture names a missing
-step acknowledgement after 15 seconds.
+exit during fsync, ASSIST fault withdrawal, journal writer isolation, and
+journal ring waits and acknowledgement stress. A request that needs the
+ring's full 5 s wait timeout fails both modes. The lane also fails when
+the first undisturbed acknowledgement reaches 2 s.
+
+Every stepped BETA and SHADOW drive checks its maximum motion input age
+against 200 ms in the native lane. The feeder stamps each socket send and
+the worker stamps each socket read. Both threads supply scheduler evidence.
+If the worker has read the step's input and is still finishing the turn
+after one 20 ms input period, the feeder sends one probe on the same socket.
+The probe is read and timed before decoding the authored stream. Any
+overlap with the fixture's journal checkpoint wait is subtracted from the
+sample. The fixture names a missing step acknowledgement after 15 seconds.
 See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents

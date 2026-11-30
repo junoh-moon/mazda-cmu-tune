@@ -26,6 +26,8 @@ extern std::atomic<unsigned> mx5dr_test_clock_on;
 // on time. Disconnecting this ingress clock makes them count late arrivals.
 extern std::atomic<uint64_t> mx5dr_test_late_ingress;
 extern std::atomic<uint64_t> mx5dr_test_rejected_ingress;
+void mx5dr_test_motion_send(uint64_t seq);
+bool mx5dr_test_motion_read(uint64_t seq);
 }
 #endif
 
@@ -201,6 +203,9 @@ ReceiveResult MotionReceiver::receive(RawEvent* out,ReceiveDiagnostic* diagnosti
                         diagnostic->checked_ns=checked_time(); }
         return CHANNEL_FAULT;
     }
+#ifdef MX5DR_TEST_STEP_CLOCK
+read_motion:
+#endif
     unsigned char bytes[MOTION_RECORD_SIZE];
     union { cmsghdr alignment; unsigned char bytes[CMSG_SPACE(sizeof(ucred))]; } ancillary;
     memset(&ancillary,0,sizeof(ancillary));
@@ -209,6 +214,10 @@ ReceiveResult MotionReceiver::receive(RawEvent* out,ReceiveDiagnostic* diagnosti
     msg.msg_controllen=sizeof(ancillary.bytes);
     ssize_t n=recvmsg(fd_,&msg,MSG_DONTWAIT);
     const int receive_errno=errno;
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(n==MOTION_RECORD_SIZE && mx5dr_test_clock_on.load(std::memory_order_acquire) &&
+       mx5dr_test_motion_read(get(bytes+16,8)))goto read_motion;
+#endif
     if(n<0 && (receive_errno==EAGAIN || receive_errno==EWOULDBLOCK || receive_errno==EINTR))return CHANNEL_EMPTY;
     const uint64_t now=checked_time();
     if(n<0) {
@@ -239,6 +248,9 @@ bool MotionSender::open_channel(const char* name) {
 bool MotionSender::send_event(const RawEvent& e) {
     unsigned char bytes[MOTION_RECORD_SIZE];sockaddr_un a;socklen_t n;
     if(fd_<0 || !encode_motion(e,bytes) || !address(name_,&a,&n))return false;
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_motion_send(e.receive_seq);
+#endif
     return sendto(fd_,bytes,sizeof(bytes),MSG_DONTWAIT|MSG_NOSIGNAL,
                   reinterpret_cast<sockaddr*>(&a),n)==static_cast<ssize_t>(sizeof(bytes));
 }

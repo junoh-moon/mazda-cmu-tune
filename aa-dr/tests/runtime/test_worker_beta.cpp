@@ -47,6 +47,7 @@ void test_g3_stop_writer_end() {
 }
 }
 static void* run(void* root) {
+    stepped_bind_worker();
     if(measure_stop)stop_clock.bind(true);
     void* result=worker_at(static_cast<const char*>(root),motion_channel);
     if(measure_stop) {
@@ -846,7 +847,7 @@ int main(int argc,char** argv) {
                g3_mailbox.stop.load())release_g3_fsync();
             wait_g3_store(!release_fsync);
         }
-        SteppedTurnAck ack(paced,ms,&sequence);
+        SteppedTurnAck ack(paced,ms,&sequence,sender);
         if(paced) {
             if(scenario=="g3_send_nofix_late" && ms==5500) {
                 // Deliberate host stall: the fixture offers the next input
@@ -1408,7 +1409,7 @@ int main(int argc,char** argv) {
         }
         closedir(d);
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
-        if(stepped_worker_turn_result())return 77;
+        if(stepped_motion_result(sequence))return 77;
         puts("G3 bearing send runtime checks passed");
         return 0;
     }
@@ -1969,7 +1970,7 @@ int main(int argc,char** argv) {
     if(stale_diag)unlink((std::string(root)+"/diag").c_str());
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
-    if(paced && stepped_worker_turn_result())timing_inconclusive=true;
+    if(paced && stepped_motion_result(sequence))timing_inconclusive=true;
     if(timing_inconclusive) {
         // The scenario explained which timing prerequisite failed. Exit 77
         // for the bounded, logged retry of tests/runtime/run_worker_beta_timing.sh.

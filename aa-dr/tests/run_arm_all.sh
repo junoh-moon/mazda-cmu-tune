@@ -251,7 +251,7 @@ if arm_case journal-queue-test; then
 fi
 # Journal writer ring and the persistent log profile (2026-10-06).
 if arm_case journal-ring-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_journal_ring.cpp -pthread -lrt -o "$build/journal-ring-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_journal_ring.cpp -Wl,--wrap=pthread_cond_timedwait -pthread -lrt -o "$build/journal-ring-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/journal-ring-test"
 fi
 if arm_case log-profile-test; then

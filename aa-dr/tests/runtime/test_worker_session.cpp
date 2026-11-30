@@ -31,7 +31,10 @@ static int32_t next_create(const char*,void*,const A::SessionCallbacks* cb,void*
 }
 static int32_t next_destroy(void** out) { *out=0;return 0; }
 static char motion_channel[80];
-static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
+static void* run(void* root) {
+    stepped_bind_worker();
+    return worker_at(static_cast<const char*>(root),motion_channel);
+}
 static void until(uint64_t ns) {
     struct timespec t={static_cast<time_t>(ns/1000000000ULL),static_cast<long>(ns%1000000000ULL)};
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
@@ -137,7 +140,7 @@ int main(int argc,char** argv) {
     stepped_begin(start);
     for(unsigned ms=0;ms<=7500;ms+=20) {
         until(start+uint64_t(ms)*1000000ULL);
-        SteppedTurnAck ack(true,ms+1,&sequence);
+        SteppedTurnAck ack(true,ms+1,&sequence,sender);
         stepped_set(start+uint64_t(ms)*1000000ULL);
         if(ms==2000) {
             if(bus_case) {
@@ -334,5 +337,5 @@ int main(int argc,char** argv) {
     unlink((logs+"/capture.done").c_str());rmdir((logs+"/capture.stop").c_str());
     for(unsigned i=0;i<3;++i)unlink((logs+"/trace."+char('0'+i)+".jsonl").c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
-    return stepped_worker_turn_result();
+    return stepped_motion_result(sequence);
 }

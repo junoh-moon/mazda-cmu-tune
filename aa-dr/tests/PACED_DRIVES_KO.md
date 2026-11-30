@@ -183,8 +183,7 @@ queue time or a detected stop and resume, repeat the whole case, up to two
 times. The lane fails on the first undisturbed overrun. After three
 disturbed overruns it prints
 `physical verdict undecided on all three attempts` with the case name.
-An overrun backed by thread CPU time fails immediately. Sender-to-receiver
-age samples the feeder and receiver. ASSIST withdrawal samples the driver
+An overrun backed by thread CPU time fails immediately. The writer and stepped motion age checks sample the feeder and receiver. ASSIST withdrawal samples the driver
 and worker. G3 capture stop also samples the journal writer because worker
 exit waits for durable journal close. The G3 store thread stays held until
 after the exit measurement.
@@ -195,17 +194,29 @@ after the exit measurement.
 | G3 store | The lane requires a mailbox post under 50 ms and pending and completed reads under 5 ms. The shared test exercises real storage with reads during a blocked fsync and checks the store, cancel, stale request, epoch, and stop outcomes. |
 | G3 capture stop | The worker exits with the fsync hook still held within the original 3 s stall window. The rename is stopped and the original record and its sequence survive. |
 | Journal writer | The lane checks receive age, worker drain, and observer turn under 200 ms. The existing injected stall is held through observed worker progress for at least one second. The fixture sends one datagram at a time and requires all 80 events, zero late or rejected inputs, contiguous journal rows, and no drops. |
-| Journal ring | Both modes run the 3,000-request stress and require every acknowledgement and the consumer exit. The lane checks the two 40 ms minimum waits, the two 20 ms ready bounds, and the 2 s request and join bounds. The stress samples the producer and consumer. |
-| Stepped worker turns | Both modes print each case's maximum real worker turn. The lane checks the 200 ms bound on BETA tunnel, budget, cadence, G3 fault and SHADOW lifecycle drives. The G3 stop job checks it alongside shutdown. |
+| Journal ring | Both modes require all 3,000 acknowledgements and consumer exit. An actual 5 s condition wait timeout with a long-pending request ends the stress immediately in both modes. The lane checks two 40 ms minimum waits, two 20 ms ready bounds, and 2 s request and join bounds. The first undisturbed acknowledgement over the bound fails immediately. |
+| Stepped motion inputs | Both modes print each drive's maximum real send-to-read age. The lane first fails an undisturbed age at 200 ms, about ten input periods at 50 Hz. Every stepped BETA drive, all eleven G3 send cases, G3 stop, and all SHADOW drives and variants run in the lane. |
 
-```text
-g3-store-poll-physical|180|cd aa-dr && make build/test_g3 && MX5_PHYSICAL_LANE=1 build/test_g3 --store-poll-physical
-assist-source-fault-physical|180|cd aa-dr && make build/test_runtime_assist && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_runtime_assist source_fault
-journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal --writer-isolation
-journal-ring-ready-physical|90|cd aa-dr && make build/test_journal_ring && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal_ring --wait-physical
-g3-stop-fsync-physical|960|cd aa-dr && make build/test_worker_beta && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_worker_beta g3_stop
-worker-stepped-turn-physical|500|cd aa-dr && make build/test_worker_beta build/test_worker_session && export MX5_PHYSICAL_LANE=1 && for case in main budget cadence_gap_resume g3_fault; do sh tests/runtime/run_fixture_case.sh build/test_worker_beta "$case" || exit $?; done && sh tests/runtime/run_fixture_case.sh build/test_worker_session bus_inflight
-```
+The motion feeder stamps each datagram before `sendto` and the worker stamps
+it after `recvmsg`. If the input has been read and a step acknowledgement
+is still pending after one 20 ms wheel period, the feeder puts one probe on
+the same socket. This keeps a datagram in flight during work after the drain,
+including cadence withdrawal. The receiver stamps and consumes the probe
+before decoding the authored stream. A probe must be read before the next
+step advances. Only the overlapping part of the fixture's journal wait is
+subtracted from wall time, worker CPU time and both threads' run-queue time.
+The motion poll, gear-ready handling, and product work on either side of the
+checkpoint all remain in the send-to-read interval when a datagram is queued.
+
+The physical jobs use the same Make targets as the shared runtime tests.
+
+| Job | Drives |
+| --- | --- |
+| `worker-stepped-turn-physical` | `test-stepped-beta`, 18 tunnel, budget, cadence, NO_FIX and G3 audit-fault invocations |
+| `worker-stepped-g3-send-physical` | `test-stepped-g3-send`, 11 invocations including the paired send-byte identity check |
+| `worker-stepped-shadow-physical` | `test-stepped-shadow`, 15 session and bus drives, seven pre-gap runs, stale raw and slow yaw |
+| `g3-stop-fsync-physical` | `g3_stop`, including the worker exit verdict |
+| `g3-store-poll-physical`, `assist-source-fault-physical`, `journal-writer-isolation-physical`, `journal-ring-ready-physical` | Mailbox, ASSIST, writer and ring checks |
 
 The ARM runner always uses shared semantics for the physical fixture.
 Converted SHADOW cases, `g3_send*`, `g3_stop`, `g3_fault`, G3 store, writer isolation,

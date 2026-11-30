@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run "up" in a background job, with SSID and passphrase on two lines of stdin.
 set -u
-here=$(CDPATH='' cd "$(dirname "$0")" && pwd) || exit 1
+case $0 in */*) script_dir=${0%/*};; *) script_dir=.;; esac
+here=$(CDPATH='' cd "${script_dir:-/}" && pwd) || exit 1
 . "$here/lib.sh" || exit 1
 var=${WAA_VAR_RUN:-/var/run}
 s=${WAA_AP_RUN:-$var/waa-ap}
@@ -46,19 +47,40 @@ pidof() { bounded pidof "$@"; }
 
 # 74.00.324A assigns NMS ID 100 to wlan0. The BLM getter reads plugin state.
 service_call() {
-    bounded env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=1000 "$@"
+    # Both callers capture stdout in a subshell. Export there so stock ash
+    # passes the address through the bounded() function to dbus-send.
+    export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket
+    bounded dbus-send --system --print-reply --reply-timeout=1000 "$@"
 }
 
 blm_owner() {
     reply=$(service_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:com.jci.blm_nms) || return 1
-    printf '%s\n' "$reply" | awk '$1=="string" && $2 ~ /^":[0-9]+[.][0-9]+"$/ {gsub(/"/,"",$2); print $2; found=1} END {exit !found}'
+    while read -r type value rest; do
+        [ "$type" = string ] || continue
+        case $value in '":'[0-9]*.[0-9]*'"') ;; *) continue;; esac
+        value=${value#\"}; value=${value%\"}
+        case ${value#:} in *[!0-9.]*|*.*.*) continue;; esac
+        printf '%s\n' "$value"
+        return 0
+    done <<REPLY
+$reply
+REPLY
+    return 1
 }
 
 # Silent query: 0 idle, 1 NMS uses wlan0, 2 indeterminate ($why, raw $mode_reply).
 mode_query() {
     mode_reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
         com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_reply="rc=$? ${mode_reply:-}"; why='BLM mode query failed'; return 2; }
-    modes=$(printf '%s\n' "$mode_reply" | awk '$1=="int32" {print $2}')
+    modes=; sep=
+    while read -r type value rest; do
+        [ "$type" = int32 ] || continue
+        modes=$modes$sep$value
+        sep='
+'
+    done <<REPLY
+$mode_reply
+REPLY
     case $modes in
         "-9997
 0") why='wireless adapter unavailable (WIFI_GetMode -9997, 0)'; return 2;;
@@ -92,12 +114,21 @@ IPS
     return 1
 }
 
+# The stat comm field can contain spaces. Start ticks are field 22 after its
+# closing parenthesis, and an exited supervisor cannot vouch for readiness.
+proc_start() {
+    { IFS= read -r proc_line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    set -- ${proc_line##*) }
+    [ "$#" -ge 20 ] && [ "$1" != Z ] || return 1
+    proc_born=${20}
+}
+
 # Each child has a private config argument. Verify its proc start time as well
 # before treating a saved PID as ours after an interruption.
 identity() {
     [ -r "$s/$1.child" ] && read -r pid born < "$s/$1.child" || return 1
     case $pid in ''|*[!0-9]*|0|1) return 1;; esac
-    [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$born" ] || return 1
+    proc_start "$pid" && [ "$proc_born" = "$born" ] || return 1
     tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | has_line "$s/$1.conf"
 }
 
@@ -114,27 +145,32 @@ dhcp_live() {
 }
 
 hex2=':[0-9a-fA-F][0-9a-fA-F]'   # one ":xx" of a MAC address, as a case pattern
-facts() {
-    bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
-    enabled=no; raw_state=none
-    if identity hostapd; then
-        info=$(bounded hostapd_cli -p "$s/control" -i wlan0 status); status_rc=$?
-        [ "$status_rc" = 0 ] || info=
-        # Fields belong to the single BSS actually installed by hostapd.
-        while IFS= read -r field; do
-            case $field in
-                state=*) raw_state=${field#*=}; [ "$raw_state" != ENABLED ] || enabled=yes;;
-                bssid\[0\]=*) bssid=${field#*=};;
-                channel=*) actual_chan=${field#*=};;
-                freq=*) freq=${field#*=};;
-            esac
-        done <<STATUS
+read_beacon() {
+    bssid=unknown; actual_chan=unknown; freq=unknown; enabled=no; raw_state=none
+    info=$(bounded hostapd_cli -p "$s/control" -i wlan0 status); status_rc=$?
+    [ "$status_rc" = 0 ] || return 1
+    # Fields belong to the single BSS actually installed by hostapd.
+    while IFS= read -r field; do
+        case $field in
+            state=*) raw_state=${field#*=}; [ "$raw_state" != ENABLED ] || enabled=yes;;
+            bssid\[0\]=*) bssid=${field#*=};;
+            channel=*) actual_chan=${field#*=};;
+            freq=*) freq=${field#*=};;
+        esac
+    done <<STATUS
 $info
 STATUS
-        # First ENABLED STATUS already read by this start attempt.
-        if [ "${1:-}" = start ] && [ "$enabled" = yes ] && [ -z "$enabled_up" ]; then
-            now; enabled_up=$now_up
-        fi
+    [ "$enabled" = yes ]
+}
+
+facts() {
+    ip=unknown; dhcp=down
+    bssid=unknown; actual_chan=unknown; freq=unknown; enabled=no; raw_state=none
+    identity hostapd && read_beacon
+    if [ "${1:-}" = start ]; then
+        [ "$enabled" = yes ] || return 1
+        if [ -z "$enabled_up" ]; then now; enabled_up=$now_up; fi
+        facts_rounds=$((facts_rounds+1))
     fi
     have_addr && ip=$ap_ip
     dhcp_live && dhcp=up
@@ -151,7 +187,8 @@ status() {
         set_network "${saved_ip:-192.168.53.1}"; then
         if [ -f "$s/ready" ] && read -r expected supervisor born < "$s/ready" &&
             [ -n "$supervisor" ] && [ -n "$born" ] && [ ! -f "$s/stop" ] &&
-            [ "$(awk '$3!="Z" {print $22}' "/proc/$supervisor/stat" 2>/dev/null)" = "$born" ] &&
+            case $supervisor in ''|*[!0-9]*|0|1) false;; *) true;; esac &&
+            proc_start "$supervisor" && [ "$proc_born" = "$born" ] &&
             facts &&
             [ "$(blm_owner)" = "$expected" ] && idle_mode; then ready=yes; else ready=no; fi
     else
@@ -274,7 +311,7 @@ down_wait=32
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
-    rm -f "$s/ready" || return 1
+    rm -f "$s/ready" "$s/marker.wait" "$s/carrier.wait" || return 1
     clean_rc=0
     drained=no
     if identity hostapd; then
@@ -352,15 +389,44 @@ radio_evidence() {
     log "uptime $(uptime_s)"
 }
 
+stock_marker_ready() { [ -f "$marker" ]; }
+
+# Publish the waiter's PID only after arming USR1. Check the condition on
+# both sides of the sleep launch, in case the edge races its PID assignment.
+# A trapped signal interrupts ash's wait even if the child is still alive.
+wake_radio_tick() {
+    if [ -n "$radio_sleep" ] && "$1"; then
+        kill "$radio_sleep" 2>/dev/null || :
+    fi
+}
+
+wait_radio_tick() {
+    "$1" && return 0
+    sleep 1 8>&- 9>&- &
+    radio_sleep=$!
+    wake_radio_tick "$1"
+    wait "$radio_sleep" || wait "$radio_sleep" || :
+    radio_sleep=
+}
+
 # The worker starts at ~25 s of uptime and the BLM reaches STARTED at 37-42 s
 # (adv1 fable-b F2): an indeterminate answer is retried inside the 60 s boot
 # grace; only "NMS is using wlan0" is a definite refusal.
 preflight() {
     elapsed=0; owner=; mode_reply=; why=
+    marker_up=; marker_polls=0; owner_rounds=0
     diag=preflight_evidence
+    radio_sleep=; marker_waiting=no
     while :; do
         [ ! -f "$s/stop" ] || exit 0
         if markers; then
+            if [ "$marker_waiting" = yes ]; then
+                trap '' USR1
+                : > "$s/marker.wait"
+                marker_waiting=no
+            fi
+            if [ -z "$marker_up" ]; then now; marker_up=$now_up; fi
+            owner_rounds=$((owner_rounds+1))
             if owner=$(blm_owner); then
                 mode_query; mode_rc=$?
                 if [ "$mode_rc" = 0 ]; then now; restore_up=$now_up; break; fi
@@ -369,15 +435,25 @@ preflight() {
                 owner=; why='cannot identify BLM owner'
             fi
         else
+            marker_polls=$((marker_polls+1))
             why="stock network or BLM restore incomplete, missing:$missing"
         fi
         [ "$elapsed" -lt 60 ] || die "$why after 60 s"
-        sleep 1
+        if [ -n "$missing" ]; then
+            if [ "$marker_waiting" = no ]; then
+                trap 'wake_radio_tick stock_marker_ready' USR1
+                printf '%s\n' "$$" > "$s/marker.wait"
+                marker_waiting=yes
+            fi
+            wait_radio_tick stock_marker_ready
+        else
+            sleep 1
+        fi
         elapsed=$((elapsed+1))
     done
     if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
-    flags=$(cat "$sys/flags") || die 'cannot read wlan0 flags'
+    read -r flags < "$sys/flags" || die 'cannot read wlan0 flags'
     [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
     is_managed "$kind" || die 'wlan0 is not idle in managed mode'
@@ -385,11 +461,21 @@ preflight() {
     [ -z "$ips" ] || die 'wlan0 already has an IPv4 address'
     for selector in root match; do
         routes=$(ip -4 route show table all "$selector" "$subnet") || die 'cannot check subnet routes'
-        if printf '%s\n' "$routes" | grep -Ev '^($|default[[:space:]])' | grep -q .; then die "$subnet overlaps a route"; fi
+        while IFS= read -r route; do
+            case $route in ''|default[[:space:]]*) ;; *) die "$subnet overlaps a route";; esac
+        done <<ROUTES
+$routes
+ROUTES
     done
     rules=$(iptables -S) || die 'cannot inspect stock firewall'
-    printf '%s\n' "$rules" | has_line '-P INPUT DROP' || die 'expected stock INPUT policy'
-    if printf '%s\n' "$rules" | grep -q wcp_packets; then die 'wireless CarPlay firewall active'; fi
+    dropping=no; carplay=no
+    while IFS= read -r rule_line; do
+        case $rule_line in '-P INPUT DROP') dropping=yes;; *wcp_packets*) carplay=yes;; esac
+    done <<RULES
+$rules
+RULES
+    [ "$dropping" = yes ] || die 'expected stock INPUT policy'
+    [ "$carplay" = no ] || die 'wireless CarPlay firewall active'
     # No ip6tables on this rootfs: stock start_wifi.sh disables IPv6 on wlan0
     # except in TDE test mode, which would expose the anonymous D-Bus ports (opus-a F5).
     v6=${WAA_PROC_SYS:-/proc/sys}/net/ipv6/conf/wlan0/disable_ipv6
@@ -401,6 +487,7 @@ preflight() {
         v6_off=$(cat "$v6") || die 'cannot read wlan0 IPv6 state'
         [ "$v6_off" = 1 ] || die 'IPv6 enabled on wlan0'
     fi
+    now; owner_up=$now_up
 }
 
 # Preflight's ownership facts can age while it checks the network or flushes the
@@ -419,7 +506,7 @@ recheck_owner() {
 
 # Failure path only (opus-b F6): why hostapd did not reach ENABLED.
 start_evidence() {
-    log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
+    log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none} link_polls=${link_polls:-0} facts_rounds=${facts_rounds:-0}"
     radio_evidence
     # (never a line that names the network: of the rows with "ssid" only the driver's fixed
     # ERROR rows stay, which carry no value and can be the reason itself; "bssid" rows stay)
@@ -458,6 +545,41 @@ start_child() {
     }
 }
 
+start_stop_check() {
+    [ -f "$s/stop" ] || return 0
+    log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
+    start_evidence
+    exit 0
+}
+
+carrier_ready() {
+    carrier=
+    { read -r carrier < "$sys/carrier"; } 2>/dev/null || :
+    [ "$carrier" = 1 ]
+}
+
+# Start the ordinary readiness rounds at the carrier edge or after a single
+# fallback tick. Those rounds alone query hostapd.
+wait_link() {
+    [ -e "$sys/carrier" ] || return 0
+    for attempt in first second; do
+        start_stop_check
+        kill -0 "$host_pid" 2>/dev/null || return 0
+        link_polls=$((link_polls+1))
+        if carrier_ready; then
+            now; carrier_up=$now_up
+            return 0
+        fi
+        if [ "$attempt" = first ]; then
+            trap 'wake_radio_tick carrier_ready' USR1
+            printf '%s\n' "$$" > "$s/carrier.wait"
+            wait_radio_tick carrier_ready
+            trap '' USR1
+            : > "$s/carrier.wait"
+        fi
+    done
+}
+
 # 30 rounds, not 60: a round costs about 2.3 s on the car (about 60 ms a
 # command at 70 s of uptime, v1.6.1's rows) and up to 5 s when hostapd does not
 # answer, and the daemon ends a try after 180 s by "down", so the reason below
@@ -467,7 +589,8 @@ start_child() {
 # Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
-    ready_facts=no; enabled_up=
+    ready_facts=no; enabled_up=; carrier_up=; link_polls=0; facts_rounds=0
+    enabled=no; raw_state=none
     # A stop request since the last check (one during the ownership recheck, the address
     # and rules, or while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
@@ -476,14 +599,11 @@ start_ap() {
     # The same for a stop that came while hostapd journalled itself: no DHCP.
     [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
-    attempt=0
-    while [ "$attempt" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
-        attempt=$((attempt+1))
-        if [ -f "$s/stop" ]; then
-            log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
-            start_evidence
-            exit 0
-        fi
+    wait_link
+    rounds=0
+    while [ "$rounds" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
+        start_stop_check
+        rounds=$((rounds+1))
         if facts start; then ready_facts=yes; return 0; fi
         sleep 1
         identity hostapd || { failed='hostapd exited during readiness'; fell=tuned-exited; return 1; }
@@ -617,6 +737,8 @@ elif [ "$had_mark" = 1 ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
 write_configs "$profile" || die 'cannot write private AP configuration'
 unset key
+proc_start "$$" || die 'cannot identify supervisor'
+supervisor_born=$proc_born
 : > "$s/leases" || die 'cannot create lease file'
 flock -u 8 || die 'cannot release control lock'
 preflight
@@ -645,16 +767,17 @@ if [ "$profile" = tuned ]; then
 fi
 # A stop during the flash write must end the start before wlan0 changes.
 [ ! -f "$s/stop" ] || exit 0
-recheck_owner
 radio_memory
-cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
-touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
+recheck_owner
+read -r station_mac < "$sys/address" &&
+    printf '%s\n' "$station_mac" > "$s/station.mac" || die 'cannot record the station MAC'
+: > "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
 now; radio_from=$now_ms
 # pre_ms runs from worker entry through admission, the try mark, address and
 # rules. start_ms on the ready row counts from here.
 pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
-log "starting radio at uptime $now_up pre_ms=$pre_ms restore_up=${restore_up:--} tuned_mark=$had_mark refused=$had_refused"
+log "starting radio at uptime $now_up pre_ms=$pre_ms marker_up=${marker_up:--} restore_up=${restore_up:--} owner_up=${owner_up:--} marker_polls=$marker_polls owner_rounds=$owner_rounds tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
@@ -673,8 +796,10 @@ if [ "$fallen" = yes ]; then
     start_ap || die "$failed"
 fi
 # (facts just ended start_ap's wait: not read again, 1-2 s of spawns on the car)
-[ "$(blm_owner)" = "$owner" ] && { [ "$ready_facts" = yes ] || facts start; } && idle_mode ||
+[ "$(blm_owner)" = "$owner" ] &&
+    { [ "$ready_facts" = yes ] || facts start; } && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
+now; facts_up=$now_up
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no
 case $profile/$reason in plain/first-choice|plain/tuned-retry)
@@ -716,18 +841,18 @@ if ip route change "$subnet" dev wlan0 proto kernel scope link src "$ap_ip" rto_
 else
     log "tcp_tune rto_min=failed rc=$?"
 fi
-born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
-printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
+[ ! -f "$s/stop" ] || exit 0
+{
+    printf '%s %s %s\n' "$owner" "$$" "$supervisor_born" &&
+    if read -r host_id < "$s/hostapd.child" && read -r dhcp_id < "$s/dhcp.child"; then
+        printf 'v2 %s %s %s %s %s %s %s\n' "${facts_up:--}" "$ip" "$bssid" "$freq" "$dhcp" "$host_id" "$dhcp_id"
+    fi
+} > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
-# hostapd's low-ack rule: on the driver's report of a station after 100 failed frames hostapd may
-# disassociate it ("disconnected due to excessive missing ACKs"), a liveness rule inside the receiver's
-# tolerance. The stock hostapd 2.6 accepts disassoc_low_ack and its default is 0 (off): its BSS defaults
-# leave the field of the zero-allocated configuration alone, and the low-ack handler tests that field
-# before it disassociates. Both profiles pin the stock default; the row names the value in force.
-low_ack=$(sed -n 's/^disassoc_low_ack=//p' "$s/hostapd.conf" 2>/dev/null); [ -n "$low_ack" ] || low_ack=0
-log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack uapsd=0 hostapd_up=${hostapd_up:--} enabled_up=${enabled_up:--}"
+# Both generated configurations pin disassoc_low_ack=0, the stock default.
+log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=0 uapsd=0 hostapd_up=${hostapd_up:--} carrier_up=${carrier_up:--} enabled_up=${enabled_up:--} facts_up=${facts_up:--} link_polls=$link_polls facts_rounds=$facts_rounds"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

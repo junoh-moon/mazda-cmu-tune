@@ -17,7 +17,20 @@ creds = "AA #1\n key $with spaces\n"
 
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
+    # QEMU linux-user fabricates its own /proc/PID/stat start ticks from
+    # CLOCK_BOOTTIME at task initialization. Another process reads the real
+    # kernel ticks, which can be one tick earlier. The thread-group leader's
+    # task stat gives the kernel ticks to both readers and keeps the parser.
+    product = Path(ap[-1])
+    controller = d / "ap.sh"
+    source = product.read_text()
+    self_stat = '"/proc/$1/stat"'
+    assert source.count(self_stat) == 1
+    controller.write_text(source.replace(self_stat, '"/proc/$1/task/$1/stat"'))
+    (d / "lib.sh").symlink_to(product.with_name("lib.sh"))
+    ap[-1] = str(controller)
     env = radio_fixture(d)
+    (d / "sys/carrier").write_text("1\n")
     env.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
     wrapper = d / "bin/sh"
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(shell) + ' "$@"\n')
@@ -67,8 +80,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
         assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
         assert "7a:11" not in rows, rows
-        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ restore_up=([0-9.]+) tuned_mark=0 refused=0\n", rows)
-        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
+        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ marker_up=[0-9.]+ restore_up=([0-9.]+) owner_up=[0-9.]+ marker_polls=0 owner_rounds=1 tuned_mark=0 refused=0\n", rows)
+        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) carrier_up=[0-9.]+ enabled_up=([0-9.]+) facts_up=[0-9.]+ link_polls=\d+ facts_rounds=1\n", rows)
         assert start and ready, "stock ash startup timestamps are missing"
         launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
         assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
@@ -137,12 +150,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert [l for l in (d / "calls").read_text()[len(before):].splitlines()
             if l.startswith("dbus-send") and "WIFI_GetMode" in l].__len__() == 1
     del env["WAA_GUARD"]
-    (d / "bin/sleep").symlink_to("/bin/true")
+    sleep = d / "bin/sleep"
+    sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$FIXTURE/marker-sleeps"\n')
+    sleep.chmod(0o755)
     (d / "var/blmnms_bootjdg").unlink()
     before = (d / "calls").read_text()
     r = up()
     assert r.returncode == 1 and r.stderr.count("restore incomplete, missing: blmnms_bootjdg after 60 s") == 1, r
     assert "preflight missing: blmnms_bootjdg" in r.stderr, r
+    launches = (d / "marker-sleeps").read_text().splitlines()
+    assert launches == ["1"] * 60, f"stock ash marker sleep budget: {len(launches)} launches"
+    print("PASS stock ash marker refusal after 60 one-second sleeps")
     assert "dbus-send" not in (d / "calls").read_text()[len(before):]
 
     (d / "result").write_text("0")

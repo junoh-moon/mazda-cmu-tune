@@ -48,7 +48,7 @@ int read_text(const char *path, char *buf, size_t cap)
    and its bad minutes never gave it back (70 detail rows refused); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
    rows before 2026-11-23: 12.9 h to 25.9 h). */
-enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 32768, BYTES_PER_SEC = 56 };
+enum { LOG_SEGMENT = 2112 * 1024, BURST_BYTES = 32768, BYTES_PER_SEC = 56 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -70,12 +70,14 @@ static int64_t alone_at = INT64_MIN / 2;
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
-/* Use only refill the main bucket would discard. The path burst is included in
+/* Use only refill the main bucket would discard. Both bursts are included in
    the ten-hour retention bound; short credit starts empty and is never drawn
    again on a same-boot restart. Keep room for a loss receipt. Paths are filled
    first: a short-gap row may spend only the surplus left after the path budget
-   is full, so a busy minute's paths are never starved by one. */
-enum { PATH_BURST = 1536, SHORT_BURST = 1536, PATH_RECEIPT = 64 };
+   is full, so a busy minute's paths are never starved by one. A widest short
+   row (69 B) needs its 64 B receipt reserve; 384 B also keeps the boot-87 end
+   row and the three-gap car minute, and the retention bound allows 409 B. */
+enum { PATH_BURST = 1536, SHORT_BURST = 384, PATH_RECEIPT = 64 };
 static int64_t path_credit = PATH_BURST * 1000;
 static int64_t short_credit;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */

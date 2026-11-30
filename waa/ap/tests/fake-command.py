@@ -81,6 +81,9 @@ elif name == "iptables":
             + ((d / "policy").read_text() if (d / "policy").exists() else "DROP")
         )
     elif args[0] == "-C":
+        if (d / "miss-first-facts").exists() and (d / "hostapd-configs").exists():
+            (d / "miss-first-facts").replace(d / "first-facts-missed")
+            sys.exit(1)
         sys.exit(0 if rule in rules else 1)
     elif args[0] == "-A":
         p.write_text("".join(r + "\n" for r in rules + [rule]))
@@ -233,9 +236,14 @@ elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "hostapd-status-delay").exists():
         time.sleep(float((d / "hostapd-status-delay").read_text()))
-    if (d / "no-beacon").exists():
+    if (d / "no-beacon").exists() or (
+        (d / "carrier-gated").exists() and (d / "sys/carrier").read_text().strip() == "0"
+    ):
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
+    if (d / "enable-on-second-status").exists():
+        (d / "enable-on-second-status").replace(d / "initial-disabled")
+        state = "HT_SCAN"
     state = refused() or state
     conf = d / "ap/hostapd.conf"
     chan = next((int(l[8:]) for l in conf.read_text().splitlines() if l.startswith("channel=")), 6) if conf.exists() else 6
@@ -284,7 +292,8 @@ elif name == "hostapd":
     # hostapd 2.6 exits without removing its stations (radio-claude/REPORT.md):
     # TERM here leaves station-list as it is.
     (d / "kind").write_text("AP")
-    (d / "sys/address").write_text("02:10:20:30:40:51\n")
+    bssid = d / "bssid"
+    (d / "sys/address").write_text(bssid.read_text() if bssid.exists() else "02:10:20:30:40:51\n")
     ctrl = d / "ap/control"
     ctrl.mkdir(exist_ok=True)
     endpoint = ctrl / "wlan0"
@@ -335,6 +344,12 @@ elif name == "udhcpd":
         import signal
         delay = float((d / "dhcp-exit-delay").read_text())
         signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
+    if (d / "hold-dhcp-bind").exists():
+        # Exercise a DHCP process whose socket is still pending at the carrier wait.
+        # A premature STATUS releases it so the old fixture can observe the late bind.
+        while ((d / "hold-dhcp-bind").exists() and
+               "hostapd_cli " not in (d / "calls").read_text()):
+            time.sleep(0.025)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino

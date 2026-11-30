@@ -122,6 +122,7 @@ int bds_same(const struct record *r);
 void address_health(void);
 int address_watch_fd(void);
 int address_sync_fd(void);
+int address_current(void);
 void address_update(int watch_ready, int sync_ready);
 void address_stop(void);
 void close_inherited(int keep);
@@ -158,15 +159,20 @@ int ap_start(void);
 #define AP_STATUS_DIAL_MS 5000   /* the daemon's loop waits for it at a dial */
 #define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
 enum { AP_DEFAULT_CHANNEL = 6, AP_DEFAULT_MHZ = 2407 + 5 * AP_DEFAULT_CHANNEL };
+int ap_ready_same(const char *path, unsigned long long generation);
+int ap_ready_proof(const char *path, char ip[16], char mac[18], unsigned *freq,
+                   unsigned long long *generation, unsigned expected_mhz, int freshness_ms);
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout, unsigned expected_mhz);
 int ap_down(void);
 int ap_down_needed(void);
 void ap_log_sync(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);
+void ap_wake_waiter(const char *file);
 void ap_logs(void);
 int ap_log_fd(void);
 void ap_reap_pending(void);
 int ap_preflight_owner(void);
+int ap_marker_wait_expired(void);
 int ap_guard(int argc, char **argv);
 #endif

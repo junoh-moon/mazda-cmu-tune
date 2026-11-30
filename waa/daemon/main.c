@@ -44,6 +44,7 @@ static struct {
     int from_signal, writing_hold, start_started, joined, hold_only;
     int btstart_seen, cutoff_query_used, wired_seen;
     int64_t fallback_due, signal_query_after, ap_facts_at, arm_ack_ms;
+    unsigned long long ap_generation;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
@@ -708,16 +709,19 @@ static void arm(void)
         d.blocked = "boot-listen";
         return;
     }
-    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ)) {
+    d.ap_generation = 0;
+    int age = ap_ready_proof(d.ready, d.ip, d.mac, &d.freq, &d.ap_generation, AP_DEFAULT_MHZ, AP_FACTS_FRESH_MS);
+    if (age < 0 && ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ)) {
         defer_admission("ap-facts");
         return;
     }
-    d.ap_facts_at = wpp_now_ms();
+    d.ap_facts_at = wpp_now_ms() - (age < 0 ? 0 : age);
     d.blocked = NULL;
     if (!arm_memory_ok())
         return;
-    if (wpp_now_ms() >= d.next_lapse)
-        note("ap_ready ip=%s bssid=%s frequency=%u dhcp=up", d.ip, d.mac, d.freq);
+    if (age >= 0 || wpp_now_ms() >= d.next_lapse)
+        note("ap_ready ip=%s bssid=%s frequency=%u dhcp=up source=%s proof_age_ms=%d",
+             d.ip, d.mac, d.freq, age < 0 ? "status" : "worker", age);
     if (stopping || shim_state(&s) || generation_ended(&s) || shim_blocked(&s) ||
         !listen_confirmed(s.gen))
         return;
@@ -1015,7 +1019,13 @@ static int prepare_start(void)
     char ip[16], mac[18];
     unsigned freq;
     int recheck = wpp_now_ms() - d.ap_facts_at > AP_FACTS_FRESH_MS;
-    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
+    if (!recheck && d.ap_generation) {
+        unsigned long long generation;
+        recheck = ap_ready_proof(d.ready, ip, mac, &freq, &generation, AP_DEFAULT_MHZ, AP_FACTS_FRESH_MS) < 0 ||
+                  strcmp(ip, d.ip) || strcmp(mac, d.mac) || freq != d.freq;
+    }
+    if ((d.ap_generation && !ap_ready_same(d.ready, d.ap_generation)) ||
+        (recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
                      freq != d.freq)) ||
         access(d.ready, F_OK)) {
         defer_admission("ap-lost-before-offer");
@@ -1582,7 +1592,7 @@ static int run(void)
     int no_dial_kept = 0;
     int last_query = INT_MIN, watch = -1, shim_watch = -1, read_bus = 1;
     int wifi_checked = 0, wifi_watched = 0, pick_watch = -1, wifi_watch = -1, wifi_finished = 0;
-    const char *pick_name = NULL, *wifi_name = NULL;
+    const char *pick_name = NULL, *wifi_name = NULL, *blm_name = NULL;
     /* Recovery checks Wi-Fi startup and fences old AP/receiver ownership
        before the AP starts, while the parent can hold a pending dial. */
     struct receiver initial;
@@ -1625,6 +1635,7 @@ static int run(void)
     int64_t next_memory = 0, next_wifi = 0, wifi_deadline = boot + 60000;
     int cleaning_worker = 0;
     watch_shim(&watch, &shim_watch);
+    int blm_watch = -1, check_blm = 0;
     d.ready_ms = -1; /* ignore stale markers until our own worker starts */
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -1666,9 +1677,10 @@ static int run(void)
                                           IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
             next_wifi = 0; /* check after watching, including an already-published row */
         } else if (wifi_watched && wifi_checked && !wifi_boot_pending()) {
-            if (pick_watch >= 0 && pick_watch != shim_watch)
+            /* The selector and BLM marker normally share the /tmp watch. */
+            if (pick_watch >= 0 && pick_watch != shim_watch && pick_watch != blm_watch)
                 inotify_rm_watch(watch, pick_watch);
-            if (wifi_watch >= 0 && wifi_watch != pick_watch && wifi_watch != shim_watch)
+            if (wifi_watch >= 0 && wifi_watch != pick_watch && wifi_watch != shim_watch && wifi_watch != blm_watch)
                 inotify_rm_watch(watch, wifi_watch);
             pick_watch = wifi_watch = -1;
             wifi_watched = 0;
@@ -1753,6 +1765,11 @@ static int run(void)
                 if (ap_start())
                     note("ap_launch_failed");
                 else {
+                    if (watch >= 0 && !radio_boot_ready()) {
+                        blm_watch = watch_wifi_file(watch, setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"),
+                                                    &blm_name, IN_CREATE | IN_MOVED_TO);
+                        check_blm = 1; /* The marker may have appeared before we subscribed. */
+                    }
                     note("ap_start bds=%ld start=%llu", d.record.pid, d.record.born);
                     ap_log_sync();
                 }
@@ -1809,6 +1826,18 @@ static int run(void)
                 ap_sampled = 1;
                 no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
                 no_dial_at = d.ready_ms + no_dial_ms;
+            }
+        }
+        if (blm_watch >= 0) {
+            int waiting = worker_started && !ap_marker_wait_expired();
+            int ready = waiting && check_blm && radio_boot_ready();
+            check_blm = 0;
+            if (ready)
+                ap_wake_waiter("marker.wait");
+            if (ready || !waiting) {
+                if (blm_watch != pick_watch && blm_watch != wifi_watch && blm_watch != shim_watch)
+                    inotify_rm_watch(watch, blm_watch);
+                blm_watch = -1;
             }
         }
         if ((d.record.pid || d.record.stopped) && !bus && now >= next_bus) {
@@ -2046,6 +2075,8 @@ static int run(void)
                         inotify_rm_watch(watch, shim_watch);
                     shim_watch = -1; /* keep selector and stock Wi-Fi watches alive */
                 }
+                if ((e->mask & IN_Q_OVERFLOW) || (e->len && e->wd == blm_watch && !strcmp(e->name, blm_name)))
+                    check_blm = 1;
                 if (e->len && e->wd == pick_watch && !strcmp(e->name, pick_name))
                     next_wifi = 0;
                 if (e->len && e->wd == wifi_watch && !strcmp(e->name, wifi_name)) {

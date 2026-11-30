@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -60,9 +61,8 @@ enum { EVENT_RESERVE = 2048 };
    and the one row every reader waits for (finish) came last. The long-run
    rate stays 56 B/s; flash takes at most 8 KiB more once. */
 enum { KEY_DEBT = 8192 };
-/* A refused event or key row writes the pending count alone, uncharged, at most once per COUNT_ALONE_MS
-   (about 50 bytes a minute at most, 0.8 B/s beside the 56): a refused finish leaves a trace, and a flood
-   that never leaves room for the count beside a row still shows its drops. */
+/* A refused event or key row writes the pending count alone at most once
+   per minute, even at the borrow floor. */
 enum { COUNT_ALONE_MS = 60000 };
 static int64_t alone_at = INT64_MIN / 2;
 
@@ -70,41 +70,82 @@ static int64_t alone_at = INT64_MIN / 2;
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
+static int64_t credit_at = -1;
+/* Forked writers keep their local admission state. Transfer their physical
+   bytes to the coordinator so a child's copy of the budget can't refill it.
+   A cumulative 32-bit count needs only ARM's native atomic operations. */
+static unsigned *child_bytes;
+static unsigned child_seen;
+static pid_t log_owner;
+
+int log_share_budget(void)
+{
+    void *p = mmap(NULL, sizeof *child_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return -1;
+    child_bytes = p;
+    log_owner = getpid();
+    return 0;
+}
 /* Use only refill the main bucket would discard. Both bursts are included in
    the ten-hour retention bound; short credit starts empty and is never drawn
    again on a same-boot restart. Keep room for a loss receipt. Paths are filled
    first: a short-gap row may spend only the surplus left after the path budget
    is full, so a busy minute's paths are never starved by one. A widest short
-   row (69 B) needs its 64 B receipt reserve; 384 B also keeps the boot-87 end
-   row and the three-gap car minute, and the retention bound allows 409 B. */
+   row (69 B) needs its 64 B receipt reserve. */
 enum { PATH_BURST = 1536, SHORT_BURST = 384, PATH_RECEIPT = 64 };
 static int64_t path_credit = PATH_BURST * 1000;
 static int64_t short_credit;
+/* Receipts are mandatory. Their own bounded burst protects reconnect and
+   event credit from a busy keeper. Only excess receipt bytes become ordinary
+   debt. Refill this burst last from credit that would otherwise be discarded. */
+enum { RECEIPT_BURST = 8192 };
+static int64_t receipt_credit = RECEIPT_BURST * 1000;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
 /* A refused short-gap row is reported once per gap minute, never once per retry. */
 static unsigned short_overflow;
 static int64_t short_counted[4]; /* gap minutes already counted (the preload's ring size) */
 static int detail_key;                 /* log_detail_key */
-/* floor: the credit (bytes) that must remain after the row; negative: debt */
-static int spend(size_t bytes, int64_t floor)
+static void spend_receipt(size_t bytes)
 {
-    static int64_t last = -1;
-    int64_t now = wpp_now_ms();
-    if (last >= 0) {
-        credit += (now - last) * BYTES_PER_SEC;
+    int64_t cost = (int64_t)bytes * 1000;
+    int64_t covered = cost < receipt_credit ? cost : receipt_credit;
+    receipt_credit -= covered;
+    credit -= cost - covered;
+}
+
+static void refill_credit(int64_t now)
+{
+    if (child_bytes) {
+        unsigned seen = __atomic_load_n(child_bytes, __ATOMIC_RELAXED);
+        spend_receipt(seen - child_seen);
+        child_seen = seen;
+    }
+    if (credit_at >= 0) {
+        credit += (now - credit_at) * BYTES_PER_SEC;
         if (credit > BURST_BYTES * 1000) {
             int64_t spare = credit - BURST_BYTES * 1000;
             int64_t want = PATH_BURST * 1000 - path_credit;
             int64_t take = spare < want ? spare : want;
             path_credit += take;
             spare -= take;
-            short_credit += spare;
-            if (short_credit > SHORT_BURST * 1000)
-                short_credit = SHORT_BURST * 1000;
+            want = SHORT_BURST * 1000 - short_credit;
+            take = spare < want ? spare : want;
+            short_credit += take;
+            spare -= take;
+            receipt_credit += spare;
+            if (receipt_credit > RECEIPT_BURST * 1000)
+                receipt_credit = RECEIPT_BURST * 1000;
             credit = BURST_BYTES * 1000;
         }
     }
-    last = now;
+    credit_at = now;
+}
+
+/* floor: the credit (bytes) that must remain after the row; negative: debt */
+static int spend(size_t bytes, int64_t floor)
+{
+    refill_credit(wpp_now_ms());
     if (credit - (int64_t)bytes * 1000 < floor * 1000)
         return 0;
     credit -= bytes * 1000;
@@ -189,7 +230,19 @@ static int seal_log(int dir)
 {
     return sync_log_file() || rename("daemon.log", "daemon.log.1") || fsync(dir);
 }
-static int append_log_untimed(const char *line, int durable)
+enum append_budget { PREPAID, RECEIPT_DEBT };
+
+static void charge_written(size_t bytes, enum append_budget budget, int child)
+{
+    if (child) {
+        __atomic_fetch_add(child_bytes, (unsigned)bytes, __ATOMIC_RELAXED);
+    } else if (budget == RECEIPT_DEBT) {
+        refill_credit(wpp_now_ms());
+        spend_receipt(bytes);
+    }
+}
+
+static int append_log_untimed(const char *line, int durable, enum append_budget budget)
 {
     struct stat st;
     int rc = -1;
@@ -231,10 +284,19 @@ static int append_log_untimed(const char *line, int durable)
     }
     int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
+        int child = child_bytes && getpid() != log_owner;
         size_t mark = strlen(dropped);
-        if (mark && write(fd, dropped, mark) != (ssize_t)mark)
-            perror("daemon.log rotation row");
-        if (write(fd, line, len) != (ssize_t)len)
+        if (mark) {
+            ssize_t written = write(fd, dropped, mark);
+            if (written > 0)
+                charge_written((size_t)written, RECEIPT_DEBT, child);
+            if (written != (ssize_t)mark)
+                perror("daemon.log rotation row");
+        }
+        ssize_t written = write(fd, line, len);
+        if (written > 0)
+            charge_written((size_t)written, budget, child);
+        if (written != (ssize_t)len)
             perror("daemon.log");
         else if (!durable || (!fsync(fd) && !fsync(dir)))
             rc = 0; /* the current name may have just been created by rotation */
@@ -246,12 +308,17 @@ done:
     return rc;
 }
 
-static int append_log(const char *line, int durable)
+static int append_charged(const char *line, int durable, enum append_budget budget)
 {
     int64_t since = wpp_now_ms();
-    int rc = append_log_untimed(line, durable);
+    int rc = append_log_untimed(line, durable, budget);
     log_timed(since);
     return rc;
+}
+
+static int append_log(const char *line, int durable)
+{
+    return append_charged(line, durable, PREPAID);
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
@@ -335,32 +402,32 @@ static int vnote(int kind, const char *fmt, va_list ap)
     }
     remember_decision(line, line + n);
     if (kind == ROW_CHECKPOINT)
-        return append_log(line, 1) == 0;
+        return append_charged(line, 1, RECEIPT_DEBT) == 0;
     if ((kind == ROW_EVENT && log_key_row(line + n)) || (kind == ROW_BULK && detail_key))
         kind = ROW_KEY;
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
-       detail rows the event reserve kept out, which leave no marker of their own); a receipt carries it
-       uncharged like itself. */
+       detail rows the event reserve kept out, which leave no marker of their own). A keeper
+       receipt carries it even at the floor, with both writes charged against the refill. */
     char count[96] = "";
     if (dropped || dropped_bulk)
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
     int with = kind == ROW_RECEIPT && *count;
     int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
     if (admit > 0 && with) {
-        append_log(count, 0);
+        append_charged(count, 0, kind == ROW_RECEIPT ? RECEIPT_DEBT : PREPAID);
         dropped = dropped_bulk = 0;
     }
     int64_t now = wpp_now_ms();
     if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        append_log(count, 0);
+        append_charged(count, 0, RECEIPT_DEBT);
         dropped = dropped_bulk = 0;
         alone_at = now;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
-        append_log(line, 0);
+        append_charged(line, 0, kind == ROW_RECEIPT ? RECEIPT_DEBT : PREPAID);
     return admit > 0;
 }
 
@@ -388,7 +455,7 @@ int note(const char *fmt, ...)
 }
 
 /* The end of a session (main.c finish) or of the daemon (exit): the one short row that is always written,
-   uncharged, when the end's own row was refused or a count is pending (adv14b2 codex L4): the log never
+   as debt, when the end's own row was refused or a count is pending (adv14b2 codex L4): the log never
    lacks both the outcome and the loss counts. At most one per session end or exit, about 80 bytes. */
 void log_final(const char *end, int end_written)
 {
@@ -397,7 +464,7 @@ void log_final(const char *end, int end_written)
     char row[160];
     snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
-    append_log(row, 0);
+    append_charged(row, 0, RECEIPT_DEBT);
     dropped = dropped_bulk = 0;
 }
 
@@ -416,16 +483,19 @@ int log_stall_overflow(unsigned total, unsigned budget, int final)
     char row[80];
     int64_t now = wpp_now_ms();
     int n = snprintf(row, sizeof row, "%lld stall_overflow n=%u budget=%u\n", (long long)now, total, budget);
-    if (path_credit >= n * 1000)
+    enum append_budget funding = RECEIPT_DEBT;
+    if (path_credit >= n * 1000) {
         path_credit -= n * 1000;
-    /* The existing standalone count reserves the minute AFTER its write. Use
-       the minute BEFORE this flush only if it was unused, at most once.
-       Leave alone_at untouched: even an immediate ordinary refusal can report. */
+        funding = PREPAID;
+    }
+    /* With no path credit, allow a periodic receipt only after a quiet
+       receipt interval. Leave alone_at untouched so ordinary refusals can
+       still report. Teardown can always write an outstanding count. */
     else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
         last_spare_receipt = now;
     else if (!final)
         return 0;
-    append_log(row, 0);
+    append_charged(row, 0, funding);
     return 1;
 }
 
@@ -472,8 +542,8 @@ int log_short_overflow(int final)
 }
 
 /* The one receipt row of an archive keep, the only record of what was
-   kept: outside the ordinary credit (adv5 codex-b 3). Bounded by its
-   callers, one row per keep; the capacity cap still applies. */
+   kept. Always written even at the floor (adv5 codex-b 3); recovered from
+   ordinary refill, including when the writer is the forked keeper. */
 void note_receipt(const char *fmt, ...)
 {
     va_list ap;

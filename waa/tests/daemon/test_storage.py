@@ -647,7 +647,9 @@ class Storage(unittest.TestCase):
     # The short budget is separate from the ordinary burst and the path budget.
     # Keep these expectations literal: raising the product constant tenfold must
     # fail these tests rather than rewrite what the budget is allowed to spend.
-    SHORT_BURST = 384   # storage.c SHORT_BURST; the ten-hour bound allows at most 409 B
+    # This fixture checks admission at the chosen row widths, so it won't
+    # distinguish 384 B from 385 B. The retention arithmetic bounds the cap at 409 B.
+    SHORT_BURST = 384   # storage.c SHORT_BURST
     SHORT_ROW = 69      # the widest video_short form (waa/daemon/README.md)
     SHORT_RECEIPT = len("1000000000 short_overflow n=1\n")
     PATH_RECEIPT = 64   # storage.c PATH_RECEIPT, kept in both spill budgets
@@ -751,7 +753,7 @@ class Storage(unittest.TestCase):
         fill = [key(size, f"fill{i}") for i in range(room // size)]
         left = room - size * len(fill)  # above the floor
         self.assertTrue(30 < left < 60, left)
-        # the first refused row writes the count alone (uncharged, once a minute); the second waits
+        # The first refused row writes the count alone (receipt credit); the second waits.
         rows = self.rows_at(fill + ["bca dropped=1", "bca dropped=2", key(left - 6, "near"), "+2000",
                                     key(100, "after"), "+60000", key(100, "later")])
         self.assertFalse([r for r in rows if r.startswith("bca ")], rows[-6:])
@@ -830,7 +832,7 @@ class Storage(unittest.TestCase):
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
         """adv14b2 codex L4, Fable F3: with the borrow spent, a refused finish and the pending dropped count
-        must not both vanish: the session's end (and an orderly exit) writes one short uncharged row with the
+        must not both vanish: the session's end (and an orderly exit) writes one short receipt with the
         count, the end and whether the finish row itself was lost; nothing when nothing is pending."""
         source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
         room = int(re.search(r"BURST_BYTES = (\d+)", source)[1]) + int(re.search(r"KEY_DEBT = (\d+)", source)[1])
@@ -2112,14 +2114,16 @@ class Storage(unittest.TestCase):
         debt = re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)
         self.assertTrue(debt, "storage.c KEY_DEBT not found")
         segment = int(consts[1]) * int(consts[2])
-        # the least a rotation seals, less a burst and the most the session rows may borrow
+        # Price every outstanding burst at the start of the window. The fixed
+        # end-of-window margin is the remainder of the old 37,863 B receipt
+        # allowance after reserving 8 KiB for the receipt burst. It covers
+        # mandatory debt that hasn't had time to refill yet.
         sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
-        # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
-        alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
-        count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
-        path_burst = re.search(r"PATH_BURST = (\d+)", source)
-        self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
-        sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
+        for kind in ("PATH_BURST", "RECEIPT_BURST", "SHORT_BURST"):
+            burst = re.search(rf"{kind} = (\d+)", source)
+            self.assertIsNotNone(burst, f"charge {kind} to retention")
+            sealed -= int(burst[1])
+        sealed -= 29671
         # Every one-off burst the writer can hold must be charged here, not just
         # one it starts with: the short budget fills from discarded refill at any
         # time in the session, so it can be full when a 10-hour window begins.
@@ -2128,15 +2132,85 @@ class Storage(unittest.TestCase):
         self.assertIsNotNone(seed, "charge the short credit to retention")
         self.assertTrue(not seed[1] or seed[1].strip() in ("0", "0LL"),
                         "a short-credit bootstrap spends flash twice")
-        short_burst = re.search(r"SHORT_BURST = (\d+)", source)
-        self.assertIsNotNone(short_burst, "price the short burst to retention")
-        sealed -= int(short_burst[1])
-        hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
+        hours = sealed / int(consts[4]) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.4f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
         # The installer's flash budget counts both segments.
         space = (Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_space.sh").read_text()
         self.assertEqual(int(re.search(r"echo \$\(\((\d+)\*1024 \+", space)[1]) * 1024, 2 * segment)
+
+    def test_writer_retains_ten_hours_with_mandatory_receipts(self):
+        """Saturate the real writer, starting with both surplus buckets full.
+
+        Schedule a keeper look every KEEP_EVERY_MS (main.c), with all four
+        possible writes (leave/reach the floor, prune, summary in snapshot.c)
+        and a stopped status after a child managed to write. Also exercise
+        one-off triggered/exit looks. Price both AP readiness edges (initial
+        plus the single ready-worker retry). The writer can emit one
+        standalone count per minute and one final count and unfunded stall
+        receipt per teardown. Exercise four teardowns per minute as in the
+        daemon's reconnect stress case, plus the separate daemon exit.
+        """
+        duration = 10 * 3600
+        start = 1000000000
+        stamp = len(f"{start} \n")
+        def row(kind, width):
+            return (kind + " pad=").ljust(width - stamp, "x")
+
+        # Starting with an existing pair forces the rotation marker into the
+        # tested segment. Warm up, then spend all the credit the writer can hold.
+        active = self.root / "daemon.log"
+        for path, size in ((active, self.SEG - 64), (self.root / "daemon.log.1", self.SEG)):
+            with path.open("wb") as file:
+                file.truncate(size)
+        trace = [row("radio", 88), "+60000", row("radio", 88)]
+        for size in [210] * 7:
+            trace.append(row("stall_path", size))
+        trace += ["!stall_final", "!stall_minute"]  # spend the path tail and exercise the periodic fallback
+        for minute in range(1, 5):
+            trace.append(f"short_path {minute} " + self.short_row(minute))
+        trace += ["short_path 5 " + self.short_row(5), "!short_final"]
+        trace += [row("radio", 280)] * 146 + [row("radio", 80)]
+
+        # 280 bytes per five seconds is exactly 56 B/s offered. Receipts come
+        # after the ordinary spend so they must still write at the floor.
+        for second in range(0, duration + 1, 5):
+            if second:
+                trace += ["+5000", row("radio", 280)]
+            if second % 30 == 0:
+                trace += ["!detail cpu receipt_pending=1", "!keeper " + row("oem_keep", 383),
+                          row("oem_keep_floor", 130), row("oem_keep_floor", 130),
+                          row("oem_keep_pruned", 130), row("oem_keep_stopped", 80)]
+            if second in (0, 30):
+                trace.append(row("ap_checkpoint", 96))
+            if second in (0, duration):
+                trace += [row("oem_keep", 383)] * 3
+            if second % 60 == 0:
+                trace += ["bca refused=1", "!stall_minute"]
+            if second % 15 == 0:
+                trace += ["finish reason=disconnected", "!stall_final", "!final disconnected"]
+        trace += ["exit reason=sigterm", "!final exit"]
+
+        subprocess.run([FIXTURE, "rows", "-"], cwd=self.root, env=self.env,
+                       input="\n".join(trace) + "\n", text=True, check=True, timeout=120)
+        with active.open("rb") as file:
+            first = int(file.readline().split()[0])
+        run_hours = (first - (start + 60000)) / 3600000
+        self.assertEqual(first, start, f"writer rotated after {run_hours:.4f} h of saturation")
+        contents = active.read_bytes()
+        print(f"writer retained 10 h with receipts, {len(contents)} B in segment "
+              f"(seal threshold {self.SEG - 384} B)", flush=True)
+        self.assertLessEqual(len(contents), self.SEG - 384)
+        self.assertIn(b" log_rotated_unexported ", contents)
+        self.assertEqual(contents.count(b" oem_keep "), duration // 30 + 7)
+        self.assertEqual(contents.count(b" oem_keep_floor "), 2 * (duration // 30 + 1))
+        self.assertEqual(contents.count(b" oem_keep_pruned "), duration // 30 + 1)
+        self.assertEqual(contents.count(b" oem_keep_stopped "), duration // 30 + 1)
+        self.assertEqual(contents.count(b" ap_checkpoint "), 2)
+        self.assertEqual(contents.count(b" stall_overflow "), duration // 15 + 3)
+        self.assertRegex(contents, rb"log_rate_limited dropped=\d+ bulk=[1-9]\d*\n\d+ oem_keep ")
+        self.assertIn(b" end=disconnected end_row=dropped\n", contents)
+        self.assertIn(b" end=exit end_row=dropped\n", contents)
 
     # fable-b F6: the feature stays on for every start for months; a full log
     # drops its oldest segment and keeps the newest rows within the same cap.
@@ -2495,7 +2569,7 @@ class Storage(unittest.TestCase):
         # The fourth column is the reference formatter width for the synthetic
         # sample. Price changes in its output against the observed car width.
         mix = (
-            ("link", 30, 237, 225), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
+            ("link", 30, 237, 225), ("video_short", 30, 0, 0), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
             ("stream-aac3", 30, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
             ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
             ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
@@ -2509,9 +2583,6 @@ class Storage(unittest.TestCase):
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
             ("input", 30, 0, 0), ("video_start", 5, 0, 0),
-            # Not on the car yet: one compact short-gap row per minute, priced at the width the daemon
-            # actually writes (car_width 0 => the sample's own length), once per minute of the mix.
-            ("video_short", 30, 0, 0),
             ("stall_path", 17, 0, 0),
             ("ap_checkpoint", 1, 0, 0), ("ap_snapshot", 1, 0, 0),
         )
@@ -2535,29 +2606,35 @@ class Storage(unittest.TestCase):
                     copies = int(minute == 0)  # one AP start in this half hour
                 payload_width = car_width - reference + len(samples[family])
                 messages = full_rows.get(family, [(family + " ").ljust(payload_width, "x")])
-                trace.extend(messages * copies)
-                expected[family] += copies * len(messages)
+                if family == "video_short":
+                    # A histogram is a measurement. Start asserting coverage once
+                    # the first elapsed minute has supplied real surplus.
+                    if minute:
+                        trace.append(f"short_path {minute} " + samples[family].decode())
+                    expected[family] += bool(minute)
+                else:
+                    trace.extend(messages * copies)
+                    expected[family] += copies * len(messages)
         out = self.root / "road-mix"
         out.mkdir()
         subprocess.run([FIXTURE, "rows", "-"], cwd=out, env=self.env, text=True, check=True,
                        input="\n".join(trace) + "\n", timeout=60)
         log = (out / "daemon.log").read_bytes()
         self.assertNotIn(b" log_rate_limited ", log)
-        self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
         self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
 
         lines = log.splitlines(keepends=True)
         start = int(lines[0].split()[0])
         short_rows = [r for r in lines if b" video_short " in r]
         short_minutes = {(int(r.split()[0]) - start) // 60000 for r in short_rows}
-        short_per_min = sum(map(len, short_rows)) // 30
+        short_per_min = sum(map(len, short_rows)) / 30
         print(f"combined road mix input={expected['input']} agap={expected['agap']} "
               f"video_start={expected['video_start']} (widest {start_bytes} B)", flush=True)
-        # The surplus exists only while the ordinary bucket is full. A minute without a row has no
-        # usable published histogram or no surplus left; it is not a lost session record.
-        print(f"video_short road mix {len(short_minutes)}/30 minutes "
-              f"({len(short_minutes) / 30:.0%}), {short_per_min} B/min, {short_per_min * 60} B/hour", flush=True)
-        self.assertLessEqual(len(short_minutes), 30, "at most one row per minute")
+        print(f"video_short road mix {len(short_minutes)}/29 after refill, "
+              f"{len(short_minutes)}/30 overall; {short_per_min:.1f} B/min", flush=True)
+        self.assertEqual(len(short_minutes), 29, "road mix short coverage after initial refill")
+        self.assertEqual(short_minutes, set(range(1, 30)))
+        self.assertEqual(collections.Counter(row.split()[1].decode() for row in lines), expected)
         self.assertNotIn(b" short_overflow ", log, "the road mix must leave the measurement funded")
         return len(log) / 30
 

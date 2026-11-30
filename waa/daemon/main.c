@@ -2155,6 +2155,8 @@ int main(int argc, char **argv)
     int evidence = !strcmp(setting("WAA_STARTUP_FD", ""), "4");
     if (storage_open(&d.record))
         return startup_failed(evidence, "storage_open", "waa: private storage/lock/state");
+    if (log_share_budget())
+        return startup_failed(evidence, "log_share_budget", "waa: shared journal budget");
     if (!strcmp(setting("WAA_LAUNCH_GATE", ""), "8")) {
         close(6); /* guard lock held across the final decision and exec */
         close(8); /* stop fence held until storage_open acquires lock */

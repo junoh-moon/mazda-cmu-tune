@@ -10,6 +10,7 @@
 #include <linux/netfilter/xt_tcpudp.h>
 #include <linux/netfilter_ipv4/ip_tables.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +158,57 @@ static int beacon(int fd, const char *mac, const char *freq, int *stations)
         return 0;
     snprintf(wanted, sizeof wanted, "\nfreq=%s\n", freq);
     return strstr(buf, wanted) != NULL;
+}
+
+static int read_line(const char *path, char *line, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    int ok = fgets(line, cap, f) && strchr(line, '\n');
+    fclose(f);
+    return ok;
+}
+
+int process_generation_live(long long pid, unsigned long long generation)
+{
+    char path[64], buf[512], *pos;
+    if (pid <= 1 || pid > INT_MAX || !generation)
+        return 0;
+    snprintf(path, sizeof path, "/proc/%lld/stat", pid);
+    if (!read_line(path, buf, sizeof buf) || !(pos = strrchr(buf, ')')) || strncmp(pos, ") ", 2) ||
+        (pos[2] == 'Z' || pos[2] == 'X'))
+        return 0;
+    for (int field = 3; field <= 22; field++) {
+        pos = strchr(pos, ' ');
+        if (!pos)
+            return 0;
+        pos++;
+    }
+    return strtoull(pos, NULL, 10) == generation;
+}
+
+/* Adopt the worker's replacement only after the pinned child loses its socket.
+ * The firewall and owner observations remain tied to this AP generation. */
+static DIR *dhcp_replacement(const char *dir, long long *current)
+{
+    char state[512], line[64], path[64], tail;
+    long long pid;
+    unsigned long long born;
+    if (snprintf(state, sizeof state, "%s/dhcp.child", dir) >= (int)sizeof state ||
+        !read_line(state, line, sizeof line) ||
+        sscanf(line, "%lld %llu%c", &pid, &born, &tail) != 3 || tail != '\n' ||
+        pid == *current || !process_generation_live(pid, born))
+        return NULL;
+    snprintf(path, sizeof path, "/proc/%lld/fd", pid);
+    DIR *next = opendir(path);
+    if (next && !process_generation_live(pid, born)) {
+        closedir(next);
+        return NULL;
+    }
+    if (next)
+        *current = pid;
+    return next;
 }
 
 static int dhcp_socket(DIR *d)
@@ -458,18 +510,55 @@ static const char *owner_gone(int owner)
     return "owner gone";
 }
 
+/* The fast process is the FIFO's only writer, including during SIGKILL. */
+static int dhcp_watch(const char *dir)
+{
+    char path[512];
+    struct stat st;
+    if (snprintf(path, sizeof path, "%s/dhcp.life", dir) >= (int)sizeof path)
+        return -1;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISFIFO(st.st_mode))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int start_dhcp_fallback(int *life, int64_t *deadline)
+{
+    if (*life >= 0) {
+        close(*life);
+        *life = -1;
+    }
+    if (write(STDOUT_FILENO, "fallback\n", 9) != 9)
+        return -1;
+    *deadline = wpp_now_ms() + 4000;
+    return 0;
+}
+
+static int next_sample(const char *session, int64_t deadline)
+{
+    if (!deadline)
+        return access(session, F_OK) ? 16000 : 4000;
+    int remaining = (int)(deadline - wpp_now_ms());
+    return remaining > 0 ? remaining : 0;
+}
+
 /* Stop promptly on down; sample early only on a session marker transition.
    POLLERR on stderr, a pipe whose only reader is the daemon, means the daemon
    is gone (opus-b F7): returns 1 so the guard releases the AP. */
-static int guard_wait(int fd, int *ev, int owner, int ms)
+static int guard_wait(int fd, int *ev, int owner, int life, int ms)
 {
     int64_t until = wpp_now_ms() + ms;
     while (ms > 0) {
-        struct pollfd p[] = {{fd, POLLIN, 0}, {*ev, POLLIN, 0}, {owner, 0, 0}};
-        if (poll(p, 3, ms) < 0 && errno != EINTR)
+        struct pollfd p[] = {{fd, POLLIN, 0}, {*ev, POLLIN, 0}, {owner, 0, 0}, {life, 0, 0}};
+        if (poll(p, 4, ms) < 0 && errno != EINTR)
             break;
         if (p[2].revents & (POLLERR | POLLHUP))
             return 1;
+        if (p[3].revents & (POLLERR | POLLHUP))
+            return 2;
         if (p[1].revents)
             read_events(ev);
         if (p[0].revents) {
@@ -483,7 +572,8 @@ static int guard_wait(int fd, int *ev, int owner, int ms)
             for (ssize_t i = 0; i < n;) {
                 struct inotify_event *e = (void *)(events.buf + i);
                 if ((e->mask & IN_Q_OVERFLOW) ||
-                    (e->len && (!strcmp(e->name, "stop") || !strcmp(e->name, "session"))))
+                    (e->len && (!strcmp(e->name, "stop") || !strcmp(e->name, "session") ||
+                                ((e->mask & IN_MOVED_TO) && !strcmp(e->name, "dhcp.child")))))
                     return 0;
                 i += sizeof *e + e->len;
             }
@@ -513,10 +603,17 @@ int ap_guard(int argc, char **argv)
     char fds[128];
     snprintf(fds, sizeof fds, "/proc/%s/fd", pid);
     DIR *dhcp = opendir(fds);
+    const long long initial_dhcp = strtoll(pid, NULL, 10);
+    long long dhcp_pid = initial_dhcp;
+    int fast_dhcp = !strcmp(setting("WAA_DHCP_FAST", "no"), "yes");
+    if (fast_dhcp)
+        signal(SIGPIPE, SIG_IGN);
+    int life = fast_dhcp ? dhcp_watch(dir) : -1;
+    int64_t dhcp_deadline = 0;
     const char *address = setting("WAA_SERVICE_BUS", "unix:path=/tmp/dbus_service_socket");
     DBusConnection *bus = bus_open(address);
     int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (watch >= 0 && inotify_add_watch(watch, dir, IN_CREATE | IN_DELETE) < 0) {
+    if (watch >= 0 && inotify_add_watch(watch, dir, IN_CREATE | IN_DELETE | (fast_dhcp ? IN_MOVED_TO : 0)) < 0) {
         close(watch);
         watch = -1;
     }
@@ -525,7 +622,7 @@ int ap_guard(int argc, char **argv)
     const char *why = NULL;
     if (net < 0 || !size)
         why = "filter snapshot unavailable";
-    else if (!dhcp)
+    else if (!dhcp && !fast_dhcp)
         why = "DHCP process unavailable";
     if (why)
         goto done;
@@ -537,7 +634,17 @@ int ap_guard(int argc, char **argv)
             why = "initial AP facts unavailable";
             goto done;
         }
-        if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
+        if (fast_dhcp && !dhcp_deadline && (life < 0 || !dhcp || dhcp_socket(dhcp) != 1) &&
+            start_dhcp_fallback(&life, &dhcp_deadline)) {
+            why = "DHCP supervisor unavailable";
+            goto done;
+        }
+        int initial_event = guard_wait(watch, &ev, parent, life, next_sample(session, dhcp_deadline));
+        if (initial_event == 2 && start_dhcp_fallback(&life, &dhcp_deadline)) {
+            why = "DHCP supervisor unavailable";
+            goto done;
+        }
+        if (initial_event == 1) {
             why = "owner gone";
             record_owner_gone();
             goto done;
@@ -557,6 +664,35 @@ int ap_guard(int argc, char **argv)
     for (;;) {
         if (!access(stop, F_OK)) {
             why = owner_gone(parent);
+            break;
+        }
+        int socket_live = dhcp ? dhcp_socket(dhcp) : 0;
+        if (fast_dhcp && !dhcp_deadline && (socket_live != 1 || life < 0) &&
+            start_dhcp_fallback(&life, &dhcp_deadline)) {
+            why = "DHCP supervisor unavailable";
+            break;
+        }
+        if (dhcp_deadline) {
+            DIR *next = dhcp_replacement(dir, &dhcp_pid);
+            if (next) {
+                if (dhcp)
+                    closedir(dhcp);
+                dhcp = next;
+                socket_live = dhcp_socket(dhcp);
+            }
+            if (dhcp_pid != initial_dhcp && socket_live == 1) {
+                if (write(STDOUT_FILENO, "ready\n", 6) != 6) {
+                    why = "DHCP supervisor unavailable";
+                    break;
+                }
+                dhcp_deadline = 0;
+                fast_dhcp = 0;
+            } else if (wpp_now_ms() >= dhcp_deadline) {
+                why = "DHCP fallback timeout";
+                break;
+            }
+        } else if (lost(socket_live, &dhcp_misses, 3, "DHCP")) {
+            why = "DHCP socket";
             break;
         }
         if (!bus)
@@ -581,10 +717,6 @@ int ap_guard(int argc, char **argv)
         }
         if (lost(enabled, &beacon_misses, 3, "hostapd")) {
             why = enabled < 0 ? "hostapd unknown limit" : "hostapd STATUS";
-            break;
-        }
-        if (lost(dhcp_socket(dhcp), &dhcp_misses, 3, "DHCP")) {
-            why = "DHCP socket";
             break;
         }
         struct ifreq ifr;
@@ -616,7 +748,13 @@ int ap_guard(int argc, char **argv)
             arp_sample(ip);
         cap_log(dir, 0);
         cap_log(dir, 1);
-        if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
+        int event = guard_wait(watch, &ev, parent, life, next_sample(session, dhcp_deadline));
+        if (event == 2 && access(stop, F_OK) &&
+            start_dhcp_fallback(&life, &dhcp_deadline)) {
+            why = "DHCP supervisor unavailable";
+            break;
+        }
+        if (event == 1) {
             why = "owner gone";
             record_owner_gone();
             break;

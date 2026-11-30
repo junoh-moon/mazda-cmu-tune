@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "dhcp.h"
 #include "arm.h"
 #include "receiver_pin.h"
 #include "fwread.h"
@@ -2162,6 +2163,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--receiver-pin"))
         return receiver_pin_verify();
+    if (argc > 1 && !strcmp(argv[1], "--ap-dhcp"))
+        return ap_dhcp(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
     int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");

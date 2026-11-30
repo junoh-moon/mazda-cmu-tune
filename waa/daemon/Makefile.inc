@@ -45,6 +45,14 @@ test-ap-guard: $(BUILD)/test_guard
 	$(PYTHON) tests/daemon/test_guard.py $(abspath $(BUILD))/test_guard
 test: test-ap-guard
 
+$(BUILD)/test_dhcp: daemon/dhcp.c daemon/dhcp.h tests/daemon/dhcp_fixture.c
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) tests/daemon/dhcp_fixture.c -Wl,--wrap=sendto -lrt -o $@
+.PHONY: test-dhcp
+test-dhcp: $(BUILD)/test_dhcp
+	./$(BUILD)/test_dhcp
+test: test-dhcp
+
 # The reader of the diagnostic wl12xx.ko (fwread.c) against a fake nl80211 peer and debugfs (no kernel).
 $(BUILD)/test_fwread: daemon/fwread.c daemon/fwread.h tests/daemon/fwread_test.c
 	@mkdir -p $(@D)

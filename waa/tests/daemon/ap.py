@@ -50,6 +50,8 @@ if action == "up":
             os.close(2)
             time.sleep(.35)  # journal released, supervisor still exiting
 elif action == "down":
+    with (run / "down-session").open("a") as f:
+        print("active" if (run / "session").exists() else "ended", file=f)
     if (run / "down-fails").exists():  # ap.sh "down": "timed out waiting for supervisor" (once)
         (run / "down-fails").unlink()
         (run / "stop").touch()

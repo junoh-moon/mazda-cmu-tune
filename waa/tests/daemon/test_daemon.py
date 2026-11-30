@@ -1615,6 +1615,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.daemon.wait(30), 0)
         calls = calls_file.read_text().splitlines()[before:]
         self.assertEqual(calls, ["down"])
+        self.assertEqual((self.ap / "down-session").read_text().splitlines()[-1], "ended")
         log = self.log()
         self.assertNotIn("chsw_probe", log)
         self.assertNotIn("chsw_link", log)

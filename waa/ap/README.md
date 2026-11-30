@@ -75,7 +75,9 @@ through 100 emulated beacons. The car reproduced the failure in v1.6.4
    move. The current guard releases an AP whose frequency differs from the one
    set at start. Resolve the `nl80211` family and subscribe to its `mlme` multicast
    group before changing the beacon. Read the original `ieee80211n` value from
-   hostapd's `STATUS`.
+   hostapd's `STATUS`. Before broadcasting the announcement, use `iw phy` to
+   verify that the target channel is present and enabled, since the kernel
+   refuses a `(disabled)` target only after the announcement is already on air.
 2. Use count = max(5, 2 × DTIM + 1). Both tuned (DTIM 1) and plain (DTIM 2)
    use 5, so a dozing phone can see the announcement in a DTIM beacon. On the
    hostapd control socket for `wlan0`, send `SET vendor_elements 250300<ch><count>`
@@ -91,13 +93,16 @@ through 100 emulated beacons. The car reproduced the failure in v1.6.4
    with the target frequency. Keep element 37 in the beacon throughout the
    countdown. The old sender allowed 0.5 s for TX flush, (count + 2) beacon
    intervals of 100 TU each and a further 1 s for completion.
-4. Wait for hostapd's `STATUS` to show the target frequency. Clear the element
-   with `SET vendor_elements ` (include the space for the empty value), restore
-   `ieee80211n` if the event changed it,
-   then send `UPDATE_BEACON` to rebuild the DS and HT channel fields.
-   On a refused request, clear the element and update the beacon immediately.
-   If a request was accepted and completion never arrives, leave the element
-   and do not retry. The earlier failure required a CMU restart.
+4. After event 88, allow up to 500 ms for hostapd's `STATUS` to show the target
+   frequency. Clear the element with `SET vendor_elements ` (include the space
+   for the empty value), restore `ieee80211n` if the event changed it, then send
+   `UPDATE_BEACON` to rebuild the DS and HT channel fields.
+   If the clearing SET fails, skip `UPDATE_BEACON` because it would put the
+   element back on air. If command 103 is refused, clear the element and rebuild
+   the beacon immediately, with the same check on the clearing SET.
+   If command 103 was accepted or went unanswered and no completion arrives,
+   leave the element in place and do not retry, since the firmware may still
+   be armed. The earlier failure required a CMU restart.
 
 ### What the car showed
 

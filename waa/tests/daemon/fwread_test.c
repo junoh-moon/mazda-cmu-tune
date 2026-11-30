@@ -182,8 +182,17 @@ int bind(int fd, const struct sockaddr *a, socklen_t n)
 /* an answer for the request in q (the kernel's: synchronous, before sendto returns) */
 static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
 {
+    if (n < 20)
+        return 0;
     uint32_t seq = g32(q + 8);
     if (g16(q + 4) == 0x10) { /* CTRL_CMD_GETFAMILY */
+        /* Wire request from chsw_test.c at cceadd1d: controller v1, sequence 1, family name. */
+        static const uint8_t getfamily[] = {32, 0, 0, 0, 0x10, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                                            3, 1, 0, 0, 12, 0, 2, 0, 'n', 'l', '8', '0', '2', '1', '1', 0};
+        if (n != sizeof getfamily || memcmp(q, getfamily, sizeof getfamily)) {
+            recv_timeout = 1;
+            return 0;
+        }
         memset(out, 0, 64);
         p16(out + 4, 0x10), p32(out + 8, seq), out[16] = 1 /* NEWFAMILY */, out[17] = 2;
         p16(out + 20, 6), p16(out + 22, 1), p16(out + 24, FAMILY);              /* CTRL_ATTR_FAMILY_ID */

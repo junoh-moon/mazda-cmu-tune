@@ -56,6 +56,7 @@ def physical_case(test):
             test(self)
 
         physical_attempts(measure)
+    run.uses_timed_state = True
     return run
 
 
@@ -254,7 +255,11 @@ POLL_SIZE = POLL_HEADER.size + 2 * len(POLL_NAMES) * POLL_FD.size
 
 class Trial(unittest.TestCase):
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="waa-d-"))
+        test = getattr(self, self._testMethodName)
+        # The timed trials supply their own flash delays. Host disk writeback
+        # would add a second flash device to the same measurement.
+        state_dir = "/dev/shm" if getattr(test, "uses_timed_state", False) and Path("/dev/shm").is_dir() else None
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="waa-d-", dir=state_dir))
         self.root = Path(self.tmp)
         FIXTURE_ROOTS.append(self.root)
         # Runs after every other cleanup, just before the root is removed: an

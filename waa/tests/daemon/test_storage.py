@@ -644,6 +644,27 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
         self.assertEqual(rows, [seed, *paths[:7], detail, *events, "log_rate_limited detail=volatile.snap"])
 
+    def test_short_row_never_spends_ordinary_credit(self):
+        """The central rule: a short-gap row is funded only by surplus. Admit one
+        while the ordinary bucket is high, then spend the ordinary rows exactly
+        down to the 80 B event floor; the last ordinary row must still be written."""
+        def row(message, size):
+            return (message + " pad=").ljust(size - len("1000000000 \n"), "x")
+
+        seed = row("link seed=1", 100)
+        warm = row("bca warm=1", 100)  # the row that takes the discarded refill
+        short = "short_path 1 " + row("video_short 1 01000000 2t", 100)
+        detail = row("cpu sample=1", 100)
+        # At a fixed clock fill the 32 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
+        rows = self.rows_at([seed, "+600000", warm, short, "!detail " + detail, *events,
+                             row("bca beyond_floor=1", 100)])
+        self.assertTrue(any(r.startswith("video_short 1 01000000 2t") for r in rows),
+                        "the surplus row must be admitted")
+        self.assertEqual(sum(r.startswith("bca i=") for r in rows), len(events),
+                         "a short row must not spend ordinary credit")
+
     def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
         """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
         borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
@@ -679,6 +700,7 @@ class Storage(unittest.TestCase):
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
+    MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
@@ -693,9 +715,9 @@ class Storage(unittest.TestCase):
         generated from the event, detail and receipt format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         # note_at(<time>, "...") is an event row stamped with the act's time
-        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_stall_path|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
+        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_stall_path|_at|_measurement)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
-        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set(), "_stall_path": set()}
+        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set(), "_stall_path": set(), "_measurement": set()}
         sites = collections.Counter()
         for name, text in source.items():
             for m in call.finditer(text):
@@ -721,6 +743,14 @@ class Storage(unittest.TestCase):
         self.assertEqual(ordinary - self.ORDINARY, set(), "rows that are neither key nor listed as ordinary")
         self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
         self.assertEqual(found["_detail"], self.BULK)
+        self.assertEqual(found["_measurement"], self.MEASURE)
+        source = (daemon / "storage.c").read_text()
+        # The measurement funds itself from the surplus the full ordinary bucket discards,
+        # through the same mechanism as a stall path. It must not price its own ordinary credit.
+        self.assertNotIn("SHORT_ROW_FLOOR", source, "a measurement floor competes with master's rows")
+        self.assertNotIn("ROW_MEASURE", source, "the measurement is not a separate writer class")
+        self.assertIn("ROW_SHORT", source, "the measurement uses the surplus-funded class")
+        self.assertIn("short_credit", source, "the measurement has its own surplus budget")
         self.assertEqual(found["_receipt"] | found["_checkpoint"], self.RECEIPT)
         self.assertEqual(found["_stall_path"], {"stall_path"})
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
@@ -2022,6 +2052,15 @@ class Storage(unittest.TestCase):
         path_burst = re.search(r"PATH_BURST = (\d+)", source)
         self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
         sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
+        # Every one-off burst the writer can emit at start must be charged here.
+        # A 1,536 B short-credit bootstrap breaks this bound by 1,127 B (v123a4):
+        # the writer must start from zero and fill only from discarded refill.
+        seed = re.search(r"static int64_t short_credit(?:\s*=\s*([^;]+))?;", source)
+        self.assertIsNotNone(seed, "charge the short credit to retention")
+        if seed[1] and seed[1].strip() not in ("0", "0LL"):
+            short_burst = re.search(r"SHORT_BURST = (\d+)", source)
+            self.assertIsNotNone(short_burst, "price the short-credit bootstrap")
+            sealed -= int(short_burst[1])
         hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
@@ -2151,6 +2190,11 @@ class Storage(unittest.TestCase):
         self.assertEqual(history.count(b" video_session transport=wireless sid=1 "), 1)
         self.assertEqual(history.count(b" video_gap sid=1 "), 10)
         self.assertEqual(history.count(b" video_out_gaps sid=1 "), 1)
+        # The ten-hour fixture must actually write and charge the measurement row:
+        # a run where the row is enabled and a run where it is disabled both used
+        # to pass here with zero video_short bytes.
+        self.assertGreaterEqual(history.count(b" video_short "), 590,
+                                "the retention fixture must publish completed histograms")
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)
@@ -2367,7 +2411,8 @@ class Storage(unittest.TestCase):
                                                    b"radio_sta ", b"radio_coex ", b"bca service=6 status=3 "))]
         for row in messages + fixtures + [oem] + fwread + driver_rows + radio + call:
             kind, _, fields = row.partition(b" ")
-            if b"=" in fields:
+            # video_short's compact fields have no '=': it is a production row too.
+            if b"=" in fields or kind == b"video_short":
                 # CPU milliseconds vary with the host. Use a fixed value width
                 # for timing fields while keeping the formatter's field names.
                 row = re.sub(rb"(?<= cpu_ms=)\d+|(?<= self_ms=)\d+", b"9", row)
@@ -2393,7 +2438,11 @@ class Storage(unittest.TestCase):
             # Not from the car yet: one call in the half hour (idle, connected, a changed link, idle), each
             # priced as the widest row the formatter can write.
             ("call_link", 4, 82, 82),
-            ("input", 30, 0, 0), ("video_start", 5, 0, 0), ("stall_path", 17, 0, 0),
+            ("input", 30, 0, 0), ("video_start", 5, 0, 0),
+            # Not on the car yet: one compact short-gap row per minute, priced at the width the daemon
+            # actually writes (car_width 0 => the sample's own length), once per minute of the mix.
+            ("video_short", 30, 0, 0),
+            ("stall_path", 17, 0, 0),
             ("ap_checkpoint", 1, 0, 0), ("ap_snapshot", 1, 0, 0),
         )
         samples = self.road_sample_messages(rows, driver_rows)
@@ -2427,8 +2476,19 @@ class Storage(unittest.TestCase):
         self.assertEqual(collections.Counter(row.split()[1].decode() for row in log.splitlines()), expected)
         self.assertLessEqual(max(map(len, log.splitlines(keepends=True))), 383)
 
+        lines = log.splitlines(keepends=True)
+        start = int(lines[0].split()[0])
+        short_rows = [r for r in lines if b" video_short " in r]
+        short_minutes = {(int(r.split()[0]) - start) // 60000 for r in short_rows}
+        short_per_min = sum(map(len, short_rows)) // 30
         print(f"combined road mix input={expected['input']} agap={expected['agap']} "
               f"video_start={expected['video_start']} (widest {start_bytes} B)", flush=True)
+        # The surplus exists only while the ordinary bucket is full. A minute without a row has no
+        # usable published histogram or no surplus left; it is not a lost session record.
+        print(f"video_short road mix {len(short_minutes)}/30 minutes "
+              f"({len(short_minutes) / 30:.0%}), {short_per_min} B/min, {short_per_min * 60} B/hour", flush=True)
+        self.assertLessEqual(len(short_minutes), 30, "at most one row per minute")
+        self.assertNotIn(b" short_overflow ", log, "the road mix must leave the measurement funded")
         return len(log) / 30
 
     def test_pending_input_waits_for_writer_credit(self):
@@ -2476,6 +2536,13 @@ class Storage(unittest.TestCase):
         bad_minute = sum(per_minute[5].values()) - per_minute[5]["oem_keep"]
         print(f"car minute (ordinary) {average:.1f} B; with three "
               f"gaps {gap_minute}, and two stalls {bad_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
+        shorts = [r for r in rows if b" video_short " in r]
+        self.assertGreater(len(shorts), 0, "the budget must charge the short-gap rows")
+        self.assertGreater(per_minute[5]["video_short"], 0, "the three-gap minute must price its short row")
+        print(f"video_short rows {len(shorts)} (widest {max(map(len, shorts))} B) "
+              f"in {len({(int(r.split()[0]) - start) // 60000 for r in shorts})}/30 minutes", flush=True)
+        # No row master writes may be dropped: the measurement spends only surplus, and a refused one
+        # is counted by its own receipt instead of a log_rate_limited row.
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
@@ -2551,6 +2618,9 @@ class Storage(unittest.TestCase):
         two starts within two minutes after a long car session, with the stall rows and the end's 15 s ring,
         lose no row; the steady rate to flash stays 56 B/s (test_one_segment_holds_ten_hours_at_the_limit)."""
         log, rows = self.car_session(30, reconnect=True)
+        shorts = sum(b" video_short " in r for r in rows)
+        self.assertGreater(shorts, 0, "the replay must price the short-gap rows")
+        print(f"reconnect short rows {shorts}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
         self.assertEqual(sum(b" resources transport=wireless sample=end " in r for r in rows), 3)
         self.assertEqual(sum(b" tcp_end why=disconnected " in r for r in rows), 3)
@@ -2559,6 +2629,110 @@ class Storage(unittest.TestCase):
         second = [r.split()[1] for r in rows[ends[1]:ends[2]]]
         for kind in (b"wlan", b"tcp", b"irq", b"cpu", b"task"):
             self.assertIn(kind, second[:12], kind)
+
+    def _reconnect_rows(self, samples, no_short=False, timing=None):
+        # A fresh temporary root per replay: car_session makes its own aac directory.
+        # FIXTURE_NO_SHORT makes the fixture publish no short= field, which is the
+        # master daemon's behaviour: short_rows returns at once on an absent key.
+        self.setUp()
+        self.env["FIXTURE_SHORT_SAMPLES"] = str(samples)
+        if no_short:
+            self.env["FIXTURE_NO_SHORT"] = "1"
+        else:
+            self.env.pop("FIXTURE_NO_SHORT", None)
+        for key in ("FIXTURE_SEVEN_SECONDS", "FIXTURE_EXTRA_BCA"):
+            self.env.pop(key, None)
+        if timing == "seven":
+            self.env["FIXTURE_SEVEN_SECONDS"] = "1"
+        elif timing == "extra_status":
+            self.env["FIXTURE_EXTRA_BCA"] = "1"
+        _, rows = self.car_session(30, reconnect=True)
+        return rows
+
+    def test_reconnect_never_displaces_a_master_row(self):
+        """The measurement row must never cost the log a row master writes. Compare
+        by (timestamp, kind) against a replay with no short= field. Fresh player
+        identities on each reconnect are the realistic case; the old fixture
+        reused sid=1 so all the short rows came from the first session. The two
+        timing changes are the ones that broke the 30,000 B floor: the second
+        reconnect one second early, and one more ordinary status row."""
+        def master_kinds(rows):
+            return collections.Counter((r.split()[0], r.split()[1]) for r in rows
+                                       if r.split()[1] not in (b"video_short", b"log_rate_limited",
+                                                              b"short_overflow"))
+        cases = ((None, "8 s"), ("seven", "7 s"), ("extra_status", "one more status"))
+        for timing, label in cases:
+            for samples in (3, 4):  # 158 of 166 owner-recorded minutes had four eligible gaps
+                with self.subTest(timing=label, samples=samples):
+                    master = master_kinds(self._reconnect_rows(samples, no_short=True, timing=timing))
+                    branch_rows = self._reconnect_rows(samples, timing=timing)
+                    branch = master_kinds(branch_rows)
+                    self.assertEqual(master - branch, collections.Counter(),
+                                     f"a master row was lost ({label})")
+                    shorts = [r for r in branch_rows if b" video_short " in r]
+                    self.assertGreater(len(shorts), 0)
+                    widest = max(map(len, shorts))
+                    print(f"{samples}-sample reconnect {label}: master {sum(master.values())} rows kept, "
+                          f"lost {sum((master - branch).values())}, {len(shorts)} short rows, "
+                          f"widest {widest} B", flush=True)
+                    if samples == 4:
+                        self.assertGreater(widest, 60, "the padded wide row must be priced")
+
+    def _busy_rows(self, no_short=False):
+        self.setUp()
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        self.env.update(FIXTURE_BUSY_STALLS="1", WAA_IEEE80211_SYS=str(self.root / "sys"))
+        if no_short:
+            self.env["FIXTURE_NO_SHORT"] = "1"
+        self.capture_road_ap()
+        _, rows = self.car_session(24)
+        return rows
+
+    def test_busy_replay_keeps_every_master_row_and_stall_core(self):
+        """A short row spends only surplus after the path budget is topped up. With every
+        minute busy, paths have priority: enabling video_short must not change a single
+        master row (by timestamp and kind), least of all a stall path or its core."""
+        def master_kinds(rows):
+            return collections.Counter((r.split()[0], r.split()[1]) for r in rows
+                                       if r.split()[1] not in (b"video_short", b"short_overflow",
+                                                              b"log_rate_limited"))
+        def stall_rows(rows):
+            # split()[1] has no trailing space, so compare the whole receipts.
+            return [r for r in rows if r.split()[1] in (b"stall", b"stall_path", b"stall_overflow")]
+        master_rows = self._busy_rows(no_short=True)
+        master = master_kinds(master_rows)
+        branch_rows = self._busy_rows()
+        branch = master_kinds(branch_rows)
+        self.assertEqual(master - branch, collections.Counter(), "a master row was lost")
+        self.assertGreater(sum(v for (_, k), v in master.items() if k == b"stall_path"), 0,
+                           "the baseline must contain stall paths")
+        self.assertEqual(stall_rows(master_rows), stall_rows(branch_rows),
+                         "a stall path, core or receipt changed")
+        self.assertNotIn(b" log_rate_limited ", b"".join(branch_rows), "a short refusal wrote a loss report")
+
+    def test_refused_short_rows_are_counted_once_a_minute(self):
+        """At a fixed clock there is no refill, so every short row is refused and
+        retried. A refusal writes no log_rate_limited row; it is counted once per
+        gap minute in the surplus mechanism's own receipt, never once per retry.
+        A teardown whose budget cannot pay for the receipt writes nothing and
+        keeps the count for the first teardown that can pay."""
+        lines = ["bca seed=1"]  # establish spend()'s clock; short credit starts at zero
+        for minute in (2, 3, 4):
+            lines += [f"short_path {minute} video_short {minute} 01000000 2t pad={i}"
+                      for i in range(20)]
+            lines += ["!short_final"]  # unfunded: no bytes outside the surplus budget
+            lines += ["+60000"]
+        lines += ["+600000", "bca refill=1", "!short_final"]  # discarded refill pays
+        rows = self.rows_at(lines)
+        self.assertEqual([r for r in rows if r.startswith("log_rate_limited")], [],
+                         "a refused measurement wrote a loss report")
+        receipts = [r for r in rows if r.startswith("short_overflow ")]
+        self.assertEqual(len(receipts), 1, "only the funded teardown writes a receipt")
+        n = int(re.search(r" n=(\d+)", receipts[0])[1])
+        self.assertEqual(n, 3, "three gap minutes kept across three unfunded teardowns")
+        print(f"fixed-clock refusals: 60 retries, 3 unfunded teardowns, "
+              f"one short_overflow n={n}", flush=True)
 
 
 def per_minute_rows(rows, start, minute):

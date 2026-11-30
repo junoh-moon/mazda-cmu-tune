@@ -165,11 +165,18 @@ class VideoRows(unittest.TestCase):
         self.assertFalse(any(r.startswith("video_short ") for _, r in self.run_script(script)))
 
     def test_short_gap_histogram_rejects_a_padded_numeric_field(self):
-        # A damaged preload field must not turn a short row into a truncated one.
-        short = "2/" + "0" * 384 + "/0/0/0/0/0/0/0:-"
-        record = state(180, {}, {}, {}, {}, frames=2, first_ms=120000, last_ms=180000, short=short)
-        script = ["t 120000", "s wired active", f"w {record}", "t 181000", "s wired minute"]
-        self.assertFalse(any(r.startswith("video_short ") for _, r in self.run_script(script)))
+        # A damaged preload field must not turn a short row into a truncated one. Another bin is
+        # non-zero and the writer has surplus, so ONLY the parser's leading-zero guard keeps the
+        # row out: with an all-zero histogram and an unfunded writer this test passed with the
+        # guard removed (review v123a5). The unpadded control proves the fixture writes the row.
+        def rows(field):
+            short = "2/" + field + "/0/0/0/0/0/0/1:-"
+            record = state(180, {}, {}, {}, {}, frames=2, first_ms=120000, last_ms=180000, short=short)
+            script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                      "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"]
+            return [r for _, r in self.run_script(script) if r.startswith("video_short ")]
+        self.assertEqual(rows("0"), ["video_short 2 00000001 -"])
+        self.assertFalse(rows("0" * 384))
 
     def test_short_gap_row_omits_the_unavailable_age_counter(self):
         # No stock counter exists (daemon/README.md); omission, not a constant tail, means unavailable.

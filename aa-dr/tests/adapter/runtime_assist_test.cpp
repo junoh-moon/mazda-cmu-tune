@@ -175,6 +175,9 @@ static uint64_t drive(unsigned windows) {
     return start+windows*100*MS;
 }
 static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revoke_bound=false) {
+#ifndef MX5DR_TEST_ASSIST_REVOKE
+    (void)revoke_bound;
+#endif
     bool withdrawn=false;
     A::Reason last_reason=A::PASS;
     // Functional verdict: the worker must explicitly withdraw with this
@@ -193,6 +196,9 @@ static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revo
         unsigned(reason),unsigned(last_reason),(unsigned long long)monotonic(0),
         (unsigned long long)frontier,source.reads.load(),A::generation());
     assert(withdrawn);
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    // The DSO suite links the unchanged product library and cannot instrument
+    // its revocation; there the functional withdrawal above is the verdict.
     if(revoke_bound) {
         // The worker's own time between the frontier and its source-fault
         // revocation, not when the observer happened to poll. The old 150 ms
@@ -205,6 +211,7 @@ static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revo
         assert(revoked>=frontier && revoked-frontier<=150*MS &&
                "source fault must be withdrawn within 150 ms of product time");
     }
+#endif
 }
 struct Running { const char* root;ProductAssistWorker* assist; };
 static void* run(void* raw) { Running& r=*static_cast<Running*>(raw);run_product_worker(r.root,r.assist);return 0; }

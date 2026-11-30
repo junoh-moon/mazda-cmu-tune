@@ -451,7 +451,7 @@ fi
 # worker_beta G3 scenarios drive the real worker, journal writer and store
 # thread against the wall clock (summary cadence, lag guard): timing class.
 if arm_case g3-test; then
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STORE_POLL tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
     $timing "g3-test" env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-test"
 fi
 # Map-steered tunnel heading and the cadence resume (validation/TUNNEL_MAP_STEER_2026-11-14.md):

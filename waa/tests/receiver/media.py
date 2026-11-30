@@ -367,19 +367,20 @@ def run(args, work, output):
     _, quiet = aac_fixture("quiet-95db-48k-stereo.aac")
     pcm = pcm_frames()
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
-    oem = work / "oem"
-    oem.mkdir(exist_ok=True)
-    shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
-    shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
-    # the own decode path's fault build (Makefile OWN_CHAIN): a chain that cannot be built
-    subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
-                    "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
-    shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
-    for name, chain in (("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
-                        ("buserr", "aacparse ! beepdec ! identity error-after=100 ! audioresample")):
-        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={prefix}",
-                        f"OWN_CHAIN={chain}"], check=True)  # one that never outputs; a bus error after 100 buffers
-        shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
+    if not args.physical_only:
+        oem = work / "oem"
+        oem.mkdir(exist_ok=True)
+        shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
+        shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
+        # the own decode path's fault build (Makefile OWN_CHAIN): a chain that cannot be built
+        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
+                        "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
+        shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
+        for name, chain in (("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
+                            ("buserr", "aacparse ! beepdec ! identity error-after=100 ! audioresample")):
+            subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={prefix}",
+                            f"OWN_CHAIN={chain}"], check=True)  # one that never outputs; a bus error after 100 buffers
+            shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
     preloads = {"plain": "/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "nochain": "/tmp/libwaa-aacfix-nochain.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "noout": "/tmp/libwaa-aacfix-noout.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",

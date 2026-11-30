@@ -92,6 +92,7 @@ Fixture: tone-1khz-48k-stereo.aac, our own 1 kHz sine (ffmpeg 6.1.1:
 """
 import argparse
 import array
+from contextlib import nullcontext
 import math
 import operator
 import os
@@ -587,7 +588,7 @@ def host_video(work, report, physical_only=False):
     # without the publisher thread (its creation fails)
     for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),
                              ("host_video_nothread", [], ["nothread"])):
-        if physical_only and arg:
+        if physical_only and name == "host_video_nothread":
             break
         subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
                         str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), str(AACFIX / "state.c"),
@@ -912,9 +913,11 @@ def main():
 
         offer = ("0xa03", "alone", "offer")
 
-        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True, *, results=None):
+        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True, *, attempt=None):
             frames = script(work / f"{label}.frames", ops)
-            out, st, text = run_case(args, work, report, label, frames, 1, True, offer + tuple(extra), lib=lib, env=env)
+            with attempt.watch() if attempt else nullcontext() as watch:
+                out, st, text = run_case(args, work, report, label, frames, 1, True,
+                                         offer + tuple(extra), lib=lib, env=env)
             sec, hz = tone(out)
             cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
             pipe = re.search(r"TEST aac pipeline=(\S+)", text)
@@ -927,10 +930,13 @@ def main():
                     "own_aff", "sess", "starts", "wrapped", "advert", *STATE_TAIL)
             summary = " ".join(f"{k}={st.get(k)}" for k in keys)
             stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
-            record = need if results is None else lambda *result: results.append(result)
-            record(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
-                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
-                 f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
+            ok = check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines
+            summary = (f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
+                       f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
+            if attempt is not None:
+                assert ok, summary
+                return watch
+            need(ok, summary)
             return st
 
         def sync_verdicts():
@@ -959,15 +965,11 @@ def main():
         def w37_verdict():
             def measure(attempt):
                 name = f"W37_device_hole-{attempt.number}"
-                results = []
-                with attempt.watch() as watch:
-                    wcase(name, [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
-                          "libwaa-aacfix.so", "music either side of a device hole",
-                          lambda sec, hz, st, cap: st.get("path") == "own" and st.get("switch") == "0"
-                          and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0",
-                          env="WAA_CAPTURE_STOP=1 WAA_DEVICE_TRACE=/tmp/device-writes", results=results)
-                for ok, message in results:
-                    assert ok, message
+                watch = wcase(name, [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
+                              "libwaa-aacfix.so", "music either side of a device hole",
+                              lambda sec, hz, st, cap: st.get("path") == "own" and st.get("switch") == "0"
+                              and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0",
+                              env="WAA_CAPTURE_STOP=1 WAA_DEVICE_TRACE=/tmp/device-writes", attempt=attempt)
                 rows = (report / f"{name}.log").read_text()
                 assert f"TEST pushed={2 * len(raw)} failed=0" in rows, name
                 captured = (work / "capture.raw").read_bytes()

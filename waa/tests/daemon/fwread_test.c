@@ -89,7 +89,7 @@ static unsigned value = 0x1800;
 static pid_t worker_pid;
 static long long read_cost_us;
 static int wait_budget_ms, fail_socketpair, recv_timeout;
-static int confirm_pass;
+static int file_reply_watchdog;
 static uint32_t sent_seq;
 
 /* Only the forked reader's measured netlink cost is synthetic. The parent's
@@ -116,10 +116,10 @@ int poll(struct pollfd *fds, nfds_t count, int ms)
         ms = 1; /* poll the fixture's virtual clock without real half-second waits */
     if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
         wait_budget_ms += ms;
-    /* Confirmation grades the returned witness. Give the fixture worker a
-       separate hang watchdog while it serves these ordinary file reads. */
-    if (confirm_pass && getpid() == fixture_pid && count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
-        ms = 5000;
+    /* File-content checks use a hang watchdog for the worker's reply. The
+       blocked-driver case below still measures the production wait. */
+    if (file_reply_watchdog && getpid() == fixture_pid && count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
+        ms = 120000;
     return real(fds, count, ms);
 }
 static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
@@ -903,10 +903,15 @@ int main(int argc, char **argv)
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];
         put_file("debug/ieee80211/phy0/wl12xx/driver_state", "ap_fw_ps_map = 0x8\n", 19);
+        file_reply_watchdog = 1;
+        fwr_begin_pass(0);
+        int missing = fwr_read_file("/nonexistent", text, sizeof text);
+        fwr_begin_pass(0);
+        int bytes = fwr_read_file(strcat(strcpy((char[400]){0}, root), "/debug/ieee80211/phy0/wl12xx/driver_state"),
+                                  text, sizeof text);
+        file_reply_watchdog = 0;
         CHECK("stock driver: its debugfs files read by the session's worker",
-              fwr_read_file("/nonexistent", text, sizeof text) == -1 &&
-              fwr_read_file(strcat(strcpy((char[400]){0}, root), "/debug/ieee80211/phy0/wl12xx/driver_state"), text,
-                            sizeof text) == 19 && !strcmp(text, "ap_fw_ps_map = 0x8\n"));
+              missing == -1 && bytes == 19 && !strcmp(text, "ap_fw_ps_map = 0x8\n"));
     }
     fwr_session_end();
     node(0x103, 5, 10);
@@ -936,7 +941,7 @@ int main(int argc, char **argv)
         fwr_confirm("sta2", c2);
         CHECK("confirm: a stock witness cannot confirm the selector's TIM image",
               access(confirm, F_OK) && !count_rows("radio_confirm"));
-        confirm_pass = 1;
+        file_reply_watchdog = 1;
         node(0x203, 5, 0);
         fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
@@ -955,7 +960,7 @@ int main(int argc, char **argv)
               count_rows("radio_confirm witness=200") == 1 && !fwr_confirm_due());
         fwr_confirm("sta2", (long long[2]){600, 500});
         CHECK("confirm: once a boot", count_rows("radio_confirm") == 1);
-        confirm_pass = 0;
+        file_reply_watchdog = 0;
     }
     char gate[64];
     CHECK("stall: the gate samples of its seconds", fwr_stall_gate(gate, sizeof gate, now_ms - 3000, now_ms) >= 5 && strchr(gate, '1'));

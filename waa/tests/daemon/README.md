@@ -61,6 +61,9 @@ the wall-clock scores. The physical lane judges them using the common
 machine-disturbance policy in the [WAA test guide](../README.md).
 Timed daemon cases put their private fixture state on `/dev/shm` where it
 is available. The fixture still supplies the flash delays it exercises.
+The fwread stock-file check gives the missing and readable files separate
+passes and waits for the worker's reply under a watchdog. The blocked driver
+test still measures the real file-wait budget and the following read.
 
 The late-listener mutation in `clock_controls.py --physical-only` runs in
 the lane because the observer is the real receipt time at the shim FIFO.

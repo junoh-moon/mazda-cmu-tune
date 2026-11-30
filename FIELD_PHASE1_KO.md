@@ -29,7 +29,7 @@
 4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다. DRIVE TOUCH가 있으면(목록에 `(restarts by itself)`) 마지막 단계에서 TouchTune이 스스로 재시작하므로 화면이 갑자기 꺼집니다. 정상입니다. TouchTune의 기록은 USB의 `third_party/touchtune/touchtune.log`에 남습니다.
 5. 화면이 돌아오면 1분쯤 그대로 두십시오. 이것으로 정상 부팅이 확인됩니다.
    - USB가 꽂혀 있으면 첫 창이 다시 뜨고 `Everything is up to date.`가 나옵니다. 왼쪽 `MORE` → `CLOSE`로 닫으십시오. 오른쪽 `SAVE LOGS`는 기록을 저장하면서 이번 주행 동안 AA DR을 멈춥니다(재시작하면 다시 켜짐).
-6. USB를 빼고 무선 AA 동글로 Android Auto, 터치, 지도, HUD를 확인하십시오.
+6. USB를 빼고 Android Auto, 터치, 지도, HUD를 확인하십시오. INSTALL이 무선 AA를 켰으면 차의 무선으로 연결되고, 전에 쓰던 동글은 빼 둔 채로 둡니다. 무선 AA를 꺼 둔 상태라면 전에 쓰던 케이블이나 동글로 연결하십시오.
 
 모두 최신이면 첫 창에 `Everything is up to date.`와 `SAVE LOGS` 버튼이 나옵니다.
 

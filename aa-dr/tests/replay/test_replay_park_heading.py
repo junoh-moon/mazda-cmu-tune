@@ -82,7 +82,9 @@ class ReversePark(unittest.TestCase):
                         if event[0] != 2:
                             continue
                         if 32e9 < event[2] < 44e9:
-                            rate = 0.65 if event[2] < 38e9 else -0.60
+                            # Grow the earlier reference's budget enough for
+                            # recovery to win by its initial budget.
+                            rate = 0.85 if event[2] < 38e9 else -0.80
                         elif control == "yaw" and 48e9 < event[2] < 51e9:
                             # Signed mean is near zero, with large yaw windows in both directions.
                             rate = 0.20 if event[2] // 10**8 % 2 else -0.20

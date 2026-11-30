@@ -213,8 +213,11 @@ The limit applies on the first undisturbed attempt. Three disturbed
 overruns fail the case with its name.
 
 The lane covers G3 mailbox post, pending and completed reads, G3 worker
-exit during fsync, ASSIST fault withdrawal, journal writer isolation, and
-the journal ring's ready-request and ready-stop waits.
+exit during fsync, ASSIST fault withdrawal, journal writer isolation,
+journal ring waits and acknowledgement stress, and real worker turns in
+stepped drives. A step advances after the worker drains the offered inputs
+and the writer acknowledges its pending work. The fixture names a missing
+step acknowledgement after 15 seconds.
 See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents

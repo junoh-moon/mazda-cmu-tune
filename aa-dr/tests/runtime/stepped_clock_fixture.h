@@ -15,9 +15,8 @@
 // exception. Only after that real drain and completed turn may the clock
 // advance. A preceding or empty turn cannot satisfy the wait: it carries a
 // different step id, or a drained sequence behind the one the fixture offered.
-// The caller's case watchdog handles a worker that never completes. A
-// delayed step reports the awaited acknowledgement and keeps waiting for
-// it. Wall time cannot make an otherwise valid step fail.
+// A fixture watchdog names the awaited acknowledgement if progress stops.
+// A completed turn has a separate physical verdict, measured on the worker.
 
 #include <atomic>
 #include <cassert>
@@ -44,6 +43,8 @@ void mx5dr_test_note_drain_seq(uint64_t seq);
 void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
 }
 
+int stepped_worker_turn_result();
+
 inline bool stepped_enabled() {
     return mx5dr_test_clock_on.load(std::memory_order_acquire)!=0;
 }
@@ -60,6 +61,7 @@ inline void stepped_end() {
 
 inline void stepped_wait_ack(uint64_t step,uint64_t need_seq,
                              uint64_t report_after_ns=2000000000ULL) {
+    const uint64_t watchdog_ns=15000000000ULL;
     const uint64_t started=fixture_sender_clock_ns();
     bool reported=false;
     for(;;) {
@@ -67,17 +69,20 @@ inline void stepped_wait_ack(uint64_t step,uint64_t need_seq,
         const uint64_t ack_seq=mx5dr_test_ack_seq.load(std::memory_order_acquire);
         if(ack_step>=step && ack_seq>=need_seq)return;
         const uint64_t elapsed=fixture_sender_clock_ns()-started;
-        if(!reported && elapsed>=report_after_ns) {
+        const bool expired=elapsed>=watchdog_ns;
+        if(expired || (!reported && elapsed>=report_after_ns)) {
             std::fprintf(stderr,
-                "fixture_step_waiting awaited_step=%llu need_seq=%llu "
+                "%s awaited_step=%llu need_seq=%llu "
                 "ack_step=%llu ack_seq=%llu drained_seq=%llu published_step=%llu "
                 "elapsed_ns=%llu\n",
+                expired?"fixture_step_stall":"fixture_step_waiting",
                 (unsigned long long)step,(unsigned long long)need_seq,
                 (unsigned long long)ack_step,(unsigned long long)ack_seq,
                 (unsigned long long)mx5dr_test_drained_seq.load(std::memory_order_acquire),
                 (unsigned long long)mx5dr_test_step_id.load(std::memory_order_acquire),
                 (unsigned long long)elapsed);
-            std::fflush(stderr); // Preserve the awaited step if the case watchdog expires.
+            std::fflush(stderr);
+            if(expired)std::abort();
             reported=true;
         }
         const timespec pause={0,1000000};

@@ -22,19 +22,25 @@ inline bool lane_enabled() {
     const char* emulated = std::getenv("MX5DR_TEST_EMULATED");
     return lane && std::strcmp(lane, "1") == 0 && !emulated;
 }
-static sigset_t continue_signal;
-static std::atomic<unsigned> resumed(0);
+inline const sigset_t& continue_signal() {
+    static const sigset_t signal = [] {
+        sigset_t set;
+        assert(sigemptyset(&set) == 0);
+        assert(sigaddset(&set, SIGCONT) == 0);
+        return set;
+    }();
+    return signal;
+}
 
 inline void observe_suspension() {
-    assert(sigemptyset(&continue_signal) == 0);
-    assert(sigaddset(&continue_signal, SIGCONT) == 0);
     // SIGCONT resumes a stopped process even while blocked. Leave it
     // pending so the measuring thread can collect it at either endpoint.
-    assert(pthread_sigmask(SIG_BLOCK, &continue_signal, 0) == 0);
+    assert(pthread_sigmask(SIG_BLOCK, &continue_signal(), 0) == 0);
 }
 inline unsigned suspension_count() {
+    static std::atomic<unsigned> resumed(0);
     const timespec no_wait = {0, 0};
-    if(sigtimedwait(&continue_signal, 0, &no_wait) == SIGCONT)
+    if(sigtimedwait(&continue_signal(), 0, &no_wait) == SIGCONT)
         resumed.fetch_add(1, std::memory_order_relaxed);
     return resumed.load(std::memory_order_relaxed);
 }
@@ -47,6 +53,7 @@ inline uint64_t ns(clockid_t clock) {
 // Open on the product thread. For a cross-thread stimulus the producer can
 // sample this same thread's scheduler counters without waiting for a turn.
 class ThreadClock {
+    const bool scheduler_;
     int fd_;
     clockid_t cpu_;
 public:
@@ -57,9 +64,11 @@ public:
         bool schedstat;
     };
 
-    ThreadClock(): fd_(-1), cpu_(CLOCK_THREAD_CPUTIME_ID) {}
+    explicit ThreadClock(bool scheduler = true):
+        scheduler_(scheduler), fd_(-1), cpu_(CLOCK_THREAD_CPUTIME_ID) {}
     ~ThreadClock() { if(fd_ >= 0) close(fd_); }
     void bind(bool cross_thread = false) {
+        if(!scheduler_)return;
         if(cross_thread)assert(pthread_getcpuclockid(pthread_self(), &cpu_) == 0);
         fd_ = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
         if(fd_ < 0) {
@@ -69,8 +78,9 @@ public:
         }
     }
     Stamp counters(bool same_thread) const {
-        const int saved_errno = errno;
         Stamp stamp = Stamp();
+        if(!scheduler_)return stamp;
+        const int saved_errno = errno;
         char text[96];
         const ssize_t len = fd_ < 0 ? -1 : pread(fd_, text, sizeof text - 1, 0);
         if(len > 0) {
@@ -108,12 +118,22 @@ struct Sample {
     uint64_t wall, cpu, queued;
     bool suspended, unaccounted_switch;
 
+    Sample():wall(0),cpu(0),queued(0),suspended(false),unaccounted_switch(false) {}
+
     Sample(const ThreadClock::Stamp& begin, const ThreadClock::Stamp& end):
         wall(end.wall - begin.wall), cpu(end.cpu - begin.cpu),
-        queued(end.queued >= begin.queued ? end.queued - begin.queued : 0),
-        suspended(begin.continued != end.continued),
-        unaccounted_switch(!begin.schedstat || !end.schedstat ||
-                           (!end.queued && end.involuntary != begin.involuntary)) {}
+        queued(0), suspended(false), unaccounted_switch(false) {
+        include_scheduler(begin,end);
+    }
+
+    // CPU time belongs to the primary thread. Other actors can overlap it;
+    // only their run-queue and suspension evidence qualifies the interval.
+    void include_scheduler(const ThreadClock::Stamp& begin,const ThreadClock::Stamp& end) {
+        if(end.queued >= begin.queued)queued += end.queued - begin.queued;
+        suspended |= begin.continued != end.continued;
+        unaccounted_switch |= !begin.schedstat || !end.schedstat ||
+                              (!end.queued && end.involuntary != begin.involuntary);
+    }
 
     Verdict classify(uint64_t limit, bool inclusive = false) const {
         const uint64_t first_failure = limit + (inclusive ? 1 : 0);
@@ -147,7 +167,7 @@ class MaxSample {
     Verdict result_;
 public:
     explicit MaxSample(uint64_t limit):
-        limit_(limit), sample_(ThreadClock::Stamp(),ThreadClock::Stamp()), result_(PASS) {}
+        limit_(limit), result_(PASS) {}
     void add(const Sample& sample) {
         const Verdict result = sample.classify(limit_);
         if(result > result_ || (result == result_ && sample.wall > sample_.wall)) {
@@ -158,9 +178,10 @@ public:
     uint64_t wall() const { return sample_.wall; }
     Verdict verdict(const char* what) const {
         const Verdict result = sample_.verdict(what, limit_);
-        if(result == FAIL)
-            std::fprintf(stderr,"%s %.3f ms, bound < %.3f ms (cpu=%.3f queued=%.3f)\n",
-                         what,sample_.wall/1e6,limit_/1e6,sample_.cpu/1e6,sample_.queued/1e6);
+        if(result != PASS)
+            std::fprintf(stderr,"%s %.3f ms, bound < %.3f ms (cpu=%.3f queued=%.3f%s)\n",
+                         what,sample_.wall/1e6,limit_/1e6,sample_.cpu/1e6,sample_.queued/1e6,
+                         result==INCONCLUSIVE?" interrupted":"");
         return result;
     }
 };

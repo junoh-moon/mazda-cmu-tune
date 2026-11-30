@@ -8,6 +8,7 @@
 // (model_bus_fixture.h) and the request reader, which fills the request trace
 // the real OEM request hooks would observe. Synthetic receipt-time streams
 // only: this is not vehicle, phone or DHU evidence.
+#define MX5DR_TEST_G3_HELD_FSYNC
 #include "../../src/runtime/runtime.cpp"
 #include <assert.h>
 #include <dirent.h>
@@ -26,13 +27,32 @@ namespace S=mx5::runtime::session_trace;
 // shared with the other test that compiles the runtime with the same seam.
 static char motion_channel[80];
 namespace PT=physical_timing;
-static bool measure_stop;
-static PT::ThreadClock stop_clock;
-static PT::ThreadClock::Stamp stop_finished;
+static bool measure_stop, hold_fsync;
+static PT::ThreadClock stop_clock(PT::lane_enabled()), stop_driver_clock(PT::lane_enabled());
+static PT::ThreadClock::Stamp stop_finished, stop_driver_finished;
+namespace {
+PT::ThreadClock stop_writer_clock(PT::lane_enabled());
+PT::ThreadClock::Stamp stop_writer_finished;
+std::atomic<bool> stop_writer_ready(false);
+
+bool test_g3_held_fsync() { return hold_fsync; }
+
+void test_g3_stop_writer_begin() {
+    if(!measure_stop)return;
+    stop_writer_clock.bind(true);
+    stop_writer_ready.store(true,std::memory_order_release);
+}
+void test_g3_stop_writer_end() {
+    if(measure_stop)stop_writer_finished=stop_writer_clock.counters(true);
+}
+}
 static void* run(void* root) {
     if(measure_stop)stop_clock.bind(true);
     void* result=worker_at(static_cast<const char*>(root),motion_channel);
-    if(measure_stop)stop_finished=stop_clock.finish(false);
+    if(measure_stop) {
+        stop_finished=stop_clock.finish();
+        stop_driver_finished=stop_driver_clock.counters(false);
+    }
     return result;
 }
 static void until(uint64_t ns) {
@@ -260,6 +280,15 @@ static void release_g3_fsync() {
     assert(!pthread_cond_signal(&fsync_released));
     assert(!pthread_mutex_unlock(&fsync_mutex));
 }
+static void wait_g3_store(bool allow_held) {
+    const uint64_t start=fixture_sender_clock_ns();
+    while(g3_mailbox.pending.load() && (!allow_held || !hook_active.load())) {
+        assert(fixture_sender_clock_ns()-start<15000000000ULL &&
+               "stepped G3 store did not complete or enter the held fsync");
+        usleep(1000);
+    }
+}
+
 static bool g3_scenario(const std::string& s) {
     return s=="g3_park" || s=="g3_cancel" || s=="g3_move" || s=="g3_stop" || s=="g3_fault" || s=="g3_garage";
 }
@@ -436,7 +465,8 @@ static bool ordered(const Rows& r,const std::vector<std::string>& expected) {
 }
 static bool wait_worker_ready(const std::string& logs) {
     // The worker records ARMED before its first MODEL session update.
-    for(unsigned n=0;n<300;++n) {
+    const uint64_t deadline=fixture_sender_clock_ns()+30000000000ULL;
+    while(fixture_sender_clock_ns()<deadline) {
         std::ifstream f((logs+"/trace.0.jsonl").c_str());
         std::string line;
         bool boot=false,armed=false,session=false;
@@ -511,8 +541,9 @@ int main(int argc,char** argv) {
     // is lost during it (cancel before the rename); g3_stop: the capture
     // stops during it (stop flag before the rename, no wait).
     measure_stop=scenario=="g3_stop";
-    const bool hold_fsync=measure_stop || scenario=="g3_fault";
-    if(measure_stop)PT::observe_suspension();
+    hold_fsync=measure_stop || scenario=="g3_fault";
+    if(!token_scenario(scenario) && (!g3_scenario(scenario) || hold_fsync))PT::observe_suspension();
+    if(measure_stop)stop_driver_clock.bind(true);
     if(hold_fsync)g3_fsync_hook=hold_g3_fsync;
     else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
@@ -813,7 +844,7 @@ int main(int argc,char** argv) {
         if(hold_fsync) {
             if(!measure_stop && !release_fsync && hook_active.load() &&
                g3_mailbox.stop.load())release_g3_fsync();
-            while(g3_mailbox.pending.load() && !hook_active.load())usleep(1000);
+            wait_g3_store(!release_fsync);
         }
         SteppedTurnAck ack(paced,ms,&sequence);
         if(paced) {
@@ -1081,7 +1112,10 @@ int main(int argc,char** argv) {
     // A gap after the feed ends can itself start an ignition-off fsync.
     // The long-stop write must already be in progress before capture.stop.
     if(measure_stop)assert(g3_inject_t>=0 && hook_active.load());
-    if(scenario=="g3_fault")assert(g3_inject_t>=0 && release_fsync);
+    if(scenario=="g3_fault") {
+        assert(g3_inject_t>=0 && "G3 fault drive did not reach the held fsync");
+        assert(release_fsync && "G3 fault did not stop the store and release its fsync");
+    }
     // The stop check is once per second of the product clock. Let that clock
     // run in real time again before asking the worker to stop, or a frozen
     // stepped clock would keep the join waiting forever.
@@ -1101,8 +1135,13 @@ int main(int argc,char** argv) {
     if(g3_send_case)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);
-    PT::ThreadClock::Stamp stop_started=PT::ThreadClock::Stamp();
-    if(measure_stop)stop_started=stop_clock.start(false);
+    PT::ThreadClock::Stamp stop_started={},stop_driver_started={},stop_writer_started={};
+    if(measure_stop) {
+        assert(stop_writer_ready.load(std::memory_order_acquire));
+        stop_writer_started=stop_writer_clock.counters(false);
+        stop_driver_started=stop_driver_clock.counters(false);
+        stop_started=stop_clock.start(false);
+    }
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     if(measure_stop) {
         stepped_set(stop_begin+1000000000ULL);
@@ -1135,7 +1174,9 @@ int main(int argc,char** argv) {
         // write (hook active, that write not yet counted: runs equals the one
         // earlier 15 s write). The worker never waits for the store thread.
         const int active=hook_active.load();const unsigned long long runs=g3_mailbox.runs.load();
-        const PT::Sample stop_sample(stop_started,stop_finished);
+        PT::Sample stop_sample(stop_started,stop_finished);
+        stop_sample.include_scheduler(stop_driver_started,stop_driver_finished);
+        stop_sample.include_scheduler(stop_writer_started,stop_writer_finished);
         printf("g3_stop: worker stopped in %.3f ms, store write in progress at join=%d, store runs at join=%llu\n",
                stop_sample.wall/1e6,active,runs);
         assert(active==1 && hook_calls.load()==1 && runs==1 && g3_mailbox.stop.load());
@@ -1143,7 +1184,7 @@ int main(int argc,char** argv) {
         release_g3_fsync();
         // The write ends after its real fsync without a rename. Observe
         // pending (released after all result fields), not the run counter.
-        while(g3_mailbox.pending.load())usleep(1000);
+        wait_g3_store(false);
         assert(completed_store_fsyncs.load()==1 && "G3 store must complete its real fsync");
         assert(g3_mailbox.runs.load()==2 && g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED &&
                g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
@@ -1365,6 +1406,7 @@ int main(int argc,char** argv) {
         }
         closedir(d);
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
+        if(stepped_worker_turn_result())return 77;
         puts("G3 bearing send runtime checks passed");
         return 0;
     }
@@ -1848,7 +1890,6 @@ int main(int argc,char** argv) {
             // The tainted 60 s write was stopped before its rename by the
             // fault delivery; only the earlier 15 s record (written before the
             // taint end) is on disk, no temporary file is left.
-            for(unsigned k=0;k<80 && g3_mailbox.runs.load()<2;++k) { struct timespec p={0,100000000};nanosleep(&p,0); }
             printf("g3_fault: runs=%llu stage=%d step=%d stored seq=%u flags=%u\n",
                    (unsigned long long)g3_mailbox.runs.load(),g3_mailbox.done_stage.load(),g3_mailbox.done_step.load(),
                    unsigned(stored.seq),unsigned(stored.flags));
@@ -1926,6 +1967,7 @@ int main(int argc,char** argv) {
     if(stale_diag)unlink((std::string(root)+"/diag").c_str());
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
+    if(paced && stepped_worker_turn_result())timing_inconclusive=true;
     if(timing_inconclusive) {
         // The scenario explained which timing prerequisite failed. Exit 77
         // for the bounded, logged retry of tests/runtime/run_worker_beta_timing.sh.

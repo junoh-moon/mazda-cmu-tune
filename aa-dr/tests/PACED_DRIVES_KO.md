@@ -48,14 +48,22 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
   receive loop, never on an empty turn). The fixture advances the clock by
   one authored 20 ms step only after that step's drain reached the last
   offered sequence and the turn completed. Each step requires its own
-  acknowledgement, including a step with no input. After 2 s of wall time
-  the fixture prints `fixture_step_waiting` once for that step. The case
-  watchdog handles a turn that never completes.
+  acknowledgement, including a step with no input. The fixture prints
+  `fixture_step_waiting` after 2 s and aborts at 15 s with `fixture_step_stall`
+  and the awaited step if its acknowledgement never arrives.
 - The product sees the authored timestamp of each 20 ms step. The G3 send
   and SHADOW lifecycle fixtures can space offers in real time. The BETA
   tunnel, cadence, fault, and stop drives advance after acknowledgement.
   Capture stop either resumes the real clock or advances the authored clock
   to the next stop check.
+- The worker measures wall time from the start of each active turn through
+  the end of its work, before the next socket wait. The fixture reports
+  the maximum against 200 ms, the input time covered by ten 50 Hz motion
+  datagrams. Its wait for the writer to consume that turn's rows or complete
+  a due flush precedes the step acknowledgement. The two held-fsync drives
+  also confirm writer progress before the G3 eligibility check, which can
+  follow new rows on the same tick. Both fixture waits are outside the
+  worker's scored time.
 
 The shipping object is unchanged: with the same `-std=c++11 -O2 -Wall -Wextra
 -Werror -Isrc` flags, the current production objects of `runtime.cpp` and
@@ -175,7 +183,11 @@ queue time or a detected stop and resume, repeat the whole case, up to two
 times. The lane fails on the first undisturbed overrun. After three
 disturbed overruns it prints
 `physical verdict undecided on all three attempts` with the case name.
-An overrun backed by thread CPU time fails immediately.
+An overrun backed by thread CPU time fails immediately. Sender-to-receiver
+age samples the feeder and receiver. ASSIST withdrawal samples the driver
+and worker. G3 capture stop also samples the journal writer because worker
+exit waits for durable journal close. The G3 store thread stays held until
+after the exit measurement.
 
 | Case | Bounds and functional checks |
 | --- | --- |
@@ -183,7 +195,8 @@ An overrun backed by thread CPU time fails immediately.
 | G3 store | The lane requires a mailbox post under 50 ms and pending and completed reads under 5 ms. The shared test exercises real storage with reads during a blocked fsync and checks the store, cancel, stale request, epoch, and stop outcomes. |
 | G3 capture stop | The worker exits with the fsync hook still held within the original 3 s stall window. The rename is stopped and the original record and its sequence survive. |
 | Journal writer | The lane checks receive age, worker drain, and observer turn under 200 ms. The existing injected stall is held through observed worker progress for at least one second. The fixture sends one datagram at a time and requires all 80 events, zero late or rejected inputs, contiguous journal rows, and no drops. |
-| Journal ring | The lane checks both ready paths under 20 ms. The ordinary case also runs the request stress loop and checks the consumer acknowledgements. |
+| Journal ring | Both modes run the 3,000-request stress and require every acknowledgement and the consumer exit. The lane checks the two 40 ms minimum waits, the two 20 ms ready bounds, and the 2 s request and join bounds. The stress samples the producer and consumer. |
+| Stepped worker turns | Both modes print each case's maximum real worker turn. The lane checks the 200 ms bound on BETA tunnel, budget, cadence, G3 fault and SHADOW lifecycle drives. The G3 stop job checks it alongside shutdown. |
 
 ```text
 g3-store-poll-physical|180|cd aa-dr && make build/test_g3 && MX5_PHYSICAL_LANE=1 build/test_g3 --store-poll-physical
@@ -191,6 +204,7 @@ assist-source-fault-physical|180|cd aa-dr && make build/test_runtime_assist && M
 journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal --writer-isolation
 journal-ring-ready-physical|90|cd aa-dr && make build/test_journal_ring && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal_ring --wait-physical
 g3-stop-fsync-physical|960|cd aa-dr && make build/test_worker_beta && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_worker_beta g3_stop
+worker-stepped-turn-physical|500|cd aa-dr && make build/test_worker_beta build/test_worker_session && export MX5_PHYSICAL_LANE=1 && for case in main budget cadence_gap_resume g3_fault; do sh tests/runtime/run_fixture_case.sh build/test_worker_beta "$case" || exit $?; done && sh tests/runtime/run_fixture_case.sh build/test_worker_session bus_inflight
 ```
 
 The ARM runner always uses shared semantics for the physical fixture.

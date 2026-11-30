@@ -439,7 +439,7 @@ $(BUILD)/test_assist_worker: tests/runtime/test_assist_worker.cpp $(ASSIST_WORKE
 $(BUILD)/test_runtime_assist: tests/adapter/runtime_assist_test.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
 	$(CXX) $(CXX_WARN) -DMX5DR_TEST_ASSIST_REVOKE $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
 
-$(BUILD)/test_g3 $(BUILD)/test_journal $(BUILD)/test_journal_ring $(BUILD)/test_runtime_assist $(BUILD)/test_worker_beta: tests/runtime/physical_timing_fixture.h
+$(BUILD)/test_g3 $(BUILD)/test_journal $(BUILD)/test_journal_ring $(BUILD)/test_runtime_assist $(BUILD)/test_worker_beta $(BUILD)/test_worker_session: tests/runtime/physical_timing_fixture.h
 
 # Sideband receipt is a separate bounded journal input. Keep every fixture that
 # compiles the real worker linked against the same production implementation.

@@ -54,8 +54,8 @@
 
 // MX5DR_TEST_STEP_CLOCK is a test-build seam only (test_worker_beta.cpp).
 // The fixture sets the shared monotonic clock to the authored input time and
-// advances it only after the worker has taken its turn. No product or ARM
-// build defines it, so the shipping object keeps the real clock below.
+// advances it only after the worker has taken its turn. Shipping builds
+// keep the real clock below.
 #ifdef MX5DR_TEST_STEP_CLOCK
 #include <atomic>
 extern "C" {
@@ -63,6 +63,10 @@ extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
 extern std::atomic<uint64_t> mx5dr_test_step_id;
 void mx5dr_test_note_drain_seq(uint64_t seq);
+void mx5dr_test_begin_turn();
+void mx5dr_test_pause_turn();
+void mx5dr_test_resume_turn();
+void mx5dr_test_end_turn();
 void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
 }
 #endif
@@ -723,7 +727,15 @@ bool journal_writer_pending(void* argument) {
   const uint64_t target=w.flush_target.load(std::memory_order_acquire);
   return target>w.flushed.load(std::memory_order_acquire) && w.written.load(std::memory_order_acquire)>=target;
 }
+#ifdef MX5DR_TEST_G3_HELD_FSYNC
+void test_g3_stop_writer_begin();
+void test_g3_stop_writer_end();
+bool test_g3_held_fsync();
+#endif
 void* journal_writer_main(void* argument) {
+#ifdef MX5DR_TEST_G3_HELD_FSYNC
+  test_g3_stop_writer_begin();
+#endif
   JournalWriter& w=*static_cast<JournalWriter*>(argument);
   // The stdio stream belongs to this thread only. No numeric row is
   // formatted here except the counter row; keep the C locale anyway.
@@ -830,6 +842,9 @@ void* journal_writer_main(void* argument) {
   }
   uselocale(LC_GLOBAL_LOCALE);
   if(numeric)freelocale(numeric);
+#ifdef MX5DR_TEST_G3_HELD_FSYNC
+  test_g3_stop_writer_end();
+#endif
   return 0;
 }
 JournalWriter* start_journal_writer(const char* root,size_t diagnostic_bytes,size_t evidence_bytes,
@@ -918,6 +933,22 @@ bool journal_writer_flush_wait(JournalWriter* w,uint64_t timeout_ns) {
   }
   return journal_writer_ok(w);
 }
+
+#ifdef MX5DR_TEST_STEP_CLOCK
+// The stepped driver must give the real writer a chance to consume this
+// turn's rows and perform any age-triggered flush before their authored age
+// grows again. The worker has already ended its measured turn here.
+void test_settle_journal(JournalWriter* writer) {
+  if(!writer)return;
+  const uint64_t next=writer->ring.stats().next_seq;
+  const bool aged=journal_writer_lag(writer,clock_ns(0)).oldest_ns>=JOURNAL_FLUSH_MAX_AGE_NS;
+  if(aged)journal_writer_request_flush(writer);
+  const std::atomic<uint64_t>& acknowledged=aged?writer->flushed:writer->written;
+  const timespec pause={0,1000000};
+  while(acknowledged.load(std::memory_order_acquire)<next && journal_writer_ok(writer))
+    nanosleep(&pause,0);
+}
+#endif
 
 // Worker, every turn (BETA only): the journal lag guard described at
 // journal_current. Lowering also revokes the adapter generation so a stored
@@ -1993,8 +2024,9 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Sample the published step before the turn consumes any input. A turn
     // that starts here can only acknowledge the step that was published when
     // it began; a step published mid-turn is acknowledged by the next turn.
-    const uint64_t turn_step=mx5dr_test_clock_on.load(std::memory_order_acquire)?
-        mx5dr_test_step_id.load(std::memory_order_acquire):0;
+    const bool stepped_turn=mx5dr_test_clock_on.load(std::memory_order_acquire)!=0;
+    const uint64_t turn_step=stepped_turn?mx5dr_test_step_id.load(std::memory_order_acquire):0;
+    if(stepped_turn)mx5dr_test_begin_turn();
 #endif
     j.poll();   // adopt a writer-thread failure before any decision below
     if(beta_requested)journal_lag_guard(j,clock_ns(0));
@@ -2210,6 +2242,15 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       mx5::runtime::G3Sample g3_sample_now=
           mx5::runtime::g3_sample(navigation,g3_now,mx5::runtime::g3_realtime_s());
       g3_sample_now.beta_replacing=g3_beta_replacing(beta.state());
+#ifdef MX5DR_TEST_G3_HELD_FSYNC
+      // This tick can enqueue rows before G3 checks for an idle writer.
+      // Hold authored time until those rows have reached the writer too.
+      if(stepped_turn && test_g3_held_fsync()) {
+        mx5dr_test_pause_turn();
+        test_settle_journal(j.writer);
+        mx5dr_test_resume_turn();
+      }
+#endif
       g3_sample_now.writer_lag_ns=journal_writer_lag(j.writer,g3_now).oldest_ns;
       if(g3.token_wanted())g3_sample_now.token_why=g3_watch.check(g3_now);
       mx5::runtime::g3_pre_session(g3_sample_now,g3_watch);
@@ -2277,7 +2318,11 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // Acknowledge the completed turn with the step sampled at its start and
     // the newest input sequence it drained. Neither can credit a step that
     // was published after this turn began. No product object uses this seam.
-    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_ack_turn(turn_step);
+    if(stepped_turn) {
+      mx5dr_test_end_turn();
+      test_settle_journal(j.writer);
+      mx5dr_test_ack_turn(turn_step);
+    }
 #endif
     bool gear_ready=false;
     if(capture && !j.failed && motion.wait_for_input(wait_ms,gear_channel.fd(),&gear_ready)>=0) {

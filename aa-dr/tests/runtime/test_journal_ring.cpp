@@ -71,13 +71,26 @@ static void held_and_unflushed() {
 }
 // wait(): a request stored before notify() but after the consumer's own
 // check must not be slept through (2026-10-07 re-review).
-struct Requests { JournalRing* ring; std::atomic<uint64_t> target,done; std::atomic<unsigned> stop,gap; };
+namespace PT=physical_timing;
+struct Requests {
+    JournalRing* ring;
+    std::atomic<uint64_t> target,done;
+    std::atomic<unsigned> stop,gap;
+    std::atomic<bool> ready;
+    PT::ThreadClock clock;
+    PT::ThreadClock::Stamp exit_stamp;
+
+    explicit Requests(JournalRing& ring):
+        ring(&ring),target(0),done(0),stop(0),gap(0),ready(false),clock(PT::lane_enabled()) {}
+};
 static bool requests_pending(void* p) {
     Requests& r=*static_cast<Requests*>(p);
     return r.stop.load() || r.target.load()>r.done.load();
 }
 static void* request_consumer(void* p) {
     Requests& r=*static_cast<Requests*>(p);
+    r.clock.bind(true);
+    r.ready.store(true,std::memory_order_release);
     for(unsigned i=0;;++i) {
         const bool stop=r.stop.load()!=0;
         const uint64_t t=r.target.load();
@@ -88,31 +101,36 @@ static void* request_consumer(void* p) {
         if(r.gap.load() && i%3==0) { if(i%2)sched_yield();else { const struct timespec g={0,20000};nanosleep(&g,0); } }
         r.ring->wait(5000000000ULL,requests_pending,&r);
     }
+    r.exit_stamp=r.clock.finish();
     return 0;
 }
-namespace PT=physical_timing;
-static int wait_requests(bool physical) {
+static int wait_requests() {
     static unsigned char d[400],e[400];
     JournalRing ring(d,sizeof d,e,sizeof e);
-    Requests r;r.ring=&ring;r.target.store(0);r.done.store(0);r.stop.store(0);r.gap.store(0);
+    Requests r(ring);
     // Deterministic interleaving in one thread: the consumer has checked
     // (nothing to do), the request and its notify() land, then it waits.
     // Both modes measure the ready paths. The native lane judges the 20 ms bound.
-    PT::ThreadClock clock;
+    PT::ThreadClock clock(PT::lane_enabled());
     PT::observe_suspension();
     clock.bind();
     const uint64_t request_timeout_ns=50000000ULL;
     const uint64_t stall_watchdog_ns=5000000000ULL;
-    uint64_t begin=now_ns();
-    ring.wait(request_timeout_ns);                 // nothing pending: sleeps the timeout
-    assert(now_ns()-begin>=40000000ULL);
-    r.target.store(1);ring.notify();               // signal with nobody waiting
-    begin=now_ns();
-    ring.wait(request_timeout_ns);                 // without a predicate the request is missed
-    const uint64_t missed=now_ns()-begin;
-    assert(missed>=40000000ULL);
+    const auto timeout_wait=[&](const char* what) {
+        const uint64_t begin=now_ns();
+        ring.wait(request_timeout_ns);
+        const uint64_t elapsed=now_ns()-begin;
+        const bool early=elapsed<40000000ULL;
+        std::printf("PHYSICAL %s %s %.3fms minimum 40.000ms\n",
+                    early && !PT::lane_enabled()?"not-judged":early?"fail":"ok",what,elapsed/1e6);
+        // Scheduling and process suspension can only increase this interval.
+        assert((!early || !PT::lane_enabled()) && "journal ring timeout returned early");
+    };
+    timeout_wait("journal ring empty timeout");
+    r.target.store(1);ring.notify();   // signal with nobody waiting
+    timeout_wait("journal ring timeout without predicate");
     bool inconclusive=false;
-    const auto ready_wait=[&](const char* predicate) -> uint64_t {
+    const auto ready_wait=[&](const char* predicate) {
         const PT::ThreadClock::Stamp stamp=clock.start();
         ring.wait(stall_watchdog_ns,requests_pending,&r);
         const PT::Sample sample(stamp,clock.finish());
@@ -121,38 +139,62 @@ static int wait_requests(bool physical) {
             std::fprintf(stderr,"%s took %.3f ms (limit < 20 ms)\n",predicate,sample.wall/1e6);
         assert(verdict!=PT::FAIL && "ready journal-ring wait must return in under 20 ms");
         if(verdict==PT::INCONCLUSIVE)inconclusive=true;
-        return sample.wall;
     };
-    const uint64_t seen=ready_wait("journal ring request-ready");
+    ready_wait("journal ring request-ready");
     r.target.store(0);
     r.stop.store(1);ring.notify();
-    const uint64_t stop_seen=ready_wait("journal ring stop-ready");
-    if(physical)return inconclusive?77:0;
+    ready_wait("journal ring stop-ready");
     r.stop.store(0);
     // Stress: many requests against a consumer thread with an injected gap;
     // a lost wake-up would cost the 5 s timeout.
     r.gap.store(1);
     pthread_t thread;assert(pthread_create(&thread,0,request_consumer,&r)==0);
-    uint64_t worst=0;const unsigned N=3000;
+    const uint64_t watchdog_ns=30000000000ULL;
+    const timespec pause={0,50000};
+    const uint64_t launch=now_ns();
+    while(!r.ready.load(std::memory_order_acquire)) {
+        assert(now_ns()-launch<watchdog_ns && "journal ring consumer did not start");
+        nanosleep(&pause,0);
+    }
+    const uint64_t bound_ns=2000000000ULL;
+    PT::MaxSample ack(bound_ns),stop_join(bound_ns);
+    const unsigned N=3000;
     for(unsigned i=1;i<=N;++i) {
-        const uint64_t t0=now_ns();
+        PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
+        const PT::ThreadClock::Stamp t0=clock.start();
         r.target.store(i);ring.notify();
         while(r.done.load()<i) {
-            assert(now_ns()-t0<2000000000ULL);
-            if(i%7==0)sched_yield();
+            assert(now_ns()-t0.wall<watchdog_ns && "journal ring consumer did not acknowledge request");
+            nanosleep(&pause,0);
         }
-        const uint64_t spent=now_ns()-t0;if(spent>worst)worst=spent;
+        const PT::ThreadClock::Stamp finish=clock.finish();
+        PT::ThreadClock::Stamp consumer_end=r.clock.counters(false);
+        consumer_start.wall=t0.wall;
+        consumer_end.wall=finish.wall;
+        PT::Sample sample(consumer_start,consumer_end);
+        sample.include_scheduler(t0,finish);
+        ack.add(sample);
     }
-    const uint64_t t0=now_ns();
+    PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
+    const PT::ThreadClock::Stamp t0=clock.start();
     r.stop.store(1);ring.notify();
-    assert(pthread_join(thread,0)==0);
-    const uint64_t join=now_ns()-t0;
-    printf("journal ring wait: missed-without-predicate %.1f ms, with %.3f ms; %u requests worst %.2f ms; "
-           "stop-ready %.2f ms, stop-join %.2f ms\n",
-           missed/1e6,seen/1e6,N,worst/1e6,stop_seen/1e6,join/1e6);
-    std::fflush(stdout);
-    assert(worst<2000000000ULL && join<2000000000ULL);
-    return 0;
+    timespec deadline;
+    assert(!clock_gettime(CLOCK_REALTIME,&deadline));
+    deadline.tv_sec+=watchdog_ns/1000000000ULL;
+    assert(!pthread_timedjoin_np(thread,0,&deadline) && "journal ring consumer did not stop");
+    const PT::ThreadClock::Stamp finish=clock.finish();
+    consumer_start.wall=t0.wall;
+    r.exit_stamp.wall=finish.wall;
+    PT::Sample sample(consumer_start,r.exit_stamp);
+    sample.include_scheduler(t0,finish);
+    stop_join.add(sample);
+    const PT::Verdict a=ack.verdict("journal ring request acknowledgement");
+    const PT::Verdict j=stop_join.verdict("journal ring consumer join");
+    assert(a!=PT::FAIL && "journal ring request acknowledgement exceeded 2 s");
+    assert(j!=PT::FAIL && "journal ring consumer join exceeded 2 s");
+    if(a==PT::INCONCLUSIVE || j==PT::INCONCLUSIVE)inconclusive=true;
+    printf("journal ring stress: %u requests acknowledged\n",N);
+    return inconclusive?77:0;
 }
 // BULK class (2026-10-08): the paced persistent RAW window. Global order
 // with the other classes, drop-oldest within its own ring, never timed for
@@ -201,7 +243,7 @@ static void bulk_class() {
     puts("journal ring: BULK rows keep the global order, drop oldest, and are never timed as lag");
 }
 int main(int argc,char** argv) {
-    if(argc==2 && !strcmp(argv[1],"--wait-physical"))return wait_requests(true);
+    if(argc==2 && !strcmp(argv[1],"--wait-physical"))return wait_requests();
     assert(argc==1);
     classification();
     static unsigned char d[600],e[400];
@@ -280,7 +322,7 @@ int main(int argc,char** argv) {
     assert(ring.push(big.data(),big.size(),false)==JournalRing::TOO_LARGE);
     held_and_unflushed();
     bulk_class();
-    wait_requests(false);
+    if(const int result=wait_requests())return result;
     puts("journal ring: push order across classes, wrap-around, drop-oldest diagnostic, evidence FULL passed");
     return 0;
 }

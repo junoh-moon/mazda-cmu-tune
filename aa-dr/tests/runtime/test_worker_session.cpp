@@ -9,6 +9,7 @@
 #include "model_bus_fixture.h"
 #include "motion_sender_fixture.h"
 #include "stepped_clock_fixture.h"
+#include "physical_timing_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
 static A::SessionCallbacks callbacks;
@@ -107,9 +108,11 @@ int main(int argc,char** argv) {
     assert(!mkdir(logs.c_str(),0700));
     config.mode=4;config.max_log_bytes=8388608;hook_installed=true;
     snprintf(motion_channel,sizeof motion_channel,"mx5dr.worker.session.%ld",(long)getpid());
+    physical_timing::observe_suspension();
     pthread_t worker_thread;assert(!pthread_create(&worker_thread,0,run,root));
     // The boot row precedes initial fences. Wait for both flushed input-ready fences.
-    for(unsigned n=0;;++n) {
+    const uint64_t ready_deadline=fixture_sender_clock_ns()+30000000000ULL;
+    for(;;) {
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         bool active=false,session_ready=false,bus_ready=false;
         while(std::getline(f,line)) {
@@ -120,7 +123,8 @@ int main(int argc,char** argv) {
             }
         }
         if(active&&session_ready&&bus_ready)break;
-        assert(n<200);usleep(10000);
+        assert(fixture_sender_clock_ns()<ready_deadline && "SHADOW worker did not publish its initial fences");
+        usleep(10000);
     }
     N::MotionSender sender;assert(sender.open_channel(motion_channel));uint64_t sequence=0;
     std::vector<std::string> raw_expected;
@@ -330,4 +334,5 @@ int main(int argc,char** argv) {
     unlink((logs+"/capture.done").c_str());rmdir((logs+"/capture.stop").c_str());
     for(unsigned i=0;i<3;++i)unlink((logs+"/trace."+char('0'+i)+".jsonl").c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
+    return stepped_worker_turn_result();
 }

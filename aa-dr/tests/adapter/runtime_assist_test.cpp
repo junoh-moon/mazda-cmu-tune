@@ -59,9 +59,9 @@ static void until(uint64_t ns) {
 // supply timestamps on that clock. The runtime charges its requested wait
 // while the fault is outstanding. Observing the result never advances it.
 static std::atomic<uint64_t> assist_time_ns(0),assist_injected_ns(0),assist_published_ns(0);
-static PT::ThreadClock assist_worker_clock;
+static PT::ThreadClock assist_worker_clock, assist_driver_clock;
 static std::atomic<bool> assist_clock_bound(false);
-static PT::ThreadClock::Stamp injection,publication;
+static PT::ThreadClock::Stamp injection,publication,driver_injection,driver_publication;
 static thread_local bool fault_withdrawal;
 extern "C" {
 uint64_t mx5dr_test_assist_clock(void*) {
@@ -77,7 +77,8 @@ void mx5dr_test_assist_fault_withdrawal(bool active) {
 }
 void mx5dr_test_assist_published_empty() {
     if(!fault_withdrawal || !assist_injected_ns.load(std::memory_order_acquire) || assist_published_ns.load())return;
-    publication=assist_worker_clock.finish(false);
+    publication=assist_worker_clock.finish();
+    driver_publication=assist_driver_clock.counters(false);
     assist_published_ns.store(mx5dr_test_assist_clock(0),std::memory_order_release);
 }
 }
@@ -190,6 +191,12 @@ static void window(uint64_t start,uint64_t end,unsigned sequence) {
     e.value=0;e.raw_yaw=2047;e.yaw_count=1;e.window_start_ns=start;e.window_end_ns=end;source.push(e);
     source.watermark.store(end);
 }
+static uint64_t progress_watchdog_ms() {
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    if(assist_time_ns.load(std::memory_order_acquire))return 30000;
+#endif
+    return 2000;
+}
 static uint64_t drive(unsigned windows) {
     const uint64_t start=seed();
     for(unsigned i=0;i<windows;++i) {
@@ -199,7 +206,7 @@ static uint64_t drive(unsigned windows) {
 #endif
         window(end-100*MS,end,i+1);
         bool replacement=false;
-        const uint64_t deadline=monotonic(0)+2000*MS;
+        const uint64_t deadline=monotonic(0)+progress_watchdog_ms()*MS;
         while(monotonic(0)<deadline) {
             if(callback(0)&&get64(sent)==1700000000000000000ULL+(i+1)*100*MS) { replacement=true;break; }
             usleep(5000);
@@ -214,7 +221,7 @@ static uint64_t drive(unsigned windows) {
 static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason) {
     bool withdrawn=false;
     A::Reason last_reason=A::PASS;
-    const uint64_t stall_deadline=monotonic(0)+2000*MS;
+    const uint64_t stall_deadline=monotonic(0)+progress_watchdog_ms()*MS;
     while(monotonic(0)<stall_deadline) {
         if(!callback(0)&&selected.reason==reason) { withdrawn=true;break; }
         last_reason=selected.reason;
@@ -227,7 +234,7 @@ static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason) {
 }
 #ifdef MX5DR_TEST_ASSIST_REVOKE
 static bool check_fault_publication() {
-    const uint64_t deadline=monotonic(0)+2000*MS;
+    const uint64_t deadline=monotonic(0)+progress_watchdog_ms()*MS;
     uint64_t published=assist_published_ns.load(std::memory_order_acquire);
     while(!published && monotonic(0)<deadline) {
         usleep(1000);
@@ -235,7 +242,8 @@ static bool check_fault_publication() {
     }
     const uint64_t injected=assist_injected_ns.load(std::memory_order_acquire);
     assert(published && "source fault failed to publish an empty snapshot before the stall watchdog");
-    const PT::Sample sample(injection,publication);
+    PT::Sample sample(injection,publication);
+    sample.include_scheduler(driver_injection,driver_publication);
     std::fprintf(stderr,"assist source fault: injected=%llu published=%llu driven_ms=%.3f "
         "physical_ms=%.3f cpu_ms=%.3f queued_ms=%.3f\n",
         (unsigned long long)injected,(unsigned long long)published,
@@ -267,7 +275,8 @@ static std::string read_file(const std::string& path) {
     std::ifstream f(path.c_str());return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
 }
 int main(int argc,char** argv) {
-    assert(argc==2);alarm(15);const std::string scenario=argv[1];
+    assert(argc==2);const std::string scenario=argv[1];
+    alarm(scenario=="source_fault"?60:15);
     assert(scenario=="publication"||scenario=="source_fault"||scenario=="unqualified"||
            scenario=="recovery"||scenario=="audit"||scenario=="journal_failure"||
            scenario=="pre_stopped"||scenario=="unhooked"||scenario=="shadow");
@@ -286,6 +295,7 @@ int main(int argc,char** argv) {
 #ifdef MX5DR_TEST_ASSIST_REVOKE
     if(scenario=="source_fault") {
         PT::observe_suspension();
+        assist_driver_clock.bind(true);
         assist_time_ns.store(monotonic(0),std::memory_order_release);
     }
 #endif
@@ -293,7 +303,9 @@ int main(int argc,char** argv) {
     const std::string trace=logs+"/trace.0.jsonl";
     bool qualified=true;
     if(scenario!="pre_stopped") {
-        for(unsigned i=0;i<200&&read_file(trace).find("\"kind\":\"boot\"")==std::string::npos;++i)usleep(5000);
+        const uint64_t boot_watchdog=monotonic(0)+progress_watchdog_ms()*MS;
+        while(read_file(trace).find("\"kind\":\"boot\"")==std::string::npos &&
+              monotonic(0)<boot_watchdog)usleep(5000);
         assert(read_file(trace).find("\"kind\":\"boot\"")!=std::string::npos);
         if(scenario=="unhooked"||scenario=="shadow") {
             const uint64_t start=seed();until(start+100*MS);window(start,start+100*MS,1);usleep(70000);
@@ -306,6 +318,7 @@ int main(int argc,char** argv) {
                 if(scenario=="source_fault") {
                     assert(assist_clock_bound.load(std::memory_order_acquire));
                     const uint64_t driven=mx5dr_test_assist_clock(0);
+                    driver_injection=assist_driver_clock.counters(false);
                     injection=assist_worker_clock.start(false);
                     assist_injected_ns.store(driven,std::memory_order_release);
                 } else

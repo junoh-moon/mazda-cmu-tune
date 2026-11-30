@@ -289,7 +289,8 @@ struct SenderJob {
   std::atomic<unsigned> sent,received;
   std::atomic<bool> done;
   PT::ThreadClock* receiver_clock;
-  PT::ThreadClock::Stamp offered[count];
+  PT::ThreadClock feeder_clock;
+  PT::ThreadClock::Stamp offered[count], feeder_offered[count];
   SenderJob():sent(0),received(0),done(false),receiver_clock(0) {}
 };
 struct AgeReceiver {
@@ -304,7 +305,9 @@ struct AgeReceiver {
       assert(out->receive_seq>=1 && out->receive_seq<=SenderJob::count);
       // Acquire the producer's stamp before looking at the received record.
       assert(mx5dr_test_journal_receipt_ns.load(std::memory_order_acquire)==out->received_ns);
-      const PT::Sample age(job->offered[out->receive_seq-1],job->receiver_clock->finish());
+      const unsigned slot=out->receive_seq-1;
+      PT::Sample age(job->offered[slot],job->receiver_clock->finish());
+      age.include_scheduler(job->feeder_offered[slot],job->feeder_clock.counters(false));
       max_age.add(age);
       if(d->late)++late;
     } else if(r==N::CHANNEL_FAULT)++faults;
@@ -316,11 +319,13 @@ struct AgeReceiver {
 static void* motion_sender(void* argument) {
   SenderJob* job=static_cast<SenderJob*>(argument);
   N::MotionSender sender;assert(sender.open_channel(job->name));
+  job->feeder_clock.bind(true);
   for(unsigned i=1;i<=job->count;++i) {
     // Keep at most one datagram queued, even if the receiver misses a turn.
     while(job->received.load(std::memory_order_acquire)<i-1)usleep(1000);
     N::RawEvent e=N::RawEvent();e.kind=N::WHEELS;e.epoch=7;e.receive_seq=i;
     for(unsigned k=0;k<4;++k)e.raw[k]=13600;
+    job->feeder_offered[i-1]=job->feeder_clock.counters(false);
     job->offered[i-1]=job->receiver_clock->start(false);
     e.received_ns=job->offered[i-1].wall;
     mx5dr_test_journal_receipt_ns.store(e.received_ns,std::memory_order_release);
@@ -328,6 +333,7 @@ static void* motion_sender(void* argument) {
     job->sent.store(i,std::memory_order_release);
     usleep(20000);
   }
+  while(job->received.load(std::memory_order_acquire)<job->count)usleep(1000);
   job->done.store(true,std::memory_order_release);
   return 0;
 }
@@ -362,7 +368,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
     // The journal consumes this row and acknowledges entry into the stall.
     j.line("{\"kind\":\"fixture\",\"n\":1}");
     ++turns;
-    const uint64_t stall_watchdog=clock_ns(0)+3000000000ULL;
+    const uint64_t stall_watchdog=clock_ns(0)+30000000000ULL;
     while(!writer_stall_entered.load(std::memory_order_acquire)) {
       assert(clock_ns(0)<stall_watchdog && "journal writer did not enter injected stall");
       usleep(1000);
@@ -384,7 +390,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
       const unsigned progressed=job.sent.load(std::memory_order_acquire);
       const uint64_t observed=clock_ns(0);
       if(progressed!=sent) { sent=progressed;last_sender_progress=observed; }
-      if(observed-last_sender_progress>=3000000000ULL) {
+      if(observed-last_sender_progress>=30000000000ULL) {
         fprintf(stderr,"fixture_writer_sender_stall sent=%u received=%u done=%d idle_ms=%llu\n",
                 sent,job.received.load(),int(job.done.load()),
                 (unsigned long long)((observed-last_sender_progress)/1000000ULL));

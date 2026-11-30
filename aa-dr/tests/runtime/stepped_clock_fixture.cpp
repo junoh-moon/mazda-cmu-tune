@@ -21,7 +21,7 @@ struct Offer {
 };
 std::mutex motion_mutex;
 PT::ThreadClock worker_clock(PT::lane_enabled()),feeder_clock(PT::lane_enabled());
-Offer offers[motion_slots]={},probe_offer={};
+Offer offers[motion_slots],probe_offer;
 std::atomic<bool> probe_read(false);
 Stamp journal_wait;
 PT::MaxSample input_age(motion_limit_ns);
@@ -64,7 +64,7 @@ void stepped_wait_ack(uint64_t step,uint64_t need_seq,mx5::navigation::MotionSen
         // already read but the feeder is still waiting for the turn's ack.
         // The receiver consumes this probe before decoding authored input.
         if(!acknowledged && !offered_probe && drained>=need_seq && elapsed>=20000000ULL) {
-            mx5::navigation::RawEvent probe={};
+            mx5::navigation::RawEvent probe=mx5::navigation::RawEvent();
             probe.kind=mx5::navigation::WHEELS;
             probe.epoch=1;probe.receive_seq=probe_sequence;probe.count=1;
             probe.received_ns=mx5dr_test_clock_ns.load(std::memory_order_acquire);

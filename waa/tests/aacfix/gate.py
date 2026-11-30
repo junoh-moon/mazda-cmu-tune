@@ -352,6 +352,8 @@ def selftest(args, work, report, need):
     (t / "hang.sh").write_text("#!/bin/sh\nexec sleep 60\n")  # a decoder that never ends
     (t / "hang.sh").chmod(0o755)
     (t / "noplugins").mkdir()
+    uptime = t / "uptime"
+    uptime.write_text("100.00 0.00\n")
     cases = (("T1", "aac-selftest.aac", "", r"^pass ms=\d+ bytes=(\d+)$", 0),
              ("T2", "bad.aac", "", r"^fail why=(error|eos|short) ms=\d+$", 1),
              ("T3", "aac-selftest.aac", "GST_LAUNCH=/tmp/selftest/hang.sh", r"^fail why=timeout ms=(\d+)$", 1),
@@ -359,15 +361,17 @@ def selftest(args, work, report, need):
     import re
     for label, clip, seam, want, code in cases:
         run_dir = t / "run"
+        # The contents and absence cases need their result even on a busy
+        # emulator. The blocked decoder alone exercises the real watchdog.
+        clock = [] if label == "T3" else ["-b", f"{uptime}:/proc/uptime"]
         (work / "st.sh").write_text(f"export PATH=/usr/bin:/bin:/usr/sbin:/sbin {seam}\n"
                                     f"/bin/sh /tmp/selftest/aac-selftest.sh /tmp/selftest/{clip} /tmp/selftest/run\n"
                                     "echo \"exit=$?\"\n")
         def measure(attempt):
             with attempt.watch() as watch:
                 t0 = time.monotonic()
-                r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev",
-                                    "-b", "/proc", "-q", args.qemu, "/bin/sh", "/tmp/st.sh"], env={"PATH": "/usr/bin:/bin"},
-                                   capture_output=True, text=True, timeout=300, start_new_session=True)
+                r = run_group([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev",
+                               "-b", "/proc", *clock, "-q", args.qemu, "/bin/sh", "/tmp/st.sh"], STALL_SECONDS)
                 wall = time.monotonic() - t0
             (report / f"{label}_selftest.log").write_text(r.stdout + r.stderr)
             lines = r.stdout.strip().splitlines()

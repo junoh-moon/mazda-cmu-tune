@@ -17,6 +17,18 @@ creds = "AA #1\n key $with spaces\n"
 
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
+    # QEMU linux-user fabricates its own /proc/PID/stat start ticks from
+    # CLOCK_BOOTTIME at task initialization. Another process reads the real
+    # kernel ticks, which can be one tick earlier. The thread-group leader's
+    # task stat gives the kernel ticks to both readers and keeps the parser.
+    product = Path(ap[-1])
+    controller = d / "ap.sh"
+    source = product.read_text()
+    self_stat = '"/proc/$1/stat"'
+    assert source.count(self_stat) == 1
+    controller.write_text(source.replace(self_stat, '"/proc/$1/task/$1/stat"'))
+    (d / "lib.sh").symlink_to(product.with_name("lib.sh"))
+    ap[-1] = str(controller)
     env = radio_fixture(d)
     (d / "sys/carrier").write_text("1\n")
     env.pop("DBUS_SYSTEM_BUS_ADDRESS", None)

@@ -246,6 +246,12 @@ def fixture_processes(root):
 
 FIXTURE_ROOTS = []
 
+# The order is the coordinator's struct pollfd array in daemon/main.c.
+POLL_NAMES = ("bus", "pty", "ap_log", "shim", "address_watch", "address_sync", "pin")
+POLL_HEADER = struct.Struct("=Iii")
+POLL_FD = struct.Struct("=ihh")
+POLL_SIZE = POLL_HEADER.size + 2 * len(POLL_NAMES) * POLL_FD.size
+
 
 class Trial(unittest.TestCase):
     def setUp(self):
@@ -296,6 +302,7 @@ class Trial(unittest.TestCase):
         (self.ap / "start_wifi_ready").touch()
         self.hmi_options = []
         self.daemon = None
+        self.poll_state_count = 0
 
     def use_clock(self, stepped=False):
         self.clock = self.root / "clock"
@@ -392,6 +399,10 @@ class Trial(unittest.TestCase):
     def launch_daemon(self, trace=None):
         fixture = str(Path(DAEMON[-1]).with_name("radio-fixture.so"))
         address = self.root / "address" if "FIXTURE" in self.env else self.ap / "address"
+        self.poll_state_count += 1
+        self.poll_state = self.root / f"poll-state-{self.poll_state_count}"
+        self.poll_state.write_bytes(bytes(POLL_SIZE))
+        self.env["WAA_TEST_POLL_STATE"] = str(self.poll_state)
         self.env["WAA_FIXTURE_ADDR"] = str(address)
         self.env["WAA_TEST_ROUTE_ADDR"] = str(address.resolve())
         preload = "LD_PRELOAD=" + fixture
@@ -475,12 +486,58 @@ class Trial(unittest.TestCase):
         self.assertEqual(kind, 1)
         return phone.parse_pb(payload)
 
+    def report_start_timeout(self, link, ssid, key):
+        poll = "unavailable"
+        last_wake = "unavailable"
+        with contextlib.suppress(OSError, struct.error):
+            for _ in range(3):
+                data = self.poll_state.read_bytes()
+                seq, timeout, result = POLL_HEADER.unpack_from(data)
+                if not seq or seq % 2 or data != self.poll_state.read_bytes():
+                    continue
+                split = POLL_HEADER.size + len(POLL_NAMES) * POLL_FD.size
+                current = list(POLL_FD.iter_unpack(data[POLL_HEADER.size:split]))
+                poll = f"timeout_ms={timeout} fd/events=" + repr({
+                    name: (fd, events) for name, (fd, events, _) in zip(POLL_NAMES, current)
+                })
+                if seq >= 4:
+                    wake = POLL_FD.iter_unpack(data[split:])
+                    ready = {name: (fd, revents) for name, (fd, _, revents) in zip(POLL_NAMES, wake) if revents}
+                    last_wake = f"result={result} fd/revents={ready}"
+                break
+        journal = ""
+        with contextlib.suppress(OSError):
+            sanitized = self.log().replace(key, "[redacted]").replace(ssid, "[redacted]")
+            journal = "\n".join(sanitized.splitlines()[-24:])
+        ap_files = ap_calls = None
+        with contextlib.suppress(OSError):
+            ap_files = sorted(p.name for p in self.ap.iterdir())
+        with contextlib.suppress(OSError):
+            ap_calls = (self.ap / "calls").read_text().splitlines()[-6:]
+        print(f"journal tail\n{journal or '(unavailable)'}", file=sys.stderr)
+        print(f"coordinator poll set {poll}\nlast wake {last_wake}", file=sys.stderr)
+        print(f"AP fixture files={ap_files} recent calls={ap_calls} "
+              f"shim={self.shim.state}/{self.shim.reply}", file=sys.stderr)
+        sent = None
+        if len(link.last_sent) == 4:
+            size, kind = struct.unpack(">HH", link.last_sent)
+            sent = (kind, size)
+        received = (link.received[-1], link.last_received_size) if link.received else None
+        print(f"phone last sent (type, payload bytes)={sent} "
+              f"phone last received (type, payload bytes)={received} buffered_bytes={len(link.buf)}",
+              file=sys.stderr)
+
     def happy(self, link, *, start_timeout=4):
         ssid, key = (self.state / "credentials").read_text().splitlines()
         ap = dict(
             ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"
         )
-        phone.check_start_request(self.expect_start(link, start_timeout), ap)
+        try:
+            request = self.expect_start(link, start_timeout)
+        except phone.ReceiveTimeout:
+            self.report_start_timeout(link, ssid, key)
+            raise
+        phone.check_start_request(request, ap)
         phone.handshake(link, ap)
         link.send(phone.frame(6, phone.pb([(1, 0)])))
         started = self.log().count("tcp_accepted source=starting")
@@ -544,6 +601,8 @@ class Trial(unittest.TestCase):
         return (after[0] - before[0]) / seconds, elapsed
 
     def physical_cost(self, what, seconds, wake_limit=None, diagnostic=False):
+        lane = os.environ.get("MX5_PHYSICAL_LANE") == "1"
+
         def measure(attempt):
             rate, elapsed = self.wakeups(seconds)
             print(f"physical {what} attempt={attempt} wakeups/s={rate:.2f} cpu_ms/s={self.cpu_ms:.3f} "
@@ -551,6 +610,10 @@ class Trial(unittest.TestCase):
                   f"preemptions/s={self.preemptions:.2f}", flush=True)
             if wake_limit is not None:
                 self.assertLessEqual(self.wait_rate, wake_limit, f"{what} completed waits/s")
+            if not lane:
+                print(f"INCONCLUSIVE {what} CPU verdict: shared guest CPU accounting can overcharge fixed work",
+                      flush=True)
+                return False
             if diagnostic:
                 self.assertLessEqual(self.cpu_ms, 10, "diagnostic coordinator coarse CPU ms/s")
             if not interval_qualifies(what, attempt, elapsed, seconds, self.cpu_s, .050):

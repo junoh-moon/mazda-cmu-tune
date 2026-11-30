@@ -54,11 +54,19 @@ static const char *reap_trace;
 static pid_t reap_owner;
 static volatile unsigned *physical_waits;
 
+/* The test reads this only on StartRequest timeout. No per-poll I/O. */
+static struct {
+    unsigned sequence;
+    int timeout, result;
+    struct pollfd current[COORDINATOR_POLL_FDS], last_wake[COORDINATOR_POLL_FDS];
+} *poll_state;
+static pid_t poll_owner;
+_Static_assert(COORDINATOR_POLL_FDS == 7, "update the test's poll snapshot layout");
+
 /* Count completed waits in the coordinator, including calls outside its
  * main event loop. A forked worker has its own wakeup budget. */
-static void completed_wait(unsigned ms)
+static void completed_wait_for(pid_t owner, unsigned ms)
 {
-    pid_t owner = getpid();
     if (physical_waits && owner == reap_owner)
         __atomic_add_fetch(physical_waits, 1, __ATOMIC_RELAXED);
     if (owner != coordinator) return;
@@ -68,6 +76,11 @@ static void completed_wait(unsigned ms)
         expired_ms += ms;
         clock_words[3] += ms;
     }
+}
+
+static void completed_wait(unsigned ms)
+{
+    completed_wait_for(getpid(), ms);
 }
 
 int usleep(useconds_t us)
@@ -156,7 +169,8 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     static int (*real_poll)(struct pollfd *, nfds_t, int);
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
-    int main_loop = clock_words && count == COORDINATOR_POLL_FDS && getpid() == coordinator;
+    pid_t owner = count == COORDINATOR_POLL_FDS ? getpid() : 0;
+    int main_loop = clock_words && owner && owner == coordinator;
     if (main_loop) {
         if (radio_work)
             radio_work[0] = timeout;
@@ -189,14 +203,27 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     struct timespec poll_begin;
     int trace_poll = response_clock && main_loop && !driven && timeout > 0;
     if (trace_poll && syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &poll_begin)) abort();
+    int record = poll_state && owner && owner == poll_owner;
+    if (record) {
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+        poll_state->timeout = timeout;
+        memcpy(poll_state->current, fds, sizeof poll_state->current);
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+    }
     int rc = real_poll(fds, count, driven ? -1 : timeout);
+    if (record) {
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+        poll_state->result = rc >= 0 ? rc : -errno;
+        memcpy(poll_state->last_wake, fds, sizeof poll_state->last_wake);
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+    }
     if (trace_poll && !rc) {
         long long begin = (long long)poll_begin.tv_sec * 1000000000 + poll_begin.tv_nsec;
         FILE *log = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
         if (!log || fprintf(log, "0 %lld %lld\n", begin, begin + timeout * 1000000LL) < 0 || fclose(log))
             abort();
     }
-    completed_wait(!main_loop && !rc && timeout > 0 ? (unsigned)timeout : 0);
+    completed_wait_for(owner ? owner : getpid(), !main_loop && !rc && timeout > 0 ? (unsigned)timeout : 0);
     if (main_loop) {
         /* Publish the AP marker on poll return, so a held dial observes it in
            session_tick before the next worker check. */
@@ -536,6 +563,16 @@ __attribute__((constructor)) static void private_fixture(void)
 {
     reap_trace = getenv("WAA_TEST_REAP_CPU");
     if (reap_trace) reap_owner = getpid();
+    const char *poll_path = getenv("WAA_TEST_POLL_STATE");
+    if (poll_path) {
+        int fd = open(poll_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) abort();
+        poll_state = mmap(NULL, sizeof *poll_state, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (poll_state == MAP_FAILED) abort();
+        close(fd);
+        poll_owner = getpid();
+        unsetenv("WAA_TEST_POLL_STATE");
+    }
     const char *waits = getenv("WAA_TEST_PHYSICAL_WAITS");
     if (waits) {
         int fd = open(waits, O_RDWR);

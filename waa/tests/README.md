@@ -101,3 +101,6 @@ Daemon fixtures that publish AP readiness after a held Bluetooth dial wait
 for the AP start row so the boot cleanup has already cleared stale markers.
 The AAC poll count comes from strace's decoded file opens. A raw-only trace
 reports a skip. The gate measures the poll on native arm64.
+
+The wireless link row test observes the complete low-priority probe batch.
+Its watchdog follows the probe's 50 s alarm.

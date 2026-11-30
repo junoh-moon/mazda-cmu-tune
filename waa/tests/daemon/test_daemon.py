@@ -4119,12 +4119,12 @@ class Trial(unittest.TestCase):
         (self.root / "address").symlink_to(self.ap / "address")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
-    def wait_for_radio_probe(self):
+    def wait_for_radio_probe(self, last_row="radio_coex "):
         # The complete low-priority child output is read together at EOF.
         # Its own 50 s alarm bounds a hung helper. Wait for the final row,
         # then judge the complete batch, including earlier station rows.
         start = time.monotonic()
-        self.logged("radio_coex ", timeout=55)
+        self.logged(last_row, timeout=55)
         print(f"radio probe drained in {time.monotonic() - start:.3f} s", flush=True)
 
     def test_old_radio_keeps_session_measurements(self):
@@ -4364,7 +4364,8 @@ class Trial(unittest.TestCase):
                                      r"( temp_c=-?\d+ temp_ms=\d+)?\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
-        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n", 12)
+        self.wait_for_radio_probe()
+        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n")
         self.logged("radio_ap state=ENABLED olbc=0 num_sta_ht_no_gf=1 num_sta_no_ht=0 num_sta_ht_20_mhz=1 "
                     "olbc_ht=0 ht_op_mode=0x4 channel=6 secondary_channel=0 ieee80211n=1 "
                     "beacon_int=100 dtim_period=2 num_sta=1\n")
@@ -4379,7 +4380,7 @@ class Trial(unittest.TestCase):
         (self.root / "ping-fails").touch()
         sco.unlink()
         self.advance(60)
-        self.logged("radio sta=n/a noise=n/a rtt=n/a\n", 12)
+        self.wait_for_radio_probe("radio sta=n/a noise=n/a rtt=n/a\n")
         calls = (self.root / "calls").read_text()
         sco.write_text("closed\n")
         self.advance(60)

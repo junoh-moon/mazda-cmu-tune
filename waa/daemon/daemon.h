@@ -8,6 +8,7 @@
 #define RECEIVER_PORT 5288
 #define ADMIT_KIB (150 * 1024)
 #define FAILURE_LIMIT 3
+enum { COORDINATOR_POLL_FDS = 7 };
 
 enum radio_budget { AP_INITIAL, AP_WAIT_DIAL, AP_RETRY_USED };
 

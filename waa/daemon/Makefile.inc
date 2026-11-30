@@ -1,6 +1,6 @@
 # Included by waa/Makefile. The private header cache is only a development fallback.
 DAEMON_SRC = $(wildcard daemon/*.c) shim/sha256.c $(CORE) wpp/wpp_pty.c
-DAEMON_HEADERS = shim/sha256.h $(wildcard daemon/*.h) $(CORE_H) wpp/wpp_pty.h
+DAEMON_HEADERS = shim/receiver_pin.h shim/waa_abi.h shim/sha256.h $(wildcard daemon/*.h) $(CORE_H) wpp/wpp_pty.h
 DBUS_CACHE = $(dir $(shell git rev-parse --path-format=absolute --git-common-dir))/private/research/aa-dr-107/dbus/root
 ifeq ($(shell pkg-config --exists dbus-1 && echo yes),yes)
 DBUS_CFLAGS ?= $(shell pkg-config --cflags dbus-1)
@@ -79,11 +79,11 @@ test-calllink: $(BUILD)/test_calllink
 	./$(BUILD)/test_calllink
 test: test-calllink
 
-$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
+$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 
-$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
+$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 

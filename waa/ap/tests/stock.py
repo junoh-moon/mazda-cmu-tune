@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
 
     def call(*args):
         return subprocess.run(ap + list(args), env=env, input=creds, text=True,
-                              capture_output=True, timeout=25)
+                              capture_output=True, timeout=STALL_SECONDS)
 
     def up():
         return call("up", "6", "5288")
@@ -285,7 +285,7 @@ exit "$rc"
 
     def stock_ip(words):
         return subprocess.run([qemu, "-L", stock, "-0", "ip", stock + "/sbin/ip.iproute2", *words],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=STALL_SECONDS)
     r = stock_ip(route)
     assert r.returncode == 2 and r.stderr.strip() in (
         "RTNETLINK answers: Operation not permitted",  # a user (the gates)

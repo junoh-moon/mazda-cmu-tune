@@ -114,6 +114,7 @@ At 1,500 ms the sender runs. At 1,510 ms the shell reports `why=slow`
 and preserves the attempt. The guard-release fixture waits for the supervisor
 to withdraw `ready` before the lookup returns. The stock-shell test runs the
 car's six-second BusyBox timeout against a blocked sender and checks its timeout row.
+Calls to the stock shell and stock iproute2 use a 120 s liveness watchdog.
 The hostapd and control-socket fixtures report the same startup state during refusals.
 The fallback test waits at the production pre-DHCP check until the test
 hostapd has requested stop. It checks the stop row, the mark cleanup, and

@@ -1810,9 +1810,10 @@ static int by_value(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* The minute's chip statistics, one row: wlfw fx=<exchange expiries>/<FCS errors>/<tx stuck events>/<driver
-   retries>/<excessive retries> since the previous minute row, each a delta of cumulative counters (- unreadable),
-   rd=<fw-statistics reads in the minute>/<the longest, ms>. */
+/* The minute's chip statistics, one row: wlfw fx=<exchange expiries>/<rx read completions (read from the
+   stock-named fw-statistics/rx_fcs_err: on this firmware that word counts the host's RX read completions, not
+   frames with a bad checksum)>/<tx stuck events>/<driver retries>/<excessive retries> since the previous minute
+   row, each a delta of cumulative counters (- unreadable), rd=<fw-statistics reads in the minute>/<the longest, ms>. */
 static void fws_minute(void)
 {
     int got = fws_read(wpp_now_ms(), 0) && fws.reads; /* a distinct snapshot since the previous row */

@@ -653,6 +653,9 @@ class Trial(unittest.TestCase):
         print(f"coordinator wait returns={completed}/6 s", flush=True)
         self.assertLessEqual(completed, 18, "coordinator exceeded 3 wakeups/s")
 
+        # The counted drive ends at activation +13.5 s. Complete the
+        # one-off +20 s early sample before opening the steady-cost windows.
+        self.advance(7)
         self.run_poll_timeouts()
         self.advance(.001)  # release the last driven poll
         self.physical_cost("diagnostic coordinator", 6, 1.5, diagnostic=True)

@@ -59,7 +59,9 @@ During the diagnostic radio count the fixture delivers twelve half-second
 inputs. It counts coordinator poll, select, nanosleep, usleep and
 clock_nanosleep returns and allows at most 18. The six-second process CPU
 interval includes worker threads and enforces a 10 CPU ms/s ceiling on every
-attempt. The calibrated native check keeps the 0.8 CPU ms/s ceiling.
+attempt. The calibrated native check keeps the 0.8 CPU ms/s ceiling. The
+fixture steps through the one-off early sample and journal sync before the
+physical windows, so all three possible attempts measure steady work before the first minute sample.
 
 The held-link HUP case uses a stepped clock to exercise a fresh dial in the
 same millisecond. Its second RFComm row must carry a zero redial interval.

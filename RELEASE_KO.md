@@ -104,6 +104,6 @@ ZIP에 포함된 외부 파일의 출처와 라이선스는 [NOTICE.md](NOTICE.m
      [ "$c" = "$(git rev-parse HEAD)" ] && git tag -a vX.Y.Z -m vX.Y.Z "$c" && git push origin vX.Y.Z
      ```
      태그 없이 `gh release create`를 실행하면 gh가 기본 브랜치 끝에 태그를 만들어, ZIP과 다른 커밋을 가리키게 됩니다. 다음 릴리즈의 버전 확인과 변경 노트도 그 태그에서 계산됩니다.
-   - `gh release create vX.Y.Z -R junoh-moon/mazda-cmu-tune --verify-tag --prerelease`로 ZIP과 `.sha256`을 올립니다(`--verify-tag`: 태그가 없으면 만들지 않고 멈춤). 실차에서 확인하기 전까지는 시험판입니다.
+   - `gh release create vX.Y.Z -R junoh-moon/mazda-cmu-tune --verify-tag`로 ZIP과 `.sha256`을 올립니다(`--verify-tag`: 태그가 없으면 만들지 않고 멈춤). 2026-11-30 결정부터 릴리즈는 시험판 표시 없이 정식으로 게시합니다.
    - 노트는 5단계 초안에 게이트 결과를 채워 씁니다.
 8. **재확인**: 올린 ZIP을 다시 받아 sha256을 대조합니다.

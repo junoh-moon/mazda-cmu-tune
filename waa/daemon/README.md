@@ -127,7 +127,7 @@ The effective daemon UID owns a mode-0700 directory. The umask is 077. Atomic wr
 | `volatile.snap`, `volatile.snap.1` | Current Linux boot and the preceding captured boot, each at most 64 KiB. Header identifies the boot and capture event. A complete file ends with `[end]`. |
 | `volatile.first`, `volatile.first.1` | First decisive failure captured in the current boot and the previous saved first failure. For a charged session failure, the daemon logs `finish` before it reads the OEM log. The complete first capture becomes readable when the daemon renames it to `volatile.first`. |
 | `oem/` | The stock logger's archived segments (`log_NNNN.tar.gz`, 25-86 KiB), copied raw as `<seq>.<boot UUID>.log_NNNN.tar.gz` while the daemon runs: every segment not kept yet, oldest first, looked at every 30 s when the RAM ring has a new one, at the first failure, at no dial, at exit and by the guard after a death. One nice-19 child at a time (30 s limit, no added fsync), never the coordinator. At most 256 KiB a file and 32 MiB in all (oldest kept files go first); none below 8 MiB + 64 KiB free (`.floor` marks a stop). SAVE LOGS takes every final name whole into the private bundle and deletes exactly those after the verified, synced save. Dot names are copies in progress. |
-| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 1,280 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
+| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 2,112 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
 
 ### Launcher, SAVE LOGS and REMOVE handoff
 
@@ -147,8 +147,11 @@ The installer exports the two daemon logs, the two snapshots, state, state.bad, 
 
 At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the assembled content and skips an identical write. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
-Budget **4 MiB for append logs** (two 2 MiB segments), plus **192 KiB** peak
-for two snapshots and their temporary replacement. Allow filesystem blocks,
+Budget **4,325,376 B for append logs** (two 2,112 KiB segments), plus **192 KiB**
+peak for two snapshots and their temporary replacement. The additional 64 KiB
+per segment costs **131,072 B of flash**. SAVE LOGS reserves three copies based
+on actual file sizes, so two full logs add **131,072 B** of uncompressed journal
+data and **393,216 B** of peak USB reservation. Allow filesystem blocks,
 small private state and installation files separately. Ordinary rows use a
 32 KiB burst and refill at **56 B/s (3,360 B/min)**. Bulk rows leave 2 KiB for
 events. Key rows can borrow 8 KiB for session boundaries and errors. In stable
@@ -177,39 +180,37 @@ A count normally precedes the next admitted row only if both fit that row's
 floor. Standalone `log_rate_limited` counts can write once a minute. At session end
 and orderly exit, `log_final` emits
 `log_rate_limited dropped=<n> bulk=<n> end=<reason> [end_row=dropped]` if either
-the count is pending or the closing row was refused. Those reports, the
-unfunded `stall_overflow` fallback, durable `ap_checkpoint`, OEM archive-keeper
-receipts and their pending counts, and the rotation marker always keep their
-existing write conditions. The writer charges their physical bytes first to an
-**8 KiB receipt burst**, and then to ordinary debt. Refill pays ordinary debt
-first. The writer uses discarded ordinary refill for stall paths, then short
-histograms, then receipts. Forked writers report the actual bytes they wrote
-back to the coordinator's budget through shared memory. Directly debiting
-ordinary credit for every keeper write lost rows in the two-reconnect test.
-The receipt burst gives such writes room inside the same retention budget.
+the count is pending or the closing row was refused. Standalone counts,
+the final stall receipt after path credit runs out, durable AP checkpoints, OEM
+archive-keeper receipts and their pending counts, and the rotation marker write
+outside ordinary credit. Stall paths and short histograms spend their own
+surplus credit, including their funded loss receipts.
 
-Just after a rotation the sealed segment can be as small as **2,096,768 B**
-(2,097,152 − 384 B). The ten-hour test subtracts 32,768 B ordinary burst,
-8,192 B key debt, 1,536 B stall-path burst, 384 B short-gap burst, 8,192 B
-receipt burst, and 29,671 B for outstanding mandatory debt at a window edge.
-That leaves **2,016,025 B**, against **2,016,000 B** at 56 B/s for 36,000 s
-(**10.0001 h**, with a maximum short burst of **409 B**). The receipt burst and
-edge margin together use the previous 37,863 B receipt allowance. The
-fixed-clock writer test offers 56 B/s of ordinary rows on top of keeper looks
-every 30 s (floor transitions, pruning, summary and a stopped child), both AP
-readiness edges, minute count and stall fallback, four teardowns a minute, and
-daemon exit. It starts with a rotation marker and full available bursts.
+One segment has a conservative **2,162,304 B** before rotation
+(2,162,688 − 384 B). Subtract 32,768 B of ordinary burst, 8,192 B of key borrow,
+1,536 B of stall-path burst, 384 B of short-gap burst, and 2,016,000 B at
+56 B/s for ten hours. With ten-digit timestamps, allow 601 standalone or
+spare minute counts of up to 63 B each, including a count at the window edge.
+That leaves **65,561 B**, or **1.82 B/s**, for the other uncharged writes
+including the rotation marker. The arithmetic test reserves at least **1.8 B/s**.
+The recorded keeper cadences were **31.36 B/min** (0.52 B/s) in boot 85 and
+**39.52 B/min** (0.66 B/s) in boot 87. The allowance is about 2.8 times the
+larger recorded cadence. The ten-hour writer test repeats the recorded receipt
+sizes and intervals, carries a pending count under saturation, and models one
+AP checkpoint, closing count and final stall receipt per recorded session.
+It starts with full available bursts and a rotation marker, writes 56 B/s,
+and refuses one ordinary event a minute.
 
-This bound covers a single coordinator lifetime. A restart reloads the
-ordinary, path and receipt bursts. The product limits final receipts to one
-of each kind per eligible teardown, plus the daemon's exit count. There is no
-wall-clock throttle on teardown, so an arbitrary stream of forced receipts on
-its own is subject to the finite edge margin. A legacy sealed segment of 32 KiB
-or less can temporarily change the capacity of the next segment
-(`test_reclaimed_legacy_segment_keeps_the_combined_cap`). Those small sealed
-segments date to builds before 2026-11-18. Two full segments cover about
-20.8 h at the sustained limit, or roughly 26 h to 52 h at the lighter
-1.35 KB/min car rate. Existing unexported segments spend part of the budget.
+The ten-hour bound is for one coordinator lifetime and receipt traffic within
+that allowance. A 20 s reconnect loop sustained for ten hours rotates earlier
+(**9.72 h** with this writer, **9.42 h** on master). Session rows keep their
+admission priority even when that gives up the last minutes of the tenth
+hour. The one-hour tests preserve every session row that master kept in the
+20 s loop and in the 30 s loop with a keeper receipt every 30 s. A restart
+reloads the ordinary and path bursts. A legacy sealed segment of 32 KiB or less can
+temporarily change the capacity of the next segment
+(`test_reclaimed_legacy_segment_keeps_the_combined_cap`). Existing unexported
+segments spend part of the budget.
 
 A second ten-hour test uses the real sampler and writer with a simulated clock, two CPUs, seven IRQs, four userspace processes and eight kernel workers. Its per-hour byte costs (including start and end amortized over ten hours) are about 8,293 resources, 6,780 CPU, 2,880 task, 32 memory, 2,330 IRQ, 9,556 WLAN, 5,289 TCP, 7,810 link, 6,120 radio and 14,600 video. Stable session total is about **63,874 bytes/h** (168,655 before the compact detail rows of 2026-11-23), 18 B/s against the 56 B/s limit; the test fails if any row of the ten hours is rate-limited. The car's own mix is heavier.
 
@@ -231,8 +232,8 @@ including timestamps and newlines. Video gap detail, worst seconds and output ga
 excludes all six families, while active-playback rows and wider ordinary fields make its base heavier.
 The half-hour mix includes one AP start (one synced `ap_checkpoint` and one `ap_snapshot`), 17 stall paths,
 five video starts, four voice-link rows, full audio gap observations and a 219 B input row every minute.
-It measured about **2,944 B/min** against the 2,352 B/min target and the 3,360 B/min sustained limit. A 2 MiB
-segment holds about 11.9 hours at that mean. Both test workloads keep every ordinary row. A separate test drives the video
+It measured about **2,944 B/min** against the 2,352 B/min target and the 3,360 B/min sustained limit. A 2,112 KiB
+segment holds about 12.2 hours at that mean. Both test workloads keep every ordinary row. A separate test drives the video
 sampler with exhausted writer credit and checks that the pending input is logged once, after refill. Sampling `cpu` and
 `task` on alternate minutes could save about 151 B/min with two-minute deltas. That would lose the CPU and
 process breakdown at one-minute resolution. The current cadence keeps that evidence.
@@ -269,7 +270,7 @@ Export both daemon logs and `state`. Run comparable wired and wireless intervals
 - **The chip's statistics** (`wlfw`, one row a minute after the `link` row; SYNTHESIS 2, 5 A2): `wlfw fx=<exp>/<fcs>/<stuck>/<retry>/<xretry> rd=<fw-statistics reads in the minute>/<the longest, ms>`, each the difference between this row’s boundary snapshot and the preceding row’s boundary snapshot. `exp` = `fw-statistics/isr_pci_pm`, which in this firmware (7.3.10.0.142) is NOT a PCI power-management count: it is the aggregate count of transmit exchanges that EXPIRED, beacons that missed their 20 ms budget among them (the firmware increments one word on the expiry branch and the stock driver exports that word under the stock name; codex-r3 executed both). `fcs` = the second field, which the driver prints from `fw-statistics/rx_fcs_err`, but on this firmware (7.3.10.0.142) that word is the host's RX read completions, **not frames with a bad checksum**: stock firmware increments `0x2e014` in `IntHsReadDone`, the IE7 statistics response copies that word, and `rx_fcs_err_read` reads it at response offset `0x1c`; three driven host-read completions took the counter 40 → 43 and two stock statistics reads both printed 43 (stock-code probe, 2026-11-28). The car's value is 1.000–1.034 times received packets over 34 boot-81 sampling intervals, not an error rate. It is cumulative on this image (the driver's debugfs reader copies the chip's statistics word under its mutex without clearing it; the car's fcs divided by rd rose 3.2k to 90.6k), so the row is the change since the previous minute row, like every other field. `stuck` = `fw-statistics/event_tx_stuck`. `retry`/`xretry` = the driver's own `retry_count` and `excessive_retries` (beside `driver_state`, no chip access). A numeric field needs two consecutive boundaries with distinct, readable snapshots. A missing boundary gives `-` on that row and the next. A decrease between any two readings of a field in the interval gives `-` for that field. The current boundary supplies the next baseline. Each delta saturates at `999999+` (seven characters: six digits plus `+`, meaning at least a million), so the five `fx` fields stay within the row budget. A `fw-statistics` read makes the driver send one command to the chip under its mutex (`wl1271_debugfs_update_stats`) and it answers from its copy for 1 s after that: the daemon reads at the session's start (the baseline), at each minute row and at a stall's start and end, with at most 10 stall reads a minute. A stall snapshot up to 1,050 ms old serves as the minute boundary without another chip read. The `rd=` field shows how many reads went to the chip and the longest (ms), so their cost is visible. Decides: `exp` climbing in the bad minutes with few `retry`/`xretry` is air the radio could not get within the frames' lifetimes (beacons included: a TIM that never went out); the second field follows received traffic (RX read completions), so it carries no collision or noise signature; do not subtract RX packets from it to recover CRC errors. File names and formats: the stock `wl12xx.ko` (`fw-statistics`, `isr_pci_pm`, `rx_fcs_err`, `event_tx_stuck`, `retry_count`, `excessive_retries`, `driver_state`'s `ap_fw_ps_map = 0x%x` and `ap_ps_map = 0x%lx`).
 - **Stalls of the receiver connection.** The once-per-second INET_DIAG lookup starts the detector when the phone has sent no data for at least 300 ms or a retransmission timeout is in progress. During a stall it samples the same socket every 100 ms and reads `driver_state` every 500 ms, up to 20 reads. Data, socket loss, session end or the 15 s sampling cap ends the event. After the cap the detector waits for data to flow. The minute’s `link stall=<count>/<total ms>/<longest ms>` counts all detected events.
   - Each minute flush and session end writes the three longest stalls lasting at least 300 ms as `stall` rows, oldest first. These core rows use their original writer priority and go into the normal sync. A pending picture, socket or driver sample can hold only the separate `stall_path` row until the next flush. Match the two rows by `(at, ms, end)` within the same boot and session. A missed socket sample during continuous silence can produce two cores with the same `at`, and their paths can appear in the opposite order. A power cut after the minute sync can leave a core without its continuation.
-  - The first 64 stalls of at least 1,000 ms per session qualify for a path. Each path repeats `at`, `ms` and `end` so it also identifies long stalls outside the minute’s top three. The writer starts with 1,536 bytes of separate credit and refills it only with unused refill from the full 32 KiB bucket. Path writes leave 64 bytes for a loss receipt and yield when ordinary bulk credit is low. A refused path is counted once. `stall_overflow n=<total missing paths> budget=<writer refusals>` is cumulative within the session. Subtract `budget` from `n` for the number beyond the session cap. Updated counts use path credit first. Without path credit, a minute flush can write the count after two minutes without a standalone count and one minute without another fallback. That write uses receipt credit or ordinary debt. Otherwise the count accumulates until the next eligible flush or the guaranteed final receipt at teardown. A power cut can lose that pending update. Each physical row fits the 383-byte writer.
+  - The first 64 stalls of at least 1,000 ms per session qualify for a path. Each path repeats `at`, `ms` and `end` so it also identifies long stalls outside the minute’s top three. The writer starts with 1,536 bytes of separate credit and refills it only with unused refill from the full 32 KiB bucket. Path writes leave 64 bytes for a loss receipt and yield when ordinary bulk credit is low. A refused path is counted once. `stall_overflow n=<total missing paths> budget=<writer refusals>` is cumulative within the session. Subtract `budget` from `n` for the number beyond the session cap. Updated counts use path credit first. Without path credit, a minute flush can write the count after two minutes without a standalone count and one minute without another fallback. That write is outside ordinary credit. Otherwise the count accumulates until the next eligible flush or the guaranteed final receipt at teardown. A power cut can lose that pending update. Each physical row fits the 383-byte writer.
   - `stall at=<boot-monotonic onset ms> ms=<duration> end=<data|gone|cap|session>` uses the last inbound data time when the detector can backdate the onset. `tcp` gives maximum backoff / maximum timeouts in progress / retransmissions since the preceding second. `ps` is the sampled firmware PS bit, `psi` its interrupt freshness per read, `aps` the count of reads with the host PS bit set. `fw` gives allocated frames max/min and maximum host queue, `bt` Bluetooth sense count/reads, and `sta` station retries/failed frames. `fx` contains the five firmware counter deltas in `wlfw` order when both endpoints are usable. `gate` holds coexistence samples from one second before onset to the event end. Every core gives start/end data age (`dr`), ACK age (`ar`), unacked segments (`una`) and station inactivity (`ina`).
   - On `stall_path`, offsets are milliseconds from `at`. `sock=<offset>/<RTO ms>/<backoff>/<unacked>` describes the latest valid retransmission-timer sample before the first observed ACK advance, or the initial socket sample when none supplied a deadline. `due` projects the expiration from that last socket sample by adding its remaining timer milliseconds to its offset. Only INET_DIAG timer type 1 and remaining times of 0–120,000 ms qualify. `ack_from` and `ack` bound the first observed decrease in the established socket’s write queue. Its sender ACK advanced between those samples. A duplicate ACK alone cannot decrease that queue. New outgoing bytes can mask an advance. The join uses the existing samples through one second after data resumes. `pic` is the first picture ending the matching input gap, timestamped before appsrc push. The two silences must overlap for at least 500 ms. A gap must span observed socket data recovery. A picture arriving earlier in the stall can be buffered. `pic=-1` covers an unmatched picture and a stall ending by socket loss, the cap or session teardown.
   - With the diagnostic driver, the existing ten-second read also returns 32 RAM bins of 64 kernel ticks (10 ms/tick). `pm=<peer PS bit>/<status serial>/<status offset>` is the latest retained firmware report at or before stall detection. `age` is its age at detection. `old` is the age in ms of the oldest outstanding peer frame at that report (−1 for no observed frame). Each bin keeps its latest firmware report and worst completion, ranked by retry exhaustion, other failure, success, then retry count. `worst=<status>/<retries>` credits a retained completion whose own tick is inside the stall. Each bin keeps four individually timed retry or failure ticks as well. These resolve an event that shares a boundary bin with a stronger result just outside it. If the detail slots fill and the outside result could mask a worse one inside, or snapshot coverage has a hole, `wlim=1` marks the observed worst as a lower bound. `good` is the first successful ACK-eligible peer unicast completion after onset, from a per-tick bitmap, when history covers the interval continuously. The reader looks through one second after the stall for recovery. A valid 132-byte record gives `history=n/a why=legacy-132`. The stock driver’s absent diagnostic node gives `history=n/a why=no-node`. `why=no-read` means neither record was available to identify. With an extended snapshot, absent observation fields mean the history yielded no matching sample. The extended read rotates the same counters once on successful delivery. It adds no SDIO transaction or probe. The emulated completion hook executes about 37 extra instructions per completion. Driver CPU cost on the car remains unmeasured.

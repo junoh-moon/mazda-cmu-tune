@@ -52,7 +52,6 @@ void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms)
 int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);
-int log_share_budget(void);
 int atomic_file(const char *name, const char *data);
 int stage_file(const char *stage, const char *data);
 int atomic_file_staged(const char *stage, const char *name, const char *data);

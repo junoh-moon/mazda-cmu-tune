@@ -3193,6 +3193,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("pty_write_ms=", self.log())
 
     def test_hangup_while_held_and_fresh_dial(self):
+        self.use_clock(stepped=True)
         self.start(ready=False)
         master, link = self.connect()
         self.expect_hold(link)
@@ -3204,7 +3205,9 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.quiet(0.3)
         self.assertEqual(self.log().count("hold_write_ms="), 2)
-        self.assertRegex(self.log(), r"redial_interval_ms=[1-9]\d*")
+        dials = re.findall(r"^\d+ rfcomm .* redial_interval_ms=(-?\d+) dial=(\d+)$",
+                           self.log(), re.M)
+        self.assertEqual(dials, [("-1", "1"), ("0", "2")])
 
     def test_held_link_serves_ping_and_counts_later_offer(self):
         self.start(ready=False)

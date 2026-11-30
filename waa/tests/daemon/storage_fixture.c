@@ -1486,8 +1486,6 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, "!final <end>" log_final with the last
                                        row's admission, any other line is one note() row */
         static char line[1024];
-        if (log_share_budget())
-            return 1;
         int written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
@@ -1508,9 +1506,11 @@ int main(int argc, char **argv)
                 note_receipt("%s", line);
             else if (!strcmp(line, "!stall_final"))
                 log_stall_overflow(4294967295U, 4294967295U, 1);
-            else if (!strcmp(line, "!stall_minute"))
-                log_stall_overflow(4294967295U, 4294967295U, 0);
-            else if (!strncmp(line, "!detail ", 8))
+            else if (!strncmp(line, "!enddetail ", 11)) {
+                log_detail_key(1);
+                written = note_detail("%s", line + 11);
+                log_detail_key(0);
+            } else if (!strncmp(line, "!detail ", 8))
                 written = note_detail("%s", line + 8);
             else if (!strncmp(line, "ap_checkpoint ", 14))
                 written = note_checkpoint("%s", line);

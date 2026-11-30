@@ -35,7 +35,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
-    SEG = 2048 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
+    SEG = 2112 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -647,8 +647,6 @@ class Storage(unittest.TestCase):
     # The short budget is separate from the ordinary burst and the path budget.
     # Keep these expectations literal: raising the product constant tenfold must
     # fail these tests rather than rewrite what the budget is allowed to spend.
-    # This fixture checks admission at the chosen row widths, so it won't
-    # distinguish 384 B from 385 B. The retention arithmetic bounds the cap at 409 B.
     SHORT_BURST = 384   # storage.c SHORT_BURST
     SHORT_ROW = 69      # the widest video_short form (waa/daemon/README.md)
     SHORT_RECEIPT = len("1000000000 short_overflow n=1\n")
@@ -753,7 +751,7 @@ class Storage(unittest.TestCase):
         fill = [key(size, f"fill{i}") for i in range(room // size)]
         left = room - size * len(fill)  # above the floor
         self.assertTrue(30 < left < 60, left)
-        # The first refused row writes the count alone (receipt credit); the second waits.
+        # The first refused row writes the count alone (uncharged, once a minute); the second waits.
         rows = self.rows_at(fill + ["bca dropped=1", "bca dropped=2", key(left - 6, "near"), "+2000",
                                     key(100, "after"), "+60000", key(100, "later")])
         self.assertFalse([r for r in rows if r.startswith("bca ")], rows[-6:])
@@ -832,7 +830,7 @@ class Storage(unittest.TestCase):
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
         """adv14b2 codex L4, Fable F3: with the borrow spent, a refused finish and the pending dropped count
-        must not both vanish: the session's end (and an orderly exit) writes one short receipt with the
+        must not both vanish: the session's end (and an orderly exit) writes one short uncharged row with the
         count, the end and whether the finish row itself was lost; nothing when nothing is pending."""
         source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
         room = int(re.search(r"BURST_BYTES = (\d+)", source)[1]) + int(re.search(r"KEY_DEBT = (\d+)", source)[1])
@@ -2114,16 +2112,14 @@ class Storage(unittest.TestCase):
         debt = re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)
         self.assertTrue(debt, "storage.c KEY_DEBT not found")
         segment = int(consts[1]) * int(consts[2])
-        # Price every outstanding burst at the start of the window. The fixed
-        # end-of-window margin is the remainder of the old 37,863 B receipt
-        # allowance after reserving 8 KiB for the receipt burst. It covers
-        # mandatory debt that hasn't had time to refill yet.
+        # the least a rotation seals, less a burst and the most the session rows may borrow
         sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
-        for kind in ("PATH_BURST", "RECEIPT_BURST", "SHORT_BURST"):
-            burst = re.search(rf"{kind} = (\d+)", source)
-            self.assertIsNotNone(burst, f"charge {kind} to retention")
-            sealed -= int(burst[1])
-        sealed -= 29671
+        # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
+        alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
+        count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
+        path_burst = re.search(r"PATH_BURST = (\d+)", source)
+        self.assertIsNotNone(path_burst, "charge the separate path burst to retention")
+        sealed -= int(path_burst[1]) + count  # a spare receipt may use the preceding minute at rotation
         # Every one-off burst the writer can hold must be charged here, not just
         # one it starts with: the short budget fills from discarded refill at any
         # time in the session, so it can be full when a 10-hour window begins.
@@ -2132,7 +2128,12 @@ class Storage(unittest.TestCase):
         self.assertIsNotNone(seed, "charge the short credit to retention")
         self.assertTrue(not seed[1] or seed[1].strip() in ("0", "0LL"),
                         "a short-credit bootstrap spends flash twice")
-        hours = sealed / int(consts[4]) / 3600
+        short_burst = re.search(r"SHORT_BURST = (\d+)", source)
+        self.assertIsNotNone(short_burst, "price the short burst to retention")
+        sealed -= int(short_burst[1])
+        # Preserve at least 1.8 B/s for keeper, AP and teardown receipts
+        # and the rotation marker, beyond one worst-case minute count.
+        hours = sealed / (int(consts[4]) + count * 1000 / alone + 1.8) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.4f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
         # The installer's flash budget counts both segments.
@@ -2140,77 +2141,160 @@ class Storage(unittest.TestCase):
         self.assertEqual(int(re.search(r"echo \$\(\((\d+)\*1024 \+", space)[1]) * 1024, 2 * segment)
 
     def test_writer_retains_ten_hours_with_mandatory_receipts(self):
-        """Saturate the real writer, starting with both surplus buckets full.
+        # Boots 85 and 87, 2026-11-29. The keeper fixtures retain each
+        # physical receipt width and round its relative time to a second.
+        # Each drive has one session. Model the AP checkpoint and final stall
+        # receipt at its lifecycle edges, since those rows are absent here.
+        drives = (
+            (85, 3216, 3205, (
+                (36, 131), (155, 109), (305, 109), (607, 109), (846, 109),
+                (1057, 110), (1297, 111), (1747, 111), (2017, 111), (2227, 111),
+                (2377, 112), (2557, 112), (2858, 112), (3038, 112), (3215, 112),
+            )),
+            (87, 3200, 3190, (
+                (2, 106), (35, 131), (120, 109), (270, 109), (420, 109), (660, 107),
+                (691, 109), (961, 110), (1261, 111), (1591, 111), (1891, 111),
+                (2191, 111), (2461, 111), (2701, 109), (2731, 111), (2971, 109),
+                (3001, 112), (3122, 112), (3199, 110),
+            )),
+        )
+        for boot, period, finish, keeper in drives:
+            with self.subTest(boot=boot):
+                self.check_saturated_window(period, finish, keeper)
 
-        Schedule a keeper look every KEEP_EVERY_MS (main.c), with all four
-        possible writes (leave/reach the floor, prune, summary in snapshot.c)
-        and a stopped status after a child managed to write. Also exercise
-        one-off triggered/exit looks. Price both AP readiness edges (initial
-        plus the single ready-worker retry). The writer can emit one
-        standalone count per minute and one final count and unfunded stall
-        receipt per teardown. Exercise four teardowns per minute as in the
-        daemon's reconnect stress case, plus the separate daemon exit.
-        """
-        duration = 10 * 3600
-        start = 1000000000
-        stamp = len(f"{start} \n")
+    def check_saturated_window(self, period, finish, keeper):
+        duration = 36_000_000
+        start = 1_000_000_000
         def row(kind, width):
-            return (kind + " pad=").ljust(width - stamp, "x")
+            return (kind + " pad=").ljust(width - len(f"{start} \n"), "x")
 
-        # Starting with an existing pair forces the rotation marker into the
-        # tested segment. Warm up, then spend all the credit the writer can hold.
         active = self.root / "daemon.log"
-        for path, size in ((active, self.SEG - 64), (self.root / "daemon.log.1", self.SEG)):
+        sealed = self.root / "daemon.log.1"
+        # The first write rotates an existing pair, so the marker is charged
+        # to the space in the new segment. Idle refill fills the short burst.
+        for path, size in ((active, self.SEG - 64), (sealed, self.SEG)):
             with path.open("wb") as file:
                 file.truncate(size)
         trace = [row("radio", 88), "+60000", row("radio", 88)]
-        for size in [210] * 7:
-            trace.append(row("stall_path", size))
-        trace += ["!stall_final", "!stall_minute"]  # spend the path tail and exercise the periodic fallback
-        for minute in range(1, 5):
-            trace.append(f"short_path {minute} " + self.short_row(minute))
-        trace += ["short_path 5 " + self.short_row(5), "!short_final"]
-        trace += [row("radio", 280)] * 146 + [row("radio", 80)]
+        trace += [row("stall_path", 210)] * 7 + ["!stall_final"]
+        trace += [f"short_path {m} " + self.short_row(m) for m in range(1, 6)]
+        trace += ["!short_final"]
+        # Spend the 32 KiB burst and 8 KiB key borrow, then write exactly
+        # 280 B per five seconds. None of the subsequent ordinary refills
+        # can pay for the refused event or a closing row at the borrow floor.
+        trace += [row("radio", 280)] * 145 + [row("radio", 272)]
+        events = [(ms, row("radio", 280)) for ms in range(5000, duration + 1, 5000)]
+        events += [(ms, "bca refused=1") for ms in range(0, duration + 1, 60_000)]
+        for offset in range(0, duration, period * 1000):
+            when = start + 60_000 + offset
+            events.append((offset, f"ap_checkpoint ap_ready_ms={when} dial=0"))
+            for i, (second, width) in enumerate(keeper):
+                ms = offset + second * 1000
+                if ms < duration:
+                    # The recorded drives had no pending counts on keeper
+                    # receipts. Exercise one under saturation per drive period.
+                    if i == 0:
+                        events.append((ms, "!detail cpu sample=minute"))
+                    events.append((ms, "!keeper " + row("oem_keep why=tick", width)))
+            # Align the teardown to a refill tick after its ordinary write.
+            ms = (offset + finish * 1000) // 5000 * 5000
+            if ms < duration:
+                events += [(ms, "finish reason=disconnected"), (ms, "!stall_final"),
+                           (ms, "!final disconnected")]
+        events += [(duration, "exit reason=sigterm"), (duration, "!final exit")]
+        now = 0
+        for ms, line in sorted(events, key=lambda item: item[0]):
+            if ms > now:
+                trace.append(f"+{ms - now}")
+            now = ms
+            trace.append(line)
 
-        # 280 bytes per five seconds is exactly 56 B/s offered. Receipts come
-        # after the ordinary spend so they must still write at the floor.
-        for second in range(0, duration + 1, 5):
-            if second:
-                trace += ["+5000", row("radio", 280)]
-            if second % 30 == 0:
-                trace += ["!detail cpu receipt_pending=1", "!keeper " + row("oem_keep", 383),
-                          row("oem_keep_floor", 130), row("oem_keep_floor", 130),
-                          row("oem_keep_pruned", 130), row("oem_keep_stopped", 80)]
-            if second in (0, 30):
-                trace.append(row("ap_checkpoint", 96))
-            if second in (0, duration):
-                trace += [row("oem_keep", 383)] * 3
-            if second % 60 == 0:
-                trace += ["bca refused=1", "!stall_minute"]
-            if second % 15 == 0:
-                trace += ["finish reason=disconnected", "!stall_final", "!final disconnected"]
-        trace += ["exit reason=sigterm", "!final exit"]
-
-        subprocess.run([FIXTURE, "rows", "-"], cwd=self.root, env=self.env,
-                       input="\n".join(trace) + "\n", text=True, check=True, timeout=120)
-        with active.open("rb") as file:
-            first = int(file.readline().split()[0])
-        run_hours = (first - (start + 60000)) / 3600000
-        self.assertEqual(first, start, f"writer rotated after {run_hours:.4f} h of saturation")
+        messages = self.rows_at(trace)
         contents = active.read_bytes()
-        print(f"writer retained 10 h with receipts, {len(contents)} B in segment "
-              f"(seal threshold {self.SEG - 384} B)", flush=True)
+        first = int(contents.split(b" ", 1)[0])
+        if first != start:
+            rotated_at = (first - start - 60_000) / 3_600_000
+            self.fail(f"writer rotated after {rotated_at:.4f} h of saturation")
+        print(f"retained 10 h with receipts: {len(contents)} B, "
+              f"seal threshold {self.SEG - 384} B", flush=True)
         self.assertLessEqual(len(contents), self.SEG - 384)
-        self.assertIn(b" log_rotated_unexported ", contents)
-        self.assertEqual(contents.count(b" oem_keep "), duration // 30 + 7)
-        self.assertEqual(contents.count(b" oem_keep_floor "), 2 * (duration // 30 + 1))
-        self.assertEqual(contents.count(b" oem_keep_pruned "), duration // 30 + 1)
-        self.assertEqual(contents.count(b" oem_keep_stopped "), duration // 30 + 1)
-        self.assertEqual(contents.count(b" ap_checkpoint "), 2)
-        self.assertEqual(contents.count(b" stall_overflow "), duration // 15 + 3)
-        self.assertRegex(contents, rb"log_rate_limited dropped=\d+ bulk=[1-9]\d*\n\d+ oem_keep ")
-        self.assertIn(b" end=disconnected end_row=dropped\n", contents)
+        self.assertEqual(sum(len(line) for line in contents.splitlines(keepends=True)
+                             if b" radio " in line), 88 + 32768 + 8192 + 56 * 36000)
+        self.assertEqual(sum(s.startswith("log_rotated_unexported ") for s in messages), 1)
+        self.assertEqual(sum(s.startswith("ap_checkpoint ") for s in messages),
+                         sum(s.startswith("ap_checkpoint ") for s in trace))
+        self.assertEqual(sum(s.startswith("oem_keep ") for s in messages),
+                         sum(s.startswith("!keeper ") for s in trace))
+        self.assertEqual(sum(s.startswith("stall_overflow ") for s in messages),
+                         trace.count("!stall_final"))
+        self.assertEqual(sum(" end=disconnected end_row=dropped" in s for s in messages),
+                         trace.count("!final disconnected"))
         self.assertIn(b" end=exit end_row=dropped\n", contents)
+        self.assertRegex(contents, rb"log_rate_limited dropped=\d+ bulk=[1-9]\d*\n\d+ oem_keep ")
+        self.assertNotIn("bca refused=1", messages)
+
+    def test_hour_of_reconnects_keeps_session_evidence(self):
+        # The four-reconnect daemon test supplies the row order and sizes.
+        # Repeat its second connection, as in review v130s2. Its synthetic
+        # keeper receipt has the widest recorded tick payload (148 B).
+        sections = [line for line in Path(__file__).with_name("reconnect_rows.txt").read_text().splitlines()
+                    if not line.startswith("#")]
+        split = sections.index("")
+        boot, attempt = sections[:split], sections[split + 1:]
+
+        def replay_rows(rows, when, dial=1):
+            for row in rows:
+                offset, width, kind = row.split(" ", 2)
+                command, sep, name = kind.partition(" ")
+                if not sep:
+                    command, name = "", command
+                width = int(width) - 12  # ten-digit timestamp, space and LF
+                if name == "rfcomm":
+                    width += len(str(dial)) - 1
+                payload = name + f" probe={dial}" if name in kinds else name + " pad="
+                yield when + int(offset), command + (" " if command else "") + payload.ljust(width, "x")
+                if name == "finish":
+                    yield when + int(offset), "!final disconnected"
+
+        kinds = ("projection_activated", "tcp_accepted", "shim_ended", "video_session", "finish")
+        keeper = "!keeper " + "oem_keep why=tick ".ljust(148, "x")
+        # Reference counts from the master's product writer with this trace.
+        # Its key borrow also fills in these sustained loops.
+        for interval, expected in ((20, [180, 360, 22, 22, 22]), (30, [120, 240, 120, 120, 32])):
+            with self.subTest(interval=interval):
+                events = list(replay_rows(boot, 0))
+                for dial in range(1, 3600 // interval + 1):
+                    when = 5000 + (dial - 1) * interval * 1000
+                    events.extend(replay_rows(attempt, when, dial))
+                    if interval == 30:
+                        events.append((when, keeper))
+
+                trace = []
+                now = 0
+                for when, row in sorted(events, key=lambda event: event[0]):
+                    if when > now:
+                        trace.append(f"+{when - now}")
+                    now = when
+                    trace.append(row)
+
+                log = self.rows_at(trace)
+                (self.root / "daemon.log").unlink()
+                counts = collections.Counter(row.split()[0] for row in log)
+                actual = [counts[kind] for kind in kinds]
+                print(f"reconnect {interval} s: journal rows={len(log)}, {dict(zip(kinds, actual))}", flush=True)
+                self.assertEqual(actual, expected, kinds)
+                kept = collections.defaultdict(list)
+                for row in log:
+                    if match := re.fullmatch(r"(\S+) probe=(\d+)x*", row):
+                        kept[match[1]].append(int(match[2]))
+                # These are the exact attempts master kept, including both
+                # TCP accept rows on each dial and the end rows before the
+                # sustained attempt stream reaches the key floor.
+                for kind, count in zip(kinds, expected):
+                    copies = 2 if kind == "tcp_accepted" else 1
+                    self.assertEqual(kept[kind],
+                                     [dial for dial in range(1, count // copies + 1) for _ in range(copies)],
+                                     kind)
 
     # fable-b F6: the feature stays on for every start for months; a full log
     # drops its oldest segment and keeps the newest rows within the same cap.
@@ -2344,7 +2428,7 @@ class Storage(unittest.TestCase):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
         # Saturation drops the ten-hour session's oldest segment, not new rows: about 670 KB a flood at
-        # the sustained rate, seven of them past the two 2 MiB segments after the session's 0.6 MB.
+        # the sustained rate, seven of them past the two 2,112 KiB segments after the session's 0.6 MB.
         for _ in range(7):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())

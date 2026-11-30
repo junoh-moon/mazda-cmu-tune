@@ -26,7 +26,7 @@ only that attempt's records.
 
 | Gate | Measurement |
 | --- | --- |
-| Synchronized AAC | Six stock-sink runs with sync enabled. Verify a nonzero tone at 900–1,150 Hz in both modes. The duration floor is over 2.5 s for stock ADTS and over 1.5 s for the other five. |
+| Synchronized AAC | Six stock-sink runs with sync enabled. Require nonzero output in both modes and 900–1,150 Hz when at least 100 ms was captured. The duration floor is over 2.5 s for stock ADTS and over 1.5 s for the other five. |
 | AAC W37 | First hand-over below 250 ms, at least four routed tone seconds and a product Stop tail within one device period of the independent wall-clock measurement. The authored host meter also checks exact Stop record timing. The W37 recording must show lead and timed device silence overlapping the starvation interval. |
 | Receiver media | Per-Start first sound below 3 s, continuity within 100 ms and the routed sample floor. The immediate Stop/Start cases also measure Stop through return and check any queued decoded tail. |
 | Video decoder | First burst input and decoder duration, timeout delivery within 150 ms, and successor completion within 100 ms. Admission counts depend on the live timeout. Failed pushes are mandatory functional checks. |

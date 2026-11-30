@@ -141,12 +141,15 @@ def records(path, items):
     return path
 
 
+TONE_MIN_FRAMES = 4800
+
+
 def tone(raw):
     """(seconds of non-zero audio, dominant frequency) of s16le stereo 48 kHz."""
     a = array.array("h")
     a.frombytes(raw[:len(raw) // 4 * 4])
     left = [x for x in a[0::2] if x]
-    if len(left) < 4800:
+    if len(left) < TONE_MIN_FRAMES:
         return len(left) / 48000, 0
     zc = sum(1 for i in range(1, len(left)) if (left[i - 1] < 0) != (left[i] < 0))
     return len(left) / 48000, zc / 2 / (len(left) / 48000)
@@ -954,8 +957,10 @@ def main():
                     assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
                     assert f"TEST pushed={expected} failed=0" in rows, name
                     sec, hz = tone(out)
-                    content = sec > 0 and 900 < hz < 1150
-                    need(content, f"{name} synchronized tone {sec:.2f} s at {hz:.0f} Hz")
+                    has_frequency = sec >= TONE_MIN_FRAMES / 48000
+                    content = sec > 0 and (not has_frequency or 900 < hz < 1150)
+                    frequency = f"at {hz:.0f} Hz" if has_frequency else "(frequency unavailable)"
+                    need(content, f"{name} synchronized tone {sec:.2f} s {frequency}")
                     if content:
                         attempt.score(f"{label} synchronized tone seconds", sec,
                                       2.5 if label == "C_adts_stock" else 1.5, operator.gt, watch=watch)

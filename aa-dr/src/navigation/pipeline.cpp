@@ -978,6 +978,7 @@ void Pipeline::reset_beta(mx5_dr_context x) {
     beta_yaw_size_=beta_yaw_next_=0;
     beta_have_heading_ref_=false; beta_resync_count_=0; beta_resync_innovation_=0; beta_resync_ns_=0;
     beta_fix_ns_=0; beta_fix_agrees_=false; beta_pending_entry_=BETA_GATE_WAITING;
+    park_wheel_reject_ns_=0;
     af_count_=0; af_last_ns_=0;  // rule F run (the assumption itself stays like the latch)
     wheel_ep_.active=false;      // v1.0.7: the outage record stays, its integration ends
     tunnel_.mode=TUNNEL_OFF;     // the lock ends with the outage (its record stays)
@@ -1247,13 +1248,13 @@ const char* latch_clear_name(LatchClear why) {
 }
 // Integrated BETA yaw (rad, fixed zero) over [begin,end]; false unless the
 // closed yaw windows cover the interval without a gap.
-bool Pipeline::beta_yaw_turn(uint64_t begin,uint64_t end,double* turn) const {
+bool Pipeline::beta_yaw_turn(uint64_t begin,uint64_t end,double* turn,double max_rate) const {
     *turn=0;
     uint64_t covered=end;
     for(size_t j=0;j<beta_yaw_size_&&covered>begin;++j) {
         const YawRecord& y=beta_yaw_[(beta_yaw_next_+HISTORY_CAPACITY-1-j)%HISTORY_CAPACITY];
         if(y.begin>=covered) continue;
-        if(y.end<covered||!finite(y.rate)) return false;
+        if(y.end<covered||!finite(y.rate)||(max_rate>0&&fabs(y.rate)>max_rate)) return false;
         const uint64_t from=max64(begin,y.begin);
         *turn+=y.rate*double(covered-from)/1e9; covered=from;
     }
@@ -1274,6 +1275,7 @@ BetaAnchorGate Pipeline::evaluate_beta_tracking(const adapter::Observation& o,
         p.utc_seconds<q.utc_seconds||p.utc_seconds-q.utc_seconds>beta_.utc_step_max_s)
         return BETA_GATE_PREVIOUS;
     if (!beta_pair_continues(o)) return BETA_GATE_UTC_MONO;
+    check->pair_begin_ns=beta_prev_.mono_ns;
     if (!finite(p.horizontal)||p.horizontal<=0||p.horizontal>beta_.anchor_hdop_max)
         return BETA_GATE_HDOP;
     const SensorRecord* wheel=causal(wheel_history_,o.mono_ns);
@@ -1305,8 +1307,8 @@ BetaAnchorGate Pipeline::evaluate_beta_tracking(const adapter::Observation& o,
         double chord;
         if (fix_distance(p,beta_heading_ref_.position,&chord)>=runtime::BETA_HEADING_BASELINE_M) {
             check->chord=true;
-            check->agrees=std::fabs(::remainder(p.heading_deg*PI/180-chord,2*PI))<=
-                runtime::BETA_COURSE_CHORD_MAX_DEG*PI/180;
+            check->chord_error=std::fabs(::remainder(p.heading_deg*PI/180-chord,2*PI));
+            check->agrees=check->chord_error<=runtime::BETA_COURSE_CHORD_MAX_DEG*PI/180;
         }
     }
     // A stationary cold start has no observable body heading, and the first
@@ -1705,6 +1707,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     }
     if (mode!=0) { wheel_ep_.active=false; tunnel_.mode=TUNNEL_OFF; }
     if (mode==0||mode==3) {
+        park_wheel_reject_ns_=0;
         if (beta_mode_!=mode) {
             bool refuse=false;
             if (mode==0 && beta_.unbounded && beta_.continuous_anchor) refuse=!beta_entry(o);
@@ -1742,6 +1745,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         beta_have_heading_ref_=false; beta_resync_count_=0; return;
     }
     if (mode!=1&&mode!=2) {
+        park_wheel_reject_ns_=0;
         beta_control(MX5_DR_DISABLE); beta_gate_=BETA_GATE_BAD_FIX;
         beta_mode_=mode; beta_have_prev_=false; beta_streak_=false;
         beta_have_heading_ref_=false; beta_resync_count_=0;
@@ -1780,6 +1784,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         af_count_=beta_resync_count_=0;
         if (stale&&beta_.unbounded&&beta_pending_entry_==BETA_GATE_WAITING)
             beta_entry(o);
+        if (stale&&garage_reference_) park_wheel_reject_ns_=o.mono_ns;
         beta_gate_=stale?BETA_GATE_WHEEL:BETA_GATE_HDOP;
         beta_record(o,beta_gate_,std::numeric_limits<double>::quiet_NaN());
         return;
@@ -1877,16 +1882,44 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     if (record.course_weight>0&&speed_check==adapter::SPEED_CHECK_IN_BAND&&
         o.position.velocity_kmh>=WheelEps::min_kmh())
         record.measured_course_deg=o.position.heading_deg;
-    // Only a new, accepted outdoor course under an assumed direction can
-    // need this backup. Use the integral at the fix, not a later worker tick.
-    if (!record.reverse_assumed || !finite(record.measured_course_deg) ||
+    consider_park_body(o,record,check,heading,heading_error);
+}
+
+void Pipeline::consider_park_body(const adapter::Observation& o,const BetaAnchorRecord& record,
+                                 const CourseCheck& check,double heading,double heading_error) {
+    if (!finite(record.measured_course_deg) ||
         park_gear_.source!=2 || park_gear_.value<1 || park_gear_.value>6 ||
         !park_gear_.generation || park_gear_.ns>o.mono_ns ||
         !g3_.last_speed_ns || g3_.last_speed_ns>o.mono_ns ||
         o.mono_ns-g3_.last_speed_ns>G3_WHEEL_GAP_NS ||
-        fabs(record.kmh-record.wheel_kmh)>beta_.wheel_gps_speed_max_diff_kmh ||
-        std::fabs(::remainder(heading-record.measured_course_deg*PI/180,2*PI))>
-            fmin(heading_error,runtime::BETA_RESYNC_MIN_DEG*PI/180)) return;
+        fabs(record.kmh-record.wheel_kmh)>beta_.wheel_gps_speed_max_diff_kmh) return;
+
+    // A speed rejection only opens a short window. The reference must come
+    // from a later accepted course whose displacement and yaw support it.
+    static const uint64_t recovery_ns=10000000000ULL;
+    static const double recovery_min_kmh=15.0;
+    static const double recovery_chord_deg=8.0;
+    const double speed=fmin(record.kmh,record.wheel_kmh);
+    double pair_turn,tail;
+    const bool recovery=park_wheel_reject_ns_ && o.mono_ns>park_wheel_reject_ns_ &&
+        o.mono_ns-park_wheel_reject_ns_<=recovery_ns && finite(record.wheel_kmh) &&
+        speed>=recovery_min_kmh && check.chord &&
+        check.chord_error<=recovery_chord_deg*PI/180 &&
+        // Limit every closed yaw window. Opposite turns can hide in the signed mean.
+        beta_yaw_turn(check.pair_begin_ns,o.mono_ns,&pair_turn,beta_.yaw_quiet_max_rad_s) &&
+        g3_.yaw_end_ns>=o.mono_ns &&
+        beta_yaw_turn(o.mono_ns,g3_.yaw_end_ns,&tail,beta_.yaw_quiet_max_rad_s);
+    const double course=record.measured_course_deg*PI/180;
+    if (recovery) {
+        const double k=beta_.course_weight_kmh;
+        // Match the G3 integral's frontier. Charge both the disagreement
+        // with the displacement and the short unverified course-to-tail turn.
+        heading=course+tail;
+        const double gps_error=beta_.heading_error_rad+k*k/(speed*speed+k*k)*PI/2;
+        heading_error=fmax(10*PI/180,gps_error)+check.chord_error+fabs(tail);
+    } else if (!record.reverse_assumed ||
+               fabs(::remainder(heading-course,2*PI))>
+                   fmin(heading_error,runtime::BETA_RESYNC_MIN_DEG*PI/180)) return;
     // Choose the lower honest budget at this instant. Both references then
     // grow by the same G3 garage terms. No position or send reads this state.
     const double growth=fmax(runtime::G3_GARAGE_YAW_ERROR_RAD_S,beta_.yaw_error_rad_s)*(g3_.moving_s-park_body_.moving)+
@@ -1894,7 +1927,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     if (park_body_.continuous(g3_,park_gear_.generation) &&
         park_body_.uncertainty+growth<heading_error) return;
     park_body_={park_gear_,o.mono_ns,heading,heading_error,g3_.turn_rad,g3_.abs_turn_rad,
-                g3_.moving_s,g3_.rail_excess_rad,g3_.breaks,g3_.reverse_discards,g3_.wheel_gaps};
+                g3_.moving_s,g3_.rail_excess_rad,g3_.breaks,g3_.reverse_discards,g3_.wheel_gaps,recovery};
 }
 PipelineResult Pipeline::drain(uint64_t watermark) {
     if (!configured_) return PIPELINE_BAD_INPUT;

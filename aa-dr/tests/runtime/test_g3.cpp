@@ -1665,7 +1665,7 @@ static void reverse_park_write_provenance() {
     s.gear_generation=1;
     s.motion.breaks=s.motion.reverse_discards=1;
     s.motion.abs_turn_rad=3.0;
-    s.body={{S,1,2,3},S,1.0,0.1,0,0,0,0,0,0,0};
+    s.body={{S,1,2,3},S,1.0,0.1,0,0,0,0,0,0,0,false};
     G3Tracker t;Rows j;
     t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
     t.tick(j,s,0,0);
@@ -1698,6 +1698,60 @@ static void reverse_park_write_provenance() {
     G3Record synced;
     CHECK(g3_decode(b,n,&synced)==G3_LOAD_OK && synced.flags==parked.flags &&
           synced.heading_cdeg==parked.heading_cdeg && synced.unc_cdeg==parked.unc_cdeg);
+}
+// A declined recovery proposal cannot evict the previous confirmed
+// reference that still has to carry through the first explicit reverse.
+static void garage_recovery_reference() {
+    const double rad=G3_PI/180;
+    struct Case {
+        const char* name;
+        double heading,budget,before_reverse,after_reverse,selected_budget;
+        bool previous_recovery;
+    };
+    const Case cases[] = {
+        {"tighter",201,4,201,201,15,false},
+        {"wider",201,16,200,195,15,false},
+        {"disjoint",260,4,200,195,15,false},
+        {"disjoint from selected",220,3,195,195,100,true},
+        {"wider than selected",196,5,195,195,100,true},
+        // Boot 55 shape: the selected budget already clears the 60 degree limit.
+        {"marginal gain",210.76,57.20,200,195,58.96,false},
+    };
+    for(const Case& c:cases) {
+        for(bool reverse:{false,true}) {
+            Rows j;
+            G3Tracker t;
+            t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
+            G3Sample s=drive(S,30,200);
+            s.unc_deg=c.selected_budget;
+            s.gear_generation=1;
+            s.body={{S,1,2,4},S,195*rad,(c.previous_recovery?4:20)*rad,s.motion.turn_rad,s.motion.abs_turn_rad,
+                    s.motion.moving_s,0,0,0,0,c.previous_recovery};
+            t.tick(j,s,0,0);
+            s.now=s.body.fix_ns=2*S;
+            s.body.heading=c.heading*rad;
+            s.body.uncertainty=c.budget*rad;
+            s.body.recovery=true;
+            t.tick(j,s,0,0);
+            s.now=s.motion.last_speed_ns=12*S;
+            s.wheels_moving=false;
+            s.motion.zero_since_ns=4*S;
+            if(reverse) {
+                s.heading_valid=s.position_valid=false;
+                s.motion.breaks=s.motion.discards=s.motion.reverse_discards=1;
+            }
+            t.tick(j,s,0,0);
+            char line[G3_RECORD_MAX];size_t n;uint32_t seq;
+            G3Record parked;
+            CHECK(t.take_request(line,sizeof line,&n,&seq));
+            CHECK(g3_decode(line,n,&parked)==G3_LOAD_OK);
+            const int expected=lround(100*(reverse ? c.after_reverse : c.before_reverse));
+            if(!(parked.flags&G3_FLAG_HEADING) || parked.heading_cdeg!=expected)
+                std::fprintf(stderr,"garage recovery %s reverse=%d: parked=%d expected=%d\n",
+                             c.name,reverse,parked.heading_cdeg,expected);
+            CHECK((parked.flags&G3_FLAG_HEADING) && parked.heading_cdeg==expected);
+        }
+    }
 }
 static void garage_stored_uncertainty() {
     const double on=5.0+0.0023*100*180/G3_PI+0.02*500,off=5.0+0.002*100*180/G3_PI+0.10*500;
@@ -2942,6 +2996,7 @@ int main(int argc,char** argv) {
     g3_send_rules();
     garage_codec_restore();
     reverse_park_write_provenance();
+    garage_recovery_reference();
     garage_stored_uncertainty();
     garage_store();
     garage_send();

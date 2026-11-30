@@ -56,9 +56,10 @@ The physical verdict qualifies on the same interval, from stimulus through the
 actual PTY write. See [the WAA test guide](../README.md) for the accounted waits
 and the blocking paths.
 
-During the diagnostic radio count the fixture delivers twelve half-second
-inputs. It counts coordinator poll, select, nanosleep, usleep and
-clock_nanosleep returns and allows at most 18. The six-second process CPU
+The radio count drives six one-second inputs and twelve half-second inputs.
+It counts coordinator poll, select, nanosleep, usleep and clock_nanosleep
+returns and allows at most nine and 18 respectively. The physical diagnostic
+window reports Linux voluntary context switches for reference. The six-second process CPU
 interval includes worker threads and enforces a 10 CPU ms/s ceiling on every
 attempt. The qualified native check keeps the 0.8 CPU ms/s ceiling. The
 fixture steps through the one-off early sample and journal sync before the

@@ -619,10 +619,20 @@ class Trial(unittest.TestCase):
     def test_session_sleeps_with_diagnostic_radio_replies(self):
         self.account_child_cpu()
         work, _ = self.diagnostic_projection(stepped=True)
-        self.advance(1)  # the initial TCP connection lookup precedes the steady window
+
+        def waits_done():
+            return struct.unpack_from("=I", work.read_bytes(), 12)[0]
+
+        # Either fixture cadence can wake the coordinator only on its
+        # scheduled edge. The initial lookup precedes the measured windows.
+        with work.open("r+b") as control:
+            control.seek(16)
+            control.write(struct.pack("=I", 1))
+        self.advance(1)
         opens = self.root / "opens"
         offset = opens.stat().st_size
         waits = []
+        first = waits_done()
         for _ in range(6):
             self.advance(1)
             waits.append(struct.unpack_from("=I", work.read_bytes())[0])
@@ -635,16 +645,12 @@ class Trial(unittest.TestCase):
             self.assertEqual(paths.count("txdiag_v2"), 0, "worker owns radio diagnostics")
         self.assertEqual(waits, [1000] * 6, "coordinator requested waits (ms)")
 
-        print(f"radio work ticks=6 waits_ms={waits} tcp_scans=0", flush=True)
-
-        def waits_done():
-            return struct.unpack_from("=I", work.read_bytes(), 12)[0]
+        completed = waits_done() - first
+        print(f"radio work ticks=6 waits_ms={waits} tcp_scans=0 waits_returned={completed}/6 s", flush=True)
+        self.assertLessEqual(completed, 9, "coordinator exceeded 1.5 waits/s at one event/s")
 
         # Two acknowledged events per logical second, the radio reply cadence.
         # Include arbitrary waits between loop passes in the same counter.
-        with work.open("r+b") as control:
-            control.seek(16)
-            control.write(struct.pack("=I", 1))
         self.advance(.5)  # acknowledge entry into the counted window
         first = waits_done()
         for _ in range(12):
@@ -663,7 +669,7 @@ class Trial(unittest.TestCase):
         self.advance(7)
         self.run_poll_timeouts()
         self.advance(.001)  # release the last driven poll
-        self.physical_cost("diagnostic coordinator", 6, 1.5, diagnostic=True)
+        self.physical_cost("diagnostic coordinator", 6, diagnostic=True)
 
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""

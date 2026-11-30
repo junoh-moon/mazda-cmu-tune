@@ -29,13 +29,15 @@ that attempt in either mode.
 | Video decoder, tail | Newest pending picture at the sink within 150 ms and one displayed successor from the next qualified burst |
 | AAC B, C, D, E, M2 stock and M2 adapter | Stock ALSA sink with sync enabled. Every driver offer must arrive within one AAC unit (21,333 µs) of its scheduled delivery after product work returns. Score the recorded tone at 900–1,150 Hz for more than 1.5 s, or more than 2.5 s for C. |
 | Daemon idle, held dial, projection and stock radio | Voluntary wakeups per second at most 3, 7, 3 and 1.5 respectively. Native CPU at most 0.8 ms/s. |
-| Daemon diagnostic radio | At most 1.5 voluntary wakeups/s and 0.8 native CPU ms/s on a qualified window. The 10 CPU ms/s coarse ceiling also applies before qualification, including under ARM emulation. |
+| Daemon diagnostic radio | At most nine completed waits in six driven seconds at one event/s. The 0.8 native CPU ms/s ceiling uses a qualified physical window. The 10 CPU ms/s coarse ceiling also applies before qualification, including under ARM emulation. |
 
 The daemon's native CPU ceiling uses the six-second diagnostic interval
 (or the stated idle/held/active duration). CPU rates divide by the requested
 duration, so a delayed driver sample cannot dilute them. The interval uses
-the observation wait and 50 ms excess tolerance. The diagnostic count
-drive still allows 18 completed wait calls in six coordinator seconds.
+the observation wait and 50 ms excess tolerance. The diagnostic drive
+allows nine completed waits for six one-second inputs and 18 for twelve
+half-second inputs. Linux voluntary context switches are reported during
+the diagnostic CPU measurement.
 
 Coordinator timing uses the completed PTY write and a 100 ms excess
 tolerance. The measured interval includes the overlap of any completed

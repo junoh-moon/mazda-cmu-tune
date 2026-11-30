@@ -933,7 +933,7 @@ static bool read_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
                         StorePollVerdict* poll) {
     if(!poll)return g3_mailbox_result(m,seq,epoch,r);
     const bool fsync=g3_fsync_active.load(std::memory_order_acquire);
-    StoreCall call={};
+    StoreCall call=StoreCall();
     store_call=&call;
     const bool done=g3_mailbox_result(m,seq,epoch,r);
     store_call=0;
@@ -979,7 +979,7 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     CHECK(g3_mailbox_init(m,dir.c_str(),held_fsync));m.poll_ns=1000000ULL;m.stale_ns=10*S;
     pthread_t thread;CHECK(!pthread_create(&thread,0,g3_store_main,&m));
 
-    StoreCall post={};
+    StoreCall post=StoreCall();
     store_call=&post;
     CHECK(g3_mailbox_post(m,line.data(),line.size(),7,1,mono()));
     store_call=0;

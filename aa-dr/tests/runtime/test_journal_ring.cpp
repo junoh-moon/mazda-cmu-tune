@@ -117,7 +117,7 @@ static int wait_requests(bool physical) {
     bool inconclusive=false;
     const auto ready_wait=[&](const char* predicate) -> uint64_t {
         const uint64_t before=now_ns();
-        PT::ThreadClock::Stamp stamp={};
+        PT::ThreadClock::Stamp stamp=PT::ThreadClock::Stamp();
         if(physical)stamp=clock.start();
         ring.wait(stall_watchdog_ns,requests_pending,&r);
         if(physical) {

@@ -755,9 +755,13 @@ int main(int argc,char** argv) {
     // The last replaced send before the gap and the first after it (ms, lat).
     unsigned resume_a_ms=0,resume_b_ms=0;double resume_a_lat=0,resume_b_lat=0;
     unsigned cadence_phase[3]={0,0,0};
+    // The live g3_stop fixture has a small datagram queue. Space its
+    // offers from the previous one so a pause cannot create a catch-up burst.
+    const bool pace_stop=scenario=="g3_stop";
+    uint64_t next_stop_offer=start;
     for(unsigned ms=0;ms<=end_ms;ms+=20) {
         const uint64_t due=start+uint64_t(ms)*1000000ULL;
-        until(due);
+        until(pace_stop?next_stop_offer:due);
         SteppedTurnAck ack(paced,ms,&sequence);
         if(paced) {
             if(scenario=="g3_send_nofix_late" && ms==5500) {
@@ -781,6 +785,7 @@ int main(int argc,char** argv) {
             stepped_set(due);
         }
         const uint64_t now=clock_ns(0);
+        if(pace_stop)next_stop_offer=now+20000000ULL;
         // Scenario time t; prelude: forced 2 Hz mode-1 fixes, no scenario event.
         bool prelude=false;unsigned t=ms;
         if(shifted) {

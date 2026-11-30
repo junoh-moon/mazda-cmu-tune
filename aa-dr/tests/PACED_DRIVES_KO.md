@@ -155,6 +155,9 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   switched to the same authored clock as the paced drives. A 236 ms feeder
   pause at the bus boundary no longer moves the reset row out of the
   `[1.9, 2.2) s` search window.
+- **Wall-clock `g3_stop` feeder.** It spaces motion offers from the actual
+  preceding offer, so a late turn cannot fill the small motion socket with a
+  catch-up burst. The real worker stop and in-flight fsync checks still run.
 - **Journal-ring request and stop predicates.** Shared runs check the
   ready predicates against a stall watchdog. The lane checks the original
   20 ms bound with a qualified measurement of each wait.

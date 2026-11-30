@@ -26,7 +26,7 @@ inline void observe_suspension() {
     assert(pthread_sigmask(SIG_BLOCK, &continue_signal, 0) == 0);
 }
 inline unsigned suspension_count() {
-    const timespec no_wait = {};
+    const timespec no_wait = {0, 0};
     if(sigtimedwait(&continue_signal, 0, &no_wait) == SIGCONT)
         resumed.fetch_add(1, std::memory_order_relaxed);
     return resumed.load(std::memory_order_relaxed);
@@ -58,7 +58,7 @@ public:
     }
     Stamp counters(bool same_thread) const {
         const int saved_errno = errno;
-        Stamp stamp = {};
+        Stamp stamp = Stamp();
         char text[96];
         const ssize_t len = fd_ < 0 ? -1 : pread(fd_, text, sizeof text - 1, 0);
         if(len > 0) {

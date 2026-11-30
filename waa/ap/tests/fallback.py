@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 from pathlib import Path
+from physical_timing import STALL_SECONDS
 from radio_fixture import radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
@@ -37,15 +38,37 @@ def start_row(rows):
     return starts[0]
 
 
-def stopped_start(d, env):
+def stopped_start(d, env, script=ap):
     """One "up" that a stop request ends by itself (the hook in place creates the stop file);
     returns its rows. The worker exits 0 after an orderly cleanup."""
     (d / "hostapd-configs").unlink(missing_ok=True)
-    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True,
-                       capture_output=True, timeout=90)
+    r = subprocess.run([script, "up", "6", "5288"], env=env, input=CREDS, text=True,
+                       capture_output=True, timeout=2 * STALL_SECONDS)
     assert r.returncode == 0, r.stderr
     assert "session resources released" in r.stderr, r.stderr
     return r.stderr
+
+
+def check_stop_after_hostapd(d, env):
+    # The child writes its journal before the fake hostapd can run. Put the
+    # stop in that interval without making the child's scheduling a verdict.
+    script = d / "stop-before-dhcp.sh"
+    (d / "lib.sh").symlink_to(ap.with_name("lib.sh"))
+    source = ap.read_text()
+    guard = '    [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }'
+    assert source.count(guard) == 1, "missing the AP's stop check before DHCP"
+    wait = f"""    timeout {STALL_SECONDS} sh -c 'while [ ! -f "$1" ]; do sleep .025; done' sh "$s/stop" || exit 1
+"""
+    script.write_text(source.replace(guard, wait + guard))
+    script.chmod(0o700)
+    (d / "stop-at-hostapd").touch()
+    before = (d / "calls").read_text()
+    rows = stopped_start(d, env, script)
+    later = (d / "calls").read_text()[len(before):]
+    assert "waa-ap: stopped before the DHCP start profile=tuned\n" in rows, rows
+    assert "\nhostapd " in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
+    (d / "stop-at-hostapd").unlink()
 
 
 def session(d, env, channel="6"):
@@ -323,14 +346,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / TRY).unlink()
     # A stop request that arrives once hostapd has journalled itself, before DHCP: no DHCP is
     # launched (the same check as before hostapd), the release is orderly, the mark goes.
-    (d / "stop-at-hostapd").touch()
-    before = (d / "calls").read_text()
-    rows = stopped_start(d, env)
-    later = (d / "calls").read_text()[len(before):]
-    assert "waa-ap: stopped before the DHCP start profile=tuned\n" in rows, rows
-    assert "\nhostapd " in "\n" + later and "\nudhcpd " not in "\n" + later, later
-    assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
-    (d / "stop-at-hostapd").unlink()
+    check_stop_after_hostapd(d, env)
     # A fault exit during the tuned try that is not the tuned file's (DHCP fails): the worker's
     # EXIT trap ran, so the CMU survived the tuned start: the mark goes (adv14 B-3; before, it
     # stayed and every later start was plain until the next INSTALL).

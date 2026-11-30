@@ -115,6 +115,9 @@ and preserves the attempt. The guard-release fixture waits for the supervisor
 to withdraw `ready` before the lookup returns. The stock-shell test runs the
 car's six-second BusyBox timeout against a blocked sender and checks its timeout row.
 The hostapd and control-socket fixtures report the same startup state during refusals.
+The fallback test waits at the production pre-DHCP check until the test
+hostapd has requested stop. It checks the stop row, the mark cleanup, and
+that DHCP was never launched.
 
 The startup test checks the command list and journal for routine diagnostics.
 Private kernel uptime advances by 800 ms for the flash operation. The

@@ -604,6 +604,11 @@ if [ "$WAA" = 1 ]; then install_waa="yes:$WAA_CHECK"; else install_waa="no:$WAA_
 install_end="install_end boot=$install_boot result=ok waa=$install_waa g3_token=$G3_TOKEN bt=$BT"
 install_record "$(install_uptime)" "$install_end"
 echo "$(install_uptime) $install_end"
+# install-final-begin: the last owner-facing lines. install.sh is reached from
+# three front ends (the unified touch flow, the numbered trial, the standalone
+# AA DR touch installer), so it promises no restart, no returning first screen
+# and no SAVE LOGS: the front end that started the install says what happens
+# next. aa-dr/tests/packaging/test_persistent_beta.py runs this block.
 if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]; then
     echo 'Install steps finished. The touch screen restarts the CMU, and the product starts by itself on that boot and every boot after it. Stay parked with the engine running and this USB connected until the restart is done.'
     echo 'After the restart the first screen comes back: it shows what is installed, and SAVE LOGS keeps the records of the first boot.'
@@ -611,6 +616,7 @@ if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]; then
         echo 'Wireless Android Auto starts with it, from the car itself: no AA dongle is plugged in, and a dongle used before stays unplugged.'
     fi
 fi
+# install-final-end
 [ "$POLICY" = persistent ] || echo "Staged $MODE for one guarded boot. Persistent service configs retain existing touch only. No processes restarted."
 if [ -z "$ROOT" ] && [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     echo 'Install steps finished. A vehicle ignition cycle alone does not prove a new CMU Linux boot.'

@@ -6,6 +6,7 @@ for the ARM helper that the fixture installer never executes.
 """
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -364,30 +365,63 @@ class PersistentBetaTests(unittest.TestCase):
         self.assertIn('ok   BOOT  product this boot', verdict)
         self.assertIn('ok   CONF  confirmed', verdict)
 
-    def test_persistent_install_final_lines_match_the_touch_flow(self):
-        """The lines after a persistent install describe the owner's touch
-        flow (the only car-side flow): the touch INSTALL restarts the CMU, the
-        product starts by itself on that boot and every boot after it, and no
-        numbered trial menu or AA dongle swap is part of it. The numbered
-        trial keeps its own sentences where it prints (trial's menu)."""
+    def test_persistent_install_final_block_prints_the_truth_per_case(self):
+        """The owner-facing end block is extracted from install.sh between the
+        install-final markers and RUN, not only read (a source-text test kept
+        its verdict after the wireless echo was moved outside its guard). It
+        runs under the host sh and the car's BusyBox 1.19.2 ash with the
+        variables set for four cases, each asserting the exact lines printed:
+        - wireless on: the neutral sentence plus the wireless sentence;
+        - wireless prepared but off (the owner's TURN OFF): no wireless
+          sentence, because WAA=1 only says the package was prepared;
+        - no wireless (WAA=0): no wireless sentence;
+        - one-boot policy: the block prints nothing (the one-boot text
+          follows it in install.sh).
+        install.sh itself promises no restart, no returning first screen and
+        no SAVE LOGS: install.sh is reached from three front ends (unified
+        touch, numbered trial, standalone AA DR touch) and each says its own
+        next step right after."""
         source = (HERE / 'packaging/install.sh').read_text()
-        start = source.index('if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]')
-        end = source.index('[ "$POLICY" = persistent ] || echo', start)
-        block = source[start:end]
-        for stale in ('trial menu 5 once', 'reopen trial menu 2: check PERSIST',
-                      'replace the USB with the AA dongle'):
-            self.assertNotIn(stale, block)
-        for said in ('The touch screen restarts the CMU',
-                     'starts by itself on that boot and every boot after it',
-                     'Stay parked with the engine running and this USB connected',
-                     'the first screen comes back',
-                     'SAVE LOGS keeps the records of the first boot',
-                     'no AA dongle is plugged in',
-                     'a dongle used before stays unplugged'):
-            self.assertIn(said, block)
-        # The wireless sentence belongs to a wireless install only.
-        self.assertLess(block.index('if [ "$WAA" = 1 ]'),
-                        block.index('no AA dongle is plugged in'))
+        self.assertEqual(source.count('# install-final-begin'), 1)
+        self.assertEqual(source.count('# install-final-end'), 1)
+        begin = source.index('\n', source.index('# install-final-begin')) + 1
+        block = source[begin:source.index('# install-final-end', begin)]
+        neutral = ('Install steps finished. Stay parked with the engine running and this USB connected; '
+                   'the screen or menu that started this install says what happens next.')
+        wireless = ('Wireless Android Auto is on: no AA dongle is needed, '
+                    'and a dongle used before stays unplugged.')
+        cases = (
+            ('wireless on', 1, True, 'persistent', [neutral, wireless]),
+            ('owner turned wireless off', 1, False, 'persistent', [neutral]),
+            ('no wireless (WAA=0)', 0, False, 'persistent', [neutral]),
+            ('one-boot policy', 1, True, 'one-boot', []),
+        )
+        for name, argv in self.car_shells():
+            for label, waa, waa_on, policy, want in cases:
+                with self.subTest(shell=name, case=label):
+                    with tempfile.TemporaryDirectory() as base:
+                        (Path(base) / 'guard').mkdir()
+                        if waa_on:
+                            (Path(base) / 'guard/waa-on').write_text('mx5dr-waa-on-v1\n')
+                        else:
+                            (Path(base) / 'guard/waa-owner-off').write_text('mx5dr-waa-owner-off-v1\n')
+                        script = 'BASE=%s\nROOT=\nPOLICY=%s\nWAA=%s\n' % (shlex.quote(base), policy, waa) + block
+                        result = subprocess.run(argv + ['-c', script], text=True, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), want)
+
+    def car_shells(self):
+        """The host sh and the car's own BusyBox ash (qemu-arm): the shells
+        the changed lines run under."""
+        shells = [('sh', ['sh'])]
+        stock = Path(os.environ.get('MX5DR_STOCK_ROOT',
+                                    str(HERE.parent / 'design_inputs/evidence/stock_reference')))
+        busybox = stock / 'bin/busybox'
+        qemu = os.environ.get('QEMU_ARM') or shutil.which('qemu-arm')
+        if not busybox.exists() or not qemu or not Path(qemu).exists():
+            self.fail('stock BusyBox ash unavailable: set MX5DR_STOCK_ROOT and QEMU_ARM')
+        shells.append(('stock-ash', [qemu, '-L', str(stock), str(busybox), 'sh']))
+        return shells
 
     def test_damaged_state_is_not_reported_as_selected(self):
         self.menu1()

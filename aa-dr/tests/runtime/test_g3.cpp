@@ -942,7 +942,7 @@ static bool read_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
     const PT::Sample sample(call.begin,call.end);
     uint64_t& longest=done?poll->max_completed:poll->max_pending;
     if(sample.wall>longest)longest=sample.wall;
-    const PT::Verdict verdict=sample.verdict(STORE_POLL_BOUND_NS);
+    const PT::Verdict verdict=sample.verdict(done?"G3 completed read":"G3 pending read",STORE_POLL_BOUND_NS);
     if(verdict==PT::FAIL) {
         std::fprintf(stderr,"g3 store poll: %s product read %.3f ms, bound < 5 ms (cpu=%.3f queued=%.3f)\n",
                      done?"completed":"pending",sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
@@ -985,7 +985,7 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     store_call=0;
     CHECK(post.begin.wall && post.end.wall);
     const PT::Sample post_sample(post.begin,post.end);
-    const PT::Verdict post_verdict=post_sample.verdict(50000000ULL);
+    const PT::Verdict post_verdict=post_sample.verdict("G3 post",50000000ULL);
     if(post_verdict==PT::FAIL) {
         std::fprintf(stderr,"g3 store poll: product post %.3f ms, bound < 50 ms (cpu=%.3f queued=%.3f)\n",
                      post_sample.wall/1e6,post_sample.cpu/1e6,post_sample.queued/1e6);
@@ -1014,13 +1014,12 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     return qualified;
 }
 static int store_poll_physical() {
-    const char* lane=std::getenv("MX5_PHYSICAL_LANE");
-    const unsigned attempts=lane && !strcmp(lane,"1")?3:1;
+    const unsigned attempts=PT::lane_enabled()?3:1;
     alarm(45);
     for(unsigned attempt=1;attempt<=attempts;++attempt)
         if(store_poll_physical_attempt(attempt))return 0;
     if(attempts==1)return 0;
-    std::fprintf(stderr,"PHYSICAL_LANE_FAIL g3-store-poll-physical: 3 inconclusive attempts\n");
+    std::fprintf(stderr,"physical verdict undecided on all three attempts: G3 store poll\n");
     return 1;
 }
 // Rule F v4: a taint end (G3Motion::discards) while a write with a heading

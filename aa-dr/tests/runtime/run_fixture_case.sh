@@ -9,7 +9,7 @@ while :; do
     [ "$result" -eq 77 ] || exit "$result"
     [ "${MX5_PHYSICAL_LANE:-0}" = 1 ] || exit 0
     if [ "$n" -eq 3 ]; then
-        echo "PHYSICAL_LANE_FAIL: 3 inconclusive attempts: $*" >&2
+        echo "physical verdict undecided on all three attempts: $*" >&2
         exit 1
     fi
     echo "INCONCLUSIVE attempt $n/3: $*" >&2

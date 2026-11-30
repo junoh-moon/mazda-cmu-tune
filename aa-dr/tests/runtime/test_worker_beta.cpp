@@ -19,12 +19,22 @@
 #include "model_bus_fixture.h"
 #include "motion_sender_fixture.h"
 #include "stepped_clock_fixture.h"
+#include "physical_timing_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
 // The stepped-clock state has one definition, in stepped_clock_fixture.cpp,
 // shared with the other test that compiles the runtime with the same seam.
 static char motion_channel[80];
-static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
+namespace PT=physical_timing;
+static bool measure_stop;
+static PT::ThreadClock stop_clock;
+static PT::ThreadClock::Stamp stop_finished;
+static void* run(void* root) {
+    if(measure_stop)stop_clock.bind(true);
+    void* result=worker_at(static_cast<const char*>(root),motion_channel);
+    if(measure_stop)stop_finished=stop_clock.finish(false);
+    return result;
+}
 static void until(uint64_t ns) {
     struct timespec t={static_cast<time_t>(ns/1000000000ULL),static_cast<long>(ns%1000000000ULL)};
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
@@ -218,6 +228,37 @@ static void slow_fsync() {
     hook_calls.fetch_add(1);hook_active.store(1);
     struct timespec t={3,0};nanosleep(&t,0);
     hook_active.store(0);
+}
+// Capture stop must exit without waiting for the store. Hold its real
+// fsync step until after the join so scheduling cannot close this window.
+static pthread_mutex_t fsync_mutex=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fsync_released=PTHREAD_COND_INITIALIZER;
+static bool release_fsync;
+static thread_local bool expect_store_fsync;
+static std::atomic<unsigned> completed_store_fsyncs(0);
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+    const int result=__real_fsync(fd);
+    if(expect_store_fsync) {
+        expect_store_fsync=false;
+        if(!result)++completed_store_fsyncs;
+    }
+    return result;
+}
+static void hold_stop_fsync() {
+    assert(!pthread_mutex_lock(&fsync_mutex));
+    hook_calls.fetch_add(1);
+    hook_active.store(1);
+    while(!release_fsync)assert(!pthread_cond_wait(&fsync_released,&fsync_mutex));
+    expect_store_fsync=true;
+    hook_active.store(0);
+    assert(!pthread_mutex_unlock(&fsync_mutex));
+}
+static void release_stop_fsync() {
+    assert(!pthread_mutex_lock(&fsync_mutex));
+    release_fsync=true;
+    assert(!pthread_cond_signal(&fsync_released));
+    assert(!pthread_mutex_unlock(&fsync_mutex));
 }
 static bool g3_scenario(const std::string& s) {
     return s=="g3_park" || s=="g3_cancel" || s=="g3_move" || s=="g3_stop" || s=="g3_fault" || s=="g3_garage";
@@ -469,10 +510,14 @@ int main(int argc,char** argv) {
     // takes 3 s inside its fsync step on its own thread. g3_cancel: the GPS
     // is lost during it (cancel before the rename); g3_stop: the capture
     // stops during it (stop flag before the rename, no wait).
-    if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
+    measure_stop=scenario=="g3_stop";
+    if(measure_stop) {
+        PT::observe_suspension();
+        g3_fsync_hook=hold_stop_fsync;
+    } else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
     g3_after_stop_limit_ns=2500000000ULL;
-    alarm(scenario=="budget"?80:scenario=="main"?80:g3_scenario(scenario)?150:60);
+    alarm(measure_stop?300:scenario=="budget"?80:scenario=="main"?80:g3_scenario(scenario)?150:60);
     if(scenario=="budget")kmh=59;
     char root[]="/tmp/mx5dr-worker-beta-XXXXXX";assert(mkdtemp(root));
     const std::string logs=std::string(root)+"/logs";
@@ -725,12 +770,17 @@ int main(int argc,char** argv) {
                                 scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
-    // Paced drives use the real clock only to space the fixture's offers.
-    // The product sees a stepped clock advanced by the authored 20 ms step
-    // after each offer, once the worker has taken its turn. A busy host can
-    // delay an offer without aging the product's input.
-    const bool paced=g3_send_case;
+    // The product sees an authored 20 ms step after each offer and worker
+    // acknowledgement. A delayed offer cannot age the product's input.
+    // The legacy store drives still compare real I/O timestamps to drive rows.
+    const bool paced=!g3_scenario(scenario) || measure_stop;
     const uint64_t start=fixture_sender_clock_ns();
+    if(measure_stop) {
+        // The store thread still uses its own real clock. This case exercises
+        // shutdown during fsync, not the mailbox expiry test in test_g3.
+        // Publish this setting before the first authored turn can post a write.
+        g3_mailbox.stale_ns=UINT64_MAX;
+    }
     if(paced)stepped_begin(start);
     const bool g3_move=scenario=="g3_move";
     // A later park makes the capture-stop test depend on the actual fsync.
@@ -755,13 +805,14 @@ int main(int argc,char** argv) {
     // The last replaced send before the gap and the first after it (ms, lat).
     unsigned resume_a_ms=0,resume_b_ms=0;double resume_a_lat=0,resume_b_lat=0;
     unsigned cadence_phase[3]={0,0,0};
-    // The live g3_stop fixture has a small datagram queue. Space its
-    // offers from the previous one so a pause cannot create a catch-up burst.
-    const bool pace_stop=scenario=="g3_stop";
-    uint64_t next_stop_offer=start;
     for(unsigned ms=0;ms<=end_ms;ms+=20) {
         const uint64_t due=start+uint64_t(ms)*1000000ULL;
-        until(pace_stop?next_stop_offer:due);
+        if(!paced || g3_send_case)until(due);
+        // Time must stay at the posting step while the real store completes
+        // the short write or enters the held fsync step of the long write.
+        if(measure_stop) {
+            while(g3_mailbox.pending.load() && !hook_active.load())usleep(1000);
+        }
         SteppedTurnAck ack(paced,ms,&sequence);
         if(paced) {
             if(scenario=="g3_send_nofix_late" && ms==5500) {
@@ -785,7 +836,6 @@ int main(int argc,char** argv) {
             stepped_set(due);
         }
         const uint64_t now=clock_ns(0);
-        if(pace_stop)next_stop_offer=now+20000000ULL;
         // Scenario time t; prelude: forced 2 Hz mode-1 fixes, no scenario event.
         bool prelude=false;unsigned t=ms;
         if(shifted) {
@@ -1045,29 +1095,62 @@ int main(int argc,char** argv) {
         assert(late==0 && rejected==0 &&
                "healthy delayed drive must have no late or rejected motion");
     }
-    if(paced)stepped_end();
+    if(g3_send_case)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);
+    PT::ThreadClock::Stamp stop_started=PT::ThreadClock::Stamp();
+    if(measure_stop)stop_started=stop_clock.start(false);
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
-    assert(!pthread_join(worker_thread,0));
-    const uint64_t stop_ms=(clock_ns(0)-stop_begin)/1000000ULL;
+    if(measure_stop) {
+        stepped_set(stop_begin+1000000000ULL);
+        timespec exit_watchdog;
+        assert(!clock_gettime(CLOCK_REALTIME,&exit_watchdog));
+        exit_watchdog.tv_sec+=30;
+        assert(!pthread_timedjoin_np(worker_thread,0,&exit_watchdog) &&
+               "G3 worker must exit while fsync is held");
+    } else if(paced && !g3_send_case) {
+        const uint64_t cutoff=stop_begin+1000000000ULL;
+        stepped_set(cutoff);
+        // Once capture.done is durable, advance from cutoff at wall-clock
+        // speed for the optional wheel watch. No input is offered there.
+        const std::string saved=logs+"/capture.done";
+        uint64_t watch_begin=0;
+        for(;;) {
+            const int joined=pthread_tryjoin_np(worker_thread,0);
+            if(joined==0)break;
+            assert(joined==EBUSY);
+            const uint64_t wall=fixture_sender_clock_ns();
+            if(!watch_begin && access(saved.c_str(),F_OK)==0)watch_begin=wall;
+            if(watch_begin)stepped_set(cutoff+wall-watch_begin);
+            usleep(1000);
+        }
+        stepped_end();
+    } else assert(!pthread_join(worker_thread,0));
     if(scenario=="g3_stop") {
         // Join-free exit: when the worker had stopped and been joined, the
         // store thread was still inside the blocked fsync step of the 60 s
         // write (hook active, that write not yet counted: runs equals the one
         // earlier 15 s write). The worker never waits for the store thread.
         const int active=hook_active.load();const unsigned long long runs=g3_mailbox.runs.load();
-        printf("g3_stop: worker stopped in %llu ms, store write in progress at join=%d, store runs at join=%llu\n",
-               (unsigned long long)stop_ms,active,runs);
+        const PT::Sample stop_sample(stop_started,stop_finished);
+        printf("g3_stop: worker stopped in %.3f ms, store write in progress at join=%d, store runs at join=%llu\n",
+               stop_sample.wall/1e6,active,runs);
         assert(active==1 && hook_calls.load()==1 && runs==1 && g3_mailbox.stop.load());
-        // The write ends after its fsync step without a rename.
-        for(unsigned k=0;k<80 && g3_mailbox.runs.load()<2;++k) { struct timespec p={0,100000000};nanosleep(&p,0); }
+        stepped_end();
+        release_stop_fsync();
+        // The write ends after its real fsync without a rename. Observe
+        // pending (released after all result fields), not the run counter.
+        while(g3_mailbox.pending.load())usleep(1000);
+        assert(completed_store_fsyncs.load()==1 && "G3 store must complete its real fsync");
         assert(g3_mailbox.runs.load()==2 && g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED &&
                g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
         // Only the earlier 15 s record (seq 1, no fsync) is on disk.
         mx5::runtime::G3Record one;
         assert(mx5::runtime::g3_load(logs.c_str(),&one)==mx5::runtime::G3_LOAD_OK && one.seq==1);
         assert(access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
+        const PT::Verdict verdict=stop_sample.verdict("G3 worker exit during fsync",3000000000ULL);
+        assert(verdict!=PT::FAIL && "G3 worker exit during fsync exceeded 3 s");
+        timing_inconclusive=verdict==PT::INCONCLUSIVE;
     }
     assert(A::mode()==A::OBSERVE);
     if(g3_send_case) {

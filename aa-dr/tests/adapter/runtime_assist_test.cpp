@@ -190,7 +190,7 @@ static void window(uint64_t start,uint64_t end,unsigned sequence) {
     e.value=0;e.raw_yaw=2047;e.yaw_count=1;e.window_start_ns=start;e.window_end_ns=end;source.push(e);
     source.watermark.store(end);
 }
-static uint64_t drive(unsigned windows,uint64_t* proof_wall_ns=0) {
+static uint64_t drive(unsigned windows) {
     const uint64_t start=seed();
     for(unsigned i=0;i<windows;++i) {
         const uint64_t end=start+(i+1)*100*MS;until(end);
@@ -204,7 +204,6 @@ static uint64_t drive(unsigned windows,uint64_t* proof_wall_ns=0) {
             if(callback(0)&&get64(sent)==1700000000000000000ULL+(i+1)*100*MS) { replacement=true;break; }
             usleep(5000);
         }
-        if(proof_wall_ns)*proof_wall_ns=monotonic(0);
         if(!replacement)std::fprintf(stderr,"missing runtime output: reads=%u reason=%u window=%u\n",source.reads.load(),unsigned(selected.reason),i);
         assert(replacement);
         assert(get32(sent+36)==10000&&sent[32]==1&&sent[40]==1);
@@ -243,7 +242,7 @@ static bool check_fault_publication() {
         published>=injected?(published-injected)/1e6:-1.0,sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
     assert(published>=injected && published-injected<=150*MS &&
            "source fault must publish an empty snapshot within 150 ms of driven time");
-    const PT::Verdict verdict=sample.verdict(150*MS,true);
+    const PT::Verdict verdict=sample.verdict("ASSIST source fault to empty publication",150*MS,true);
     assert(verdict!=PT::FAIL && "source fault injection to empty publication exceeded 150 ms");
     if(verdict==PT::INCONCLUSIVE) {
         std::puts("assist source fault: INCONCLUSIVE injection to publication interrupted");
@@ -300,20 +299,15 @@ int main(int argc,char** argv) {
             const uint64_t start=seed();until(start+100*MS);window(start,start+100*MS,1);usleep(70000);
             assert(!callback(0)&&source.reads.load()==0);
         } else {
-            uint64_t ready_wall_ns=0;
-            const uint64_t frontier=drive(scenario=="publication"?6:scenario=="journal_failure"?2:1,&ready_wall_ns);
+            const uint64_t frontier=drive(scenario=="publication"?6:scenario=="journal_failure"?2:1);
             const uint32_t generation=A::generation();
             if(scenario=="source_fault"||scenario=="recovery") {
 #ifdef MX5DR_TEST_ASSIST_REVOKE
                 if(scenario=="source_fault") {
-                    const uint64_t delay=monotonic(0)-ready_wall_ns;
-                    qualified=delay<=50*MS;
-                    if(qualified) {
-                        assert(assist_clock_bound.load(std::memory_order_acquire));
-                        const uint64_t driven=mx5dr_test_assist_clock(0);
-                        injection=assist_worker_clock.start(false);
-                        assist_injected_ns.store(driven,std::memory_order_release);
-                    } else std::printf("assist source fault: INCONCLUSIVE late injection %.3f ms\n",delay/1e6);
+                    assert(assist_clock_bound.load(std::memory_order_acquire));
+                    const uint64_t driven=mx5dr_test_assist_clock(0);
+                    injection=assist_worker_clock.start(false);
+                    assist_injected_ns.store(driven,std::memory_order_release);
                 } else
 #endif
                     source.fault.store(true);
@@ -321,7 +315,7 @@ int main(int argc,char** argv) {
             if(scenario=="unqualified")source.qualified.store(false);
             if(scenario=="audit")audit_failure();
             if(scenario=="journal_failure")assert(!rename(logs.c_str(),(logs+"-retained").c_str()));
-            if(qualified && (scenario=="source_fault"||scenario=="unqualified"||scenario=="recovery")) {
+            if(scenario=="source_fault"||scenario=="unqualified"||scenario=="recovery") {
 #ifdef MX5DR_TEST_ASSIST_REVOKE
                 if(scenario=="source_fault")qualified=check_fault_publication();
 #endif

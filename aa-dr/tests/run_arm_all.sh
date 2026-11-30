@@ -45,7 +45,10 @@ if [ -n "${MX5DR_ARM_GUEST_LIBDIR:-}" ]; then
     export QEMU_SET_ENV
 fi
 LC_ALL=C
-export LC_ALL
+MX5_PHYSICAL_LANE=0
+MX5DR_TEST_EMULATED=1
+export LC_ALL MX5_PHYSICAL_LANE MX5DR_TEST_EMULATED
+[ "$list_cases" -eq 1 ] || echo 'functional evidence only under emulation; the host lane judges'
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build=$project/build/arm-full-tests
 QEMU_SYSROOT=${QEMU_SYSROOT:-}
@@ -63,8 +66,8 @@ verify_inputs() {
     fi
 }
 # Legacy physical cases run through tests/run_arm_timing.sh. These are the
-# LDS runtime/worker fixtures, writer age/lag cases, unpaced BETA worker
-# cases, and runtime ASSIST against the uninstrumented release DSO.
+# LDS association/lease fixtures, writer age/lag cases, unpaced BETA
+# store/token drives, and runtime ASSIST against the release DSO.
 # Converted cases run once. Their hard failures reach the shard directly.
 # The report lists each legacy retry as ARM_TIMING_RETRIES
 # (docs/RELEASING_KO.md, validation/ARM_TIMING_STABILISATION_2026-10-10.md).
@@ -176,7 +179,7 @@ fi
 if arm_case worker-lds-test; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_worker_lds.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/loader.cpp src/runtime/assist_worker.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp "$build/core.o" -ldl -pthread -lrt -lm $lds_fixture -o "$build/worker-lds-test"
     for scenario in capture occupied pre_stopped bounded malformed wrong_uid; do
-        $timing "worker-lds-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-test" "$scenario"
+        qemu-arm -L "$QEMU_SYSROOT" "$build/worker-lds-test" "$scenario"
     done
 fi
 if arm_case lds-request-source-test; then
@@ -291,8 +294,9 @@ run_worker_case() {
     if arm_case "$label"; then
         "$builder"
         case $label in
-            "worker-session-test "* | "worker-beta-test g3_send"*) "$@" ;;
-            *) $timing "$label" "$@" ;;
+            "worker-beta-test g3_send"* | "worker-beta-test g3_stop") "$@" ;;
+            "worker-beta-test g3_"*) $timing "$label" "$@" ;;
+            *) "$@" ;;
         esac
     fi
 }
@@ -476,7 +480,7 @@ fi
 worker_beta_built=0
 build_worker_beta() {
     [ "$worker_beta_built" = 0 ] || return 0
-    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
     worker_beta_built=1
 }
 for scenario in motion_backpressure g3_park g3_garage g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do

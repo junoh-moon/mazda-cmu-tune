@@ -199,21 +199,22 @@ make test
 
 The packaging identity tests require separately obtained matching stock firmware fixtures; they explicitly skip when fixtures are absent. Skips are not passes. See [contribution notes](CONTRIBUTING.md) for the expected path and [toolchain notes](docs/toolchain.md) for the pinned ARM build. Host tests and synthetic ARM QEMU tests do not establish CMU recovery or phone/app acceptance.
 
-The `g3_send*` and SHADOW lifecycle drives hold an authored timestamp until
-the worker acknowledges the published step and every offered motion record.
-Host ASSIST checks both authored and physical time from fault injection
-to the first successful empty publication. The writer-stall fixture keeps
-one datagram in flight and drains until the sender finishes. Each product
-drain must stay under 200 ms.
+The tunnel, cadence, `g3_send*`, `g3_stop`, and SHADOW lifecycle drives
+hold an authored timestamp until the worker acknowledges the published
+step and every offered motion record. The `g3_stop` fixture holds the real store fsync
+step until the worker exits, then checks that the original record survived.
 
-Shared runs report a scheduler-interrupted over-limit sample as
-`INCONCLUSIVE`. With `MX5_PHYSICAL_LANE=1`, a physical case needs one
-qualified attempt out of three. A qualified over-limit sample fails
-immediately. The G3 lane checks the 50 ms mailbox post and both 5 ms result
-paths on a fresh mailbox. The shared G3 suite exercises the filesystem
-outcomes and checks the product's pending and completed results. The
-journal-ring lane checks the 20 ms ready-request and ready-stop bounds.
-Authored deadlines and functional counts apply in both modes.
+Shared runs print `PHYSICAL ok` or `PHYSICAL not-judged` for each wall-clock
+bound. Authored deadlines, event counts, and record contents are mandatory
+in both modes. ARMv7 emulation supplies functional evidence in shared mode.
+The native physical lane runs with `MX5_PHYSICAL_LANE=1` and retries a
+whole case only when scheduling evidence accounts for an over-limit sample.
+The limit applies on the first undisturbed attempt. Three disturbed
+overruns fail the case with its name.
+
+The lane covers G3 mailbox post, pending and completed reads, G3 worker
+exit during fsync, ASSIST fault withdrawal, journal writer isolation, and
+the journal ring's ready-request and ready-stop waits.
 See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents

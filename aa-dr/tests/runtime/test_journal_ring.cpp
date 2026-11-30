@@ -97,13 +97,10 @@ static int wait_requests(bool physical) {
     Requests r;r.ring=&ring;r.target.store(0);r.done.store(0);r.stop.store(0);r.gap.store(0);
     // Deterministic interleaving in one thread: the consumer has checked
     // (nothing to do), the request and its notify() land, then it waits.
-    // Shared runs check the predicate effect against a stall watchdog.
-    // The lane also checks bounded delays on the ready request and stop paths.
+    // Both modes measure the ready paths. The native lane judges the 20 ms bound.
     PT::ThreadClock clock;
-    if(physical) {
-        PT::observe_suspension();
-        clock.bind();
-    }
+    PT::observe_suspension();
+    clock.bind();
     const uint64_t request_timeout_ns=50000000ULL;
     const uint64_t stall_watchdog_ns=5000000000ULL;
     uint64_t begin=now_ns();
@@ -116,28 +113,21 @@ static int wait_requests(bool physical) {
     assert(missed>=40000000ULL);
     bool inconclusive=false;
     const auto ready_wait=[&](const char* predicate) -> uint64_t {
-        const uint64_t before=now_ns();
-        PT::ThreadClock::Stamp stamp=PT::ThreadClock::Stamp();
-        if(physical)stamp=clock.start();
+        const PT::ThreadClock::Stamp stamp=clock.start();
         ring.wait(stall_watchdog_ns,requests_pending,&r);
-        if(physical) {
-            const PT::Sample sample(stamp,clock.finish());
-            const PT::Verdict verdict=sample.verdict(20000000ULL);
-            std::fprintf(stderr,"journal ring ready %s: %s wall_ms=%.3f cpu_ms=%.3f queued_ms=%.3f\n",
-                         predicate,verdict==PT::PASS?"PASS":verdict==PT::FAIL?"FAIL":"INCONCLUSIVE",
-                         sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
-            assert(verdict!=PT::FAIL && "ready journal-ring wait must return in under 20 ms");
-            if(verdict==PT::INCONCLUSIVE)inconclusive=true;
-        }
-        return now_ns()-before;
+        const PT::Sample sample(stamp,clock.finish());
+        const PT::Verdict verdict=sample.verdict(predicate,20000000ULL);
+        if(verdict==PT::FAIL)
+            std::fprintf(stderr,"%s took %.3f ms (limit < 20 ms)\n",predicate,sample.wall/1e6);
+        assert(verdict!=PT::FAIL && "ready journal-ring wait must return in under 20 ms");
+        if(verdict==PT::INCONCLUSIVE)inconclusive=true;
+        return sample.wall;
     };
-    const uint64_t seen=ready_wait("request");
-    if(!physical)assert(seen<stall_watchdog_ns/4);
+    const uint64_t seen=ready_wait("journal ring request-ready");
     r.target.store(0);
     r.stop.store(1);ring.notify();
-    const uint64_t stop_seen=ready_wait("stop");
+    const uint64_t stop_seen=ready_wait("journal ring stop-ready");
     if(physical)return inconclusive?77:0;
-    assert(stop_seen<stall_watchdog_ns/4);
     r.stop.store(0);
     // Stress: many requests against a consumer thread with an injected gap;
     // a lost wake-up would cost the 5 s timeout.

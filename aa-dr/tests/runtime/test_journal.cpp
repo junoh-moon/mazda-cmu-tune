@@ -26,9 +26,8 @@ static const uint64_t DRAIN_BOUND_NS=200000000ULL;
 struct DrainTiming {
   PT::ThreadClock clock;
   PT::ThreadClock::Stamp begin;
-  uint64_t max_wall;
-  bool inconclusive;
-  DrainTiming():max_wall(0),inconclusive(false) { clock.bind(); }
+  PT::MaxSample samples;
+  DrainTiming():samples(DRAIN_BOUND_NS) { clock.bind(); }
 };
 static thread_local DrainTiming* drain_timing;
 extern "C" {
@@ -39,15 +38,7 @@ void mx5dr_test_journal_begin() {
 void mx5dr_test_journal_end() {
   if(!drain_timing)return;
   DrainTiming& timing=*drain_timing;
-  const PT::Sample sample(timing.begin,timing.clock.finish());
-  if(sample.wall>timing.max_wall)timing.max_wall=sample.wall;
-  const PT::Verdict verdict=sample.verdict(DRAIN_BOUND_NS);
-  if(verdict==PT::FAIL) {
-    fprintf(stderr,"Writer stall isolation: product drain %.2f ms, bound < 200 ms (cpu=%.2f queued=%.2f)\n",
-            sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
-    assert(verdict!=PT::FAIL);
-  }
-  if(verdict==PT::INCONCLUSIVE)timing.inconclusive=true;
+  timing.samples.add(PT::Sample(timing.begin,timing.clock.finish()));
 }
 }
 static int32_t unused_next(void *, A::VehicleData *) { return 0; }
@@ -274,29 +265,35 @@ static uint64_t row_number(const std::string& row,const char* key) {
   const size_t at=row.find(k);
   return at==std::string::npos?UINT64_MAX:strtoull(row.c_str()+at+k.size(),0,10);
 }
-struct AgeReceiver {
-  N::MotionReceiver* receiver;
-  std::atomic<unsigned>* received;
-  uint64_t max_age;unsigned events,late,faults;
-  N::ReceiveResult receive(N::RawEvent* out,N::ReceiveDiagnostic* d) {
-    const N::ReceiveResult r=receiver->receive(out,d);
-    if(r==N::CHANNEL_EVENT) {
-      ++events;
-      const uint64_t age=clock_ns(0)-out->received_ns;
-      if(age>max_age)max_age=age;
-      if(d->late)++late;
-    } else if(r==N::CHANNEL_FAULT)++faults;
-    if(r==N::CHANNEL_EVENT || r==N::CHANNEL_FAULT)
-      received->fetch_add(1,std::memory_order_release);
-    return r;
-  }
-};
 struct SenderJob {
   char name[80];
   static const unsigned count=80;
   std::atomic<unsigned> sent,received;
   std::atomic<bool> done;
-  SenderJob():sent(0),received(0),done(false) {}
+  PT::ThreadClock* receiver_clock;
+  PT::ThreadClock::Stamp offered[count];
+  SenderJob():sent(0),received(0),done(false),receiver_clock(0) {}
+};
+struct AgeReceiver {
+  N::MotionReceiver* receiver;
+  SenderJob* job;
+  PT::MaxSample max_age;
+  unsigned events,late,faults;
+  N::ReceiveResult receive(N::RawEvent* out,N::ReceiveDiagnostic* d) {
+    const N::ReceiveResult r=receiver->receive(out,d);
+    if(r==N::CHANNEL_EVENT) {
+      ++events;
+      assert(out->receive_seq>=1 && out->receive_seq<=SenderJob::count);
+      // Acquire the producer's stamp before looking at the received record.
+      assert(mx5dr_test_journal_receipt_ns.load(std::memory_order_acquire)==out->received_ns);
+      const PT::Sample age(job->offered[out->receive_seq-1],job->receiver_clock->finish());
+      max_age.add(age);
+      if(d->late)++late;
+    } else if(r==N::CHANNEL_FAULT)++faults;
+    if(r==N::CHANNEL_EVENT || r==N::CHANNEL_FAULT)
+      job->received.fetch_add(1,std::memory_order_release);
+    return r;
+  }
 };
 static void* motion_sender(void* argument) {
   SenderJob* job=static_cast<SenderJob*>(argument);
@@ -304,8 +301,10 @@ static void* motion_sender(void* argument) {
   for(unsigned i=1;i<=job->count;++i) {
     // Keep at most one datagram queued, even if the receiver misses a turn.
     while(job->received.load(std::memory_order_acquire)<i-1)usleep(1000);
-    N::RawEvent e=N::RawEvent();e.kind=N::WHEELS;e.epoch=7;e.receive_seq=i;e.received_ns=clock_ns(0);
+    N::RawEvent e=N::RawEvent();e.kind=N::WHEELS;e.epoch=7;e.receive_seq=i;
     for(unsigned k=0;k<4;++k)e.raw[k]=13600;
+    job->offered[i-1]=job->receiver_clock->start(false);
+    e.received_ns=job->offered[i-1].wall;
     mx5dr_test_journal_receipt_ns.store(e.received_ns,std::memory_order_release);
     assert(send_fixture_motion(sender,e));
     job->sent.store(i,std::memory_order_release);
@@ -321,14 +320,18 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   SenderJob job;snprintf(job.name,sizeof job.name,"mx5dr.writer.%ld",(long)getpid());
   PT::observe_suspension();
   DrainTiming timing;
+  PT::ThreadClock receiver_clock;
+  receiver_clock.bind(true);
+  job.receiver_clock=&receiver_clock;
   drain_timing=&timing;
   N::MotionReceiver receiver;
   assert(receiver.open_channel(job.name));
   N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
   assert(navigation.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
-  AgeReceiver ages={&receiver,&job.received,0,0,0,0};
-  uint64_t max_turn=0,writer_progress_mid=UINT64_MAX,stall_begin=0;
+  AgeReceiver ages={&receiver,&job,PT::MaxSample(DRAIN_BOUND_NS),0,0,0};
+  PT::MaxSample max_turn(DRAIN_BOUND_NS);
+  uint64_t writer_progress_mid=UINT64_MAX,stall_begin=0;
   uint64_t midpoint_ns=0;
   unsigned turns=0;
   {
@@ -343,13 +346,13 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
     unsigned sent=0;
     while(clock_ns(0)-begin<1800000000ULL || !job.done.load(std::memory_order_acquire) ||
           job.received.load(std::memory_order_acquire)<job.count) {
-      const uint64_t turn=clock_ns(0);
+      const PT::ThreadClock::Stamp turn=receiver_clock.start();
       drain_motion(j,batch,ages,navigation,holdout,true);
       char row[96];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",++turns);
       j.line(row);
-      if(turn-last_flush>=1000000000ULL) { last_flush=turn;j.flush(); }
-      const uint64_t spent=clock_ns(0)-turn;
-      if(spent>max_turn)max_turn=spent;
+      if(turn.wall-last_flush>=1000000000ULL) { last_flush=turn.wall;j.flush(); }
+      const PT::Sample spent(turn,receiver_clock.finish());
+      max_turn.add(spent);
       const unsigned progressed=job.sent.load(std::memory_order_acquire);
       const uint64_t observed=clock_ns(0);
       if(progressed!=sent) { sent=progressed;last_sender_progress=observed; }
@@ -372,12 +375,12 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   } // joins the writer: everything queued is written
   const uint64_t elapsed=clock_ns(0)-stall_begin;
   drain_timing=0;
-  const uint64_t product_turn=timing.max_wall;
+  const uint64_t product_turn=timing.samples.wall();
   // Print and flush before checking the delivered rows and outer limits.
   printf("Writer stall isolation: injected writer stall 1000 ms; worker turns=%u "
          "observer_max_turn_ms=%.2f product_max_turn_ms=%.2f "
          "motion events=%u max_receive_age_ms=%.2f late=%u rejected=%u writer_rows_at_500ms=%llu elapsed_ms=%llu\n",
-         turns,max_turn/1e6,product_turn/1e6,ages.events,ages.max_age/1e6,ages.late,ages.faults,
+         turns,max_turn.wall/1e6,product_turn/1e6,ages.events,ages.max_age.wall/1e6,ages.late,ages.faults,
          (unsigned long long)writer_progress_mid,(unsigned long long)(elapsed/1000000ULL));
   std::fflush(stdout);
   // The writer really was stalled (it wrote at most the row it held)...
@@ -387,8 +390,13 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   // was far below the 1 s writer stall. The observer's wall readings are
   // diagnostic: a pause between its reads cannot make the product right red.
   assert(ages.events==job.count && ages.faults==0 && ages.late==0);
-  const bool qualified=!timing.inconclusive && ages.max_age<200000000ULL && max_turn<200000000ULL &&
-    midpoint_ns<750000000ULL;
+  const PT::Verdict drain=timing.samples.verdict("journal writer product drain");
+  assert(drain!=PT::FAIL && "journal writer product drain exceeded 200 ms");
+  const PT::Verdict receive_age=ages.max_age.verdict("journal writer receive age");
+  const PT::Verdict observer_turn=max_turn.verdict("journal writer observer turn");
+  assert(receive_age!=PT::FAIL && "journal writer receive age exceeded 200 ms");
+  assert(observer_turn!=PT::FAIL && "journal writer observer turn exceeded 200 ms");
+  const bool qualified=drain!=PT::INCONCLUSIVE && receive_age!=PT::INCONCLUSIVE && observer_turn!=PT::INCONCLUSIVE;
   const std::vector<std::string> rows=trace_rows(logs);
   unsigned motion=0,fixtures=0;uint64_t last_n=0;
   for(size_t i=0;i<rows.size();++i) {
@@ -404,7 +412,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   clear_traces(logs);
   if(!qualified)
     printf("Writer stall isolation: INCONCLUSIVE %s product_turn_ms=%.2f midpoint_ms=%.2f\n",
-           timing.inconclusive?"drain interrupted":"observer delay",product_turn/1e6,midpoint_ns/1e6);
+           drain==PT::INCONCLUSIVE?"drain interrupted":"observer delay",product_turn/1e6,midpoint_ns/1e6);
   return qualified;
 }
 // Overflow: the oldest diagnostic rows are dropped with one counter row at

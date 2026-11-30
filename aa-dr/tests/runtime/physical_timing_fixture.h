@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,7 +16,12 @@
 #include <unistd.h>
 
 namespace physical_timing {
-enum Verdict { PASS, FAIL, INCONCLUSIVE };
+enum Verdict { PASS, INCONCLUSIVE, FAIL };
+inline bool lane_enabled() {
+    const char* lane = std::getenv("MX5_PHYSICAL_LANE");
+    const char* emulated = std::getenv("MX5DR_TEST_EMULATED");
+    return lane && std::strcmp(lane, "1") == 0 && !emulated;
+}
 static sigset_t continue_signal;
 static std::atomic<unsigned> resumed(0);
 
@@ -55,6 +62,11 @@ public:
     void bind(bool cross_thread = false) {
         if(cross_thread)assert(pthread_getcpuclockid(pthread_self(), &cpu_) == 0);
         fd_ = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+        if(fd_ < 0) {
+            static std::atomic<bool> reported(false);
+            if(!reported.exchange(true))
+                std::fputs("PHYSICAL source unavailable: /proc/thread-self/schedstat\n", stderr);
+        }
     }
     Stamp counters(bool same_thread) const {
         const int saved_errno = errno;
@@ -103,9 +115,9 @@ struct Sample {
         unaccounted_switch(!begin.schedstat || !end.schedstat ||
                            (!end.queued && end.involuntary != begin.involuntary)) {}
 
-    Verdict verdict(uint64_t limit, bool inclusive = false) const {
+    Verdict classify(uint64_t limit, bool inclusive = false) const {
         const uint64_t first_failure = limit + (inclusive ? 1 : 0);
-        if(wall < first_failure) return PASS;
+        if(!lane_enabled() || wall < first_failure) return PASS;
         if(cpu >= first_failure) return FAIL;
         // Runnable time spent waiting for a CPU is scheduler time. Time in a
         // product wait (poll, sleep, mutex, I/O) stays charged to the product.
@@ -113,6 +125,43 @@ struct Sample {
         if(suspended || unaccounted_switch || queued > wall - first_failure)
             return INCONCLUSIVE;
         return FAIL;
+    }
+
+    Verdict verdict(const char* what, uint64_t limit, bool inclusive = false) const {
+        const Verdict result = classify(limit, inclusive);
+        if(result == PASS) {
+            const bool over = inclusive ? wall > limit : wall >= limit;
+            std::printf("PHYSICAL %s %s %.3fms %.3fms%s\n",
+                        over ? "not-judged" : "ok", what, wall / 1e6, limit / 1e6,
+                        over ? " (shared mode; the physical lane judges)" : "");
+        }
+        return result;
+    }
+};
+
+// A case with several samples reports one value per bound. In the lane
+// an undisturbed failure still wins if a worse sample was disturbed.
+class MaxSample {
+    const uint64_t limit_;
+    Sample sample_;
+    Verdict result_;
+public:
+    explicit MaxSample(uint64_t limit):
+        limit_(limit), sample_(ThreadClock::Stamp(),ThreadClock::Stamp()), result_(PASS) {}
+    void add(const Sample& sample) {
+        const Verdict result = sample.classify(limit_);
+        if(result > result_ || (result == result_ && sample.wall > sample_.wall)) {
+            sample_ = sample;
+            result_ = result;
+        }
+    }
+    uint64_t wall() const { return sample_.wall; }
+    Verdict verdict(const char* what) const {
+        const Verdict result = sample_.verdict(what, limit_);
+        if(result == FAIL)
+            std::fprintf(stderr,"%s %.3f ms, bound < %.3f ms (cpu=%.3f queued=%.3f)\n",
+                         what,sample_.wall/1e6,limit_/1e6,sample_.cpu/1e6,sample_.queued/1e6);
+        return result;
     }
 };
 }

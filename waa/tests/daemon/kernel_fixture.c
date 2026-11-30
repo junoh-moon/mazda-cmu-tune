@@ -38,6 +38,9 @@
 static volatile unsigned *clock_words;
 static unsigned offset_ms;
 static pid_t coordinator;
+static int route_fd = -1;
+static unsigned queued_links;
+static int route_overflow;
 /* In stepped mode I/O consumes no logical time. Once the test releases
    timeouts, an actual poll expiration advances by exactly its requested wait. */
 enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS };
@@ -72,6 +75,10 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     int main_loop = clock_words && count == COORDINATOR_POLL_FDS && getpid() == coordinator;
     if (main_loop)
         clock_words[1] = offset_ms;
+    if (count == 1 && fds[0].fd == route_fd && (queued_links || route_overflow)) {
+        fds[0].revents = POLLIN;
+        return 1;
+    }
     int rc = real_poll(fds, count, timeout);
     if (main_loop) {
         const char *wakes = getenv("WAA_TEST_INOTIFY_RETURNS");
@@ -152,6 +159,13 @@ int open(const char *path, int flags, ...)
         va_end(args);
     }
     note_open(path);
+    const char *burst = getenv("WAA_TEST_ROUTE_BURST_AT_PROOF");
+    if (burst && getpid() == coordinator && !strcmp(path, burst)) {
+        const char *count = getenv("WAA_TEST_ROUTE_LINK_COUNT");
+        queued_links = count ? atoi(count) : 0;
+        route_overflow = getenv("WAA_TEST_ROUTE_OVERFLOW") != NULL;
+        unsetenv("WAA_TEST_ROUTE_BURST_AT_PROOF");
+    }
     /* Race the already-published proof: the IPv4 event must be drained
        between the coordinator's sysfs read and its admission decision. */
     const char *drop = getenv("WAA_TEST_DROP_ADDRESS_AT_PROOF");
@@ -546,8 +560,28 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
 #ifdef TEST_PRELOAD
 /* The AP fixture changes a file instead of configuring wlan0. Convert its
    ordered inotify edges to the IPv4 devinet notifications from Linux 3.0.35. */
-static int route_fd = -1, route_link_wd = -1;
+static int route_link_wd = -1;
 static char route_leaf[NAME_MAX + 1];
+
+struct route_link {
+    struct nlmsghdr header;
+    struct ifinfomsg link;
+    struct rtattr ifname;
+    char name[8];
+};
+
+static struct route_link route_link_message(int up)
+{
+    /* Stock Linux 3.0.35 linkwatch reports carrier in ifi_flags and
+       rtnl_fill_ifinfo supplies IFLA_IFNAME (net/core/rtnetlink.c). */
+    return (struct route_link){
+        .header = {.nlmsg_len = sizeof(struct route_link), .nlmsg_type = RTM_NEWLINK},
+        .link = {.ifi_index = 2, .ifi_flags = up ? IFF_LOWER_UP : 0},
+        .ifname = {.rta_len = RTA_LENGTH(sizeof "wlan0"), .rta_type = IFLA_IFNAME},
+        .name = "wlan0",
+    };
+}
+
 
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
@@ -585,6 +619,24 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
     ssize_t (*real)(int, struct msghdr *, int) = dlsym(RTLD_NEXT, "recvmsg");
     if (fd != route_fd)
         return real(fd, msg, flags);
+    if (queued_links) {
+        /* Replay the burst at admission. Linux 3.0.35 linkwatch sends each
+           notification in its own datagram, as measured on the stock kernel. */
+        struct route_link row = route_link_message(1);
+        *(struct sockaddr_nl *)msg->msg_name = (struct sockaddr_nl){.nl_family = AF_NETLINK};
+        msg->msg_namelen = sizeof(struct sockaddr_nl);
+        msg->msg_flags = 0;
+        if (sizeof row > msg->msg_iov->iov_len)
+            abort();
+        memcpy(msg->msg_iov->iov_base, &row, sizeof row);
+        queued_links--;
+        return sizeof row;
+    }
+    if (route_overflow) {
+        route_overflow = 0;
+        errno = ENOBUFS;
+        return -1;
+    }
     union { struct inotify_event event; char bytes[4096]; } events;
     ssize_t n = read(fd, events.bytes, sizeof events.bytes);
     if (n < 0)
@@ -608,19 +660,7 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
                 abort();
             int up = fgetc(carrier) == '1';
             fclose(carrier);
-            /* Stock Linux 3.0.35 linkwatch reports carrier in ifi_flags and
-               rtnl_fill_ifinfo supplies IFLA_IFNAME (net/core/rtnetlink.c). */
-            struct {
-                struct nlmsghdr header;
-                struct ifinfomsg link;
-                struct rtattr ifname;
-                char name[8];
-            } row = {
-                .header = {.nlmsg_len = sizeof row, .nlmsg_type = RTM_NEWLINK},
-                .link = {.ifi_index = 2, .ifi_flags = up ? IFF_LOWER_UP : 0},
-                .ifname = {.rta_len = RTA_LENGTH(sizeof "wlan0"), .rta_type = IFLA_IFNAME},
-                .name = "wlan0",
-            };
+            struct route_link row = route_link_message(up);
             if (used + sizeof row > msg->msg_iov->iov_len)
                 abort();
             memcpy((char *)msg->msg_iov->iov_base + used, &row, sizeof row);

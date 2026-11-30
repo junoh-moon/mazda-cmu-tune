@@ -174,5 +174,6 @@ void ap_logs(void);
 int ap_log_fd(void);
 void ap_reap_pending(void);
 int ap_preflight_owner(void);
+int ap_marker_wait_expired(void);
 int ap_guard(int argc, char **argv);
 #endif

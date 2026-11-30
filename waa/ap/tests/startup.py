@@ -12,6 +12,7 @@ from radio_fixture import radio_fixture, wait_worker
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 DIAGNOSTICS = ("iw reg get", "iw phy", "iw dev wlan0 scan")
+STALL_WATCHDOG = 120
 
 
 with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
@@ -35,14 +36,16 @@ exec /bin/dd "$@"
     # Boot startup records show the managed scan took roughly 2 s. Inject a
     # slow scan inside the old 3 s cap so its absence is measurable.
     (d / "scan-sleep").write_text("2.5")
+    carrier_wait = d / "carrier-wait"
+    marker_wait = d / "marker-wait"
     marker = Path(env["WAA_BLM_BOOT"])
     marker.unlink()
     sleep = d / "bin/sleep"
     sleep.write_text("""#!/bin/sh
 if [ ! -f "$WAA_BLM_BOOT" ]; then
     printf '%s\n' "$1" > "$FIXTURE/marker-wait"
-elif [ -f "$FIXTURE/carrier-gated" ] && [ -f "$FIXTURE/hostapd-configs" ] &&
-     [ -s "$WAA_PROC_NET/udp" ] && [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; then
+elif [ "$1" = 1 ] && [ -s "$WAA_AP_RUN/hostapd.child" ] &&
+     [ ! -e "$FIXTURE/carrier-wait" ] && [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; then
     printf '%s\n' "$1" > "$FIXTURE/carrier-wait"
     while [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; do /bin/sleep 0.02; done
 fi
@@ -51,6 +54,8 @@ exec /bin/sleep "$@"
     sleep.chmod(0o755)
     (d / "sys/carrier").write_text("0\n")
     (d / "carrier-gated").touch()
+    bind_hold = d / "hold-dhcp-bind"
+    bind_hold.touch()
     # q20f B5/B6 observed link ready before userspace had proved readiness.
     # Drive separate carrier and ENABLED edges instead of running a wall-time race.
     (d / "enable-on-second-status").touch()
@@ -61,26 +66,30 @@ exec /bin/sleep "$@"
         try:
             worker.stdin.write(CREDS)
             worker.stdin.close()
-            wait_worker(worker, lambda: (d / "marker-wait").exists() or (d / "address").exists(),
-                        "marker wait or radio mutation")
+            wait_worker(worker, lambda: (marker_wait.exists() and marker_wait.stat().st_size)
+                        or (d / "address").exists(), "marker wait or radio mutation", STALL_WATCHDOG)
             assert all((d / "ap" / name).exists() for name in ("hostapd.conf", "dhcp.conf", "leases")), (
                 "private AP files were not prepared before the stock marker"
             )
             before = (d / "calls").read_text() if (d / "calls").exists() else ""
             assert not before and not tried.exists(), f"networking before stock marker: {before}"
-            interval = (d / "marker-wait").read_text().strip()
+            interval = marker_wait.read_text().strip()
             marker.touch()
-            wait_worker(worker, (d / "carrier-wait").exists, "carrier wait")
+            wait_worker(worker, lambda: carrier_wait.exists() and carrier_wait.stat().st_size,
+                        "carrier wait", STALL_WATCHDOG)
             before = (d / "calls").read_text()
             assert "hostapd_cli " not in before, "worker queried STATUS before carrier"
+            assert (d / "net/udp").stat().st_size == 0, "DHCP bound before the fixture released it"
+            bind_hold.unlink()
+            wait_worker(worker, lambda: (d / "net/udp").stat().st_size, "DHCP bind", STALL_WATCHDOG)
             (d / "sys/carrier").write_text("1\n")
-            wait_worker(worker, (d / "ap/ready").exists, "AP ready")
+            wait_worker(worker, (d / "ap/ready").exists, "AP ready", STALL_WATCHDOG)
             proof = (d / "ap/ready").read_text().splitlines()
             assert (d / "initial-disabled").exists(), "fixture did not drive a disabled STATUS"
             if "retry" in argv:
                 assert (d / "first-facts-missed").exists(), "fixture did not deny the first facts pass"
             else:
-                assert (d / "carrier-wait").read_text().strip() == "1", "carrier wait used subsecond sleep"
+                assert carrier_wait.read_text().strip() == "1", "carrier wait used subsecond sleep"
                 assert len(proof) == 2 and re.fullmatch(
                     r"v2 [0-9]+\.[0-9]{2} 192\.168\.53\.1 02:10:20:30:40:50 2437 up(?: [0-9]+){4}", proof[1]
                 ), "worker did not publish its proven facts"
@@ -88,6 +97,7 @@ exec /bin/sleep "$@"
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
         finally:
+            bind_hold.unlink(missing_ok=True)
             marker.touch(exist_ok=True)
             (d / "sys/carrier").write_text("1\n")
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)

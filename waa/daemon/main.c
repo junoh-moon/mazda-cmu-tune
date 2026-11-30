@@ -1636,11 +1636,7 @@ static int run(void)
     int64_t next_memory = 0, next_wifi = 0, wifi_deadline = boot + 60000;
     int cleaning_worker = 0;
     watch_shim(&watch, &shim_watch);
-    int blm_watch = watch >= 0
-        ? watch_wifi_file(watch, setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), &blm_name,
-                          IN_CREATE | IN_MOVED_TO)
-        : -1;
-    int check_blm = 1; /* Check after subscribing, including an already-published marker. */
+    int blm_watch = -1, check_blm = 0;
     d.ready_ms = -1; /* ignore stale markers until our own worker starts */
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -1689,16 +1685,6 @@ static int run(void)
                 inotify_rm_watch(watch, wifi_watch);
             pick_watch = wifi_watch = -1;
             wifi_watched = 0;
-        }
-        if (check_blm && blm_watch >= 0) {
-            check_blm = 0;
-            if (radio_boot_ready()) {
-                if (worker_started)
-                    ap_wake_waiter("marker.wait");
-                if (blm_watch != pick_watch && blm_watch != wifi_watch && blm_watch != shim_watch)
-                    inotify_rm_watch(watch, blm_watch);
-                blm_watch = -1;
-            }
         }
         if (!d.recovery && !d.record.stopped && wifi_boot_pending() &&
             (now >= next_wifi || now >= wifi_deadline)) {
@@ -1780,6 +1766,11 @@ static int run(void)
                 if (ap_start())
                     note("ap_launch_failed");
                 else {
+                    if (watch >= 0 && !radio_boot_ready()) {
+                        blm_watch = watch_wifi_file(watch, setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"),
+                                                    &blm_name, IN_CREATE | IN_MOVED_TO);
+                        check_blm = 1; /* The marker may have appeared before we subscribed. */
+                    }
                     note("ap_start bds=%ld start=%llu", d.record.pid, d.record.born);
                     ap_log_sync();
                 }
@@ -1836,6 +1827,18 @@ static int run(void)
                 ap_sampled = 1;
                 no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
                 no_dial_at = d.ready_ms + no_dial_ms;
+            }
+        }
+        if (blm_watch >= 0) {
+            int waiting = worker_started && !ap_marker_wait_expired();
+            int ready = waiting && check_blm && radio_boot_ready();
+            check_blm = 0;
+            if (ready)
+                ap_wake_waiter("marker.wait");
+            if (ready || !waiting) {
+                if (blm_watch != pick_watch && blm_watch != wifi_watch && blm_watch != shim_watch)
+                    inotify_rm_watch(watch, blm_watch);
+                blm_watch = -1;
             }
         }
         if ((d.record.pid || d.record.stopped) && !bus && now >= next_bus) {

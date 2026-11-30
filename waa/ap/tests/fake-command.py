@@ -355,6 +355,12 @@ elif name == "udhcpd":
         import signal
         delay = float((d / "dhcp-exit-delay").read_text())
         signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
+    if (d / "hold-dhcp-bind").exists():
+        # Exercise a DHCP process whose socket is still pending at the carrier wait.
+        # A premature STATUS releases it so the old fixture can observe the late bind.
+        while ((d / "hold-dhcp-bind").exists() and
+               "hostapd_cli " not in (d / "calls").read_text()):
+            time.sleep(0.025)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino

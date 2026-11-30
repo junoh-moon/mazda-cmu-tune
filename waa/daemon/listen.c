@@ -292,18 +292,19 @@ int address_current(void)
     if (addr.watch < 0)
         return 0;
     struct pollfd p = {addr.watch, POLLIN, 0};
-    for (int batch = 0; batch < 4; batch++) {
+    for (int batch = 0;; batch++) {
         int ready = poll(&p, 1, 0);
         if (!ready)
             return addr.present;
-        if (ready < 0)
+        /* Link notifications share this socket. Allow a burst, but keep
+           admission bounded even if more notifications keep arriving. */
+        if (ready < 0 || batch == 64)
             return 0;
         if (address_events()) {
             address_lost();
             return 0;
         }
     }
-    return 0;
 }
 
 void address_stop(void)

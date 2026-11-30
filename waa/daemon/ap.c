@@ -17,7 +17,7 @@
 
 static pid_t worker = -1;
 static int logs = -1;
-static int nms_refusal, preflight_owner;
+static int nms_refusal, preflight_owner, marker_wait_expired;
 /* Each action has at most one killed child awaiting reap. A late status
    helper must never prevent a down command from releasing the radio. */
 static pid_t pending_up, pending_down, pending_status;
@@ -183,6 +183,8 @@ void ap_log_sync(void)
 
 static ssize_t read_logs(void)
 {
+    /* ap.sh reports the terminal missing-marker reason before diagnostics. */
+    static const char marker_timeout[] = "waa-ap: stock network or BLM restore incomplete, missing:";
     static char line[256];
     static size_t used;
     if (logs < 0)
@@ -201,6 +203,8 @@ static ssize_t read_logs(void)
                 nms_refusal = 1;
             else if (nms_refusal && !strncmp(line, "waa-ap: preflight blm owner=", 28))
                 preflight_owner = 1;
+            else if (!strncmp(line, marker_timeout, sizeof marker_timeout - 1))
+                marker_wait_expired = 1;
             /* Only the helper's own diagnostics; never log child output or configs. */
             if (!strncmp(line, "waa-ap: ", 8)) {
                 note("ap %s", line + 8);
@@ -224,6 +228,11 @@ int ap_preflight_owner(void)
     return preflight_owner;
 }
 
+int ap_marker_wait_expired(void)
+{
+    return marker_wait_expired;
+}
+
 int ap_start(void)
 {
     /* A guard can yield just before its last diagnostic pipe reaches EOF. */
@@ -233,7 +242,7 @@ int ap_start(void)
             close(logs);
         logs = -1;
     }
-    nms_refusal = preflight_owner = 0;
+    nms_refusal = preflight_owner = marker_wait_expired = 0;
     reap_pending(&pending_up);
     int f[2];
     if (pending_up || pipe2(f, O_CLOEXEC | O_NONBLOCK))

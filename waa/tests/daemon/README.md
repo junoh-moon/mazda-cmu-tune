@@ -72,7 +72,9 @@ Every run reports the measured CPU rate. Shared runs report an
 `INCONCLUSIVE` CPU verdict because the guest charges millisecond CPU bursts
 even for fixed work. The daemon lane jobs use `MX5_PHYSICAL_LANE=1` and
 enforce the 10 CPU ms/s diagnostic ceiling across all daemon threads and
-reaped children. Qualified native windows retain the 0.8 CPU ms/s ceiling.
+reaped children. The native 0.8 CPU ms/s ceiling requires overages in two qualified
+windows. An isolated overage starts a logged confirmation within the same
+three-attempt limit. Count limits apply to every attempt.
 The diagnostic fixture steps through the one-off early sample and journal
 sync before the physical windows, so all three possible attempts measure
 steady work before the first minute sample.

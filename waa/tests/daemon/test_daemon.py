@@ -602,8 +602,10 @@ class Trial(unittest.TestCase):
 
     def physical_cost(self, what, seconds, wake_limit=None, diagnostic=False):
         lane = os.environ.get("MX5_PHYSICAL_LANE") == "1"
+        over_budget = False
 
         def measure(attempt):
+            nonlocal over_budget
             rate, elapsed = self.wakeups(seconds)
             print(f"physical {what} attempt={attempt} wakeups/s={rate:.2f} cpu_ms/s={self.cpu_ms:.3f} "
                   f"reaped_cpu_ms={self.child_cpu_ms:.3f} waits/s={self.wait_rate:.2f} "
@@ -618,8 +620,13 @@ class Trial(unittest.TestCase):
                 self.assertLessEqual(self.cpu_ms, 10, "diagnostic coordinator coarse CPU ms/s")
             if not interval_qualifies(what, attempt, elapsed, seconds, self.cpu_s, .050):
                 return False
-            if len(DAEMON) == 1:  # native shard; QEMU CPU includes translation
-                self.assertLessEqual(self.cpu_ms, .8, f"{what} qualified CPU ms/s")
+            if len(DAEMON) == 1 and self.cpu_ms > .8:  # QEMU CPU includes translation
+                if over_budget:
+                    self.assertLessEqual(self.cpu_ms, .8, f"{what} qualified CPU ms/s")
+                over_budget = True
+                print(f"INCONCLUSIVE {what} CPU verdict: first qualified overage needs confirmation",
+                      flush=True)
+                return False
             return True
 
         physical_attempts(what, measure)

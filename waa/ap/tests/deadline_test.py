@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import os
 import operator
+import time
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,13 @@ class Deadline(unittest.TestCase):
             except AssertionError as exc:
                 return attempts, output.getvalue(), str(exc)
         return attempts, output.getvalue(), ""
+
+    def test_run_queue_excludes_monitoring_threads(self):
+        with physical_timing.Watch() as watch:
+            time.sleep(.025)
+        observer_tids = {str(thread.native_id) for thread in watch.threads}
+        measured_tids = {tid for tid, _ in watch.waits}
+        self.assertFalse(observer_tids & measured_tids, "monitor threads are not on the scored chain")
 
     def test_shared_reports_overage_without_failing(self):
         attempts, output, error = self.run_score("", [""], [2])

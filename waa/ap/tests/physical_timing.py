@@ -52,10 +52,12 @@ class Watch:
         self.continued = False
         self.running = set()
         self.root = os.getpid()
+        self.threads = ()
 
     def sample(self):
         pending = [self.root]
         seen = set()
+        observers = {str(thread.native_id) for thread in self.threads}
         while pending:
             pid = pending.pop()
             if pid in seen:
@@ -72,6 +74,10 @@ class Watch:
             except OSError:
                 continue
             for task in tasks:
+                # The observers do not feed or consume product work. The
+                # canary reports its own wake lateness through its clock.
+                if pid == self.root and task.name in observers:
+                    continue
                 try:
                     fields = (task / "stat").read_text().rsplit(") ", 1)[1].split()
                     key = (task.name, fields[19])
@@ -122,12 +128,13 @@ class Watch:
         self.throttle_after = throttle_ns()
 
     def disturbance(self):
-        waits = max((end - begin for begin, end in self.waits.values()), default=None)
+        delays = ((end - begin, tid) for (tid, _), (begin, end) in self.waits.items())
+        waits, tid = max(delays, default=(None, None))
         reasons = []
         if waits is None:
             missing("/proc task schedstat")
         elif waits > DISTURBANCE_NS:
-            reasons.append(f"run-queue={waits / 1e6:.1f}ms")
+            reasons.append(f"run-queue={waits / 1e6:.1f}ms tid={tid}")
         if self.continued:
             reasons.append("process stopped")
         if self.worst > DISTURBANCE_NS:

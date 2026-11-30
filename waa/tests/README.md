@@ -16,7 +16,8 @@ The common Python helper watches the driver and its descendants, including
 qemu-user and the stock device stand-ins. It reads per-thread kernel run-queue
 delay, process continuations and stopped states, cgroup throttled time and
 guest steal ticks. A 1 ms canary also measures wake lateness. Run-queue
-delay and canary lateness use an 8 ms threshold. Missing counter sources
+delay and canary lateness use an 8 ms threshold. The monitor threads
+are excluded from the product-chain run-queue check. Missing counter sources
 are reported once. Product sleeps and CPU count toward the raw score.
 A SAVE LOGS retry starts a fresh AP supervisor. A W37 retry starts a new
 player with an empty gap-record file path so its functional checks use

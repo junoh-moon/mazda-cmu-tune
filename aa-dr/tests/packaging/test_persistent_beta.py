@@ -370,11 +370,15 @@ class PersistentBetaTests(unittest.TestCase):
         install-final markers and RUN, not only read (a source-text test kept
         its verdict after the wireless echo was moved outside its guard). It
         runs under the host sh and the car's BusyBox 1.19.2 ash with the
-        variables set for four cases, each asserting the exact lines printed:
+        variables set for five cases, each asserting the exact lines printed:
         - wireless on: the neutral sentence plus the wireless sentence;
         - wireless prepared but off (the owner's TURN OFF): no wireless
           sentence, because WAA=1 only says the package was prepared;
         - no wireless (WAA=0): no wireless sentence;
+        - WAA=0 with a valid guard/waa-on left behind (an update from a stick
+          WITHOUT the wireless payload while wireless was in use; test_waa_install
+          builds that state): only the neutral sentence, so this case fails if
+          the [ "$WAA" = 1 ] half of the condition is removed;
         - one-boot policy: the block prints nothing (the one-boot text
           follows it in install.sh).
         install.sh itself promises no restart, no returning first screen and
@@ -394,6 +398,7 @@ class PersistentBetaTests(unittest.TestCase):
             ('wireless on', 1, True, 'persistent', [neutral, wireless]),
             ('owner turned wireless off', 1, False, 'persistent', [neutral]),
             ('no wireless (WAA=0)', 0, False, 'persistent', [neutral]),
+            ('WAA=0, waa-on left behind', 0, True, 'persistent', [neutral]),
             ('one-boot policy', 1, True, 'one-boot', []),
         )
         for name, argv in self.car_shells():

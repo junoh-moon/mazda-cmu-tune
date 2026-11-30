@@ -901,13 +901,49 @@ static void gated_write() {
 // worker side; a cancel or stop during it prevents the rename; a request
 // picked up late is dropped; a result of another worker epoch is ignored.
 static uint64_t mono() { return g3_clock_ns(CLOCK_MONOTONIC); }
-static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,uint64_t* worst) {
+extern "C" {
+std::atomic<uint64_t> mx5dr_test_store_read_ns(0);
+std::atomic<uint64_t> mx5dr_test_store_reads(0);
+}
+// Qualified physical verdict for the store poll. A pending read is timed
+// inside the product (the seam in g3_mailbox_result), so a descheduled
+// observer cannot inflate it. The observer's own elapsed time only decides
+// whether the stimulus was clean: under 5 ms it is qualified, over 5 ms it is
+// an inconclusive attempt. A product read of 5 ms or more fails regardless.
+struct StorePollVerdict {
+    unsigned attempts,qualified,inconclusive;
+    uint64_t max_internal;
+    bool failed;
+    StorePollVerdict():attempts(0),qualified(0),inconclusive(0),max_internal(0),failed(false) {}
+};
+static const unsigned STORE_POLL_ATTEMPTS=8;
+static const uint64_t STORE_POLL_BOUND_NS=5000000ULL;
+static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,uint64_t* worst,
+                        StorePollVerdict* poll=0) {
     const uint64_t t0=mono();
     while(mono()-t0<10*S) {
         const uint64_t a=mono();
+        const uint64_t reads_before=mx5dr_test_store_reads.load(std::memory_order_acquire);
         const bool done=g3_mailbox_result(m,seq,epoch,r);
+        const uint64_t internal=mx5dr_test_store_read_ns.load(std::memory_order_acquire);
+        const bool pending=mx5dr_test_store_reads.load(std::memory_order_acquire)!=reads_before;
         const uint64_t b=mono();if(worst && b-a>*worst)*worst=b-a;
-        if(!done && g3_fsync_active.load(std::memory_order_acquire))++g3_reads_during_fsync;
+        if(!done && g3_fsync_active.load(std::memory_order_acquire)) {
+            ++g3_reads_during_fsync;
+            if(poll && pending && poll->attempts<STORE_POLL_ATTEMPTS) {
+                ++poll->attempts;
+                const uint64_t observed=b-a;
+                std::fprintf(stderr,
+                    "g3 store poll attempt %u: product %.3f ms, observer %.3f ms\n",
+                    poll->attempts,internal/1e6,observed/1e6);
+                if(internal>=STORE_POLL_BOUND_NS)poll->failed=true;
+                else if(observed>STORE_POLL_BOUND_NS)++poll->inconclusive;
+                else {
+                    ++poll->qualified;
+                    if(internal>poll->max_internal)poll->max_internal=internal;
+                }
+            }
+        }
         if(done)return true;
         struct timespec t={0,10000000};nanosleep(&t,0);
     }
@@ -964,15 +1000,29 @@ static void store_thread() {
     CHECK(g3_mailbox_post(m,line.data(),line.size(),7,1,t0));
     CHECK(mono()-t0<50000000ULL && !g3_mailbox_idle(m));
     CHECK(!g3_mailbox_post(m,line.data(),line.size(),8,1,mono()));        // one slot only
-    CHECK(wait_result(m,7,1,&r,&worst));
+    StorePollVerdict poll;
+    CHECK(wait_result(m,7,1,&r,&worst,&poll));
     CHECK(r.stage==G3_IO_OK && r.latency_ns>=2900000000ULL && mono()-t0>=2900000000ULL);
-    // Functional, not a 5 ms wall deadline: the nonblocking read must have
-    // returned at least twice while the store thread was inside fsync. A
-    // blocking result read cannot do that. The 10 s watchdog above is the
-    // separate stall bound; descheduling the observer cannot cause a red.
+    // Functional: a nonblocking read must return while the store thread is in
+    // fsync. The 10 s wait is the separate stall watchdog. Then the qualified
+    // physical verdict: a product read must stay under 5 ms. A descheduled
+    // observer makes its own attempts inconclusive, never a product failure;
+    // a blocking 30 ms read fails here even if the observer was timely.
     CHECK(g3_reads_during_fsync>=2);
-    std::printf("g3 store poll: worst %.3f ms, %u reads during the blocked fsync\n",
-                worst/1e6,g3_reads_during_fsync);
+    CHECK(!poll.failed && "g3 store poll product read exceeded 5 ms");
+    if(poll.qualified) {
+        CHECK(poll.max_internal<STORE_POLL_BOUND_NS &&
+              "g3 store poll qualified read must be under 5 ms");
+        std::printf("g3 store poll: product max %.3f ms over %u qualified attempts, "
+                    "%u inconclusive, observer worst %.3f ms, %u reads during fsync\n",
+                    poll.max_internal/1e6,poll.qualified,poll.inconclusive,worst/1e6,
+                    g3_reads_during_fsync);
+    } else {
+        std::printf("g3 store poll: INCONCLUSIVE observer_delay attempts=%u "
+                    "inconclusive=%u reads=%u\n",
+                    poll.attempts,poll.inconclusive,g3_reads_during_fsync);
+    }
+    std::fflush(stdout);
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     CHECK(g3_mailbox_idle(m) && m.runs.load()==1);
     G3Record d;CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7);

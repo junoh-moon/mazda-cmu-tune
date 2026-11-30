@@ -8,6 +8,7 @@
 #include <vector>
 #include "model_bus_fixture.h"
 #include "motion_sender_fixture.h"
+#include "stepped_clock_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
 static A::SessionCallbacks callbacks;
@@ -125,9 +126,14 @@ int main(int argc,char** argv) {
     std::vector<std::string> raw_expected;
     uint64_t old_receipt_seq=0,old_transport_seq=0;
     pthread_t status_thread;
-    const uint64_t start=clock_ns(0);
+    // The feeder paces offers in wall time, but the product sees the authored
+    // 20 ms cadence. A descheduled feeder cannot move the bus boundary row or
+    // age the inputs it offered before the pause.
+    const uint64_t start=fixture_sender_clock_ns();
+    stepped_begin(start);
     for(unsigned ms=0;ms<=7500;ms+=20) {
         until(start+uint64_t(ms)*1000000ULL);
+        stepped_set(start+uint64_t(ms)*1000000ULL);
         if(ms==2000) {
             if(bus_case) {
                 void* p=&bus_fixture::handles[0];
@@ -203,6 +209,8 @@ int main(int argc,char** argv) {
         if(ms==3000||ms==4100)position(now,ms,1,old,old_bus,scenario=="bus_late_same"?start:0);
         if(ms==4300)position(now,ms,0,old,old_bus,scenario=="bus_late_same"?start:0);
     }
+    // The worker's stop check runs on real time again before capture.stop.
+    stepped_end();
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     assert(!pthread_join(worker_thread,0));
     assert(access((logs+"/capture.done").c_str(),F_OK)==0);

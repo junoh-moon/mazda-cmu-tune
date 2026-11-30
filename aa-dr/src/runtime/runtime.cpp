@@ -61,8 +61,21 @@
 extern "C" {
 extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
+extern std::atomic<uint64_t> mx5dr_test_step_id;
 void mx5dr_test_note_drain_seq(uint64_t seq);
-void mx5dr_test_ack_turn();
+void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
+}
+#endif
+// The ASSIST revocation test authors the monotonic clock the worker uses.
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+extern "C" uint64_t mx5dr_test_assist_clock(void*);
+#endif
+// The journal writer-stall test needs a turn duration measured inside the
+// product: a descheduled observer outside drain_motion cannot inflate it.
+#ifdef MX5DR_TEST_JOURNAL_TURN
+#include <atomic>
+extern "C" {
+extern std::atomic<uint64_t> mx5dr_test_journal_turn_ns;
 }
 #endif
 
@@ -154,6 +167,8 @@ void disable_mutation() {
 // or ARM build.
 uint64_t simulated_clock_ns = 0;
 uint64_t clock_ns(void *) { return simulated_clock_ns; }
+#elif defined(MX5DR_TEST_ASSIST_REVOKE)
+uint64_t clock_ns(void *user) { return mx5dr_test_assist_clock(user); }
 #else
 uint64_t clock_ns(void *) {
 #ifdef MX5DR_TEST_STEP_CLOCK
@@ -1275,6 +1290,18 @@ template<class Receiver>
 void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
                   N::Pipeline& navigation,N::GpsHoldout& holdout,bool compute,
                   uint64_t model_since_ns=0,bool bus_boundary=false,mx5::runtime::G3TokenWatch* watch=0) {
+#ifdef MX5DR_TEST_JOURNAL_TURN
+  struct TurnTimer {
+    uint64_t begin;
+    TurnTimer():begin(clock_ns(0)) {}
+    ~TurnTimer() {
+      const uint64_t span=clock_ns(0)-begin;
+      uint64_t cur=mx5dr_test_journal_turn_ns.load(std::memory_order_relaxed);
+      while(cur<span && !mx5dr_test_journal_turn_ns.compare_exchange_weak(
+                cur,span,std::memory_order_release,std::memory_order_relaxed)) {}
+    }
+  } turn_timer;
+#endif
   for(unsigned i=0;i<256 && !j.failed;++i) {
     N::RawEvent raw=N::RawEvent();
     N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
@@ -1969,6 +1996,13 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   unsigned g3_ref_writes=0;   // the raw watch's reference follows the S records
   mx5::runtime::WorkerTick model_tick;
   for (;;) {
+#ifdef MX5DR_TEST_STEP_CLOCK
+    // Sample the published step before the turn consumes any input. A turn
+    // that starts here can only acknowledge the step that was published when
+    // it began; a step published mid-turn is acknowledged by the next turn.
+    const uint64_t turn_step=mx5dr_test_clock_on.load(std::memory_order_acquire)?
+        mx5dr_test_step_id.load(std::memory_order_acquire):0;
+#endif
     j.poll();   // adopt a writer-thread failure before any decision below
     if(beta_requested)journal_lag_guard(j,clock_ns(0));
     const uint64_t cutoff=clock_ns(0);
@@ -2244,10 +2278,10 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     // A failed wait falls back to the bounded sleep, avoiding an error spin.
     const unsigned wait_ms=shadow?model_tick.wait_ms(clock_ns(0)):50;
 #ifdef MX5DR_TEST_STEP_CLOCK
-    // Acknowledge the completed turn with the authored step it processed and
-    // the newest input sequence it drained. Both are read from the shared
-    // fixture state; no product object depends on this seam.
-    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_ack_turn();
+    // Acknowledge the completed turn with the step sampled at its start and
+    // the newest input sequence it drained. Neither can credit a step that
+    // was published after this turn began. No product object uses this seam.
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_ack_turn(turn_step);
 #endif
     bool gear_ready=false;
     if(capture && !j.failed && motion.wait_for_input(wait_ms,gear_channel.fd(),&gear_ready)>=0) {

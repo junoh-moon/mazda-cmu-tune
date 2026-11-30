@@ -21,32 +21,8 @@
 #include "stepped_clock_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
-// Defined once here for the test-only stepped clock shared with channel.cpp.
-extern "C" {
-std::atomic<uint64_t> mx5dr_test_clock_ns(0);
-std::atomic<unsigned> mx5dr_test_clock_on(0);
-std::atomic<uint64_t> mx5dr_test_step_id(0);
-std::atomic<uint64_t> mx5dr_test_last_offered_seq(0);
-std::atomic<uint64_t> mx5dr_test_drained_seq(0);
-std::atomic<uint64_t> mx5dr_test_ack_step(0);
-std::atomic<uint64_t> mx5dr_test_ack_seq(0);
-std::atomic<uint64_t> mx5dr_test_late_ingress(0);
-std::atomic<uint64_t> mx5dr_test_rejected_ingress(0);
-void mx5dr_test_note_drain_seq(uint64_t seq) {
-    // Monotonic max: the newest input sequence this worker really drained.
-    uint64_t cur=mx5dr_test_drained_seq.load(std::memory_order_relaxed);
-    while(cur<seq && !mx5dr_test_drained_seq.compare_exchange_weak(
-              cur,seq,std::memory_order_release,std::memory_order_relaxed)) {}
-}
-void mx5dr_test_ack_turn() {
-    // Publish the drained sequence before the step id: seeing a new ack_step
-    // (acquire) then guarantees the matching ack_seq is visible.
-    mx5dr_test_ack_seq.store(mx5dr_test_drained_seq.load(std::memory_order_acquire),
-                             std::memory_order_release);
-    mx5dr_test_ack_step.store(mx5dr_test_step_id.load(std::memory_order_acquire),
-                              std::memory_order_release);
-}
-}
+// The stepped-clock state has one definition, in stepped_clock_fixture.cpp,
+// shared with the other test that compiles the runtime with the same seam.
 static char motion_channel[80];
 static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
 static void until(uint64_t ns) {
@@ -1135,12 +1111,14 @@ int main(int argc,char** argv) {
                 // Closing ages, not just the end reason. The last wheel before
                 // the wheel-only gap was offered at 5.38 s and yaw keeps
                 // flowing through 5.7 s. The close must be past the 250 ms
-                // wheel gap + 100 ms reorder, but before a 400 ms cutoff would
-                // allow it (which closes the same reason one tick later).
+                // wheel gap + 100 ms reorder, and no later than a healthy close
+                // at exactly 400 ms: scheduling can put the close on that
+                // boundary. A 400 ms cutoff mutant treats 400 as fresh and
+                // closes at 420 ms, one tick later, so it still fails.
                 const uint64_t close_ns=end_ns-start;
                 fprintf(stderr,"paced_stale_close wheel_age_ms=%.1f yaw_age_ms=%.1f\n",
                         (close_ns-5380000000ULL)/1e6,(close_ns-5700000000ULL)/1e6);
-                assert(close_ns>5730000000ULL && close_ns<5780000000ULL &&
+                assert(close_ns>5730000000ULL && close_ns<=5780000000ULL &&
                        "wheel_stale must close between the 350 and 400 ms cutoffs");
                 assert(close_ns>=5700000000ULL && close_ns-5700000000ULL<100000000ULL &&
                        "yaw must still be fresh at the close");

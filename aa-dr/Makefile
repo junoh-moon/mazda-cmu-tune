@@ -87,11 +87,11 @@ $(addprefix $(BUILD)/,test_journal test_worker_session test_worker_beta test_cha
 $(BUILD)/test_chan_channel: tests/runtime/datagram_sender_fixture.h
 
 $(BUILD)/test_journal: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/motion_batch.h tests/runtime/test_journal.cpp $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
-	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_journal.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
-	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_session.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.h tests/runtime/datagram_sender_fixture.h tests/runtime/motion_sender_fixture.h tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
-	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STEP_CLOCK $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -lpthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_JOURNAL_TURN $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_journal.cpp -ldl -lpthread -lrt -lm -o $@
+$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp tests/runtime/stepped_clock_fixture.h $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STEP_CLOCK $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -lpthread -lrt -lm -o $@
+$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp tests/runtime/stepped_clock_fixture.h tests/runtime/datagram_sender_fixture.h tests/runtime/motion_sender_fixture.h tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STEP_CLOCK $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -lpthread -lrt -lm -o $@
 # Journal byte-rate harness (full vs persistent profile, synthetic drive in
 # simulated time; validation/PERSISTENT_LOGGING_2026-10-06.md).
 $(BUILD)/log_rate: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/log_rate.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/raw_hold.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h | $(BUILD)
@@ -166,7 +166,7 @@ test-adapter: $(BUILD)/test_context_pool_atfork_failure $(BUILD)/test_context_po
 $(BUILD)/test_raw_hold: tests/runtime/test_raw_hold.cpp tests/runtime/raw_reader.h src/runtime/raw_hold.h src/runtime/zlib_dyn.h src/runtime/storage.h src/runtime/log_profile.h | $(BUILD)
 	$(CXX) $(CXX_WARN) tests/runtime/test_raw_hold.cpp -ldl -lpthread -o $@
 $(BUILD)/test_g3: tests/runtime/test_g3.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STORE_POLL $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_acc_cap: tests/runtime/test_acc_cap.cpp src/runtime/acc_cap.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_acc_cap.cpp -o $@
 # Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
@@ -435,7 +435,7 @@ $(BUILD)/test_assist_worker: tests/runtime/test_assist_worker.cpp $(ASSIST_WORKE
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -ldl -pthread -lm -o $@
 
 $(BUILD)/test_runtime_assist: tests/adapter/runtime_assist_test.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_ASSIST_REVOKE $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
 
 # Sideband receipt is a separate bounded journal input. Keep every fixture that
 # compiles the real worker linked against the same production implementation.

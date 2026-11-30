@@ -50,6 +50,13 @@ static void until(uint64_t ns) {
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
     assert(!result);
 }
+// Authored monotonic clock shared by the adapter and the runtime worker in
+// this test build. The worker records its own source-fault revocation on this
+// clock; an observer that is descheduled after the fact cannot move it.
+extern "C" {
+std::atomic<uint64_t> mx5dr_test_assist_revoke_ns(0);
+uint64_t mx5dr_test_assist_clock(void*) { return monotonic(0); }
+}
 struct AuthoredSource {
     R::AssistInput events[256];
     std::atomic<unsigned> head,tail,reads;
@@ -167,8 +174,7 @@ static uint64_t drive(unsigned windows) {
     }
     return start+windows*100*MS;
 }
-static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason) {
-    (void)frontier;
+static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason,bool revoke_bound=false) {
     bool withdrawn=false;
     A::Reason last_reason=A::PASS;
     // Functional verdict: the worker must explicitly withdraw with this
@@ -187,6 +193,18 @@ static void withdrawn_before_expiry(uint64_t frontier,A::Reason reason) {
         unsigned(reason),unsigned(last_reason),(unsigned long long)monotonic(0),
         (unsigned long long)frontier,source.reads.load(),A::generation());
     assert(withdrawn);
+    if(revoke_bound) {
+        // The worker's own time between the frontier and its source-fault
+        // revocation, not when the observer happened to poll. The old 150 ms
+        // observer deadline went red when only the observer was delayed; this
+        // product-time bound still catches a worker that revokes late.
+        const uint64_t revoked=mx5dr_test_assist_revoke_ns.load(std::memory_order_acquire);
+        std::fprintf(stderr,"assist worker revoke: frontier=%llu revoked=%llu delta_ms=%.3f\n",
+                     (unsigned long long)frontier,(unsigned long long)revoked,
+                     revoked>=frontier?(revoked-frontier)/1e6:-1.0);
+        assert(revoked>=frontier && revoked-frontier<=150*MS &&
+               "source fault must be withdrawn within 150 ms of product time");
+    }
 }
 struct Running { const char* root;ProductAssistWorker* assist; };
 static void* run(void* raw) { Running& r=*static_cast<Running*>(raw);run_product_worker(r.root,r.assist);return 0; }
@@ -202,7 +220,7 @@ int main(int argc,char** argv) {
     initialize_runtime_assist_test_dso();
 #endif
     for(unsigned i=0;i<48;++i)original[i]=uint8_t(i+1);
-    A::Options options=A::Options();options.clock=monotonic;options.provenance=authored_provenance;
+    A::Options options=A::Options();options.clock=mx5dr_test_assist_clock;options.provenance=authored_provenance;
     options.sink=observe;options.allow_assist=true;options.max_snapshot_age_ns=150*MS;
     assert(A::configure(endpoint,options)&&A::set_mode(A::ASSIST));
     configure_runtime(scenario=="shadow"?4:3,scenario!="unhooked"); // Fixture injection only.
@@ -221,12 +239,16 @@ int main(int argc,char** argv) {
         } else {
             const uint64_t frontier=drive(scenario=="publication"?6:scenario=="journal_failure"?2:1);
             const uint32_t generation=A::generation();
-            if(scenario=="source_fault"||scenario=="recovery")source.fault.store(true);
+            if(scenario=="source_fault"||scenario=="recovery") {
+                mx5dr_test_assist_revoke_ns.store(0,std::memory_order_release);
+                source.fault.store(true);
+            }
             if(scenario=="unqualified")source.qualified.store(false);
             if(scenario=="audit")audit_failure();
             if(scenario=="journal_failure")assert(!rename(logs.c_str(),(logs+"-retained").c_str()));
             if(scenario=="source_fault"||scenario=="unqualified"||scenario=="recovery") {
-                withdrawn_before_expiry(frontier,A::NOT_READY);assert(A::generation()==generation+1);
+                withdrawn_before_expiry(frontier,A::NOT_READY,scenario=="source_fault");
+                assert(A::generation()==generation+1);
                 source.fault.store(false);source.qualified.store(true);
                 for(unsigned i=0;i<20;++i) { assert(!callback(0));usleep(5000); }
                 if(scenario=="recovery")drive(3); // New GPS, BEGIN and normalized evidence.

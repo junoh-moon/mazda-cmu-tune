@@ -1,5 +1,16 @@
 #ifndef MX5_RUNTIME_G3_HEADING_H
 #define MX5_RUNTIME_G3_HEADING_H
+// MX5DR_TEST_STORE_POLL is a test-build seam only (test_g3.cpp). It times a
+// pending result read inside the product, so descheduling the observer thread
+// cannot inflate the physical poll-latency verdict. No product build defines
+// it and no shipping object changes.
+#ifdef MX5DR_TEST_STORE_POLL
+#include <atomic>
+extern "C" {
+extern std::atomic<uint64_t> mx5dr_test_store_read_ns;
+extern std::atomic<uint64_t> mx5dr_test_store_reads;
+}
+#endif
 // G3 first-connection heading, RECORD-ONLY (validation/G3_RECORD_ONLY_2026-10-11.md,
 // design: validation/G3_FIRST_CONNECTION_HEADING_2026-10-11.md section 5/6).
 // The BETA product persists its yaw-integrated BODY heading (with its honest
@@ -893,8 +904,19 @@ inline bool g3_mailbox_post(G3Mailbox& m,const char* s,size_t n,uint32_t seq,uin
     return true;
 }
 inline bool g3_mailbox_result(const G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r) {
-    if(m.done_seq.load(std::memory_order_acquire)!=seq || m.done_epoch.load(std::memory_order_acquire)!=epoch)
+#ifdef MX5DR_TEST_STORE_POLL
+    const uint64_t read_begin=g3_clock_ns(CLOCK_MONOTONIC);
+#endif
+    if(m.done_seq.load(std::memory_order_acquire)!=seq || m.done_epoch.load(std::memory_order_acquire)!=epoch) {
+#ifdef MX5DR_TEST_STORE_POLL
+        // Only a pending read is the poll-latency stimulus; a completed read
+        // is the functional result and is not timed here.
+        mx5dr_test_store_read_ns.store(g3_clock_ns(CLOCK_MONOTONIC)-read_begin,
+                                       std::memory_order_release);
+        mx5dr_test_store_reads.fetch_add(1,std::memory_order_relaxed);
+#endif
         return false;
+    }
     r->stage=m.done_stage.load(std::memory_order_relaxed);
     r->error=m.done_errno.load(std::memory_order_relaxed);
     r->step=m.done_step.load(std::memory_order_relaxed);

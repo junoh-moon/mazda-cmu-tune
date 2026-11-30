@@ -9,12 +9,15 @@
 //
 // A drive sets the clock to the authored input time, offers the input, then
 // publishes the authored step and waits for the worker to acknowledge that
-// exact step with the newest input sequence it actually drained. Only after
-// that real drain and completed turn may the clock advance. A preceding or
-// empty turn cannot satisfy the wait: it carries a different step id, or a
-// drained sequence behind the one the fixture offered. The watchdog below is
-// wall time: a worker that never takes a turn is a test failure, and a stall
-// is reported with the awaited step and the last acknowledgement.
+// exact step with the newest input sequence it actually drained. The worker
+// samples the published step before it starts a turn, so a turn that begins
+// before publication acknowledges the older step; an empty turn is no
+// exception. Only after that real drain and completed turn may the clock
+// advance. A preceding or empty turn cannot satisfy the wait: it carries a
+// different step id, or a drained sequence behind the one the fixture offered.
+// The watchdog below is wall time: a worker that never takes a turn is a test
+// failure, and a stall is reported with the awaited step and the last
+// acknowledgement.
 
 #include <atomic>
 #include <cassert>
@@ -35,8 +38,10 @@ extern std::atomic<uint64_t> mx5dr_test_last_offered_seq;
 extern std::atomic<uint64_t> mx5dr_test_drained_seq;
 extern std::atomic<uint64_t> mx5dr_test_ack_step;
 extern std::atomic<uint64_t> mx5dr_test_ack_seq;
+extern std::atomic<uint64_t> mx5dr_test_late_ingress;
+extern std::atomic<uint64_t> mx5dr_test_rejected_ingress;
 void mx5dr_test_note_drain_seq(uint64_t seq);
-void mx5dr_test_ack_turn();
+void mx5dr_test_ack_turn(uint64_t step_at_turn_start);
 }
 
 inline bool stepped_enabled() {

@@ -72,10 +72,12 @@ pairs matched in the pod run).
   units and now names the nanosecond offsets.
 - The paced stale control (`g3_send_nofix_stale`) withholds wheels for 320 ms of
   authored time while yaw keeps flowing through `skip_wheels`. It closes with
-  `why=wheel_stale` and a wheel age of 360–380 ms against a yaw age of 40–60
-  ms, between the 350 ms limit and a 400 ms cutoff. The healthy drive,
-  including a deliberate 360 ms wall-time feeder pause (`g3_send_nofix_late`),
-  ends with `why=first_fix` and zero late or rejected motion records.
+  `why=wheel_stale` and a wheel age of 360–400 ms against a yaw age below 100
+  ms, above the 350 ms limit and no later than a healthy close at exactly 400
+  ms. Scheduling can put the close on that boundary; a 400 ms cutoff mutant
+  treats 400 as fresh and closes at 420 ms. The healthy drive, including a
+  deliberate 360 ms wall-time feeder pause (`g3_send_nofix_late`), ends with
+  `why=first_fix` and zero late or rejected motion records.
 
 ## Red and green
 
@@ -128,6 +130,47 @@ Each case below was red on `d5f562ae` when only the observer was delayed by
 These are no longer wall-clock paced: a descheduled observer cannot turn a
 correct product red. The 10 ms window between the old 140 ms observer cutoff
 and the 150 ms assertion was the failing proxy, not a product requirement.
+
+## S125c: qualified verdicts and load-independent SHADOW session
+
+Sol's re-check of `a42cf6a5` confirmed three blockers by run and found three
+more load-dependent AA DR verdicts. The fixes stay in test code and test-build
+seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged.
+
+- **Step sampled before the turn.** The worker reads `mx5dr_test_step_id` at
+  the top of each turn and passes that value to the acknowledgement seam. A
+  turn that starts before an empty step is published now acknowledges the
+  older step, so the fixture cannot advance on it. The stale close accepts
+  exactly 400 ms; the 400 ms cutoff mutant still closes at 420 ms and fails.
+  The shared stepped-clock state has one definition, in
+  `tests/runtime/stepped_clock_fixture.cpp`, used by both stepped test builds.
+- **G3 store poll.** The functional check (reads return during the blocked
+  fsync) stays. The original 5 ms poll bound returns as a qualified physical
+  verdict: a pending read is timed inside `g3_mailbox_result` under a test-only
+  macro, so a descheduled observer cannot inflate it. Up to eight attempts are
+  logged; a read at or above 5 ms fails, an observer window above 5 ms is
+  inconclusive, and a run with no qualified attempt prints
+  `g3 store poll: INCONCLUSIVE observer_delay` instead of going red. A 30 ms
+  blocking read is the red control.
+- **ASSIST source-fault withdrawal.** The worker records its own revocation
+  time on the clock the runtime was given in this test build. The observer's
+  2 s watchdog remains separate; the 150 ms bound now applies to the product's
+  time between the frontier and the revocation, which a late observer cannot
+  inflate. A worker held for 236 ms before revoking fails; a delayed observer
+  alone passes.
+- **SHADOW `bus_reuse` with `MX5DR_TEST_PREGAP=1`.** The lifecycle fixture
+  switched to the same authored clock as the paced drives. A 236 ms feeder
+  pause at the bus boundary no longer moves the reset row out of the
+  `[1.9, 2.2) s` search window.
+- **Journal-ring stop predicate.** The ready stop wait uses the named 5 s
+  stall watchdog divided by four, not a 20 ms wall bound; the stop duration is
+  printed with the other wait measurements.
+- **Writer-stall fixture.** The timing line is printed and flushed before any
+  assertion. The 200 ms bound applies to the product's own longest
+  `drain_motion` turn, measured under a test-only seam; a descheduled observer
+  produces an `INCONCLUSIVE observer delay` note, while all 80 events, zero
+  late and zero rejected inputs remain positive controls. A product stalled
+  250 ms inside `drain_motion` fails.
 
 ## The separate `destroy` cause
 

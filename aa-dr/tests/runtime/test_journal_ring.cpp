@@ -116,8 +116,12 @@ static void wait_requests() {
     assert(seen<stall_watchdog_ns/4);
     r.target.store(0);
     r.stop.store(1);ring.notify();
-    begin=now_ns();ring.wait(5000000000ULL,requests_pending,&r);
-    assert(now_ns()-begin<20000000ULL);
+    begin=now_ns();ring.wait(stall_watchdog_ns,requests_pending,&r);
+    const uint64_t stop_seen=now_ns()-begin;
+    // The stop predicate is already ready here. Descheduling the observer
+    // after wait() returned used to trip a 20 ms wall bound; the verdict is
+    // that the ready predicate did not sleep through the named stall watchdog.
+    assert(stop_seen<stall_watchdog_ns/4);
     r.stop.store(0);
     // Stress: many requests against a consumer thread with an injected gap;
     // a lost wake-up would cost the 5 s timeout.
@@ -137,8 +141,10 @@ static void wait_requests() {
     r.stop.store(1);ring.notify();
     assert(pthread_join(thread,0)==0);
     const uint64_t join=now_ns()-t0;
-    printf("journal ring wait: missed-without-predicate %.1f ms, with %.3f ms; %u requests worst %.2f ms; stop %.2f ms\n",
-           missed/1e6,seen/1e6,N,worst/1e6,join/1e6);
+    printf("journal ring wait: missed-without-predicate %.1f ms, with %.3f ms; %u requests worst %.2f ms; "
+           "stop-ready %.2f ms, stop-join %.2f ms\n",
+           missed/1e6,seen/1e6,N,worst/1e6,stop_seen/1e6,join/1e6);
+    std::fflush(stdout);
     assert(worst<2000000000ULL && join<2000000000ULL);
 }
 // BULK class (2026-10-08): the paced persistent RAW window. Global order

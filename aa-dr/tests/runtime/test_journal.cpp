@@ -2,10 +2,28 @@
 // configuration switches in the shipped runtime. No firmware is loaded.
 #include "storage_fixture.h"
 #include "physical_timing_fixture.h"
+// Hold the existing injected one-second stall until the isolation driver
+// releases it. A stop/resume can interrupt the real nanosleep in that hook.
+static pthread_mutex_t writer_stall_mutex=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t writer_stall_release=PTHREAD_COND_INITIALIZER;
+static std::atomic<bool> writer_stall_entered(false);
+static bool hold_writer_stall,writer_stall_released;
+static int fixture_writer_sleep(const timespec* requested,timespec* remaining) {
+  if(!hold_writer_stall || requested->tv_sec!=1 || requested->tv_nsec!=0)
+    return nanosleep(requested,remaining);
+  assert(!pthread_mutex_lock(&writer_stall_mutex));
+  writer_stall_entered.store(true,std::memory_order_release);
+  while(!writer_stall_released)
+    assert(!pthread_cond_wait(&writer_stall_release,&writer_stall_mutex));
+  assert(!pthread_mutex_unlock(&writer_stall_mutex));
+  return 0;
+}
 // Test-only journal writer hooks (stall injection) compiled into this TU only.
 #define MX5DR_JOURNAL_TEST_HOOKS 1
 #define statvfs(path,info) fixture_statvfs(path,info)
+#define nanosleep(requested,remaining) fixture_writer_sleep(requested,remaining)
 #include "../../src/runtime/runtime.cpp"
+#undef nanosleep
 #include "motion_sender_fixture.h"
 #include "raw_reader.h"
 #undef statvfs
@@ -331,14 +349,24 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   assert(holdout.init_model(N::research_model_profile(),mx5_dr_default_config(),context));
   AgeReceiver ages={&receiver,&job,PT::MaxSample(DRAIN_BOUND_NS),0,0,0};
   PT::MaxSample max_turn(DRAIN_BOUND_NS);
-  uint64_t writer_progress_mid=UINT64_MAX,stall_begin=0;
-  uint64_t midpoint_ns=0;
+  uint64_t writer_progress_held=0,stall_begin=0;
   unsigned turns=0;
+  hold_writer_stall=true;
+  writer_stall_released=false;
+  writer_stall_entered.store(false,std::memory_order_release);
   {
     Journal j(root);assert(j.start_writer());
     j.line("{\"kind\":\"fixture\",\"n\":0}");
     assert(j.flush_wait());
     j.writer->inject_stall_ns.store(1000000000ULL);
+    // The journal consumes this row and acknowledges entry into the stall.
+    j.line("{\"kind\":\"fixture\",\"n\":1}");
+    ++turns;
+    const uint64_t stall_watchdog=clock_ns(0)+3000000000ULL;
+    while(!writer_stall_entered.load(std::memory_order_acquire)) {
+      assert(clock_ns(0)<stall_watchdog && "journal writer did not enter injected stall");
+      usleep(1000);
+    }
     pthread_t thread;assert(pthread_create(&thread,0,motion_sender,&job)==0);
     mx5::runtime::MotionBatch batch;
     const uint64_t begin=clock_ns(0);stall_begin=begin;
@@ -362,29 +390,32 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
                 (unsigned long long)((observed-last_sender_progress)/1000000ULL));
         std::abort();
       }
-      if(writer_progress_mid==UINT64_MAX && observed-begin>=500000000ULL) {
-        writer_progress_mid=j.writer->written.load(std::memory_order_acquire);
-        midpoint_ns=clock_ns(0)-begin;
+      if(!writer_stall_released && observed-begin>=1000000000ULL && job.received.load()) {
+        writer_progress_held=j.writer->written.load(std::memory_order_acquire);
+        assert(writer_progress_held<=2);
+        assert(!pthread_mutex_lock(&writer_stall_mutex));
+        writer_stall_released=true;
+        assert(!pthread_cond_signal(&writer_stall_release));
+        assert(!pthread_mutex_unlock(&writer_stall_mutex));
       }
       receiver.wait_for_input(50);
     }
     assert(pthread_join(thread,0)==0);
     drain_motion(j,batch,ages,navigation,holdout,true);
     mx5dr_test_journal_receipt_ns.store(0,std::memory_order_release);
-    assert(!j.failed && j.writer->inject_stall_ns.load()==0);
+    assert(writer_stall_released && !j.failed && j.writer->inject_stall_ns.load()==0);
   } // joins the writer: everything queued is written
+  hold_writer_stall=false;
   const uint64_t elapsed=clock_ns(0)-stall_begin;
   drain_timing=0;
   const uint64_t product_turn=timing.samples.wall();
   // Print and flush before checking the delivered rows and outer limits.
-  printf("Writer stall isolation: injected writer stall 1000 ms; worker turns=%u "
+  printf("Writer stall isolation: held writer stall at least 1000 ms; worker turns=%u "
          "observer_max_turn_ms=%.2f product_max_turn_ms=%.2f "
-         "motion events=%u max_receive_age_ms=%.2f late=%u rejected=%u writer_rows_at_500ms=%llu elapsed_ms=%llu\n",
+         "motion events=%u max_receive_age_ms=%.2f late=%u rejected=%u writer_rows_while_held=%llu elapsed_ms=%llu\n",
          turns,max_turn.wall()/1e6,product_turn/1e6,ages.events,ages.max_age.wall()/1e6,ages.late,ages.faults,
-         (unsigned long long)writer_progress_mid,(unsigned long long)(elapsed/1000000ULL));
+         (unsigned long long)writer_progress_held,(unsigned long long)(elapsed/1000000ULL));
   std::fflush(stdout);
-  // The writer really was stalled (it wrote at most the row it held)...
-  if(midpoint_ns<750000000ULL)assert(writer_progress_mid<=2);
   // Every queued event must arrive without a late or rejected record.
   // Apply the physical lane only to the drain, receive age and turn bounds.
   assert(ages.events==job.count && ages.faults==0 && ages.late==0);
@@ -409,8 +440,8 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   assert(fixtures==turns+1 && motion==job.count);
   clear_traces(logs);
   if(!qualified)
-    printf("Writer stall isolation: INCONCLUSIVE %s product_turn_ms=%.2f midpoint_ms=%.2f\n",
-           drain==PT::INCONCLUSIVE?"drain interrupted":"observer delay",product_turn/1e6,midpoint_ns/1e6);
+    printf("Writer stall isolation: INCONCLUSIVE %s product_turn_ms=%.2f\n",
+           drain==PT::INCONCLUSIVE?"drain interrupted":"observer delay",product_turn/1e6);
   return qualified;
 }
 // Overflow: the oldest diagnostic rows are dropped with one counter row at

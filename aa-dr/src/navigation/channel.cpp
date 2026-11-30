@@ -22,6 +22,10 @@
 extern "C" {
 extern std::atomic<uint64_t> mx5dr_test_clock_ns;
 extern std::atomic<unsigned> mx5dr_test_clock_on;
+// Test-only counters: a healthy stepped drive must admit every motion record
+// on time. Disconnecting this ingress clock makes them count late arrivals.
+extern std::atomic<uint64_t> mx5dr_test_late_ingress;
+extern std::atomic<uint64_t> mx5dr_test_rejected_ingress;
 }
 #endif
 
@@ -145,6 +149,12 @@ ReceiveResult inspect_motion_datagram(const MotionDatagram& packet,uid_t expecte
         if(d.reason==RECEIVE_OK)*out=e;
         else d.rejected=e;
     }
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire)) {
+        if(d.late)mx5dr_test_late_ingress.fetch_add(1,std::memory_order_relaxed);
+        if(d.reason!=RECEIVE_OK)mx5dr_test_rejected_ingress.fetch_add(1,std::memory_order_relaxed);
+    }
+#endif
     if(diagnostic)*diagnostic=d;
     return d.reason==RECEIVE_OK?CHANNEL_EVENT:CHANNEL_FAULT;
 }

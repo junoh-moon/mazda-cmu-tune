@@ -30,6 +30,8 @@ std::atomic<uint64_t> mx5dr_test_last_offered_seq(0);
 std::atomic<uint64_t> mx5dr_test_drained_seq(0);
 std::atomic<uint64_t> mx5dr_test_ack_step(0);
 std::atomic<uint64_t> mx5dr_test_ack_seq(0);
+std::atomic<uint64_t> mx5dr_test_late_ingress(0);
+std::atomic<uint64_t> mx5dr_test_rejected_ingress(0);
 void mx5dr_test_note_drain_seq(uint64_t seq) {
     // Monotonic max: the newest input sequence this worker really drained.
     uint64_t cur=mx5dr_test_drained_seq.load(std::memory_order_relaxed);
@@ -1043,6 +1045,19 @@ int main(int argc,char** argv) {
     // The stop check is once per second of the product clock. Let that clock
     // run in real time again before asking the worker to stop, or a frozen
     // stepped clock would keep the join waiting forever.
+    if(paced && scenario=="g3_send_nofix_late") {
+        // The healthy delayed drive spends 360 ms in wall time before its
+        // 5.5 s offer. Ingress must read the authored clock: no record may
+        // take the late-arrival path or be rejected as stale. A build with
+        // checked_time() back on wall time records nine late arrivals and
+        // still ends first_fix, so this is a separate verdict.
+        const uint64_t late=mx5dr_test_late_ingress.load(std::memory_order_acquire);
+        const uint64_t rejected=mx5dr_test_rejected_ingress.load(std::memory_order_acquire);
+        fprintf(stderr,"paced_ingress late=%llu rejected=%llu\n",
+                (unsigned long long)late,(unsigned long long)rejected);
+        assert(late==0 && rejected==0 &&
+               "healthy delayed drive must have no late or rejected motion");
+    }
     if(paced)stepped_end();
     // capture.stop takes precedence: the adapter returns to OBSERVE.
     const uint64_t stop_begin=clock_ns(0);

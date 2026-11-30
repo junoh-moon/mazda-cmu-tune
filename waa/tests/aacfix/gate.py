@@ -1114,7 +1114,11 @@ def main():
                 name = f"{label}-sync-{attempt}"
                 out, _, text = run_case(args, work, report, name, frames, 1, adapter, extra, env="WAA_SYNC_PROBE=1")
                 stimulus = re.search(r"TEST stimulus offers=(\d+) worst_late_us=(\d+)", text)
-                assert stimulus and int(stimulus[1]) >= n - 1, f"{name} incomplete stimulus trace"
+                # The first push starts the clock. Only the raw B input has
+                # a separate configuration push before the access units.
+                expected = len(raw) if frames == f_raw else len(raw) - 1
+                measured = int(stimulus[1]) if stimulus else None
+                assert measured == expected, f"{name} incomplete stimulus trace: {measured}/{expected}"
                 assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
                 sec, hz = tone(out)
                 print(f"physical {name} {stimulus[0]} tone={sec:.2f}s hz={hz:.0f}", flush=True)

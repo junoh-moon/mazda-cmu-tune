@@ -27,6 +27,11 @@
 #include <sys/wait.h>
 #include <time.h>
 
+/* The ARM glibc headers predate this clock ID, which the CMU kernel supports. */
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+
 /* Aligned 32-bit words also work on the ARMv7 guest. Apply requests only
    on return from the coordinator's main poll. Acknowledge on its
    next poll, after that pass has processed timers, I/O and helper results. */

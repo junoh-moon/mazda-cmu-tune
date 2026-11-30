@@ -2739,7 +2739,10 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.state.mkdir(mode=0o700)
-        (self.state / "daemon.log").write_bytes(b"x" * (2048 * 1024 - 8))
+        storage = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        size = re.search(r"LOG_SEGMENT = (\d+) \* (\d+)", storage)
+        segment = int(size[1]) * int(size[2])
+        (self.state / "daemon.log").write_bytes(b"x" * (segment - 8))
         self.start()
         master, link = self.connect()
         try:
@@ -2756,7 +2759,7 @@ class Trial(unittest.TestCase):
             link.quiet(0.5)
             self.assertFalse(self.shim.lines)
             self.assertTrue((self.state / "daemon.log.1").exists())
-            self.assertLess((self.state / "daemon.log").stat().st_size, 2048 * 1024)
+            self.assertLess((self.state / "daemon.log").stat().st_size, segment)
         finally:
             os.close(master)
 

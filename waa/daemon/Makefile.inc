@@ -48,9 +48,21 @@ test: test-ap-guard
 $(BUILD)/test_dhcp: daemon/dhcp.c daemon/dhcp.h tests/daemon/dhcp_fixture.c
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) tests/daemon/dhcp_fixture.c -Wl,--wrap=sendto -lrt -o $@
+# The parser's length bound is a sanitizer contract: the fixture's malformed
+# packets and the deterministic fuzz (dhcp_fuzz.c) run on exact-size heap
+# copies, so a walk past the packet is an ASan/UBSan error. Without the
+# runtime the plain fixture run keeps the fixed packets alone.
+DHCP_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
 .PHONY: test-dhcp
 test-dhcp: $(BUILD)/test_dhcp
 	./$(BUILD)/test_dhcp
+	@if echo 'int main(void){return 0;}' | $(CC) -x c -fsanitize=address,undefined - -o $(BUILD)/dhcp_san_probe 2>/dev/null; then \
+	    rm -f $(BUILD)/dhcp_san_probe; \
+	    $(CC) $(DAEMON_FLAGS) $(DHCP_SAN) tests/daemon/dhcp_fixture.c -Wl,--wrap=sendto -lrt -o $(BUILD)/test_dhcp_san && \
+	    ./$(BUILD)/test_dhcp_san && \
+	    $(CC) $(DAEMON_FLAGS) $(DHCP_SAN) tests/daemon/dhcp_fuzz.c -Wl,--wrap=sendto -Wl,--wrap=clock_gettime -lrt -o $(BUILD)/test_dhcp_fuzz_san && \
+	    ./$(BUILD)/test_dhcp_fuzz_san; \
+	else echo 'NOTE: -fsanitize=address,undefined not available, DHCP sanitizer runs skipped'; fi
 test: test-dhcp
 
 # The reader of the diagnostic wl12xx.ko (fwread.c) against a fake nl80211 peer and debugfs (no kernel).

@@ -69,6 +69,46 @@ static void exchange(struct server *s, unsigned type, unsigned client, uint32_t 
                     sum_words(response + IP_LEN, response_size - IP_LEN)) == 0);
 }
 
+/* The option walk's length bound (parse, dhcp.c): every packet sits on an
+ * exact-size heap copy, so a walk past the end is a sanitizer error and no
+ * reply can come from a packet the bound must reject. */
+static void malformed(struct server *s, const uint8_t *packet, size_t len)
+{
+    uint8_t *exact = malloc(len);
+    assert(exact);
+    memcpy(exact, packet, len);
+    response_size = 0;
+    assert(handle(s, exact, len) == 0);
+    assert(!response_size);
+    free(exact);
+}
+
+static void refuse_malformed(struct server *s)
+{
+    uint8_t packet[300] = {1, 1, 6};
+    memcpy(packet + BOOTP_COOKIE, cookie, sizeof cookie);
+    put_ip(packet + BOOTP_XID, htonl(0x87654321));
+    packet[BOOTP_CHADDR] = 2;      /* even and nonzero: the head checks pass */
+    packet[BOOTP_CHADDR + 5] = 7;
+
+    /* An option whose length runs one byte past the end: the type option
+     * claims one data byte where the packet stops. */
+    packet[BOOTP_OPTIONS] = OPT_TYPE;
+    packet[BOOTP_OPTIONS + 1] = 1;
+    malformed(s, packet, BOOTP_OPTIONS + 2);
+    /* A packet cut right after an option code: the length byte would be
+     * the first read past the end. */
+    packet[BOOTP_OPTIONS] = 56;
+    malformed(s, packet, BOOTP_OPTIONS + 1);
+    /* No END option: a complete DISCOVER whose options simply stop. */
+    packet[BOOTP_OPTIONS] = OPT_TYPE;
+    packet[BOOTP_OPTIONS + 1] = 1;
+    packet[BOOTP_OPTIONS + 2] = DHCP_DISCOVER;
+    malformed(s, packet, BOOTP_OPTIONS + 3);
+    /* Length exactly 240: the cookie ends the packet, there are no options. */
+    malformed(s, packet, BOOTP_OPTIONS);
+}
+
 int main(void)
 {
     char path[] = "/tmp/waa-dhcp.XXXXXX";
@@ -90,6 +130,7 @@ int main(void)
     exchange(&s, DHCP_RELEASE, 1, 0, first, s.ip, 0, 0);
     exchange(&s, DHCP_DISCOVER, 4, first, 0, 0, DHCP_OFFER, 100);
     exchange(&s, 0, 5, 0, 0, 0, 0, 0);
+    refuse_malformed(&s);
 
     struct stat st;
     assert(!fstatat(s.dir, "leases", &st, 0) && (st.st_mode & 0777) == 0600);
@@ -102,5 +143,21 @@ int main(void)
     assert(!close(fd));
     assert(faccessat(s.dir, "leases.tmp", F_OK, 0) == -1 && errno == ENOENT);
     assert(!unlinkat(s.dir, "leases", 0) && !close(s.dir) && !rmdir(path));
-    puts("PASS DHCP stock reply options, leases, decline, release, NAK and malformed request");
+
+    /* ap_dhcp's own refusals: the usage codes, then the run directory that
+     * is not there (65), the first refusal the stock fallback serves. */
+    {
+        char *av[4] = {(char *)"waa-daemon", (char *)"--ap-dhcp",
+                       (char *)"/nonexistent-run/dhcp.conf", (char *)"192.168.53.1"};
+        assert(ap_dhcp(4, av) == 65);
+        av[2] = (char *)"/nonexistent-run/hostapd.conf";
+        assert(ap_dhcp(4, av) == 64);
+        av[2] = (char *)"/var/run/waa-ap/dhcp.confX";
+        assert(ap_dhcp(4, av) == 64);
+        av[2] = (char *)"/var/run/waa-ap/dhcp.conf";
+        av[3] = (char *)"192.168.53.2";
+        assert(ap_dhcp(4, av) == 64);
+        assert(ap_dhcp(3, av) == 64);
+    }
+    puts("PASS DHCP stock replies, leases, decline, release, NAK, malformed bounds and refusal codes");
 }

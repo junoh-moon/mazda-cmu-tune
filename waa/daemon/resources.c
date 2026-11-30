@@ -538,7 +538,8 @@ static void task_sample(struct snapshot *snap)
                  aapa_launcher(pid))
             comm = "jciAAPA"; /* G8: any other launcher is an ordinary process, ranked for top= */
         int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
-                      !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
+                      !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard") ||
+                      !strcmp(comm, "waa-dhcp"); /* the native DHCP child names itself (ap_dhcp) */
         ticks f[3] = {0}; /* utime, stime, starttime (fields 14, 15, 22) */
         char *save = NULL, *token = strtok_r(end + 1, " ", &save);
         int field = 3;

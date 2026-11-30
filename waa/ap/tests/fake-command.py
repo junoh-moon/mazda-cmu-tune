@@ -213,7 +213,13 @@ elif name == "dbus-send":
         mode = (d / "mode").read_text()
     print(f"method return\n   int32 {result}\n   int32 " + mode)
 elif name == "pidof":
-    sys.exit(0 if (d / "other-daemon").exists() else 1)
+    # Like BusyBox pidof: the fixture's "other-daemon" file names the running
+    # daemon's comm (empty: some daemon with a name this call does not list).
+    running = d / "other-daemon"
+    if not running.exists():
+        sys.exit(1)
+    comm = running.read_text().strip()
+    sys.exit(0 if not comm or comm in args else 1)
 elif name == "hostapd_cli" and args[4:] == ["deauthenticate", "ff:ff:ff:ff:ff:ff"]:
     assert args[:4] == ["-p", str(d / "ap/control"), "-i", "wlan0"], args
     if (d / "deauth-fails").exists():

@@ -120,9 +120,11 @@ if [ -e "$run" ]; then
 fi
 # A damaged AP journal can lose a child PID. Its exact private config
 # argument still distinguishes the child from a factory networking process.
+# waa-dhcp is the native DHCP child (ap_dhcp names itself): without it an
+# orphaned child would keep port 67 and vanish from this check.
 for proc in "$ROOT"/proc/[0-9]*; do
     [ -r "$proc/comm" ] && IFS= read -r comm < "$proc/comm" || continue
-    case "$comm" in hostapd) conf=hostapd;; udhcpd) conf=dhcp;; *) continue;; esac
+    case "$comm" in hostapd) conf=hostapd;; udhcpd|waa-dhcp) conf=dhcp;; *) continue;; esac
     if ! args=$(tr '\000' '\n' < "$proc/cmdline"); then
         [ ! -d "$proc" ] || timeout_result "${comm}_identity"
     elif printf '%s\n' "$args" | awk -v arg="/var/run/waa-ap/$conf.conf" '$0==arg{seen=1} END{exit !seen}'; then

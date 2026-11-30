@@ -1,5 +1,6 @@
 """Exercise the controller's DHCP child and same-start fallback."""
 import os
+import re
 import signal
 import shlex
 import subprocess
@@ -34,7 +35,7 @@ for scenario in ("refuse", "kill"):
         (d / "bin/udhcpd").rename(stock_dhcp)
         command = d / "bin/udhcpd"
         command.write_text("""#!/bin/sh
-echo 'Sending ACK to 192.168.53.100 for 02:11:22:33:44:55' >&2
+echo 'Sending ACK to 192.168.53.100 for 02:11:22:33:44:55 client_id=deadbeef' >&2
 exec "$FIXTURE/bin/stock/udhcpd" "$@"
 """)
         command.chmod(0o755)
@@ -45,7 +46,9 @@ exec "$FIXTURE/bin/stock/udhcpd" "$@"
 [ "$#" = 3 ] && [ "$1" = --ap-dhcp ] && [ "$2" = "$WAA_AP_RUN/dhcp.conf" ] &&
 [ "$3" = 192.168.53.1 ] || exit 64
 printf '%s\n' "$$" > "$FIXTURE/fast-tried"
-[ ! -f "$FIXTURE/refuse-fast" ] || exit 1
+# The run-directory refusal (dhcp.c exit 65), as on a car whose /var/run is
+# not RAM-backed: the child refuses before it ever holds the lifetime FIFO.
+[ ! -f "$FIXTURE/refuse-fast" ] || exit 65
 exec 7<>"$WAA_AP_RUN/dhcp.life"
 exec "$FIXTURE/bin/stock/udhcpd" -f "$2"
 """)
@@ -134,5 +137,12 @@ while not (run / "stop").exists():
         assert not (run_dir / "leases").exists()
         assert not (run_dir / "leases.tmp").exists()
         log = (run_dir / "dhcp.log").read_text() + rows
-        assert "192.168.53.100" not in log and "02:11:22:33:44:55" not in log, log
+        for private in ("192.168.53.100", "02:11:22:33:44:55", "deadbeef", *CREDS.splitlines()):
+            assert private not in log, log
+        path = "stock" if scenario == "refuse" else "native"
+        assert re.findall(r"^waa-ap: ready at uptime .*\bdhcp=(\S+)", rows, re.M) == [path], (
+            f"ready row must identify dhcp={path}", rows
+        )
+        if scenario == "refuse":
+            assert "dhcp exited status=65" in rows, rows
         print(f"PASS {scenario}: DHCP fallback preserves the AP generation and down stops it")

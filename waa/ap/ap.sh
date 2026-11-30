@@ -451,7 +451,7 @@ preflight() {
         fi
         elapsed=$((elapsed+1))
     done
-    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    if pidof hostapd wpa_supplicant udhcpd waa-dhcp >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     read -r flags < "$sys/flags" || die 'cannot read wlan0 flags'
     [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
@@ -497,7 +497,7 @@ RULES
 recheck_owner() {
     diag=preflight_evidence
     mode_query; [ "$?" != 1 ] || die "$why"
-    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    if pidof hostapd wpa_supplicant udhcpd waa-dhcp >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
     is_managed "$kind" || die 'wlan0 is not idle in managed mode'
@@ -888,7 +888,11 @@ now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
 # Both generated configurations pin disassoc_low_ack=0, the stock default.
-log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=0 uapsd=0 hostapd_up=${hostapd_up:--} carrier_up=${carrier_up:--} enabled_up=${enabled_up:--} facts_up=${facts_up:--} link_polls=$link_polls facts_rounds=$facts_rounds"
+# dhcp= names the serving child, so a SAVE LOGS can tell a native start from
+# one that already fell back to the stock applet.
+dhcp_path=stock
+[ "$fast_dhcp" != yes ] || dhcp_path=native
+log "ready at uptime $now_up, channel=$actual_chan dhcp=$dhcp_path start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=0 uapsd=0 hostapd_up=${hostapd_up:--} carrier_up=${carrier_up:--} enabled_up=${enabled_up:--} facts_up=${facts_up:--} link_polls=$link_polls facts_rounds=$facts_rounds"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -308,6 +309,9 @@ static int handle(struct server *s, const uint8_t *msg, size_t len)
 
 int ap_dhcp(int argc, char **argv)
 {
+    /* The daemon's task and memory rows and every name-based check (pidof,
+     * stop_waa.sh) know the child by this name, not as a second waa-guard. */
+    (void)!prctl(PR_SET_NAME, "waa-dhcp", 0, 0, 0);
     struct server server = {0};
     if (argc != 4 || inet_pton(AF_INET, argv[3], &server.ip) != 1 || (ntohl(server.ip) & 255) != 1)
         return 64;
@@ -321,11 +325,11 @@ int ap_dhcp(int argc, char **argv)
     server.dir = open(dir, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
     struct statfs fs;
     if (server.dir < 0 || fstatfs(server.dir, &fs) || ((unsigned long)fs.f_type != TMPFS_MAGIC && (unsigned long)fs.f_type != RAMFS_MAGIC))
-        return 1;
+        return 65;
     int life = openat(server.dir, "dhcp.life", O_RDWR | O_NONBLOCK | O_NOFOLLOW);
     struct stat pipe;
     if (life < 0 || fstat(life, &pipe) || !S_ISFIFO(pipe.st_mode))
-        return 1;
+        return 66;
     server.prefix = ntohl(server.ip) & 0xffffff00;
 
     int rx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -335,7 +339,7 @@ int ap_dhcp(int argc, char **argv)
     if (rx < 0 || ioctl(rx, SIOCGIFADDR, &ifr) ||
         ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr != server.ip ||
         ioctl(rx, SIOCGIFINDEX, &ifr) || ifr.ifr_ifindex <= 0)
-        return 1;
+        return 67;
     server.ifindex = ifr.ifr_ifindex;
     server.tx = socket(AF_PACKET, SOCK_DGRAM, 0);
     struct sockaddr_in bound;
@@ -344,9 +348,11 @@ int ap_dhcp(int argc, char **argv)
     bound.sin_port = htons(PORT_SERVER);
     if (server.tx < 0 || setsockopt(rx, SOL_SOCKET, SO_BINDTODEVICE, interface, sizeof interface) ||
         bind(rx, (void *)&bound, sizeof bound))
-        return 1;
+        return 68;
 
-    /* The worker owns signal handling, identity, and the stock replacement. */
+    /* The worker owns signal handling, identity, and the stock replacement.
+     * Every refusal below keeps its own exit code for the worker's
+     * "dhcp exited status=" row (waa/daemon/README.md has the list). */
     for (;;) {
         uint8_t msg[1472];
         struct sockaddr_in from;
@@ -355,10 +361,10 @@ int ap_dhcp(int argc, char **argv)
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            return 1;
+            return 69;
         }
         if (size == sizeof from && from.sin_port == htons(PORT_CLIENT) && n <= (ssize_t)sizeof msg &&
             handle(&server, msg, n))
-            return 1;
+            return 70;
     }
 }

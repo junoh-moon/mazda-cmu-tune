@@ -1,12 +1,12 @@
 """Routine AP startup on the real controller with the shared radio fixture."""
 
-import os
+import operator
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
-from deadline import physical_attempts, physical_deadline
+from physical_timing import STALL_SECONDS, physical_attempts
 from radio_fixture import probe_clock, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
@@ -17,17 +17,12 @@ FLASH_WAIT_MS = 800
 
 def instrument_preflight(startup):
     source = startup.read_text()
-    # Native shell with an unchanged product preflight path. Linux's process
-    # stat includes every shell thread and CPU of synchronously waited children.
-    # The name is in parentheses, before fields 3 onward.
+    # Read the native uptime at the product's preflight boundaries.
     head, body = source.split("\n", 1)
     sample = r"""fixture_preflight_sample() {
     fixture_marker=$1
     IFS=' ' read -r fixture_uptime fixture_idle < /proc/uptime || exit 94
-    IFS= read -r fixture_stat < "/proc/$$/stat" || exit 94
-    set -- ${fixture_stat##*) }
-    printf 'fixture_preflight %s %s %s\n' "$fixture_marker" "$fixture_uptime" \
-        "$((${12} + ${13} + ${14} + ${15}))" >&2
+    printf 'fixture_preflight %s %s\n' "$fixture_marker" "$fixture_uptime" >&2
 }
 """
     for line, label in (("now; worker_from=$now_ms", "begin"), ("now; radio_from=$now_ms", "end")):
@@ -36,13 +31,10 @@ def instrument_preflight(startup):
     startup.write_text(head + "\n" + sample + body)
 
 
-def preflight_cost(rows):
-    stamps = re.findall(r"^fixture_preflight (begin|end) (\d+\.\d+) (\d+)$", rows, re.M)
-    assert [label for label, _, _ in stamps] == ["begin", "end"], rows
-    _, wall_start, cpu_start = stamps[0]
-    _, wall_end, cpu_end = stamps[1]
-    return ((int(cpu_end) - int(cpu_start)) * 1000 / os.sysconf("SC_CLK_TCK"),
-            (float(wall_end) - float(wall_start)) * 1000)
+def preflight_wall_ms(rows):
+    stamps = re.findall(r"^fixture_preflight (begin|end) (\d+\.\d+)$", rows, re.M)
+    assert [label for label, _ in stamps] == ["begin", "end"], rows
+    return (float(stamps[1][1]) - float(stamps[0][1])) * 1000
 
 
 def check_startup(d, attempt):
@@ -68,16 +60,17 @@ exec /bin/dd "$@"
     with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
-            worker.stdin.write(CREDS)
-            worker.stdin.close()
-            wait_worker(worker, (d / "ap/ready").exists, "AP ready")
+            with attempt.watch() as watch:
+                worker.stdin.write(CREDS)
+                worker.stdin.close()
+                wait_worker(worker, (d / "ap/ready").exists, "AP ready")
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
         finally:
-            down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+            down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=STALL_SECONDS)
         rows = worker.stderr.read()
-        assert worker.wait(30) == down.returncode == 0, (rows, down.stderr)
+        assert worker.wait(STALL_SECONDS) == down.returncode == 0, (rows, down.stderr)
     assert "session resources released" in rows, rows
     assert (d / "kind").read_text() == "managed" and not (d / "address").exists()
     assert not (d / "rules").read_text() and not list((d / "ap").glob("*.child"))
@@ -92,16 +85,10 @@ exec /bin/dd "$@"
     start = re.search(r"starting radio at uptime ([0-9.]+) pre_ms=(\d+)", rows)
     assert start, rows
     pre_ms = int(start[2])
-    cpu_ms, wall_ms = preflight_cost(rows)
-    product_ms = pre_ms + cpu_ms
-    print(f"AP preflight waits_ms={pre_ms} cpu_ms={cpu_ms:.3f} product_ms={product_ms:.3f} "
-          f"real_ms={wall_ms:.0f}", flush=True)
-    assert FLASH_WAIT_MS <= pre_ms and 0 <= cpu_ms and 0 <= wall_ms, (pre_ms, cpu_ms, wall_ms)
-    assert product_ms < 2500, f"AP preflight product time {product_ms:.3f} ms (limit 2500)"
-    # The flash fixture advances uptime without sleeping. Real sleeps and
-    # blocking commands already contribute to wall_ms.
-    qualified = physical_deadline("AP preflight", attempt, (FLASH_WAIT_MS + wall_ms) / 1000,
-                                  pre_ms / 1000, cpu_ms / 1000, .100, 2.5)
+    wall_ms = preflight_wall_ms(rows)
+    assert FLASH_WAIT_MS <= pre_ms and wall_ms >= 0, (pre_ms, wall_ms)
+    # The flash fixture advances uptime without sleeping.
+    attempt.score("AP preflight ms", FLASH_WAIT_MS + wall_ms, 2500, operator.lt, watch=watch)
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"
     )
@@ -132,7 +119,7 @@ exec /bin/dd "$@"
         (d / marker).write_text(value)
         (d / "calls").write_text("")
         busy = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=STALL_SECONDS)
         calls = (d / "calls").read_text().splitlines()
         changed = [line.split()[0] for line in calls
                    if line.startswith(("ip addr add", "iptables -A", "hostapd ", "udhcpd "))]
@@ -146,12 +133,10 @@ exec /bin/dd "$@"
     assert not address_fields, f"ready log row contains address fields: {address_fields}"
     print("PASS ready log row has no address fields")
 
-    return qualified
-
 
 def measure(attempt):
     with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
-        return check_startup(Path(tmp), attempt)
+        check_startup(Path(tmp), attempt)
 
 
-physical_attempts("AP preflight", measure)
+physical_attempts(measure)

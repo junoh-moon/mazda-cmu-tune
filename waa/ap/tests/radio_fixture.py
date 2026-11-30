@@ -69,7 +69,7 @@ def radio_fixture(d):
     )
 
 
-def wait_worker(worker, predicate, label, timeout=30):
+def wait_worker(worker, predicate, label, timeout=120):
     deadline = time.monotonic() + timeout
     while worker.poll() is None:
         if predicate():

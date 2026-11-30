@@ -25,6 +25,7 @@ event, then N pictures; the pictures are numbered over the whole run.
   held-flush/held-stop/held-deinit  cancel while the probe still owns the picture, before its timer is due.
 """
 import argparse
+import operator
 from pathlib import Path
 import subprocess
 import sys
@@ -32,7 +33,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
-from deadline import interval_qualifies, physical_attempts, physical_deadline
+from physical_timing import physical_attempts
 
 AACFIX = HERE.parent.parent / "aacfix"
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=softfp",
@@ -93,44 +94,22 @@ def main():
 
         def tail_verdict():
             def measure(attempt):
-                _, _, text = run(args, work, True, "tail")
+                with attempt.watch() as watch:
+                    _, _, text = run(args, work, True, "tail")
                 result = next(x for x in text.splitlines() if x.startswith("TEST tail "))
                 row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
-                print(f"physical tail attempt={attempt} {result}", flush=True)
-                external = {}
-                for part in ("first_driver", "tail_device", "next_driver", "next_device"):
-                    external[part] = interval_qualifies(f"video tail {part.replace('_', ' ')}", attempt,
-                                                        row[part + "_us"] / 1e6, 0, 0, .010)
-                first_qualified = external["first_driver"] and external["tail_device"]
-                for part, bound in (("input", .033), ("decode", .034)):
-                    key = f"first_{part}"
-                    wall = row[key + "_ms"] / 1000
-                    cpu = row[key + "_cpu_us"] / 1e6
-                    valid = interval_qualifies(f"video tail first {part}", attempt, wall, 0, cpu, .010)
-                    if valid and first_qualified:
-                        assert wall <= bound, f"video tail first {part}: {wall:.3f} s (limit {bound:.3f})"
-                    first_qualified &= valid
-                # The delivery worker's programmed hold is 34 ms (vidmon.c).
-                # A first burst altered by the fixture cannot establish the tail.
-                if first_qualified:
-                    qualified_tail = physical_deadline("video tail sink", attempt, row["tail_wall_ms"] / 1000,
-                                                       .034, row["tail_cpu_us"] / 1e6, .015, .150)
-                    if qualified_tail:
-                        assert tuple(row[k] for k in ("held", "before", "count", "newest", "published")) == (
-                            3, 60, 1, 63, 1), result
-                else:
-                    qualified_tail = False
-                # The successor has no programmed hold. Include the stock
-                # pushes and decoder calls through the real sink admission.
-                qualified_next = external["next_driver"] and external["next_device"] and physical_deadline("video tail successor", attempt, row["next_wall_ms"] / 1000,
-                                                   0, row["next_cpu_us"] / 1e6, .010, .100)
-                if qualified_next:
-                    assert (row["next"], row["next_newest"], row["busy"]) == (1, 68, 0), result
-                if qualified_tail and qualified_next:
-                    assert row["badpush"] == 0, result
-                return qualified_tail and qualified_next
+                print(result, flush=True)
+                assert row["badpush"] == 0, f"video tail badpush: {result}"
+                for key, limit in (("first_input_ms", 33), ("first_decode_ms", 34),
+                                   ("tail_wall_ms", 150), ("next_wall_ms", 100)):
+                    attempt.score("video " + key.replace("_", " "), row[key], limit, operator.le, watch=watch)
+                # These counts depend on whether the real-time hold expires
+                # before another decoded picture arrives in the same player.
+                for key, expected in (("held", 3), ("before", 60), ("count", 1), ("newest", 63),
+                                      ("published", 1), ("next", 1), ("next_newest", 68), ("busy", 0)):
+                    attempt.score("video tail " + key, row[key], expected, operator.eq, watch=watch)
 
-            physical_attempts("video tail", measure)
+            physical_attempts(measure)
 
         if args.physical_only:
             tail_verdict()

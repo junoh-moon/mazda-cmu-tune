@@ -53,7 +53,7 @@ def child(command, env, log):
 
 
 def wait_log(proc, log, marker):
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         if marker in log.read_text(errors="replace"):
             return

@@ -117,19 +117,15 @@ car's six-second BusyBox timeout against a blocked sender and checks its timeout
 The hostapd and control-socket fixtures report the same startup state during refusals.
 
 The startup test checks the command list and journal for routine diagnostics.
-The worker reads private kernel uptime in 10 ms ticks. The flash operation
-advances it by 800 ms. Preflight waits plus shell and reaped-child CPU must
-finish below 2,500 ms. A separate qualified measurement adds the physical
-elapsed time to the simulated flash wait and uses the same ceiling. STATUS and
-route setup each advance it by 400 ms between their own journal timestamps.
-The blocked SAVE LOGS run charges 1,500 ms through the regulatory lookup,
-then six seconds when stock BusyBox returns from killing the blocked sender.
-The controller's own sleeps advance the same clock. The stock kill must also
-take at least six real seconds. The end-to-end measurement adds the unelapsed
-1,500 ms of preflight to the helper's real elapsed time. The real kill is
-already in that elapsed time. The adjusted time must stay below the daemon's
-9 s cutoff on a qualified attempt. Both AP tests qualify inside the measured
-interval using its driven waits and shell and reaped-child CPU. See the
-[WAA test guide](../tests/README.md) for the shared and reserved worker modes.
-The timeout row must
-fall in [7,000, 9,000) ms and helper exit in [6,000, 9,000) ms.
+Private kernel uptime advances by 800 ms for the flash operation. The
+physical preflight score adds that wait to the real elapsed time and uses
+a 2,500 ms ceiling. Separate 400 ms fixture steps exercise STATUS and route
+logging.
+
+The blocked SAVE LOGS run advances the driven clock by 1,500 ms for the
+regulatory lookup, then by six seconds when the stock BusyBox timeout
+kills the sender. The physical score adds the unelapsed regulatory wait
+to the real helper time and enforces the daemon's 9 s cutoff in the lane.
+The authored timeout row must fall in [7,000, 9,000) ms and the authored
+helper exit in [6,000, 9,000) ms in both modes. See the
+[WAA test guide](../tests/README.md) for the verdict policy.

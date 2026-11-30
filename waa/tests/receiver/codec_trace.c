@@ -38,10 +38,9 @@ static uint64_t stamp(void)
     return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
-static void record(uint64_t us, int32_t frames)
+static void record(int32_t frames)
 {
-    struct { uint64_t us; int32_t frames; uint32_t pad; } row = {us, frames, 0};
-    if (write(log_fd, &row, sizeof row) != sizeof row) abort();
+    if (write(log_fd, &frames, sizeof frames) != sizeof frames) abort();
 }
 
 int gst_app_src_push_buffer(void *src, void *buf)
@@ -49,9 +48,8 @@ int gst_app_src_push_buffer(void *src, void *buf)
     static int (*push)(void *, void *);
     if (!push) push = dlsym(RTLD_NEXT, "gst_app_src_push_buffer");
     int ours = named(src, "waa_src");
-    uint64_t us = ours ? stamp() : 0;
     int rc = push(src, buf);
-    if (ours && !rc) record(us, 1024);
+    if (ours && !rc) record(1024);
     return rc;
 }
 
@@ -71,7 +69,7 @@ void *gst_app_sink_pull_buffer(void *sink)
         }
         unsigned bytes = *(unsigned *)((char *)buf + 0x14); /* stock ARM GstBuffer 0.10 */
         if (bytes % 4) abort();
-        record(stamp(), -(int32_t)(bytes / 4));
+        record(-(int32_t)(bytes / 4));
     }
     return buf;
 }
@@ -105,7 +103,7 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         FILE *f = fopen("/tmp/held.part", "wb");
         if (!f || fwrite(buf, 4, frames, f) != frames || fclose(f) ||
             rename("/tmp/held.part", "/tmp/held-tail")) abort();
-        uint64_t until = stamp() + 10000000;
+        uint64_t until = stamp() + 120000000;
         while (__atomic_load_n(&released, __ATOMIC_ACQUIRE) == before) {
             if (stamp() >= until) abort();
             usleep(10000);

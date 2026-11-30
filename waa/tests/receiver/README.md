@@ -39,22 +39,17 @@ to the units offered in that Start. The next Start of the same tone must supply
 the remaining original quota, with at least 1,024 matching frames of its own. The encoded-silence case requires device writes
 containing zero samples in both channels.
 
-The physical drive retains the original Stop schedule, including the three
-immediate Stops in mute-x3. It checks continuity in 100 ms device windows,
-time to first routed sound (under 3 s from the first usable input), and time
-to finish Stop (at most 1.5 s before the next Start). In three-then-gap, the
-startup clock begins when sending resumes after the six-second gap. A phone
-offer late by one AAC unit invalidates the timed drive when the named decoder
-queue loses a net 1,024 frames while the phone holds the offer, or a sounding
-device drains 1,024 silent frames beyond what its outstanding offers could
-supply and the measured interval exceeds its wait and CPU allowance. Measure
-from the return of the previous send through the return of the current send.
-After a missed offer the phone resumes the original cadence. See the
-[WAA test guide](../README.md) for shared and reserved worker verdicts.
-With `--output`, each attempt has its own offer and receipt histories, signed
-codec-frame events, Stop timing windows and binary device-write trace. A
-device row contains monotonic, process CPU and pacer due times in microseconds,
-then the accepted frame count and whether the write contains sound.
+The paced drive preserves the immediate Stop schedule in mute-x3. It
+measures interior silence, time to first routed sound, Stop duration, and
+the amount of routed sound per Start and per tone. In three-then-gap the
+startup clock begins when sending resumes after the six-second gap. After
+a late offer the phone resumes its authored cadence. Functional checks
+also run during the paced drive. See the [WAA test guide](../README.md) for
+the two verdict modes.
+
+Device samples record acceptance time, frame count and whether the write
+contains sound. Codec events contain signed frame counts. The Stop trace
+records entry and return of the real player call.
 
 In mute-x3 the functional drive sends six more units after the tone quota.
 It holds one tagged device write until the real stock PCM Stop enters, then

@@ -18,7 +18,7 @@ case $newest in 2.[0-9]|2.[0-9].*|2.10|2.11) ;; *) echo "FAIL glibc $newest"; ex
 echo "ARM daemon maximum required GLIBC_$newest"
 # the reader of the diagnostic wl12xx.ko (fwread.c) against its fake nl80211 peer, cross-built, the car's libc
 make build/arm/test_fwread ARM_CC="$cc" ARM_SYSROOT="$sysroot"
-"$qemu" -L "$root" build/arm/test_fwread
+python3 tests/daemon/fwread_timing.py "$qemu" -L "$root" build/arm/test_fwread
 # the reader of the hands-free voice link (calllink.c) beside the stock Bluetooth stack: the stock libbluego.so
 # loaded by the fixture, synthetic HCI events through the stock handlers, the library accepted by its pinned hash
 make build/arm/calllink_stack ARM_CC="$cc" ARM_SYSROOT="$sysroot"

@@ -1,43 +1,62 @@
-"""Check interval accounting and shared versus reserved verdict handling."""
+"""Check physical verdict policy independently of machine speed."""
 
+from contextlib import redirect_stdout
+import io
 import os
+import operator
 import unittest
 from unittest.mock import patch
 
-import deadline
+import physical_timing
 
 
 class Deadline(unittest.TestCase):
-    def test_only_the_measured_interval_qualifies(self):
-        self.assertTrue(deadline.interval_qualifies("response", 1, .110, .080, .020, .020))
-        self.assertFalse(deadline.interval_qualifies("response", 1, .160, .080, .020, .020))
-
-    def test_shared_window_is_attempted_once(self):
+    def run_score(self, lane, disturbances, values):
         attempts = []
-        with patch.dict(os.environ, {"MX5_PHYSICAL_LANE": ""}):
-            deadline.physical_attempts("response", lambda n: attempts.append(n) or False)
-        self.assertEqual(attempts, [1])
+        output = io.StringIO()
 
-    def test_reserved_lane_retries_and_requires_a_verdict(self):
-        attempts = []
-        with patch.dict(os.environ, {"MX5_PHYSICAL_LANE": "1"}):
-            deadline.physical_attempts("response", lambda n: attempts.append(n) or n == 2)
-            self.assertEqual(attempts, [1, 2])
-            with self.assertRaisesRegex(AssertionError, "response.*three attempts"):
-                deadline.physical_attempts("response", lambda n: False)
+        def measure(window):
+            index = len(attempts)
+            attempts.append(index)
+            window.score("response seconds", values[index], 1, operator.lt, watch=disturbances[index])
 
-    def test_qualified_failure_ends_both_modes(self):
-        for lane in ("", "1"):
-            attempts = []
+        with patch.dict(os.environ, {"MX5_PHYSICAL_LANE": lane}), redirect_stdout(output), \
+                patch.object(physical_timing.Attempt, "disturbance", side_effect=lambda watch: watch):
+            try:
+                physical_timing.physical_attempts(measure)
+            except AssertionError as exc:
+                return attempts, output.getvalue(), str(exc)
+        return attempts, output.getvalue(), ""
 
-            def fail(n):
-                attempts.append(n)
-                return deadline.physical_deadline("response", n, 2.6, 2.5, .05, .1, 2.5)
+    def test_shared_reports_overage_without_failing(self):
+        attempts, output, error = self.run_score("", [""], [2])
+        self.assertEqual(attempts, [0])
+        self.assertIn("PHYSICAL not-judged response seconds 2 < 1", output)
+        self.assertEqual(error, "")
 
-            with patch.dict(os.environ, {"MX5_PHYSICAL_LANE": lane}):
-                with self.assertRaisesRegex(AssertionError, "physical deadline"):
-                    deadline.physical_attempts("response", fail)
-            self.assertEqual(attempts, [1])
+    def test_shared_also_reports_in_bound_score(self):
+        _, output, error = self.run_score("", [""], [0.5])
+        self.assertIn("PHYSICAL ok response seconds 0.5 < 1", output)
+        self.assertEqual(error, "")
+
+    def test_lane_passes_even_with_disturbance(self):
+        attempts, _, error = self.run_score("1", ["canary"], [0.5])
+        self.assertEqual((attempts, error), ([0], ""))
+
+    def test_lane_retries_disturbed_overage(self):
+        attempts, output, error = self.run_score("1", ["canary", ""], [2, 0.5])
+        self.assertEqual((attempts, error), ([0, 1], ""))
+        self.assertIn("PHYSICAL retry", output)
+
+    def test_lane_fails_clean_overage_on_first_attempt(self):
+        attempts, _, error = self.run_score("1", [""], [2])
+        self.assertEqual(attempts, [0])
+        self.assertEqual(error, "physical verdict failed: response seconds 2 < 1")
+
+    def test_lane_names_three_disturbed_failures(self):
+        attempts, _, error = self.run_score("1", ["canary"] * 3, [2] * 3)
+        self.assertEqual(attempts, [0, 1, 2])
+        self.assertEqual(error, "physical verdict undecided on all three attempts: response seconds")
 
 
 if __name__ == "__main__":

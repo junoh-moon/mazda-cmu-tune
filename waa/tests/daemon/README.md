@@ -55,32 +55,21 @@ first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
 reads the readiness checkpoint at status entry. At arm acknowledgement the
 tests require one status call for 1,000 ms old facts and a second at 1,001 ms.
 
-The response tests timestamp the actual PTY writes. Both holds, ready-to-offer,
-the activation ping, a later offer and both credential replies each have a
-strict 1,000 ms ceiling on driven waits plus process-wide and reaped-child CPU.
-The physical verdict qualifies on the same interval, from stimulus through the
-actual PTY write. See [the WAA test guide](../README.md) for the accounted waits
-and the blocking paths.
+The response tests time the actual PTY writes. They check the driven
+clock and the wall clock against separate 1,000 ms bounds. Shared runs print
+the wall-clock scores. The physical lane judges them using the common
+machine-disturbance policy in the [WAA test guide](../README.md).
 
 The radio count drives six one-second inputs and twelve half-second inputs.
-It counts coordinator poll, select, nanosleep, usleep and clock_nanosleep
-returns and allows at most nine and 18 respectively. The physical diagnostic
-window reports Linux voluntary context switches for reference. Idle, held
-dial, active projection and stock radio samples judge product wait returns
-at their existing rate limits in shared runs and the physical lane.
-Every run reports the measured CPU rate. Shared runs report an
-`INCONCLUSIVE` CPU verdict because the guest charges millisecond CPU bursts
-even for fixed work. The daemon lane jobs use `MX5_PHYSICAL_LANE=1` and
-enforce the 10 CPU ms/s diagnostic ceiling across all daemon threads and
-reaped children. The native 0.8 CPU ms/s ceiling requires overages in two qualified
-windows. An isolated overage starts a logged confirmation within the same
-three-attempt limit. Count limits apply to every attempt.
-The diagnostic fixture steps through the one-off early sample and journal
-sync before the physical windows, so all three possible attempts measure
-steady work before the first minute sample.
+It allows at most nine and 18 completed waits respectively. Idle, held dial,
+active projection and stock radio retain their completed-wait rate bounds.
+Every run prints CPU usage. In the lane, diagnostic CPU is bounded at
+10 ms/s and on native builds the 0.8 ms/s ceiling needs confirmation in a
+second window before reporting an overage. The diagnostic fixture reaches
+steady work before either window. Retries recreate the entire case.
 
-The held-link HUP case uses a stepped clock to exercise a fresh dial in the
-same millisecond. Its second RFComm row must carry a zero redial interval.
+The held-link HUP case advances the stepped clock by 137 ms before the
+fresh dial. The two RFComm rows must report −1 ms and 137 ms in order.
 The live redial steps to the minute boundary on BCA readiness and compares
 the logged interval with the exact difference from the first observation.
 One completed AP status poll before activation yields 60,010 ms.
@@ -91,6 +80,6 @@ daemon alias. Synthetic process IDs are above the kernel allocation range.
 
 The storage and radio-row tests wait for the final radio_coex row. The
 coordinator drains the low-priority child's output at EOF. Its own alarm
-is 50 seconds. The test's 55-second watchdog leaves room for the final
+is 50 seconds. The test's 120-second watchdog leaves room for the final
 drain. The earlier station, access point, PHY and co-existence row
 assertions still inspect the same batch.

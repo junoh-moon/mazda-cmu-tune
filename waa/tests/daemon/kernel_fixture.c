@@ -201,9 +201,6 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
        Host time spent waiting for the next input cannot expire a logical
        timer. The requested interval remains visible in radio_work[0]. */
     int driven = main_loop && radio_work && radio_work[4] && timeout > 0;
-    struct timespec poll_begin;
-    int trace_poll = response_clock && main_loop && !driven && timeout > 0;
-    if (trace_poll && syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &poll_begin)) abort();
     int record = poll_state && owner && owner == poll_owner;
     if (record) {
         __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
@@ -217,12 +214,6 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
         poll_state->result = rc >= 0 ? rc : -errno;
         memcpy(poll_state->last_wake, fds, sizeof poll_state->last_wake);
         __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
-    }
-    if (trace_poll && !rc) {
-        long long begin = (long long)poll_begin.tv_sec * 1000000000 + poll_begin.tv_nsec;
-        FILE *log = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
-        if (!log || fprintf(log, "0 %lld %lld\n", begin, begin + timeout * 1000000LL) < 0 || fclose(log))
-            abort();
     }
     completed_wait_for(owner ? owner : getpid(), !main_loop && !rc && timeout > 0 ? (unsigned)timeout : 0);
     if (main_loop) {
@@ -480,20 +471,12 @@ ssize_t write(int fd, const void *buf, size_t n)
     int saved_errno = errno;
     if (response_clock && getpid() == coordinator && rc >= 4 && isatty(fd)) {
         const unsigned char *frame = buf;
-        struct timespec now, cpu, wall;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) ||
-            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) ||
-            syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &wall))
-            abort();
-        /* QEMU may synthesize /proc/self/stat inside the guest.
-           getrusage reports the real usage accumulated at wait. */
-        long long reaped_ns = physical_children_cpu_us() * 1000;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
+        long long wall_ns = physical_clock_us(CLOCK_MONOTONIC) * 1000;
         FILE *f = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
         if (!f) abort();
-        fprintf(f, "%u %u %lld %lld %lld\n", frame[2] * 256u + frame[3], duration_ms(&now),
-                (long long)cpu.tv_sec * 1000000000 + cpu.tv_nsec,
-                reaped_ns,
-                (long long)wall.tv_sec * 1000000000 + wall.tv_nsec);
+        fprintf(f, "%u %u %lld\n", frame[2] * 256u + frame[3], duration_ms(&now), wall_ns);
         fclose(f);
     }
     errno = saved_errno;

@@ -46,7 +46,6 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     static nfn name;
     static bfn bytes;
     static int fd = -2, device_trace = -1;
-    long long begin = physical_clock_us(CLOCK_MONOTONIC);
     if (!next) next = (wfn)dlsym(RTLD_NEXT, "snd_pcm_writei");
     if (!next) { void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_NOLOAD); if (h) next = (wfn)dlsym(h, "snd_pcm_writei"); }
     if (!next) return -1;
@@ -75,10 +74,9 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0, h[k].rate = rate; /* a new handle or rate, or idle: the clock again */
     h[k].frames += (long long)frames;
     long long due = h[k].t0 + h[k].frames * 1000000000LL / h[k].rate;
-    long long paced_ns = 0;
     if (due > ns) {
         struct timespec t = {(time_t)((due - ns) / 1000000000LL), (long)((due - ns) % 1000000000LL)};
-        if (!nanosleep(&t, 0)) paced_ns = due - ns;
+        nanosleep(&t, 0);
     }
     /* one zeroed buffer, never written and never freed. One sink thread writes the media device at a time (the rescue
      * player's, a new one after each Stop/Start; the AAC player's sink is never fed), so the reallocating buffer
@@ -93,7 +91,6 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     }
     long r = next(pcm, buf, frames);
     long long accepted = device_trace >= 0 ? physical_clock_us(CLOCK_MONOTONIC) : 0;
-    long long accepted_cpu = device_trace >= 0 ? physical_cpu_us() : 0;
     if (fd >= 0 && r > 0 && name && bytes && buf) {
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
@@ -102,13 +99,9 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
                 const unsigned char *p = buf;
                 long i = 0;
                 while (i < b && !p[i]) i++;
-                /* Capture I/O belongs to the fixture. It can hold up the
-                 * following write even after ALSA has accepted this one. */
                 if (write(fd, buf, (size_t)b) != b) abort();
-                struct { uint64_t us, cpu_us, due_us; uint32_t frames, sound;
-                         uint64_t begin_us, paced_us, end_us; } event = {
-                    accepted, accepted_cpu, due / 1000, (uint32_t)r, i != b,
-                    begin, paced_ns / 1000, physical_clock_us(CLOCK_MONOTONIC)};
+                struct { uint64_t us; uint32_t frames, sound; } event = {
+                    accepted, (uint32_t)r, i != b};
                 if (write(device_trace, &event, sizeof event) != sizeof event) abort();
                 return r;
             }

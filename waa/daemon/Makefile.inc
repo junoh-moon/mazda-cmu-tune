@@ -63,7 +63,7 @@ $(ARM_BUILD)/test_fwread: daemon/fwread.c daemon/chsw.c daemon/fwread.h daemon/c
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldl -lrt -o $@
 .PHONY: test-fwread
 test-fwread: $(BUILD)/test_fwread
-	./$(BUILD)/test_fwread
+	python3 tests/daemon/fwread_timing.py ./$(BUILD)/test_fwread
 test: test-fwread
 
 # The reader of the hands-free voice link (calllink.c) against a constructed /proc tree (no Bluetooth stack);

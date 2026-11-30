@@ -24,9 +24,5 @@ static inline long long physical_children_cpu_us(void)
         + children.ru_utime.tv_usec + children.ru_stime.tv_usec;
 }
 
-static inline long long physical_cpu_us(void)
-{
-    return physical_clock_us(CLOCK_PROCESS_CPUTIME_ID) + physical_children_cpu_us();
-}
 
 #endif

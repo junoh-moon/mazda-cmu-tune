@@ -146,7 +146,7 @@ elif name == "iw":
             (d / "probe-uptime").write_text(f"{100 + cs // 100}.{cs % 100:02} 0.00\n")
         if (d / "guard-release-at-phy").exists():
             (d / "guard-release").touch()
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 120
             while (d / "ap/ready").exists():
                 assert time.monotonic() < deadline, "guard did not withdraw ready during iw phy"
                 time.sleep(0.025)

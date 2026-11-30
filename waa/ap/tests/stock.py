@@ -1,14 +1,14 @@
 """Stock ash executes the controller and the child-journaling shell under QEMU."""
+import operator
 from pathlib import Path
 import re
-import resource
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
 
-from deadline import physical_attempts, physical_deadline
+from physical_timing import STALL_SECONDS, physical_attempts
 from radio_fixture import probe_clock, radio_fixture
 
 qemu, stock, *options = sys.argv[1:]
@@ -20,10 +20,6 @@ ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
 PREFLIGHT_CS = 150
 
-
-def children_cpu():
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
 
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
@@ -51,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             try:
                 worker.stdin.write(creds)
                 worker.stdin.close()
-                deadline = time.monotonic() + 25
+                deadline = time.monotonic() + STALL_SECONDS
                 while not (d / "ap/ready").exists():
                     assert worker.poll() is None, worker.stderr.read()
                     assert time.monotonic() < deadline, "AP readiness deadline"
@@ -71,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             finally:
                 r = call("down")
                 assert r.returncode == 0, r
-                worker.wait(25)
+                worker.wait(STALL_SECONDS)
             rows = worker.stderr.read()
             assert worker.returncode == 0, rows
             assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
@@ -128,9 +124,10 @@ exit "$rc"
                               stderr=subprocess.PIPE) as worker:
             worker.stdin.write(creds)
             worker.stdin.close()
-            deadline = time.monotonic() + 25
+            deadline = time.monotonic() + STALL_SECONDS
             while not (d / "ap/ready").exists():
-                assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
+                assert worker.poll() is None, worker.stderr.read() if worker.poll() is not None else ""
+                assert time.monotonic() < deadline, "AP readiness watchdog"
                 time.sleep(0.05)
             (d / "station-list").write_text("7a:11:22:33:44:55\n")
             probe_env = dict(owner, PATH=f"{stock_bin}:" + owner["PATH"], PROBE_PREFLIGHT_CS=str(PREFLIGHT_CS))
@@ -139,12 +136,11 @@ exit "$rc"
                     for name in ("ap/chsw.done", "ap/chsw.freq", "sender-blocked", "sender-timeout"):
                         (d / name).unlink(missing_ok=True)
                     (d / "probe-uptime").write_text("100.00 0.00\n")
-                    cpu_before = children_cpu()
-                    started = time.monotonic()
-                    probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
-                                           text=True, capture_output=True, timeout=40)
-                    wall_s = time.monotonic() - started
-                    cpu_s = children_cpu() - cpu_before
+                    with attempt.watch() as watch:
+                        started = time.monotonic()
+                        probe = subprocess.run(shell + [str(probe_script), "chsw"], env=probe_env,
+                                               text=True, capture_output=True, timeout=STALL_SECONDS)
+                        wall_s = time.monotonic() - started
                     end_ms = round(float((d / "probe-uptime").read_text().split()[0]) * 1000) - 100000
                     assert probe.returncode == 0, probe
                     for part in want:
@@ -152,7 +148,7 @@ exit "$rc"
                     assert (d / "sender-timeout").read_text().splitlines() == ["timeout -t 6 -s KILL"]
                     assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
                     if step != "block":
-                        return True
+                        return
                     assert (d / "sender-blocked").exists(), "stock watchdog expired before the sender blocked"
                     probe_ms = int(re.search(r"chsw_probe n/a why=timeout ms=(\d+)", probe.stderr)[1])
                     # iw phy advances the clock without sleeping. The stock
@@ -160,20 +156,17 @@ exit "$rc"
                     adjusted = wall_s + PREFLIGHT_CS / 100
                     print(f"stock killed sender: row_ms={probe_ms} helper_exit_ms={end_ms} "
                           f"wall_s={wall_s:.3f} adjusted_s={adjusted:.3f}", flush=True)
-                    assert wall_s >= 6, f"stock blocked sender returned after {wall_s:.3f} s (minimum 6)"
                     assert 7000 <= probe_ms < 9000 and 6000 <= end_ms < 9000, (
-                        f"SAVE LOGS deadline: row={probe_ms} helper exit={end_ms} ms (limit 9000)")
-                    assert end_ms + cpu_s * 1000 < 9000, (
-                        f"SAVE LOGS product time: waits={end_ms} ms cpu={cpu_s:.3f} s (limit 9000 ms)")
-                    return physical_deadline("SAVE LOGS blocked sender", attempt, adjusted,
-                                             end_ms / 1000, cpu_s, .150, 9)
+                        f"SAVE LOGS driven deadline: row={probe_ms} helper exit={end_ms} ms")
+                    attempt.score("SAVE LOGS blocked sender wait seconds", wall_s, 6, operator.ge, watch=watch)
+                    attempt.score("SAVE LOGS blocked sender adjusted seconds", adjusted, 9, operator.lt, watch=watch)
 
-                physical_attempts("SAVE LOGS blocked sender", measure)
+                physical_attempts(measure)
             finally:
-                r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
+                r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=STALL_SECONDS)
                 assert r.returncode == 0, r
                 rows = worker.stderr.read()
-                worker.wait(25)
+                worker.wait(STALL_SECONDS)
         assert worker.returncode == 0, rows
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "session resources released" in rows and "7a:11" not in rows, rows

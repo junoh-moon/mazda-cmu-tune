@@ -1,6 +1,7 @@
 // JournalRing (2026-10-06): order across the two classes, drop-oldest of
 // diagnostic rows only, evidence FULL, wrap-around and classification.
 #include "runtime/journal_ring.h"
+#include "physical_timing_fixture.h"
 #include <atomic>
 #include <cassert>
 #include <pthread.h>
@@ -89,17 +90,20 @@ static void* request_consumer(void* p) {
     }
     return 0;
 }
-static void wait_requests() {
+namespace PT=physical_timing;
+static int wait_requests(bool physical) {
     static unsigned char d[400],e[400];
     JournalRing ring(d,sizeof d,e,sizeof e);
     Requests r;r.ring=&ring;r.target.store(0);r.done.store(0);r.stop.store(0);r.gap.store(0);
     // Deterministic interleaving in one thread: the consumer has checked
     // (nothing to do), the request and its notify() land, then it waits.
-    // The verdict is the predicate effect, not a 20 ms wall deadline: without
-    // a predicate the request is slept through for the named 50 ms timeout;
-    // with an already-ready predicate the wait must return well inside the
-    // named stall watchdog. A 236 ms observer delay cannot fail the correct
-    // product, but a lost wake-up (predicate never ready) hits the watchdog.
+    // Shared runs check the predicate effect against a stall watchdog.
+    // The lane also checks bounded delays on the ready request and stop paths.
+    PT::ThreadClock clock;
+    if(physical) {
+        PT::observe_suspension();
+        clock.bind();
+    }
     const uint64_t request_timeout_ns=50000000ULL;
     const uint64_t stall_watchdog_ns=5000000000ULL;
     uint64_t begin=now_ns();
@@ -109,18 +113,30 @@ static void wait_requests() {
     begin=now_ns();
     ring.wait(request_timeout_ns);                 // without a predicate the request is missed
     const uint64_t missed=now_ns()-begin;
-    begin=now_ns();
-    ring.wait(stall_watchdog_ns,requests_pending,&r);  // with it: returns on the effect
-    const uint64_t seen=now_ns()-begin;
     assert(missed>=40000000ULL);
-    assert(seen<stall_watchdog_ns/4);
+    bool inconclusive=false;
+    const auto ready_wait=[&](const char* predicate) -> uint64_t {
+        const uint64_t before=now_ns();
+        PT::ThreadClock::Stamp stamp={};
+        if(physical)stamp=clock.start();
+        ring.wait(stall_watchdog_ns,requests_pending,&r);
+        if(physical) {
+            const PT::Sample sample(stamp,clock.finish());
+            const PT::Verdict verdict=sample.verdict(20000000ULL);
+            std::fprintf(stderr,"journal ring ready %s: %s wall_ms=%.3f cpu_ms=%.3f queued_ms=%.3f\n",
+                         predicate,verdict==PT::PASS?"PASS":verdict==PT::FAIL?"FAIL":"INCONCLUSIVE",
+                         sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
+            assert(verdict!=PT::FAIL && "ready journal-ring wait must return in under 20 ms");
+            if(verdict==PT::INCONCLUSIVE)inconclusive=true;
+        }
+        return now_ns()-before;
+    };
+    const uint64_t seen=ready_wait("request");
+    if(!physical)assert(seen<stall_watchdog_ns/4);
     r.target.store(0);
     r.stop.store(1);ring.notify();
-    begin=now_ns();ring.wait(stall_watchdog_ns,requests_pending,&r);
-    const uint64_t stop_seen=now_ns()-begin;
-    // The stop predicate is already ready here. Descheduling the observer
-    // after wait() returned used to trip a 20 ms wall bound; the verdict is
-    // that the ready predicate did not sleep through the named stall watchdog.
+    const uint64_t stop_seen=ready_wait("stop");
+    if(physical)return inconclusive?77:0;
     assert(stop_seen<stall_watchdog_ns/4);
     r.stop.store(0);
     // Stress: many requests against a consumer thread with an injected gap;
@@ -146,6 +162,7 @@ static void wait_requests() {
            missed/1e6,seen/1e6,N,worst/1e6,stop_seen/1e6,join/1e6);
     std::fflush(stdout);
     assert(worst<2000000000ULL && join<2000000000ULL);
+    return 0;
 }
 // BULK class (2026-10-08): the paced persistent RAW window. Global order
 // with the other classes, drop-oldest within its own ring, never timed for
@@ -193,7 +210,9 @@ static void bulk_class() {
     assert(plain.pop(out,sizeof out,&n,&seq,&evidence,&push,&bulk) && !bulk && !evidence);
     puts("journal ring: BULK rows keep the global order, drop oldest, and are never timed as lag");
 }
-int main() {
+int main(int argc,char** argv) {
+    if(argc==2 && !strcmp(argv[1],"--wait-physical"))return wait_requests(true);
+    assert(argc==1);
     classification();
     static unsigned char d[600],e[400];
     JournalRing ring(d,sizeof d,e,sizeof e);
@@ -271,7 +290,7 @@ int main() {
     assert(ring.push(big.data(),big.size(),false)==JournalRing::TOO_LARGE);
     held_and_unflushed();
     bulk_class();
-    wait_requests();
+    wait_requests(false);
     puts("journal ring: push order across classes, wrap-around, drop-oldest diagnostic, evidence FULL passed");
     return 0;
 }

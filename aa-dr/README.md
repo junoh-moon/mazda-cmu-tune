@@ -201,20 +201,20 @@ The packaging identity tests require separately obtained matching stock firmware
 
 The `g3_send*` and SHADOW lifecycle drives hold an authored timestamp until
 the worker acknowledges the published step and every offered motion record.
-Host ASSIST measures from fault injection to the first successful empty
-snapshot publication on its authored clock. A separate worker measurement
-covers time spent publishing. The writer-stall fixture keeps one datagram
-in flight and drains until the sender finishes. Its longest product drain
-must stay under 200 ms.
+Host ASSIST checks both authored and physical time from fault injection
+to the first successful empty publication. The writer-stall fixture keeps
+one datagram in flight and drains until the sender finishes. Each product
+drain must stay under 200 ms.
 
-Shared runs report an unqualified physical sample as `INCONCLUSIVE`.
-With `MX5_PHYSICAL_LANE=1`, a physical case needs one qualified attempt
-out of three. A qualified over-limit sample fails immediately. The G3
-mailbox post and blocked-fsync poll lane checks the 50 ms and 5 ms
-ceilings on a fresh mailbox each attempt. The shared G3 suite exercises
-the filesystem outcomes and checks the product's own qualified poll
-measurements throughout the wait. Authored deadlines and functional
-counts apply in both modes. See [paced drives](tests/PACED_DRIVES_KO.md).
+Shared runs report a scheduler-interrupted over-limit sample as
+`INCONCLUSIVE`. With `MX5_PHYSICAL_LANE=1`, a physical case needs one
+qualified attempt out of three. A qualified over-limit sample fails
+immediately. The G3 lane checks the 50 ms mailbox post and both 5 ms result
+paths on a fresh mailbox. The shared G3 suite exercises the filesystem
+outcomes and checks the product's pending and completed results. The
+journal-ring lane checks the 20 ms ready-request and ready-stop bounds.
+Authored deadlines and functional counts apply in both modes.
+See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents
 

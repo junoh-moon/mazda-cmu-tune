@@ -1,6 +1,7 @@
 // Includes the private logger so failure paths can be tested without exposing
 // configuration switches in the shipped runtime. No firmware is loaded.
 #include "storage_fixture.h"
+#include "physical_timing_fixture.h"
 // Test-only journal writer hooks (stall injection) compiled into this TU only.
 #define MX5DR_JOURNAL_TEST_HOOKS 1
 #define statvfs(path,info) fixture_statvfs(path,info)
@@ -20,11 +21,34 @@
 #include <new>
 #include <limits>
 
-// One definition of the product-side turn timer used by the writer-stall
-// fixture (drain_motion times itself under MX5DR_TEST_JOURNAL_TURN).
+namespace PT=physical_timing;
+static const uint64_t DRAIN_BOUND_NS=200000000ULL;
+struct DrainTiming {
+  PT::ThreadClock clock;
+  PT::ThreadClock::Stamp begin;
+  uint64_t max_wall;
+  bool inconclusive;
+  DrainTiming():max_wall(0),inconclusive(false) { clock.bind(); }
+};
+static thread_local DrainTiming* drain_timing;
 extern "C" {
-std::atomic<uint64_t> mx5dr_test_journal_turn_ns(0);
 std::atomic<uint64_t> mx5dr_test_journal_receipt_ns(0);
+void mx5dr_test_journal_begin() {
+  if(drain_timing)drain_timing->begin=drain_timing->clock.start();
+}
+void mx5dr_test_journal_end() {
+  if(!drain_timing)return;
+  DrainTiming& timing=*drain_timing;
+  const PT::Sample sample(timing.begin,timing.clock.finish());
+  if(sample.wall>timing.max_wall)timing.max_wall=sample.wall;
+  const PT::Verdict verdict=sample.verdict(DRAIN_BOUND_NS);
+  if(verdict==PT::FAIL) {
+    fprintf(stderr,"Writer stall isolation: product drain %.2f ms, bound < 200 ms (cpu=%.2f queued=%.2f)\n",
+            sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
+    assert(verdict!=PT::FAIL);
+  }
+  if(verdict==PT::INCONCLUSIVE)timing.inconclusive=true;
+}
 }
 static int32_t unused_next(void *, A::VehicleData *) { return 0; }
 struct CadenceResult { unsigned late,holdout_late;uint64_t resets;std::vector<unsigned> drains; };
@@ -295,7 +319,9 @@ static void* motion_sender(void* argument) {
 static bool writer_stall_isolation(const char* root,const std::string& logs) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;motion_late=MotionLate();
   SenderJob job;snprintf(job.name,sizeof job.name,"mx5dr.writer.%ld",(long)getpid());
-  mx5dr_test_journal_turn_ns.store(0,std::memory_order_release);
+  PT::observe_suspension();
+  DrainTiming timing;
+  drain_timing=&timing;
   N::MotionReceiver receiver;
   assert(receiver.open_channel(job.name));
   N::Pipeline navigation;N::GpsHoldout holdout;const mx5_dr_context context={1,1,1};
@@ -345,8 +371,9 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
     assert(!j.failed && j.writer->inject_stall_ns.load()==0);
   } // joins the writer: everything queued is written
   const uint64_t elapsed=clock_ns(0)-stall_begin;
-  const uint64_t product_turn=mx5dr_test_journal_turn_ns.load(std::memory_order_acquire);
-  // Print and flush before any assertion: a red run used to lose both limits.
+  drain_timing=0;
+  const uint64_t product_turn=timing.max_wall;
+  // Print and flush before checking the delivered rows and outer limits.
   printf("Writer stall isolation: injected writer stall 1000 ms; worker turns=%u "
          "observer_max_turn_ms=%.2f product_max_turn_ms=%.2f "
          "motion events=%u max_receive_age_ms=%.2f late=%u rejected=%u writer_rows_at_500ms=%llu elapsed_ms=%llu\n",
@@ -360,8 +387,7 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   // was far below the 1 s writer stall. The observer's wall readings are
   // diagnostic: a pause between its reads cannot make the product right red.
   assert(ages.events==job.count && ages.faults==0 && ages.late==0);
-  assert(product_turn<200000000ULL && "product worker turn must stay under 200 ms");
-  const bool qualified=ages.max_age<200000000ULL && max_turn<200000000ULL &&
+  const bool qualified=!timing.inconclusive && ages.max_age<200000000ULL && max_turn<200000000ULL &&
     midpoint_ns<750000000ULL;
   const std::vector<std::string> rows=trace_rows(logs);
   unsigned motion=0,fixtures=0;uint64_t last_n=0;
@@ -377,8 +403,8 @@ static bool writer_stall_isolation(const char* root,const std::string& logs) {
   assert(fixtures==turns+1 && motion==job.count);
   clear_traces(logs);
   if(!qualified)
-    printf("Writer stall isolation: INCONCLUSIVE observer delay product_turn_ms=%.2f midpoint_ms=%.2f\n",
-           product_turn/1e6,midpoint_ns/1e6);
+    printf("Writer stall isolation: INCONCLUSIVE %s product_turn_ms=%.2f midpoint_ms=%.2f\n",
+           timing.inconclusive?"drain interrupted":"observer delay",product_turn/1e6,midpoint_ns/1e6);
   return qualified;
 }
 // Overflow: the oldest diagnostic rows are dropped with one counter row at

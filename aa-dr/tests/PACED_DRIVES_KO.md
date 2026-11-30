@@ -144,62 +144,63 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   exactly 400 ms; the 400 ms cutoff mutant still closes at 420 ms and fails.
   The shared stepped-clock state has one definition, in
   `tests/runtime/stepped_clock_fixture.cpp`, used by both stepped test builds.
-- **G3 store poll.** The functional check (reads return during the blocked
-  fsync) stays. The original 5 ms poll bound returns as a qualified physical
-  verdict: a pending read is timed inside `g3_mailbox_result` under a test-only
-  macro, so a descheduled observer cannot inflate it. Up to eight attempts are
-  logged; a read at or above 5 ms fails, an observer window above 5 ms is
-  inconclusive, and a run with no qualified attempt prints
-  `g3 store poll: INCONCLUSIVE observer_delay` instead of going red. A 30 ms
-  blocking read is the red control.
-- **ASSIST source-fault withdrawal.** The worker records its own revocation
-  time on the clock the runtime was given in this test build. The observer's
-  2 s watchdog remains separate; the 150 ms bound now applies to the product's
-  time between the frontier and the revocation, which a late observer cannot
-  inflate. A worker held for 236 ms before revoking fails; a delayed observer
-  alone passes.
+- **G3 store poll.** The shared suite requires reads during the blocked
+  fsync and checks both pending and completed result paths against the 5 ms
+  bound. A 30 ms block on either path is a red control.
+- **ASSIST source-fault withdrawal.** The host case uses an authored
+  deadline and independently measures physical time from injection to empty
+  publication. A 236 ms delay inside the worker fails. A pause in the
+  polling observer is outside the deadline.
 - **SHADOW `bus_reuse` with `MX5DR_TEST_PREGAP=1`.** The lifecycle fixture
   switched to the same authored clock as the paced drives. A 236 ms feeder
   pause at the bus boundary no longer moves the reset row out of the
   `[1.9, 2.2) s` search window.
-- **Journal-ring stop predicate.** The ready stop wait uses the named 5 s
-  stall watchdog divided by four, not a 20 ms wall bound; the stop duration is
-  printed with the other wait measurements.
-- **Writer-stall fixture.** The timing line is printed and flushed before any
-  assertion. The 200 ms bound applies to the product's own longest
-  `drain_motion` turn, measured under a test-only seam; a descheduled observer
-  produces an `INCONCLUSIVE observer delay` note, while all 80 events, zero
-  late and zero rejected inputs remain positive controls. A product stalled
-  250 ms inside `drain_motion` fails.
+- **Journal-ring request and stop predicates.** Shared runs check the
+  ready predicates against a stall watchdog. The lane checks the original
+  20 ms bound with a qualified measurement of each wait.
+- **Writer-stall fixture.** The product drain has a 200 ms verdict, and the
+  sender must deliver all 80 records with zero late or rejected inputs.
+  A 250 ms product block fails. A scheduler suspension can make the
+  physical measurement inconclusive.
 
-## S125d shared runs and physical lane
+## Shared runs and physical lane
 
-Set `MX5_PHYSICAL_LANE=1` for the three commands below, one at a time on
-the reserved machine. The default shared run takes each case once.
-Exit 77 means the test completed its available functional checks and the
-physical sample was inconclusive. `run_fixture_case.sh` accepts that result
-in shared mode. In the lane it repeats only exit 77, up to twice, and names
-the failed case if all three attempts are inconclusive. G3 does the same
-within its lane command. Assertions and watchdog failures propagate on
-the attempt that observed them.
+Run the commands below with `MX5_PHYSICAL_LANE=1` in the physical lane.
+The default shared run takes each case once. Exit 77 means the functional
+checks that the sample allows completed and the physical sample was
+inconclusive. In the lane, `run_fixture_case.sh` repeats only exit 77, up
+to twice, and names the failed case if all three attempts are inconclusive.
+G3 does the same within its lane command.
+
+The product thread stamps call entry and return or handoff. For ASSIST the
+fixture producer stamps injection and the worker stamps publication when the
+adapter releases the candidate mutex. Observer time is outside the measured
+interval. Thread CPU time and Linux runnable queue time account for time on
+CPU and time waiting to run. Product waits, including sleeps and I/O, remain
+in the interval. An over-limit observation that could be explained by
+scheduling or a process stop and continue is inconclusive. An over-limit
+sample backed by CPU time fails even if it was also preempted.
 
 | Case | Qualification and verdict |
 | --- | --- |
-| Host ASSIST `source_fault` | The replacement callback proves the live snapshot. More than 50 ms from that proof to fault injection makes the stimulus inconclusive. The test advances the worker clock with authored input and charges the runtime's requested wait while the fault is pending. The first successful empty publication must be within 150 ms of injection, inclusive. A separate worker-side interval from the fault read through publication catches blocking in that path. An over-limit worker interval with an involuntary context switch is inconclusive. The fixture also checks explicit withdrawal and generation retirement. |
-| G3 shared store | During the blocked fsync the fixture must receive at least two pending reads. It checks every eligible read until completion, including reads after an inconclusive sample. The product's pending read must stay below 5 ms. An over-limit measurement with an involuntary context switch is inconclusive. Store, cancel, stale request, epoch and stop outcomes remain mandatory. |
-| G3 physical store | A fresh mailbox and held fsync per attempt. The measured post must stay below 50 ms and the pending read below 5 ms. An outer interval more than 5 ms longer than the measured call is inconclusive. The post measurement runs in this job. |
-| Writer isolation | At most one datagram awaits the receiver, which drains for at least 1.8 s and until the sender completes. Three seconds without sender progress fails with `fixture_writer_sender_stall`. Authored ingress, all 80 records, and a product drain below 200 ms remain mandatory. Physical receive age and observer turn must stay below 200 ms to qualify. The observation of the stalled writer must land between 500 and 750 ms. |
+| Host ASSIST `source_fault` | The replacement callback proves the live snapshot. More than 50 ms from that proof to fault injection makes the stimulus inconclusive. The test advances the worker clock with authored input and charges requested runtime waits while the fault is pending. The first successful empty publication must be within 150 ms of injection on both clocks, inclusive. The fixture also checks withdrawal and generation retirement. |
+| G3 shared store | The fixture must receive at least two pending reads during a blocked fsync and receive the completed result. Each measured pending or completed call must return in under 5 ms. Store, cancel, stale request, epoch and stop outcomes remain mandatory. |
+| G3 physical store | A fresh mailbox and held fsync per attempt. The lane requires a qualified post under 50 ms and qualified pending and completed reads under 5 ms. |
+| Writer isolation | At most one datagram awaits the receiver, which drains for at least 1.8 s and until the sender completes. Three seconds without sender progress fails with `fixture_writer_sender_stall`. Authored ingress and all 80 records are mandatory. Each qualified drain must finish in under 200 ms. Physical receive age and the observer turn must also stay below 200 ms to qualify the lane. The stalled writer observation must land between 500 and 750 ms. |
+| Journal ring | The shared test checks the already-ready request and stop predicates against a watchdog. The lane also checks that both return in under 20 ms, covering bounded delays that avoid the watchdog. |
 | SHADOW lifecycle | Each step acknowledges the matching turn and all offered records, including the bus revision boundary. A stall beyond the turn watchdog names the pending step and newest drained sequence. The bus reset and input fences are checked on authored time. |
 
 ```text
 g3-store-poll-physical|180|cd aa-dr && make build/test_g3 && MX5_PHYSICAL_LANE=1 build/test_g3 --store-poll-physical
 assist-source-fault-physical|180|cd aa-dr && make build/test_runtime_assist && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_runtime_assist source_fault
-journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal --writer-isolation
+journal-writer-isolation-physical|180|cd aa-dr && make build/test_journal build/test_journal_ring && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal --writer-isolation && MX5_PHYSICAL_LANE=1 sh tests/runtime/run_fixture_case.sh build/test_journal_ring --wait-physical
 ```
 
 The ARM shard runs converted SHADOW, paced `g3_send*`, G3 store and writer
-isolation cases once, using shared semantics for writer isolation even if
-the caller exported the physical lane flag. The legacy retry list is `runtime-lds-association-test`,
+isolation cases once. Its writer isolation run provides functional evidence
+only. It uses shared semantics even if the lane flag was exported, and an
+inconclusive timing sample completes the case. The writer isolation
+physical lane is on the host. The legacy retry list is `runtime-lds-association-test`,
 `worker-lds-test`, `worker-lds-source-test`, `journal-test --writer-other`,
 the other `worker-beta-test` cases, and `run_unwind_dso runtime-assist`
 against the release library. ARM reports those retries by case.

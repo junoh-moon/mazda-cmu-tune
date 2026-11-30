@@ -1,3 +1,4 @@
+#include "physical_timing_fixture.h"
 // G3 record-only heading carry-over host tests (validation/G3_RECORD_ONLY_2026-10-11.md)
 // and the G3 bearing send state machine (validation/G3_SEND_2026-10-13.md):
 // store codec, atomic file I/O and its failure paths, the guard chain token,
@@ -910,51 +911,47 @@ static void gated_write() {
 // worker side; a cancel or stop during it prevents the rename; a request
 // picked up late is dropped; a result of another worker epoch is ignored.
 static uint64_t mono() { return g3_clock_ns(CLOCK_MONOTONIC); }
-extern "C" {
-std::atomic<uint64_t> mx5dr_test_store_read_ns(0);
-std::atomic<uint64_t> mx5dr_test_store_reads(0);
-}
-// Compare the product's own pending-read interval. An involuntary context
-// switch can put scheduler time inside that interval. A pause around the
-// read only affects the outer physical window.
+namespace PT=physical_timing;
 static const uint64_t STORE_POLL_BOUND_NS=5000000ULL;
-static long involuntary_switches() {
-    struct rusage usage;
-    CHECK(!getrusage(RUSAGE_THREAD,&usage));
-    return usage.ru_nivcsw;
+static PT::ThreadClock store_clock;
+struct StoreCall {
+    PT::ThreadClock::Stamp begin,end;
+};
+static thread_local StoreCall* store_call;
+extern "C" void mx5dr_test_store_begin() {
+    if(store_call)store_call->begin=store_clock.start();
+}
+extern "C" void mx5dr_test_store_end() {
+    if(store_call)store_call->end=store_clock.finish();
 }
 struct StorePollVerdict {
-    unsigned qualified,inconclusive;
-    uint64_t max_internal,max_observed;
-    StorePollVerdict():qualified(0),inconclusive(0),max_internal(0),max_observed(0) {}
+    unsigned pending,completed,inconclusive;
+    uint64_t max_pending,max_completed;
+    StorePollVerdict():pending(0),completed(0),inconclusive(0),max_pending(0),max_completed(0) {}
 };
 static bool read_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
                         StorePollVerdict* poll) {
-    if(!poll || !g3_fsync_active.load(std::memory_order_acquire))
-        return g3_mailbox_result(m,seq,epoch,r);
-    const long switches=involuntary_switches();
-    const uint64_t a=mono();
-    const uint64_t reads_before=mx5dr_test_store_reads.load(std::memory_order_acquire);
+    if(!poll)return g3_mailbox_result(m,seq,epoch,r);
+    const bool fsync=g3_fsync_active.load(std::memory_order_acquire);
+    StoreCall call={};
+    store_call=&call;
     const bool done=g3_mailbox_result(m,seq,epoch,r);
-    const uint64_t internal=mx5dr_test_store_read_ns.load(std::memory_order_acquire);
-    const bool pending=mx5dr_test_store_reads.load(std::memory_order_acquire)!=reads_before;
-    const uint64_t observed=mono()-a;
-    if(done || !g3_fsync_active.load(std::memory_order_acquire))return done;
-    CHECK(pending);
-    ++g3_reads_during_fsync;
-    if(observed>poll->max_observed)poll->max_observed=observed;
-    if(internal>=STORE_POLL_BOUND_NS && involuntary_switches()!=switches) {
-        ++poll->inconclusive;
-        return false;
+    store_call=0;
+    CHECK(call.begin.wall && call.end.wall);
+    if(!done && fsync)++g3_reads_during_fsync;
+    const PT::Sample sample(call.begin,call.end);
+    uint64_t& longest=done?poll->max_completed:poll->max_pending;
+    if(sample.wall>longest)longest=sample.wall;
+    const PT::Verdict verdict=sample.verdict(STORE_POLL_BOUND_NS);
+    if(verdict==PT::FAIL) {
+        std::fprintf(stderr,"g3 store poll: %s product read %.3f ms, bound < 5 ms (cpu=%.3f queued=%.3f)\n",
+                     done?"completed":"pending",sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
+        CHECK(verdict!=PT::FAIL);
     }
-    if(internal>poll->max_internal)poll->max_internal=internal;
-    if(internal>=STORE_POLL_BOUND_NS) {
-        std::fprintf(stderr,"g3 store poll: product read %.3f ms, bound < 5 ms\n",internal/1e6);
-        CHECK(internal<STORE_POLL_BOUND_NS);
-    }
-    if(observed-internal<=STORE_POLL_BOUND_NS)++poll->qualified;
-    else ++poll->inconclusive;
-    return false;
+    if(verdict==PT::INCONCLUSIVE)++poll->inconclusive;
+    else if(done)++poll->completed;
+    else if(fsync)++poll->pending;
+    return done;
 }
 static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
                         StorePollVerdict* poll=0) {
@@ -974,12 +971,6 @@ static void held_fsync() {
     }
     g3_fsync_active.store(0,std::memory_order_release);
 }
-static bool measured_post(G3Mailbox& m,const std::string& line,uint64_t* elapsed) {
-    const uint64_t begin=mono();
-    const bool posted=g3_mailbox_post(m,line.data(),line.size(),7,1,begin);
-    *elapsed=mono()-begin;
-    return posted;
-}
 static bool store_poll_physical_attempt(unsigned attempt) {
     const std::string dir=temp_dir(),line=encode(good_record());
     std::unique_ptr<G3Mailbox> mailbox(new G3Mailbox());
@@ -988,14 +979,18 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     CHECK(g3_mailbox_init(m,dir.c_str(),held_fsync));m.poll_ns=1000000ULL;m.stale_ns=10*S;
     pthread_t thread;CHECK(!pthread_create(&thread,0,g3_store_main,&m));
 
-    const long switches=involuntary_switches();
-    const uint64_t post_begin=mono();
-    uint64_t post_ns=0;
-    CHECK(measured_post(m,line,&post_ns));
-    const uint64_t post_observed=mono()-post_begin;
-    const bool post_qualified=post_observed-post_ns<=STORE_POLL_BOUND_NS &&
-        (post_ns<50000000ULL || involuntary_switches()==switches);
-    CHECK(!post_qualified || post_ns<50000000ULL);
+    StoreCall post={};
+    store_call=&post;
+    CHECK(g3_mailbox_post(m,line.data(),line.size(),7,1,mono()));
+    store_call=0;
+    CHECK(post.begin.wall && post.end.wall);
+    const PT::Sample post_sample(post.begin,post.end);
+    const PT::Verdict post_verdict=post_sample.verdict(50000000ULL);
+    if(post_verdict==PT::FAIL) {
+        std::fprintf(stderr,"g3 store poll: product post %.3f ms, bound < 50 ms (cpu=%.3f queued=%.3f)\n",
+                     post_sample.wall/1e6,post_sample.cpu/1e6,post_sample.queued/1e6);
+        CHECK(post_verdict!=PT::FAIL);
+    }
 
     const uint64_t deadline=mono()+10*S;
     while(!g3_fsync_active.load(std::memory_order_acquire) && mono()<deadline) {
@@ -1007,15 +1002,15 @@ static bool store_poll_physical_attempt(unsigned attempt) {
     StorePollVerdict poll;
     CHECK(!read_result(m,7,1,&result,&poll));
     release_fsync.store(true,std::memory_order_release);
-    CHECK(wait_result(m,7,1,&result) && result.stage==G3_IO_OK);
+    CHECK(wait_result(m,7,1,&result,&poll) && result.stage==G3_IO_OK);
     m.stop.store(1,std::memory_order_release);
     CHECK(!pthread_join(thread,0));
     CHECK(!unlink((dir+"/"+G3_STORE_NAME).c_str()) && !rmdir(dir.c_str()));
 
-    const bool qualified=post_qualified && poll.qualified;
-    std::printf("g3-store-poll-physical: %s attempt=%u post_ms=%.3f post_observed_ms=%.3f "
-                "read_ms=%.3f read_observed_ms=%.3f\n",qualified?"PASS":"INCONCLUSIVE",attempt,
-                post_ns/1e6,post_observed/1e6,poll.max_internal/1e6,poll.max_observed/1e6);
+    const bool qualified=post_verdict==PT::PASS && poll.pending && poll.completed && !poll.inconclusive;
+    std::printf("g3-store-poll-physical: %s attempt=%u post_ms=%.3f pending_ms=%.3f completed_ms=%.3f\n",
+                qualified?"PASS":"INCONCLUSIVE",attempt,
+                post_sample.wall/1e6,poll.max_pending/1e6,poll.max_completed/1e6);
     return qualified;
 }
 static int store_poll_physical() {
@@ -1083,10 +1078,11 @@ static void store_thread() {
     CHECK(wait_result(m,7,1,&r,&poll));
     CHECK(r.stage==G3_IO_OK && r.latency_ns>=2900000000ULL && mono()-t0>=2900000000ULL);
     CHECK(g3_reads_during_fsync>=2);
-    std::printf("g3 store poll: %s product_max_ms=%.3f observer_max_ms=%.3f "
-                "qualified=%u inconclusive=%u reads=%u\n",
-                poll.qualified?"PASS":"INCONCLUSIVE",poll.max_internal/1e6,
-                poll.max_observed/1e6,poll.qualified,poll.inconclusive,g3_reads_during_fsync.load());
+    std::printf("g3 store poll: %s pending_ms=%.3f completed_ms=%.3f "
+                "qualified_pending=%u qualified_completed=%u inconclusive=%u reads=%u\n",
+                poll.pending && poll.completed && !poll.inconclusive?"PASS":"INCONCLUSIVE",
+                poll.max_pending/1e6,poll.max_completed/1e6,
+                poll.pending,poll.completed,poll.inconclusive,g3_reads_during_fsync.load());
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     CHECK(g3_mailbox_idle(m) && m.runs.load()==1);
     G3Record d;CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7);
@@ -3128,6 +3124,8 @@ static void wheel_freshness_boundary() {
 }
 
 int main(int argc,char** argv) {
+    PT::observe_suspension();
+    store_clock.bind();
     if(argc==2 && !strcmp(argv[1],"--store-poll-physical"))return store_poll_physical();
     if(argc==3 && !strcmp(argv[1],"--two-boot"))return two_boot(argv[2]);
     codec();

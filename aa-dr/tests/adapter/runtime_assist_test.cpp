@@ -14,10 +14,13 @@
 #include <fstream>
 #include <pthread.h>
 #include <string>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+#include "../runtime/physical_timing_fixture.h"
+namespace PT=physical_timing;
+#endif
 namespace A=mx5::adapter;
 namespace R=mx5::runtime;
 #ifdef MX5_RUNTIME_ASSIST_DSO_TEST
@@ -56,13 +59,10 @@ static void until(uint64_t ns) {
 // supply timestamps on that clock. The runtime charges its requested wait
 // while the fault is outstanding. Observing the result never advances it.
 static std::atomic<uint64_t> assist_time_ns(0),assist_injected_ns(0),assist_published_ns(0);
-static uint64_t fault_seen_wall_ns,publication_work_ns;
-static long fault_seen_switches;
-static bool publication_qualified;
-static long involuntary_switches() {
-    struct rusage usage;assert(!getrusage(RUSAGE_THREAD,&usage));
-    return usage.ru_nivcsw;
-}
+static PT::ThreadClock assist_worker_clock;
+static std::atomic<bool> assist_clock_bound(false);
+static PT::ThreadClock::Stamp injection,publication;
+static thread_local bool fault_withdrawal;
 extern "C" {
 uint64_t mx5dr_test_assist_clock(void*) {
     const uint64_t driven=assist_time_ns.load(std::memory_order_acquire);
@@ -72,13 +72,12 @@ void mx5dr_test_assist_turn(unsigned wait_ms) {
     if(assist_injected_ns.load(std::memory_order_acquire) && !assist_published_ns.load())
         assist_time_ns.fetch_add(wait_ms*MS,std::memory_order_release);
 }
+void mx5dr_test_assist_fault_withdrawal(bool active) {
+    fault_withdrawal=active;
+}
 void mx5dr_test_assist_published_empty() {
-    if(!assist_injected_ns.load(std::memory_order_acquire) || assist_published_ns.load())return;
-    // Supplement driven waits with the worker's own interval in the
-    // publication path. Descheduling inside that interval disqualifies
-    // a long sample. A deliberate blocking call still counts.
-    publication_work_ns=monotonic(0)-fault_seen_wall_ns;
-    publication_qualified=involuntary_switches()==fault_seen_switches;
+    if(!fault_withdrawal || !assist_injected_ns.load(std::memory_order_acquire) || assist_published_ns.load())return;
+    publication=assist_worker_clock.finish(false);
     assist_published_ns.store(mx5dr_test_assist_clock(0),std::memory_order_release);
 }
 }
@@ -102,15 +101,7 @@ struct AuthoredSource {
 #else
         const bool paced_fault=false;
 #endif
-        if(paced_fault || s.fault.load()) {
-#ifdef MX5DR_TEST_ASSIST_REVOKE
-            if(paced_fault && !assist_published_ns.load()) {
-                fault_seen_switches=involuntary_switches();
-                fault_seen_wall_ns=monotonic(0);
-            }
-#endif
-            return R::ASSIST_FAULT;
-        }
+        if(paced_fault || s.fault.load())return R::ASSIST_FAULT;
         const unsigned t=s.tail.load();if(t==s.head.load())return R::ASSIST_EMPTY;
         *out=s.events[t%256];s.tail.store(t+1);return R::ASSIST_INPUT;
     }
@@ -245,23 +236,34 @@ static bool check_fault_publication() {
     }
     const uint64_t injected=assist_injected_ns.load(std::memory_order_acquire);
     assert(published && "source fault failed to publish an empty snapshot before the stall watchdog");
-    std::fprintf(stderr,"assist source fault: injected=%llu published=%llu driven_ms=%.3f work_ms=%.3f\n",
+    const PT::Sample sample(injection,publication);
+    std::fprintf(stderr,"assist source fault: injected=%llu published=%llu driven_ms=%.3f "
+        "physical_ms=%.3f cpu_ms=%.3f queued_ms=%.3f\n",
         (unsigned long long)injected,(unsigned long long)published,
-        published>=injected?(published-injected)/1e6:-1.0,publication_work_ns/1e6);
+        published>=injected?(published-injected)/1e6:-1.0,sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
     assert(published>=injected && published-injected<=150*MS &&
            "source fault must publish an empty snapshot within 150 ms of driven time");
-    if(publication_work_ns>150*MS) {
-        if(!publication_qualified) {
-            std::puts("assist source fault: INCONCLUSIVE publication preempted");
-            return false;
-        }
-        assert(false && "source fault publication work exceeded 150 ms");
+    const PT::Verdict verdict=sample.verdict(150*MS,true);
+    assert(verdict!=PT::FAIL && "source fault injection to empty publication exceeded 150 ms");
+    if(verdict==PT::INCONCLUSIVE) {
+        std::puts("assist source fault: INCONCLUSIVE injection to publication interrupted");
+        return false;
     }
     return true;
 }
 #endif
 struct Running { const char* root;ProductAssistWorker* assist; };
-static void* run(void* raw) { Running& r=*static_cast<Running*>(raw);run_product_worker(r.root,r.assist);return 0; }
+static void* run(void* raw) {
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    if(assist_time_ns.load(std::memory_order_acquire)) {
+        assist_worker_clock.bind(true);
+        assist_clock_bound.store(true,std::memory_order_release);
+    }
+#endif
+    Running& r=*static_cast<Running*>(raw);
+    run_product_worker(r.root,r.assist);
+    return 0;
+}
 static std::string read_file(const std::string& path) {
     std::ifstream f(path.c_str());return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
 }
@@ -283,7 +285,10 @@ int main(int argc,char** argv) {
     const std::string logs=std::string(root)+"/logs";assert(!mkdir(logs.c_str(),0700));
     if(scenario=="pre_stopped")assert(!mkdir((logs+"/capture.stop").c_str(),0700));
 #ifdef MX5DR_TEST_ASSIST_REVOKE
-    if(scenario=="source_fault")assist_time_ns.store(monotonic(0),std::memory_order_release);
+    if(scenario=="source_fault") {
+        PT::observe_suspension();
+        assist_time_ns.store(monotonic(0),std::memory_order_release);
+    }
 #endif
     Running running={root,&assist};pthread_t thread;assert(mx5::runtime::create_thread(&thread,run,&running,mx5::runtime::WORKER_STACK_BYTES,false));
     const std::string trace=logs+"/trace.0.jsonl";
@@ -303,8 +308,12 @@ int main(int argc,char** argv) {
                 if(scenario=="source_fault") {
                     const uint64_t delay=monotonic(0)-ready_wall_ns;
                     qualified=delay<=50*MS;
-                    if(qualified)assist_injected_ns.store(mx5dr_test_assist_clock(0),std::memory_order_release);
-                    else std::printf("assist source fault: INCONCLUSIVE late injection %.3f ms\n",delay/1e6);
+                    if(qualified) {
+                        assert(assist_clock_bound.load(std::memory_order_acquire));
+                        const uint64_t driven=mx5dr_test_assist_clock(0);
+                        injection=assist_worker_clock.start(false);
+                        assist_injected_ns.store(driven,std::memory_order_release);
+                    } else std::printf("assist source fault: INCONCLUSIVE late injection %.3f ms\n",delay/1e6);
                 } else
 #endif
                     source.fault.store(true);

@@ -74,10 +74,8 @@ extern "C" void mx5dr_test_assist_turn(unsigned wait_ms);
 // The journal writer-stall test needs a turn duration measured inside the
 // product: a descheduled observer outside drain_motion cannot inflate it.
 #ifdef MX5DR_TEST_JOURNAL_TURN
-#include <atomic>
-extern "C" {
-extern std::atomic<uint64_t> mx5dr_test_journal_turn_ns;
-}
+extern "C" void mx5dr_test_journal_begin();
+extern "C" void mx5dr_test_journal_end();
 #endif
 
 namespace {
@@ -1293,14 +1291,8 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
                   uint64_t model_since_ns=0,bool bus_boundary=false,mx5::runtime::G3TokenWatch* watch=0) {
 #ifdef MX5DR_TEST_JOURNAL_TURN
   struct TurnTimer {
-    uint64_t begin;
-    TurnTimer():begin(clock_ns(0)) {}
-    ~TurnTimer() {
-      const uint64_t span=clock_ns(0)-begin;
-      uint64_t cur=mx5dr_test_journal_turn_ns.load(std::memory_order_relaxed);
-      while(cur<span && !mx5dr_test_journal_turn_ns.compare_exchange_weak(
-                cur,span,std::memory_order_release,std::memory_order_relaxed)) {}
-    }
+    TurnTimer() { mx5dr_test_journal_begin(); }
+    ~TurnTimer() { mx5dr_test_journal_end(); }
   } turn_timer;
 #endif
   for(unsigned i=0;i<256 && !j.failed;++i) {

@@ -1,9 +1,9 @@
 #include "assist_worker.h"
 #include <cmath>
-// Host fixture observes the successful empty publication on the authored
-// clock. Neither the hook nor its clock is present in a product object.
+// Tag the fault withdrawal for the host fixture. The adapter stamps its
+// successful publication, where the replacement actually becomes visible.
 #ifdef MX5DR_TEST_ASSIST_REVOKE
-extern "C" void mx5dr_test_assist_published_empty();
+extern "C" void mx5dr_test_assist_fault_withdrawal(bool active);
 #endif
 
 namespace mx5 { namespace runtime {
@@ -53,12 +53,15 @@ void AssistWorker::withdraw() {
     empty.prediction_generation=adapter::generation();
     // A generation race already revokes the previous ready candidate. Never
     // retag ready output or consume another generation just to clear it.
-    if(adapter::publish_snapshot(empty)) {
 #ifdef MX5DR_TEST_ASSIST_REVOKE
-        if(status_.state==ASSIST_SOURCE_FAULT)mx5dr_test_assist_published_empty();
+    mx5dr_test_assist_fault_withdrawal(status_.state==ASSIST_SOURCE_FAULT);
 #endif
+    if(adapter::publish_snapshot(empty)) {
         ++status_.withdrawn;
     }
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    mx5dr_test_assist_fault_withdrawal(false);
+#endif
 }
 void AssistWorker::revoke(AssistState state,uint64_t now,bool require_begin) {
     // An independent GPS/mode transition has already invalidated the last

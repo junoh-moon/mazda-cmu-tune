@@ -1498,6 +1498,14 @@ int main(int argc, char **argv)
                 written = note_checkpoint("%s", line);
             else if (!strncmp(line, "stall_path ", 11))
                 written = note_stall_path("%s", line);
+            else if (!strncmp(line, "short_path ", 11)) {
+                /* The real measurement writer with an explicit gap minute, so a test can drive
+                   its refusals at a fixed clock (no refill) and see the one-per-minute receipt. */
+                char *end;
+                long long minute = strtoll(line + 11, &end, 10);
+                written = note_measurement(minute, "%s", end + (*end == ' '));
+            } else if (!strcmp(line, "!short_final"))
+                log_short_overflow(1);
             else
                 written = note("%s", line);
         }

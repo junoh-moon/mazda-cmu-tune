@@ -2677,16 +2677,22 @@ class Storage(unittest.TestCase):
         self.assertNotIn(b" log_rate_limited ", b"".join(branch_rows), "a short refusal wrote a loss report")
 
     def test_refused_short_rows_are_counted_once_a_minute(self):
-        """With paths taking most of the surplus, some short-gap minutes are refused. A refusal
-        must not write a log_rate_limited row; it is counted once per gap minute in the
-        surplus mechanism's own receipt, never once per writer retry."""
-        rows = self._busy_rows()
-        receipts = [r for r in rows if b" short_overflow " in r]
-        self.assertTrue(receipts, "the refusals must be counted")
-        n = int(re.search(rb" n=(\d+)", receipts[-1])[1])
-        self.assertGreater(n, 0, "the busy replay must refuse short rows")
-        self.assertLessEqual(n, 24, "one count per minute, not per retry")
-        print(f"busy replay: short_overflow n={n} of 24 minutes", flush=True)
+        """At a fixed clock there is no refill, so after the small bootstrap budget every
+        short row is refused and retried. A refusal must not write a log_rate_limited row;
+        it is counted once per gap minute in the surplus mechanism's own receipt, never
+        once per writer retry."""
+        lines = [f"short_path 2 video_short 2 01000000 2t pad={i}" for i in range(60)]
+        lines += ["+60000"]
+        lines += [f"short_path 3 video_short 3 01000000 2t pad={i}" for i in range(60)]
+        lines += ["!short_final"]
+        rows = self.rows_at(lines)
+        self.assertEqual([r for r in rows if r.startswith("log_rate_limited")], [],
+                         "a refused measurement wrote a loss report")
+        self.assertEqual([r for r in rows if r.startswith("short_overflow ")],
+                         [rows[-1]], "one receipt at the end")
+        n = int(re.search(r" n=(\d+)", rows[-1])[1])
+        self.assertEqual(n, 2, "two gap minutes, not sixty retries")
+        print(f"fixed-clock refusals: 120 retries, short_overflow n={n}", flush=True)
 
 
 def per_minute_rows(rows, start, minute):

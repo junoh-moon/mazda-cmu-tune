@@ -37,7 +37,7 @@ void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* A short-gap measurement row: funded only by surplus the full bucket discards, after stall paths */
+/* A short-gap measurement row: the stall path surplus budget, filled after the paths */
 int note_measurement(int64_t minute, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* Refused short-gap minutes, counted once each; the receipt uses the same surplus rule as stall paths */
 int log_short_overflow(int final);

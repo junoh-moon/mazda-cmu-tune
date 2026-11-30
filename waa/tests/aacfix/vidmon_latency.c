@@ -135,7 +135,9 @@ static int short_gap_minute_ring(void)
     long long t = 360001 + (1LL << 32) + 101;
     input(t); /* narrowing this interval before testing its range produces 101 */
     char word[96];
-    snprintf(word, sizeof word, " short=%lld/0/0/0/0/0/0/0/0:-\n", t / 60000);
+    /* The stall-record build publishes pics= after short=, so the histogram is no
+       longer the last field. Match its prefix: the minute itself is the 64-bit test. */
+    snprintf(word, sizeof word, " short=%lld/0/0/0/0/0/0/0/0:-", t / 60000);
     ok &= expect("short gap large interval does not wrap", word);
     return ok;
 }

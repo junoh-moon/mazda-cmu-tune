@@ -70,13 +70,13 @@ static int64_t alone_at = INT64_MIN / 2;
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
-/* Use only refill the main bucket would discard. This one small initial burst is
-   also included in the ten-hour retention bound. Keep room for a loss receipt.
+/* Use only refill the main bucket would discard. These two small initial bursts
+   are included in the ten-hour retention bound. Keep room for a loss receipt.
    Paths are filled first: a short-gap row may spend only the surplus left after
    the path budget is full, so a busy minute's paths are never starved by one. */
 enum { PATH_BURST = 1536, SHORT_BURST = 1536, PATH_RECEIPT = 64 };
 static int64_t path_credit = PATH_BURST * 1000;
-static int64_t short_credit; /* no initial burst: only discarded refill funds it */
+static int64_t short_credit = SHORT_BURST * 1000;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
 /* A refused short-gap row is reported once per gap minute, never once per retry. */
 static unsigned short_overflow;

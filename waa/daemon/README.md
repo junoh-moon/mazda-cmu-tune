@@ -307,8 +307,9 @@ aged releases.
 
 `video_short` is a measurement row, not a session record. `storage.c` writes it through
 the same surplus-funded mechanism as `stall_path`: it has its own budget (1,536 B,
-starting empty) that is refilled only with refill the full 32 KiB ordinary bucket would
-otherwise discard. Stall paths are filled first, so a short-gap row can never take bytes
+the same one-off bootstrap as the path budget, inside the ten-hour bound) that is
+refilled only with refill the full 32 KiB ordinary bucket would otherwise discard.
+Stall paths are filled first, so a short-gap row can never take bytes
 a path needs, and it never spends ordinary credit or borrows. A row is admitted only
 while the ordinary bucket still holds at least the bulk floor plus its own width, and
 the short budget keeps 64 B for its receipt. A refused row writes **no**

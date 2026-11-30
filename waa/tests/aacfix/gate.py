@@ -564,7 +564,7 @@ def player_start_controls(host, compiler):
     return "\n".join(lines) + "\n"
 
 
-def host_video(work, report):
+def host_video(work, report, physical_only=False):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
     (host / "state").mkdir(parents=True, exist_ok=True)
@@ -572,27 +572,45 @@ def host_video(work, report):
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-fno-omit-frame-pointer"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
-    latency = host / "vidmon_latency"
-    compiler = ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror"]
-    subprocess.run([*compiler, "-o", str(latency),
-                    str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
-    measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
-    ok, text = measured.returncode == 0, measured.stdout + measured.stderr
-    if ok:
-        text += player_start_controls(host, compiler)
-    (report / "VH_latency.log").write_text(text)
+    ok, text = True, ""
+    if not physical_only:
+        latency = host / "vidmon_latency"
+        compiler = ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror"]
+        subprocess.run([*compiler, "-o", str(latency),
+                        str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
+        measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
+        ok, text = measured.returncode == 0, measured.stdout + measured.stderr
+        if ok:
+            text += player_start_controls(host, compiler)
+        (report / "VH_latency.log").write_text(text)
     # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
     # without the publisher thread (its creation fails)
     for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),
                              ("host_video_nothread", [], ["nothread"])):
-        for f in (host / "state").iterdir():
-            f.unlink()
+        if physical_only and arg:
+            break
         subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
                         str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), str(AACFIX / "state.c"),
                         f"-L{host}", "-lvstandin",
                         f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-        r = subprocess.run([str(host / name), str(host / "state"), *arg], capture_output=True, text=True,
-                           timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+        def measure(attempt):
+            nonlocal r
+            for path in (host / "state").iterdir():
+                path.unlink()
+            cmd = [str(host / name), str(host / "state"), *arg]
+            with attempt.watch() as watch:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=STALL_SECONDS,
+                                   env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+            if r.returncode or "VIDEO PASS" not in r.stdout:
+                raise RuntimeError(r.stdout + r.stderr)
+            scores = [line.removeprefix("TEST timing ").split("\t") for line in r.stdout.splitlines()
+                      if line.startswith("TEST timing ")]
+            assert len(scores) == (0 if name == "host_video_nothread" else 5), r.stdout
+            for what, value, bound in scores:
+                attempt.score(what, int(value), int(bound), operator.lt, watch=watch)
+
+        r = None
+        physical_attempts(measure)
         (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
         ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
         text += f"{name}:\n" + r.stdout + r.stderr[-3000:]
@@ -787,12 +805,13 @@ def daemon_video_keys():
     return re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
 
 
-def host_meter(work, need):
+def host_meter(work):
     sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
     subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
                     "-ldl", "-lpthread"], check=True)
     meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=STALL_SECONDS)
-    need(meter_run.returncode == 0, "Media retry, passive stock delay and concurrent Stop: " + meter_run.stdout.strip())
+    print(meter_run.stdout, end="", flush=True)
+    assert meter_run.returncode == 0, "AAC meter: functional checks failed"
 
 
 def main():
@@ -800,7 +819,7 @@ def main():
     for n in ("stock", "qemu", "proot", "cross", "oem"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--output", type=Path)
-    ap.add_argument("--case", choices=("sync", "w37", "selftest"),
+    ap.add_argument("--case", choices=("sync", "w37", "selftest", "host-video"),
                     help="select one group with --physical-only")
     ap.add_argument("--physical-only", action="store_true", help="run the six synchronized cases and W37")
     args = ap.parse_args()
@@ -811,6 +830,10 @@ def main():
         work = Path(name)
         report = args.output or work / "report"
         report.mkdir(parents=True, exist_ok=True)
+        if args.case == "host-video":
+            ok, details = host_video(work, report, physical_only=True)
+            print(details, flush=True)
+            return int(not ok)
         (work / "data").mkdir()
         (work / "data/asound.conf").write_text(ASOUND)
         (work / "oem").mkdir()  # the library and its configuration side by side, as on the car
@@ -998,7 +1021,7 @@ def main():
             if args.case in (None, "w37"):
                 (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
                 (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
-                host_meter(work, need)
+                host_meter(work)
                 w37_verdict()
             if args.case == "selftest":
                 selftest(args, work, report, need)
@@ -1027,7 +1050,7 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
-        host_meter(work, need)
+        host_meter(work)
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")

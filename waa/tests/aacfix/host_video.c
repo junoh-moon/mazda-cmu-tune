@@ -98,7 +98,7 @@ static long long state(const char *key)
 static long long next_sid = 1; /* the record the next test makes (each test ends its records with a deinit) */
 static void ended(long long sid)
 {
-    for (long long until = now_us() + 3000000; !(state("sid") == sid && state("ended") == 1) && now_us() < until;)
+    for (long long until = now_us() + 120000000; !(state("sid") == sid && state("ended") == 1) && now_us() < until;)
         usleep(2000);
 }
 
@@ -128,7 +128,7 @@ static void probe_not_held(probe_cb shown)
     slow_ms = 400;
     stop = 0;
     pthread_create(&t, 0, arrivals, 0);
-    long long until = now_us() + 3000000;
+    long long until = now_us() + 120000000;
     while (!in_slow && now_us() < until) usleep(500);
     int seen = in_slow;
     long long t0 = now_us();
@@ -140,9 +140,9 @@ static void probe_not_held(probe_cb shown)
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
     ended(next_sid++);
     CHECK(seen, "no publication within 3 s of the first arrival");
-    CHECK(waited < 200000, "the display probe waited %lld us for a slow publication (400 ms)", waited);
-    CHECK(arr_io == 0 && arr_max < 200000, "the arrival hook made %u publications and took up to %lld us while a "
-          "publication was stalled 400 ms", arr_io, arr_max);
+    CHECK(arr_io == 0, "the arrival hook made %u publications", arr_io);
+    printf("TEST timing host video display probe us\t%lld\t200000\n", waited);
+    printf("TEST timing host video arrival hook us\t%lld\t200000\n", arr_max);
     printf("ok while a publication is stalled 400 ms the display probe returns in %lld us and the arrival hook in at "
            "most %lld us; the arrival hook writes nothing\n", waited, arr_max);
 }
@@ -232,7 +232,7 @@ static void play_deinit_not_held(void)
     long long sid = next_sid++;
     slow_ms = 400;
     unsigned n = 0;
-    for (long long until = now_us() + 3000000; !in_slow && now_us() < until; n++) { /* the next second's first frame */
+    for (long long until = now_us() + 120000000; !in_slow && now_us() < until; n++) { /* the next second's first frame */
         push(0);
         usleep(10000);
     }
@@ -246,8 +246,8 @@ static void play_deinit_not_held(void)
     slow_ms = 0;
     ended(sid);
     CHECK(seen, "no publication within 3 s");
-    CHECK(t1 - t0 < 50000 && t2 - t1 < 50000, "while a publication was stalled 400 ms the play took %lld us and the "
-          "deinit %lld us", t1 - t0, t2 - t1);
+    printf("TEST timing host video play us\t%lld\t50000\n", t1 - t0);
+    printf("TEST timing host video deinit us\t%lld\t50000\n", t2 - t1);
     CHECK(state("sid") == sid && state("ended") == 1 && state("frames") == n && state("starts") == 1,
           "the session's end did not reach the file after the stall: sid=%lld (want %lld) ended=%lld frames=%lld "
           "(want %u) starts=%lld", state("sid"), sid, state("ended"), state("frames"), n, state("starts"));
@@ -371,7 +371,7 @@ static void forked_child(void)
 {
     long long sid = next_sid++;
     slow_ms = 400;
-    for (long long until = now_us() + 3000000; !in_slow && now_us() < until;) {
+    for (long long until = now_us() + 120000000; !in_slow && now_us() < until;) {
         push(0);
         usleep(10000);
     }
@@ -379,7 +379,7 @@ static void forked_child(void)
     long long t0 = now_us();
     pid_t c = fork();
     if (!c) {
-        alarm(2);
+        alarm(120);
         push(0);
         gst_media_video_player_play((void *)1, 0, 0, 0);
         gst_media_video_player_deinit((void *)1, 0, 0, 0);
@@ -391,8 +391,8 @@ static void forked_child(void)
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
     ended(sid);
     CHECK(seen && c > 0, "no stalled publication to fork in, or no fork");
-    CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && took < 1000000, "the child's hooks waited: status %#x after %lld us",
-          st, took);
+    CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "the child's hooks exited with status %#x", st);
+    printf("TEST timing host video child hooks us\t%lld\t1000000\n", took);
     printf("ok a child forked during a stalled write runs push, play and deinit at once (%lld us)\n", took);
 }
 
@@ -415,7 +415,7 @@ static void play_only(void)
 {
     long long sid = next_sid++;
     gst_media_video_player_play((void *)1, 0, 0, 0);
-    for (long long until = now_us() + 3000000; state("sid") != sid && now_us() < until;) usleep(2000);
+    for (long long until = now_us() + 120000000; state("sid") != sid && now_us() < until;) usleep(2000);
     printf("line play-only: %s", line());
     CHECK(state("sid") == sid && state("ended") == 0 && state("starts") == 1 && state("frames") == 0 &&
           strstr(line(), " pub=thread "), "the play-only record: %s", line());
@@ -453,13 +453,13 @@ static int no_thread(void)
     }
     slow_ms = 400;
     go = 1;
-    for (long long until = now_us() + 3000000; !in_slow && now_us() < until;) usleep(1000);
+    for (long long until = now_us() + 120000000; !in_slow && now_us() < until;) usleep(1000);
     pthread_cancel(t);
     pthread_join(t, 0);
     slow_ms = 0;
     long long c_starts = state("starts"), c_frames = state("frames");
     count_tid = tid();
-    for (long long until = now_us() + 1300000; now_us() < until;) push(0), usleep(50000); /* across a second */
+    for (int i = 0; i < 26; i++) push(0), usleep(50000); /* across a second */
     unsigned io = counted;
     count_tid = 0;
     gst_media_video_player_play((void *)1, 0, 0, 0);

@@ -100,9 +100,11 @@ def main():
                 row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
                 print(result, flush=True)
                 assert row["badpush"] == 0, f"video tail badpush: {result}"
-                for key, limit in (("first_input_ms", 33), ("first_decode_ms", 34),
-                                   ("tail_wall_ms", 150), ("next_wall_ms", 100)):
-                    attempt.score("video " + key.replace("_", " "), row[key], limit, operator.le, watch=watch)
+                for key, limit, compare in (("first_input_ms", 33, operator.le),
+                                            ("first_decode_ms", 34, operator.le),
+                                            ("tail_wall_ms", 150, operator.lt),
+                                            ("next_wall_ms", 100, operator.lt)):
+                    attempt.score("video " + key.replace("_", " "), row[key], limit, compare, watch=watch)
                 # These counts depend on whether the real-time hold expires
                 # before another decoded picture arrives in the same player.
                 for key, expected in (("held", 3), ("before", 60), ("count", 1), ("newest", 63),

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 #include <sys/resource.h>
@@ -981,7 +982,8 @@ static bool measured_post(G3Mailbox& m,const std::string& line,uint64_t* elapsed
 }
 static bool store_poll_physical_attempt(unsigned attempt) {
     const std::string dir=temp_dir(),line=encode(good_record());
-    G3Mailbox m={};
+    std::unique_ptr<G3Mailbox> mailbox(new G3Mailbox());
+    G3Mailbox& m=*mailbox;
     release_fsync.store(false,std::memory_order_release);
     CHECK(g3_mailbox_init(m,dir.c_str(),held_fsync));m.poll_ns=1000000ULL;m.stale_ns=10*S;
     pthread_t thread;CHECK(!pthread_create(&thread,0,g3_store_main,&m));

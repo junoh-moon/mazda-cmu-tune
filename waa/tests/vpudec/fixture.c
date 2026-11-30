@@ -99,8 +99,11 @@ typedef int (*output_fn)(void *, void **, void *);
 static unsigned flow_errors;
 static void *pool[128]; /* Keep the decoder's own reference until all downstream paths have returned it. */
 static pthread_mutex_t display_mx = PTHREAD_MUTEX_INITIALIZER;
-struct display { unsigned count, latest; long long at, cpu; };
+struct display { unsigned count, latest; long long at, cpu, device_us; };
 static struct display panel;
+/* Only the tail driver's thread updates this while issuing a measured burst. */
+static int timed_drive;
+static long long handover_us;
 static struct display displayed(void)
 {
     pthread_mutex_lock(&display_mx);
@@ -125,16 +128,22 @@ static long long clock_ms(void)
 /* Count admissions to the real sink pad and read the picture number at chain entry. */
 static int display_slot(void *pad, void *buf)
 {
+    long long begin = physical_clock_us(CLOCK_MONOTONIC);
     uint8_t *data;
     memcpy(&data, (const char *)buf + 0x10, sizeof data); /* pinned ARM GstBuffer.data, stock player 0x429c */
     (void)pad;
+    unsigned latest = *data;
+    long long accepted = clock_ms();
+    long long cpu = physical_cpu_us();
     pthread_mutex_lock(&display_mx);
-    panel.latest = *data;
+    panel.latest = latest;
     panel.count++;
-    panel.at = clock_ms();
-    panel.cpu = physical_cpu_us();
-    pthread_mutex_unlock(&display_mx);
+    panel.at = accepted;
+    panel.cpu = cpu;
     gst_mini_object_unref(buf);
+    long long elapsed = physical_clock_us(CLOCK_MONOTONIC) - begin;
+    if (elapsed > panel.device_us) panel.device_us = elapsed;
+    pthread_mutex_unlock(&display_mx);
     return 0;
 }
 
@@ -145,7 +154,9 @@ static void decoded(output_fn output, void *dec, uint8_t number)
     memcpy(&data, (const char *)buf + 0x10, sizeof data);
     *data = number;
     picture++;
+    long long offer = timed_drive ? physical_clock_us(CLOCK_MONOTONIC) : 0;
     if (output(dec, &buf, NULL)) flow_errors++;
+    if (timed_drive) handover_us += physical_clock_us(CLOCK_MONOTONIC) - offer;
     /* The decoder uses this predicate on each older frame pool slot at 0x4904,
      * before passing its frame to VPU_DecOutFrameDisplayed at 0x493c. */
     pool[number] = buf;
@@ -154,7 +165,10 @@ static void decoded(output_fn output, void *dec, uint8_t number)
 static int arrive(void *player)
 {
     const uint8_t slice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xea};
-    return gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
+    long long offer = timed_drive ? physical_clock_us(CLOCK_MONOTONIC) : 0;
+    int rc = gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
+    if (timed_drive) handover_us += physical_clock_us(CLOCK_MONOTONIC) - offer;
+    return rc;
 }
 
 static int wait_state(const char *field)
@@ -252,6 +266,9 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
 {
     unsigned bad_push = 0, held = 0, returned = 0;
     int tail = !strcmp(scenario, "tail");
+    timed_drive = tail;
+    handover_us = 0;
+    long long first_driver_start = tail ? physical_clock_us(CLOCK_MONOTONIC) : 0;
     long long first_input_start = tail ? clock_ms() : 0;
     long long first_input_start_cpu = tail ? physical_cpu_us() : 0;
     for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
@@ -276,6 +293,8 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
             if (!gst_mini_object_is_writable(pool[i]) && busy_buffers() == 1) held++;
         }
         struct display before_timeout = displayed();
+        long long first_driver = physical_clock_us(CLOCK_MONOTONIC) - first_driver_start - handover_us;
+        timed_drive = 0;
         /* Three decoded pictures for four accepted messages. No fourth picture
          * or further input ever arrives. Only timeout delivery can show 63. */
         int published = wait_state(" out=61 ");
@@ -287,21 +306,31 @@ static void last_picture(output_fn output, void *dec, void *pad, void *player, c
          * interval. Complete the old queue, then exercise catch-up again. */
         usleep(125000);
         decoded(output, dec, 64);
-        unsigned before = displayed().count;
+        pthread_mutex_lock(&display_mx);
+        unsigned before = panel.count;
+        panel.device_us = 0;
+        pthread_mutex_unlock(&display_mx);
+        timed_drive = 1;
+        handover_us = 0;
+        long long next_driver_start = physical_clock_us(CLOCK_MONOTONIC);
         long long next_start = clock_ms(), next_start_cpu = physical_cpu_us();
         for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
         for (unsigned i = 65; i <= 68; i++) decoded(output, dec, i);
         struct display successor = displayed();
+        long long next_driver = physical_clock_us(CLOCK_MONOTONIC) - next_driver_start - handover_us;
+        timed_drive = 0;
         int shown = successor.count > before;
         long long next_wall = (shown ? successor.at : clock_ms()) - next_start;
         long long next_cpu = (shown ? successor.cpu : physical_cpu_us()) - next_start_cpu;
         printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u"
                " next_newest=%u first_input_ms=%lld first_decode_ms=%lld"
                " first_input_cpu_us=%lld first_decode_cpu_us=%lld"
-               " tail_wall_ms=%lld tail_cpu_us=%lld next_wall_ms=%lld next_cpu_us=%lld\n",
+               " tail_wall_ms=%lld tail_cpu_us=%lld next_wall_ms=%lld next_cpu_us=%lld"
+               " first_driver_us=%lld tail_device_us=%lld next_driver_us=%lld next_device_us=%lld\n",
                held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
                successor.count - before, successor.latest, first_input, decode_gap,
-               first_input_cpu, decode_cpu, tail_wall, tail_cpu, next_wall, next_cpu);
+               first_input_cpu, decode_cpu, tail_wall, tail_cpu, next_wall, next_cpu,
+               first_driver, after.device_us, next_driver, successor.device_us);
     } else {
         edge.output = output;
         edge.dec = dec;

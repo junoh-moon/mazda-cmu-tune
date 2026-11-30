@@ -45,11 +45,15 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     static wfn next;
     static nfn name;
     static bfn bytes;
-    static int fd = -2;
+    static int fd = -2, device_trace = -1;
+    long long begin = physical_clock_us(CLOCK_MONOTONIC);
     if (!next) next = (wfn)dlsym(RTLD_NEXT, "snd_pcm_writei");
     if (!next) { void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_NOLOAD); if (h) next = (wfn)dlsym(h, "snd_pcm_writei"); }
     if (!next) return -1;
     if (fd == -2) {
+        const char *path = getenv("WAA_DEVICE_TRACE");
+        device_trace = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+        if (path && device_trace < 0) abort();
         const char *c = getenv("WAA_CAPTURE");
         fd = c && *c ? open(c, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
         name = (nfn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
@@ -71,9 +75,10 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0, h[k].rate = rate; /* a new handle or rate, or idle: the clock again */
     h[k].frames += (long long)frames;
     long long due = h[k].t0 + h[k].frames * 1000000000LL / h[k].rate;
+    long long paced_ns = 0;
     if (due > ns) {
         struct timespec t = {(time_t)((due - ns) / 1000000000LL), (long)((due - ns) % 1000000000LL)};
-        nanosleep(&t, 0);
+        if (!nanosleep(&t, 0)) paced_ns = due - ns;
     }
     /* one zeroed buffer, never written and never freed. One sink thread writes the media device at a time (the rescue
      * player's, a new one after each Stop/Start; the AAC player's sink is never fed), so the reallocating buffer
@@ -87,33 +92,25 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && (size_t)b <= sizeof z) buf = z;
     }
     long r = next(pcm, buf, frames);
-    struct timespec accepted;
-    static int trace = -1;
-    if (trace < 0) trace = getenv("WAA_CAPTURE_STOP") != NULL;
-    static int device_trace = -2;
-    if (device_trace == -2) {
-        const char *path = getenv("WAA_DEVICE_TRACE");
-        device_trace = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
-        if (path && device_trace < 0) abort();
-    }
-    if (trace || device_trace >= 0) clock_gettime(CLOCK_MONOTONIC, &accepted);
+    long long accepted = device_trace >= 0 ? physical_clock_us(CLOCK_MONOTONIC) : 0;
+    long long accepted_cpu = device_trace >= 0 ? physical_cpu_us() : 0;
     if (fd >= 0 && r > 0 && name && bytes && buf) {
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0) {
-            if (device_trace >= 0 || trace) {
+            if (device_trace >= 0) {
                 const unsigned char *p = buf;
                 long i = 0;
                 while (i < b && !p[i]) i++;
-                if (trace && i < b) fprintf(stderr, "TEST sound write %lld us %ld frames cpu_us=%lld paced_until_us=%lld\n",
-                        (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r,
-                        physical_cpu_us(), due / 1000);
-                if (device_trace >= 0) {
-                    struct { uint64_t us, cpu_us, due_us; uint32_t frames, sound; } event = {
-                        (uint64_t)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000,
-                        (uint64_t)physical_cpu_us(), due / 1000, (uint32_t)r, i != b};
-                    if (write(device_trace, &event, sizeof event) != sizeof event) abort();
-                }
+                /* Capture I/O belongs to the fixture. It can hold up the
+                 * following write even after ALSA has accepted this one. */
+                if (write(fd, buf, (size_t)b) != b) abort();
+                struct { uint64_t us, cpu_us, due_us; uint32_t frames, sound;
+                         uint64_t begin_us, paced_us, end_us; } event = {
+                    accepted, accepted_cpu, due / 1000, (uint32_t)r, i != b,
+                    begin, paced_ns / 1000, physical_clock_us(CLOCK_MONOTONIC)};
+                if (write(device_trace, &event, sizeof event) != sizeof event) abort();
+                return r;
             }
             if (write(fd, buf, (size_t)b) < 0) { /* best effort */ }
         }

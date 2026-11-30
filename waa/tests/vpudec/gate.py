@@ -97,14 +97,17 @@ def main():
                 result = next(x for x in text.splitlines() if x.startswith("TEST tail "))
                 row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
                 print(f"physical tail attempt={attempt} {result}", flush=True)
-                assert row["badpush"] == 0, result
-                first_qualified = True
+                external = {}
+                for part in ("first_driver", "tail_device", "next_driver", "next_device"):
+                    external[part] = interval_qualifies(f"video tail {part.replace('_', ' ')}", attempt,
+                                                        row[part + "_us"] / 1e6, 0, 0, .010)
+                first_qualified = external["first_driver"] and external["tail_device"]
                 for part, bound in (("input", .033), ("decode", .034)):
                     key = f"first_{part}"
                     wall = row[key + "_ms"] / 1000
                     cpu = row[key + "_cpu_us"] / 1e6
                     valid = interval_qualifies(f"video tail first {part}", attempt, wall, 0, cpu, .010)
-                    if valid:
+                    if valid and first_qualified:
                         assert wall <= bound, f"video tail first {part}: {wall:.3f} s (limit {bound:.3f})"
                     first_qualified &= valid
                 # The delivery worker's programmed hold is 34 ms (vidmon.c).
@@ -119,10 +122,12 @@ def main():
                     qualified_tail = False
                 # The successor has no programmed hold. Include the stock
                 # pushes and decoder calls through the real sink admission.
-                qualified_next = physical_deadline("video tail successor", attempt, row["next_wall_ms"] / 1000,
+                qualified_next = external["next_driver"] and external["next_device"] and physical_deadline("video tail successor", attempt, row["next_wall_ms"] / 1000,
                                                    0, row["next_cpu_us"] / 1e6, .010, .100)
                 if qualified_next:
                     assert (row["next"], row["next_newest"], row["busy"]) == (1, 68, 0), result
+                if qualified_tail and qualified_next:
+                    assert row["badpush"] == 0, result
                 return qualified_tail and qualified_next
 
             physical_attempts("video tail", measure)

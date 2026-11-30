@@ -191,6 +191,8 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                         due = actual  # resume the requested cadence after a missed offer
                     due += step / 1e6
                     link.pump(max(0, due - time.monotonic()) if drive and drive.physical else step / 1e6)
+                elif drive and drive.physical:
+                    due = sent  # an unpaced burst has no requested wait
         elif op[0] == "gap":
             if drive and drive.physical:
                 before = drive.capture.stat().st_size if drive.capture.exists() else 0
@@ -423,6 +425,7 @@ def run(args, work, output):
         (work / "codec-events").unlink(missing_ok=True)
         (work / "media-pid").unlink(missing_ok=True)
         (work / "media-stop-windows").unlink(missing_ok=True)
+        (work / "media-handover-windows").unlink(missing_ok=True)
         qualified = True
         case.mkdir()
         (waa / "aac-selftest").unlink(missing_ok=True)
@@ -556,6 +559,7 @@ def run(args, work, output):
                         shutil.copy(work / "rescue-stops", case / "rescue-stops")
                     shutil.copy(drive.trace, case / "device-writes")
                     shutil.copy(work / "codec-events", case / "codec-events")
+                    shutil.copy(work / "media-handover-windows", case / "media-handover-windows")
                     if (work / "media-stop-windows").exists():
                         shutil.copy(work / "media-stop-windows", case / "media-stop-windows")
                 if drive and attempt:

@@ -105,7 +105,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
-from deadline import interval_qualifies, physical_attempts
+from deadline import (accepted_audio_writes, audio_device_qualifies, interval_qualifies,
+                      physical_attempts)
 
 AACFIX = HERE.parent.parent / "aacfix"
 AACFIX_SOURCES = sorted(p.name for p in AACFIX.glob("*.c"))  # the library's sources (its Makefile builds them all)
@@ -615,7 +616,8 @@ def run_group(cmd, timeout):
 
 
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so", env=""):
-    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw", work / "appsrc.log"):
+    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw",
+              work / "appsrc.log", work / "device-writes"):
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
@@ -868,7 +870,7 @@ def main():
 
         offer = ("0xa03", "alone", "offer")
 
-        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True):
+        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True, *, results=None):
             frames = script(work / f"{label}.frames", ops)
             out, st, text = run_case(args, work, report, label, frames, 1, True, offer + tuple(extra), lib=lib, env=env)
             sec, hz = tone(out)
@@ -883,10 +885,18 @@ def main():
                     "own_aff", "sess", "starts", "wrapped", "advert", *STATE_TAIL)
             summary = " ".join(f"{k}={st.get(k)}" for k in keys)
             stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
-            need(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
+            record = need if results is None else lambda *result: results.append(result)
+            record(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
                  f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
                  f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
             return st
+
+        def paced_passages(rows, label, attempt, expected):
+            passages = re.findall(r"TEST paced passage=(\d+) offers=(\d+) wall_us=(\d+) wait_us=(\d+)", rows)
+            assert [int(n) for _, n, _, _ in passages] == expected, f"{label} incomplete offer trace"
+            return all([interval_qualifies(f"{label} passage {i}", attempt,
+                                           int(wall) / 1e6, int(wait) / 1e6, 0, .021333)
+                        for i, _, wall, wait in passages])
 
         def sync_verdicts():
             for label, frames, adapter, extra in (
@@ -896,15 +906,17 @@ def main():
                     ("M2_aacfix", f_adts, True, ("0xa03", "shared-before"))):
                 def measure(attempt):
                     name = f"{label}-sync-{attempt}"
-                    out, _, rows = run_case(args, work, report, name, frames, 1, adapter, extra, env="WAA_SYNC_PROBE=1")
-                    stimulus = re.search(r"TEST stimulus offers=(\d+) wall_us=(\d+) wait_us=(\d+) cpu_us=(\d+)", rows)
+                    out, _, rows = run_case(args, work, report, name, frames, 1, adapter, extra,
+                                            env="WAA_SYNC_PROBE=1 WAA_DEVICE_TRACE=/tmp/device-writes")
                     expected = len(raw) + (frames == f_raw)
-                    assert stimulus and int(stimulus[1]) == expected, f"{name} incomplete stimulus trace"
                     assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
                     assert f"TEST pushed={expected} failed=0" in rows, name
                     sec, hz = tone(out)
                     print(f"physical {name} tone={sec:.2f}s hz={hz:.0f}", flush=True)
-                    if not interval_qualifies(label + " sync", attempt, *(int(n) / 1e6 for n in stimulus.groups()[1:]), .021333):
+                    offers_qualified = paced_passages(rows, label + " sync offers", attempt, [expected])
+                    sink_qualified = audio_device_qualifies(label + " sync device", attempt,
+                                                            accepted_audio_writes(work / "device-writes"), .021333)
+                    if not (offers_qualified and sink_qualified):
                         return False
                     need(sec > (2.5 if label == "C_adts_stock" else 1.5) and 900 < hz < 1150,
                          f"{name} synchronized tone {sec:.2f} s at {hz:.0f} Hz")
@@ -915,42 +927,72 @@ def main():
         def w37_verdict():
             def measure(attempt):
                 name = f"W37_device_hole-{attempt}"
+                results = []
                 wcase(name, [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
                       "libwaa-aacfix.so", "music either side of a device hole",
                       lambda sec, hz, st, cap: st.get("path") == "own" and st.get("switch") == "0"
                       and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0",
-                      env="WAA_CAPTURE_STOP=1")
+                      env="WAA_CAPTURE_STOP=1 WAA_DEVICE_TRACE=/tmp/device-writes", results=results)
                 rows = (report / f"{name}.log").read_text()
                 captured = (work / "capture.raw").read_bytes()
                 stereo = memoryview(captured).cast("I")
                 marked = sum(1 for frame in stereo if frame & 0x10000)
                 sounding = sum(1 for frame in stereo if frame)
-                need(marked == sounding and marked > 0,
-                     f"W37 source frames identifiable at device: marked={marked}/{sounding}")
+                offers_qualified = paced_passages(rows, "W37 paced offers", attempt, [len(raw), len(raw)])
+                init = re.search(r"TEST first W37 offer wall_us=(\d+) cpu_us=(\d+)", rows)
+                assert init, f"{name} missing initial hand-over"
+                init_wall, init_cpu = (int(n) / 1e6 for n in init.groups())
+                init_qualified = interval_qualifies("W37 first hand-over", attempt, init_wall, 0, init_cpu, .021333)
+                if init_qualified:
+                    need(init_wall < .250, f"W37 first hand-over {init_wall:.3f} s (limit .250 s)")
+                offers_qualified &= init_qualified
+                device_writes = accepted_audio_writes(work / "device-writes")
+                sink_qualified = audio_device_qualifies("W37 paced device", attempt, device_writes, .021333)
+                passages_qualified = offers_qualified and sink_qualified
+                if passages_qualified:
+                    for result in results:
+                        need(*result)
+                    need(marked == sounding and marked > 0,
+                         f"W37 source frames identifiable at device: marked={marked}/{sounding}")
+                    sounding_seconds = bands(captured).get("a", 0)
+                    need(sounding_seconds >= 4, f"W37 routed tone {sounding_seconds:.2f} s (floor 4 s)")
                 offset, stop_us, stop_cpu = map(int, re.search(
                     r"TEST capture at Stop (\d+) time_us=(\d+) cpu_us=(\d+)", rows).groups())
-                writes = [tuple(map(int, m)) for m in re.findall(
-                    r"TEST sound write (\d+) us (\d+) frames cpu_us=(\d+) paced_until_us=(\d+)", rows)]
-                last_us, _, last_cpu, paced_until = max(writes)
+                sounding_writes = [row for row in device_writes if row.sound]
+                if not sounding_writes:
+                    if passages_qualified:
+                        need(False, "W37 no sounding writes to measure the Stop tail")
+                    return passages_qualified
+                last = max(sounding_writes, key=lambda row: row.accepted_us)
+                last_us = last.accepted_us
                 tail_us = max(0, last_us - stop_us)
-                period = max(n for _, n, _, _ in writes) / 48000
+                period = max(row.frames for row in sounding_writes) / 48000
                 tail_qualified = interval_qualifies("W37 Stop tail", attempt, tail_us / 1e6,
-                                                    max(0, min(last_us, paced_until) - stop_us) / 1e6,
-                                                    max(0, last_cpu - stop_cpu) / 1e6, period)
+                                                    max(0, min(last_us, last.due_us) - stop_us) / 1e6,
+                                                    max(0, last.cpu_us - stop_cpu) / 1e6, period)
                 records = gap_records(work)
                 tails = [int(r["obs"]["tail"]) for r in records if "tail" in r["obs"]]
                 q = [r["obs"]["q"] for r in records if "q" in r["obs"]]
-                need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
-                     f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
+                if passages_qualified:
+                    need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
+                         f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
+                tail_writes = [row for row in device_writes if row.end_us >= stop_us and row.begin_us <= last_us]
+                if tail_writes:
+                    tail_qualified &= audio_device_qualifies("W37 Stop device", attempt, tail_writes, period)
                 if tail_qualified:
                     frames = sum(bool(x) for x in memoryview(captured[offset:]).cast("I"))
                     need(bool(tails) and abs(max(tails) - tail_us // 1000) <= period * 1000,
                          f"W37 direct Stop: {frames} nonzero stereo frames after Stop, tail {tails} ms, "
                          f"independent {tail_us / 1000:.1f} ms ({period * 1000:.1f} ms period)")
-                gap = re.search(r"TEST starvation wall_us=(\d+) wait_us=(\d+) cpu_us=(\d+)", rows)
-                assert gap and int(gap[2]) == 1500000, f"{name} missing driven starvation interval"
-                gap_qualified = interval_qualifies("W37 starvation", attempt,
-                                                   *(int(n) / 1e6 for n in gap.groups()), .021333)
+                gap = re.search(r"TEST starvation start_us=(\d+) wall_us=(\d+) wait_us=(\d+)", rows)
+                assert gap and int(gap[3]) == 1500000, f"{name} missing driven starvation interval"
+                gap_start, gap_wall, gap_wait = map(int, gap.groups())
+                gap_qualified = interval_qualifies("W37 starvation", attempt, gap_wall / 1e6,
+                                                   gap_wait / 1e6, 0, .021333)
+                gap_writes = [row for row in device_writes if row.end_us >= gap_start
+                              and row.begin_us <= gap_start + gap_wall]
+                if gap_writes:
+                    gap_qualified &= audio_device_qualifies("W37 starvation device", attempt, gap_writes, .021333)
                 if gap_qualified:
                     evidence, timed = [], []
                     for rec in records:
@@ -961,12 +1003,13 @@ def main():
                         for z in rec["obs"].get("z", "0").split(",")[1:]:
                             at, length = map(int, z.split("/"))
                             timed.append((rec["start"] + at, length))
-                    need(bands(captured).get("a", 0) >= 4 and
-                         any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
-                             and any(min(end, at) - max(start, at - length) >= 500 for at, length in timed)
-                             for pair, start, end in evidence),
-                         f"W37 upstream lead before and after starvation, timed device silence: {evidence} {timed}")
-                return tail_qualified and gap_qualified
+                    overlapping = [pair for pair, start, end in evidence
+                                   if any(min(end, at) - max(start, at - length) >= 500 for at, length in timed)]
+                    need(bool(overlapping), f"W37 timed device silence overlaps starvation: {evidence} {timed}")
+                    if passages_qualified:
+                        need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1" for pair in overlapping),
+                             f"W37 upstream lead before and after starvation: {evidence}")
+                return passages_qualified and tail_qualified and gap_qualified
 
             physical_attempts("W37 Stop tail and starvation", measure)
 

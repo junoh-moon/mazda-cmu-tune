@@ -3,7 +3,9 @@
 import ctypes
 import os
 from pathlib import Path
+import struct
 import time
+from typing import NamedTuple
 
 
 def interval_qualifies(label, attempt, wall, waits, cpu, tolerance, *, limit=None):
@@ -31,6 +33,28 @@ def physical_attempts(label, measure):
             return
     if reserved:
         raise AssertionError(f"{label}: physical verdict inconclusive on all three attempts")
+
+
+class AcceptedAudioWrite(NamedTuple):
+    accepted_us: int
+    cpu_us: int
+    due_us: int
+    frames: int
+    sound: int
+    begin_us: int
+    paced_us: int
+    end_us: int
+
+
+def accepted_audio_writes(path):
+    return [AcceptedAudioWrite(*row) for row in struct.iter_unpack("<QQQIIQQQ", path.read_bytes())]
+
+
+def audio_device_qualifies(label, attempt, writes, tolerance):
+    assert writes, f"{label}: missing accepted device writes"
+    worst = max(writes, key=lambda row: row.end_us - row.begin_us - row.paced_us)
+    return interval_qualifies(label, attempt, (worst.end_us - worst.begin_us) / 1e6,
+                              worst.paced_us / 1e6, 0, tolerance)
 
 
 def process_cpu_ns(pid):

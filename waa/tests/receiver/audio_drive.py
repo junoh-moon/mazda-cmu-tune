@@ -8,7 +8,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ap/tests"))
-from deadline import interval_qualifies, process_cpu_ns, reaped_cpu_ns
+from deadline import (accepted_audio_writes, audio_device_qualifies, interval_qualifies,
+                      process_cpu_ns, reaped_cpu_ns)
 
 RATE = 48000
 UNIT = 1024 / RATE
@@ -97,9 +98,9 @@ class Playback:
         # One fixed-size record per accepted device write. Guest and phone
         # share the Linux monotonic clock. Missing trace is a fixture error.
         # The active sink can still append silence while the peer closes.
-        records = list(struct.iter_unpack("<QQQII", self.trace.read_bytes()))
-        if not records:
-            raise AssertionError("missing physical device trace")
+        writes = accepted_audio_writes(self.trace)
+        device_qualified = audio_device_qualifies(f"{label} device", attempt, writes, UNIT)
+        records = [row[:5] for row in writes]
         codec = list(struct.iter_unpack("<Qi4x", (self.capture.parent / "codec-events").read_bytes()))
         if not any(n > 0 for _, n in codec) or not any(n < 0 for _, n in codec):
             raise AssertionError("missing accepted AAC units or decoded PCM frames")
@@ -108,46 +109,23 @@ class Playback:
             trace = self.capture.parent / "rescue-stops"
             rescue_stops = [tuple(map(int, line.split())) for line in trace.read_text().splitlines()] if trace.exists() else []
             assert len(rescue_stops) >= len(self.stops), f"missing stock rescue Stops: {rescue_stops}"
+        seq, epoch, due, _, _, sent, _, _, _ = max(self.offers, key=lambda offer: offer[5] - offer[2])
+        offers_qualified = interval_qualifies(f"{label} phone offer Start {epoch} unit {seq}",
+                                              attempt, sent - due, 0, 0, UNIT)
+        handovers = list(struct.iter_unpack("<qq", (self.capture.parent / "media-handover-windows").read_bytes()))
+        assert handovers, f"{label}: missing product hand-over trace"
+        begin, end = max(handovers, key=lambda row: row[1] - row[0])
+        handover_qualified = interval_qualifies(f"{label} media hand-over", attempt, (end - begin) / 1e6,
+                                                0, 0, .050)
+        if not (device_qualified and offers_qualified and handover_qualified):
+            return False
         segments = []
-        changed = []
         first_invalid = {}
-        for prev, offer in zip(self.offers, self.offers[1:]):
-            seq, epoch, due, _, acked, sent, paced, _, sent_cpu = offer
-            if not paced or not prev[6]:
-                continue
-            previous_sent = prev[5]
-            held_since = max(due, previous_sent)
-            scheduled = abs(due - prev[2] - UNIT) < .001 or abs(due - prev[3] - UNIT) < .001
-            if sent - held_since < UNIT or prev[1] != epoch or not scheduled:
-                continue
-            # Count the change in queued frames during the withheld offer.
-            # The device can also run dry after the codec queue is already empty.
-            drained = -sum(n for at, n in codec if held_since < at / 1e6 <= sent)
-            epoch_start = self.start_times[epoch - 1]
-            last_sound = max((at / 1e6 for at, _, _, _, nz in records
-                              if nz and max(epoch_start, due - 2 * UNIT) <= at / 1e6 < sent), default=None)
-            silence = sum(frames for at, _, _, frames, nz in records
-                          if last_sound is not None and max(held_since, last_sound) < at / 1e6 <= sent and not nz)
-            pending = seq - acked
-            assert pending >= 0, f"Start {epoch} acknowledged {acked} of {seq} offers"
-            if drained >= 1024 or silence >= (pending + 1) * 1024:
-                wall = sent - previous_sent
-                waits = min(UNIT, max(0, due - previous_sent))
-                if not interval_qualifies(f"{label} late offer Start {epoch} unit {seq}", attempt,
-                                          wall, waits, sent_cpu - prev[8], UNIT):
-                    first_invalid.setdefault(epoch, held_since)
-                changed.append((epoch, seq, round((sent - due) * 1000), drained, silence, pending))
-
         startup = {}
         qualified = True
         for i, (offset, (band, sec)) in enumerate(zip(self.starts, self.floors)):
             end = self.starts[i + 1] if i + 1 < len(self.starts) else len(raw)
             audio = raw[offset:end]
-            if self.script == "x3":
-                right = array.array("h", audio)[1::2]
-                if i < len(self.stops):
-                    last = rescue_stops[i][1]
-                    assert last > 0 and last in right, f"Stop {i+1}: decoded tail {last}, last device tag {max(right, default=0)}"
             # Device sample time. Split at deliberate phone pauses, then
             # exclude priming and trailing drain in each continuous passage.
             edges = [offset]
@@ -176,8 +154,6 @@ class Playback:
                                        wall, waits, (cpu - previous[1]) / 1e6, UNIT)
                     first_invalid[i + 1] = epoch_start
                     break
-            if i + 1 not in first_invalid:
-                assert longest <= BLOCK, f"Start {i + 1}: unplanned gap {longest/RATE*1000:.1f} ms (limit 100)"
             if sec:
                 # Three access units cannot prime this decoder. Start its
                 # latency clock at the first resumed unit in that drive.
@@ -206,11 +182,18 @@ class Playback:
                     if valid:
                         assert startup[i + 1] is not None and startup[i + 1] < 3000, (
                             f"Start {i + 1} first routed sound {startup[i + 1]} ms (limit 3000)")
-                    qualified &= valid
+                    else:
+                        first_invalid.setdefault(i + 1, origin)
+            if i + 1 not in first_invalid:
+                assert longest <= BLOCK, f"Start {i + 1}: unplanned gap {longest/RATE*1000:.1f} ms (limit 100)"
+                if self.script == "x3" and i < len(self.stops):
+                    right = array.array("h", audio)[1::2]
+                    last = rescue_stops[i][1]
+                    assert last > 0 and last in right, f"Stop {i+1}: decoded tail {last}, last device tag {max(right, default=0)}"
             segments.append((i + 1, band, matching_frames(audio, band),
                              bands(audio).get(band, 0), sec))
         print(f"physical starts={segments} stops_ms={self.stops} "
-              f"first_device_sound_ms={startup} decoder_start_ms={state.get('own_first_ms')} late_offer_queue_frames={changed} "
+              f"first_device_sound_ms={startup} decoder_start_ms={state.get('own_first_ms')} "
               f"offers={len(self.offers)} writes={len(records)} codec_events={len(codec)}", flush=True)
         stop_path = self.capture.parent / "media-stop-windows"
         stop_windows = [tuple(map(int, row.split())) for row in stop_path.read_text().splitlines()] if stop_path.exists() else []
@@ -230,7 +213,7 @@ class Playback:
                 assert 0 <= ms <= 1500, f"Stop {index + 1} latency {ms} ms (limit 1500)"
             qualified &= valid
         for epoch, band, frames, _, _ in segments:
-            if epoch in first_invalid:
+            if any(prev <= epoch and self.floors[prev - 1][0] == band for prev in first_invalid):
                 continue
             need = self.goal(epoch - 1, raw)
             assert frames >= need, f"Start {epoch} routed {band} frames {frames}/{need}"

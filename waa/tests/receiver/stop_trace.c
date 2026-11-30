@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -13,11 +15,30 @@
 
 static __thread int in_stop;
 static __thread long long waits_us;
+static int handover_trace;
 
 __attribute__((constructor)) static void publish_pid(void)
 {
+    handover_trace = open("/tmp/media-handover-windows", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (handover_trace < 0) abort();
     FILE *f = fopen("/tmp/media-pid", "w");
     if (!f || fprintf(f, "%ld\n", (long)getpid()) < 0 || fclose(f)) abort();
+}
+
+/* This comes before the adapter for the same reason as the Stop trace. */
+int gst_media_audio_player_push_buffer(void *player, int hi, const uint8_t *data, size_t size, uint32_t ts_lo,
+                                       uint32_t ts_hi)
+{
+    static int (*next)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
+    if (!next) next = dlsym(RTLD_NEXT, "gst_media_audio_player_push_buffer");
+    if (!next) abort();
+    long long start = physical_clock_us(CLOCK_MONOTONIC);
+    int rc = next(player, hi, data, size, ts_lo, ts_hi);
+    int saved_errno = errno;
+    int64_t row[] = {start, physical_clock_us(CLOCK_MONOTONIC)};
+    if (write(handover_trace, row, sizeof row) != sizeof row) abort();
+    errno = saved_errno;
+    return rc;
 }
 
 int gst_media_audio_player_stop(void *player, int hi)

@@ -581,6 +581,7 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         time.sleep(1)
         self.physical_cost("held dial", 3, 7)
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
@@ -849,6 +850,11 @@ class Trial(unittest.TestCase):
         self.start(trace=trace)
         count = lambda: trace.read_text().count(str(state)) if trace.exists() else 0
         time.sleep(2)
+        sample = trace.read_text()
+        # amd64 emulation can return raw syscall numbers even with trace=openat.
+        if re.search(r"(?m)^\d+\s+syscall_0x[0-9a-f]+\(", sample) and not re.search(
+                r"(?m)^\d+\s+(?!syscall_0x)[A-Za-z_]\w*\(", sample):
+            self.skipTest("strace emitted raw syscall numbers only; run the AAC poll check on native arm64")
         idle = count()
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -998,6 +1004,7 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.send(phone.frame(8))
         link.expect(9, 2)
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         self.logged("reply=listen-ok", 20)
         tcp = self.happy(link)
@@ -2169,6 +2176,7 @@ class Trial(unittest.TestCase):
             link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.hold = True
+            self.logged("ap_start bds=")
             (self.ap / "ready").touch()
             wait_for(lambda: self.shim.lines)
             self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"])
@@ -2955,6 +2963,7 @@ class Trial(unittest.TestCase):
         link.quiet(.2)
         self.shim.pin = "ok"
         self.shim.save()
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         self.happy(link)
         self.assertEqual(self.log().count("hold_write_ms="), 1)
@@ -3384,6 +3393,7 @@ class Trial(unittest.TestCase):
         try:
             self.expect_hold(link)
             phone.ping(link, 123)
+            self.logged("ap_start bds=")
             (self.ap / "ready").touch()
             link.expect(1, 4)
             link.send(phone.frame(7, phone.pb([(3, -1)])))
@@ -4512,6 +4522,7 @@ class Trial(unittest.TestCase):
         # Kernel output flow control gives every write EAGAIN until resumed.
         # Filling the flip buffers instead would race the line discipline.
         wait_for(lambda: not termios.tcgetattr(slave)[3] & termios.ICANON)
+        self.logged("ap_start bds=")
         termios.tcflow(slave, termios.TCOOFF)
         (self.ap / "ready").touch()
         self.logged("shim=armed")
@@ -4551,6 +4562,7 @@ class Trial(unittest.TestCase):
         self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         self.expect_hold(link)
+        self.logged("ap_start bds=")
         termios.tcflow(slave, termios.TCOOFF)
         (self.ap / "ready").touch()
         self.logged("shim=armed")

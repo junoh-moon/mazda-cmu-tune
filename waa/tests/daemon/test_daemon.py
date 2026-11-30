@@ -3168,16 +3168,73 @@ class Trial(unittest.TestCase):
     def test_deferred_probe_keeps_pending_ready(self):
         self.checkpoint_first_probe()
 
+    def dial_with_ap_proof(self, stamp, dhcp="up", pid_offset=0):
+        self.env["WAA_TEST_BOOT_S"] = "100"
+        self.start(ready=False)
+        (self.ap / "assigned").touch()
+        self.logged("reply=listen-ok")
+        pid = int((self.ap / "worker").read_text())
+        born = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        staged = self.ap / "staged"
+        staged.write_text(f":1.22 {pid + pid_offset} {born}\n"
+                          f"v1 {stamp} 192.168.53.1 02:11:22:33:44:55 2437 {dhcp}\n")
+        staged.replace(self.ap / "ready")
+        return self.dial_link()
+
+    def test_fresh_ap_proof_avoids_status(self):
+        self.use_clock(stepped=True)
+        self.expect_start(self.dial_with_ap_proof("99.25"), 10)
+        calls = (self.ap / "calls").read_text().split()
+        self.assertEqual(calls.count("status"), 0, "fresh worker proof repeated by status")
+        self.assertIn("source=worker proof_age_ms=750", self.log())
+
+    def test_stale_ap_proof_runs_status(self):
+        self.use_clock(stepped=True)
+        self.expect_start(self.dial_with_ap_proof("98.99"), 10)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertIn("source=status", self.log())
+
+    def test_malformed_ap_proof_runs_status(self):
+        self.use_clock(stepped=True)
+        self.expect_start(self.dial_with_ap_proof("99.75", dhcp="down"), 10)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertIn("source=status", self.log())
+
+    def test_ap_proof_from_other_worker_runs_status(self):
+        self.use_clock(stepped=True)
+        self.expect_start(self.dial_with_ap_proof("99.75", pid_offset=1), 10)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertIn("source=status", self.log())
+
+    def test_ap_proof_expiry_preserves_identity_check_at_ack(self):
+        self.use_clock(stepped=True)
+        self.shim.hold = True
+        link = self.dial_with_ap_proof("99.25")
+        try:
+            wait_for(lambda: self.shim.lines)
+            self.assertEqual((self.ap / "calls").read_text().split().count("status"), 0)
+            (self.ap / "different-bssid").touch()
+            self.advance(0.26)
+        finally:
+            self.shim.hold = False
+            self.shim.save()
+            self.run_poll_timeouts()
+        self.logged("ap-lost-before-offer")
+        self.expect_hold(link)
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.assertNotIn("pty_write_ms=", self.log())
+
     def test_live_facts_changed_at_ack(self):
         """An arm answered after more than a second (a cold arm: jciAAPA's worker and the receiver's listener
         setup): the AP facts are read again before the offer."""
+        self.use_clock(stepped=True)
         self.shim.hold = True
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         wait_for(lambda: self.shim.lines)
         (self.ap / "different-bssid").touch()
-        time.sleep(1.2)
+        self.advance(1.2)
         self.shim.hold = False
         self.logged("ap-lost-before-offer")
         self.expect_hold(link)

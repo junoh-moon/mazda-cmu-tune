@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t worker = -1;
@@ -362,6 +363,84 @@ int ap_down(void)
         logs = -1;
     }
     return rc;
+}
+
+/* First line is the same ownership journal read by ap.sh status. Only the
+   current supervisor can publish a reusable proof. */
+static unsigned long long ready_generation(const char *path, char *buf, size_t cap, const char **proof)
+{
+    char stop[512], owner_major[11], owner_minor[11], pid[11], born[20];
+    int end = 0, n;
+    if (worker <= 1 ||
+        snprintf(stop, sizeof stop, "%s/stop", setting("WAA_AP_RUN", "/var/run/waa-ap")) >= (int)sizeof stop ||
+        !access(stop, F_OK) || errno != ENOENT ||
+        (n = read_text(path, buf, cap)) <= 0 || memchr(buf, 0, (size_t)n) ||
+        sscanf(buf, ":%10[0-9].%10[0-9] %10[0-9] %19[0-9]%n", owner_major, owner_minor, pid, born, &end) != 4 ||
+        buf[end] != '\n' || strtoll(pid, NULL, 10) != (long long)worker)
+        return 0;
+    *proof = buf + end + 1;
+    return strtoull(born, NULL, 10);
+}
+
+int ap_ready_same(const char *path, unsigned long long generation)
+{
+    char buf[192];
+    const char *proof;
+    return ready_generation(path, buf, sizeof buf, &proof) == generation;
+}
+
+static int worker_generation_live(unsigned long long generation)
+{
+    char path[64], buf[512], *pos;
+    snprintf(path, sizeof path, "/proc/%ld/stat", (long)worker);
+    if (read_text(path, buf, sizeof buf) <= 0 || !(pos = strrchr(buf, ')')) || strncmp(pos, ") ", 2) ||
+        pos[2] == 'Z')
+        return 0;
+    for (int field = 3; field <= 22; field++) {
+        pos = strchr(pos, ' ');
+        if (!pos)
+            return 0;
+        pos++;
+    }
+    return strtoull(pos, NULL, 10) == generation;
+}
+
+int ap_ready_proof(const char *path, char ip[16], char mac[18], unsigned *freq,
+                   unsigned long long *generation, unsigned expected_mhz, int freshness_ms)
+{
+    char buf[192], seconds[11], fraction[3], address[16], bssid[18], mhz[6];
+    const char *proof;
+    unsigned long long born = ready_generation(path, buf, sizeof buf, &proof);
+    int end = 0;
+    if (!born ||
+        sscanf(proof, "v1 %10[0-9].%2[0-9] %15[0-9.] %17[0-9a-fA-F:] %5[0-9] up%n",
+               seconds, fraction, address, bssid, mhz, &end) != 5 ||
+        !end || strcmp(proof + end, "\n") || strlen(fraction) != 2 ||
+        strcmp(address, setting("WAA_AP_IP", "192.168.53.1")) ||
+        strtoul(mhz, NULL, 10) != expected_mhz || strlen(bssid) != 17 ||
+        !strchr("02468aceACE", bssid[1]) || !strcmp(bssid, "00:00:00:00:00:00"))
+        return -1;
+    for (int i = 0; i < 17; i++)
+        if ((i % 3 == 2) != (bssid[i] == ':'))
+            return -1;
+
+    /* /proc/uptime and CLOCK_BOOTTIME share the suspend-aware boot clock.
+       Convert the age to the coordinator's monotonic timeline in arm(). */
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+    struct timespec boot;
+    int64_t sample = strtoll(seconds, NULL, 10) * 1000 + atoi(fraction) * 10;
+    if (!sample || clock_gettime(CLOCK_BOOTTIME, &boot))
+        return -1;
+    int64_t age = (int64_t)boot.tv_sec * 1000 + boot.tv_nsec / 1000000 - sample;
+    if (age < 0 || age > freshness_ms || !worker_generation_live(born))
+        return -1;
+    strcpy(ip, address);
+    strcpy(mac, bssid);
+    *freq = expected_mhz;
+    *generation = born;
+    return (int)age;
 }
 
 /* `timeout` in ms. One status is about 30 short processes and two bus calls:

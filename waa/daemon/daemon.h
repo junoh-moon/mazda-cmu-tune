@@ -158,6 +158,9 @@ int ap_start(void);
 #define AP_STATUS_DIAL_MS 5000   /* the daemon's loop waits for it at a dial */
 #define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
 enum { AP_DEFAULT_CHANNEL = 6, AP_DEFAULT_MHZ = 2407 + 5 * AP_DEFAULT_CHANNEL };
+int ap_ready_same(const char *path, unsigned long long generation);
+int ap_ready_proof(const char *path, char ip[16], char mac[18], unsigned *freq,
+                   unsigned long long *generation, unsigned expected_mhz, int freshness_ms);
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout, unsigned expected_mhz);
 int ap_down(void);
 int ap_down_needed(void);

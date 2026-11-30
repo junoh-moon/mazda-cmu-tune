@@ -18,6 +18,7 @@ creds = "AA #1\n key $with spaces\n"
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
     env = radio_fixture(d)
+    (d / "sys/carrier").write_text("1\n")
     env.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
     wrapper = d / "bin/sh"
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(shell) + ' "$@"\n')
@@ -61,14 +62,16 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             r = call("down")
             assert r.returncode == 0, r
             worker.wait(25)
-        rows = worker.stderr.read()
+            rows = worker.stderr.read()
+            if not re.search(r"waa-ap: ready at uptime", rows):
+                print(rows, file=sys.stderr)
         assert worker.returncode == 0, rows
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
         assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
         assert "7a:11" not in rows, rows
-        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ restore_up=([0-9.]+) tuned_mark=0 refused=0\n", rows)
-        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
+        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ marker_up=[0-9.]+ restore_up=([0-9.]+) owner_up=[0-9.]+ marker_polls=0 owner_rounds=1 tuned_mark=0 refused=0\n", rows)
+        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) carrier_up=[0-9.]+ enabled_up=([0-9.]+) facts_up=[0-9.]+ link_polls=\d+ facts_rounds=1\n", rows)
         assert start and ready, "stock ash startup timestamps are missing"
         launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
         assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])

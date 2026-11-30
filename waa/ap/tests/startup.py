@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from sys import argv
+
 from radio_fixture import radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
@@ -33,16 +35,61 @@ exec /bin/dd "$@"
     # Boot startup records show the managed scan took roughly 2 s. Inject a
     # slow scan inside the old 3 s cap so its absence is measurable.
     (d / "scan-sleep").write_text("2.5")
+    marker = Path(env["WAA_BLM_BOOT"])
+    marker.unlink()
+    sleep = d / "bin/sleep"
+    sleep.write_text("""#!/bin/sh
+if [ ! -f "$WAA_BLM_BOOT" ]; then
+    printf '%s\n' "$1" > "$FIXTURE/marker-wait"
+elif [ -f "$FIXTURE/carrier-gated" ] && [ -f "$FIXTURE/hostapd-configs" ] &&
+     [ -s "$WAA_PROC_NET/udp" ] && [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; then
+    touch "$FIXTURE/carrier-wait"
+    while [ "$(/bin/cat "$WAA_WLAN_SYS/carrier")" = 0 ]; do /bin/sleep 0.02; done
+fi
+exec /bin/sleep "$@"
+""")
+    sleep.chmod(0o755)
+    (d / "sys/carrier").write_text("0\n")
+    (d / "carrier-gated").touch()
+    # q20f B5/B6 observed link ready before userspace had proved readiness.
+    # Drive separate carrier and ENABLED edges instead of running a wall-time race.
+    (d / "enable-on-second-status").touch()
+    if "retry" in argv:
+        (d / "miss-first-facts").touch()
     with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as worker:
         try:
             worker.stdin.write(CREDS)
             worker.stdin.close()
+            wait_worker(worker, lambda: (d / "marker-wait").exists() or (d / "address").exists(),
+                        "marker wait or radio mutation")
+            assert all((d / "ap" / name).exists() for name in ("hostapd.conf", "dhcp.conf", "leases")), (
+                "private AP files were not prepared before the stock marker"
+            )
+            before = (d / "calls").read_text() if (d / "calls").exists() else ""
+            assert not before and not tried.exists(), f"networking before stock marker: {before}"
+            interval = (d / "marker-wait").read_text().strip()
+            marker.touch()
+            wait_worker(worker, (d / "carrier-wait").exists, "carrier wait")
+            before = (d / "calls").read_text()
+            (d / "sys/carrier").write_text("1\n")
             wait_worker(worker, (d / "ap/ready").exists, "AP ready")
+            proof = (d / "ap/ready").read_text().splitlines()
+            assert (d / "initial-disabled").exists(), "fixture did not drive a disabled STATUS"
+            if "retry" in argv:
+                assert (d / "first-facts-missed").exists(), "fixture did not deny the first facts pass"
+            else:
+                assert interval == "0.1", f"stock marker wait used sleep {interval}"
+                assert "hostapd_cli " not in before, "worker queried STATUS before carrier"
+                assert len(proof) == 2 and re.fullmatch(
+                    r"v1 [0-9]+\.[0-9]{2} 192\.168\.53\.1 02:10:20:30:40:50 2437 up", proof[1]
+                ), "worker did not publish its proven facts"
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
         finally:
+            marker.touch(exist_ok=True)
+            (d / "sys/carrier").write_text("1\n")
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
         rows = worker.stderr.read()
         assert worker.wait(30) == down.returncode == 0, (rows, down.stderr)
@@ -59,24 +106,20 @@ exec /bin/dd "$@"
     diagnostics = re.findall(r"^waa-ap: (radio_reg|radio_scan) ", rows, re.M)
     start = re.search(r"starting radio at uptime ([0-9.]+) pre_ms=(\d+)", rows)
     assert start, rows
-    pre_ms = int(start[2])
-    assert not ran and not diagnostics and pre_ms < 2500, (
-        f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms} (limit <2500)"
-    )
+    assert not ran and not diagnostics, (ran, diagnostics)
 
-    restore = re.search(r" restore_up=([0-9.]+) ", rows)
-    ready = re.search(r"ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) enabled_up=([0-9.]+)\n", rows)
+    restore = re.search(r" marker_up=([0-9.]+) restore_up=([0-9.]+) owner_up=([0-9.]+) marker_polls=\d+ owner_rounds=1 ", rows)
+    ready = re.search(r"ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) carrier_up=([0-9.]+)"
+                      r" enabled_up=([0-9.]+) facts_up=([0-9.]+) (?:.* )?facts_rounds=(\d+)\n", rows)
     assert restore and ready, "AP startup timestamps are missing"
-    published, spawned, enabled = map(float, ready.groups())
-    restored, starting = float(restore[1]), float(start[1])
-    assert restored <= starting <= spawned <= enabled <= published, (start[0], ready[0])
-    gaps = {"restore-to-start": round(1000 * (starting - restored)),
-            "fork-to-ENABLED": round(1000 * (enabled - spawned)),
-            "ENABLED-to-ready": round(1000 * (published - enabled))}
-    short = {gap: ms for gap, ms in gaps.items() if ms < 390}  # /proc/uptime has 10 ms resolution.
-    assert not short, f"startup timing lost a 400 ms delay: {short}"
+    published, spawned, carrier, enabled, proven = map(float, ready.groups()[:5])
+    seen, restored, owned = map(float, restore.groups())
+    assert seen <= restored <= owned <= float(start[1]) <= spawned <= carrier <= enabled <= proven <= published
+    want = 2 if "retry" in argv else 1
+    assert proof[1].split()[1] == ready[5], "ready journal timestamp differs from the completed proof"
+    assert int(ready[6]) == want, f"expected {want} full facts rounds, got {ready[6]}"
     assert all(len(line.removeprefix("waa-ap: ")) < 248 for line in rows.splitlines()), rows
-    print(f"PASS routine AP startup pre_ms={pre_ms} (<2500), no radio diagnostics, clean down, gaps_ms={gaps}")
+    print(f"PASS ordered stock marker, ownership, radio, carrier, ENABLED and proof with {want} facts rounds")
 
     # WIFI_GetMode 0,1 is the stock station-mode reply (ap.sh mode_query).
     # Also cover a stock daemon taking over in the mark flush while BLM still

@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
     # The once-per-start ready row: the start's own duration, the mark's write and the
     # transmit opportunity the AP advertised for the phone's best-effort traffic (32 us units).
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ enabled_up=[0-9.]+\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ carrier_up=- enabled_up=[0-9.]+ facts_up=[0-9.]+ link_polls=0 facts_rounds=\d+\n", rows), rows
     assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
@@ -216,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ enabled_up=[0-9.]+\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0 low_ack=0 uapsd=0 hostapd_up=[0-9.]+ carrier_up=- enabled_up=[0-9.]+ facts_up=[0-9.]+ link_polls=0 facts_rounds=\d+\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.

@@ -90,6 +90,11 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     static int (*real_clock)(clockid_t, struct timespec *);
     if (!real_clock)
         real_clock = dlsym(RTLD_NEXT, "clock_gettime");
+    const char *boot_clock = getenv("WAA_TEST_BOOT_S");
+    if (id == CLOCK_BOOTTIME && boot_clock) {
+        *ts = (struct timespec){.tv_sec = atol(boot_clock)};
+        return 0;
+    }
     int rc = real_clock(id, ts);
     if (!rc && clock_words && id == CLOCK_MONOTONIC) {
         if (clock_words[2] != WALL_CLOCK && getpid() == coordinator)

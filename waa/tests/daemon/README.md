@@ -60,6 +60,10 @@ clock and the wall clock against separate 1,000 ms bounds. Shared runs print
 the wall-clock scores. The physical lane judges them using the common
 machine-disturbance policy in the [WAA test guide](../README.md).
 
+The late-listener mutation in `clock_controls.py --physical-only` runs in
+the lane because the observer is the real receipt time at the shim FIFO.
+The regular control job exercises the authored-clock mutations.
+
 The radio count drives six one-second inputs and twelve half-second inputs.
 It allows at most nine and 18 completed waits respectively. Idle, held dial,
 active projection and stock radio retain their completed-wait rate bounds.

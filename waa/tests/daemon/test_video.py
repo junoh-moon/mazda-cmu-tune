@@ -79,6 +79,117 @@ class VideoRows(unittest.TestCase):
             log = root / "daemon.log"
             return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
 
+    def test_short_gap_histogram_waits_for_a_complete_snapshot_and_emits_once(self):
+        # Exact grammar exercised against the real arrival hook in vidmon_latency.c.
+        short = "2/0/1/0/1/0/0/0/1:120101/101,120206/105,179850/250;3/0/0/0/0/0/0/0/1:180050/200"
+        before = state(179, {}, {}, {}, {}, first_ms=120000, last_ms=179850, frames=4, short=short.split(";")[0])
+        after = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short)
+        ended = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short, ended=1)
+        # The writer's clock must be set before the first long jump: its first
+        # row cannot claim the refill of a minute that passed before it started.
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active", f"w {before}",
+                  "t 180100", "s wireless minute", f"w {after}", "t 181000", "s wireless minute",
+                  "t 181200", "s wireless minute", f"w {ended}", "t 181300", "s wireless end"]
+        rows = [r for r in self.run_script(script) if r[1].startswith("video_short ")]
+        # Compact journal grammar (S123b): base36 minute, eight base36 bin counts, base36 offsets
+        # from the minute, no unavailable age counter. A reader adds min*60000 to each offset.
+        self.assertEqual(rows, [
+            ["181000", "video_short 2 01010001 2t,5q,1a6i"],
+            ["181300", "video_short 3 00000001 1e"],
+        ])
+
+    def test_wide_short_gap_histogram_has_two_digits_in_every_bin(self):
+        # A bin of 36 or more selects the wide form. Two base36 digits per bin are
+        # required: the old shortest-form formatter wrote 37/0/.. and 1/36/.. as
+        # the same undecodable A110000000, and 40/5/..36 as A1450000010.
+        short = ("2/37/0/0/0/0/0/0/0:-;3/1/36/0/0/0/0/0/0:-;"
+                 "4/40/5/0/0/0/0/0/36:-")
+        before = state(179, {}, {}, {}, {}, first_ms=120000, last_ms=179850, frames=4,
+                       short=short.split(";")[0])
+        after = state(180, {}, {}, {}, {}, first_ms=120000, last_ms=180050, frames=5, short=short)
+        ended = state(240, {}, {}, {}, {}, first_ms=120000, last_ms=240050, frames=7, short=short, ended=1)
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active", f"w {before}",
+                  "t 180100", "s wireless minute", f"w {after}", "t 181000", "s wireless minute",
+                  "t 181200", "s wireless minute", f"w {ended}", "t 181300", "s wireless end"]
+        rows = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
+        self.assertEqual([r.split()[1] for r in rows], ["2", "3", "4"], rows)
+        def decode(hist):
+            self.assertEqual(hist[0], "A", hist)  # uppercase marks the wide form
+            self.assertEqual(len(hist), 17, hist)  # 'A' + eight fixed two-digit bins
+            return tuple(int(hist[1 + 2 * i:3 + 2 * i], 36) for i in range(8))
+        self.assertEqual([decode(r.split()[2]) for r in rows],
+                         [(37, 0, 0, 0, 0, 0, 0, 0), (1, 36, 0, 0, 0, 0, 0, 0),
+                          (40, 5, 0, 0, 0, 0, 0, 36)], rows)
+
+    def test_short_gap_readme_lets_a_reader_decode_the_wide_form(self):
+        # The README is the only decoder specification a reader has. It must say
+        # the wide form uses exactly two base36 digits per bin and name the real
+        # largest row (68 B at four-digit minute, 69 B at five), not 66 B.
+        readme = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
+        self.assertIn("two base36 digits per bin", readme)
+        self.assertIn("68 B", readme)
+        self.assertIn("69 B", readme)
+        self.assertNotIn("is 66 B", readme)
+
+    def test_short_gap_minute_is_not_repeated_after_a_daemon_restart(self):
+        # short_from (video.c:329) keeps an old minute left in the preload's ring from being written
+        # twice when a restarted daemon adopts a session already in progress.
+        hist = "/0/0/0/1/0/0/0/0"
+        short = f"2{hist}:120101/105;3{hist}:180101/105"
+        later = short + f";4{hist}:240101/105"
+        record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
+        after = state(240, {}, {}, {}, {}, frames=4, first_ms=120000, last_ms=240000, short=later)
+        # A surplus row is checked before the flush's first ordinary spend, so
+        # each run needs one ordinary minute row after its clock is established.
+        rows = self.run_script(["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                                "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"],
+                               restart_lines=["t 182000", "s wireless active", "s wireless minute", "rm",
+                                              "t 240100", "s wireless minute", f"w {after}",
+                                              "t 241000", "s wireless minute"])
+        minutes = [r.split()[1] for _, r in rows if r.startswith("video_short ")]
+        self.assertEqual(minutes, ["2", "3"], rows)
+
+    def test_short_gap_histogram_ignores_missing_invalid_and_old_records(self):
+        # An older preload has no short key. A malformed sample must be rejected by the parser, not
+        # merely skipped because the record was already ended at activation: use a fresh identity and
+        # a later-minute snapshot that makes the malformed minute complete.
+        ended = state(120, {}, {}, {}, {}, pid=9, sid=7, frames=1, first_ms=120000,
+                      short="2/0/0/0/0/0/0/0/0:-", ended=1)
+        old = state(120, {}, {}, {}, {}, frames=1, first_ms=120000)
+        bad = "3/0/1/0/0/0/0/0/0:180101/private"
+        invalid = state(180, {}, {}, {}, {}, pid=4243, sid=2, frames=1, first_ms=180000, short=bad)
+        later = state(240, {}, {}, {}, {}, pid=4243, sid=2, frames=1, first_ms=180000, short=bad)
+        script = ["t 120000", f"w {ended}", "s wired active", "t 181000", "s wired minute",
+                  f"w {old}", "s wired minute", f"w {invalid}", "t 241000", "s wired minute",
+                  f"w {later}", "s wired end"]
+        self.assertFalse(any(r.startswith("video_short ") for _, r in self.run_script(script)))
+
+    def test_short_gap_histogram_rejects_a_padded_numeric_field(self):
+        # A damaged preload field must not turn a short row into a truncated one. Another bin is
+        # non-zero and the writer has surplus, so ONLY the parser's leading-zero guard keeps the
+        # row out: with an all-zero histogram and an unfunded writer this test passed with the
+        # guard removed (review v123a5). The unpadded control proves the fixture writes the row.
+        def rows(field):
+            short = "2/" + field + "/0/0/0/0/0/0/1:-"
+            record = state(180, {}, {}, {}, {}, frames=2, first_ms=120000, last_ms=180000, short=short)
+            script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                      "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"]
+            return [r for _, r in self.run_script(script) if r.startswith("video_short ")]
+        self.assertEqual(rows("0"), ["video_short 2 00000001 -"])
+        self.assertFalse(rows("0" * 384))
+
+    def test_short_gap_row_omits_the_unavailable_age_counter(self):
+        # No stock counter exists (daemon/README.md); omission, not a constant tail, means unavailable.
+        short = "2/0/1/0/0/0/0/0/0:120101/101"
+        record = state(180, {}, {}, {}, {}, frames=3, first_ms=120000, last_ms=180000, short=short)
+        script = ["t 1000", "s wireless active", "s wireless minute", "t 120000", "s wireless active",
+                  "t 180100", "s wireless minute", f"w {record}", "t 181000", "s wireless minute"]
+        row, = [r for _, r in self.run_script(script) if r.startswith("video_short ")]
+        self.assertEqual(row, "video_short 2 01000000 2t", row)
+        self.assertNotIn("aged=", row)
+        readme = (Path(__file__).resolve().parents[2] / "daemon/README.md").read_text()
+        self.assertIn("so there is no in-kernel call", readme)
+
     def test_player_start_history_survives_a_refused_row_and_two_plays_between_reads(self):
         # Same serialization as the producer test in vidmon_latency.c. The first
         # Play can precede the daemon's report of activation. Stamp the act itself.

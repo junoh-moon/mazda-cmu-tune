@@ -108,6 +108,158 @@ static int expect(const char *label, const char *word)
     if (!ok) printf("published: %s", line);
     return ok;
 }
+static int short_gap_edges(void)
+{
+    static const int gaps[] = {95, 96, 99, 100, 101, 102, 103, 104, 112,
+                               113, 124, 125, 149, 150, 199, 200, 250, 251};
+    start(VD_MISS); /* independent of the decoder's sink probe and drop property */
+    long long t = 120001;
+    input(t);
+    for (unsigned i = 0; i < sizeof gaps / sizeof *gaps; i++)
+        input(t += gaps[i]);
+    return expect("short gap bin edges", " short=2/2/2/2/2/2/2/2/2:");
+}
+
+static int short_gap_minute_ring(void)
+{
+    start(VD_MISS);
+    input(179850);
+    input(180050); /* the ending minute owns a gap across the boundary */
+    int ok = expect("short gap minute boundary",
+                    " short=2/0/0/0/0/0/0/0/0:-;3/0/0/0/0/0/0/0/1:180050/200");
+    input(240001);
+    input(300001);
+    input(360001); /* same ring slot as minute 2 in a four-minute ring */
+    ok &= expect("short gap minute ring wraps", " short=3/0/0/0/0/0/0/0/1:180050/200;"
+                 "4/0/0/0/0/0/0/0/0:-;5/0/0/0/0/0/0/0/0:-;6/0/0/0/0/0/0/0/0:-");
+    long long t = 360001 + (1LL << 32) + 101;
+    input(t); /* narrowing this interval before testing its range produces 101 */
+    char word[96];
+    /* The stall-record build publishes pics= after short=, so the histogram is no
+       longer the last field. Match its prefix: the minute itself is the 64-bit test. */
+    snprintf(word, sizeof word, " short=%lld/0/0/0/0/0/0/0/0:-", t / 60000);
+    ok &= expect("short gap large interval does not wrap", word);
+    return ok;
+}
+
+static int short_gap_samples(void)
+{
+    start(VD_MISS);
+    long long t = 360001;
+    input(t);
+    input(t += 105);
+    input(t += 250);
+    int ok = expect("short gap sample below capacity", " short=6/0/0/0/1/0/0/0/1:360106/105,360356/250\n");
+
+    start(VD_MISS);
+    long long ends[400];
+    t = 360001;
+    input(t);
+    for (unsigned i = 0; i < sizeof ends / sizeof *ends; i++) {
+        ends[i] = t += 101 + i % 40;
+        input(t);
+    }
+    const char *hist = " short=6/0/10/20/90/120/160/0/0:";
+    ok &= expect("short gap counts survive sample capacity", hist);
+    const char *sample = strstr(line, hist);
+    if (!sample) return 0;
+    sample += strlen(hist);
+    int earlier = 0, smaller = 0;
+    long long prev = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        long long at;
+        unsigned gap;
+        int n = 0;
+        if (sscanf(sample, "%lld/%u%n", &at, &gap, &n) != 2 || at <= prev) {
+            puts("FAIL short gap samples are four distinct ordered observations");
+            return 0;
+        }
+        unsigned j = 0;
+        while (j < sizeof ends / sizeof *ends && ends[j] != at) j++;
+        if (j == sizeof ends / sizeof *ends || gap != 101 + j % 40 ||
+            sample[n] != (i == 3 ? '\n' : ',')) {
+            puts("FAIL short gap samples retain exact end times and durations");
+            return 0;
+        }
+        prev = at;
+        sample += n + 1;
+        earlier |= j < 396;
+        smaller |= gap < 137;
+    }
+    printf("%s short gap samples survive overflow without selecting the latest or longest four\n",
+           earlier && smaller ? "ok" : "FAIL");
+    return ok && earlier && smaller;
+}
+
+/* S123b: read the four sample end times the preload published for one minute. */
+static int short_sample_ends(long long minute, long long *ends, int cap)
+{
+    char word[64];
+    snprintf(word, sizeof word, " short=%lld/", minute);
+    const char *p = strstr(line, word);
+    if (!p) return -1;
+    const char *sep = strchr(p + strlen(word), ':');
+    if (!sep) return -1;
+    p = sep + 1;
+    if (*p == '-') return 0;
+    int n = 0;
+    while (*p) {
+        long long at;
+        unsigned gap;
+        int used = 0;
+        if (sscanf(p, "%lld/%u%n", &at, &gap, &used) != 2 || n >= cap) return -1;
+        ends[n++] = at;
+        p += used;
+        if (*p != ',') break;
+        p++;
+    }
+    return n;
+}
+
+/* S123b: across many early boot minutes every arrival position must have close to the same chance
+   of remaining. A minute-seeded xorshift whose first output is always near 0x80000000 kept evicting
+   the third arrival; disabling replacement altogether kept only the first four. */
+static int short_gap_reservoir_distribution(void)
+{
+    int ok = 1;
+    const int minutes = 80;
+    for (unsigned gaps = 5; gaps <= 10; gaps += 5) {
+        int seen[10] = {0};
+        for (int m = 0; m < minutes; m++) {
+            start(VD_MISS);
+            long long base = (long long)m * 60000, t = base + 1000;
+            input(t);
+            for (unsigned g = 0; g < gaps; g++)
+                input(t += 105);
+            stamp = base + 59000;
+            snapshot();
+            long long ends[4];
+            int n = short_sample_ends(m, ends, 4);
+            if (n != 4) {
+                printf("FAIL short gap reservoir n=%u minute=%d samples=%d\n", gaps, m, n);
+                return 0;
+            }
+            for (int i = 0; i < n; i++) {
+                int g = (int)((ends[i] - (base + 1000)) / 105) - 1;
+                if (g < 0 || g >= (int)gaps) {
+                    printf("FAIL short gap reservoir unknown arrival n=%u at=%lld\n", gaps, ends[i]);
+                    return 0;
+                }
+                seen[g]++;
+            }
+        }
+        double expected = 4.0 / gaps;
+        for (unsigned g = 0; g < gaps; g++) {
+            double rate = (double)seen[g] / minutes;
+            ok &= rate > expected * 0.6 && rate < expected * 1.4;
+        }
+        printf("%s short gap reservoir n=%u:", ok ? "ok" : "FAIL", gaps);
+        for (unsigned g = 0; g < gaps; g++) printf(" %d", seen[g]);
+        printf(" (expected %.1f of %d)\n", expected, minutes);
+    }
+    return ok;
+}
+
 static int ascending(const void *a, const void *b)
 {
     return *(const int *)a - *(const int *)b;
@@ -1031,7 +1183,11 @@ static long long cost(unsigned drop)
 }
 int main(void)
 {
-    int ok = burst();
+    int ok = short_gap_edges();
+    ok &= short_gap_minute_ring();
+    ok &= short_gap_samples();
+    ok &= short_gap_reservoir_distribution();
+    ok &= burst();
     ok &= mismatch();
     ok &= fallback_rows();
     ok &= startup_trace();

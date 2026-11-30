@@ -32,7 +32,10 @@ enum { SECS = 64, WINDOW = 128, IDLE_RUN = 5, WORST = 10, MINUTE_GAPS = 3 };
    came 0.11-0.27 s after a play (cmu-20261123-f7c4); 5 s is 18 times that, above the 3 s after which the minute
    rows call a second without publication quiet, with 2 s more for a publisher thread the CPU delays. */
 enum { PLAY_FRAME_MS = 5000 };
-/* Every key read here: the aacfix gate checks that the real preload writes each of them. */
+/* Every required key read here: the aacfix gate checks that the real preload writes each of them.
+ * short= is optional (older records, including the storage fixtures, have no histogram): the
+ * vidmon_latency producer test checks that the current preload writes it. */
+
 static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "vdrop", "sid", "ended", "starts", "frames", "out",
                                          "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
                                          "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
@@ -53,6 +56,7 @@ static struct {
     long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
+    long long short_from, short_pid, short_sid, short_seen[4];
     long long lat_pid, lat_sid;
     int fallback_logged; /* the transition was written for this player record */
     char lat_seen[3][160]; /* complete clock-minute fields accepted by the writer, including revisions */
@@ -292,6 +296,107 @@ static int write_minute(const char *row, int end, long long now_s, const char *v
     }
     return posted || note("%s", row);
 }
+static const char *short_uint(const char *p, long long max, long long *out)
+{
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) return NULL;
+    char *end;
+    errno = 0;
+    *out = strtoll(p, &end, 10);
+    return errno || *out > max ? NULL : end;
+}
+
+/* The journal allows 3,360 B a minute for every row. A short-gap row is a measurement, not a session
+ * record: it is the first class the writer drops. Fixed-width base36 fields and minute-relative sample
+ * offsets keep a typical three-sample row at about 50 B including the timestamp and newline. */
+static const char short_b36[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+static char *short36(char *at, unsigned long long v)
+{
+    char rev[16];
+    unsigned n = 0;
+    do { rev[n++] = short_b36[v % 36]; v /= 36; } while (v);
+    while (n) *at++ = rev[--n];
+    return at;
+}
+/* An open preload file may have been written on the first picture of its
+ * latest second. A later minute or the deinit's snapshot proves completeness. */
+static void short_rows(long long newest)
+{
+    const char *p = value("short"); /* earlier preload records have no histogram */
+    if (!p || *p == '-' || !own_record()) return;
+    long long pid = num("pid", -1), sid = num("sid", -1);
+    if (pid < 1 || sid < 1) return;
+    if (pid != vd.short_pid || sid != vd.short_sid) {
+        vd.short_pid = pid, vd.short_sid = sid;
+        memset(vd.short_seen, 0, sizeof vd.short_seen);
+    }
+    int ended = num("ended", 0) == 1;
+    for (unsigned i = 0; i < 4; i++) {
+        long long minute, x;
+        p = short_uint(p, LLONG_MAX / 60000 - 1, &minute);
+        if (!p || *p != '/') return;
+        ++p;
+        unsigned bins[8], max = 0, nonzero = 0;
+        for (unsigned b = 0; b < 8; b++) {
+            p = short_uint(p, 625, &x); /* even 96 ms gaps allow at most 625 in a minute */
+            if (!p || *p != (b == 7 ? ':' : '/')) return;
+            bins[b] = (unsigned)x;
+            if (bins[b] > max) max = bins[b];
+            nonzero |= bins[b];
+            p++;
+        }
+        unsigned off[4], ns = 0;
+        if (*p == '-') p++;
+        else {
+            long long start = minute * 60000, prev = start - 1;
+            for (;;) {
+                long long at, ms;
+                p = short_uint(p, start + 59999, &at);
+                if (!p || *p != '/' || at <= prev) return;
+                p = short_uint(p + 1, 250, &ms);
+                if (!p || ms < 101) return;
+                if (ns < 4) off[ns++] = (unsigned)(at - start);
+                if (*p != ',') break;
+                if (ns == 4) return;
+                prev = at;
+                p++;
+            }
+        }
+        if (*p && *p != '\n' && *p != ' ' && *p != ';') return;
+        long long *seen = &vd.short_seen[minute & 3];
+        if (nonzero && minute >= vd.short_from && minute <= newest / 60 &&
+            (minute < newest / 60 || ended) && *seen != minute + 1) {
+            char mb[8], hb[20], sb[24];
+            char *m = short36(mb, minute);
+            *m = 0;
+            char *h = hb;
+            if (max < 36) /* one base36 digit per bin; 36 or more uses the wide form below */
+                for (unsigned b = 0; b < 8; b++) *h++ = short_b36[bins[b]];
+            else {
+                /* Uppercase 'A' marks the wide form. Exactly two base36 digits per
+                   bin (625 < 36*36) keep every bin boundary readable: shortest-form
+                   digits made 37/0/.. and 1/36/.. the same row. */
+                *h++ = 'A';
+                for (unsigned b = 0; b < 8; b++) {
+                    *h++ = short_b36[bins[b] / 36];
+                    *h++ = short_b36[bins[b] % 36];
+                }
+            }
+            *h = 0;
+            char *s = sb;
+            if (!ns) *s++ = '-';
+            else for (unsigned j = 0; j < ns; j++) {
+                if (j) *s++ = ',';
+                s = short36(s, off[j]);
+            }
+            *s = 0;
+            if (note_measurement(minute, "video_short %s %s %s", mb, hb, sb))
+                *seen = minute + 1;
+        }
+        if (*p != ';') return;
+        p++;
+    }
+}
+
 static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
@@ -312,6 +417,7 @@ static void minute_row(int end)
         return;
     }
     long long newest = num("sec", -1), limit = end ? newest : newest - 1, first = vd.done + 1;
+    short_rows(newest);
     int probe = num("probe", 0) > 0;
     if (now_s - 3 > limit)
         limit = now_s - 3; /* quiet since the newest publication: no frame in those seconds */
@@ -806,6 +912,7 @@ void video_sample(const char *transport, enum sample_point point)
         vd.on = 1;
         snprintf(vd.transport, sizeof vd.transport, "%s", transport);
         vd.input_from = wpp_now_ms();
+        vd.short_from = vd.input_from / 60000;
         vd.done = vd.input_from / 1000 - 1;
         vd.worst_at = 0;
         /* H6: a record already ended when this session starts is an earlier session's (a restarted
@@ -822,6 +929,7 @@ void video_sample(const char *transport, enum sample_point point)
     minute_row(point == SAMPLE_END);
     if (point == SAMPLE_END) {
         session_rows();
+        log_short_overflow(1);
         vd.on = 0;
         vd.end_read = 1;
     }

@@ -40,6 +40,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, default=PRODUCT / "build/replay_beta")
     parser.add_argument("--map", type=Path)
+    parser.add_argument("--garage-reference", choices=("on", "off"))
     parser.add_argument("--seed", type=Path, help="initial captured store only")
     args = parser.parse_args()
     manifest = args.manifest.resolve()
@@ -75,6 +76,8 @@ def main():
                "--real-only", "--motion-fence", "runtime", "--reverse-fence", "runtime",
                "--g3", "on", "--g3-garage", "on", "--g3-send", "on", "--g3-store", str(store),
                "--g3-out", "g3.jsonl", "--g3-send-out", "sends.jsonl", "--payload-out", "payload"]
+        if args.garage_reference is not None:
+            cmd += ["--garage-reference", args.garage_reference]
         if args.map:
             cmd += ["--map", str(args.map.resolve())]
         incoming = park(store)

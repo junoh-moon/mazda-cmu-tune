@@ -594,7 +594,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
 // ------------------------------------------------------------ options ----
 struct Options {
     std::string trip, report, csv, boot_id, corrupt, journal, position_source, engagement;
-    bool strict_journal, pre_cap_budget, park_heading;
+    bool strict_journal, pre_cap_budget, park_heading, garage_reference;
     // G3 record-only tracker (validation/G3_RECORD_ONLY_2026-10-11.md): off,
     // on (store results at once) or slow (each store write completes 3 s of
     // replay time later). g3_store: a directory holding the real store file
@@ -1094,6 +1094,7 @@ bool start_product(uint64_t t) {
     if (!nav.init_model(N::research_model_profile(), mx5_dr_default_config(), x, true, true, true) ||
         !nav.enable_beta(profile))
         return false;
+    nav.set_garage_reference(opt.garage_reference && opt.g3_garage);
     static R::BetaController controller(shared);
     beta = &controller;
     // Replay-only: the controller/bridge use the tunnel profile with the
@@ -1593,7 +1594,7 @@ void usage() {
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
-        "                   [--map tunnels-v1.bin]\n"
+        "                   [--garage-reference on|off] [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
     exit(2);
@@ -1617,6 +1618,7 @@ int main(int argc, char** argv) {
     opt.garage_exit_budget = true;
     opt.garage_exit_hold = true;
     opt.park_heading = true;
+    opt.garage_reference = true;
     opt.old_names = false;
     opt.t30_pre = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
@@ -1662,6 +1664,11 @@ int main(int argc, char** argv) {
             const std::string v = argv[++i];
             if (v!="off" && v!="on") { usage(); return 2; }
             opt.park_heading = v=="on";
+        }
+        else if (a == "--garage-reference" && more) {
+            const std::string v = argv[++i];
+            if (v!="off" && v!="on") { usage(); return 2; }
+            opt.garage_reference = v=="on";
         }
         else if (a == "--g3-store" && more) opt.g3_store = argv[++i];
         else if (a == "--g3-out" && more) opt.g3_out = argv[++i];

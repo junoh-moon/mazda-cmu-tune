@@ -54,7 +54,8 @@ def check_mutations(cases, build):
                                  str(build / "waa-daemon")], capture_output=True, text=True,
                                 env={**os.environ, "WAA_TESTS": "Trial.test_" + test}, timeout=120)
         undecided = next((row for row in result.stderr.splitlines()
-                          if "physical verdict undecided on all three attempts" in row), None)
+                          if row.startswith("AssertionError: physical verdict undecided on all three attempts: ")),
+                         None)
         if undecided:
             print(result.stdout, end="", flush=True)
             sys.exit(undecided)

@@ -10,6 +10,7 @@
 #include "runtime/g3_heading.h"
 #include "runtime/g3_send.h"
 #include "navigation/pipeline.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -861,10 +862,18 @@ static void ignition_off() {
 static unsigned hook_ms;
 static G3Mailbox* hook_mailbox;
 static int hook_action;   // 0 nothing, 1 cancel during the fsync step, 2 stop during it
+// Functional verdict for the store-thread poll: a result read must be able to
+// return while the store thread is still inside its deliberately blocked
+// fsync. The 5 ms wall bound was a proxy for this and went red when only the
+// observer was descheduled; count the effect instead.
+static std::atomic<unsigned> g3_fsync_active(0);
+static unsigned g3_reads_during_fsync;
 static void slow_fsync() {
+    g3_fsync_active.store(1,std::memory_order_release);
     struct timespec t={time_t(hook_ms/1000),long(hook_ms%1000)*1000000L};nanosleep(&t,0);
     if(hook_action==1)hook_mailbox->cancel_gen.fetch_add(1);
     if(hook_action==2)hook_mailbox->stop.store(1);
+    g3_fsync_active.store(0,std::memory_order_release);
 }
 static int gate_step;
 static int gate_result;
@@ -898,6 +907,7 @@ static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,u
         const uint64_t a=mono();
         const bool done=g3_mailbox_result(m,seq,epoch,r);
         const uint64_t b=mono();if(worst && b-a>*worst)*worst=b-a;
+        if(!done && g3_fsync_active.load(std::memory_order_acquire))++g3_reads_during_fsync;
         if(done)return true;
         struct timespec t={0,10000000};nanosleep(&t,0);
     }
@@ -956,7 +966,13 @@ static void store_thread() {
     CHECK(!g3_mailbox_post(m,line.data(),line.size(),8,1,mono()));        // one slot only
     CHECK(wait_result(m,7,1,&r,&worst));
     CHECK(r.stage==G3_IO_OK && r.latency_ns>=2900000000ULL && mono()-t0>=2900000000ULL);
-    CHECK(worst<5000000ULL);   // polling never blocks on the slow write
+    // Functional, not a 5 ms wall deadline: the nonblocking read must have
+    // returned at least twice while the store thread was inside fsync. A
+    // blocking result read cannot do that. The 10 s watchdog above is the
+    // separate stall bound; descheduling the observer cannot cause a red.
+    CHECK(g3_reads_during_fsync>=2);
+    std::printf("g3 store poll: worst %.3f ms, %u reads during the blocked fsync\n",
+                worst/1e6,g3_reads_during_fsync);
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     CHECK(g3_mailbox_idle(m) && m.runs.load()==1);
     G3Record d;CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7);
@@ -2898,7 +2914,7 @@ static void wheel_freshness_boundary() {
     CHECK(g3_sample(p,T(0)+limit-1,RT).wheels_fresh);
     CHECK(g3_sample(p,T(0)+limit,RT).wheels_fresh);    // inclusive boundary
     CHECK(!g3_sample(p,T(0)+limit+1,RT).wheels_fresh);
-    puts("g3 wheel freshness: 349/350 fresh, 351 stale, reorder 100 ms");
+    puts("g3 wheel freshness: 350 ms -1 ns and exactly fresh, +1 ns stale, reorder 100 ms");
 }
 
 int main(int argc,char** argv) {

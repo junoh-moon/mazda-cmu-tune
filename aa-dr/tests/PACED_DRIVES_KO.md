@@ -15,7 +15,7 @@ per file, not per assertion, because one shared assertion serves many cases.
 
 | File (B rows) | Disposition | Reason |
 | --- | --- | --- |
-| `runtime/test_worker_beta.cpp` (10) | **Converted.** All `g3_send*` scenarios use stepped test time. | Their verdict depends on a fresh wheel stream and on the POSITION cadence; these were the S117b red. |
+| `runtime/test_worker_beta.cpp` (10) | **Three converted.** Only the three B rows in the stepped `g3_send*` cases use test time. The other seven stay real: two `nofix_rearm` rows and five G3 store scenarios. | Their verdict depends on a fresh wheel stream and on the POSITION cadence; these were the S117b red. The seven are re-arm, store-cancel and journal timing. |
 | `runtime/test_g3.cpp` (3) | Kept real; one exact boundary test added. | The store-thread rows measure a real 3 s fsync and a separate thread. `g3_clock_ns(CLOCK_MONOTONIC)` in the store thread is deliberately not the runtime clock. |
 | `runtime/test_journal.cpp` (24), `runtime/test_journal_ring.cpp` (4) | Kept real. | Writer thread, ring condition waits, stdio backlog and file durability. The pure 250 ms flush decision was measured separately in Q17a's journal prototype; changing these live tests would stop testing the real writer. |
 | `collector/test_collector.py` (7), `collector/test_phone_imu_rx.py` (11), `phone_imu/interop/rig.py` (8) | Kept real. | These assert the product's own wall-clock heartbeat, PING, poll and quiesce deadlines under real sockets and a hung peer; input staleness is not the verdict. |
@@ -23,7 +23,7 @@ per file, not per assertion, because one shared assertion serves many cases.
 | `recovery/test_guard.py` (1), `test_guard_persistent.py` (1), `test_guard_waa.py` (5) | Kept real. | A hung selection must release startup within a real deadline. |
 | `packaging/test_waa_stream.py` (7), `test_waa_selftest_timeout_qemu.py` (3) | Kept real. | Stock-`ash` timeout and install budget; a stepped test clock cannot move the shell or QEMU guest. |
 | `navigation/test_live_pipeline.cpp` (1) | Already stepped. | It injects an authored clock through `clock_fn`; no change needed. |
-| `adapter/runtime_assist_test.cpp` (1) | Kept as a pure decision test. | A fixed 150 ms validity slice, not a real-time feed. |
+| `adapter/runtime_assist_test.cpp` (1) | Kept real, wall-clock paced. | The observer polls until 140 ms and must see the explicit withdrawal before 150 ms. This is a real deadline, not a pure decision test; it is converted in the last section. |
 
 The socket queue-full/loss, motion backpressure, `destroy`, fsync, journal-durability
 and gate timing tests are real concurrency or physical-time measurements. They
@@ -42,10 +42,15 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
   `mx5dr_test_clock_on` is set; otherwise it keeps the real `CLOCK_MONOTONIC`.
 - `navigation/channel.cpp::checked_time` uses the same shared clock for the
   250 ms ingress check, so ingress and G3 freshness cannot disagree.
-- The worker acknowledges a completed drain (`mx5dr_test_drain_done`) and a
-  completed turn (`mx5dr_test_worker_turn`). The fixture advances the clock by
-  one authored 20 ms step only after both acknowledgements. A 2 s wall watchdog
-  fails a worker that never acknowledges.
+- The fixture publishes the authored step id after that step's offers are
+  complete. The worker acknowledges the completed turn with the step it
+  processed and the newest input sequence it really drained (inside the
+  receive loop, never on an empty turn). The fixture advances the clock by
+  one authored 20 ms step only after that step's drain reached the last
+  offered sequence and the turn completed. A preceding or empty turn cannot
+  satisfy the wait. A 2 s wall watchdog fails a worker that never makes
+  progress and prints `fixture_step_stall` with the awaited step, the last
+  acknowledgement, and expected versus observed progress before aborting.
 - The paced drive spaces its offers in real time and sets the product clock to
   the authored time of each offer. The product therefore sees a 20 ms input cadence
   no matter how late the host was. Before `pthread_join` the switch is turned
@@ -61,12 +66,16 @@ pairs matched in the pod run).
 - Channel ingress: 249 and 250 ms fresh, 251 ms late; 2000 ms inclusive late
   window, 2001 ms stale. Already in `navigation/test_channel.cpp`.
 - Wheel stream: `G3_WHEEL_GAP_NS` (250 ms) + reorder (100 ms) = 350 ms from the
-  newest **drained** wheel; 349 and 350 ms fresh, 351 ms stale. Added as
-  `wheel_freshness_boundary()` in `runtime/test_g3.cpp`.
-- The paced stale control (`g3_send_nofix_stale`) withholds wheels for 240 ms of
-  authored time while yaw continues; the window ends with `why=wheel_stale`.
-  The healthy drive, including a deliberate 360 ms wall-time feeder pause
-  (`g3_send_nofix_late`), still ends with `why=first_fix`.
+  newest **drained** wheel. The boundary probes are 350 ms − 1 ns and exactly
+  350 ms fresh, 350 ms + 1 ns stale. Added as `wheel_freshness_boundary()` in
+  `runtime/test_g3.cpp`; its printed label used the wrong `349/350/351 ms`
+  units and now names the nanosecond offsets.
+- The paced stale control (`g3_send_nofix_stale`) withholds wheels for 320 ms of
+  authored time while yaw keeps flowing through `skip_wheels`. It closes with
+  `why=wheel_stale` and a wheel age of 360–380 ms against a yaw age of 40–60
+  ms, between the 350 ms limit and a 400 ms cutoff. The healthy drive,
+  including a deliberate 360 ms wall-time feeder pause (`g3_send_nofix_late`),
+  ends with `why=first_fix` and zero late or rejected motion records.
 
 ## Red and green
 
@@ -79,6 +88,46 @@ pairs matched in the pod run).
   `test_g3` (`limit==350000000ULL`) and the paced stale case
   (`q-1130-025252-804870`). Making `g3_sample` always accept stale wheels
   failed both (`q-1130-025408-809031`).
+
+## Fix round after the two reviews (S125b)
+
+Two independent reviews of the paced drives found the same three blockers,
+each confirmed by a run. The fixes stay in test code and test-build seams; the
+shipping `runtime.o` and `channel.o` are unchanged.
+
+- **Clock before consumption.** On `d5f562ae`, holding the worker after its
+  real drain at 5.5 s still ended `first_fix` (`REVIEW advance ms=5520
+  offered=334 received=332 completed=332`, `PROBE_RC 0`). A preceding turn
+  could acknowledge datagrams it had not consumed. Now the fixture publishes
+  the step after the offers and waits for that step's real drain and turn;
+  the held build ends in `fixture_step_stall awaited_step=5500 need_seq=334
+  ack_seq=332`, and a preceding-turn hold releases only after seq 334 is
+  drained.
+- **Wrong sensor in the stale control.** On `d5f562ae`, using yaw age for the
+  wheel check still ended `wheel_stale` (`PROBE_RC 0`), and the outer gap
+  dropped yaw as well as wheels. Now yaw keeps flowing, the wheel gap is
+  320 ms, and the closing ages must fall between the 350 and 400 ms cutoffs.
+  Both the wrong-sensor and 400 ms builds fail.
+- **Disconnected ingress.** On `d5f562ae`, wall-time `checked_time()` produced
+  `late_ingress=9` and still ended `first_fix`. The healthy delayed drive now
+  asserts zero late and zero rejected motion records; the wall-ingress mutant
+  reports `late=12` and fails.
+
+### Retained wall-time verdicts, converted
+
+Each case below was red on `d5f562ae` when only the observer was delayed by
+236 ms. After conversion each passed with six CPU burners and with that same
+236 ms observer delay, and each failed with a deliberately broken product.
+
+| Case | Rule | Effect now asserted | Broken-product proof |
+| --- | --- | --- | --- |
+| `test_g3.cpp` store-thread poll | Functional | At least two result reads return while the store thread is inside its blocked fsync; the 10 s wait is the separate stall watchdog. The 5 ms wall bound is gone. | Nonblocking read made blocking: `line 974: g3_reads_during_fsync>=2` |
+| `test_journal_ring.cpp` pending request | Deadline on a named clock | Without the predicate the named 50 ms timeout is consumed; with an already-ready predicate the wait returns inside one quarter of the named 5 s stall watchdog. | Predicate never ready: `Assertion 'seen<stall_watchdog_ns/4' failed` |
+| `runtime_assist_test.cpp` host ASSIST withdrawal | Functional | The explicit withdrawal reason is observed under a separate 2 s stall watchdog. The old observer stopped at 140 ms and asserted a 150 ms wall deadline. | Withdrawal missing: `Assertion 'withdrawn' failed` |
+
+These are no longer wall-clock paced: a descheduled observer cannot turn a
+correct product red. The 10 ms window between the old 140 ms observer cutoff
+and the 150 ms assertion was the failing proxy, not a product requirement.
 
 ## The separate `destroy` cause
 

@@ -95,17 +95,25 @@ static void wait_requests() {
     Requests r;r.ring=&ring;r.target.store(0);r.done.store(0);r.stop.store(0);r.gap.store(0);
     // Deterministic interleaving in one thread: the consumer has checked
     // (nothing to do), the request and its notify() land, then it waits.
+    // The verdict is the predicate effect, not a 20 ms wall deadline: without
+    // a predicate the request is slept through for the named 50 ms timeout;
+    // with an already-ready predicate the wait must return well inside the
+    // named stall watchdog. A 236 ms observer delay cannot fail the correct
+    // product, but a lost wake-up (predicate never ready) hits the watchdog.
+    const uint64_t request_timeout_ns=50000000ULL;
+    const uint64_t stall_watchdog_ns=5000000000ULL;
     uint64_t begin=now_ns();
-    ring.wait(50000000ULL);                        // nothing pending: sleeps the timeout
+    ring.wait(request_timeout_ns);                 // nothing pending: sleeps the timeout
     assert(now_ns()-begin>=40000000ULL);
     r.target.store(1);ring.notify();               // signal with nobody waiting
     begin=now_ns();
-    ring.wait(50000000ULL);                        // without a predicate the request is missed
+    ring.wait(request_timeout_ns);                 // without a predicate the request is missed
     const uint64_t missed=now_ns()-begin;
     begin=now_ns();
-    ring.wait(5000000000ULL,requests_pending,&r);  // with it: returns at once
+    ring.wait(stall_watchdog_ns,requests_pending,&r);  // with it: returns on the effect
     const uint64_t seen=now_ns()-begin;
-    assert(missed>=40000000ULL && seen<20000000ULL);
+    assert(missed>=40000000ULL);
+    assert(seen<stall_watchdog_ns/4);
     r.target.store(0);
     r.stop.store(1);ring.notify();
     begin=now_ns();ring.wait(5000000000ULL,requests_pending,&r);

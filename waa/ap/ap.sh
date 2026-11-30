@@ -576,8 +576,12 @@ dhcp_fallback() {
     fast_dhcp=no
     stock_dhcp_only=yes
     start_stop_check
-    report_exit dhcp "${dhcp_pid:-}"
     stop_child dhcp || return 1
+    # stop_child has confirmed the child is gone. Wait for its status here: a
+    # death still finishing in the kernel (the guard's POLLHUP wakes this
+    # fallback within milliseconds of the exit) hides from the quick zombie
+    # check, and the row naming the child's exit code would be lost.
+    if [ -n "${dhcp_pid:-}" ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; fi
     log "dhcp_fallback phase=$1"
     start_child dhcp udhcpd -f "$s/dhcp.conf"
 }

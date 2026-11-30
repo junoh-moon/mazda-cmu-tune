@@ -1903,6 +1903,41 @@ static void reverse_park_reference_checks() {
         }
     }
 }
+// The earlier WHEEL gate and the later BETA acceptance are independent of
+// garage reference admission. Give gear its first D just before the last fix
+// so that an earlier clean course cannot hide a refusal.
+static void recovery_reference_window() {
+    enum Guard { IN_WINDOW, NO_REJECTION, TOO_OLD, TOO_SLOW, NO_CHORD, WHEEL_DIFF, CHORD_DIFF };
+    for(Guard guard:{IN_WINDOW,NO_REJECTION,TOO_OLD,TOO_SLOW,NO_CHORD,WHEEL_DIFF,CHORD_DIFF}) {
+        Pipeline p;tunnel(p);
+        const unsigned last=guard==TOO_OLD?23410:17410;
+        const double initial=guard==WHEEL_DIFF?72:36;
+        const double later=guard==TOO_SLOW?14:initial;
+        Plan plan=straight(last+400,initial);
+        plan.fixes.pop_back();
+        plan.wheel=[=](unsigned ms){return ms<12500?initial:later;};
+        double lat=plan.fixes.back().lat;
+        for(unsigned ms=12410;ms<=last;ms+=1000) {
+            const double v=plan.wheel(ms);
+            if(guard!=NO_CHORD || ms<=13410)lat+=v/3.6/111320;
+            const double gps=ms==12410 && guard!=NO_REJECTION?initial+30:
+                guard==WHEEL_DIFF?v+5:v;
+            plan.fixes.push_back(fix_at(ms,lat,gps,guard==CHORD_DIFF?9:0));
+        }
+        plan.each=[=](Pipeline& q,unsigned ms) {
+            if(ms==last/100*100)q.park_gear({T(ms),1,2,4});
+        };
+        run(p,plan);
+        BetaAnchorRecord r;
+        CHECK(p.beta_anchor_record(p.beta_anchor_sequence(),&r) && r.gate==BETA_GATE_ACCEPTED);
+        CHECK(std::isfinite(r.measured_course_deg));
+        if(guard==WHEEL_DIFF)CHECK(std::fabs(r.kmh-r.wheel_kmh-5)<0.05);
+        if(guard==CHORD_DIFF)CHECK(r.measured_course_deg==9);
+        if((guard==IN_WINDOW)!=p.park_body().recovery)
+            std::fprintf(stderr,"garage reference window guard %d: recovery=%d\n",int(guard),p.park_body().recovery);
+        CHECK((guard==IN_WINDOW)==p.park_body().recovery);
+    }
+}
 static void assume_forward_seeds_without_reverse_message() {
     Pipeline p; tunnel(p);
     Plan plan=fast_plan(16000,36,36);
@@ -3216,6 +3251,7 @@ int main() {
     reverse_latch_contradiction_withdraws();
     pending_gps_caps_and_hides();
     shadow_diagnostic_unchanged_by_beta();
+    recovery_reference_window();
     reverse_park_reference_checks();
     assume_forward_seeds_without_reverse_message();
     assume_forward_needs_three_fast_consistent_fixes();

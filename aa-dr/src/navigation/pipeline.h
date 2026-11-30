@@ -224,6 +224,7 @@ struct ParkBody {
     uint64_t fix_ns;
     double heading, uncertainty, turn, abs_turn, moving, rail;
     uint32_t breaks, reverse_discards, wheel_gaps;
+    bool recovery;
     bool continuous(const G3Motion& m, uint32_t gen) const {
         return fix_ns && gen==gear.generation && wheel_gaps==m.wheel_gaps &&
             m.breaks-breaks==m.reverse_discards-reverse_discards;
@@ -419,6 +420,7 @@ public:
     const FaultCalibration& fault_calibration() const { return fault_calibration_; }
     // G3 record-only inputs (read-only views; see G3Motion).
     void park_gear(ParkGear gear) { park_gear_=gear; }
+    void set_garage_reference(bool enabled) { garage_reference_=enabled; }
     const ParkBody& park_body() const { return park_body_; }
     uint32_t gear_generation() const { return park_gear_.generation; }
     const G3Motion& g3_motion() const { return g3_; }
@@ -581,6 +583,8 @@ private:
     G3Motion g3_;
     ParkGear park_gear_=ParkGear();
     ParkBody park_body_=ParkBody();
+    bool garage_reference_=true;
+    uint64_t park_wheel_reject_ns_=0;
     // v1.0.7 outage heading: eps learner (process lifetime, never reset),
     // the gyro shadow core of the current outage and its episode record.
     WheelEps wheel_eps_;
@@ -636,13 +640,16 @@ private:
         bool consistent; // ... and it continues the previous candidate run
         bool resync;     // ... and the run is long enough: the heading is reseeded
         bool reversing;  // a position-only refresh while reverse is latched
-        double innovation;
+        double innovation, chord_error;
+        uint64_t pair_begin_ns;
     };
+    void consider_park_body(const adapter::Observation&,const BetaAnchorRecord&,const CourseCheck&,
+                            double heading,double heading_error);
     BetaAnchorGate evaluate_beta_tracking(const adapter::Observation&,const mx5_dr_snapshot*,
                                          double* heading,double* error,double* ratio,double* weight,
                                          CourseCheck*) const;
     bool beta_pair_continues(const adapter::Observation&) const;
-    bool beta_yaw_turn(uint64_t begin,uint64_t end,double* turn) const;
+    bool beta_yaw_turn(uint64_t begin,uint64_t end,double* turn,double max_rate=0) const;
     bool beta_entry(const adapter::Observation&);
     bool beta_carry_across_return(const adapter::Observation&,const mx5_dr_snapshot&,double stop_dwell);
     void beta_record(const adapter::Observation&,BetaAnchorGate,double ratio,

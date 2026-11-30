@@ -1610,11 +1610,13 @@ private:
         bool lost(const G3Sample& s) const { return lost(s.motion,s.gear_generation); }
     };
     navigation::ParkBody normal_ref_=navigation::ParkBody();
+    navigation::ParkBody body_ref_=navigation::ParkBody();
     navigation::ParkBody stood_ref_=navigation::ParkBody();
     navigation::ParkBody off_ref_=navigation::ParkBody();
     char pending_audit_[224]={};
     ParkProof pending_proof_, disk_proof_;
     bool body_used_, stood_body_, off_body_;
+    uint64_t body_seen_ns_;
     bool ref_valid_, head_valid_, pending_beta_valid_;
     double ref_deg_, ref_unc_, ref_turn_, ref_aturn_, ref_moving_s_, ref_rail_;
     uint32_t ref_breaks_;
@@ -1656,6 +1658,7 @@ private:
         pre_reported_=false;pending_audit_[0]=0;
         pending_proof_=disk_proof_=ParkProof();
         body_used_=stood_body_=off_body_=false;
+        body_ref_=navigation::ParkBody();body_seen_ns_=0;
         ref_valid_=head_valid_=pending_beta_valid_=false;
         ref_deg_=ref_unc_=ref_turn_=ref_aturn_=ref_moving_s_=ref_rail_=0;ref_breaks_=0;ref_ns_=pending_ref_ns_=0;
         pending_discards_=disk_discards_=0;
@@ -1736,21 +1739,37 @@ private:
             ref_valid_=true;ref_deg_=g3_wrap360(s.heading_deg);ref_unc_=s.unc_deg;
             ref_turn_=turn;ref_aturn_=aturn;ref_moving_s_=moving;ref_rail_=rail;ref_breaks_=m.breaks;ref_ns_=s.now?s.now:1;
             normal_ref_={{0,0,0,0},ref_ns_,ref_deg_*G3_PI/180,ref_unc_*G3_PI/180,
-                         turn,aturn,moving,rail,m.breaks,m.reverse_discards,m.wheel_gaps};
+                         turn,aturn,moving,rail,m.breaks,m.reverse_discards,m.wheel_gaps,false};
             head_valid_=true;head_deg_=ref_deg_;head_unc_=ref_unc_;
         }
-        const navigation::ParkBody& b=s.body;
+        const navigation::ParkBody& proposal=s.body;
+        const bool new_body=garage_ && proposal.fix_ns!=body_seen_ns_;
+        if (new_body) {
+            body_seen_ns_=proposal.fix_ns;
+            if (!proposal.recovery && proposal.continuous(m,s.gear_generation)) body_ref_=proposal;
+        }
+        const navigation::ParkBody& b=body_ref_;
         // Once observed at this exact-zero stop, the parked body can keep
         // that reference across a collector close, including the fsync write.
         const bool same_stop=stood_ && stood_body_ && !s.wheels_moving && m.zero_since_ns &&
             m.zero_since_ns==stood_at_.motion.zero_since_ns && b.fix_ns==stood_ref_.fix_ns;
-        body_used_=garage_ && !head_valid_ && m.reverse_discards!=b.reverse_discards &&
-            b.continuous(m,same_stop?stood_ref_.gear.generation:s.gear_generation);
-        if(body_used_) {
-            head_deg_=g3_wrap360((b.heading+turn-b.turn)*180/G3_PI);
-            head_unc_=(b.uncertainty+time_coef(s,true)*(moving-b.moving)+
-                rotation_coef(s,true)*(aturn-b.abs_turn)+rail-b.rail)*180/G3_PI;
-            head_valid_=true;
+        const bool reverse_backup=!head_valid_ && m.reverse_discards!=b.reverse_discards;
+        body_used_=false;
+        if (garage_ && (reverse_backup || (head_valid_ && b.recovery)) &&
+            b.continuous(m,same_stop?stood_ref_.gear.generation:s.gear_generation)) {
+            double deg,unc;
+            const bool tighter=body_choice(s,b,&deg,&unc);
+            if (reverse_backup || tighter) {
+                body_used_=true;head_deg_=deg;head_unc_=unc;head_valid_=true;
+            }
+        }
+        // A recovery competes with the heading already selected for this
+        // stop, which can itself be a confirmed recovery.
+        if (new_body && proposal.recovery && head_valid_ && proposal.continuous(m,s.gear_generation)) {
+            double deg,unc;
+            if (body_choice(s,proposal,&deg,&unc)) {
+                body_ref_=proposal;body_used_=true;head_deg_=deg;head_unc_=unc;
+            }
         }
         // The newest standing tick with a heading; a stale wheel stream keeps
         // it (the bound is G3_OFF_BLIND_MAX_NS at the break).
@@ -1760,6 +1779,20 @@ private:
             stood_ref_=body_used_?b:normal_ref_;
             stood_ref_ns_=stood_ref_.fix_ns;
         }
+    }
+    // Project a confirmed reference using the same park carry terms in
+    // forward and reverse. An overlapping range can replace a wider one.
+    bool body_choice(const G3Sample& s,const navigation::ParkBody& b,double* deg,double* unc) const {
+        const navigation::G3Motion& m=s.motion;
+        const double turn=std::isfinite(m.turn_rad)?m.turn_rad:0;
+        const double moving=std::isfinite(m.moving_s)?m.moving_s:0;
+        const double abs_turn=std::isfinite(m.abs_turn_rad)?m.abs_turn_rad:0;
+        const double rail=std::isfinite(m.rail_excess_rad)?m.rail_excess_rad:0;
+        *deg=g3_wrap360((b.heading+turn-b.turn)*180/G3_PI);
+        *unc=(b.uncertainty+time_coef(s,true)*(moving-b.moving)+
+            rotation_coef(s,true)*(abs_turn-b.abs_turn)+rail-b.rail)*180/G3_PI;
+        return head_valid_ && *unc<head_unc_ &&
+            fabs(g3_wrap180(*deg-head_deg_))<=*unc+head_unc_;
     }
     // Heading uncertainty growth terms. chain: the garage chain (the stored
     // value of a garage-on boot, or a carried flag-4 record): rotation 2 %,
@@ -1965,7 +1998,7 @@ private:
             token_request(s,io_block,true);
             episode_block_="token";return;
         }
-        if(!request_s(s,s,head_valid_,head_deg_,head_unc_,body_used_?s.body.fix_ns:ref_ns_,sync,
+        if(!request_s(s,s,head_valid_,head_deg_,head_unc_,body_used_?body_ref_.fix_ns:ref_ns_,sync,
                       (m.last_speed_ns>stop_id+parked_ns?m.last_speed_ns-stop_id-parked_ns:0)/1e9))return;
         episode_done_=true;if(sync)episode_synced_=true;
     }
@@ -1987,12 +2020,12 @@ private:
         pending_beta_valid_=at.heading_valid;pending_beta_deg_=at.heading_deg;pending_beta_unc_=at.unc_deg;
         pending_discards_=m.discards;
         pending_proof_=ParkProof();
+        const navigation::ParkBody& b=off?off_ref_:body_used_?body_ref_:normal_ref_;
         if(head && (off?off_body_:body_used_))
-            pending_proof_={at.body.gear.generation,m.breaks-m.reverse_discards,m.wheel_gaps,at.motion.zero_since_ns};
+            pending_proof_={b.gear.generation,m.breaks-m.reverse_discards,m.wheel_gaps,at.motion.zero_since_ns};
         pending_ref_ns_=head?ref_ns:0;
         pending_audit_[0]=0;
         if(park_diagnostics_ && garage_ && head) {
-            const navigation::ParkBody& b=off?off_ref_:body_used_?at.body:normal_ref_;
             const navigation::G3Motion& a=at.motion;
             snprintf(pending_audit_,sizeof pending_audit_,
                 ",\"ref\":[%llu,%llu,%u,%u,%u,%.1f,%.1f,%.2f,%.1f,%.1f,%.2f,%u,%llu]",

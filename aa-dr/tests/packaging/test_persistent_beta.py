@@ -364,6 +364,31 @@ class PersistentBetaTests(unittest.TestCase):
         self.assertIn('ok   BOOT  product this boot', verdict)
         self.assertIn('ok   CONF  confirmed', verdict)
 
+    def test_persistent_install_final_lines_match_the_touch_flow(self):
+        """The lines after a persistent install describe the owner's touch
+        flow (the only car-side flow): the touch INSTALL restarts the CMU, the
+        product starts by itself on that boot and every boot after it, and no
+        numbered trial menu or AA dongle swap is part of it. The numbered
+        trial keeps its own sentences where it prints (trial's menu)."""
+        source = (HERE / 'packaging/install.sh').read_text()
+        start = source.index('if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]')
+        end = source.index('[ "$POLICY" = persistent ] || echo', start)
+        block = source[start:end]
+        for stale in ('trial menu 5 once', 'reopen trial menu 2: check PERSIST',
+                      'replace the USB with the AA dongle'):
+            self.assertNotIn(stale, block)
+        for said in ('The touch screen restarts the CMU',
+                     'starts by itself on that boot and every boot after it',
+                     'Stay parked with the engine running and this USB connected',
+                     'the first screen comes back',
+                     'SAVE LOGS keeps the records of the first boot',
+                     'no AA dongle is plugged in',
+                     'a dongle used before stays unplugged'):
+            self.assertIn(said, block)
+        # The wireless sentence belongs to a wireless install only.
+        self.assertLess(block.index('if [ "$WAA" = 1 ]'),
+                        block.index('no AA dongle is plugged in'))
+
     def test_damaged_state_is_not_reported_as_selected(self):
         self.menu1()
         self.set_boot(1)

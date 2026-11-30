@@ -605,9 +605,11 @@ install_end="install_end boot=$install_boot result=ok waa=$install_waa g3_token=
 install_record "$(install_uptime)" "$install_end"
 echo "$(install_uptime) $install_end"
 if [ -z "$ROOT" ] && [ "$POLICY" = persistent ]; then
-    echo 'Install steps finished. Remain parked with the engine running and this USB connected. Choose trial menu 5 once to start the first product boot; later boots start it automatically.'
-    echo 'After CMU restart reopen trial menu 2: check PERSIST enabled, this boot selected yes, ok BETA armed, ok HOOK and ok FENCE.'
-    echo 'Then exit the menu and replace the USB with the AA dongle while parked.'
+    echo 'Install steps finished. The touch screen restarts the CMU, and the product starts by itself on that boot and every boot after it. Stay parked with the engine running and this USB connected until the restart is done.'
+    echo 'After the restart the first screen comes back: it shows what is installed, and SAVE LOGS keeps the records of the first boot.'
+    if [ "$WAA" = 1 ]; then
+        echo 'Wireless Android Auto starts with it, from the car itself: no AA dongle is plugged in, and a dongle used before stays unplugged.'
+    fi
 fi
 [ "$POLICY" = persistent ] || echo "Staged $MODE for one guarded boot. Persistent service configs retain existing touch only. No processes restarted."
 if [ -z "$ROOT" ] && [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then

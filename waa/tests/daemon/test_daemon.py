@@ -4359,6 +4359,8 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.env.update(FIXTURE=str(self.root), PATH=f"{bin}:" + os.environ["PATH"])
         # With FIXTURE set the address fixture is the radio's; this AP is ap.py's.
         (self.root / "address").symlink_to(self.ap / "address")
+        # ap.py models the associated station without launching the hostapd process.
+        (self.root / "hostapd-state").write_text("ENABLED\n")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
     def test_old_radio_keeps_session_measurements(self):

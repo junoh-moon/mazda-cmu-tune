@@ -6,6 +6,7 @@ for the ARM helper that the fixture installer never executes.
 """
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -363,6 +364,69 @@ class PersistentBetaTests(unittest.TestCase):
         screen, verdict = self.status()
         self.assertIn('ok   BOOT  product this boot', verdict)
         self.assertIn('ok   CONF  confirmed', verdict)
+
+    def test_persistent_install_final_block_prints_the_truth_per_case(self):
+        """The owner-facing end block is extracted from install.sh between the
+        install-final markers and RUN, not only read (a source-text test kept
+        its verdict after the wireless echo was moved outside its guard). It
+        runs under the host sh and the car's BusyBox 1.19.2 ash with the
+        variables set for five cases, each asserting the exact lines printed:
+        - wireless on: the neutral sentence plus the wireless sentence;
+        - wireless prepared but off (the owner's TURN OFF): no wireless
+          sentence, because WAA=1 only says the package was prepared;
+        - no wireless (WAA=0): no wireless sentence;
+        - WAA=0 with a valid guard/waa-on left behind (an update from a stick
+          WITHOUT the wireless payload while wireless was in use; test_waa_install
+          builds that state): only the neutral sentence, so this case fails if
+          the [ "$WAA" = 1 ] half of the condition is removed;
+        - one-boot policy: the block prints nothing (the one-boot text
+          follows it in install.sh).
+        install.sh itself promises no restart, no returning first screen and
+        no SAVE LOGS: install.sh is reached from three front ends (unified
+        touch, numbered trial, standalone AA DR touch) and each says its own
+        next step right after."""
+        source = (HERE / 'packaging/install.sh').read_text()
+        self.assertEqual(source.count('# install-final-begin'), 1)
+        self.assertEqual(source.count('# install-final-end'), 1)
+        begin = source.index('\n', source.index('# install-final-begin')) + 1
+        block = source[begin:source.index('# install-final-end', begin)]
+        neutral = ('Install steps finished. Stay parked with the engine running and this USB connected; '
+                   'the screen or menu that started this install says what happens next.')
+        wireless = ('Wireless Android Auto is on: no AA dongle is needed, '
+                    'and a dongle used before stays unplugged.')
+        cases = (
+            ('wireless on', 1, True, 'persistent', [neutral, wireless]),
+            ('owner turned wireless off', 1, False, 'persistent', [neutral]),
+            ('no wireless (WAA=0)', 0, False, 'persistent', [neutral]),
+            ('WAA=0, waa-on left behind', 0, True, 'persistent', [neutral]),
+            ('one-boot policy', 1, True, 'one-boot', []),
+        )
+        for name, argv in self.car_shells():
+            for label, waa, waa_on, policy, want in cases:
+                with self.subTest(shell=name, case=label):
+                    with tempfile.TemporaryDirectory() as base:
+                        (Path(base) / 'guard').mkdir()
+                        if waa_on:
+                            (Path(base) / 'guard/waa-on').write_text('mx5dr-waa-on-v1\n')
+                        else:
+                            (Path(base) / 'guard/waa-owner-off').write_text('mx5dr-waa-owner-off-v1\n')
+                        script = 'BASE=%s\nROOT=\nPOLICY=%s\nWAA=%s\n' % (shlex.quote(base), policy, waa) + block
+                        result = subprocess.run(argv + ['-c', script], text=True, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), want)
+
+    def car_shells(self):
+        """The host sh and the car's own BusyBox ash (qemu-arm): the shells
+        the changed lines run under."""
+        shells = [('sh', ['sh'])]
+        stock = Path(os.environ.get('MX5DR_STOCK_ROOT',
+                                    str(HERE.parent / 'design_inputs/evidence/stock_reference')))
+        busybox = stock / 'bin/busybox'
+        qemu = os.environ.get('QEMU_ARM') or shutil.which('qemu-arm')
+        if not busybox.exists() or not qemu or not Path(qemu).exists():
+            self.fail('stock BusyBox ash unavailable: set MX5DR_STOCK_ROOT and QEMU_ARM')
+        shells.append(('stock-ash', [qemu, '-L', str(stock), str(busybox), 'sh']))
+        return shells
 
     def test_damaged_state_is_not_reported_as_selected(self):
         self.menu1()

@@ -81,6 +81,9 @@ elif name == "iptables":
             + ((d / "policy").read_text() if (d / "policy").exists() else "DROP")
         )
     elif args[0] == "-C":
+        if (d / "miss-first-facts").exists() and (d / "hostapd-configs").exists():
+            (d / "miss-first-facts").replace(d / "first-facts-missed")
+            sys.exit(1)
         sys.exit(0 if rule in rules else 1)
     elif args[0] == "-A":
         p.write_text("".join(r + "\n" for r in rules + [rule]))
@@ -144,12 +147,6 @@ elif name == "iw":
         if "PROBE_PREFLIGHT_CS" in os.environ:
             cs = int(os.environ["PROBE_PREFLIGHT_CS"])
             (d / "probe-uptime").write_text(f"{100 + cs // 100}.{cs % 100:02} 0.00\n")
-        if (d / "guard-release-at-phy").exists():
-            (d / "guard-release").touch()
-            deadline = time.monotonic() + 120
-            while (d / "ap/ready").exists():
-                assert time.monotonic() < deadline, "guard did not withdraw ready during iw phy"
-                time.sleep(0.025)
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
@@ -217,7 +214,13 @@ elif name == "dbus-send":
         mode = (d / "mode").read_text()
     print(f"method return\n   int32 {result}\n   int32 " + mode)
 elif name == "pidof":
-    sys.exit(0 if (d / "other-daemon").exists() else 1)
+    # Like BusyBox pidof: the fixture's "other-daemon" file names the running
+    # daemon's comm (empty: some daemon with a name this call does not list).
+    running = d / "other-daemon"
+    if not running.exists():
+        sys.exit(1)
+    comm = running.read_text().strip()
+    sys.exit(0 if not comm or comm in args else 1)
 elif name == "hostapd_cli" and args[4:] == ["deauthenticate", "ff:ff:ff:ff:ff:ff"]:
     assert args[:4] == ["-p", str(d / "ap/control"), "-i", "wlan0"], args
     if (d / "deauth-fails").exists():
@@ -241,16 +244,18 @@ elif name == "hostapd_cli":
     if (d / "hostapd-status-delay").exists():
         from clock_sleep import advance
         advance(d, (d / "hostapd-status-delay").read_text())
-    if (d / "no-beacon").exists() or (d / "fail-hostapd").exists():
+    if (d / "no-beacon").exists() or (
+        (d / "carrier-gated").exists() and (d / "sys/carrier").read_text().strip() == "0"
+    ):
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
+    if (d / "enable-on-second-status").exists():
+        (d / "enable-on-second-status").replace(d / "initial-disabled")
+        state = "HT_SCAN"
     state = refused() or state
-    # After a channel switch hostapd 2.6 takes the frequency of the kernel's
-    # CH_SWITCH_NOTIFY (hostapd_event_ch_switch): the fixture's "freq" file.
-    # (else the channel of the configuration in force, as hostapd 2.6 reports it)
     conf = d / "ap/hostapd.conf"
     chan = next((int(l[8:]) for l in conf.read_text().splitlines() if l.startswith("channel=")), 6) if conf.exists() else 6
-    freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2407 + 5 * chan
+    freq = 2407 + 5 * chan
     bssid = (d / "bssid").read_text().strip() if (d / "bssid").exists() else "02:10:20:30:40:50"
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
@@ -295,7 +300,8 @@ elif name == "hostapd":
     # hostapd 2.6 exits without removing its stations (radio-claude/REPORT.md):
     # TERM here leaves station-list as it is.
     (d / "kind").write_text("AP")
-    (d / "sys/address").write_text("02:10:20:30:40:51\n")
+    bssid = d / "bssid"
+    (d / "sys/address").write_text(bssid.read_text() if bssid.exists() else "02:10:20:30:40:51\n")
     ctrl = d / "ap/control"
     ctrl.mkdir(exist_ok=True)
     endpoint = ctrl / "wlan0"
@@ -346,8 +352,28 @@ elif name == "udhcpd":
         import signal
         delay = float((d / "dhcp-exit-delay").read_text())
         signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
+    if (d / "hold-dhcp-bind").exists():
+        # Exercise a DHCP process whose socket is still pending at the carrier wait.
+        # A premature STATUS releases it so the old fixture can observe the late bind.
+        while ((d / "hold-dhcp-bind").exists() and
+               "hostapd_cli " not in (d / "calls").read_text()):
+            time.sleep(0.025)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
+    # The fixture's stand-in for UDP 67: when the run directory carries a
+    # "dhcp-port" file, every DHCP process binds that ONE fixed port, and a
+    # second bind beside a live holder fails exactly as the stock applet's
+    # bind beside the native child (EADDRINUSE), before any socket is named
+    # in net/udp. The port frees when the holder's process ends, as the
+    # kernel closes its descriptors. Without the file the ephemeral bind of
+    # the older scenarios stands.
+    if (d / "dhcp-port").exists():
+        try:
+            s.bind(("127.0.0.1", int((d / "dhcp-port").read_text())))
+        except OSError:
+            print("bind: Address already in use", file=sys.stderr)
+            sys.exit(1)
+    else:
+        s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino
     (d / "net/udp").write_text("0: 00000000:0043 0 07 0 0 0 0 0 %d\n" % inode)
     # Like udhcpd -f: runs until stopped (ap.sh sends TERM). The old fixed

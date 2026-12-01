@@ -113,7 +113,7 @@ add_rules() {
     for rule in dhcp tcp; do
         "${rule}_rule" -C 2>/dev/null && continue
         [ "$?" = 1 ] || { error "could not check $rule rule"; return 1; }
-        touch "$s/$rule.owned" && "${rule}_rule" -A || { error "could not add $rule rule"; return 1; }
+        : > "$s/$rule.owned" && "${rule}_rule" -A || { error "could not add $rule rule"; return 1; }
     done
 }
 

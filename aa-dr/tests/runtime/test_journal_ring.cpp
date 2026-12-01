@@ -1,6 +1,7 @@
 // JournalRing (2026-10-06): order across the two classes, drop-oldest of
 // diagnostic rows only, evidence FULL, wrap-around and classification.
 #include "runtime/journal_ring.h"
+#include "physical_timing_fixture.h"
 #include <atomic>
 #include <cassert>
 #include <pthread.h>
@@ -70,13 +71,49 @@ static void held_and_unflushed() {
 }
 // wait(): a request stored before notify() but after the consumer's own
 // check must not be slept through (2026-10-07 re-review).
-struct Requests { JournalRing* ring; std::atomic<uint64_t> target,done; std::atomic<unsigned> stop,gap; };
+namespace PT=physical_timing;
+static const uint64_t ack_bound_ns=2000000000ULL;
+static const uint64_t consumer_wait_ns=5000000000ULL;
+struct Requests {
+    JournalRing* ring;
+    std::atomic<uint64_t> target,done,posted_ns;
+    std::atomic<unsigned> stop,gap;
+    std::atomic<bool> ready;
+    PT::ThreadClock clock;
+    PT::ThreadClock::Stamp exit_stamp;
+
+    explicit Requests(JournalRing& ring):
+        ring(&ring),target(0),done(0),posted_ns(0),stop(0),gap(0),ready(false),clock(PT::lane_enabled()) {}
+};
+static thread_local Requests* stress_consumer;
+
+extern "C" int __real_pthread_cond_timedwait(pthread_cond_t*,pthread_mutex_t*,const timespec*);
+extern "C" int __wrap_pthread_cond_timedwait(pthread_cond_t* cond,pthread_mutex_t* mutex,
+                                            const timespec* until) {
+    const int rc=__real_pthread_cond_timedwait(cond,mutex,until);
+    if(rc==ETIMEDOUT && stress_consumer &&
+       stress_consumer->target.load()>stress_consumer->done.load()) {
+        const uint64_t deadline=uint64_t(until->tv_sec)*1000000000ULL+until->tv_nsec;
+        const uint64_t posted=stress_consumer->posted_ns.load();
+        // A new request racing with an idle timeout did not miss a wake.
+        // A long-pending request still asleep when the wait expires did.
+        if(posted && deadline>=posted && deadline-posted>=ack_bound_ns) {
+            fprintf(stderr,"journal ring request acknowledgement needed the full 5 s wait timeout (request %llu)\n",
+                    (unsigned long long)stress_consumer->target.load());
+            std::abort();
+        }
+    }
+    return rc;
+}
 static bool requests_pending(void* p) {
     Requests& r=*static_cast<Requests*>(p);
     return r.stop.load() || r.target.load()>r.done.load();
 }
 static void* request_consumer(void* p) {
     Requests& r=*static_cast<Requests*>(p);
+    stress_consumer=&r;
+    r.clock.bind(true);
+    r.ready.store(true,std::memory_order_release);
     for(unsigned i=0;;++i) {
         const bool stop=r.stop.load()!=0;
         const uint64_t t=r.target.load();
@@ -85,53 +122,105 @@ static void* request_consumer(void* p) {
         // Injected interleaving: widen the window between the check above
         // and wait() taking the mutex.
         if(r.gap.load() && i%3==0) { if(i%2)sched_yield();else { const struct timespec g={0,20000};nanosleep(&g,0); } }
-        r.ring->wait(5000000000ULL,requests_pending,&r);
+        r.ring->wait(consumer_wait_ns,requests_pending,&r);
     }
+    r.exit_stamp=r.clock.finish();
     return 0;
 }
-static void wait_requests() {
+static int wait_requests() {
     static unsigned char d[400],e[400];
     JournalRing ring(d,sizeof d,e,sizeof e);
-    Requests r;r.ring=&ring;r.target.store(0);r.done.store(0);r.stop.store(0);r.gap.store(0);
+    Requests r(ring);
     // Deterministic interleaving in one thread: the consumer has checked
     // (nothing to do), the request and its notify() land, then it waits.
-    uint64_t begin=now_ns();
-    ring.wait(50000000ULL);                        // nothing pending: sleeps the timeout
-    assert(now_ns()-begin>=40000000ULL);
-    r.target.store(1);ring.notify();               // signal with nobody waiting
-    begin=now_ns();
-    ring.wait(50000000ULL);                        // without a predicate the request is missed
-    const uint64_t missed=now_ns()-begin;
-    begin=now_ns();
-    ring.wait(5000000000ULL,requests_pending,&r);  // with it: returns at once
-    const uint64_t seen=now_ns()-begin;
-    assert(missed>=40000000ULL && seen<20000000ULL);
+    // Both modes measure the ready paths. The native lane judges the 20 ms bound.
+    PT::ThreadClock clock(PT::lane_enabled());
+    PT::observe_suspension();
+    clock.bind();
+    const uint64_t request_timeout_ns=50000000ULL;
+    const uint64_t stall_watchdog_ns=5000000000ULL;
+    const auto timeout_wait=[&](const char* what) {
+        const uint64_t begin=now_ns();
+        ring.wait(request_timeout_ns);
+        const uint64_t elapsed=now_ns()-begin;
+        const bool early=elapsed<40000000ULL;
+        std::printf("PHYSICAL %s %s %.3fms minimum 40.000ms\n",
+                    early && !PT::lane_enabled()?"not-judged":early?"fail":"ok",what,elapsed/1e6);
+        // Scheduling and process suspension can only increase this interval.
+        assert((!early || !PT::lane_enabled()) && "journal ring timeout returned early");
+    };
+    timeout_wait("journal ring empty timeout");
+    r.target.store(1);ring.notify();   // signal with nobody waiting
+    timeout_wait("journal ring timeout without predicate");
+    bool inconclusive=false;
+    const auto ready_wait=[&](const char* predicate) {
+        const PT::ThreadClock::Stamp stamp=clock.start();
+        ring.wait(stall_watchdog_ns,requests_pending,&r);
+        const PT::Sample sample(stamp,clock.finish());
+        const PT::Verdict verdict=sample.verdict(predicate,20000000ULL);
+        if(verdict==PT::FAIL)
+            std::fprintf(stderr,"%s took %.3f ms (limit < 20 ms)\n",predicate,sample.wall/1e6);
+        assert(verdict!=PT::FAIL && "ready journal-ring wait must return in under 20 ms");
+        if(verdict==PT::INCONCLUSIVE)inconclusive=true;
+    };
+    ready_wait("journal ring request-ready");
     r.target.store(0);
     r.stop.store(1);ring.notify();
-    begin=now_ns();ring.wait(5000000000ULL,requests_pending,&r);
-    assert(now_ns()-begin<20000000ULL);
+    ready_wait("journal ring stop-ready");
     r.stop.store(0);
     // Stress: many requests against a consumer thread with an injected gap;
     // a lost wake-up would cost the 5 s timeout.
     r.gap.store(1);
     pthread_t thread;assert(pthread_create(&thread,0,request_consumer,&r)==0);
-    uint64_t worst=0;const unsigned N=3000;
+    const uint64_t watchdog_ns=30000000000ULL;
+    const timespec pause={0,50000};
+    const uint64_t launch=now_ns();
+    while(!r.ready.load(std::memory_order_acquire)) {
+        assert(now_ns()-launch<watchdog_ns && "journal ring consumer did not start");
+        nanosleep(&pause,0);
+    }
+    PT::MaxSample ack(ack_bound_ns),stop_join(ack_bound_ns);
+    const unsigned N=3000;
     for(unsigned i=1;i<=N;++i) {
-        const uint64_t t0=now_ns();
+        PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
+        const PT::ThreadClock::Stamp t0=clock.start();
+        r.posted_ns.store(t0.wall);
         r.target.store(i);ring.notify();
         while(r.done.load()<i) {
-            assert(now_ns()-t0<2000000000ULL);
-            if(i%7==0)sched_yield();
+            assert(now_ns()-t0.wall<watchdog_ns && "journal ring consumer did not acknowledge request");
+            nanosleep(&pause,0);
         }
-        const uint64_t spent=now_ns()-t0;if(spent>worst)worst=spent;
+        const PT::ThreadClock::Stamp finish=clock.finish();
+        PT::ThreadClock::Stamp consumer_end=r.clock.counters(false);
+        consumer_start.wall=t0.wall;
+        consumer_end.wall=finish.wall;
+        PT::Sample sample(consumer_start,consumer_end);
+        sample.include_scheduler(t0,finish);
+        ack.add(sample);
+        if(sample.classify(ack_bound_ns)==PT::FAIL) {
+            ack.verdict("journal ring request acknowledgement");
+            assert(false && "journal ring request acknowledgement exceeded 2 s");
+        }
     }
-    const uint64_t t0=now_ns();
+    PT::ThreadClock::Stamp consumer_start=r.clock.counters(false);
+    const PT::ThreadClock::Stamp t0=clock.start();
     r.stop.store(1);ring.notify();
-    assert(pthread_join(thread,0)==0);
-    const uint64_t join=now_ns()-t0;
-    printf("journal ring wait: missed-without-predicate %.1f ms, with %.3f ms; %u requests worst %.2f ms; stop %.2f ms\n",
-           missed/1e6,seen/1e6,N,worst/1e6,join/1e6);
-    assert(worst<2000000000ULL && join<2000000000ULL);
+    timespec deadline;
+    assert(!clock_gettime(CLOCK_REALTIME,&deadline));
+    deadline.tv_sec+=watchdog_ns/1000000000ULL;
+    assert(!pthread_timedjoin_np(thread,0,&deadline) && "journal ring consumer did not stop");
+    const PT::ThreadClock::Stamp finish=clock.finish();
+    consumer_start.wall=t0.wall;
+    r.exit_stamp.wall=finish.wall;
+    PT::Sample sample(consumer_start,r.exit_stamp);
+    sample.include_scheduler(t0,finish);
+    stop_join.add(sample);
+    const PT::Verdict a=ack.verdict("journal ring request acknowledgement");
+    const PT::Verdict j=stop_join.verdict("journal ring consumer join");
+    assert(j!=PT::FAIL && "journal ring consumer join exceeded 2 s");
+    if(a==PT::INCONCLUSIVE || j==PT::INCONCLUSIVE)inconclusive=true;
+    printf("journal ring stress: %u requests acknowledged\n",N);
+    return inconclusive?77:0;
 }
 // BULK class (2026-10-08): the paced persistent RAW window. Global order
 // with the other classes, drop-oldest within its own ring, never timed for
@@ -179,7 +268,9 @@ static void bulk_class() {
     assert(plain.pop(out,sizeof out,&n,&seq,&evidence,&push,&bulk) && !bulk && !evidence);
     puts("journal ring: BULK rows keep the global order, drop oldest, and are never timed as lag");
 }
-int main() {
+int main(int argc,char** argv) {
+    if(argc==2 && !strcmp(argv[1],"--wait-physical"))return wait_requests();
+    assert(argc==1);
     classification();
     static unsigned char d[600],e[400];
     JournalRing ring(d,sizeof d,e,sizeof e);
@@ -257,7 +348,7 @@ int main() {
     assert(ring.push(big.data(),big.size(),false)==JournalRing::TOO_LARGE);
     held_and_unflushed();
     bulk_class();
-    wait_requests();
+    if(const int result=wait_requests())return result;
     puts("journal ring: push order across classes, wrap-around, drop-oldest diagnostic, evidence FULL passed");
     return 0;
 }

@@ -16,6 +16,10 @@ The voice-link reader (`daemon/calllink.c`) has three gates. `make -C waa test-c
 
 | Removing this behavior | Regression that detects it |
 | --- | --- |
+| The DHCP replacement's journaled start ticks (M4) | `test_guard.py` writes `dhcp.child` with wrong ticks while the table names a socket the replacement owns: no `ready` may come. |
+| The DHCP replacement's socket check (M8) | `test_guard.py` writes the right ticks while the table still names the old inode: no `ready` may come. |
+| The DHCP parser's option-walk bound | `make test-dhcp`'s sanitizer run: the fixture's exact-size malformed packets and the deterministic `dhcp_fuzz.c` make any walk past the packet an ASan error. |
+| One unreadable DHCP socket sample replacing the child | `test_guard.py` hides the UDP table for one pass (no fallback), then empties it (fallback at once). |
 | Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
 | Query fallback and slow acknowledgement | `test_query_deadline_pending_ack` observes exactly one hold within 7 s of the dial, then releases the acknowledgement and reads the offer on the same PTY. |
 | Reset failures on projection activation (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |

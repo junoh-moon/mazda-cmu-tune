@@ -31,11 +31,21 @@ A power cut or SIGKILL during the marked window leaves the recorded count. The f
 
 Routine starts use the requested channel. The worker rechecks the NMS mode, other networking daemons and the interface type before taking ownership. The former regulatory report and managed neighbour scan are absent from routine starts and their saved logs. Channel probing at an owner's stop has its own target-channel check.
 
-The existing `starting radio at uptime` and `ready at uptime` rows give the startup timeline. All the uptime values are in seconds since Linux boot, with 10 ms resolution. `restore_up` is the first idle BLM reply accepted after the restore marker is visible. The time at the head of `starting radio` follows address and firewall setup, before the child launch. `hostapd_up` is the supervisor's timestamp just after forking hostapd. `enabled_up` is the first existing STATUS reply in which the worker sees ENABLED. It measures observation time. The `ready` timestamp follows publication of the shell's ready file. The `ready` row omits the BSSID and gateway IP. After a tuned-to-plain fallback the two child timings describe the plain attempt. A missing clock read appears as `-` in the new fields. No additional polling is used.
+The AP worker writes its private configuration, lease file and recovery choice while the stock BLM boot marker can still be absent. While waiting for the marker, it launches one one-second sleep per tick. The daemon watches the marker directory with inotify and signals the waiting worker when the file appears. The worker rechecks the marker around sleep and reaps the child on wakeup. A missed event falls back to the next one-second tick. The marker grace stays at 60 s, and an indeterminate bus reply still uses the one-second retry. Stock ownership, interface state, routes and firewall are checked after the marker. The durable tuned try precedes the final ownership recheck and any changes to wlan0. Recovery of a previously journalled session still precedes a new start.
+
+The `starting radio at uptime` row gives `marker_up`, `restore_up` (first accepted idle BLM reply), `owner_up` (preflight complete), `marker_polls` (looks with the marker absent) and `owner_rounds` (BLM attempts). The row's leading uptime follows address and firewall setup. On the `ready at uptime` row, `dhcp=native|stock` names which server reached ready (a start that already fell back reports `stock`), `hostapd_up` follows the fork, `carrier_up` is the first observed carrier, `enabled_up` is the first observed ENABLED, and `facts_up` is when the full proof including BLM completes. The leading uptime follows the ready file's atomic rename. Uptime fields use seconds since Linux boot at 10 ms resolution. An unread or unobserved edge is `-`. The AP worker holds the `/tmp` watch until the stock marker appears, the wait expires, or the worker exits, and the daemon removes the watch when the selector no longer needs it either. The worker waits for the marker in one-second ticks and wakes early on the daemon's signal. Before the first readiness round, the worker reads carrier. If carrier is down, it waits for the daemon's wlan0 carrier signal or one one-second fallback tick, then reads carrier again. The ordinary readiness rounds query hostapd at their usual cadence and run the full checks once it reports ENABLED. `link_polls` counts the initial and follow-up carrier observations, and `facts_rounds` counts full checks. A failed tuned attempt gives its counts in the existing `hostapd raw_state=` evidence row. After fallback the ready row describes the plain attempt. Neither success timing row contains an address or credentials.
+
+The private RAM journal `ready` keeps its first line (BLM owner, supervisor PID and start ticks). Its second line contains `v2`, the boot-clock proof timestamp, AP IPv4, BSSID, frequency in MHz, DHCP state, and both children’s PIDs and start ticks. Only a complete proof for the daemon's current worker can replace its startup status call. The native guard still watches the AP.
 
 `pre_ms` and `start_ms` add up to worker entry through readiness. `mark_ms` is the tuned mark write time (`-` when absent). `tuned_mark` and `refused` record what existed when the worker chose its configuration. `txop_be` reports the advertised best-effort TXOP in 32 µs units. Both profiles report `low_ack=0` and `uapsd=0` and keep the stock hostapd 2.6 settings `ap_max_inactivity=300` and `skip_inactivity_poll=0`.
 
 `status` exits zero when ready. Use its `bssid`, `ip` and `frequency_mhz` for the phone, and the same receiver port supplied to `up`. Readiness includes hostapd ENABLED, the requested operating channel, the assigned IPv4 address, an owned DHCP UDP socket and both required firewall accepts. The default private subnet is 192.168.53.0/24. The shell and daemon share `WAA_AP_IP` for the .1 gateway of a /24. The private request file records the address used for cleanup, with 192.168.53.1 assumed for older two-field records. The phone gets a lease in .100–.105. The DHCP configuration supplies a netmask and lease time. Channels 1, 6 and 11 are supported.
+
+When the wireless daemon starts the AP, its supervised `--ap-dhcp` mode serves the six addresses directly on wlan0. The child names itself `waa-dhcp`, so the ownership checks (`pidof hostapd wpa_supplicant udhcpd waa-dhcp`), the stop helper's orphan scan and the daemon's resource rows all see it, and an orphan holding UDP 67 is reported instead of silently blocking the next native start. It sends the same subnet mask and 3,600 s lease as the stock BusyBox applet and reserves declined addresses for 3,600 s. The AP is isolated to its own /24 and the responder omits BusyBox 1.19.2's 2,000 ms ARP wait on a fresh allocation. BusyBox still handles stand-alone `up` and stays available for fallback.
+
+The controller records `dhcp_fallback phase=startup` if the native child fails before readiness and `phase=running` if the child fails after readiness; every such row carries `why=`: a startup fallback is `exit` (the child exited before ready), and a running fallback carries the guard's reason — `hup` (the lifetime FIFO hung up), `socket` (the socket is definitely gone) or `unknown` (three unreadable samples in a row, or a request that named no reason, as an older guard's line does). The guard watches the child's lifetime FIFO in its existing poll loop; a definite socket loss falls back at once, while an unreadable sample needs the third consecutive miss, as the stock-mode checks do. The controller restarts stock DHCP once on the same AP and the guard verifies the replacement's PID, start ticks and socket against the running AP generation. It retains its firewall baseline. The DHCP firewall rule is the same for both servers.
+
+The native child checks that the private run directory is RAM-backed before serving. Its leases live there in the stock lease format, with updates committed before a reply, so BusyBox can answer a pending REQUEST after fallback. `down` removes the lease image, temporary image and both DHCP FIFOs. The native responder records no packet contents. Each refusal step keeps its own exit code, listed in the daemon README, so the worker's `dhcp exited status=` row names the cause on a car with no shell. In fallback, the controller discards the stock child's output because it includes the leased address.
 
 The worker releases its resources on stop, signal, loss of readiness, or a BLM owner change. `down` also recovers an interrupted worker from its private journal. It preserves pre-existing firewall rules. While hostapd still runs the AP, release first deauthenticates every station (`hostapd_cli deauthenticate ff:ff:ff:ff:ff:ff`), waits up to 4 s for `iw dev wlan0 station dump` to show none and then deletes any station left by address; only then are DHCP and hostapd stopped (hostapd gets 8 s). On the car hostapd 2.6 exited with the phone attached, and the later type change hung the Wi-Fi firmware. The rows `teardown` (stations before and after, times) and `teardown_kernel` (new kernel lines `failed to initiate cmd remove peer` and `Hardware recovery`) record each release; no row names the phone. If cleanup fails, resolve the logged cause and retry `down`. The worker reports child exit codes and the observed beacon, address, channel and DHCP facts on readiness failure. It captures available child output in `/var/run/waa-ap/{hostapd,dhcp}.log`. Stock hostapd can exit on a configuration error with an empty output file. Keep the worker outside the service manager's dependency and watchdog paths.
 
@@ -43,50 +53,114 @@ The worker releases its resources on stop, signal, loss of readiness, or a BLM o
 
 The daemon starts the AP on channel 6. Both the tuned and plain hostapd configurations use the requested channel and omit the U-APSD advertisement. An old `WAA_AP_ARM` setting has no effect. The `ready` row reports the channel and `uapsd=0`. The ordinary tuned-to-plain recovery described above still applies.
 
-## Channel switch probe
+## Changing the AP channel (not in the product)
 
-The question: can the AP move to another 2.4 GHz channel while the phone stays joined and the projection's connection survives (only such a switch would ever be used while driving)? Stock hostapd 2.6's `chan_switch` cannot do it on this unit: it sends upstream nl80211 command 102, which the TI-backported cfg80211 does not register. TI's own AP switch is command 103 (`NL80211_CMD_AP_CH_SWITCH`, TI ol_R5.SP8.01), handled down to firmware command 20; on completion mac80211 wakes the transmit queues it stopped when it took the request and sends `NL80211_CMD_CH_SWITCH_NOTIFY` (88), which hostapd 2.6 follows.
+### Start on a different fixed channel
 
-The firmware's AP switch is driven by the beacon (private studies deep-20261124/ch; two of them ran the stock firmware's own code under emulation, `ch/codex/fixture.c` with `run-fixture.sh` loading the image from the private rootfs, and `ch/opus/emu_csa*.py`). Command 20 only arms it. At every beacon update the firmware looks for element 37 (Channel Switch Announcement, `25 03 <mode> <channel> <count>`) in the beacon template; only when it is there does it write the command's count into it, count down once a beacon, retune after the last and raise the completion event (bit 17). Without the element it stays armed for good (100 beacons in the fixture), and so do the host's stopped queues: v1.6.4 sent the bare request and the car answered `req=0 event=0`. With it the fixture counted 5..1, retuned to channel 1 and raised the event. It expects the element to stay while it counts. TI's own hostapd writes the element first, sends 103, and rebuilds the beacon at the completion; the product does the same through the stock hostapd's control socket. No tracked test runs the firmware (that would need its image or its code in the repository); those fixtures are the evidence.
+The daemon selects the channel with `AP_DEFAULT_CHANNEL` in `waa/daemon/daemon.h`.
+Change that constant for a custom build. For standalone testing with the AP stopped,
+use `ap.sh up CHANNEL PORT` with the two-line credentials on stdin. The script's
+`validate` in `waa/ap/lib.sh` accepts 1, 6 and 11. To choose another permitted
+channel in a custom build, also add it to that list. The stock regulatory table
+allows AP operation on channels 1–11. The calibration
+file includes channels 12–13, but the built-in world table marks them passive scan
+and no IBSS, blocking AP use. The only fixed channel-1 session was parked and used
+patched firmware. There is no drive on channel 1 with stock firmware.
 
-When: at an owner's stop (`daemon.stop` from `stop_waa.sh`: SAVE LOGS, TURN OFF, INSTALL, REMOVE), the daemon runs `ap.sh chsw` after it leaves its loop and before it ends the projection and calls `down` (`daemon/main.c`, `daemon/ap.c` `ap_chsw`, bounded at 9 s). So the session is normally still up, and the row says whether its TCP connection survived the move. `ap.sh chsw` runs lock-free beside the supervisor, hostapd and the guard, and does something only when all hold: the AP is ready and its stop not yet requested, `daemon.stop` exists, hostapd is ours, the try of this CMU start is not spent (the mark `chsw.done` is on the RAM disk), exactly one station is listed, hostapd says ENABLED, the target channel is not disabled (`iw phy`). Otherwise there is no row, as before, except `chsw_probe n/a why=no-station` (no phone) and `why=stations sta=<n>` (more than one). Never at a fault, at a shutdown's SIGTERM (no `daemon.stop`) or at the daemon's own releases. After preflight the probe rechecks `ready` and `stop`. If release has begun, it returns silently and preserves the try. Before anything changes the try is spent and the guard is told: `chsw.freq` holds the target, and the guard takes that frequency as hostapd's too (`daemon/guard.c`), so a legitimate switch does not release the AP.
+### Move a running AP
 
-What: from 6 (or 11) to 1, from 1 to 6. `waa-daemon --ch-switch-probe wlan0 FREQ COUNT CONTROL PEER ADDR:PORT` (`daemon/chsw.c`):
+Stock hostapd 2.6's `chan_switch` sends upstream nl80211 command 102, which this TI
+kernel does not register. TI command 103 (`NL80211_CMD_AP_CH_SWITCH`, TI
+ol_R5.SP8.01) reaches firmware command 20. It arms the move while mac80211 stops
+the transmit queues. At each beacon update the firmware looks for element 37
+(Channel Switch Announcement, `25 03 <mode> <channel> <count>`). With that element
+present, it writes the command's count into the beacon, counts down once per
+beacon, retunes and raises completion bit 17. mac80211 wakes the queues and sends
+`NL80211_CMD_CH_SWITCH_NOTIFY` (88). Stock firmware emulation observed counts
+5 through 1 and the completion on channel 1. A bare command 103 stayed armed
+through 100 emulated beacons. The car reproduced the failure in v1.6.4
+(`req=0 event=0`), with transmit queues stopped until the next CMU start.
 
-1. resolves `nl80211` and its `mlme` group and joins it; without them nothing changes and nothing is sent;
-2. reads hostapd's `ieee80211n`, then pings the phone for 0.5 s (every 20 ms, until the end);
-3. `SET vendor_elements 250300<ch><count>` and `UPDATE_BEACON` on hostapd's control socket (mode 0: the phone may keep transmitting). Stock hostapd 2.6 copies `vendor_elements`, any element ID, to the end of the beacon tail and to the probe responses' extra elements, not to association responses, and a runtime `SET` takes effect at `UPDATE_BEACON` (`tests/hostapd_csa.py`, the car's hostapd under qemu with `tests/nl80211_standin.c` standing for the kernel). Both answers must be `OK`; else the element goes out again, the beacon is rebuilt, and no request is sent;
-4. at once command 103 (interface, target, HT20, the same count, no block flags). The completion deadline starts when the send returns (the kernel flushes TX, up to 0.5 s, and sends the firmware command inside it): 0.5 s + (count+2) beacon intervals + 1 s, 2.2 s at count 5;
-5. on command 88 for wlan0: waits (≤ 0.5 s) until hostapd has taken it too (its STATUS names the new frequency; hostapd 2.6 sets channel, frequency and `ieee80211n` from the event, HT20 meaning 1), takes the element out (`SET vendor_elements`), sets `ieee80211n` back when the event changed it, and `UPDATE_BEACON` (the beacon is rebuilt with the new DS and HT channel); then 2 s more of pings. The element is never taken out between the request and the completion;
-6. a refusal (an errno answer, EBUSY included) takes the element out at once: the firmware never got the request, and the element left in would announce a switch that never comes. Without a completion in time nothing more is sent: no retry, the element stays.
+1. In a parked test build, coordinate with the AP guard before attempting a live
+   move. The current guard releases an AP whose frequency differs from the one
+   set at start. Resolve the `nl80211` family and subscribe to its `mlme` multicast
+   group before changing the beacon. Read the original `ieee80211n` value from
+   hostapd's `STATUS`. Before broadcasting the announcement, use `iw phy` to
+   verify that the target channel is present and enabled, since the kernel
+   refuses a `(disabled)` target only after the announcement is already on air.
+2. Use count = max(5, 2 × DTIM + 1). Both tuned (DTIM 1) and plain (DTIM 2)
+   use 5, so a dozing phone can see the announcement in a DTIM beacon. On the
+   hostapd control socket for `wlan0`, send `SET vendor_elements 250300<ch><count>`
+   with each placeholder encoded as one hex byte. Channel 1 at count 5 uses
+   `2503000105`. Mode 0 permits the phone to keep transmitting. Send
+   `UPDATE_BEACON`. Both replies must be `OK` before sending the switch.
+   Stock hostapd 2.6 appends these elements to the beacon tail and to probe
+   responses. A runtime SET takes effect at `UPDATE_BEACON`. If hostapd rejects
+   either command, clear the element and rebuild the beacon immediately.
+3. Send nl80211 command 103 with interface index (u32 attribute 3), target MHz
+   (u32 attribute 38, `2407 + 5 × channel`), HT20 (u32 attribute 39, value 1)
+   and the same count (u32 attribute 170). Wait for event 88 on that interface
+   with the target frequency. Keep element 37 in the beacon throughout the
+   countdown. The old sender allowed 0.5 s for TX flush, (count + 2) beacon
+   intervals of 100 TU each and a further 1 s for completion.
+4. After event 88, allow up to 500 ms for hostapd's `STATUS` to show the target
+   frequency. Clear the element with `SET vendor_elements ` (include the space
+   for the empty value), restore `ieee80211n` if the event changed it, then send
+   `UPDATE_BEACON` to rebuild the DS and HT channel fields.
+   If the clearing SET fails, skip `UPDATE_BEACON` because it would put the
+   element back on air. If command 103 is refused, clear the element and rebuild
+   the beacon immediately, with the same check on the clearing SET.
+   If command 103 was accepted or went unanswered and no completion arrives,
+   leave the element in place and do not retry, since the firmware may still
+   be armed. The earlier failure required a CMU restart.
 
-The count is max(5, 2 × DTIM + 1): 5 with the tuned file (DTIM 1) and with the plain one (hostapd's DTIM 2), so a dozing phone sees at least one DTIM beacon with the announcement. The shell budgets 8.5 s of the daemon's 9 s deadline. The preflight may take up to 1.5 s before the sender starts. The sender gets 6 s with a further second reserved for the stock timeout watcher. The optional station table read after it requires 3 s still available. In the normal case the probe takes about 3.5 s (0.5 s before the request, about 0.6 s to completion, 2 s after it). `tests/teardown.py` checks that the daemon's 9 s for it and the rest of its stop still fit `stop_waa.sh`'s 120 s.
+### What the car showed
 
-The rows (numbers only; nothing that names the phone or the network):
+Four moves completed, three from channel 6 to 1 and one from 1 to 6.
+Completion came 461–608 ms after the request. There were zero disconnect
+events, and the phone was heard within 10–170 ms after the move. The projection
+TCP connection stayed established with 3–10 additional retransmissions.
+Pings went unanswered for 758–835 ms in three moves and 1,550 ms in the
+remaining patched-firmware move. While music played, an audio gap lasted
+836 ms or 1,363 ms, comparable to the corresponding ping gap. Preflight took
+1.0–1.15 s. Video was flowing in zero completed moves. The stop ended each
+session after the probe's measurement window, so the effect on running video
+and a sustained session on the new channel remains unknown.
 
-```
-chsw_probe set=1 update=1 req=0 req_ms=40 event=1 event_ms=620 from=2437 to=2412 count=5 event_freq=2412 clear=1 ht=1 hostapd_freq=2412 sta_before=1 sta_after=1 inactive_ms=40 signal=-45 sta_events=0/0 ms=3480
-chsw_link ping_gap_ms=180 ping_lost=0/131 tcp0=1/0/0/12/0 tcp1=1/0/0/40/0
-```
+The owner removed the probe because the drive records gave no evidence that a
+channel move would help and the observed interruption was too long for driving.
 
-- `set`, `update`: hostapd's answers to the element and the beacon update: `1` OK, `0` something else, `-1` none within 0.4 s, `-2` not asked.
-- `req`: the kernel's answer to command 103: 0 accepted, an errno otherwise (95 EOPNOTSUPP: no handler or not an AP; 22 EINVAL: an attribute or the channel; 16 EBUSY: a switch already pending; 1 EPERM: not root), -1 no answer or not sent. `req_ms`: how long the send itself took (the kernel's flush and firmware command run in it; -1 not sent).
-- `event`, `event_ms`, `event_freq`: whether the completion came (`1`: command 88 for wlan0 naming the target; `2`: only one naming another frequency or none, `0`: none within the deadline), its time from the request, the frequency it named.
-- `clear`: the element out again (`1` both answers OK, `0` not, `-2` not tried: no completion). `ht`: hostapd's `ieee80211n` after the event: `1` as at the start, `2` set back, `0` could not be set back, `-1` unknown (no completion).
-- `hostapd_freq`: hostapd's frequency at the end (0 unknown). `sta_before`, `sta_after`, `inactive_ms`, `signal`: stations listed before and after, and for the first one the time since it was last heard and its signal (`n/a` when the shell had less than 3 s left). A listed station is no proof of a joined phone; a small `inactive_ms` after the switch is. `sta_events`: hostapd's `AP-STA-DISCONNECTED`/`AP-STA-CONNECTED` events during the probe (`-` none could be attached). `ms`: the probe's time.
-- `ping_gap_ms`, `ping_lost`: the pings to the phone every 20 ms from 0.5 s before the request to 2 s after the completion (to the deadline without one): the longest time without an answer, and unanswered of sent (`-` no address or no raw socket).
-- `tcp0`, `tcp1`: the projection's connection (the receiver's address and port, from the kernel's inet_diag) before and after: `state/retransmits/backoff/ms since the last data received/total retransmissions` (state 1 is established); `-` no such connection (no projection).
+The last tree with the sender and tests is
+`cceadd1d0044d78f3f33ede6b139ab74c66e9469`. See `waa/daemon/chsw.c`,
+`chsw_probe` in `waa/ap/ap.sh`, `waa/ap/tests/hostapd_csa.py` and
+`waa/tests/daemon/chsw_test.c`.
 
-How to read it:
+### Historical journal rows written by v1.6.4–v1.6.9 only
 
-- `event=1 clear=1 sta_after=1` with a small `inactive_ms`, `sta_events=0/0`, a `ping_gap_ms` well under a second and `tcp1` still `1/…`: a switch without a drop is possible on this unit, with the projection alive. The gap is what the phone saw.
-- `event=1` with `sta_events=1/…`, unanswered pings to the end, or `tcp1=-`: the radio moved but the phone did not follow (it may not honour the announcement, or missed it while dozing). A switch drops the phone.
-- `req=0 event=0`: accepted with the element in the beacon, never completed. The transmit queues stay stopped until the next CMU start (neither mac80211 nor TI's driver clears a pending AP switch when the role stops); the stop that follows ends the AP anyway. The `teardown` rows show whether the release still worked. `req_ms` near 2500 points at the firmware command timing out.
-- `set=0`/`update=0` (or `-1`): hostapd refused the element: nothing was sent, the beacon is as it was.
-- `req=95`, `22`, `16` or another errno: the kernel refused; the element was taken out at once.
-- `chsw_probe n/a why=…`: no answer this time (`no-station`, `stations sta=<n>`, `no-sender`, `status` (hostapd not ENABLED or unreadable), `target to=<MHz>` (the target disabled or the phy unreadable), `slow` (preflight exceeded 1.5 s, so the sender never ran), `mark`, `guard` (the frequency file), `timeout` (the sender killed at 6 s; its line is lost), `sender` (a build without the mode), `output`, `not-sent req=<errno>` (no nl80211 family or `mlme` group: nothing changed)). The try is spent from `mark` on; before that a later stop of the same CMU start tries again.
+- `chsw_probe` fields `set` and `update` report hostapd's replies to the
+  announcement and beacon update (1 OK, 0 refused, −1 timed out, −2 untried).
+  `from`, `to`, `event_freq` and `hostapd_freq` are MHz (0 unknown).
+  `count` is in beacon intervals. `req` is 0 for acceptance, a positive errno
+  for refusal or −1 for no answer or no send. `req_ms` measures the send and
+  `event_ms` measures request to event (−1 unavailable). `event` is 0 for no
+  completion, 1 for the target, or 2 for a notification with a different or
+  missing frequency. `clear` is 1 if element removal and the beacon update
+  both succeeded, 0 if either failed or −2 if untried. `ht` is −1 unknown,
+  0 restore failed, 1 unchanged or 2 restored. `sta_before` and `sta_after` count listed
+  stations. `inactive_ms` is time since the first station was heard, `signal`
+  is in dBm and `sta_events` is disconnects/connects (dash if unavailable).
+  `ms` is total probe time. An `n/a why=…` row gives the skip or failure
+  reason. `sta` gives the count for `stations`, `to` gives the rejected target
+  for `target`, and `req` gives the setup errno for `not-sent`. In v1.6.4,
+  `ping` is one post-switch ping (`ok`, `no`, or `n/a`), and the `budget`
+  skip reports `left_ms` and `need_ms` for teardown.
+- `chsw_link` fields `ping_gap_ms` and `ping_lost` show the longest interval
+  without a ping reply and the unanswered/sent counts. `tcp0` and `tcp1`
+  describe the projection TCP connection before and after the move as
+  state/current retransmissions/backoff/ms since last received data/total
+  retransmissions. State 1 is established. A dash marks unavailable data.
 
-What one SAVE LOGS cannot tell: how long the phone was deaf on air (no monitor), whether the probe responses' copy of the element (hostapd's count, not the firmware's) confused the phone, and anything about a switch while driving; the stop that follows ends the AP seconds later, so a session that survived the move is not watched for long.
+## AP test coverage
 
 `tests/run.sh` runs unprivileged lifecycle and rule tests, then repeats shell/configuration tests with the stock ARM BusyBox. The stock 1.19.2 ash also runs the real `up`, live `status`, `down`, cleanup trap and child-journaling shell through qemu-user. These lifecycle cases use host utilities and isolated network commands. Both bus calls must receive the service socket address. The gate checks the installed firewall rules, child identities, private configuration, restored link, missing startup markers, the adapter-absent mode reply and the low-memory refusal. A stand-in guard validates its arguments and exits 17, which the stock supervisor propagates after cleanup. The daemon suites exercise the real native guard on host and ARM with the host shell driving the AP script. The separate stock-rootfs run exercises the stock configuration and rule utilities. Slow beacons, NMS takeover, partial cleanup, stale journals, crash recovery and child exit-code injection run under the host shell. Missing private firmware or emulation tools give exit 77. Test overrides are `WAA_STOCK`, `QEMU_ARM` and `WAA_PROOT`. The host tests model NMS, hostapd and the packet filter. A real radio and phone are required for over-the-air validation.
 

@@ -24,7 +24,6 @@
    inside each stall row, radio_pick once, radio_confirm once a boot. */
 #define _GNU_SOURCE
 #include "daemon.h"
-#include "chsw.h"
 #include "fwread.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -51,6 +50,158 @@ static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
+
+/* Generic netlink controller (linux/genetlink.h, stable since 2.6.23). */
+enum {
+    GENL_CTRL = 0x10,
+    CTRL_GETFAMILY = 3,
+    CTRL_NEWFAMILY = 1,
+    CTRL_FAMILY_ID = 1,
+    CTRL_FAMILY_NAME = 2,
+    CTRL_MCAST_GROUPS = 7,
+    CTRL_GRP_NAME = 1,
+    CTRL_GRP_ID = 2,
+    MSG_ERROR = 2,          /* NLMSG_ERROR */
+    F_REQUEST = 1,          /* NLM_F_REQUEST */
+    HDR = 16,               /* struct nlmsghdr */
+    GENL = 4,               /* struct genlmsghdr */
+    TYPE_MASK = 0x3fff,     /* without NLA_F_NESTED / NLA_F_NET_BYTEORDER */
+};
+
+static size_t align4(size_t n)
+{
+    return (n + 3) & ~(size_t)3;
+}
+
+static size_t header(uint8_t *p, size_t len, unsigned type, unsigned flags, uint32_t seq, unsigned cmd,
+                     unsigned version)
+{
+    p32(p, (uint32_t)len);
+    p16(p + 4, type);
+    p16(p + 6, flags);
+    p32(p + 8, seq);
+    p32(p + 12, 0); /* the kernel */
+    p[16] = (uint8_t)cmd;
+    p[17] = (uint8_t)version;
+    p[18] = p[19] = 0;
+    return HDR + GENL;
+}
+
+static size_t family_request(uint8_t *buf, size_t cap, uint32_t seq)
+{
+    static const char name[] = "nl80211";
+    size_t len = HDR + GENL + 4 + sizeof name;
+    if (cap < len)
+        return 0;
+    size_t at = header(buf, len, GENL_CTRL, F_REQUEST, seq, CTRL_GETFAMILY, 1);
+    p16(buf + at, 4 + sizeof name);
+    p16(buf + at + 2, CTRL_FAMILY_NAME);
+    memcpy(buf + at + 4, name, sizeof name);
+    return len;
+}
+
+/* Walks attributes in [p, p + len); calls fn for each well-formed one. */
+typedef void (*attr_fn)(unsigned type, const uint8_t *data, size_t len, void *arg);
+static void family_attrs(const uint8_t *p, size_t len, attr_fn fn, void *arg)
+{
+    size_t at = 0;
+    while (len - at >= 4) {
+        size_t alen = g16(p + at);
+        if (alen < 4 || alen > len - at)
+            return;
+        fn(g16(p + at + 2) & TYPE_MASK, p + at + 4, alen - 4, arg);
+        at += align4(alen);
+        if (at > len)
+            return;
+    }
+}
+
+struct group {
+    int mlme;
+    uint32_t id;
+};
+static void group_attr(unsigned type, const uint8_t *d, size_t len, void *arg)
+{
+    struct group *g = arg;
+    if (type == CTRL_GRP_NAME && len >= 5 && !memcmp(d, "mlme", 5))
+        g->mlme = 1;
+    else if (type == CTRL_GRP_ID && len == 4)
+        g->id = g32(d);
+}
+static void groups_attr(unsigned type, const uint8_t *d, size_t len, void *arg)
+{
+    (void)type;
+    struct group g = {0, 0};
+    family_attrs(d, len, group_attr, &g);
+    if (g.mlme && g.id)
+        *(uint32_t *)arg = g.id;
+}
+struct family {
+    uint16_t id;
+    uint32_t mlme;
+};
+static void family_attr(unsigned type, const uint8_t *d, size_t len, void *arg)
+{
+    struct family *f = arg;
+    if (type == CTRL_FAMILY_ID && len >= 2)
+        f->id = (uint16_t)g16(d);
+    else if (type == CTRL_MCAST_GROUPS)
+        family_attrs(d, len, groups_attr, &f->mlme);
+}
+
+/* Each whole netlink message of a datagram; a length past its end stops the walk. */
+typedef int (*msg_fn)(const uint8_t *m, size_t len, void *arg);
+static int messages(const uint8_t *buf, size_t len, msg_fn fn, void *arg)
+{
+    size_t at = 0;
+    while (len - at >= HDR) {
+        size_t mlen = g32(buf + at);
+        if (mlen < HDR || mlen > len - at)
+            return -1;
+        int rc = fn(buf + at, mlen, arg);
+        if (rc != -1)
+            return rc;
+        at += align4(mlen);
+        if (at > len)
+            return -1;
+    }
+    return -1;
+}
+
+/* The kernel's answer to seq: 0 or its positive errno; -1 not that answer. */
+static int error_of(const uint8_t *m, size_t len, uint32_t seq)
+{
+    if (g16(m + 4) != MSG_ERROR || len < HDR + 4 || g32(m + 8) != seq)
+        return -1;
+    int32_t err = (int32_t)g32(m + HDR);
+    return err > 0 || err < -4095 ? -1 : -err;
+}
+
+struct family_query {
+    uint32_t seq;
+    struct family f;
+};
+static int family_msg(const uint8_t *m, size_t len, void *arg)
+{
+    struct family_query *q = arg;
+    int err = error_of(m, len, q->seq);
+    if (err > 0)
+        return err;
+    if (g16(m + 4) != GENL_CTRL || g32(m + 8) != q->seq || len < HDR + GENL || m[16] != CTRL_NEWFAMILY)
+        return -1;
+    family_attrs(m + HDR + GENL, len - HDR - GENL, family_attr, &q->f);
+    /* Keep the existing check that the controller names the nl80211 mlme group. */
+    return q->f.id && q->f.mlme ? 0 : ENOENT;
+}
+
+static int family_answer(const uint8_t *buf, size_t len, uint32_t seq, uint16_t *family)
+{
+    struct family_query q = {seq, {0, 0}};
+    int rc = messages(buf, len, family_msg, &q);
+    if (!rc)
+        *family = q.f.id;
+    return rc;
+}
 
 size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint32_t phy, unsigned field)
 {
@@ -377,13 +528,13 @@ static void worker(int fd, uint32_t phy, int netlink)
     struct timeval limit = {.tv_sec = FWR_TIMEOUT_MS / 1000, .tv_usec = FWR_TIMEOUT_MS % 1000 * 1000};
     uint8_t buf[2048];
     uint16_t family = 0;
-    uint32_t seq = 1, mlme;
+    uint32_t seq = 1;
     if (nl >= 0 && !bind(nl, (struct sockaddr *)&me, sizeof me) &&
         !setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit)) {
-        size_t n = chsw_family_request(buf, sizeof buf, seq);
+        size_t n = family_request(buf, sizeof buf, seq);
         if (n && sendto(nl, buf, n, 0, (struct sockaddr *)&kernel, sizeof kernel) == (ssize_t)n) {
             ssize_t got = recv(nl, buf, sizeof buf, 0);
-            if (got <= 0 || chsw_family_answer(buf, (size_t)got, seq, &family, &mlme))
+            if (got <= 0 || family_answer(buf, (size_t)got, seq, &family))
                 family = 0;
         }
     }

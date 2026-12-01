@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#if defined(MX5DR_TEST_STEP_CLOCK) || defined(MX5DR_TEST_JOURNAL_TURN)
+#include <atomic>
+#endif
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -13,9 +16,38 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef MX5DR_TEST_STEP_CLOCK
+// Test-build ingress clock: the paced-drive fixture advances the same shared
+// monotonic clock as runtime.cpp. The product build compiles the real clock.
+extern "C" {
+extern std::atomic<uint64_t> mx5dr_test_clock_ns;
+extern std::atomic<unsigned> mx5dr_test_clock_on;
+// Test-only counters: a healthy stepped drive must admit every motion record
+// on time. Disconnecting this ingress clock makes them count late arrivals.
+extern std::atomic<uint64_t> mx5dr_test_late_ingress;
+extern std::atomic<uint64_t> mx5dr_test_rejected_ingress;
+void mx5dr_test_motion_send(uint64_t seq);
+bool mx5dr_test_motion_read(uint64_t seq);
+}
+#endif
+
+#ifdef MX5DR_TEST_JOURNAL_TURN
+extern "C" std::atomic<uint64_t> mx5dr_test_journal_receipt_ns;
+#endif
+
 namespace mx5 { namespace navigation {
 namespace {
 uint64_t checked_time() {
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))
+        return mx5dr_test_clock_ns.load(std::memory_order_acquire);
+#endif
+#ifdef MX5DR_TEST_JOURNAL_TURN
+    // The one-in-flight writer fixture authors ingress time. It measures
+    // physical receive age separately, including any observer pause.
+    const uint64_t receipt=mx5dr_test_journal_receipt_ns.load(std::memory_order_acquire);
+    if(receipt)return receipt;
+#endif
     timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now) || now.tv_sec<0)return 0;
     return uint64_t(now.tv_sec)*1000000000ULL+now.tv_nsec;
@@ -129,6 +161,12 @@ ReceiveResult inspect_motion_datagram(const MotionDatagram& packet,uid_t expecte
         if(d.reason==RECEIVE_OK)*out=e;
         else d.rejected=e;
     }
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire)) {
+        if(d.late)mx5dr_test_late_ingress.fetch_add(1,std::memory_order_relaxed);
+        if(d.reason!=RECEIVE_OK)mx5dr_test_rejected_ingress.fetch_add(1,std::memory_order_relaxed);
+    }
+#endif
     if(diagnostic)*diagnostic=d;
     return d.reason==RECEIVE_OK?CHANNEL_EVENT:CHANNEL_FAULT;
 }
@@ -165,6 +203,9 @@ ReceiveResult MotionReceiver::receive(RawEvent* out,ReceiveDiagnostic* diagnosti
                         diagnostic->checked_ns=checked_time(); }
         return CHANNEL_FAULT;
     }
+#ifdef MX5DR_TEST_STEP_CLOCK
+read_motion:
+#endif
     unsigned char bytes[MOTION_RECORD_SIZE];
     union { cmsghdr alignment; unsigned char bytes[CMSG_SPACE(sizeof(ucred))]; } ancillary;
     memset(&ancillary,0,sizeof(ancillary));
@@ -173,6 +214,10 @@ ReceiveResult MotionReceiver::receive(RawEvent* out,ReceiveDiagnostic* diagnosti
     msg.msg_controllen=sizeof(ancillary.bytes);
     ssize_t n=recvmsg(fd_,&msg,MSG_DONTWAIT);
     const int receive_errno=errno;
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(n==MOTION_RECORD_SIZE && mx5dr_test_clock_on.load(std::memory_order_acquire) &&
+       mx5dr_test_motion_read(get(bytes+16,8)))goto read_motion;
+#endif
     if(n<0 && (receive_errno==EAGAIN || receive_errno==EWOULDBLOCK || receive_errno==EINTR))return CHANNEL_EMPTY;
     const uint64_t now=checked_time();
     if(n<0) {
@@ -203,6 +248,9 @@ bool MotionSender::open_channel(const char* name) {
 bool MotionSender::send_event(const RawEvent& e) {
     unsigned char bytes[MOTION_RECORD_SIZE];sockaddr_un a;socklen_t n;
     if(fd_<0 || !encode_motion(e,bytes) || !address(name_,&a,&n))return false;
+#ifdef MX5DR_TEST_STEP_CLOCK
+    if(mx5dr_test_clock_on.load(std::memory_order_acquire))mx5dr_test_motion_send(e.receive_seq);
+#endif
     return sendto(fd_,bytes,sizeof(bytes),MSG_DONTWAIT|MSG_NOSIGNAL,
                   reinterpret_cast<sockaddr*>(&a),n)==static_cast<ssize_t>(sizeof(bytes));
 }

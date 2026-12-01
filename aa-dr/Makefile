@@ -65,7 +65,7 @@ $(BUILD)/test_request_handoff: tests/runtime/test_request_handoff.cpp src/runtim
 $(BUILD)/test_request_status: tests/runtime/test_request_status.cpp src/runtime/request_trace.cpp src/runtime/request_trace.h | $(BUILD)
 	$(CXX) $(CXX_WARN) src/runtime/request_trace.cpp tests/runtime/test_request_status.cpp -pthread -o $@
 $(BUILD)/test_journal_ring: tests/runtime/test_journal_ring.cpp src/runtime/journal_ring.h | $(BUILD)
-	$(CXX) $(CXX_WARN) $< -pthread -o $@
+	$(CXX) $(CXX_WARN) $< -Wl,--wrap=pthread_cond_timedwait -pthread -o $@
 $(BUILD)/test_log_profile: tests/runtime/test_log_profile.cpp src/runtime/log_profile.h src/runtime/journal_ring.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h src/navigation/channel.h src/adapter/adapter.h src/navigation/pipeline.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $< -o $@
 $(BUILD)/test_yaw_rows: tests/runtime/test_yaw_rows.cpp src/runtime/log_profile.h src/runtime/journal_ring.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h src/navigation/channel.h src/adapter/adapter.h src/navigation/pipeline.h | $(BUILD)
@@ -82,12 +82,16 @@ $(BUILD)/yaw_replay: tests/runtime/yaw_replay.cpp src/runtime/log_profile.h src/
 	$(CXX) $(CXX_WARN) $< -o $@
 $(BUILD)/test_journal_queue: tests/runtime/test_journal_queue.cpp src/runtime/journal_queue.h src/adapter/adapter.h src/runtime/request_trace.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $< -pthread -o $@
+MOTION_SENDER_FIXTURE = tests/runtime/motion_sender_fixture.h tests/runtime/datagram_sender_fixture.h
+$(addprefix $(BUILD)/,test_journal test_worker_session test_worker_beta test_channel): $(MOTION_SENDER_FIXTURE)
+$(BUILD)/test_chan_channel: tests/runtime/datagram_sender_fixture.h
+
 $(BUILD)/test_journal: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/motion_batch.h tests/runtime/test_journal.cpp $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
-	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_journal.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp tests/runtime/motion_sender_fixture.h $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
-	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_session.cpp -ldl -lpthread -lrt -lm -o $@
-$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/motion_sender_fixture.h tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
-	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -lpthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_JOURNAL_TURN $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_journal.cpp -ldl -lpthread -lrt -lm -o $@
+$(BUILD)/test_worker_session: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp tests/runtime/stepped_clock_fixture.h $(ADAPTER) src/runtime/loader.cpp | $(BUILD)
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STEP_CLOCK $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_session.cpp tests/runtime/stepped_clock_fixture.cpp -ldl -lpthread -lrt -lm -o $@
+$(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp tests/runtime/stepped_clock_fixture.h tests/runtime/datagram_sender_fixture.h tests/runtime/motion_sender_fixture.h tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) | $(BUILD)
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STEP_CLOCK $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync -ldl -lpthread -lrt -lm -o $@
 # Journal byte-rate harness (full vs persistent profile, synthetic drive in
 # simulated time; validation/PERSISTENT_LOGGING_2026-10-06.md).
 $(BUILD)/log_rate: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/log_rate.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/raw_hold.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h | $(BUILD)
@@ -161,8 +165,8 @@ test-adapter: $(BUILD)/test_context_pool_atfork_failure $(BUILD)/test_context_po
 # G3 record-only heading carry-over (validation/G3_RECORD_ONLY_2026-10-11.md).
 $(BUILD)/test_raw_hold: tests/runtime/test_raw_hold.cpp tests/runtime/raw_reader.h src/runtime/raw_hold.h src/runtime/zlib_dyn.h src/runtime/storage.h src/runtime/log_profile.h | $(BUILD)
 	$(CXX) $(CXX_WARN) tests/runtime/test_raw_hold.cpp -ldl -lpthread -o $@
-$(BUILD)/test_g3: tests/runtime/test_g3.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_g3: tests/runtime/test_g3.cpp src/runtime/g3_heading.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_STORE_POLL $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_acc_cap: tests/runtime/test_acc_cap.cpp src/runtime/acc_cap.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_acc_cap.cpp -o $@
 # Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
@@ -191,7 +195,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_stale_speed
 	@set -e; for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do $(BUILD)/test_runtime_lds_association $$scenario; done
 	$(BUILD)/test_assist_worker
-	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do $(BUILD)/test_runtime_assist $$scenario; done
+	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_runtime_assist $$scenario; done
 	$(BUILD)/test_runtime
 	$(BUILD)/test_request_trace
 	$(BUILD)/test_request_observer
@@ -207,20 +211,37 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_journal
 	$(BUILD)/test_journal --adapter-fault
 	$(BUILD)/test_journal --late-adapter-fault
-	$(BUILD)/test_journal --writer
+	sh tests/runtime/run_fixture_case.sh $(BUILD)/test_journal --writer-isolation
+	$(BUILD)/test_journal --writer-other
 	@set -e; for scenario in startup during query invalid healthy; do $(BUILD)/test_journal --storage $$scenario; done
 	$(BUILD)/test_model_session
 	$(BUILD)/test_model_session_reset
 	$(BUILD)/test_model_session_reset bus
 	$(BUILD)/test_model_session_input
-	@set -e; for case in destroy recreate status failed_create ambiguous inflight bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight bus_free_inflight bus_late_same; do sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session $$case; done
-	MX5DR_TEST_STALE_RAW=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session bus_reuse
+	$(MAKE) test-stepped-shadow
 	$(BUILD)/test_worker_beta motion_backpressure
-	@set -e; for case in main main_no_reverse contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed g3_park g3_stop g3_fault g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir g3_stop_moved; do $(BUILD)/test_worker_beta $$case; done
+	sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta g3_stop
+	$(MAKE) test-stepped-beta test-stepped-g3-send
+	@set -e; for case in g3_park g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir g3_stop_moved; do $(BUILD)/test_worker_beta $$case; done
 	@set -e; for case in g3_garage g3_cancel g3_move; do sh tests/runtime/run_worker_beta_timing.sh $(BUILD)/test_worker_beta $$case; done
-	@MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_on.txt $(BUILD)/test_worker_beta g3_send && MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_off.txt $(BUILD)/test_worker_beta g3_send_off && python3 tests/runtime/g3_send_identity.py $(BUILD)/g3_send_on.txt $(BUILD)/g3_send_off.txt
-	MX5DR_TEST_SLOW_YAW=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session bus_reuse
-	@set -e; for case in bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight; do MX5DR_TEST_PREGAP=1 sh tests/runtime/run_worker_session.sh $(BUILD)/test_worker_session $$case; done
+
+# Shared runtime tests and the native physical lane use the same drive lists.
+.PHONY: test-stepped-beta test-stepped-g3-send test-stepped-shadow
+test-stepped-beta: $(BUILD)/test_worker_beta
+	@set -e; for case in main main_no_reverse contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
+
+test-stepped-g3-send: $(BUILD)/test_worker_beta
+	@set -e; for case in g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
+	MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_on.txt sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta g3_send
+	MX5DR_G3_SENT_DUMP=$(BUILD)/g3_send_off.txt sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta g3_send_off
+	$(PYTHON) tests/runtime/g3_send_identity.py $(BUILD)/g3_send_on.txt $(BUILD)/g3_send_off.txt
+
+test-stepped-shadow: $(BUILD)/test_worker_session
+	@set -e; for case in destroy recreate status failed_create ambiguous inflight bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight bus_free_inflight bus_late_same; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session $$case; done
+	MX5DR_TEST_STALE_RAW=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session bus_reuse
+	MX5DR_TEST_SLOW_YAW=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session bus_reuse
+	@set -e; for case in bus_disconnect bus_reconnect bus_reuse bus_closed bus_signal bus_ambiguous bus_inflight; do MX5DR_TEST_PREGAP=1 sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_session $$case; done
+
 test-journal-boundaries:
 	@result=0; MX5DR_JOURNAL_BOUNDARY_BUILD=$(BUILD)/journal-boundaries CXX="$(CXX)" CC="$(CC)" sh tests/runtime/run_journal_boundaries.sh || result=$$?; [ "$$result" -eq 0 ] || [ "$$result" -eq 77 ]
 test-request-publication:
@@ -431,7 +452,9 @@ $(BUILD)/test_assist_worker: tests/runtime/test_assist_worker.cpp $(ASSIST_WORKE
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -ldl -pthread -lm -o $@
 
 $(BUILD)/test_runtime_assist: tests/adapter/runtime_assist_test.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) -DMX5DR_TEST_ASSIST_REVOKE $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+
+$(BUILD)/test_g3 $(BUILD)/test_journal $(BUILD)/test_journal_ring $(BUILD)/test_runtime_assist $(BUILD)/test_worker_beta $(BUILD)/test_worker_session: tests/runtime/physical_timing_fixture.h
 
 # Sideband receipt is a separate bounded journal input. Keep every fixture that
 # compiles the real worker linked against the same production implementation.
@@ -441,12 +464,15 @@ $(BUILD)/test_data_patch: tests/adapter/data_patch_test.cpp src/adapter/data_pat
 	$(CXX) $(CXX_WARN) $< -o $@
 $(BUILD)/test_lds_hooks: tests/adapter/lds_hooks_test.cpp tests/adapter/lds_relay.S $(LDS_HOOKS) $(LDS_SIDEBAND) src/adapter/lds_hooks.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
+LDS_FIXTURE_WRAP = -Wl,--wrap=sendto,--wrap=sendmsg
+$(addprefix $(BUILD)/,test_lds_tap test_lds_association_channel test_runtime_lds_association test_worker_lds test_worker_lds_source): tests/runtime/lds_sender_fixture.cpp tests/runtime/lds_sender_fixture.h tests/runtime/datagram_sender_fixture.h
+
 $(BUILD)/test_lds_sideband: tests/runtime/test_lds_sideband.cpp $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_log.h src/runtime/request_trace.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
 $(BUILD)/test_worker_lds: tests/runtime/test_worker_lds.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_HEADERS) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_worker_lds_source: tests/runtime/test_worker_lds_source.cpp src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_lds_request_source: tests/runtime/test_lds_request_source.cpp $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_trace.cpp | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -pthread -lrt -o $@
 $(BUILD)/test_lds_source_bus: tests/runtime/test_lds_source_bus.cpp src/runtime/lds_source_bus.h src/runtime/bus_trace.h $(LDS_REQUEST_SOURCE) src/runtime/lds_request_source.h $(LDS_SIDEBAND) $(LDS_HEADERS) src/runtime/request_trace.cpp | $(BUILD)
@@ -454,7 +480,7 @@ $(BUILD)/test_lds_source_bus: tests/runtime/test_lds_source_bus.cpp src/runtime/
 $(BUILD)/test_lds_install: tests/adapter/lds_install_test.cpp src/adapter/lds_install.cpp src/adapter/lds_install.h src/adapter/data_patch.h src/adapter/lds_hooks.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -ldl -o $@
 $(BUILD)/test_lds_tap: tests/sensors/test_lds_tap.cpp src/sensors/lds_tap.cpp $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_ASSOCIATION) src/adapter/lds_install.h src/runtime/loader.h src/runtime/config.h src/runtime/sha256.h $(LDS_HEADERS) | $(BUILD)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/sensors/lds_tap.cpp,$^) -pthread -lrt -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/sensors/lds_tap.cpp,$^) -pthread -lrt $(LDS_FIXTURE_WRAP) -o $@
 
 test-lds: $(BUILD)/test_lds_association_channel $(BUILD)/test_data_patch $(BUILD)/test_lds_hooks $(BUILD)/test_lds_sideband $(BUILD)/test_worker_lds $(BUILD)/test_lds_request_source $(BUILD)/test_lds_source_bus $(BUILD)/test_worker_lds_source $(BUILD)/test_lds_install $(BUILD)/test_lds_tap
 	@set -e; for scenario in basic exact capacity invalidation fork stop allocation scalar_bits old_offer loss borrowing exhaustion fd_validation drain_bound malformed_map concurrent retirement_scheduled heading_presence rmc_status protocol_version; do $(BUILD)/test_lds_association_channel $$scenario; done
@@ -475,9 +501,9 @@ $(BUILD)/test_context_pool_association: tests/adapter/context_pool_association_t
 $(BUILD)/test_context_pool_atfork_failure: tests/adapter/context_pool_atfork_failure_test.cpp src/adapter/adapter.cpp src/adapter/bus_hooks.cpp src/runtime/request_trace.cpp src/adapter/adapter.h $(LDS_HEADERS) | $(BUILD)
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pthread_atfork -pthread -o $@
 $(BUILD)/test_runtime_lds_association: tests/adapter/runtime_lds_association_test.cpp tests/runtime/model_bus_fixture.h src/runtime/runtime.cpp src/runtime/worker.h $(ASSIST_WORKER) src/runtime/assist_worker.h $(RUNTIME_SUPPORT) $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) src/runtime/loader.cpp $(BUILD)/core_host.o $(STORAGE_HEADERS)
-	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h src/runtime/runtime.cpp,$^) -ldl -pthread -lrt -lm $(LDS_FIXTURE_WRAP) -o $@
 $(BUILD)/test_lds_association_channel: tests/runtime/test_lds_association_channel.cpp $(LDS_ASSOCIATION) $(LDS_HEADERS) src/adapter/adapter.h src/adapter/lds_hooks.h | $(BUILD)
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt -o $@
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -Wl,--wrap=pwrite -Wl,--wrap=mmap -pthread -lrt $(LDS_FIXTURE_WRAP) -o $@
 
 # adapter.cpp consumes the shared association protocol version. Host fixtures
 # compile sources directly, so record this prerequisite as well as ARM .d files.

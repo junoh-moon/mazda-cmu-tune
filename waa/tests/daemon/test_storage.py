@@ -2523,7 +2523,7 @@ class Storage(unittest.TestCase):
         if idle:  # G8: every task of the ticks= list idle; only an unwatched process works
             tasks = tuple((pid, comm, 0, 0) for pid, comm, _, _ in tasks if comm != "bds") + ((1911, "bds", 3, 4),)
         tasks += tuple(extra)
-        rss = {3733: 7496, 3734: 9460, 5380: 1652, 5512: 664, 6366: 916, "daemon": 1100}
+        rss = {3733: 7496, 3734: 9460, 5380: 1652, 5512: 664, 5560: 828, 6366: 916, "daemon": 1100}
         for m in range(minutes + (9 if reconnect else 2)):
             proc = base / str(m)
             (proc / "net").mkdir(parents=True)
@@ -2574,6 +2574,14 @@ class Storage(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         log = (self.root / "daemon.log").read_bytes()
         return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
+
+    def test_native_dhcp_resources(self):
+        dhcp = LINUX_PID_LIMIT + 5560
+        _, rows = self.car_session(1, extra=((5560, "waa-dhcp", 158, 380),))
+        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        self.assertTrue(any(re.search(r" ticks=[^ ]*waa-dhcp:158/380", row) for row in tasks), tasks)
+        memory = [r.decode() for r in rows if b" memory transport=wireless " in r]
+        self.assertTrue(any(f"waa-dhcp.{dhcp}:828" in row for row in memory), memory)
 
     def test_top_ranks_every_unwatched_process(self):
         """C6 (adv17 codex F8): top= names the busiest tasks we do not watch, ranked over every process of

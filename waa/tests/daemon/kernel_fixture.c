@@ -480,6 +480,8 @@ static int diag_fd = -1, diag_peer = -1;
  *   "truncated" "one-byte"      malformed GET replies, for the daemon's reply
  *                               validation
  *   "nostat"                    every /proc/stat read in this process fails
+ *   "nostat1"                   only the first /proc/stat read fails
+ *   "shortstat"                 /proc/stat reads serve a malformed 3-field row
  *   "cpus <16 values>" "cpus2 <16 values>"
  *                               author /proc/stat (cpu0 then cpu1 rows, the
  *                               eight per-cpu fields): the first read serves
@@ -508,7 +510,7 @@ static struct {
     char trace[512];
     int slow_family, slow_get, silent_family, silent_get;
     int wrong_family, wrong_seq, wrong_pid, bad_version, short_stats, truncated, one_byte, nostat;
-    int have_cpus, have_cpus2;
+    int have_cpus, have_cpus2, shortstat, nostat1;
     unsigned long long cpus[2][8], cpus2[2][8];
     struct ts_author auth[16];
     unsigned auth_n;
@@ -581,6 +583,10 @@ static void ts_parse(void)
             ts_fix.one_byte = 1;
         } else if (n == 1 && !strcmp(tok[0], "nostat")) {
             ts_fix.nostat = 1;
+        } else if (n == 1 && !strcmp(tok[0], "shortstat")) {
+            ts_fix.shortstat = 1;
+        } else if (n == 1 && !strcmp(tok[0], "nostat1")) {
+            ts_fix.nostat1 = 1;
         } else if (n == 3 && ts_fix.auth_n < 16) {
             struct ts_author *a = &ts_fix.auth[ts_fix.auth_n++];
             snprintf(a->key, sizeof a->key, "%s", tok[0]);
@@ -633,13 +639,20 @@ static FILE *ts_fopen(const char *path)
     ts_parse();
     ts_open_must_fail = 0;
     if (!strcmp(path, "/proc/stat")) {
-        if (ts_fix.nostat) {
+        unsigned opens = ts_stat_opens++;
+        if (ts_fix.nostat || (ts_fix.nostat1 && !opens)) {
+            /* nostat: every read fails; nostat1: only the baseline read */
             ts_open_must_fail = 1;
             return NULL;
         }
+        if (ts_fix.shortstat) {
+            static char short_buf[64];
+            int n = snprintf(short_buf, sizeof short_buf, "cpu0 1 2 3\n");
+            return n > 0 ? fmemopen(short_buf, n, "r") : NULL;
+        }
         if (ts_fix.have_cpus || ts_fix.have_cpus2) {
             static char buf[256];
-            unsigned long long (*v)[8] = ts_stat_opens++ ? ts_fix.cpus2 : ts_fix.cpus;
+            unsigned long long (*v)[8] = opens ? ts_fix.cpus2 : ts_fix.cpus;
             int n = snprintf(buf, sizeof buf,
                              "cpu0 %llu %llu %llu %llu %llu %llu %llu %llu\n"
                              "cpu1 %llu %llu %llu %llu %llu %llu %llu %llu\n",
@@ -780,8 +793,10 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
                 struct ts_author *a = &ts_fix.auth[i];
                 int pid_key = atoi(a->key);
                 if ((pid_key > 0 && pid_key == pid) ||
-                    (pid_key <= 0 && !strcmp(a->key, ts_comm(pid))))
+                    (pid_key <= 0 && !strcmp(a->key, ts_comm(pid)))) {
                     delay = a->base + a->add * (count - 1);
+                    break; /* the first matching line wins, as the file is read top down */
+                }
             }
         }
         unsigned char stats[TS_MIN] = {0};

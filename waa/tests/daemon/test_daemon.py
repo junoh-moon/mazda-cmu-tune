@@ -3224,6 +3224,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         # ap_checkpoint row and the ap_cpu row.
         trace = self.root / "ts-trace"
         self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        mask = self.pin_chain_mask()
         self.prepare_guard()
         (self.root / "guard-error").unlink()
         self.start(bus=False, ready=False)
@@ -3245,6 +3246,10 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                              "member queries must stop at the first failure")
         self.assertLessEqual(span, 2000, f"the end edge cost {span} ms: five silent member "
                              "queries must share one 30 ms deadline")
+        # Unknown is not zero: a member whose reply never came prints '-',
+        # never a measured-looking 0.
+        self.assertRegex(cpu[2], rf"d={mask}/(\d+|-)/- w={mask}/(\d+|-)/- "
+                         rf"h={mask}/(\d+|-)/- c={mask}/(\d+|-)/- g=(late|{mask}/(\d+|-)/-)")
 
     def assert_unavailable_row(self, why):
         self.start(bus=False, ready=False)
@@ -3316,6 +3321,65 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.assertEqual(ts_sends(), sends,
                          f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
                          + trace.read_text())
+
+    def test_busy_share_needs_both_proc_stat_samples(self):
+        # busyN is -1 unless BOTH /proc/stat samples exist: the baseline read
+        # must not be discarded (a missing baseline used to become a
+        # since-boot busy share, not an unknown).
+        self.ts_file("nostat1\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("busy0=-1 busy1=-1", row[1], "missing the unknown busy shares\n" + row[1])
+
+    def test_malformed_proc_stat_sample_leaves_busy_unknown(self):
+        # A malformed /proc/stat row is not a busy share either.
+        self.ts_file("shortstat\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("busy0=-1 busy1=-1", row[1])
+
+    def test_a_member_whose_generation_changes_prints_unknown(self):
+        # After sampling, the row checks the member's generation (pid and
+        # start ticks) again: the fixture serves the worker's stat with a
+        # different start tick from the second read on, so the worker it
+        # sampled was replaced mid-read.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file("waa-daemon 1000000 4000000\n")
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, 20)
+        worker = worker_pid()
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        born = Path(f"/proc/{worker}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        self.ts_file(f"waa-daemon 1000000 4000000\nproc {worker} {born} {int(born) + 7} 5 3 0 0\n"
+                     f"{worker} 0 40000000\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertRegex(row[1], rf"w={mask}/-/-",
+                         "the replaced worker must print unknown\n" + row[1])
 
     def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
         # The row's begin must never close inherited descriptors: the ARM

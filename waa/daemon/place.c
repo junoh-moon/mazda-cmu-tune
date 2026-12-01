@@ -107,6 +107,7 @@ static struct {
     unsigned inherited;             /* own mask at begin: what children get */
     int fd, family, seq;            /* the TASKSTATS socket, -1 when unusable */
     const char *why;                /* first failing step, NULL when usable */
+    int self_ok, stat_ok;           /* the begin's own reads are valid */
     int64_t edge_deadline;          /* this edge's deadline, CLOCK_MONOTONIC_RAW ms */
     int edge_failed;                /* this edge stopped querying */
     int dead;                       /* no TASKSTATS for the rest of this daemon life */
@@ -415,9 +416,10 @@ void place_chain_begin(void)
     memset(&place, 0, sizeof place);
     place.fd = -1;
     place.begin_ms = wpp_now_ms();
-    if (proc_stat(getpid(), place.self))
+    place.self_ok = !proc_stat(getpid(), place.self);
+    if (!place.self_ok)
         memset(place.self, 0, sizeof place.self);
-    proc_busy(place.stat);
+    place.stat_ok = !proc_busy(place.stat);
     unsigned mask = 0;
     place.inherited = proc_mask(getpid(), &mask) ? 0 : mask;
     ts_open();
@@ -426,19 +428,28 @@ void place_chain_begin(void)
 
 struct member {
     long long pid;
+    unsigned long long born;        /* the journalled start ticks, 0 when none */
     unsigned mask;
-    long long cpu_ms, wait_ms;
+    long cpu_ms, wait_ms;           /* -1 unknown; only a validated value prints */
     int live;
 };
 
 /* One member's cpu ticks (the worker's reaped children included on request)
- * and its whole-life queue wait: the member was born inside the window. */
+ * and its whole-life queue wait: the member was born inside the window.
+ * Unknown stays unknown: a read that failed or a reply that never came
+ * prints '-', never zero. After the sampling the member's generation (pid
+ * and start ticks) must still match what it was read for. */
 static void member_sample(struct member *m, int with_children)
 {
     unsigned long long now[STAT_FIELDS];
     m->live = !proc_stat(m->pid, now);
     if (!m->live)
         return;
+    if (m->born && now[STAT_BORN] != m->born) {
+        m->live = 0;
+        return;
+    }
+    unsigned long long born = now[STAT_BORN];
     unsigned long long ticks = now[STAT_UT] + now[STAT_ST];
     if (with_children)
         ticks += now[STAT_CUT] + now[STAT_CST];
@@ -447,7 +458,24 @@ static void member_sample(struct member *m, int with_children)
     m->mask = proc_mask(m->pid, &mask) ? m->mask : mask;
     unsigned long long delay;
     if (!ts_delay(m->pid, &delay))
-        m->wait_ms = (long long)(delay / 1000000);
+        m->wait_ms = (long)(delay / 1000000);
+    unsigned long long again[STAT_FIELDS];
+    if (proc_stat(m->pid, again) || again[STAT_BORN] != born)
+        m->live = 0; /* it exited and was replaced while being sampled */
+}
+
+/* "<mask>/<cpu>/<wait>" with '-' for an unknown value; a measured zero
+ * prints 0. The values are milliseconds of this short window. */
+static void fmt_member(char *out, size_t cap, unsigned mask, long cpu, long wait)
+{
+    if (cpu < 0 && wait < 0)
+        snprintf(out, cap, "%x/-/-", mask);
+    else if (cpu < 0)
+        snprintf(out, cap, "%x/-/%ld", mask, wait);
+    else if (wait < 0)
+        snprintf(out, cap, "%x/%ld/-", mask, cpu);
+    else
+        snprintf(out, cap, "%x/%ld/%ld", mask, cpu, wait);
 }
 
 void place_chain_end(void)
@@ -476,24 +504,25 @@ void place_chain_end(void)
         unsigned mask = 0;
         proc_mask(getpid(), &mask);
         unsigned long long self_now[STAT_FIELDS];
-        long long cpu = 0;
-        if (!proc_stat(getpid(), self_now))
+        long cpu = -1;
+        if (place.self_ok && !proc_stat(getpid(), self_now))
             cpu = ticks_to_ms(self_now[STAT_UT] + self_now[STAT_ST]) -
                   ticks_to_ms(place.self[STAT_UT] + place.self[STAT_ST]);
-        if (cpu < 0)
-            cpu = 0;
         unsigned long long delay_end = 0;
-        long long wait = ts_delay(getpid(), &delay_end) || delay_end < place.delay_begin
-                             ? -1 : (long long)((delay_end - place.delay_begin) / 1000000);
+        long wait = -1;
+        if (!ts_delay(getpid(), &delay_end) && delay_end >= place.delay_begin)
+            wait = (long)((delay_end - place.delay_begin) / 1000000);
         char self[40];
-        snprintf(self, sizeof self, wait >= 0 ? "%x/%lld/%lld" : "%x/%lld/-", mask, cpu, wait);
-        struct member w = {.pid = ap_worker_pid(), .mask = place.inherited};
-        struct member h = {.mask = place.inherited}, c = {.mask = place.inherited},
-                      g = {.mask = place.inherited};
+        fmt_member(self, sizeof self, mask, cpu, wait);
+        struct member w = {.pid = ap_worker_pid(), .mask = place.inherited,
+                           .cpu_ms = -1, .wait_ms = -1};
+        struct member h = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
+                      c = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
+                      g = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1};
         member_sample(&w, 1);
         unsigned long long now[2][8];
         int busy[2] = {-1, -1};
-        if (!proc_busy(now)) {
+        if (place.stat_ok && !proc_busy(now)) {
             for (int core = 0; core < 2; core++) {
                 unsigned long long all = 0, was = 0, idle = 0, was_idle = 0;
                 for (int i = 0; i < 8; i++) {
@@ -510,24 +539,37 @@ void place_chain_end(void)
         unsigned long long born;
         if (child_identity("hostapd.child", &pid, &born)) {
             h.pid = pid;
+            h.born = born;
             member_sample(&h, 0);
         }
         if (child_identity("dhcp.child", &pid, &born)) {
             c.pid = pid;
+            c.born = born;
             member_sample(&c, 0);
         }
         if (child_identity("guard.child", &pid, &born)) {
             g.pid = pid;
+            g.born = born;
             member_sample(&g, 0);
         }
-        char worker[40], hostapd[24], dhcp[24], guard[24];
-        snprintf(worker, sizeof worker, w.live ? "%x/%lld/%lld" : "%x/-/-", w.mask, w.cpu_ms, w.wait_ms);
-        snprintf(hostapd, sizeof hostapd, h.pid ? (h.live ? "%x/%lld/%lld" : "%x/-/-") : "late",
-                 h.mask, h.cpu_ms, h.wait_ms);
-        snprintf(dhcp, sizeof dhcp, c.pid ? (c.live ? "%x/%lld/%lld" : "%x/-/-") : "late",
-                 c.mask, c.cpu_ms, c.wait_ms);
-        snprintf(guard, sizeof guard, g.pid ? (g.live ? "%x/%lld/%lld" : "%x/-/-") : "late",
-                 g.mask, g.cpu_ms, g.wait_ms);
+        char worker[48], hostapd[32], dhcp[32], guard[32];
+        fmt_member(worker, sizeof worker, w.pid > 0 && w.live ? w.mask : place.inherited,
+                   w.pid > 0 && w.live ? w.cpu_ms : -1, w.pid > 0 && w.live ? w.wait_ms : -1);
+        if (h.pid)
+            fmt_member(hostapd, sizeof hostapd, h.live ? h.mask : place.inherited,
+                       h.live ? h.cpu_ms : -1, h.live ? h.wait_ms : -1);
+        else
+            snprintf(hostapd, sizeof hostapd, "late"); /* no journalled identity: it lost the race */
+        if (c.pid)
+            fmt_member(dhcp, sizeof dhcp, c.live ? c.mask : place.inherited,
+                       c.live ? c.cpu_ms : -1, c.live ? c.wait_ms : -1);
+        else
+            snprintf(dhcp, sizeof dhcp, "late");
+        if (g.pid)
+            fmt_member(guard, sizeof guard, g.live ? g.mask : place.inherited,
+                       g.live ? g.cpu_ms : -1, g.live ? g.wait_ms : -1);
+        else
+            snprintf(guard, sizeof guard, "late");
         note("ap_cpu win_ms=%lld d=%s w=%s h=%s c=%s g=%s busy0=%d busy1=%d",
              (long long)(end_ms - place.begin_ms), self, worker, hostapd, dhcp, guard,
              busy[0], busy[1]);

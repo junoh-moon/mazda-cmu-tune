@@ -142,6 +142,12 @@ def records(path, items):
 
 
 TONE_MIN_FRAMES = 4800
+# Longest gap between sounding writes during synchronized playback. Healthy
+# lane: 120 runs of the six sync cases (pod q-1201-131614-500359) measured
+# 13.1-66.2 ms (the maximum 66.2, M2_stock at load 17.6; the write cadence is
+# 21.3 ms). 250 ms is nearly four times the healthy maximum and far under the
+# 4.15 s stall that used to pass.
+SYNC_GAP_MS = 250
 
 
 def tone(raw):
@@ -956,7 +962,7 @@ def main():
                     name = f"{label}-sync-{attempt.number}"
                     with attempt.watch() as watch:
                         out, _, rows = run_case(args, work, report, name, frames, 1, adapter, extra,
-                                                env="WAA_SYNC_PROBE=1")
+                                                env="WAA_SYNC_PROBE=1 WAA_DEVICE_TRACE=/tmp/device-writes")
                     expected = len(raw) + (frames == f_raw)
                     assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
                     assert f"TEST pushed={expected} failed=0" in rows, name
@@ -968,6 +974,16 @@ def main():
                     if content:
                         attempt.score(f"{label} synchronized tone seconds", sec,
                                       2.5 if label == "C_adts_stock" else 1.5, operator.gt, watch=watch)
+                        # Total tone can meet its floor across a long write
+                        # stall (v124s7 1: a 4.15 s stall passed). The longest
+                        # gap between sounding writes during playback is a
+                        # physical verdict of the same window.
+                        sounding = [row.accepted_us for row in accepted_audio_writes(work / "device-writes")
+                                    if row.sound]
+                        assert sounding, f"{name}: no sounding writes traced"
+                        gap_ms = max((b - a) / 1000 for a, b in zip(sounding, sounding[1:]))
+                        attempt.score(f"{label} synchronized write gap ms", gap_ms, SYNC_GAP_MS,
+                                      operator.le, watch=watch, detail=f"{len(sounding)} sounding writes")
 
                 physical_attempts(measure)
 

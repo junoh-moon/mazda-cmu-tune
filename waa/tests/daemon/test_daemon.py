@@ -3355,6 +3355,60 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                          f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
                          + trace.read_text())
 
+    def test_the_start_after_an_end_edge_failure_writes_its_unavailable_row(self):
+        # An end-edge failure turns the wait source off for this daemon life
+        # AND completes this start's snapshot (the win_ms row still writes,
+        # its waits unknown). The next start's row must be the unavailable
+        # row, with no netlink traffic: the begin's dead branch must clear
+        # the previous start's snapshot flag, or the next end finds snap
+        # still set and writes no row at all.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        self.start(ready=False)
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        time.sleep(0.5)  # the begin's reads are done: now silence the end edge
+        self.ts_file(f"waa-daemon 1000000 5000000\nsilent-get\ntrace {trace}\n")
+        (self.ap / "ready").touch()
+        self.logged("ap_cpu win_ms=", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ ap_cpu win_ms=\d+ d=[0-9a-f]+/(?:\d+|-)/-", self.log(), re.M)
+        self.assertIsNotNone(row, "the first start's end edge did not fail:\n" + self.log())
+
+        def ts_sends():
+            return len([l for l in trace.read_text().splitlines() if " send " in l])
+
+        sends = ts_sends()
+        supervisor = int((self.ap / "worker").read_text())
+        os.kill(supervisor, signal.SIGSTOP)
+        try:
+            (self.ap / "ready").unlink()
+            (self.ap / "stop").touch()
+            self.logged("ap_retry requires=eligible-dial", AP_STALL_WATCHDOG)
+            calls = self.ap / "calls"
+            wait_for(lambda: calls.read_text().split().count("down") >= 2, AP_STALL_WATCHDOG)
+            time.sleep(0.3)  # that "down" has written its stop
+            # The test leaves "stop" alone: removing it here took the daemon's
+            # stop request away, the supervisor never saw one, and the
+            # fixture's "down" returned 0 with the supervisor alive, which the
+            # daemon rightly called fatal. "down" clears it at its end, before
+            # the retry starts (the retry waits for that cleanup child).
+        finally:
+            os.kill(supervisor, signal.SIGCONT)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        # The retry starts only after the cleanup child of the first AP has
+        # ended; under parallel suites that child alone can take seconds.
+        self.logged("ap_retry remaining=0", AP_STALL_WATCHDOG)
+        (self.ap / "ready").touch()
+        link.expect(1, 6)
+        wait_for(lambda: self.log().count(" ap_cpu unavailable why=get") == 1, AP_STALL_WATCHDOG)
+        self.assertEqual(self.log().count(" ap_cpu unavailable why=get"), 1,
+                         "the start after the dead source must write the unavailable row\n"
+                         + self.log())
+        self.assertEqual(ts_sends(), sends,
+                         f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
+                         + trace.read_text())
+
     def test_busy_share_needs_both_proc_stat_samples(self):
         # busyN is -1 unless BOTH /proc/stat samples exist: the baseline read
         # must not be discarded (a missing baseline used to become a

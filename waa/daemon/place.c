@@ -407,13 +407,16 @@ void place_chain_begin(void)
 {
     if (place.dead) {
         /* The wait source is off for this daemon life: later starts write the
-         * unavailable row without any netlink traffic. */
+         * unavailable row without any netlink traffic. Clear the previous
+         * start's snapshot flag: the later end must take the dead branch
+         * below, not find a snapshot still standing and write no row at all. */
         if (place.fd >= 0) {
             close(place.fd);
             place.fd = -1;
         }
         place.active = 0;
         place.reported = 0;
+        place.snap = 0;
         return;
     }
     if (place.fd >= 0)

@@ -831,6 +831,12 @@ int main(int argc,char** argv) {
     const unsigned park_at_ms=scenario=="g3_stop"?6000:2000;
     const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
     uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
+    // reverse_reset: the stamp of the last yaw offered before the authored
+    // gap (motion resumes at 5920). The reset-window assertion requires the
+    // drain watermark to be strictly later than this stamp plus the sensor
+    // budget, so a shortened sensor timeout cannot clear direction evidence
+    // while the budget still covers the gap.
+    uint64_t reset_gap_yaw_ns=0;
     bool motion=true;
     int g3_inject_t=-1;
     uint64_t abort_ns=0,abort_closed_ns=0;
@@ -924,16 +930,23 @@ int main(int argc,char** argv) {
         // scenarios send them when the session starts (admitted).
         // g3_fault (rule F v5): every G3 heading derives from the assumption.
         const bool send_reverse=contradict ? ms==8000+4400 :
-            // The reset scenarios report reverse 200 ms into the drive: a
-            // message received at authored time 0 would leave the latch time
-            // at 0 and apply_position refuses every fix on the zero
-            // reverse-evidence stamp (support.reverse_time_ns).
-            reset_scenario ? ms==pre_ms+200 :
+            // The reset scenarios author the ordinary order of the car: a
+            // FORWARD report 100 ms into the drive, then the shift to
+            // REVERSE at 200 ms. The gap and the gear silence after the
+            // reset stay as authored. The product rejects a literal zero
+            // stamp at ingress, so the offsets do not defend against one;
+            // they only order the two direction reports.
+            reset_scenario ? (ms==pre_ms+100 || ms==pre_ms+200) :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
         // No outer gap guard: the sender always runs, and skip_wheels is the
         // only filter. Suppressing all motion used to drop the yaw samples
         // too, so substituting yaw age for wheel age still ended wheel_stale.
         if(motion && !reset_gap) {
+            // The last yaw before the gap (yaw goes out at ms%100==0): the
+            // stamp is frozen at the gap start, so yaws offered after motion
+            // resumes do not move the lower bound.
+            if(scenario=="reverse_reset" && !prelude && t<=5400 && ms%100==0)
+                reset_gap_yaw_ns=now;
             if(g3_move && !g3_injected && ms%BETA_MOTION_YAW_PERIOD_MS==0) {
                 if(last_move_yaw_ns && now-last_move_yaw_ns>move_yaw_gap_ns) {
                     move_yaw_gap_ns=now-last_move_yaw_ns;
@@ -2028,6 +2041,16 @@ int main(int argc,char** argv) {
                 const size_t input_at=reset_rows.find("\"input_ns\":");
                 assert(input_at!=std::string::npos);
                 const uint64_t input_ns=strtoull(reset_rows.c_str()+input_at+11,0,10);
+                // Lower bound: the drain must not clear direction evidence
+                // while the sensor budget still covers the last yaw offered
+                // before the gap. A shortened sensor timeout would fire
+                // MISSING_SENSOR inside the budget; the drain watermark must
+                // be strictly later than its stamp plus the budget.
+                assert(input_ns>reset_gap_yaw_ns+mx5_dr_default_config().sample_age_max_ns &&
+                       "the drain watermark must be strictly later than the last pre-gap yaw plus the sensor budget");
+                printf("reverse_reset: drain watermark is %.0f ms after the last pre-gap yaw (budget %u ms)\n",
+                       double(input_ns-reset_gap_yaw_ns)/1e6,
+                       unsigned(mx5_dr_default_config().sample_age_max_ns/1000000ULL));
                 // Scenario time t is offset by the 8 s prelude: the gap
                 // (5400, 5920] sits at drive +13.400..13.920 s.
                 const uint64_t gap_from=start+(PRELUDE+5400)*1000000ULL;

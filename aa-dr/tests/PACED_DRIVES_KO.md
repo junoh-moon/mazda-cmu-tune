@@ -244,8 +244,10 @@ The legacy retry wrapper logs each attempt and starts immediately.
 `test_worker_beta reverse_reset` and `reverse_reset_nogap` (study
 `codex-20261126/s116`, `s116b`; reviews v116s, v116h) pin the rule-F
 property that a pipeline reset during reverse must not fall back to an
-assumed-forward seed. The drive reports REVERSE 200 ms into the session
-and keeps reversing at 36 km/h with GPS good; the tracking gate refuses
+assumed-forward seed. The drive reports FORWARD 100 ms into the session
+and REVERSE at 200 ms (the ordinary forward-then-reverse order of the
+car: a forward report normally arrives first) and keeps reversing at
+36 km/h with GPS good; the tracking gate refuses
 every fix while the latch holds, so BETA stays ARMED and nothing is
 replaced. `reverse_reset` then offers nothing for scenario t in
 (5400, 5900] (26 empty steps) and resumes without a new REVERSE message;
@@ -253,7 +255,10 @@ replaced. `reverse_reset` then offers nothing for scenario t in
 
 - The reset scenario asserts exactly one `shadow_pipeline_reset` row,
   reason `MISSING_SENSOR`, operation `drain`, whose `input_ns` (the drain
-  watermark) falls inside the authored gap, and one `beta_reverse_latch`
+  watermark) falls inside the authored gap and is strictly later than the
+  last yaw stamp offered before the gap plus the sensor budget
+  (`sample_age_max_ns`, 250 ms: a shortened sensor timeout would reset
+  inside the budget, before motion resumes), and one `beta_reverse_latch`
   `cleared` row with reason `reset` (the reverse value was really
   dropped). After the inputs resume it asserts zero
   `assumed_forward`/`reverse_assumed_forward` rows, zero anchors accepted
@@ -262,13 +267,16 @@ replaced. `reverse_reset` then offers nothing for scenario t in
   gap that stops producing the reset fails the reset-row assertion
   instead of passing silently.
 - Functional in both modes; the motion-input-age verdict applies like on
-  every stepped drive. Red proof: the mutant
-  `pipeline.cpp drop_latch()` keeping `af_blocked_` false after a latch
-  clear (aa-dr/src/navigation/pipeline.cpp:1237, applied only inside a
-  pod copy) drove the scenario to `reverse assumed rows: 1`,
-  `rev_assumed=3`, one accepted anchor and
+  every stepped drive. Red proof: the mutant keeping the rule-F block
+  after a latch clear only while the pipeline has never seen a forward
+  report (aa-dr/src/navigation/pipeline.cpp:1237, `af_blocked_` gated on
+  `reverse_exit_seen_`, applied only inside a pod copy) passed the drive
+  before the FORWARD report was authored and drove the amended drive to
+  `reverse assumed rows: 1`, `rev_assumed=3`, one accepted anchor and
   `Assertion '!assumed_rows' failed`; the real code is green (see the
-  S136 report for the run counts).
+  S136 report for the run counts). The lower reset-window bound is red
+  under a sensor-timeout mutant at 180 ms (and at 220 ms) and green in
+  the real code.
 
 ## Standstill arithmetic
 

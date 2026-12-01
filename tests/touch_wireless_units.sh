@@ -63,10 +63,7 @@ rm "$ROOT/proc/41/exe"; ln -s /data_persist/mx5-aa-dr/waa/waa-daemon "$ROOT/proc
 check 'daemon: an unresolved spelling does not' '! waa_daemon_alive'
 check 'lock: absent, never created' '! waa_lock_held && [ ! -e "$WAA_DIR/lock" ]'
 : > "$WAA_DIR/lock"; check 'lock: free' '! waa_lock_held'
-( flock 9; : > "$W/held"; sleep 30 ) 9< "$WAA_DIR/lock" & holder=$!
-n=0; while [ ! -e "$W/held" ] && [ "$n" -lt 50 ]; do sleep 1; n=$((n + 1)); done
-check 'lock: held by another process' 'waa_lock_held'
-kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+check 'lock: held by a separate file descriptor' '( flock -n 9 && waa_lock_held ) 9< "$WAA_DIR/lock"'
 
 # 4. this boot's exit snapshot and receipt
 W_B1=$BOOT

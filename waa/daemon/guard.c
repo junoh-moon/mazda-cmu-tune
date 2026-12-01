@@ -525,13 +525,16 @@ static int dhcp_watch(const char *dir)
     return fd;
 }
 
-static int start_dhcp_fallback(int *life, int64_t *deadline)
+static int start_dhcp_fallback(int *life, int64_t *deadline, const char *reason)
 {
     if (*life >= 0) {
         close(*life);
         *life = -1;
     }
-    if (write(STDOUT_FILENO, "fallback\n", 9) != 9)
+    char line[24];
+    int size = snprintf(line, sizeof line, "fallback %s\n", reason);
+    if (size < 0 || (size_t)size >= sizeof line ||
+        write(STDOUT_FILENO, line, (size_t)size) != size)
         return -1;
     *deadline = wpp_now_ms() + 4000;
     return 0;
@@ -637,15 +640,36 @@ int ap_guard(int argc, char **argv)
         }
         /* A definite loss (the FIFO hung up, the child gone) falls back at
            once; an unreadable sample gets the stock-mode tolerance of three
-           consecutive misses before it replaces a healthy child. */
-        if (fast_dhcp && !dhcp_deadline &&
-            (life < 0 || !dhcp || lost(dhcp_socket(dhcp), &dhcp_misses, 3, "DHCP")) &&
-            start_dhcp_fallback(&life, &dhcp_deadline)) {
-            why = "DHCP supervisor unavailable";
-            goto done;
+           consecutive misses before it replaces a healthy child. The
+           request names the cause in one word: hup for the lifetime FIFO,
+           socket for a socket that is definitely gone (the child's fd
+           directory included), unknown for an unreadable sample or a streak
+           that reached the limit. The word costs nothing at run time. */
+        const char *dwhy = "unknown";
+        if (fast_dhcp && !dhcp_deadline) {
+            int gone = 0, live = -1;
+            if (life < 0) {
+                dwhy = "hup";
+                gone = 1;
+            } else if (!dhcp) {
+                dwhy = "socket";
+                gone = 1;
+            } else {
+                live = dhcp_socket(dhcp);
+                if (live == 0) {
+                    dwhy = "socket";
+                    dhcp_misses = 0;
+                    gone = 1;
+                }
+            }
+            if ((gone || lost(live, &dhcp_misses, 3, "DHCP")) &&
+                start_dhcp_fallback(&life, &dhcp_deadline, dwhy)) {
+                why = "DHCP supervisor unavailable";
+                goto done;
+            }
         }
         int initial_event = guard_wait(watch, &ev, parent, life, next_sample(session, dhcp_deadline));
-        if (initial_event == 2 && start_dhcp_fallback(&life, &dhcp_deadline)) {
+        if (initial_event == 2 && start_dhcp_fallback(&life, &dhcp_deadline, "hup")) {
             why = "DHCP supervisor unavailable";
             goto done;
         }
@@ -676,12 +700,22 @@ int ap_guard(int argc, char **argv)
             /* The same tolerance as the stock-mode check below: a definite
                loss (the socket gone, the lifetime FIFO hung up) falls back
                at once, an unreadable sample only on the third consecutive
-               miss, and a valid sample resets the streak. */
-            if (life < 0 || lost(socket_live, &dhcp_misses, 3, "DHCP")) {
-                if (start_dhcp_fallback(&life, &dhcp_deadline)) {
-                    why = "DHCP supervisor unavailable";
-                    break;
-                }
+               miss, and a valid sample resets the streak. The request names
+               the cause: hup, socket or unknown. */
+            const char *dwhy = "unknown";
+            int gone = 0;
+            if (life < 0) {
+                dwhy = "hup";
+                gone = 1;
+            } else if (socket_live == 0) {
+                dwhy = "socket";
+                dhcp_misses = 0;
+                gone = 1;
+            }
+            if ((gone || lost(socket_live, &dhcp_misses, 3, "DHCP")) &&
+                start_dhcp_fallback(&life, &dhcp_deadline, dwhy)) {
+                why = "DHCP supervisor unavailable";
+                break;
             }
         } else if (dhcp_deadline) {
             DIR *next = dhcp_replacement(dir, &dhcp_pid);
@@ -761,7 +795,7 @@ int ap_guard(int argc, char **argv)
         cap_log(dir, 1);
         int event = guard_wait(watch, &ev, parent, life, next_sample(session, dhcp_deadline));
         if (event == 2 && access(stop, F_OK) &&
-            start_dhcp_fallback(&life, &dhcp_deadline)) {
+            start_dhcp_fallback(&life, &dhcp_deadline, "hup")) {
             why = "DHCP supervisor unavailable";
             break;
         }

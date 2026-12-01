@@ -384,7 +384,9 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-g-") as root:
                     assert select.select([native.stdout], [], [], 2)[0], (
                         "guard did not request fallback when the DHCP lifetime FIFO closed"
                     )
-                    assert native.stdout.readline() == b"fallback\n"
+                    assert native.stdout.readline() == b"fallback hup\n", (
+                        "the fallback request must name the FIFO hang-up"
+                    )
                     ticks = Path(f"/proc/{replacement.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
                     stock.close()
                     initial.close()
@@ -495,7 +497,9 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
                     assert select.select([native.stdout], [], [], 2)[0], (
                         "the third unreadable socket sample did not replace the native child"
                     )
-                    assert native.stdout.readline() == b"fallback\n"
+                    assert native.stdout.readline() == b"fallback unknown\n", (
+                        "the fallback request must name the unknown streak"
+                    )
                     out, err = native.communicate(timeout=8)
                 finally:
                     if native.poll() is None:
@@ -536,7 +540,9 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
                 assert select.select([native.stdout], [], [], 2)[0], (
                     "a gone DHCP socket did not replace the native child"
                 )
-                assert native.stdout.readline() == b"fallback\n"
+                assert native.stdout.readline() == b"fallback socket\n", (
+                    "the fallback request must name the gone socket"
+                )
                 out, err = native.communicate(timeout=8)
             assert native.returncode == 1 and b"DHCP fallback timeout" in err, (native.returncode, err)
     finally:

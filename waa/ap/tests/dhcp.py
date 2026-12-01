@@ -66,12 +66,12 @@ if os.environ.get("WAA_DHCP_FAST") == "yes":
     (run / "guard-watching").touch()
     while not (run / "stop").exists():
         if (Path(os.environ["FIXTURE"]) / "force-fallback").exists():
-            # The guard asks for a replacement while the child is alive, the
-            # way it does when its socket check fails three samples in a row.
+            # The stand-in guard's old line: no reason word.
             print("fallback", flush=True)
             break
         if wait.poll(20):
-            print("fallback", flush=True)
+            # Like the real guard on the lifetime FIFO's hang-up.
+            print("fallback hup", flush=True)
             break
     os.close(life)
     old = sys.argv[-1]
@@ -177,14 +177,23 @@ while not (run / "stop").exists():
         )
         if scenario == "refuse":
             assert "dhcp exited status=65" in rows, rows
+            # The child exited before ready: the startup row says why=exit.
+            assert "dhcp_fallback phase=startup why=exit" in rows, rows
         if scenario == "lostid":
             # The child was alive and unidentified: stop_child killed nothing,
             # the status stayed unknown, and the stock replacement still
             # started without waiting for the child.
             assert "dhcp exit unconfirmed" in rows, rows
+            assert "dhcp_fallback phase=running why=unknown" in rows, rows
         if scenario == "forced":
             # The guard asked while the child was alive and identified: the
             # TERM from stop_child is what ended it, and the worker reports
             # that status (143) on the row this round's wait produces.
             assert "dhcp exited status=143" in rows, rows
+            # The request came without a reason word (an old guard line):
+            # still handled, logged as unknown.
+            assert "dhcp_fallback phase=running why=unknown" in rows, rows
+        if scenario == "kill":
+            # The FIFO hung up when the child died: the row carries it.
+            assert "dhcp_fallback phase=running why=hup" in rows, rows
         print(f"PASS {scenario}: DHCP fallback preserves the AP generation and down stops it")

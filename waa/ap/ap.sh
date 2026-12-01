@@ -592,7 +592,17 @@ dhcp_fallback() {
         while kill -0 "$dhcp_pid" 2>/dev/null && [ "$(awk '{print $3}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != Z ] && [ "$n" -lt 20 ]; do sleep 0.05; n=$((n+1)); done
         if [ "$n" -lt 20 ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; else log 'dhcp exit unconfirmed'; fi
     fi
-    log "dhcp_fallback phase=$1"
+    # The guard's request names its cause in one word (hup: the lifetime FIFO
+    # hung up, socket: the socket is definitely gone, unknown: three
+    # unreadable samples in a row); a request without a word (an old guard)
+    # and a startup fallback (the child exited before ready) stay readable on
+    # the same row. No address or name goes into it.
+    case $1 in
+        startup) why=exit;;
+        *)
+            case ${2:-} in hup|socket|unknown) why=$2;; *) why=unknown;; esac;;
+    esac
+    log "dhcp_fallback phase=$1 why=$why"
     start_child dhcp udhcpd -f "$s/dhcp.conf"
 }
 
@@ -920,7 +930,7 @@ if [ -n "${WAA_GUARD:-}" ]; then
         while IFS= read -r event; do
             [ ! -f "$s/stop" ] || break
             case $event in
-                fallback) dhcp_fallback running || die 'could not start fallback DHCP';;
+                fallback*) dhcp_fallback running "${event#fallback }" || die 'could not start fallback DHCP';;
                 ready)
                     if [ "$stock_dhcp_only" = yes ] && dhcp_live; then
                         # Preserve the original facts and their age.

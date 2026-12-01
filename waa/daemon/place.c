@@ -40,6 +40,7 @@
 #include "daemon.h"
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +113,12 @@ static int ts_request(int cmd, int at, const void *value, size_t len, void *repl
     h->nlmsg_flags = NLM_F_REQUEST;
     h->nlmsg_seq = ++place.seq;
     if (sendto(place.fd, msg, h->nlmsg_len, 0, (void *)&dest, sizeof dest) < 0)
+        return -1;
+    /* The reply must never hold the coordinator's loop: a kernel or loader that
+     * does not answer (qemu-user's netlink proxy can stay silent) costs one
+     * bounded poll and reads as an unavailable row, not a stall. */
+    struct pollfd wait = {.fd = place.fd, .events = POLLIN, .revents = 0};
+    if (poll(&wait, 1, 50) <= 0)
         return -1;
     int n = recvfrom(place.fd, reply, cap, 0, NULL, NULL);
     if (n < 0)

@@ -494,6 +494,8 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
     unsigned char out[512];
     unsigned seq = q[8] | q[9] << 8 | q[10] << 16 | (unsigned)q[11] << 24;
     if (n >= 24 && (q[4] | q[5] << 8) == 0x10 && q[16] == 3 /* CTRL_CMD_GETFAMILY */) {
+        if (!strcmp(env, "silent"))
+            return (ssize_t)n; /* no answer at all: the row must not stall the loop */
         if (!strcmp(env, "refuse")) {
             int32_t err = -ENOENT;
             unsigned len = 16 + 20;

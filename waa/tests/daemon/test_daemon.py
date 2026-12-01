@@ -3162,6 +3162,15 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
         self.assertNotIn("busy0=", self.log())
 
+    def test_silent_taskstats_stalls_neither_the_chain_nor_the_row(self):
+        # qemu-user's netlink proxy can leave a request unanswered; the row's
+        # begin must cost one bounded poll, not the loop (the ARM shard hung
+        # here before the poll). The chain still reaches ready.
+        self.env["WAA_TEST_TASKSTATS"] = "silent"
+        self.start(bus=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+
     def test_ready_marker_on_poll_return_precedes_status(self):
         self.use_clock()
         publish = self.ap / "ready-on-poll"

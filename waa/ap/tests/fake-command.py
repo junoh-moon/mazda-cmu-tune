@@ -241,6 +241,17 @@ elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
               "rx_packets=1200\ntx_packets=900\nrx_bytes=40000\ntx_bytes=80000\ninactive_msec=40\nconnected_time=12")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
+    # A hostapd doomed by the fail-hostapd fixture has no control interface
+    # to answer (the car's hostapd_cli cannot reach a dead hostapd). The
+    # default ENABLED answer below let a start declare ready while the
+    # doomed child was still booting toward its exit 42: facts succeeded on
+    # round 1 — start_ap's identity check only runs after a failed facts
+    # round — and the death showed up later as "lost AP" instead of
+    # "hostapd exited during readiness" (shared16 battery beside 16 burners,
+    # q-1201-222408-1716321; refusals' two-failure start carries the same
+    # latent dice).
+    if (d / "fail-hostapd").exists():
+        sys.exit(1)
     if (d / "hostapd-status-delay").exists():
         from clock_sleep import advance
         advance(d, (d / "hostapd-status-delay").read_text())

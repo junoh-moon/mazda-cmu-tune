@@ -1780,6 +1780,7 @@ static int run(void)
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = alive && !d.record.stopped && !d.ap_released && ap_marker_ready();
             if (!alive || d.record.stopped || d.ap_released || (!ready && (d.ready_ms > 0 || now >= ap_until))) {
+                place_chain_end(); /* the start's CPU placement row: the chain ended without acceptance */
                 int waiting = d.phase == WAIT_AP ||
                               (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
                 note("ap-unavailable offers=suspended");
@@ -1825,6 +1826,7 @@ static int run(void)
                 ap_logs();
                 resource_point("ap-ready");
                 ap_sampled = 1;
+                place_chain_end(); /* the start's CPU placement row, at the accepted-ready edge */
                 no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
                 no_dial_at = d.ready_ms + no_dial_ms;
             }

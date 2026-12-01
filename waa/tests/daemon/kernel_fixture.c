@@ -459,6 +459,125 @@ static const char *fixture_file(const char *name, const char *sub)
    The reply goes through a Unix datagram pair standing for the netlink socket. */
 static int diag_fd = -1, diag_peer = -1;
 
+/* WAA_TEST_TASKSTATS: the coordinator's TASKSTATS delay-accounting client.
+ * A file of lines "<key> <base_ns> <add_ns>" authors each GET's
+ * cpu_delay_total: every GET answers base + add * (GETs so far for that pid),
+ * so the daemon's begin/end delta for itself is exactly add. A numeric key is
+ * a pid (checked first, so a test can pin each member exactly); any other key
+ * matches the target process's comm (the interpreter's name for a script).
+ * The value "refuse" answers the family lookup with an error (the unavailable
+ * path). */
+static int ts_fd = -1, ts_peer = -1;
+#define TS_OFF_VERSION 0
+#define TS_OFF_DELAY 24
+#define TS_MIN 80
+struct ts_counter {
+    pid_t pid;
+    unsigned count;
+};
+static struct ts_counter ts_counts[16];
+static int ts_reply(unsigned char *out, unsigned type, unsigned cmd, unsigned seq,
+                   const unsigned char *body, size_t body_len)
+{
+    unsigned len = 16 + 4 + body_len;
+    out[0] = len & 255; out[1] = len >> 8 & 255;
+    out[4] = type & 255; out[5] = type >> 8 & 255;
+    out[8] = seq & 255; out[9] = seq >> 8 & 255; out[10] = seq >> 16 & 255; out[11] = seq >> 24 & 255;
+    out[16] = cmd;
+    if (body_len)
+        memcpy(out + 20, body, body_len);
+    return write(ts_peer, out, len) == (int)len ? 0 : -1;
+}
+static ssize_t taskstats(const unsigned char *q, size_t n)
+{
+    const char *env = getenv("WAA_TEST_TASKSTATS");
+    unsigned char out[512];
+    unsigned seq = q[8] | q[9] << 8 | q[10] << 16 | (unsigned)q[11] << 24;
+    if (n >= 24 && (q[4] | q[5] << 8) == 0x10 && q[16] == 3 /* CTRL_CMD_GETFAMILY */) {
+        if (!strcmp(env, "refuse")) {
+            int32_t err = -ENOENT;
+            unsigned len = 16 + 20;
+            memset(out, 0, len);
+            out[0] = len & 255; out[1] = len >> 8 & 255;
+            out[4] = 2; out[8] = seq & 255; out[9] = seq >> 8 & 255;
+            memcpy(out + 16, &err, 4);
+            memcpy(out + 20, q, 16);
+            return write(ts_peer, out, len) == (int)len ? (ssize_t)n : -1;
+        }
+        /* CTRL_ATTR_FAMILY_ID = 0x19 */
+        unsigned char body[] = {8, 0, 1, 0, 0x19, 0, 0, 0};
+        return ts_reply(out, 0x10, 1, seq, body, sizeof body) ? -1 : (ssize_t)n;
+    }
+    if (n >= 28 && (q[4] | q[5] << 8) == 0x19 && q[16] == 1 /* TASKSTATS_CMD_GET */) {
+        unsigned attr = q[22] | q[23] << 8;
+        pid_t pid;
+        memcpy(&pid, q + 24, 4);
+        unsigned long long delay = 0;
+        if (attr == 1 || attr == 2) { /* PID or TGID */
+            unsigned count = 0;
+            struct ts_counter *slot = NULL;
+            for (unsigned i = 0; i < sizeof ts_counts / sizeof *ts_counts; i++) {
+                if (ts_counts[i].pid == pid && ts_counts[i].count) {
+                    slot = &ts_counts[i];
+                    break;
+                }
+                if (!ts_counts[i].count)
+                    slot = &ts_counts[i];
+            }
+            if (!slot)
+                slot = &ts_counts[0], slot->pid = 0;
+            if (slot->pid != pid)
+                slot->pid = pid, slot->count = 0;
+            slot->count++;
+            count = slot->count;
+            int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+            FILE *f = __real_fopen(env, "r");
+            if (f) {
+                char want[40], base[32], add[32];
+                char comm[32] = "", comm_path[64];
+                snprintf(comm_path, sizeof comm_path, "/proc/%d/comm", pid);
+                int cfd = real_open(comm_path, O_RDONLY | O_CLOEXEC);
+                if (cfd >= 0) {
+                    ssize_t got = read(cfd, comm, sizeof comm - 1);
+                    close(cfd);
+                    if (got <= 0)
+                        comm[0] = 0;
+                    else
+                        comm[got > 0 && comm[got - 1] == '\n' ? got - 1 : got] = 0;
+                }
+                while (fscanf(f, "%39s %31s %31s", want, base, add) == 3) {
+                    int pid_key = atoi(want);
+                    if ((pid_key > 0 && pid_key == pid) ||
+                        (pid_key <= 0 && !strcmp(want, comm))) {
+                        delay = strtoull(base, NULL, 10) + strtoull(add, NULL, 10) * (count - 1);
+                        break;
+                    }
+                }
+                fclose(f);
+            }
+        }
+        unsigned char stats[TS_MIN] = {0};
+        stats[TS_OFF_VERSION] = 8;
+        memcpy(stats + TS_OFF_DELAY, &delay, 8);
+        /* The aggregate: nest header, then the pid/tgid attr (u32 payload),
+         * then the stats attr (nlattr framing: u16 len, u16 type, payload). */
+        unsigned char framed[512];
+        unsigned char *at = framed + 4;
+        at[0] = 8; at[1] = 0; at[2] = attr & 255; at[3] = attr >> 8 & 255;
+        memcpy(at + 4, &pid, 4);
+        at += 8;
+        at[0] = (4 + TS_MIN) & 255; at[1] = (4 + TS_MIN) >> 8 & 255; at[2] = 3; at[3] = 0;
+        memcpy(at + 4, stats, TS_MIN);
+        at += 4 + TS_MIN;
+        unsigned nest = (unsigned)(at - framed);
+        framed[0] = nest & 255; framed[1] = nest >> 8 & 255;
+        framed[2] = attr == 1 ? 4 : 5; /* AGGR_PID or AGGR_TGID */
+        framed[3] = 0x80;              /* NLA_F_NESTED */
+        return ts_reply(out, 0x19, 2, seq, framed, nest) ? -1 : (ssize_t)n;
+    }
+    return (ssize_t)n; /* no answer */
+}
+
 static int nl_fd = -1, nl_peer = -1;
 static void nl_p16(unsigned char *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
 static void nl_p32(unsigned char *p, uint32_t v) { nl_p16(p, v & 0xffff); nl_p16(p + 2, v >> 16); }
@@ -498,13 +617,14 @@ static ssize_t nl80211(const unsigned char *q, size_t n)
 ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *len)
 {
     ssize_t (*real)(int, void *, size_t, int, struct sockaddr *, socklen_t *) = dlsym(RTLD_NEXT, "recvfrom");
-    if (fd != nl_fd)
-        return real(fd, buf, n, flags, from, len);
-    if (from && len && *len >= sizeof(struct sockaddr_nl)) {
-        *(struct sockaddr_nl *)from = (struct sockaddr_nl){.nl_family = AF_NETLINK};
-        *len = sizeof(struct sockaddr_nl);
+    if (fd == nl_fd || fd == ts_fd) {
+        if (from && len && *len >= sizeof(struct sockaddr_nl)) {
+            *(struct sockaddr_nl *)from = (struct sockaddr_nl){.nl_family = AF_NETLINK};
+            *len = sizeof(struct sockaddr_nl);
+        }
+        return real(fd, buf, n, flags, NULL, NULL);
     }
-    return real(fd, buf, n, flags, NULL, NULL);
+    return real(fd, buf, n, flags, from, len);
 }
 
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
@@ -512,6 +632,8 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
     static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
     if (!real)
         real = dlsym(RTLD_NEXT, "sendto");
+    if (fd >= 0 && fd == ts_fd)
+        return taskstats(buf, n);
     if (fd >= 0 && fd == nl_fd)
         return nl80211(buf, n);
     if (fd < 0 || fd != diag_fd)
@@ -599,7 +721,7 @@ static struct route_link route_link_message(int up)
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     int (*real)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "bind");
-    if (fd >= 0 && fd == nl_fd)
+    if (fd >= 0 && (fd == nl_fd || fd == ts_fd))
         return 0;
     if (fd != route_fd || addr->sa_family != AF_NETLINK)
         return real(fd, addr, len);
@@ -719,6 +841,14 @@ int __wrap_socket(int family, int type, int protocol)
 #ifdef TEST_PRELOAD
     if (family == AF_NETLINK && protocol == NETLINK_ROUTE && getenv("WAA_FIXTURE_ADDR"))
         return route_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (family == AF_NETLINK && protocol == NETLINK_GENERIC && getenv("WAA_TEST_TASKSTATS")) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, sv))
+            return -1;
+        ts_fd = sv[0];
+        ts_peer = sv[1];
+        return ts_fd;
+    }
     if (family == AF_NETLINK && protocol == NETLINK_GENERIC && getenv("WAA_TEST_NL80211")) {
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, sv))

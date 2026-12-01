@@ -3070,6 +3070,98 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         print(f"readiness checkpoint={len(row[0])} bytes write+sync={end-ready} ms", flush=True)
         self.assertEqual(self.snapshot_syncs(), [])
 
+    def pin_chain_mask(self):
+        """Pin the test process so the forked chain inherits a one-CPU mask;
+        the row's mask fields then have one exact value on any host."""
+        cpus = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {min(cpus)})
+        self.addCleanup(os.sched_setaffinity, 0, cpus)
+        return f"{1 << min(cpus):x}"
+
+    def test_ap_ready_row_reports_the_chain_cpu_and_waits(self):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        # Every GET answers base + add * (GETs so far of that pid): the
+        # coordinator reads itself at begin and end (wait exactly add), the
+        # members are read once at the row (their whole life, born in the
+        # window). Numeric keys pin the pids the test can name before the row;
+        # the guard's race keeps the comm-keyed fallbacks (under qemu the
+        # interpreter's name covers the ARM shard).
+        authors = self.root / "taskstats-authors"
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        authors.write_text(f"{self.daemon.pid} 1000000 5000000\n")
+        # The worker is a shebang script: its comm is ap.sh, its cmdline is
+        # "/bin/sh\0<the wrapper>\0up\0...". Match the wrapper's argv pair.
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, 20)  # the daemon forked the worker
+        worker = worker_pid()
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
+        dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        authors.write_text(f"{self.daemon.pid} 1000000 5000000\n"   # d: begin 1 ms, end 6 ms
+                           f"{worker} 40000000 0\n"                 # w: 40 ms
+                           f"{hostapd} 2000000 0\n"                # h: 2 ms
+                           f"{dhcp} 0 0\n"                         # c: 0 ms
+                           "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
+                           "qemu-arm 1000000 0\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "
+                        rf"h={mask}/(\d+)/2 c={mask}/(\d+)/0 (?:g={mask}/(\d+)/1|g=late) "
+                        r"busy0=(\d+) busy1=(\d+)$", self.log(), re.M)
+        if row is None:
+            for name, pid in (("worker", worker), ("hostapd", hostapd), ("dhcp", dhcp)):
+                try:
+                    comm = Path(f"/proc/{pid}/comm").read_text().strip()
+                except OSError:
+                    comm = "gone"
+                print(f"S135 comm {name} pid={pid} comm={comm}", file=sys.stderr)
+            guard = self.ap / "guard.child"
+            if guard.exists():
+                print(f"S135 guard.child {guard.read_text().strip()}", file=sys.stderr)
+        self.assertIsNotNone(row, f"no ap_cpu row:\n{self.log()}")
+        self.assertLessEqual(int(row[2]), 60000, "win_ms must span the launch-to-ready window")
+
+    def test_ap_start_failure_row_reports_what_survived(self):
+        authors = self.root / "taskstats-authors"
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        authors.write_text(f"{self.daemon.pid} 3000000 4000000\n")  # d: 3 ms at begin, 7 ms at end
+        # After ap_start: the startup recovery's "down" is past, so this stop
+        # marker reaches the stand-in supervisor instead of being unlinked.
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        (self.ap / "stop").touch()  # the stand-in supervisor exits without ready
+        self.logged("ap_worker_exit status=0", AP_STALL_WATCHDOG)
+        pattern = (rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/4 w={mask}/-/- "
+                   r"h=late c=late g=late busy0=(\d+) busy1=(\d+)$")
+        try:
+            wait_for(lambda: re.search(pattern, self.log(), re.M), 30)
+        except AssertionError:
+            self.fail(f"no ap_cpu failure row:\n{self.log()}")
+        row = re.search(pattern, self.log(), re.M)
+        self.assertIsNotNone(row)
+
+    def test_ap_row_says_unavailable_without_taskstats(self):
+        self.env["WAA_TEST_TASKSTATS"] = "refuse"
+        self.start(bus=False)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+        self.assertNotIn("busy0=", self.log())
+
     def test_ready_marker_on_poll_return_precedes_status(self):
         self.use_clock()
         publish = self.ap / "ready-on-poll"

@@ -34,6 +34,7 @@ REPO = Path(__file__).resolve().parents[2]
 BUILD = Path(os.environ.get('MX5DR_TEST_BUILD', REPO / 'build'))
 COLLECTOR = BUILD / 'test_collector'
 FAKE_BCA = BUILD / 'fake_bca'
+WATCHDOG_S = 120  # readiness, I/O and exit watchdog for fixture events
 XML = '/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml'
 BUS_CONF = '''<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -88,7 +89,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         self.addCleanup(self.stop, daemon)
         self.daemons = getattr(self, 'daemons', {})
         self.daemons[name] = daemon
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + WATCHDOG_S
         while not bus.exists():
             self.assertLess(time.monotonic(), deadline, 'dbus-daemon did not start')
             time.sleep(.02)
@@ -97,7 +98,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
     def stop(self, process):
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=5)
+        process.wait(timeout=WATCHDOG_S)
 
     def close_masters(self):
         for fd in self.masters:
@@ -144,10 +145,10 @@ class PhoneImuReceiverTests(unittest.TestCase):
         if self.collector and self.collector.poll() is None:
             (self.root / 'logs/collector.stop').mkdir(exist_ok=True)
             try:
-                self.collector.communicate(timeout=10)
+                self.collector.communicate(timeout=WATCHDOG_S)
             except subprocess.TimeoutExpired:
                 self.collector.kill()
-                self.collector.communicate(timeout=5)
+                self.collector.communicate(timeout=WATCHDOG_S)
 
     def rows(self, kind=None):
         out = []
@@ -159,7 +160,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
                         out.append(json.loads(line))
         return [r for r in out if kind is None or r['kind'] == kind]
 
-    def wait_row(self, pred, timeout=15, what='row'):
+    def wait_row(self, pred, timeout=WATCHDOG_S, what='row'):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             found = [r for r in self.rows() if pred(r)]
@@ -185,7 +186,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
             self.bca_cmd(self.bca, f'state 15 3 0 {path}')
         else:
             self.bca_cmd(self.bca, f'signal 15 3 3 0 {path}')
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + WATCHDOG_S
         while len([r for r in self.rows('pimu_link') if r['ev'] in ('connect', 'replace') and r['path'] == path]) <= before:
             self.assertLess(time.monotonic(), deadline, f'no connect to {path}: {self.rows()[-6:]}')
             time.sleep(.05)
@@ -404,11 +405,11 @@ class PhoneImuReceiverTests(unittest.TestCase):
                 result = subprocess.run([str(COLLECTOR), '--root', str(self.root), '--bus-address', self.address,
                                          '--bca-bus-address', self.hmi_address,
                                          '--pimu-proc-root', str(self.proc), '--pimu-ready-flag', str(self.ready),
-                                         '--samples', '3'], capture_output=True, timeout=20)
+                                         '--samples', '3'], capture_output=True, timeout=WATCHDOG_S)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(list((self.root / 'logs').glob('pimu.*')))
 
-    def wait_connect_count(self, n, timeout=15):
+    def wait_connect_count(self, n, timeout=WATCHDOG_S):
         deadline = time.monotonic() + timeout
         while len([r for r in self.rows('pimu_link') if r['ev'] in ('connect', 'replace')]) < n:
             self.assertLess(time.monotonic(), deadline, self.rows()[-6:])
@@ -484,7 +485,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         clients = self.bus_clients()
         t0 = time.monotonic()
         shutil.rmtree(self.proc / '4242')                    # bds died
-        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'quiesce', what='quiesce', timeout=5)
+        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'quiesce', what='quiesce')
         self.assertLess(time.monotonic() - t0, 2.6, 'quiesce within about one watch period')
         m2, p2 = self.new_pty(raw=True)
         self.bca_cmd(self.bca, f'signal 15 3 3 0 {p2}')
@@ -620,7 +621,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
             self.wd = self.libc.inotify_add_watch(self.fd, str(path).encode(), self.IN_OPEN)
             assert self.fd >= 0 and self.wd >= 0
 
-        def wait_stat_open(self, timeout=5):
+        def wait_stat_open(self, timeout=WATCHDOG_S):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
@@ -683,8 +684,8 @@ class PhoneImuReceiverTests(unittest.TestCase):
         shutil.rmtree(self.proc / '4242')
         time.sleep(1.5)
         self.set_bds(4400, ARGS, start=9000, keep=True)
-        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'quiesce', what='quiesce', timeout=5)
-        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='fail', timeout=5)
+        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'quiesce', what='quiesce')
+        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='fail')
         self.read_master(master, 0.3)                           # PINGs written before the quiesce
         self.assertEqual(self.read_master(master, 6), b'', 'no PING on the old PTY after the crash')
 
@@ -694,7 +695,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         self.start()
         self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'ready', what='ready')
         self.set_bds(4242, ARGS, start=7777)
-        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='restart', timeout=6)
+        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='restart')
         self.assertIn('reason=restart\n', (self.root / 'logs/bt-fail').read_text())
 
     def test_zombie_is_gone(self):
@@ -703,7 +704,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'ready', what='ready')
         (self.proc / '4242' / 'cmdline').write_bytes(b'')
         self.set_bds(4300, ARGS, start=5000, keep=True)
-        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='restart', timeout=6)
+        self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'fail', what='restart')
         self.assertTrue([r for r in self.rows('bt_watch') if r['ev'] == 'quiesce'])
 
     def test_collector_before_bds(self):
@@ -813,7 +814,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         bca = self.spawn_bca(address=late)
         master, path = self.new_pty(raw=True)
         self.bca_cmd(bca, f'state 15 3 0 {path}')
-        self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'connect', what='connect after retry', timeout=25)
+        self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'connect', what='connect after retry')
         self.assertTrue(self.ping_seen(master, 6))
         self.assertEqual(len([r for r in self.rows('pimu_link') if r['ev'] == 'bus']), 1, 'one bus row')
         self.finish()

@@ -954,6 +954,11 @@ void test_mark_journal(JournalWriter* writer) {
   if(aged)journal_writer_request_flush(writer);
   mx5dr_test_journal_target(next,aged);
 }
+// Test-only: the strict idle-rule reason the newest G3 tick evaluated
+// (g3_io_block_reason, 0 when none). The tick does not journal this reason,
+// so a store request that stays blocked under load is otherwise invisible to
+// the drive; the feeder's state watch prints it on change.
+std::atomic<const char*> mx5dr_test_g3_block(0);
 #endif
 
 // Worker, every turn (BETA only): the journal lag guard described at
@@ -2251,6 +2256,9 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       if(g3.token_wanted())g3_sample_now.token_why=g3_watch.check(g3_now);
       mx5::runtime::g3_pre_session(g3_sample_now,g3_watch);
       const char* g3_block=g3_io_block(j,beta.state(),g3_now,true,g3.garage());
+#ifdef MX5DR_TEST_STEP_CLOCK
+      mx5dr_test_g3_block.store(g3_block,std::memory_order_release);
+#endif
       g3.tick(j,g3_sample_now,found?&course:0,g3_block);
       // Cancel rule (g3_cancel_reason; garage carry exemptions there).
       const char* g3_cancel=mx5::runtime::g3_cancel_reason(

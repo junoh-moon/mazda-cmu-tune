@@ -287,6 +287,22 @@ static void wait_g3_store(bool allow_held) {
         usleep(1000);
     }
 }
+// S125k (test-side): when a hold_fsync drive misses the held fsync, print its
+// own G3 journal rows plus the journal lag and RAW window rows (the strict
+// idle-rule gates the tick evaluates) to stderr so the failure names the event
+// that did not happen and the authored step it was late for.
+static void dump_g3_rows(const std::string& logs) {
+    for(int k=0;k<3;++k) {
+        std::ifstream f(logs+"/trace."+char('0'+k)+".jsonl");
+        if(!f)continue;
+        std::string l;
+        while(std::getline(f,l))
+            if(l.find("\"kind\":\"g3_")!=std::string::npos ||
+               l.find("\"kind\":\"beta_journal_lag\"")!=std::string::npos ||
+               l.find("\"kind\":\"raw_window\"")!=std::string::npos)
+                fprintf(stderr,"g3row trace.%d %s\n",k,l.c_str());
+    }
+}
 
 static bool g3_scenario(const std::string& s) {
     return s=="g3_park" || s=="g3_cancel" || s=="g3_move" || s=="g3_stop" || s=="g3_fault" || s=="g3_garage";
@@ -855,15 +871,65 @@ int main(int argc,char** argv) {
     // The last replaced send before the gap and the first after it (ms, lat).
     unsigned resume_a_ms=0,resume_b_ms=0;double resume_a_lat=0,resume_b_lat=0;
     unsigned cadence_phase[3]={0,0,0};
-    for(unsigned ms=0;ms<=end_ms;ms+=20) {
+    // S125k: the fsync rewrite of a stop this long is requested at the G3
+    // tick only when the strict idle rule allows it; under load the rule
+    // (measured: journal_draining, the RAW window's paced drain) can hold
+    // the request for authored seconds, and the drive's authored tail after
+    // the 60 s bound is only 4 s. The drive therefore may not end before its
+    // fault chain (the store reached the held fsync, the fault was injected
+    // 300 ms later, the mailbox stopped and the fsync was released) has
+    // completed: it keeps stepping past its authored end until the release
+    // plus a 2 s tail (g3_stop: until the hook is seen and injected),
+    // bounded by an authored budget whose exhaustion ends in the named miss
+    // dump. The authored clock keeps running, so the worker re-evaluates the
+    // idle rule each turn and posts when it allows; no wall-time wait is
+    // added and the probe rule is untouched.
+    const unsigned g3_hold_budget_ms=end_ms+40000;
+    unsigned g3_hold_release_ms=0;
+    bool g3_hold_ext_printed=false;
+    for(unsigned ms=0;
+        ms<=end_ms ||
+        (hold_fsync && ms<=g3_hold_budget_ms &&
+         (measure_stop ? (g3_inject_t<0 || (int)ms<g3_inject_t+300+(int)PRELUDE) :
+          scenario=="g3_fault" &&
+          (!release_fsync || (g3_hold_release_ms && ms<g3_hold_release_ms+2000))));
+        ms+=20) {
         const uint64_t due=start+uint64_t(ms)*1000000ULL;
         if(!paced || g3_send_case)until(due);
+        // S125k diagnostics (test-side only): the store thread's state at each
+        // authored step; printed only when it changes.
+        if(hold_fsync) {
+            const char* blk=mx5dr_test_g3_block.load(std::memory_order_acquire);
+            const unsigned w_key=(unsigned)g3_mailbox.pending.load()|
+                ((unsigned)hook_active.load()<<1)|((unsigned)hook_calls.load()<<2)|
+                ((unsigned)g3_mailbox.stop.load()<<10)|
+                (((unsigned)g3_mailbox.done_stage.load()+1)<<11)|
+                ((unsigned)g3_mailbox.done_seq.load()<<15);
+            static unsigned w_last=~0u;
+            if(w_key!=w_last) {
+                w_last=w_key;
+                fprintf(stderr,
+                        "g3watch ms=%u t=%d wall_ms=%.1f pending=%u hook=%d calls=%u stop=%u runs=%llu stage=%d seq=%u jc=%u blk=%s\n",
+                        ms,int(ms)-(shifted?int(PRELUDE):0),(fixture_sender_clock_ns()-start)/1e6,
+                        g3_mailbox.pending.load(),hook_active.load(),hook_calls.load(),
+                        g3_mailbox.stop.load(),(unsigned long long)g3_mailbox.runs.load(),
+                        g3_mailbox.done_stage.load(),g3_mailbox.done_seq.load(),
+                        journal_current.load(),blk?blk:"-");
+            }
+            if(ms>end_ms && !g3_hold_ext_printed) {
+                g3_hold_ext_printed=true;
+                fprintf(stderr,"g3hold_ext authored end passed at ms=%u inject_t=%d released=%d\n",
+                        ms,g3_inject_t,(int)release_fsync);
+            }
+        }
         // Time must stay at the posting step while the real store completes
         // the short write or enters the held fsync step of the long write.
         if(hold_fsync) {
             if(!measure_stop && !release_fsync && hook_active.load() &&
                g3_mailbox.stop.load())release_g3_fsync();
             wait_g3_store(!release_fsync);
+            if(scenario=="g3_fault" && release_fsync && !g3_hold_release_ms)
+                g3_hold_release_ms=ms;
         }
         SteppedTurnAck ack(paced,ms,&sequence,sender);
         if(paced) {
@@ -1152,8 +1218,28 @@ int main(int argc,char** argv) {
     }
     // A gap after the feed ends can itself start an ignition-off fsync.
     // The long-stop write must already be in progress before capture.stop.
-    if(measure_stop)assert(g3_inject_t>=0 && hook_active.load());
+    if(measure_stop) {
+        if(g3_inject_t<0 || !hook_active.load()) {
+            const char* blk=mx5dr_test_g3_block.load(std::memory_order_acquire);
+            fprintf(stderr,"g3stop_miss calls=%u active=%d stop=%u runs=%llu stage=%d seq=%u jc=%u blk=%s wall_ms=%.1f\n",
+                    hook_calls.load(),hook_active.load(),g3_mailbox.stop.load(),
+                    (unsigned long long)g3_mailbox.runs.load(),g3_mailbox.done_stage.load(),
+                    g3_mailbox.done_seq.load(),journal_current.load(),blk?blk:"-",
+                    (fixture_sender_clock_ns()-start)/1e6);
+            dump_g3_rows(logs);
+        }
+        assert(g3_inject_t>=0 && hook_active.load());
+    }
     if(scenario=="g3_fault") {
+        if(g3_inject_t<0 || !release_fsync) {
+            const char* blk=mx5dr_test_g3_block.load(std::memory_order_acquire);
+            fprintf(stderr,"g3fault_miss inject_t=%d calls=%u active=%d stop=%u runs=%llu stage=%d seq=%u jc=%u blk=%s wall_ms=%.1f\n",
+                    g3_inject_t,hook_calls.load(),hook_active.load(),g3_mailbox.stop.load(),
+                    (unsigned long long)g3_mailbox.runs.load(),g3_mailbox.done_stage.load(),
+                    g3_mailbox.done_seq.load(),journal_current.load(),blk?blk:"-",
+                    (fixture_sender_clock_ns()-start)/1e6);
+            dump_g3_rows(logs);
+        }
         assert(g3_inject_t>=0 && "G3 fault drive did not reach the held fsync");
         assert(release_fsync && "G3 fault did not stop the store and release its fsync");
     }

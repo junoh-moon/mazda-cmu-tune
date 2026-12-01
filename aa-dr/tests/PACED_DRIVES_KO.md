@@ -56,6 +56,19 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
   tunnel, cadence, fault, and stop drives advance after acknowledgement.
   Capture stop either resumes the real clock or advances the authored clock
   to the next stop check.
+- The hold_fsync drives (`g3_stop`, `g3_fault`) may step past their authored
+  end until their fault chain completed (authored budget `end_ms + 40 s`):
+  the fsync rewrite of a stop this long is requested at the G3 tick only
+  when the strict idle rule allows (`g3_io_block_reason`), and under load
+  the RAW window's paced drain can hold that rule for authored seconds
+  (measured 2026-12-01: posted 3.9 s late, the store reached the held fsync
+  in the drive's last step, and neither the 300 ms injection window nor the
+  release fit). The authored clock keeps running, so the worker
+  re-evaluates the idle rule each turn and posts when it allows; no
+  wall-time wait is added, and while a step acknowledgement is owed a probe
+  stays in flight. Budget exhaustion ends in the named miss dump. The
+  g3watch state change print and the `g3hold_ext` line record when the
+  load-blocked path was exercised.
 - The worker measures wall time from the start of each active turn through
   the end of its work, before the next socket wait. The fixture reports
   the maximum against 200 ms, the input time covered by ten 50 Hz motion
@@ -172,10 +185,21 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   authored step. The real store thread holds its fsync hook until the
   worker exits. A test-only linker wrapper counts the successful fsync
   after release. The stop gate prevents the rename and the 15 s record
-  must still be on disk.
+  must still be on disk. The drive keeps stepping past its authored end
+  until the hook is seen and injected (authored budget `end_ms + 40 s`):
+  the fsync rewrite of a stop this long is requested at the G3 tick only
+  when the strict idle rule allows, and under load the RAW window drain
+  can hold that rule for authored seconds. A product that never starts the
+  write ends in the named `g3stop_miss` dump with the drive's own journal
+  rows, not a hang.
 - **`g3_fault`.** The authored drive withdraws the assumed heading while
   the fsync hook is held. The driver releases it after the worker sets the
-  mailbox stop flag, then checks cancellation and the retained record.
+  mailbox stop flag, then checks cancellation and the retained record. The
+  same end rule as `g3_stop`: the drive does not end before the fault chain
+  (hook reached, injected 300 ms later, mailbox stop, release) completed
+  plus a 2 s tail, bounded by the same authored budget; `g3fault_miss`
+  names the miss with the newest tick's idle-rule reason
+  (`mx5dr_test_g3_block`, step-clock builds only) and `journal_current`.
 
 ## Shared runs and physical lane
 

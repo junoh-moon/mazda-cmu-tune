@@ -4076,15 +4076,17 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         link = self.measure_hold(self.connect, label="hold during AP cleanup seconds", limit=2)
         link.quiet(0.3)
 
+    @physical_case
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
-        master, link = self.connect(query=True)
-        self.addCleanup(os.close, master)
         try:
             # The seven-second bound is on the completed hold write. The
-            # fixture's FIFO reader can be descheduled independently.
-            self.expect_hold(link)
+            # fixture's FIFO reader can be descheduled independently. The
+            # request-to-hold seconds are the native lane's physical verdict
+            # on the query path: a delayed dial handler must not pass.
+            link = self.measure_hold(lambda: self.connect(query=True),
+                                     label="query hold seconds", limit=7)
             hold = next(row for row in self.log().splitlines() if "hold_write_ms=" in row)
             fields = dict(field.split("=", 1) for field in hold.split()[1:])
             self.assertEqual(fields["source"], "query")

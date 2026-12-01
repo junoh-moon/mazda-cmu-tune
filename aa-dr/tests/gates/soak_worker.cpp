@@ -96,7 +96,7 @@ int main(int argc,char** argv) {
             N::RawEvent r=N::RawEvent();r.kind=static_cast<N::SensorKind>(kind);
             r.epoch=1;r.receive_seq=++sequence;r.received_ns=now;r.count=1;r.reverse=ms==0?1:0;
             for(unsigned i=0;i<4;++i)r.raw[i]=kind==N::WHEELS?uint16_t(lround(kmh*100+10000)):2048;
-            if(!sender.send_event(r)) { fprintf(stderr,"motion send failed at %u errno=%d\n",ms,errno);abort(); }
+            if(!send_fixture_motion(sender,r)) { fprintf(stderr,"motion send failed at %u errno=%d\n",ms,errno);abort(); }
         }
         const unsigned c=ms-cycle_start;
         if(c<FIX_MS) {

@@ -7,7 +7,7 @@ static char tap_config[PATH_MAX],tap_disable[PATH_MAX],tap_channel[80],associati
 #define MX5_LDS_CHANNEL tap_channel
 #define MX5_LDS_ASSOCIATION_CHANNEL association_channel
 #define MX5_LDS_ASSOCIATION_DIRECTORY association_directory
-#include "runtime/lds_association_channel.h"
+#include "../runtime/lds_sender_fixture.h"
 #include "runtime/lds_association_protocol.h"
 #include "../../src/sensors/lds_tap.cpp"
 #include <assert.h>
@@ -48,6 +48,7 @@ TestSideband::Record example() {
 void emit_witness() {
     TestSideband::Record r=example();r.observed_ns=captured.clock(captured.user);
     assert(r.observed_ns>0);
+    const FixtureLdsSend retry;
     errno=E2BIG;captured.emit(r,captured.user);assert(errno==E2BIG);
 }
 void write_file(const char* path,const char* value) {

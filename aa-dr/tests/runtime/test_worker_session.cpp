@@ -8,6 +8,8 @@
 #include <vector>
 #include "model_bus_fixture.h"
 #include "motion_sender_fixture.h"
+#include "stepped_clock_fixture.h"
+#include "physical_timing_fixture.h"
 
 namespace S=mx5::runtime::session_trace;
 static A::SessionCallbacks callbacks;
@@ -29,7 +31,10 @@ static int32_t next_create(const char*,void*,const A::SessionCallbacks* cb,void*
 }
 static int32_t next_destroy(void** out) { *out=0;return 0; }
 static char motion_channel[80];
-static void* run(void* root) { return worker_at(static_cast<const char*>(root),motion_channel); }
+static void* run(void* root) {
+    stepped_bind_worker();
+    return worker_at(static_cast<const char*>(root),motion_channel);
+}
 static void until(uint64_t ns) {
     struct timespec t={static_cast<time_t>(ns/1000000000ULL),static_cast<long>(ns%1000000000ULL)};
     int result;do { result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,0); } while(result==EINTR);
@@ -83,7 +88,7 @@ static void log_pre_boundary_trace(const std::string& logs,uint64_t start,uint64
 static void* bus_inflight(void*) { mx5_bus_disconnect(&bus_fixture::handles[0]);return 0; }
 static void* bus_free_inflight(void*) { mx5_bus_free(&bus_fixture::handles[0]);return 0; }
 int main(int argc,char** argv) {
-    assert(argc==2);const std::string scenario=argv[1];alarm(20);
+    assert(argc==2);const std::string scenario=argv[1];alarm(60);
     const bool bus_case=scenario.compare(0,4,"bus_")==0;
     const bool stale_raw_case=getenv("MX5DR_TEST_STALE_RAW")!=0;
     const bool slow_yaw=getenv("MX5DR_TEST_SLOW_YAW")!=0;
@@ -106,9 +111,11 @@ int main(int argc,char** argv) {
     assert(!mkdir(logs.c_str(),0700));
     config.mode=4;config.max_log_bytes=8388608;hook_installed=true;
     snprintf(motion_channel,sizeof motion_channel,"mx5dr.worker.session.%ld",(long)getpid());
+    physical_timing::observe_suspension();
     pthread_t worker_thread;assert(!pthread_create(&worker_thread,0,run,root));
     // The boot row precedes initial fences. Wait for both flushed input-ready fences.
-    for(unsigned n=0;;++n) {
+    const uint64_t ready_deadline=fixture_sender_clock_ns()+30000000000ULL;
+    for(;;) {
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         bool active=false,session_ready=false,bus_ready=false;
         while(std::getline(f,line)) {
@@ -119,15 +126,22 @@ int main(int argc,char** argv) {
             }
         }
         if(active&&session_ready&&bus_ready)break;
-        assert(n<200);usleep(10000);
+        assert(fixture_sender_clock_ns()<ready_deadline && "SHADOW worker did not publish its initial fences");
+        usleep(10000);
     }
     N::MotionSender sender;assert(sender.open_channel(motion_channel));uint64_t sequence=0;
     std::vector<std::string> raw_expected;
     uint64_t old_receipt_seq=0,old_transport_seq=0;
     pthread_t status_thread;
-    const uint64_t start=clock_ns(0);
+    // The feeder paces offers in wall time, but the product sees the authored
+    // 20 ms cadence. A descheduled feeder cannot move the bus boundary row or
+    // age the inputs it offered before the pause.
+    const uint64_t start=fixture_sender_clock_ns();
+    stepped_begin(start);
     for(unsigned ms=0;ms<=7500;ms+=20) {
         until(start+uint64_t(ms)*1000000ULL);
+        SteppedTurnAck ack(true,ms+1,&sequence,sender);
+        stepped_set(start+uint64_t(ms)*1000000ULL);
         if(ms==2000) {
             if(bus_case) {
                 void* p=&bus_fixture::handles[0];
@@ -203,43 +217,17 @@ int main(int argc,char** argv) {
         if(ms==3000||ms==4100)position(now,ms,1,old,old_bus,scenario=="bus_late_same"?start:0);
         if(ms==4300)position(now,ms,0,old,old_bus,scenario=="bus_late_same"?start:0);
     }
+    // The worker's stop check runs on real time again before capture.stop.
+    stepped_end();
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     assert(!pthread_join(worker_thread,0));
     assert(access((logs+"/capture.done").c_str(),F_OK)==0);
-    {
-        // A shared host can stall this worker (journal write() under dirty
-        // writeback, reclaim) while the authored sender keeps stamping on its
-        // 20 ms schedule. Since 2026-10-06 the product accepts the queued
-        // datagrams of such a stall as late arrivals up to 2 s (contiguous,
-        // same producer, monotonic receipt; motion_late_accepted rows) and a
-        // stale datagram consumes its sequence number. Only a stall beyond
-        // 2 s still rejects the backlog as stale; that run cannot exercise
-        // the lifecycle checks below: report it as inconclusive (77) for a
-        // bounded retry. Every other rejection still fails: a discontinuity
-        // must directly follow a stale burst (kept for an older product), and
-        // a stale row must really be older than the 250 ms fresh limit.
-        std::ifstream scan((logs+"/trace.0.jsonl").c_str());std::string row;
-        unsigned stale=0,discontinuity=0;uint64_t max_age=0,last_stale_seq=0;
-        while(std::getline(scan,row)) {
-            if(row.find("\"kind\":\"motion_rejected\"")==std::string::npos)continue;
-            const uint64_t checked=number(row,"checked_ns"),received=number(row,"received_ns");
-            const uint64_t seq=number(row,"receive_seq");
-            if(row.find("\"reason\":\"stale\"")!=std::string::npos) {
-                assert(checked>received&&checked-received>250000000ULL);
-                if(checked-received>max_age)max_age=checked-received;
-                ++stale;last_stale_seq=seq;
-            } else {
-                assert(row.find("\"reason\":\"sequence_discontinuity\"")!=std::string::npos);
-                assert(last_stale_seq&&seq==last_stale_seq+1);
-                ++discontinuity;last_stale_seq=0;
-            }
-        }
-        if(stale) {
-            printf("%s: INCONCLUSIVE host worker stall: stale=%u discontinuity=%u max_age_ms=%llu log=%s\n",
-                   argv[1],stale,discontinuity,(unsigned long long)(max_age/1000000ULL),logs.c_str());
-            fflush(stdout);alarm(0);return 77; // Keep the trace as evidence.
-        }
-    }
+    // Authored ingress ages remain mandatory even after a wall-time pause.
+    const uint64_t late=mx5dr_test_late_ingress.load(),rejected=mx5dr_test_rejected_ingress.load();
+    if(late || rejected)
+        fprintf(stderr,"SHADOW ingress: late=%llu rejected=%llu\n",
+                (unsigned long long)late,(unsigned long long)rejected);
+    assert(late==0 && rejected==0);
     uint64_t fresh_anchor_ns=0;
     {
         std::ifstream anchors((logs+"/trace.0.jsonl").c_str());std::string row;
@@ -349,4 +337,5 @@ int main(int argc,char** argv) {
     unlink((logs+"/capture.done").c_str());rmdir((logs+"/capture.stop").c_str());
     for(unsigned i=0;i<3;++i)unlink((logs+"/trace."+char('0'+i)+".jsonl").c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
+    return stepped_motion_result(sequence);
 }

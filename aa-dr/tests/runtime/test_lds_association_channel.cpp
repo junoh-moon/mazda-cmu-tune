@@ -1,4 +1,4 @@
-#include "runtime/lds_association_channel.h"
+#include "lds_sender_fixture.h"
 #include "adapter/lds_hooks.h"
 #include "runtime/lds_association_protocol.h"
 #include <cassert>
@@ -94,7 +94,7 @@ struct Fixture {
         snprintf(channel,sizeof channel,"mx5-assoc-test-%ld",long(getpid())); }
     ~Fixture() { registry.close_channel();CHECK(rmdir(dir)==0); }
     void setup() { CHECK(publisher.prepare(41,dir));CHECK(registry.open_channel(channel,geteuid())); }
-    void adopt(uint64_t now=1010) { CHECK(publisher.offer(channel,now));registry.drain(now); }
+    void adopt(uint64_t now=1010) { CHECK(offer_fixture_lds(publisher,channel,now));registry.drain(now); }
 };
 static void basic() {
     Fixture f;L::Owned o;const auto r=record();CHECK(!lookup(f.registry,r,&o));CHECK(o.result==L::UNAVAILABLE);
@@ -126,7 +126,7 @@ static void invalidation() {
     CHECK(!lookup(f.registry,r,&o));CHECK(!f.publisher.publish(record(8,2000)));
     r=record(9,3000);CHECK(f.publisher.publish(r));CHECK(lookup(f.registry,r,&o));
     f.registry.retire();CHECK(!lookup(f.registry,r,&o));
-    CHECK(f.publisher.offer(f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
+    CHECK(offer_fixture_lds(f.publisher,f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
     CHECK(!lookup(f.registry,r,&o));r=record(10,2000000100ULL);
     CHECK(f.publisher.publish(r));CHECK(lookup(f.registry,r,&o));
 }
@@ -165,7 +165,7 @@ static void forked() {
 static void stopped() {
     Fixture f;f.setup();const auto r=record();CHECK(f.publisher.publish(r));f.adopt();L::Owned o;
     CHECK(lookup(f.registry,r,&o));f.registry.close_channel();CHECK(!lookup(f.registry,r,&o));
-    CHECK(f.registry.open_channel(f.channel,geteuid()));CHECK(f.publisher.offer(f.channel,2000000000ULL));
+    CHECK(f.registry.open_channel(f.channel,geteuid()));CHECK(offer_fixture_lds(f.publisher,f.channel,2000000000ULL));
     f.registry.drain(2000000000ULL);CHECK(!lookup(f.registry,r,&o));
 }
 static unsigned fd_count() {
@@ -196,13 +196,13 @@ static void scalar_bits() {
 static void old_offer() {
     Fixture f;f.setup();CHECK(f.publisher.publish(record()));f.adopt();L::Publisher newer;
     CHECK(newer.prepare(42,f.dir));CHECK(newer.publish(record(8,3000)));
-    CHECK(newer.offer(f.channel,2000));CHECK(f.publisher.offer(f.channel,2000000000ULL));
+    CHECK(offer_fixture_lds(newer,f.channel,2000));CHECK(offer_fixture_lds(f.publisher,f.channel,2000000000ULL));
     f.registry.drain(2010);L::Owned o;
     CHECK(lookup(f.registry,record(8,3000),&o)&&o.source_instance==42);
     CHECK(!lookup(f.registry,record(),&o));
     L::Publisher equal;CHECK(equal.prepare(43,f.dir));CHECK(equal.publish(record(9,4000)));
     L::AssociationTestAccess::created(equal,L::AssociationTestAccess::created(newer));
-    CHECK(equal.offer(f.channel,3010));f.registry.drain(3010);
+    CHECK(offer_fixture_lds(equal,f.channel,3010));f.registry.drain(3010);
     CHECK(lookup(f.registry,record(8,3000),&o)&&o.source_instance==42);
 }
 static void loss() {
@@ -216,14 +216,14 @@ static void borrowing() {
     Fixture f;f.setup();CHECK(f.publisher.publish(record()));f.adopt();L::Owned o;
     unsigned a=L::AssociationTestAccess::hold(f.registry);CHECK(a<2);
     L::Publisher b,c;CHECK(b.prepare(42,f.dir));CHECK(c.prepare(43,f.dir));
-    CHECK(b.publish(record(8,3000)));CHECK(b.offer(f.channel,2000));f.registry.drain(2000);
+    CHECK(b.publish(record(8,3000)));CHECK(offer_fixture_lds(b,f.channel,2000));f.registry.drain(2000);
     CHECK(lookup(f.registry,record(8,3000),&o));CHECK(L::AssociationTestAccess::mappings(f.registry)==2);
     unsigned second=L::AssociationTestAccess::hold(f.registry);CHECK(second<2&&second!=a);
-    CHECK(c.publish(record(9,5000)));CHECK(c.offer(f.channel,4000));f.registry.drain(4000);
+    CHECK(c.publish(record(9,5000)));CHECK(offer_fixture_lds(c,f.channel,4000));f.registry.drain(4000);
     CHECK(!lookup(f.registry,record(9,5000),&o));CHECK(L::AssociationTestAccess::mappings(f.registry)==2);
     L::AssociationTestAccess::release(f.registry,a);L::AssociationTestAccess::release(f.registry,second);
     f.registry.drain(5000);CHECK(L::AssociationTestAccess::mappings(f.registry)==0);
-    CHECK(c.offer(f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
+    CHECK(offer_fixture_lds(c,f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
     CHECK(!lookup(f.registry,record(9,5000),&o));CHECK(c.publish(record(10,2000000100ULL)));
     CHECK(lookup(f.registry,record(10,2000000100ULL),&o));
 }
@@ -430,7 +430,7 @@ static void fd_validation() {
     send_offer(f.channel,f.publisher,&fd,1,P::OFFER_BYTES+1);f.registry.drain(1040);
     CHECK(fd_count()==before);CHECK(lookup(f.registry,record(),&o));
     L::Publisher broken;CHECK(broken.prepare(99,f.dir));L::AssociationTestAccess::map(broken)->words[P::MAGIC].store(0);
-    CHECK(broken.offer(f.channel,1080));f.registry.drain(1080);CHECK(lookup(f.registry,record(),&o));
+    CHECK(offer_fixture_lds(broken,f.channel,1080));f.registry.drain(1080);CHECK(lookup(f.registry,record(),&o));
     // Kernel-issued credentials disagree with this receiver's expected account.
     L::Registry denied;char name[96];snprintf(name,sizeof name,"mx5-assoc-wronguid-%ld",long(getpid()));
     CHECK(denied.open_channel(name,uid_t(geteuid()+1)));send_offer(name,f.publisher,&fd,1);denied.drain(1090);
@@ -484,7 +484,7 @@ static void concurrent() {
     // capacity turnover can make this lookup fail independently of retire.
     for(unsigned i=0;i<20;++i)CHECK(lookup(f.registry,record(),&o)&&o.source_instance==41);
     f.registry.retire();for(unsigned i=0;i<20;++i)CHECK(!lookup(f.registry,record(),&o));
-    CHECK(f.publisher.offer(f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
+    CHECK(offer_fixture_lds(f.publisher,f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
     const auto watched=record(8,2000000100ULL);CHECK(f.publisher.publish(watched));
     CHECK(lookup(f.registry,watched,&o)&&o.record_sequence==2);
     // This remains concurrent read/turnover/reclamation coverage, not a proof
@@ -505,7 +505,7 @@ static void concurrent() {
 static void retirement_scheduled() {
     alarm(10);Fixture f;f.setup();CHECK(f.publisher.publish(record()));f.adopt();L::Owned o;
     unsigned held=L::AssociationTestAccess::hold(f.registry);CHECK(held<2);
-    L::Publisher next;CHECK(next.prepare(42,f.dir));CHECK(next.publish(record(8,3000)));CHECK(next.offer(f.channel,2000));
+    L::Publisher next;CHECK(next.prepare(42,f.dir));CHECK(next.publish(record(8,3000)));CHECK(offer_fixture_lds(next,f.channel,2000));
     pause_mapping.store(1);std::thread worker([&]{f.registry.drain(2000);});
     while(!mapping_entered.load())usleep(1000);
     // Real retire interleaves after the worker has received the FD and captured
@@ -517,7 +517,7 @@ static void retirement_scheduled() {
     CHECK(!lookup(f.registry,record(8,3000),&o));
     L::AssociationTestAccess::release(f.registry,held);f.registry.drain(2010);
     CHECK(L::AssociationTestAccess::mappings(f.registry)==0);
-    CHECK(next.offer(f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
+    CHECK(offer_fixture_lds(next,f.channel,2000000000ULL));f.registry.drain(2000000000ULL);
     CHECK(!lookup(f.registry,record(8,3000),&o));CHECK(next.publish(record(9,2000000100ULL)));
     CHECK(lookup(f.registry,record(9,2000000100ULL),&o));alarm(0);
 }

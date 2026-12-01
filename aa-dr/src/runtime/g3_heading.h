@@ -1,5 +1,10 @@
 #ifndef MX5_RUNTIME_G3_HEADING_H
 #define MX5_RUNTIME_G3_HEADING_H
+// Test builds stamp mailbox calls inside their product boundaries.
+#ifdef MX5DR_TEST_STORE_POLL
+extern "C" void mx5dr_test_store_begin();
+extern "C" void mx5dr_test_store_end();
+#endif
 // G3 first-connection heading, RECORD-ONLY (validation/G3_RECORD_ONLY_2026-10-11.md,
 // design: validation/G3_FIRST_CONNECTION_HEADING_2026-10-11.md section 5/6).
 // The BETA product persists its yaw-integrated BODY heading (with its honest
@@ -885,16 +890,29 @@ inline bool g3_mailbox_init(G3Mailbox& m,const char* dir,G3FsyncHook hook) {
 inline bool g3_mailbox_idle(const G3Mailbox& m) { return !m.pending.load(std::memory_order_acquire); }
 inline bool g3_mailbox_post(G3Mailbox& m,const char* s,size_t n,uint32_t seq,uint32_t epoch,uint64_t now,
                             bool sync=true,unsigned target=G3_TARGET_STORE) {
+#ifdef MX5DR_TEST_STORE_POLL
+    mx5dr_test_store_begin();
+#endif
     if(!g3_mailbox_idle(m) || m.stop.load(std::memory_order_acquire) || !n || n>sizeof m.line || !seq ||
        (target!=G3_TARGET_STORE && target!=G3_TARGET_TOKEN))return false;
     memcpy(m.line,s,n);m.len=n;m.seq=seq;m.epoch=epoch;m.posted_ns=now;m.sync=sync?1:0;m.target=target;
     m.gen=m.cancel_gen.load(std::memory_order_acquire);
     m.pending.store(1,std::memory_order_release);
+#ifdef MX5DR_TEST_STORE_POLL
+    mx5dr_test_store_end();
+#endif
     return true;
 }
 inline bool g3_mailbox_result(const G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r) {
-    if(m.done_seq.load(std::memory_order_acquire)!=seq || m.done_epoch.load(std::memory_order_acquire)!=epoch)
+#ifdef MX5DR_TEST_STORE_POLL
+    struct ResultTimer {
+        ResultTimer() { mx5dr_test_store_begin(); }
+        ~ResultTimer() { mx5dr_test_store_end(); }
+    } result_timer;
+#endif
+    if(m.done_seq.load(std::memory_order_acquire)!=seq || m.done_epoch.load(std::memory_order_acquire)!=epoch) {
         return false;
+    }
     r->stage=m.done_stage.load(std::memory_order_relaxed);
     r->error=m.done_errno.load(std::memory_order_relaxed);
     r->step=m.done_step.load(std::memory_order_relaxed);

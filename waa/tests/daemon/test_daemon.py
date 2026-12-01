@@ -2755,7 +2755,11 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         native_id = int(before[1][8])
         self.assertGreater(native_id, 1)
         os.kill(native_id, signal.SIGKILL)
-        self.logged("dhcp_fallback phase=running", 15)
+        # The word crosses the real pair: the guard's FIFO hang-up request and
+        # the worker's parse are pinned together here (v134f 3: each side was
+        # only pinned to the literal separately, and a format change degraded
+        # the row to why=unknown without either suite noticing).
+        self.logged("dhcp_fallback phase=running why=hup", 15)
         self.logged("dhcp exited status=137", 15)
         self.assertEqual(self.log().count("dhcp_fallback "), 1)
         wait_for(lambda: proof_fields()[1][8] != str(native_id), 15)

@@ -3243,10 +3243,17 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
 
     def block_ap_sleep(self, condition):
         sleep = self.root / "bin/sleep"
+        # Stock BusyBox 1.19.2 on the 3.0.35 kernel: TERM delivered after
+        # fork but before exec is caught. The child went on to sleep 1 s.
+        # Hold that disposition until the test supplies the actual edge.
+        os.mkfifo(self.root / "timer-block")
         sleep.write_text(f"""#!/bin/sh
 if [ "$1" = 1 ] && {{ {condition}; }}; then
+    exec 3<> "$FIXTURE/timer-block"
+    trap ': > "$FIXTURE/timer-resumed"; exec /bin/sleep 1' TERM
     echo "$$" > "$FIXTURE/waiting-sleep"
-    exec /bin/sleep 1800
+    read -r unused <&3
+    exit 1
 fi
 exec /bin/sleep "$@"
 """)
@@ -3277,6 +3284,7 @@ exec /bin/sleep "$@"
         pid = self.waiting_ap_sleep()
         marker.touch()
         self.logged("starting radio at uptime", AP_STALL_WATCHDOG)
+        self.assertFalse((self.root / "timer-resumed").exists(), "marker wake let the timer run its full tick")
         self.assertFalse(Path(f"/proc/{pid}").exists(), "marker wait sleep was not reaped")
         self.logged("reply=listen-ok", AP_STALL_WATCHDOG)
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
@@ -3368,6 +3376,7 @@ exec /bin/sleep "$@"
         up.write_text("1\n")
         up.replace(carrier)
         self.logged("ready at uptime", AP_STALL_WATCHDOG)
+        self.assertFalse((self.root / "timer-resumed").exists(), "carrier wake let the timer run its full tick")
         self.assertFalse(Path(f"/proc/{pid}").exists(), "carrier wait sleep was not reaped")
 
     @staticmethod

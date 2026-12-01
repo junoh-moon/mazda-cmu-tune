@@ -403,7 +403,9 @@ stock_marker_ready() { [ -f "$marker" ]; }
 # A trapped signal interrupts ash's wait even if the child is still alive.
 wake_radio_tick() {
     if [ -n "$radio_sleep" ] && "$1"; then
-        kill "$radio_sleep" 2>/dev/null || :
+        # Before exec, stock ash's timer can still catch the supervisor's
+        # TERM and sleep the full second. This PID is our own fallback sleep.
+        kill -KILL "$radio_sleep" 2>/dev/null || :
     fi
 }
 

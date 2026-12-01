@@ -26,6 +26,31 @@ FLOORS = {
 }
 
 
+def stop_call_windows(drive):
+    path = drive.capture.parent / "media-stop-windows"
+    return [tuple(map(int, row.split())) for row in path.read_text().splitlines()] if drive.stops else []
+
+
+def check_stop_records(label, drive):
+    """The product's own ls_stop record, checked in BOTH modes. The receiver
+    fixture has no driven clock, so the record (a number the product wrote) is
+    checked against the independent trace window around the same Stop call,
+    with slack far above the healthy difference (under 5 ms; both numbers run
+    on the same wall clock, so qemu speed and machine load move them
+    together) while a false record is not. The observed call duration is the
+    physical score."""
+    windows = stop_call_windows(drive)
+    spans = []
+    for i, (sent, observed, row_ms) in enumerate(drive.stops, 1):
+        assert row_ms >= 0, f"{label} Stop {i}: missing Stop record"
+        span = [(end - start) / 1000 for start, end in windows if sent <= start / 1e6 <= observed]
+        assert span, f"{label} Stop {i}: missing Stop call"
+        assert abs(row_ms - span[0]) <= 250, (
+            f"{label} Stop {i}: product ls_stop={row_ms}ms, call window {span[0]:.1f}ms")
+        spans.append(span[0])
+    return spans
+
+
 def matching_frames(raw, band):
     left = array.array("h", raw[:len(raw) // 4 * 4])[::2]
     low, high = (900, 1150) if band == "a" else (1400, 1700)
@@ -99,13 +124,12 @@ class Playback:
         assert any(n > 0 for (n,) in codec) and any(n < 0 for (n,) in codec), (
             f"{label}: missing accepted AAC units or decoded PCM frames")
 
-        stop_path = self.capture.parent / "media-stop-windows"
-        stop_windows = [tuple(map(int, row.split())) for row in stop_path.read_text().splitlines()] if self.stops else []
-        for i, (sent, observed, row_ms) in enumerate(self.stops, 1):
-            assert row_ms >= 0, f"{label} Stop {i}: missing Stop record"
-            spans = [(end - start) / 1000 for start, end in stop_windows if sent <= start / 1e6 <= observed]
-            assert spans, f"{label} Stop {i}: missing Stop call"
-            attempt.score(f"{label} Stop {i} ms", max(row_ms, spans[0]), 1500, operator.le, watch=watch)
+        spans = check_stop_records(label, self)
+        for i, (_, _, row_ms) in enumerate(self.stops, 1):
+            # The observed call duration is the physical score; the product's
+            # own record was already checked in both modes above.
+            attempt.score(f"{label} Stop {i} ms", spans[i - 1], 1500, operator.le, watch=watch,
+                          detail=f"product ls_stop={row_ms}ms")
 
         rescue_stops = self.capture.parent / "rescue-stops"
         tags = [int(line.split()[1]) for line in rescue_stops.read_text().splitlines()] if self.script == "x3" else []

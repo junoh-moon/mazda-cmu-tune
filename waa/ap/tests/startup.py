@@ -94,8 +94,10 @@ exec /bin/dd "$@"
     assert start, rows
     pre_ms = int(start[2])
     wall_ms = preflight_wall_ms(rows)
-    assert FLASH_WAIT_MS <= pre_ms and wall_ms >= 0, (pre_ms, wall_ms)
-    # The flash fixture advances uptime without sleeping.
+    # The flash fixture advances uptime without sleeping, so pre_ms (the
+    # product's own row) is 800 on every healthy run: keep the master bound on
+    # it in both modes; the wall part is the physical score below.
+    assert FLASH_WAIT_MS <= pre_ms < 2500 and wall_ms >= 0, (pre_ms, wall_ms)
     attempt.score("AP preflight ms", FLASH_WAIT_MS + wall_ms, 2500, operator.lt, watch=watch)
     assert not ran and not diagnostics, (
         f"routine AP startup ran {ran}, emitted {diagnostics}, pre_ms={pre_ms}"

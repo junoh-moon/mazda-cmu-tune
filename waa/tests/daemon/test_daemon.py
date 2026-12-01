@@ -3189,6 +3189,11 @@ class Trial(unittest.TestCase):
         dial = self.response_start()
         link = self.dial_link()
         self.expect_hold(link)
+        # The product's own row: dial seen to hold written on its clock
+        # (master 26268c50 asserted this unconditionally; restore it in both
+        # modes beside the driven-clock budget below).
+        first_hold_seen = int(re.search(r"hold_write_ms=\d+ since_seen_ms=(\d+)", self.log())[1])
+        self.assertLess(first_hold_seen, 1000, "first hold product since_seen_ms (limit 1000 ms)")
         self.assertEqual(self.snapshot_syncs(), [])
         self.response_budget("first hold", dial, 9)
         self.advance(0.001)

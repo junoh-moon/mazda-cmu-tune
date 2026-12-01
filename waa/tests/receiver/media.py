@@ -31,7 +31,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE.parent / "blm"))  # last: blm/gate.py must not shadow receiver/gate.py (run() imports it)
-from audio_drive import FLOORS, Playback
+from audio_drive import FLOORS, Playback, check_stop_records
 from physical_timing import STALL_SECONDS, physical_attempts
 from phone import pb  # noqa: E402  (waa/tests/blm/phone.py)
 from stream_derive import derive  # noqa: E402
@@ -214,9 +214,8 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                         raise AssertionError(f"Stop {session} completion watchdog")
                     link.pump(.05)
                 stopped = state(stop_state)
-                if drive.physical:
-                    drive.stops.append((stop_at, time.monotonic(), int(stopped["ls_stop"])))
-                    drive.first_units.append([])
+                drive.stops.append((stop_at, time.monotonic(), int(stopped["ls_stop"])))
+                drive.first_units.append([])
                 if held is not None:
                     actual = drive.capture.read_bytes()[offset:offset + len(held)]
                     assert actual == held, f"Stop {session}: lost {len(held)//4} queued device frames"
@@ -416,7 +415,9 @@ def run(args, work, output):
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         setup_script = work / f"env_{kind}.sh"
-        if attempt or label == "mute-x3":
+        # The Stop trace and collection also run in the shared pass, so the
+        # product's own Stop record is checked in both modes.
+        if attempt or any(send in FLOORS for _, send, *_ in sessions):
             setup_script = work / "env_timed.sh"
             for leaf in ("rescue-stops", "hold-tail", "held-tail"):
                 (work / leaf).unlink(missing_ok=True)
@@ -424,9 +425,8 @@ def run(args, work, output):
                                     ("export WAA_DEVICE_TRACE=/tmp/device-writes\n" if attempt else "") +
                                     (work / f"env_{kind}.sh").read_text().replace(
                                         "/tmp/host_stubs_player.so", "/tmp/codec_trace.so:/tmp/host_stubs_player.so"))
-            if attempt:
-                setup_script.write_text(setup_script.read_text().replace(
-                    "LD_PRELOAD=", "LD_PRELOAD=/tmp/stop_trace.so:"))
+            setup_script.write_text(setup_script.read_text().replace(
+                "LD_PRELOAD=", "LD_PRELOAD=/tmp/stop_trace.so:"))
         arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/dev:/dev",
                "-b", "/dev/null", "-b", "/dev/urandom", "-b", f"{work}/data:/data",
                "-b", f"{waa}:/data_persist/mx5-aa-dr/waa",
@@ -537,6 +537,8 @@ def run(args, work, output):
                 if not check(sec, hz, st, sw, cap):
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "
                                        f"chswap {sw}, {summary}")
+                if drive and not attempt and drive.stops:
+                    check_stop_records(f"{label}/{n}", drive)
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)

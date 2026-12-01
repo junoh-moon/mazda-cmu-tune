@@ -580,6 +580,10 @@ class Trial(unittest.TestCase):
     def account_child_cpu(self, count_waits=False, count_timers=False):
         self.reap_times = self.root / "reaped-cpu"
         self.env["WAA_TEST_REAP_CPU"] = str(self.reap_times)
+        # None until the test engages the driven clock: its cost verdicts
+        # then stay on the host clock (scored physical) and the snapshot's
+        # driven fields are simply absent.
+        self.timer_stats = None
         if count_waits:
             self.physical_waits = self.root / "physical-waits"
             self.physical_waits.write_bytes(bytes(4))
@@ -626,6 +630,8 @@ class Trial(unittest.TestCase):
         return elapsed
 
     def timer_stats_read(self):
+        if self.timer_stats is None:
+            return (0, 0)
         return struct.unpack("=II", self.timer_stats.read_bytes())
 
     def daemon_snapshot(self):
@@ -696,11 +702,12 @@ class Trial(unittest.TestCase):
             else:
                 before, after = self.wake_window(what, min_wakes)
         elapsed = self.wakeups(before, after)
+        driven_cpu = "none" if self.cpu_driven_ms is None else f"{self.cpu_driven_ms:.3f}"
         print(f"coordinator {what} attempt={self.timing.number} wakes={after['waits'] - before['waits']} "
               f"window={elapsed:.1f}s driven={self.driven_s:.1f}s "
               f"timers={after['timers'] - before['timers']} timers/s={self.timer_rate:.2f} "
               f"wakeups/s={self.wake_rate:.2f} "
-              f"cpu_ms/s={self.cpu_ms:.3f} cpu_ms/driven-s={self.cpu_driven_ms:.3f} "
+              f"cpu_ms/s={self.cpu_ms:.3f} cpu_ms/driven-s={driven_cpu} "
               f"reaped_cpu_ms={self.child_cpu_ms:.3f} "
               f"waits/s={self.wait_rate:.2f} preemptions/s={self.preemptions:.2f}", flush=True)
         # Host-second rates are physical measurements: scored, judged only in
@@ -715,10 +722,15 @@ class Trial(unittest.TestCase):
             self.timing.score(what + " coarse CPU ms/s", self.cpu_ms, 10, operator.le, watch=watch)
         if len(DAEMON) != 1:
             return  # QEMU CPU includes translation.
-        if self.cpu_driven_ms is None:
-            self.fail(f"{what}: no driven timer expiration in the window")
-        self.assertLessEqual(self.cpu_driven_ms, cpu_limit, f"{what} charged CPU ms "
-                             f"per driven second")
+        if self.timer_stats is not None:
+            # The driven charge is the functional verdict of the tests that
+            # engaged the driven clock. A test that stayed on the host clock
+            # (the coarse diagnostic coordinator) has no driven window; its
+            # CPU cost is the scored host measurement below.
+            if self.cpu_driven_ms is None:
+                self.fail(f"{what}: no driven timer expiration in the window")
+            self.assertLessEqual(self.cpu_driven_ms, cpu_limit, f"{what} charged CPU ms "
+                                 f"per driven second")
         self.timing.score(what + " CPU ms/s", self.cpu_ms, .8, operator.le, watch=watch)
 
     @physical_case

@@ -528,7 +528,19 @@ int main(int argc,char** argv) {
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||
            scenario=="nofix_rearm"||scenario=="cadence_gap"||scenario=="cadence_gap_speed"||
            scenario=="cadence_gap_resume"||scenario=="cadence_gap_resume_storage"||
-           scenario=="contradict"||g3_scenario(scenario)||g3_send_scenario(scenario)||token_scenario(scenario));
+           scenario=="contradict"||scenario=="reverse_reset"||scenario=="reverse_reset_nogap"||
+           g3_scenario(scenario)||g3_send_scenario(scenario)||token_scenario(scenario));
+    // reverse_reset / reverse_reset_nogap (study codex-20261126/s116 and
+    // s116b, reviews v116s/v116h): the car reports REVERSE and keeps
+    // reversing with GPS good. reverse_reset authors a 520 ms motion gap
+    // (26 empty steps): the pipeline must reset with MISSING_SENSOR inside
+    // that gap and, after the inputs resume without a new REVERSE message,
+    // must not fall back to an assumed-forward seed (no assumed_forward row,
+    // no rev_assumed anchor, the gate keeps refusing every fix). The nogap
+    // control drives the same timeline without the gap and must see no
+    // reset row at all, so a gap that stops producing the reset fails the
+    // reset-row assertion instead of passing silently.
+    const bool reset_scenario=scenario=="reverse_reset"||scenario=="reverse_reset_nogap";
     // contradict (rule F v3): no REVERSE message at boot (the BETA seed comes
     // from the assumed forward state), GPS lost from t 3.2 s (ENGAGED), then a
     // real reverse 1 at t 4.4 s: the episode is withdrawn for the contradiction
@@ -547,7 +559,8 @@ int main(int argc,char** argv) {
     else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
     g3_after_stop_limit_ns=2500000000ULL;
-    alarm(measure_stop?300:scenario=="budget"?80:scenario=="main"?80:g3_scenario(scenario)?150:60);
+    alarm(measure_stop?300:scenario=="budget"?80:(scenario=="main"||reset_scenario)?80:
+          g3_scenario(scenario)?150:60);
     if(scenario=="budget")kmh=59;
     char root[]="/tmp/mx5dr-worker-beta-XXXXXX";assert(mkdtemp(root));
     const std::string logs=std::string(root)+"/logs";
@@ -796,6 +809,7 @@ int main(int argc,char** argv) {
     const bool cadence=lost_gap || scenario=="cadence_gap_speed";
     const bool shifted=!nofix && !cadence && scenario!="no_anchor" && !g3_send_case;
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
+                                (scenario=="reverse_reset"||scenario=="reverse_reset_nogap")?9600:
                                 scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
                                 scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
@@ -817,6 +831,12 @@ int main(int argc,char** argv) {
     const unsigned park_at_ms=scenario=="g3_stop"?6000:2000;
     const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
     uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
+    // reverse_reset: the stamp of the last yaw offered before the authored
+    // gap (motion resumes at 5920). The reset-window assertion requires the
+    // drain watermark to be strictly later than this stamp plus the sensor
+    // budget, so a shortened sensor timeout cannot clear direction evidence
+    // while the budget still covers the gap.
+    uint64_t reset_gap_yaw_ns=0;
     bool motion=true;
     int g3_inject_t=-1;
     uint64_t abort_ns=0,abort_closed_ns=0;
@@ -886,6 +906,11 @@ int main(int argc,char** argv) {
         // tests the worker while its store is inside the fsync hook.
         if(scenario=="g3_stop" && g3_injected)break;
         if(scenario=="silence" && !prelude && t==4000)motion=false;
+        // reverse_reset: the authored sensor gap. Nothing is offered for
+        // t in (5400, 5900] (26 empty steps); motion resumes at 5920 with no
+        // new REVERSE message. The MISSING_SENSOR drain reset must land
+        // inside this window. The nogap control offers motion throughout.
+        const bool reset_gap=scenario=="reverse_reset" && !prelude && t>5400 && t<=5900;
         // The stale-side control withholds wheels only for 320 authored ms;
         // yaw keeps flowing through send_beta_motion's skip_wheels filter. The
         // window must close on the first eligible tick (t=5.7 s) with the
@@ -905,11 +930,23 @@ int main(int argc,char** argv) {
         // scenarios send them when the session starts (admitted).
         // g3_fault (rule F v5): every G3 heading derives from the assumption.
         const bool send_reverse=contradict ? ms==8000+4400 :
+            // The reset scenarios author the ordinary order of the car: a
+            // FORWARD report 100 ms into the drive, then the shift to
+            // REVERSE at 200 ms. The gap and the gear silence after the
+            // reset stay as authored. The product rejects a literal zero
+            // stamp at ingress, so the offsets do not defend against one;
+            // they only order the two direction reports.
+            reset_scenario ? (ms==pre_ms+100 || ms==pre_ms+200) :
             !no_reverse && scenario!="g3_fault" && (ms==pre_ms || ms==pre_ms+(garage_nofix?2000:100));
         // No outer gap guard: the sender always runs, and skip_wheels is the
         // only filter. Suppressing all motion used to drop the yaw samples
         // too, so substituting yaw age for wheel age still ended wheel_stale.
-        if(motion) {
+        if(motion && !reset_gap) {
+            // The last yaw before the gap (yaw goes out at ms%100==0): the
+            // stamp is frozen at the gap start, so yaws offered after motion
+            // resumes do not move the lower bound.
+            if(scenario=="reverse_reset" && !prelude && t<=5400 && ms%100==0)
+                reset_gap_yaw_ns=now;
             if(g3_move && !g3_injected && ms%BETA_MOTION_YAW_PERIOD_MS==0) {
                 if(last_move_yaw_ns && now-last_move_yaw_ns>move_yaw_gap_ns) {
                     move_yaw_gap_ns=now-last_move_yaw_ns;
@@ -920,7 +957,7 @@ int main(int argc,char** argv) {
             // Gap cases withhold wheels only: yaw continues, so a yaw break
             // cannot end the window before the wheel-staleness decision.
             send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,
-                             contradict || ms==pre_ms,0,motion_gap);
+                             contradict || (reset_scenario?ms==pre_ms+200:ms==pre_ms),0,motion_gap);
         }
         if(prelude) {
             if(ms%500==0) {
@@ -1064,6 +1101,10 @@ int main(int argc,char** argv) {
             else if(t>=5000 && t<=7500 && t%500==0)mode=1;
             else if(t>=7700 && t<9000 && t%200==0)mode=0;
             else if(t>=9000 && t%500==0)mode=1;
+        } else if(reset_scenario) {
+            // GPS good for the whole drive (the 10 s anchor streak of the
+            // prelude carries it): a fix every 500 ms through the gap.
+            if(t%500==0)mode=1;
         } else if(t>=3200 && t%200==0)mode=0;
         if(mode<0)continue;
         if((scenario=="main" || scenario=="withdrawn_class") && t==4400)fail_next_replaced=-7;
@@ -1086,6 +1127,7 @@ int main(int argc,char** argv) {
             continue;
         }
         const bool replaced=oem_call(ms,mode);
+        if(reset_scenario)assert(!replaced);   // GPS good throughout: never replaced
         if(scenario=="fault" && t>4600 && replaced)++replaced_after_disable;
         if(replaced)last_replaced_ms=ms;
         if(scenario=="main") {
@@ -1459,13 +1501,16 @@ int main(int argc,char** argv) {
         assert(gear);
     }
     // BETA_DECISIONS 3.2: every gate evaluation is journaled.
-    unsigned anchor_accepted=0,anchor_settling=0,anchor_bad_fix=0;
+    unsigned anchor_accepted=0,anchor_settling=0,anchor_bad_fix=0,anchor_rev_assumed=0,anchor_evaluated=0;
     for(size_t i=0;i<rows.lines.size();++i) if(rows.lines[i].find("\"kind\":\"beta_anchor\"")!=std::string::npos) {
+        ++anchor_evaluated;
         if(rows.lines[i].find("\"gate\":\"ACCEPTED\"")!=std::string::npos)++anchor_accepted;
         if(rows.lines[i].find("\"gate\":\"SETTLING\"")!=std::string::npos)++anchor_settling;
         if(rows.lines[i].find("\"gate\":\"BAD_FIX\"")!=std::string::npos)++anchor_bad_fix;
+        if(rows.lines[i].find("\"rev_assumed\":true")!=std::string::npos)++anchor_rev_assumed;
     }
-    printf("anchor rows: accepted=%u settling=%u bad_fix=%u\n",anchor_accepted,anchor_settling,anchor_bad_fix);
+    printf("anchor rows: evaluated=%u accepted=%u settling=%u bad_fix=%u rev_assumed=%u\n",anchor_evaluated,
+           anchor_accepted,anchor_settling,anchor_bad_fix,anchor_rev_assumed);
     // Rule F: one assumption row (only without a REVERSE message), before the first seed row.
     size_t assumed_at=rows.lines.size(),seed_at=rows.lines.size();unsigned assumed_rows=0;
     for(size_t i=0;i<rows.lines.size();++i) {
@@ -1507,6 +1552,12 @@ int main(int argc,char** argv) {
     if(nofix)assert(anchor_bad_fix>=5 && !anchor_accepted);
     else if(cadence)assert(anchor_accepted>=2);
     else if(scenario=="no_anchor")assert(!anchor_accepted);
+    else if(reset_scenario)
+        // Forward only: the tracking gate refuses every fix while the
+        // reverse latch holds (REVERSE / REVERSE_UNPROVEN), before and after
+        // the reset; the rev_assumed marker must never appear (a forward
+        // assumption would enable it).
+        assert(anchor_evaluated>0 && !anchor_accepted && !anchor_rev_assumed);
     // Continuous position/heading maintenance needs a fresh pair, not the
     // historical 10 s settling period. Keep checking actual accepted rows.
     else assert(anchor_accepted>=1 && anchor_settling==0);
@@ -1538,6 +1589,15 @@ int main(int argc,char** argv) {
         expected.push_back("GPS_LOST>ENGAGED:published");
         expected.push_back("ENGAGED>WITHDRAWN:session_storage_changed");
         expected.push_back("WITHDRAWN>ARMED:gps_returned");
+        expected.push_back("ARMED>DISABLED:capture_stop");
+        assert(ordered(rows,expected) && rows.transitions.size()==expected.size());
+    } else if(reset_scenario) {
+        // GPS good throughout: BETA never leaves ARMED (the forward-only
+        // gate refuses every fix while the reverse latch holds), so the
+        // pipeline reset around the authored gap adds no transition.
+        assert(!replaced_total);
+        std::vector<std::string> expected;
+        expected.push_back("DISABLED>ARMED:enabled");
         expected.push_back("ARMED>DISABLED:capture_stop");
         assert(ordered(rows,expected) && rows.transitions.size()==expected.size());
     } else if(scenario=="silence") {
@@ -1735,6 +1795,11 @@ int main(int argc,char** argv) {
         unsigned written=0,written_sync=0,cancelled=0,cancelled_rename=0;double latency_ms=0,cancel_latency_ms=0;
         std::vector<std::string> garage_rows;
         std::string cancel_why,early_off_write,missing_sensor_reset;
+        // reverse_reset: the reset evidence. reset_rows keeps every
+        // shadow_pipeline_reset row (any reason); reset_cleared keeps the
+        // beta_reverse_latch "cleared" rows the controller journals for a
+        // latch clear (reason "reset" for this path).
+        std::string reset_rows,reset_cleared;
         uint64_t off_begin=0,missing_sensor_ns=0;
         uint64_t lost_ns=0,cancel_end=0;
         uint64_t armed_ns=0,state_ns=0;
@@ -1766,6 +1831,9 @@ int main(int argc,char** argv) {
                 const uint64_t reset=strtoull(line.c_str()+line.find("\"mono_ns\":")+10,0,10);
                 if(reset>=move_yaw_gap_start) { missing_sensor_ns=reset;missing_sensor_reset=line; }
             }
+            if(reset_scenario && line.find("{\"kind\":\"shadow_pipeline_reset\"")==0)reset_rows+=line+"\n";
+            if(reset_scenario && line.find("{\"kind\":\"beta_reverse_latch\"")==0 &&
+               line.find("\"event\":\"cleared\"")!=std::string::npos)reset_cleared+=line+"\n";
             if(line.find("{\"kind\":\"g3_store\"")!=0)continue;
             if(line.find("\"event\":\"missing\"")!=std::string::npos &&
                line.find(garage_off?"\"seq\":0}":"\"seq\":0,\"prev\":\"cccccccc\",\"swap\":\"lazy\"}")!=std::string::npos)prev_row=true;
@@ -1954,6 +2022,56 @@ int main(int argc,char** argv) {
             journal_current.store(0);
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ARMED,clock_ns(0)),"journal_lagging"));
             journal_current.store(1);
+        } else if(reset_scenario) {
+            // No stop of >= 15 s: nothing is stored.
+            assert(!written && !written_sync && load==mx5::runtime::G3_LOAD_MISSING);
+            if(scenario=="reverse_reset") {
+                // The reset evidence. Exactly one pipeline reset, the
+                // MISSING_SENSOR drain reset, and its input stamp (the drain
+                // watermark) must fall inside the authored gap, which offered
+                // nothing for t in (5400, 5900] and resumed motion at 5920.
+                printf("reverse_reset reset rows:\n%s",reset_rows.c_str());
+                printf("reverse_reset latch rows:\n%s",reset_cleared.c_str());
+                assert(!reset_cleared.empty());
+                assert(reset_rows.find('\n')!=std::string::npos &&
+                       reset_rows.find('\n',reset_rows.find('\n')+1)==std::string::npos &&
+                       "exactly one shadow_pipeline_reset row");
+                assert(reset_rows.find("\"reason\":\"MISSING_SENSOR\"")!=std::string::npos &&
+                       reset_rows.find("\"operation\":\"drain\"")!=std::string::npos);
+                const size_t input_at=reset_rows.find("\"input_ns\":");
+                assert(input_at!=std::string::npos);
+                const uint64_t input_ns=strtoull(reset_rows.c_str()+input_at+11,0,10);
+                // Lower bound: the drain must not clear direction evidence
+                // while the sensor budget still covers the last yaw offered
+                // before the gap. A shortened sensor timeout would fire
+                // MISSING_SENSOR inside the budget; the drain watermark must
+                // be strictly later than its stamp plus the budget.
+                assert(input_ns>reset_gap_yaw_ns+mx5_dr_default_config().sample_age_max_ns &&
+                       "the drain watermark must be strictly later than the last pre-gap yaw plus the sensor budget");
+                printf("reverse_reset: drain watermark is %.0f ms after the last pre-gap yaw (budget %u ms)\n",
+                       double(input_ns-reset_gap_yaw_ns)/1e6,
+                       unsigned(mx5_dr_default_config().sample_age_max_ns/1000000ULL));
+                // Scenario time t is offset by the 8 s prelude: the gap
+                // (5400, 5920] sits at drive +13.400..13.920 s.
+                const uint64_t gap_from=start+(PRELUDE+5400)*1000000ULL;
+                const uint64_t gap_to=start+(PRELUDE+5920)*1000000ULL;
+                printf("reverse_reset: reset input stamp at +%.3f s of the drive (gap window 13.400..13.920)\n",
+                       double(input_ns-start)/1e9);
+                assert(input_ns>=gap_from && input_ns<gap_to &&
+                       "the reset input stamp must fall inside the authored gap");
+                // The controller journals the latch clear (reason "reset")
+                // after the runtime reset row: the reverse state was really
+                // dropped, and rule F stays off from the block, not from luck.
+                assert(reset_cleared.find("\"reason\":\"reset\"")!=std::string::npos &&
+                       reset_cleared.find('\n',reset_cleared.find('\n')+1)==std::string::npos);
+            } else {
+                // Control: without the authored gap the same drive must not
+                // reset at all (a gap that stops producing the reset would
+                // fail the reset-row assertion above instead of this).
+                printf("reverse_reset_nogap reset rows:\n%s latch rows:\n%s",
+                       reset_rows.c_str(),reset_cleared.c_str());
+                assert(reset_rows.empty() && reset_cleared.empty());
+            }
         } else assert(!written && load==mx5::runtime::G3_LOAD_MISSING);
         unlink((logs+"/"+mx5::runtime::G3_STORE_NAME).c_str());
     }

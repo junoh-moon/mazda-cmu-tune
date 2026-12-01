@@ -7,7 +7,7 @@ namespace PT=physical_timing;
 namespace {
 const uint64_t motion_limit_ns=200000000ULL;
 const uint64_t probe_sequence=UINT64_MAX;
-// One stepped offer contains at most three authored datagrams. The driver
+// One stepped offer contains at most five authored datagrams. The driver
 // waits for their drain and for its single outstanding probe before offering
 // the next step. That leaves room in the 10-slot socket queue.
 const unsigned motion_slots=16;

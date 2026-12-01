@@ -210,7 +210,7 @@ decode of the last datagram of a step, the journal pump and the road to the
 acknowledgement, including cadence withdrawal. The receiver stamps and
 consumes each probe before decoding the authored stream, so product logic
 never sees it; at most one probe is queued at a time beside a step's at most
-three authored datagrams, inside the socket's ten slots. A probe must be
+five authored datagrams, inside the socket's ten slots. A probe must be
 read before the next step advances. The feeder's journal wait runs on the
 feeder thread, and nothing is ever subtracted from a physical score. The
 motion poll, gear-ready handling, and product work anywhere in the turn all

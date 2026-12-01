@@ -221,11 +221,13 @@ the first undisturbed acknowledgement reaches 2 s.
 Every stepped BETA and SHADOW drive checks its maximum motion input age
 against 200 ms in the native lane. The feeder stamps each socket send and
 the worker stamps each socket read. Both threads supply scheduler evidence.
-If the worker has read the step's input and is still finishing the turn
-after one 20 ms input period, the feeder sends one probe on the same socket.
-The probe is read and timed before decoding the authored stream. Any
-overlap with the fixture's journal checkpoint wait is subtracted from the
-sample. The fixture names a missing step acknowledgement after 15 seconds.
+While the worker owes a step acknowledgement, a probe datagram is always in
+flight on the same socket: the feeder sends one after one 20 ms input
+period and the next one whenever the last was read and the acknowledgement
+is still owed 20 ms later. The probe is read and timed before decoding the
+authored stream. The fixture's journal wait runs on the feeder thread, and
+nothing is subtracted from a sample. The fixture names a missing step
+acknowledgement after 15 seconds.
 See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents

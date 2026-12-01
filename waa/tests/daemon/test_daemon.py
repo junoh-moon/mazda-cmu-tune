@@ -3090,6 +3090,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         authors = self.root / "taskstats-authors"
         self.env["WAA_TEST_TASKSTATS"] = str(authors)
         mask = self.pin_chain_mask()
+        self.use_clock()
         self.start(bus=False, ready=False)
         authors.write_text(f"{self.daemon.pid} 1000000 5000000\n")
         # The worker is a shebang script: its comm is ap.sh, its cmdline is
@@ -3135,6 +3136,14 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                 print(f"S135 guard.child {guard.read_text().strip()}", file=sys.stderr)
         self.assertIsNotNone(row, f"no ap_cpu row:\n{self.log()}")
         self.assertLessEqual(int(row[2]), 60000, "win_ms must span the launch-to-ready window")
+        start_ts = int(re.search(r"^(\d+) ap_start bds=", self.log(), re.M)[1])
+        check_ts = int(re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)[1])
+        self.assertGreaterEqual(int(row[2]), check_ts - start_ts - 300,
+                                f"win_ms={row[2]} but the driven clock spanned "
+                                f"{check_ts - start_ts} from the launch row to the checkpoint")
+        self.assertLessEqual(int(row[2]), check_ts - start_ts + 500,
+                             f"win_ms={row[2]} exceeds the driven launch-to-checkpoint "
+                             f"{check_ts - start_ts} by more than the fork slack")
 
     def test_ap_start_failure_row_reports_what_survived(self):
         authors = self.root / "taskstats-authors"
@@ -3420,6 +3429,167 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                              "fork between the begin snapshot and the ap_start row\n" + row[2])
         self.assertGreaterEqual(win, launch_to_ready - 200,
                                 f"win_ms={win} but launch-to-ready was {launch_to_ready}\n" + row[2])
+
+    def ready_row(self, authors_fn, pre=""):
+        """prepare_guard + the real worker through the ready row: authors_fn
+        (worker, hostapd, dhcp, daemon pids) returns the authors text written
+        once the children are journalled, before the ready observation; pre
+        joins the begin's authors (directives the begin itself must see)."""
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file(f"{pre}waa-daemon 1000000 5000000\n")
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, 20)
+        worker = worker_pid()
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        # the journalled identity must name a live task before it is authored
+        wait_for(lambda: all(Path(f"/proc/{int((self.ap / f"{n}.child").read_text().split()[0])}").exists()
+                             for n in ("hostapd", "dhcp") if (self.ap / f"{n}.child").exists()), 20)
+        hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
+        dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        self.ts_file(authors_fn(worker, hostapd, dhcp, self.daemon.pid))
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^(\d+) (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row, self.log())
+        return mask, row[2]
+
+    def born_of(self, pid):
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+
+    def test_row_reports_exact_authored_cpu_and_waits(self):
+        # The kernel fixture authors every member's CPU ticks (proc lines)
+        # and every wait (GET counters): the row must print those exact
+        # numbers, so forcing any of them to zero goes red.
+        def authors(worker, hostapd, dhcp, daemon):
+            return (f"waa-daemon 1000000 5000000\n"          # d: begin 1 ms, end 6 ms
+                    f"proc {worker} {self.born_of(worker)} {self.born_of(worker)} 4 3 1 2\n"   # w cpu 10 ticks = 100 ms
+                    f"proc {hostapd} {self.born_of(hostapd)} {self.born_of(hostapd)} 2 0 0 0\n" # h cpu 20 ms
+                    f"proc {dhcp} {self.born_of(dhcp)} {self.born_of(dhcp)} 1 0 0 0\n"          # c cpu 10 ms
+                    f"{worker} 40000000 0\n"                 # w wait 40 ms
+                    f"{hostapd} 2000000 0\n"                 # h wait 2 ms
+                    f"{dhcp} 0 0\n")                          # c wait: a measured 0
+        mask, text = self.ready_row(authors)
+        self.assertRegex(text, rf"d={mask}/\d+/5 w={mask}/100/40 h={mask}/20/2 c={mask}/10/0 "
+                         rf"g=(late|{mask}/\d+/\d+) busy0=\d+ busy1=\d+$",
+                         "the row must carry the authored numbers (the real guard may have "
+                         "won its journal race)\n" + text)
+
+    def test_busy_share_is_the_exact_proc_stat_delta(self):
+        # The kernel fixture authors both /proc/stat samples: cpu0 gains 100
+        # busy ticks of 200 (busy0=50), cpu1 gains 30 busy of 80 (busy1=37).
+        spec = ("cpus 10 20 30 40 5 0 0 0 0 0 0 0 0 0 0 0\n"
+                "cpus2 110 20 30 140 5 0 0 0 30 0 0 50 0 0 0 0\n")
+        def authors(worker, hostapd, dhcp, daemon):
+            return spec + "waa-daemon 1000000 5000000\n"
+        mask, text = self.ready_row(authors, pre=spec)
+        self.assertRegex(text, r"busy0=50 busy1=37$", "the busy shares must be the authored "
+                         "deltas\n" + text)
+
+    def test_a_member_whose_identity_born_differs_prints_late(self):
+        # The identity file's start ticks are checked against the live task:
+        # hostapd.child names a pid the fixture serves with other start
+        # ticks, so the identity does not hold and the member is late.
+        def authors(worker, hostapd, dhcp, daemon):
+            return (f"waa-daemon 1000000 5000000\n"
+                    f"proc {hostapd} {int(self.born_of(hostapd)) + 3} {int(self.born_of(hostapd)) + 3} 2 0 0 0\n"
+                    f"{hostapd} 0 2000000\n")
+        mask, text = self.ready_row(authors)
+        self.assertIn("h=late", text, "a mismatching identity must read as late\n" + text)
+
+    def test_a_dead_journalled_guard_prints_late(self):
+        # guard.child names a dead pid: the row must not sample it. The
+        # failure edge samples at once, so the identity cannot be replaced.
+        self.ts_file("waa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        (self.ap / "guard.child").write_text("1 1\n")
+        self.fail_the_start()
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("g=late", row[1], "a dead identity must read as late\n" + row[1])
+
+    def test_a_live_journalled_guard_prints_numbers(self):
+        # guard.child names a live stand-in process: the row must sample it
+        # (its authored wait is 7 ms), so a guard that is always reported
+        # late goes red.
+        self.ts_file("waa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        sleeper = self.launch(["/usr/bin/python3", "-c", "import time; time.sleep(90)", str(self.root)])
+        born = self.born_of(sleeper.pid)
+        (self.ap / "guard.child").write_text(f"{sleeper.pid} {born}\n")
+        self.ts_file(f"waa-daemon 1000000 0\nproc {sleeper.pid} {born} {born} 0 0 0 0\n"
+                     f"{sleeper.pid} 7000000 0\n")
+        self.fail_the_start()
+        self.logged("ap_cpu ", 20)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertRegex(row[1], rf"g=\S+/0/7 ", "a live journaled guard must be sampled\n" + row[1])
+
+    def test_no_netlink_socket_reaches_the_worker_or_survives_the_end(self):
+        # The fixture traces the TASKSTATS socketpair's inodes: neither end
+        # may appear among the worker's descriptors, and the request end must
+        # be gone from the daemon after the row.
+        trace = self.root / "ts-trace"
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        self.start(bus=False, ready=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", 20)
+        wait_for(lambda: trace.exists() and "netlink-fd" in trace.read_text(), 5)
+        inodes = {line.split()[2] for line in trace.read_text().splitlines()
+                  if " netlink-fd " in line or " netlink-peer " in line}
+        self.assertTrue(inodes)
+        worker_links = set()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if cmdline.endswith(b"\0") and str(self.env["WAA_AP"]).encode() + b"\0up\0" in cmdline:
+                worker_links = {os.readlink(f"/proc/{entry.name}/fd/{fd}").split("/")[-1]
+                                for fd in os.listdir(f"/proc/{entry.name}/fd")}
+                break
+        self.assertTrue(worker_links, "the worker was not found")
+        self.assertFalse({f"socket:[{i}]" for i in inodes} & worker_links,
+                         f"the worker inherited the TASKSTATS socketpair: {sorted(worker_links)}")
+        fd_inode = next(l.split()[2] for l in trace.read_text().splitlines()
+                        if " netlink-fd " in l)
+        daemon_links = {os.readlink(f"/proc/{self.daemon.pid}/fd/{fd}").split("/")[-1]
+                        for fd in os.listdir(f"/proc/{self.daemon.pid}/fd")}
+        self.assertNotIn(f"socket:[{fd_inode}]", daemon_links,
+                         "the end left the TASKSTATS socket open")
+
+    def test_guard_child_gone_after_the_orderly_stop(self):
+        # ap.sh's cleanup removes guard.child with the session's records.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        wait_for(lambda: (self.ap / "guard.child").exists(), 10)
+        self.stop_daemon()
+        try:
+            wait_for(lambda: not (self.ap / "guard.child").exists(), 12)
+        except AssertionError:
+            self.fail("guard.child survived the orderly down")
 
     def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
         # The row's begin must never close inherited descriptors: the ARM

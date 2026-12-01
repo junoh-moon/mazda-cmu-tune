@@ -3144,7 +3144,10 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.assertGreaterEqual(int(row[2]), check_ts - start_ts - 300,
                                 f"win_ms={row[2]} but the driven clock spanned "
                                 f"{check_ts - start_ts} from the launch row to the checkpoint")
-        self.assertLessEqual(int(row[2]), check_ts - start_ts + 500,
+        # The slack must stay under the held dial's 1200 ms (the window-late
+        # regression this pair of bounds owns) while absorbing the measured
+        # fork cost on a loaded shared node (570-876 ms at load 31-35).
+        self.assertLessEqual(int(row[2]), check_ts - start_ts + 1100,
                              f"win_ms={row[2]} exceeds the driven launch-to-checkpoint "
                              f"{check_ts - start_ts} by more than the fork slack")
 
@@ -3509,7 +3512,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.assertIsNotNone(row, self.log())
         win = int(row[3])
         print(f"S135B3 launch_to_ready={launch_to_ready} win_ms={win} row={row[2][:110]}", flush=True)
-        self.assertLessEqual(win, launch_to_ready + 500,
+        self.assertLessEqual(win, launch_to_ready + 1100,
                              f"win_ms={win} but launch-to-ready was {launch_to_ready}: the "
                              "window must end at the first ready observation; the slack is the "
                              "fork between the begin snapshot and the ap_start row\n" + row[2])

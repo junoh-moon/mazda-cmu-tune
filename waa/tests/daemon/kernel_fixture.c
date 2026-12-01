@@ -62,6 +62,11 @@ static int response_clock;
 static const char *reap_trace;
 static pid_t reap_owner;
 static volatile unsigned *physical_waits;
+/* The coordinator's own timer work, for driven-cadence verdicts: word 0
+   counts poll expirations (rc == 0, requested wait > 0) in RUN_TIMEOUTS
+   mode, word 1 sums their requested waits as driven ms. A fixture poke or
+   any I/O wake advances neither: a stopped process expires nothing. */
+static volatile unsigned *timer_stats;
 
 /* The test reads this only on StartRequest timeout. No per-poll I/O. */
 static struct {
@@ -256,6 +261,10 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
             if (clock_words[2] == START_TIMEOUT_CLOCK) clock_words[2] = RUN_TIMEOUTS;
         } else if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS) {
             expired_ms += timeout;
+            if (timer_stats) {
+                __atomic_add_fetch(&timer_stats[0], 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&timer_stats[1], timeout, __ATOMIC_RELAXED);
+            }
         }
         /* Deliver the minute-boundary step with the BCA socket readiness,
            even if a timer or the fixture file notification woke us first. */
@@ -615,6 +624,14 @@ __attribute__((constructor)) static void private_fixture(void)
         if (fd < 0) abort();
         physical_waits = mmap(NULL, sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (physical_waits == MAP_FAILED) abort();
+        close(fd);
+    }
+    const char *timers = getenv("WAA_TEST_TIMER_STATS");
+    if (timers) {
+        int fd = open(timers, O_RDWR);
+        if (fd < 0) abort();
+        timer_stats = mmap(NULL, 2 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (timer_stats == MAP_FAILED) abort();
         close(fd);
     }
     const char *clock = getenv("WAA_TEST_CLOCK");

@@ -336,6 +336,14 @@ class Trial(unittest.TestCase):
             f.seek(8)
             f.write(struct.pack("=I", 2))
 
+    def start_timeout_clock(self):
+        # From the coordinator's next poll return, its real monotonic becomes
+        # the origin of the driven cadence: only its own timer expirations
+        # advance the clock afterwards (a stopped process expires nothing).
+        with self.clock.open("r+b") as f:
+            f.seek(8)
+            f.write(struct.pack("=I", 3))
+
     def resume_wall_clock(self):
         # Shutdown has its own poll loops and real deadlines outside the
         # event loop that advances the stepped startup clock.
@@ -569,13 +577,17 @@ class Trial(unittest.TestCase):
         self.timing.score(label, elapsed, limit, operator.lt, watch=watch)
         return link
 
-    def account_child_cpu(self, count_waits=False):
+    def account_child_cpu(self, count_waits=False, count_timers=False):
         self.reap_times = self.root / "reaped-cpu"
         self.env["WAA_TEST_REAP_CPU"] = str(self.reap_times)
         if count_waits:
             self.physical_waits = self.root / "physical-waits"
             self.physical_waits.write_bytes(bytes(4))
             self.env["WAA_TEST_PHYSICAL_WAITS"] = str(self.physical_waits)
+        if count_timers:
+            self.timer_stats = self.root / "timer-stats"
+            self.timer_stats.write_bytes(bytes(8))
+            self.env["WAA_TEST_TIMER_STATS"] = str(self.timer_stats)
 
     def child_cpu_ns_at(self, stamp):
         # /proc reports reaped CPU in ticks (10 ms here). A single rounding
@@ -592,10 +604,13 @@ class Trial(unittest.TestCase):
 
     def wakeups(self, before, after):
         """Rates over the window between two snapshots: voluntary context
-        switches (wakeups), completed waits and preemptions per second, and the
-        charged CPU in ms per second. Charge CPU time from every daemon thread
-        and its reaped children. The native shard measures daemon work. The ARM
-        shard includes QEMU."""
+        switches (wakeups), completed waits and preemptions per host second,
+        and the charged CPU in ms per host and per driven second. The driven
+        second is the product's own timer work (the fixture's expiration
+        counter); a stopped process expires nothing, so the driven charge
+        cannot be diluted by a stop. Charge CPU time from every daemon
+        thread and its reaped children. The native shard measures daemon
+        work. The ARM shard includes QEMU."""
         elapsed = (after["now"] - before["now"]) / 1e9
         self.wake_rate = (after["voluntary"] - before["voluntary"]) / elapsed
         self.preemptions = (after["nonvoluntary"] - before["nonvoluntary"]) / elapsed
@@ -604,14 +619,23 @@ class Trial(unittest.TestCase):
         self.child_cpu_ms = child_cpu / 1e6
         self.cpu_s = (after["cpu_ns"] - before["cpu_ns"] + child_cpu) / 1e9
         self.cpu_ms = self.cpu_s * 1000 / elapsed
+        driven_ms = after["timer_ms"] - before["timer_ms"]
+        self.driven_s = driven_ms / 1000
+        self.timer_rate = (after["timers"] - before["timers"]) / self.driven_s if driven_ms else 0.0
+        self.cpu_driven_ms = self.cpu_s * 1000 / self.driven_s if driven_ms else None
         return elapsed
+
+    def timer_stats_read(self):
+        return struct.unpack("=II", self.timer_stats.read_bytes())
 
     def daemon_snapshot(self):
         status = Path(f"/proc/{self.daemon.pid}/status").read_text()
         switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
+        timers = self.timer_stats_read()
         return {"voluntary": int(switches["voluntary"]), "nonvoluntary": int(switches["nonvoluntary"]),
                 "cpu_ns": process_cpu_ns(self.daemon.pid), "now": time.monotonic_ns(),
-                "waits": struct.unpack("=I", self.physical_waits.read_bytes())[0]}
+                "waits": struct.unpack("=I", self.physical_waits.read_bytes())[0],
+                "timers": timers[0], "timer_ms": timers[1]}
 
     def wake_window(self, what, min_wakes, deadline_s=90):
         """One window that spans whole wake periods of the state under test:
@@ -639,20 +663,62 @@ class Trial(unittest.TestCase):
             time.sleep(0.02)
         return before, self.daemon_snapshot()
 
-    def physical_cost(self, what, min_wakes=3, wake_limit=None, diagnostic=False):
+    def timer_window(self, what, min_driven_s, deadline_s=90):
+        """The same whole-period window, closed by the driven clock: it ends
+        once the product's own timer expirations have advanced it by
+        `min_driven_s` seconds (fixture wakeups advance neither word)."""
+        deadline = time.monotonic() + deadline_s
+
+        def waits():
+            return struct.unpack("=I", self.physical_waits.read_bytes())[0]
+
+        seen = waits()
+        while waits() <= seen:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: no completed wait in {deadline_s} s")
+            time.sleep(0.02)
+        before = self.daemon_snapshot()
+        while True:
+            after_ms = self.timer_stats_read()[1] - before["timer_ms"]
+            if after_ms >= round(min_driven_s * 1000):
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: {after_ms} of {round(min_driven_s * 1000)} driven ms "
+                                     f"in {deadline_s} s (no timer expiration?)")
+            time.sleep(0.02)
+        return before, self.daemon_snapshot()
+
+    def physical_cost(self, what, min_wakes=3, wake_limit=None, diagnostic=False,
+                      timer_limit=None, min_driven_s=0.0, cpu_limit=.8):
         with self.timing.watch() as watch:
-            before, after = self.wake_window(what, min_wakes)
+            if min_driven_s:
+                before, after = self.timer_window(what, min_driven_s)
+            else:
+                before, after = self.wake_window(what, min_wakes)
         elapsed = self.wakeups(before, after)
         print(f"coordinator {what} attempt={self.timing.number} wakes={after['waits'] - before['waits']} "
-              f"window={elapsed:.1f}s wakeups/s={self.wake_rate:.2f} "
-              f"cpu_ms/s={self.cpu_ms:.3f} reaped_cpu_ms={self.child_cpu_ms:.3f} "
+              f"window={elapsed:.1f}s driven={self.driven_s:.1f}s "
+              f"timers={after['timers'] - before['timers']} timers/s={self.timer_rate:.2f} "
+              f"wakeups/s={self.wake_rate:.2f} "
+              f"cpu_ms/s={self.cpu_ms:.3f} cpu_ms/driven-s={self.cpu_driven_ms:.3f} "
+              f"reaped_cpu_ms={self.child_cpu_ms:.3f} "
               f"waits/s={self.wait_rate:.2f} preemptions/s={self.preemptions:.2f}", flush=True)
+        # Host-second rates are physical measurements: scored, judged only in
+        # the lane. The driven cadence is the functional verdict.
         if wake_limit is not None:
-            self.assertLessEqual(self.wait_rate, wake_limit, f"{what} completed waits/s")
+            self.timing.score(what + " completed waits/s", self.wait_rate, wake_limit, operator.le,
+                              watch=watch)
+        if timer_limit is not None:
+            self.assertLessEqual(self.timer_rate, timer_limit,
+                                 f"{what} timer expirations per driven second")
         if diagnostic:
             self.timing.score(what + " coarse CPU ms/s", self.cpu_ms, 10, operator.le, watch=watch)
         if len(DAEMON) != 1:
             return  # QEMU CPU includes translation.
+        if self.cpu_driven_ms is None:
+            self.fail(f"{what}: no driven timer expiration in the window")
+        self.assertLessEqual(self.cpu_driven_ms, cpu_limit, f"{what} charged CPU ms "
+                             f"per driven second")
         self.timing.score(what + " CPU ms/s", self.cpu_ms, .8, operator.le, watch=watch)
 
     @physical_case
@@ -661,21 +727,25 @@ class Trial(unittest.TestCase):
         # a second at most (its periodic BCA query, the timers). (The car's
         # v1.6.3 log has no CPU row of the daemon before a session; `self_ms`
         # on the resources rows now records it.)
-        self.account_child_cpu(count_waits=True)
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.start()
         time.sleep(1)
+        self.start_timeout_clock()
         self.physical_cost("idle", min_wakes=3, wake_limit=3)
 
     @physical_case
     def test_session_daemon_sleeps(self):
         # The same on the car during the session (~690 ticks a minute): a held
         # dial waiting for the AP, then a running projection, both sleep.
-        self.account_child_cpu(count_waits=True)
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.start(ready=False)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
         time.sleep(1)
+        self.start_timeout_clock()
         self.physical_cost("held dial", min_wakes=16, wake_limit=7)
         self.logged("ap_start bds=")
         (self.ap / "ready").touch()

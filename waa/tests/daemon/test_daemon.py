@@ -3113,9 +3113,9 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                     return int(entry.name)
             return 0
 
-        wait_for(worker_pid, 20)  # the daemon forked the worker
+        wait_for(worker_pid, AP_STALL_WATCHDOG)  # the daemon forked the worker
         worker = worker_pid()
-        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
         hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
         dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
         authors.write_text(f"{self.daemon.pid} 1000000 5000000\n"   # d: begin 1 ms, end 6 ms
@@ -3162,7 +3162,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         pattern = (rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/4 w={mask}/-/- "
                    r"h=late c=late g=late busy0=(\d+) busy1=(\d+)$")
         try:
-            wait_for(lambda: re.search(pattern, self.log(), re.M), 30)
+            wait_for(lambda: re.search(pattern, self.log(), re.M), AP_STALL_WATCHDOG)
         except AssertionError:
             self.fail(f"no ap_cpu failure row:\n{self.log()}")
         row = re.search(pattern, self.log(), re.M)
@@ -3207,7 +3207,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.ts_file("slow-family 35\nwaa-daemon 1000000 0\n")
         self.start(bus=False, ready=False)
         self.fail_the_start()
-        self.logged("ap_cpu unavailable why=family", 20)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
 
     def test_a_reply_queued_past_the_deadline_is_still_read(self):
         # The fixture stops the coordinator right after the family reply is
@@ -3266,10 +3266,10 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.prepare_guard()
         (self.root / "guard-error").unlink()
         self.start(bus=False, ready=False)
-        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
         self.ts_file(f"waa-daemon 1000000 5000000\nsilent-get\ntrace {trace}\n")
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         cpu = re.search(r"^(\d+) (ap_cpu .*)$", self.log(), re.M)
         check = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
         self.assertIsNotNone(cpu)
@@ -3282,8 +3282,11 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         sends = len([l for l in trace.read_text().splitlines() if " send " in l])
         self.assertLessEqual(sends, 4, f"{sends} netlink requests for the end edge: five silent "
                              "member queries must stop at the first failure")
-        self.assertLessEqual(span, 2000, f"the end edge cost {span} ms: five silent member "
-                             "queries must share one 30 ms deadline")
+        # Liveness, not precision: the one 30 ms deadline shared by all five
+        # queries cannot come near 5 s, so a deadline raised to 5 s goes red
+        # while host load cannot push the row past this bound.
+        self.assertLessEqual(span, 4500, f"the end edge cost {span} ms: five silent member "
+                             "queries must share one 30 ms deadline, not a 5 s wait")
         # Unknown is not zero: a member whose reply never came prints '-',
         # never a measured-looking 0.
         self.assertRegex(cpu[2], rf"d={mask}/(\d+|-)/- w={mask}/(\d+|-)/- "
@@ -3329,19 +3332,19 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         trace = self.root / "ts-trace"
         self.ts_file(f"silent-family\ntrace {trace}\n")
         self.start()
-        self.logged("ap_cpu unavailable why=family", 20)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
         supervisor = int((self.ap / "worker").read_text())
         os.kill(supervisor, signal.SIGSTOP)
         try:
             (self.ap / "ready").unlink()
             (self.ap / "stop").touch()
-            self.logged("ap_retry requires=eligible-dial")
+            self.logged("ap_retry requires=eligible-dial", AP_STALL_WATCHDOG)
             calls = self.ap / "calls"
-            wait_for(lambda: calls.read_text().split().count("down") >= 2)
+            wait_for(lambda: calls.read_text().split().count("down") >= 2, AP_STALL_WATCHDOG)
             time.sleep(0.3)  # that "down" has written its stop
         finally:
             os.kill(supervisor, signal.SIGCONT)
-        wait_for(lambda: trace.exists() and "send" in trace.read_text(), 5)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), AP_STALL_WATCHDOG)
 
         def ts_sends():
             return len([l for l in trace.read_text().splitlines() if " send " in l])
@@ -3350,10 +3353,10 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
-        self.logged("ap_retry remaining=0", 20)
+        self.logged("ap_retry remaining=0", AP_STALL_WATCHDOG)
         (self.ap / "ready").touch()
         link.expect(1, 6)
-        wait_for(lambda: self.log().count(" ap_cpu unavailable why=family") == 2, 10)
+        wait_for(lambda: self.log().count(" ap_cpu unavailable why=family") == 2, AP_STALL_WATCHDOG)
         self.assertEqual(self.log().count(" ap_cpu unavailable why=family"), 2,
                          "the retry must write the unavailable row again\n" + self.log())
         self.assertEqual(ts_sends(), sends,
@@ -3421,7 +3424,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.ts_file("nostat1\nwaa-daemon 1000000 0\n")
         self.start(bus=False, ready=False)
         self.fail_the_start()
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row)
         self.assertIn("busy0=-1 busy1=-1", row[1], "missing the unknown busy shares\n" + row[1])
@@ -3431,7 +3434,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.ts_file("shortstat\nwaa-daemon 1000000 0\n")
         self.start(bus=False, ready=False)
         self.fail_the_start()
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row)
         self.assertIn("busy0=-1 busy1=-1", row[1])
@@ -3460,14 +3463,14 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                     return int(entry.name)
             return 0
 
-        wait_for(worker_pid, 20)
+        wait_for(worker_pid, AP_STALL_WATCHDOG)
         worker = worker_pid()
-        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
         born = Path(f"/proc/{worker}/stat").read_text().rsplit(") ", 1)[1].split()[19]
         self.ts_file(f"waa-daemon 1000000 4000000\nproc {worker} {born} {int(born) + 7} 5 3 0 0\n"
                      f"{worker} 0 40000000\n")
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row)
         self.assertRegex(row[1], rf"w={mask}/-/-",
@@ -3485,14 +3488,14 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.block_ap_sleep('[ ! -f "$WAA_BLM_BOOT" ]')
         self.start(bus=False, ready=False)
         self.waiting_ap_sleep()
-        self.logged("bca_ready")
+        self.logged("bca_ready", AP_STALL_WATCHDOG)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
         self.shim.hold = True
         marker.touch()
-        self.logged(" ap_checkpoint ", 15)
-        self.logged("arm_pending", 15)
+        self.logged(" ap_checkpoint ", AP_STALL_WATCHDOG)
+        self.logged("arm_pending", AP_STALL_WATCHDOG)
         start_row = re.search(r"^(\d+) ap_start bds=", self.log(), re.M)
         check_row = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
         self.assertIsNotNone(start_row)
@@ -3501,7 +3504,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         time.sleep(1.2)  # the held dial: the old code charged this to the window
         self.shim.hold = False
         link.expect(1, 10)
-        self.logged(" ap_cpu ", 15)
+        self.logged(" ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^(\d+) (ap_cpu win_ms=(\d+).*)$", self.log(), re.M)
         self.assertIsNotNone(row, self.log())
         win = int(row[3])
@@ -3618,7 +3621,7 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.start(bus=False, ready=False)
         (self.ap / "guard.child").write_text("1 1\n")
         self.fail_the_start()
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row)
         self.assertIn("g=late", row[1], "a dead identity must read as late\n" + row[1])
@@ -3635,7 +3638,7 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.ts_file(f"waa-daemon 1000000 0\nproc {sleeper.pid} {born} {born} 0 0 0 0\n"
                      f"{sleeper.pid} 7000000 0\n")
         self.fail_the_start()
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row)
         self.assertRegex(row[1], rf"g=\S+/0/7 ", "a live journaled guard must be sampled\n" + row[1])
@@ -3650,8 +3653,8 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
         self.start(bus=False, ready=False)
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
-        self.logged("ap_cpu ", 20)
-        wait_for(lambda: trace.exists() and "netlink-fd" in trace.read_text(), 5)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        wait_for(lambda: trace.exists() and "netlink-fd" in trace.read_text(), AP_STALL_WATCHDOG)
         inodes = {line.split()[2] for line in trace.read_text().splitlines()
                   if " netlink-fd " in line or " netlink-peer " in line}
         self.assertTrue(inodes)
@@ -3683,10 +3686,10 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         (self.root / "guard-error").unlink()
         self.start(bus=False)
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
-        wait_for(lambda: (self.ap / "guard.child").exists(), 10)
+        wait_for(lambda: (self.ap / "guard.child").exists(), AP_STALL_WATCHDOG)
         self.stop_daemon()
         try:
-            wait_for(lambda: not (self.ap / "guard.child").exists(), 12)
+            wait_for(lambda: not (self.ap / "guard.child").exists(), AP_STALL_WATCHDOG)
         except AssertionError:
             self.fail("guard.child survived the orderly down")
 

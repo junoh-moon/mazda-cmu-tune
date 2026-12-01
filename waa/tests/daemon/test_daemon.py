@@ -589,57 +589,70 @@ class Trial(unittest.TestCase):
                     total = max(total, total_us * 1000)
         return total
 
-    def wakeups(self, seconds):
-        """The daemon's wakeups (voluntary context switches) per second over a
-        wall-clock interval. Charge CPU time from every daemon thread.
-        The native shard measures daemon work. The ARM shard includes QEMU."""
-        def count():
-            status = Path(f"/proc/{self.daemon.pid}/status").read_text()
-            switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
-            ran = process_cpu_ns(self.daemon.pid)
-            waits, = struct.unpack("=I", self.physical_waits.read_bytes())
-            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran, time.monotonic_ns(), waits
-
-        before = count()
-        time.sleep(seconds)
-        after = count()
-        elapsed = (after[3] - before[3]) / 1e9
-        self.preemptions = (after[1] - before[1]) / elapsed
-        self.wait_rate = (after[4] - before[4]) / elapsed
-        child_cpu = self.child_cpu_ns_at(after[3]) - self.child_cpu_ns_at(before[3])
+    def wakeups(self, before, after):
+        """Rates over the window between two snapshots: voluntary context
+        switches (wakeups), completed waits and preemptions per second, and the
+        charged CPU in ms per second. Charge CPU time from every daemon thread
+        and its reaped children. The native shard measures daemon work. The ARM
+        shard includes QEMU."""
+        elapsed = (after["now"] - before["now"]) / 1e9
+        self.wake_rate = (after["voluntary"] - before["voluntary"]) / elapsed
+        self.preemptions = (after["nonvoluntary"] - before["nonvoluntary"]) / elapsed
+        self.wait_rate = (after["waits"] - before["waits"]) / elapsed
+        child_cpu = self.child_cpu_ns_at(after["now"]) - self.child_cpu_ns_at(before["now"])
         self.child_cpu_ms = child_cpu / 1e6
-        self.cpu_s = (after[2] - before[2] + child_cpu) / 1e9
-        self.cpu_ms = self.cpu_s * 1000 / seconds
-        return (after[0] - before[0]) / seconds, elapsed
+        self.cpu_s = (after["cpu_ns"] - before["cpu_ns"] + child_cpu) / 1e9
+        self.cpu_ms = self.cpu_s * 1000 / elapsed
+        return elapsed
 
-    def physical_cost(self, what, seconds, wake_limit=None, diagnostic=False):
-        def sample():
-            with self.timing.watch() as watch:
-                rate, _ = self.wakeups(seconds)
-            print(f"coordinator {what} attempt={self.timing.number} wakeups/s={rate:.2f} "
-                  f"cpu_ms/s={self.cpu_ms:.3f} reaped_cpu_ms={self.child_cpu_ms:.3f} "
-                  f"waits/s={self.wait_rate:.2f} preemptions/s={self.preemptions:.2f}", flush=True)
-            if wake_limit is not None:
-                self.assertLessEqual(self.wait_rate, wake_limit, f"{what} completed waits/s")
-            return self.cpu_ms, watch
+    def daemon_snapshot(self):
+        status = Path(f"/proc/{self.daemon.pid}/status").read_text()
+        switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
+        return {"voluntary": int(switches["voluntary"]), "nonvoluntary": int(switches["nonvoluntary"]),
+                "cpu_ns": process_cpu_ns(self.daemon.pid), "now": time.monotonic_ns(),
+                "waits": struct.unpack("=I", self.physical_waits.read_bytes())[0]}
 
-        first, first_watch = sample()
+    def wake_window(self, what, min_wakes, deadline_s=90):
+        """One window that spans whole wake periods of the state under test:
+        it starts just after a completed wait and ends just after a later one,
+        with at least `min_wakes` completed waits in between, counted from the
+        fixture's completed-waits counter (never guessed by wall time)."""
+        deadline = time.monotonic() + deadline_s
+
+        def waits():
+            return struct.unpack("=I", self.physical_waits.read_bytes())[0]
+
+        seen = waits()
+        while waits() <= seen:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: no completed wait in {deadline_s} s")
+            time.sleep(0.02)
+        before = self.daemon_snapshot()
+        while True:
+            now = waits()
+            if now >= before["waits"] + min_wakes:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: {now - before['waits']} of {min_wakes} "
+                                     f"completed waits in {deadline_s} s")
+            time.sleep(0.02)
+        return before, self.daemon_snapshot()
+
+    def physical_cost(self, what, min_wakes=3, wake_limit=None, diagnostic=False):
+        with self.timing.watch() as watch:
+            before, after = self.wake_window(what, min_wakes)
+        elapsed = self.wakeups(before, after)
+        print(f"coordinator {what} attempt={self.timing.number} wakes={after['waits'] - before['waits']} "
+              f"window={elapsed:.1f}s wakeups/s={self.wake_rate:.2f} "
+              f"cpu_ms/s={self.cpu_ms:.3f} reaped_cpu_ms={self.child_cpu_ms:.3f} "
+              f"waits/s={self.wait_rate:.2f} preemptions/s={self.preemptions:.2f}", flush=True)
+        if wake_limit is not None:
+            self.assertLessEqual(self.wait_rate, wake_limit, f"{what} completed waits/s")
         if diagnostic:
-            self.timing.score(what + " coarse CPU ms/s", first, 10, operator.le, watch=first_watch)
+            self.timing.score(what + " coarse CPU ms/s", self.cpu_ms, 10, operator.le, watch=watch)
         if len(DAEMON) != 1:
             return  # QEMU CPU includes translation.
-        if self.timing.lane and first > .8:
-            second, second_watch = sample()
-            print(f"PHYSICAL confirmation {what} CPU ms/s {first:.3f} -> {second:.3f}", flush=True)
-            value, watch = min(((first, first_watch), (second, second_watch)), key=lambda item: item[0])
-            # Either disturbed measurement can account for a false sustained overage.
-            if second > .8 and self.timing.disturbance(first_watch):
-                watch = first_watch
-            elif second > .8 and self.timing.disturbance(second_watch):
-                watch = second_watch
-        else:
-            value, watch = first, first_watch
-        self.timing.score(what + " CPU ms/s", value, .8, operator.le, watch=watch)
+        self.timing.score(what + " CPU ms/s", self.cpu_ms, .8, operator.le, watch=watch)
 
     @physical_case
     def test_idle_daemon_sleeps(self):
@@ -650,7 +663,7 @@ class Trial(unittest.TestCase):
         self.account_child_cpu(count_waits=True)
         self.start()
         time.sleep(1)
-        self.physical_cost("idle", 4, 3)
+        self.physical_cost("idle", min_wakes=3, wake_limit=3)
 
     @physical_case
     def test_session_daemon_sleeps(self):
@@ -662,13 +675,13 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.expect_hold(link)
         time.sleep(1)
-        self.physical_cost("held dial", 3, 7)
+        self.physical_cost("held dial", min_wakes=16, wake_limit=7)
         self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
         time.sleep(1)
-        self.physical_cost("active session", 3, 3)
+        self.physical_cost("active session", min_wakes=3, wake_limit=3)
         tcp.close()
 
     def diagnostic_radio(self):
@@ -689,7 +702,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(tcp.close)
         self.logged("shim=active")
         time.sleep(2)
-        self.physical_cost("stock radio active", 6, 1.5)
+        self.physical_cost("stock radio active", min_wakes=3, wake_limit=1.5)
 
     def diagnostic_projection(self, stepped):
         self.use_clock(stepped=stepped)
@@ -761,7 +774,7 @@ class Trial(unittest.TestCase):
         self.advance(7)
         self.run_poll_timeouts()
         self.advance(.001)  # release the last driven poll
-        self.physical_cost("diagnostic coordinator", 6, diagnostic=True)
+        self.physical_cost("diagnostic coordinator", min_wakes=3, diagnostic=True)
 
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""

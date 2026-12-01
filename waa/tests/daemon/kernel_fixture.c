@@ -748,8 +748,9 @@ static const char *ts_comm(pid_t pid)
 }
 /* Under an emulator (qemu) the coordinator's comm is the emulator's name, not
    the launched binary's: the begin's author keys the binary name, which the
-   comm read cannot see. For the coordinator only, also match the last cmdline
-   token's basename; on a native host it equals the comm, so nothing changes. */
+   comm read cannot see. For every pid, compare against the basename of the
+   LAST token of /proc/<pid>/cmdline too; on a native host that basename
+   equals the comm for the binary's own process, so nothing new matches. */
 static const char *ts_bin_name(pid_t pid)
 {
     static char name[64];

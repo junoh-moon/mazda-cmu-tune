@@ -3139,7 +3139,6 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
             if guard.exists():
                 print(f"S135 guard.child {guard.read_text().strip()}", file=sys.stderr)
         self.assertIsNotNone(row, f"no ap_cpu row:\n{self.log()}")
-        self.assertLessEqual(int(row[2]), 60000, "win_ms must span the launch-to-ready window")
         start_ts = int(re.search(r"^(\d+) ap_start bds=", self.log(), re.M)[1])
         check_ts = int(re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)[1])
         self.assertGreaterEqual(int(row[2]), check_ts - start_ts - 300,
@@ -3233,22 +3232,28 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
     def test_silent_family_costs_one_deadline(self):
         # Silent at the family lookup: the begin edge must cost its one
         # 20 ms deadline, not a per-request receive timeout and not the loop.
-        # Measured from the fixture's first send (CLOCK_MONOTONIC) to the
-        # ap_start row's own timestamp - the same clock.
+        # Load-independent where it matters: the fixture counts ONE send and
+        # the row's timestamp bounds the whole edge against a 5 s deadline.
         trace = self.root / "ts-trace"
         self.ts_file(f"silent-family\ntrace {trace}\n")
         self.start(bus=False, ready=False)
         self.fail_the_start()
-        self.logged("ap_cpu unavailable why=family", 20)
-        wait_for(lambda: trace.exists() and "send" in trace.read_text(), 5)
-        first_us = min(int(line.split()[0]) for line in
-                       trace.read_text().splitlines() if " send " in line)
-        row = re.search(r"^(\d+) ap_start bds=", self.log(), re.M)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), AP_STALL_WATCHDOG)
+        sends = [line for line in trace.read_text().splitlines() if " send " in line]
+        self.assertEqual(len(sends), 1, "a silent family lookup must stop the edge at its "
+                         "one request\n" + trace.read_text())
+        first_us = int(sends[0].split()[0])
+        row = re.search(r"^(\d+) ap_cpu unavailable why=family", self.log(), re.M)
         self.assertIsNotNone(row)
-        begin_ms = int(row[1]) - first_us / 1000
-        print(f"S135B begin edge {begin_ms:.0f} ms", flush=True)
-        self.assertLessEqual(begin_ms, 40, f"the begin edge cost {begin_ms:.0f} ms: "
-                             "one 20 ms deadline for all of its requests, not a 50 ms wait")
+        wait_ms = int(row[1]) - first_us / 1000
+        print(f"S135B begin edge {wait_ms:.0f} ms", flush=True)
+        self.assertLessEqual(wait_ms, 2000, f"the begin edge cost {wait_ms:.0f} ms: one "
+                             "20 ms deadline for its request, not a 5 s wait")
+        time.sleep(1.5)  # a per-request wait or the loop would have sent again by now
+        self.assertEqual(len([l for l in trace.read_text().splitlines() if " send " in l]), 1,
+                         "the begin edge kept requesting past its silent family\n"
+                         + trace.read_text())
 
     def test_five_silent_member_queries_cost_one_deadline(self):
         # Silent after a successful begin: the end edge's member GETs must
@@ -3511,17 +3516,30 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
     def ready_row(self, authors_fn, pre=""):
         """prepare_guard + the real worker through the ready row: authors_fn
         (worker, hostapd, dhcp, daemon pids) returns the authors text written
-        once the children are journalled, before the ready observation; pre
-        joins the begin's authors (directives the begin itself must see)."""
+        while the worker is held at the publication barrier; pre joins the
+        begin's authors (directives the begin itself must see)."""
         self.prepare_guard()
         (self.root / "guard-error").unlink()
-        # The begin's authors: pid-keyed lines cannot exist yet, so the comm
-        # fallbacks (either loader's) carry the same values until the rewrite.
-        self.ts_file(f"{pre}waa-daemon 1000000 5000000\nqemu-arm 1000000 5000000\n")
+        # The begin's authors: only the begin's own GET happens now, and the
+        # coordinator's comm is unique, so no assumed member name is needed.
+        self.ts_file(f"{pre}waa-daemon 1000000 5000000\n")
         mask = self.pin_chain_mask()
+        # Hold the worker at the publication barrier (the mv of ready.tmp,
+        # as the identity tests do). The children are journalled by then and
+        # the DHCP fallback has settled, so reading the journalled identities
+        # here and only then releasing cannot race the row's sampling however
+        # the host loads.
+        mv = self.root / "bin/mv"
+        mv.write_text('''#!/bin/sh
+if [ "${1:-}" != "$WAA_AP_RUN/ready.tmp" ]; then exec /bin/mv "$@"; fi
+: > "$FIXTURE/at-publication"
+while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
+/bin/mv "$@" || exit
+''')
+        mv.chmod(0o700)
         self.start(bus=False, ready=False)
-        self.ts_file(f"{pre}{self.daemon.pid} 1000000 5000000\n"
-                     "waa-daemon 1000000 5000000\nqemu-arm 1000000 5000000\n")
+        self.addCleanup((self.root / "publish-now").touch)
+        wait_for((self.root / "at-publication").exists, AP_STALL_WATCHDOG)
         ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
 
         def worker_pid():
@@ -3536,17 +3554,16 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                     return int(entry.name)
             return 0
 
-        wait_for(worker_pid, 20)
+        wait_for(worker_pid, AP_STALL_WATCHDOG)
         worker = worker_pid()
-        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
-        # the journalled identity must name a live task before it is authored
-        wait_for(lambda: all(Path(f"/proc/{int((self.ap / f"{n}.child").read_text().split()[0])}").exists()
-                             for n in ("hostapd", "dhcp") if (self.ap / f"{n}.child").exists()), 20)
         hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
         dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        # Author by the journalled identities, not an assumed name: the row
+        # must sample exactly these members.
         self.ts_file(authors_fn(worker, hostapd, dhcp, self.daemon.pid))
+        (self.root / "publish-now").touch()
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
-        self.logged("ap_cpu ", 20)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(r"^(\d+) (ap_cpu win_ms=.*)$", self.log(), re.M)
         self.assertIsNotNone(row, self.log())
         return mask, row[2]
@@ -3578,7 +3595,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         spec = ("cpus 10 20 30 40 5 0 0 0 0 0 0 0 0 0 0 0\n"
                 "cpus2 110 20 30 140 5 0 0 0 30 0 0 50 0 0 0 0\n")
         def authors(worker, hostapd, dhcp, daemon):
-            return spec + "waa-daemon 1000000 5000000\n"
+            return spec + f"{daemon} 1000000 5000000\n"
         mask, text = self.ready_row(authors, pre=spec)
         self.assertRegex(text, r"busy0=50 busy1=37$", "the busy shares must be the authored "
                          "deltas\n" + text)

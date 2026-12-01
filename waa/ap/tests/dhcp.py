@@ -14,7 +14,7 @@ from radio_fixture import radio_fixture, wait_worker
 AP = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 
-for scenario in ("refuse", "kill"):
+for scenario in ("refuse", "kill", "lostid"):
     with tempfile.TemporaryDirectory(prefix="waa-dhcp-") as temp:
         d = Path(temp)
         env = radio_fixture(d)
@@ -65,7 +65,12 @@ if os.environ.get("WAA_DHCP_FAST") == "yes":
     wait.register(life, 0)
     (run / "guard-watching").touch()
     while not (run / "stop").exists():
-        if wait.poll(100):
+        if (Path(os.environ["FIXTURE"]) / "force-fallback").exists():
+            # The guard asks for a replacement while the child is alive, the
+            # way it does when its socket check fails three samples in a row.
+            print("fallback", flush=True)
+            break
+        if wait.poll(20):
             print("fallback", flush=True)
             break
     os.close(life)
@@ -105,6 +110,14 @@ while not (run / "stop").exists():
                     assert int((run_dir / "dhcp.child").read_text().split()[0]) == fast_pid
                     wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
                     os.kill(fast_pid, signal.SIGKILL)
+                elif scenario == "lostid":
+                    # The guard requests a fallback while the child is alive
+                    # and its identity is unreadable: a damaged journal (as
+                    # when a /proc read fails on the car) leaves stop_child
+                    # with nothing to stop.
+                    wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
+                    (run_dir / "dhcp.child").write_text("999999 1\n")
+                    (d / "force-fallback").touch()
                 def replacement_ready():
                     try:
                         proof = ready.read_text().splitlines()
@@ -114,7 +127,20 @@ while not (run / "stop").exists():
                     return (len(proof) == 2 and len(child) == 2 and child[0] != str(fast_pid)
                             and proof[1].split()[-2:] == child)
 
-                wait_worker(worker, replacement_ready, "stock DHCP in the same ready AP", 8)
+                try:
+                    wait_worker(worker, replacement_ready, "stock DHCP in the same ready AP", 8)
+                except AssertionError:
+                    if scenario != "lostid" or worker.poll() is not None:
+                        raise
+                    # The pre-fix worker blocks for good inside dhcp_fallback's
+                    # wait on the child that nobody stopped. End it here so the
+                    # suite itself never hangs; the raised message is the red.
+                    print("RED lostid: the worker blocked on the alive DHCP child; "
+                          "no stock replacement was started")
+                    (run_dir / "stop").touch()
+                    worker.kill()
+                    worker.wait(10)
+                    raise AssertionError("worker blocked on the alive DHCP child (lostid)") from None
                 assert (run_dir / "hostapd.child").read_text() == original_hostapd
                 assert ready.read_text().splitlines()[0] == original_proof
                 status = subprocess.run(ap + ["status"], env=env, capture_output=True, text=True, timeout=8)
@@ -145,4 +171,9 @@ while not (run / "stop").exists():
         )
         if scenario == "refuse":
             assert "dhcp exited status=65" in rows, rows
+        if scenario == "lostid":
+            # The child was alive and unidentified: stop_child killed nothing,
+            # the status stayed unknown, and the stock replacement still
+            # started without waiting for the child.
+            assert "dhcp exit unconfirmed" in rows, rows
         print(f"PASS {scenario}: DHCP fallback preserves the AP generation and down stops it")

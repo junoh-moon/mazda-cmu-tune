@@ -224,12 +224,13 @@ mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/d
 
 export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
+TOUCH_SCRIPT=$U/cmutune/touch.sh
 # The background dialogs and detached reboot watcher inherit fd 6 from this
 # invocation. Wait for EOF before reading or truncating their logs. The pipe
 # also tracks children that have forked and have yet to exec.
 run_touch() {
     : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"
-    : "$( $SHELL_BIN "$U/cmutune/touch.sh" 6>&1 >/dev/null 2>&1 )"
+    : "$( $SHELL_BIN "$TOUCH_SCRIPT" 6>&1 >/dev/null 2>&1 )"
 }
 touch_run() { run_touch "$@"; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
@@ -386,10 +387,8 @@ check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$
 rm -rf "$U"/logs-*; reset
 # 3a. Publish on the first requested wait step. Record the steps so the
 # verdict checks the installer's polling interval with a fixture clock.
-mkdir "$F/profiler-bin"
-cat > "$F/profiler-bin/sleep" <<EOF
+cat > "$F/profiler-sleep" <<EOF
 #!/bin/sh
-[ -f "$F/tmp/cmutune-profile.4242" ] && [ "\$*" != 0.2 ] || exec /bin/sleep "\$@"
 printf '%s\n' "\$*" >> "$F/profiler-waits"
 [ "\$*" = 2 ] || exit 1
 [ "\$(wc -l < "$F/profiler-waits")" -eq "\$PUBLISH_AFTER" ] || exit 0
@@ -401,9 +400,16 @@ esac > "$F/profiler-result" || exit 1
 { echo schema=1; cat "$F/profiler-result"; } > "$RB/boot-0001-01234567.txt"
 rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"
 EOF
-chmod +x "$F/profiler-bin/sleep"
+chmod +x "$F/profiler-sleep"
+# Native BusyBox can resolve its sleep applet ahead of PATH. Scope the
+# function to this copy of the real entry so menu and dialog sleeps stay real.
+PROFILER_TOUCH=$U/cmutune/touch-profiler.sh
+{
+    printf 'sleep() { "%s" "$@"; }\n' "$F/profiler-sleep"
+    cat "$TOUCH_SCRIPT"
+} > "$PROFILER_TOUCH"
 printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
-PATH=$F/profiler-bin:$PATH PUBLISH_AFTER=1 touch_run 1 0
+TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 checkv 'save early in a boot: the profiler is asked and its record is saved after one 2 s wait' '[ "$(cat "$F/profiler-waits")" = 2 ] && grep -qx snapshot_reason=save_logs "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "profiler record came after about 2 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
 rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
@@ -412,10 +418,10 @@ rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
 # one step: the save waits for it and only then says saved (adv14 D04).
 printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
 : > "$F/profiler-waits"
-PATH=$F/profiler-bin:$PATH PUBLISH_AFTER=3 CMUTUNE_SNAP_WAIT=1 touch_run 1 0
+TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=3 CMUTUNE_SNAP_WAIT=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 checkv 'save early, an earlier profiler that ignores the request: its record is waited for, then saved' '[ "$(cat "$F/profiler-waits")" = "$(printf "2\n2\n2")" ] && grep -qx snapshot_uptime=180.00 "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "CMU TUNE  saved" "$DLOG" && grep -q "profiler record came after about 6 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
-rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now"; reset
+rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now" "$PROFILER_TOUCH"; reset
 # 3c. a profiler that never publishes (past 400 s): its record so far is saved, labelled partial,
 # and the screen says partial before RESTART is offered (never "saved" for an incomplete save)
 printf 'schema=1\nprofiler_start=3.10\n' > "$F/tmp/cmutune-profile.4242"; echo "401.00 1.00" > "$F/proc/uptime"

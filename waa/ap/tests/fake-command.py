@@ -377,8 +377,6 @@ elif name == "udhcpd":
     # Like udhcpd -f: runs until stopped (ap.sh sends TERM). The old fixed
     # 90 s lifetime ended every longer harness session (adv2 E7).
     while (d / "net").is_dir():  # also ends with the test's temporary directory
-        if (d / "dhcp-release").exists():
-            sys.exit(0)  # the fixture releases this holder (its death frees the port)
-        time.sleep(0.05)
+        time.sleep(1)
 else:
     sys.exit(2)

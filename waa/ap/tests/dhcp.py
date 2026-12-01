@@ -45,11 +45,14 @@ exec "$FIXTURE/bin/stock/udhcpd" "$@"
         # port with "bind: Address already in use" and exits 1, so the
         # replacement serves only once the first child's process is gone).
         # The probe closes before the child binds; a squatter taking the port
-        # in between would turn the scenario into a refusal, not a hang.
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.bind(("127.0.0.1", 0))
-        (d / "dhcp-port").write_text(f"{probe.getsockname()[1]}\n")
-        probe.close()
+        # in between would turn the scenario into a refusal, not a hang. The
+        # foreign scenario has no contended port: its server is the foreign
+        # pid the fallback must spare, and it keeps an ephemeral socket.
+        if scenario != "foreign":
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("127.0.0.1", 0))
+            (d / "dhcp-port").write_text(f"{probe.getsockname()[1]}\n")
+            probe.close()
         state = d / "flash"
         state.mkdir()
         fast = d / "bin/fast-dhcp"
@@ -61,13 +64,21 @@ printf '%s\n' "$$" > "$FIXTURE/fast-tried"
 # not RAM-backed: the child refuses before it ever holds the lifetime FIFO.
 [ ! -f "$FIXTURE/refuse-fast" ] || exit 65
 # The foreign scenario: the journal comes to name a live process whose
-# parent is another process (the model of a pid read back into dhcp_pid
-# that no longer belongs to this shell), so the worker's parent check sees
-# a pid it does not own.
-if [ -f "$FIXTURE/dhcp-decoy" ]; then
-    { read -r dp db < "$FIXTURE/dhcp-decoy"; } &&
-        printf '%s %s\\n' "$dp" "$db" > "$WAA_AP_RUN/dhcp.child.tmp" &&
+# parent is another process — the child's own stand-in server (the model of
+# a pid the shell no longer owns, read back into dhcp_pid when the guard
+# starts). The server holds the socket, so identity and dhcp_live pass; the
+# child itself stays alive without a socket (the readiness rounds ask its
+# pid with kill -0) until the fixture releases it.
+if [ -f "$FIXTURE/dhcp-foreign" ]; then
+    "$FIXTURE/bin/stock/udhcpd" -f "$2" &
+    holder=$!
+    born=$(awk '{print $22}' "/proc/$holder/stat") || exit 65
+    printf '%s %s\\n' "$holder" "$born" > "$WAA_AP_RUN/dhcp.child.tmp" &&
         mv "$WAA_AP_RUN/dhcp.child.tmp" "$WAA_AP_RUN/dhcp.child" || exit 65
+    exec 7<>"$WAA_AP_RUN/dhcp.life"
+    n=0
+    while [ ! -f "$FIXTURE/dhcp-release" ] && [ "$n" -lt 600 ]; do sleep 0.05; n=$((n+1)); done
+    exit 0
 fi
 exec 7<>"$WAA_AP_RUN/dhcp.life"
 exec "$FIXTURE/bin/stock/udhcpd" -f "$2"
@@ -113,19 +124,14 @@ while not (run / "stop").exists():
         env.update(WAA_DHCP=str(fast), WAA_GUARD=str(guard), WAA_STATE=str(state))
         if scenario == "refuse":
             (d / "refuse-fast").touch()
+        if scenario == "foreign":
+            # The child must run the foreign variant from its start, before
+            # the worker is up: it journals its serving stand-in (whose
+            # parent is the child, another process) in place of itself.
+            (d / "dhcp-foreign").touch()
         run_dir = d / "ap"
         decoy = None
         decoy_after_down = None
-        if scenario == "foreign":
-            # A pid in dhcp_pid whose parent is another process: the journal
-            # names this live sleeper of the test (its parent is the test, not
-            # the worker shell, the model of a pid the worker no longer owns),
-            # and the worker reads it into dhcp_pid when the guard starts.
-            conf = str(run_dir / "dhcp.conf")
-            decoy = subprocess.Popen(["python3", "-c", "import time; time.sleep(600)", conf],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            born = Path(f"/proc/{decoy.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
-            (d / "dhcp-decoy").write_text(f"{decoy.pid} {born}\n")
 
         with subprocess.Popen(ap + ["up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as worker:
@@ -157,16 +163,16 @@ while not (run / "stop").exists():
                     (run_dir / "dhcp.child").write_text("999999 1\n")
                     (d / "force-fallback").touch()
                 elif scenario == "foreign":
-                    # The journal the guard read into dhcp_pid named the
-                    # test's sleeper (its parent is another process). Damaging
-                    # the journal now leaves stop_child with nothing to stop,
-                    # and the fallback must leave the foreign pid alone; the
-                    # fixture releases the serving child so the replacement
-                    # can take the port.
+                    # The journal names a live process whose parent is
+                    # another process: the stand-in server that the child
+                    # started, journaled in place of the child, and read back
+                    # into dhcp_pid when the guard started. Damaging the
+                    # journal now leaves stop_child with nothing to stop, and
+                    # the fallback must leave the foreign pid alone.
+                    decoy = (run_dir / "dhcp.child").read_text().split()[0]
                     wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
                     (run_dir / "dhcp.child").write_text("999999 1\n")
                     (d / "force-fallback").touch()
-                    (d / "dhcp-release").touch()
                 def replacement_ready():
                     try:
                         proof = ready.read_text().splitlines()
@@ -212,8 +218,8 @@ while not (run / "stop").exists():
                     # The parent check: the pid in dhcp_pid is not this
                     # shell's child, so the unconfirmed branch left it
                     # running; an unconditional kill would have ended it.
-                    assert Path(f"/proc/{decoy.pid}").exists(), (
-                        f"the worker killed the pid {decoy.pid} in dhcp_pid whose parent is another process")
+                    assert Path(f"/proc/{decoy}").exists(), (
+                        f"the worker killed the pid {decoy} in dhcp_pid whose parent is another process")
                 assert (run_dir / "hostapd.child").read_text() == original_hostapd
                 assert ready.read_text().splitlines()[0] == original_proof
                 status = subprocess.run(ap + ["status"], env=env, capture_output=True, text=True, timeout=8)
@@ -226,11 +232,18 @@ while not (run / "stop").exists():
             else:
                 worker_error = None
             finally:
+                if decoy is not None:
+                    # Release the child that has been waiting since it
+                    # journaled the foreign pid; down and the post-down checks
+                    # follow while it exits.
+                    (d / "dhcp-release").touch()
                 down = subprocess.run(ap + ["down"], env=env, capture_output=True, text=True, timeout=20)
                 if decoy is not None:
-                    decoy_after_down = Path(f"/proc/{decoy.pid}").exists()
-                    decoy.kill()
-                    decoy.wait(10)
+                    decoy_after_down = Path(f"/proc/{decoy}").exists()
+                    try:
+                        os.kill(int(decoy), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
             rows = worker.stderr.read()
             assert worker.wait(15) == down.returncode == 0, (rows, down)
             assert worker_error is None, (worker_error, rows)
@@ -240,7 +253,7 @@ while not (run / "stop").exists():
             f"the first DHCP child {fast_pid} was left behind as an orphan after down")
         if decoy is not None:
             assert decoy_after_down, (
-                f"the pid {decoy.pid} in dhcp_pid whose parent is another process was not left alone")
+                f"the pid {decoy} in dhcp_pid whose parent is another process was not left alone")
         assert all(not p.is_file() for p in state.iterdir())
         assert not (run_dir / "leases").exists()
         assert not (run_dir / "leases.tmp").exists()

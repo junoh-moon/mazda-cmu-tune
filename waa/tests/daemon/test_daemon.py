@@ -2977,7 +2977,14 @@ class Trial(unittest.TestCase):
         (self.ap / "block-status").touch()
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        self.logged("ap_child_reap_pending")
+        # The note is the product's own chain: the dial-time status timeout
+        # (AP_STATUS_DIAL_MS 5000) plus retire's 500 ms WNOHANG loop, so ~5.5 s
+        # of daemon wall time from the dial. The 6 s liveness default left
+        # ~0.5 s of scheduling headroom and the 4-lane gate ate it
+        # (waa_make_s4 red "missing ap_child_reap_pending" beside a green run
+        # of the same sha, k-s124m-gate2-e898acfa vs k-s124m-gate-e898acfa);
+        # 12 s keeps the watchdog a liveness guard, not a measured verdict.
+        self.logged("ap_child_reap_pending", timeout=12)
         pid = int(delayed.read_text())
         stat = Path(f"/proc/{pid}/stat")
         self.assertEqual(stat.read_text().split(") ")[1][0], "Z")

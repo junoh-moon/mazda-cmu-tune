@@ -14,7 +14,7 @@ from radio_fixture import radio_fixture, wait_worker
 AP = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 
-for scenario in ("refuse", "kill", "lostid"):
+for scenario in ("refuse", "kill", "forced", "lostid"):
     with tempfile.TemporaryDirectory(prefix="waa-dhcp-") as temp:
         d = Path(temp)
         env = radio_fixture(d)
@@ -110,6 +110,12 @@ while not (run / "stop").exists():
                     assert int((run_dir / "dhcp.child").read_text().split()[0]) == fast_pid
                     wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
                     os.kill(fast_pid, signal.SIGKILL)
+                elif scenario == "forced":
+                    # The guard requests a replacement while the child is
+                    # alive and still identified: stop_child's TERM is what
+                    # ends it, and the worker reports that status.
+                    wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
+                    (d / "force-fallback").touch()
                 elif scenario == "lostid":
                     # The guard requests a fallback while the child is alive
                     # and its identity is unreadable: a damaged journal (as
@@ -176,4 +182,9 @@ while not (run / "stop").exists():
             # the status stayed unknown, and the stock replacement still
             # started without waiting for the child.
             assert "dhcp exit unconfirmed" in rows, rows
+        if scenario == "forced":
+            # The guard asked while the child was alive and identified: the
+            # TERM from stop_child is what ended it, and the worker reports
+            # that status (143) on the row this round's wait produces.
+            assert "dhcp exited status=143" in rows, rows
         print(f"PASS {scenario}: DHCP fallback preserves the AP generation and down stops it")

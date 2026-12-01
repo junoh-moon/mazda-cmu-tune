@@ -97,6 +97,27 @@ print(
     "PASS native guard: hostapd datagram, DHCP inode, counter changes, firewall edit and NMS takeover"
 )
 
+# S135: the guard journals its own identity (pid and start ticks) beside its
+# start, as the worker journals hostapd and the DHCP child; the daemon's
+# ap_cpu row reads it. The write is unconditional at entry, before any look.
+with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+    d = Path(root)
+    with subprocess.Popen(
+        [sys.argv[1], "--ap-guard", root, ":1.22", "02:10:20:30:40:50", "2437", str(os.getpid())],
+        cwd=d,
+        stderr=subprocess.PIPE,
+    ) as p:
+        deadline = time.monotonic() + 5
+        while not (d / "guard.child").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        identity = (d / "guard.child").read_text().split()
+        assert int(identity[0]) == p.pid, identity
+        born = Path(f"/proc/{p.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        assert int(identity[1]) == int(born), (identity, born)
+        p.kill()
+        p.wait(5)
+print("PASS guard journals guard.child before its first look")
+
 # A definite radio mismatch releases immediately; three consecutive missing
 # STATUS replies release only on the third sample (each creates a fresh peer).
 for lose_replies in (False, True):

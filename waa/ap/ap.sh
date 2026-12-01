@@ -349,7 +349,7 @@ cleanup() {
     [ "$clean_rc" = 0 ] || return 1
     rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/hostapd.plain" "$s/dhcp.conf" "$s/dhcp.life" "$s/dhcp.control" "$s/leases" "$s/leases.tmp" \
         "$s/hostapd.start" "$s/dhcp.start" "$s/hostapd.child.tmp" "$s/dhcp.child.tmp" \
-        "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" || return 1
+        "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" "$s/guard.child" || return 1
     log 'session resources released'
 }
 

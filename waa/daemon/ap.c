@@ -244,6 +244,7 @@ int ap_start(void)
     int f[2];
     if (pending_up || pipe2(f, O_CLOEXEC | O_NONBLOCK))
         return -1;
+    place_chain_begin(); /* the chain's CPU placement row: the fork is the window's start */
     worker = launch("up", f[1]);
     close(f[1]);
     logs = f[0];
@@ -281,6 +282,11 @@ int ap_worker_alive(void)
     note("ap_worker_exit status=%d", rc > 0 ? status : -1);
     worker = -1;
     return 0;
+}
+
+long long ap_worker_pid(void)
+{
+    return worker;
 }
 
 int ap_release_journal(void)

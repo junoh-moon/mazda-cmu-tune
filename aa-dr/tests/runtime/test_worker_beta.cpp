@@ -29,6 +29,11 @@ static char motion_channel[80];
 namespace PT=physical_timing;
 static bool measure_stop, hold_fsync;
 static PT::ThreadClock stop_clock(PT::lane_enabled()), stop_driver_clock(PT::lane_enabled());
+// S125m: the miss window of a lane drive that kept its authored endpoint and
+// still never delivered the 60 s rewrite (feeder-bound: the shared
+// disturbance yardstick judges that window at the miss dumps below).
+static PT::ThreadClock g3_miss_clock(PT::lane_enabled());
+static PT::ThreadClock::Stamp g3_miss_started, g3_miss_finished;
 static PT::ThreadClock::Stamp stop_finished, stop_driver_finished;
 namespace {
 PT::ThreadClock stop_writer_clock(PT::lane_enabled());
@@ -304,6 +309,20 @@ static void dump_g3_rows(const std::string& logs) {
     }
 }
 
+// S125m: a lane drive kept its authored endpoint and still missed the held
+// fsync. It is judged by the one disturbance yardstick the other lane
+// verdicts use (Sample::classify over the window from the rewrite bound to
+// the end): interrupted evidence (suspension, an unaccounted switch or
+// run-queue time) makes the attempt undecided (exit 77 for the bounded
+// retry of run_fixture_case.sh); PASS and FAIL both leave the named miss
+// assert standing, so an undisturbed machine keeps the failure.
+static bool g3_lane_miss_interrupted(uint64_t limit_ns,const char* scenario) {
+    const PT::Sample g3_miss(g3_miss_started,g3_miss_finished);
+    if(g3_miss.classify(limit_ns)!=PT::INCONCLUSIVE)return false;
+    printf("PHYSICAL interrupted g3 60 s rewrite delivery: %s (exit 77 for a bounded retry)\n",scenario);
+    return true;
+}
+
 static bool g3_scenario(const std::string& s) {
     return s=="g3_park" || s=="g3_cancel" || s=="g3_move" || s=="g3_stop" || s=="g3_fault" || s=="g3_garage";
 }
@@ -571,6 +590,7 @@ int main(int argc,char** argv) {
     hold_fsync=measure_stop || scenario=="g3_fault";
     if(!token_scenario(scenario) && (!g3_scenario(scenario) || hold_fsync))PT::observe_suspension();
     if(measure_stop)stop_driver_clock.bind(true);
+    if(hold_fsync)g3_miss_clock.bind(true);
     if(hold_fsync)g3_fsync_hook=hold_g3_fsync;
     else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
@@ -884,9 +904,46 @@ int main(int argc,char** argv) {
     // dump. The authored clock keeps running, so the worker re-evaluates the
     // idle rule each turn and posts when it allows; no wall-time wait is
     // added and the probe rule is untouched.
-    const unsigned g3_hold_budget_ms=end_ms+40000;
+    // The extension exists for the shared runs only: a physical-lane drive
+    // keeps the authored endpoint, and a delivery it misses there is judged
+    // by the lane's own policy at the miss dumps below, not by a longer run.
+    const unsigned g3_hold_budget_ms=PT::lane_enabled()?end_ms:end_ms+40000;
     unsigned g3_hold_release_ms=0;
     bool g3_hold_ext_printed=false;
+    // S125m: the clear-tick checks. A write is demanded at the first
+    // completed turn whose raw idle rule is clear at or past its bound: the
+    // parked write when the stop is 15 s old, the fsync rewrite when it is
+    // 60 s old. The bound turn itself is judged at the next step (its seam
+    // value and mailbox state are final); the demand keeps waiting while the
+    // judged ticks inside an alignment grace are clear but unsatisfied,
+    // because the product's own stop clock (zero_since_ns) starts at the
+    // first zero-speed sample the pipeline recorded, which lands after the
+    // authored park step (measured on an unloaded pod, 10 healthy runs: the
+    // parked post reaches pending at bound+140..260 ms, pod
+    // q-1201-190917-1373733). Past the grace a clear idle rule with still no
+    // request names the failure at once: at that point the product's own
+    // eligibility has long passed, so a clear tick it does not act on is a
+    // lied gate. Any faked gate delays the post by whole seconds, so the
+    // grace does not weaken the catch (a mutant that passes a clear
+    // evaluation through is caught at the next judged tick past the grace).
+    // The rewrite is demanded only once the earlier parked write was picked
+    // up, the product's own 5 s request spacing has passed, and two further
+    // turns have run: the worker's pump collects a finished write the turn
+    // after the store thread can complete it, and the following turn's tick
+    // hands the next request over, so two turns after the mailbox is seen
+    // free the product has had its whole handover chain (measured from the
+    // step the pickup was seen at). The windows open late, never early, and
+    // the demand follows the product's own gates, so a clear rule past the
+    // window without a pending request names the failure at once.
+    const unsigned g3_parked_open_ms=park_at_ms+
+        (unsigned)(mx5::runtime::G3_PARKED_NS/1000000ULL)+PRELUDE+20;
+    const unsigned g3_rewrite_open_ms=park_at_ms+fsync_watch_ms+PRELUDE+20;
+    const unsigned g3_park_grace_ms=400,g3_rewrite_grace_ms=400;
+    unsigned g3_parked_post_ms=0,g3_parked_done_ms=0;
+    unsigned long long g3_runs0=g3_mailbox.runs.load(std::memory_order_acquire),
+        g3_rewrite_runs0=0;
+    bool g3_parked_seen=false,g3_parked_done=false,g3_rewrite_seen=false,
+        g3_miss_stamp=false;
     for(unsigned ms=0;
         ms<=end_ms ||
         (hold_fsync && ms<=g3_hold_budget_ms &&
@@ -920,6 +977,54 @@ int main(int argc,char** argv) {
                 g3_hold_ext_printed=true;
                 fprintf(stderr,"g3hold_ext authored end passed at ms=%u inject_t=%d released=%d\n",
                         ms,g3_inject_t,(int)release_fsync);
+            }
+            // S125m: the turn being judged is the one that acknowledged the
+            // previous step: its seam value and mailbox state are final
+            // here, and the seam holds the raw rule the tick itself handed
+            // to the store gate. Reading pending first and runs second
+            // cannot miss a pickup (the store thread adds to runs before it
+            // clears pending, and the acquire on pending orders it).
+            const unsigned prev=ms>=20?ms-20:0;
+            if(blk==0 && prev) {
+                const unsigned pend=g3_mailbox.pending.load(std::memory_order_acquire);
+                const unsigned long long runs_now=g3_mailbox.runs.load(std::memory_order_acquire);
+                if(!g3_parked_seen) {
+                    if(prev>=g3_parked_open_ms) {
+                        if(pend!=0 || runs_now>g3_runs0) {
+                            g3_parked_seen=true;
+                            g3_parked_post_ms=prev;
+                        } else if(prev>g3_parked_open_ms+g3_park_grace_ms) {
+                            fprintf(stderr,"g3park_late ms=%u pend=%u runs=%llu base=%llu\n",
+                                    prev,pend,(unsigned long long)runs_now,(unsigned long long)g3_runs0);
+                            assert(!"G3 parked store request missing at the first clear idle-rule tick past its bound");
+                        }
+                    }
+                } else if(!g3_parked_done && pend==0) {
+                    g3_parked_done=true;
+                    g3_parked_done_ms=prev;
+                    g3_rewrite_runs0=runs_now;
+                }
+                if(g3_parked_done && !g3_rewrite_seen &&
+                   prev>=g3_rewrite_open_ms && prev>=g3_parked_post_ms+5000 &&
+                   prev>=g3_parked_done_ms+40) {
+                    if(pend!=0 || runs_now>g3_rewrite_runs0) {
+                        g3_rewrite_seen=true;
+                    } else if(prev>g3_rewrite_open_ms+g3_rewrite_grace_ms) {
+                        fprintf(stderr,
+                                "g3rewrite_late ms=%u pend=%u runs=%llu base=%llu parked_post_ms=%u\n",
+                                prev,pend,(unsigned long long)runs_now,
+                                (unsigned long long)g3_rewrite_runs0,g3_parked_post_ms);
+                        assert(!"G3 60 s rewrite request missing at the first clear idle-rule tick past its bound");
+                    }
+                }
+            }
+            // The lane miss window: from the rewrite bound on, a drive that
+            // still has no delivery at its authored end is judged by the
+            // shared disturbance yardstick (interrupted: undecided retry;
+            // otherwise the named miss below stands).
+            if(PT::lane_enabled() && !g3_miss_stamp && prev>=g3_rewrite_open_ms) {
+                g3_miss_stamp=true;
+                g3_miss_started=g3_miss_clock.start(false);
             }
         }
         // Time must stay at the posting step while the real store completes
@@ -1216,6 +1321,17 @@ int main(int argc,char** argv) {
         if(scenario=="withdrawn_class" && t>=6000)assert(!replaced);
         if(scenario=="disable" && replaced && t>=5200)++replaced_after_disable;
     }
+    // S125m: the physical verdict of a hold_fsync drive's delivery. The
+    // extension moved the authored end, so the drive's timing is not judged
+    // here (the physical lane judges on its own endpoint); otherwise the
+    // delivery happened within the authored timeline.
+    if(hold_fsync) {
+        g3_miss_finished=g3_miss_clock.finish(false);
+        if(g3_hold_ext_printed)
+            printf("PHYSICAL not-judged g3 store delivery (shared mode; the physical lane judges)\n");
+        else
+            printf("PHYSICAL ok g3 store delivery\n");
+    }
     // A gap after the feed ends can itself start an ignition-off fsync.
     // The long-stop write must already be in progress before capture.stop.
     if(measure_stop) {
@@ -1227,8 +1343,12 @@ int main(int argc,char** argv) {
                     g3_mailbox.done_seq.load(),journal_current.load(),blk?blk:"-",
                     (fixture_sender_clock_ns()-start)/1e6);
             dump_g3_rows(logs);
+            if(PT::lane_enabled() &&
+               g3_lane_miss_interrupted(uint64_t(end_ms-g3_rewrite_open_ms)*1000000ULL,
+                                        scenario.c_str()))
+                timing_inconclusive=true;
         }
-        assert(g3_inject_t>=0 && hook_active.load());
+        if(!timing_inconclusive)assert(g3_inject_t>=0 && hook_active.load());
     }
     if(scenario=="g3_fault") {
         if(g3_inject_t<0 || !release_fsync) {
@@ -1239,9 +1359,15 @@ int main(int argc,char** argv) {
                     g3_mailbox.done_seq.load(),journal_current.load(),blk?blk:"-",
                     (fixture_sender_clock_ns()-start)/1e6);
             dump_g3_rows(logs);
+            if(PT::lane_enabled() &&
+               g3_lane_miss_interrupted(uint64_t(end_ms-g3_rewrite_open_ms)*1000000ULL,
+                                        scenario.c_str()))
+                timing_inconclusive=true;
         }
-        assert(g3_inject_t>=0 && "G3 fault drive did not reach the held fsync");
-        assert(release_fsync && "G3 fault did not stop the store and release its fsync");
+        if(!timing_inconclusive) {
+            assert(g3_inject_t>=0 && "G3 fault drive did not reach the held fsync");
+            assert(release_fsync && "G3 fault did not stop the store and release its fsync");
+        }
     }
     // The stop check is once per second of the product clock. Let that clock
     // run in real time again before asking the worker to stop, or a frozen
@@ -1308,22 +1434,28 @@ int main(int argc,char** argv) {
         stop_sample.include_scheduler(stop_writer_started,stop_writer_finished);
         printf("g3_stop: worker stopped in %.3f ms, store write in progress at join=%d, store runs at join=%llu\n",
                stop_sample.wall/1e6,active,runs);
-        assert(active==1 && hook_calls.load()==1 && runs==1 && g3_mailbox.stop.load());
-        stepped_end();
-        release_g3_fsync();
-        // The write ends after its real fsync without a rename. Observe
-        // pending (released after all result fields), not the run counter.
-        wait_g3_store(false);
-        assert(completed_store_fsyncs.load()==1 && "G3 store must complete its real fsync");
-        assert(g3_mailbox.runs.load()==2 && g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED &&
-               g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
-        // Only the earlier 15 s record (seq 1, no fsync) is on disk.
-        mx5::runtime::G3Record one;
-        assert(mx5::runtime::g3_load(logs.c_str(),&one)==mx5::runtime::G3_LOAD_OK && one.seq==1);
-        assert(access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
-        const PT::Verdict verdict=stop_sample.verdict("G3 worker exit during fsync",3000000000ULL);
-        assert(verdict!=PT::FAIL && "G3 worker exit during fsync exceeded 3 s");
-        timing_inconclusive=verdict==PT::INCONCLUSIVE;
+        // A lane miss already left the attempt undecided (exit 77): the held
+        // fsync was never reached, so none of the exit-during-fsync
+        // measurements below applies; the joined worker stopped cleanly.
+        if(timing_inconclusive)stepped_end();
+        else {
+            assert(active==1 && hook_calls.load()==1 && runs==1 && g3_mailbox.stop.load());
+            stepped_end();
+            release_g3_fsync();
+            // The write ends after its real fsync without a rename. Observe
+            // pending (released after all result fields), not the run counter.
+            wait_g3_store(false);
+            assert(completed_store_fsyncs.load()==1 && "G3 store must complete its real fsync");
+            assert(g3_mailbox.runs.load()==2 && g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED &&
+                   g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
+            // Only the earlier 15 s record (seq 1, no fsync) is on disk.
+            mx5::runtime::G3Record one;
+            assert(mx5::runtime::g3_load(logs.c_str(),&one)==mx5::runtime::G3_LOAD_OK && one.seq==1);
+            assert(access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
+            const PT::Verdict verdict=stop_sample.verdict("G3 worker exit during fsync",3000000000ULL);
+            assert(verdict!=PT::FAIL && "G3 worker exit during fsync exceeded 3 s");
+            timing_inconclusive=verdict==PT::INCONCLUSIVE;
+        }
     }
     assert(A::mode()==A::OBSERVE);
     if(g3_send_case) {
@@ -2048,13 +2180,18 @@ int main(int argc,char** argv) {
             printf("g3_fault: runs=%llu stage=%d step=%d stored seq=%u flags=%u\n",
                    (unsigned long long)g3_mailbox.runs.load(),g3_mailbox.done_stage.load(),g3_mailbox.done_step.load(),
                    unsigned(stored.seq),unsigned(stored.flags));
-            assert(g3_mailbox.runs.load()==2 && hook_calls.load()==1 &&
-                   (g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED ||
-                    g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_CANCELLED) &&
-                   g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
-            mx5::runtime::G3Record now_stored;
-            assert(mx5::runtime::g3_load(logs.c_str(),&now_stored)==mx5::runtime::G3_LOAD_OK && now_stored.seq==1 &&
-                   access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
+            // A lane miss already left the attempt undecided (exit 77): the
+            // held fsync was never reached, so the delivery measurements
+            // below do not apply to it.
+            if(!timing_inconclusive) {
+                assert(g3_mailbox.runs.load()==2 && hook_calls.load()==1 &&
+                       (g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_STOPPED ||
+                        g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_CANCELLED) &&
+                       g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME);
+                mx5::runtime::G3Record now_stored;
+                assert(mx5::runtime::g3_load(logs.c_str(),&now_stored)==mx5::runtime::G3_LOAD_OK && now_stored.seq==1 &&
+                       access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0);
+            }
         } else if(scenario=="g3_garage") {
             for(size_t i=0;i<garage_rows.size();++i)printf("g3_garage: %s\n",garage_rows[i].c_str());
             // 0: the lazy token (this boot drove from the start: "moved"),

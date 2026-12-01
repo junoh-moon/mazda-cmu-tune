@@ -59,16 +59,36 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
 - The hold_fsync drives (`g3_stop`, `g3_fault`) may step past their authored
   end until their fault chain completed (authored budget `end_ms + 40 s`):
   the fsync rewrite of a stop this long is requested at the G3 tick only
-  when the strict idle rule allows (`g3_io_block_reason`), and under load
-  the RAW window's paced drain can hold that rule for authored seconds
-  (measured 2026-12-01: posted 3.9 s late, the store reached the held fsync
-  in the drive's last step, and neither the 300 ms injection window nor the
-  release fit). The authored clock keeps running, so the worker
-  re-evaluates the idle rule each turn and posts when it allows; no
-  wall-time wait is added, and while a step acknowledgement is owed a probe
-  stays in flight. Budget exhaustion ends in the named miss dump. The
-  g3watch state change print and the `g3hold_ext` line record when the
-  load-blocked path was exercised.
+  when the strict idle rule allows (`g3_io_block_reason`). Why the rule can
+  stay blocked for authored seconds under load (cause corrected 2026-12-01,
+  both reviews agree): these drives run the full log profile — there is no
+  RAW-window filter, nothing paces the RAW window for them. What holds the
+  rule is a race: `journal_draining` is reported while a row of the current
+  worker turn is still queued (`journal_writer_bulk_ready` needs
+  `oldest_push_ns==0`), and the worker evaluates the G3 tick before the
+  feeder's end-of-step journal checkpoint (`test_mark_journal`). A tick is
+  clear only when the journal writer thread wins the short race inside that
+  worker turn: it must consume the rows the turn enqueued between their
+  enqueue and the tick's gate check. Under load the writer loses that race
+  for authored stretches (measured 2026-12-01: posted 3.9 s late, the store
+  reached the held fsync in the drive's last step, and neither the 300 ms
+  injection window nor the release fit; with the writer at SCHED_IDLE on
+  one pinned CPU 3 of 4 runs used the whole 40 s budget). The authored
+  clock keeps running, so the worker re-evaluates the idle rule each turn
+  and posts when it allows; no wall-time wait is added, and while a step
+  acknowledgement is owed a probe stays in flight. Budget exhaustion ends
+  in the named miss dump. The g3watch state change print and the
+  `g3hold_ext` line record when the load-blocked path was exercised. The
+  test build publishes the tick's raw idle rule to the seam
+  `mx5dr_test_g3_block` before the tick consumes it, and the drive demands
+  a pending store request at the first clear tick at or past each bound
+  (the 15 s parked write and the 60 s rewrite; a clear tick inside a
+  400 ms alignment grace may still wait, because the product's own stop
+  clock starts at the first journaled zero-speed sample, which lands after
+  the authored park step), so a runtime-level mutant that fakes the gate
+  fails at once. In the physical lane a drive keeps its
+  authored endpoint and judges a missed delivery by the lane policy; a
+  shared drive extends and prints `PHYSICAL not-judged`.
 - The worker measures wall time from the start of each active turn through
   the end of its work, before the next socket wait. The fixture reports
   the maximum against 200 ms, the input time covered by ten 50 Hz motion
@@ -188,8 +208,9 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   must still be on disk. The drive keeps stepping past its authored end
   until the hook is seen and injected (authored budget `end_ms + 40 s`):
   the fsync rewrite of a stop this long is requested at the G3 tick only
-  when the strict idle rule allows, and under load the RAW window drain
-  can hold that rule for authored seconds. A product that never starts the
+  when the strict idle rule allows, and the rule is held by the journal
+  race described under Stepped clock (these drives run the full log
+  profile; no RAW-window pacing). A product that never starts the
   write ends in the named `g3stop_miss` dump with the drive's own journal
   rows, not a hang.
 - **`g3_fault`.** The authored drive withdraws the assumed heading while

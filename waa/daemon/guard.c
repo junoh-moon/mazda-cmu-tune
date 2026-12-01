@@ -593,10 +593,32 @@ int ap_guard(int argc, char **argv)
     const char *dir = argv[2], *owner = argv[3], *mac = argv[4], *freq = argv[5], *pid = argv[6];
     char stop[512], session[512], ip[16], actual[18];
     prune_died();
-    unsigned mhz, expected_mhz = (unsigned)atoi(freq);
+    /* The chain's CPU placement row identifies this guard by pid and start
+     * ticks, as the worker journals hostapd and the DHCP child. Best effort:
+     * a missing file reads in that row as a guard not yet journalled. */
+    {
+        char identity[512], me[512], line[64];
+        if (snprintf(identity, sizeof identity, "%s/guard.child", dir) < (int)sizeof identity &&
+            read_line("/proc/self/stat", me, sizeof me)) {
+            char *pos = strrchr(me, ')');
+            for (int field = 3; pos && field <= 22; field++) {
+                pos = strchr(pos, ' ');
+                if (pos)
+                    pos++;
+            }
+            snprintf(line, sizeof line, "%d %llu\n", (int)getpid(),
+                     pos ? strtoull(pos, NULL, 10) : 0);
+            int fd = open(identity, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                if (write(fd, line, strlen(line)) < 0) {}
+                close(fd);
+            }
+        }
+    }
     if (snprintf(stop, sizeof stop, "%s/stop", dir) >= (int)sizeof stop ||
         snprintf(session, sizeof session, "%s/session", dir) >= (int)sizeof session)
         return 1;
+    unsigned mhz, expected_mhz = (unsigned)atoi(freq);
     int net = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
     int ctrl = hostapd_socket(dir), ev = hostapd_events(dir);
     /* Only a pipe reports a vanished reader; never poll a closed descriptor. */

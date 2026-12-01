@@ -273,7 +273,7 @@ int log_key_row(const char *message)
                                          "vwin", "video_session", "video_gap", "video_first", "video_start",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
-                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "resources", "link", "video",
+                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "ap_cpu", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy", "hfp_source", "call_link",
                                         "radio_coex", "radio_sta", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",

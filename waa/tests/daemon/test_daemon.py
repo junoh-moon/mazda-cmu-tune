@@ -940,19 +940,24 @@ class Trial(unittest.TestCase):
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
 
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
-        """Measured with strace: the poll adds one openat of the adapter's state per second while an aac
-        session runs, none while idle and none in a stock start."""
+        """Measured with strace: the poll adds one openat of the adapter's state per driven second while an aac
+        session runs, none while idle and none in a stock start. The seconds are driven ticks (an offset the
+        daemon acknowledges), so a machine that stops the daemon for a while cannot change the count per tick."""
+        self.use_clock()
         mode, state = self.aac_state()
         trace = self.root / "trace-aac"
         self.start(trace=trace)
         count = lambda: trace.read_text().count(str(state)) if trace.exists() else 0
-        time.sleep(2)
+        idle = []
+        for _ in range(2):
+            before = count()
+            self.advance(1)
+            idle.append(count() - before)
         sample = trace.read_text()
         # amd64 emulation can return raw syscall numbers even with trace=openat.
         if re.search(r"(?m)^\d+\s+syscall_0x[0-9a-f]+\(", sample) and not re.search(
                 r"(?m)^\d+\s+(?!syscall_0x)[A-Za-z_]\w*\(", sample):
             self.skipTest("strace emitted raw syscall numbers only; run the AAC poll check on native arm64")
-        idle = count()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         try:
@@ -960,12 +965,16 @@ class Trial(unittest.TestCase):
         except phone.Fail as exc:
             self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
-        mark = count()
-        time.sleep(3)
-        active = count() - mark
-        self.assertGreaterEqual(active, 2, f"no 1 s poll: {active} reads in 3 s")
-        self.assertLessEqual(active, 4, f"the poll read more than one file a second: {active} reads in 3 s")
-        self.assertLessEqual(idle, 1, f"the poll ran outside a session: {idle} reads")
+        active = []
+        for _ in range(3):
+            before = count()
+            self.advance(1)
+            active.append(count() - before)
+        self.assertEqual(sum(active), 3, f"one read per driven second in a session: {active}")
+        # A stop of the daemon can smear a strace line across the boundary
+        # tick; the driven clock still allows only one poll per second.
+        self.assertLessEqual(max(active, default=0), 2, f"a tick polled twice by its own doing: {active}")
+        self.assertEqual(idle, [0, 0], f"the poll ran outside a session: {idle}")
         tcp.close()
         self.logged("shim_ended reason=disconnected")
         # a new offer in a stock start: the poll is not armed at all
@@ -977,11 +986,15 @@ class Trial(unittest.TestCase):
         except phone.Fail as exc:
             self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
-        mark = count()
-        time.sleep(3)
-        self.assertEqual(count() - mark, 0, "the poll ran in a stock start")
+        stock = []
+        for _ in range(3):
+            before = count()
+            self.advance(1)
+            stock.append(count() - before)
+        self.assertEqual(stock, [0, 0, 0], f"the poll ran in a stock start: {stock}")
         t2.close()
-        print(f"aac poll: {idle} idle reads, {active} reads in 3 s of a session, 0 in a stock session", flush=True)
+        print(f"aac poll: {idle} idle reads, {active} reads per driven second of a session, "
+              f"{stock} in a stock session", flush=True)
 
     def test_handsfree_baseline_and_changes_without_dial(self):
         self.use_clock()
@@ -3577,7 +3590,6 @@ class Trial(unittest.TestCase):
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
-        dial_ms = time.monotonic_ns() // 1000000
         master, link = self.connect(query=True)
         self.addCleanup(os.close, master)
         try:
@@ -3587,7 +3599,11 @@ class Trial(unittest.TestCase):
             hold = next(row for row in self.log().splitlines() if "hold_write_ms=" in row)
             fields = dict(field.split("=", 1) for field in hold.split()[1:])
             self.assertEqual(fields["source"], "query")
-            self.assertLess(int(fields["hold_write_ms"]) - dial_ms, 7000)
+            # The product's own deadline on its own clock: dial seen to hold
+            # written. The former host-clock subtraction mixed the test's and
+            # the product's clocks (machine time where the row is authored).
+            self.assertLess(int(fields["since_seen_ms"]), 7000,
+                            "pending-ACK hold write (product deadline, 7000 ms)")
             self.logged("arm_pending")
             link.quiet(5)
             self.shim.hold = False

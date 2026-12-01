@@ -19,6 +19,7 @@ Config 0x8003 (receiver), Start 0x8001 {1 session, 2 config index}, codec config
 import array
 from contextlib import ExitStack, nullcontext
 import math
+import operator
 import os
 from pathlib import Path
 import shutil
@@ -32,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.append(str(HERE.parent / "blm"))  # last: blm/gate.py must not shadow receiver/gate.py (run() imports it)
 from audio_drive import FLOORS, Playback, check_stop_records
-from physical_timing import STALL_SECONDS, physical_attempts
+from physical_timing import STALL_SECONDS, Attempt, physical_attempts
 from phone import pb  # noqa: E402  (waa/tests/blm/phone.py)
 from stream_derive import derive  # noqa: E402
 
@@ -255,84 +256,115 @@ def aac_only(st, sw):
     return st.get("offer") == "aac" and st.get("advert") == "aac" and st.get("armed") == "1" and sw[:1] == ["aac-only"]
 
 
-# (label, preload, marker, sessions): each session (sinks the discovery must list, what the phone sends, check of
-# (tone seconds, tone Hz, state, chswap words) -> bool, what the check means)
-OWN = lambda st: st.get("path") == "own" and int(st.get("own_pcm", 0)) > 100000 and st.get("switch") == "0" \
-    and 0 <= int(st.get("own_first_ms", -1)) < 3000 and st.get("verdict") == "-" and st.get("own_rebuild") == "0"
+# (label, preload, marker, sessions): each session (sinks the discovery must list, what the phone sends,
+# check of (tone seconds, tone Hz, state, chswap words) -> bool [functional: counts, bytes, content, rows],
+# PHYSICAL floors judged on captured amounts, what the check means). A floor is about a quantity that
+# shrinks when the machine starves the chain inside a capture window (tone seconds, captured seconds);
+# the check stays mandatory in both modes, a floor is scored (physical lane judges).
+T = lambda sec, hz, st, sw, cap: sec  # the tone seconds of the player's output
+CAP = lambda band: (lambda sec, hz, st, sw, cap: cap.get(band, 0))
+OWNF = lambda key, limit, compare: (f"own {key}", lambda sec, hz, st, sw, cap: int(st.get("own_" + key, 0)), limit, compare)
+# own_pcm and own_first_ms are product counters that move with the machine's
+# speed inside the capture window (starve the chain and less is decoded, or the
+# first decode is late): scored floors, not functional assertions. The flags in
+# OWN stay functional.
+OWN = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("verdict") == "-" \
+    and st.get("own_rebuild") == "0"
+OWN_FLOORS = [OWNF("pcm", 100000, operator.gt), OWNF("first_ms", 3000, operator.lt)]
 OWN2 = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("switch_why") == "-" \
     and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0"
 CASES = [
     ("aac-only", "plain", PASS, [
-        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
-         and OWN(st) and st.get("defaulted") == "1" and int(st.get("dev_nz", 0)) > 0,
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st) and st.get("defaulted") == "1",
+         OWN_FLOORS + [("device nonzero frames", lambda sec, hz, st, sw, cap: int(st.get("dev_nz", 0)), 0, operator.gt),
+                       ("tone seconds", T, 1.0, operator.gt)],
          "AAC-only advert; the phone's raw units (no configuration) decoded by the own path at 48 kHz")]),
     ("aac-only-cfg", "plain", PASS, [
-        ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
-         and OWN(st) and st.get("configs") == "1", "the same with a codec configuration")]),
+        ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw, cap: 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st) and st.get("configs") == "1",
+         OWN_FLOORS + [("tone seconds", T, 1.0, operator.gt)], "the same with a codec configuration")]),
     ("aac-only-oem", "oem", PASS, [
-        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
-         and OWN(st), "with oem-aa-mod after the adapter, as on the owner's car")]),
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st), OWN_FLOORS + [("tone seconds", T, 1.0, operator.gt)],
+         "with oem-aa-mod after the adapter, as on the owner's car")]),
     ("pcm-into-aac", "plain", PASS, [
-        ([(4, "AAC_LC")], "pcm-into-aac", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and aac_only(st, sw)
-         and st.get("path") == "pcm" and int(st.get("rescued", 0)) > 30 and st.get("oversize") == "0",
+        ([(4, "AAC_LC")], "pcm-into-aac", lambda sec, hz, st, sw, cap: 900 < hz < 1150 and aac_only(st, sw)
+         and st.get("path") == "pcm" and st.get("oversize") == "0",
+         [("rescued units", lambda sec, hz, st, sw, cap: int(st.get("rescued", 0)), 30, operator.gt),
+          ("tone seconds", T, 1.0, operator.gt)],
          "a phone that sets up PCM on the AAC-only sink: played through the rescue PCM player")]),
     ("cannot-build", "nochain", PASS, [
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: st.get("offer") == "aac" and sw[:1] == ["pcm-only"]
          and st.get("advert") == "pcm" and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build"
          and int(st.get("own_rebuild", 0)) >= 1 and st.get("switch") == "0",
+         [],
          "the own pipeline cannot be built: tried again at once, verdict own-build at the 2nd failure (the stock AAC "
          "player is never fed)")]),
     ("verdict", "noout", PASS, [
         ([(4, "AAC_LC")], "aac-raw6", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
          and st.get("verdict_why") == "own-noout" and int(st.get("own_rebuild", 0)) >= 1 and st.get("advert") == "pcm"
          and sw[:1] == ["pcm-only"] and st.get("sess") == "1",
+         [],
          "a decoder that never outputs: rebuilt, verdict own-noout at the 2nd failure, PCM only for later sessions"),
-        ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and st.get("advert") == "pcm"
+        ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: 900 < hz < 1150 and st.get("advert") == "pcm"
          and st.get("sess") == "2" and st.get("path") == "none" and st.get("own_first_ms") == "-1"
          and st.get("verdict") == "aac-dead",
+         [("tone seconds", T, 1.0, operator.gt)],
          "the next session of the same process lists PCM only (channel 4) and PCM plays; nothing of session 1's path "
          "is shown for it, the verdict stays for the process")]),
     ("bus-error", "buserr", PASS, [
         ([(4, "AAC_LC")], "aac-raw6", lambda sec, hz, st, sw, cap: st.get("path") == "own"
          and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-error"
-         and int(st.get("own_rebuild", 0)) >= 3 and cap.get("a", 0) >= 4.0,
+         and int(st.get("own_rebuild", 0)) >= 3,
+         [("captured a seconds", CAP("a"), 4.0, operator.ge)],
          "a bus error after 100 buffers of every own pipeline: rebuilt, the music keeps coming back; verdict own-error "
          "at the 4th failure")]),
     ("not-routed", "zero", PASS, [
         ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
          and st.get("verdict_why") == "not-routed" and st.get("dev_nz") == "0" and st.get("own_rebuild") == "0",
+         [],
          "audible music decoded while the media device gets only zeros: verdict not-routed")]),
     ("stop-start", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-stop-start", lambda sec, hz, st, sw, cap: aac_only(st, sw) and OWN2(st)
          and st.get("starts") == "2",
+         [],
          "a Stop and Start mid-stream on the own path: 1 kHz before, 1.5 kHz after, both heard")]),
     ("pause-early", "plain", PASS, [
-        ([(4, "AAC_LC")], "pause-early", lambda sec, hz, st, sw, cap: OWN2(st), "a pause 1 s after the start: both tones heard")]),
+        ([(4, "AAC_LC")], "pause-early", lambda sec, hz, st, sw, cap: OWN2(st),
+         [], "a pause 1 s after the start: both tones heard")]),
     ("mute-x3", "plain", PASS, [
-        ([(4, "AAC_LC")], "x3", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("starts") == "4", "Stop/Start three times, alternating tones")]),
+        ([(4, "AAC_LC")], "x3", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("starts") == "4",
+         [("captured a seconds", CAP("a"), 1.0, operator.ge), ("captured b seconds", CAP("b"), 1.5, operator.ge)],
+         "Stop/Start three times, alternating tones")]),
     ("three-then-gap", "plain", PASS, [
         ([(4, "AAC_LC")], "three-gap", lambda sec, hz, st, sw, cap: OWN2(st),
-         "three units, 6 s without media, then the rest: nothing judged")]),
+         [], "three units, 6 s without media, then the rest: nothing judged")]),
     ("first-start-5", "plain", PASS, [
         ([(4, "AAC_LC")], "five", lambda sec, hz, st, sw, cap: OWN2(st),
-         "a first Start of 5 units, a Stop, then the rest")]),
+         [], "a first Start of 5 units, a Stop, then the rest")]),
     ("gap-burst", "plain", PASS, [
-        ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st)
-         and int(st.get("own_q_max", 999)) <= 141, "a 4 s gap, then 188 units at once: no failure, sound resumes")]),
+        ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st),
+         [("own queue max units", lambda sec, hz, st, sw, cap: int(st.get("own_q_max", 999)), 141, operator.le)],
+         "a 4 s gap, then 188 units at once: no failure, sound resumes")]),
     ("quiet", "plain", PASS, [
-        ([(4, "AAC_LC")], "quiet", lambda sec, hz, st, sw, cap: OWN2(st) and int(st.get("own_pcm", 0)) > 800000,
+        ([(4, "AAC_LC")], "quiet", lambda sec, hz, st, sw, cap: OWN2(st),
+         [("own decoded bytes", lambda sec, hz, st, sw, cap: int(st.get("own_pcm", 0)), 800000, operator.gt)],
          "6 s of music at -95 dBFS: no verdict of any kind")]),
     ("silence", "plain", PASS, [
         ([(4, "AAC_LC")], "silence9", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("own_nz") == "0",
-         "9 s of encoded digital silence: no verdict")]),
+         [], "9 s of encoded digital silence: no verdict")]),
     ("two-sessions", "plain", PASS, [
-        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and OWN(st), "session 1: the own path"),
-        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and st.get("path") == "own"
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: OWN(st),
+         OWN_FLOORS + [("tone seconds", T, 1.0, operator.gt)], "session 1: the own path"),
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: 900 < hz < 1060 and st.get("path") == "own"
          and st.get("advert") == "aac" and st.get("sess") == "2",
+         [("tone seconds", T, 1.0, operator.gt)],
          "session 2 of the same process: AAC only again, the own path again")]),
     ("no-selftest", "plain", None, [
-        ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and st.get("offer") == "stock"
+        ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: 900 < hz < 1150 and st.get("offer") == "stock"
          and st.get("offer_why") == "selftest" and st.get("advert") == "stock" and not sw,
+         [("tone seconds", T, 1.0, operator.gt)],
          "no self-test marker: the live (stock) attribute file, PCM media only, PCM plays")]),
 ]
 
@@ -366,20 +398,21 @@ def run(args, work, output):
     _, quiet = aac_fixture("quiet-95db-48k-stereo.aac")
     pcm = pcm_frames()
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
-    if not args.physical_only:
-        oem = work / "oem"
-        oem.mkdir(exist_ok=True)
-        shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
-        shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
-        # the own decode path's fault build (Makefile OWN_CHAIN): a chain that cannot be built
-        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
-                        "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
-        shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
-        for name, chain in (("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
-                            ("buserr", "aacparse ! beepdec ! identity error-after=100 ! audioresample")):
-            subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={prefix}",
-                            f"OWN_CHAIN={chain}"], check=True)  # one that never outputs; a bus error after 100 buffers
-            shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
+    # The oem library and the fault builds are needed by the attempt pass too
+    # (floor-bearing cases run there), not only by the full shared pass.
+    oem = work / "oem"
+    oem.mkdir(exist_ok=True)
+    shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
+    shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
+    # the own decode path's fault build (Makefile OWN_CHAIN): a chain that cannot be built
+    subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
+                    "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
+    shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
+    for name, chain in (("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
+                        ("buserr", "aacparse ! beepdec ! identity error-after=100 ! audioresample")):
+        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={prefix}",
+                        f"OWN_CHAIN={chain}"], check=True)  # one that never outputs; a bus error after 100 buffers
+        shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
     preloads = {"plain": "/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "nochain": "/tmp/libwaa-aacfix-nochain.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "noout": "/tmp/libwaa-aacfix-noout.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
@@ -415,9 +448,10 @@ def run(args, work, output):
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         setup_script = work / f"env_{kind}.sh"
-        # The Stop trace and collection also run in the shared pass, so the
-        # product's own Stop record is checked in both modes.
-        if attempt or any(send in FLOORS for _, send, *_ in sessions):
+        # The paced (FLOORS) cases run with the instrumented environment in
+        # both passes, so the product's own Stop record is checked in both
+        # modes. Other attempt cases (floors only) need no instrument.
+        if any(send in FLOORS for _, send, *_ in sessions):
             setup_script = work / "env_timed.sh"
             for leaf in ("rescue-stops", "hold-tail", "held-tail"):
                 (work / leaf).unlink(missing_ok=True)
@@ -445,7 +479,7 @@ def run(args, work, output):
                                                client_env, client_log))
             wait_log(client, client_log, "attributes 0\n")
             wait_log(service, service_log, f"IPaddress=127.0.0.1, Port no={port},")
-            for n, (want, send, check, what) in enumerate(sessions, 1):
+            for n, (want, send, check, floors, what) in enumerate(sessions, 1):
                 (work / "out_player.raw").unlink(missing_ok=True)
                 (work / "capture.raw").unlink(missing_ok=True)
                 peer = connect(port, 30)
@@ -524,7 +558,11 @@ def run(args, work, output):
                 raw = capture.read_bytes() if capture.exists() else None
                 cap = bands(raw) if raw is not None else {}
                 if send == "silence9":
-                    assert raw and len(raw) >= 4 * 4800 and not any(raw), "encoded silence at routed device"
+                    # The content check is functional; the captured length is a
+                    # physical floor (it shrinks when the machine starves the
+                    # chain inside the capture window).
+                    assert raw and not any(raw), "encoded silence at routed device"
+                    floors = floors + [("silence captured frames", len(raw) // 4, 4800, operator.ge)]
                 sec, hz = tone(out)
                 keys = ("offer", "offer_why", "advert", "path", "own_units", "own_pcm", "own_first_ms", "own_err",
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
@@ -539,14 +577,25 @@ def run(args, work, output):
                                        f"chswap {sw}, {summary}")
                 if drive and not attempt and drive.stops:
                     check_stop_records(f"{label}/{n}", drive)
+                # The functional check is mandatory in both modes; the floors
+                # are scored: not-judged beside them in shared mode, judged in
+                # the lane.
+                scorer = attempt if attempt is not None else Attempt(1, False)
+                for what, value, limit, compare in floors:
+                    scorer.score(f"{label}/{n} {what}", value(sec, hz, st, sw, cap) if callable(value) else value,
+                                 limit, compare, watch=watch if attempt is not None else None)
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)
 
     for label, kind, marker, sessions in CASES:
+        # Every session carries its floor list (empty when F-only); paced
+        # FLOORS cases and floor-bearing cases are both judged in the lane
+        # attempt pass.
+        floored = any(send in FLOORS for _, send, *_ in sessions) or any(session[3] for session in sessions)
         if not args.physical_only:
             exercise(label, kind, marker, sessions)
-        if any(send in FLOORS for _, send, _, _ in sessions):
+        if floored:
             def measure(attempt):
                 exercise(label, kind, marker, sessions, attempt)
             physical_attempts(measure)

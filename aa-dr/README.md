@@ -187,6 +187,7 @@ The original 0.1 baseline is retained in Git history. The subsequent loader, col
 | How were native NNG DR and sensor limits investigated? | [Native DR analysis](docs/native_dr_followup.md) |
 | Why were decisions made? | [Decision log](docs/DECISIONS_KO.md) |
 | How is an installation release built and published? | [Release procedure (Korean)](docs/RELEASING_KO.md) |
+| Why do paced tests not depend on host CPU load? | [Paced drives and staleness boundaries](tests/PACED_DRIVES_KO.md) |
 
 ## Development
 
@@ -197,6 +198,37 @@ make test
 ```
 
 The packaging identity tests require separately obtained matching stock firmware fixtures; they explicitly skip when fixtures are absent. Skips are not passes. See [contribution notes](CONTRIBUTING.md) for the expected path and [toolchain notes](docs/toolchain.md) for the pinned ARM build. Host tests and synthetic ARM QEMU tests do not establish CMU recovery or phone/app acceptance.
+
+The tunnel, cadence, `g3_send*`, `g3_stop`, `g3_fault`, and SHADOW lifecycle
+drives hold an authored timestamp until the worker acknowledges the
+published step and every offered motion record. The `g3_stop` fixture holds the real store fsync
+step until the worker exits, then checks that the original record survived.
+
+Shared runs print `PHYSICAL ok` or `PHYSICAL not-judged` for each wall-clock
+bound. Authored deadlines, event counts, and record contents are mandatory
+in both modes. ARMv7 emulation supplies functional evidence in shared mode.
+The native physical lane runs with `MX5_PHYSICAL_LANE=1` and retries a
+whole case only when scheduling evidence accounts for an over-limit sample.
+The limit applies on the first undisturbed attempt. Three disturbed
+overruns fail the case with its name.
+
+The lane covers G3 mailbox post, pending and completed reads, G3 worker
+exit during fsync, ASSIST fault withdrawal, journal writer isolation, and
+journal ring waits and acknowledgement stress. A request that needs the
+ring's full 5 s wait timeout fails both modes. The lane also fails when
+the first undisturbed acknowledgement reaches 2 s.
+
+Every stepped BETA and SHADOW drive checks its maximum motion input age
+against 200 ms in the native lane. The feeder stamps each socket send and
+the worker stamps each socket read. Both threads supply scheduler evidence.
+While the worker owes a step acknowledgement, a probe datagram is always in
+flight on the same socket: the feeder sends one after one 20 ms input
+period and the next one whenever the last was read and the acknowledgement
+is still owed 20 ms later. The probe is read and timed before decoding the
+authored stream. The fixture's journal wait runs on the feeder thread, and
+nothing is subtracted from a sample. The fixture names a missing step
+acknowledgement after 15 seconds.
+See [paced drives](tests/PACED_DRIVES_KO.md).
 
 ## Public contents
 

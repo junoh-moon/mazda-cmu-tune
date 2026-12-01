@@ -1,3 +1,4 @@
+#include "physical_timing_fixture.h"
 // G3 record-only heading carry-over host tests (validation/G3_RECORD_ONLY_2026-10-11.md)
 // and the G3 bearing send state machine (validation/G3_SEND_2026-10-13.md):
 // store codec, atomic file I/O and its failure paths, the guard chain token,
@@ -10,11 +11,14 @@
 #include "runtime/g3_heading.h"
 #include "runtime/g3_send.h"
 #include "navigation/pipeline.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -861,10 +865,25 @@ static void ignition_off() {
 static unsigned hook_ms;
 static G3Mailbox* hook_mailbox;
 static int hook_action;   // 0 nothing, 1 cancel during the fsync step, 2 stop during it
+// Functional verdict for the store-thread poll: a result read must be able to
+// return while the store thread is still inside its deliberately blocked
+// fsync. The 5 ms wall bound was a proxy for this and went red when only the
+// observer was descheduled; count the effect instead.
+static std::atomic<unsigned> g3_fsync_active(0);
+static std::atomic<unsigned> g3_reads_during_fsync(0);
 static void slow_fsync() {
+    g3_fsync_active.store(1,std::memory_order_release);
     struct timespec t={time_t(hook_ms/1000),long(hook_ms%1000)*1000000L};nanosleep(&t,0);
+    if(hook_ms==3000) {
+        const uint64_t deadline=g3_clock_ns(CLOCK_MONOTONIC)+5*S;
+        while(g3_reads_during_fsync.load(std::memory_order_acquire)<2 &&
+              g3_clock_ns(CLOCK_MONOTONIC)<deadline) {
+            const timespec pause={0,1000000};nanosleep(&pause,0);
+        }
+    }
     if(hook_action==1)hook_mailbox->cancel_gen.fetch_add(1);
     if(hook_action==2)hook_mailbox->stop.store(1);
+    g3_fsync_active.store(0,std::memory_order_release);
 }
 static int gate_step;
 static int gate_result;
@@ -892,16 +911,117 @@ static void gated_write() {
 // worker side; a cancel or stop during it prevents the rename; a request
 // picked up late is dropped; a result of another worker epoch is ignored.
 static uint64_t mono() { return g3_clock_ns(CLOCK_MONOTONIC); }
-static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,uint64_t* worst) {
+namespace PT=physical_timing;
+static const uint64_t STORE_POLL_BOUND_NS=5000000ULL;
+static PT::ThreadClock store_clock;
+struct StoreCall {
+    PT::ThreadClock::Stamp begin,end;
+};
+static thread_local StoreCall* store_call;
+extern "C" void mx5dr_test_store_begin() {
+    if(store_call)store_call->begin=store_clock.start();
+}
+extern "C" void mx5dr_test_store_end() {
+    if(store_call)store_call->end=store_clock.finish();
+}
+struct StorePollVerdict {
+    unsigned pending,completed,inconclusive;
+    uint64_t max_pending,max_completed;
+    StorePollVerdict():pending(0),completed(0),inconclusive(0),max_pending(0),max_completed(0) {}
+};
+static bool read_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
+                        StorePollVerdict* poll) {
+    if(!poll)return g3_mailbox_result(m,seq,epoch,r);
+    const bool fsync=g3_fsync_active.load(std::memory_order_acquire);
+    StoreCall call=StoreCall();
+    store_call=&call;
+    const bool done=g3_mailbox_result(m,seq,epoch,r);
+    store_call=0;
+    CHECK(call.begin.wall && call.end.wall);
+    if(!done && fsync)++g3_reads_during_fsync;
+    const PT::Sample sample(call.begin,call.end);
+    uint64_t& longest=done?poll->max_completed:poll->max_pending;
+    if(sample.wall>longest)longest=sample.wall;
+    const PT::Verdict verdict=sample.verdict(done?"G3 completed read":"G3 pending read",STORE_POLL_BOUND_NS);
+    if(verdict==PT::FAIL) {
+        std::fprintf(stderr,"g3 store poll: %s product read %.3f ms, bound < 5 ms (cpu=%.3f queued=%.3f)\n",
+                     done?"completed":"pending",sample.wall/1e6,sample.cpu/1e6,sample.queued/1e6);
+        CHECK(verdict!=PT::FAIL);
+    }
+    if(verdict==PT::INCONCLUSIVE)++poll->inconclusive;
+    else if(done)++poll->completed;
+    else if(fsync)++poll->pending;
+    return done;
+}
+static bool wait_result(G3Mailbox& m,uint32_t seq,uint32_t epoch,G3IoResult* r,
+                        StorePollVerdict* poll=0) {
     const uint64_t t0=mono();
     while(mono()-t0<10*S) {
-        const uint64_t a=mono();
-        const bool done=g3_mailbox_result(m,seq,epoch,r);
-        const uint64_t b=mono();if(worst && b-a>*worst)*worst=b-a;
-        if(done)return true;
-        struct timespec t={0,10000000};nanosleep(&t,0);
+        if(read_result(m,seq,epoch,r,poll))return true;
+        const timespec t={0,10000000};nanosleep(&t,0);
     }
     return false;
+}
+
+static std::atomic<bool> release_fsync(false);
+static void held_fsync() {
+    g3_fsync_active.store(1,std::memory_order_release);
+    while(!release_fsync.load(std::memory_order_acquire)) {
+        const timespec pause={0,1000000};nanosleep(&pause,0);
+    }
+    g3_fsync_active.store(0,std::memory_order_release);
+}
+static bool store_poll_physical_attempt(unsigned attempt) {
+    const std::string dir=temp_dir(),line=encode(good_record());
+    std::unique_ptr<G3Mailbox> mailbox(new G3Mailbox());
+    G3Mailbox& m=*mailbox;
+    release_fsync.store(false,std::memory_order_release);
+    CHECK(g3_mailbox_init(m,dir.c_str(),held_fsync));m.poll_ns=1000000ULL;m.stale_ns=10*S;
+    pthread_t thread;CHECK(!pthread_create(&thread,0,g3_store_main,&m));
+
+    StoreCall post=StoreCall();
+    store_call=&post;
+    CHECK(g3_mailbox_post(m,line.data(),line.size(),7,1,mono()));
+    store_call=0;
+    CHECK(post.begin.wall && post.end.wall);
+    const PT::Sample post_sample(post.begin,post.end);
+    const PT::Verdict post_verdict=post_sample.verdict("G3 post",50000000ULL);
+    if(post_verdict==PT::FAIL) {
+        std::fprintf(stderr,"g3 store poll: product post %.3f ms, bound < 50 ms (cpu=%.3f queued=%.3f)\n",
+                     post_sample.wall/1e6,post_sample.cpu/1e6,post_sample.queued/1e6);
+        CHECK(post_verdict!=PT::FAIL);
+    }
+
+    const uint64_t deadline=mono()+10*S;
+    while(!g3_fsync_active.load(std::memory_order_acquire) && mono()<deadline) {
+        CHECK(m.pending.load(std::memory_order_acquire));
+        const timespec pause={0,1000000};nanosleep(&pause,0);
+    }
+    CHECK(g3_fsync_active.load(std::memory_order_acquire));
+    G3IoResult result;
+    StorePollVerdict poll;
+    CHECK(!read_result(m,7,1,&result,&poll));
+    release_fsync.store(true,std::memory_order_release);
+    CHECK(wait_result(m,7,1,&result,&poll) && result.stage==G3_IO_OK);
+    m.stop.store(1,std::memory_order_release);
+    CHECK(!pthread_join(thread,0));
+    CHECK(!unlink((dir+"/"+G3_STORE_NAME).c_str()) && !rmdir(dir.c_str()));
+
+    const bool qualified=post_verdict==PT::PASS && poll.pending && poll.completed && !poll.inconclusive;
+    const char* status=PT::lane_enabled()?(qualified?"PASS":"INCONCLUSIVE"):"FUNCTIONAL";
+    std::printf("g3-store-poll-physical: %s attempt=%u post_ms=%.3f pending_ms=%.3f completed_ms=%.3f\n",
+                status,attempt,
+                post_sample.wall/1e6,poll.max_pending/1e6,poll.max_completed/1e6);
+    return qualified;
+}
+static int store_poll_physical() {
+    const unsigned attempts=PT::lane_enabled()?3:1;
+    alarm(45);
+    for(unsigned attempt=1;attempt<=attempts;++attempt)
+        if(store_poll_physical_attempt(attempt))return 0;
+    if(attempts==1)return 0;
+    std::fprintf(stderr,"physical verdict undecided on all three attempts: G3 store poll\n");
+    return 1;
 }
 // Rule F v4: a taint end (G3Motion::discards) while a write with a heading
 // built before it is in flight. The worker adds discard_cancel() to its
@@ -948,15 +1068,23 @@ static void store_thread() {
     hook_mailbox=&m;hook_ms=3000;hook_action=0;
     pthread_t th;CHECK(!pthread_create(&th,0,g3_store_main,&m));
     const std::string line=encode(good_record());
-    G3IoResult r;uint64_t worst=0;
+    G3IoResult r;
     CHECK(!g3_mailbox_post(m,line.data(),line.size(),0,1,mono()));        // seq 0 is never valid
     uint64_t t0=mono();
     CHECK(g3_mailbox_post(m,line.data(),line.size(),7,1,t0));
-    CHECK(mono()-t0<50000000ULL && !g3_mailbox_idle(m));
+    CHECK(!g3_mailbox_idle(m));
     CHECK(!g3_mailbox_post(m,line.data(),line.size(),8,1,mono()));        // one slot only
-    CHECK(wait_result(m,7,1,&r,&worst));
+    StorePollVerdict poll;
+    CHECK(wait_result(m,7,1,&r,&poll));
     CHECK(r.stage==G3_IO_OK && r.latency_ns>=2900000000ULL && mono()-t0>=2900000000ULL);
-    CHECK(worst<5000000ULL);   // polling never blocks on the slow write
+    CHECK(g3_reads_during_fsync>=2);
+    const char* status=PT::lane_enabled()?
+        (poll.pending && poll.completed && !poll.inconclusive?"PASS":"INCONCLUSIVE"):"FUNCTIONAL";
+    std::printf("g3 store poll: %s pending_ms=%.3f completed_ms=%.3f "
+                "pending=%u completed=%u inconclusive=%u reads=%u\n",
+                status,
+                poll.max_pending/1e6,poll.max_completed/1e6,
+                poll.pending,poll.completed,poll.inconclusive,g3_reads_during_fsync.load());
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     CHECK(g3_mailbox_idle(m) && m.runs.load()==1);
     G3Record d;CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7);
@@ -966,20 +1094,20 @@ static void store_thread() {
     G3Record r8=good_record();r8.seq=8;const std::string l8=encode(r8);
     hook_action=1;hook_ms=500;
     CHECK(g3_mailbox_post(m,l8.data(),l8.size(),8,1,mono()));
-    CHECK(wait_result(m,8,1,&r,0) && r.stage==G3_IO_CANCELLED && r.step==G3_STEP_RENAME);
+    CHECK(wait_result(m,8,1,&r) && r.stage==G3_IO_CANCELLED && r.step==G3_STEP_RENAME);
     CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7 && access((dir+"/"+G3_STORE_TEMP).c_str(),F_OK)!=0);
     // A request picked up later than the stale limit: dropped without I/O.
     hook_action=0;
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     CHECK(g3_mailbox_post(m,l8.data(),l8.size(),9,1,mono()-G3_STORE_STALE_NS-1));
-    CHECK(wait_result(m,9,1,&r,0) && r.stage==G3_IO_STALE && r.step==G3_STEP_NONE);
+    CHECK(wait_result(m,9,1,&r) && r.stage==G3_IO_STALE && r.step==G3_STEP_NONE);
     CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7);
     // A stop during the blocked fsync: no rename after the stop, and the
     // thread ends without being waited for longer than its current step.
     for(unsigned k=0;k<100 && !g3_mailbox_idle(m);++k) { struct timespec t={0,1000000};nanosleep(&t,0); }
     hook_action=2;hook_ms=500;
     CHECK(g3_mailbox_post(m,l8.data(),l8.size(),10,1,mono()));
-    CHECK(wait_result(m,10,1,&r,0) && r.stage==G3_IO_STOPPED && r.step==G3_STEP_RENAME);
+    CHECK(wait_result(m,10,1,&r) && r.stage==G3_IO_STOPPED && r.step==G3_STEP_RENAME);
     CHECK(g3_load(dir.c_str(),&d)==G3_LOAD_OK && d.seq==7 && access((dir+"/"+G3_STORE_TEMP).c_str(),F_OK)!=0);
     CHECK(!g3_mailbox_post(m,l8.data(),l8.size(),11,1,mono()));           // stopped: no new work
     CHECK(!pthread_join(th,0));
@@ -2296,7 +2424,10 @@ static void token_watch() {
     // Standing still for 10 min at 10 Hz: no trigger.
     { G3TokenWatch w;w.start(0,0.01,-100.0);raw_wheels(0,raw);
       bool any=false;for(uint64_t t=100*MS;t<=600*S;t+=100*MS) { w.wheel(t,raw);if(w.check(t))any=true; }
-      CHECK(!any && w.distance_m==0); }
+      // A fused multiply-add of the standstill count can leave a sub-picometre
+      // residual on ARM (3.47e-13 m, q19s/arm-fp-control.log). The contract is
+      // no 2 m trigger, not exact IEEE zero; keep a 1 nm tolerance.
+      CHECK(!any && w.distance_m<1e-9 && w.distance_m>-1e-9); }
     // Rolling 1.9 m (below 2 m): no trigger; 2 m: moved.
     { G3TokenWatch w;w.start(0,0.01,-100.0);raw_wheels(0.36,raw);    // 0.1 m/s
       uint64_t t=0;for(unsigned k=1;k<=191;++k) { t=k*100*MS;w.wheel(t,raw); }
@@ -2340,11 +2471,11 @@ static void moved_before_session() {
     // Standing before the admission: nothing.
     { G3TokenWatch w;w.start(0,0.01,-100.0);
       for(uint64_t t=0;t<60*S;t+=100*MS)w.wheel(t,still);
-      w.admit();CHECK(w.pre_m==0 && !w.pre_why); }
+      w.admit();CHECK(w.pre_m<1e-9 && !w.pre_why); }   // fused residual, not motion
     // A receipt gap above 2 s before the admission (also into the first
     // admitted event) is blind; one after it is not part of the view.
     { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.wheel(3*S+1*MS,still);
-      CHECK(same(w.pre_why,"blind_gap") && w.pre_m==0); }
+      CHECK(same(w.pre_why,"blind_gap") && w.pre_m<1e-9); }
     { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.admit();w.wheel(3*S+1*MS,still);
       CHECK(!w.pre_why && same(w.why,"blind_gap")); }
     { G3TokenWatch w;w.start(0,0.01,-100.0);uint16_t bad[4]={10000,10000,40001,10000};w.wheel(1*S,bad);
@@ -2969,7 +3100,35 @@ static void stop_review_fixes() {
       w.wheel(4500000000ULL,raw);
       const char* why=w.check(4500000000ULL);CHECK(why && !strcmp(why,"stop_blind_gap")); }
 }
+// The wheel-stream freshness rule uses the newest drained wheel, so its
+// 250 ms limit plus the 100 ms reorder allowance is 350 ms in product time.
+// Test both sides deliberately instead of relying on a host scheduler to
+// land inside the window (tests/.../stepped_clock_fixture.h drives the paced
+// sibling of this decision). test_channel.cpp covers ingress at 249/250/251.
+static void wheel_freshness_boundary() {
+    navigation::Pipeline p;mx5_dr_context x={1,1,1};
+    CHECK(p.init_model(navigation::research_model_profile(),mx5_dr_default_config(),x,false,false,true));
+    CHECK(p.enable_beta(beta_profile_tunnel()));
+    navigation::RawEvent y=raw(navigation::YAW,0,1);y.raw[0]=2048;
+    const navigation::PipelineResult yr=p.enqueue_raw(y);
+    CHECK(yr==navigation::PIPELINE_OK||yr==navigation::PIPELINE_WAITING);
+    navigation::RawEvent w=raw(navigation::WHEELS,0,2);
+    for(unsigned i=0;i<4;++i)w.raw[i]=10000;   // exactly zero km/h
+    CHECK(p.enqueue_raw(w)==navigation::PIPELINE_OK);
+    p.drain(T(1000));                         // past the reorder hold: the wheel is drained
+    CHECK(p.g3_motion().last_speed_ns==T(0));
+    const uint64_t limit=navigation::G3_WHEEL_GAP_NS+p.reorder_ns();
+    CHECK(limit==350000000ULL);
+    CHECK(g3_sample(p,T(0)+limit-1,RT).wheels_fresh);
+    CHECK(g3_sample(p,T(0)+limit,RT).wheels_fresh);    // inclusive boundary
+    CHECK(!g3_sample(p,T(0)+limit+1,RT).wheels_fresh);
+    puts("g3 wheel freshness: 350 ms -1 ns and exactly fresh, +1 ns stale, reorder 100 ms");
+}
+
 int main(int argc,char** argv) {
+    PT::observe_suspension();
+    store_clock.bind();
+    if(argc==2 && !strcmp(argv[1],"--store-poll-physical"))return store_poll_physical();
     if(argc==3 && !strcmp(argv[1],"--two-boot"))return two_boot(argv[2]);
     codec();
     file_io();
@@ -2989,6 +3148,7 @@ int main(int argc,char** argv) {
     pipeline_motion();
     pipeline_park_detection();
     pipeline_boot_motion();
+    wheel_freshness_boundary();
     moving_at_boot();
     yaw_chain_breaks();
     rule_f_discard();

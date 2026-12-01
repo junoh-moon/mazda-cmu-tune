@@ -1,5 +1,6 @@
 // Independent authored receive-order regression. No OEM data or product clock injection.
 #include "navigation/channel.h"
+#include "../runtime/motion_sender_fixture.h"
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -29,7 +30,7 @@ extern "C" ssize_t __wrap_recvmsg(int fd,struct msghdr* message,int flags) {
         // A real newer receipt after receive() has already entered recvmsg.
         // This is a scheduling point; there is no fabricated clock value.
         usleep(1000);injected.received_ns=now();
-        assert(sender->send_event(injected));++injections;
+        assert(send_fixture_motion(*sender,injected));++injections;
     }
     return __real_recvmsg(fd,message,flags);
 }
@@ -53,10 +54,10 @@ static void receive_clock_order_test() {
     for(unsigned i=0;i<4;++i)assert(out.raw[i]==11*(i+1));
     // Actual future data remains rejected; the cursor must not consume it.
     N::RawEvent future=injected;future.receive_seq=2;future.received_ns=now()+60000000000ULL;
-    assert(sender.send_event(future));
+    assert(send_fixture_motion(sender,future));
     assert(receive(receiver,&out,&d)==N::CHANNEL_FAULT&&d.reason==N::RECEIVE_FUTURE);
     assert(d.authenticated_decoded&&d.rejected.receive_seq==2&&d.rejected.received_ns==future.received_ns);
-    future.received_ns=now();assert(sender.send_event(future));
+    future.received_ns=now();assert(send_fixture_motion(sender,future));
     assert(receive(receiver,&out,&d)==N::CHANNEL_EVENT&&out.receive_seq==2);
     forced_errno=EIO;
     assert(receive(receiver,&out,&d)==N::CHANNEL_FAULT&&d.reason==N::RECEIVE_SYSCALL&&d.syscall_errno==EIO);

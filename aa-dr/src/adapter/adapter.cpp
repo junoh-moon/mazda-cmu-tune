@@ -566,6 +566,9 @@ uint32_t invalidate_if_generation(uint32_t owned) {
 uint32_t generation() { return prediction_generation.load(std::memory_order_acquire); }
 bool faulted() { return fault.load(std::memory_order_acquire)!=0; }
 bool beta_held() { return beta_hold.load(std::memory_order_acquire)!=0; }
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+extern "C" void mx5dr_test_assist_published_empty();
+#endif
 static bool publish_candidate(const DrSnapshot& snapshot, DrSnapshot& slot) {
     if (!configured || snapshot.prediction_generation != generation() ||
         fault.load(std::memory_order_acquire)) return false;
@@ -573,6 +576,9 @@ static bool publish_candidate(const DrSnapshot& snapshot, DrSnapshot& slot) {
     const bool current = snapshot.prediction_generation == generation();
     if (current) slot = snapshot;
     pthread_mutex_unlock(&snapshot_mutex);
+#ifdef MX5DR_TEST_ASSIST_REVOKE
+    if(current && &slot==&candidate && !snapshot.ready)mx5dr_test_assist_published_empty();
+#endif
     return current;
 }
 bool publish_snapshot(const DrSnapshot& snapshot) {

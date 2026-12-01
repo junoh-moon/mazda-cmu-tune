@@ -405,7 +405,9 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-g-") as root:
                     assert select.select([native.stdout], [], [], 2)[0], (
                         "guard did not request fallback when the DHCP lifetime FIFO closed"
                     )
-                    assert native.stdout.readline() == b"fallback\n"
+                    assert native.stdout.readline() == b"fallback hup\n", (
+                        "the fallback request must name the FIFO hang-up"
+                    )
                     ticks = Path(f"/proc/{replacement.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
                     stock.close()
                     initial.close()
@@ -482,33 +484,56 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
             (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {os.fstat(dhcp.fileno()).st_ino}\n")
             env = dict(os.environ, WAA_DHCP_FAST="yes")
             with guard(root, env=env, stdout=subprocess.PIPE) as native:
-                _, peer = ap.recv()  # the main loop's first, healthy pass
-                endpoint.sendto(STATUS, peer)
-                hidden = d / "udp.hidden"
-
-                def sample():
-                    # A dhcp.child rename wakes the guard at once; its STATUS
-                    # request ends the pass that read the table.
-                    (d / "dhcp.child.tmp").write_text("1 1\n")
-                    (d / "dhcp.child.tmp").replace(d / "dhcp.child")
-                    _, peer = ap.recv()
+                try:
+                    _, peer = ap.recv()  # the main loop's first, healthy pass
                     endpoint.sendto(STATUS, peer)
+                    hidden = d / "udp.hidden"
 
-                (d / "udp").rename(hidden)
-                sample()  # an unreadable sample: one miss, no fallback
-                hidden.rename(d / "udp")
-                sample()  # healthy again: the streak resets
-                sample()
-                assert not select.select([native.stdout], [], [], 0.3)[0], (
-                    "one unreadable socket sample replaced the native child"
-                )
-                (d / "stop").touch()
-                out, err = native.communicate(timeout=8)
-            assert native.returncode == 0 and b"DHCP sample unknown" in err, (native.returncode, err)
-            assert b"fallback" not in out and b"releasing" not in err, (out, err)
+                    def sample():
+                        # A dhcp.child rename wakes the guard at once; its STATUS
+                        # request ends the pass that read the table.
+                        (d / "dhcp.child.tmp").write_text("1 1\n")
+                        (d / "dhcp.child.tmp").replace(d / "dhcp.child")
+                        _, peer = ap.recv()
+                        endpoint.sendto(STATUS, peer)
+
+                    (d / "udp").rename(hidden)
+                    sample()  # an unreadable sample: one miss, no fallback
+                    hidden.rename(d / "udp")
+                    sample()  # healthy again: the streak resets
+                    sample()
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "one unreadable socket sample replaced the native child"
+                    )
+                    # Two more hidden passes after the tolerated one: the second
+                    # and the third consecutive miss. The fallback request comes
+                    # on the third, not before.
+                    (d / "udp").rename(hidden)
+                    sample()
+                    sample()
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "the second unreadable socket sample replaced the native child"
+                    )
+                    sample()  # the third consecutive miss: fallback
+                    assert select.select([native.stdout], [], [], 2)[0], (
+                        "the third unreadable socket sample did not replace the native child"
+                    )
+                    assert native.stdout.readline() == b"fallback unknown\n", (
+                        "the fallback request must name the unknown streak"
+                    )
+                    out, err = native.communicate(timeout=8)
+                finally:
+                    if native.poll() is None:
+                        (d / "stop").touch()
+                        try:
+                            native.wait(4)
+                        except subprocess.TimeoutExpired:
+                            native.kill()
+                            native.wait()
+        assert native.returncode == 1 and b"DHCP fallback timeout" in err and b"DHCP sample unknown" in err, (native.returncode, err)
     finally:
         os.close(life)
-print("PASS native guard tolerates one unreadable DHCP socket sample")
+print("PASS native guard tolerates unreadable samples and falls back on the third")
 
 with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
     d = Path(root)
@@ -536,7 +561,9 @@ with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
                 assert select.select([native.stdout], [], [], 2)[0], (
                     "a gone DHCP socket did not replace the native child"
                 )
-                assert native.stdout.readline() == b"fallback\n"
+                assert native.stdout.readline() == b"fallback socket\n", (
+                    "the fallback request must name the gone socket"
+                )
                 out, err = native.communicate(timeout=8)
             assert native.returncode == 1 and b"DHCP fallback timeout" in err, (native.returncode, err)
     finally:

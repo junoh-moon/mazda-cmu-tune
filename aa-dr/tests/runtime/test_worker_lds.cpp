@@ -1,13 +1,12 @@
 // Authored input through the real AA worker/journal and credentialed socket.
 // No OEM producer, physical qualification, or phone acceptance is inferred.
 #include "../../src/runtime/runtime.cpp"
+#include "lds_sender_fixture.h"
 #include "runtime/lds_sideband.h"
 #include <cassert>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <sys/socket.h>
-#include <sys/un.h>
 namespace L=mx5::runtime::lds_sideband;
 static char lds_channel[80];
 static bool wrong_uid;
@@ -39,13 +38,6 @@ struct AlwaysReady {
     }
     void close_channel() { assert(false); }
 };
-static void malformed() {
-    const int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0);assert(fd>=0);
-    sockaddr_un address=sockaddr_un();address.sun_family=AF_UNIX;
-    const size_t length=strlen(lds_channel);memcpy(address.sun_path+1,lds_channel,length);
-    const socklen_t size=static_cast<socklen_t>(offsetof(sockaddr_un,sun_path)+1+length);
-    assert(sendto(fd,"bad",3,MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&address),size)==3);assert(!close(fd));
-}
 int main(int argc,char** argv) {
     assert(argc==2);alarm(15);const std::string scenario=argv[1];
     assert(scenario=="capture"||scenario=="occupied"||scenario=="pre_stopped"||
@@ -85,8 +77,8 @@ int main(int argc,char** argv) {
     L::Sender sender;assert(sender.open_channel(lds_channel,88));L::Record side=L::Record();
     side.flags=1;side.observed_ns=1;side.field_lineage.lifetime=1;side.field_lineage.write_sequence=1;
     side.position=raw.position;
-    if(scenario=="malformed")malformed();
-    assert(sender.try_send(side));
+    if(scenario=="malformed")send_fixture_malformed_lds(lds_channel);
+    assert(send_fixture_lds(sender,side));
     assert(wait_for(trace,expected));
     const bool captured=scenario=="capture"||scenario=="malformed";
     if(captured)assert(wait_for(trace,"\"kind\":\"lds_sideband\""));

@@ -577,12 +577,37 @@ dhcp_fallback() {
     stock_dhcp_only=yes
     start_stop_check
     stop_child dhcp || return 1
-    # stop_child has confirmed the child is gone. Wait for its status here: a
-    # death still finishing in the kernel (the guard's POLLHUP wakes this
-    # fallback within milliseconds of the exit) hides from the quick zombie
-    # check, and the row naming the child's exit code would be lost.
-    if [ -n "${dhcp_pid:-}" ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; fi
-    log "dhcp_fallback phase=$1"
+    # stop_child has confirmed the child is gone, or could not identify it at
+    # all (the journal unreadable or damaged, a failed /proc read) and killed
+    # nothing. Wait for the status only once the child is dead or a zombie,
+    # bounded to about 1 s (20 x 0.05 s, fractional sleep works in the stock
+    # 1.19.2 BusyBox): a death still finishing in the kernel (the guard's
+    # POLLHUP wakes this fallback within milliseconds of the exit) hides from
+    # the quick zombie check, and the row naming the child's exit code would
+    # be lost. When the bound runs out on a child that is alive, say so and go
+    # on to the stock replacement anyway: waiting would block the worker for
+    # good, where master ended this case by itself. After the row the child
+    # is killed when it is still this shell's own child (the /proc parent
+    # check makes killing a process whose journal identity was lost safe:
+    # only a pid this shell does not own is spared) and reaped, so no
+    # unstopped native child keeps UDP 67 against the stock replacement's
+    # bind.
+    if [ -n "${dhcp_pid:-}" ]; then
+        n=0
+        while kill -0 "$dhcp_pid" 2>/dev/null && [ "$(awk '{print $3}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != Z ] && [ "$n" -lt 20 ]; do sleep 0.05; n=$((n+1)); done
+        if [ "$n" -lt 20 ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; else log 'dhcp exit unconfirmed'; [ "$(awk '{print $4}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != "$$" ] || { kill -KILL "$dhcp_pid" 2>/dev/null; wait "$dhcp_pid"; }; fi
+    fi
+    # The guard's request names its cause in one word (hup: the lifetime FIFO
+    # hung up, socket: the socket is definitely gone, unknown: three
+    # unreadable samples in a row); a request without a word (an old guard)
+    # and a startup fallback (the child exited before ready) stay readable on
+    # the same row. No address or name goes into it.
+    case $1 in
+        startup) why=exit;;
+        *)
+            case ${2:-} in hup|socket|unknown) why=$2;; *) why=unknown;; esac;;
+    esac
+    log "dhcp_fallback phase=$1 why=$why"
     start_child dhcp udhcpd -f "$s/dhcp.conf"
 }
 
@@ -910,7 +935,7 @@ if [ -n "${WAA_GUARD:-}" ]; then
         while IFS= read -r event; do
             [ ! -f "$s/stop" ] || break
             case $event in
-                fallback) dhcp_fallback running || die 'could not start fallback DHCP';;
+                fallback*) dhcp_fallback running "${event#fallback }" || die 'could not start fallback DHCP';;
                 ready)
                     if [ "$stock_dhcp_only" = yes ] && dhcp_live; then
                         # Preserve the original facts and their age.

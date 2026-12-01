@@ -1,6 +1,7 @@
 // VIM side-channel datagram format and socket (validation/
 // VIM_CHANNEL_CAPTURE_2026-10-10.md). Synthetic; logging-only channel.
 #include "navigation/channel.h"
+#include "../runtime/datagram_sender_fixture.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -75,13 +76,17 @@ static void socket_tests() {
     ChanReceiver second;assert(!second.open_channel(name));          // one owner of the address
     assert(receiver.receive(&out)==CHANNEL_EMPTY);
     unsigned char bytes[CHAN_DATAGRAM_MAX];const ChanBatch b=sample(5);const size_t n=encode_chan_batch(b,bytes);
-    assert(sender.send(bytes,n));
+    const auto send_input=[&](const unsigned char* data,size_t size) {
+        return send_fixture_datagram("vim",[&]{ return sender.send(data,size); });
+    };
+    assert(send_input(bytes,n));
     assert(receiver.receive(&out)==CHANNEL_EVENT && out.count==5 && out.batch==7 && out.records[4].dt_ms==1004);
     assert(receiver.receive(&out)==CHANNEL_EMPTY);
     // A malformed datagram is a fault and the channel continues.
-    unsigned char junk[40];memset(junk,0x55,sizeof junk);assert(sender.send(junk,sizeof junk));
+    unsigned char junk[40];memset(junk,0x55,sizeof junk);
+    assert(send_input(junk,sizeof junk));
     assert(receiver.receive(&out)==CHANNEL_FAULT && out.count==0);
-    assert(sender.send(bytes,n) && receiver.receive(&out)==CHANNEL_EVENT);
+    assert(send_input(bytes,n) && receiver.receive(&out)==CHANNEL_EVENT);
     // An oversized send is refused by the sender itself.
     unsigned char big[CHAN_DATAGRAM_MAX+1];memset(big,0,sizeof big);assert(!sender.send(big,sizeof big));
     // A datagram without credentials (sender did not pass SO_PASSCRED; the

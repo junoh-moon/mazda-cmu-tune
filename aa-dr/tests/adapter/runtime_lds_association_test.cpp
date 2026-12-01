@@ -37,6 +37,7 @@ static int scheduled_nanosleep(const timespec*,timespec*);
 #undef read_position_bus
 #undef read_issue_session
 #include "../runtime/model_bus_fixture.h"
+#include "../runtime/lds_sender_fixture.h"
 
 #ifdef NDEBUG
 #error Runtime LDS association regressions require assertions
@@ -278,20 +279,12 @@ void* run(void* raw) {
     runtime_owner=true;
     return R::run_worker_association(r.root,r.motion,r.sideband,geteuid(),0,r.source,r.association);
 }
-void wait_boot(const std::string& trace) {
+void wait_channels_opened(const std::string& trace) {
+    // The sideband opened row comes after the worker opens the offer socket.
+    const char* opened="\"status\":\"opened\"";
     const uint64_t deadline=clock_ns(0)+2000*MS;
-    while(clock_ns(0)<deadline&&read_file(trace).find("\"kind\":\"boot\"")==std::string::npos)usleep(5000);
-    assert(read_file(trace).find("\"kind\":\"boot\"")!=std::string::npos);
-}
-void offer(L::Publisher& publisher,const char* channel) {
-    bool offered=false;
-    // The worker flushes the boot row before opening its optional channels.
-    // Respect the real one-second offer limit; no special test-side retry API.
-    for(unsigned attempt=0;attempt<3&&!offered;++attempt) {
-        offered=publisher.offer(channel,clock_ns(0));
-        if(!offered)usleep(1000000);
-    }
-    assert(offered); // A runnable failure here exposes missing worker channel adoption.
+    while(clock_ns(0)<deadline&&read_file(trace).find(opened)==std::string::npos)usleep(5000);
+    assert(read_file(trace).find(opened)!=std::string::npos);
 }
 void wait_match(L::Publisher& publisher) {
     bool matched=false;
@@ -473,7 +466,9 @@ int main(int argc,char** argv) {
     if(scenario=="pre_stopped")assert(!mkdir((logs+"/capture.stop").c_str(),0700));
     pthread_t thread;assert(R::create_thread(&thread,run,&running,R::WORKER_STACK_BYTES,false));
     if(scenario!="pre_stopped") {
-        wait_boot(trace);offer(publisher,running.association);wait_match(publisher);
+        wait_channels_opened(trace);
+        assert(offer_fixture_lds(publisher,running.association,clock_ns(0)));
+        wait_match(publisher);
         matched=last_position;
         assert(before_adoption.lds_association.result==L::UNAVAILABLE);
         assert(!before_adoption.provenance.exact_request); // Never retroactively mutated.

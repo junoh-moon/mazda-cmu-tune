@@ -3437,9 +3437,13 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         joins the begin's authors (directives the begin itself must see)."""
         self.prepare_guard()
         (self.root / "guard-error").unlink()
-        self.ts_file(f"{pre}waa-daemon 1000000 5000000\n")
+        # The begin's authors: pid-keyed lines cannot exist yet, so the comm
+        # fallbacks (either loader's) carry the same values until the rewrite.
+        self.ts_file(f"{pre}waa-daemon 1000000 5000000\nqemu-arm 1000000 5000000\n")
         mask = self.pin_chain_mask()
         self.start(bus=False, ready=False)
+        self.ts_file(f"{pre}{self.daemon.pid} 1000000 5000000\n"
+                     "waa-daemon 1000000 5000000\nqemu-arm 1000000 5000000\n")
         ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
 
         def worker_pid():
@@ -3477,7 +3481,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         # and every wait (GET counters): the row must print those exact
         # numbers, so forcing any of them to zero goes red.
         def authors(worker, hostapd, dhcp, daemon):
-            return (f"waa-daemon 1000000 5000000\n"          # d: begin 1 ms, end 6 ms
+            return (f"{daemon} 1000000 5000000\n"          # d: begin 1 ms, end 6 ms
                     f"proc {worker} {self.born_of(worker)} {self.born_of(worker)} 4 3 1 2\n"   # w cpu 10 ticks = 100 ms
                     f"proc {hostapd} {self.born_of(hostapd)} {self.born_of(hostapd)} 2 0 0 0\n" # h cpu 20 ms
                     f"proc {dhcp} {self.born_of(dhcp)} {self.born_of(dhcp)} 1 0 0 0\n"          # c cpu 10 ms

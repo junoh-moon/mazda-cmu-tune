@@ -3171,6 +3171,20 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
         self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
 
+    def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
+        # The row's begin must never close inherited descriptors: the ARM
+        # shard lost the worker's credentials stdin to a close of fd 0 (the
+        # zero-initialized state made the close guard close it, and the
+        # failed netlink socket left the slot free for the worker's
+        # credentials, which ap.c's cleanup then closed). With the bug the
+        # begin's own netlink socket occupies fd 0; healthy, fd 0 keeps its
+        # inherited target.
+        self.start(bus=False, ready=False)
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        target = os.readlink(f"/proc/{self.daemon.pid}/fd/0")
+        self.assertFalse(target.startswith("socket:"),
+                        f"the coordinator's stdin became {target}: the chain's begin closed it")
+
     def test_ready_marker_on_poll_return_precedes_status(self):
         self.use_clock()
         publish = self.ap / "ready-on-poll"

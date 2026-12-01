@@ -89,7 +89,7 @@ static struct {
     unsigned inherited;             /* own mask at begin: what children get */
     int fd, family, seq;            /* the TASKSTATS socket, -1 when unusable */
     const char *why;                /* first failing step, NULL when usable */
-} place;
+} place = {.fd = -1}; /* zero otherwise: the begin's close guard would close fd 0 */
 
 static long long ticks_to_ms(unsigned long long ticks)
 {

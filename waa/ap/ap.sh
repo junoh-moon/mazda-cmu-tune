@@ -586,11 +586,16 @@ dhcp_fallback() {
     # the quick zombie check, and the row naming the child's exit code would
     # be lost. When the bound runs out on a child that is alive, say so and go
     # on to the stock replacement anyway: waiting would block the worker for
-    # good, where master ended this case by itself.
+    # good, where master ended this case by itself. After the row the child
+    # is killed when it is still this shell's own child (the /proc parent
+    # check makes killing a process whose journal identity was lost safe:
+    # only a pid this shell does not own is spared) and reaped, so no
+    # unstopped native child keeps UDP 67 against the stock replacement's
+    # bind.
     if [ -n "${dhcp_pid:-}" ]; then
         n=0
         while kill -0 "$dhcp_pid" 2>/dev/null && [ "$(awk '{print $3}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != Z ] && [ "$n" -lt 20 ]; do sleep 0.05; n=$((n+1)); done
-        if [ "$n" -lt 20 ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; else log 'dhcp exit unconfirmed'; fi
+        if [ "$n" -lt 20 ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; else log 'dhcp exit unconfirmed'; [ "$(awk '{print $4}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != "$$" ] || { kill -KILL "$dhcp_pid" 2>/dev/null; wait "$dhcp_pid"; }; fi
     fi
     # The guard's request names its cause in one word (hup: the lifetime FIFO
     # hung up, socket: the socket is definitely gone, unknown: three

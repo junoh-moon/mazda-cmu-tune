@@ -258,26 +258,30 @@ def aac_only(st, sw):
 
 # (label, preload, marker, sessions): each session (sinks the discovery must list, what the phone sends,
 # check of (tone seconds, tone Hz, state, chswap words) -> bool [functional: counts, bytes, content, rows],
-# PHYSICAL floors judged on captured amounts, what the check means). A floor is about a quantity that
+# floors judged on captured amounts, what the check means). A floor is about a quantity that
 # shrinks when the machine starves the chain inside a capture window (tone seconds, captured seconds);
-# the check stays mandatory in both modes, a floor is scored (physical lane judges).
+# the check stays mandatory in both modes, a floor is scored (physical lane judges); a floor tuple
+# ending in True is the product's own record and is functional, judged in both modes.
 T = lambda sec, hz, st, sw, cap: sec  # the tone seconds of the player's output
 CAP = lambda band: (lambda sec, hz, st, sw, cap: cap.get(band, 0))
-OWNF = lambda key, limit, compare: (f"own {key}", lambda sec, hz, st, sw, cap: int(st.get("own_" + key, 0)), limit, compare)
-# own_pcm and own_first_ms are product counters that move with the machine's
-# speed inside the capture window (starve the chain and less is decoded, or the
-# first decode is late): scored floors, not functional assertions. The flags in
+OWNF = lambda key, limit, compare, functional=False: (f"own {key}", lambda sec, hz, st, sw, cap: int(st.get("own_" + key, 0)), limit, compare, functional)
+# That the own path decoded anything and that its first decode happened are
+# the product's records, checked unconditionally in both modes; the amounts
+# over the capture window move with the machine's speed (starve the chain and
+# less is decoded, or the first decode is late): scored floors. The flags in
 # OWN stay functional.
 OWN = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("verdict") == "-" \
     and st.get("own_rebuild") == "0"
-OWN_FLOORS = [OWNF("pcm", 100000, operator.gt), OWNF("first_ms", 3000, operator.lt)]
+OWN_FLOORS = [OWNF("pcm", 100000, operator.gt), OWNF("first_ms", 3000, operator.lt),
+              ("own decode acknowledged", lambda sec, hz, st, sw, cap: int(st.get("own_pcm", 0)), 0, operator.gt, True),
+              ("own first decode present", lambda sec, hz, st, sw, cap: int(st.get("own_first_ms", -1)), 0, operator.ge, True)]
 OWN2 = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("switch_why") == "-" \
     and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0"
 CASES = [
     ("aac-only", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: 900 < hz < 1060 and aac_only(st, sw)
          and OWN(st) and st.get("defaulted") == "1",
-         OWN_FLOORS + [("device nonzero frames", lambda sec, hz, st, sw, cap: int(st.get("dev_nz", 0)), 0, operator.gt),
+         OWN_FLOORS + [("device nonzero frames", lambda sec, hz, st, sw, cap: int(st.get("dev_nz", 0)), 0, operator.gt, True),
                        ("tone seconds", T, 1.0, operator.gt)],
          "AAC-only advert; the phone's raw units (no configuration) decoded by the own path at 48 kHz")]),
     ("aac-only-cfg", "plain", PASS, [
@@ -292,6 +296,7 @@ CASES = [
         ([(4, "AAC_LC")], "pcm-into-aac", lambda sec, hz, st, sw, cap: 900 < hz < 1150 and aac_only(st, sw)
          and st.get("path") == "pcm" and st.get("oversize") == "0",
          [("rescued units", lambda sec, hz, st, sw, cap: int(st.get("rescued", 0)), 30, operator.gt),
+          ("rescue acknowledged", lambda sec, hz, st, sw, cap: int(st.get("rescued", 0)), 0, operator.gt, True),
           ("tone seconds", T, 1.0, operator.gt)],
          "a phone that sets up PCM on the AAC-only sink: played through the rescue PCM player")]),
     ("cannot-build", "nochain", PASS, [
@@ -345,11 +350,12 @@ CASES = [
          [], "a first Start of 5 units, a Stop, then the rest")]),
     ("gap-burst", "plain", PASS, [
         ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st),
-         [("own queue max units", lambda sec, hz, st, sw, cap: int(st.get("own_q_max", 999)), 141, operator.le)],
+         [("own queue max units", lambda sec, hz, st, sw, cap: int(st.get("own_q_max", 999)), 141, operator.le, True)],
          "a 4 s gap, then 188 units at once: no failure, sound resumes")]),
     ("quiet", "plain", PASS, [
         ([(4, "AAC_LC")], "quiet", lambda sec, hz, st, sw, cap: OWN2(st),
-         [("own decoded bytes", lambda sec, hz, st, sw, cap: int(st.get("own_pcm", 0)), 800000, operator.gt)],
+         [("own decoded bytes", lambda sec, hz, st, sw, cap: int(st.get("own_pcm", 0)), 800000, operator.gt),
+          ("own decode acknowledged", lambda sec, hz, st, sw, cap: int(st.get("own_pcm", 0)), 0, operator.gt, True)],
          "6 s of music at -95 dBFS: no verdict of any kind")]),
     ("silence", "plain", PASS, [
         ([(4, "AAC_LC")], "silence9", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("own_nz") == "0",
@@ -577,13 +583,21 @@ def run(args, work, output):
                                        f"chswap {sw}, {summary}")
                 if drive and not attempt and drive.stops:
                     check_stop_records(f"{label}/{n}", drive)
-                # The functional check is mandatory in both modes; the floors
-                # are scored: not-judged beside them in shared mode, judged in
-                # the lane.
+                # The functional check is mandatory in both modes; the amount
+                # floors are scored: not-judged beside them in shared mode,
+                # judged in the lane. A floor whose tuple carries a trailing
+                # True is itself functional: a product record (a count or a
+                # bound) that must hold in both modes.
                 scorer = attempt if attempt is not None else Attempt(1, False)
-                for what, value, limit, compare in floors:
-                    scorer.score(f"{label}/{n} {what}", value(sec, hz, st, sw, cap) if callable(value) else value,
-                                 limit, compare, watch=watch if attempt is not None else None)
+                for floor in floors:
+                    what, value, limit, compare, *functional = floor
+                    measured = value(sec, hz, st, sw, cap) if callable(value) else value
+                    if functional and functional[0]:
+                        assert compare(measured, limit), \
+                            f"{label}/{n} {what}: {measured} not {compare.__name__} {limit}"
+                        continue
+                    scorer.score(f"{label}/{n} {what}", measured, limit, compare,
+                                 watch=watch if attempt is not None else None)
                 print(f"PASS {label}/{n} video {want_fps}: {what}: media {media}, guidance PCM ch5; the tone {sec:.2f} s at {hz:.0f} Hz; "
                       f"capture {cap}; "
                       f"{summary}; chswap {' '.join(sw[:1])}", flush=True)

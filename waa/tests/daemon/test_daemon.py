@@ -2520,7 +2520,14 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.send(phone.frame(2))
         link.send(phone.frame(7, phone.pb([(3, 0)])))
-        time.sleep(0.3)
+        # The frames must be read BEFORE the close (only pre-close reads are
+        # pre-offer), but the daemon logs nothing until the close row, so
+        # there is no observable to wait on. The 0.3 s window failed two
+        # 4-lane gates under foreign-pod contention (both times
+        # "pre_offer_frames=none": k-s124m-gate3 / k-s124m-gate4, the same
+        # test green solo on a quiet node) — 3 s absorbs the scheduling
+        # stretch and keeps the semantics: still before the close.
+        time.sleep(3.0)
         os.close(master)
         self.hangup()
         self.logged("rfcomm_down held_link_ms=")

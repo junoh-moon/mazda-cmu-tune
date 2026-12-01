@@ -63,13 +63,21 @@ exec /bin/dd "$@"
             with attempt.watch() as watch:
                 worker.stdin.write(CREDS)
                 worker.stdin.close()
+                worker.stdin = None  # communicate() below must not touch the closed stdin
                 wait_worker(worker, (d / "ap/ready").exists, "AP ready")
             conf = (d / "ap/hostapd.conf").read_text().splitlines()
             assert "channel=6" in conf and "wmm_ac_be_txop_limit=94" in conf, conf
             assert not tried.exists()
         finally:
             down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=STALL_SECONDS)
-        rows = worker.stderr.read()
+        # A hung worker must not block the run here: bound the collection,
+        # kill and reap, and end with the named failure below.
+        try:
+            rows = worker.communicate(timeout=STALL_SECONDS)[1] or ""
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.communicate()
+            raise AssertionError(f"AP worker did not exit within {STALL_SECONDS} s of down (hung worker; killed and reaped)")
         assert worker.wait(STALL_SECONDS) == down.returncode == 0, (rows, down.stderr)
     assert "session resources released" in rows, rows
     assert (d / "kind").read_text() == "managed" and not (d / "address").exists()

@@ -33,13 +33,21 @@ def session(d, env, setup=(), phone=True, before_down=None, worker_rc=0, down_ti
                           stderr=subprocess.PIPE, text=True) as p:
         p.stdin.write("AA teardown\n1234567890\n")
         p.stdin.close()
+        p.stdin = None  # communicate() below must not touch the closed stdin
         wait_worker(p, (d / "ap/ready").exists, "AP ready")
         (d / "station-list").write_text(PHONE + "\n" if phone else "")
         if before_down:
             before_down(p)
         began = time.monotonic()
         r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=down_timeout)
-        rows = p.stderr.read()
+        # A hung worker must not block the run here: bound the collection,
+        # kill and reap, and end with the named failure below.
+        try:
+            rows = p.communicate(timeout=STALL_SECONDS)[1] or ""
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise AssertionError(f"AP worker did not exit within {STALL_SECONDS} s of down (hung worker; killed and reaped)")
         assert p.wait(STALL_SECONDS) == worker_rc, rows
         took = time.monotonic() - began
     assert r.returncode == 0, (r.stderr, rows)

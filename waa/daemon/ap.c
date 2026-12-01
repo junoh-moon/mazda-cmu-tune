@@ -66,7 +66,7 @@ static pid_t launch(const char *action, int out)
             if (n <= 0 || n >= (ssize_t)sizeof self - 1)
                 _exit(126);
             self[n] = 0;
-            if (setenv("WAA_GUARD", self, 1) || setenv("WAA_AP_ARM", "a", 1))
+            if (setenv("WAA_GUARD", self, 1) || setenv("WAA_DHCP", self, 1) || setenv("WAA_AP_ARM", "a", 1))
                 _exit(126);
             char channel[4];
             snprintf(channel, sizeof channel, "%u", AP_DEFAULT_CHANNEL);
@@ -388,24 +388,6 @@ int ap_ready_same(const char *path, unsigned long long generation)
     char buf[192];
     const char *proof;
     return ready_generation(path, buf, sizeof buf, &proof) == generation;
-}
-
-static int process_generation_live(long long pid, unsigned long long generation)
-{
-    char path[64], buf[512], *pos;
-    if (pid <= 1 || pid > INT_MAX || !generation)
-        return 0;
-    snprintf(path, sizeof path, "/proc/%lld/stat", pid);
-    if (read_text(path, buf, sizeof buf) <= 0 || !(pos = strrchr(buf, ')')) || strncmp(pos, ") ", 2) ||
-        (pos[2] == 'Z' || pos[2] == 'X'))
-        return 0;
-    for (int field = 3; field <= 22; field++) {
-        pos = strchr(pos, ' ');
-        if (!pos)
-            return 0;
-        pos++;
-    }
-    return strtoull(pos, NULL, 10) == generation;
 }
 
 static int wlan_matches(const char *bssid)

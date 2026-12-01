@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import signal
+import select
 import socket
 import subprocess
 import sys
@@ -349,3 +350,201 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
     text = err.decode()
     assert p.returncode == 1 and "hostapd STATUS" in text, (p.returncode, text)
 print("PASS native guard rejects a frequency mismatch despite a stale chsw.freq")
+
+# The guard watches the fast process's lifetime alongside the AP events.
+# Its replacement must own the UDP inode with the journaled pid/start ticks:
+# a journal with wrong ticks is never adopted, and the right ticks do not make
+# a process without the port-67 socket ready.
+with tempfile.TemporaryDirectory(prefix="waa-dhcp-g-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    os.mkfifo(d / "dhcp.life", 0o600)
+    life = os.open(d / "dhcp.life", os.O_RDWR)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as endpoint, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as initial, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stock:
+            endpoint.bind(str(d / "control/wlan0"))
+            endpoint.settimeout(2)
+            ap = Hostapd(endpoint)
+            old_inode = os.fstat(initial.fileno()).st_ino
+            stock_inode = os.fstat(stock.fileno()).st_ino
+            table = d / "udp"
+            table.write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {old_inode}\n")
+            env = dict(os.environ, WAA_DHCP_FAST="yes")
+            with guard(root, env=env, stdout=subprocess.PIPE) as native, subprocess.Popen(
+                [sys.executable, "-c", "import signal; signal.pause()"],
+                pass_fds=(stock.fileno(),),
+            ) as replacement:
+                try:
+                    _, peer = ap.recv()
+                    endpoint.sendto(STATUS, peer)
+                    os.close(life)
+                    life = -1
+                    assert select.select([native.stdout], [], [], 2)[0], (
+                        "guard did not request fallback when the DHCP lifetime FIFO closed"
+                    )
+                    assert native.stdout.readline() == b"fallback hup\n", (
+                        "the fallback request must name the FIFO hang-up"
+                    )
+                    ticks = Path(f"/proc/{replacement.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                    stock.close()
+                    initial.close()
+                    child = d / "dhcp.child.tmp"
+
+                    def journal(pid, born):
+                        # The rename is the guard's IN_MOVED_TO wake; the STATUS
+                        # request of that pass arrives after the replacement
+                        # check has run, so the answer ends the sample.
+                        child.write_text(f"{pid} {born}\n")
+                        child.replace(d / "dhcp.child")
+                        _, peer = ap.recv()
+                        endpoint.sendto(STATUS, peer)
+
+                    # Wrong start ticks must not adopt the replacement even
+                    # though the table names a socket it owns.
+                    table.write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {stock_inode}\n")
+                    journal(replacement.pid, int(ticks) + 1)
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "guard adopted a replacement with wrong start ticks"
+                    )
+                    # The right ticks adopt it, but the old inode names no socket
+                    # of the replacement: still not ready.
+                    table.write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {old_inode}\n")
+                    journal(replacement.pid, ticks)
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "guard called a replacement ready without its socket"
+                    )
+                    # Both right: the journaled process owns the socket the
+                    # table names, and ready arrives without the deadline.
+                    table.write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {stock_inode}\n")
+                    journal(replacement.pid, ticks)
+                    assert select.select([native.stdout], [], [], 2)[0], (
+                        "guard did not accept the live journal and socket"
+                    )
+                    assert native.stdout.readline() == b"ready\n"
+                    replacement.kill()
+                    replacement.wait()
+                    (d / "session").touch()
+                    # One STATUS may already be in flight on the old sample.
+                    try:
+                        _, peer = ap.recv()
+                        endpoint.sendto(STATUS, peer)
+                    except TimeoutError:
+                        pass
+                    _, err = native.communicate(timeout=4)
+                    assert native.returncode == 1 and b"DHCP socket" in err, err
+                finally:
+                    if native.poll() is None:
+                        native.kill()
+                    if replacement.poll() is None:
+                        replacement.kill()
+    finally:
+        if life >= 0:
+            os.close(life)
+print("PASS native guard adopts only a journal with live ticks and its socket")
+
+
+# One unreadable DHCP socket sample must not replace a healthy fast child:
+# master tolerates the same three consecutive misses. A gone socket still
+# replaces the child at once.
+with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    os.mkfifo(d / "dhcp.life", 0o600)
+    life = os.open(d / "dhcp.life", os.O_RDWR)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as endpoint, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as dhcp:
+            endpoint.bind(str(d / "control/wlan0"))
+            endpoint.settimeout(8)
+            ap = Hostapd(endpoint)
+            (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {os.fstat(dhcp.fileno()).st_ino}\n")
+            env = dict(os.environ, WAA_DHCP_FAST="yes")
+            with guard(root, env=env, stdout=subprocess.PIPE) as native:
+                try:
+                    _, peer = ap.recv()  # the main loop's first, healthy pass
+                    endpoint.sendto(STATUS, peer)
+                    hidden = d / "udp.hidden"
+
+                    def sample():
+                        # A dhcp.child rename wakes the guard at once; its STATUS
+                        # request ends the pass that read the table.
+                        (d / "dhcp.child.tmp").write_text("1 1\n")
+                        (d / "dhcp.child.tmp").replace(d / "dhcp.child")
+                        _, peer = ap.recv()
+                        endpoint.sendto(STATUS, peer)
+
+                    (d / "udp").rename(hidden)
+                    sample()  # an unreadable sample: one miss, no fallback
+                    hidden.rename(d / "udp")
+                    sample()  # healthy again: the streak resets
+                    sample()
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "one unreadable socket sample replaced the native child"
+                    )
+                    # Two more hidden passes after the tolerated one: the second
+                    # and the third consecutive miss. The fallback request comes
+                    # on the third, not before.
+                    (d / "udp").rename(hidden)
+                    sample()
+                    sample()
+                    assert not select.select([native.stdout], [], [], 0.3)[0], (
+                        "the second unreadable socket sample replaced the native child"
+                    )
+                    sample()  # the third consecutive miss: fallback
+                    assert select.select([native.stdout], [], [], 2)[0], (
+                        "the third unreadable socket sample did not replace the native child"
+                    )
+                    assert native.stdout.readline() == b"fallback unknown\n", (
+                        "the fallback request must name the unknown streak"
+                    )
+                    out, err = native.communicate(timeout=8)
+                finally:
+                    if native.poll() is None:
+                        (d / "stop").touch()
+                        try:
+                            native.wait(4)
+                        except subprocess.TimeoutExpired:
+                            native.kill()
+                            native.wait()
+        assert native.returncode == 1 and b"DHCP fallback timeout" in err and b"DHCP sample unknown" in err, (native.returncode, err)
+    finally:
+        os.close(life)
+print("PASS native guard tolerates unreadable samples and falls back on the third")
+
+with tempfile.TemporaryDirectory(prefix="waa-dhcp-t-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    os.mkfifo(d / "dhcp.life", 0o600)
+    life = os.open(d / "dhcp.life", os.O_RDWR)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as endpoint, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as dhcp:
+            endpoint.bind(str(d / "control/wlan0"))
+            endpoint.settimeout(8)
+            ap = Hostapd(endpoint)
+            (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {os.fstat(dhcp.fileno()).st_ino}\n")
+            env = dict(os.environ, WAA_DHCP_FAST="yes")
+            with guard(root, env=env, stdout=subprocess.PIPE) as native:
+                _, peer = ap.recv()
+                endpoint.sendto(STATUS, peer)
+                # No port-67 row at all: the socket is definitely gone.
+                (d / "udp").write_text("")
+                (d / "dhcp.child.tmp").write_text("1 1\n")
+                (d / "dhcp.child.tmp").replace(d / "dhcp.child")
+                _, peer = ap.recv()
+                endpoint.sendto(STATUS, peer)
+                assert select.select([native.stdout], [], [], 2)[0], (
+                    "a gone DHCP socket did not replace the native child"
+                )
+                assert native.stdout.readline() == b"fallback socket\n", (
+                    "the fallback request must name the gone socket"
+                )
+                out, err = native.communicate(timeout=8)
+            assert native.returncode == 1 and b"DHCP fallback timeout" in err, (native.returncode, err)
+    finally:
+        os.close(life)
+print("PASS native guard replaces the child at once when its socket is gone")

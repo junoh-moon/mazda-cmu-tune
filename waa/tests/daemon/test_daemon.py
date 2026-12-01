@@ -1572,6 +1572,35 @@ class Trial(unittest.TestCase):
         self.assertFalse((run / "session").exists())
         self.assertIn("event=exit", (self.state / "volatile.snap").read_text())
 
+    def test_save_logs_detects_native_dhcp_orphan(self):
+        (self.root / ".mx5dr-fixture").touch()
+        (self.root / "data_persist/waa").mkdir(parents=True, mode=0o700)
+        sysdir = self.proc.parent / "sys/kernel/random"
+        sysdir.mkdir(parents=True)
+        shutil.copyfile("/proc/sys/kernel/random/boot_id", sysdir / "boot_id")
+        tools = self.root / "bin"
+        tools.mkdir()
+        sync = tools / "sync"
+        sync.write_text("#!/bin/sh\nexit 0\n")
+        sync.chmod(0o700)
+        orphan = self.proc.parent / "1234"
+        orphan.mkdir()
+        (orphan / "comm").write_text("waa-dhcp\n")
+        helper = HERE.parents[2] / "aa-dr/packaging/stop_waa.sh"
+        for config, expected, status in (
+            (b"/var/run/waa-ap/dhcp.conf.extra", "waa_stop=not_running", 0),
+            (b"/var/run/waa-ap/dhcp.conf", "waa_stop=timeout alive=waa-dhcp", 1),
+        ):
+            with self.subTest(config=config):
+                (orphan / "cmdline").write_bytes(b"waa-daemon\0--ap-dhcp\0" + config + b"\0")
+                result = subprocess.run(
+                    ["sh", str(helper)], capture_output=True, text=True, timeout=10,
+                    env=dict(self.env, MX5DR_FIXTURE_ROOT=str(self.root),
+                             PATH=str(tools) + ":" + os.environ["PATH"]),
+                )
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
+                self.assertEqual(result.returncode, status, result.stderr)
+
     def test_stop_reconciles_dead_daemon(self):
         self.start()
         m, link = self.connect()
@@ -2688,6 +2717,74 @@ class Trial(unittest.TestCase):
             self.assertEqual(self.shim.state, "idle")
         finally:
             os.close(master)
+
+    def test_running_dhcp_fallback_with_real_guard_and_worker(self):
+        """The running-phase DHCP fallback with the real worker, guard and daemon
+        together (v134f 5: each existing test mocks one of the three). The DHCP
+        child alone is stood in: this fixture's unprivileged pod has no wlan0 to
+        bind (SIOCGIFINDEX, SO_BINDTODEVICE, AF_PACKET and bind to UDP 67 all
+        fail there), so the smallest stand-in the kernel fixture allows keeps
+        the real child's outward contract: the real start_child journaling, the
+        lifetime FIFO held open, and one real UDP socket named in the fixture's
+        /proc/net/udp. Everything else — ap.sh's fallback and ready journal, the
+        native guard's FIFO wake, replacement adoption and ready, and the
+        daemon's proof and live admission checks — is real."""
+        self.prepare_guard()
+        fast = self.root / "bin/fast-dhcp"
+        fast.write_text("""#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = --ap-dhcp ] && [ "$2" = "$WAA_AP_RUN/dhcp.conf" ] &&
+[ "$3" = 192.168.53.1 ] || exit 64
+exec 7<>"$WAA_AP_RUN/dhcp.life"
+exec "$FIXTURE/bin/udhcpd" -f "$2"
+""")
+        fast.chmod(0o700)
+        script = Path(self.env["WAA_AP"])
+        source = script.read_text()
+        launch = 'start_child dhcp "$WAA_DHCP" --ap-dhcp'
+        self.assertEqual(source.count(launch), 1)
+        script.write_text(source.replace(launch, f'start_child dhcp "{fast}" --ap-dhcp'))
+        self.start(bus=False, ready=False)
+        self.logged("stations=0 change=baseline", 25)
+        self.logged("dhcp=native", 25)  # the ready row names the serving child
+
+        def proof_fields():
+            text = (self.ap / "ready").read_text().splitlines()
+            return text[0], text[1].split()
+
+        before = proof_fields()
+        native_id = int(before[1][8])
+        self.assertGreater(native_id, 1)
+        os.kill(native_id, signal.SIGKILL)
+        # The word crosses the real pair: the guard's FIFO hang-up request and
+        # the worker's parse are pinned together here (v134f 3: each side was
+        # only pinned to the literal separately, and a format change degraded
+        # the row to why=unknown without either suite noticing).
+        self.logged("dhcp_fallback phase=running why=hup", 15)
+        self.logged("dhcp exited status=137", 15)
+        self.assertEqual(self.log().count("dhcp_fallback "), 1)
+        wait_for(lambda: proof_fields()[1][8] != str(native_id), 15)
+        after = proof_fields()
+        self.assertEqual(after[0], before[0])  # the AP generation kept its supervisor
+        self.assertEqual(after[1][6:8], before[1][6:8])  # hostapd was not restarted
+        self.assertNotEqual(after[1][8], str(native_id))
+        self.assertTrue(Path(f"/proc/{after[1][8]}").exists(), "the stock replacement is not live")
+        self.assertEqual(self.log().count("ready at uptime"), 1)
+        self.assertNotIn("guard releasing AP", self.log())
+
+        master, link = self.connect()
+        try:
+            phone.check_start_request(self.expect_start(link, 6), dict(ip="192.168.53.1", port=5288))
+            # The proof's timestamp is the original ready, so admission takes the
+            # live status path: the worker's dhcp_live on the replacement child.
+            self.logged("ap_ready ip=192.168.53.1 bssid=02:10:20:30:40:50 frequency=2437 dhcp=up source=status")
+            self.assertNotIn("ap-unavailable", self.log())
+            link.quiet(0.2)
+        finally:
+            os.close(master)
+        self.stop_daemon()
+        self.assertEqual(self.daemon.returncode, 0)
+        self.assertFalse((self.ap / "request").exists())
+        self.assertEqual(self.shim.state, "idle")
 
     def test_ap_disappears_during_arm(self):
         self.start()

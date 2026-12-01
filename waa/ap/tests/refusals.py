@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     dd.write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
     dd.chmod(0o755)
     for marker, value, why in [
-        ("other-daemon", "1", "already owns"),
+        ("other-daemon", "udhcpd", "already owns"),
         ("kind", "AP", "managed mode"),
         ("address", "1", "IPv4 address"),
         ("policy", "ACCEPT", "INPUT policy"),

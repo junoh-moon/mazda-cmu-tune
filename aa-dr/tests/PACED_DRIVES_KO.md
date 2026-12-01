@@ -239,6 +239,37 @@ The legacy retry wrapper logs each attempt and starts immediately.
 | Other G3 store and token drives | Wall-time store results and the separate post-stop wheel receiver. |
 | Release DSO ASSIST | Real worker turns and snapshot leases in the uninstrumented release binary. |
 
+## Reverse reset during a sensor gap (S136)
+
+`test_worker_beta reverse_reset` and `reverse_reset_nogap` (study
+`codex-20261126/s116`, `s116b`; reviews v116s, v116h) pin the rule-F
+property that a pipeline reset during reverse must not fall back to an
+assumed-forward seed. The drive reports REVERSE 200 ms into the session
+and keeps reversing at 36 km/h with GPS good; the tracking gate refuses
+every fix while the latch holds, so BETA stays ARMED and nothing is
+replaced. `reverse_reset` then offers nothing for scenario t in
+(5400, 5900] (26 empty steps) and resumes without a new REVERSE message;
+`reverse_reset_nogap` drives the same timeline without the gap.
+
+- The reset scenario asserts exactly one `shadow_pipeline_reset` row,
+  reason `MISSING_SENSOR`, operation `drain`, whose `input_ns` (the drain
+  watermark) falls inside the authored gap, and one `beta_reverse_latch`
+  `cleared` row with reason `reset` (the reverse value was really
+  dropped). After the inputs resume it asserts zero
+  `assumed_forward`/`reverse_assumed_forward` rows, zero anchors accepted
+  and zero `rev_assumed` anchors: rule F stays off until a real
+  direction message. The nogap control asserts no reset row at all, so a
+  gap that stops producing the reset fails the reset-row assertion
+  instead of passing silently.
+- Functional in both modes; the motion-input-age verdict applies like on
+  every stepped drive. Red proof: the mutant
+  `pipeline.cpp drop_latch()` keeping `af_blocked_` false after a latch
+  clear (aa-dr/src/navigation/pipeline.cpp:1237, applied only inside a
+  pod copy) drove the scenario to `reverse assumed rows: 1`,
+  `rev_assumed=3`, one accepted anchor and
+  `Assertion '!assumed_rows' failed`; the real code is green (see the
+  S136 report for the run counts).
+
 ## Standstill arithmetic
 
 The ARM exact-zero check on `G3TokenWatch::distance_m` was wrong: a fused

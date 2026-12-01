@@ -321,16 +321,19 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "stop-on-term").unlink()
     (d / "refuse-tuned").unlink()
     (d / TRY).unlink()
-    # A stop request that arrives once hostapd has journalled itself, before DHCP: no DHCP is
-    # launched (the same check as before hostapd), the release is orderly, the mark goes.
-    (d / "stop-at-hostapd").touch()
+    # Deliver the stop at the journal rename itself, independently of when
+    # the scheduler lets the hostapd executable run.
+    mv = d / "bin/mv"
+    mv.write_text('#!/bin/sh\n/bin/mv "$@" || exit 1\n'
+                  'if [ "$2" = "$WAA_AP_RUN/hostapd.child" ]; then : > "$WAA_AP_RUN/stop"; fi\n')
+    mv.chmod(0o755)
     before = (d / "calls").read_text()
     rows = stopped_start(d, env)
     later = (d / "calls").read_text()[len(before):]
     assert "waa-ap: stopped before the DHCP start profile=tuned\n" in rows, rows
-    assert "\nhostapd " in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
     assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
-    (d / "stop-at-hostapd").unlink()
+    mv.unlink()
     # A fault exit during the tuned try that is not the tuned file's (DHCP fails): the worker's
     # EXIT trap ran, so the CMU survived the tuned start: the mark goes (adv14 B-3; before, it
     # stayed and every later start was plain until the next INSTALL).

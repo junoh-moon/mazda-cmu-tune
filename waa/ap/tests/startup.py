@@ -71,6 +71,8 @@ exec /bin/sleep "$@"
             assert all((d / "ap" / name).exists() for name in ("hostapd.conf", "dhcp.conf", "leases")), (
                 "private AP files were not prepared before the stock marker"
             )
+            assert all((d / "ap" / (c + ".start")).is_fifo() and not (d / "ap" / (c + ".child")).exists()
+                       for c in ("hostapd", "dhcp")), "expected private start pipes without radio children"
             before = (d / "calls").read_text() if (d / "calls").exists() else ""
             assert not before and not tried.exists(), f"networking before stock marker: {before}"
             interval = marker_wait.read_text().strip()

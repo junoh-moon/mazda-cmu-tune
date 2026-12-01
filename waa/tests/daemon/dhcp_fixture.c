@@ -158,6 +158,11 @@ int main(void)
         av[3] = (char *)"192.168.53.2";
         assert(ap_dhcp(4, av) == 64);
         assert(ap_dhcp(3, av) == 64);
+        /* The RAM-backed check itself: /proc is procfs, neither tmpfs nor
+         * ramfs, so serving from it is refused (65) before anything binds. */
+        av[2] = (char *)"/proc/dhcp.conf";
+        av[3] = (char *)"192.168.53.1";
+        assert(ap_dhcp(4, av) == 65);
     }
-    puts("PASS DHCP stock replies, leases, decline, release, NAK, malformed bounds and refusal codes");
+    puts("PASS DHCP stock replies, leases, decline, release, NAK, malformed bounds, refusal codes and the RAM-backed check");
 }

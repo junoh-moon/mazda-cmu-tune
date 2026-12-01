@@ -3,6 +3,7 @@ import os
 import re
 import signal
 import shlex
+import socket
 import subprocess
 import tempfile
 from sys import argv
@@ -14,7 +15,7 @@ from radio_fixture import radio_fixture, wait_worker
 AP = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA startup fixture\nstartup-fixture-secret\n"
 
-for scenario in ("refuse", "kill", "forced", "lostid"):
+for scenario in ("refuse", "kill", "forced", "lostid", "foreign"):
     with tempfile.TemporaryDirectory(prefix="waa-dhcp-") as temp:
         d = Path(temp)
         env = radio_fixture(d)
@@ -39,6 +40,16 @@ echo 'Sending ACK to 192.168.53.100 for 02:11:22:33:44:55 client_id=deadbeef' >&
 exec "$FIXTURE/bin/stock/udhcpd" "$@"
 """)
         command.chmod(0o755)
+        # The stand-in for UDP 67: one fixed port the native child and the
+        # stock replacement contend for (the serving stand-in refuses a taken
+        # port with "bind: Address already in use" and exits 1, so the
+        # replacement serves only once the first child's process is gone).
+        # The probe closes before the child binds; a squatter taking the port
+        # in between would turn the scenario into a refusal, not a hang.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        (d / "dhcp-port").write_text(f"{probe.getsockname()[1]}\n")
+        probe.close()
         state = d / "flash"
         state.mkdir()
         fast = d / "bin/fast-dhcp"
@@ -49,6 +60,15 @@ printf '%s\n' "$$" > "$FIXTURE/fast-tried"
 # The run-directory refusal (dhcp.c exit 65), as on a car whose /var/run is
 # not RAM-backed: the child refuses before it ever holds the lifetime FIFO.
 [ ! -f "$FIXTURE/refuse-fast" ] || exit 65
+# The foreign scenario: the journal comes to name a live process whose
+# parent is another process (the model of a pid read back into dhcp_pid
+# that no longer belongs to this shell), so the worker's parent check sees
+# a pid it does not own.
+if [ -f "$FIXTURE/dhcp-decoy" ]; then
+    { read -r dp db < "$FIXTURE/dhcp-decoy"; } &&
+        printf '%s %s\\n' "$dp" "$db" > "$WAA_AP_RUN/dhcp.child.tmp" &&
+        mv "$WAA_AP_RUN/dhcp.child.tmp" "$WAA_AP_RUN/dhcp.child" || exit 65
+fi
 exec 7<>"$WAA_AP_RUN/dhcp.life"
 exec "$FIXTURE/bin/stock/udhcpd" -f "$2"
 """)
@@ -94,6 +114,18 @@ while not (run / "stop").exists():
         if scenario == "refuse":
             (d / "refuse-fast").touch()
         run_dir = d / "ap"
+        decoy = None
+        decoy_after_down = None
+        if scenario == "foreign":
+            # A pid in dhcp_pid whose parent is another process: the journal
+            # names this live sleeper of the test (its parent is the test, not
+            # the worker shell, the model of a pid the worker no longer owns),
+            # and the worker reads it into dhcp_pid when the guard starts.
+            conf = str(run_dir / "dhcp.conf")
+            decoy = subprocess.Popen(["python3", "-c", "import time; time.sleep(600)", conf],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            born = Path(f"/proc/{decoy.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            (d / "dhcp-decoy").write_text(f"{decoy.pid} {born}\n")
 
         with subprocess.Popen(ap + ["up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as worker:
@@ -124,6 +156,17 @@ while not (run / "stop").exists():
                     wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
                     (run_dir / "dhcp.child").write_text("999999 1\n")
                     (d / "force-fallback").touch()
+                elif scenario == "foreign":
+                    # The journal the guard read into dhcp_pid named the
+                    # test's sleeper (its parent is another process). Damaging
+                    # the journal now leaves stop_child with nothing to stop,
+                    # and the fallback must leave the foreign pid alone; the
+                    # fixture releases the serving child so the replacement
+                    # can take the port.
+                    wait_worker(worker, (run_dir / "guard-watching").exists, "guard watching the FIFO")
+                    (run_dir / "dhcp.child").write_text("999999 1\n")
+                    (d / "force-fallback").touch()
+                    (d / "dhcp-release").touch()
                 def replacement_ready():
                     try:
                         proof = ready.read_text().splitlines()
@@ -138,15 +181,39 @@ while not (run / "stop").exists():
                 except AssertionError:
                     if scenario != "lostid" or worker.poll() is not None:
                         raise
-                    # The pre-fix worker blocks for good inside dhcp_fallback's
-                    # wait on the child that nobody stopped. End it here so the
-                    # suite itself never hangs; the raised message is the red.
-                    print("RED lostid: the worker blocked on the alive DHCP child; "
-                          "no stock replacement was started")
+                    # The replacement never took the port: with the first
+                    # child alive the stand-in's bind fails ("bind: Address
+                    # already in use"), as the stock applet beside the
+                    # unstopped native child. Name what the fallback left
+                    # behind and end the worker so the suite never hangs.
+                    alive = Path(f"/proc/{fast_pid}").exists()
+                    print(f"RED lostid: the first child {fast_pid} is "
+                          f"{'still alive, holding the fixture port' if alive else 'gone'}, "
+                          "and the stock replacement did not take over")
+                    if alive:
+                        os.kill(fast_pid, signal.SIGKILL)
                     (run_dir / "stop").touch()
                     worker.kill()
                     worker.wait(10)
-                    raise AssertionError("worker blocked on the alive DHCP child (lostid)") from None
+                    raise AssertionError(
+                        f"the first DHCP child {fast_pid} is "
+                        + ("still alive after the fallback: it holds the fixture port "
+                           "and nothing stopped it" if alive
+                           else "gone, yet the stock replacement never served")
+                    ) from None
+                if scenario == "lostid":
+                    # The unconfirmed branch ended this shell's own child and
+                    # reaped it before the replacement started: the port is
+                    # free (the stand-in's bind succeeded, which is how the
+                    # stand-in tells the port free) and no orphan is left.
+                    assert not Path(f"/proc/{fast_pid}").exists(), (
+                        f"the first DHCP child {fast_pid} still holds the fixture port after the fallback")
+                if scenario == "foreign":
+                    # The parent check: the pid in dhcp_pid is not this
+                    # shell's child, so the unconfirmed branch left it
+                    # running; an unconditional kill would have ended it.
+                    assert Path(f"/proc/{decoy.pid}").exists(), (
+                        f"the worker killed the pid {decoy.pid} in dhcp_pid whose parent is another process")
                 assert (run_dir / "hostapd.child").read_text() == original_hostapd
                 assert ready.read_text().splitlines()[0] == original_proof
                 status = subprocess.run(ap + ["status"], env=env, capture_output=True, text=True, timeout=8)
@@ -160,11 +227,20 @@ while not (run / "stop").exists():
                 worker_error = None
             finally:
                 down = subprocess.run(ap + ["down"], env=env, capture_output=True, text=True, timeout=20)
+                if decoy is not None:
+                    decoy_after_down = Path(f"/proc/{decoy.pid}").exists()
+                    decoy.kill()
+                    decoy.wait(10)
             rows = worker.stderr.read()
             assert worker.wait(15) == down.returncode == 0, (rows, down)
             assert worker_error is None, (worker_error, rows)
         assert rows.count("dhcp_fallback ") == 1, rows
         assert not Path(f"/proc/{stock_pid}").exists()
+        assert not Path(f"/proc/{fast_pid}").exists(), (
+            f"the first DHCP child {fast_pid} was left behind as an orphan after down")
+        if decoy is not None:
+            assert decoy_after_down, (
+                f"the pid {decoy.pid} in dhcp_pid whose parent is another process was not left alone")
         assert all(not p.is_file() for p in state.iterdir())
         assert not (run_dir / "leases").exists()
         assert not (run_dir / "leases.tmp").exists()
@@ -185,6 +261,13 @@ while not (run / "stop").exists():
             # started without waiting for the child.
             assert "dhcp exit unconfirmed" in rows, rows
             assert "dhcp_fallback phase=running why=unknown" in rows, rows
+        if scenario == "foreign":
+            # The journal's pid was alive with another parent: the row still
+            # says the exit stayed unknown, and no exit status of the foreign
+            # pid was waited for or reported.
+            assert "dhcp exit unconfirmed" in rows, rows
+            assert "dhcp_fallback phase=running why=unknown" in rows, rows
+            assert "dhcp exited" not in rows, rows
         if scenario == "forced":
             # The guard asked while the child was alive and identified: the
             # TERM from stop_child is what ended it, and the worker reports

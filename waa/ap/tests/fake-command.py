@@ -357,12 +357,28 @@ elif name == "udhcpd":
                "hostapd_cli " not in (d / "calls").read_text()):
             time.sleep(0.025)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
+    # The fixture's stand-in for UDP 67: when the run directory carries a
+    # "dhcp-port" file, every DHCP process binds that ONE fixed port, and a
+    # second bind beside a live holder fails exactly as the stock applet's
+    # bind beside the native child (EADDRINUSE), before any socket is named
+    # in net/udp. The port frees when the holder's process ends, as the
+    # kernel closes its descriptors. Without the file the ephemeral bind of
+    # the older scenarios stands.
+    if (d / "dhcp-port").exists():
+        try:
+            s.bind(("127.0.0.1", int((d / "dhcp-port").read_text())))
+        except OSError:
+            print("bind: Address already in use", file=sys.stderr)
+            sys.exit(1)
+    else:
+        s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino
     (d / "net/udp").write_text("0: 00000000:0043 0 07 0 0 0 0 0 %d\n" % inode)
     # Like udhcpd -f: runs until stopped (ap.sh sends TERM). The old fixed
     # 90 s lifetime ended every longer harness session (adv2 E7).
     while (d / "net").is_dir():  # also ends with the test's temporary directory
-        time.sleep(1)
+        if (d / "dhcp-release").exists():
+            sys.exit(0)  # the fixture releases this holder (its death frees the port)
+        time.sleep(0.05)
 else:
     sys.exit(2)

@@ -47,6 +47,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
@@ -54,6 +55,23 @@
 /* Offsets into the kernel's struct taskstats (fixed ABI; see the comment
  * above). The first 80 bytes cover the delay-accounting fields this row uses. */
 enum { TS_OFF_DELAY = 24, TS_MIN = 80 };
+/* The taskstats versions the fixed offsets are known right for: the delay
+ * fields sit before every later extension and the struct has grown
+ * append-only from version 1 through 8, the stock kernel's version (verified
+ * against it in the system VM, codex-20261126/s135). Unknown later versions
+ * are refused rather than decoded on trust. */
+enum { TS_VERSION_MAX = 8 };
+/* One deadline per edge for ALL of the edge's netlink requests together (the
+ * begin's family lookup and first GET, the end's member GETs). On the first
+ * timeout or error the edge stops querying and the mechanism is off for the
+ * rest of this daemon life. The clock is CLOCK_MONOTONIC_RAW: real time even
+ * when the coordinator's journal clock is driven. */
+enum { EDGE_BEGIN_MS = 20, EDGE_END_MS = 30 };
+/* The ARM toolchain's 2.6-era headers predate this clock ID, which the
+ * kernel supports (the fixture makes the same substitution for CLOCK_BOOTTIME). */
+#ifndef CLOCK_MONOTONIC_RAW
+#define CLOCK_MONOTONIC_RAW 4
+#endif
 #ifndef TASKSTATS_CMD_GET
 #define TASKSTATS_CMD_GET 1
 #endif
@@ -89,6 +107,11 @@ static struct {
     unsigned inherited;             /* own mask at begin: what children get */
     int fd, family, seq;            /* the TASKSTATS socket, -1 when unusable */
     const char *why;                /* first failing step, NULL when usable */
+    int64_t edge_deadline;          /* this edge's deadline, CLOCK_MONOTONIC_RAW ms */
+    int edge_failed;                /* this edge stopped querying */
+    int dead;                       /* no TASKSTATS for the rest of this daemon life */
+    const char *dead_why;           /* the failure that turned the source off */
+    int reported;                   /* this start's row was written already */
 } place = {.fd = -1}; /* zero otherwise: the begin's close guard would close fd 0 */
 
 static long long ticks_to_ms(unsigned long long ticks)
@@ -96,8 +119,47 @@ static long long ticks_to_ms(unsigned long long ticks)
     return (long long)(ticks * 1000 / (unsigned long long)sysconf(_SC_CLK_TCK));
 }
 
-static int ts_request(int cmd, int at, const void *value, size_t len, void *reply, size_t cap)
+static int64_t mono_ms(void)
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* An edge failure stops this edge's remaining queries and turns the wait
+ * source off for the rest of the daemon life: later starts write the
+ * unavailable row without any netlink traffic. */
+static int ts_fail(const char *word)
+{
+    place.edge_failed = 1;
+    place.dead = 1;
+    if (!place.dead_why)
+        place.dead_why = word;
+    return -1;
+}
+
+/* Drain answers that arrived between the edges: a late reply must never be
+ * decoded as the next request's answer. */
+static void ts_drain(void)
+{
+    char bit;
+    while (recv(place.fd, &bit, 1, MSG_DONTWAIT) > 0) {}
+}
+
+/* One validated request-reply round inside the current edge's deadline. The
+ * socket is nonblocking (no blocking sendto, no receive timeout), so the
+ * deadline alone bounds the edge. Every reply is validated before it is
+ * decoded: netlink length, no truncation (MSG_TRUNC), the expected generic
+ * netlink family, nlmsg_seq equal to the request's, and - once the caller
+ * knows the payload shape - the attribute shapes and the taskstats version.
+ * Anything else fails the edge, never becomes data. */
+static int ts_round(int expect_family, int cmd, int at, const void *value, size_t len,
+                    void *reply, size_t cap)
+{
+    if (place.edge_failed || place.fd < 0)
+        return -1;
+    if (place.edge_deadline - mono_ms() <= 0)
+        return ts_fail("get");
     char msg[128] = {0};
     struct nlmsghdr *h = (void *)msg;
     struct genlmsghdr *g = (void *)(msg + NLMSG_HDRLEN);
@@ -112,23 +174,61 @@ static int ts_request(int cmd, int at, const void *value, size_t len, void *repl
     h->nlmsg_len = NLMSG_HDRLEN + GENL_HDRLEN + NLA_ALIGN(attr->nla_len);
     h->nlmsg_flags = NLM_F_REQUEST;
     h->nlmsg_seq = ++place.seq;
-    if (sendto(place.fd, msg, h->nlmsg_len, 0, (void *)&dest, sizeof dest) < 0)
-        return -1;
-    /* The reply must never hold the coordinator's loop: a kernel or loader that
-     * does not answer (qemu-user's netlink proxy can stay silent) costs one
-     * bounded poll and reads as an unavailable row, not a stall. */
-    struct pollfd wait = {.fd = place.fd, .events = POLLIN, .revents = 0};
-    if (poll(&wait, 1, 50) <= 0)
-        return -1;
-    int n = recvfrom(place.fd, reply, cap, 0, NULL, NULL);
-    if (n < 0)
-        return -1;
-    h = reply;
-    if (h->nlmsg_type == NLMSG_ERROR && ((struct nlmsgerr *)NLMSG_DATA(h))->error) {
-        errno = -((struct nlmsgerr *)NLMSG_DATA(h))->error;
-        return -1;
+    int seq = place.seq;
+    ssize_t sent;
+    do
+        sent = sendto(place.fd, msg, h->nlmsg_len, MSG_DONTWAIT, (void *)&dest, sizeof dest);
+    while (sent < 0 && errno == EINTR);
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        /* The send is covered by the same deadline: wait for socket room. */
+        struct pollfd room = {.fd = place.fd, .events = POLLOUT, .revents = 0};
+        int64_t left = place.edge_deadline - mono_ms();
+        if (left <= 0 || poll(&room, 1, left) <= 0)
+            return ts_fail("get");
+        do
+            sent = sendto(place.fd, msg, h->nlmsg_len, MSG_DONTWAIT, (void *)&dest, sizeof dest);
+        while (sent < 0 && errno == EINTR);
     }
-    return n;
+    if (sent < 0)
+        return ts_fail("get");
+    for (;;) {
+        int64_t left = place.edge_deadline - mono_ms();
+        if (left <= 0)
+            return ts_fail("get");
+        struct pollfd wait = {.fd = place.fd, .events = POLLIN, .revents = 0};
+        int rc = poll(&wait, 1, left);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc <= 0)
+            return ts_fail("get");
+        struct iovec iov = {.iov_base = reply, .iov_len = cap};
+        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t n;
+        do
+            n = recvmsg(place.fd, &mh, MSG_DONTWAIT);
+        while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return ts_fail("get");
+        }
+        h = reply;
+        if (n < (ssize_t)NLMSG_HDRLEN || (mh.msg_flags & MSG_TRUNC) ||
+            h->nlmsg_len < NLMSG_HDRLEN || h->nlmsg_len > (size_t)n)
+            return ts_fail("get");
+        if (h->nlmsg_type == NLMSG_ERROR) {
+            struct nlmsgerr *err = (void *)NLMSG_DATA(h);
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof *err) || !err->error)
+                return ts_fail("get");
+            errno = -err->error;
+            return ts_fail("get");
+        }
+        if (h->nlmsg_seq != (uint32_t)seq)
+            return ts_fail("get");
+        if (h->nlmsg_type != expect_family)
+            return ts_fail("get");
+        return n;
+    }
 }
 
 static const void *ts_field(const void *ptr, int len, int type, size_t minimum)
@@ -144,22 +244,37 @@ static const void *ts_field(const void *ptr, int len, int type, size_t minimum)
     return NULL;
 }
 
-/* The thread group's summed cpu_delay_total (ns); -1 when the kernel did not answer. */
+/* The thread group's summed cpu_delay_total (ns); -1 when the kernel did not
+ * answer a validated reply. */
 static int ts_delay(long long tgid, unsigned long long *out)
 {
     char buf[2048];
     uint32_t key = (uint32_t)tgid;
-    int n = ts_request(TASKSTATS_CMD_GET, TASKSTATS_CMD_ATTR_TGID, &key, sizeof key, buf, sizeof buf);
+    int n = ts_round(place.family, TASKSTATS_CMD_GET, TASKSTATS_CMD_ATTR_TGID, &key, sizeof key,
+                     buf, sizeof buf);
     int off = NLMSG_HDRLEN + GENL_HDRLEN;
     if (n <= off)
         return -1;
-    const char *aggr = ts_field(buf + off, n - off, TASKSTATS_TYPE_AGGR_TGID, NLA_HDRLEN);
-    if (!aggr)
-        return -1;
-    const struct nlattr *all = (const void *)((const char *)aggr - NLA_HDRLEN);
-    const char *s = ts_field(aggr, all->nla_len - NLA_HDRLEN, TASKSTATS_TYPE_STATS, TS_MIN);
+    /* The reply nests the asked-for identity and the stats inside the
+     * AGGR_TGID aggregate (kernel taskstats.c mk_reply): [TGID u32][STATS]. */
+    const char *body = ts_field(buf + off, n - off, TASKSTATS_TYPE_AGGR_TGID, NLA_HDRLEN);
+    if (!body)
+        return ts_fail("get");
+    const struct nlattr *all = (const void *)((const char *)body - NLA_HDRLEN);
+    const char *named_attr = ts_field(body, all->nla_len - NLA_HDRLEN, TASKSTATS_CMD_ATTR_TGID, 4);
+    if (!named_attr)
+        return ts_fail("get");
+    uint32_t named;
+    memcpy(&named, named_attr, 4);
+    if (named != key)
+        return ts_fail("get");
+    const char *s = ts_field(body, all->nla_len - NLA_HDRLEN, TASKSTATS_TYPE_STATS, TS_MIN);
     if (!s)
-        return -1;
+        return ts_fail("get");
+    unsigned short version;
+    memcpy(&version, s, 2);
+    if (!version || version > TS_VERSION_MAX)
+        return ts_fail("get");
     memcpy(out, s + TS_OFF_DELAY, 8);
     return 0;
 }
@@ -248,36 +363,53 @@ static int child_identity(const char *leaf, long long *pid, unsigned long long *
 
 static void ts_open(void)
 {
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
     char buf[2048];
     const char name[] = "TASKSTATS";
-    place.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    place.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_GENERIC);
     if (place.fd < 0) {
-        place.why = "open";
+        place.why = place.dead_why = "open";
+        place.dead = 1;
         return;
     }
     struct sockaddr_nl me = {.nl_family = AF_NETLINK, .nl_pid = 0};
-    if (bind(place.fd, (void *)&me, sizeof me) || setsockopt(place.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv)) {
-        place.why = "open";
+    if (bind(place.fd, (void *)&me, sizeof me)) {
+        place.why = place.dead_why = "open";
+        place.dead = 1;
         return;
     }
     place.family = GENL_ID_CTRL;
-    int n = ts_request(CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, name, sizeof name, buf, sizeof buf);
+    place.edge_deadline = mono_ms() + EDGE_BEGIN_MS;
+    place.edge_failed = 0;
+    ts_drain();
+    int n = ts_round(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME, name, sizeof name,
+                     buf, sizeof buf);
     int off = NLMSG_HDRLEN + GENL_HDRLEN;
     const void *id = n >= off ? ts_field(buf + off, n - off, CTRL_ATTR_FAMILY_ID, 2) : NULL;
     if (!id) {
-        place.why = "family";
+        place.why = place.dead_why = "family";
+        place.dead = 1;
         return;
     }
     place.family = *(const unsigned short *)id;
     if (ts_delay(getpid(), &place.delay_begin)) {
-        place.why = "get";
+        place.why = place.dead_why = "get";
         return;
     }
 }
 
 void place_chain_begin(void)
 {
+    if (place.dead) {
+        /* The wait source is off for this daemon life: later starts write the
+         * unavailable row without any netlink traffic. */
+        if (place.fd >= 0) {
+            close(place.fd);
+            place.fd = -1;
+        }
+        place.active = 0;
+        place.reported = 0;
+        return;
+    }
     if (place.fd >= 0)
         close(place.fd);
     memset(&place, 0, sizeof place);
@@ -320,10 +452,25 @@ static void member_sample(struct member *m, int with_children)
 
 void place_chain_end(void)
 {
+    if (place.dead) {
+        if (!place.reported) {
+            place.reported = 1;
+            note("ap_cpu unavailable why=%s", place.dead_why);
+        }
+        if (place.fd >= 0) {
+            close(place.fd);
+            place.fd = -1;
+        }
+        return;
+    }
     if (!place.active)
         return;
     place.active = 0;
+    place.reported = 1;
     int64_t end_ms = wpp_now_ms();
+    place.edge_deadline = mono_ms() + EDGE_END_MS;
+    place.edge_failed = 0;
+    ts_drain();
     if (!place.why) {
         /* The coordinator: begin-to-end differences, one stat read, one GET. */
         unsigned mask = 0;

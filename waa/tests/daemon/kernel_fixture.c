@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -460,13 +461,32 @@ static const char *fixture_file(const char *name, const char *sub)
 static int diag_fd = -1, diag_peer = -1;
 
 /* WAA_TEST_TASKSTATS: the coordinator's TASKSTATS delay-accounting client.
- * A file of lines "<key> <base_ns> <add_ns>" authors each GET's
- * cpu_delay_total: every GET answers base + add * (GETs so far for that pid),
- * so the daemon's begin/end delta for itself is exactly add. A numeric key is
- * a pid (checked first, so a test can pin each member exactly); any other key
- * matches the target process's comm (the interpreter's name for a script).
- * The value "refuse" answers the family lookup with an error (the unavailable
- * path). */
+ * The value "refuse" answers the family lookup with an error, "silent" never
+ * answers it (the unavailable paths). Otherwise the value is a file of lines:
+ *   "<key> <base_ns> <add_ns>"  every GET answers base + add * (GETs so far
+ *                               for that pid), so the daemon's begin/end delta
+ *                               for itself is exactly add. A numeric key is a
+ *                               pid (checked first, so a test can pin each
+ *                               member exactly); any other key matches the
+ *                               target's comm (the interpreter's name for a
+ *                               script).
+ *   "trace <path>"              append "<us> <what> <detail>" per request and
+ *                               "netlink <inode> <inode>" at socket creation
+ *   "slow-family <ms>" "slow-get <ms>"
+ *                               answer after <ms>, from a fixture thread; the
+ *                               request itself returns at once
+ *   "silent-family" "silent-get"  never answer that request kind
+ *   "wrong-family" "wrong-seq" "wrong-pid" "bad-version" "short-stats"
+ *   "truncated" "one-byte"      malformed GET replies, for the daemon's reply
+ *                               validation
+ *   "nostat"                    every /proc/stat read in this process fails
+ *   "cpus <16 values>" "cpus2 <16 values>"
+ *                               author /proc/stat (cpu0 then cpu1 rows, the
+ *                               eight per-cpu fields): the first read serves
+ *                               cpus, later reads cpus2
+ *   "proc <pid> <born1> <born2> <utime> <stime> <cutime> <cstime>"
+ *                               author /proc/<pid>/stat; the born ticks change
+ *                               to born2 from the second read on */
 static int ts_fd = -1, ts_peer = -1;
 #define TS_OFF_VERSION 0
 #define TS_OFF_DELAY 24
@@ -476,27 +496,248 @@ struct ts_counter {
     unsigned count;
 };
 static struct ts_counter ts_counts[16];
+struct ts_author {
+    char key[40];
+    unsigned long long base, add;
+};
+struct ts_proc {
+    int pid;
+    unsigned long long born[2], tick[4];
+};
+static struct {
+    char trace[512];
+    int slow_family, slow_get, silent_family, silent_get;
+    int wrong_family, wrong_seq, wrong_pid, bad_version, short_stats, truncated, one_byte, nostat;
+    int have_cpus, have_cpus2;
+    unsigned long long cpus[2][8], cpus2[2][8];
+    struct ts_author auth[16];
+    unsigned auth_n;
+    struct ts_proc proc[8];
+    unsigned proc_n;
+} ts_fix;
+/* Open counters survive the re-parse: the variant order is per read, and the
+ * parse runs between the chain's reads too. */
+static unsigned ts_stat_opens, ts_proc_opens[8];
+
+/* The authors file is re-read per request: a test rewrites it between the
+ * chain's edges. */
+static void ts_parse(void)
+{
+    memset(&ts_fix, 0, sizeof ts_fix);
+    const char *env = getenv("WAA_TEST_TASKSTATS");
+    if (!env || !*env || !strcmp(env, "silent") || !strcmp(env, "refuse"))
+        return;
+    FILE *f = __real_fopen(env, "r");
+    if (!f)
+        return;
+    char line[512], *tok[20];
+    while (fgets(line, sizeof line, f)) {
+        int n = 0;
+        for (char *p = strtok(line, " \t\r\n"); p && n < 20; p = strtok(NULL, " \t\r\n"))
+            tok[n++] = p;
+        if (!n)
+            continue;
+        struct ts_proc *pr = NULL;
+        if (n >= 7 && !strcmp(tok[0], "proc") && ts_fix.proc_n < 8) {
+            pr = &ts_fix.proc[ts_fix.proc_n++];
+            pr->pid = atoi(tok[1]);
+            for (int i = 0; i < 2; i++)
+                pr->born[i] = strtoull(tok[2 + i], NULL, 10);
+            for (int i = 0; i < 4; i++)
+                pr->tick[i] = strtoull(tok[4 + i], NULL, 10);
+        } else if (n == 17 && !strcmp(tok[0], "cpus")) {
+            ts_fix.have_cpus = 1;
+            for (int cpu = 0; cpu < 2; cpu++)
+                for (int i = 0; i < 8; i++)
+                    ts_fix.cpus[cpu][i] = strtoull(tok[1 + cpu * 8 + i], NULL, 10);
+        } else if (n == 17 && !strcmp(tok[0], "cpus2")) {
+            ts_fix.have_cpus2 = 1;
+            for (int cpu = 0; cpu < 2; cpu++)
+                for (int i = 0; i < 8; i++)
+                    ts_fix.cpus2[cpu][i] = strtoull(tok[1 + cpu * 8 + i], NULL, 10);
+        } else if (n == 2 && !strcmp(tok[0], "trace")) {
+            snprintf(ts_fix.trace, sizeof ts_fix.trace, "%s", tok[1]);
+        } else if (n == 2 && !strcmp(tok[0], "slow-family")) {
+            ts_fix.slow_family = atoi(tok[1]);
+        } else if (n == 2 && !strcmp(tok[0], "slow-get")) {
+            ts_fix.slow_get = atoi(tok[1]);
+        } else if (n == 1 && !strcmp(tok[0], "silent-family")) {
+            ts_fix.silent_family = 1;
+        } else if (n == 1 && !strcmp(tok[0], "silent-get")) {
+            ts_fix.silent_get = 1;
+        } else if (n == 1 && !strcmp(tok[0], "wrong-family")) {
+            ts_fix.wrong_family = 1;
+        } else if (n == 1 && !strcmp(tok[0], "wrong-seq")) {
+            ts_fix.wrong_seq = 1;
+        } else if (n == 1 && !strcmp(tok[0], "wrong-pid")) {
+            ts_fix.wrong_pid = 1;
+        } else if (n == 1 && !strcmp(tok[0], "bad-version")) {
+            ts_fix.bad_version = 1;
+        } else if (n == 1 && !strcmp(tok[0], "short-stats")) {
+            ts_fix.short_stats = 1;
+        } else if (n == 1 && !strcmp(tok[0], "truncated")) {
+            ts_fix.truncated = 1;
+        } else if (n == 1 && !strcmp(tok[0], "one-byte")) {
+            ts_fix.one_byte = 1;
+        } else if (n == 1 && !strcmp(tok[0], "nostat")) {
+            ts_fix.nostat = 1;
+        } else if (n == 3 && ts_fix.auth_n < 16) {
+            struct ts_author *a = &ts_fix.auth[ts_fix.auth_n++];
+            snprintf(a->key, sizeof a->key, "%s", tok[0]);
+            a->base = strtoull(tok[1], NULL, 10);
+            a->add = strtoull(tok[2], NULL, 10);
+        }
+    }
+    fclose(f);
+}
+
+static void ts_trace(const char *what, unsigned long detail)
+{
+    if (!ts_fix.trace[0])
+        return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    FILE *f = fopen(ts_fix.trace, "a");
+    if (!f)
+        return;
+    fprintf(f, "%lld %s %lu\n", (long long)(now.tv_sec * 1000000LL + now.tv_nsec / 1000), what, detail);
+    fclose(f);
+}
+
+#ifdef TEST_PRELOAD
+/* A delayed answer must not sit inside the daemon's sendto: the deadline
+ * bounds the send, so the reply is written from a fixture thread instead. */
+struct ts_later {
+    unsigned char buf[4200];
+    size_t len;
+    int ms;
+};
+
+static void *ts_answer_later(void *arg)
+{
+    struct ts_later *late = arg;
+    struct timespec pause = {.tv_sec = late->ms / 1000,
+                             .tv_nsec = (long)(late->ms % 1000) * 1000000L};
+    nanosleep(&pause, NULL);
+    if (write(ts_peer, late->buf, late->len) == (ssize_t)late->len)
+        ts_trace("reply", late->len);
+    free(late);
+    return NULL;
+}
+
+/* 0 = not intercepted, 1 = the open must fail, else the authored FILE. */
+static int ts_open_must_fail;
+
+static FILE *ts_fopen(const char *path)
+{
+    ts_parse();
+    ts_open_must_fail = 0;
+    if (!strcmp(path, "/proc/stat")) {
+        if (ts_fix.nostat) {
+            ts_open_must_fail = 1;
+            return NULL;
+        }
+        if (ts_fix.have_cpus || ts_fix.have_cpus2) {
+            static char buf[256];
+            unsigned long long (*v)[8] = ts_stat_opens++ ? ts_fix.cpus2 : ts_fix.cpus;
+            int n = snprintf(buf, sizeof buf,
+                             "cpu0 %llu %llu %llu %llu %llu %llu %llu %llu\n"
+                             "cpu1 %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                             v[0][0], v[0][1], v[0][2], v[0][3], v[0][4], v[0][5], v[0][6],
+                             v[0][7], v[1][0], v[1][1], v[1][2], v[1][3], v[1][4], v[1][5],
+                             v[1][6], v[1][7]);
+            return n > 0 ? fmemopen(buf, n, "r") : NULL;
+        }
+        return NULL;
+    }
+    if (ts_fix.proc_n && !strncmp(path, "/proc/", 6)) {
+        char *end;
+        long pid = strtol(path + 6, &end, 10);
+        if (end && !strcmp(end, "/stat") && pid > 0)
+            for (unsigned i = 0; i < ts_fix.proc_n; i++)
+                if (ts_fix.proc[i].pid == pid) {
+                    static char buf[192];
+                    struct ts_proc *p = &ts_fix.proc[i];
+                    unsigned long long born = p->born[p->born[1] && ts_proc_opens[i]++ ? 1 : 0];
+                    int n = snprintf(buf, sizeof buf,
+                                     "%ld (fixture) S 0 0 0 0 0 0 0 0 0 0 %llu %llu %llu %llu "
+                                     "0 0 0 0 %llu\n",
+                                     pid, p->tick[0], p->tick[1], p->tick[2], p->tick[3], born);
+                    return n > 0 ? fmemopen(buf, n, "r") : NULL;
+                }
+    }
+    return NULL;
+}
+
+static void ts_send_reply(const unsigned char *out, size_t len, int ms)
+{
+    if (ms > 0) {
+        struct ts_later *late = malloc(sizeof *late);
+        if (late) {
+            memcpy(late->buf, out, len);
+            late->len = len;
+            late->ms = ms;
+            pthread_attr_t detached;
+            pthread_attr_init(&detached);
+            pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
+            pthread_t thread;
+            if (!pthread_create(&thread, &detached, ts_answer_later, late))
+                return;
+            free(late);
+        }
+    }
+    if (write(ts_peer, out, len) == (ssize_t)len)
+        ts_trace("reply", len);
+}
+#endif
 static int ts_reply(unsigned char *out, unsigned type, unsigned cmd, unsigned seq,
-                   const unsigned char *body, size_t body_len)
+                   const unsigned char *body, size_t body_len, int ms)
 {
     unsigned len = 16 + 4 + body_len;
+    memset(out, 0, 16); /* the header fields this builder does not set must not hold stale bytes */
     out[0] = len & 255; out[1] = len >> 8 & 255;
     out[4] = type & 255; out[5] = type >> 8 & 255;
     out[8] = seq & 255; out[9] = seq >> 8 & 255; out[10] = seq >> 16 & 255; out[11] = seq >> 24 & 255;
     out[16] = cmd;
     if (body_len)
         memcpy(out + 20, body, body_len);
+#ifdef TEST_PRELOAD
+    ts_send_reply(out, len, ms);
+    return 0;
+#else
     return write(ts_peer, out, len) == (int)len ? 0 : -1;
+#endif
+}
+/* The comm-keyed fallback for authors lines without a pid. */
+static const char *ts_comm(pid_t pid)
+{
+    static char comm[32];
+    int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    char comm_path[64];
+    snprintf(comm_path, sizeof comm_path, "/proc/%d/comm", pid);
+    int cfd = real_open(comm_path, O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t got = read(cfd, comm, sizeof comm - 1);
+        close(cfd);
+        if (got <= 0)
+            comm[0] = 0;
+        else
+            comm[got > 0 && comm[got - 1] == '\n' ? got - 1 : got] = 0;
+    }
+    return comm;
 }
 static ssize_t taskstats(const unsigned char *q, size_t n)
 {
     const char *env = getenv("WAA_TEST_TASKSTATS");
-    unsigned char out[512];
+    unsigned char out[4224];
     unsigned seq = q[8] | q[9] << 8 | q[10] << 16 | (unsigned)q[11] << 24;
+    ts_parse();
+    ts_trace("send", (unsigned long)seq);
     if (n >= 24 && (q[4] | q[5] << 8) == 0x10 && q[16] == 3 /* CTRL_CMD_GETFAMILY */) {
-        if (!strcmp(env, "silent"))
+        int file_mode = env && *env && strcmp(env, "silent") && strcmp(env, "refuse");
+        if (!file_mode ? !strcmp(env, "silent") : ts_fix.silent_family)
             return (ssize_t)n; /* no answer at all: the row must not stall the loop */
-        if (!strcmp(env, "refuse")) {
+        if (!file_mode ? !strcmp(env, "refuse") : 0) {
             int32_t err = -ENOENT;
             unsigned len = 16 + 20;
             memset(out, 0, len);
@@ -508,13 +749,16 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
         }
         /* CTRL_ATTR_FAMILY_ID = 0x19 */
         unsigned char body[] = {8, 0, 1, 0, 0x19, 0, 0, 0};
-        return ts_reply(out, 0x10, 1, seq, body, sizeof body) ? -1 : (ssize_t)n;
+        return ts_reply(out, 0x10, 1, seq, body, sizeof body,
+                        file_mode ? ts_fix.slow_family : 0) ? -1 : (ssize_t)n;
     }
     if (n >= 28 && (q[4] | q[5] << 8) == 0x19 && q[16] == 1 /* TASKSTATS_CMD_GET */) {
         unsigned attr = q[22] | q[23] << 8;
         pid_t pid;
         memcpy(&pid, q + 24, 4);
         unsigned long long delay = 0;
+        if (ts_fix.silent_get)
+            return (ssize_t)n; /* no answer: the edge's deadline must stop the queries */
         if (attr == 1 || attr == 2) { /* PID or TGID */
             unsigned count = 0;
             struct ts_counter *slot = NULL;
@@ -532,50 +776,41 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
                 slot->pid = pid, slot->count = 0;
             slot->count++;
             count = slot->count;
-            int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
-            FILE *f = __real_fopen(env, "r");
-            if (f) {
-                char want[40], base[32], add[32];
-                char comm[32] = "", comm_path[64];
-                snprintf(comm_path, sizeof comm_path, "/proc/%d/comm", pid);
-                int cfd = real_open(comm_path, O_RDONLY | O_CLOEXEC);
-                if (cfd >= 0) {
-                    ssize_t got = read(cfd, comm, sizeof comm - 1);
-                    close(cfd);
-                    if (got <= 0)
-                        comm[0] = 0;
-                    else
-                        comm[got > 0 && comm[got - 1] == '\n' ? got - 1 : got] = 0;
-                }
-                while (fscanf(f, "%39s %31s %31s", want, base, add) == 3) {
-                    int pid_key = atoi(want);
-                    if ((pid_key > 0 && pid_key == pid) ||
-                        (pid_key <= 0 && !strcmp(want, comm))) {
-                        delay = strtoull(base, NULL, 10) + strtoull(add, NULL, 10) * (count - 1);
-                        break;
-                    }
-                }
-                fclose(f);
+            for (unsigned i = 0; i < ts_fix.auth_n; i++) {
+                struct ts_author *a = &ts_fix.auth[i];
+                int pid_key = atoi(a->key);
+                if ((pid_key > 0 && pid_key == pid) ||
+                    (pid_key <= 0 && !strcmp(a->key, ts_comm(pid))))
+                    delay = a->base + a->add * (count - 1);
             }
         }
         unsigned char stats[TS_MIN] = {0};
-        stats[TS_OFF_VERSION] = 8;
+        stats[TS_OFF_VERSION] = ts_fix.bad_version ? 9 : 8;
         memcpy(stats + TS_OFF_DELAY, &delay, 8);
+        unsigned stats_len = ts_fix.short_stats ? 4 + 40 : 4 + TS_MIN;
         /* The aggregate: nest header, then the pid/tgid attr (u32 payload),
          * then the stats attr (nlattr framing: u16 len, u16 type, payload). */
-        unsigned char framed[512];
+        unsigned char framed[4096];
         unsigned char *at = framed + 4;
+        pid_t named = ts_fix.wrong_pid ? pid + 1 : pid;
         at[0] = 8; at[1] = 0; at[2] = attr & 255; at[3] = attr >> 8 & 255;
-        memcpy(at + 4, &pid, 4);
+        memcpy(at + 4, &named, 4);
         at += 8;
-        at[0] = (4 + TS_MIN) & 255; at[1] = (4 + TS_MIN) >> 8 & 255; at[2] = 3; at[3] = 0;
-        memcpy(at + 4, stats, TS_MIN);
-        at += 4 + TS_MIN;
+        at[0] = stats_len & 255; at[1] = stats_len >> 8 & 255; at[2] = 3; at[3] = 0;
+        memcpy(at + 4, stats, stats_len - 4);
+        at += stats_len;
         unsigned nest = (unsigned)(at - framed);
         framed[0] = nest & 255; framed[1] = nest >> 8 & 255;
         framed[2] = attr == 1 ? 4 : 5; /* AGGR_PID or AGGR_TGID */
         framed[3] = 0x80;              /* NLA_F_NESTED */
-        return ts_reply(out, 0x19, 2, seq, framed, nest) ? -1 : (ssize_t)n;
+        unsigned type = ts_fix.wrong_family ? 0x1c : 0x19;
+        unsigned rseq = ts_fix.wrong_seq ? seq + 1 : seq;
+        if (ts_fix.one_byte) {
+            out[0] = 1;
+            return ts_reply(out, type, 2, rseq, NULL, 0, ts_fix.slow_get) ? -1 : (ssize_t)n;
+        }
+        size_t pad = ts_fix.truncated ? 4096 - (16 + 4 + nest) : 0;
+        return ts_reply(out, type, 2, rseq, framed, nest + pad, ts_fix.slow_get) ? -1 : (ssize_t)n;
     }
     return (ssize_t)n; /* no answer */
 }
@@ -849,6 +1084,16 @@ int __wrap_socket(int family, int type, int protocol)
             return -1;
         ts_fd = sv[0];
         ts_peer = sv[1];
+        /* The fd-inheritance tests match this pair's inodes against the
+         * worker's and the daemon's open descriptors. */
+        ts_parse();
+        if (ts_fix.trace[0]) {
+            struct stat a, b;
+            if (!fstat(sv[0], &a) && !fstat(sv[1], &b)) {
+                ts_trace("netlink-fd", a.st_ino);
+                ts_trace("netlink-peer", b.st_ino);
+            }
+        }
         return ts_fd;
     }
     if (family == AF_NETLINK && protocol == NETLINK_GENERIC && getenv("WAA_TEST_NL80211")) {
@@ -972,6 +1217,14 @@ FILE *__wrap_fopen(const char *path, const char *mode)
 {
 #ifdef TEST_PRELOAD
     note_open(path);
+    /* The placement row's /proc reads are authored by the TASKSTATS fixture. */
+    if (getenv("WAA_TEST_TASKSTATS")) {
+        FILE *authored = ts_fopen(path);
+        if (authored)
+            return authored;
+        if (ts_open_must_fail)
+            return NULL;
+    }
 #endif
     return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : !strcmp(path, "/proc/net/arp") ? fixture_file("arp", "net/") : path, mode);
 }

@@ -3171,6 +3171,152 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
         self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
 
+    def ts_file(self, text):
+        """The TASKSTATS fixture's authors file: "<key> <base> <add>" lines
+        author each GET, single-word lines are directives (silent-get,
+        wrong-family, slow-family <ms>, trace <path>, cpus <16>, proc ...)."""
+        authors = self.root / "taskstats-authors"
+        authors.write_text(text)
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        return authors
+
+    def fail_the_start(self):
+        """End the chain through the failure edge: the stand-in supervisor
+        stops without a marker, the worker exits, the row is written."""
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        (self.ap / "stop").touch()
+        self.logged("ap_worker_exit status=", AP_STALL_WATCHDOG)
+
+    def test_late_family_reply_past_the_begin_deadline_is_refused(self):
+        # The begin edge has ONE deadline (20 ms) for all of its requests. A
+        # family reply that arrives after it is a failure of the edge, never
+        # data: the row is unavailable. Before the deadline the code read it
+        # (its poll waited 50 ms for the same reply).
+        self.ts_file("slow-family 35\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu unavailable why=family", 20)
+
+    def test_silent_family_costs_one_deadline(self):
+        # Silent at the family lookup: the begin edge must cost its one
+        # 20 ms deadline, not a per-request receive timeout and not the loop.
+        # Measured from the fixture's first send (CLOCK_MONOTONIC) to the
+        # ap_start row's own timestamp - the same clock.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"silent-family\ntrace {trace}\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu unavailable why=family", 20)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), 5)
+        first_us = min(int(line.split()[0]) for line in
+                       trace.read_text().splitlines() if " send " in line)
+        row = re.search(r"^(\d+) ap_start bds=", self.log(), re.M)
+        self.assertIsNotNone(row)
+        begin_ms = int(row[1]) - first_us / 1000
+        print(f"S135B begin edge {begin_ms:.0f} ms", flush=True)
+        self.assertLessEqual(begin_ms, 40, f"the begin edge cost {begin_ms:.0f} ms: "
+                             "one 20 ms deadline for all of its requests, not a 50 ms wait")
+
+    def test_five_silent_member_queries_cost_one_deadline(self):
+        # Silent after a successful begin: the end edge's member GETs must
+        # share ONE 30 ms deadline in total, not one wait each. The bound is
+        # the coordinator's own time between two of its rows, the
+        # ap_checkpoint row and the ap_cpu row.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), 20)
+        self.ts_file(f"waa-daemon 1000000 5000000\nsilent-get\ntrace {trace}\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", 20)
+        cpu = re.search(r"^(\d+) (ap_cpu .*)$", self.log(), re.M)
+        check = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
+        self.assertIsNotNone(cpu)
+        self.assertIsNotNone(check)
+        span = int(cpu[1]) - int(check[1])
+        print(f"S135B end edge {span} ms row={cpu[2][:120]}", flush=True)
+        # The end edge sent ONE member request (the coordinator's own): the
+        # other four stopped at the first failure. Five would be one wait
+        # each. Load-independent: the sends are counted by the fixture.
+        sends = len([l for l in trace.read_text().splitlines() if " send " in l])
+        self.assertLessEqual(sends, 4, f"{sends} netlink requests for the end edge: five silent "
+                             "member queries must stop at the first failure")
+        self.assertLessEqual(span, 2000, f"the end edge cost {span} ms: five silent member "
+                             "queries must share one 30 ms deadline")
+
+    def assert_unavailable_row(self, why):
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged(f"ap_cpu unavailable why={why}", 20)
+
+    def test_taskstats_wrong_family_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-family\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_wrong_sequence_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-seq\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_wrong_pid_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-pid\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_unsupported_version_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nbad-version\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_truncated_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\ntruncated\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_one_byte_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\none-byte\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_short_stats_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nshort-stats\n")
+        self.assert_unavailable_row("get")
+
+    def test_a_dead_taskstats_source_writes_no_traffic_on_the_next_start(self):
+        # A begin-edge failure turns the wait source off for the rest of this
+        # daemon life: the retry's row is unavailable again and the chain
+        # touches no netlink socket at all (the fixture traces every send).
+        trace = self.root / "ts-trace"
+        self.ts_file(f"silent-family\ntrace {trace}\n")
+        self.start()
+        self.logged("ap_cpu unavailable why=family", 20)
+        supervisor = int((self.ap / "worker").read_text())
+        os.kill(supervisor, signal.SIGSTOP)
+        try:
+            (self.ap / "ready").unlink()
+            (self.ap / "stop").touch()
+            self.logged("ap_retry requires=eligible-dial")
+            calls = self.ap / "calls"
+            wait_for(lambda: calls.read_text().split().count("down") >= 2)
+            time.sleep(0.3)  # that "down" has written its stop
+        finally:
+            os.kill(supervisor, signal.SIGCONT)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), 5)
+
+        def ts_sends():
+            return len([l for l in trace.read_text().splitlines() if " send " in l])
+
+        sends = ts_sends()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("ap_retry remaining=0", 20)
+        (self.ap / "ready").touch()
+        link.expect(1, 6)
+        wait_for(lambda: self.log().count(" ap_cpu unavailable why=family") == 2, 10)
+        self.assertEqual(self.log().count(" ap_cpu unavailable why=family"), 2,
+                         "the retry must write the unavailable row again\n" + self.log())
+        self.assertEqual(ts_sends(), sends,
+                         f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
+                         + trace.read_text())
+
     def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
         # The row's begin must never close inherited descriptors: the ARM
         # shard lost the worker's credentials stdin to a close of fd 0 (the

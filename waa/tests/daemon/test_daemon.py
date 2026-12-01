@@ -949,7 +949,8 @@ class Trial(unittest.TestCase):
         """Measured with strace: the poll adds one openat of the adapter's state per driven second while an aac
         session runs, none while idle and none in a stock start. The seconds are driven ticks (an offset the
         daemon acknowledges), so a machine that stops the daemon for a while cannot change the count per tick."""
-        self.use_clock()
+        self.use_clock(stepped=True)
+        self.addCleanup(self.resume_wall_clock)
         mode, state = self.aac_state()
         trace = self.root / "trace-aac"
         self.start(trace=trace)

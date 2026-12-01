@@ -1,7 +1,9 @@
 """Routine AP startup on the real controller with the shared radio fixture."""
 
 import operator
+import os
 import re
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -97,7 +99,7 @@ exec /bin/dd "$@"
     if "retry" in argv:
         (d / "miss-first-facts").touch()
     with subprocess.Popen([startup, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True) as worker:
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as worker:
         try:
             with attempt.watch() as watch:
                 worker.stdin.write(CREDS)
@@ -143,8 +145,15 @@ exec /bin/dd "$@"
         try:
             rows = worker.communicate(timeout=STALL_SECONDS)[1] or ""
         except subprocess.TimeoutExpired:
-            worker.kill()
-            worker.communicate()
+            # The stuck foreground child holds the pipe: a bare kill of the
+            # shell leaves it, and an unbounded communicate waits forever.
+            # Kill the whole process group, close and reap bounded, then end
+            # with the named failure below.
+            os.killpg(os.getpgid(worker.pid), signal.SIGKILL)
+            try:
+                worker.communicate(timeout=STALL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
             raise AssertionError(f"AP worker did not exit within {STALL_SECONDS} s of down (hung worker; killed and reaped)")
         assert worker.wait(STALL_SECONDS) == down.returncode == 0, (rows, down.stderr)
     assert "session resources released" in rows, rows

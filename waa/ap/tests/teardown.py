@@ -9,6 +9,7 @@ fake iw writes those kernel lines when the type changes with a station left.
 import operator
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ def session(d, env, setup=(), down_timeout=STALL_SECONDS):
     for marker, value in setup:
         (d / marker).write_text(value)
     with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True) as p:
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as p:
         p.stdin.write("AA teardown\n1234567890\n")
         p.stdin.close()
         p.stdin = None  # communicate() below must not touch the closed stdin
@@ -43,8 +44,15 @@ def session(d, env, setup=(), down_timeout=STALL_SECONDS):
         try:
             rows = p.communicate(timeout=STALL_SECONDS)[1] or ""
         except subprocess.TimeoutExpired:
-            p.kill()
-            p.communicate()
+            # The stuck foreground child holds the pipe: a bare kill of the
+            # shell leaves it, and an unbounded communicate waits forever.
+            # Kill the whole process group, close and reap bounded, then end
+            # with the named failure below.
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            try:
+                p.communicate(timeout=STALL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
             raise AssertionError(f"AP worker did not exit within {STALL_SECONDS} s of down (hung worker; killed and reaped)")
         assert p.wait(STALL_SECONDS) == 0, rows
         took = time.monotonic() - began

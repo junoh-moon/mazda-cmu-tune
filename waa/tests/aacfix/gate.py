@@ -650,7 +650,10 @@ def run_group(cmd, timeout):
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, 9)
-        out, err = p.communicate()
+        try:
+            out, err = p.communicate(timeout=STALL_SECONDS)
+        except subprocess.TimeoutExpired:  # a double-forked escapee holds the pipe
+            out = err = ""
         return subprocess.CompletedProcess(cmd, "timeout", out, err)
 
 

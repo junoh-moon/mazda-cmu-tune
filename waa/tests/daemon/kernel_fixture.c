@@ -70,6 +70,8 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     return n;
 }
 
+static void ts_late_after_timeout(const struct pollfd *fds, nfds_t count, int rc);
+
 int poll(struct pollfd *fds, nfds_t count, int timeout)
 {
     static int (*real_poll)(struct pollfd *, nfds_t, int);
@@ -105,6 +107,7 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
         if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS)
             expired_ms += timeout;
     }
+    ts_late_after_timeout(fds, count, rc);
     return rc;
 }
 
@@ -477,6 +480,9 @@ static int diag_fd = -1, diag_peer = -1;
  *                               answer after <ms>, from a fixture thread; the
  *                               request itself returns at once
  *   "silent-family" "silent-get"  never answer that request kind
+ *   "family-after-timeout"      queue the family reply only after the daemon's
+ *                               poll on the TASKSTATS socket has returned with
+ *                               a timeout: late by construction, on any load
  *   "stop-on-family"            write the family reply, then the coordinator
  *                               SIGSTOPs itself: the reply is already queued
  *                               when its edge's deadline passes while it is
@@ -513,7 +519,7 @@ struct ts_proc {
 };
 static struct {
     char trace[512];
-    int slow_family, slow_get, silent_family, silent_get, stop_family;
+    int slow_family, slow_get, silent_family, silent_get, stop_family, family_late;
     int wrong_family, wrong_seq, wrong_pid, bad_version, short_stats, truncated, one_byte, nostat;
     int have_cpus, have_cpus2, shortstat, nostat1;
     unsigned long long cpus[2][8], cpus2[2][8];
@@ -572,6 +578,8 @@ static void ts_parse(void)
             ts_fix.silent_family = 1;
         } else if (n == 1 && !strcmp(tok[0], "silent-get")) {
             ts_fix.silent_get = 1;
+        } else if (n == 1 && !strcmp(tok[0], "family-after-timeout")) {
+            ts_fix.family_late = 1;
         } else if (n == 1 && !strcmp(tok[0], "stop-on-family")) {
             ts_fix.stop_family = 1;
         } else if (n == 1 && !strcmp(tok[0], "wrong-family")) {
@@ -689,8 +697,27 @@ static FILE *ts_fopen(const char *path)
     return NULL;
 }
 
+/* ms < 0: hold the reply until a poll on the TASKSTATS socket times out. */
+static unsigned char ts_held[4200];
+static size_t ts_held_len;
+
+static void ts_late_after_timeout(const struct pollfd *fds, nfds_t count, int rc)
+{
+    if (rc || !ts_held_len || count != 1 || fds[0].fd != ts_fd || ts_fd < 0)
+        return;
+    size_t len = ts_held_len;
+    ts_held_len = 0;
+    if (write(ts_peer, ts_held, len) == (ssize_t)len)
+        ts_trace("reply", len);
+}
+
 static void ts_send_reply(const unsigned char *out, size_t len, int ms)
 {
+    if (ms < 0 && len <= sizeof ts_held) {
+        memcpy(ts_held, out, len);
+        ts_held_len = len;
+        return;
+    }
     if (ms > 0) {
         struct ts_later *late = malloc(sizeof *late);
         if (late) {
@@ -801,7 +828,7 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
         /* CTRL_ATTR_FAMILY_ID = 0x19 */
         unsigned char body[] = {8, 0, 1, 0, 0x19, 0, 0, 0};
         int written = ts_reply(out, 0x10, 1, seq, body, sizeof body,
-                               file_mode ? ts_fix.slow_family : 0);
+                               file_mode ? (ts_fix.family_late ? -1 : ts_fix.slow_family) : 0);
         if (!written && ts_fix.stop_family)
             /* The coordinator stops mid-edge with the reply already queued:
              * only a reader that reads before it waits can accept it. */

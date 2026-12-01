@@ -3200,8 +3200,10 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         # The begin edge has ONE deadline (20 ms) for all of its requests. A
         # family reply that arrives after it is a failure of the edge, never
         # data: the row is unavailable. Before the deadline the code read it
-        # (its poll waited 50 ms for the same reply).
-        self.ts_file("slow-family 35\nwaa-daemon 1000000 0\n")
+        # (its poll waited 50 ms for the same reply). The fixture queues the
+        # reply only after the daemon's poll on the socket has timed out, so
+        # it is late by construction, whatever the machine's load.
+        self.ts_file("family-after-timeout\nwaa-daemon 1000000 0\n")
         self.start(bus=False, ready=False)
         self.fail_the_start()
         self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)

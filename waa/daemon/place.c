@@ -113,6 +113,7 @@ static struct {
     int dead;                       /* no TASKSTATS for the rest of this daemon life */
     const char *dead_why;           /* the failure that turned the source off */
     int reported;                   /* this start's row was written already */
+    int snap;                       /* the end snapshot was taken */
 } place = {.fd = -1}; /* zero otherwise: the begin's close guard would close fd 0 */
 
 static long long ticks_to_ms(unsigned long long ticks)
@@ -478,13 +479,111 @@ static void fmt_member(char *out, size_t cap, unsigned mask, long cpu, long wait
         snprintf(out, cap, "%x/%ld/%ld", mask, cpu, wait);
 }
 
+/* The end edge: every member sampled once, under one 30 ms deadline for all
+ * of its netlink requests. Taken at the FIRST ready observation (the place
+ * the coordinator first accepts the AP as ready) and kept in memory; the row
+ * is still written at the publication point, so the journal append stays
+ * behind the phone-event dispatch. A start that fails without a ready
+ * observation takes the snapshot at its failure edge, which keeps writing at
+ * once. */
+static struct {
+    int64_t snap_ms;                /* the end edge's moment */
+    char self[48], worker[48], hostapd[32], dhcp[32], guard[32];
+    int busy[2];
+} row;
+
+static void end_snapshot(void)
+{
+    place.edge_deadline = mono_ms() + EDGE_END_MS;
+    place.edge_failed = 0;
+    ts_drain();
+    row.snap_ms = wpp_now_ms();
+    /* The coordinator: begin-to-end differences, one stat read, one GET. */
+    unsigned mask = 0;
+    proc_mask(getpid(), &mask);
+    unsigned long long self_now[STAT_FIELDS];
+    long cpu = -1;
+    if (place.self_ok && !proc_stat(getpid(), self_now))
+        cpu = ticks_to_ms(self_now[STAT_UT] + self_now[STAT_ST]) -
+              ticks_to_ms(place.self[STAT_UT] + place.self[STAT_ST]);
+    unsigned long long delay_end = 0;
+    long wait = -1;
+    if (!ts_delay(getpid(), &delay_end) && delay_end >= place.delay_begin)
+        wait = (long)((delay_end - place.delay_begin) / 1000000);
+    fmt_member(row.self, sizeof row.self, mask, cpu, wait);
+    struct member w = {.pid = ap_worker_pid(), .mask = place.inherited,
+                       .cpu_ms = -1, .wait_ms = -1};
+    struct member h = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
+                  c = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
+                  g = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1};
+    member_sample(&w, 1);
+    unsigned long long now[2][8];
+    row.busy[0] = row.busy[1] = -1;
+    if (place.stat_ok && !proc_busy(now)) {
+        for (int core = 0; core < 2; core++) {
+            unsigned long long all = 0, was = 0, idle = 0, was_idle = 0;
+            for (int i = 0; i < 8; i++) {
+                all += now[core][i];
+                was += place.stat[core][i];
+            }
+            idle = now[core][3] + now[core][4];
+            was_idle = place.stat[core][3] + place.stat[core][4];
+            if (all > was && idle >= was_idle)
+                row.busy[core] = (int)((all - was - idle + was_idle) * 100 / (all - was));
+        }
+    }
+    long long pid;
+    unsigned long long born;
+    if (child_identity("hostapd.child", &pid, &born)) {
+        h.pid = pid;
+        h.born = born;
+        member_sample(&h, 0);
+    }
+    if (child_identity("dhcp.child", &pid, &born)) {
+        c.pid = pid;
+        c.born = born;
+        member_sample(&c, 0);
+    }
+    if (child_identity("guard.child", &pid, &born)) {
+        g.pid = pid;
+        g.born = born;
+        member_sample(&g, 0);
+    }
+    fmt_member(row.worker, sizeof row.worker, w.pid > 0 && w.live ? w.mask : place.inherited,
+               w.pid > 0 && w.live ? w.cpu_ms : -1, w.pid > 0 && w.live ? w.wait_ms : -1);
+    if (h.pid)
+        fmt_member(row.hostapd, sizeof row.hostapd, h.live ? h.mask : place.inherited,
+                   h.live ? h.cpu_ms : -1, h.live ? h.wait_ms : -1);
+    else
+        snprintf(row.hostapd, sizeof row.hostapd, "late"); /* no journalled identity: it lost the race */
+    if (c.pid)
+        fmt_member(row.dhcp, sizeof row.dhcp, c.live ? c.mask : place.inherited,
+                   c.live ? c.cpu_ms : -1, c.live ? c.wait_ms : -1);
+    else
+        snprintf(row.dhcp, sizeof row.dhcp, "late");
+    if (g.pid)
+        fmt_member(row.guard, sizeof row.guard, g.live ? g.mask : place.inherited,
+                   g.live ? g.cpu_ms : -1, g.live ? g.wait_ms : -1);
+    else
+        snprintf(row.guard, sizeof row.guard, "late");
+}
+
+void place_chain_sample(void)
+{
+    if (!place.active || place.reported || place.dead || place.why)
+        return;
+    end_snapshot();
+    place.snap = 1;
+}
+
 void place_chain_end(void)
 {
-    if (place.dead) {
-        if (!place.reported) {
-            place.reported = 1;
-            note("ap_cpu unavailable why=%s", place.dead_why);
-        }
+    if (place.reported)
+        return;
+    if (place.dead && !place.snap && !place.active) {
+        /* A later start with the source off: the unavailable row, no traffic. */
+        place.reported = 1;
+        note("ap_cpu unavailable why=%s", place.dead_why);
         if (place.fd >= 0) {
             close(place.fd);
             place.fd = -1;
@@ -495,84 +594,12 @@ void place_chain_end(void)
         return;
     place.active = 0;
     place.reported = 1;
-    int64_t end_ms = wpp_now_ms();
-    place.edge_deadline = mono_ms() + EDGE_END_MS;
-    place.edge_failed = 0;
-    ts_drain();
     if (!place.why) {
-        /* The coordinator: begin-to-end differences, one stat read, one GET. */
-        unsigned mask = 0;
-        proc_mask(getpid(), &mask);
-        unsigned long long self_now[STAT_FIELDS];
-        long cpu = -1;
-        if (place.self_ok && !proc_stat(getpid(), self_now))
-            cpu = ticks_to_ms(self_now[STAT_UT] + self_now[STAT_ST]) -
-                  ticks_to_ms(place.self[STAT_UT] + place.self[STAT_ST]);
-        unsigned long long delay_end = 0;
-        long wait = -1;
-        if (!ts_delay(getpid(), &delay_end) && delay_end >= place.delay_begin)
-            wait = (long)((delay_end - place.delay_begin) / 1000000);
-        char self[40];
-        fmt_member(self, sizeof self, mask, cpu, wait);
-        struct member w = {.pid = ap_worker_pid(), .mask = place.inherited,
-                           .cpu_ms = -1, .wait_ms = -1};
-        struct member h = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
-                      c = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1},
-                      g = {.mask = place.inherited, .cpu_ms = -1, .wait_ms = -1};
-        member_sample(&w, 1);
-        unsigned long long now[2][8];
-        int busy[2] = {-1, -1};
-        if (place.stat_ok && !proc_busy(now)) {
-            for (int core = 0; core < 2; core++) {
-                unsigned long long all = 0, was = 0, idle = 0, was_idle = 0;
-                for (int i = 0; i < 8; i++) {
-                    all += now[core][i];
-                    was += place.stat[core][i];
-                }
-                idle = now[core][3] + now[core][4];
-                was_idle = place.stat[core][3] + place.stat[core][4];
-                if (all > was && idle >= was_idle)
-                    busy[core] = (int)((all - was - idle + was_idle) * 100 / (all - was));
-            }
-        }
-        long long pid;
-        unsigned long long born;
-        if (child_identity("hostapd.child", &pid, &born)) {
-            h.pid = pid;
-            h.born = born;
-            member_sample(&h, 0);
-        }
-        if (child_identity("dhcp.child", &pid, &born)) {
-            c.pid = pid;
-            c.born = born;
-            member_sample(&c, 0);
-        }
-        if (child_identity("guard.child", &pid, &born)) {
-            g.pid = pid;
-            g.born = born;
-            member_sample(&g, 0);
-        }
-        char worker[48], hostapd[32], dhcp[32], guard[32];
-        fmt_member(worker, sizeof worker, w.pid > 0 && w.live ? w.mask : place.inherited,
-                   w.pid > 0 && w.live ? w.cpu_ms : -1, w.pid > 0 && w.live ? w.wait_ms : -1);
-        if (h.pid)
-            fmt_member(hostapd, sizeof hostapd, h.live ? h.mask : place.inherited,
-                       h.live ? h.cpu_ms : -1, h.live ? h.wait_ms : -1);
-        else
-            snprintf(hostapd, sizeof hostapd, "late"); /* no journalled identity: it lost the race */
-        if (c.pid)
-            fmt_member(dhcp, sizeof dhcp, c.live ? c.mask : place.inherited,
-                       c.live ? c.cpu_ms : -1, c.live ? c.wait_ms : -1);
-        else
-            snprintf(dhcp, sizeof dhcp, "late");
-        if (g.pid)
-            fmt_member(guard, sizeof guard, g.live ? g.mask : place.inherited,
-                       g.live ? g.cpu_ms : -1, g.live ? g.wait_ms : -1);
-        else
-            snprintf(guard, sizeof guard, "late");
+        if (!place.snap) /* the failure edge: the snapshot happens here, the row writes at once */
+            end_snapshot();
         note("ap_cpu win_ms=%lld d=%s w=%s h=%s c=%s g=%s busy0=%d busy1=%d",
-             (long long)(end_ms - place.begin_ms), self, worker, hostapd, dhcp, guard,
-             busy[0], busy[1]);
+             (long long)(row.snap_ms - place.begin_ms), row.self, row.worker, row.hostapd,
+             row.dhcp, row.guard, row.busy[0], row.busy[1]);
     } else
         note("ap_cpu unavailable why=%s", place.why);
     if (place.fd >= 0) {

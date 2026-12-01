@@ -1079,6 +1079,9 @@ static int ap_marker_ready(void)
         d.pending_ready_ms = d.ready_ms = wpp_now_ms();
         if (!note_checkpoint("ap_checkpoint ap_ready_ms=%lld dial=%u", (long long)d.ready_ms, d.dial_id))
             note("ap_checkpoint_failed errno=%d", errno);
+        /* The row's end edge runs here, at the first ready observation, and
+           only its journal append waits for the publication point. */
+        place_chain_sample();
     }
     return 1;
 }

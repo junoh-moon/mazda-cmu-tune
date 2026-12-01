@@ -3381,6 +3381,46 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.assertRegex(row[1], rf"w={mask}/-/-",
                          "the replaced worker must print unknown\n" + row[1])
 
+    def test_the_row_window_ends_at_the_first_ready_observation(self):
+        # A held dial must not extend the row's window: the end snapshot is
+        # taken at the first ready observation, the row is still written at
+        # the publication point, and win_ms is launch-to-first-ready.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file("waa-daemon 1000000 5000000\n")
+        marker = Path(self.env["WAA_BLM_BOOT"])
+        marker.unlink()
+        self.block_ap_sleep('[ ! -f "$WAA_BLM_BOOT" ]')
+        self.start(bus=False, ready=False)
+        self.waiting_ap_sleep()
+        self.logged("bca_ready")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.shim.hold = True
+        marker.touch()
+        self.logged(" ap_checkpoint ", 15)
+        self.logged("arm_pending", 15)
+        start_row = re.search(r"^(\d+) ap_start bds=", self.log(), re.M)
+        check_row = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
+        self.assertIsNotNone(start_row)
+        self.assertIsNotNone(check_row)
+        launch_to_ready = int(check_row[1]) - int(start_row[1])
+        time.sleep(1.2)  # the held dial: the old code charged this to the window
+        self.shim.hold = False
+        link.expect(1, 10)
+        self.logged(" ap_cpu ", 15)
+        row = re.search(r"^(\d+) (ap_cpu win_ms=(\d+).*)$", self.log(), re.M)
+        self.assertIsNotNone(row, self.log())
+        win = int(row[3])
+        print(f"S135B3 launch_to_ready={launch_to_ready} win_ms={win} row={row[2][:110]}", flush=True)
+        self.assertLessEqual(win, launch_to_ready + 500,
+                             f"win_ms={win} but launch-to-ready was {launch_to_ready}: the "
+                             "window must end at the first ready observation; the slack is the "
+                             "fork between the begin snapshot and the ap_start row\n" + row[2])
+        self.assertGreaterEqual(win, launch_to_ready - 200,
+                                f"win_ms={win} but launch-to-ready was {launch_to_ready}\n" + row[2])
+
     def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
         # The row's begin must never close inherited descriptors: the ARM
         # shard lost the worker's credentials stdin to a close of fd 0 (the

@@ -180,6 +180,7 @@ int ap_marker_wait_expired(void);
  * begin snapshot is taken as the worker is forked; the row is written when the
  * daemon accepts the worker's ready marker or the start fails or times out. */
 void place_chain_begin(void);
+void place_chain_sample(void);
 void place_chain_end(void);
 int ap_guard(int argc, char **argv);
 int process_generation_live(long long pid, unsigned long long generation);

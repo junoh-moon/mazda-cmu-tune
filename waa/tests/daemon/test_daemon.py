@@ -764,7 +764,8 @@ class Trial(unittest.TestCase):
 
     @physical_case
     def test_session_sleeps_with_stock_radio_debugfs(self):
-        self.account_child_cpu(count_waits=True)
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.radio_session_fixture()
         self.start()
         master, link = self.connect()
@@ -773,12 +774,16 @@ class Trial(unittest.TestCase):
         self.addCleanup(tcp.close)
         self.logged("shim=active")
         time.sleep(2)
-        # Master's 1.5 was on voluntary context switches over a 6 s window.
-        # On the completed-waits counter a 3-wake window is too tight beside
-        # burners (shared16: 1.506 vs 1.5 with healthy about 1.0); a 6-wake
-        # window and 2.0 keep 2x the healthy rate and still catch a runaway
-        # radio poller (which polls many times a second).
-        self.physical_cost("stock radio active", min_wakes=6, wake_limit=2.0)
+        self.start_timeout_clock()
+        # Master's 1.5 was a functional bound on the product's own timer work,
+        # undone here on the driven cadence it named: the fixture counts the
+        # coordinator's poll expirations over a six-driven-second window, and
+        # a fixture wakeup or a stopped process advances neither word. Healthy
+        # is the one-per-second WLAN sample (1.17 with the other periodic
+        # timers); the 650 ms mutant is about 1.7. The completed-waits rate
+        # per host second stays a scored physical measurement (2.0 beside
+        # burners, shared16: healthy about 1.0).
+        self.physical_cost("stock radio active", wake_limit=2.0, timer_limit=1.5, min_driven_s=6)
 
     def diagnostic_projection(self, stepped):
         self.use_clock(stepped=stepped)

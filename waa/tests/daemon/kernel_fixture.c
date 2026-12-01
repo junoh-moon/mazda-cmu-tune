@@ -746,6 +746,36 @@ static const char *ts_comm(pid_t pid)
     }
     return comm;
 }
+/* Under an emulator (qemu) the coordinator's comm is the emulator's name, not
+   the launched binary's: the begin's author keys the binary name, which the
+   comm read cannot see. For the coordinator only, also match the last cmdline
+   token's basename; on a native host it equals the comm, so nothing changes. */
+static const char *ts_bin_name(pid_t pid)
+{
+    static char name[64];
+    name[0] = 0;
+    int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    char cmd_path[64];
+    snprintf(cmd_path, sizeof cmd_path, "/proc/%d/cmdline", pid);
+    int cfd = real_open(cmd_path, O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        char cmd[512];
+        ssize_t got = read(cfd, cmd, sizeof cmd - 1);
+        close(cfd);
+        if (got > 0) {
+            cmd[got] = 0;
+            /* the last NUL-separated token is the binary path */
+            char *arg = cmd;
+            for (char *p = cmd; p < cmd + got; p++)
+                if (!*p && p + 1 < cmd + got && p[1])
+                    arg = p + 1;
+            char *slash = strrchr(arg, '/');
+            snprintf(name, sizeof name, "%.*s", (int)sizeof name - 1,
+                     slash ? slash + 1 : arg);
+        }
+    }
+    return name;
+}
 static ssize_t taskstats(const unsigned char *q, size_t n)
 {
     const char *env = getenv("WAA_TEST_TASKSTATS");
@@ -804,8 +834,15 @@ static ssize_t taskstats(const unsigned char *q, size_t n)
             for (unsigned i = 0; i < ts_fix.auth_n; i++) {
                 struct ts_author *a = &ts_fix.auth[i];
                 int pid_key = atoi(a->key);
+                /* An author keyed by the binary's basename also matches a
+                   process the loader fronts (qemu): its comm is the
+                   interpreter's, its cmdline still names the binary. On a
+                   native host the basename equals the comm, so nothing new
+                   matches there. */
+                const char *bin = ts_bin_name(pid);
                 if ((pid_key > 0 && pid_key == pid) ||
-                    (pid_key <= 0 && !strcmp(a->key, ts_comm(pid)))) {
+                    (pid_key <= 0 && (!strcmp(a->key, ts_comm(pid)) ||
+                                      (*bin && !strcmp(a->key, bin))))) {
                     delay = a->base + a->add * (count - 1);
                     break; /* the first matching line wins, as the file is read top down */
                 }

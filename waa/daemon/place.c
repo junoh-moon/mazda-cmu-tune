@@ -149,19 +149,21 @@ static void ts_drain(void)
 }
 
 /* One validated request-reply round inside the current edge's deadline. The
- * socket is nonblocking (no blocking sendto, no receive timeout), so the
- * deadline alone bounds the edge. Every reply is validated before it is
- * decoded: netlink length, no truncation (MSG_TRUNC), the expected generic
- * netlink family, nlmsg_seq equal to the request's, and - once the caller
- * knows the payload shape - the attribute shapes and the taskstats version.
- * Anything else fails the edge, never becomes data. */
+ * socket is nonblocking (no blocking sendto, no receive timeout). The
+ * deadline bounds the WAIT, not the round: the reply already queued in the
+ * socket is read and validated first, however late it was queued (the
+ * coordinator can stop mid-edge and run again past the deadline); only the
+ * wait for an answer that is not yet there is bounded by the edge's
+ * deadline, so a silent source costs at most that one wait. Every reply is
+ * validated before it is decoded: netlink length, no truncation (MSG_TRUNC),
+ * the expected generic netlink family, nlmsg_seq equal to the request's, and
+ * - once the caller knows the payload shape - the attribute shapes and the
+ * taskstats version. Anything else fails the edge, never becomes data. */
 static int ts_round(int expect_family, int cmd, int at, const void *value, size_t len,
                     void *reply, size_t cap)
 {
     if (place.edge_failed || place.fd < 0)
         return -1;
-    if (place.edge_deadline - mono_ms() <= 0)
-        return ts_fail("get");
     char msg[128] = {0};
     struct nlmsghdr *h = (void *)msg;
     struct genlmsghdr *g = (void *)(msg + NLMSG_HDRLEN);
@@ -194,6 +196,35 @@ static int ts_round(int expect_family, int cmd, int at, const void *value, size_
     if (sent < 0)
         return ts_fail("get");
     for (;;) {
+        struct iovec iov = {.iov_base = reply, .iov_len = cap};
+        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t n;
+        do
+            n = recvmsg(place.fd, &mh, MSG_DONTWAIT);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0) {
+            struct nlmsghdr *rh = reply;
+            if (n < (ssize_t)NLMSG_HDRLEN || (mh.msg_flags & MSG_TRUNC) ||
+                rh->nlmsg_len < NLMSG_HDRLEN || rh->nlmsg_len > (size_t)n)
+                return ts_fail("get");
+            if (rh->nlmsg_type == NLMSG_ERROR) {
+                struct nlmsgerr *err = (void *)NLMSG_DATA(rh);
+                if (rh->nlmsg_len < NLMSG_LENGTH(sizeof *err) || !err->error)
+                    return ts_fail("get");
+                errno = -err->error;
+                return ts_fail("get");
+            }
+            if (rh->nlmsg_seq != (uint32_t)seq)
+                return ts_fail("get");
+            if (rh->nlmsg_type != expect_family)
+                return ts_fail("get");
+            return n;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return ts_fail("get");
+        /* Nothing queued: the one wait the deadline bounds. left shrinks with
+         * the edge, so no iteration polls past it, and each iteration either
+         * reads a datagram or polls once - no spin. */
         int64_t left = place.edge_deadline - mono_ms();
         if (left <= 0)
             return ts_fail("get");
@@ -203,33 +234,6 @@ static int ts_round(int expect_family, int cmd, int at, const void *value, size_
             continue;
         if (rc <= 0)
             return ts_fail("get");
-        struct iovec iov = {.iov_base = reply, .iov_len = cap};
-        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1};
-        ssize_t n;
-        do
-            n = recvmsg(place.fd, &mh, MSG_DONTWAIT);
-        while (n < 0 && errno == EINTR);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            return ts_fail("get");
-        }
-        h = reply;
-        if (n < (ssize_t)NLMSG_HDRLEN || (mh.msg_flags & MSG_TRUNC) ||
-            h->nlmsg_len < NLMSG_HDRLEN || h->nlmsg_len > (size_t)n)
-            return ts_fail("get");
-        if (h->nlmsg_type == NLMSG_ERROR) {
-            struct nlmsgerr *err = (void *)NLMSG_DATA(h);
-            if (h->nlmsg_len < NLMSG_LENGTH(sizeof *err) || !err->error)
-                return ts_fail("get");
-            errno = -err->error;
-            return ts_fail("get");
-        }
-        if (h->nlmsg_seq != (uint32_t)seq)
-            return ts_fail("get");
-        if (h->nlmsg_type != expect_family)
-            return ts_fail("get");
-        return n;
     }
 }
 

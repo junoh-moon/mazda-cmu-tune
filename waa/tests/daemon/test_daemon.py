@@ -3210,6 +3210,26 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.fail_the_start()
         self.logged("ap_cpu unavailable why=family", 20)
 
+    def test_a_reply_queued_past_the_deadline_is_still_read(self):
+        # The fixture stops the coordinator right after the family reply is
+        # queued in the socket: it runs again only after the begin edge's
+        # 20 ms deadline has passed, with the answer already there. A queued
+        # answer is still this request's answer and must be read; only the
+        # wait for an answer that is not yet there is bounded by the deadline
+        # (that refusal stays: test_late_family_reply_past_the_begin_deadline).
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\nstop-on-family\ntrace {trace}\n")
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        stat = Path(f"/proc/{self.daemon.pid}/stat")
+        wait_for(lambda: stat.exists() and stat.read_text().split()[2] == "T",
+                 AP_STALL_WATCHDOG)
+        time.sleep(0.1)  # > 20 ms: the begin edge's deadline passes while stopped
+        os.kill(self.daemon.pid, signal.SIGCONT)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu win_ms=", AP_STALL_WATCHDOG)
+
     def test_silent_family_costs_one_deadline(self):
         # Silent at the family lookup: the begin edge must cost its one
         # 20 ms deadline, not a per-request receive timeout and not the loop.

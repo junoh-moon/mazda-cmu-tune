@@ -275,8 +275,12 @@ replaced. `reverse_reset` then offers nothing for scenario t in
   `reverse assumed rows: 1`, `rev_assumed=3`, one accepted anchor and
   `Assertion '!assumed_rows' failed`; the real code is green (see the
   S136 report for the run counts). The lower reset-window bound is red
-  under a sensor-timeout mutant at 180 ms (and at 220 ms) and green in
-  the real code.
+  under a sensor-timeout mutant at 180 ms and green in the real code. A
+  220 ms mutant is red only in some runs: the worker checks its deadline
+  on 20 ms authored steps, and depending on the phase the drain lands at
+  240 ms (caught) or holds until 280 ms like the real code. The
+  navigation unit test, which drains at exactly 250 ms, catches the
+  220 ms mutant every time.
 
 ## Standstill arithmetic
 

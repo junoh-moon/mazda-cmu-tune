@@ -435,14 +435,38 @@ G3_TOKEN_FILES='g3-last-start g3-worker-boot'
 # The stock side's last audio source and AA resume lines when a SAVE LOGS or
 # INSTALL stop began (survey 2026-11-25: after such a stop the next boot
 # begins on FM; the stock erases its resume info at an ignition-on end).
-# Read only: the uptime, then the last 12 matching lines of the live running
-# log (its last 1 MiB), as time, process and message; serial IDs and MACs are
-# removed. One awk pass, once per stop.
+# process-log archives its 512 KiB running log, advances count.bin, then
+# unlinks the live file. A stock line can straddle the rotation boundary.
 stock_resume_rows() {
     printf 'stock_resume.uptime=%s\n' "$(awk 'NR==1 {print $1}' "$ROOT/proc/uptime" 2>/dev/null)"
-    sr_log=$ROOT/var/log/running_log/log
-    if [ ! -f "$sr_log" ] || [ -L "$sr_log" ]; then printf 'stock_resume.status=no_log\n'; return 0; fi
-    tail -c 1048576 "$sr_log" 2>/dev/null | awk '
+    sr_dir=$ROOT/var/log/running_log
+    sr_log=$sr_dir/log
+    sr_count=$sr_dir/count.bin
+    sr_archive=
+    if [ -f "$sr_count" ] && [ ! -L "$sr_count" ]; then
+        # The little-endian next index is exactly four bytes, from 1 to 10000
+        # after a committed rotation. The next archive may still be incomplete.
+        set -- $(od -An -N5 -tu1 "$sr_count" 2>/dev/null)
+        if [ "$#" -eq 4 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ]; then
+            sr_next=$(($2 * 256 + $1))
+            if [ "$sr_next" -ge 1 ] && [ "$sr_next" -le 10000 ]; then
+                sr_last=$(printf '%s/log_%04d.tar.gz' "$sr_dir" "$((sr_next - 1))")
+                if [ -f "$sr_last" ] && [ ! -L "$sr_last" ] && [ "$(stat -c %s "$sr_last")" -le 131072 ]; then
+                    sr_archive=$sr_last
+                fi
+            fi
+        fi
+    fi
+    [ -f "$sr_log" ] && [ ! -L "$sr_log" ] || sr_log=
+    if [ -z "$sr_archive$sr_log" ]; then printf 'stock_resume.status=no_log\n'; return 0; fi
+    {
+        if [ -n "$sr_archive" ]; then
+            # One member, with a bound on the expanded tar stream as well.
+            gzip -dc "$sr_archive" | head -c 1048576 | tar -xOf - log || printf '\n'
+        fi
+        if [ -n "$sr_log" ]; then tail -c 1048576 "$sr_log"; fi
+    } 2>/dev/null | awk '
+        BEGIN { n=0 }
         /SaveResumeInfo|No Resume|ResumeLastMode|Current Audio Source is|Application name:|setLastModeStack|FindConnectedDeviceSettings/ &&
         !/SetAllSerialIdInfo/ {
             tag=$2; sub(/\[.*/, "", tag)

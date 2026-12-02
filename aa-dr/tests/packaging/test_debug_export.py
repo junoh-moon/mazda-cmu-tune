@@ -238,7 +238,7 @@ class DebugExportTests(unittest.TestCase):
             self.member(tar, 'mx5-aa-dr/logs/trace.0.jsonl')
 
     def test_actual_testmode_and_relevant_process_maps_are_collected(self):
-        (self.root / 'data_persist/testmode.conf').write_text('TDE_TRIG_TEST_MODE\n')
+        (self.root / 'data_persist/testmode.conf').write_text('TDE_TRIG_TEST_MODE\npassword=fixture-only-value\n')
         process = self.root / 'proc/42'
         process.mkdir()
         (process / 'comm').write_text('sm\n')
@@ -327,13 +327,13 @@ class DebugExportTests(unittest.TestCase):
         mod = self.root / 'data_persist/oem-aa-mod'
         mod.mkdir(parents=True, exist_ok=True)
         (mod / 'libpatch-blmjciaapa.so').write_bytes(b'authored patch bytes')
-        (mod / 'libpatch.conf').write_text('authored conf\n')
+        (mod / 'libpatch.conf').write_text('touch = true\nprivate = fixture-only-value\n')
         with self.archive(self.run_export()) as tar:
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             digest = hashlib.sha256(b'authored patch bytes').hexdigest()
             self.assertIn('oem_aa_mod.libpatch-blmjciaapa.so=sha256:%s bytes=20' % digest, report)
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-aa-mod/libpatch.conf.txt')).read(),
-                             b'authored conf\n')
+                             b'touch = true\n')
 
     def test_oem_redirect_fifos_are_metadata_only_and_log_tails_are_bounded(self):
         redirects = self.root / 'tmp/redirlogs'

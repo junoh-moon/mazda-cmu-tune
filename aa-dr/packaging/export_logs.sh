@@ -127,7 +127,10 @@ if [ ! -L "$HERE/startup-result.txt" ]; then
     bounded_file usb/startup-result "$HERE/startup-result.txt"
 fi
 if [ "$persist_ok" = 1 ] && [ ! -L "$persist/testmode.conf" ]; then
-    bounded_file persist/testmode.conf "$persist/testmode.conf"
+    if [ -f "$persist/testmode.conf" ]; then
+        mkdir -p "$stage/persist"
+        head -c 131072 "$persist/testmode.conf" 2>/dev/null | awk '$0=="TDE_TRIG_TEST_MODE" {print; exit}' > "$stage/persist/testmode.conf.txt"
+    fi
 fi
 for source in tmp/smevents.txt tmp/redirlogs/stdout tmp/redirlogs/stderr; do
     if [ -L "$ROOT/$source" ]; then
@@ -290,7 +293,15 @@ if [ "$persist_ok" = 1 ] && [ -d "$persist/oem-aa-mod" ] && [ ! -L "$persist/oem
         printf 'oem_aa_mod.%s=sha256:%s bytes=%s\n' "${oem_mod##*/}" \
             "$(hash "$oem_mod" 2>/dev/null | awk 'NR==1{print $1}')" "$(stat -c %s "$oem_mod" 2>/dev/null || echo unknown)" >> "$report"
     done
-    bounded_file oem-aa-mod/libpatch.conf "$persist/oem-aa-mod/libpatch.conf"
+    patch_conf=$persist/oem-aa-mod/libpatch.conf
+    if [ -f "$patch_conf" ] && [ ! -L "$patch_conf" ]; then
+        mkdir -p "$stage/oem-aa-mod"
+        head -c 131072 "$patch_conf" 2>/dev/null | awk -F= '{
+            sub(/#.*/, ""); gsub(/[[:space:]]/, "")
+            if (NF==2 && $1 ~ /^(touch|use_protocol_v1_6|block_headunit_media_play)$/ && $2 ~ /^(true|false)$/)
+                print $1 " = " $2
+        }' > "$stage/oem-aa-mod/libpatch.conf.txt"
+    fi
 else
     printf 'oem_aa_mod=absent_or_unavailable\n' >> "$report"
 fi

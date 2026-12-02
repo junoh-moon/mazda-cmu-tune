@@ -65,3 +65,5 @@ sh /tmp/mnt/sda1/trial
 - `mp3`·`js`는 셸을 여는 데만 씁니다. 출처는 `USB_ENTRY_NOTICE.md`에 있습니다.
 
 SAVE LOGS의 `stock-resume.txt`와 INSTALL 기록은 최근 순정 오디오 선택 및 복귀 사건 12건의 시각, 사건 종류, 확인된 소스와 숫자 상태를 담습니다. 알 수 없는 앱이나 필드는 `unknown`으로 표시합니다.
+
+진단용 설정 사본에는 `TDE_TRIG_TEST_MODE`와 AA 패치의 `touch`, `use_protocol_v1_6`, `block_headunit_media_play` 참·거짓 값만 기록합니다. 순정 시작 파일과 복구용 원본 사본은 그대로 보관합니다.

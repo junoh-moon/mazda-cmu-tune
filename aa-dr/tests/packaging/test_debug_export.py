@@ -238,6 +238,15 @@ class DebugExportTests(unittest.TestCase):
             self.assertIn('startup_diagnostics_exit=7', report)
             self.member(tar, 'mx5-aa-dr/logs/trace.0.jsonl')
 
+    def test_absent_testmode_preserves_the_release_diagnostics_directory(self):
+        self.assertFalse((self.root / 'data_persist/testmode.conf').exists())
+        with self.archive(self.run_export()) as tar:
+            self.assertTrue(any(m.isdir() and m.name.endswith('/persist') for m in tar),
+                            'missing released diagnostics/persist directory')
+            self.assertFalse(any(m.name.endswith('/persist/testmode.conf.txt') for m in tar))
+            report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('persist/testmode.conf=missing', report.splitlines())
+
     def test_actual_testmode_and_relevant_process_maps_are_collected(self):
         (self.root / 'data_persist/testmode.conf').write_text('TDE_TRIG_TEST_MODE\npassword=fixture-only-value\n')
         process = self.root / 'proc/42'

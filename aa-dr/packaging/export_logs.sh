@@ -152,9 +152,11 @@ if [ ! -L "$HERE/startup-result.txt" ]; then
     bounded_file usb/startup-result "$HERE/startup-result.txt"
 fi
 if [ "$persist_ok" = 1 ] && [ ! -L "$persist/testmode.conf" ]; then
+    mkdir -p "$stage/persist"
     if [ -f "$persist/testmode.conf" ]; then
-        mkdir -p "$stage/persist"
         head -c 131072 "$persist/testmode.conf" 2>/dev/null | awk '$0=="TDE_TRIG_TEST_MODE" {print; exit}' > "$stage/persist/testmode.conf.txt"
+    elif [ ! -e "$persist/testmode.conf" ]; then
+        printf 'persist/testmode.conf=missing\n' >> "$report"
     fi
 fi
 for source in tmp/smevents.txt tmp/redirlogs/stdout tmp/redirlogs/stderr; do

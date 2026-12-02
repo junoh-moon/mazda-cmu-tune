@@ -567,7 +567,7 @@ RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
 RADIO_UPDATES=/lib/firmware/updates
 RADIO_VERSION=/lib/firmware/3.0.35
 RADIO_ACTIVE=/var/run/cmutune-radio-fw/active
-# Only the temporary off/on during INSTALL carries these four files across
+# Only the temporary off/on during INSTALL carries the admission history across
 # radio_clean. Rename on the same filesystem so a cut can resume either move.
 RADIO_SAVED=$BASE/radio-before-touch
 radio_move_history() {
@@ -587,9 +587,9 @@ radio_disarm() {
     # partially removed installation after the last state is gone.
     rm -f "$RADIO/prepared.new" "$RADIO/prepared" "$RADIO/initializing.new" "$RADIO/state.new" || return 1
     if [ "${radio_keep_history:-}" = yes ]; then
-        radio_move_history "$RADIO" "$RADIO_SAVED" state initializing confirm want || return 1
+        radio_move_history "$RADIO" "$RADIO_SAVED" state initializing confirm want start-ready || return 1
     else
-        rm -f "$RADIO/initializing" "$RADIO/state" || return 1
+        rm -f "$RADIO/initializing" "$RADIO/state" "$RADIO/start-ready" || return 1
     fi
     sync
 }
@@ -619,7 +619,7 @@ radio_on() {
     if [ -d "$RADIO_SAVED" ]; then
         # Publish diagnostic state last. A previous install may have saved want.
         [ ! -L "$RADIO_SAVED" ] && rm -f "$RADIO_SAVED/want" &&
-            radio_move_history "$RADIO_SAVED" "$RADIO" initializing confirm state &&
+            radio_move_history "$RADIO_SAVED" "$RADIO" initializing confirm start-ready state &&
             rmdir "$RADIO_SAVED" && sync ||
             { echo 'WARN: radio: cannot restore Wi-Fi admission history'; return 0; }
     fi

@@ -230,7 +230,7 @@ def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     passed, failed = passed + bool(cond), failed + (not cond)
 # The VM uses the stock BusyBox and the stock kernel's /proc/uptime.
-timing = r" ms=[0-9]+/[0-9]+/-/(?:[0-9]+/){3}-/[0-9]+\n"
+timing = r" ms=[0-9]+/[0-9]+/-/(?:[0-9]+/){3}-/[0-9]+ path_ms=[0-9]{1,6} cs=(?:[0-9]+/){4}[0-9]+ cpu1=-\n"
 
 
 def timed_pick(log, label, image):

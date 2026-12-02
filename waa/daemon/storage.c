@@ -284,6 +284,7 @@ int log_key_row(const char *message)
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
                                         "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
+                                        /* The selector's timings and core ticks share one key row, charged by strlen. */
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
                                         "radio_identity", "radio_arm_selector_timeout"};
     char kind[40];

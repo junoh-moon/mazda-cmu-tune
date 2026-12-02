@@ -4948,7 +4948,12 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.advance(.5)
         self.assertEqual(self.arms(), [])
         # Boot 73: daemon at 33.915 s, selector at about 36 s, BLM at 40.875 s.
-        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
+        # Conservative width bound, including six saturated step columns.
+        report = ("radio_pick driver=existing reason=state-unwritable out=2 fw=unknown "
+                  "ms=999999/999999/-/999999/999999/999999/-/999999 path_ms=999999 "
+                  "cs=1000/200/200/349/99999 cpu1=99999/99999/99999")
+        self.assertEqual(len(report) + 2, 182)  # newline and C terminator
+        (self.root / "cmutune-radio").write_text(report + "\n")
         self.advance(1.6)
         try:
             self.logged("ap_start bds=", STALL_SECONDS)

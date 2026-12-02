@@ -9,6 +9,8 @@ static int pending;
 
 static int selector_report_ready(const char *boot)
 {
+    /* The report includes optional path and CPU measurements. Keep room for
+       earlier tagged reports. Timing fields do not participate in readiness. */
     char line[256];
     if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
         return 0;

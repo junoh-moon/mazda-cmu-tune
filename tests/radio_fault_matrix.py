@@ -34,6 +34,7 @@ name=${0##*/}
 point=
 case "$name:$1" in
     cat:*/boot_id) point=boot-id;;
+    boot-id-read:before|boot-id-read:after) point=boot-id; read_side=$1;;
     head:-n) point=read-record-body;;
     cut:-c1-32) point="${FAULT_HASH_FIELD:?unclassified digest pipeline}";;
     wc:-c) point=request-length;;
@@ -123,6 +124,10 @@ at() {
     # its caller was killed. SIGSTOP is intentionally not sent to the parent.
     while [ ! -e "$CASE_DIR/release" ]; do /bin/sleep .03; done
 }
+if [ "$name" = boot-id-read ]; then
+    [ "$(/usr/bin/readlink /proc/$$/fd/0)" = "$CMUTUNE_ROOT/proc/sys/kernel/random/boot_id" ] || exit 99
+    at "$read_side"; exit $?
+fi
 at before || exit $?
 if full_output; then printf x > /dev/full; rc=$?; else "$real" "$@"; rc=$?; fi
 if [ "$point" = insmod ] && [ "$CASE_SCENARIO" = insert-failed ]; then : > "$CASE_DIR/correcting"; fi
@@ -193,7 +198,7 @@ def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="
             version.symlink_to(root / "var/run/cmutune-radio-fw/active")
         mock = case / "tools"
         mock.mkdir()
-        for cmd in ("flock", "stat", "mkdir", "dd", "printf", "echo", "md5sum", "fsync", "cp", "mount", "umount", "mv", "insmod", "ln", "rm", "wc", "awk", "ls", "cat", "head", "cut", "readlink"):
+        for cmd in ("boot-id-read", "flock", "stat", "mkdir", "dd", "printf", "echo", "md5sum", "fsync", "cp", "mount", "umount", "mv", "insmod", "ln", "rm", "wc", "awk", "ls", "cat", "head", "cut", "readlink"):
             write(mock / cmd, WRAPPER)
         # Block the old revocation calls without changing the status of normal rm/mv.
         for cmd in ("rm", "mv"):
@@ -214,6 +219,13 @@ fi\n'''
                   '    esac\n'
                   '}\n'
                   'echo() { "$FAULT_TOOLS/echo" "$@"; }\n')
+        header += '''read_boot_id() {
+    "$FAULT_TOOLS/boot-id-read" before || return 1
+    IFS= command read "$@"; boot_read_rc=$?
+    "$FAULT_TOOLS/boot-id-read" after || return 1
+    return "$boot_read_rc"
+}
+'''
         # cut sees only stdin. Keep the pipeline and its failure semantics;
         # label each distinct digest (the old recipes use the same pipelines).
         labels = (('head -n', 'record-field'), ('md5sum < "$jt"', 'checksum-field'),
@@ -221,6 +233,8 @@ fi\n'''
                   ('"$image"', 'stage-field'), ('"$radio_bytes"', 'stage-field'))
         source_lines = []
         for line in selector.splitlines(keepends=True):
+            if not args.history and "IFS= read -r " in line and "/proc/sys/kernel/random/boot_id" in line:
+                line = line.replace("IFS= read -r ", "read_boot_id -r ")
             if ' | cut -c1-32' in line:
                 label = next((name for signature, name in labels if signature in line), 'other-field')
                 line = line.replace(' | cut -c1-32', f' | FAULT_HASH_FIELD={label} cut -c1-32')
@@ -262,9 +276,12 @@ fi\n'''
     command kill "$@"
 }
 """
+        # Keep the new timed FIFO read in stock ash during these faults.
+        if mode == "held-read" or clock in ("forward", "backward"):
+            launcher = launcher.replace("IFS= read -r radio_state ", "read_at_fault -r radio_state ")
         if mode == "held-read":
             watch += """
-read() {
+read_at_fault() {
     if [ "${2:-}" = radio_state ] && [ -d "$CMUTUNE_ROOT/sys/module/wl12xx" ] &&
         [ -s "$CASE_DIR/child" ]; then
         # The same Live field is captured from the stock kernel in radio_vm_test.
@@ -275,21 +292,22 @@ read() {
         : > "$CASE_DIR/hit"
         while [ ! -e "$CASE_DIR/release" ]; do /bin/sleep .03; done
     fi
-    command read "$@"
+    IFS= command read "$@"
 }
 """
         if clock in ("forward", "backward"):
             # The injected instruction runs in the original ash, on the side of
             # its read/decision under test. No race with Python clock polling.
+            launcher = launcher.replace("IFS= read -r radio_reply ", "read_at_fault -r radio_reply ")
             hook = """
 launcher_tick() {
     [ "$1" = "$FAULT_POINT" ] && [ -d "$CMUTUNE_ROOT/sys/module/wl12xx" ] || return 0
     echo "$CLOCK_TICK 0" > "$CASE_DIR/uptime"
     : > "$CASE_DIR/hit"
 }
-read() {
+read_at_fault() {
     case "$*" in *radio_state*) launcher_tick launcher-live/before;; *radio_reply*) launcher_tick launcher-reply/before;; esac
-    command read "$@"; read_rc=$?
+    IFS= command read "$@"; read_rc=$?
     case "$*" in *radio_state*) launcher_tick launcher-live/after;; *radio_reply*) launcher_tick launcher-reply/after;; esac
     return "$read_rc"
 }
@@ -378,11 +396,21 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if before["row"] and not args.history:
+                    # Up to six digits per millisecond field. The four pre-wake
+                    # intervals share 1749 ticks. The last can reach the path cap.
+                    split = re.search(r" path_ms=(?:-|[0-9]{1,6}) cs=((?:(?:-|[0-9]{1,4})/){4})(?:-|max|[0-9]{1,5}) cpu1=(?:-|[0-9]{1,5}/[0-9]{1,5}/[0-9]{1,5})$",
+                                      before["row"])
+                    assert split and sum(map(int, re.findall(r"[0-9]+", split[1]))) < 1750, before["row"]
+                    widest = re.sub(r"\b(?:ms|path_ms)=[0-9/-]+",
+                                    lambda m: re.sub(r"[0-9]+", "999999", m[0]), before["row"])
+                    assert len(widest.encode("ascii")) + 2 <= 192, widest
                 if not args.history and not point:
                     events = read(case / "events").splitlines()
-                    assert events.index("handoff-fsync/after") < events.index("insmod/before"), "insmod before durable handoff"
                     control = ("wl12xx-diag.ko", "image-stock") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
-                    assert (before["driver"], before["image"]) == control, ("control", scenario, before)
+                    assert (before["driver"], before["image"]) == control, ("control", scenario, before, events)
+                    assert ("insmod/before" in events and "handoff-fsync/after" in events[:events.index("insmod/before")]), (
+                        "missing durable handoff before insmod", scenario, before, events)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
                     assert before["image"] == "image-stock", ("R2: abandoned request published", before)
                 if mode == "held-read" or clock in ("forward", "backward"):
@@ -571,7 +599,7 @@ def follower_matrix(args, recipe):
         # No external clock process races the shell. Each one-second poll
         # advances the kernel, then supplies the corresponding uptime sample.
         write(tools / "sleep", """#!/bin/sh
-case "$1" in 0.2|0.05) exec /bin/sleep .02;; esac
+case "$1" in 0.2|0.18|0.05|0.04|0.02|0.01) exec /bin/sleep .02;; esac
 [ "$1" = 1 ] || exit 99
 if [ "$INIT" = frozen ]; then
     echo '119.00 0' > "$CASE_DIR/uptime"
@@ -658,10 +686,11 @@ def main():
                      "36cd2a12": [("insmod/before", "release", "jump", "fail")]}[args.history]
         else:
             _, events = run_case(args, sources, "", "none")
+            # One helper process per step: the boot id and the firmware pin are read by the shell,
+            # the digests are cut by the shell, and a record temp is removed only when one was left.
             steps = {"stock-hash", "diag-hash", "record-read-hash", "record-write",
                      "record-checksum", "record-checksum-write", "record-fsync", "record-rename",
-                     "boot-id", "read-record-body", "record-field", "checksum-field", "stock-field",
-                     "diag-field", "stock-image-pin", "stock-image-hash", "clear-record-temp",
+                     "boot-id", "read-record-body", "stock-image-hash",
                      "admission-fsync", "handoff-rename", "handoff-fsync", "finish-rename",
                      "directory-fsync", "insmod", "result-row"}
             expected = {f"{step}/{side}" for step in steps for side in ("before", "after")}

@@ -61,6 +61,11 @@ cat > "$M/insmod" <<'SH'
 #!/bin/sh
 b=${1##*/}; n=${b%.ko}; [ "$n" != wl12xx-diag ] || n=wl12xx   # the copy is module wl12xx too
 echo "insmod $b" >> "$CMUTUNE_ROOT/trace"
+case "$b" in wl12xx.ko|wl12xx-diag.ko)
+    if [ -f "$CMUTUNE_ROOT/cpu-stat.end" ]; then
+        /bin/cp "$CMUTUNE_ROOT/cpu-stat.end" "$CMUTUNE_ROOT/proc/stat"
+    fi;;
+esac
 if [ "$b" = wl12xx-diag.ko ] && [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
     printf '101.51 0.00\n' > "$CMUTUNE_ROOT/proc/uptime"
 fi
@@ -99,6 +104,7 @@ if [ "$b" = wl12xx.ko ] && [ -e "$CMUTUNE_ROOT/name-taken" ]; then
     exit 1
 fi
 if [ "$b" = wl12xx.ko ]; then
+    [ ! -f "$CMUTUNE_ROOT/stock-finish-clock" ] || /bin/cat "$CMUTUNE_ROOT/stock-finish-clock" > "$CMUTUNE_ROOT/proc/uptime"
     /bin/date +%s%N > "$CMUTUNE_ROOT/stock-ns"
     sample_image "$CMUTUNE_ROOT/stock-image"
 fi
@@ -154,10 +160,34 @@ if [ -x "$M/md5sum" ]; then mv "$M/md5sum" "$M/md5sum.real"; else ln -s /usr/bin
 cat > "$M/md5sum" <<'SH'
 #!/bin/sh
 if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
+    # The selector reads the three files side by side: the stock module's hash returns only once the
+    # copy's hash has started, and the copy's clock advances only once the firmware hash has started
+    # (the stock module's time is taken before that). Events, each with a bound that leaves a note.
+    await() {
+        n=0
+        while [ ! -f "$CMUTUNE_ROOT/$1" ] && [ "$n" -lt 100 ]; do /bin/sleep .05; n=$((n + 1)); done
+        [ -f "$CMUTUNE_ROOT/$1" ] || echo "$2" >> "$CMUTUNE_ROOT/timed-order"
+    }
     case "${1:-}" in
-        */wl12xx.ko) printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
-        */wl12xx-diag.ko) printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+        */wl12xx.ko)
+            await timed-copy-started 'the copy hash did not start beside the stock module hash'
+            printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+        */wl128x-fw-4-sr.bin) : > "$CMUTUNE_ROOT/timed-stock-read";;
+        */wl12xx-diag.ko)
+            : > "$CMUTUNE_ROOT/timed-copy-started"
+            await timed-stock-read 'no firmware hash beside the copy hash'
+            printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
     esac
+fi
+if [ -f "$CMUTUNE_ROOT/fail-hash" ] && [ "${1##*/}" = "$(/bin/cat "$CMUTUNE_ROOT/fail-hash")" ]; then
+    "$0.real" "$@" && exit 1   # valid-looking digest on stdout, failed read
+fi
+# j_read hashes a pipe from head. j_write hashes the temporary regular file.
+if [ "$#" = 0 ] && [ -f "$CMUTUNE_ROOT/fail-checksum" ]; then
+    if [ -p /dev/stdin ]; then input=read; else input=write; fi
+    if [ "$input" = "$(/bin/cat "$CMUTUNE_ROOT/fail-checksum")" ]; then
+        "$0.real" && exit 1
+    fi
 fi
 if [ -f "$CMUTUNE_ROOT/fail-stock-read" ] && [ "${1:-}" = "$CMUTUNE_ROOT/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin" ]; then
     exit 1
@@ -211,18 +241,26 @@ map() {   # file from to expected-count
     [ "$n" = "$4" ] || { bad "map $2: $n lines, expected $4 (the stock script changed?)"; return; }
     sed "s#$2#$3#g" "$1" > "$1.m" && mv "$1.m" "$1"
 }
-W=$T/start_wifi.sh
-map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
-map "$W" '< /proc/modules' "< $F/proc/modules" 1
-map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
-map "$W" 'FW_RAM=/var/run/cmutune-radio-fw' "FW_RAM=$F/var/run/cmutune-radio-fw" 1
-map "$W" 'radio_lock=/tmp/.mx5dr-mount.lock' "radio_lock=$F/tmp/.mx5dr-mount.lock" 1
-map "$W" 'radio_report=/tmp/cmutune-radio' "radio_report=$F/tmp/cmutune-radio" 1
-map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
-map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
-map "$W" /var/run/start_wifi_ready "$F/var/run/start_wifi_ready" 1
-map "$W" /data_persist/testmode.conf "$F/data_persist/testmode.conf" 1
-chmod +x "$W"
+map_launcher() {
+    W=$1
+    map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
+    map "$W" '< /proc/modules' "< $F/proc/modules" 1
+    map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
+    map "$W" 'FW_RAM=/var/run/cmutune-radio-fw' "FW_RAM=$F/var/run/cmutune-radio-fw" 1
+    map "$W" 'radio_lock=/tmp/.mx5dr-mount.lock' "radio_lock=$F/tmp/.mx5dr-mount.lock" 1
+    map "$W" 'radio_report=/tmp/cmutune-radio' "radio_report=$F/tmp/cmutune-radio" 1
+    if grep -q '^radio_boot_id=' "$W"; then
+        map "$W" 'radio_boot_id=/proc/sys/kernel/random/boot_id' "radio_boot_id=$F/proc/sys/kernel/random/boot_id" 1
+    fi
+    map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
+    map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
+    map "$W" /var/run/start_wifi_ready "$F/var/run/start_wifi_ready" 1
+    map "$W" /data_persist/testmode.conf "$F/data_persist/testmode.conf" 1
+    # Published launchers before the cpu1 field never read this file.
+    if grep -qF '< /proc/stat' "$W"; then map "$W" '< /proc/stat' "< $F/proc/stat" 1; fi
+    chmod +x "$W"
+}
+map_launcher "$T/start_wifi.sh"
 ST=$F/data_persist/cmu-tune/radio/state
 PICK=$F/data_persist/cmu-tune/radio/pick
 PICK_SCRIPT=$PICK.script
@@ -252,6 +290,12 @@ wifi() { PATH=$M:$PATH CMUTUNE_ROOT=$F CMUTUNE_RADIO_CUT=${CUT:-} "$SH_RUN" "$W"
 pick() {
     CMUTUNE_ROOT=$F CMUTUNE_PATH=$M CMUTUNE_RADIO_CUT=${CUT:-} "$SH_DIRECT" "$PICK_SCRIPT" > "$T/out" 2>&1
 }
+# The synchronous entry returns before stock SDIO and interface setup. These
+# record-only fixtures model a completed caller by providing its tail receipt.
+completed_pick() {
+    pick || return $?
+    printf 'boot=%s\n' "$(rec boot)" > "${ST%/*}/start-ready"
+}
 trace() { awk '{n = $NF; sub(/^.*\//, "", n); print ($1 == "insmod" ? n : $0)}' "$F/trace" | tr '\n' ' '; }
 said() { cat "$F/tmp/cmutune-radio" 2>/dev/null; }
 rec() { sed -n "s/^$1=//p" "$ST"; }
@@ -270,6 +314,48 @@ if [ "${2:-}" = --base-update ]; then
         '[ ! -e "$rd/want" ] && [ ! -e "$rd/want.seed" ] && [ ! -e "$rd/.want.new" ]'
     exit "$failn"
 fi
+
+# INSTALL can replace the launcher and selector separately.
+mkdir -p "$T/legacy/patches" "$T/legacy/car"
+for tag in v1.6.9 v1.6.10; do
+    for file in patches/radio_select.py patches/start_wifi_radio.sh car/radio-pick; do
+        git -C "$REPO" show "$tag:$file" > "$T/legacy/$file" || exit 1
+    done
+    python3 -I "$T/legacy/patches/radio_select.py" "$STOCKW" "$T/legacy-start" "$STOCKC" "$T/legacy-config" || exit 1
+    for legacy in selector launcher; do
+        fresh; arm
+        if [ "$legacy" = selector ]; then cp "$T/legacy/car/radio-pick" "$PICK_SCRIPT"
+        else map_launcher "$T/legacy-start"
+        fi
+        wifi
+        check "mixed update with $tag $legacy spends one verified attempt" \
+            'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 1 ] && said | grep -q "^radio_pick driver=diag reason=armed out=1 fw=stock"' \
+            'trace; said; cat "$T/out"'
+        if [ "$legacy" = launcher ]; then
+            check "$tag launcher retains its row without the timing split" '! said | grep -q " cs="'
+        else
+            check "$tag selector leaves worker-only intervals unknown" \
+                'said | grep -Eq " cs=[0-9]+/-/-/-/[0-9]+ cpu1=-$"' 'said'
+        fi
+        mixed_start=$W
+        fresh; arm
+        if [ "$legacy" = selector ]; then cp "$T/legacy/car/radio-pick" "$PICK_SCRIPT"; fi
+        # Stop at the actual SDIO line, after the worker has committed.
+        sed '/^insmod .*wl12xx_sdio.ko$/i\
+exit 72
+' "$mixed_start" > "$T/mixed-cut"
+        W=$T/mixed-cut; wifi; W=$mixed_start
+        check "$tag $legacy cut reached the committed core before SDIO" \
+            '[ "$(cat "$T/rc")" = 72 ] && [ "$(rec out)" = 1 ] && [ ! -e "$F/sdio-state" ]' 'trace; said'
+        boot 2; wifi
+        check "$tag $legacy selects plain stock on the recovery boot" \
+            'ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ]' 'trace; said'
+        boot 3; wifi
+        check "$tag $legacy preserves the remaining attempt after the stock boot" \
+            'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 2 ]' 'trace; said'
+        W=$T/start_wifi.sh
+    done
+done
 
 matrix() {
     fresh; arm || return 1
@@ -300,28 +386,300 @@ if [ "${RADIO_PROOT_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; ex
 
 # /proc/uptime uses two decimals on the car (boot 78's diagnostics/proc/uptime.txt).
 # Step completions advance that clock across a second boundary without sleeps.
+sed "s@/proc/uptime@$F/proc/uptime@g" "$W" > "$T/timed-start"
+W=$T/timed-start
 timed_pick() {
     fresh; arm
-    printf '100.96 0.00\n' > "$F/proc/uptime"
+    # Kernel order as recorded in boot 89's profiler cpu_stat rows. Guest
+    # ticks are already in user/nice. CPU0 and the aggregate are unrelated.
+    printf 'cpu  999 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu1 10 1 20 500 2 3 4 0 2 0\n' > "$F/proc/stat"
+    printf 'cpu  999 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu1 12 4 24 585 9 8 10 7 4 3\n' > "$F/cpu-stat.end"
+    printf '100.80 0.00\n' > "$F/proc/uptime"
+    # Only advance the fixture clock at observable boundaries. The selector
+    # still hashes, commits and replies. The launcher still probes and publishes.
+    cat > "$T/clock-hooks" <<'SH'
+mkfifo() { command mkfifo "$@" && echo '100.90 0' > "$CMUTUNE_ROOT/proc/uptime"; }
+read() {
+    command read "$@" || return $?
+    [ "${radio_state:-}" != live ] || echo '101.99 0' > "$CMUTUNE_ROOT/proc/uptime"
+}
+SH
+    { cat "$T/clock-hooks"; cat "$W"; } > "$T/split-start"
+    mv "$PICK" "$PICK.real"
+    cat > "$PICK" <<'SH'
+#!/bin/sh
+echo '100.96 0' > "$CMUTUNE_ROOT/proc/uptime"
+"$0.real" "$@"; rc=$?
+echo '101.77 0' > "$CMUTUNE_ROOT/proc/uptime"
+exit "$rc"
+SH
+    chmod +x "$PICK"
+    W=$T/split-start
     : > "$F/timed-pick"
     wifi
-    check 'radio_pick times each module hash, firmware step, journal step and insmod in ms' \
-        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(said)" = "radio_pick driver=diag reason=armed out=1 fw=stock ms=70/50/-/150/110/170/-/150" ]' \
-        'trace; said; cat "$T/out"'
+    # both module hashes count from their common start: 100.96 -> 101.03 and 100.96 -> 101.08
+    check 'radio_pick times each module hash from their common start, each journal step and insmod in ms' \
+        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ ! -e "$F/timed-order" ] && [ "$(said)" = "radio_pick driver=diag reason=armed out=1 fw=stock ms=70/120/-/150/110/170/-/150 path_ms=1190 cs=10/6/0/11/22 cpu1=27/7/85" ]' \
+        'trace; said; cat "$T/out" "$F/timed-order"'
 }
 timed_pick
-if [ "${RADIO_TIMING_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
+
+# The helper processes of an admitted start, as the selector starts them. On the car every process start
+# and every flash read on this path waits behind the services the Service Manager starts at the same
+# moment (the same two-process journal step took 20 to 120 ms over boots 80-89), and whatever runs after
+# the copy's insertion delays SDIO directly (kernel stamps of those boots: 0.29 to 0.77 s against 0.02 s).
+mkdir "$T/count"
+for a in awk cat cut flock fsync head insmod md5sum mkdir mv rm; do
+    if [ -x "$M/$a" ]; then next=$M/$a; else next=$(command -v "$a"); fi
+    printf '#!/bin/sh\nlast=-; for last do :; done\necho "%s ${last##*/}" >> "$CMUTUNE_ROOT/applets"\nexec "%s" "$@"\n' "$a" "$next" > "$T/count/$a"
+    chmod +x "$T/count/$a"
+done
+fresh; arm
+CMUTUNE_ROOT=$F CMUTUNE_PATH=$T/count:$M "$SH_DIRECT" "$PICK_SCRIPT" > "$T/out" 2>&1
+sed 's/^rm enter\.[0-9]*$/rm enter.PID/' "$F/applets" > "$T/applets"
+sed '/^insmod /,$d' "$T/applets" | sort | tr '\n' ',' > "$T/applets-before"
+sed '1,/^insmod /d' "$T/applets" | tr '\n' ',' > "$T/applets-after"
+check 'admitted start: one process per hash, lock, record read and journal step before the insertion' \
+    'grep -q "driver=diag reason=armed out=1 fw=stock" "$T/out" && [ "$(cat "$T/applets-before")" = "flock 9,fsync .,fsync .,fsync prepared.new,head state,md5sum -,md5sum -,md5sum wl128x-fw-4-sr.bin,md5sum wl12xx-diag.ko,md5sum wl12xx.ko,mkdir cmutune-radio-fw,mv initializing,mv prepared," ]' \
+    'cat "$T/out" "$T/applets"'
+check 'admitted start: after the insertion only the commit (no hash, no pin lookup) before the row' \
+    '[ "$(cat "$T/applets-after")" = "mv state,fsync .,rm enter.PID," ]' 'cat "$T/applets"'
+for left in file link; do
+    fresh; arm
+    case "$left" in
+        file) echo stale > "${ST%/*}/prepared.new";;
+        link) ln -s "$F/elsewhere" "${ST%/*}/prepared.new";;
+    esac
+    pick
+    check "a stale prepared.new ($left) is cleared before the record is written, never written through" \
+        'grep -q "driver=diag reason=armed out=1" "$T/out" && [ ! -e "$F/elsewhere" ] && [ ! -e "${ST%/*}/prepared.new" ] && [ ! -L "${ST%/*}/prepared.new" ] && [ "$(rec out)" = 1 ]' \
+        'cat "$T/out"; ls -la "${ST%/*}"'
+done
+W=$T/timed-start
+for end in 1200.00 99.99; do
+    fresh; arm; rm "$F/data_persist/mx5-aa-dr/guard/waa-on"
+    echo '100.00 0' > "$F/proc/uptime"
+    echo "$end 0" > "$F/stock-finish-clock"
+    if [ "$end" = 1200.00 ]; then
+        # iowait can decrease. Missing and regressed samples both yield unknown.
+        printf 'cpu 0\ncpu0 0\ncpu1 2 0 0 3 7 0 0 0 0 0\n' > "$F/proc/stat"
+        printf 'cpu 0\ncpu0 0\ncpu1 3 0 0 4 6 0 0 0 0 0\n' > "$F/cpu-stat.end"
+    fi
+    wifi
+    case "$end" in 1200.00) ms=999999; post=max;; *) ms=-; post=-;; esac
+    check "stock decision at $end reports path_ms=$ms at SDIO" \
+        'ready && [ "$(cat "$F/sdio-row")" = "radio_pick driver=stock reason=wireless-off out=- fw=stock path_ms=$ms cs=0/-/-/0/$post cpu1=-" ]' 'trace; said'
+done
+W=$T/start_wifi.sh
+
+# v153f saw stock ash report the worker alive on the first kill -0 after FIFO
+# EOF. Synchronize worker exit to the first probe. Force that one extra live
+# observation in the race case and record the launcher's actual sleep calls.
+cat > "$T/reap-hooks" <<'SH'
+probes=0
+kill() {
+    if [ "$1" = -0 ] && [ "$2" = "$radio_pid" ]; then
+        probes=$((probes + 1))
+        if [ "$probes" = 1 ]; then
+            IFS=' .' read -r t0 cs0 _ < /proc/uptime
+            : > "$CMUTUNE_ROOT/waiting"
+            return 0
+        fi
+        if [ "$probes" = 2 ]; then
+            [ -s "$FW_RAM/reply.$$" ] || echo no-wake >> "$CMUTUNE_ROOT/sleeps"
+            IFS=' .' read -r t1 cs1 _ < /proc/uptime
+            gap=$(((t1-t0)*100 + 1$cs1 - 1$cs0))
+            [ "$gap" -lt 80 ] || echo "late-wake ${gap}cs" >> "$CMUTUNE_ROOT/sleeps"
+            wait "$radio_pid"   # control when the kernel has reaped this test worker
+            [ ! -f "$CMUTUNE_ROOT/race" ] || return 0
+        fi
+    fi
+    command kill "$@"
+}
+sleep() { echo "$1" >> "$CMUTUNE_ROOT/sleeps"; command sleep "$@"; }
+SH
+{ cat "$T/reap-hooks"; cat "$W"; } > "$T/reap-start"
+for case_name in wake race; do
+    fresh; arm; : > "$F/sleeps"
+    [ "$case_name" != race ] || : > "$F/race"
+    cat > "$PICK" <<'SH'
+#!/bin/sh
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ ! -f "$CMUTUNE_ROOT/waiting" ] || break
+    /bin/sleep .02
+done
+[ -f "$CMUTUNE_ROOT/waiting" ] || exit 1
+/bin/sleep .10
+echo '- radio_pick driver=stock reason=wireless-off out=- fw=unknown'
+SH
+    # dash has no timed read. Use bash for the timed-read host fixture.
+    reap_shell=$SH_RUN; [ -z "${TEST_SHELL:-}" ] || reap_shell=bash
+    CMUTUNE_ROOT=$F PATH=$M:$PATH "$reap_shell" "$T/reap-start" > "$T/out" 2>&1; echo $? > "$T/rc"
+    if [ "$case_name" = wake ]; then
+        check 'worker exit wakes the selector wait before a 200 ms poll' \
+            'ready && said | grep -q reason=wireless-off && [ ! -s "$F/sleeps" ]' 'cat "$F/sleeps" "$T/out"'
+    else
+        check 'one short reap re-check avoids the 200 ms poll after EOF' \
+            'ready && [ "$(cat "$F/sleeps")" = 0.02 ] && said | grep -q reason=wireless-off' 'cat "$F/sleeps" "$T/out"'
+    fi
+done
+
+# Boot kernel stamps in the owner’s uploads put the selector well past 1 s
+# (boot 87: compat load to SDIO 2.24 s). Use fixed worker times and real reap.
+{ echo 'sleep() { echo "$1" >> "$CMUTUNE_ROOT/sleeps"; command sleep "$@"; }'; cat "$W"; } > "$T/slow-start"
+for duration in 1.5 2.3; do
+    fresh; arm; : > "$F/sleeps"
+    printf '#!/bin/sh\n/bin/sleep %s\necho "- radio_pick driver=stock reason=wireless-off out=- fw=unknown"\n' "$duration" > "$PICK"
+    CMUTUNE_ROOT=$F PATH=$M:$PATH "$reap_shell" "$T/slow-start" > "$T/out" 2>&1; echo $? > "$T/rc"
+    check "${duration}s worker reaches stock insmod without a polling sleep" \
+        'ready && [ "$(trace)" = "$STOCK_SEQ" ] && said | grep -q reason=wireless-off && ! grep -qvx 0.02 "$F/sleeps"' \
+        'cat "$F/sleeps" "$T/out"; trace; said'
+done
+
+# Failure to create the notification endpoint must not spend an attempt.
+fresh; arm
+{ echo 'mkfifo() { return 1; }'; cat "$W"; } > "$T/no-fifo"
+W=$T/no-fifo; wifi; W=$T/start_wifi.sh
+check 'FIFO creation failure selects stock at SDIO without a debit' \
+    'ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 0 ] && grep -q "driver=stock reason=selector-unavailable " "$F/sdio-row"' \
+    'trace; said'
+
+for module in wl12xx.ko wl12xx-diag.ko; do
+    fresh; arm; echo "$module" > "$F/fail-hash"; wifi
+    check "md5sum error with matching output for $module stays stock" \
+        'ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 0 ]' 'trace; said'
+done
+for operation in read write; do
+    fresh; arm; cp "$ST" "$T/initial-state"; echo "$operation" > "$F/fail-checksum"
+    case "$operation" in read) reason=state-unreadable;; write) reason=state-unwritable;; esac
+    wifi
+    check "record checksum $operation error with matching output preserves state and selects stock" \
+        'ready && [ "$(trace)" = "$STOCK_SEQ" ] && cmp -s "$ST" "$T/initial-state" && said | grep -q "reason=$reason "' 'trace; said'
+done
+fresh; arm; echo wl128x-fw-4-sr.bin > "$F/fail-hash"; wifi
+check 'firmware read error with matching output: the copy is admitted, the image unverified (fw=unknown)' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && said | grep -q "driver=diag reason=armed out=1 fw=unknown"' 'trace; said'
+# The original shell reads the module state itself before SDIO (it does not take the worker's word).
+# Once is the proof: a loaded module is never unloaded, so the follower starts no second reader.
+fresh; arm
+{ echo 'read() { case "$*" in *radio_state*) echo read >> "$CMUTUNE_ROOT/state-reads";; esac; command read "$@"; }'; cat "$W"; } > "$T/probe-start"
+W=$T/probe-start; wifi; W=$T/start_wifi.sh
+check 'accepted copy: the original shell reads initstate once, live, before SDIO' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(cat "$F/sdio-state")" = live ] && [ "$(grep -c read "$F/state-reads")" = 1 ] && said | grep -q "driver=diag reason=armed out=1 fw=stock"' \
+    'cat "$F/state-reads"; trace; said'
+# The reader's answer is there within a few ms: the original shell looks first after 10 ms (the whole
+# wait stays 0.2 s). The reader is held until that first wait has begun, so the order is an event.
+fresh; arm
+cat > "$T/tick-hooks" <<'SH'
+read() {
+    case "$*" in *radio_state*)
+        n=0
+        while [ ! -f "$CMUTUNE_ROOT/first-wait" ] && [ "$n" -lt 100 ]; do command sleep 0.05; n=$((n + 1)); done;;
+    esac
+    command read "$@"
+}
+sleep() {
+    case "$1" in 0.2|0.18|0.02) ;; *) [ -f "$CMUTUNE_ROOT/first-wait" ] || echo "$1" > "$CMUTUNE_ROOT/first-wait";; esac
+    echo "$1" >> "$CMUTUNE_ROOT/waits"
+    command sleep "$@"
+}
+SH
+{ cat "$T/tick-hooks"; cat "$W"; } > "$T/tick-start"
+W=$T/tick-start; wifi; W=$T/start_wifi.sh
+check 'module state reader: first look after 10 ms, then the rest of the 0.2 s bound' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(cat "$F/first-wait")" = 0.01 ] && said | grep -q "driver=diag reason=armed out=1 fw=stock"' \
+    'cat "$F/first-wait" "$F/waits"; trace; said'
+# Only validated fixed vocabulary may enter the report from a damaged record.
+fresh; arm
+sed '2s/.*//; 3c\
+out=broken-field' "$ST" > "$T/damaged"
+cp "$T/damaged" "$ST"; wifi
+check 'a damaged boot and debt field stays stock without copying record text into the row' \
+    'ready && [ "$(trace)" = "$STOCK_SEQ" ] && ! said | grep -q broken-field' 'trace; said'
+# A one-off flash read failure leaves the record intact for the released worker.
+fresh; arm; cp "$ST" "$T/readable-state"
+cp "$T/legacy/car/radio-pick" "$PICK_SCRIPT"  # real v1.6.10 worker
+cat > "$T/read-once" <<'SH'
+read() {
+    if [ ! -e "$CMUTUNE_ROOT/read-error" ] &&
+       [ /proc/self/fd/0 -ef "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/state" ]; then
+        : > "$CMUTUNE_ROOT/read-error"; return 1
+    fi
+    command read "$@"
+}
+SH
+{ cat "$T/read-once"; cat "$W"; } > "$T/transient-state"
+W=$T/transient-state; wifi; W=$T/start_wifi.sh
+check 'one unreadable launcher state header keeps the released worker stock without a debit' \
+    '[ -e "$F/read-error" ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] && cmp -s "$ST" "$T/readable-state"' \
+    'trace; said; cat "$T/out" "$ST"'
+
+# Cut in the stock tail after the diagnostic core returns, before SDIO and ready.
+fresh; arm
+sed '/^radio_note() {/a\
+    case "$radio_line" in "radio_pick driver=diag "*) exit 72;; esac
+' "$W" > "$T/cut-before-sdio"
+W=$T/cut-before-sdio; wifi; W=$T/start_wifi.sh
+check 'power cut after core insertion interrupts the stock tail before SDIO' \
+    '[ "$(cat "$T/rc")" = 72 ] && [ ! -e "$F/sdio-state" ] && ! ready' 'trace; said'
+boot 2; wifi
+check 'boot after interruption before Wi-Fi ready takes the stock path' \
+    'ready && [ "$(trace)" = "$STOCK_SEQ" ]' 'trace; said'
+# A phone can confirm traffic once the interface is up. Kill the stock shell
+# at its later ready marker, with and without that independent confirmation.
+sed '/^touch .*\/start_wifi_ready$/i\
+exit 72
+' "$W" > "$T/cut-before-ready"
+for retry in direct confirmed; do
+    fresh; arm
+    W=$T/cut-before-ready; wifi; W=$T/start_wifi.sh
+    check "$retry cut reached ifconfig without publishing ready" \
+        '[ "$(cat "$T/rc")" = 72 ] && [ "$(trace)" = "$DIAG_SEQ" ] && [ ! -f "$F/var/run/start_wifi_ready" ] && [ "$(rec out)" = 1 ]' 'trace; said'
+    if [ "$retry" = confirmed ]; then echo "boot=$(rec boot)" > "${ST%/*}/confirm"; fi
+    boot 2
+    if [ "$retry" = direct ]; then
+        pick
+        check 'synchronous selector requires stock after an interrupted stock tail' \
+            'said | grep -q "driver=stock " && [ "$(rec out)" = 1 ] && ! grep -q wl12xx-diag "$F/trace"' 'trace; said'
+    else
+        wifi
+        check 'a matching phone confirmation cannot substitute for stock Wi-Fi readiness' \
+            'ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ]' 'trace; said'
+    fi
+done
+# A clean tail earns readiness even when there is no phone to confirm the attempt.
+fresh; arm; wifi
+for tick in 1 2 3 4 5 6 7 8 9 10; do
+    [ -s "${ST%/*}/start-ready" ] && break
+    /bin/sleep .05
+done
+check 'stock readiness is recorded separately from phone confirmation' \
+    '[ "$(cat "${ST%/*}/start-ready")" = "boot=$(rec boot)" ] && [ ! -e "${ST%/*}/confirm" ]' 'trace; said'
+boot 2; wifi
+check 'a completed start without a phone retains the second attempt' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 2 ]' 'trace; said'
 
 # The shipped kernel publishes sysfs at 0x800b0364 before calling init at
 # 0x800b0910. A failed init removes the object. Model each later outcome.
-for late in coming fail live; do
+# A final sysfs probe may return across the boundary even if it began on time.
+cat > "$T/late-read" <<'SH'
+read() {
+    if [ "${2:-}" = radio_state ] && [ -s "$CMUTUNE_ROOT/final-clock" ]; then
+        command read -r edge < "$CMUTUNE_ROOT/final-clock"
+        echo "$edge 0" > "$CMUTUNE_ROOT/uptime"
+        echo live > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+    fi
+    command read "$@"
+}
+SH
+for late in coming fail live live-after; do
     fresh; arm
     cat > "$PICK" <<'SH'
 #!/bin/sh
 dir=$CMUTUNE_ROOT/sys/module/wl12xx
 /bin/mkdir "$dir" && echo coming > "$dir/initstate"
 SH
-    sed "s@/proc/uptime@$F/uptime@g" "$W" > "$T/late-start"
+    { cat "$T/late-read"; sed "s@/proc/uptime@$F/uptime@g" "$W"; } > "$T/late-start"
     echo '100.00 0' > "$F/uptime"
     [ ! -f "$M/sleep" ] || mv "$M/sleep" "$M/sleep.saved"
     cat > "$M/sleep" <<SH
@@ -329,10 +687,12 @@ SH
 case "\$1" in
     1)
         case $late in
-            live) echo live > "$F/sys/module/wl12xx/initstate";;
-            fail) /bin/rm -rf "$F/sys/module/wl12xx";;
-        esac
-        echo '135.00 0' > "$F/uptime";;
+            live|live-after)
+                echo '134.99 0' > "$F/uptime"
+                if [ "$late" = live ]; then echo 135.00; else echo 135.01; fi > "$F/final-clock";;
+            fail) /bin/rm -rf "$F/sys/module/wl12xx"; echo '135.00 0' > "$F/uptime";;
+            coming) echo '135.00 0' > "$F/uptime";;
+        esac;;
     *) /bin/sleep "\$1";;
 esac
 SH
@@ -342,11 +702,14 @@ SH
     case $late in
         coming) expect='! ready && ! grep -q wl12xx_sdio "$F/trace"';;
         fail) expect='ready && [ "$(cat "$F/module-choice")" = wl12xx.ko ]';;
-        live) expect='ready && said | grep -q "reason=late .*fw=unknown"';;
+        live) expect='ready && [ "$(cat "$F/uptime")" = "135.00 0" ] && said | grep -q "reason=late .*fw=unknown"';;
+        live-after) expect='! ready && [ "$(cat "$F/uptime")" = "135.01 0" ] && ! grep -q wl12xx_sdio "$F/trace"';;
     esac
     check "late init $late: stock continuation or bounded stop" "$expect" 'trace; said'
 
 done
+if [ "${RADIO_TIMING_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
+
 bounded_wifi() {
     sed "s@/proc/uptime@$F/uptime@g; s@sleep 1 @/bin/sleep .25 \&\& echo '135.00 0' > $F/uptime @" "$W" > "$T/bounded-start"
     echo '100.00 0' > "$F/uptime"
@@ -567,10 +930,10 @@ fresh; rm -f "$F/data_persist/cmu-tune/radio/pick"; wifi
 check 'selector absent: the stock insertion, the rest as stock' '[ "$(trace)" = "$STOCK_SEQ" ] && ready' 'trace; cat "$T/out"'
 fresh; arm; printf '#!/bin/sh\nexit 1\n' > "$F/data_persist/cmu-tune/radio/pick"; wifi
 check 'selector failing: the stock insertion' '[ "$(trace)" = "$STOCK_SEQ" ] && ready' 'trace; cat "$T/out"'
-fresh; printf '#!/bin/sh\nexit 0\n' > "$F/data_persist/cmu-tune/radio/pick"; wifi
+fresh; arm; printf '#!/bin/sh\nexit 0\n' > "$F/data_persist/cmu-tune/radio/pick"; wifi
 check 'selector answering 0 without loading anything: the stock insertion still' '[ "$(trace)" = "$STOCK_SEQ" ] && ready' 'trace'
 fresh; arm; wifi
-check 'candidate chosen: our copy instead of the stock module, the rest as stock' '[ "$(trace)" = "$DIAG_SEQ" ] && ready && said | grep -q "^radio_pick driver=diag reason=armed out=1 fw=stock$"' 'trace; said; cat "$T/out"'
+check 'candidate chosen: our copy instead of the stock module, the rest as stock' '[ "$(trace)" = "$DIAG_SEQ" ] && ready && said | grep -q "^radio_pick driver=diag reason=armed out=1 fw=stock path_ms=[0-9][0-9]* cs=[0-9][0-9]*/-/-/-/[0-9][0-9]* cpu1=-$"' 'trace; said; cat "$T/out"'
 check 'candidate chosen: the attempt is recorded (boot, out=1) before the insertion' '[ "$(rec boot)" = "$(cat "$F/proc/sys/kernel/random/boot_id")" ] && [ "$(rec out)" = 1 ] && [ "$(rec retired)" = - ]' 'cat "$ST"'
 fresh; arm; mkdir "$F/sys/module/wl12xx"; echo live > "$F/sys/module/wl12xx/initstate"; wifi
 check 'module already loaded (calibration earlier this boot): nothing unloaded or inserted, unscored' '[ "$(trace)" = "compat.ko cfg80211.ko mac80211.ko wl12xx_sdio.ko ifconfig wlan0 up " ] && ready && said | grep -q "driver=existing reason=loaded" && [ "$(rec out)" = 0 ]' 'trace; said'
@@ -598,9 +961,9 @@ rm -f "$F/nvs-missing" "$F/nvs-there"
 fresh; pick
 check 'no record (not installed or REMOVE): stock' 'grep -q "reason=not-armed" "$T/out"' 'cat "$T/out"'
 arm; check 'INSTALL writes the record: out 0, not retired, the two pins' '[ "$(rec out)" = 0 ] && [ "$(rec retired)" = - ] && [ "$(rec stock)" = "$SMD5" ] && [ "$(rec cand)" = "$CMD5" ]' 'cat "$ST"'
-pick; rm -rf "$F/sys/module/wl12xx"; pick
+completed_pick; rm -rf "$F/sys/module/wl12xx"; pick
 check 'a second run in the same boot (module meanwhile gone): stock, no second debit' 'grep -q "reason=repeat" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
-boot 4; pick
+boot 4; completed_pick
 check 'second boot unconfirmed: second attempt (out 2)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
 boot 5; pick
 check 'third boot after two unconfirmed attempts: stock, retired with its reason' 'grep -q "reason=retired-two-unconfirmed" "$T/out" && [ "$(rec retired)" = two-unconfirmed ] && [ ! -d "$F/sys/module/wl12xx" ]' 'cat "$T/out" "$ST"'
@@ -608,11 +971,11 @@ echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tu
 boot 6; pick
 check 'retired stays retired (also with a confirmation)' 'grep -q "reason=retired-two-unconfirmed" "$T/out"' 'cat "$T/out"'
 arm; check 'INSTALL (update) keeps the retirement and the debts' '[ "$(rec retired)" = two-unconfirmed ] && [ "$(rec out)" = 2 ]' 'cat "$ST"'
-fresh; arm; pick; echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
-boot 7; pick
+fresh; arm; completed_pick; echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
+boot 7; completed_pick
 check 'confirmed in the boot of the attempt: the debt is cleared (this attempt is the only one out)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
 echo 'boot=00000001-0000-4000-8000-000000000001' > "$F/data_persist/cmu-tune/radio/confirm"
-boot 8; pick; boot 9; pick
+boot 8; completed_pick; boot 9; pick
 check 'a confirmation of another boot clears nothing: retired after two' 'grep -q "reason=retired-two-unconfirmed" "$T/out"' 'cat "$T/out" "$ST"'
 fresh; arm; head -c 40 "$ST" > "$ST.t"; mv "$ST.t" "$ST"; pick
 check 'a torn record: stock, unscored' 'grep -q "reason=state-unreadable" "$T/out" && [ ! -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
@@ -645,7 +1008,7 @@ for c in 1 2 3 4 5 6; do
     [ ! -d "$F/sys/module/wl12xx" ] || rc=inserted
     seq=''; n=0; : > "$T/cutlog"
     for b in 11 12 13 14; do
-        boot "$b"; pick; cat "$T/out" >> "$T/cutlog"
+        boot "$b"; completed_pick; cat "$T/out" >> "$T/cutlog"
         if grep -q 'driver=diag' "$T/out"; then seq="${seq}diag,"; n=$((n + 1)); else seq="$seq$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; fi
     done
     want='diag,diag,retired-two-unconfirmed,retired-two-unconfirmed,'
@@ -728,7 +1091,7 @@ check 'a version 1 record: read (fw=stock, nothing failed), written back as vers
 for c in 1 2 3 4 5 6 7; do
     fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"; CUT=$c; pick; rc=$?; CUT=
     published=$(loaded); rm -f "$WANT"; seq=''
-    for b in 21 22 23; do boot "$b"; pick; seq="$seq$(fwline)/$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; done
+    for b in 21 22 23; do boot "$b"; completed_pick; seq="$seq$(fwline)/$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; done
     check "image attempt cut $c (published in the cut boot: ${published:-no}): later boots $seq never the image" '[ "$rc" = 70 ] && case "$seq" in *tim*) false;; *) true;; esac && [ -z "$(loaded)" ]' 'cat "$ST"'
 done
 

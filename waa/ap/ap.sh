@@ -59,7 +59,7 @@ REPLY
 mode_query() {
     mode_diag=unavailable
     mode_reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
-        com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_reply="rc=$? ${mode_reply:-}"; why='BLM mode query failed'; return 2; }
+        com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_diag="unavailable rc=$?"; why='BLM mode query failed'; return 2; }
     modes=; sep=; mode_diag='method return'
     while read -r type value rest; do
         [ "$type" = int32 ] || continue
@@ -528,6 +528,13 @@ start_evidence() {
             else if (index($0, "wl12xx: ERROR missing hidden SSID")) event="wl12xx: ERROR missing hidden SSID"
             else if (index($0, "wl12xx: ERROR got a null SSID")) event="wl12xx: ERROR got a null SSID"
             else if (index($0, "wlan0: new bssid")) event="wlan0: new bssid xx:xx:xx:xx:xx:xx"
+            else if (/wl(core|12xx): (ERROR|WARNING) / || /wl(core|12xx): firmware booted/) {
+                if (match($0, /wl(core|12xx): ERROR (ELP wakeup timeout|Tx stuck|command complete timeout|command timed out|failed to initiate cmd remove peer|SCAN failed)/))
+                    event=substr($0, RSTART, RLENGTH)
+                else if (match($0, /wl(core|12xx): (WARNING|firmware booted)/))
+                    event=substr($0, RSTART, RLENGTH)
+                else event="radio driver error"
+            }
             else if (/ ERROR /) event="radio driver error"
             if (event != "") {
                 ts=""

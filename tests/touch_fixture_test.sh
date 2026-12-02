@@ -1447,8 +1447,11 @@ ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log 
     touch_run "$@"; awk '/^--[a-z0-9-]*\|/ {skip = index($0, "--info|") == 1} !skip' "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
 }
 # (a first run settles one-time state, e.g. the first press confirming an install, before comparing)
+# The old logger added an empty stderr heading on each rebaseline check.
+# Remove only that heading from the reference. A new one must still fail the comparison.
 same_flow() { [ -s "$F/touch.ref" ] && ab_run "$F/touch.ref" "$@" > /dev/null &&
-              { ab_run "$F/touch.new" "$@" > "$F/ab.new"; ab_run "$F/touch.ref" "$@" > "$F/ab.ref"
+              { ab_run "$F/touch.new" "$@" > "$F/ab.new"
+                ab_run "$F/touch.ref" "$@" | sed '/^== mx5dr rebaseline --check stderr$/d' > "$F/ab.ref"
                 cmp -s "$F/ab.ref" "$F/ab.new" || { diff "$F/ab.ref" "$F/ab.new" | head -n 20 | sed 's/^/  /'; false; }; }; }
 for setup in 'wreset; base_stick' 'wreset; base_stick; prepared'; do
     eval "$setup"

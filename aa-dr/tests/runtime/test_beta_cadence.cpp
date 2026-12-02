@@ -76,6 +76,7 @@ int main() {
         // Held in GPS_LOST: withdrawn too (tick() publishes only in GPS_LOST
         // or ENGAGED, so nothing can be published during the pause).
         assert(c.state() == R::BETA_WITHDRAWN && has(j, "\"to\":\"WITHDRAWN\",\"reason\":\"cadence_gap\""));
+        assert(c.withdrawn_at() == 8 * S + 2000000);
         assert(c.cadence_fences() >= 1 && has(j, "\"kind\":\"beta_cadence_fence\""));
         // Both streams went silent together: one fence, nothing more.
         assert(c.cadence_fence(j, 8 * S + 3000000) == R::BETA_CADENCE_NONE && c.cadence_fences() == 1);
@@ -96,6 +97,7 @@ int main() {
             // LOST within 10 s, storage unchanged: resumed, no reset ever.
             c.position(j, position(11 * S, A::POSITION_LOST), 11 * S);
             assert(c.state() == R::BETA_GPS_LOST && has(j, "\"from\":\"WITHDRAWN\",\"to\":\"GPS_LOST\",\"reason\":\"cadence_resumed\""));
+            assert(c.withdrawn_at() == 0);
             assert(!c.take_cadence_reset(11 * S) && !c.take_cadence_reset(30 * S));
         } else if (k == 3) {
             // A storage epoch change during the pause: reset at the next turn.

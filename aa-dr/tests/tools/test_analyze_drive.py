@@ -128,6 +128,24 @@ class DriveRows(unittest.TestCase):
         for row in (dict(f, d=f["d"][:16]), dict(f, d=f["d"][:15] + [-2, 0, 0]), dict(f, d=f["d"][:15] + [0, 0, 10000])):
             self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
 
+    def test_exit_withdrawal_groups(self):
+        dr = [5998, 260, 225, 130]
+        wd = [3000, "cadence_gap"]
+        for groups in ({}, {"dr": dr}, {"wd": wd}, {"dr": dr, "wd": wd}):
+            with self.subTest(groups=groups):
+                row = dict(exit_jump(1, 165000), **groups)
+                report = consume([boot(), row])
+                self.assertNotIn("malformed_drive_row", codes(report))
+                entry, = report["drive_data"]["exits"]
+                self.assertEqual({k: entry[k] for k in ("dr", "wd") if k in entry}, groups)
+
+    def test_malformed_exit_withdrawal_groups(self):
+        for groups in ({"dr": None}, {"dr": [1, 2, 3]}, {"dr": [1, 2, True, 4]},
+                       {"wd": None}, {"wd": [1]}, {"wd": [1.5, "cadence_gap"]},
+                       {"wd": [1, "unknown"]}):
+            with self.subTest(groups=groups):
+                self.assertFalse(audit.drive_row_valid(dict(exit_jump(1, 165000), **groups)))
+
     def test_tunnel_map_keys(self):
         # Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
         # optional keys on schema 2 exit_jump rows of a locked outage.

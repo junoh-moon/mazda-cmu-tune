@@ -29,6 +29,11 @@ callback after a gap already has a fix or BETA never selected a DR position. The
 and then `wd` within the 930-byte row limit. Recording adds no row and
 keeps the drive-data budget below 800,000 bytes per hour.
 
+The PC analyzer includes each optional group in the JSON exit report when present.
+It flags the row as malformed if `dr` contains anything other than four integers
+(including null bearing components), or if `wd` lacks the two expected values,
+an integer and a known withdrawal reason.
+
 ## Reverse parking and the next garage start
 
 In BETA with garage carry enabled, the collector subscribes to the BCM gear

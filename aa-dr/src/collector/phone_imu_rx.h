@@ -79,15 +79,14 @@ inline void init_buckets(Bucket b[R_KINDS]) {
     b[R_LINK].init(10 * SEC_NS, 6);   // connect/disconnect/signal/poll changes
     b[R_BT].init(60 * SEC_NS, 4);     // bds watch events
 }
-// pimu_link rows with a D-Bus error name/message have their own bucket (the
+// pimu_link rows with a D-Bus error class have their own bucket (the
 // drops are counted with R_LINK so the pimu_drop schema is unchanged).
 inline void init_err_bucket(Bucket& b) { b.init(300 * SEC_NS, 4); }
 static const uint64_t DROP_PERIOD_NS = 60 * SEC_NS;
 // Longest row of each kind, by construction (numbers are clamped, strings are
 // bounded); tests/collector/test_phone_imu.cpp formats the extremes.
-// A pimu_link row with a D-Bus error carries the error name (<= 64) and the
-// start of its message (<= 80), both sanitised.
-static const size_t ERR_NAME = 64, ERR_MSG = 80;
+// A pimu_link error carries a fixed error class and the consecutive count.
+static const size_t ERR_NAME = 64;
 static const size_t MAX_LINK_ERR_ROW = 384;
 static const size_t MAX_SYNC_ROW = 128, MAX_LINK_ROW = 200, MAX_BT_ROW = 128, MAX_DROP_ROW = 220, MAX_BOOT_ROW = 160;
 // Repeated D-Bus failures: one row per distinct error name, then every 10th
@@ -248,25 +247,23 @@ private:
         for (size_t i = 0; in[i] && j + 1 < cap; ++i) { char ch = in[i]; out[j++] = (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') ? ch : '_'; }
         out[j] = 0;
     }
-    // Message text: readable (a double quote becomes ', a backslash /), JSON-safe, bounded.
-    static void clean_msg(const char* in, char* out, size_t cap) {
-        size_t j = 0;
-        for (size_t i = 0; in[i] && j + 1 < cap; ++i) {
-            char ch = in[i];
-            out[j++] = ch == '"' ? '\'' : ch == '\\' ? '/' : (ch >= 32 && ch < 127) ? ch : '_';
-        }
-        out[j] = 0;
+    static const char* error_class(const char* name) {
+        static const char* const known[] = {
+            DBUS_ERROR_FAILED, DBUS_ERROR_NO_REPLY, DBUS_ERROR_UNKNOWN_METHOD,
+            DBUS_ERROR_NO_SERVER, DBUS_ERROR_FILE_NOT_FOUND, DBUS_ERROR_SERVICE_UNKNOWN,
+            DBUS_ERROR_NAME_HAS_NO_OWNER, DBUS_ERROR_BAD_ADDRESS, DBUS_ERROR_DISCONNECTED, DBUS_ERROR_ACCESS_DENIED, DBUS_ERROR_NO_MEMORY,
+            "mx5dr.AuthFailed", "mx5dr.AuthTimeout", "mx5dr.HelloFailed", "signature"
+        };
+        for (const char* value : known) if (name && !strcmp(name, value)) return value;
+        return "other";
     }
-    // svc/cs/st: -1 = not applicable. name/msg (D-Bus error) only when name is set.
+    // svc/cs/st: -1 = not applicable. Only numeric PTYs and known error classes reach flash.
     void link_row(uint64_t now, const char* ev, const char* why, int err, unsigned cs, unsigned st,
-                  long long svc = SERVICE_ID, const char* name = 0, const char* msg = 0, unsigned n = 0) {
-        char p[24], w[24], nm[ERR_NAME + 1], ms[ERR_MSG + 1], extra[ERR_NAME + ERR_MSG + 48], row[ROW];
-        clean(path_, p, sizeof p); clean(why ? why : "", w, sizeof w);
-        extra[0] = 0;
-        if (name) {
-            clean(name, nm, sizeof nm); clean_msg(msg ? msg : "", ms, sizeof ms);
-            snprintf(extra, sizeof extra, ",\"name\":\"%s\",\"msg\":\"%s\",\"n\":%u", nm, ms, n > 9999 ? 9999u : n);
-        }
+                  long long svc = SERVICE_ID, const char* name = 0, unsigned n = 0) {
+        char p[24], w[24], extra[ERR_NAME + 32] = "", row[ROW];
+        clean(pts_path(path_) ? path_ : "", p, sizeof p); clean(why ? why : "", w, sizeof w);
+        if (name)
+            snprintf(extra, sizeof extra, ",\"name\":\"%s\",\"n\":%u", name, n > 9999 ? 9999u : n);
         snprintf(row, sizeof row, "{\"kind\":\"pimu_link\",\"m\":%llu,\"ev\":\"%s\",\"why\":\"%s\",\"path\":\"%s\",\"svc\":%lld,\"cs\":%lld,\"st\":%lld,\"err\":%d%s}",
                  (unsigned long long)(now / MS_NS), ev, w, p, svc, cs == 0xFFFFFFFFu ? -1LL : (long long)cs,
                  st == 0xFFFFFFFFu ? -1LL : (long long)st, err, extra);
@@ -463,9 +460,9 @@ private:
         conn_ = dbus_connection_open_private(o_.bca_bus_address, &e);
         if (conn_ && !bus_register(&e)) { dbus_connection_close(conn_); dbus_connection_unref(conn_); conn_ = 0; }
         if (!conn_) {
-            const char* name = dbus_error_is_set(&e) && e.name ? e.name : "unknown";
+            const char* name = error_class(dbus_error_is_set(&e) ? e.name : 0);
             if (err_row_due(name, last_bus_err_, &bus_fail_))
-                link_row(now, "bus", "unavailable", 0, 0xFFFFFFFFu, 0xFFFFFFFFu, SERVICE_ID, name, dbus_error_is_set(&e) ? e.message : "", bus_fail_);
+                link_row(now, "bus", "unavailable", 0, 0xFFFFFFFFu, 0xFFFFFFFFu, SERVICE_ID, name, bus_fail_);
         }
         if (conn_) {
             bus_fail_ = 0; last_bus_err_[0] = 0;
@@ -644,10 +641,10 @@ private:
             // ServiceUnknown/NameHasNoOwner = no BCA on this bus, Failed = BCA
             // internal); a reply of the wrong shape is "signature".
             bool is_err = dbus_error_is_set(&e);
-            const char* name = is_err && e.name ? e.name : "signature";
+            const char* name = error_class(is_err ? e.name : "signature");
             if (err_row_due(name, last_query_err_, &query_fail_))
                 link_row(now, "poll_error", is_err ? "error" : "signature", 0, 0xFFFFFFFFu, 0xFFFFFFFFu, SERVICE_ID,
-                         name, is_err && e.message ? e.message : "", query_fail_);
+                         name, query_fail_);
         }
         dbus_error_free(&e);
     }

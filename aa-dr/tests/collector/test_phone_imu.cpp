@@ -152,12 +152,12 @@ static void unit() {
              18446744073709551615ULL / MS_NS, "silence_reopen_xx", "12345678901234567890123", "1234567890123456789012", -2147483647LL - 1,
              4294967294LL, 4294967294LL, -2147483647 - 1);
     assert(strlen(big) + 1 <= MAX_LINK_ROW);
-    // ... and with a D-Bus error name (64), message (80) and count (own bucket).
-    std::string name(ERR_NAME, 'N'), msg(ERR_MSG, 'M');
+    // ... and with a D-Bus error class (at most 64 bytes) and count (own bucket).
+    std::string name(ERR_NAME, 'N');
     snprintf(big, sizeof big, "{\"kind\":\"pimu_link\",\"m\":%llu,\"ev\":\"%s\",\"why\":\"%s\",\"path\":\"%s\",\"svc\":%lld,\"cs\":%lld,\"st\":%lld,\"err\":%d"
-             ",\"name\":\"%s\",\"msg\":\"%s\",\"n\":%u}",
+             ",\"name\":\"%s\",\"n\":%u}",
              18446744073709551615ULL / MS_NS, "silence_reopen_xx", "12345678901234567890123", "1234567890123456789012", -2147483647LL - 1,
-             4294967294LL, 4294967294LL, -2147483647 - 1, name.c_str(), msg.c_str(), 9999u);
+             4294967294LL, 4294967294LL, -2147483647 - 1, name.c_str(), 9999u);
     assert(strlen(big) + 1 <= MAX_LINK_ERR_ROW);
     snprintf(big, sizeof big, "{\"kind\":\"bt_watch\",\"m\":%llu,\"ev\":\"%s\",\"why\":\"%s\",\"pid\":%ld,\"after_ms\":%llu}",
              18446744073709551615ULL / MS_NS, "config", "args_changed", 2147483647L, 9999999999ULL);

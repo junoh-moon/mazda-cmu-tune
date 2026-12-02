@@ -68,18 +68,15 @@ proc_ticks() {
             for (i = 1; i < ARGC; i++) {
                 file = ARGV[i] "/stat"
                 while ((getline < file) > 0) {
-                    if (sample == "mid") {
-                        n = $0
-                        sub(/^[0-9]+ \(/, "", n)
-                        sub(/\) [^)]*$/, "", n)
-                        gsub(/ /, "_", n)
-                        r = $0
-                        sub(/.*\) /, "", r)
-                        split(r, f, " ")
-                        print "ticks_mid", $1, n, f[12], f[13]
-                    } else {
-                        print $1, $2, $14, $15
-                    }
+                    n = $0
+                    sub(/^[0-9]+ \(/, "", n)
+                    sub(/\) [^)]*$/, "", n)
+                    gsub(/ /, "_", n)
+                    r = $0
+                    sub(/.*\) /, "", r)
+                    split(r, f, " ")
+                    if (sample == "mid") print "ticks_mid", $1, n, f[12], f[13]
+                    else print $1, "(" n ")", f[12], f[13]
                 }
                 close(file)
             }
@@ -95,7 +92,7 @@ proc_rss() {
                 file = ARGV[i] "/status"
                 rss = name = ""
                 while ((getline < file) > 0) {
-                    if (/^Name:/) name = $2
+                    if (sub(/^Name:[[:space:]]*/, "")) { name = $0; gsub(/ /, "_", name) }
                     if (/^VmRSS:/) rss = $2
                 }
                 close(file)

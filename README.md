@@ -35,7 +35,7 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 
 ## 부팅 기록
 
-부팅 약 60초에 기록기는 awk 한 번으로 프로세스별 누적 CPU tick을 읽습니다. `ticks_mid_at=`와 `ticks_mid_end=`는 앞뒤의 가동 시간(초)입니다. 두 값의 차이로 읽는 데 걸린 시간을 구하십시오. 사이에 `ticks_mid <pid> <comm> <utime> <stime>`을 PID 디렉터리의 글로브 순서대로 기록하며, 이름의 공백은 `_`로 적습니다. 약 180초 스냅숏의 CPU와 RSS도 각각 awk 한 번으로 읽습니다. CPU는 같은 PID 순서로, RSS는 내림차순으로 기록합니다. 도중에 사라진 프로세스는 건너뜁니다.
+부팅 약 60초에 기록기는 awk 한 번으로 프로세스별 누적 CPU tick을 읽습니다. `ticks_mid_at=`와 `ticks_mid_end=`는 앞뒤의 가동 시간(초)입니다. 두 값의 차이로 읽는 데 걸린 시간을 구하십시오. 사이에 `ticks_mid <pid> <comm> <utime> <stime>`을 PID 디렉터리의 글로브 순서대로 기록하며, 이름의 공백은 `_`로 적습니다. 약 180초 스냅숏의 CPU와 RSS도 각각 awk 한 번으로 읽습니다. CPU는 같은 PID 순서로, RSS는 내림차순으로 기록합니다. 두 섹션 모두 이름의 공백은 `_`로 적으며, CPU 섹션에서는 이름을 괄호로 감쌉니다. 도중에 사라진 프로세스는 건너뜁니다.
 
 중간 읽기의 awk가 실패하면 `ticks_mid_end=` 앞에 `ticks_mid_failed=<status>`를 기록합니다. 스냅숏에서도 같은 방식으로 해당 섹션에 `rss_kb_failed=<status>` 또는 `cpu_ticks_failed=<status>`를 기록합니다. `<status>`는 셸이 받은 awk 종료 상태입니다. 실패한 섹션에는 중단 전까지 읽은 행이 남을 수 있습니다.
 

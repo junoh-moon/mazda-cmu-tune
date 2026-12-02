@@ -249,6 +249,17 @@ class DebugExportTests(unittest.TestCase):
             self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/maps.txt')).read(),
                              b'authored mapped libmx5dr.so\n')
 
+    def test_process_list_exposes_ticks_without_helper_arguments(self):
+        # Layout from the kernel stat used in tests/car_fixture_test.sh.
+        proc = self.root / 'proc/765'
+        proc.mkdir()
+        (proc / 'stat').write_text('765 (ping) S 1 1 1 0 -1 0 0 0 0 0 123 37 0 0 20 0 1 0 900 1024 11\n')
+        (proc / 'cmdline').write_bytes(b'ping\0-c1\000192.0.2.91\0')
+        with self.archive(self.run_export()) as tar:
+            matches = [m for m in tar if m.name.endswith('/processes.txt')]
+            self.assertTrue(matches, 'SAVE missing process identity and ticks')
+            self.assertIn(b'765 ping 123 37 11\n', tar.extractfile(matches[0]).read())
+
     def test_real_launcher_comm_names_of_the_three_services_are_collected(self):
         # Real CMU form (2026-10-04): comm L_<svc>, argv "/jci/sm/sm_svclauncher -l <svc> ...".
         for pid, name in ((51, 'jciAAPA'), (52, 'jciLDS'), (53, 'jciVBS'), (54, 'jciAudio')):

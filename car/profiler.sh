@@ -237,8 +237,6 @@ snapshot() {
         for f in "$ROOT"/proc/irq/[0-9]*/smp_affinity; do
             [ -r "$f" ] || continue; i=${f%/smp_affinity}; echo "${i##*/} $(cat "$f" 2>/dev/null)"
         done
-        echo "--- ps"; ps 2>/dev/null
-        echo "--- top"; top -b -n 1 2>/dev/null | head -40
         echo "--- smctl"; timeout -t 10 /jci/sm/smctl -g 2>&1 | head -200
         echo "--- smevents"; head -c 65536 "$ROOT/tmp/smevents.txt" 2>/dev/null
     } >> "$tmp" 2>/dev/null

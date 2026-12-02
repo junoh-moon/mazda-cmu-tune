@@ -598,7 +598,7 @@ CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/prof
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
 # the earlier lines keep their places and formats; the new ones only add lines
-check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- interrupts|--- smp_affinity irq mask|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
+check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- interrupts|--- smp_affinity irq mask|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
 check 'profiler: no polled milestones, one line says where they are' '! grep -q "^milestone " "$log" && [ "$(grep -c "^milestones=smevents$" "$log")" = 1 ]'
 # no /proc/stat and no stock logs in this fixture: said so, nothing else breaks
 check 'profiler: per-core CPU unavailable is said three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 123.45 unavailable$" "$log")" = 3 ]'
@@ -950,7 +950,7 @@ check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -
 # the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
 # interrupts per CPU and each IRQ's allowed cores (shapes of the car's /proc: kernel 3.0 stat, interrupts)
 checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && [ "$(sed -n -e "s/^cpu_stat mid .*/mid/p" -e "s/^ticks_mid_at=.*/start/p" -e "s/^ticks_mid 4242 .*/row/p" -e "s/^ticks_mid_end=.*/end/p" "$log" | tr "\n" " ")" = "mid start row end " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
-checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- ps/p" "$log"'
+checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- smctl/p" "$log"'
 # boot.sh moves itself (the profiler, the Meters daemon) off the stock service's core 0 to core 1
 # (BusyBox 1.19.2 taskset -p, run under qemu: the child keeps nice 19 and gets core 1); the record
 # says the profiler's niceness, last core and allowed cores

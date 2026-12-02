@@ -309,9 +309,27 @@ bounded_command() {
     bounded_file "$capture_key" "$stage/$capture_key.command" "$capture_end"
     rm -f "$stage/$capture_key.command"
 }
+# The CMU BusyBox ps includes all command arguments, including link probes.
+# Read stat instead. RSS is in pages; utime and stime are kernel ticks.
+process_summary() {
+    awk 'BEGIN {
+        print "pid comm utime stime rss_pages"
+        for (i=1;i<ARGC;i++) {
+            path=ARGV[i]
+            if ((getline line < path)>0) {
+                name=line; sub(/^[0-9]+ \(/,"",name); sub(/\) [^)]*$/,"",name); gsub(/[[:space:]]/,"_",name)
+                pid=line; sub(/ .*/,"",pid)
+                sub(/.*\) /,"",line)
+                if (split(line,f," ")>=22) print pid,name,f[12],f[13],f[22]
+            }
+            close(path)
+        }
+        exit
+    }' "$ROOT"/proc/[0-9]*/stat
+}
+bounded_command processes process_summary
 if [ -z "$ROOT" ]; then
     bounded_command uname uname -a
-    bounded_command processes ps
     bounded_command kernel-log dmesg
     bounded_command usb-space df -Pk "$dest"
     [ "$persist_ok" != 1 ] || bounded_command persist-space df -Pk "$persist"

@@ -127,6 +127,9 @@ PY
 # Native BusyBox ash can run its own awk applet ahead of PATH. The function
 # routes every invocation through the counter, then into the selected real awk.
 cat > "$F/run" <<'RUN'
+# BusyBox ps and top can append the helper command line to its process name.
+ps() { echo '  999 root ping -c1 192.0.2.91'; }
+top() { echo '  999 root ping -c1 192.0.2.91'; }
 awk() { "$CMUTUNE_ROOT/bin/awk" "$@"; }
 . "$1"
 RUN
@@ -140,6 +143,10 @@ sed -n '/^--- rss_kb /,/^--- cpu_ticks /{ /^[0-9]/p; }' "$log" > "$F/actual.rss"
 sed -n '/^--- cpu_ticks /,/^--- interrupts/{ /^[0-9]/p; }' "$log" > "$F/actual.cpu"
 
 failed=0
+if grep -qF '192.0.2.91' "$log"; then
+    echo 'FAIL profiler: helper argument reached persistent boot record'
+    failed=1
+fi
 for kind in mid rss cpu; do
     rows=$(wc -l < "$F/actual.$kind")
     if cmp -s "$F/expected.$kind" "$F/actual.$kind"; then

@@ -16,6 +16,16 @@ checkv() { if eval "$2"; then ok "$1"; else bad "$1"; eval "$3" 2>&1 | sed 's/^/
 
 F=$(mktemp -d)
 trap 'rm -rf "$F"' EXIT
+# On the car /bin/fsync is a link to the stock BusyBox. With qemu-arm -L,
+# ash can stat that guest link but an external exec searches the host.
+# Route that applet through the same stock binary as radio_pick_test.sh.
+if [ -n "${QEMU_ARM:-}" ]; then
+    mkdir -p "$F/stock-tools"
+    printf '#!/bin/sh\nexec "%s" -L "%s" "%s/bin/busybox" fsync "$@"\n' \
+        "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$F/stock-tools/fsync"
+    chmod 0755 "$F/stock-tools/fsync"
+    PATH=$F/stock-tools:$PATH; export PATH
+fi
 mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/gui/apps/system/js" "$F/jci/opera/opera_home" "$F/jci/scripts" "$F/data/log" "$F/data_persist" "$F/tmp" \
          "$F/proc/sys/kernel/random"
 cp "$VERSION_INI" "$F/jci/version.ini"

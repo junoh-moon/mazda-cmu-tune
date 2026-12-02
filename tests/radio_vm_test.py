@@ -159,6 +159,10 @@ for m in ('compat/compat.ko', 'net/wireless/cfg80211.ko', 'net/mac80211/mac80211
     stock_file(MOD + m, 0o644)
 put('jci/scripts/start_wifi.sh', script)
 put('data_persist/cmu-tune/radio/pick', open(os.path.join(PKG, 'radio-pick'), 'rb').read())
+native = os.path.join(PKG, 'radio-native')
+if not os.path.isfile(native):
+    raise SystemExit('FAIL packaged native admission worker missing')
+put('data_persist/cmu-tune/radio/pick-native', open(native, 'rb').read())
 put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
 put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
@@ -197,7 +201,13 @@ def write_initrd(name, files):
         emit('TRAILER!!!', 0)
 write_initrd('initrd.gz', files)
 os.makedirs(os.path.join(OUT, 'first'))
-write_initrd('first/initrd.gz', {k: v for k, v in files.items() if k != want})
+first = {k: v for k, v in files.items() if k != want}
+pick_path = 'data_persist/cmu-tune/radio/pick'
+mode, shell = first[pick_path]
+# A silent preflight fallback must not pass the native kernel insertion test.
+assert shell.count(b'        pick prepare;;') == 1
+first[pick_path] = mode, shell.replace(b'        pick prepare;;', b'        exit 83;;')
+write_initrd('first/initrd.gz', first)
 os.makedirs(os.path.join(OUT, 'full'))
 write_initrd('full/initrd.gz', {**files, 'full-tmp': (stat.S_IFREG | 0o600, b'')})
 # the stock control: the same initrd without the selector (an INSTALL interrupted, or REMOVE's first step)

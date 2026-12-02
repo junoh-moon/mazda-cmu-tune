@@ -194,16 +194,24 @@ def main():
     # Meters: GUI files as they are, the daemon built for the CMU (glibc 2.11, ARMv7 softfp)
     shutil.copytree(os.path.join(REPO, 'meters/gui'), os.path.join(out, 'meters/gui'))
     if a.arm_cc:
+        native = os.path.join(out, 'radio-native')
+        run([a.arm_cc, '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror', '-s', '-o', native,
+             *[os.path.join(REPO, 'car/radio', name) for name in ('pick.c', 'operation.c', 'md5.c')]])
+        with open(native + '.md5', 'w') as f:
+            f.write(md5(native) + '\n')
         exe = os.path.join(out, 'meters/cmumetersd')
         run([a.arm_cc, '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror', '-o', exe,
              os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm', '-lrt'])
-        info = subprocess.run(['readelf', '-hA', exe], capture_output=True, text=True).stdout
-        if 'ARM' not in info:
-            raise SystemExit('meters daemon is not an ARM binary')
-        syms = subprocess.run(['readelf', '-sW', '--dyn-syms', exe], capture_output=True, text=True).stdout
-        newest = max((tuple(int(x) for x in v.split('.')) for v in re.findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
-        if newest > (2, 11):
-            raise SystemExit(f'meters daemon needs GLIBC {newest}; the CMU has 2.11')
+        for program in (native, exe):
+            info = subprocess.run(['readelf', '-hAlWd', program], capture_output=True, text=True, check=True).stdout
+            if 'Machine:' not in info or not re.search(r'Machine:\s+ARM\b', info) or '/lib/ld-linux.so.3' not in info:
+                raise SystemExit(f'incompatible ARM executable: {program}')
+            if program == native and set(re.findall(r'NEEDED.*?\[(.*?)\]', info)) != {'libc.so.6'}:
+                raise SystemExit('native radio worker requires a library outside the stock libc')
+            syms = subprocess.run(['readelf', '-sW', '--dyn-syms', program], capture_output=True, text=True, check=True).stdout
+            newest = max((tuple(int(x) for x in v.split('.')) for v in re.findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
+            if newest > (2, 11):
+                raise SystemExit(f'{program} needs GLIBC {newest}; the CMU has 2.11')
         os.chmod(exe, 0o755)
     else:
         print('WARNING: no --arm-cc: package without the Meters daemon (not releasable)')

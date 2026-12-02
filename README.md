@@ -82,6 +82,7 @@ node tests/meters_gui_test.js
 
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 터치 설치기 전체 테스트에도 `--arm-cc`로 만든 Wi-Fi 진단 레시피가 필요합니다. 테스트는 이 입력이 없으면 시작 단계에서 빌드 명령을 안내합니다.
+ARM 빌드에는 Wi-Fi 드라이버의 부팅 시 사용 여부를 결정하는 실행 파일도 포함됩니다. 설치기는 임시 파일의 MD5를 패키지 값과 대조하고 동기화한 뒤 `radio/pick-native`로 교체합니다. 파일이 없거나 실행할 수 없거나 시작 전 자체 검사에 실패하면 기존 셸이 선택을 수행합니다. 선택을 시작한 뒤 작업자가 중단되면 원래 부팅 스크립트가 커널 상태를 확인합니다. 초기화 기록이 남은 다음 부팅에서는 순정 드라이버를 사용합니다.
 대화창과 재시작 감시가 로그를 닫은 뒤 결과를 읽습니다. 잠금 검사는 파일 잠금을 직접 잡고, 프로파일러 검사는 2초 대기 단계에 맞춰 기록을 발행합니다.
 
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.

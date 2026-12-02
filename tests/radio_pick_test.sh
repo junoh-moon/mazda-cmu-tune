@@ -298,6 +298,34 @@ if [ "${2:-}" = --base-update ]; then
     exit "$failn"
 fi
 
+# A prepare call can use the installed native worker. Only its pure
+# protocol check can fall back to the shell on this ignition.
+native_dispatch() {
+    fresh; arm || return 1
+    native_dir=${ST%/*}
+    cat > "$native_dir/pick-native" <<'NATIVE'
+#!/bin/sh
+printf '%s\n' "$1" >> "$CMUTUNE_ROOT/native-calls"
+case "$1" in
+    check-v1) [ ! -f "$CMUTUNE_ROOT/reject-check" ];;
+    prepare) exit 93;;
+    *) exit 94;;
+esac
+NATIVE
+    chmod 0755 "$native_dir/pick-native"
+    : > "$F/reject-check"; wifi
+    check 'native preflight rejection admits through shell once' \
+        '[ "$(cat "$F/native-calls")" = check-v1 ] && ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 1 ]'
+    boot 2; rm "$F/reject-check" "$F/native-calls" 2>/dev/null; wifi
+    check 'native prepare failure goes to launcher with no second admission' \
+        '[ "$(cat "$F/native-calls")" = "$(printf "check-v1\nprepare")" ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ] && [ ! -e "$F/tmp/cmutune-radio" ]'
+    boot 3; chmod 0644 "$native_dir/pick-native"; wifi
+    check 'nonexecutable native worker uses the shell' \
+        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 2 ]'
+}
+native_dispatch
+if [ "${RADIO_NATIVE_DISPATCH_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
+
 # INSTALL can replace the launcher and selector separately.
 mkdir -p "$T/legacy/patches" "$T/legacy/car"
 for tag in v1.6.9 v1.6.10; do

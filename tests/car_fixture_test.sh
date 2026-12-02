@@ -113,6 +113,8 @@ check 'phase1 on: three syslog lines differ (the console, the user filter, the R
 check 'phase1 on: the GUI logger checks per-app levels on the car, the maintenance app at warn' '[ "$(m5 "$F/jci/gui/framework/js/Log.js")" = "$(want /jci/gui/framework/js/Log.js)" ] && [ "$(m5 "$F/jci/gui/common/js/logDefaults.js")" = "$(want /jci/gui/common/js/logDefaults.js)" ] && grep -q "\"schedmaint\" : \"warn\"" "$F/jci/gui/common/js/logDefaults.js"'
 
 RD=$F/data_persist/cmu-tune/radio
+check 'INSTALL publishes the verified executable native Wi-Fi worker' \
+    '[ -x "$RD/pick-native" ] && cmp -s "$RD/pick-native" "$PKG/radio-native" && [ "$(m5 "$RD/pick-native")" = "$(cat "$PKG/radio-native.md5")" ]'
 check 'package: the diagnostic module recipe is there (built with --arm-cc, as the release is)' '[ -f "$PKG/recipes/wl12xx-diag.grow" ] && [ -f "$PKG/recipes/wl12xx-diag.ours" ]'
 RPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/wl12xx-diag.grow" 2>/dev/null)
 check 'phase1 on: the diagnostic module made from the car'"'"'s stock module (pinned md5), the stock module untouched' '[ -n "$RPIN" ] && [ "$(m5 "$RD/wl12xx-diag.ko")" = "$RPIN" ] && cmp -s "$F/$WLKO" "$ROOTFS/$WLKO" && [ ! -e "$RD/wl12xx-diag.ko.new" ] && [ ! -e "$RD/wl12xx-diag.ko.new.tmp" ]'
@@ -210,6 +212,12 @@ o=$(radio_menu 3)
 check 'selector copy failure leaves the old executable disarmed from challengers' \
     '[ ! -e "$RD/want" ] && [ ! -e "$RD/fw-tim/$fw_name" ] && cmp -s "$F/$WLFW" "$ROOTFS/$WLFW"'
 mv "$PKG/radio-pick.saved" "$PKG/radio-pick"
+cp "$PKG/radio-native" "$F/native-original"
+printf x >> "$PKG/radio-native"
+o=$(radio_menu 3)
+check 'a damaged USB worker disables the old native binary and leaves shell admission installed' \
+    '[ ! -e "$RD/pick-native" ] && [ ! -e "$RD/pick-native.new" ] && [ -x "$RD/pick" ] && [ -f "$RD/state" ]'
+mv "$F/native-original" "$PKG/radio-native"
 rm -f "$PKG/recipes/fw-psi.bin" "$PKG/recipes/fw-tim.bin" "$PKG/fw-tim.bin" "$PKG/fw-psi.bin"
 mkdir -p "$F/lib/firmware/updates"
 : > "$RD/updates-ours"

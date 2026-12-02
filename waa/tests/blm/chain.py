@@ -329,16 +329,7 @@ def stock_teardown(text, rc, retired):
     f = re.search(r"^PEER crash signal|glibc detected \*\*\*", text, re.M)
     if f and f.start() < d:
         raise TeardownFault("teardown: fault before aap_destroy_session returned")
-    # SIGABRT from glibc's abort() is delivered by qemu-user to an arbitrary thread (measured: a record
-    # in pthread_cond_wait of another thread), so a SIGABRT record that follows a glibc report names the
-    # receiving thread, not the fault; every other crash record must not name the shim.
-    for rec in re.finditer(r"^PEER crash signal (\d+).*\n((?:PEER crash (?!signal).*\n)*)", text, re.M):
-        g = text.find("glibc detected", d)
-        if rec.group(1) == "6" and 0 <= g < rec.start():
-            continue
-        if "libwaa" in rec.group(2):
-            raise TeardownFault("teardown: a crash record names the shim (libwaa)")
-    df = re.search(r"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=\S+ again", text, re.M)
+    df = re.search(r"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=(0x[0-9a-fA-F]+) again", text, re.M)
     if not f and rc is not None:
         if rc == 0 and "ServiceTerm -> 0" in text[d:] and "blm_host exit" in text[d:]:
             if df:
@@ -353,7 +344,24 @@ def stock_teardown(text, rc, retired):
     if not df or df.start() < u or (f and f.start() < df.start()):
         raise TeardownFault("teardown: fault or hang after UnInit not preceded by the second "
                             "JCIDBUS_destroy_conn_poll of the same pointer (not the stock double free)")
-    kind = "abort" if "glibc detected" in text[d:] else "crash" if f else "hang"
+    abort = None
+    for report in re.finditer(r"glibc detected \*\*\*[^\n]*", text):
+        address = re.search(r": double free or corruption \([^)]+\): (0x[0-9a-fA-F]+) \*\*\*", report[0])
+        if not address or int(address[1], 16) != int(df[1], 16):
+            raise TeardownFault("teardown: allocator report does not identify the repeated free")
+        if abort is None:
+            abort = report.start()
+    for rec in re.finditer(r"^PEER crash signal (\d+)[^\n]*\n((?:PEER crash (?!signal)[^\n]*\n?)*)", text, re.M):
+        # qemu-user may deliver glibc's SIGABRT to a different thread.
+        if rec[1] == "6" and abort is not None and abort < rec.start():
+            continue
+        if "libwaa" in rec[2]:
+            raise TeardownFault("teardown: a crash record names the shim (libwaa)")
+        if not (rec[1] == "11"
+                and re.search(r"^PEER crash pc=.* /[^ ]*/libc\.so[^ ]* \((?:c?free)\)$", rec[2], re.M)
+                and re.search(r"^PEER crash lr=.* /[^ ]*/libjcicommon\.so[^ ]* \(MEM_Free\)$", rec[2], re.M)):
+            raise TeardownFault("teardown: crash outside the recorded stock allocator stack")
+    kind = "abort" if abort is not None else "crash" if f else "hang"
     if kind == "hang" and "ServiceTerm ->" in text[df.start():]:
         raise TeardownFault("teardown: ServiceTerm returned, yet the process did not exit")
     TEARDOWNS[kind] += 1
@@ -390,6 +398,12 @@ def teardown_selftest():
             "stock abort after UnInit out accepted": stock_teardown(_TD + _ABORT, 134, True) == "stock-double-free:abort",
             "stock SIGSEGV in free <- MEM_Free accepted": stock_teardown(_TD + _SEGV, 0, True) == "stock-double-free:crash",
             "stock hang after the second destroy accepted": stock_teardown(_TD, None, True) == "stock-double-free:hang",
+            "unrelated crash after the second destroy fails": fails(
+                _TD + _SEGV.replace("(cfree)", "(poll)"), 0, True),
+            "unrelated allocator report after the second destroy fails": fails(
+                _TD + _ABORT.replace("double free or corruption (!prev)", "malloc(): memory corruption"), 134, True),
+            "allocator abort for a different pointer fails": fails(
+                _TD + _ABORT.replace("0x00025488", "0x12345"), 134, True),
             "fault before destroy fails": fails(_SEGV + _TD, 0, True),
             "fault with a libwaa frame fails": fails(_TD + _SEGV.replace("libjcicommon.so+0xcc1c (MEM_Free)",
                                                                          "libwaa-jciaapa.so+0x1234 (?)"), 0, True),

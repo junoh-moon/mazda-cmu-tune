@@ -30,8 +30,14 @@ makes the adapter open the live file, so discovery has PCM and FPS_60. The test 
 guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
 cases for development.
 
+The fake phone paces AAC units on an absolute schedule: within a run of units, unit n is due
+n × 21.333 ms after the run's first one, as a phone paced by its audio clock. A fixed wait after each
+send ran about 12 % slow on an idle node (the send and the timer wake-up add about 3 ms per unit); the
+media device then starved and the capture got 10–15 ms zero runs, so `stop-start` lost its 1.5 kHz
+windows.
+
 `three-then-gap` sends three AAC units, waits six seconds, then paces the remaining
-units with a 21.333 ms wait after each send. It requires at least 2.0 seconds of 1 kHz in the media-device
+units on that schedule. It requires at least 2.0 seconds of 1 kHz in the media-device
 capture. Each complete 100 ms window earns 0.1 seconds when its left channel has
 180–230 sign changes. Silence inside a window can lower that count.
 

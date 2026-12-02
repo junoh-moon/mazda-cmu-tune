@@ -37,8 +37,8 @@ python3 tools/release_build.py --version 1.1.0 \
 1. **사전 확인**
    - 작업 트리가 깨끗한지
    - 버전 표시가 일치하는지
-   - 비공개 입력이 있는지: 차량 `/jci/sm`, 순정 rootfs(`private/firmware/...`), `aa-dr/tools/m3-toolchain`, `aa-dr/private-data/osm/tunnels-v1.bin`(md5 고정)
-2. **aa-dr**: `build_arm.py`(고정 툴체인) → `make_usb_zip.py --default-mode BETA --tunnel-md5 <고정값>`. ZIP 이름 규칙(`mazda-aa-dr-v<ver>.zip`)과 계약 1은 유지합니다.
+   - 비공개 입력이 있는지: 차량 `/jci/sm`, 순정 rootfs(`private/firmware/...`), `aa-dr/tools/m3-toolchain`. 터널 DB(`aa-dr/private-data/osm/tunnels-v1.*`)는 md5 고정이 아니라 릴리즈 때마다 최신 OSM extract로 다시 만듭니다(아래 2번).
+2. **aa-dr**: `build_arm.py`(고정 툴체인) → `make_usb_zip.py --default-mode BETA`. ZIP 이름 규칙(`mazda-aa-dr-v<ver>.zip`)과 계약 1은 유지합니다. 터널 DB의 md5 고정은 없습니다: ZIP은 이번 릴리즈가 빌드한 그 데이터베이스만 싣고, `make_bundle.sh`가 빌드 때 그 파일에서 `tunnels-v1.bin.sha256`을 만들고 `make_usb_zip.py`가 그것을 검사하므로 상수 핀은 필요 없습니다("이 ZIP은 정확히 이 DB를 싣는다").
 3. **cmu-tune**: `build_package.py`. Meters 데몬은 같은 툴체인으로 빌드합니다.
 4. **외부 패키지**: 고정한 판과 sha256으로 받습니다. 다르면 멈춥니다.
    - TouchTune `v1.2.1` `TouchTune-1.2.1.zip` (sha256 `3397a541…dc68`)
@@ -48,6 +48,15 @@ python3 tools/release_build.py --version 1.1.0 \
 7. **릴리즈 노트 초안**: 직전 태그부터의 `git log`를 경로별로 나눠 씁니다(cmu-tune: 루트, aa-dr: `aa-dr/`). 외부 패키지 판과 sha256, 실행한 게이트와 재사용한 게이트도 적습니다.
 
 aa-dr 별도 파이프라인(`aa-dr/tools/release/*`)은 위 단계로 옮기고, standalone 전제(저장소 clone, `v*` 태그 push, `mazda-aa-dr` 저장소에 게시)는 버립니다. 게이트 스크립트(`tests/gates/*`)는 그대로 씁니다.
+
+### 3.1 터널 DB 재생성 (2026-12-02)
+
+소유자 규칙 "릴리즈 때마다 그 시점의 최신 OSM을 쓴다"에 따라 `./release.sh aadr`는 `preflight` 다음, 다른 무엇이 `TUNNEL_DB_DIR`을 읽기 전에 `aa-dr/tools/refresh_tunnel_db.sh "$TUNNEL_DB_DIR"`를 실행합니다. 이 스크립트는 Geofabrik `south-korea-latest.osm.pbf`(실제 주소는 `https://download.geofabrik.de/asia/south-korea/…`로 넘어감)와 그 옆의 `.md5` 파일을 받아 검증하고, `tools/osm_tunnels.py`를 오늘의 매니페스트와 같은 매개변수(기본 도로 등급, simplify 2 m, 최대 체인 30 km, .bin은 500 m부터)로 다시 돌립니다. 새 `tunnels-v1.json.gz`/`.bin`/`.manifest.json`은 임시 이름으로 빌드되고 완성되면 한꺼번에 갈아끼우므로 실패한 실행은 기존 DB를 그대로 둡니다. 받기·체크섬·빌드 중 하나라도 실패하면 릴리즈는 원인을 적고 멈춥니다(기존 DB로 조용히 진행하지 않습니다). 같은 날 `aadr`을 여러 번 불러도 다시 빌드하지 않습니다: 세 파일이 있고 매니페스트의 `source.md5`가 서버 체크섬과 같으면 "already current"만 출력합니다. Geofabrik의 매일 재발행을 넘기는 릴리즈는 한 번 더 빌드하므로 뒤쪽 게이트 ZIP이 고정된 ZIP보다 새 DB를 담습니다. 빌더는 `nice -n 10`으로 돕니다. DB가 아직 없는 호스트는 `preflight`가 그 파일을 요구하므로 갱신을 `preflight` 앞에서 먼저 합니다.
+
+- 의도적으로 기존 DB로 릴리즈하려면 `REL_TUNNEL_REFRESH=keep ./release.sh aadr …` — 게이트 요약 파일에 대문자로 "NOT REFRESHED"와 그 DB의 `osm_timestamp`를 적습니다.
+- extract(약 290 MB)는 저장소 밖 캐시(`${XDG_CACHE_HOME:-$HOME/.cache}/mazda-aa-dr-osm/`)에 두고, 서버 체크섬이 바뀌지 않았으면 재사용합니다. extract를 재배포하거나 저장소에 두지는 않습니다.
+- 재생성은 빌드 단계이지 검증이 아닙니다(소유자 규칙: 검증은 릴리즈 전에 끝난다). 갱신된 DB를 읽는 검증 단계는 따로 없고, 검증 쪽 입력은 고정된 사본 `aa-dr/private-data/osm/tunnels-v1-2026-10-13.json.gz`를 씁니다(`aa-dr/tools/README_MAP_AID.md`).
+- 이 릴리즈가 실은 데이터가 어느 extract인지는 ZIP 안 `tunnels-v1.manifest.json`의 `source.osm_timestamp`가 알려 줍니다. pyosmium(`pip install --user osmium`)은 갱신이 실제로 빌드하는 호스트에만 필요합니다(데이터베이스가 이미 최신이면 없어도 "already current"로 끝나고, `./release.sh check`는 없어도 문제로 세지 않고 안내만 하며, `unified`와 `REL_TUNNEL_REFRESH=keep`은 필요 없습니다). 다운로드는 curl이나 wget, 둘 다 없으면 python3 urllib로 합니다.
 
 ## 4. USB 구성
 

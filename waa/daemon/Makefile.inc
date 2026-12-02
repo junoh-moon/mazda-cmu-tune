@@ -92,11 +92,11 @@ test: test-calllink
 
 $(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -lpthread -o $@
 
 $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
 	@mkdir -p $(@D)
-	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -lpthread -o $@
 
 $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)

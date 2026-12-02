@@ -35,7 +35,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
-    SEG = 2112 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
+    SEG = 2113 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -637,8 +637,8 @@ class Storage(unittest.TestCase):
         seed = row("link seed=1", 100)
         paths = [row(f"stall_path at={i}", 200) for i in range(8)]
         detail = row("cpu sample=1", 100)
-        # At a fixed clock, fill the 32 KiB ordinary bucket to its 80-byte floor.
-        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        # At a fixed clock, fill the 33 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(33792 - 100 - 100 - 80, 200)
         events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
         rows = self.rows_at([seed, *paths, "!detail " + detail, *events, row("bca beyond_floor=1", 100)])
         self.assertEqual(sum(r.startswith("bca ") for r in rows), len(events), "ordinary events admitted")
@@ -672,8 +672,8 @@ class Storage(unittest.TestCase):
         warm = row("bca warm=1", 100)  # the row that takes the discarded refill
         short = "short_path 1 " + row("video_short 1 01000000 2t", self.SHORT_ROW)
         detail = row("cpu sample=1", 100)
-        # At a fixed clock fill the 32 KiB ordinary bucket to its 80-byte floor.
-        full, tail = divmod(32768 - 100 - 100 - 80, 200)
+        # At a fixed clock fill the 33 KiB ordinary bucket to its 80-byte floor.
+        full, tail = divmod(33792 - 100 - 100 - 80, 200)
         events = [row(f"bca i={i}", 200) for i in range(full)] + [row(f"bca i={full}", tail)]
         rows = self.rows_at([seed, "+600000", warm, short, "!detail " + detail, *events,
                              row("bca beyond_floor=1", 100)])
@@ -838,16 +838,18 @@ class Storage(unittest.TestCase):
         # the credit and the borrow spent to the byte, then one row more
         fill = [row(i) for i in range(room // 100)] + ([row(998, room % 100)] if room % 100 else []) + [row(999)]
         # the fill's last row is refused and writes the count alone (once a minute); the rest stays pending
+        # The second spend ends a few bytes short of the borrow floor (the admitted exit row spent some
+        # refill), so one minimal radio row drains below the 31-byte exit row's reach before it.
         rows = self.rows_at(fill + ["bca first=1", "bca second=1", "finish reason=disconnected failures=0",
                                     "!final disconnected", "+1000000", "exit reason=sigterm", "!final exit"]
-                            + [row(i) for i in range(room // 100 + 1)] + ["bca third=1", "exit reason=sigterm",
-                                                                            "!final exit"])
+                            + fill + [row(997, 28)]
+                            + ["bca third=1", "exit reason=sigterm", "!final exit"])
         self.assertNotIn("finish reason=disconnected failures=0", rows)
         counts = [r for r in rows if r.startswith("log_rate_limited")]
         self.assertEqual(counts, ["log_rate_limited dropped=1 bulk=0",
                                   "log_rate_limited dropped=3 bulk=0 end=disconnected end_row=dropped",
                                   "log_rate_limited dropped=1 bulk=0",
-                                  "log_rate_limited dropped=2 bulk=0 end=exit end_row=dropped"])
+                                  "log_rate_limited dropped=3 bulk=0 end=exit end_row=dropped"])
         # nothing pending and the exit row written: no final row
         self.assertEqual(rows.count("exit reason=sigterm"), 1)
         self.assertEqual(rows[-1], counts[-1])
@@ -1599,6 +1601,41 @@ class Storage(unittest.TestCase):
         self.assertRegex(next(r for r in rows if r.startswith("resources transport=wireless sample=active")),
                          r" tcpopt=\S+$")
 
+    def test_a_quiet_gap_without_a_car_side_timeout_is_no_freeze(self):
+        """q26f: a still screen without music detects about one 'stall' a second, but the car's TCP had
+        nothing it could not deliver. stall= counts every detected event (also events shorter than
+        300 ms); sto= counts only the minute's events with a car-side retransmission timeout in
+        progress, so a quiet gap keeps stall= above zero and sto= at 0/0. FIXTURE_CENSUS alternates
+        one-second silences with no backoff and no tcpi_retransmits (storage_fixture.c car)."""
+        self.env["FIXTURE_CENSUS"] = "1"
+        _, rows = self.car_session(2)
+        links = [r.decode() for r in rows if b" link " in r]
+        self.assertTrue(links, rows)
+        for link in links:
+            count = int(re.search(r" stall=(\d+)/", link).group(1))
+            self.assertGreater(count, 0, link)
+            self.assertIn(" sto=0/0 ", link)
+
+    def test_an_event_with_a_car_side_timeout_counts_in_sto_with_its_ms(self):
+        """The tcpstall session's lost event (20.4-23.5 s, tcp=3/3/3) is the one event of its minute
+        with a car-side retransmission timeout in progress; the held (10.2-12.0 s, tcp=0/0/0) and
+        capped (40-56 s) ones are quiet gaps. stall= counts all three, sto= only the lost one, with
+        its own milliseconds."""
+        _, _, rows = self.tcp_stall_session("disconnected")
+        link = next(r for r in rows if r.startswith("link "))
+        self.assertIn(" stall=3/20900/16000 ", link)
+        self.assertIn(" sto=1/3100 ", link)
+
+    def test_sto_resets_with_the_minute_like_stall(self):
+        """The car fixture's bad minute repeats every minute: one held stall (seconds 10-11) and one
+        lost one (seconds 40-41, tcpi_retransmits 1 then 2 with the backoff). Every link row of the
+        session must read the same sto=1/2000, never a carry-over 2/4000."""
+        _, rows = self.car_session(2)
+        links = [r.decode() for r in rows if b" link " in r]
+        self.assertTrue(links, rows)
+        for link in links:
+            self.assertIn(" stall=2/5000/3000 sto=1/2000 ", link)
+
     def test_a_constant_firmware_counter_cannot_satisfy_the_delta_assertions(self):
         """The fixture's counter must rise between the two reads: with FIXTURE_FCS_CONSTANT the exact
         deltas are zero, so the assertions in test_stall_rows_... would fail for a constant answer."""
@@ -2075,11 +2112,13 @@ class Storage(unittest.TestCase):
             f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999"
             f" g={c3}/{c3}/{c3} keys={c3} first={t}") + 1  # first=: once a session (C12)
         # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
-        # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
+        # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5; stall=
+        # and sto= take stall='s own count/total digits (events begin at the once-per-second lookup,
+        # so a count stays two digits even in a late flush; the totals mirror stall=)
         d7 = "9" * 7
         widest["link"] = 12 + len(
             f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
-            f" stall=99/999999/99999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
+            f" stall=99/999999/99999 sto=99/999999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} hfp=1 bca=1.99,2.99,4.99,6.99,16.99"
             f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
         # Five saturated deltas, ten stall reads plus the boundary read, and a uint32 millisecond cost.
@@ -2179,10 +2218,10 @@ class Storage(unittest.TestCase):
         trace += [row("stall_path", 210)] * 7 + ["!stall_final"]
         trace += [f"short_path {m} " + self.short_row(m) for m in range(1, 6)]
         trace += ["!short_final"]
-        # Spend the 32 KiB burst and 8 KiB key borrow, then write exactly
+        # Spend the 33 KiB burst and 8 KiB key borrow, then write exactly
         # 280 B per five seconds. None of the subsequent ordinary refills
         # can pay for the refused event or a closing row at the borrow floor.
-        trace += [row("radio", 280)] * 145 + [row("radio", 272)]
+        trace += [row("radio", 280)] * 149 + [row("radio", 176)]
         events = [(ms, row("radio", 280)) for ms in range(5000, duration + 1, 5000)]
         events += [(ms, "bca refused=1") for ms in range(0, duration + 1, 60_000)]
         for offset in range(0, duration, period * 1000):
@@ -2219,7 +2258,7 @@ class Storage(unittest.TestCase):
               f"seal threshold {self.SEG - 384} B", flush=True)
         self.assertLessEqual(len(contents), self.SEG - 384)
         self.assertEqual(sum(len(line) for line in contents.splitlines(keepends=True)
-                             if b" radio " in line), 88 + 32768 + 8192 + 56 * 36000)
+                             if b" radio " in line), 88 + 33792 + 8192 + 56 * 36000)
         self.assertEqual(sum(s.startswith("log_rotated_unexported ") for s in messages), 1)
         self.assertEqual(sum(s.startswith("ap_checkpoint ") for s in messages),
                          sum(s.startswith("ap_checkpoint ") for s in trace))
@@ -2259,8 +2298,10 @@ class Storage(unittest.TestCase):
         kinds = ("projection_activated", "tcp_accepted", "shim_ended", "video_session", "finish")
         keeper = "!keeper " + "oem_keep why=tick ".ljust(148, "x")
         # Reference counts from the master's product writer with this trace.
-        # Its key borrow also fills in these sustained loops.
-        for interval, expected in ((20, [180, 360, 22, 22, 22]), (30, [120, 240, 120, 120, 32])):
+        # Its key borrow also fills in these sustained loops. The 33 KiB burst
+        # admits one more keeper row of the kinds nearest the floor: 22→23
+        # shim_ended and video_session at the 20 s interval, 32→33 finish at 30 s.
+        for interval, expected in ((20, [180, 360, 23, 23, 22]), (30, [120, 240, 120, 120, 33])):
             with self.subTest(interval=interval):
                 events = list(replay_rows(boot, 0))
                 for dial in range(1, 3600 // interval + 1):
@@ -2428,7 +2469,7 @@ class Storage(unittest.TestCase):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
         # Saturation drops the ten-hour session's oldest segment, not new rows: about 670 KB a flood at
-        # the sustained rate, seven of them past the two 2,112 KiB segments after the session's 0.6 MB.
+        # the sustained rate, seven of them past the two 2,113 KiB segments after the session's 0.6 MB.
         for _ in range(7):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())
@@ -2742,7 +2783,7 @@ class Storage(unittest.TestCase):
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
-        allows 3,360 B a minute (and a 32 KiB burst). A 30-minute car session with every row of this build
+        allows 3,360 B a minute (and a 33 KiB burst). A 30-minute car session with every row of this build
         and three long video gaps every minute must lose no row. Price the ordinary input-bearing
         minutes individually and charge the full minutes, including the diagnostic rows, to the burst."""
         self.capture_road_ap()

@@ -4952,6 +4952,10 @@ EXIT_NUMBERS = ("along_m", "cross_m", "sent_brg", "fix_brg", "dbrg", "sent_kmh",
 # optional exit_jump keys, present only when a chain was locked in the outage.
 EXIT_MAP_RELEASES = ("none", "yaw", "end", "rev")
 EXIT_MAP_NUMBERS = ("map_len", "map_s", "map_dev", "sens_jump_m", "sens_cross_m")
+# Reasons passed to BetaController::withdraw_episode (beta_controller.h).
+EXIT_WITHDRAW_REASONS = ("cadence_gap", "send_result_hold", "assumed_forward_contradicted", "session_storage_changed",
+                         "model_input_unavailable", "sensor_silence", "reverse_latch_suspect", "bearing_unavailable",
+                         "budget_limit", "lease_expired", "core_rejected", "model_not_ready")
 DROP_COUNTS = ("fix1", "exit_jump", "yaw_learn", "rec_drop", "fix1_rate", "exit_rate", "lost_rate")
 DROP_REASONS = ("journal", "no_writer", "lag", "queue")
 EXIT_FLAGS = ("r1", "r1_acc", "r1_dt", "r1_dist", "r1_speed", "r2")
@@ -4981,6 +4985,17 @@ def drive_row_valid(row):
                                        bounded_int(row.get("wheel_steps"), 0, 2**32-1) and
                                        bounded_int(row.get("gyro_steps"), 0, 2**32-1)):
             return False
+        if "dr" in row:
+            dr = row["dr"]
+            # age and radial offset are always numbers; along and cross are null when the
+            # replacement had no bearing (drive_record_log.h prints them through num()).
+            if not (isinstance(dr, list) and len(dr) == 4 and integer(dr[0]) and integer(dr[1])
+                    and all(v is None or integer(v) for v in dr[2:])):
+                return False
+        if "wd" in row:
+            wd = row["wd"]
+            if not (isinstance(wd, list) and len(wd) == 2 and integer(wd[0]) and wd[1] in EXIT_WITHDRAW_REASONS):
+                return False
         if "map" in row and not (row["map"] == 1 and type(row["map"]) is int and
                                  row.get("map_rel") in EXIT_MAP_RELEASES and
                                  bounded_int(row.get("map_rel_ms"), 0, 2**63-1) and
@@ -5046,6 +5061,7 @@ def drive_report(rows):
                           dbrg=r["dbrg"], reported_acc=r["sent_acc"], fix_acc=r["fix_acc"], honest=r["honest"],
                           r1=r["r1"], r1_parts=[r["r1_acc"], r["r1_dt"], r["r1_dist"], r["r1_speed"]],
                           r2=r["r2"], r2_kmh=r["r2_kmh"],
+                          **{k: r[k] for k in ("dr", "wd") if k in r},
                           **({k: r[k] for k in EXIT_V107_NUMBERS + ("wheel_steps", "gyro_steps")}
                              if r["schema"] == 2 else {}),
                           **({k: r[k] for k in ("map", "map_rel", "map_rel_ms") + EXIT_MAP_NUMBERS}

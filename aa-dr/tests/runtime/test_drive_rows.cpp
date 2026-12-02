@@ -176,6 +176,7 @@ static void exit_jump_row() {
     // v1.0.7 schema 2: no pipeline outage was handed over: no headings.
     assert(has(r,"{\"kind\":\"exit_jump\",\"schema\":2,") &&
            has(r,"\"wheel_brg\":null,\"gyro_brg\":null,\"wheel_dbrg\":null,\"gyro_dbrg\":null,\"wheel_steps\":0,\"gyro_steps\":0}"));
+    assert(!has(r,"\"dr\":"));   // the last-send fields already describe the replacement
     // The next fixes end nothing; a later episode without replacement gives no row.
     d.motion(1.0);d.fix();d.motion(1.0);
     A::Observation p=d.position(0,A::POSITION_LOST,d.utc);d.log.observation(p,-1,d.t,sink,0);
@@ -264,7 +265,7 @@ static void exit_after_withdrawal() {
     for(unsigned k=0;k<5;++k) { d.fix();d.motion(1.0);d.east(10); }
     const double lat0=d.lat,lon0=d.lon;
     d.honest=40;
-    for(unsigned k=0;k<3;++k) { d.lost(d.lat,d.lon,90.0,10.0,25000);d.motion(1.0);d.east(10); }
+    for(unsigned k=0;k<3;++k) { d.lost(d.lat,d.lon,60.0,10.0,25000);d.motion(1.0);d.east(10); }
     d.honest=-1;
     for(unsigned k=0;k<5;++k) { d.lost_stock(lat0,lon0);d.motion(1.0);d.east(10); }
     d.lon=lon0+280.0/(M_PER_DEG*cos(lat0*PI/180.0));
@@ -278,6 +279,36 @@ static void exit_after_withdrawal() {
            has(r,"\"honest\":40.00,"));
     assert(fabs(field(r,"jump_m")-280.0)<0.2 && fabs(field(r,"r2_kmh")-1010.0)<1.0);
     assert(has(r,"\"r1\":false,\"r1_acc\":false,\"r1_dt\":true,\"r1_dist\":true,") && has(r,"\"r2\":true,"));
+    // Last selected DR was 20 m east of the frozen entry. The return is 260 m
+    // east of it: 225 m ahead and 130 m right of its 60-degree bearing.
+    assert(has(r,"\"dr\":[5998,260,225,130]"));
+    assert(!has(r,"\"wd\":"));   // no controller transition supplied
+    out.clear();d.motion(1.0);d.lost_stock(lat0,lon0);d.motion(1.0);d.fix();
+    const std::vector<std::string> stock=rows("exit_jump");
+    assert(stock.size()==1 && has(stock[0],"\"reps\":0,") && !has(stock[0],"\"dr\":"));
+    // A cadence fence can withdraw BETA in a gap with no subsequent send.
+    // The first callback back is the qualifying fix: its last send is DR.
+    out.clear();d.motion(1.0);
+    d.lost(d.lat,d.lon,90.0,10.0,25000);d.motion(8.0);
+    d.log.set_withdrawal(d.t-5*SEC,"cadence_gap");d.fix();
+    const std::vector<std::string> gap=rows("exit_jump");
+    assert(gap.size()==1 && !has(gap[0],"\"dr\":") && has(gap[0],"\"wd\":[3000,\"cadence_gap\"]"));
+    // A fence may also fire while the episode is still waiting for its first DR.
+    out.clear();d.motion(60.0);d.lost_stock(lat0,lon0);d.motion(8.0);
+    d.log.set_withdrawal(d.t-5*SEC,"cadence_gap");d.fix();
+    const std::vector<std::string> wait=rows("exit_jump");
+    assert(wait.size()==1 && has(wait[0],"\"reps\":0,") && has(wait[0],"\"wd\":[3000,\"cadence_gap\"]"));
+    // A withdrawal outside this loss must not be attributed to its exit.
+    out.clear();d.motion(60.0);
+    const uint64_t before_loss=d.t-SEC;
+    d.lost_stock(lat0,lon0);d.motion(8.0);
+    d.log.set_withdrawal(before_loss,"send_result_hold");d.fix();
+    const std::vector<std::string> early=rows("exit_jump");
+    assert(early.size()==1 && !has(early[0],"\"wd\":"));
+    out.clear();d.motion(60.0);d.lost_stock(lat0,lon0);d.motion(8.0);
+    d.log.set_withdrawal(d.t+1,"cadence_gap");d.fix();
+    const std::vector<std::string> late=rows("exit_jump");
+    assert(late.size()==1 && !has(late[0],"\"wd\":"));
     // A LOST episode in which nothing was sent gives no row.
     out.clear();d.motion(1.0);
     A::Observation p=d.position(0,A::POSITION_LOST,d.utc);d.log.observation(p,-1,d.t,sink,0);
@@ -525,10 +556,12 @@ static void sizes() {
     w.map_s_m=-999999999999.0;w.map_dev_deg=999999999999.0;w.core_lat=-89.9999999;w.core_lon=-179.9999999;
     w.sens_lat=89.9999999;w.sens_lon=179.9999999;w.core_heading_rad=3.0;d.log.set_wheel_episode(w);
     d.lost(89.9999999,179.9999999,359.999999,999.0,4000000000U);d.motion(0.1);
+    d.lost_stock(w.sens_lat,w.sens_lon);d.motion(0.1);
+    d.log.set_withdrawal(d.t,"assumed_forward_contradicted");
     d.fix(4000000000U);d.motion(2.0);
     const std::vector<std::string> e=rows("exit_jump"),f=rows("fix1");
     assert(e.size()==1 && f.size()==2 && e[0][e[0].size()-1]=='}' && f[0][f[0].size()-1]=='}' &&
-           has(e[0],"\"map\":1,") && has(e[0],"\"sens_cross_m\":"));
+           has(e[0],"\"map\":1,") && has(e[0],"\"sens_cross_m\":") && has(e[0],"\"dr\":[") && has(e[0],"\"wd\":["));
     for(size_t i=0;i<f.size();++i)assert(f[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::FIX1));
     for(size_t i=0;i<out.size();++i)
         if(starts(out[i],"{\"kind\":\"yaw_learn\""))assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::LEARN));
@@ -573,7 +606,7 @@ static void flapping_budget() {
     // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md);
     // the tunnel steering keys (exit_jump 850 B) to 741 KB/h; the stale
     // speed check's three fix1 values (fix1 187 B, validation/STALE_SPEED_2026-11-25.md)
-    // to 795 KB/h.
+    // to 795 KB/h. The 930-byte exit ceiling keeps the same 800 KB/h budget.
     assert(bytes<=worst && worst<800000.0);
 }
 

@@ -950,6 +950,7 @@ void worker_turn(uint64_t now) {
         // BETA controller (honest budget of its latest publication).
         if (record_on) {
             record.set_wheel_episode(nav.wheel_episode());
+            if (o.kind == A::Observation::POSITION) record.set_withdrawal(beta->withdrawn_at(), beta->reason());
             record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
         }
         if (o.kind == A::Observation::SEND) beta->send(o);

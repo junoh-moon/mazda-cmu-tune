@@ -140,7 +140,7 @@ public:
                  loss_speed_sends, loss_speed_nonzero, loss_first_stock;
     };
     explicit BetaController(BetaShared& shared)
-        : shared_(shared),profile_(beta_profile_tunnel()),state_(BETA_DISABLED),reason_("not_enabled"),
+        : shared_(shared),profile_(beta_profile_tunnel()),state_(BETA_DISABLED),reason_("not_enabled"),withdrawn_ns_(0),
           counters_(),have_position_(false),position_mode_(-1),position_generation_(0),
           position_class_(adapter::POSITION_UNDECODED),
           seen_storage_epoch_(0),seen_hold_set_(0),seen_hold_cleared_(0),last_summary_(0),
@@ -164,6 +164,8 @@ public:
     }
     const BetaProfile& profile() const { return profile_; }
     const char* reason() const { return reason_; }
+    // Worker clock of the current WITHDRAWN state, for the exit recorder.
+    uint64_t withdrawn_at() const { return state_==BETA_WITHDRAWN?withdrawn_ns_:0; }
     // Replay/test hook (replay_beta --stale-speed off): no speed_check
     // candidate, so neither the FIX nor the first mode-0 speed is replaced.
     // Only before enable().
@@ -390,6 +392,7 @@ private:
     BetaProfile profile_;
     BetaState state_;
     const char* reason_;
+    uint64_t withdrawn_ns_;
     Counters counters_;
     bool have_position_;
     int32_t position_mode_;
@@ -666,6 +669,7 @@ private:
             rearm_not_before_=after(now,BETA_NO_FIX_STORAGE_SETTLE_NS);
             rearm_reason_=strcmp(reason,"cadence_gap")?"rearm_after_storage":"rearm_after_cadence_gap";
         }
+        withdrawn_ns_=now;
         transition(j,now,BETA_WITHDRAWN,reason);
     }
     void stop_adapter() {

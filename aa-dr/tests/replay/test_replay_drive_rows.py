@@ -63,6 +63,22 @@ class DriveRowsReplay(unittest.TestCase):
             self.assertEqual(self.outputs(off, a), self.outputs(on, b), extra)
             self.assertTrue(rows(on + ".rec.jsonl"))
 
+    def test_exit_after_sensor_withdrawal(self):
+        with tempfile.TemporaryDirectory() as trip:
+            base.write_fixture(trip, yaw_end=base.TUNNEL[0] + 5)
+            out = os.path.join(self.tmp.name, "withdrawn")
+            result = run(trip, out, True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (exit_row,) = [r for r in rows(out + ".rec.jsonl") if r["kind"] == "exit_jump"]
+            (transition,) = [r for r in rows(out + ".jsonl") if r.get("to") == "WITHDRAWN"
+                             and r["reason"] == "sensor_silence"]
+            self.assertGreater(exit_row["reps"], 0)
+            self.assertGreater(exit_row["stock_after"], 0)
+            self.assertGreater(exit_row["dr"][0], exit_row["dt_ms"])
+            lost_ms = exit_row["fix_ms"] - exit_row["lost_ms"]
+            self.assertEqual(exit_row["wd"], [transition["mono_ns"] // 1_000_000 - lost_ms,
+                                             transition["reason"]])
+
     def test_rows_on_the_synthetic_tunnel(self):
         out = os.path.join(self.tmp.name, "rec")
         result = run(self.trip, out, True)

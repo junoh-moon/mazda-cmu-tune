@@ -1276,15 +1276,19 @@ class Trial(unittest.TestCase):
             os.close(m)
             self.logged(f"finish reason=pty-drop failures={count}")
         wait_for(lambda: not (self.ap / "worker").exists())
-        oem.write_text("100 kernel[0]: Bluetooth second-incident-sentinel\n")
+        incident = "00:00:01.000 kernel[0] Warn wlcore: ERROR firmware boot failed"
+        later = "00:00:02.000 kernel[0] Info wlcore: firmware booted"
+        oem.write_text("00:00:01.000 kernel[0] Warn (: ) wlcore: ERROR firmware boot failed private-first\n")
         self.identity(101)
         self.logged("bt_fail_marker=present", 8)
         snap = self.state / "volatile.snap"
-        wait_for(lambda: "second-incident-sentinel" in snap.read_text(), 2)
-        oem.write_text("200 kernel[0]: wlcore later-segment\n")
+        wait_for(lambda: incident in snap.read_text().splitlines(), 2)
+        oem.write_text("00:00:02.000 kernel[0] Info (: ) wlcore: firmware booted private-later\n")
         self.stop_daemon()
-        for token in ("event=exit", "second-incident-sentinel", "later-segment"):
-            self.assertIn(token, snap.read_text())
+        rows = snap.read_text().splitlines()
+        for row in ("event=exit", incident, later):
+            self.assertIn(row, rows)
+        self.assertFalse(any("private-first" in r or "private-later" in r for r in rows))
 
     def test_previous_boot_interrupted_bds_exit(self):
         self.state.mkdir(mode=0o700)

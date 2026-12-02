@@ -103,6 +103,12 @@ The selected process record and the wireless `.argv` member store a classificati
 such as `sm=trial`, `bds=wireless`, `bds=imu` or `bds=unknown`. Other selected
 processes retain their name and resource metadata without their command line.
 
+For wireless SAVE LOGS, a full stick supplies its own export helper. A base-only
+stick uses the installed helper after verifying its digest against the stick's
+recovery manifest. The v1.6.10 exporter and the exporter described here have
+different digests. A mixed base-only stick keeps the logs on the CMU and asks
+for the matching wireless stick.
+
 ## Current release: v1.0.0 stable (final)
 
 **v1.0.0 is a safety- and rollback-focused final stable release. It is not evidence that the tunnel guidance or the underground-garage exit heading problems are solved.**

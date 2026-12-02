@@ -77,9 +77,16 @@ for group in "${groups[@]}"; do
         arm)
             arm_build
             make -C aa-dr gate-soak-build GATE_WORK="$work/gates"
+            sysroot=$("${CROSS_COMPILE}gcc" -print-sysroot)
+            make -C waa "$work/arm-tests/stream_fixture" ARM_BUILD="$work/arm-tests" \
+                ARM_CC="${CROSS_COMPILE}gcc" ARM_SYSROOT="$sysroot"
+            rc=0
+            python3 waa/tests/daemon/selftest_live.py "$QEMU_ARM" "$MX5DR_PROOT" "$MX5DR_STOCK_ROOT" \
+                "$work/arm-tests/stream_fixture" || rc=$?
+            sh waa/tests/proot_leftovers.sh "$MX5DR_STOCK_ROOT" "$rc"
             mkdir -p "$work/bin"
             ln -sf "$QEMU_ARM" "$work/bin/qemu-arm"
-            PATH="$work/bin:$PATH" QEMU_SYSROOT=$("${CROSS_COMPILE}gcc" -print-sysroot) \
+            PATH="$work/bin:$PATH" QEMU_SYSROOT="$sysroot" \
                 MX5DR_ARM_SHARD=7/56 sh aa-dr/tests/run_arm_all.sh
             ;;
         stock)

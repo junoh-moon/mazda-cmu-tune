@@ -149,10 +149,10 @@ The installer exports the two daemon logs, the two snapshots, state, state.bad, 
 At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the assembled content and skips an identical write. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
 Budget **4,327,424 B for append logs** (two 2,113 KiB segments), plus **192 KiB**
-peak for two snapshots and their temporary replacement. The additional 64 KiB
-per segment costs **131,072 B of flash**. SAVE LOGS reserves three copies based
-on actual file sizes, so two full logs add **131,072 B** of uncompressed journal
-data and **393,216 B** of peak USB reservation. Allow filesystem blocks,
+peak for two snapshots and their temporary replacement. The additional 65 KiB
+per segment costs **133,120 B of flash**. SAVE LOGS reserves three copies based
+on actual file sizes, so two full logs add **133,120 B** of uncompressed journal
+data and **399,360 B** of peak USB reservation. Allow filesystem blocks,
 small private state and installation files separately. Ordinary rows use a
 33 KiB burst and refill at **56 B/s (3,360 B/min)**. Bulk rows leave 2 KiB for
 events. Key rows can borrow 8 KiB for session boundaries and errors. The one
@@ -190,8 +190,8 @@ archive-keeper receipts and their pending counts, and the rotation marker write
 outside ordinary credit. Stall paths and short histograms spend their own
 surplus credit, including their funded loss receipts.
 
-One segment has a conservative **2,162,304 B** before rotation
-(2,162,688 − 384 B). Subtract 32,768 B of ordinary burst, 8,192 B of key borrow,
+One segment has a conservative **2,163,328 B** before rotation
+(2,163,712 − 384 B). Subtract 33,792 B of ordinary burst, 8,192 B of key borrow,
 1,536 B of stall-path burst, 384 B of short-gap burst, and 2,016,000 B at
 56 B/s for ten hours. With ten-digit timestamps, allow 601 standalone or
 spare minute counts of up to 63 B each, including a count at the window edge.

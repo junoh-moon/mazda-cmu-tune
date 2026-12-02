@@ -35,6 +35,10 @@ also cleared by a later session's progress; the hold queue counts live entries a
 of a store a departure cancelled; ring events carry their own time; the log rotates once (`log`, `log.1`).
 Caller checks on hot hooks (every ping, every signal) test the BLM's cached segment range (adv2).
 
+The wireless daemon arms the receiver using the BCA device slot. The stock device list receives
+`WAA-BCA<n>` as the serial, `Android` as the display name and an empty Bluetooth address.
+The shim log records the command result and worker timing. See [the FIFO contract](CONTROL.md).
+
 **Activation.** INSTALL checks the full SHA-256 of both stock libraries against
 `aa-dr/packaging/firmware.sha256`. On each wireless boot the daemon starts one verifier
 before radio recovery. It requests CPU 1, takes kernel read leases on the two open files and

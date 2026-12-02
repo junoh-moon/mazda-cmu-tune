@@ -42,10 +42,11 @@ static int before(const char *a, const char *b)
     return x && y && x < y;
 }
 static void (*in_enabled)(void);
-static int enabled_sleep_ms;
+static int enabled_sleep_ms, private_descriptor;
 static void t_enabled(void *p, sDevMgrDeviceInfo *i, void *u)
 {
     (void)p; (void)u;
+    if (i->handle == FAKE_HANDLE) private_descriptor = !strcmp(i->name, "Android") && !i->bt_mac[0];
     note("E:%x:%s", i->handle, i->usb_serial);
     void (*f)(void) = in_enabled;
     in_enabled = 0;
@@ -198,15 +199,36 @@ static void reset(void)
 /* armed -> accepted -> fake attach -> synthetic start -> CONNECTED */
 static int to_active(void)
 {
-    if (strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok")) return 0;
+    if (strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok")) return 0;
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
-    if (!has("E:57414101:WAA-02000000000a")) return 0;
+    if (!has("E:57414101:WAA-BCA10")) return 0;
     H3(si_wifi);
     dispatch(WAA_ST_CONNECTING, 0);
     dispatch(WAA_ST_CONNECTED, 0);
     return O.state == ST_ACTIVE;
 }
 static void ok(const char *s) { printf("ok %s\n", s); }
+static void control_privacy(void)
+{
+    reset();
+    char path[256], rows[2048] = "";
+    snprintf(path, sizeof path, "%s/control-test.log", g_dir);
+    g_log = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    CHECK(g_log >= 0, "control log unavailable");
+    private_descriptor = 0;
+    int refused = !strcmp(cmd("arm 02:00:00:00:00:0a 192.0.2.7 5288 TestDisplay"), "arm-refused:bad-key");
+    cmd("end");
+    int armed = !strcmp(cmd("arm bca:10 192.0.2.7 5288 TestDisplay"), "arm-ok");
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    cmd("unknown TestDisplay");
+    lseek(g_log, 0, SEEK_SET);
+    ssize_t bytes = read(g_log, rows, sizeof rows - 1);
+    close(g_log); g_log = -1;
+    CHECK(refused && armed && has("E:57414101:WAA-BCA10") && private_descriptor && bytes > 0 &&
+          !strstr(rows, "192.0.2.7") && !strstr(rows, "02:00:") && !strstr(rows, "TestDisplay") &&
+          !strstr(rows, "02000000000a"), "private control identity reached a descriptor or a log");
+    ok("control keeps hardware addresses and display names out of stock identity and command logs");
+}
 
 /* ---- R2 ------------------------------------------------------------------------------------ */
 static void usb_attach_now(void) { attach(&dev_usb_aa); }
@@ -214,7 +236,7 @@ static void wired_start_now(void) { H3(si_usb); }
 static void r2_window_usb_attach(void)
 {
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     in_prev = usb_attach_now; /* a USB AA attach between the accept decision and the fake attach */
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     CHECK(!has("E:57414101"), "fake attach posted after a USB attach won: %s", rec);
@@ -228,7 +250,7 @@ static void r2_window_usb_attach(void)
 static void r2_window_wired_start(void)
 {
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     in_prev = wired_start_now; /* a wired start on the worker between accept and fake attach */
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     CHECK(!has("E:57414101"), "fake attach posted over a wired start: %s", rec);
@@ -371,7 +393,7 @@ static void r3_overflow(void)
     for (const char *p = rec; (p = strstr(p, "C:4:USBMTP0001")); p++) n++;
     CHECK(n == HOLD_PHYS, "held entries delivered %d", n);
     CHECK(!strcmp(why(), "hold-overflow"), "%s", why());
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:hold-overflow"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-refused:hold-overflow"), "%s", g_last_cmd);
     ok("R3 overflow: the extra event is delivered (not dropped), the attempt ends, held events follow in "
        "order, ready=0 (hold-overflow) for the rest of the process");
 }
@@ -397,13 +419,13 @@ static void r6_losing_arm(void)
     CHECK(!strcmp(why(), "ready") && O.end_reason == END_CONTROL, "%s", why());
     in_update = lose_to_usb; /* a USB AA attach while the IPC runs */
     CHECK(!strcmp(cmd("arm bca:7 127.0.0.1 5288 Other"), "arm-refused:usb-attach"), "%s", g_last_cmd);
-    CHECK(!strcmp(O.serial, "WAA-02000000000a") && O.end_reason == END_CONTROL && O.state == ST_IDLE,
+    CHECK(!strcmp(O.serial, "WAA-BCA10") && O.end_reason == END_CONTROL && O.state == ST_IDLE,
           "losing arm published: serial %s end %d", O.serial, O.end_reason);
     ok("R6 a losing arm leaves serial and last result untouched");
 }
 
 /* ---- R1 ------------------------------------------------------------------------------------ */
-static void *arm_thread(void *u) { (void)u; cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"); return 0; }
+static void *arm_thread(void *u) { (void)u; cmd("arm bca:10 127.0.0.1 5288 Phone"); return 0; }
 static void r1_retire(void)
 {
     reset();
@@ -417,7 +439,7 @@ static void r1_retire(void)
     CHECK(!strcmp(why(), "retired") && !O.obs_session && !g_acm, "%s acm %p", why(), (void *)g_acm);
     /* after retirement the session object may be freed: nothing may touch it */
     mprotect(sess, 4096, PROT_NONE);
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:retired"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-refused:retired"), "%s", g_last_cmd);
     uint32_t info[2] = {WAA_ST_INVALID, 0};
     status_observer(0, info);
     void *dead = sess;
@@ -602,7 +624,7 @@ static void t1_listener_once(void)
     unsigned short port, port2;
     int fd = listen_on(&port);
     CHECK(fd >= 0, "no test listener");
-    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    snprintf(arm_line, sizeof arm_line, "arm bca:10 127.0.0.1 %u Phone", port);
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "first arm: %s %s", g_last_cmd, rec);
     cmd("end");
     for (int i = 0; i < 3; i++) {
@@ -614,7 +636,7 @@ static void t1_listener_once(void)
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 2, "no fallback IPC after the listener vanished: %s", rec);
     cmd("end");
     int fd2 = listen_on(&port2);
-    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port2);
+    snprintf(arm_line, sizeof arm_line, "arm bca:10 127.0.0.1 %u Phone", port2);
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 3, "new address: %s", rec);
     cmd("end");
     /* a stop while a later arm runs: the arm holds no receiver IPC, so the boundary is not delayed */
@@ -638,7 +660,7 @@ static void raw_status(uint32_t st) /* the receiver's status, without the contro
 static void t2_revalidate(void)
 {
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     raw_status(WAA_ST_TCP_ACCEPTED); /* fake attach decided and queued, not yet dispatched */
     reg_table->enabled((void *)7, &dev_usb_aa, (void *)3); /* USB AA phone before the dispatcher runs */
     CHECK(!has("E:2001"), "the USB attach overtook the queued fake attach: %s", rec);
@@ -657,7 +679,7 @@ static void t2_in_flight(void)
     CHECK(before("Ee:2002", "C:4:USBMTP0003"), "an event overtook a delivery in flight: %s", rec);
     /* the window after the attach is handed over: an end then owes a detach, delivered after it */
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     in_enabled = end_now;
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     CHECK(O.teardown && O.detach_pending, "end during the fake attach owes nothing: td %d dp %d", O.teardown, O.detach_pending);
@@ -684,7 +706,7 @@ static void t2_retire_drain(void)
 {
     reset();
     retire_returned = retire_started = 0;
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     raw_status(WAA_ST_TCP_ACCEPTED);
     reg_table->enabled((void *)7, &dev_mtp, (void *)3); /* held behind the session */
     in_enabled = retire_during_callback;              /* stop while the fake attach is in flight */
@@ -716,7 +738,7 @@ static void t4_blm_init(void)
 {
     reset();
     fake_acm_obj[WAA_ACM_INITIALISED] = 0; /* ACM::Init has not finished (timers after the CDRP enable) */
-    CHECK(!strcmp(why(), "blm-init") && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:blm-init"),
+    CHECK(!strcmp(why(), "blm-init") && !strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-refused:blm-init"),
           "%s %s", why(), g_last_cmd);
     fake_acm_obj[WAA_ACM_INITIALISED] = 1;
     CHECK(!strcmp(why(), "ready"), "%s", why());
@@ -735,7 +757,7 @@ static void f1_boundary_and_listen(void)
     CHECK(!strcmp(cmd(l), "listen-refused:blm-init") && count_tok("U") == 0, "%s", g_last_cmd);
     fake_acm_obj[WAA_ACM_INITIALISED] = 1;
     CHECK(!strcmp(cmd(l), "listen-ok") && count_tok("U") == 1, "boot-time listen: %s %s", g_last_cmd, rec);
-    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    snprintf(arm_line, sizeof arm_line, "arm bca:10 127.0.0.1 %u Phone", port);
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "the arm after listen did receiver IPC: %s", rec);
     cmd("end");
     close(fd);
@@ -944,7 +966,7 @@ static void r5_early_stop(void)
     g_pin = PIN_PENDING;                            /* the shim is not activated yet */
     CHECK(SM_SVC_IsRunning(0) == 0 && !O.retired, "x");
     publish_pin_ok();                               /* a later H1/H7 activates it */
-    CHECK(O.retired && !strcmp(why(), "retired") && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:retired"),
+    CHECK(O.retired && !strcmp(why(), "retired") && !strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-refused:retired"),
           "activation after an early stop came up live: %s %s", why(), g_last_cmd);
     ok("R5-4 a stop seen by the BLM's service loop before activation is remembered: activation comes up retired");
 }
@@ -967,7 +989,7 @@ static void a1_request_on_worker(void)
     CHECK(!poll_command(), "completed before the worker ran");
     worker_service(); /* jciAAPA's worker (SM_SVC_HandlePing job) */
     CHECK(count_tok("U") == 1 && poll_command() && g_cmd_seq == seq0 + 1 && !strcmp(g_last_cmd, "listen-ok"), "%s %s", g_last_cmd, rec);
-    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    snprintf(arm_line, sizeof arm_line, "arm bca:10 127.0.0.1 %u Phone", port);
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "arm after listen not local: %s", rec);
     cmd("end");
     close(fd);
@@ -978,7 +1000,7 @@ static void a1_request_on_worker(void)
     worker_off = 0;
     worker_service();
     CHECK(count_tok("U") == 0, "a withdrawn request ran: %s", rec);
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     cmd("end");
     /* retirement withdraws a pending request and waits for a running one */
     reset();
@@ -1011,7 +1033,7 @@ static void a1_request_on_worker(void)
 static void a2_start_error(void)
 {
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     start_rc = 0x109;
     H3(si_wifi);
@@ -1022,7 +1044,7 @@ static void a2_start_error(void)
     CHECK(before("S:2", "D:57414101"), "no fake detach after the failed start: %s", rec);
     CHECK(!strcmp(why(), "ready"), "%s", why());
     for (long long t = 1; t < 60000; t += 500) tick_locked(t);
-    CHECK(!strcmp(why(), "ready") && !O.unconfirmed && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"),
+    CHECK(!strcmp(why(), "ready") && !O.unconfirmed && !strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"),
           "%s %s", why(), g_last_cmd);
     cmd("end");
     /* an unconfirmed end is cleared by a later session's progress (one receiver session at a time) */
@@ -1042,10 +1064,10 @@ static void a2_start_error(void)
 static void a3_usb_aa_present(void)
 {
     reset();
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     attach(&dev_usb_aa); /* USB wins; its wired start is still queued on the worker */
     CHECK(!strcmp(why(), "usb-aa-attached"), "%s", why());
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:usb-aa-attached"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-refused:usb-aa-attached"), "%s", g_last_cmd);
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     CHECK(!has("E:57414101"), "a fake device over the pending wired start: %s", rec);
     detach(&dev_usb_aa);
@@ -1152,7 +1174,7 @@ static void a8_activation(void)
     cmd("end");
     dispatch(WAA_ST_INVALID, 0);
     CHECK(O.activated && O.pairreq && O.btstart, "fields must describe the ended attempt until the next one");
-    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    CHECK(!strcmp(cmd("arm bca:10 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
     CHECK(!O.activated && !O.pairreq && !O.btstart, "not reset at the next attempt's start");
     cmd("end");
@@ -1265,12 +1287,12 @@ static void rx_end(uint32_t st, uint32_t detail) /* the receiver ends the sessio
 static void rx_resume_and_one_play_pair(void)
 {
     rx_on(1, 1, 1);
-    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    CHECK(rx_session("bca:10", 1), "%s", rec);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     CHECK(R.latched && R.v == 1 && R.a == 1 && !strcmp(why(), "ready"), "latch %d v %d a %d why %s", R.latched, R.v, R.a, why());
     CHECK(!has("RES:"), "resumed at the end: %s", rec);
     rec[0] = 0;
-    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    CHECK(rx_session("bca:10", 1), "%s", rec);
     worker_service(); /* later pings: once per latch */
     CHECK(count_tok("RES:1:1:0:acm") == 1 && !R.latched, "resume calls: %s", rec);
     CHECK(count_tok("K:126:1") == 1 && count_tok("K:126:0") == 1 && !standin_keys[0] && R.win == W_CLOSED,
@@ -1305,9 +1327,9 @@ static void rx_deferred_play(void)
 {
     rx_on(1, 1, 1);
     rx_play_now = 0; /* the stock defers the PLAY (+0x14 != 1 or +0xf == 0) */
-    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    CHECK(rx_session("bca:10", 1), "%s", rec);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
-    CHECK(rx_session("02:00:00:00:00:0a", 1) && count_tok("RES:1:1:0:acm") == 1 && R.win == W_OPEN, "%s", rec);
+    CHECK(rx_session("bca:10", 1) && count_tok("RES:1:1:0:acm") == 1 && R.win == W_OPEN, "%s", rec);
     rx_key(3, 1); rx_key(3, 0);               /* another key first: not the PLAY */
     rx_key(WAA_KEY_MEDIA_PLAY, 0);            /* an up edge alone never opens anything */
     rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0); /* the deferred PLAY (timer / media status) */
@@ -1317,9 +1339,9 @@ static void rx_deferred_play(void)
     /* a PLAY from outside the BLM never uses the window */
     rx_on(1, 1, 1);
     rx_play_now = 0;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     Dl_info self;
     dladdr((void *)rx_deferred_play, &self);
     g_blm_lo = (uintptr_t)self.dli_fbase + 0x100000; g_blm_hi = g_blm_lo + 0x1000;
@@ -1341,10 +1363,10 @@ static void rx_no_play_without_media(void)
     const char *want[] = {"RES:1:0:0:acm", "RES:1:0:0:acm", "RES:0:1:0:acm", 0};
     for (int i = 0; i < 4; i++) {
         rx_on(cases[i][0], cases[i][1], cases[i][2]);
-        CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+        CHECK(rx_session("bca:10", 1), "%s", rec);
         rx_end(WAA_ST_DISCONNECTED, 0x10f);
         rec[0] = 0;
-        rx_session("02:00:00:00:00:0a", 1);
+        rx_session("bca:10", 1);
         rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
         if (want[i])
             CHECK(count_tok(want[i]) == 1 && rx_count("RES:") == 1, "case %d: %s", i, rec);
@@ -1366,22 +1388,22 @@ static void rx_only_the_ping_end(void)
         {WAA_ST_DISCONNECTED, 0x10f, 2, 0, "never activated"}};
     for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
         rx_on(1, 1, 1);
-        CHECK(rx_session("02:00:00:00:00:0a", c[i].activated), "%s", rec);
+        CHECK(rx_session("bca:10", c[i].activated), "%s", rec);
         rx_acc(c[i].acc);
         rec[0] = 0;
         rx_end(c[i].st, c[i].detail);
         rx_acc(2);
-        rx_session("02:00:00:00:00:0a", 1);
+        rx_session("bca:10", 1);
         /* the getters are read only at a ping end (before the lock: the shim's own state decides afterwards) */
         CHECK(!R.latched && !has("RES:") && (c[i].detail == 0x10f || !has("PROC")), "%s: %s", c[i].what, rec);
     }
     /* the daemon's `end` (and a USB AA phone) ends the attempt first: its later 0x10f is not the attempt's */
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     cmd("end");
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     rec[0] = 0;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     CHECK(!has("RES:"), "a controlled end latched: %s", rec);
     ok("RX4 only the ping watchdog's end (0x300/0x10f) of an activated wireless session with ACC state != 1 latches; "
        "0x118, 0x3, a stop, a daemon end, an unactivated session: nothing");
@@ -1404,39 +1426,39 @@ static void rx_cancels(void)
     CHECK(!has("RES:") && !strcmp(R.resume_why, "other-phone"), "%s", rec);
     /* a wired session */
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     attach(&dev_usb_aa); H3(si_usb);
     CHECK(!R.latched && !strcmp(R.resume_why, "wired"), "a wired start did not cancel");
     /* the ignition (ACC) changes after the end: seen by the control thread, and at the resume */
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     rx_acc(3);
     LOCK(); rx_tick_locked(mono_ms()); UNLOCK();
     CHECK(!R.latched && !strcmp(R.resume_why, "ignition"), "tick: %s", R.resume_why ? R.resume_why : "-");
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     rx_acc(3);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     CHECK(!has("RES:") && !strcmp(R.resume_why, "ignition"), "resume: %s", rec);
     /* an active hands-free call */
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     *(uint32_t *)(rx_bt_obj + WAA_BT_HF_CALL) = 1;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     CHECK(!has("RES:") && !strcmp(R.resume_why, "call"), "%s", rec);
     /* the 45 s bound, at the resume and on the control thread */
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     R.t -= RESUME_MS + 1;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     CHECK(!has("RES:") && !strcmp(R.resume_why, "timeout"), "%s", rec);
     rx_on(1, 1, 1);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
     R.t -= RESUME_MS + 1;
     LOCK(); rx_tick_locked(mono_ms()); UNLOCK();
@@ -1445,17 +1467,17 @@ static void rx_cancels(void)
      * edge that passed keeps it for its up edge */
     rx_on(1, 1, 1);
     rx_play_now = 0;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     cmd("end");
     rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
     CHECK(!has("K:126") && R.win == W_CLOSED && !strcmp(R.play_why, "end"), "%s", rec);
     rx_on(1, 1, 1);
     rx_play_now = 0;
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_key(WAA_KEY_MEDIA_PLAY, 1);
     cmd("end");
     rx_key(WAA_KEY_MEDIA_PLAY, 0);
@@ -1476,9 +1498,9 @@ static void rx_fingerprint(void)
     memset(&g_rx, 0, sizeof g_rx);
     rx_resolve((uintptr_t)image);
     CHECK(!g_rx.resume && !g_rx.proc && g_rx_off && !strcmp(g_rx_off, "fingerprint"), "a changed word left the feature on");
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_end(WAA_ST_DISCONNECTED, 0x10f);
-    rx_session("02:00:00:00:00:0a", 1);
+    rx_session("bca:10", 1);
     rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
     CHECK(!R.latched && !has("RES:") && !has("PROC") && !has("K:126") && !strcmp(standin_keys, "126:1 126:0 "),
           "feature off: %s | %s", rec, standin_keys);
@@ -1780,12 +1802,13 @@ int main(int argc, char **argv)
     g_real[R_SETTINGS] = (void *)f_unsub;
     strcpy((char *)si_usb + WAA_STARTINFO_DEVINFO + WAA_DEVINFO_SERIAL, "USBAOA0001");
     *(uint32_t *)(si_usb + WAA_STARTINFO_DEVINFO) = 1;
-    strcpy((char *)si_wifi + WAA_STARTINFO_DEVINFO + WAA_DEVINFO_SERIAL, "WAA-02000000000a");
+    strcpy((char *)si_wifi + WAA_STARTINFO_DEVINFO + WAA_DEVINFO_SERIAL, "WAA-BCA10");
     *(uint32_t *)(si_wifi + WAA_STARTINFO_DEVINFO) = 1;
     mkdev(&dev_usb_aa, WAA_DEVTYPE_AA, 0x2001, "USBAOA0001");
     mkdev(&dev_mtp, WAA_DEVTYPE_MTP, 0x2002, "USBMTP0001");
     mkdev(&dev_mtp2, WAA_DEVTYPE_MTP, 0x2003, "USBMTP0002");
 
+    control_privacy();
     r2_window_usb_attach();
     r2_window_wired_start();
     r2_late_zero();

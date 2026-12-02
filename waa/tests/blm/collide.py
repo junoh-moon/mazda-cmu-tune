@@ -130,7 +130,7 @@ def collide(r, ok):
     text = r.text("blm")[mark:]
     worst = _pings(text)
     log = (r.rig.tmp / "waa/log").read_text(errors="replace")
-    req = re.findall(r"receiver request \S+ on the worker -> (-?\d+) \((\d+) ms\)", log)
+    req = re.findall(r"receiver request on the worker -> (-?\d+) \((\d+) ms\)", log)
     if not reply.startswith("listen-refused:update-info") or worst > 8000 or not req:
         raise Fail(f"A1 d: listen {reply}, worst ping {worst} ms, requests {req}")
     ok("L4", f"A1 d: receiver frozen 8 s during `listen`: {reply} after {req[-1][1]} ms on the worker; worst "

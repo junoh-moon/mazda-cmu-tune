@@ -22,7 +22,7 @@ import signal
 import socket
 import time
 
-from chain import level2, ping_ack, free_port, PHONE_MAC, race_overlap
+from chain import level2, ping_ack, free_port, race_overlap
 from peer import version_request, client_hello, authenticate, discovery, send_frame
 
 
@@ -80,7 +80,7 @@ def _peak(samples):
 
 def _arm(r, port):
     r.wait_state(lambda s: s["ready"] == "1", "ready", 30)
-    st = r.ctl(f"arm {PHONE_MAC} 127.0.0.1 {port} hazard")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} hazard")
     if st["last_cmd"] != "arm-ok":
         raise r.Fail(f"L6 arm refused {st}")
 

@@ -86,9 +86,14 @@ int __wrap_rename(const char *src, const char *dest)
     boundary("after-rename");
     return rc;
 }
+static int fail_row_write; /* ENOSPC in the rows fixture */
 ssize_t __real_write(int fd, const void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
 {
+    if (fail_row_write) {
+        errno = ENOSPC;
+        return -1;
+    }
     /* The stock logger still writing a segment while it is copied (adv4 E1). */
     const char *grow = getenv("FIXTURE_GROW");
     static int grown;
@@ -1493,6 +1498,12 @@ int main(int argc, char **argv)
             line[strcspn(line, "\n")] = 0;
             if (line[0] == '+')
                 now += atoll(line + 1);
+            else if (!strcmp(line, "!no-space"))
+                fail_row_write = 1;
+            else if (!strcmp(line, "!space"))
+                fail_row_write = 0;
+            else if (!strcmp(line, "!written"))
+                printf("%d\n", written);
             else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
                 log_final(line + 7, written);
             else if (!strncmp(line, "!keeper ", 8)) {
@@ -1507,7 +1518,7 @@ int main(int argc, char **argv)
             } else if (!strncmp(line, "oem_keep", 8))
                 note_receipt("%s", line);
             else if (!strcmp(line, "!stall_final"))
-                log_stall_overflow(4294967295U, 4294967295U, 1);
+                written = log_stall_overflow(4294967295U, 4294967295U, 1);
             else if (!strncmp(line, "!enddetail ", 11)) {
                 log_detail_key(1);
                 written = note_detail("%s", line + 11);
@@ -1525,7 +1536,7 @@ int main(int argc, char **argv)
                 long long minute = strtoll(line + 11, &end, 10);
                 written = note_measurement(minute, "%s", end + (*end == ' '));
             } else if (!strcmp(line, "!short_final"))
-                log_short_overflow(1);
+                written = log_short_overflow(1);
             else
                 written = note("%s", line);
         }

@@ -188,7 +188,10 @@ the count is pending or the closing row was refused. Standalone counts,
 the final stall receipt after path credit runs out, durable AP checkpoints, OEM
 archive-keeper receipts and their pending counts, and the rotation marker write
 outside ordinary credit. Stall paths and short histograms spend their own
-surplus credit, including their funded loss receipts.
+surplus credit, including their funded loss receipts. A failed append leaves a
+video record eligible for retry while its input still exists. The writer counts
+failed event, bulk, path and histogram writes as refusals and keeps a pending
+loss count until its receipt is written.
 
 One segment has a conservative **2,163,328 B** before rotation
 (2,163,712 − 384 B). Subtract 33,792 B of ordinary burst, 8,192 B of key borrow,

@@ -314,28 +314,25 @@ static int vnote(int kind, const char *fmt, va_list ap)
         int64_t cost = (int64_t)strlen(line) * 1000;
         if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 || path_credit - cost < PATH_RECEIPT * 1000)
             return 0;
+        if (append_log(line, 0))
+            return 0;
         path_credit -= cost;
-        append_log(line, 0);
         return 1;
     }
     if (kind == ROW_SHORT) {
         int64_t cost = (int64_t)strlen(line) * 1000;
         /* The same rule as a path, but on the surplus left after paths were topped
            up: never main credit, never a borrow, never a log_rate_limited row. */
-        if (credit < (row_floor(ROW_BULK) + (int)sizeof line) * 1000 ||
-            short_credit - cost < PATH_RECEIPT * 1000) {
-            for (unsigned i = 0; i < 4; i++)
-                if (short_counted[i] == row_minute + 1)
-                    break;
-                else if (i == 3) {
-                    short_counted[row_minute & 3] = row_minute + 1;
-                    short_overflow++;
-                }
-            return 0;
+        if (credit >= (row_floor(ROW_BULK) + (int)sizeof line) * 1000 &&
+            short_credit - cost >= PATH_RECEIPT * 1000 && !append_log(line, 0)) {
+            short_credit -= cost;
+            return 1;
         }
-        short_credit -= cost;
-        append_log(line, 0);
-        return 1;
+        if (short_counted[row_minute & 3] != row_minute + 1) {
+            short_counted[row_minute & 3] = row_minute + 1;
+            short_overflow++;
+        }
+        return 0;
     }
     remember_decision(line, line + n);
     if (kind == ROW_CHECKPOINT)
@@ -351,24 +348,38 @@ static int vnote(int kind, const char *fmt, va_list ap)
     int with = kind == ROW_RECEIPT && *count;
     int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
     if (admit > 0 && with) {
-        append_log(count, 0);
-        dropped = dropped_bulk = 0;
+        if (!append_log(count, 0))
+            dropped = dropped_bulk = 0;
+        else if (kind != ROW_RECEIPT)
+            credit += (int64_t)strlen(count) * 1000;
     }
     int64_t now = wpp_now_ms();
     if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        append_log(count, 0);
-        dropped = dropped_bulk = 0;
-        alone_at = now;
+        if (!append_log(count, 0))
+            dropped = dropped_bulk = 0;
+        alone_at = now; /* bound standalone attempts on a full partition */
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
-    if (admit)
-        append_log(line, 0);
+    if (!admit)
+        return 0;
+    if (append_log(line, 0)) {
+        if (admit < 0)
+            credit += 80000; /* the reserved rate-limit marker failed */
+        else if (kind != ROW_RECEIPT) {
+            credit += (int64_t)strlen(line) * 1000;
+            if (kind == ROW_BULK)
+                dropped_bulk++;
+            else
+                dropped++;
+        }
+        return 0;
+    }
     return admit > 0;
 }
 
-/* 1 when the row was written (admitted), 0 when the budget refused it */
+/* 1 when the row was appended, 0 on a budget refusal or an I/O failure */
 /* A row stamped with the time of the act it reports, taken just before the act (credentials written,
    activation sent): another process that reacts to the act stamps its reaction later than that, never earlier
    (joined.py shim_evidence orders the two logs by these times). */
@@ -401,8 +412,8 @@ void log_final(const char *end, int end_written)
     char row[160];
     snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
-    append_log(row, 0);
-    dropped = dropped_bulk = 0;
+    if (!append_log(row, 0))
+        dropped = dropped_bulk = 0;
 }
 
 int note_stall_path(const char *fmt, ...)
@@ -420,16 +431,17 @@ int log_stall_overflow(unsigned total, unsigned budget, int final)
     char row[80];
     int64_t now = wpp_now_ms();
     int n = snprintf(row, sizeof row, "%lld stall_overflow n=%u budget=%u\n", (long long)now, total, budget);
-    if (path_credit >= n * 1000)
-        path_credit -= n * 1000;
+    int funded = path_credit >= n * 1000;
     /* The existing standalone count reserves the minute AFTER its write. Use
        the minute BEFORE this flush only if it was unused, at most once.
        Leave alone_at untouched: even an immediate ordinary refusal can report. */
-    else if (now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS)
-        last_spare_receipt = now;
-    else if (!final)
+    int spare = now - alone_at >= 2 * COUNT_ALONE_MS && now - last_spare_receipt >= COUNT_ALONE_MS;
+    if ((!funded && !spare && !final) || append_log(row, 0))
         return 0;
-    append_log(row, 0);
+    if (funded)
+        path_credit -= n * 1000;
+    else if (spare)
+        last_spare_receipt = now;
     return 1;
 }
 
@@ -467,10 +479,9 @@ int log_short_overflow(int final)
     int n = snprintf(row, sizeof row, "%lld short_overflow n=%u\n", (long long)now, short_overflow);
     /* A receipt is a surplus-funded row like any other. If the budget cannot
        pay, write nothing and keep the count for a later teardown that can. */
-    if (short_credit < n * 1000)
+    if (short_credit < n * 1000 || append_log(row, 0))
         return 0;
     short_credit -= n * 1000;
-    append_log(row, 0);
     short_overflow = 0;
     return 1;
 }

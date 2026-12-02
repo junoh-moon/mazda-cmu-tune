@@ -54,6 +54,22 @@ class Storage(unittest.TestCase):
         got = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
         self.assertEqual(got, rc if rc is not None else -signal.SIGKILL if cut else 0)
 
+    def test_failed_append_preserves_writer_results_and_receipts(self):
+        # short_credit starts empty. This refusal must remain reportable after a failed receipt.
+        commands = ["short_path 1 video_short missed", "bca seed", "+60000", "bca refill", "!no-space"]
+        for row in ("video_start wanted", "!detail cpu wanted", "stall_path wanted",
+                    "short_path 2 video_short wanted", "!short_final", "!stall_final"):
+            commands.extend((row, "!written"))
+        commands.extend(("!final exit", "!space", "bca recovered", "!short_final", "!written"))
+        result = subprocess.run([FIXTURE, "rows", "-"], input="\n".join(commands) + "\n",
+                                text=True, capture_output=True, cwd=self.root, env=self.env, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["0"] * 6 + ["1"],
+                         "writer reported publication during ENOSPC or lost its pending receipt")
+        log = (self.root / "daemon.log").read_text()
+        self.assertNotIn("wanted", log)
+        self.assertIn("log_rate_limited dropped=1 bulk=1", log)
+        self.assertIn("short_overflow n=2", log)
+
     def test_two_boots_and_snapshot_publication(self):
         snap = self.root / "volatile.snap"
         older = self.root / "volatile.snap.1"

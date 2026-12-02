@@ -36,6 +36,10 @@ L2–L5 run in two preload sets: shim only, and the product order shim : aa-dr :
 shutdown checks add chains with the shim armed and active, and two no-shim baselines (plain and
 aa-dr : libpatch).
 
+The A5 host test reads the ring before it is drained. The direct event must
+carry a timestamp between entry and return of its attach call, including across
+32-bit millisecond wrap. A fixture pause during delivery can widen that interval.
+
 ## Negative controls (`--mutations`)
 
 | Control | Expected failure |

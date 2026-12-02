@@ -127,6 +127,8 @@ def wireless_form(canonical):
 
 
 class Waa(test_guard_persistent.Fixture):
+    RULE = [str(pathlib.Path(__file__).with_name('guard_worker_pause.cpp')), '-Wl,--wrap=pause']
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -641,17 +643,35 @@ class Waa(test_guard_persistent.Fixture):
         lock nor the output pipe."""
         self.turn_on()
         self.boot(1)
+        import fcntl
+        import select
+        marker = self.root / 'worker-ready'
         p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], stdout=subprocess.PIPE,
-                             env=dict(self.env, MX5DR_GUARD_HANG='waa', MX5DR_GUARD_WAA_BUDGET='5'))
-        time.sleep(1.0)
-        p.kill()
-        started = time.monotonic()
-        p.stdout.read()                      # EOF at once: no worker keeps the pipe
-        p.wait()
-        self.assertLess(time.monotonic() - started, 1.0)
-        r = self.call('waa-off')             # the lock is free at once
-        self.assertEqual((r.returncode, r.stdout), (0, 'waa_off=revoked\n'))
-        self.assertLess(time.monotonic() - started, 1.5)
+                             start_new_session=True, env=dict(self.env, MX5DR_GUARD_HANG='waa',
+                                                             GUARD_TEST_WORKER_READY=str(marker)))
+        # The worker marks its existing hang point and stops its own private
+        # group there. The unreaped parent reserves the group ID until cleanup.
+        try:
+            status = os.waitid(os.P_PID, p.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            self.assertTrue(marker.exists() and status.si_code == os.CLD_STOPPED,
+                            'worker did not reach its descriptor probe')
+            with self.g('lock').open('rb') as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.kill(p.pid, signal.SIGKILL)
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+                self.assertTrue(select.select([p.stdout], [], [], 0)[0], 'worker retained stdout')
+                self.assertEqual(os.read(p.stdout.fileno(), 1), b'')
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail('worker retained guard lock')
+            r = self.call('waa-off')
+            self.assertEqual((r.returncode, r.stdout), (0, 'waa_off=revoked\n'))
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            p.stdout.close()
 
     def test_daemon_storage_state_that_cannot_work(self):
         """M4: what storage_open would fail on, checked cheaply in the worker."""

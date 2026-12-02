@@ -126,13 +126,13 @@ class DebugExportTests(unittest.TestCase):
                  'SerialID_BufGet count=[%d], SerialId=[], lastVideo=[0], lastAudio=[0]' % n for n in range(14)]
         lines += ['00:00:40.000 OTHER[1] Info (x.c:1 f) unrelated line %d' % n for n in range(50)]
         lines += ['00:01:08.490 BLM_AAPA[3266] Info (AapConnectionManager.cpp:833 FindConnectedDeviceSettings) found '
-                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1',
+                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1 peer=192.0.2.91',
                   '00:01:24.692 MMUI_COMMON[1454] Info (uia_common_lookup_tables.c:753 UIA_COMMON_SetCurrentAudioSource) '
-                  'Current Audio Source is =43',
+                  'Current Audio Source is =43 token=PrivateLabel',
                   '00:01:24.692 MMUI_AUDIOAGGREGATOR[1454] Info (uia_audioaggregator.c:413 '
-                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto',
+                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto peer=PrivateLabel',
                   '01:01:09.100 BLM_AAPA[3266] Info (AapConnectionManager.cpp:900 DeactivateAapSession) '
-                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F',
+                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F pin=111111',
                   '01:01:09.200 MMUI_SYSTEM[1454] Info (uia_system_audio_source_manager.c:547 '
                   'UIA_SYSTEM_AudioSourceManager_setLastModeStack) fmradio, NONE, fmradio']
         log.write_text('\n'.join(lines) + '\n')
@@ -142,13 +142,14 @@ class DebugExportTests(unittest.TestCase):
         self.assertEqual(rows[0], 'stock_resume.uptime=123.45')
         self.assertEqual(rows[1], 'stock_resume.status=read lines=5')
         self.assertEqual(rows[2:], [
-            'stock_resume.line=00:01:08.490 BLM_AAPA found registered device: Device[0]:serialId=-, strSize=8, '
-            'connectMode=1, lastVideo=1, lastAudio=1',
+            'stock_resume.line=00:01:08.490 BLM_AAPA FindConnectedDeviceSettings '
+            'connectMode=1 lastVideo=1 lastAudio=1',
             'stock_resume.line=00:01:24.692 MMUI_COMMON Current Audio Source is =43',
             'stock_resume.line=00:01:24.692 MMUI_AUDIOAGGREGATOR Application name: androidauto',
-            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer MAC',
+            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0',
             'stock_resume.line=01:01:09.200 MMUI_SYSTEM fmradio, NONE, fmradio'])
         self.assertNotIn('PHONE-SERIAL', text)
+        self.assertNotIn('PrivateLabel', text)
         # No running log: said so.
         log.unlink()
         self.dest = self.dest.parent / 'usb2'
@@ -181,7 +182,7 @@ class DebugExportTests(unittest.TestCase):
             'stock_resume.status=read lines=3',
             'stock_resume.line=00:03:00.000 BLM_AAPA No Resume',
             'stock_resume.line=00:03:01.000 MMUI_AUDIOAGGREGATOR Application name: fmradio',
-            'stock_resume.line=00:03:11.000 BLM_AAPA ResumeLastMode live'])
+            'stock_resume.line=00:03:11.000 BLM_AAPA ResumeLastMode'])
 
     def test_stock_resume_counts_zero_matches(self):
         log = self.root / 'var/log/running_log/log'

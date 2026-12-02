@@ -466,18 +466,41 @@ stock_resume_rows() {
         fi
         if [ -n "$sr_log" ]; then tail -c 1048576 "$sr_log"; fi
     } 2>/dev/null | awk '
-        BEGIN { n=0 }
+        function number(body, key,    i,a,k,v) {
+            k=split(body,a,/[ ,]+/)
+            for (i=1;i<=k;i++) if (index(a[i],key "=")==1) {
+                v=substr(a[i],length(key)+2)
+                if (v ~ /^[0-9]+$/ && length(v)<=3) return v+0
+            }
+            return "unknown"
+        }
+        function app(v) {
+            return v ~ /^(fmradio|amradio|androidauto|carplay|bt_audio|btaudio|usbaudio|NONE)$/ ? v : "unknown"
+        }
         /SaveResumeInfo|No Resume|ResumeLastMode|Current Audio Source is|Application name:|setLastModeStack|FindConnectedDeviceSettings/ &&
         !/SetAllSerialIdInfo/ {
             tag=$2; sub(/\[.*/, "", tag)
-            m=$0; p=index(m, ") "); if (p) m=substr(m, p+2); else m=""
-            gsub(/serialId=[^,]*/, "serialId=-", m); gsub(/SerialId=\[[^]]*\]/, "SerialId=-", m)
-            gsub(/[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]/, "MAC", m)
-            gsub(/[^[:print:]]/, "", m)
-            row[n % 12]=substr($1 " " tag " " m, 1, 200); n++
+            if (tag !~ /^(BLM_AAPA|MMUI_COMMON|MMUI_AUDIOAGGREGATOR|MMUI_SYSTEM)$/) tag="unknown"
+            t=$1
+            if (t !~ /^[0-9][0-9]:[0-5][0-9]:[0-5][0-9]\.[0-9][0-9][0-9]$/) t="-"
+            p=index($0, ") "); body=p ? substr($0,p+2) : ""
+            if (/FindConnectedDeviceSettings/) {
+                msg="FindConnectedDeviceSettings connectMode=" number(body,"connectMode") " lastVideo=" number(body,"lastVideo") " lastAudio=" number(body,"lastAudio")
+            } else if (/setLastModeStack/) {
+                split(body,f,/, */); msg=app(f[1]) ", " app(f[2]) ", " app(f[3])
+            } else if (/Application name:/) {
+                sub(/^.*Application name: */, "", body); split(body,f," "); msg="Application name: " app(f[1])
+            } else if (/Current Audio Source is/) {
+                sub(/^.*Current Audio Source is *= */, "", body); split(body,f," ")
+                msg="Current Audio Source is =" (f[1] ~ /^[0-9]+$/ && length(f[1])<=3 ? f[1]+0 : "unknown")
+            } else if (/SaveResumeInfo/) {
+                msg="SaveResumeInfo=" number(body,"SaveResumeInfo") ", WaitingAAVideoInFocus=" number(body,"WaitingAAVideoInFocus")
+            } else if (/No Resume/) msg="No Resume"
+            else msg="ResumeLastMode"
+            row[n % 12]=t " " tag " " msg; n++
         }
         END {
-            k=(n > 12 ? 12 : n); print "stock_resume.status=read lines=" k
+            k=(n > 12 ? 12 : n+0); print "stock_resume.status=read lines=" k
             for (i=n-k; i<n; i++) print "stock_resume.line=" row[i % 12]
         }'
 }

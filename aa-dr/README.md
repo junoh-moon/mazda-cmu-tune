@@ -87,7 +87,7 @@ verdicts still use the tracker decision rows.
 
 SAVE LOGS writes `stock-resume.txt`. INSTALL prints the same summary in its
 output. The summary reports uptime and the last 12 stock audio source and
-Android Auto resume messages, in order, with serial IDs and MACs removed.
+Android Auto resume events in order. It emits the event name, recognized audio sources and numeric mode or focus values. Unrecognized fields appear as `unknown`.
 The reader uses the last archive committed by the stock logger (`count.bin`),
 then the live log, so a recent stop remains visible across one rotation.
 It reads one archive up to 128 KiB compressed and 1 MiB expanded, and the

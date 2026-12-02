@@ -8,7 +8,7 @@ Run as root on stock NA 74.00.324A with the normal, non-wireless-CarPlay network
 ./ap.sh down
 ```
 
-`up` is the foreground supervisor. Launch it once in the background before Bluetooth negotiation. It waits up to 60 s for stock startup markers, checks that NMS reports wlan0 disabled, and admits only an up, unaddressed, managed interface with a free subnet. Missing markers at the deadline or `WIFI_GetMode=(-9997, 0)` end preflight with one reason per invocation. Immediately before changing wlan0 it requires 150 MiB of MemFree + Buffers + Cached. It leaves an existing station, hotspot, DHCP daemon or WCP firewall to its owner. A repeat request for the same running configuration reports its current status. A different configuration requires `down` first.
+`up` is the foreground supervisor. Launch it once in the background before Bluetooth negotiation. It waits up to 60 s for stock startup markers, checks that NMS reports wlan0 disabled, and admits only an up, unaddressed, managed interface with a free subnet. Missing markers at the deadline or `WIFI_GetMode=(-9997, 0)` end preflight with one reason per invocation. Immediately before changing wlan0 it requires 150 MiB of MemFree + Buffers + Cached − Shmem (absent Shmem counts as zero). It leaves an existing station, hotspot, DHCP daemon or WCP firewall to its owner. A repeat request for the same running configuration reports its current status. A different configuration requires `down` first.
 
 The hostapd configuration comes in two forms. `plain` is the file every car session ran up to c69c81f. `tuned` adds `dtim_period=1` and OFDM-only rates (`supported_rates=60 90 120 180 240 360 480 540`, `basic_rates=60 120 240`) so that the car's acknowledgements reach a dozing phone sooner. It also adds `wmm_ac_be_txop_limit=94`: the WMM parameter element (always sent, `wmm_enabled=1`; the other three access classes keep hostapd 2.6's defaults) gives the phone a 3.008 ms transmit opportunity for best-effort traffic, its video uplink, instead of one frame per channel access. Only what the phone is told changes; the car's own queues (`tx_queue_*`) stay. The car's hostapd reads all four lines under qemu-user and refuses a bad value (`tests/hostapd_parse.py`). Longer bursts from the phone share the antenna with Bluetooth: the minute rows' `bt=` share and the `link` row show the effect, which only the car can. A start tries `tuned` first. If hostapd exits, or runs and never reports ENABLED within the readiness rounds, the same start stops it, restores the plain file byte for byte and starts again once. When the plain start then becomes ready, `ap-tuned-refused` is written to the daemon's state directory (`WAA_STATE`, default `/data_persist/waa`), and later starts use `plain` directly; delete the file to try `tuned` again. The rows `hostapd_config profile=tuned reason=first-choice`, `profile=plain reason=remembered`, `profile=plain reason=tuned-exited` or `reason=tuned-not-enabled state=…` and `remembered=plain|no` say which file is in force and why; the last `profile=` row before `ready` is the one in force. `beacon_int=50` is left out: it doubles the beacons that Bluetooth coexistence protects and no stock profile of this unit uses it. Both profiles leave U-APSD off.
 
@@ -29,7 +29,7 @@ The try mark `ap-tuned-try` (`dd conv=fsync` = one flash commit; the unlink and 
 
 A power cut or SIGKILL during the marked window leaves the recorded count. The first plain recovery that reaches ready reports `hostapd_config try=retry-next unfinished=1`. A second unfinished tuned start leaves `2` and reports `try=kept unfinished=2` at each later plain start. A tuned retry that reaches ready flushes `0` before unlinking `2`. `try=clear-unflushed unfinished=2` means a power cut can still bring back `2`. A tuned start that falls back records the refusal once plain reaches ready. If writing the refusal fails, it retains a mark at `2`.
 
-Routine starts use the requested channel. The worker rechecks the NMS mode, other networking daemons and the interface type before taking ownership. The former regulatory report and managed neighbour scan are absent from routine starts and their saved logs. Channel probing at an owner's stop has its own target-channel check.
+Routine starts use the requested channel. The worker rechecks the NMS mode, other networking daemons and the interface type before taking ownership. The former regulatory report and managed neighbour scan are absent from routine starts and their saved logs. The stop-time channel probe was removed in v1.6.10.
 
 The AP worker writes its private configuration, lease file and recovery choice while the stock BLM boot marker can still be absent. While waiting for the marker, it launches one one-second sleep per tick. The daemon watches the marker directory with inotify and signals the waiting worker when the file appears. The worker rechecks the marker around sleep and reaps the child on wakeup. A missed event falls back to the next one-second tick. The marker grace stays at 60 s, and an indeterminate bus reply still uses the one-second retry. Stock ownership, interface state, routes and firewall are checked after the marker. The durable tuned try precedes the final ownership recheck and any changes to wlan0. Recovery of a previously journalled session still precedes a new start.
 
@@ -185,11 +185,8 @@ All failure-path
 evidence that echoes a command's output (`oneline`) or kernel lines (`start_evidence`)
 masks MAC addresses and IPv4 addresses before `log()` forwards them to `daemon.log`.
 
-The channel-switch tests drive kernel uptime at the regulatory lookup.
-At 1,500 ms the sender runs. At 1,510 ms the shell reports `why=slow`
-and preserves the attempt. The guard-release fixture waits for the supervisor
-to withdraw `ready` before the lookup returns. The stock-shell test runs the
-car's six-second BusyBox timeout against a blocked sender and checks its timeout row.
+SAVE LOGS stops the AP without attempting a channel switch. The stock-shell
+test reports `PHYSICAL not-judged stock: no scored section` for this path.
 Calls to the stock shell and stock iproute2 use a 120 s liveness watchdog.
 The hostapd and control-socket fixtures report the same startup state during refusals.
 The fallback test waits at the production pre-DHCP check until the test
@@ -202,10 +199,4 @@ physical preflight score adds that wait to the real elapsed time and uses
 a 2,500 ms ceiling. Separate 400 ms fixture steps exercise STATUS and route
 logging.
 
-The blocked SAVE LOGS run advances the driven clock by 1,500 ms for the
-regulatory lookup, then by six seconds when the stock BusyBox timeout
-kills the sender. The physical score adds the unelapsed regulatory wait
-to the real helper time and enforces the daemon's 9 s cutoff in the lane.
-The authored timeout row must fall in [7,000, 9,000) ms and the authored
-helper exit in [6,000, 9,000) ms in both modes. See the
-[WAA test guide](../tests/README.md) for the verdict policy.
+See the [WAA test guide](../tests/README.md) for the verdict policy.

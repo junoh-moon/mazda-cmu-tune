@@ -10,20 +10,20 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 | [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법. 2026-11-05에 별도 저장소의 히스토리를 그대로 옮겨 왔습니다. 문서에 적힌 예전 커밋 해시는 [`aa-dr/docs/MONOREPO_COMMIT_MAP.txt`](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 새 해시를 찾을 수 있습니다. 태그는 `aa-dr/vX.Y.Z`입니다. |
 
 - 대상: 2019 MX-5 ND2, Mazda Connect **NA 74.00.324A**. 다른 펌웨어에서는 설치기가 스스로 거부합니다.
-- 상태: **실차 미검증.** 호스트 fixture 테스트와 원본 Service Manager를 띄운 QEMU 의존성 검증까지만 통과했습니다.
+- 상태: 이전 판들은 실차에서 설치·SAVE LOGS·부팅·주행 기록으로 확인했습니다. 판마다의 변경이 실차에서 확인됐는지는 각 릴리즈 노트에 적습니다.
 
 ## 안전 고지
 
 - 차량 시스템을 수정하는 도구입니다. **사용에 따른 책임은 전적으로 사용자에게 있습니다.** 보증은 없습니다(LICENSE 참조).
 - **주행 중에는 절대 조작하지 마십시오.** 모든 작업은 주차 상태에서 합니다.
-- 바꾸는 파일은 모두 백업하고, 메뉴 한 번으로 원래 바이트 그대로 되돌릴 수 있습니다.
-- 설치 후에는 MMUI와 Opera가 같은 PID로 60초간 유지되고, 이번 부팅에서 그 Opera가 첫 화면 전환을 마쳤다는 순정 기록이 있어야 자동으로 화면을 확인합니다. 화면 확인 없이 두 번 부팅하면 세 번째 부팅을 시작할 때 원본 파일을 복원합니다. USB나 터치 입력은 필요하지 않습니다.
+- CMU TUNE은 자기가 바꾼 파일을 백업하고 메뉴 한 번으로 되돌립니다. 그 뒤 다른 도구가 바꾼 파일은 덮어쓰지 않습니다(syslog-ng.conf는 자기가 바꾼 줄만 되돌림). 통합 메뉴의 `REMOVE` 뒤에도 AA TOUCH와 DRIVE TOUCH는 남습니다.
+- 설치 후에는 MMUI와 Opera가 같은 PID로 60초간 유지되고, 이번 부팅에서 그 Opera가 첫 화면 전환을 마쳤다는 순정 기록이 있어야 자동으로 화면을 확인합니다. 화면 확인 없이 두 번 부팅하면 세 번째 부팅에서 복원을 시도합니다. 복원한 파일은 그다음 부팅부터 적용되며, 서비스·선택 항목의 복원이 끝나지 않으면 다음 부팅에 다시 시도합니다. USB나 터치 입력은 필요하지 않습니다.
 
 ## 무엇을 하나
 
 | 항목 | 내용 |
 |---|---|
-| 서비스 비활성화 | TV/DVD, CD, DAB, SiriusXM, Pandora, Stitcher, Aha 관련 14개 서비스를 끕니다. 의존 관계는 검증된 방식으로 정리합니다(`profiles/phase1.json`, `tools/sm_optimize.py`). |
+| 서비스 비활성화 | TV/DVD, CD, DAB, SiriusXM, Pandora, Stitcher, Aha 관련 서비스와 벤치마크 수집기 `kapture`까지 14개 서비스를 끕니다. 의존 관계는 검증된 방식으로 정리합니다(`profiles/phase1.json`, `tools/sm_optimize.py`). |
 | Websockets.js 수정 | `_isStack`/`_delStack` 호출이 매번 TypeError를 내는 두 줄 버그를 고칩니다(`patches/`). |
 | 시리얼 콘솔 로그 | syslog-ng의 시리얼 출력 대상을 `/dev/null`로 돌립니다. |
 | 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
@@ -41,9 +41,9 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 
 ## Android Auto에서 순정 화면으로 나올 때
 
-`INSTALL`은 `uiprobe`와 `aafade`를 함께 적용합니다. `REMOVE`는 원본 세 파일을 복원합니다. `aafade`는 Android Auto에서 홈, 엔터테인먼트, 애플리케이션 또는 통화 화면으로 갈 때 순정 `Fadeover`를 선택합니다. 목적 화면이 처음부터 200 ms 동안 나타납니다. 이전 `FastCrossfade`에서는 처음 200 ms 동안 목적 화면이 투명했습니다. 이 시간은 화면을 준비한 뒤에 시작합니다. 종료 대기 화면으로 가는 전환은 순정 그대로입니다.
+`INSTALL`은 `uiprobe`와 `aafade`를 각각 선택 항목으로 적용합니다. 레시피가 맞지 않는 항목은 경고를 남기고 건너뜁니다. `REMOVE`는 원본 세 파일을 복원합니다. `aafade`는 Android Auto에서 홈, 엔터테인먼트, 애플리케이션 또는 통화 화면으로 갈 때 순정 `Fadeover`를 선택합니다. 목적 화면이 처음부터 200 ms 동안 나타납니다. 이전 `FastCrossfade`에서는 처음 200 ms 동안 목적 화면이 투명했습니다. 이 시간은 화면을 준비한 뒤에 시작합니다. 종료 대기 화면으로 가는 전환은 순정 그대로입니다.
 
-`SAVE LOGS`로 받은 순정 GUI 기록에서 `uiprobe`를 찾으십시오. 다음은 가상 시계로 재현한 한 줄입니다.
+`SAVE LOGS`의 AA DR 묶음에서 순정 기록을 확인하십시오. `oem-logs/`에는 저장 시점의 제한된 기록이, 무선 기록 보관기가 동작했다면 `mx5dr-diagnostics-*/wireless/oem-*`에는 보관된 순정 압축 조각이 들어 있습니다. 다음은 가상 시계로 재현한 예입니다.
 
 ```text
 uiprobe androidauto.AndroidAutoUI/NoCtrlTmplt>system.Entertainment/List2Tmplt FastCrossfade cold pre=90 anim=400 n=22 max=25 p95=25 first=12 tail=3 via=raf end=animationend
@@ -54,7 +54,7 @@ uiprobe androidauto.AndroidAutoUI/NoCtrlTmplt>system.Entertainment/List2Tmplt Fa
 - `n`은 콜백 수입니다. `max`와 `p95`는 연속한 두 콜백 간격의 최댓값과 95백분위수입니다. `first`는 시작부터 첫 콜백까지, `tail`은 마지막 콜백부터 완료까지입니다. 측정할 양 끝점이 없으면 `-`를 기록합니다. 간격은 고정 크기 버퍼에 집계합니다. 128 ms 이상 간격이 32개를 넘고 백분위수가 이 구간에 있으면 `p95=>=128`로 표시합니다.
 - `via=raf` 또는 `oRAF`는 브라우저의 애니메이션 콜백입니다. 순정 Opera 실행 파일의 DOM 이름에서 두 API를 찾지 못해 이 차에서는 `via=timer`가 예상됩니다. 이때는 16 ms 타이머로 이벤트 루프의 지연을 측정합니다. 실제 패널에 표시된 프레임은 별도 관찰이 필요합니다.
 - `end`는 마지막 애니메이션 이벤트(`animationend`), 감시 타이머(`watchdog`), 즉시 전환(`snap`), 순정 미디어 패널 정리 타이머(`timer`), 다음 전환에 의한 교체(`replaced`) 중 하나입니다.
-- 전환마다 한 줄이며 대기 중에는 추가 기록이 없습니다. 예시는 본문 172바이트입니다. 시험 장면은 149~175바이트이며 순정 로거가 시각과 출처를 더합니다. 보관 구간 3.07시간에 시작과 완료가 짝지어진 전환은 201회였습니다. 같은 사용량이면 시간당 약 66줄, 예시 길이로 본문 약 11 KiB입니다. 순정 기록 보관기는 압축 조각을 총 32 MiB까지 보관합니다.
+- 수집이 끝난 전환에는 한 줄을 쓰며 대기 중에는 추가 기록이 없습니다. 예시는 본문 172바이트입니다. 시험 장면은 149~175바이트이며 순정 로거가 시각과 출처를 더합니다. 보관 구간 3.07시간에 시작과 완료가 짝지어진 전환은 201회였습니다. 같은 사용량이면 시간당 약 66줄, 예시 길이로 본문 약 11 KiB입니다. 무선 AA 데몬의 보관기는 순정 로거의 압축 조각을 개당 최대 256 KiB, 총 32 MiB까지 복사합니다.
 
 실차에서 확인할 항목은 화면 전환의 체감, Android Auto 영상 표면이 사라질 때 검은 화면이 잠시 보이는지, 그리고 실제 콜백 종류와 시간입니다. 휴대전화가 그리는 Android Auto 내부 화면에는 이 전환 표가 관여하지 않습니다.
 
@@ -87,7 +87,7 @@ node tests/meters_gui_test.js
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
 
 무선을 켠 차는 Android Auto에 30 fps를 제안합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다(30 fps에서는 드물게 동작합니다).
 

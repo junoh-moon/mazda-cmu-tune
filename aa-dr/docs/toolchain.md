@@ -21,7 +21,7 @@ python3 tools/build_arm.py --toolchain "$MX5_TOOLCHAIN" \
 ```
 
 Choose a new build directory each time. The release helper verifies the pinned
-toolchain files, compiles all five artifacts without cached objects, checks ARM
+toolchain files, compiles six ARM artifacts (nine with `--wireless`) without cached objects, checks ARM
 ELF/ABI dependencies, and records source and artifact hashes in `arm-build.json`.
 `make_usb_zip.py` requires that record and rejects changed inputs or mixed
 artifacts. The record is an integrity check, not a signature or vehicle test.
@@ -72,14 +72,14 @@ validation.
 
 ### Timing-class ARM tests (2026-10-10)
 
-`tests/run_arm_all.sh` runs the tests that assert real product timing
-contracts against the wall clock (`journal-test --writer`,
-`runtime-lds-association-test`, `worker-session-test`, `worker-lds-test`,
-`worker-lds-source-test` and the product-DSO `runtime-assist` suite) through `tests/run_arm_timing.sh`: at most 3
-attempts, 5 s apart, passed if any attempt passes, failed if all fail. No
-threshold changes; every other ARM test runs once. Each attempt prints
-`ARM_TIMING_ATTEMPT name=... attempt=k/3 exit=... load=... assertion=...`
-after its full output, and the run ends with a flaky report block plus
+`tests/run_arm_all.sh` uses `tests/run_arm_timing.sh` for the remaining wall-clock cases:
+`journal-test --writer-other`, `runtime-lds-association-test`, `worker-lds-source-test`,
+selected `worker-beta-test g3_*` cases and the product-DSO `runtime-assist` suite.
+Converted worker session and LDS cases run once. The wrapper defaults to three
+consecutive attempts with no delay; `MX5DR_TIMING_ATTEMPTS` sets the attempt limit.
+A pass ends the retry loop; exhaustion fails the case. Each attempt prints
+`ARM_TIMING_ATTEMPT name="..." attempt=k/N exit=... load=... load_wait_s=0`
+after its output, with `assertion="..."` on failure. The legacy timing retry report lists
 `ARM_TIMING_RETRIES=n` (tests that passed only after a retry) and
 `ARM_TIMING_FAILED=n`. A release states `ARM_TIMING_RETRIES` in its notes
 (`docs/RELEASING_KO.md`). Under QEMU the journal writer needs a real share of

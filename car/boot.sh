@@ -31,7 +31,7 @@ rollback() {
             case "$(opt_state "$it")" in on|mixed) opt_left="$opt_left $it";; esac
         done
         console=$(console_state)
-        if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ] && [ "$console" = off ]; then
+        if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ] && [ "$console" != on ]; then
             echo stock > "$BASE/state"; rm -f "$BASE/probation" "$BASE/installed-version"; echo 'result=restored'
         else
             echo "result=incomplete state=$(item_state phase1) optional_left=${opt_left# } console=$console (retried next boot)"

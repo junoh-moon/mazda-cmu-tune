@@ -897,6 +897,17 @@ check 'rollback, console writable again: next boot restores it' \
     'same data/log/syslog-ng.conf && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
+# A foreign console configuration belongs to the other tool. Three boots
+# complete one rollback without changing that tool's destination.
+o=$(menu 3); echo 2 > "$PROB"
+echo '  destination(d_dummy);' >> "$F/data/log/syslog-ng.conf"
+cp "$F/data/log/syslog-ng.conf" "$F.foreign-console"
+boot; boot; boot
+check 'rollback, foreign console: restored once and probation cleared' \
+    '[ ! -f "$PROB" ] && [ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ "$(grep -h "^result=" "$F"/data_persist/cmu-tune/logs/rollback-*.txt)" = result=restored ] && cmp -s "$F.foreign-console" "$F/data/log/syslog-ng.conf"'
+cp "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt "$F.foreign-console"
+
 # phase1 off with an optional file stuck: refused as incomplete, rollback pending (3) so the
 # next boot retries, and the profiler hook cannot be removed meanwhile
 o=$(menu 3); chmod 555 "$F/jci/gui/apps/system/js"; o=$(menu 4)

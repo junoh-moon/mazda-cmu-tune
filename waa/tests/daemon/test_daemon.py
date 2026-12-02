@@ -3521,6 +3521,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                            "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
                            "qemu-arm 1000000 0\n")
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged(" ap_cpu ", AP_STALL_WATCHDOG)  # published after the resource sample
         row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "
                         rf"h={mask}/(\d+)/2 c={mask}/(\d+)/0 (?:g={mask}/(\d+)/1|g=late) "
                         r"busy0=(\d+) busy1=(\d+)$", self.log(), re.M)

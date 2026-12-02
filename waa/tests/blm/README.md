@@ -134,8 +134,10 @@ positively: `ServiceRun` destroys the D-Bus conn_poll through a local copy of th
 `Dbus::UnInit` destroys it again. The capture logs every `JCIDBUS_destroy_conn_poll` and reports a
 second destroy of the same pointer (`PEER stock-double-free ...`) before that free runs. Required
 order: `aap_destroy_session` returned, shim retired (if loaded), `HMIEventHandler UnInit out`, the
-second destroy, then the glibc abort / crash / hang; no crash record may name libwaa (except the
-SIGABRT that qemu delivers to an arbitrary thread after a glibc report). The stop guarantees of our
+second destroy, then an allocator double-free report for that pointer, a SIGSEGV in libc free
+called by libjcicommon MEM_Free, or a process still waiting at that point. QEMU can deliver
+the resulting SIGABRT to another thread. An unrelated diagnostic or crash fails the case.
+The no-shim baseline exhibited the same fault under emulation. Its frequency on the car is unknown. The stop guarantees of our
 code are asserted before this classification. Runs print `stock-teardown-double-free observed=N`.
 Experiment-only environment (never set by the gate):
 `WAA_EXP_DBUS_TIMEOUT`, `WAA_PEER_ONLOG`, `WAA_BT_PROVOKE`, `WAA_BT_PROVOKE_DISPATCH`,

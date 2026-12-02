@@ -163,6 +163,7 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
     stamp, index = int(time.time() * 1e6), 0
     for op in ops:
         if op[0] in ("u", "burst"):
+            # Pace each run from its first unit so send and wake-up costs do not accumulate.
             due = time.monotonic()
             tail_units = op[1][-6:]
             for frame in op[1]:
@@ -175,7 +176,7 @@ def play_script(link, channel, codec, ops, step=21333, drive=None):
                     if drive and drive.physical and actual - due >= step / 1e6:
                         due = actual  # resume cadence after a late offer
                     due += step / 1e6
-                    link.pump(max(0, due - time.monotonic()) if drive and drive.physical else step / 1e6)
+                    link.pump(due - time.monotonic())
         elif op[0] == "gap":
             if drive and drive.physical:
                 before = drive.capture.stat().st_size if drive.capture.exists() else 0

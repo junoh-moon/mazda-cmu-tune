@@ -1081,7 +1081,14 @@ rm -f "$F/etc/passwd"
 uiboot 1300
 # The 2026-11-27 profiler capture had no root home to check.
 checkv 'gstreamer: unknown root home leaves registry unchecked' 'grep -qx "root_home=unknown" "$log" && grep -qx "gst_registry=not_checked" "$log"' 'grep -E "^(root_home|gst_registry)=" "$log"'
-rm -rf "$F/var" "$F/proc/stat" "$F/etc/passwd" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
+# This unit's UID-0 account is named cmu with home /root (glib uses the passwd home of the UID,
+# not of the name root): the home must still be found and its registry checked.
+mkdir -p "$F/root/.gstreamer-0.10"
+echo 'cmu:x:0:0:root:/root:/bin/sh' > "$F/etc/passwd"
+head -c 2345 /dev/zero > "$F/root/.gstreamer-0.10/registry.arm.bin"
+uiboot 1300
+check 'gstreamer: UID-0 home found when the account is not named root' 'grep -qx "root_home=/root" "$log" && grep -Eq "^gst_registry=size=2345 mtime=[0-9]+$" "$log"'
+rm -rf "$F/var" "$F/proc/stat" "$F/etc/passwd" "$F/home" "$F/root" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)
 for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so; do

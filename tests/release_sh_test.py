@@ -108,6 +108,92 @@ def check_tracked_g11():
           'release.conf sets the candidate G11 arguments against v1.0.19 (%r)' % tracked)
 
 
+def with_tunnel_db(fn, names=('tunnels-v1.bin', 'tunnels-v1.manifest.json')):
+    """Run fn(env) with TUNNEL_DB_DIR pointing at a database (the settings' own when it exists,
+    else a temporary one named by release.local.conf, removed after).
+
+    The files only have to exist: preflight checks that, and the dry run copies nothing."""
+    if names == ('tunnels-v1.bin', 'tunnels-v1.manifest.json') and \
+            (ROOT / conf('TUNNEL_DB_DIR') / 'tunnels-v1.bin').exists():
+        fn(dict(os.environ, RELEASE_DRY_RUN='1'))  # the settings as they are name a database
+        return
+    local = ROOT / 'release.local.conf'
+    if local.exists():
+        print('skip: release.local.conf exists and names no database; the order checks need to write one')
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in names:
+            Path(tmp, name).write_text('{}')
+        local.write_text('TUNNEL_DB_DIR=%s\n' % tmp)
+        try:
+            fn(dict(os.environ, RELEASE_DRY_RUN='1'))
+        finally:
+            local.unlink()
+
+
+def check_tunnel_refresh():
+    # The owner's rule: every release carries the latest OSM extract's tunnel database. The
+    # refresh is scheduled after preflight (a release that fails preflight must not first spend
+    # minutes on the download) and before the gate run copies TUNNEL_DB_DIR into the fresh clone,
+    # and the explicit override must keep the existing database and say so in the summary.
+    def with_db(env):
+        run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT, env=env,
+                             capture_output=True, text=True, timeout=300)
+        lines = run.stdout.splitlines()
+        pre = [i for i, l in enumerate(lines) if l.startswith('== tools')]
+        refresh = [i for i, l in enumerate(lines) if 'refresh_tunnel_db.sh' in l]
+        copy = [i for i, l in enumerate(lines) if 'cp' in l and 'tunnels-v1.bin' in l]
+        check(bool(pre) and bool(refresh) and bool(copy) and pre[0] < refresh[0] < copy[0],
+              'the dry run schedules the tunnel db refresh after preflight and before the database copy '
+              '(%s, %s, %s)' % (pre, refresh, copy))
+        check(not any('NOT REFRESHED' in l for l in lines), 'a scheduled refresh does not say NOT REFRESHED')
+    with_tunnel_db(with_db)
+
+    def bin_only(env):  # a .bin without its manifest counts as no database: the refresh repairs it first
+        run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT, env=env,
+                             capture_output=True, text=True, timeout=300)
+        lines = run.stdout.splitlines()
+        pre = [i for i, l in enumerate(lines) if l.startswith('== tools')]
+        refresh = [i for i, l in enumerate(lines) if 'refresh_tunnel_db.sh' in l]
+        check(bool(pre) and bool(refresh) and refresh[0] < pre[0],
+              'a .bin without its manifest refreshes before preflight (%s vs %s)' % (refresh, pre))
+    with_tunnel_db(bin_only, names=('tunnels-v1.bin',))
+    env = dict(os.environ, RELEASE_DRY_RUN='1')
+    run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT,
+                         env=dict(env, REL_TUNNEL_REFRESH='keep'), capture_output=True, text=True, timeout=300)
+    lines = run.stdout.splitlines()
+    check(run.returncode == 0 and not any('refresh_tunnel_db.sh' in l for l in lines),
+          'REL_TUNNEL_REFRESH=keep schedules no tunnel db refresh (rc %d)' % run.returncode)
+    check(any('NOT REFRESHED' in l for l in lines),
+          'the kept database says NOT REFRESHED with its osm_timestamp')
+    # no database yet: the refresh makes it, so it runs before preflight's file check
+    run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT, env=env,
+                         capture_output=True, text=True, timeout=300)
+    lines = run.stdout.splitlines()
+    if not (ROOT / conf('TUNNEL_DB_DIR') / 'tunnels-v1.bin').exists():
+        pre = [i for i, l in enumerate(lines) if l.startswith('== tools')]
+        refresh = [i for i, l in enumerate(lines) if 'refresh_tunnel_db.sh' in l]
+        check(bool(pre) and bool(refresh) and refresh[0] < pre[0],
+              'without a database the refresh runs first, so preflight finds the files (%s vs %s)' % (refresh, pre))
+
+
+def check_osmium_not_a_problem():
+    # pyosmium is needed only where the refresh runs (refresh_tunnel_db.sh names it before any
+    # download); a host without it must still pass check, and so release.sh unified and
+    # aadr with REL_TUNNEL_REFRESH=keep.
+    have = subprocess.run([sys.executable, '-c', 'import osmium'], capture_output=True).returncode == 0
+    print('note: pyosmium is %s on this host' % ('present' if have else 'absent'))
+    env = dict(os.environ, RELEASE_DRY_RUN='1')
+    run = subprocess.run(['./release.sh', 'check'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    check(not any('osmium' in l and l.startswith('PROBLEM') for l in run.stdout.splitlines()),
+          'check does not count a missing pyosmium as a problem')
+    for args, extra in ((['unified', '1.6.6'], {}), (['aadr', '--stages', 'zip'], {'REL_TUNNEL_REFRESH': 'keep'})):
+        run = subprocess.run(['./release.sh'] + args, cwd=ROOT, env=dict(env, **extra),
+                             capture_output=True, text=True, timeout=300)
+        check(not any('osmium' in l and l.startswith('PROBLEM') for l in run.stdout.splitlines()),
+              'dry run of %s has no pyosmium problem' % ' '.join(args))
+
+
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
@@ -134,6 +220,8 @@ def main():
           'check prints both G11 argument sets')
     check_stock_inputs(env)
     check_stock_skip()
+    check_tunnel_refresh()
+    check_osmium_not_a_problem()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]

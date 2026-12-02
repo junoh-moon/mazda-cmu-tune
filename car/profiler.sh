@@ -187,11 +187,12 @@ usb_kernel() {
         END {if (!any) print "kernel_log=not_found"
             else {print "usb_hub_up=" (hub == "" ? "not_found" : hub); print "usb_dev_events=" (n + 0)}}'
 }
-# GStreamer registry: root's home as passwd gives it (glib uses pw_dir), size and mtime (the clock
+# GStreamer registry: the UID-0 account's home as passwd gives it (glib uses the passwd home of the
+# UID, not of the name root; on this unit the UID-0 account is named cmu), size and mtime (the clock
 # counts from 1970 at power-on, so about an uptime) of its registry file, and the children CPU of
 # carplayd and aap_service (their plugin scanners), USER_HZ ticks. Shell reads only per process.
 gst_lines() {
-    h=$(awk -F: '$1 == "root" {print $6; exit}' "$ROOT/etc/passwd" 2>/dev/null)
+    h=$(awk -F: '$3 ~ /^0+$/ {print $6; exit}' "$ROOT/etc/passwd" 2>/dev/null)
     echo "root_home=${h:-unknown}"
     r=$ROOT${h%/}/.gstreamer-0.10/registry.arm.bin
     if [ -z "$h" ]; then

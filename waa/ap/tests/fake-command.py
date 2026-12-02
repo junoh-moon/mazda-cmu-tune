@@ -255,6 +255,14 @@ elif name == "hostapd_cli":
     if (d / "hostapd-status-delay").exists():
         from clock_sleep import advance
         advance(d, (d / "hostapd-status-delay").read_text())
+    # The stock 2.6 client needs the running hostapd's control socket.
+    # The separate early-state fixture supplies a single pre-exit response.
+    if not (d / "hostapd-state").exists():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(str(d / "ap/control/wlan0"))
+            except OSError:
+                sys.exit(1)
     if (d / "no-beacon").exists() or (
         (d / "carrier-gated").exists() and (d / "sys/carrier").read_text().strip() == "0"
     ):
@@ -297,8 +305,6 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
-    if (d / "stop-at-hostapd").exists():  # a stop request right after hostapd's journal
-        (d / "ap/stop").touch()
     if (d / "stop-on-term").exists():
         # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
         import signal

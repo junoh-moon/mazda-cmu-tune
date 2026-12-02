@@ -1455,7 +1455,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "priority")) {
         /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
            session end (a gap, the stream row); then a quiet minute and one more row. */
-        for (int i = 0; i < 400; i++) /* about 40 KB: more than the 32 KiB burst */
+        for (int i = 0; i < 400; i++) /* about 40 KB: more than the 33 KiB burst */
             note_detail("task transport=wireless n=10 ticks=aap_service:180/106,jciAAPA:73/107,row:%d", i);
         note("video_gap sid=1 at=999998500 ms=1734 size=48213 before=27/1176 after=25/1390 key=1 "
              "quiet=15000 kbps=5933/120/4200 rxq=0/0/2900");
@@ -1532,7 +1532,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */
-        for (int i = 0; i < 1000; i++) /* rfcomm is a key row: past the 32 KiB burst and the 8 KiB borrow */
+        for (int i = 0; i < 1000; i++) /* rfcomm is a key row: past the 33 KiB burst and the 8 KiB borrow */
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
         return keep_oem_archives(argv[2], fixture_boot());
     }

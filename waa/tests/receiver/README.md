@@ -39,6 +39,12 @@ to the units offered in that Start. The next Start of the same tone must supply
 the remaining original quota, with at least 1,024 matching frames of its own. The encoded-silence case requires device writes
 containing zero samples in both channels.
 
+The phone paces AAC units from the start of each run, with 21.333 ms
+between scheduled units. A fixed wait after every send previously slowed
+delivery by about 12% and interrupted the 1.5 kHz tone after restart.
+The three-then-gap case sends three units, waits six seconds, and resumes
+that schedule. It requires at least 2.0 seconds of routed 1 kHz sound.
+
 The paced drive preserves the immediate Stop schedule in mute-x3. It
 measures interior silence, time to first routed sound, Stop duration, and
 the amount of routed sound per Start and per tone. In three-then-gap the

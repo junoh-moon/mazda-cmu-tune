@@ -42,13 +42,17 @@ int read_text(const char *path, char *buf, size_t cap)
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
    segment alone, what is left just after a rotation, holds 10.0 h at the
-   limit after the 32 KiB burst and the 8 KiB borrow (the owner requires 10 h
+   limit after the 33 KiB burst and the 8 KiB borrow (the owner requires 10 h
    at all times; 1.25 MiB held 6.5 h). The burst was 6 KiB until 2026-11-25:
    the first drive's fatal end and two reconnects within two minutes spent it
    and its bad minutes never gave it back (70 detail rows refused); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
-   rows before 2026-11-23: 12.9 h to 25.9 h). */
-enum { LOG_SEGMENT = 2112 * 1024, BURST_BYTES = 32768, BYTES_PER_SEC = 56 };
+   rows before 2026-11-23: 12.9 h to 25.9 h). 33 KiB burst, 2113 KiB segment
+   since 2026-12-02: the link row's sto= field (q26f) pushed the
+   hour-of-bad-minutes model of test_car_session_fits_the_writer_budget over
+   the 32 KiB capacity, and the ten-hour bound is exact, so both grew 1 KiB
+   (the segment keeps the retention arithmetic, the burst the bad minutes). */
+enum { LOG_SEGMENT = 2113 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -273,7 +277,7 @@ int log_key_row(const char *message)
                                          "vwin", "video_session", "video_gap", "video_first", "video_start",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
-                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "resources", "link", "video",
+                                        "ap_worker_exit", "ap_ready", "ap_snapshot", "ap_start", "ap_cpu", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy", "hfp_source", "call_link",
                                         "radio_coex", "radio_sta", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",

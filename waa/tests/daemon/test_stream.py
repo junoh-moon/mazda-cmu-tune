@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
                WAA_AAC_DIR=str(root / "aac"), WAA_STREAM_MODE=str(root / "inst/stream-mode"),
                WAA_AAC_STRIKE=str(root / "inst/aac-strike"), WAA_BOOT_ID="boot-1", WAA_AAP_PID="4242")
     ok = True
-    # two processes: the daemon's row credit is one 32 KiB burst per process (storage.c admit_row)
+    # two processes: the daemon's row credit is one 33 KiB burst per process (storage.c admit_row)
     for d in ("state", "shim", "aac", "inst", "payload"):
         (root / d).mkdir(mode=0o700, exist_ok=True)
     env.update(WAA_PAYLOAD_DIR=str(root / "payload"), WAA_SELFTEST=str(root / "inst/aac-selftest"),

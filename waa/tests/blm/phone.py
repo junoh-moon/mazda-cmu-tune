@@ -42,6 +42,7 @@ class Phone:
         self.lock = threading.Lock()
         self.q = queue.Queue()
         self.stop = False
+        self.ping_changed = threading.Condition()
         self.hold, self.held, self.pings, self.sent = 0, [], [], None
         self.t = threading.Thread(target=self._reader, daemon=True)
         self.t.start()
@@ -54,13 +55,15 @@ class Phone:
                 self.q.put(e)
                 return
             if c == 0 and m == 0x000b:  # PingRequest -> PingResponse
-                held = self.hold > 0
-                self.pings.append((time.monotonic(), held))
-                if held:
-                    self.hold -= 1
-                    self.held.append(body)
-                else:
-                    self.send(0, 0x000c, body)
+                with self.ping_changed:
+                    held = self.hold > 0
+                    self.pings.append((time.monotonic(), held))
+                    if held:
+                        self.hold -= 1
+                        self.held.append(body)
+                    else:
+                        self.send(0, 0x000c, body)
+                    self.ping_changed.notify_all()
                 continue
             self.q.put((c, m, body))
 

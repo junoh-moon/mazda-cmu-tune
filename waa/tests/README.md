@@ -30,6 +30,7 @@ only that attempt's records.
 | Synchronized AAC | Six stock-sink runs with sync enabled. Require nonzero output in both modes and 900–1,150 Hz when at least 100 ms was captured. The duration floor is over 2.5 s for stock ADTS and over 1.5 s for the other five. |
 | AAC decoder self-test | The valid clip, corrupt clip, and missing-plugin checks use a fixed uptime and check the result and cleanup. The blocked decoder uses the real stock-shell watchdog and must finish within 60 s in the physical lane. |
 | AAC W37 | First hand-over below 250 ms, at least four routed tone seconds and a product Stop tail within one device period of the independent wall-clock measurement. The authored host meter also checks exact Stop record timing. The W37 recording must show lead and timed device silence overlapping the starvation interval. |
+| Receiver ping | The ARM status callback timestamps the end on `CLOCK_MONOTONIC`. Measure the stock five-request cutoff before 4.2 s, the response to a late answer below 1 s, the patched cutoff at 9.8–11.5 s, the silent-link cutoff before 14 s, and the stock receive timeout at 4.8–6 s. The 4.2 s and 6 s bursts also measure request arrivals. |
 | Receiver media | Per-Start first sound below 3 s, continuity within 100 ms and the routed sample floor. The immediate Stop/Start cases also measure Stop through return and check any queued decoded tail. |
 | Video decoder | First burst input and decoder duration, timeout delivery within 150 ms, and successor completion within 100 ms. Admission counts depend on the live timeout. Failed pushes are mandatory functional checks. |
 | Coordinator | Seven stimulus-to-PTY-write responses below 1 s, plus cold and recovery holds, AP cleanup and the listener retry. The driven times and record ordering apply in both modes. |
@@ -39,6 +40,14 @@ only that attempt's records.
 | AP teardown | Observe total release time while the station stays attached, while deauthentication fails, when the station table is unreadable and when both child exits are delayed. |
 
 E10-hf-withdrawn uses the coordinator's clock. After the ordinary Handsfree polls, actual coordinator poll expirations advance it by their requested waits. The timeout row must fall 15,000–15,600 ms after CONNECTED. The 45 s wall timeout is a hang watchdog.
+
+The ping gate arms a hold between completed phone replies and counts queued
+requests through the terminal callback. Session state, the end reason, and
+the five and fifteen unanswered-request limits are checked on shared workers.
+If a late fixture send outlives the receiver, the gate records the missed
+stimulus and starts a fresh session for the subsequent phase. The reserved
+lane runs `MX5_PHYSICAL_LANE=1 sh waa/tests/ping/run.sh`. Each physical retry
+starts a new session and replays all its phases.
 
 The AAC content cases B, C, D, E and both M2 variants use the stock decoder
 and ALSA sink with clock synchronization disabled. The driver waits for the

@@ -7,6 +7,7 @@ source): each must make the gate fail."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
+import operator
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,8 @@ RECEIVER = HERE.parent / "receiver"
 SHIM = HERE.parent.parent / "shim"
 sys.path.insert(0, str(RECEIVER))
 from gate import private_queue, child, wait_log  # noqa: E402  (Codex receiver gate helpers)
+sys.path.append(str(HERE.parents[1] / "ap/tests"))
+from physical_timing import physical_attempts  # noqa: E402
 
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",
        "-mfloat-abi=softfp", "-marm"]
@@ -105,6 +108,20 @@ def check_product(args, dso):
        f"{len(und)} imports, none of {sorted(FORBIDDEN_IMPORTS)}; no mutation switch in the source")
 
 
+def physical_status_deadline(exe, directory, stream):
+    def measure(attempt):
+        with attempt.watch() as watch:
+            result = subprocess.run([str(exe), str(directory), str(stream), "--status-deadline"],
+                                    capture_output=True, text=True, timeout=120)
+        match = re.search(r"^status-forward-ms (\d+)$", result.stdout, re.MULTILINE)
+        if result.returncode or not match:
+            raise Fail(f"L0 status deadline rc={result.returncode}\n{result.stdout}{result.stderr}")
+        elapsed = int(match[1])
+        attempt.score("BLM status forwarding ms", elapsed, 1900, operator.ge, watch=watch)
+        attempt.score("BLM status forwarding ms", elapsed, 2200, operator.lt, watch=watch)
+    physical_attempts(measure)
+
+
 def level0(args, work, src, report):
     """L0: the shim's ownership windows with fake BLM callbacks (host compiler, product source as is)."""
     exe = work / "unit_shim"
@@ -150,6 +167,8 @@ def level0(args, work, src, report):
     d.chmod(0o700) if d.exists() else d.mkdir(mode=0o700)
     try:
         r = subprocess.run([str(exe), str(d), str(stream)], capture_output=True, text=True, timeout=120)
+        if r.returncode == 0 and "UNIT PASS" in r.stdout:
+            physical_status_deadline(exe, d, stream)
     finally:
         if d.parent == shm:
             shutil.rmtree(d, ignore_errors=True)

@@ -6,17 +6,58 @@
  * (<stream-fixture>: see h12_create_session; gate.py makes it with the installer's derivation) */
 #define _GNU_SOURCE
 #include <unistd.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <errno.h>
+#include <sys/syscall.h>
+
+/* Only the calling fixture thread opts in. The real wait, clock and listener table
+ * are used everywhere else, including the physical status-deadline measurement. */
+static __thread void (*on_condition_wait)(void), (*on_listener_probe)(void);
+static __thread long long status_clock_ms;
+static long unit_clock_syscall(long nr, clockid_t clock, struct timespec *ts)
+{
+    if (status_clock_ms && nr == SYS_clock_gettime && clock == CLOCK_MONOTONIC) {
+        ts->tv_sec = status_clock_ms / 1000;
+        ts->tv_nsec = (status_clock_ms % 1000) * 1000000;
+        return 0;
+    }
+    return syscall(nr, clock, ts);
+}
+static int unit_timedwait(pthread_cond_t *cond, pthread_mutex_t *mx, const struct timespec *deadline)
+{
+    if (on_condition_wait) on_condition_wait();
+    if (status_clock_ms) {
+        status_clock_ms = (long long)deadline->tv_sec * 1000 + deadline->tv_nsec / 1000000;
+        return ETIMEDOUT;
+    }
+    return pthread_cond_timedwait(cond, mx, deadline);
+}
+static FILE *unit_fopen(const char *path, const char *mode);
 /* Every read() in the shim goes through unit_read (declared before the product source is included):
  * it lets R4 inject a hook-side change at the exact instant the control thread consumes wake bytes. */
 static ssize_t unit_read(int fd, void *buf, size_t n);
 #define read unit_read
+#define syscall unit_clock_syscall
+#define pthread_cond_timedwait unit_timedwait
+#define fopen unit_fopen
 #include "waa_shim.c"
+#undef fopen
+#undef pthread_cond_timedwait
+#undef syscall
 #undef read
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+
+static FILE *unit_fopen(const char *path, const char *mode)
+{
+    if (on_listener_probe && !strcmp(path, "/proc/net/tcp")) on_listener_probe();
+    return fopen(path, mode);
+}
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d %s: ", __func__, __LINE__, #c); printf(__VA_ARGS__); printf("\n"); g_fail = 1; return; } } while (0)
@@ -53,12 +94,10 @@ static void t_enabled(void *p, sDevMgrDeviceInfo *i, void *u)
     if (enabled_sleep_ms) usleep(enabled_sleep_ms * 1000);
     note("Ee:%x", i->handle); /* the BLM callback returned */
 }
-static int disabled_sleep_ms;
 static void t_disabled(void *p, sDevMgrDeviceInfo *i, void *c, void *u)
 {
     (void)p; (void)c; (void)u;
     note("D:%x:%s", i->handle, i->usb_serial);
-    if (disabled_sleep_ms) usleep(disabled_sleep_ms * 1000);
     note("De:%x", i->handle);
 }
 static void t_notify(void *p, sDevMgrDeviceInfo *i, uint32_t up, void *u) { (void)p; (void)i; (void)up; (void)u; }
@@ -80,12 +119,10 @@ static int start_rc;
 static int f_start(void **s, uint8_t *si) { (void)s; note("S:%u", *(uint32_t *)(si + WAA_STARTINFO_DEVINFO)); return start_rc; }
 static int f_devconn(void **s, uint8_t *st) { (void)s; note("DC:%u", *(uint32_t *)(st + WAA_DEVCONN_DEVINFO)); return 0; }
 static void (*in_update)(void);
-static int update_ms;
 static int f_update(void **s, waa_update_info *i)
 {
     (void)s; (void)i;
     note("U");
-    if (update_ms) usleep(update_ms * 1000);
     void (*f)(void) = in_update;
     in_update = 0;
     if (f) f();
@@ -169,7 +206,6 @@ static void reset(void)
     g_pub_unsure = 0;
     memset(g_pub_dev, 0, sizeof g_pub_dev);
     memset(g_pub_store, 0, sizeof g_pub_store);
-    disabled_sleep_ms = 0;
     g_lst_port = 0;
     g_acm = 0;
     memset(&g_req, 0, sizeof g_req);
@@ -180,7 +216,7 @@ static void reset(void)
     *(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB) = t_btpair;
     fake_acm_obj[WAA_ACM_INITIALISED] = 1;
     rec[0] = 0;
-    in_prev = 0; in_update = 0; update_ms = 0; in_enabled = 0; enabled_sleep_ms = 0; start_rc = 0; reg_rc = WAA_DEVMGR_OK; en_rc = 0;
+    in_prev = 0; in_update = 0; in_enabled = 0; enabled_sleep_ms = 0; start_rc = 0; reg_rc = WAA_DEVMGR_OK; en_rc = 0;
     g_reg_gen = g_cdrp_gen = 0;
     memset(&g_orig, 0, sizeof g_orig);
     g_cdrp_cb = 0;
@@ -403,7 +439,43 @@ static void r6_losing_arm(void)
 }
 
 /* ---- R1 ------------------------------------------------------------------------------------ */
-static void *arm_thread(void *u) { (void)u; cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"); return 0; }
+static sem_t update_entered, update_release;
+static void wait_event(sem_t *event)
+{
+    while (sem_wait(event) < 0) if (errno != EINTR) abort();
+}
+static void hold_update(void)
+{
+    sem_post(&update_entered);
+    wait_event(&update_release);
+    note("IPC-return");
+}
+static void allow_update(void) { sem_post(&update_release); }
+static void *run_receiver_worker(void *unused)
+{
+    (void)unused;
+    worker_service();
+    sem_post(&update_entered); /* a worker that skipped the update must fail the order check */
+    return 0;
+}
+static int retire_during_update(char *line)
+{
+    handle_line(line);
+    if (!g_req.pending) return 0;
+    if (sem_init(&update_entered, 0, 0) || sem_init(&update_release, 0, 0)) abort();
+    in_update = hold_update;
+    pthread_t worker;
+    if (pthread_create(&worker, 0, run_receiver_worker, 0)) abort();
+    wait_event(&update_entered); /* The worker is inside the receiver update. */
+    on_condition_wait = allow_update;
+    RM_CONS_UnsubscribeFromEvent(0, 0, 0, 0);
+    on_condition_wait = 0;
+    allow_update(); /* let a skipped wait return its worker and report the wrong order */
+    pthread_join(worker, 0);
+    sem_destroy(&update_entered);
+    sem_destroy(&update_release);
+    return before("IPC-return", "UNSUB") && poll_command();
+}
 static void r1_retire(void)
 {
     reset();
@@ -442,15 +514,8 @@ static void r1_retire(void)
 
     /* an arm in flight holds the boundary until its IPC returned */
     reset();
-    update_ms = 300;
-    pthread_t t;
-    pthread_create(&t, 0, arm_thread, 0);
-    usleep(50 * 1000);
-    long long t0 = mono_ms();
-    RM_CONS_UnsubscribeFromEvent(0, 0, 0, 0);
-    long long waited = mono_ms() - t0;
-    pthread_join(t, 0);
-    CHECK(waited >= 200 && has("U") && before("U", "UNSUB"), "boundary did not wait for the arm (%lld ms): %s", waited, rec);
+    char line[] = "arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone";
+    CHECK(retire_during_update(line), "boundary passed before the arm IPC returned: %s", rec);
     CHECK(!strcmp(why(), "retired") && O.state == ST_IDLE, "%s state %d", why(), O.state);
     ok("R1 an arm in flight completes before the boundary passes; afterwards ready=0 (retired)");
 }
@@ -595,7 +660,16 @@ static int listen_on(unsigned short *port)
     return fd;
 }
 static char arm_line[96];
-static void *arm_line_thread(void *u) { (void)u; cmd(arm_line); return 0; }
+static void stop_inside_listener_probe(void)
+{
+    on_listener_probe = 0;
+    /* Stop takes this mutex first. If the local probe retained it, report the failed
+     * overlap in the caller instead of deadlocking our nested fixture callback. */
+    if (pthread_mutex_trylock(&g_arm_mx)) return;
+    pthread_mutex_unlock(&g_arm_mx);
+    RM_CONS_UnsubscribeFromEvent(0, 0, 0, 0);
+    /* Stop has returned inside the local listener check. */
+}
 static void t1_listener_once(void)
 {
     reset();
@@ -618,16 +692,12 @@ static void t1_listener_once(void)
     CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 3, "new address: %s", rec);
     cmd("end");
     /* a stop while a later arm runs: the arm holds no receiver IPC, so the boundary is not delayed */
-    update_ms = 3000;
-    pthread_t t;
-    pthread_create(&t, 0, arm_line_thread, 0);
-    usleep(20 * 1000);
-    long long t0 = mono_ms();
-    RM_CONS_UnsubscribeFromEvent(0, 0, 0, 0);
-    long long waited = mono_ms() - t0;
-    pthread_join(t, 0);
+    on_listener_probe = stop_inside_listener_probe;
+    cmd(arm_line);
+    on_listener_probe = 0;
     close(fd2);
-    CHECK(waited < 500 && count_tok("U") == 3, "the boundary waited %lld ms (IPC %d)", waited, count_tok("U"));
+    CHECK(has("UNSUB") && O.retired && O.state == ST_IDLE && !strcmp(g_last_cmd, "arm-refused:retired")
+          && count_tok("U") == 3, "local arm after stop: %s, IPC %d, %s", g_last_cmd, count_tok("U"), rec);
     ok("T1 one listener IPC per address and generation: later arms are local; a vanished listener gets one new IPC; the stop boundary is not delayed by a later arm");
 }
 static void raw_status(uint32_t st) /* the receiver's status, without the control thread running */
@@ -759,19 +829,29 @@ static void f3_status_after_owed_detach(void)
     printf("measured: dependent status forwarded %lld ms after its callback entry (detach posted by the dispatcher)\n", mono_ms() - t0);
     CHECK(before("D:57414101", "P:300"), "the status was forwarded before its owed detach was posted: %s", rec);
     ok("F3a a receiver status waits until every owed fake detach (here queued by another end) has been posted");
-    /* R5-2: the status thread never executes the post itself; its own 2 s deadline holds even when
-     * the post blocks (2.4 s here) and nobody else is dispatching */
+}
+
+static long long forwarded_at;
+static void record_forward(void) { forwarded_at = mono_ms(); }
+static void status_deadline(int physical)
+{
     reset();
     CHECK(to_active(), "%s", rec);
     LOCK(); end_locked(END_CONTROL, 0); UNLOCK();
-    disabled_sleep_ms = 2400;
-    t0 = mono_ms();
+    /* No dispatcher until forwarding. A synchronous detach on the status thread is observable
+     * even if that thread is suspended after its return. */
+    if (!physical) status_clock_ms = 10000;
+    forwarded_at = 0;
+    in_prev = record_forward;
+    long long start = mono_ms();
     raw_status(WAA_ST_DISCONNECTED);
-    long long fwd = mono_ms() - t0;
-    CHECK(fwd >= 1900 && fwd < 2200 && !has("D:57414101"), "status forwarded after %lld ms (post executed by the status thread?): %s", fwd, rec);
-    dispatch_all();                                 /* the dispatcher delivers it afterwards */
-    disabled_sleep_ms = 0;
-    CHECK(has("De:57414101"), "%s", rec);
+    status_clock_ms = 0;
+    CHECK(forwarded_at && !has("D:57414101"), "status did not forward ahead of the pending detach: %s", rec);
+    long long elapsed = forwarded_at - start;
+    CHECK(physical || elapsed == 2000, "status deadline %lld ms", elapsed);
+    dispatch_all();
+    CHECK(before("P:300", "De:57414101"), "missing dispatcher detach after status forward: %s", rec);
+    if (physical) printf("status-forward-ms %lld\n", elapsed);
     ok("R5-2 the status thread leaves the post to the dispatcher and forwards on its own 2 s monotonic deadline");
 }
 static volatile int overflow_delivered;
@@ -988,16 +1068,8 @@ static void a1_request_on_worker(void)
     CHECK(poll_command() && !strcmp(g_last_cmd, "listen-refused:retired") && count_tok("U") == 0, "%s %s", g_last_cmd, rec);
     reset();
     snprintf(b, sizeof b, "listen 127.0.0.1 5288");
-    handle_line(b);
-    update_ms = 300;
-    pthread_t t;
-    pthread_create(&t, 0, (void *(*)(void *))worker_service, 0);
-    usleep(50 * 1000);
-    long long t0 = mono_ms();
-    retire();
-    long long waited = mono_ms() - t0;
-    pthread_join(t, 0);
-    CHECK(waited >= 200 && poll_command() && !strcmp(g_last_cmd, "listen-ok"), "boundary waited %lld ms: %s", waited, g_last_cmd);
+    CHECK(retire_during_update(b) && !strcmp(g_last_cmd, "listen-ok"),
+          "boundary passed before the listen IPC returned: %s %s", rec, g_last_cmd);
     /* a request that finds no AAP session (the worker checks it again) */
     reset();
     snprintf(b, sizeof b, "listen 127.0.0.1 5288");
@@ -1764,7 +1836,7 @@ static void h12_create_session(const char *dir)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) return 2;
+    if (argc != 3 && !(argc == 4 && !strcmp(argv[3], "--status-deadline"))) return 2;
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]); /* retirement publishes from its own thread */
     setvbuf(stdout, 0, _IOLBF, 0);
     pthread_once(&g_once, noop); /* no activation: the harness sets the pinned state itself */
@@ -1786,6 +1858,7 @@ int main(int argc, char **argv)
     mkdev(&dev_mtp, WAA_DEVTYPE_MTP, 0x2002, "USBMTP0001");
     mkdev(&dev_mtp2, WAA_DEVTYPE_MTP, 0x2003, "USBMTP0002");
 
+    if (argc == 4) { status_deadline(1); return g_fail; }
     r2_window_usb_attach();
     r2_window_wired_start();
     r2_late_zero();
@@ -1805,6 +1878,7 @@ int main(int argc, char **argv)
     t4_blm_init();
     f1_boundary_and_listen();
     f3_status_after_owed_detach();
+    status_deadline(0);
     f3_overflow_slot();
     f4_pairing();
     r5_overflow_waiter_retired();

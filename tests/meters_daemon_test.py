@@ -3,9 +3,12 @@
 the real daemon built with the host compiler, and a small WebSocket client.
 Usage: python3 tests/meters_daemon_test.py   (needs gcc)
 """
-import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
+import base64, json, operator, os, re, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, 'waa', 'ap', 'tests'))
+from physical_timing import STALL_SECONDS, physical_attempts
+
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
           'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
           'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'FuelPulse', 'Odocount']
@@ -287,30 +290,62 @@ def window_setting_test(exe, tmp):
     check(j and j['win'] == 10 and j['scale'] == 1, 'a state file with an unknown TRACE window: 10 s')
 
 
+def daemon_cpu_sample(attempt, name, pid, limit, workload):
+    """CPU seconds per two seconds of opportunity. Read ticks from the real daemon."""
+    def cpu_s():
+        with open(f'/proc/{pid}/stat') as stat:
+            fields = stat.read().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+    with attempt.watch() as watch:
+        start = time.monotonic()
+        before = cpu_s()
+        workload()
+        cpu = cpu_s() - before
+        elapsed = time.monotonic() - start
+    per_two_seconds = cpu * 2 / elapsed
+    detail = f'{cpu:.3f} CPU seconds in {elapsed:.3f} elapsed seconds'
+    # Lost execution opportunity can also hide an over-budget daemon. The
+    # stop duration is unknown; for measured delays, compare to the CPU
+    # headroom before asking the common policy for a fresh case.
+    if watch and per_two_seconds < limit and attempt.disturbance(watch):
+        queued = max((end - begin for (tid, _), (begin, end) in watch.waits.items()
+                      if tid == str(pid)), default=0)
+        lost = (queued + watch.worst) / 1e9
+        if watch.throttle_before is not None and watch.throttle_after is not None:
+            lost += max(0, watch.throttle_after - watch.throttle_before) / 1e9
+        if watch.steal_before is not None and watch.steal_after is not None:
+            lost += max(0, watch.steal_after - watch.steal_before) / os.sysconf('SC_CLK_TCK')
+        if watch.continued or cpu + lost >= limit * elapsed / 2:
+            attempt.score(name + ' CPU opportunity', 0, 1, operator.eq, watch=watch,
+                          detail=detail + f', up to {lost:.3f} s measured delay')
+            return
+    attempt.score(name, per_two_seconds, limit, operator.lt, watch=watch, detail=detail)
+
+
 def dbus_voltage_test(exe, tmp):
     """Voltage over D-Bus against a private dbus-daemon (skipped when the host has none)."""
     r = subprocess.run([exe, '--dbus', '/' + 'x' * 200], capture_output=True, text=True)
     check(r.returncode == 2 and 'too long' in r.stderr, 'overlong --dbus path refused at start')
     # no bus at the path: retried with a pause, not in a busy loop
-    s0 = socket.socket(); s0.bind(('127.0.0.1', 0)); p0 = s0.getsockname()[1]; s0.close()
-    d0 = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(p0), '--log', os.path.join(tmp, 'l0'),
-                           '--state', os.path.join(tmp, 's0'), '--pid', os.path.join(tmp, 'p0'), '--dbus', os.path.join(tmp, 'nobus')])
-    try:
-        w0 = Ws(p0, starting=d0)
-        def cpu_s(pid):
-            f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
-            return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')   # utime, stime
-        c0 = cpu_s(d0.pid)
-        time.sleep(2.0)
-        cpu = cpu_s(d0.pid) - c0
-        check(cpu < 0.5, f'no bus: no busy loop (cpu {cpu:.2f} s in 2 s)')
-        w0.s.close()
-    finally:
-        d0.terminate()
+    def no_bus(attempt):
+        prefix = os.path.join(tmp, f'no_bus_{attempt.number}')
+        s0 = socket.socket(); s0.bind(('127.0.0.1', 0)); p0 = s0.getsockname()[1]; s0.close()
+        d0 = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(p0), '--log', prefix + '.log',
+                               '--state', prefix + '.state', '--pid', prefix + '.pid', '--dbus', os.path.join(tmp, 'nobus')])
         try:
-            d0.wait(3)
-        except subprocess.TimeoutExpired:
-            d0.kill()
+            w0 = Ws(p0, starting=d0)
+            assert w0.json() is not None, 'no bus: first page sample missing'
+            daemon_cpu_sample(attempt, 'no bus', d0.pid, 0.5, lambda: time.sleep(2.0))
+            w0.send_report('cpu_sample_done')
+            w0.s.close()
+        finally:
+            d0.terminate()
+            try:
+                d0.wait(3)
+            except subprocess.TimeoutExpired:
+                d0.kill()
+    physical_attempts(no_bus)
     import shutil
     if not shutil.which('dbus-daemon') or not shutil.which('dbus-send') or not shutil.which('dbus-monitor'):
         print('skip dbus voltage test (no dbus-daemon/dbus-send/dbus-monitor)')
@@ -816,9 +851,6 @@ def downshift_replay_test(exe, tmp):
 def background_test(exe, tmp):
     """Without a page the daemon samples as soon as the SMDB is ready (looked for every 2 s): a page opened
     later gets a full history. The state file is not written before start + --idle-after-ms (the boot)."""
-    def cpu_s(pid):
-        f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
-        return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')
     def start(name, idle, report=None):
         shm = os.path.join(tmp, 'smdb_' + name); log = os.path.join(tmp, 'log_' + name)
         s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
@@ -848,22 +880,27 @@ def background_test(exe, tmp):
         brk = [int(h['brk'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
         return w, h, thr, brk
     # SMDB there from the start: sampled at once, whatever the boot delay for flash writes
-    for idle, name in (('0', 'bg'), ('100000', 'boot')):
+    def first_page(idle, name, attempt=None):
         make_db(os.path.join(tmp, 'smdb_' + name))
         shm, log, port, d = start(name, idle)
         try:
-            time.sleep(0.5)
-            c0 = cpu_s(d.pid)
-            for k in range(20):   # driving with no page open: an idling engine jitters
-                poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
-            cpu = cpu_s(d.pid) - c0
+            ready = re.compile(r'smdb ready \d+ ms after start: sampling without a page')
+            deadline = time.monotonic() + STALL_SECONDS
+            while not os.path.exists(log) or not ready.search(open(log).read()):
+                if d.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError(f'{name}: SMDB did not become ready, rc={d.poll()}')
+                time.sleep(0.05)
+            def drive():
+                for k in range(20):   # driving with no page open: an idling engine jitters
+                    poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
+            if attempt:
+                daemon_cpu_sample(attempt, 'background sampling', d.pid, 0.3, drive)
+            else:
+                drive()
             w, h, thr, brk = history(port, 'PPPPPPPPPPPPPPPPPPPPPP==')
             check(h is not None and h.get('hist') == 1 and thr[-15:].count(12) >= 10 and brk[-15:].count(33) >= 10,
                   f'{name}: no page, SMDB ready: sampled, the first page gets the history ({thr[-15:]})')
-            check(re.search(r'smdb ready \d+ ms after start: sampling without a page', open(log).read()) is not None,
-                  f'{name}: the moment the SMDB became ready is logged')
-            if name == 'bg':
-                check(cpu < 0.3, f'background sampling is cheap (cpu {cpu:.2f} s in 2 s)')
+            if attempt:
                 check(not os.path.exists(os.path.join(tmp, 'st_' + name)), 'no page, no change: state file not written')
             j = wait_for(w, lambda j: 'thr' in j, 3)
             check(j is not None, f'{name}: frames as usual once a page is open')
@@ -871,6 +908,8 @@ def background_test(exe, tmp):
             check(d.poll() is None, f'{name}: daemon running')
         finally:
             stop(d)
+    physical_attempts(lambda attempt: first_page('0', f'bg_{attempt.number}', attempt))
+    first_page('100000', 'boot')
     # no SMDB at start: nothing sampled; it appears later and is found within the 2 s poll
     shm, log, port, d = start('late', '100000')
     try:
@@ -933,6 +972,9 @@ def fuel_cut_test(exe, tmp):
     check(cuts == rows == 2,
           f'one cut count and row per fuel pause, even across the speed threshold (cuts={cuts} rows={rows})')
     check(odo == 10, f'only above-threshold distance contributes to CUT (cut_odo={odo})')
+    r = subprocess.run([exe, log, 'threshold'], capture_output=True, text=True, check=True)
+    states = tuple(map(int, r.stdout.split()))
+    check(states == (0, 1, 0), f'CUT at 1499 ms, 1500 ms and fuel return: {states}')
 
 
 def fuel_test(exe, tmp):
@@ -1018,16 +1060,15 @@ def fuel_test(exe, tmp):
         check(f1 is not None and f1['cutpct'] == 0.0, f'CUT 0 % without a cut ({f1 and f1["cutpct"]})')
         # fuel cut: no fuel count for 1.5 s while moving above 1200 rpm and 15 km/h, the Odocount advancing
         ws.latest()
-        cut_seen, k, t_last = False, 0, time.time()   # the last fuel count was the step before
-        while k < 30:
+        cut_seen = False
+        deadline = time.monotonic() + STALL_SECONDS
+        while time.monotonic() < deadline:
             step(0, 8, rpm=1000)
-            k += 1
             j = ws.latest()
             if j and j.get('cut') == 1:
                 cut_seen = True
                 break
-        el = time.time() - t_last
-        check(cut_seen and 1.2 <= el <= 2.3, f'CUT after about 1.5 s without a fuel count ({el:.2f} s)')
+        check(cut_seen, 'the live page reports CUT while fuel stays constant and the odo advances')
         for _ in range(5):
             step(0, 8, rpm=1000)
         step(1, 8, rpm=1000)
@@ -1695,6 +1736,67 @@ def busy_port_test(exe, tmp):
     hold.close()
 
 
+def handshake_clock_test(exe, tmp):
+    """Drive the real poll loop through a late upgrade and both expiry deadlines."""
+    from select import select
+
+    for scenario in ('late page', 'silent page', 'silent note'):
+        with socket.socket() as bound:
+            bound.bind(('127.0.0.1', 0))
+            port = bound.getsockname()[1]
+        log = os.path.join(tmp, scenario + '.log')
+        args = [exe, '--shm', tmp + '/missing', '--port', str(port), '--log', log,
+                '--state', tmp + '/clock.state', '--pid', tmp + '/clock.pid',
+                '--dbus', tmp + '/nobus', '--idle-after-ms', '-1']
+        d = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def poll_wait(advance=None):
+            if advance is not None:
+                print(advance, file=d.stdin, flush=True)
+            if not select([d.stdout], [], [], 30)[0]:
+                rows = open(log).read()[-400:] if os.path.exists(log) else '(no log)'
+                raise AssertionError(f'{scenario}: no poll after command {advance}, rc={d.poll()}, log={rows!r}')
+            line = d.stdout.readline()
+            if not line:
+                raise AssertionError(f'{scenario}: daemon exited before poll')
+            return int(line)
+
+        try:
+            poll_wait()  # listener ready, virtual time frozen
+            with socket.create_connection(('127.0.0.1', port), timeout=30) as raw:
+                wait = poll_wait(-1)  # accepted and included in the next poll
+                assert wait == 10000, f'{scenario}: unfinished handshake poll {wait} ms, expected 10000'
+                if scenario == 'late page':
+                    wait = poll_wait(4000)
+                    assert wait == 6000, f'{scenario}: {wait} ms left at age 4000'
+                if scenario != 'silent page':
+                    path = '/hook' if scenario == 'silent note' else '/'
+                    raw.sendall((f'GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                                 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+                    wait = poll_wait(-1)
+                    with raw.makefile('rb') as response:
+                        assert b'101 Switching Protocols' in response.readline(), f'{scenario}: missing HTTP 101'
+                        while response.readline() not in (b'\r\n', b''):
+                            pass
+                if scenario != 'late page':
+                    limit = 3000 if scenario == 'silent note' else 10000
+                    assert wait == limit, f'{scenario}: wait {wait} ms, expected {limit}'
+                    wait = poll_wait(limit - 1)
+                    assert wait == 1, f'{scenario}: wait {wait} ms one ms before expiry'
+                    assert poll_wait(1) == -1, f'{scenario}: still waiting at {limit} ms'
+                    assert raw.recv(16) == b'', f'{scenario}: no EOF at {limit} ms'
+                    if scenario == 'silent page':
+                        assert 'client closed (handshake timeout)' in open(log).read()
+            print(f'ok   host-source daemon, {scenario}: handshake clock and socket outcome')
+        finally:
+            d.stdin.close()
+            try:
+                d.wait(5)
+            except subprocess.TimeoutExpired:
+                d.kill(); d.wait()
+            d.stdout.close()
+
+
 def hook_note_test(exe, tmp):
     """The Applications entry (cmumetersHook.js) leaves diagnostic lines through ws://.../hook: one text
     frame becomes one "hook ..." log line and the connection is closed. Such a connection is not a page:
@@ -1730,36 +1832,19 @@ def hook_note_test(exe, tmp):
         check(ws.json() is not None and 'hook timeout app=system seen=-' in text() and 'page timeout' not in text(),
               'hook note with a page open: logged as a note, the page keeps running')
         ws.s.close()
-        # a note connection that says nothing is dropped (it must not hold one of the three slots)
-        n = Ws(port, path='/hook')
-        t0 = time.time(); op, data = n.frame(timeout=5)
-        check(op in (8, None) and time.time() - t0 < 4.5, f'hook note: a silent connection is closed within 3 s ({time.time() - t0:.1f} s)')
-        n.s.close()
-        # a page's handshake may take up to 10 s (a loaded browser, car log 2026-11-22 boot 70: the 3 s limit closed
-        # a first open); a note stays at 3 s (above)
-        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
-        time.sleep(4.0)
-        raw.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
-                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
-        try:
-            head = raw.recv(1024)
-        except OSError:
-            head = b''
-        check(b'101 Switching Protocols' in head and 'handshake timeout' not in text(),
-              f'a page handshake that arrives after 4 s is still answered ({head[:40]!r})')
-        raw.close(); time.sleep(0.3)
-        raw = socket.create_connection(('127.0.0.1', port), timeout=12)
-        t0 = time.time()
-        try:
-            gone = raw.recv(16) == b''
-        except OSError:
-            gone = True
-        check(gone and 9.0 <= time.time() - t0 <= 12.0 and 'client closed (handshake timeout)' in text(),
-              f'a silent page connection is closed after 10 s ({time.time() - t0:.1f} s)')
-        raw.close()
+        # METERS_EXE may run a separately built ARM binary. Exercise its real
+        # expiry path too; the host-source clock fixture scores the deadlines.
+        if os.environ.get('METERS_EXE'):
+            with Ws(port, path='/hook').s as note:
+                note.settimeout(STALL_SECONDS)
+                check(note.recv(1) == b'', 'supplied daemon: silent hook reaches EOF')
+            with socket.create_connection(('127.0.0.1', port), timeout=STALL_SECONDS) as page:
+                check(page.recv(1) == b'', 'supplied daemon: silent page reaches EOF')
         # the page's first painted frame: one log line with its times (ms from the screen's start, socket open)
         ws = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
         ws.send_report('{"first_frame":2140,"ws_ms":1870}')
+        if os.environ.get('METERS_EXE'):
+            check('client closed (handshake timeout)' in text(), 'supplied daemon: silent page recorded handshake timeout')
         check(re.search(r'^\d+ first_frame ms=2140 ws_ms=1870$', text(), re.M) is not None and 'page {"first_frame"' not in text(),
               'first_frame from the page: its own log line, not taken for the page report')
         ws.s.close()
@@ -1882,6 +1967,8 @@ def main():
     exe = os.path.join(tmp, 'cmumetersd')
     extra = os.environ.get('METERS_CFLAGS', '').split()   # e.g. -g -fsanitize=address,undefined
     cc = ['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra
+    clock_exe = os.path.join(tmp, 'meters-clock')
+    subprocess.check_call(cc + ['-o', clock_exe, os.path.join(REPO, 'tests/meters_poll_clock.c'), '-lm'])
     chart_exe = os.path.join(tmp, 'fuel_chart')
     subprocess.check_call(cc + ['-o', chart_exe, os.path.join(REPO, 'tests', 'meters_fuel_chart_test.c'), '-lm'])
     if os.environ.get('METERS_EXE'):
@@ -2153,9 +2240,9 @@ def main():
         late = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
         check(b'101 Switching Protocols' in late.head, 'a dashboard gets a slot despite idle sockets')
         late.s.close()
-        time.sleep(10.3)   # a page's handshake may take 10 s (3 s until v1.6.4)
         closed = 0
         for sk in idle:
+            sk.settimeout(STALL_SECONDS)  # the driven clock checks the exact expiry
             try:
                 closed += sk.recv(10) == b''   # EOF only; a timeout means it was not closed
             except ConnectionResetError:
@@ -2255,6 +2342,7 @@ def main():
     slip_turn_test(exe, tmp)
     candidates_test(exe, tmp)
     hook_note_test(exe, tmp)
+    handshake_clock_test(clock_exe, tmp)
     browser_and_report_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)

@@ -24,7 +24,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 import unittest
 from unittest.mock import patch
 
@@ -293,24 +292,39 @@ class Stream(w.WithGuard):
                 self.assert_no_aac_advert()
 
     def test_selftest_hang_is_bounded_and_install_goes_on(self):
-        t0 = time.monotonic()
-        state = self.root.parent / 'hang-attempts'
-        r = self.selftest_sequence_install('hang', state, target=True)  # hard bound: 1 s per attempt
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 8)
-        self.assertEqual(state.read_text(), '2\n')  # the killed attempt is retried once
+        # The watcher can expire as soon as this attempt actually entered the probe.
+        # It still has to kill the real process group and the installer has to retry.
+        fixture = self.root.parent
+        ready = fixture / 'probe-ready'
+        os.mkfifo(ready)
+        waits = fixture / 'watchdog-waits'
+        probe = b'#!/bin/sh\necho entered > "$PROBE_READY"\nexec /bin/sleep 60\n'
+        w.add_payload(self.bundle, [(name, probe if name == 'aac-selftest.sh' else data)
+                                    for name, data in w.PAYLOAD])
+        bindir = fixture / 'watchdog-bin'
+        bindir.mkdir()
+        sleep = bindir / 'sleep'
+        sleep.write_text('#!/bin/sh\ntimeout 30 head -n 1 "$PROBE_READY" >/dev/null || exit 1\n'
+                         'echo "$@" >> "$WATCHDOG_WAITS"\n')
+        sleep.chmod(0o700)
+        env = {'PROBE_READY': str(ready), 'WATCHDOG_WAITS': str(waits),
+               'PATH': str(bindir) + ':' + os.environ['PATH']}
+        # Keep both ends open so a late reader can collect an already-written token.
+        with ready.open('r+b', buffering=0), patch.dict(os.environ, env):
+            os.environ.pop('MX5DR_FIXTURE_SELFTEST_LIMIT', None)  # exercise the installed default
+            r = self.i.install(target=True)
+        self.assertEqual(waits.read_text().splitlines(), ['17', '17'])
         lines = r.stdout.splitlines()
-        self.assertIn('Compressed audio: self-test running (first attempt)…', lines)
-        self.assertIn('Compressed audio: self-test running (second attempt)…', lines)
-        self.assertIn('Compressed audio: off (selftest-timeout)', lines)
-        self.assertLess(lines.index('Compressed audio: self-test running (second attempt)…'),
-                        lines.index('Compressed audio: off (selftest-timeout)'))
+        self.assertEqual([line for line in lines if line.startswith('Compressed audio: ')],
+                         ['Compressed audio: self-test running (first attempt)…',
+                          'Compressed audio: self-test running (second attempt)…',
+                          'Compressed audio: off (selftest-timeout)'])
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         # The mode stays stock, but the derived files stay too: without them the daemon's repair re-run
         # would write mode aac and the shim would still serve the stock attribute file (derived-absent).
         self.assertEqual((self.files(), self.mode()), (AAC, 'stock\nwhy=selftest-timeout\n'))
         self.check_derived()
-        self.assertEqual(self.marker(), 'fail why=timeout ms=1000 build=' + self.marker_build() + '\n')
+        self.assertEqual(self.marker(), 'fail why=timeout ms=17000 build=' + self.marker_build() + '\n')
 
     def test_selftest_timeout_repair_files_survive_rebaseline(self):
         """D3: only `stock why=selftest-timeout` keeps derived files; a later TURN ON/rebaseline must

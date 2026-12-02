@@ -312,9 +312,23 @@ class Editor(unittest.TestCase):
  def test_branch_execution_and_fallback(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d);helper=root/'guard';calls=root/'calls';launches=root/'launches'
-   # Authored stand-in for the stock BusyBox 1.19.2 applet syntax
-   # (timeout -t SECS -s SIG PROG ARGS), bounded to 1 s here for speed.
-   bbtimeout=root/'timeout';bbtimeout.write_text('#!/bin/sh\n[ "$1" = -t ] && [ "$2" = 15 ] && [ "$3" = -s ] && [ "$4" = KILL ] || exit 99\nshift 4\necho t >> "$TCALLS"\nexec timeout -s KILL 1 "$@"\n');bbtimeout.chmod(0o700)
+   # Stock BusyBox 1.19.2 takes timeout -t SECS -s SIG PROG ARGS
+   # (also exercised on the stock applet in tests/gates/g7_multiboot.py).
+   # Deliver expiry only after the deliberately hung guard has started.
+   ready=root/'ready'
+   bbtimeout=root/'timeout'
+   bbtimeout.write_text("""#!/bin/sh
+echo "$1 $2 $3 $4" >> "$TCALLS"
+sig=$4
+shift 4
+[ -p "$READY" ] || exec "$@"
+"$@" &
+child=$!
+read -r entered < "$READY" || exit 1
+kill -"$sig" "$child" || exit 1
+wait "$child"
+""")
+   bbtimeout.chmod(0o700)
    edited=self.edit(STOCK,'add').stdout.replace('/data_persist/mx5-aa-dr/guard/mx5dr-guard',str(helper)).replace('/data_persist/mx5-aa-dr/tools/start_collector.sh',str(root/'no-collector')).replace('/usr/bin/timeout',str(bbtimeout))
    # Authored taskset stand-in records config; never executes SM.
    script='taskset() { printf "%s\\n" "$4" >> "$LAUNCHES"; }\n'+edited+'\nwait\n'
@@ -328,19 +342,20 @@ class Editor(unittest.TestCase):
      for state in ['missing','failed','failed_path','success','malformed']+(['hang'] if with_timeout else []):
       with self.subTest(board=board,state=state,with_timeout=with_timeout):
        helper.unlink(missing_ok=True);calls.unlink(missing_ok=True);launches.unlink(missing_ok=True);tcalls.unlink(missing_ok=True)
+       ready.unlink(missing_ok=True)
        if state=='hang':
+        os.mkfifo(ready)
         # A guard that never returns: the bound kills it and SM gets the baseline.
-        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$2" >> "$CALLS"\nexec sleep 100\n');helper.chmod(0o700)
+        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$2" >> "$CALLS"\necho entered > "$READY"\nexec sleep 100\n');helper.chmod(0o700)
        elif state!='missing':
         output='/tmp/mx5dr-trial-ABC123/sm.conf' if state in ('success','failed_path') else 'garbage'
         helper.write_text('#!/bin/sh\nprintf "%s\\n" "$2" >> "$CALLS"\nprintf "%s\\n" "'+output+'"\nexit '+('2' if state in ('failed','failed_path') else '0')+'\n');helper.chmod(0o700)
-       started=time.monotonic()
-       r=subprocess.run(['sh'],input=script,text=True,capture_output=True,timeout=30,env=dict(os.environ,BOARD=board,CALLS=str(calls),LAUNCHES=str(launches),TCALLS=str(tcalls)))
+       r=subprocess.run(['sh'],input=script,text=True,capture_output=True,timeout=30,env=dict(os.environ,BOARD=board,CALLS=str(calls),LAUNCHES=str(launches),TCALLS=str(tcalls),READY=str(ready)))
        self.assertEqual(r.returncode,0,r.stderr)
-       self.assertLess(time.monotonic()-started,10)
+       self.assertEqual(tcalls.read_text().splitlines() if tcalls.exists() else [],
+                        ['-t 15 -s KILL'] if with_timeout and state!='missing' else [])
        self.assertEqual(launches.read_text().splitlines(),[('/tmp/mx5dr-trial-ABC123/sm.conf' if state=='success' else base)])
        self.assertEqual(calls.read_text().splitlines() if calls.exists() else [],[] if state=='missing' else [base])
-       self.assertEqual(tcalls.exists(),with_timeout and state!='missing')
  def test_persistent_confirm_is_backgrounded_after_selection(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d);helper=root/'guard';calls=root/'calls';launches=root/'launches';persist=root/'persist'

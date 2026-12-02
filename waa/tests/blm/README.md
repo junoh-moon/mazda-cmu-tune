@@ -82,7 +82,7 @@ carry a timestamp between entry and return of its attach call, including across
 | 29 CDRP 0 swallowed after a published store | L0 F4 |
 | 30 departures cancel by handle alone, ignoring the serial | L0 F4 |
 | 31 overflow waiter takes the slot after retirement | L0 R5-1 |
-| 32 status thread executes the owed post itself | L0 R5-2 (2.4 s post, forwards at 2 s) |
+| 32 status thread executes the owed post itself | L0 R5-2 (forward at the 2 s deadline, then dispatch the pending post) |
 | 33 cancellation by a serial-less identity | L0 R5-3 |
 | 34 full publication table ignored | L0 R5-3 |
 | 35 stop before activation forgotten | L0 R5-4 |
@@ -135,8 +135,17 @@ fails as before. The run ends with `stock-dbus-reply-race observed=N (worker sta
 Timing assertions about our code are not loosened: if a credited race lies inside such a measurement
 window (L5 ping budget, the cold-listen stop timing, L6 stop/ping bounds), that instance is printed
 `NOT-MEASURED ... (stock race)` and the chain (or L6) is repeated once under `chain-<label>-repeat`,
-keeping both logs; a second overlap fails. The shim's 2 s status deadline is measured in `unit_shim.c`
-(no libdbus), so no race can overlap it. `--mutations` adds checker controls for the classifier and a
+keeping both logs; a second overlap fails.
+
+L0 holds a cold arm or listen inside the receiver update until retirement enters its condition wait.
+The receiver must return before the real unsubscribe is forwarded. For a reused listener, the fixture
+calls stop inside the local listener lookup and requires retirement to win without another receiver
+request. R5-2 advances the shim's monotonic clock to its requested condition deadline and checks for
+forwarding at exactly 2,000 ms, followed by the dispatcher's detach. A separate native run timestamps
+the forwarded callback on the real clock. The common physical lane scores 1,900 ms ≤ elapsed < 2,200 ms.
+See the [WAA timing policy](../README.md).
+
+`--mutations` adds checker controls for the classifier and a
 live control: `hang-worker 40000` blocks the BLM worker on a mutex for 40 s, which must fail without
 an extension. Teardown classification (shared with the joined gate: `chain.stock_teardown`): a stop that ends in
 a clean exit passes; a fault or hang passes only as the stock conn_poll double free, identified

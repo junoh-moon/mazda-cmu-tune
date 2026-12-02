@@ -75,7 +75,9 @@ and outgoing bearing in tenths of a degree (−1 absent), adapter choice,
 reason, garage-bearing flag and send result. Logging ends at the first accepted
 wheel-confirmed course, a closed or refused window, or 1,024 rows per worker
 (81 KiB of uncompressed JSONL at the maximum field widths). Join the window reason in
-`g3_send`. All of these added fields are coordinate-free.
+`g3_send`. All of these added fields are coordinate-free. The PC analyzer counts the four
+garage diagnostic kinds and flags malformed fields. Its store and bearing
+verdicts still use the tracker decision rows.
 
 
 ## Stock audio source after a parked stop

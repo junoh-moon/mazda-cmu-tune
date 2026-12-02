@@ -5212,6 +5212,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # The first power-save read is queued at activation. Its result and
         # the next three are consumed on later wakes. Three have the bit set.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
+                    "sto=0/0 "
                     "ps2=3/4/1/0/0 hfp=1 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
@@ -5325,7 +5326,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         """Reconnects are common in a car: four wireless sessions within a minute (one every 14 s), each with
         its dial, start and end rows. With the 6 KiB burst of v1.6.4 they overran the writer's credit and the
         detail rows yielded (counted on a later row); the first drive (cmu-20261124) lost 70 of them after
-        three sessions in two minutes. The 32 KiB burst (the sustained 56 B/s unchanged) keeps every row of
+        three sessions in two minutes. The 33 KiB burst (the sustained 56 B/s unchanged) keeps every row of
         four. The rows a session is read for (projection_activated, tcp_accepted, the stream and vwin rows,
         shim_ended, finish) are never the ones dropped."""
         self.use_clock(stepped=True)

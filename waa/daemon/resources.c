@@ -1263,6 +1263,8 @@ static struct {
     unsigned interval_next;
     unsigned nkept, count;
     long long sum_ms, max_ms;
+    unsigned to_count;       /* of count: events with a car-side timeout in progress (rtm > 0) */
+    long long to_sum_ms;
 } st;
 static char end_reason[32];
 
@@ -1367,6 +1369,11 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     st.sum_ms += s->ms;
     if (s->ms > st.max_ms)
         st.max_ms = s->ms;
+    if (s->rtm > 0) {        /* a car-side retransmission timeout was seen in progress (the per-stall
+                                row's tcp= middle value): the freezes q26f separated from quiet gaps */
+        st.to_count++;
+        st.to_sum_ms += s->ms;
+    }
     if (s->ms < STALL_QUIET_MS)
         return; /* counted on the link row only */
     if (s->ms >= 1000) {
@@ -1858,7 +1865,8 @@ static void link_minute(int full)
     if (wl.sig_n)
         LPRINT(" sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
                        wl.sig_max, wl.sig_n);
-    LPRINT(" n=%u stall=%u/%lld/%lld", wl.n, st.count, st.sum_ms, st.max_ms);
+    LPRINT(" n=%u stall=%u/%lld/%lld sto=%u/%lld", wl.n, st.count, st.sum_ms, st.max_ms,
+                   st.to_count, st.to_sum_ms);
     if (wl.p2_n)
         LPRINT(" ps2=%u/%u/%u/%u/%u", wl.p2_one, wl.p2_n, wl.p2_edge, wl.p2_fresh, wl.p2_host);
 
@@ -1903,8 +1911,8 @@ static void link_minute(int full)
     stall_rows();
     stall_paths(full);
     fws_minute();
-    st.count = 0;
-    st.sum_ms = st.max_ms = 0;
+    st.count = st.to_count = 0;
+    st.sum_ms = st.max_ms = st.to_sum_ms = 0;
     fwr_minute_rows(full);
     if (wl.on && !wl.lport)
         receiver_find();

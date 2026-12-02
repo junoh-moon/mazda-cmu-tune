@@ -308,10 +308,10 @@ $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
 # every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
 # the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
-# compare_to_start with all four parts changed (its longest value)
-printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nsm|a\n' > "$F/cw.snap0"
+# compare_to_start with all five parts changed (its longest value)
+printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nWIRELESS_AA|a\nsm|a\n' > "$F/cw.snap0"
 { printf 'OUT=%s/cw\n' "$F"; tfn compare_to_start
-  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
+  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nWIRELESS_AA|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
 CW_PARTS=$($SHELL_BIN "$F/cw.sh" 2>&1)
 checkv 'every screen text: each line within 36 columns (all dialog texts, longest values)' 'python3 -I "$REPO/tests/touch_screen_width.py" "$U/cmutune/touch.sh" "PARTS=$CW_PARTS" > "$F/cw.out" 2>&1' 'echo "PARTS=$CW_PARTS"; cat "$F/cw.out"'
 touch_run
@@ -1485,6 +1485,14 @@ rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 wreset; waa_stick; prepared; no_choice; echo '[ "${1:-arm}" = --cancel ] || { echo "waa_arm_result=off reason=waa_bt_fail"; exit 1; }' > "$F/waa.hook"; touch_run 2 0 0
 check 'INSTALL of the wireless row alone, refused: says so, no restart' 'flat | grep -q "Couldn.t turn on wireless Android Auto. WIRELESS AA on the first screen says why." && ! restarted'
 rm -f "$F/waa.hook"; reset; repin
+# The switch is already on when final Wi-Fi request cleanup encounters a write error.
+wreset; waa_stick; prepared; no_choice
+mkdir -p "$WD"; printf ': > "%s/radio-arm"; chmod 555 "%s"\n' "$WD" "$WD" > "$F/waa.hook"
+touch_run 2 0
+chmod 755 "$WD"; rm -f "$F/waa.hook"
+check 'wireless-only INSTALL, request cleanup fails: changed wireless setting reported' \
+    '[ -e "$G/waa-on" ] && grep -q "Changed: WIRELESS AA" "$DLOG" && grep -q "WIRELESS AA: off > on" "$LOG_U" && ! restarted'
+reset; repin
 # the first screen stays up however often the owner comes back to it (it closed itself at the fifth
 # return: survey 2026-11-22), and MORE likewise after TOOLS, BACK
 wreset; waa_stick; prepared; touch_run 1 0 1 0 1 0 1 0 1 0 1 0

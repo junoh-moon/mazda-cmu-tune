@@ -63,7 +63,7 @@
 
 - **`Stopped: … Not restarted.` 창이 뜰 때**(둘째 줄 `Why: …`는 멈춘 이유): 그 단계에서 멈춘 것입니다. 멈춘 뒤 CMU TUNE과 AA TOUCH를 INSTALL 전 상태로 되돌리려고 시도합니다. 단, DRIVE TOUCH 단계에서 멈췄을 때는 앞 단계를 그대로 둡니다. 창에는 INSTALL을 누르기 전과 비교해 **실제로 달라진 것만** 차에서 다시 읽어 보여 줍니다.
   - `Nothing was changed.`: INSTALL 전과 같은 상태입니다.
-  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
+  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). `WIRELESS AA`는 다음 부팅에 쓸 무선 설정이 달라졌다는 뜻입니다. 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
   - 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.

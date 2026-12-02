@@ -578,7 +578,8 @@ step_done() { DONE_LIST="$DONE_LIST $1"; }
 
 # ---- what the car is, taken from the car itself (never from which branch ran): one line per part
 # CMU TUNE: off | on <installed-version> | mixed | foreign; AA DR: none | <version> <registration>;
-# AA TOUCH / DRIVE TOUCH: their status scripts' word; sm: the md5 of the two pinned sm files.
+# AA TOUCH / DRIVE TOUCH: their status scripts' word; wireless: next-start setting;
+# sm: the md5 of the two pinned sm files.
 snap() {
     s_p1=$(state 'phase1    :')
     case "$s_p1" in on) s_ct="on $(head -n 1 "$BASE/installed-version" 2>/dev/null)";; *) s_ct=$s_p1;; esac
@@ -593,8 +594,9 @@ snap() {
     s_keys=; for k in bus_bcm_speed_restriction lvds_speed_restriction; do   # a missing key is "enable"
         v=$(cat "$ROOT/sys/class/nvram/nv-config/keys/$k" 2>/dev/null | tr -d '\r\n'); s_keys="$s_keys ${k%%_*}=${v:-enable}"
     done
-    printf 'CMU_TUNE|%s\nAA_DR|%s\nAA_TOUCH|%s\nDRIVE_TOUCH|%s\nsm|%s\n' \
-        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1) Common.js=$(sh "$HERE/drivetouch.sh" common 2>/dev/null)$s_keys" "$(sm_sum)"
+    s_waa=off; ! waa_setting || s_waa=on
+    printf 'CMU_TUNE|%s\nAA_DR|%s\nAA_TOUCH|%s\nDRIVE_TOUCH|%s\nWIRELESS_AA|%s\nsm|%s\n' \
+        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1) Common.js=$(sh "$HERE/drivetouch.sh" common 2>/dev/null)$s_keys" "$s_waa" "$(sm_sum)"
 }
 # Compared with $SNAP0 (taken when INSTALL was pressed): one screen line per part that changed.
 # Sets CHANGED (screen lines) and DR_NOTE (what AA DR's new state means, when it changed for the worse).
@@ -817,7 +819,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     # on exit after Phase 1 cleared it. Clear that request before any restart.
     if ! (lock_mounts && radio_clear_want) > "$OUT" 2>&1; then
         log_block 'radio: clearing the request' "$OUT"
-        step_fail CMU_TUNE 'Wi-Fi request not cleared'; return 0
+        step_fail CMU_TUNE 'Wi-Fi cleanup failed'; return 0
     fi
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH

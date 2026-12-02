@@ -163,17 +163,25 @@ def snapshot(root):
     for tree in (radio / "images", radio / "fw-psi", radio / "fw-tim"):
         partials.extend(str(p.relative_to(root)) for p in tree.rglob("*")
                         if p.is_file() and p.name.endswith((".new", ".tmp")))
-    return dict(image=image, state=read(root / MODULE / "initstate"),
+    journal = {name: (radio/name).read_bytes()
+               for name in ("state", "prepared", "initializing", "state.new", "prepared.new", "initializing.new")
+               if (radio/name).is_file()}
+    return dict(journal=journal, image=image, state=read(root / MODULE / "initstate"),
                 driver=read(root / "module-choice"), lock=free, partial=partials,
                 mounted=bool(read(root / "proc/mounts")), stock_image=read(root / "stock-image"), row=read(root / "tmp/cmutune-radio"),
                 report=(root / "tmp/cmutune-radio").read_bytes() if (root / "tmp/cmutune-radio").exists() else None,
                 ready=(root / "var/run/start_wifi_ready").exists(), trace=read(root / "trace"))
 
-def observable(view):
-    return view["state"], view["driver"], view["report"], view["ready"]
+def observable(view, mode):
+    journal = view["journal"]
+    if mode in ("kill-child", "kill-selector", "kill-helper", "stall", "release", "failed-revocation"):
+        # These modes kill an actor explicitly or deliver the deferred
+        # SIGKILL at fallback. Replay all files, including discarded temps.
+        journal = {k: v for k, v in journal.items() if k in ("state", "initializing")}
+    return view["state"], view["driver"], view["report"], view["ready"], journal
 
 
-def next_boot(args, root, native):
+def next_boot(args, persisted, native):
     # Boot 2 starts with fresh volatile state and exactly the first run's
     # settled persistent radio directory, including its temporary files.
     with tempfile.TemporaryDirectory(prefix="radio-ignition-") as tmp:
@@ -181,7 +189,7 @@ def next_boot(args, root, native):
         shutil.copytree(args.root, clean, symlinks=True)
         radio = Path("data_persist/cmu-tune/radio")
         shutil.rmtree(clean / radio)
-        shutil.copytree(root / radio, clean / radio, symlinks=True)
+        shutil.copytree(persisted, clean / radio, symlinks=True)
         (clean / "proc/sys/kernel/random/boot_id").write_text("00000002-0000-4000-8000-000000000002\n")
         (clean / "var/run/cmutune-radio-fw").mkdir(exist_ok=True)
         return decision(args, clean, native)
@@ -466,6 +474,8 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if observations is not None:
+                    shutil.copytree(d, case / "fallback-radio", symlinks=True)
                 if not args.history and not point:
                     events = read(case / "events").splitlines()
                     assert events.index("handoff-fsync/after") < events.index("insmod/before"), "insmod before durable handoff"
@@ -544,8 +554,12 @@ fi\n''' + marker)
                     assert view["lock"] and not view["partial"] and not view["mounted"], ("R4", view)
                 assert before["image"] == after["image"] and before["row"] == after["row"], ("late publisher", before, after)
                 if observations is not None:
-                    observations.extend((observable(before), observable(after),
-                                         next_boot(args, root, native)))
+                    settled = next_boot(args, d, native)
+                    at_fallback = settled
+                    if replace_install or before["journal"] != after["journal"]:
+                        at_fallback = next_boot(args, case / "fallback-radio", native)
+                    observations.extend((observable(before, mode), observable(after, mode),
+                                         at_fallback, settled))
                 return delay, set(read(case / "events").splitlines())
             finally:
                 (case / "release").touch()

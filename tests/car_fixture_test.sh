@@ -946,7 +946,7 @@ printf '           CPU0       CPU1\n 62:         10         20       GIC  uart\n
 echo 0 > "$PROB"; : > "$STUB/ps.calls"; : > "$RL/log"
 READY_AT=121 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
-check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
+check 'stable UI: polled once a second from uptime 120 through confirmation at 125' '[ "$(wc -l < "$STUB/ps.calls")" = 6 ]'
 # the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
 # interrupts per CPU and each IRQ's allowed cores (shapes of the car's /proc: kernel 3.0 stat, interrupts)
 checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && [ "$(sed -n -e "s/^cpu_stat mid .*/mid/p" -e "s/^ticks_mid_at=.*/start/p" -e "s/^ticks_mid 4242 .*/row/p" -e "s/^ticks_mid_end=.*/end/p" "$log" | tr "\n" " ")" = "mid start row end " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
@@ -1003,7 +1003,7 @@ rm -f "$PROB"
 # no probation (a normal boot): no UI polling at all; the profiler sleeps to its fixed reads
 : > "$STUB/ps.calls"
 uiboot 1300
-check 'no probation: no UI polling (ps only in the snapshot), no UI lines' '[ "$(wc -l < "$STUB/ps.calls")" = 1 ] && ! grep -Eq "^(ui_|confirmed|unconfirmed|milestone )" "$log" && grep -q "^snapshot_uptime=120.00" "$log"'
+check 'no probation: no ps calls or UI lines' '[ ! -s "$STUB/ps.calls" ] && ! grep -Eq "^(ui_|confirmed|unconfirmed|milestone )" "$log" && grep -q "^snapshot_uptime=120.00" "$log"'
 printf 'cpu  100 0 50 900 5 0 1 0 0 0\ncpu0 60 0 30 400 3 0 1 0 0 0\ncpu1 40 0 20 500 2 0 0 0 0 0\nintr 12345\n' > "$F/proc/stat"
 cat > "$STUB/sleep" <<'SL'
 #!/bin/sh
@@ -1015,7 +1015,7 @@ if [ "$(PATH=$STUB:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$STUB/sleep" ];
     : > "$STUB/ps.calls"; rm -f "$F/sleep.calls"
     export CMUTUNE_CPU_AT=150; SNAP=180 uiboot 1300; unset CMUTUNE_CPU_AT
     # in 5 s steps, so a SAVE LOGS request is seen within 5 s (one sleep process each)
-    check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ "$(wc -l < "$STUB/ps.calls")" = 1 ] && grep -q "^snapshot_uptime=180.00" "$log"'
+    check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ ! -s "$STUB/ps.calls" ] && grep -q "^snapshot_uptime=180.00" "$log"'
     check 'no probation: per-core CPU at start, middle and snapshot' 'grep -qx "cpu_stat start 120.00 cpu0 60 0 30 400 3 0 1 0 0 0" "$log" && grep -q "^cpu_stat mid 150.00 cpu1 " "$log" && grep -q "^cpu_stat snapshot 180.00 cpu0 " "$log"'
 else
     echo "skip profiler sleep check: $SHELL_BIN runs sleep internally"

@@ -20,4 +20,5 @@ oem=${WAA_OEM_DIR:-"$main/private/research/oem-aa-mod/0.10.0/unpacked/oem-aa-mod
 [ -r "$oem/libpatch-aap_service.so" ] && [ -r "$oem/resources/libpatch.conf" ] || skip "missing oem-aa-mod 0.10.0 in $oem"
 (cd "$oem" && sha256sum --check --status "$here/oem.sha256") || { echo "FAIL oem-aa-mod fingerprint" >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1
-exec python3 "$here/gate.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" --oem "$oem" "$@"
+trap 'exec sh "$here/../proot_leftovers.sh" "$stock" "$?"' EXIT
+python3 "$here/gate.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" --oem "$oem" "$@"

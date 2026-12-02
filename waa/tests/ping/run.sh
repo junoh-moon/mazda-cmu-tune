@@ -17,4 +17,5 @@ while read -r _ file; do [ -r "$stock/$file" ] || skip "missing $file"; done < "
 (cd "$stock" && sha256sum --check --status "$fp") || { echo "FAIL stock fingerprint" >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1
 python3 -c 'import cryptography' || skip 'Python cryptography is required for fixture identities'
-exec python3 "$here/gate.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" "$@"
+trap 'exec sh "$here/../proot_leftovers.sh" "$stock" "$?"' EXIT
+python3 "$here/gate.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" "$@"

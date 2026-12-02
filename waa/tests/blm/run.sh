@@ -27,6 +27,6 @@ export WAA_LIBPATCH_CONF=${WAA_LIBPATCH_CONF:-"$main/aa-dr/private-data/vehicle-
 [ -n "$mx5dr" ] && [ -r "$mx5dr/libmx5dr.so" ] || skip "set MX5DR_ARM_BUILD to an aa-dr ARM build (aa-dr/tools/build_arm.py)"
 python3 -c 'import cryptography' || skip 'Python cryptography is required for fixture identities'
 export PYTHONDONTWRITEBYTECODE=1
-trap 'sh "$here/../proot_leftovers.sh" "$stock"' EXIT
+trap 'exec sh "$here/../proot_leftovers.sh" "$stock" "$?"' EXIT
 python3 "$here/gate.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" \
     --libpatch "$libpatch" --mx5dr "$mx5dr/libmx5dr.so" "$@"

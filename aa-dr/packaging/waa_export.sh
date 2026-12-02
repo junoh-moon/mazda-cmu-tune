@@ -252,7 +252,7 @@ waa_stage() {
     for proc in "$ROOT"/proc/[0-9]*; do
         waa_exe=$(readlink "$proc/exe" 2>/dev/null) || continue
         case "$waa_exe" in /jci/sm/sm) waa_oem=sm;; /jci/bds/bds) waa_oem=bds;; *) continue;; esac
-        head -c 4096 "$proc/cmdline" > "$wireless/$waa_oem-${proc##*/}.argv" || return 1
+        service_argv "$waa_oem" "$proc/cmdline" > "$wireless/$waa_oem-${proc##*/}.argv" || return 1
     done
     # No credential goes in argv, the environment, a USB staging file or a
     # diagnostic row. Drop raw log lines that contain network secrets.

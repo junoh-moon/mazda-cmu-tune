@@ -96,6 +96,13 @@ inputs had no matching lines. `stock_resume.status=no_log` means neither
 input was available. The times describe stock source selection and resume
 decisions. Speaker output and the next ignition require separate evidence.
 
+### Saved process arguments
+
+The USB process diagnostics identify SM and BDS launches by their known argument lists.
+The selected process record and the wireless `.argv` member store a classification
+such as `sm=trial`, `bds=wireless`, `bds=imu` or `bds=unknown`. Other selected
+processes retain their name and resource metadata without their command line.
+
 ## Current release: v1.0.0 stable (final)
 
 **v1.0.0 is a safety- and rollback-focused final stable release. It is not evidence that the tunnel guidance or the underground-garage exit heading problems are solved.**

@@ -8,6 +8,31 @@ dest=$1
 case "$dest" in /*) ;; *) fail 'Destination must be absolute';; esac
 [ -d "$dest" ] && [ ! -L "$dest" ] || fail 'Destination is not a real directory'
 dest=$(CDPATH= cd -P -- "$dest" && pwd -P) || fail 'Cannot resolve export destination'
+# SAVE needs the launch form, including after a stock fallback. Translate
+# NUL boundaries to | and any literal | or newline to ? before matching.
+# Only the selected SM/BDS processes are inspected. No arguments go to USB.
+service_argv() {
+    sa_form=unknown
+    if [ -r "$2" ]; then
+        sa_args=$(head -c 4096 "$2" 2>/dev/null | tr '\000|\n' '|??')
+        case "$1:$sa_args" in
+            sm:'/jci/sm/sm|-f|/tmp/mx5dr-trial-'??????'/sm.conf|-e|/tmp/smevents.txt|') sa_form=trial;;
+            sm:'/jci/sm/sm|-f|/jci/sm/sm.conf|'*|sm:'/jci/sm/sm|-f|/jci/sm/sm_WCP.conf|'*)
+                case "${sa_args#*|-f|}" in
+                    '/jci/sm/sm.conf|'|'/jci/sm/sm.conf|-e|/tmp/smevents.txt|') sa_form=stock;;
+                    '/jci/sm/sm_WCP.conf|'|'/jci/sm/sm_WCP.conf|-e|/tmp/smevents.txt|') sa_form=wcp;;
+                esac;;
+            bds:'bds|'*|bds:'/jci/bds/bds|'*)
+                case "${sa_args#*|}" in
+                    '-interface|dbus|') sa_form=stock;;
+                    '-interface|dbus|-wcp|') sa_form=wcp;;
+                    "-interface|dbus|-configFilePath|$BT_XML|"|"-interface|dbus|-wcp|-configFilePath|$BT_XML|") sa_form=imu;;
+                    "-interface|dbus|-configFilePath|$WAA_XML|") sa_form=wireless;;
+                esac;;
+        esac
+    fi
+    printf '%s=%s\n' "$1" "$sa_form"
+}
 persist_ok=0
 if persist=$(validate_persist; printf '%s\n' "$persist"); then
     persist_ok=1
@@ -117,7 +142,7 @@ bounded_file() {
 
 for source in proc/mounts proc/self/mountinfo proc/sys/kernel/random/boot_id \
               proc/uptime proc/version proc/cmdline proc/meminfo proc/partitions \
-              proc/1/status proc/1/cmdline; do
+              proc/1/status; do
     bounded_file "$source" "$ROOT/$source"
 done
 if [ ! -L "$HERE/reboot-request.txt" ]; then
@@ -157,7 +182,12 @@ for proc_dir in "$ROOT"/proc/[0-9]*; do
         diagnostic_partial=1
         break
     fi
-    for detail in comm cmdline status maps limits; do
+    case "$process_name" in
+        sm|bds)
+            mkdir -p "$stage/proc/${proc_dir##*/}"
+            service_argv "$process_name" "$proc_dir/cmdline" > "$stage/proc/${proc_dir##*/}/cmdline.txt";;
+    esac
+    for detail in comm status maps limits; do
         bounded_file "proc/${proc_dir##*/}/$detail" "$proc_dir/$detail"
     done
 done

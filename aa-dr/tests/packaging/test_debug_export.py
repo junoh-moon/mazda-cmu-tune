@@ -243,11 +243,13 @@ class DebugExportTests(unittest.TestCase):
         process = self.root / 'proc/42'
         process.mkdir()
         (process / 'comm').write_text('sm\n')
-        (process / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0/tmp/mx5dr-trial-abcdef/sm.conf\0')
+        (process / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0/tmp/mx5dr-trial-abcdef/sm.conf\0--token\0fixture-only-value\0')
         (process / 'maps').write_text('authored mapped libmx5dr.so\n')
         with self.archive(self.run_export()) as tar:
             self.assertEqual(tar.extractfile(self.member(tar, 'persist/testmode.conf.txt')).read(),
                              b'TDE_TRIG_TEST_MODE\n')
+            self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/cmdline.txt')).read(),
+                             b'sm=unknown\n', 'selected service arguments reached USB')
             self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/maps.txt')).read(),
                              b'authored mapped libmx5dr.so\n')
 
@@ -261,6 +263,18 @@ class DebugExportTests(unittest.TestCase):
             matches = [m for m in tar if m.name.endswith('/processes.txt')]
             self.assertTrue(matches, 'SAVE missing process identity and ticks')
             self.assertIn(b'765 ping 123 37 11\n', tar.extractfile(matches[0]).read())
+
+    def test_bds_export_recognizes_wcp_with_the_phone_imu(self):
+        # edit_bds.awk retains -wcp in the IMU launch on WCP configurations.
+        proc = self.root / 'proc/76'
+        proc.mkdir()
+        (proc / 'comm').write_text('bds\n')
+        argv = ['bds', '-interface', 'dbus', '-wcp', '-configFilePath',
+                '/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml']
+        (proc / 'cmdline').write_bytes(b'\0'.join(x.encode() for x in argv) + b'\0')
+        with self.archive(self.run_export()) as tar:
+            self.assertEqual(tar.extractfile(self.member(tar, 'proc/76/cmdline.txt')).read(),
+                             b'bds=imu\n')
 
     def test_real_launcher_comm_names_of_the_three_services_are_collected(self):
         # Real CMU form (2026-10-04): comm L_<svc>, argv "/jci/sm/sm_svclauncher -l <svc> ...".

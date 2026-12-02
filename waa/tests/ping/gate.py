@@ -9,13 +9,12 @@ detail 0x10f when timeout/700+1 requests are unanswered or when one answer is ol
 socket's receive timeout, WiFiAccessory::prepare_device; 14000 ms patched, a backstop behind the ping check). The end
 is read from the ARM client's status callback (`status 0x300 detail <..>`).
 
-  U1  no preload, every answer held 4.2 s then all sent at once: ends 0x10f after 5 unanswered requests, before the
-      4.2 s are over
+  U1  no preload, answers held until the end: ends 0x10f after 5 unanswered requests, before 4.2 s
   U2  no preload, one answer sent 3.5 s late (all others at once): ends 0x10f when that answer arrives
   P   preload: state "timeout=10000 recv=14000"; then on ONE session, in order
-      P1  as U1: the session continues (no end 2 s after the answers)
+      P1  hold all answers 4.2 s and release them: the session continues (no end 2 s after the answers)
       P2  as U2: the session continues
-      P3  no answer from then on, while the phone keeps the link busy (its own PingRequest each second): ends 0x10f
+      P3  no answer from then on, while the phone keeps the link busy (its own PingRequest on each receiver ping): ends 0x10f
           after 15 unanswered requests, 9.8..11.5 s after the first
   Q   preload: on ONE session, in order
       Q1  nothing at all from the phone (answers held) for 6 s, then the held answers: the session continues (no end
@@ -34,6 +33,8 @@ is read from the ARM client's status callback (`status 0x300 detail <..>`).
 import argparse
 from contextlib import ExitStack
 import importlib.util
+import operator
+import select
 import re
 from pathlib import Path
 import shutil
@@ -42,11 +43,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 TESTS = HERE.parent
 sys.path[:0] = [str(TESTS / "receiver"), str(TESTS / "blm")]
+sys.path.append(str(TESTS.parent / "ap/tests"))
+from physical_timing import STALL_SECONDS, physical_attempts  # noqa: E402
 from fixture_pki import create_pki  # noqa: E402
 from gate import child, wait_log  # noqa: E402  (receiver/gate.py)
 from peer import authenticate, client_hello, connect, discovery, version_request  # noqa: E402
@@ -59,7 +63,6 @@ _spec.loader.exec_module(vwin)
 AACFIX = TESTS.parent / "aacfix"
 LITERAL_AT = 0x3c7e8 - 0x8000  # file offset of the 3000 ms literal (ControllerCallbacks::serviceDiscoveryRequestCallback)
 RECV_LITERAL_AT = 0x32660 - 0x8000  # file offset of the 5000 ms literal (WiFiAccessory::prepare_device)
-PING_END, READ_END, ANY_END = "status 0x300 detail 0x10f", "status 0x300 detail 0x118", "status 0x300 detail "
 EVERY = 10 ** 6                # hold: every next request
 
 
@@ -67,61 +70,124 @@ class Fail(Exception):
     pass
 
 
+class PingPhone(Phone):
+    """After the terminal callback, drain requests already sent on loopback."""
+    def __init__(self, peer, tls, incoming, outgoing, wake):
+        self.wake = wake
+        self.keep_busy = False
+        self.keepalives = 0
+        super().__init__(peer, tls, incoming, outgoing)
+
+    def recv(self):
+        ready, _, _ = select.select([self.sock, self.wake[0]], [], [], STALL_SECONDS)
+        if self.sock in ready:
+            message = super().recv()
+            if self.keep_busy and message[:2] == (0, 0x000b):
+                self.send(0, 0x000b, pb((1, int(time.time() * 1e6))))
+                self.keepalives += 1
+            return message
+        if not ready:
+            raise TimeoutError("phone reader stalled")
+        raise EOFError("terminal callback and no pending frame")
+
+    def drain(self):
+        self.wake[1].sendall(b"!")  # reader drains socket frames before taking this wakeup
+        self.t.join(STALL_SECONDS)
+        if self.t.is_alive():
+            raise Fail("phone reader stalled draining the terminal requests")
+
+
 def state(work):
     p = work / "waa-aac/ping"
     return p.read_text() if p.exists() else None
 
 
-def ended(client_log, until, end=PING_END):
-    """monotonic time the client logged the end, polled until `until`; None when it did not."""
+def ended(client_log, until):
+    """Status and CLOCK_MONOTONIC stamp at the ARM client callback."""
     while True:
-        if end in client_log.read_text(errors="replace"):
-            return time.monotonic()
+        record = re.search(r"status 0x300 detail (0x[0-9a-f]+) mono=(\d+\.\d+)\n",
+                           client_log.read_text(errors="replace"))
+        if record:
+            return record[1], float(record[2])
         if time.monotonic() >= until:
             return None
         time.sleep(0.02)
 
 
-def wait_ping(phone, after, timeout=3):
-    """the index of the first request received after index `after` (waits for it)"""
-    deadline = time.monotonic() + timeout
-    while len(phone.pings) <= after:
-        if time.monotonic() > deadline:
-            raise Fail(f"no PingRequest within {timeout} s (received {len(phone.pings)})")
-        time.sleep(0.01)
-    return after
+def hold(phone, count):
+    """Arm immediately after an answered ping. Capture the *actual* first held request."""
+    with phone.ping_changed:
+        before = len(phone.pings)
+        if not phone.ping_changed.wait_for(lambda: len(phone.pings) > before, STALL_SECONDS):
+            raise Fail("no answered ping before hold")
+        first = len(phone.pings)
+        last_sent = phone.sent
+        phone.hold = count
+        if not phone.ping_changed.wait_for(lambda: len(phone.pings) > first, STALL_SECONDS):
+            raise Fail("no held ping")
+        first_at, held = phone.pings[first]
+        if not held:
+            raise Fail("first request after hold was answered")
+        return last_sent, first_at
 
 
-def held_burst(phone, log, seconds):
-    """every answer held `seconds` from the next request on, then all sent at once. Returns (end time or None,
-    requests held, the first held request's time)."""
-    start = wait_ping(phone, len(phone.pings))  # in step with the receiver: hold from the request after this one
-    phone.hold = EVERY
-    first = wait_ping(phone, start + 1)
-    t0 = phone.pings[first][0]
-    end = ended(log, t0 + seconds)
-    phone.hold = 0
-    held = list(phone.held)
-    phone.held.clear()
-    if end is None:
-        for body in held:
+def release(phone):
+    with phone.ping_changed:
+        phone.hold = 0
+        for body in phone.held:
             phone.send(0, 0x000c, body)
-    return end, len(held), t0
+        count = len(phone.held)
+        phone.held.clear()
+        return count
 
 
-def late_one(phone, log, seconds):
-    """one answer sent `seconds` after its request, every other answered at once. Returns (end time or None, the
-    moment the late answer was sent)."""
-    start = wait_ping(phone, len(phone.pings))
-    phone.hold = 1
-    first = wait_ping(phone, start + 1)
-    t0 = phone.pings[first][0]
-    end = ended(log, t0 + seconds)
-    sent = None
-    if end is None:
-        phone.send(0, 0x000c, phone.held.pop())
-        sent = time.monotonic()
-    return end, sent
+def timed_answers(phone, count, seconds, *, quiet=False):
+    # The reader keeps answering unheld pings while the stimulus thread
+    # withholds and releases the selected answers. A late verdict observer
+    # cannot extend the silence. Record delivery in case the sender itself
+    # was stopped while the live stock receiver's timers kept running.
+    last, first = hold(phone, count)
+    due = (last if quiet else first) + seconds
+    result = {}
+
+    def deliver():
+        time.sleep(max(0, due - time.monotonic()))
+        with phone.ping_changed:
+            result["held"] = len(phone.held)
+            result["previous_answer"] = phone.sent
+            result["begin"] = time.monotonic()
+            try:
+                release(phone)
+            except OSError as error:
+                result["error"] = error
+            result["complete"] = time.monotonic()
+
+    sender = threading.Thread(target=deliver)
+    sender.start()
+    sender.join(STALL_SECONDS)
+    if sender.is_alive():
+        raise Fail("answer sender stalled")
+    if "held" not in result or not result["held"]:
+        raise Fail("no answer held for timed delivery")
+    return first, due, result
+
+
+def terminal(phone, log, attempt, busy=False):
+    phone.keep_busy = busy
+    with attempt.watch() as watch:
+        last, first = hold(phone, EVERY)
+        end = ended(log, time.monotonic() + STALL_SECONDS)
+    if not end:
+        raise Fail("no terminal status at the ARM client")
+    # The callback and the phone read different sockets. Count the complete
+    # pending input, including requests queued before the callback ran.
+    phone.drain()
+    if busy and not phone.keepalives:
+        raise Fail("no phone keepalive sent during the busy-link case")
+    reasons = set(re.findall(r"status 0x300 detail (0x[0-9a-f]+)", log.read_text(errors="replace")))
+    if reasons != {end[0]}:
+        raise Fail(f"mixed terminal status details: {sorted(reasons)}")
+    return end[0], end[1] - first, end[1] - last, len(phone.held), watch
 
 
 def session(args, work, output, name, preload, steps, binary=None):
@@ -152,11 +218,14 @@ def session(args, work, output, name, preload, steps, binary=None):
             if auth != b"\x08\x00":
                 raise Fail(f"{name}: expected successful AuthComplete, got {auth.hex()}")
             discovery(peer, tls, incoming, outgoing)
-            phone = Phone(peer, tls, incoming, outgoing)
+            wake = [stack.enter_context(s) for s in socket.socketpair()]
+            peer.settimeout(STALL_SECONDS)
+            phone = PingPhone(peer, tls, incoming, outgoing, wake)
             try:
                 steps(phone, client_log, out)
             finally:
                 phone.stop = True
+                phone.drain()
     return out
 
 
@@ -199,136 +268,121 @@ def main():
         subprocess.run(flags + ["-shared", "-fPIC", str(TESTS / "vwin/vplayer_stub.c"),
                                 "-o", str(work / "vplayer_stub.so")], check=True)
         lib = args.stock / "usr/lib"
-        subprocess.run(flags + [str(TESTS / "receiver/client.c"), "-o", str(work / "receiver_client"), f"-L{lib}",
+        subprocess.run(flags + ["-DWAA_PING_TEST", str(TESTS / "receiver/client.c"), "-o", str(work / "receiver_client"), f"-L{lib}",
                                 "-Wl,--no-as-needed", "-laap_interface", "-ldl", "-lm",
                                 str(args.stock / "lib/libpthread.so.0"), "-lrt",
                                 f"-Wl,-rpath-link,{lib}:{args.stock}/lib"], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
         create_pki(work, args.stock / "etc/aap_system_attributes.xml")
 
-        def burst(phone, log, out):
-            end, held, t0 = held_burst(phone, log, 4.2)
-            out["burst"] = (None if end is None else end - t0, held)
+        def run(name, preload, expected_state, phases, binary=None):
+            def measure(attempt):
+                next_phase = 0
+                while next_phase < len(phases):
+                    def steps(phone, log, out):
+                        nonlocal next_phase
+                        st = out["state"]
+                        words = st.split()[:len(expected_state)] if st and expected_state else st
+                        check(name + " state", words == expected_state, f"{st!r}")
+                        if name == "Q":
+                            recv = re.search(r"\brecv=(\d+)\b", st or "")
+                            check("Q margin", recv is not None and 11.5 + 0.7 + 1 <= int(recv[1]) / 1000, f"{st!r}")
+                        while next_phase < len(phases):
+                            phase = phases[next_phase]
+                            next_phase += 1
+                            if phase(phone, log, attempt) is False:
+                                break
 
-        def secs(t):
-            return "none" if t is None else f"{t:.2f} s"
+                    label = name if attempt.number == 1 else f"{name}-{attempt.number}"
+                    if next_phase:
+                        label += f"-phase{next_phase + 1}"
+                        print(f"{name}: starting a fresh session for phase {next_phase + 1}", flush=True)
+                    session(args, work, output, label, preload, steps, binary)
+            physical_attempts(measure)
 
+        def bound(attempt, watch, label, value, low, high):
+            attempt.score(label + " seconds", value, low, operator.ge, watch=watch)
+            attempt.score(label + " seconds", value, high, operator.le, watch=watch)
+
+        def stock_timeout(name):
+            def withheld(phone, log, attempt):
+                reason, elapsed, _, count, watch = terminal(phone, log, attempt)
+                check(name, reason == "0x10f" and count == 5, f"end {reason}, {count} unanswered (want 5)")
+                attempt.score(name + " seconds from first unanswered", elapsed, 4.2, operator.lt, watch=watch)
+            return withheld
+
+        def pulse(name, count, seconds, *, quiet=False, min_count=None):
+            def withhold_then_answer(phone, log, attempt):
+                with attempt.watch() as watch:
+                    first, due, delivery = timed_answers(phone, count, seconds, quiet=quiet)
+                    begin = delivery["begin"]
+                    expect_end = name == "U2"
+                    # U2 owes an end. Surviving pulses get the original 2 s
+                    # follow-up. Socket failure needs its terminal diagnosis.
+                    until = time.monotonic() + (STALL_SECONDS if expect_end or "error" in delivery else 2)
+                    end = ended(log, until)
+                if min_count is not None:
+                    attempt.score(name + " requests in burst", delivery["held"], min_count, operator.ge, watch=watch)
+                # The planned stimulus never reached this receiver. A stop
+                # after 'due' can leave *healthy* firmware silent until its
+                # own timeout, or make P2's answer older than the patched
+                # ten-second limit. Grade the missed delivery as physical.
+                # Later phases still run, starting a fresh receiver.
+                if end and end[1] > due:
+                    reason, stamp = end
+                    ping_expired = reason == "0x10f" and stamp - first >= (3. if expect_end else 9.8)
+                    recv_expired = (reason == "0x118" and
+                                    stamp - delivery["previous_answer"] >= (5. if expect_end else 14.))
+                    before_delivery = stamp < (begin if expect_end else delivery["complete"])
+                    stale_reply = name == "P2" and reason == "0x10f" and begin - first >= 10.
+                    if (ping_expired or recv_expired) and (before_delivery or stale_reply):
+                        attempt.score(name + " delayed stimulus seconds", delivery["complete"] - due, 0.,
+                                      operator.le, watch=watch, detail=f"end {reason} during late stimulus")
+                        return False
+                if "error" in delivery and not end:
+                    raise Fail(f"{name} answer delivery: {delivery['error']}")
+                if expect_end:
+                    ok = end is not None and end[0] == "0x10f" and end[1] >= begin
+                    check(name, ok, f"end {end}, late answer at {begin:.3f}")
+                    if ok:
+                        attempt.score("U2 seconds from late answer", end[1] - begin, 1., operator.lt, watch=watch)
+                else:
+                    check(name, end is None, f"{delivery['held']} held then replied, end {end}")
+                return end is None
+            return withhold_then_answer
+
+        patched = ["timeout=10000", "recv=14000"]
         if "U1" in cases:
-            got = session(args, work, output, "U1", False, burst)
-            after, held = got["burst"]
-            check("U1", after is not None and held == 5 and got["state"] is None,
-                  f"answers held 4.2 s: {PING_END} {secs(after)} after the first held request, {held} held; "
-                  f"state {got['state']!r}")
+            run("U1", False, None, [stock_timeout("U1")])
         if "U2" in cases:
-            def late(phone, log, out):
-                end, sent = late_one(phone, log, 3.5)
-                out["late"] = None if end is not None else ended(log, sent + 2)
-                out["after"] = None if out["late"] is None else out["late"] - sent
-            got = session(args, work, output, "U2", False, late)
-            check("U2", got["after"] is not None and got["after"] < 1.0,
-                  f"one answer 3.5 s late: {PING_END} {secs(got['after'])} after it was sent")
+            run("U2", False, None, [pulse("U2", 1, 3.5)])
         if "P" in cases:
-            def steps(phone, log, out):
-                end, held, _ = held_burst(phone, log, 4.2)
-                out["P1"] = (end or ended(log, time.monotonic() + 2), held)
-                if out["P1"][0] is not None:
-                    return
-                end, sent = late_one(phone, log, 3.5)
-                out["P2"] = end or ended(log, sent + 2)
-                if out["P2"] is not None:
-                    return
-                start = wait_ping(phone, len(phone.pings))
-                phone.hold = EVERY
-                first = wait_ping(phone, start + 1)
-                t0 = phone.pings[first][0]
-                end = None
-                while end is None and time.monotonic() < t0 + 14:
-                    phone.send(0, 0x000b, pb((1, int(time.time() * 1e6))))  # the phone's own PingRequest
-                    end = ended(log, min(time.monotonic() + 1, t0 + 14))
-                out["P3"] = (None if end is None else end - t0, len(phone.held))
-            got = session(args, work, output, "P", True, steps)
-            check("P state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=14000"], f"{got['state']!r}")
-            end, held = got["P1"]
-            check("P1", end is None and held >= 6, f"answers held 4.2 s ({held} requests), then sent at once: "
-                  f"{'no end within 2 s' if end is None else 'ended'}")
-            if "P2" in got:
-                check("P2", got["P2"] is None,
-                      f"one answer 3.5 s late: {'no end within 2 s' if got['P2'] is None else 'ended'}")
-            if "P3" in got:
-                after, held = got["P3"]
-                check("P3", after is not None and 9.8 <= after <= 11.5 and held == 15,
-                      f"no answer, the phone's own ping each second: {PING_END} {secs(after)} after the first "
-                      f"unanswered request (want 9.8..11.5), {held} unanswered (want 15)")
-        def quiet(phone, log):
-            """the phone answers nothing and sends nothing from the next request on; returns the moment of its last
-            message (the answer to the request before)"""
-            wait_ping(phone, len(phone.pings))
-            phone.hold = EVERY
-            time.sleep(0.1)  # the answer to that request is out
-            return phone.sent
+            def busy(phone, log, attempt):
+                reason, elapsed, _, count, watch = terminal(phone, log, attempt, busy=True)
+                check("P3", reason == "0x10f" and count == 15, f"end {reason}, {count} unanswered (want 15)")
+                bound(attempt, watch, "P3 from first unanswered", elapsed, 9.8, 11.5)
 
-        def detail(log):
-            text = log.read_text(errors="replace")
-            return [e[-5:] for e in (PING_END, READ_END) if e in text]
-
+            run("P", True, patched, [pulse("P1", EVERY, 4.2, min_count=6), pulse("P2", 1, 3.5), busy])
         if "Q" in cases:
-            def stall(phone, log, out):
-                last = quiet(phone, log)
-                end = ended(log, last + 6, ANY_END)
-                phone.hold = 0
-                held = list(phone.held)
-                phone.held.clear()
-                if end is None:
-                    for body in held:
-                        phone.send(0, 0x000c, body)
-                    end = ended(log, time.monotonic() + 2, ANY_END)
-                out["Q1"] = (None if end is None else end - last, len(held), detail(log))
-                if end is not None:
-                    return
-                last = quiet(phone, log)
-                first = len(phone.pings)
-                wait_ping(phone, first)
-                t0 = phone.pings[first][0]
-                end = ended(log, last + 16, ANY_END)
-                out["Q2"] = (None if end is None else end - t0, None if end is None else end - last,
-                             len(phone.held), detail(log))
-            got = session(args, work, output, "Q", True, stall)
-            check("Q state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=14000"], f"{got['state']!r}")
-            after, held, ends = got["Q1"]
-            check("Q1", after is None and held >= 7,
-                  f"nothing from the phone for 6 s ({held} requests held), then the held answers: "
-                  f"{'no end within 2 s' if after is None else f'ended {ends} {secs(after)} after its last message'}")
-            if "Q2" in got:
-                after, quiet_for, held, ends = got["Q2"]
-                check("Q2", after is not None and 9.8 <= after <= 11.5 and quiet_for < 14 and ends == ["0x10f"],
-                      f"then nothing for good: ended {ends} {secs(after)} after the first unanswered request (want "
-                      f"0x10f, the ping check, 9.8..11.5), {secs(quiet_for)} after the phone's last message (want "
-                      f"< 14, before the receive timeout), {held} unanswered")
-            recv = re.search(r"\brecv=(\d+)\b", got["state"] or "")
-            check("Q margin", recv is not None and 11.5 + 0.7 + 1.0 <= int(recv[1]) / 1000,
-                  f"receive timeout {recv[1] if recv else None} ms: the ping check's latest end here (11.5 s after the "
-                  f"first unanswered request, up to 0.7 s after the last message) plus 1 s must come before it")
+            def silent(phone, log, attempt):
+                reason, elapsed, quiet_for, count, watch = terminal(phone, log, attempt)
+                check("Q2", reason == "0x10f", f"end {reason}, {count} unanswered")
+                bound(attempt, watch, "Q2 from first unanswered", elapsed, 9.8, 11.5)
+                attempt.score("Q2 seconds from last answer", quiet_for, 14., operator.lt, watch=watch)
+
+            run("Q", True, patched, [pulse("Q1", EVERY, 6., quiet=True, min_count=7), silent])
         if "R" in cases:
             copy = other_build("recv-other-build", RECV_LITERAL_AT, 5000, 5001)
 
-            def silent(phone, log, out):
-                last = quiet(phone, log)
-                end = ended(log, last + 8, ANY_END)
-                out["R"] = (None if end is None else end - last, len(phone.held), detail(log))
-            got = session(args, work, output, "R", True, silent, binary=copy)
-            after, held, ends = got["R"]
-            check("R", after is not None and 4.8 <= after <= 6.0 and ends == ["0x118"]
-                  and (got["state"] or "").split()[:2] == ["timeout=10000", "recv=mismatch"],
-                  f"literal 5000 -> 5001, nothing from the phone: ended {ends} {secs(after)} after its last message "
-                  f"(want 0x118, the stock receive timeout, 4.8..6.0), {held} unanswered; state {got['state']!r}")
+            def receive_timeout(phone, log, attempt):
+                reason, _, quiet_for, count, watch = terminal(phone, log, attempt)
+                check("R", reason == "0x118", f"end {reason}, {count} unanswered")
+                bound(attempt, watch, "R from last answer", quiet_for, 4.8, 6.)
+
+            run("R", True, ["timeout=10000", "recv=mismatch"], [receive_timeout], copy)
         if "M" in cases:
             copy = other_build("other-build", LITERAL_AT, 3000, 3001)
-            got = session(args, work, output, "M", True, burst, binary=copy)
-            after, held = got["burst"]
-            check("M", after is not None and held == 5
-                  and (got["state"] or "").split()[:3] == ["mismatch", "at=0x3c6b4", "recv=14000"],
-                  f"literal 3000 -> 3001, answers held 4.2 s: {PING_END} {secs(after)} after the first held "
-                  f"request, {held} held; state {got['state']!r}")
+            run("M", True, ["mismatch", "at=0x3c6b4", "recv=14000"], [stock_timeout("M")], copy)
     if failures:
         print(f"PING FAIL {' '.join(failures)}")
         return 1

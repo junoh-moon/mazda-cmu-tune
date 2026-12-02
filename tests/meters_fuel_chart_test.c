@@ -47,6 +47,33 @@ static int cut_test(const char *log)
     return 0;
 }
 
+/* The last fuel change is at 1100. Keep the odometer moving and sample
+ * through the threshold, then deliver fuel on the very next sample. */
+static int cut_boundary_test(const char *log)
+{
+    const uint64_t last = 1100;
+    int odo = 1, early, due, offset;
+
+    log_init(log);
+    fuel_init();
+    g_fld[F_FUEL].have = g_fld[F_ODO].have = 1;
+    sample(1000, 0, 0);
+    sample(last, 1, odo);
+    for (offset = 100; offset < 1500; offset += 100) {
+        g_fld[F_ODO].raw = ++odo;
+        fuel_tick(last + offset, 1, 60, 1, 2000, 1, 15, -1);
+    }
+    g_fld[F_ODO].raw = ++odo;
+    fuel_tick(last + 1499, 1, 60, 1, 2000, 1, 15, -1);
+    early = g_cut;
+    fuel_tick(last + 1500, 1, 60, 1, 2000, 1, 15, -1);
+    due = g_cut;
+    g_fld[F_FUEL].raw = 2;
+    fuel_tick(last + 1501, 1, 60, 1, 2000, 1, 15, -1);
+    printf("%d %d %d\n", early, due, g_cut);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const uint64_t minute = 60000, first = 95 * minute, current = 133 * minute;
@@ -54,6 +81,8 @@ int main(int argc, char **argv)
     uint64_t t;
     int fuel = 1, odo = 1;
 
+    if (argc == 3 && !strcmp(argv[2], "threshold"))
+        return cut_boundary_test(argv[1]);
     if (argc == 2)
         return cut_test(argv[1]);
     fuel_init();

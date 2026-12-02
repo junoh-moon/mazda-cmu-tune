@@ -83,7 +83,14 @@ static int status(void *user, const struct session_info *info)
     (void)user;
     if (!info)
         return 0;
-    printf("status %#x detail %#x\n", info->state, info->detail);
+#ifdef WAA_PING_TEST
+    if (info->state == 0x300) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts)) abort();
+        printf("status %#x detail %#x mono=%ld.%09ld\n", info->state, info->detail, (long)ts.tv_sec, ts.tv_nsec);
+    } else
+#endif
+        printf("status %#x detail %#x\n", info->state, info->detail);
     if (info->state == 0x303)
         sem_post(&connected);
     if (info->state == 0x300)

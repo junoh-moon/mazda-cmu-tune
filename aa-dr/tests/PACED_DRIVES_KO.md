@@ -20,8 +20,8 @@ per file, not per assertion, because one shared assertion serves many cases.
 | `runtime/test_journal.cpp` (24), `runtime/test_journal_ring.cpp` (4) | Kept real. | Writer thread, ring condition waits, stdio backlog and file durability. The pure 250 ms flush decision was measured separately in Q17a's journal prototype; changing these live tests would stop testing the real writer. |
 | `collector/test_collector.py` (7), `collector/test_phone_imu_rx.py` (11), `phone_imu/interop/rig.py` (8) | Kept real. | These assert the product's own wall-clock heartbeat, PING, poll and quiesce deadlines under real sockets and a hung peer; input staleness is not the verdict. |
 | `gates/soak_worker.cpp` (2), `gates/g7_multiboot.py` (1) | Kept real. | Soak classification and the guard fallback are physical-time behaviour. |
-| `recovery/test_guard.py` (1), `test_guard_persistent.py` (1), `test_guard_waa.py` (5) | Kept real. | A hung selection must release startup within a real deadline. |
-| `packaging/test_waa_stream.py` (7), `test_waa_selftest_timeout_qemu.py` (3) | Kept real. | Stock-`ash` timeout and install budget; a stepped test clock cannot move the shell or QEMU guest. |
+| `recovery/test_guard.py` (1), `test_guard_persistent.py` (1), `test_guard_waa.py` (5) | The autostart editor checks the requested 15 s KILL and configuration selected after the hung helper starts. Other guard tests keep real alarms. | The stock BusyBox applet runs in G7. |
+| `packaging/test_waa_stream.py` (7), `test_waa_selftest_timeout_qemu.py` (3) | INSTALL checks two requests for 17 s. Each fixture watchdog wakes once its probe enters. The stock-`ash` suite measures real expiry. | Attempt order, fallback, marker and repair files are mandatory in the installer test. |
 | `navigation/test_live_pipeline.cpp` (1) | Already stepped. | It injects an authored clock through `clock_fn`; no change needed. |
 | `adapter/runtime_assist_test.cpp` (1) | Host source fault uses authored time and a physical lane. | The host observes the authored 150 ms publication deadline and measures the real handoff independently. The release DSO uses its real clock. |
 

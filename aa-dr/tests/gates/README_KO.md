@@ -13,6 +13,8 @@ v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026
 예를 들어 AA DR 워커의 `g3_move`에서는 보낸 요 각속도 센서 입력의 최대 간격을 기록합니다. 간격이 250 ms를 넘고 센서 누락으로 조기 시동 종료 저장이 일어나 출발 자극을 주지 못했다면, 저장 결과까지 확인한 뒤 종료 코드 77을 반환합니다. `tests/runtime/run_worker_beta_timing.sh`는 이 경우에만 해당 시험을 두 번까지 재시도합니다. 새 시험에서는 측정 불가 행에 `INCONCLUSIVE`를 명시하십시오.
 
 
+가드 편집기 시험은 두 보드에서 `timeout -t 15 -s KILL` 요청을 확인합니다. 멈추도록 만든 가드가 호출을 알리면 시그널을 전달하고 SM이 받은 설정 경로를 검사합니다. 설치 시험도 AAC 프로브가 시작된 뒤에만 감시 대기를 끝내고, 두 번의 17초 요청과 순정 모드, 복구 파일을 확인합니다. 순정 도구의 실제 만료 시간은 각각 G7과 `test_waa_selftest_timeout_qemu.py`에서 측정합니다.
+
 무선 Android Auto 물리 판정에는 `MX5_PHYSICAL_LANE`을 사용하십시오.
 공유 실행에서는 각 물리 수치를 한 번 측정하고 `PHYSICAL ok` 또는
 `PHYSICAL not-judged`를 기록하십시오. 예약 장비에서는

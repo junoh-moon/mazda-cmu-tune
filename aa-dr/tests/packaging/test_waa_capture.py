@@ -109,6 +109,27 @@ class MonitorSave(unittest.TestCase):
             report, = [m for m in tar.getmembers() if m.name.endswith('/collection.txt')]
             return tar.extractfile(report).read().decode()
 
+    def save_refused(self):
+        """Menu 3 with a base stick whose pin does not name the installed stop helper: it must
+        refuse to run that helper, verify nothing, delete nothing from the CMU and leave no
+        verified archive on the stick."""
+        f = self.f
+        before = set(f.usb.glob('mx5dr-logs-*.tar*'))
+        result = subprocess.run([*self.shell, str(f.usb / 'trial')], input='3\n',
+                                text=True, capture_output=True, env=f.env,
+                                timeout=SAVE_WATCHDOG_S)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertIn('Cannot verify the stop helper. Use the matching wireless trial USB stick.', out)
+        self.assertIn('finish_exit=1', out)
+        self.assertNotIn('wireless_export=verified', out)
+        self.assertIn('prune=skipped', out)
+        self.assertEqual((f.logs / 'trace.0.jsonl').read_bytes(), b'retained raw evidence\n')
+        left = set(f.usb.glob('mx5dr-logs-*.tar*')) - before
+        self.assertFalse([p for p in left if p.suffix in ('.tar', '.gz', '.sha256')], left)
+        for path in left:
+            path.unlink()
+
     def test_monitor_save_freezes_before_diagnostics_and_resamples_on_second_menu(self):
         # Injection at startup_diagnostics.sh entry. The real trial and export
         # both still run. vidmon.c/state.c publish by rename, as this hook does.
@@ -508,10 +529,21 @@ exec /bin/cp "$@"
                         else:
                             snapshot_helper.unlink(missing_ok=True)
                         (f.logs / 'trace.0.jsonl').write_bytes(b'retained raw evidence\n')
+                        kind = 'base-only' if base_only else 'full'
+                        # A base stick carries no helper: it runs the installed copy only when
+                        # its own pin names exactly those bytes (common.sh waa_recovery_helper).
+                        # Across a release that changed a helper (v1.6.9 -> the native DHCP
+                        # child in stop_waa.sh) the mixed base pairs must refuse, not run it.
+                        pins = usb['waa-recovery.sha256'].decode()
+                        if base_only and not all(
+                                hashlib.sha256(flash[name]).hexdigest() in pins for name in helpers):
+                            self.save_refused()
+                            print(f'installed={installed} stick={stick} ({kind}): '
+                                  f'refused, logs kept on the CMU', flush=True)
+                            continue
                         snapshots = stick == 'candidate'
                         self.save(inputs=self.INPUT if snapshots else None,
                                   video=self.VIDEO if snapshots else None)
-                        kind = 'base-only' if base_only else 'full'
                         print(f'installed={installed} stick={stick} ({kind}): '
                               f'daemon.log verified, snapshots={snapshots}', flush=True)
 

@@ -226,6 +226,16 @@ The tunnel, cadence, `g3_send*`, `g3_stop`, `g3_fault`, and SHADOW lifecycle
 drives hold an authored timestamp until the worker acknowledges the
 published step and every offered motion record. The `g3_stop` fixture holds the real store fsync
 step until the worker exits, then checks that the original record survived.
+Both G3 drives check the parked write at 15 s and the rewrite at 60 s.
+A clear idle rule must produce a store request in both modes. The native
+physical lane also checks the request deadline when the rule stays blocked.
+
+The real-time `g3_park` drive timestamps wheel and yaw samples on their
+scheduled cadence. It keeps sending those samples and parked fixes until
+the journal reports the second parked write. It checks that this write
+started after 60 s of standstill, that its ignition-off flag is absent, that
+the store thread completed one real fsync, and that sequence 2 reached disk.
+A missing completion fails 30 s after the rewrite is due.
 
 Shared runs print `PHYSICAL ok` or `PHYSICAL not-judged` for each wall-clock
 bound. Authored deadlines, event counts, and record contents are mandatory

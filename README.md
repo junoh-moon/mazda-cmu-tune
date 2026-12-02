@@ -68,7 +68,7 @@ v0.4.0부터 설치기는 차량에서 레시피를 적용합니다.
 빌드할 때는 차량의 `/jci/sm` 폴더와 펌웨어 rootfs를 사용해 레시피와 호스트 패처(`tools/sm_optimize.py`, `patches/*.py`)의 결과가 바이트 단위로 일치하는지 검증합니다. 검증용 결과물은 `out/cmutune-oracle/`에 로컬로 보관하십시오.
 
 ```sh
-python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune
+python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune --arm-cc <m3 툴체인 gcc>
 sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>     # AWKS="awk|busybox awk|<차 BusyBox> awk"
 sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 python3 -I tests/usbquiet_test.py <펌웨어 rootfs> <qemu-arm> <m3 툴체인 gcc>   # 항목 usbquiet: 순정과 수정본의 USB 관리자 코드
@@ -78,6 +78,8 @@ node tests/meters_gui_test.js
 ```
 
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
+터치 설치기 전체 테스트에도 `--arm-cc`로 만든 Wi-Fi 진단 레시피가 필요합니다. 테스트는 이 입력이 없으면 시작 단계에서 빌드 명령을 안내합니다.
+대화창과 재시작 감시가 로그를 닫은 뒤 결과를 읽습니다. 잠금 검사는 파일 잠금을 직접 잡고, 프로파일러 검사는 2초 대기 단계에 맞춰 기록을 발행합니다.
 
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.

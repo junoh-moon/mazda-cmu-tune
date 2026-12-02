@@ -17,6 +17,8 @@ REPO = Path(__file__).resolve().parents[2]
 BUILD = Path(os.environ.get('MX5DR_TEST_BUILD', REPO / 'build'))
 COLLECTOR = BUILD / 'test_collector'
 FAKE_BCA = BUILD / 'fake_bca'
+# Deadlock watchdog for fixture events and process completion.
+WATCHDOG_S = 120
 BUS_CONF = '''<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>session</type><listen>unix:path={path}</listen><auth>EXTERNAL</auth>
@@ -109,7 +111,7 @@ class CollectorTests(unittest.TestCase):
         return result
 
     def wait_boot(self, process):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + WATCHDOG_S
         while time.monotonic() < deadline:
             if (self.root / 'logs/collector.0.jsonl').exists():
                 if 'collector_boot' in (self.root / 'logs/collector.0.jsonl').read_text():
@@ -123,13 +125,13 @@ class CollectorTests(unittest.TestCase):
         def cleanup():
             if process.poll() is None:
                 process.kill()
-            process.communicate(timeout=3)
+            process.communicate(timeout=WATCHDOG_S)
         self.addCleanup(cleanup)
         return process
 
     def test_bus_disconnected_records_unknown_producer_time(self):
         p = self.spawn('--samples', '1')
-        p.communicate(timeout=3)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         rows = self.rows()
         self.assertEqual(rows[0]['kind'], 'collector_boot')
@@ -172,7 +174,7 @@ class CollectorTests(unittest.TestCase):
         # collector file. Liveness readers (trial_status.awk, window 8 s) need
         # one at least every few seconds, not every sample.
         p = self.spawn('--samples', '7', '--poll-heartbeat-ms', '1200')
-        p.communicate(timeout=10)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         rows = self.rows()
         self.assertEqual(len([r for r in rows if r['kind'] == 'position_poll_error']), 7)
@@ -187,7 +189,7 @@ class CollectorTests(unittest.TestCase):
         """A collector asleep in a 3 s sample wait (its first sample done)."""
         self.config.write_text('mode=OBSERVE\nmax_log_bytes=65536\nmax_log_files=2\nsample_ms=3000\n')
         p = self.spawn()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + WATCHDOG_S
         log = self.root / 'logs/collector.0.jsonl'
         while not (log.exists() and 'position_poll_error' in log.read_text()):
             self.assertLess(time.monotonic(), deadline, 'no first sample')
@@ -201,7 +203,7 @@ class CollectorTests(unittest.TestCase):
         p = self.long_wait()
         started = time.monotonic()
         (self.root / 'logs/collector.stop').mkdir()
-        p.communicate(timeout=5)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(self.rows()[-1]['reason'], 'stop_marker')
         self.assertEqual(self.rows()[-1]['samples'], 1)
@@ -210,7 +212,7 @@ class CollectorTests(unittest.TestCase):
         p = self.long_wait()
         started = time.monotonic()
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=5)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.rows()[-1]['reason'], 'signal')
@@ -247,39 +249,44 @@ class CollectorTests(unittest.TestCase):
     def test_singleton_and_cooperative_stop(self):
         p = self.spawn()
         self.wait_boot(p)
-        self.assertEqual(subprocess.run(self.cmd, timeout=2).returncode, 73)
+        self.assertEqual(subprocess.run(self.cmd, timeout=WATCHDOG_S).returncode, 73)
         (self.root / 'logs/collector.stop').mkdir()
-        p.communicate(timeout=3)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.rows()[-1]['reason'], 'stop_marker')
         self.assertFalse((self.root / 'logs/collector.pid').exists())
         # Kernel lock is released and stale stop marker cleared on explicit restart.
         again = self.spawn('--samples', '1')
-        again.communicate(timeout=3)
+        again.communicate(timeout=WATCHDOG_S)
         self.assertEqual(again.returncode, 0)
 
     def test_config_off_stops_running_collector(self):
         p = self.spawn()
         self.wait_boot(p)
         self.config.write_text('mode=OFF\n')
-        p.communicate(timeout=3)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.rows()[-1]['reason'], 'config_disabled')
 
     def test_hang_and_crash_do_not_block_aa_send_or_writer(self):
         p = self.spawn()
         self.wait_boot(p)
-        p.send_signal(signal.SIGSTOP)
         try:
+            p.send_signal(signal.SIGSTOP)
+            _, status = os.waitpid(p.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+            self.assertEqual(os.WSTOPSIG(status), signal.SIGSTOP)
+            # These must complete while the collector is still stopped.
             for test in ([str(BUILD / 'test_journal')], [str(BUILD / 'test_adapter'), 'observe']):
-                result = subprocess.run(test, timeout=2, capture_output=True)
+                result = subprocess.run(test, timeout=WATCHDOG_S, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
         finally:
             p.kill()
-            p.communicate(timeout=3)
-        self.assertLess(p.returncode, 0)
+            p.communicate(timeout=WATCHDOG_S)
+        self.assertEqual(p.returncode, -signal.SIGKILL)
         for test in ([str(BUILD / 'test_journal')], [str(BUILD / 'test_adapter'), 'scrub']):
-            self.assertEqual(subprocess.run(test, timeout=2, capture_output=True).returncode, 0)
+            result = subprocess.run(test, timeout=WATCHDOG_S, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_collector_never_touches_the_stock_smdb_or_other_processes(self):
         # A killed smdb-read can leak libjcismdb's named semaphore and stall
@@ -298,7 +305,7 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn('/jci/smdb', strings)
         self.assertNotIn('vdm_vdt_current_data', strings)
         p = self.spawn('--samples', '1')
-        p.communicate(timeout=3)
+        p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         poll = next(row for row in self.rows() if row['kind'] == 'poll')
         self.assertEqual(poll['speed_raw'], 'smdb_disabled')
@@ -311,7 +318,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(target.read_text(), 'sentinel')
         (self.root / 'logs/collector.pid').unlink()
         (self.root / 'logs/collector.0.jsonl').symlink_to(target)
-        self.assertEqual(subprocess.run(self.cmd, timeout=3).returncode, 74)
+        self.assertEqual(subprocess.run(self.cmd, timeout=WATCHDOG_S).returncode, 74)
         self.assertEqual(target.read_text(), 'sentinel')
 
     def test_preload_runtime_has_no_polling_imports(self):
@@ -333,7 +340,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_separate_collector_trace_does_not_create_fake_aa_session(self):
         p = self.spawn('--samples', '1')
-        p.communicate(timeout=3)
+        p.communicate(timeout=WATCHDOG_S)
         result = subprocess.run(['python3', str(REPO / 'tools/analyze_logs.py'), '--json', str(self.root / 'logs')],
                                 capture_output=True, text=True)
         report = json.loads(result.stdout)
@@ -354,7 +361,7 @@ class CollectorTests(unittest.TestCase):
         self.addCleanup(stuck.close)
         cmd = [str(COLLECTOR), '--root', str(self.root), '--bus-address', 'unix:path=' + str(sock), '--samples', '3']
         started = time.monotonic()
-        result = subprocess.run(cmd, capture_output=True, timeout=20)
+        result = subprocess.run(cmd, capture_output=True, timeout=WATCHDOG_S)
         elapsed = time.monotonic() - started
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = self.rows()
@@ -367,7 +374,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(rows[-1]['kind'], 'collector_stop')
         self.assertEqual(rows[-1]['samples'], 3)
         self.assertGreaterEqual(len(stuck.conns), 3, 'a new connection per sample')
-        deadline = time.monotonic() + 2       # the server threads see EOF after the exit
+        deadline = time.monotonic() + WATCHDOG_S       # the server threads see EOF after the exit
         while any(rec['eof'] is None for rec in stuck.conns) and time.monotonic() < deadline:
             time.sleep(.02)
         for rec in stuck.conns:
@@ -387,9 +394,9 @@ class CollectorTests(unittest.TestCase):
         self.addCleanup(stuck.close)
         p = subprocess.Popen([str(COLLECTOR), '--root', str(self.root), '--bus-address', 'unix:path=' + str(sock)],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.communicate(timeout=3)))
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.communicate(timeout=WATCHDOG_S)))
         self.wait_boot(p)
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + WATCHDOG_S
         while not stuck.conns:
             self.assertLess(time.monotonic(), deadline, 'no connection attempt')
             time.sleep(.02)
@@ -406,18 +413,18 @@ class CollectorTests(unittest.TestCase):
         conf.write_text(BUS_CONF.format(path=bus))
         daemon = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file', str(conf)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (daemon.kill(), daemon.wait(timeout=5)))
-        deadline = time.monotonic() + 5
+        self.addCleanup(lambda: (daemon.kill(), daemon.wait(timeout=WATCHDOG_S)))
+        deadline = time.monotonic() + WATCHDOG_S
         while not bus.exists():
             self.assertLess(time.monotonic(), deadline, 'dbus-daemon did not start')
             time.sleep(.02)
         # Synthetic values (not a place): the fourth decimal decides rounding.
         lds = subprocess.Popen([str(FAKE_BCA), 'unix:path=' + str(bus), '--lds', '12.3456789', '-45.6784999'],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: (lds.kill(), lds.communicate(timeout=5)))
+        self.addCleanup(lambda: (lds.kill(), lds.communicate(timeout=WATCHDOG_S)))
         self.assertTrue(lds.stdout.readline().startswith('ready '))
         cmd = [str(COLLECTOR), '--root', str(self.root), '--bus-address', 'unix:path=' + str(bus), '--samples', '2']
-        result = subprocess.run(cmd, capture_output=True, timeout=10)
+        result = subprocess.run(cmd, capture_output=True, timeout=WATCHDOG_S)
         self.assertEqual(result.returncode, 0, result.stderr)
         text = (self.root / 'logs/collector.0.jsonl').read_text()
         polls = [r for r in self.rows() if r['kind'] == 'position_poll']
@@ -442,7 +449,7 @@ class CollectorTests(unittest.TestCase):
         conf.write_text(BUS_CONF.format(path=bus))
         daemon = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file', str(conf)])
         self.addCleanup(lambda: (daemon.kill(), daemon.wait()))
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + WATCHDOG_S
         while not bus.exists():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.02)
@@ -459,7 +466,7 @@ class CollectorTests(unittest.TestCase):
 
         def observation(proc):
             while True:
-                self.assertTrue(select.select([proc.stdout], [], [], 4)[0],
+                self.assertTrue(select.select([proc.stdout], [], [], WATCHDOG_S)[0],
                                 'no gear observation on worker attach')
                 line = proc.stdout.readline()
                 self.assertTrue(line, 'worker closed before a gear observation')
@@ -472,7 +479,7 @@ class CollectorTests(unittest.TestCase):
                                      stdout=subprocess.PIPE, bufsize=0)
             try:
                 self.assertTrue(owner.stdout.readline().startswith(b'ready '))
-                self.assertTrue(select.select([owner.stdout], [], [], 5)[0], 'missing GetGearPos')
+                self.assertTrue(select.select([owner.stdout], [], [], WATCHDOG_S)[0], 'missing GetGearPos')
                 self.assertEqual(owner.stdout.readline(), b'gear query\n')
                 if i < 2:
                     # BCM has sent all its messages. Attach a worker later,
@@ -484,7 +491,7 @@ class CollectorTests(unittest.TestCase):
                     # The first worker is a delivery barrier. The second
                     # must receive the same observation with its exact stamp.
                     proc.terminate()
-                    proc.communicate(timeout=5)
+                    proc.communicate(timeout=WATCHDOG_S)
                     proc = worker()
                     stamp2, gen, src2, value2 = observation(proc)
                     self.assertEqual((stamp2, src2, value2), (stamp, src, value))
@@ -495,9 +502,9 @@ class CollectorTests(unittest.TestCase):
                                  'late cached reply or duplicate query')
                 if i == 0:
                     proc.terminate()
-                    proc.communicate(timeout=5)
+                    proc.communicate(timeout=WATCHDOG_S)
             finally:
-                owner.communicate(b'quit\n', timeout=5)
+                owner.communicate(b'quit\n', timeout=WATCHDOG_S)
 
     def test_parked_helpers_request_one_launch_and_cooperative_stop(self):
         fixture = self.root / 'fixture'
@@ -519,7 +526,7 @@ class CollectorTests(unittest.TestCase):
         result = subprocess.run(['sh', str(tools / 'start_collector.sh'), '60'],
                                 env=environment, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + WATCHDOG_S
         launched = base / 'logs/launched'
         # The fixture's `>` creates the file before printf fills it: wait for
         # the finished line, not for the name (an empty read failed once here).
@@ -560,13 +567,14 @@ class TraceArchiveTests(unittest.TestCase):
         (self.logs / 'collector.stop').mkdir(exist_ok=True)
         for loop in self.loops:
             try:
-                loop.wait(5)
+                loop.wait(WATCHDOG_S)
             except subprocess.TimeoutExpired:
                 loop.kill()
+                loop.wait(WATCHDOG_S)
         # A plain start_collector.sh launch detaches its own archive loop (and the collector):
         # wait until no process of this fixture is left, or a late loop recreates
         # fixture/tmp while the directory is removed ("Directory not empty: 'fixture'").
-        self.assertTrue(self.wait(lambda: not self.fixture_processes(), 5), self.fixture_processes())
+        self.assertTrue(self.wait(lambda: not self.fixture_processes()), self.fixture_processes())
         self.tmp.cleanup()
 
     def fixture_processes(self):
@@ -592,7 +600,7 @@ class TraceArchiveTests(unittest.TestCase):
         self.loops.append(loop)
         return loop
 
-    def wait(self, predicate, seconds=10):
+    def wait(self, predicate, seconds=WATCHDOG_S):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if predicate():
@@ -605,9 +613,8 @@ class TraceArchiveTests(unittest.TestCase):
 
     def names(self):
         # The loop renames and prunes inside its marker (finish_capture.sh waits for it too).
-        deadline = time.monotonic() + 2
-        while (self.logs / 'trace.archiving').exists() and time.monotonic() < deadline:
-            time.sleep(.01)
+        self.assertTrue(self.wait(lambda: not (self.logs / 'trace.archiving').exists()),
+                        'archive transaction did not end')
         return sorted(p.name for p in self.logs.iterdir())
 
     def test_oldest_closed_file_is_archived_and_the_ring_is_left_alone(self):
@@ -657,12 +664,12 @@ class TraceArchiveTests(unittest.TestCase):
     def test_failed_gzip_keeps_the_plain_file_and_retries(self):
         helper = self.base / 'mx5dr-collector'
         real = helper.read_bytes()
-        helper.write_text('#!/bin/sh\nexit 69\n')
+        attempted = Path(self.tmp.name) / 'gzip-attempted'
+        helper.write_text(f'#!/bin/sh\nprintf . >> "{attempted}"\nexit 69\n')
         a = self.rows('kept')
         (self.logs / 'trace.2.jsonl').write_bytes(a)
         self.start()
-        self.assertTrue(self.wait(lambda: (self.logs / 'trace.3.jsonl').exists()), self.names())
-        time.sleep(.3)
+        self.assertTrue(self.wait(lambda: attempted.exists() and attempted.stat().st_size >= 2), self.names())
         self.assertEqual(self.names(), ['trace.3.jsonl'])
         self.assertEqual((self.logs / 'trace.3.jsonl').read_bytes(), a)
         helper.unlink(); helper.write_bytes(real); helper.chmod(0o700)
@@ -698,12 +705,11 @@ class TraceArchiveTests(unittest.TestCase):
         first = self.start()
         self.assertTrue(self.wait(lambda: (self.fixture / 'tmp/mx5dr-trace-archiver.pid').exists()))
         second = self.start()
-        self.assertEqual(second.wait(5), 0)          # the first loop holds this boot
+        self.assertEqual(second.wait(WATCHDOG_S), 0)  # the first loop holds this boot
         self.assertIsNone(first.poll())
         (self.logs / 'collector.stop').mkdir()
-        self.assertEqual(first.wait(5), 0)
+        self.assertEqual(first.wait(WATCHDOG_S), 0)
         (self.logs / 'trace.2.jsonl').write_bytes(self.rows('after'))
-        time.sleep(.3)
         self.assertEqual(self.names(), ['collector.stop', 'trace.2.jsonl'])
 
     def test_session_default_covers_a_day_also_for_the_old_autostart_line(self):
@@ -726,7 +732,7 @@ class GzipHelperTests(unittest.TestCase):
     stdin -> stdout through the CMU's zlib, 69 when zlib is unavailable."""
     def run_mode(self, mode, data, env=None):
         return subprocess.run([str(COLLECTOR), mode], input=data, capture_output=True,
-                              timeout=30, env=env)
+                              timeout=WATCHDOG_S, env=env)
 
     def test_round_trip_matches_python_gzip(self):
         import gzip
@@ -756,7 +762,7 @@ class GzipHelperTests(unittest.TestCase):
         self.assertEqual(self.run_mode('--gunzip', packed, env).returncode, 69)
         # The mode takes no other argument and never starts collecting.
         self.assertEqual(subprocess.run([str(COLLECTOR), '--gzip', 'extra'], capture_output=True,
-                                        timeout=5).returncode, 64)
+                                        timeout=WATCHDOG_S).returncode, 64)
 
 
 if __name__ == '__main__':

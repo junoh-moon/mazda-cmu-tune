@@ -3,7 +3,7 @@
 # and the USB entry name.
 # A stub jci-dialog answers from a script; stub mazda-aa-dr parts (USB trial and touch.sh, the
 # car's tools/rebaseline.sh) record calls.
-# Usage: sh tests/touch_fixture_test.sh <car sm dir> <stock rootfs>   (after tools/build_package.py)
+# Usage: sh tests/touch_fixture_test.sh <car sm dir> <stock rootfs>   (after build_package.py --arm-cc)
 set -u
 REPO=${TOUCH_REPO:-$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)}
 PKG=$REPO/out/cmutune
@@ -72,10 +72,19 @@ cat > "$DLG" <<EOF
 kind=\$1; text=''; l1=''; l2=''; l3=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; --ok-label=*) l1=\${a#--ok-label=};;
     --cancel-label=*) l2=\${a#--cancel-label=};; --button3-label=*) l3=\${a#--button3-label=};; esac; done
+if [ "\$text" = FOREIGN ]; then
+    echo ready > "$F/dialog.foreign-ready"
+    read -r release <&5
+    exit 0
+fi
 echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
 # dialog.infofail: a progress window that cannot show and ends at once with an error
 [ "\$kind" = --info ] && [ -f "$F/dialog.infofail" ] && exit 3
-if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
+if [ "\$kind" = --info ]; then
+    if [ -p "$F/dialog.foreign-ready" ]; then read -r release <&5
+    elif [ -f "$F/dialog.linger" ]; then sleep 5 & wait \$!; fi
+    exit 0
+fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
 if [ -f "$F/dialog.hook" ] && { [ ! -f "$F/dialog.hook.button" ] ||
     [ "\$l2" = "\$(cat "$F/dialog.hook.button")" ]; }; then
@@ -215,15 +224,15 @@ mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/d
 
 export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
-# touch.sh leaves writers behind: its progress windows (show_progress starts them in the
-# background) and, after an accepted SafeReboot, the detached restart watcher (1 s here). Both
-# write after touch.sh returned; settle waits until none of this fixture's runs, so a check reads
-# what they wrote and the next run's truncation of the logs does not race them.
-# A pod's PID 1 may leave a completed background dialog as a zombie. It cannot write.
-dialog_running() { ps -eo stat=,comm= | awk -v dlg="${DLG##*/}" '$2 == dlg && $1 !~ /^Z/ {live=1} END {exit !live}'; }
-settle() { n=0; while dialog_running || pgrep -f "cmutune-reboot-watch [0-9]+ [^ ]+ $F\$" >/dev/null; do
-    [ "$n" -lt 300 ] || { bad 'settle: a window or restart watcher still runs after 30 s'; return 0; }; sleep 0.1; n=$((n + 1)); done; }
-touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; settle; }
+TOUCH_SCRIPT=$U/cmutune/touch.sh
+# The background dialogs and detached reboot watcher inherit fd 6 from this
+# invocation. Wait for EOF before reading or truncating their logs. The pipe
+# also tracks children that have forked and have yet to exec.
+run_touch() {
+    : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"
+    : "$( $SHELL_BIN "$TOUCH_SCRIPT" 6>&1 >/dev/null 2>&1 )"
+}
+touch_run() { run_touch "$@"; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
 ORACLE=$REPO/out/cmutune-oracle   # host patcher results for this car (tools/build_package.py)
 want() { awk -v t="$1" '$1==t {print $3}' "$ORACLE/expected.txt"; }
@@ -262,6 +271,11 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
 
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
+# The wireless-only stock fixture takes the setup above without the radio-trial cases.
+if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.ours" ]; then
+    echo 'FAIL touch fixture requires the diagnostic Wi-Fi recipe: rebuild with tools/build_package.py --arm-cc'
+    exit 1
+fi
 touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
@@ -371,25 +385,43 @@ touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$LD" ] && [ -d "$LD-1" ]'
 rm -rf "$U"/logs-*; reset
-# 3a. SAVE LOGS before this boot's profiler record (it comes at 180 s): the profiler is asked for it
-# now; a stand-in profiler answers the request (or publishes at its own time, 25 s here)
-printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now" "$F/asked"
-( i=0; while [ "$i" -lt 250 ] && [ ! -e "$F/tmp/cmutune-snap-now" ]; do sleep 0.1; i=$((i + 1)); done
-  [ ! -e "$F/tmp/cmutune-snap-now" ] || : > "$F/asked"
-  printf 'schema=1\nsnapshot_reason=save_logs\n' > "$RB/boot-0001-01234567.txt"; rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now" ) &
-t0=$(date +%s); touch_run 1 0; t1=$(date +%s); wait
+# 3a. Publish on the first requested wait step. Record the steps so the
+# verdict checks the installer's polling interval with a fixture clock.
+cat > "$F/profiler-sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$F/profiler-waits"
+[ "\$*" = 2 ] || exit 1
+[ "\$(wc -l < "$F/profiler-waits")" -eq "\$PUBLISH_AFTER" ] || exit 0
+case "\$PUBLISH_AFTER" in
+    1) [ -f "$F/tmp/cmutune-snap-now" ] || exit 1
+       echo snapshot_reason=save_logs;;
+    3) echo snapshot_uptime=180.00;;
+esac > "$F/profiler-result" || exit 1
+{ echo schema=1; cat "$F/profiler-result"; } > "$RB/boot-0001-01234567.txt"
+rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"
+EOF
+chmod +x "$F/profiler-sleep"
+# Native BusyBox can resolve its sleep applet ahead of PATH. Scope the
+# function to this copy of the real entry so menu and dialog sleeps stay real.
+PROFILER_TOUCH=$U/cmutune/touch-profiler.sh
+{
+    printf 'sleep() { "%s" "$@"; }\n' "$F/profiler-sleep"
+    cat "$TOUCH_SCRIPT"
+} > "$PROFILER_TOUCH"
+printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
+TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-checkv 'save early in a boot: the profiler is asked, its record is in the save, no 10 s waits' '[ -f "$F/asked" ] && [ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && [ $((t1 - t0)) -lt 15 ] && grep -q "profiler record came after" "$LOG_U"' 'echo "$((t1 - t0)) s"; ls "$F/asked" "$LD/cmu-tune" 2>&1'
+checkv 'save early in a boot: the profiler is asked and its record is saved after one 2 s wait' '[ "$(cat "$F/profiler-waits")" = 2 ] && grep -qx snapshot_reason=save_logs "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "profiler record came after about 2 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
 rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
 # 3b. the start right after an update: the profiler still running is the earlier version's, which
-# does not know the request and publishes at its own time (about 180 s after power-on; 6 s here,
-# the request's bound 2 s): the save waits for it as before, and only then says saved (adv14 D04)
+# does not know the request and publishes on step three, past the bound of
+# one step: the save waits for it and only then says saved (adv14 D04).
 printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
-( sleep 6; printf 'schema=1\nsnapshot_uptime=180.00\n' > "$RB/boot-0001-01234567.txt"; rm -f "$F/tmp/cmutune-profile.4242" ) &
-CMUTUNE_SNAP_WAIT=1 touch_run 1 0; wait
+: > "$F/profiler-waits"
+TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=3 CMUTUNE_SNAP_WAIT=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-checkv 'save early, an earlier profiler that ignores the request: its record is waited for, then saved' '[ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && grep -q "CMU TUNE  saved" "$DLOG" && grep -q "profiler record came after" "$LOG_U"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"'
-rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now"; reset
+checkv 'save early, an earlier profiler that ignores the request: its record is waited for, then saved' '[ "$(cat "$F/profiler-waits")" = "$(printf "2\n2\n2")" ] && grep -qx snapshot_uptime=180.00 "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "CMU TUNE  saved" "$DLOG" && grep -q "profiler record came after about 6 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
+rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now" "$PROFILER_TOUCH"; reset
 # 3c. a profiler that never publishes (past 400 s): its record so far is saved, labelled partial,
 # and the screen says partial before RESTART is offered (never "saved" for an incomplete save)
 printf 'schema=1\nprofiler_start=3.10\n' > "$F/tmp/cmutune-profile.4242"; echo "401.00 1.00" > "$F/proc/uptime"
@@ -712,13 +744,16 @@ checkv 'save, archive without a finished export: unchecked, "Incomplete"' 'dflat
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$F/trial3.extra"; reset
 # 16h3. the progress window is closed by its own PID: another dialog of the same name stays (the
 # window before was closed by name); a window that ends by itself with an error is logged
+mkfifo "$F/dialog.foreign-ready" "$F/dialog.foreign-release"
+exec 5<> "$F/dialog.foreign-release"
 : > "$F/dialog.linger"; "$DLG" --info --text=FOREIGN >/dev/null 2>&1 & FPID=$!
+read -r ready < "$F/dialog.foreign-ready"
 touch_run 1 0
 check 'progress window: closed by its PID, another dialog of the same name left open' 'grep -q "^killed|Saving logs" "$DLOG" && ! grep -q "^killed|FOREIGN" "$DLOG"'
-wait "$FPID" 2>/dev/null; rm -f "$F/dialog.linger"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
-# (the stub window's own "sleep 5" outlives a closed window and holds touch.sh's lock until it ends:
-# the next start would be "already running")
-n=0; while ! flock -n "$F/tmp/cmutune-touch.lock" true 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+echo release >&5; exec 5>&-
+wait "$FPID" 2>/dev/null
+rm -f "$F/dialog.linger" "$F/dialog.foreign-ready" "$F/dialog.foreign-release"
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 : > "$F/dialog.infofail"; touch_run 0 0; rm -f "$F/dialog.infofail"
 checkv 'progress window that ends by itself with an error: logged' 'grep -q "^progress: window ended by itself (exit 3): Checking the car..." "$LOG_U"' 'grep "^progress" "$LOG_U"'
 reset
@@ -1271,10 +1306,12 @@ check 'remove one-boot aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |"
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; install_mx5dr "$(cat "$U/bundle-version")"; touch_run 1; reset; repin
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
-( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
+exec 7> "$F/tmp/cmutune-touch.lock"
+flock -n 7 || exit 1
 touch_run 1
 check 'second start: ignored while the first runs' '[ ! -s "$DLOG" ] && grep -q "second start ignored" "$LOG_U"'
-kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; pkill -P $$ sleep 2>/dev/null
+flock -u 7
+exec 7>&-
 touch_run 0 0
 check 'left-over lock file: runs normally' 'grep -qE "CMU TUNE +[a-z0-9]" "$DLOG"'
 reset
@@ -1339,8 +1376,13 @@ lines_with() {   # the line count of this run's dialog whose text contains $1
     awk -v t="$1" 'function done() { if (hit) print n } /^--[a-z0-9-]*\|/ { done(); n = 0; hit = 0 }
         /^NO_ANSWER$/ { next } { n += split($0, part, /\\n/); if (index($0, t)) hit = 1 } END { done() }' "$DLOG" | head -n 1; }
 wlog() { grep -q -- "$1" "$LOG_U"; }
-hold_lock() { mkdir -p "$WD"; : >> "$WD/lock"; ( flock 9; sleep 60 ) 9>> "$WD/lock" & HPID=$!; sleep 1; }
-drop_lock() { kill "$HPID" 2>/dev/null; wait "$HPID" 2>/dev/null; pkill -P $$ sleep 2>/dev/null; }
+hold_lock() {
+    mkdir -p "$WD"
+    exec 7>> "$WD/lock"
+    flock -n 7 || exit 1
+    LOCK_HELD=yes
+}
+drop_lock() { flock -u 7; exec 7>&-; LOCK_HELD=; }
 # The CMU's storage layout: /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt (relative here),
 # so the kernel names the installed daemon /tmp/mnt/data_persist/... in /proc/<pid>/exe.
 mkdir -p "$F/tmp/mnt"; mv "$F/data_persist" "$F/tmp/mnt/data_persist"; ln -s tmp/mnt "$F/mnt"; ln -s mnt/data_persist "$F/data_persist"
@@ -1362,7 +1404,7 @@ same_places() {
         $0 ~ /WIRELESS AA/ && !($2 == "MORE" && $3 == "WIRELESS AA" && ($4 == "INSTALL" || $4 == "SAVE LOGS")) { no() }
         END { exit bad }' "$F/dpress"; }
 # every run of this section is checked for both
-touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; settle
+touch_run() { run_touch "$@"
               left_safe >> "$F/hitbad" || :; same_places >> "$F/hitbad" || :; }
 : > "$F/hitbad"; W40=$(($(wc -l < "$F/alldialogs") + 1))   # this section's dialogs start here
 # AA DR's stopped export on the stick (only the wireless sibling left after REMOVE): export.ok = verified
@@ -1733,7 +1775,7 @@ P_SETUP="Wireless Android Auto is paused: a setup check failed. BACK, SAVE LOGS 
 SELF="Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details."
 while IFS='~' read -r name setup want never; do
     [ -n "$name" ] || continue
-    wreset; waa_stick; prepared; HPID=; eval "$setup"; touch_run 1 0; [ -z "$HPID" ] || drop_lock
+    wreset; waa_stick; prepared; LOCK_HELD=; eval "$setup"; touch_run 1 0; [ -z "$LOCK_HELD" ] || drop_lock
     check "state table: $name" 'screen 2 | grep -q -- "$want" && { [ -z "$never" ] || ! screen 2 | grep -q -- "$never"; }'
 done <<ROWS
 off, nothing latched (also after TURN OFF)~:~Wireless Android Auto is off. Turn it on to use it from the next start on.~
@@ -1852,26 +1894,26 @@ for w in waa_restart waa_turn_off waa_turn_on; do
 done
 
 # the first screen row by this start's state (owner 2026-11-22: on OK, on CHECK, on, paused CHECK)
-wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0 1; touch_run 0 0; [ -z "$HPID" ] || drop_lock
+wreset; waa_stick; prepared; LOCK_HELD=; this_start; daemon_up 0 1; touch_run 0 0; [ -z "$LOCK_HELD" ] || drop_lock
 check 'first screen, on, Wi-Fi not ready in this start: WIRELESS AA on, paused CHECK' 'screen 1 | grep -q "WIRELESS AA  on, paused  *CHECK"'
-wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0"; touch_run 0 0; [ -z "$HPID" ] || drop_lock
+wreset; waa_stick; prepared; LOCK_HELD=; this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0"; touch_run 0 0; [ -z "$LOCK_HELD" ] || drop_lock
 check 'first screen, on, the phone not on Bluetooth: WIRELESS AA on CHECK' 'screen 1 | grep -q "WIRELESS AA  on  *CHECK"'
-wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0; receiver_state active 1; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1"; touch_run 0 0; [ -z "$HPID" ] || drop_lock
+wreset; waa_stick; prepared; LOCK_HELD=; this_start; daemon_up 0; receiver_state active 1; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1"; touch_run 0 0; [ -z "$LOCK_HELD" ] || drop_lock
 check 'first screen, on and running: WIRELESS AA on OK' 'screen 1 | grep -q "WIRELESS AA  on  *OK"'
 # round 10 (opus-a F3): 30 other rows do not push this start's own startup row (its failures=) off
 # the stick: startup rows have their own window
-wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
+wreset; waa_stick; prepared; LOCK_HELD=; this_start; daemon_up 0
 { echo "24701 startup boot=$BOOT failures=2 stopped=0 signal_seen=0 build=x"
   i=0; while [ "$i" -lt 30 ]; do echo "248$i lapse reason=arm-timeout attempts=1 pre=0"; i=$((i+1)); done; } > "$WD/daemon.log"
-touch_run 1 0; [ -z "$HPID" ] || drop_lock
+touch_run 1 0; [ -z "$LOCK_HELD" ] || drop_lock
 check 'daemon rows: 30 other rows leave this start startup row on the stick (round 10)' 'wlog "daemon.log 24701 startup boot=$BOOT failures=2" && wlog "daemon.log 24829 lapse reason=arm-timeout" && ! wlog "daemon.log 2480 lapse"'
 # each daemon row reaches the stick once: a reading logs only the rows newer than the last logged
 # (the upload cmu-20261122-slhx held 262 such lines, 56 of them distinct); a row written while a
 # screen is open comes with the next reading
-wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
+wreset; waa_stick; prepared; LOCK_HELD=; this_start; daemon_up 0
 { echo "24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x"; echo "24702 lapse reason=arm-timeout attempts=1 pre=0"; } > "$WD/daemon.log"
 echo "echo '24703 lapse reason=arm-timeout attempts=2 pre=0' >> '$WD/daemon.log'" > "$F/dialog.hook"
-touch_run 1 1 1 0; [ -z "$HPID" ] || drop_lock
+touch_run 1 1 1 0; [ -z "$LOCK_HELD" ] || drop_lock
 checkv 'daemon rows: four readings, each row logged once, the new row once after it came' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 4 ] && [ "$(grep -c "daemon.log 24701 startup" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24702 lapse" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24703 lapse" "$LOG_U")" = 1 ]' 'grep -e "daemon.log" -e "^wireless: boot" "$LOG_U"'
 
 # round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
@@ -2020,7 +2062,7 @@ EOF
     real_shell=$SHELL_BIN
     cat > "$saved/timed-shell" <<EOF
 #!/bin/sh
-timeout -k 2 60 $real_shell "\$@"
+timeout -k 5 120 $real_shell "\$@"
 rc=\$?
 echo "\$rc" > "$saved/touch-exit"
 exit "\$rc"

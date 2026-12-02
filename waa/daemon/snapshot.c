@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -420,9 +421,16 @@ static void label(char *out, size_t cap, const char *value)
 }
 static void labels(char *out, size_t cap, const char *line, struct words words)
 {
-    for (size_t i = 0; i < words.n; i++)
-        if (words.find(line, words.list[i]))
-            label(out, cap, words.list[i]);
+    for (size_t i = 0; i < words.n; i++) {
+        const char *p = line;
+        while ((p = words.find(p, words.list[i]))) {
+            if (p == line || !isalpha((unsigned char)p[-1])) {
+                label(out, cap, words.list[i]);
+                break;
+            }
+            p++;
+        }
+    }
 }
 static void number(char *out, size_t cap, const char *line, const char *key, const char *name, int max)
 {
@@ -463,7 +471,7 @@ static const char *const kernel_sources[] = {"wl1271", "wl12xx", "wlcore", "cfg8
                                               "mmc", "Bluetooth", "rfcomm", "oom-killer", "Out of memory"};
 static const char *const kernel_events[] = {"ERROR No SSID in beacon!", "ERROR missing hidden SSID",
     "ERROR got a null SSID from beacon/bss", "ERROR SCAN failed", "ERROR firmware boot failed",
-    "firmware booted", "hardware recovery", "remove peer", "deauth", "disconnected", "loaded", "down"};
+    "card claims to support voltages below the defined range", "queuing unknown CIS tuple", "wext will not work", "firmware booted", "hardware recovery", "remove peer", "deauth", "disconnected", "loaded", "down"};
 static const char *const blm_events[] = {"StartSession", "ReceiveSessionStatus", "SessionStatusCb", "SelectConnectMode",
     "ProjectionStatusCb", "StartBTConnection", "ActivateAapSession", "DeactivateAapSession", "PhoneStatusCb",
     "ReceiveCdrpConnectedDevice", "FindConnectedDeviceSettings", "ReceiveDeviceSettings", "SetDeviceSettings",
@@ -472,12 +480,14 @@ static const char *const bca_events[] = {"BCA_StartBtConnection_cb", "BCA_AOASes
     "BCA_AAPA_START_BT_CONNECTION", "BCA_SendSignal_ConnectionStatusResp", "BCA_sendConnectionStatusResp",
     "AndroidAuto pairing", "BT pairing request", "PairingResult", "Handsfree", "AA Wireless"};
 static const char *const bds_events[] = {"BDS_SIGOUT_DISCONNECTED", "Connected the service", "AA Wireless connected",
-    "status: Success", "status: Failure", "authentication failed", "User-Terminated", "status: Disconnected"};
+    "status: Success", "Disconnected the service", "status: Not Found", "status: Disallowed", "status: Failure", "authentication failed", "User-Terminated", "status: Disconnected"};
 static const char *const receiver_events[] = {"Control channel open", "Wifi projection endpoint is registered",
     "Socket connect failed", "Successfully started the video player", "Successfully set video focus",
-    "Starting session", "Setup callback", "Read failed"};
+    "Starting session", "Setup callback", "Read failed", "Video data push failed", "Wifi projection init failed",
+    "Invalid IP address", "LIBUSB_ERROR_IO", "LIBUSB_ERROR_NO_DEVICE"};
 static const char *const radio_events[] = {"AP-STA-DISCONNECTED", "AP-STA-CONNECTED", "IEEE 802.11: associated",
     "WPA: pairwise key handshake completed", "Sending OFFER", "Sending ACK", "Sending NAK",
+    "WPA: group key handshake completed", "IEEE 802.11: authenticated", "RADIUS: starting accounting session",
     "AP-ENABLED", "AP-DISABLED", "authentication failed", "no free IP addresses"};
 
 static void kernel_projection(const char *line, char *out, size_t cap)
@@ -510,8 +520,64 @@ static void kernel_projection(const char *line, char *out, size_t cap)
     }
 }
 
+/* Read the logger header only at the PID boundary. Parenthesized text in
+   the message (including a peer-supplied name) is never a source tag. */
+static void logger_header(const char *p, char *out, size_t cap)
+{
+    static const char *const levels[] = {"Info", "Warn", "Error", "Debug", "Fatal"};
+    const char *level = NULL;
+    for (size_t i = 0; i < sizeof levels / sizeof *levels; i++)
+        if (!strncmp(p, levels[i], strlen(levels[i])) && p[strlen(levels[i])] == ' ') {
+            level = levels[i];
+            break;
+        }
+    if (!level) return;
+    label(out, cap, level);
+    p += strlen(level) + 1;
+    if (*p != '(') return;
+    const char *end = p + 1;
+    while (isalnum((unsigned char)*end) || *end == '_') end++;
+    if (end == p + 1) return;
+    if (!strncmp(end, ".cpp:", 5)) end += 5;
+    else if (!strncmp(end, ".c:", 3) || !strncmp(end, ".h:", 3)) end += 3;
+    else return;
+    size_t digits = strspn(end, "0123456789");
+    if (!digits || digits > 5 || end[digits] != ' ') return;
+    const char *fn = end + digits + 1;
+    end = fn;
+    while (isalnum((unsigned char)*end) || (*end && strchr("_~:", *end))) end++;
+    if (end == fn || *end != ')' || end - p >= 150) return;
+    char source[152];
+    snprintf(source, sizeof source, "%.*s", (int)(end - p + 1), p);
+    label(out, cap, source);
+}
+
+static void receiver_token(const char *line, char *out, size_t cap)
+{
+    static const char *const modules[] = {"AAP_SESSION", "AAP_SESS_WORK", "SESSION_CB", "CC_IFACE",
+        "CC_CTRL", "TRANS_ACC", "TRANS_IFACE", "TRANS_MGR", "TRANS_USB_ACC", "TRANS_TCP_LISTENER", "TRANS_WIFI_ACC", "VIDEOSINK",
+        "VIDEOSINKCB", "WIFI", "OSAL_SOCKET", "ADSINK_CB", "AUDIO_SINK"};
+    static const char *const levels[] = {"ERR::", "WARN::", "INF::"};
+    for (size_t i = 0; i < sizeof levels / sizeof *levels; i++) {
+        const char *p = strstr(line, levels[i]);
+        if (!p) continue;
+        p += strlen(levels[i]);
+        for (size_t j = 0; j < sizeof modules / sizeof *modules; j++) {
+            size_t n = strlen(modules[j]);
+            if (!strncmp(p, modules[j], n) && !strncmp(p + n, "::", 2)) {
+                char token[48];
+                snprintf(token, sizeof token, "%s%s::", levels[i], modules[j]);
+                label(out, cap, token);
+                return;
+            }
+        }
+    }
+    labels(out, cap, line, (struct words)WORDS(aap_modules, strstr));
+}
+
 static void external_line(const char *line, int kernel, char *out, size_t cap)
 {
+    if (cap > 383) cap = 383; /* including the newline on disk */
     out[0] = 0;
     if (kernel) {
         kernel_projection(line, out, cap);
@@ -528,6 +594,8 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
     snprintf(out, cap, "%.*s %.*s[%.*s]", clock ? clock : 1, clock ? line : "-", (int)name, z->tag,
              (int)pid, pid ? bracket + 1 : "");
     size_t before = strlen(out);
+    if (bracket == tag + name && bracket[1 + pid] == ']' && bracket[2 + pid] == ' ')
+        logger_header(bracket + pid + 3, out, cap);
     if (z->rule == kernel_line) {
         kernel_projection(line, out, cap);
         return;
@@ -535,6 +603,7 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
     /* Emit the existing zone/content selectors themselves. Generic's selector
        begins a source filename, so give it its fixed module label. */
     if (z->keep.list == blm_nms) label(out, cap, "blm_nms");
+    else if (z->keep.list == aap_modules) receiver_token(line, out, cap);
     else labels(out, cap, line, z->keep);
     if (z->kept == 3) {
         clock_field(line, "(mae ", out, cap);
@@ -572,6 +641,14 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
         if (strstr(line, "BLUEGO_SERVICE_SERIAL_PORT")) label(out, cap, "BLUEGO_SERVICE_SERIAL_PORT");
     } else if (!z->keep.n) {
         labels(out, cap, line, (struct words)WORDS(blm_events, strstr));
+        if (strstr(line, "SessionStatusCb")) {
+            static const char *const states[] = {"AAP_SESSION_STATE_CONNECTED", "AAP_SESSION_STATE_CONNECTING",
+                "AAP_SESSION_STATE_DISCONNECTED", "AAP_SESSION_STATE_INVALID"};
+            labels(out, cap, line, (struct words)WORDS(states, strstr));
+            number(out, cap, line, "eCurStatus", "eCurStatus", 65535);
+            number(out, cap, line, "iStatus", "iStatus", 65535);
+        }
+        if (strstr(line, "OnErrorCb")) number(out, cap, line, "iErrorCode", "iErrorCode", 65535);
     }
     if (strlen(out) == before) label(out, cap, "event");
 }

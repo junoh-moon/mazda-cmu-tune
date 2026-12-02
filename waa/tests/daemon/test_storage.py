@@ -120,7 +120,7 @@ class Storage(unittest.TestCase):
         oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
         kernel_part = snap[snap.index("[kernel]\n"):snap.index("[decisions]\n")]
         self.assertRegex(snap, r"\nclock mono_ms=\d+ realtime_ms=\d+ boottime_ms=\d+\n")
-        self.assertIn("hostapd[900] IEEE 802.11: associated", oem_part)
+        self.assertIn("hostapd[900] Info IEEE 802.11: associated", oem_part)
         self.assertIn("AA Wireless connected", oem_part)
         self.assertIn("00:00:59.000 BLM_AAPA[777]", oem_part)
         self.assertIn("wlcore: down", oem_part)
@@ -139,7 +139,7 @@ class Storage(unittest.TestCase):
         oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
         oem_rows, _, _ = oem_part.removeprefix("[oem]\n").rpartition("matched_lines=")
         self.assertLessEqual(len(oem_rows.encode()), 16 * 1024)
-        self.assertTrue(oem_rows.endswith("00:00:19.000 BLM_AAPA[777] event\n"))
+        self.assertTrue(oem_rows.endswith("00:00:19.000 BLM_AAPA[777] Info (a.c:1 f)\n"))
         self.assertLessEqual(len(snap.encode()), 65536)
 
     def test_oem_filter_keeps_receiver_and_status_drops_private_text(self):
@@ -256,6 +256,21 @@ class Storage(unittest.TestCase):
             for event in ("Sending ACK", "Pairing", "ReceiveCdrpConnectedDevice", "wlan0"):
                 self.assertIn(event, snapshot)
         self.assertEqual(oem.read_text(), source)
+
+    def test_snapshot_failure_identity(self):
+        rows = ["BDS[1] Warn (sample.c:7 cb) Disconnected the service hciError 3",
+                "BDS[1] Info (sample.c:7 cb) Service connected status: Not Found",
+                "BLM_AAPA[1] Error (sample.cpp:8 SessionStatusCb) iStatus=-17",
+                "Std[] Info (: ) ERR::TRANS_USB_ACC::7::example"]
+        data = "".join("00:00:00.001 " + row + "\n" for row in rows)
+        result = subprocess.run([FIXTURE, "filter", "-"], input=data, text=True,
+                                capture_output=True, check=True).stdout.splitlines()
+        self.assertNotIn("Connected the service", result[0])
+        for row, tokens in zip(result, [("Warn", "(sample.c:7 cb)", "Disconnected the service", "hciError=3"),
+                                        ("status: Not Found",), ("Error", "iStatus=-17"),
+                                        ("ERR::TRANS_USB_ACC",)], strict=True):
+            for token in tokens:
+                self.assertIn(token, row)
 
     def test_external_snapshots_never_copy_unlabelled_arguments(self):
         # All tags and selectors below occur in the stock corpus fixtures.
@@ -1127,11 +1142,21 @@ class Storage(unittest.TestCase):
         }
         zones = collections.Counter()
         bad = collections.Counter()
+        disconnects = b"\n".join(row for row in data.split(b"\n")
+                                 if b" BDS[" in row and b"disconnected the service" in row.lower())
+        projected = subprocess.run([FIXTURE, "filter", "-"], input=disconnects + b"\n",
+                                   capture_output=True, check=True).stdout.splitlines()
+        self.assertTrue(projected)
+        self.assertFalse(any(b"Disconnected the service" not in r or b" Connected the service" in r
+                             for r in projected), "BDS disconnect mislabelled")
+        bare = collections.Counter()
         unexpected_shapes = collections.Counter()
         for row in kept:
             verdict, line = row.split(" ", 1)
             zone = line.split(" ", 2)[1].split("[")[0]
             zones[zone] += 1
+            if re.fullmatch(r"\S+ \S+(?: (?:Info|Warn|Error|Debug|Fatal))?(?: (?:\w+: )?event)?", line):
+                bare[zone] += 1
             shape = shapes.get(zone)
             if shape and not shape.search(line):
                 unexpected_shapes[zone] += 1
@@ -1146,6 +1171,11 @@ class Storage(unittest.TestCase):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
+        for zone in sorted(zones):
+            print(f"{zone} rows={zones[zone]} bare={bare[zone]}")
+        self.assertFalse({z: n for z, n in bare.items() if n > .03 * zones[z]})
+        print("widest OEM row including newline =", max(len(row.split(" ", 1)[1]) + 1 for row in kept))
+        self.assertLessEqual(max(len(row.split(" ", 1)[1]) + 1 for row in kept), 383)
         self.assertEqual(unexpected_shapes, collections.Counter(), "unexpected OEM row shapes (counts by tag)")
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         required = {"AAPVIDEO", "AUDIO_MGR", "BCA", "BDS", "BLM_AAPA", "BLM_TIME", "BLUEGO", "Generic",

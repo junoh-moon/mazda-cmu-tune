@@ -1490,10 +1490,10 @@ int main(int argc, char **argv)
             printf("%s\n", log_key_row(line) ? "key" : "event");
         return 0;
     }
-    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, "!final <end>" log_final with the last
-                                       row's admission, any other line is one note() row */
+    if (!strcmp(argv[1], "rows")) { /* "+<ms>" advances the clock. "!written" reports the last write;
+                                       "!final <end>" uses the finish/exit result, as in main.c. */
         static char line[1024];
-        int written = 1;
+        int written = 1, end_written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
             if (line[0] == '+')
@@ -1505,7 +1505,7 @@ int main(int argc, char **argv)
             else if (!strcmp(line, "!written"))
                 printf("%d\n", written);
             else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
-                log_final(line + 7, written);
+                log_final(line + 7, end_written);
             else if (!strncmp(line, "!keeper ", 8)) {
                 pid_t pid = fork();
                 if (!pid) {
@@ -1537,8 +1537,11 @@ int main(int argc, char **argv)
                 written = note_measurement(minute, "%s", end + (*end == ' '));
             } else if (!strcmp(line, "!short_final"))
                 written = log_short_overflow(1);
-            else
+            else {
                 written = note("%s", line);
+                if (!strncmp(line, "finish ", 7) || !strncmp(line, "exit ", 5))
+                    end_written = written;
+            }
         }
         return 0;
     }

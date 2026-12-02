@@ -315,7 +315,7 @@ bounded_command() {
     capture_end=head
     [ "$capture_key" != kernel-log ] || capture_end=tail
     (if "$@"; then capture_rc=0; else capture_rc=$?; fi
-     printf '%s\n' "$capture_rc" > "$stage/$capture_key.exit") 2>&1 |
+     printf '%s\n' "$capture_rc" > "$stage/$capture_key.exit") 2>/dev/null |
         "$capture_end" -c 131073 > "$stage/$capture_key.command"
     bounded_file "$capture_key" "$stage/$capture_key.command" "$capture_end"
     rm -f "$stage/$capture_key.command"
@@ -353,7 +353,7 @@ if [ -z "$ROOT" ]; then
 else
     printf 'commands=fixture_not_executed\n' >> "$report"
 fi
-if sh "$HERE/startup_diagnostics.sh" > "$stage/startup-diagnostics.txt" 2>&1; then
+if sh "$HERE/startup_diagnostics.sh" > "$stage/startup-diagnostics.txt" 2>/dev/null; then
     diagnostics_rc=0
 else diagnostics_rc=$?; diagnostic_partial=1; fi
 printf 'startup_diagnostics_exit=%s\n' "$diagnostics_rc" >> "$report"

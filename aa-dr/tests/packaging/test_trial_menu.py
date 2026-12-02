@@ -1062,12 +1062,13 @@ class TrialMenuTests(unittest.TestCase):
         # Authored failure endpoint tests only menu error propagation, not the
         # real helper's collection. A partial diagnostic cannot veto export.
         (self.usb / 'startup_diagnostics.sh').write_text(
-            '#!/bin/sh\nprintf "diagnostic_schema=1\\npartial_fact=retained\\n"\nexit 7\n')
+            '#!/bin/sh\nprintf "diagnostic_schema=1\\npartial_fact=retained\\n"\necho fixture-helper-secret >&2\nexit 7\n')
         result = self.menu('3\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self.assert_export()
         self.assertIn('partial_fact=retained', report)
         self.assertIn('diagnostics_exit=7', report)
+        self.assertNotIn('fixture-helper-secret', report)
         self.assertIn('finish_exit=0', report)
         self.assertIn('export_exit=0', report)
 

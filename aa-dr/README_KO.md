@@ -7,7 +7,7 @@
 
 단독 AA DR USB의 `CHECK`는 첫 기록을 기다리는 중에도 판정을 표시합니다.
 `WAIT`이면 60초 뒤 다시 점검하십시오. `No verdict.`이면 USB의 `touch-log.txt`를
-확인하십시오. [단독 USB 사용 안내](packaging/TOUCH_START_KO.md)
+확인하십시오. SAVE LOGS와 메뉴 3은 시작 진단이 실패해도 이미 읽은 항목과 종료 코드를 보관하며, 외부 명령의 표준 오류는 복사하지 않습니다. [단독 USB 사용 안내](packaging/TOUCH_START_KO.md)
 
 ## 후진 주차 후의 차체 방위
 

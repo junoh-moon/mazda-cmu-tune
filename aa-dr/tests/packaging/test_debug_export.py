@@ -229,10 +229,11 @@ class DebugExportTests(unittest.TestCase):
 
     def test_diagnostic_helper_failure_keeps_partial_output_and_raw(self):
         (self.fixture.bundle / 'startup_diagnostics.sh').write_text(
-            '#!/bin/sh\necho partial_fact=retained\nexit 7\n')
+            '#!/bin/sh\necho partial_fact=retained\necho fixture-helper-secret >&2\nexit 7\n')
         with self.archive(self.run_export()) as tar:
             data = tar.extractfile(self.member(tar, 'startup-diagnostics.txt')).read()
             self.assertIn(b'partial_fact=retained', data)
+            self.assertNotIn(b'fixture-helper-secret', data)
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             self.assertIn('startup_diagnostics_exit=7', report)
             self.member(tar, 'mx5-aa-dr/logs/trace.0.jsonl')

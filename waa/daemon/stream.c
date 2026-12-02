@@ -1014,37 +1014,42 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
     snprintf(tok[23], 48, "dev_nz=%lld", in->dev_nz);
     snprintf(tok[24], 48, "own_nz=%lld", in->own_nz);
     snprintf(tok[25], 48, "idle_err=%lld", idle_err);
-    int same = !strcmp(key, base_key);
-    snprintf(base_key, sizeof base_key, "%s", key);
+    if (strcmp(key, base_key)) {
+        snprintf(base_key, sizeof base_key, "%s", key);
+        memset(base, 0, sizeof base);
+    }
     if (!strcmp(when, "minute")) {
         for (int r = 0; r < 2; r++) {
             char row[384];
             int at = snprintf(row, sizeof row, "%s gen=%s sess=%lld", r ? "stream-aac2" : "stream-aac", in->gen,
                               in->sess), any = 0;
-            for (int i = r ? NA : 0; i < (r ? NA + NB : NA); i++)
-                if (!same || strcmp(tok[i], base[i])) {
+            int first = r ? NA : 0, count = r ? NB : NA;
+            for (int i = first; i < first + count; i++)
+                if (strcmp(tok[i], base[i])) {
                     at += snprintf(row + at, sizeof row - (size_t)at, " %s", tok[i]);
                     any = 1;
                 }
-            if (any)
-                note("%s session=%s%s", row, session, tail);
+            if (any && note("%s session=%s%s", row, session, tail))
+                memcpy(base + first, tok + first, count * sizeof *tok);
         }
-        memcpy(base, tok, sizeof base);
         return;
     }
-    note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
+    int wrote = note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
          "own_first_ms=%lld own_err=%lld own_wait=%lld rescued=%lld resc_ok=%lld resc_wait=%lld switch=%lld "
          "switch_why=%s verdict=%s verdict_why=%s offer_why=%s session=%s%s", in->gen, in->sess, in->advert,
          in->path, in->own_units, in->own_pcm, in->own_skip, in->own_first_ms, in->own_err, in->own_wait,
          in->rescued, in->resc_ok, in->resc_wait, in->switched, in->switch_why, verdict, in->verdict_why,
          in->offer_why, session, tail);
-    note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
+    if (wrote)
+        memcpy(base, tok, NA * sizeof *tok);
+    wrote = note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
          "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_rebuild=%lld stop_ms_max=%lld dev_nz=%lld "
          "own_nz=%lld own_sched=%s own_aff=%s idle_err=%lld session=%s%s",
          in->gen, in->sess, in->verdict_ms, in->own_drop, in->own_cpu_ms, in->first_write_ms, in->win_units,
          in->win_out, in->xrun, in->own_q_max, in->own_rebuild, in->stop_ms_max, in->dev_nz, in->own_nz,
          in->own_sched, in->own_aff, idle_err, session, tail);
-    memcpy(base, tok, sizeof base);
+    if (wrote)
+        memcpy(base + NA, tok + NA, NB * sizeof *tok);
     if (!*when)
         *base_key = 0; /* a session's end: the next session's first minute row prints every field */
 }

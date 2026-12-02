@@ -15,6 +15,12 @@
 #include <unistd.h>
 
 static int fails;
+static int64_t writer_clock;
+int64_t __real_wpp_now_ms(void);
+int64_t __wrap_wpp_now_ms(void)
+{
+    return writer_clock ? writer_clock : __real_wpp_now_ms();
+}
 /* The D7 poll cost: count the daemon's opendir("/proc") calls (the live-producer lookup) without changing
  * stream.c. The stream_fixture target links with -Wl,--wrap=opendir. */
 static int g_proc_walks, g_count_proc;
@@ -2382,6 +2388,41 @@ static void mode_width(void)
     printf("ok H14: the widest mode file fits the shim's 64 bytes\n");
 }
 
+/* Early rows and minute deltas share a carry-forward contract. Hold the real
+ * writer clock still while spending key credit, then allow the next refill. */
+static void exhaust_key_credit(void)
+{
+    while (note("finish reason=fill%0330d", 0)) {}
+    while (note("finish")) {}
+}
+static void aac_refused(void)
+{
+    char aac[512], shim[512];
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=-\n");
+    stream_offer_start();
+    writer_clock = __real_wpp_now_ms();
+    exhaust_key_credit();
+    stream_early_sample("wireless");
+    CHECK(!has_row("stream-aac gen=4242") && !has_row("stream-aac2 gen=4242"), "early rows unexpectedly admitted");
+    writer_clock += 60000;
+    stream_minute_row("wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac") && has_row("stream-aac2 gen=4242 sess=1 verdict_ms="),
+          "first admitted minute omitted fields from refused early rows");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=7 own_drop=3 verdict=-\n");
+    exhaust_key_credit();
+    stream_minute_row("wireless");
+    CHECK(!has_row("own_units=7") && !has_row("own_drop=3"), "changed values unexpectedly admitted");
+    writer_clock += 60000;
+    stream_minute_row("wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 own_units=7") && has_row("stream-aac2 gen=4242 sess=1 own_drop=3"),
+          "admitted delta omitted changes from a refused minute");
+    printf("ok first admitted AAC rows recover values from refused observations\n");
+}
+
 /* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
  * the minute's credit of six is not spent, so a later poll writes it. */
 static void stop_refused(void)
@@ -3438,6 +3479,8 @@ int main(int argc, char **argv)
         real_state_lines();
     else if (argc > 1 && !strcmp(argv[1], "strike"))
         strike_table();
+    else if (argc > 1 && !strcmp(argv[1], "aacrefused"))
+        aac_refused();
     else if (argc > 1 && !strcmp(argv[1], "minute"))
         minute_rows();
     else if (argc > 1 && !strcmp(argv[1], "v3"))

@@ -529,6 +529,7 @@ rd=$F/data_persist/cmu-tune/radio
 cp "$rd/state" "$rd/initializing"; cp "$rd/state" "$rd/prepared"
 mkdir -p "$rd-before-touch"; cp "$rd/state" "$rd-before-touch/state"
 touch_run 0 2 2 0
+check 'remove: confirmation covers a deferred restart' 'grep -Fq "Keep the USB in until restart." "$DLOG"'
 check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && ! restarted'
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'

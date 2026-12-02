@@ -1,7 +1,7 @@
 # USB-side SAVE helpers, sourced by trial and export_logs.sh after waa_export.sh.
 # vidmon.c publishes regular files by rename in the producer's private tmpfs.
-# inputs has a 144 * 80 + 40 byte buffer; video writes under VIDMON_LINE (4096).
-waa_snapshot_caps='inputs:11560 video:4095'
+# inputs has a 144 * 80 + 40 byte buffer; video writes under VIDMON_LINE (8192).
+waa_snapshot_caps='inputs:11560 video:8191'
 waa_snapshot_dir_ok() {
     case "${1##*/}" in mx5dr-waa-save.??????) ;; *) return 1;; esac
     [ "${1%/*}" = "$ROOT/tmp" ] && waa_private_dir "$1"

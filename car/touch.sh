@@ -862,7 +862,7 @@ purge_finished() {
 }
 do_remove() {
     answer=0
-    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nRestarts once. Keep the USB in.' CANCEL REMOVE stop || answer=$?
+    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nKeep the USB in until restart.' CANCEL REMOVE stop || answer=$?
     [ "$answer" = 1 ] || return 0
     dr_removable=no
     if { mx5dr_installed || mx5dr_pending; } && mx5dr_present && ! { mx5dr_installed && usb_older; }; then dr_removable=yes; fi

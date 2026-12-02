@@ -103,6 +103,8 @@ The selected process record and the wireless `.argv` member store a classificati
 such as `sm=trial`, `bds=wireless`, `bds=imu` or `bds=unknown`. Other selected
 processes retain their name and resource metadata without their command line.
 
+Wireless SAVE LOGS captures a complete video monitor publication up to 8191 bytes, including its newline. Larger files are marked missing.
+
 For wireless SAVE LOGS, a full stick supplies its own export helper. A base-only
 stick uses the installed helper after verifying its digest against the stick's
 recovery manifest. The v1.6.10 exporter and the exporter described here have

@@ -193,6 +193,20 @@ static int seal_log(int dir)
 {
     return sync_log_file() || rename("daemon.log", "daemon.log.1") || fsync(dir);
 }
+/* The directory lock covers the write and any rollback, including writes
+   from the recovery child. A short append must not swallow the next row. */
+static int write_log_row(int fd, const char *row, size_t len)
+{
+    ssize_t written = write(fd, row, len);
+    if (written == (ssize_t)len) return 0;
+    if (written > 0) {
+        off_t start = lseek(fd, -written, SEEK_CUR);
+        if (start < 0 || ftruncate(fd, start)) perror("daemon.log truncate");
+        errno = ENOSPC;
+    }
+    return -1;
+}
+
 static int append_log_untimed(const char *line, int durable)
 {
     struct stat st;
@@ -236,9 +250,9 @@ static int append_log_untimed(const char *line, int durable)
     int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
         size_t mark = strlen(dropped);
-        if (mark && write(fd, dropped, mark) != (ssize_t)mark)
+        if (mark && write_log_row(fd, dropped, mark))
             perror("daemon.log rotation row");
-        if (write(fd, line, len) != (ssize_t)len)
+        if (write_log_row(fd, line, len))
             perror("daemon.log");
         else if (!durable || (!fsync(fd) && !fsync(dir)))
             rc = 0; /* the current name may have just been created by rotation */

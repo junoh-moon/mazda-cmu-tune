@@ -70,6 +70,16 @@ class Storage(unittest.TestCase):
         self.assertIn("log_rate_limited dropped=1 bulk=1", log)
         self.assertIn("short_overflow n=2", log)
 
+    def test_short_append_preserves_the_next_row(self):
+        commands = "bca before\n!short-write\nbca partial\n!written\nbca after\n!written\n"
+        result = subprocess.run([FIXTURE, "rows", "-"], input=commands, text=True, capture_output=True,
+                                cwd=self.root, env=self.env, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["0", "1"])
+        rows = (self.root / "daemon.log").read_text().splitlines()
+        self.assertTrue(any(re.fullmatch(r"\d+ log_rate_limited dropped=1 bulk=0", r) for r in rows),
+                        "next receipt glued to short append")
+        self.assertRegex(rows[-1], r"^\d+ bca after$")
+
     def test_two_boots_and_snapshot_publication(self):
         snap = self.root / "volatile.snap"
         older = self.root / "volatile.snap.1"

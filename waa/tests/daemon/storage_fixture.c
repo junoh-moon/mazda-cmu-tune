@@ -90,6 +90,10 @@ static int fail_row_write; /* ENOSPC in the rows fixture */
 ssize_t __real_write(int fd, const void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
 {
+    if (fail_row_write == 2 && n > 1) {
+        fail_row_write = 0;
+        return __real_write(fd, buf, n - 1); /* all but the terminating newline */
+    }
     if (fail_row_write) {
         errno = ENOSPC;
         return -1;
@@ -1500,6 +1504,8 @@ int main(int argc, char **argv)
                 now += atoll(line + 1);
             else if (!strcmp(line, "!no-space"))
                 fail_row_write = 1;
+            else if (!strcmp(line, "!short-write"))
+                fail_row_write = 2;
             else if (!strcmp(line, "!space"))
                 fail_row_write = 0;
             else if (!strcmp(line, "!written"))

@@ -886,6 +886,17 @@ rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
 check 'rollback, optional stuck: next boot finishes it' 'same jci/gui/apps/system/js/systemApp.js && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
+# A quiet syslog config is ours even after the service files have been restored.
+# Reject the replacement while the rollback runs, then allow it on the next boot.
+o=$(menu 3); echo 2 > "$PROB"
+chmod 555 "$F/data/log"; boot; chmod 755 "$F/data/log"
+check 'rollback, console write failed: quiet console leaves probation pending' \
+    '[ -f "$PROB" ] && ! same data/log/syslog-ng.conf && grep -q "^result=incomplete " "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
+check 'rollback, console writable again: next boot restores it' \
+    'same data/log/syslog-ng.conf && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+
 # phase1 off with an optional file stuck: refused as incomplete, rollback pending (3) so the
 # next boot retries, and the profiler hook cannot be removed meanwhile
 o=$(menu 3); chmod 555 "$F/jci/gui/apps/system/js"; o=$(menu 4)

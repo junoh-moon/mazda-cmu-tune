@@ -1396,7 +1396,7 @@ int main(int argc,char** argv) {
         dump_g3_rows(logs);
         if(PT::lane_enabled() && (rewrite_deadline.late || rewrite_deadline.interrupted("store delivery"))) {
             std::fflush(0);
-            std::_Exit(77); // The remaining checks require the stimulus.
+            _Exit(77); // The remaining checks require the stimulus.
         }
         assert(!"G3 drive did not reach the held fsync and its 300 ms stimulus");
     }

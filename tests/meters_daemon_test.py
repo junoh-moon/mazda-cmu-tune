@@ -386,7 +386,8 @@ def dbus_voltage_test(exe, tmp):
         text = open(log).read()
         check('fuel total raw=800 via dbus' in text and 'fuel total raw=65534 via dbus' in text, 'TOTAL AVG raw values logged')
         check('dbus connected' in text and 'voltage raw=55 via signal' in text, 'connection and first value logged')
-        check('voltage query refused' in text, 'query without an owner of the name: logged, signal still used')
+        check('voltage query refused (D-Bus error); retrying while the page is open' in text,
+              'voltage query refusal reports the retry while the page is open')
         # VBS owns its name: the query answers (ask every 5 s while a page is open)
         fv = FakeVbs(bus, 51)
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)

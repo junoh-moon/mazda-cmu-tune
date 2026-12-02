@@ -898,7 +898,7 @@ static long db_message(void)
         if (p[hend + 8] == VOLT_TYPE) set_volt(rd_u32e(p + hend + 4, be), "get");
     } else if (type == 3 && reply && reply == g_get_serial && !g_get_err_logged) {
         g_get_err_logged = 1;
-        logf_("voltage query refused (D-Bus error); listening to the signal only");
+        logf_("voltage query refused (D-Bus error); retrying while the page is open");
     } else if (type == 4 && !strcmp(member, "WheelSpeedNotification") && !strcmp(iface, "com.jci.vbs.bcm") &&
                !strcmp(sig, "(qqqqqqt)") && blen >= 24) {
         int w[4], i;   /* struct: frame counter, 0, FL, FR, RL, RR, time stamp */

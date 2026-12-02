@@ -15,8 +15,7 @@
 //  * exit_jump: at the first stock fix (FIX or NATIVE_DR) after a GPS-lost
 //    episode in which at least one LOCATION was sent: the jump between the
 //    LAST LOCATION sent before that fix (of any kind: a BETA replacement, or
-//    the stock LOCATION with its frozen coordinates after a withdrawal; it
-//    is what the phone last received) and the fix, split along/across the
+//    the stock LOCATION selected after a withdrawal) and the fix, split along/across the
 //    sent bearing, and the two Naver jump predicates R1/R2 of
 //    validation/EXIT_JUMP_BLEND_2026-10-13.md section 0 with their inputs;
 //  * yaw_learn: the GPS-learned yaw zero of
@@ -86,7 +85,8 @@ public:
     // exit_jump 660 -> 850 (the optional map keys).
     // Stale speed check (validation/STALE_SPEED_2026-11-25.md): fix1 172 ->
     // 187 (three values of at most 4 digits).
-    static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?850:360; }
+    // Last replacement diagnostics raise the exit ceiling by 80 bytes.
+    static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?930:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
         for(unsigned l=0;l<LIMITS;++l)rows[l]=3600.0*SEC/double(refill_ns(l))+burst(l);
@@ -113,6 +113,8 @@ public:
     // The pipeline's newest GPS outage (Pipeline::wheel_episode()), set by
     // the worker before each observation/poll; read only by exit_jump.
     void set_wheel_episode(const navigation::WheelEpisode& e) { wheel_ep_=e; }
+    // Snapshot before POSITION: a resumed episode has no current withdrawal.
+    void set_withdrawal(uint64_t when,const char* reason) { ep_.withdraw_ns=when;ep_.withdraw_reason=reason; }
     // The model's signed yaw scale (rad per count) for the rate correction.
     void set_model(const navigation::ModelProfile& m) { rad_per_count_=m.yaw_rad_per_count; }
     static const char* name(unsigned r) {
@@ -281,7 +283,8 @@ private:
         bool have,has_brg; uint64_t t; int choice; double lat,lon,acc_m,mps,brg;
     };
     struct Episode {
-        bool open; uint64_t lost_ns,first_rep,last_rep; unsigned reps,stock,stock_after; double honest;
+        bool open; uint64_t lost_ns,first_rep,withdraw_ns; unsigned reps,stock,stock_after; double honest;
+        Sent last_rep; const char* withdraw_reason;
     };
     struct Pending {
         bool have,paired,repoll,exit; uint32_t call; uint64_t t,send_t; int32_t mode; int64_t sat;
@@ -333,7 +336,7 @@ private:
         if(ep_.open) {
             if(o.choice==adapter::BETA_REPLACEMENT) {
                 if(!ep_.reps)ep_.first_rep=o.mono_ns;
-                ++ep_.reps;ep_.last_rep=o.mono_ns;ep_.stock_after=0;ep_.honest=honest_m;
+                ++ep_.reps;ep_.last_rep=sent_;ep_.stock_after=0;ep_.honest=honest_m;
             } else { ++ep_.stock;++ep_.stock_after; }
         }
         if(pending_.have && pending_.paired && o.call_sequence==pending_.call && !diag_seen_)finish(now,sink,context);
@@ -481,6 +484,10 @@ private:
             (unsigned long long)p.acc.wn,(long long)p.acc.fdiff,(long long)p.acc.rdiff,p.band_lo,p.band_hi,p.wheel_now);
         if(n>0 && size_t(n)<sizeof row)emit(FIX1,row,sink,context);
     }
+    // used excludes the closing brace. Reserve it and the journal newline.
+    static size_t keep_exit_field(size_t used,int added) {
+        return added>0 && used+size_t(added)+2<=max_row_bytes(EXIT)?used+size_t(added):used;
+    }
     // dt_ms: POSITION hook time of the fix minus the hook time of the last
     // LOCATION sent (fix_send_ms: the hook time of the fix's own LOCATION,
     // when paired). Naver's getTime() semantics are not confirmed.
@@ -536,11 +543,32 @@ private:
             "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u%s%s}",
             (unsigned long long)now,episodes_,(unsigned long long)(p.t/MS),fs,int(p.mode),
             (unsigned long long)(p.t>q.lost_ns?(p.t-q.lost_ns)/MS:0),q.reps,
-            (unsigned long long)(q.last_rep>q.first_rep?(q.last_rep-q.first_rep)/MS:0),q.stock,q.stock_after,
+            (unsigned long long)(q.last_rep.t>q.first_rep?(q.last_rep.t-q.first_rep)/MS:0),q.stock,q.stock_after,
             a.choice,(unsigned long long)(a.t/MS),dt_ms,j.jump_m,
             along,cross,sb,fixb,dbrg,sk,fixk,sa,fixa,hon,b(j.r1),b(j.r1_acc),b(j.r1_dt),b(j.r1_dist),
             b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U,hk,mapk);
-        if(n>0 && size_t(n)<sizeof row)emit(EXIT,row,sink,context);
+        if(n<=0 || size_t(n)>=sizeof row)return;
+        size_t used=size_t(n)-1;
+        if(q.reps && q.stock_after && p.t>=q.last_rep.t) {
+            // Literal offset from the selected replacement to the returned
+            // fix. Do not project a stale replacement through the stock tail.
+            const Sent& r=q.last_rep;
+            const uint64_t age=(p.t-r.t)/MS;
+            const Jump d=jump(r.lat,r.lon,p.lat,p.lon,r.has_brg,r.brg,p.heading,r.acc_m,r.mps,fix_mps,double(age));
+            char dm[24],da[24],dc[24];
+            num(dm,d.jump_m,true,"%.0f");
+            num(da,d.along_m,d.has_brg,"%.0f");num(dc,d.cross_m,d.has_brg,"%.0f");
+            used=keep_exit_field(used,snprintf(row+used,sizeof row-used,",\"dr\":[%llu,%s,%s,%s]",
+                                              (unsigned long long)age,dm,da,dc));
+        }
+        // The closing POSITION can arrive before any further stock send.
+        // Only the controller state sampled before that POSITION qualifies.
+        if(q.withdraw_ns && q.withdraw_ns>=q.lost_ns && q.withdraw_ns<=p.t) {
+            used=keep_exit_field(used,snprintf(row+used,sizeof row-used,",\"wd\":[%llu,\"%s\"]",
+                (unsigned long long)((q.withdraw_ns-q.lost_ns)/MS),q.withdraw_reason));
+        }
+        row[used++]='}';row[used]=0;
+        emit(EXIT,row,sink,context);
     }
     static const char* b(bool v) { return v?"true":"false"; }
     bool due_drops() const {

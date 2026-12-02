@@ -155,6 +155,7 @@ public:
     // The BETA controller's honest budget of its latest publication (-1:
     // none), before each observation (exit_jump "honest").
     void set_beta_honest(double m) { rec_honest_=m; }
+    void set_beta_withdrawal(uint64_t when,const char* reason) { rec_.set_withdrawal(when,reason); }
     // v1.0.7: the pipeline's newest GPS outage for the exit_jump row.
     void set_wheel_episode(const navigation::WheelEpisode& e) { rec_.set_wheel_episode(e); }
     // Yaw-zero data rows and digest fields (default on).

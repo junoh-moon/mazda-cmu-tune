@@ -7,6 +7,28 @@
 
 Experimental **Android Auto (AA) / Dead Reckoning (DR)** research for first-generation Mazda Connect, targeting **NA 74.00.324A** and a 2019 MX-5 ND2.
 
+## Reading a tunnel exit
+
+At the first FIX or NATIVE_DR return, the rate-limited `exit_jump` row
+compares the returned position with the last outgoing LOCATION. `sent_choice`
+identifies that payload. Choice 3 means BETA selected a DR position.
+`dt_ms` gives its age, `jump_m` the distance to the return, and `along_m` and
+`cross_m` its signed components along and to the right of the sent bearing.
+
+When other LOCATIONs followed the last DR replacement, `stock_after` counts
+them. The optional `dr` array gives that replacement's age in milliseconds
+and its radial, along and rightward offsets to the return in whole metres.
+A missing bearing gives null components. These are offsets between selected
+payloads and a stock fix. OEM send success, the phone display and the true
+trajectory inside the tunnel require separate evidence.
+
+When BETA is still WITHDRAWN at return and the transition occurred during
+this loss, `wd` gives milliseconds from the first LOST observation to
+the transition and its `beta_state` reason. It can appear even if the first
+callback after a gap already has a fix or BETA never selected a DR position. The recorder fits `dr` first
+and then `wd` within the 930-byte row limit. Recording adds no row and
+keeps the drive-data budget below 800,000 bytes per hour.
+
 ## Reverse parking and the next garage start
 
 In BETA with garage carry enabled, the collector subscribes to the BCM gear

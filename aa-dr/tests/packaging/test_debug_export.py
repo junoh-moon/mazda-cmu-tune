@@ -157,6 +157,37 @@ class DebugExportTests(unittest.TestCase):
             text = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode()
         self.assertEqual(text, 'stock_resume.uptime=123.45\nstock_resume.status=no_log\n')
 
+    def test_stock_resume_across_last_committed_rotation(self):
+        # Boot 89 (2026-12-02): source decision in completed segment 0003,
+        # no matching rows in the new live log. process-log advances count.bin
+        # only after its tar.gz is complete (waa/daemon/snapshot.c).
+        log = self.root / 'var/log/running_log/log'
+        log.parent.mkdir(parents=True)
+        for seq, message in ((2, 'ResumeLastMode older'), (3, 'No Resume'),
+                             (4, 'ResumeLastMode still being written')):
+            log.write_text(f'00:03:00.000 BLM_AAPA[1] Info (x:1 f) {message}\n')
+            if seq == 3:
+                with log.open('a') as f:
+                    f.write('00:03:01.000 MMUI_AUDIOAGGREGATOR[2] Info (x:2 f) Application name: fmradio\n')
+            with tarfile.open(log.with_name(f'log_{seq:04d}.tar.gz'), 'w:gz') as tar:
+                tar.add(log, arcname='log')
+        log.with_name('count.bin').write_bytes((4).to_bytes(4, 'little'))
+        log.write_text('00:03:10.000 OTHER[3] Info (x:3 f) unrelated\n')
+        with self.archive(self.run_export()) as tar:
+            rows = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode().splitlines()
+        self.assertEqual(rows[1:], [
+            'stock_resume.status=read lines=2',
+            'stock_resume.line=00:03:00.000 BLM_AAPA No Resume',
+            'stock_resume.line=00:03:01.000 MMUI_AUDIOAGGREGATOR Application name: fmradio'])
+
+    def test_stock_resume_counts_zero_matches(self):
+        log = self.root / 'var/log/running_log/log'
+        log.parent.mkdir(parents=True)
+        log.write_text('00:03:10.000 OTHER[3] Info (x:3 f) unrelated\n')
+        with self.archive(self.run_export()) as tar:
+            rows = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode().splitlines()
+        self.assertEqual(rows[1:], ['stock_resume.status=read lines=0'])
+
     def test_proc_capture_is_bounded_and_reports_truncation(self):
         (self.root / 'proc/meminfo').write_bytes(b'x' * (256 * 1024))
         with self.archive(self.run_export()) as tar:

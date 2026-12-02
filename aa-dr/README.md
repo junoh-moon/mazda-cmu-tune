@@ -78,6 +78,19 @@ wheel-confirmed course, a closed or refused window, or 1,024 rows per worker
 `g3_send`. All of these added fields are coordinate-free.
 
 
+## Stock audio source after a parked stop
+
+SAVE LOGS writes `stock-resume.txt`. INSTALL prints the same summary in its
+output. The summary reports uptime and the last 12 stock audio source and
+Android Auto resume messages, in order, with serial IDs and MACs removed.
+The reader uses the last archive committed by the stock logger (`count.bin`),
+then the live log, so a recent stop remains visible across one rotation.
+It reads one archive up to 128 KiB compressed and 1 MiB expanded, and the
+last 1 MiB of the live log. `stock_resume.status=read lines=0` means these
+inputs had no matching lines. `stock_resume.status=no_log` means neither
+input was available. The times describe stock source selection and resume
+decisions. Speaker output and the next ignition require separate evidence.
+
 ## Current release: v1.0.0 stable (final)
 
 **v1.0.0 is a safety- and rollback-focused final stable release. It is not evidence that the tunnel guidance or the underground-garage exit heading problems are solved.**

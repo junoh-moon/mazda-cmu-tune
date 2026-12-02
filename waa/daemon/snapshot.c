@@ -190,119 +190,6 @@ int clock_row(char *out, size_t cap)
                     ms[2]);
 }
 
-/* Identifiers in kept OEM/kernel text (adv2 opus-a N1): MAC addresses in any
-   common spelling (1-2 hex digits per octet, ':', '-' or ' ' separators,
-   optional 0x), runs of 12+ hex digits (bare MACs, link keys, key halves),
-   base64-like runs of 16+ characters, and, from Bluetooth zones, digit runs
-   of 7+ that can be phone numbers. Written to out (cap bytes). */
-static int hex(char c)
-{
-    return c && strchr("0123456789abcdefABCDEF", c);
-}
-static int word(char c)
-{
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-/* Separators ':' (1-2 hex digits per octet: bluego prints "8c:1:3a:..."),
-   '-' or ' ' (exactly 2 digits, or a 0x prefix). Not the BLM_TIME clock row
-   "hh:mm:ss 0 0 0 0 0" (adv3 opus-a J1). */
-static size_t mac_at(const char *p)
-{
-    const char *q = p;
-    char sep = 0;
-    int prefixed = 0;
-    for (int g = 0; g < 6; g++) {
-        if (g) {
-            if (!sep && (*q == ':' || *q == '-' || *q == ' '))
-                sep = *q;
-            if (!sep || *q != sep)
-                return 0;
-            q++;
-        }
-        if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X') && hex(q[2])) {
-            q += 2;
-            prefixed = 1;
-        }
-        if (!hex(*q))
-            return 0;
-        if (!hex(q[1]) && sep != ':' && !prefixed && (g || (q[1] != ':')))
-            return 0;
-        q += hex(q[1]) ? 2 : 1;
-    }
-    return word(*q) ? 0 : (size_t)(q - p);
-}
-static void mask_line(const char *line, int phone, char *out, size_t cap)
-{
-    const char *in = line;
-    char *end = out + cap - 1;
-    while (*in && out < end) {
-        if (in == line || !word(in[-1])) {
-            size_t n = mac_at(in), h = 0, b = 0, d = 0, digits = 0, letters = 0;
-            const char *tag = NULL;
-            if (n)
-                tag = "xx:xx:xx:xx:xx:xx";
-            else {
-                size_t h0 = in[0] == '0' && (in[1] == 'x' || in[1] == 'X') ? 2 : 0;
-                for (h = h0; hex(in[h]);)
-                    h++;
-                if (h - h0 < 12)
-                    h = h0 ? 0 : h;
-                while (word(in[b]) || in[b] == '+' || in[b] == '/') {
-                    digits += in[b] >= '0' && in[b] <= '9';
-                    letters += !(in[b] >= '0' && in[b] <= '9') && word(in[b]);
-                    b++;
-                }
-                while (in[b] == '=')
-                    b++;
-                size_t phone_digits = 0;
-                if (phone) {
-                    d = in[0] == '+';
-                    while ((in[d] >= '0' && in[d] <= '9') || ((in[d] == '-' || in[d] == ' ') &&
-                                                            in[d + 1] >= '0' && in[d + 1] <= '9' && phone_digits))
-                        phone_digits += in[d++] != '-' && in[d - 1] != ' ';
-                }
-                const char *id = NULL;
-                static const char *const ids[] = {"serialId=", "Serial=", "Serial: "};
-                for (unsigned i = 0; i < sizeof ids / sizeof *ids && !id; i++) {
-                    size_t k = strlen(ids[i]);
-                    if ((size_t)(in - line) >= k && !strncmp(in - k, ids[i], k) && word(*in))
-                        id = ids[i];
-                }
-                size_t sn = 0;
-                while (id && (word(in[sn]) || in[sn] == '-' || in[sn] == '_'))
-                    sn++;
-                /* The BLM's saved-device lists carry every device serial
-                   (adv4 fable-b N2): the whole value goes. */
-                static const char *const lists[] = {"settingsBuf=", "setStr="};
-                for (unsigned i = 0; i < sizeof lists / sizeof *lists && !id; i++) {
-                    size_t k = strlen(lists[i]);
-                    if ((size_t)(in - line) >= k && !strncmp(in - k, lists[i], k) && *in && *in != ' ') {
-                        id = lists[i];
-                        sn = strcspn(in, " \t");
-                    }
-                }
-                if (id)
-                    n = sn, tag = "<serial>";
-                else if (h >= 12 && !word(in[h]))
-                    n = h, tag = "<hex>";
-                else if (b >= 16 && digits && letters)
-                    n = b, tag = "<b64>";
-                else if (phone_digits >= 7 && !word(in[d]))
-                    n = d, tag = "<num>";
-            }
-            if (tag) {
-                size_t t = strlen(tag) < (size_t)(end - out) ? strlen(tag) : (size_t)(end - out);
-                memcpy(out, tag, t);
-                out += t;
-                in += n;
-                continue;
-            }
-        }
-        *out++ = *in++;
-    }
-    *out = 0;
-}
-
 /* "name:" or "name=" with any prefix (remoteName:, btName=), except the audio manager's DBus label
    "methodName:", which names a method (H10). */
 static int names_something(const char *s)
@@ -344,6 +231,16 @@ static int kernel_line(const char *s)
        (adv3 D2); names and keys still are. */
     static const char *const never[] = {"name:", "name=", "linkKey", "passkey", "EntryLogInfo", "devmgrID",
                                         "DeviceName"};
+    for (const char *ssid = s; (ssid = strcasestr(ssid, "ssid")); ssid += 4) {
+        if (ssid > s && (ssid[-1] == 'b' || ssid[-1] == 'B'))
+            continue;
+        static const char *const errors[] = {"wl12xx: ERROR No SSID in beacon!",
+                                             "wl12xx: ERROR missing hidden SSID",
+                                             "wl12xx: ERROR got a null SSID from beacon/bss"};
+        const char *error = FIRST(s, errors, strstr);
+        if (!error || strcmp(strstr(s, error), error))
+            return 0;
+    }
     return !FIRST(s, never, strcasestr) && FIRST(s, words, strcasestr);
 }
 
@@ -441,9 +338,9 @@ enum { UNSCREENED = 1, BLUETOOTH = 2 };
      2. private_text() (unless UNSCREENED: kernel only)  -> dropped
      3. bluetooth_private() (BLUETOOTH zones)           -> dropped
      4. the zone's own rule, or else its keep words     -> kept if one matches
-        (a zone with neither is kept whole)
-   Kept lines return the zone's class: 1 as is, 2 with phone-number masking
-   too (adv3 opus-a J1, fable-b N2), 3 a clock row (the newest two only).
+        (a zone with neither admits all of its events)
+   Every admitted message is projected onto its event vocabulary and typed
+   fields below. Class 3 designates a clock row (the newest two only).
    Zone tags never prefix one another, so the table order does not matter. */
 static const struct zone {
     const char *tag;
@@ -455,8 +352,7 @@ static const struct zone {
     {"kernel[", 1, UNSCREENED, {0}, {0}, kernel_line},
     {"hostapd", 1, 0, {0}, {0}, NULL},
     {"udhcpd", 1, 0, {0}, {0}, NULL},
-    /* H10: below-hook audio evidence. Class 2 (phone-number masking) like the
-       other BLM tags; private_text() still screens credentials. */
+    /* H10: below-hook audio evidence from the stock audio manager. */
     {"AUDIO_MGR[", 2, 0, {0}, WORDS(audio_mgr_words, strstr), NULL},
     {"VBS_BUS_AM[", 2, 0, {0}, WORDS(vbs_mute_words, strstr), NULL},
     {"AAPVIDEO", 1, 0, {0}, {0}, NULL},
@@ -477,25 +373,27 @@ static int has(const char *s, const struct words *w)
 }
 
 /* Returns 0 to drop, else the zone's class (see the table). */
+static const struct zone *oem_zone(const char *line)
+{
+    const char *sep = strchr(line, ' ');
+    if (!sep || !strchr("hukBASMVNG", sep[1]))
+        return NULL;
+    for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++)
+        if (!strncmp(sep + 1, z->tag, strlen(z->tag)))
+            return z;
+    return NULL;
+}
+
 static int oem_line(const char *s)
 {
-    /* Decide the zone before any content check (most of a segment is other
-       zones; this keeps the scan cheap). The set holds every tag's first letter. */
-    const char *zone = strchr(s, ' ');
-    if (!zone || !strchr("hukBASMVNG", zone[1])) /* V: VBS_BUS_AM (H10) */
+    const struct zone *z = oem_zone(s);
+    if (!z || has(s, &z->drop) || (!(z->screens & UNSCREENED) && private_text(s)))
         return 0;
-    for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
-        if (strncmp(zone + 1, z->tag, strlen(z->tag)))
-            continue;
-        if (has(s, &z->drop) || (!(z->screens & UNSCREENED) && private_text(s)))
-            return 0;
-        if ((z->screens & BLUETOOTH) && bluetooth_private(s))
-            return 0;
-        if (z->rule ? !z->rule(s) : z->keep.n && !has(s, &z->keep))
-            return 0;
-        return z->kept;
-    }
-    return 0;
+    if ((z->screens & BLUETOOTH) && bluetooth_private(s))
+        return 0;
+    if (z->rule ? !z->rule(s) : z->keep.n && !has(s, &z->keep))
+        return 0;
+    return z->kept;
 }
 
 /* The i-th keep word of the zone table and its zone, NULL past the last
@@ -511,18 +409,179 @@ const char *oem_keep_word(unsigned i, const char **zone, int *nocase)
     return NULL;
 }
 
-/* One OEM line through the snapshot's verdict and masks (the real-corpus
-   test, adv4 E4): 0 when dropped, else the masked line in out. */
+/* A projection row copies only a validated stock timestamp/PID, fixed words
+   from the zone's event vocabulary and bounded numbers belonging to those
+   events. Even an accepted stock message can end in a name or a secret. */
+static void label(char *out, size_t cap, const char *value)
+{
+    size_t n = strlen(out);
+    if (n < cap)
+        snprintf(out + n, cap - n, "%s%s", n ? " " : "", value);
+}
+static void labels(char *out, size_t cap, const char *line, struct words words)
+{
+    for (size_t i = 0; i < words.n; i++)
+        if (words.find(line, words.list[i]))
+            label(out, cap, words.list[i]);
+}
+static void number(char *out, size_t cap, const char *line, const char *key, const char *name, int max)
+{
+    const char *p = strcasestr(line, key);
+    if (!p) return;
+    p += strlen(key);
+    p += strspn(p, " :=");
+    int neg = *p == '-';
+    p += neg;
+    size_t digits = strspn(p, "0123456789");
+    if (!digits || digits > 5 || (p[digits] && !strchr(" ,)\t|.]", p[digits])) ||
+        (p[digits] == '.' && p[digits + 1] >= '0' && p[digits + 1] <= '9'))
+        return;
+    int value = atoi(p);
+    if (value > max) return;
+    char field[48];
+    snprintf(field, sizeof field, "%s=%d", name, neg ? -value : value);
+    label(out, cap, field);
+}
+static int digits_at(const char *text, const char *pattern)
+{
+    for (; *pattern; pattern++, text++)
+        if (*pattern == '#' ? *text < '0' || *text > '9' : *text != *pattern)
+            return 0;
+    return 1;
+}
+static void clock_field(const char *line, const char *prefix, char *out, size_t cap)
+{
+    const char *p = strstr(line, prefix);
+    if (!p || !digits_at(p + strlen(prefix), "####.##.## ##:##:##)"))
+        return;
+    char field[32];
+    snprintf(field, sizeof field, "%.*s=%.19s", (int)strspn(prefix + 1, "abcdefghijklmnopqrstuvwxyz"), prefix + 1, p + strlen(prefix));
+    label(out, cap, field);
+}
+
+static const char *const kernel_sources[] = {"wl1271", "wl12xx", "wlcore", "cfg80211", "mac80211", "wlan0",
+                                              "mmc", "Bluetooth", "rfcomm", "oom-killer", "Out of memory"};
+static const char *const kernel_events[] = {"ERROR No SSID in beacon!", "ERROR missing hidden SSID",
+    "ERROR got a null SSID from beacon/bss", "ERROR SCAN failed", "ERROR firmware boot failed",
+    "firmware booted", "hardware recovery", "remove peer", "deauth", "disconnected", "loaded", "down"};
+static const char *const blm_events[] = {"StartSession", "ReceiveSessionStatus", "SessionStatusCb", "SelectConnectMode",
+    "ProjectionStatusCb", "StartBTConnection", "ActivateAapSession", "DeactivateAapSession", "PhoneStatusCb",
+    "ReceiveCdrpConnectedDevice", "FindConnectedDeviceSettings", "ReceiveDeviceSettings", "SetDeviceSettings",
+    "SaveResumeInfo", "ResumeLastMode", "setLastModeStack", "location"};
+static const char *const bca_events[] = {"BCA_StartBtConnection_cb", "BCA_AOASessionStatus_cb",
+    "BCA_AAPA_START_BT_CONNECTION", "BCA_SendSignal_ConnectionStatusResp", "BCA_sendConnectionStatusResp",
+    "AndroidAuto pairing", "BT pairing request", "PairingResult", "Handsfree", "AA Wireless"};
+static const char *const bds_events[] = {"BDS_SIGOUT_DISCONNECTED", "Connected the service", "AA Wireless connected",
+    "status: Success", "status: Failure", "authentication failed", "User-Terminated", "status: Disconnected"};
+static const char *const receiver_events[] = {"Control channel open", "Wifi projection endpoint is registered",
+    "Socket connect failed", "Successfully started the video player", "Successfully set video focus",
+    "Starting session", "Setup callback", "Read failed"};
+static const char *const radio_events[] = {"AP-STA-DISCONNECTED", "AP-STA-CONNECTED", "IEEE 802.11: associated",
+    "WPA: pairwise key handshake completed", "Sending OFFER", "Sending ACK", "Sending NAK",
+    "AP-ENABLED", "AP-DISABLED", "authentication failed", "no free IP addresses"};
+
+static void kernel_projection(const char *line, char *out, size_t cap)
+{
+    /* For the kernel ring retain the optional severity and its boot stamp.
+       A stock OEM kernel row already has the logger clock. */
+    const char *p = line;
+    if (!*out) {
+        if (p[0] == '<' && p[1] >= '0' && p[1] <= '7' && p[2] == '>') p += 3;
+        if (*p == '[') {
+            p += 1 + strspn(p + 1, " ");
+            size_t seconds = strspn(p, "0123456789");
+            if (seconds && seconds <= 8 && p[seconds] == '.') {
+                p += seconds + 1;
+                size_t fraction = strspn(p, "0123456789");
+                if (fraction && fraction <= 6 && p[fraction] == ']' && p + fraction - line < 32)
+                    snprintf(out, cap, "%.*s", (int)(p + fraction + 1 - line), line);
+            }
+        }
+    }
+    const char *source = FIRST(line, kernel_sources, strcasestr);
+    const char *event = FIRST(line, kernel_events, strcasestr);
+    char observed[112];
+    if (strstr(line, "Killed process")) {
+        label(out, cap, "Out of memory");
+        number(out, cap, line, "Killed process", "killed_pid", 65535);
+    } else {
+        snprintf(observed, sizeof observed, "%s: %s", source ? source : "kernel", event ? event : "event");
+        label(out, cap, observed);
+    }
+}
+
+static void external_line(const char *line, int kernel, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (kernel) {
+        kernel_projection(line, out, cap);
+        return;
+    }
+    const struct zone *z = oem_zone(line);
+    if (!z) return;
+    const char *sep = strchr(line, ' '), *tag = sep + 1;
+    const char *bracket = strchr(tag, '[');
+    size_t pid = bracket ? strspn(bracket + 1, "0123456789") : 0;
+    size_t name = strcspn(z->tag, "[");
+    if (bracket != tag + name || pid > 6 || bracket[pid + 1] != ']') pid = 0;
+    int clock = sep - line == 12 && digits_at(line, "##:##:##.###") ? 12 : 0;
+    snprintf(out, cap, "%.*s %.*s[%.*s]", clock ? clock : 1, clock ? line : "-", (int)name, z->tag,
+             (int)pid, pid ? bracket + 1 : "");
+    size_t before = strlen(out);
+    if (z->rule == kernel_line) {
+        kernel_projection(line, out, cap);
+        return;
+    }
+    /* Emit the existing zone/content selectors themselves. Generic's selector
+       begins a source filename, so give it its fixed module label. */
+    if (z->keep.list == blm_nms) label(out, cap, "blm_nms");
+    else labels(out, cap, line, z->keep);
+    if (z->kept == 3) {
+        clock_field(line, "(mae ", out, cap);
+        clock_field(line, "(ts ", out, cap);
+    } else if (z->rule == bca_line) {
+        labels(out, cap, line, (struct words)WORDS(bca_events, strstr));
+        if (strstr(line, "|CONNECTED")) label(out, cap, "CONNECTED");
+        if (strstr(line, "|DISCONNECTED")) label(out, cap, "DISCONNECTED");
+        number(out, cap, line, "Service Id", "service", 255);
+        number(out, cap, line, "Connection Status", "status", 255);
+        number(out, cap, line, "Device Id", "device", 255);
+        number(out, cap, line, "Posting Event:(", "event", 255);
+        number(out, cap, line, ") enable", "enable", 1);
+    } else if (z->keep.list == bds_words) {
+        labels(out, cap, line, (struct words)WORDS(bds_events, strcasestr));
+        number(out, cap, line, "hciError", "hciError", 255);
+    } else if (z->keep.list == aap_modules) {
+        labels(out, cap, line, (struct words)WORDS(receiver_events, strstr));
+        number(out, cap, line, "Session state changed to", "state", 255);
+        number(out, cap, line, "Read failed rc", "rc", 4095);
+        number(out, cap, line, "Errno", "errno", 4095);
+        number(out, cap, line, "bIsSolicited", "bIsSolicited", 1);
+    } else if (z->keep.list == blm_nms) {
+        if (strstr(line, "STATE TRAN (Disconnected)")) label(out, cap, "STATE TRAN (Disconnected)");
+        number(out, cap, line, "Update WifiIfcId", "WifiIfcId", 255);
+    } else if (!strcmp(z->tag, "hostapd") || !strcmp(z->tag, "udhcpd")) {
+        labels(out, cap, line, (struct words)WORDS(radio_events, strcasestr));
+    } else if (!strcmp(z->tag, "NMS[") && strstr(line, "Interface Name[wlan0]")) {
+        label(out, cap, "Interface wlan0");
+    } else if (z->keep.list == bluego_words) {
+        if (strstr(line, "BLUEGO_SERVICE_SERIAL_PORT")) label(out, cap, "BLUEGO_SERVICE_SERIAL_PORT");
+    } else if (!z->keep.n) {
+        labels(out, cap, line, (struct words)WORDS(blm_events, strstr));
+    }
+    if (strlen(out) == before) label(out, cap, "event");
+}
+
+/* The same admitted OEM representation for the real-corpus coverage test. */
 int oem_filter(const char *line, char *out, size_t cap)
 {
     int kept = oem_line(line);
     if (kept)
-        mask_line(line, kept == 2, out, cap);
+        external_line(line, 0, out, cap);
     return kept;
 }
 
-/* Filtered tail of external text: complete lines only, through sensitive()
-   and MAC masking, the newest kept lines within budget. Fixed memory. */
+/* Keep the newest complete event projections within budget. Fixed memory. */
 static struct {
     char buf[2 * OEM_TAIL];
     size_t len, lines, redacted, clocks;
@@ -540,9 +599,9 @@ static void acc_line(char *line, size_t budget, int (*keep)(const char *), const
         acc.redacted++;
         return;
     }
-    static char masked[CHUNK + 64];
-    mask_line(line, kept == 2, masked, sizeof masked);
-    line = masked;
+    char projected[512];
+    external_line(line, keep == kernel_line, projected, sizeof projected);
+    line = projected;
     if (kept == 3) { /* keep the newest two clock rows only, printed last */
         if (strlen(line) < sizeof acc.clock[0]) {
             strcpy(acc.clock[acc.clocks % 2], line);

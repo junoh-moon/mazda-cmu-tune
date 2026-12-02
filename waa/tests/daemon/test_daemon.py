@@ -2427,7 +2427,7 @@ class Trial(unittest.TestCase):
         snap = (self.state / "volatile.snap").read_text()
         self.assertLessEqual(len(snap.encode()), 65536)
         for evidence in ("state=idle", "123 state active", "Sending ACK", "exit reason=stop-marker",
-                         "STA xx:xx:xx:xx:xx:xx WPA: pairwise key handshake completed",
+                         "WPA: pairwise key handshake completed",
                          "[kernel]\n<6>[   20.000000] wlcore: loaded\n", "\nclock mono_ms="):
             self.assertIn(evidence, snap)
         self.assertNotIn("6a:11:22", snap)

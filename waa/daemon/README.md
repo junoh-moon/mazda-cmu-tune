@@ -146,7 +146,7 @@ The installer exports the two daemon logs, the two snapshots, state, state.bad, 
 
 ### Snapshot and retention budgets
 
-At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the assembled content and skips an identical write. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
+At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the assembled content and skips an identical write. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. OEM and kernel sections contain a validated timestamp, a known zone or driver, fixed event labels and bounded event fields. Examples include Bluetooth service and connection state, socket errno, process ID on an OOM kill and the BLM clock samples. An unfamiliar payload contributes only its admitted category. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
 Budget **4,327,424 B for append logs** (two 2,113 KiB segments), plus **192 KiB**
 peak for two snapshots and their temporary replacement. The additional 65 KiB
@@ -1027,7 +1027,7 @@ Corrections to older readings: a verdict from an earlier session prints `verdict
 a measured 0 ms `own_first_ms`/`first_write_ms` is `0`, not `-1`; the phone-pcm run is
 written at the first minute sample (once per session), not only at the end.
 
-The snapshot's OEM section keeps the newest complete filtered lines within 16 KiB.
+The snapshot's OEM section keeps the newest projected events within 16 KiB.
 Up to two BLM_TIME clock rows and a count summary follow that tail. Kept classes
 include stock network-manager rows under Generic, projection receiver modules under
 Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. The real-corpus test

@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <map>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -156,6 +158,49 @@ struct Sample {
                         over ? " (shared mode; the physical lane judges)" : "");
         }
         return result;
+    }
+};
+
+// A stepped drive can advance several authored seconds in milliseconds of
+// wall time. For a missed delivery, measure the participating threads'
+// scheduler delay directly. Keep deltas per TID so an exiting store thread's
+// lifetime counters cannot subtract another thread's wait.
+struct ProcessScheduler {
+    std::map<unsigned,uint64_t> queued;
+    unsigned continued=0;
+    bool readable=true;
+
+    void sample() {
+        continued=suspension_count();
+        DIR* tasks=opendir("/proc/self/task");
+        if(!tasks) { readable=false;return; }
+        while(const dirent* entry=readdir(tasks)) {
+            const unsigned tid=std::strtoul(entry->d_name,0,10);
+            if(!tid)continue;
+            char path[64];
+            std::snprintf(path,sizeof path,"/proc/self/task/%u/schedstat",tid);
+            FILE* file=std::fopen(path,"r");
+            if(!file) {
+                if(errno!=ENOENT)readable=false;
+                continue;
+            }
+            unsigned long long cpu,wait;
+            if(std::fscanf(file,"%llu %llu",&cpu,&wait)==2)queued[tid]=wait;
+            else readable=false;
+            std::fclose(file);
+        }
+        closedir(tasks);
+        if(queued.empty())readable=false;
+    }
+
+    uint64_t wait_since(const ProcessScheduler& begin) const {
+        uint64_t delta=0;
+        for(const auto& thread:queued) {
+            const auto prior=begin.queued.find(thread.first);
+            const uint64_t start=prior==begin.queued.end()?0:prior->second;
+            if(thread.second>=start)delta+=thread.second-start;
+        }
+        return delta;
     }
 };
 

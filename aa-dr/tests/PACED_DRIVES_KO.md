@@ -83,12 +83,27 @@ fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,
   `mx5dr_test_g3_block` before the tick consumes it, and the drive demands
   a pending store request at the first clear tick at or past each bound
   (the 15 s parked write and the 60 s rewrite; a clear tick inside a
-  400 ms alignment grace may still wait, because the product's own stop
-  clock starts at the first journaled zero-speed sample, which lands after
-  the authored park step), so a runtime-level mutant that fakes the gate
-  fails at once. In the physical lane a drive keeps its
-  authored endpoint and judges a missed delivery by the lane policy; a
-  shared drive extends and prints `PHYSICAL not-judged`.
+  400 ms alignment grace covers the reorder window between the first parked
+  wheel event and the newest processed wheel event, plus the next G3 tick).
+  A clear tick without a request beyond that grace fails both modes.
+
+  A busy journal writer can keep the real idle rule blocked. The physical
+  lane requires each request within 2,000 authored ms of its bound, even
+  while blocked. The largest healthy delay in 80 measured runs was 180 ms.
+  A miss names the parked or rewrite bound. For each request, the fixture
+  samples scheduler counters at that request’s bound and judges the miss
+  after the turn at its deadline. Scheduler wait above 600 ms, a SIGCONT
+  in that window, or unavailable scheduler data makes the attempt
+  inconclusive. The 600 ms margin exceeds the largest healthy total
+  measured over the longer parked-to-end interval (194.3 ms). If the drive
+  ends before its 300 ms stimulus, the lane checks the rewrite-to-end
+  window. Once the worker receives the audit fault it must stop the store.
+  A reached stop hook must still be held at capture stop. These checks run
+  even during a suspension. The wrapper retries an inconclusive case at
+  most twice.
+  Shared runs record late delivery as `PHYSICAL not-judged`. When they
+  extend the drive, `g3hold_ext` reports the actual authored extension.
+  Both modes print `PHYSICAL ok g3 store delivery` only after observing delivery.
 - The worker measures wall time from the start of each active turn through
   the end of its work, before the next socket wait. The fixture reports
   the maximum against 200 ms, the input time covered by ten 50 Hz motion

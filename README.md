@@ -31,6 +31,8 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 | Android Auto에서 나오는 전환 (`aafade`) | 실차 기록에서 확인한 순정 화면 네 곳으로 나올 때 목적 화면을 즉시 페이드인합니다. |
 | 계기판 (Meters) | `Applications`에 `Meters`를 더합니다. 데이터 데몬(`meters/daemon`)이 순정 SMDB를 잠금 없이 읽어 로컬 WebSocket으로 보내고, 화면 앱(`meters/gui`)이 캔버스로 그립니다. 근거와 설계는 [PHASE2_KO.md](PHASE2_KO.md). |
 
+Meters의 DRIVE 화면에서 배경 캔버스를 쓸 수 없으면 직접 그리기로 전환합니다. 이때 기존 `meters.txt`의 `page` 줄에 `"gfx":"direct/원인"`이 붙습니다.
+
 목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
 
 ## 부팅 기록

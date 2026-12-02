@@ -1305,7 +1305,8 @@ function meters(opts) {
     e.K.page = e.K.PAGES.indexOf(other); e.drive(500);
     const q = e.paints[e.paints.length - 1];
     check(q.ops.some((o) => o[0] === 'image' && o[1].width === 800), `${page} failed: ${other} still uses its static background`);
-    if (page === 'TRACE') { e.K.page = 2; e.drive(10500); check(e.report().indexOf('"gfx":"direct/error:InjectedError"') > 0, 'the report names the fallback: ' + e.report()); }
+    e.K.page = e.K.PAGES.indexOf(page); e.drive(10500);
+    check(e.report().indexOf('"gfx":"direct/error:InjectedError"') > 0, page + ' report names the fallback: ' + e.report());
   }
 }
 {

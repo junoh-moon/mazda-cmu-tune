@@ -84,10 +84,6 @@ except Exception:
 
 command -v md5sum >/dev/null 2>&1 || die 'md5sum is not installed'
 command -v python3 >/dev/null 2>&1 || die 'python3 is not installed'
-# the real builder needs pyosmium (tools/README_MAP_AID.md); name it before any download
-if [ -z "${REFRESH_TUNNEL_BUILDER:-}" ] && ! python3 -c 'import osmium' 2>/dev/null; then
-    die 'pyosmium is not installed for python3 (import osmium failed); install it with: pip install --user osmium'
-fi
 
 mkdir -p "$CACHE" || die "cannot create the cache directory $CACHE"
 
@@ -103,18 +99,7 @@ case $remote_sum in
 esac
 mv "$SUMS_NEW" "$CACHE/$PBF_NAME.md5" || die "cannot record the checksum file in $CACHE"
 
-# 2. reuse the cached extract while its md5 matches, else download and verify
-if [ -f "$PBF" ] && [ "$(md5_of "$PBF")" = "$remote_sum" ]; then
-    echo "refresh_tunnel_db: cached extract is current: $PBF" >&2
-else
-    fetch "$SOURCE_URL" "$PBF.new" || die "cannot download $SOURCE_URL"
-    got=$(md5_of "$PBF.new")
-    [ "$got" = "$remote_sum" ] ||
-        die "checksum mismatch for the downloaded extract: got $got, the server's checksum file says $remote_sum"
-    mv "$PBF.new" "$PBF" || die "cannot move the downloaded extract into $CACHE"
-fi
-
-# 3. the previous database, for the summary line
+# 2. the previous database, for the summary line
 old=$(db_fields "$OUT_DIR/tunnels-v1.manifest.json")
 if [ -n "$old" ]; then
     old_ts=${old%% *} ; old_chains=${old##* }
@@ -127,7 +112,7 @@ else
     old_bytes='-'; old_md5='-'
 fi
 
-# 3b. all three files there and built from this very extract (manifest source.md5 = the server's
+# 3. all three files there and built from this very extract (manifest source.md5 = the server's
 # checksum): nothing to build; the owner's recipe calls release.sh aadr several times per release
 if [ -f "$OUT_DIR/tunnels-v1.json.gz" ] && [ -f "$OUT_DIR/tunnels-v1.bin" ] && [ -f "$OUT_DIR/tunnels-v1.manifest.json" ]; then
     have_sum=$(python3 -c 'import json, sys
@@ -143,7 +128,24 @@ except Exception:
     fi
 fi
 
-# 4. build in a temporary directory beside the output (same filesystem), check, rename
+# 4. the real builder needs pyosmium (tools/README_MAP_AID.md); name it before any download, but only
+# now: a database that is already current needs neither pyosmium nor the cached extract
+if [ -z "${REFRESH_TUNNEL_BUILDER:-}" ] && ! python3 -c 'import osmium' 2>/dev/null; then
+    die 'pyosmium is not installed for python3 (import osmium failed); install it with: pip install --user osmium'
+fi
+
+# 5. reuse the cached extract while its md5 matches, else download and verify
+if [ -f "$PBF" ] && [ "$(md5_of "$PBF")" = "$remote_sum" ]; then
+    echo "refresh_tunnel_db: cached extract is current: $PBF" >&2
+else
+    fetch "$SOURCE_URL" "$PBF.new" || die "cannot download $SOURCE_URL"
+    got=$(md5_of "$PBF.new")
+    [ "$got" = "$remote_sum" ] ||
+        die "checksum mismatch for the downloaded extract: got $got, the server's checksum file says $remote_sum"
+    mv "$PBF.new" "$PBF" || die "cannot move the downloaded extract into $CACHE"
+fi
+
+# 6. build in a temporary directory beside the output (same filesystem), check, rename
 mkdir -p "$OUT_DIR" || die "cannot create $OUT_DIR"
 TMPDIR_BUILD=$(mktemp -d "$OUT_DIR/.refresh-tunnel.XXXXXX") || die "cannot create a build directory under $OUT_DIR"
 NICE=; ! command -v nice >/dev/null 2>&1 || NICE='nice -n 10'
@@ -158,7 +160,7 @@ new_ts=${new%% *} ; new_chains=${new##* }
 new_bytes=$(wc -c < "$TMPDIR_BUILD/tunnels-v1.bin" | tr -d ' ')
 new_md5=$(md5_of "$TMPDIR_BUILD/tunnels-v1.bin")
 
-# 5. rename into place; the manifest (the completeness marker) moves last
+# 7. rename into place; the manifest (the completeness marker) moves last
 mv "$TMPDIR_BUILD/tunnels-v1.json.gz" "$OUT_DIR/tunnels-v1.json.gz" ||
     die "cannot move tunnels-v1.json.gz into $OUT_DIR"
 mv "$TMPDIR_BUILD/tunnels-v1.bin" "$OUT_DIR/tunnels-v1.bin" ||

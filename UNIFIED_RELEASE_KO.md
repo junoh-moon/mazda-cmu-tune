@@ -56,7 +56,7 @@ aa-dr 별도 파이프라인(`aa-dr/tools/release/*`)은 위 단계로 옮기고
 - 의도적으로 기존 DB로 릴리즈하려면 `REL_TUNNEL_REFRESH=keep ./release.sh aadr …` — 게이트 요약 파일에 대문자로 "NOT REFRESHED"와 그 DB의 `osm_timestamp`를 적습니다.
 - extract(약 290 MB)는 저장소 밖 캐시(`${XDG_CACHE_HOME:-$HOME/.cache}/mazda-aa-dr-osm/`)에 두고, 서버 체크섬이 바뀌지 않았으면 재사용합니다. extract를 재배포하거나 저장소에 두지는 않습니다.
 - 재생성은 빌드 단계이지 검증이 아닙니다(소유자 규칙: 검증은 릴리즈 전에 끝난다). 갱신된 DB를 읽는 검증 단계는 따로 없고, 검증 쪽 입력은 고정된 사본 `aa-dr/private-data/osm/tunnels-v1-2026-10-13.json.gz`를 씁니다(`aa-dr/tools/README_MAP_AID.md`).
-- 이 릴리즈가 실은 데이터가 어느 extract인지는 ZIP 안 `tunnels-v1.manifest.json`의 `source.osm_timestamp`가 알려 줍니다. pyosmium(`pip install --user osmium`)은 갱신이 실제로 도는 호스트에만 필요합니다(`./release.sh check`는 없어도 문제로 세지 않고 안내만 하며, `unified`와 `REL_TUNNEL_REFRESH=keep`은 필요 없습니다). 다운로드는 curl이나 wget, 둘 다 없으면 python3 urllib로 합니다.
+- 이 릴리즈가 실은 데이터가 어느 extract인지는 ZIP 안 `tunnels-v1.manifest.json`의 `source.osm_timestamp`가 알려 줍니다. pyosmium(`pip install --user osmium`)은 갱신이 실제로 빌드하는 호스트에만 필요합니다(데이터베이스가 이미 최신이면 없어도 "already current"로 끝나고, `./release.sh check`는 없어도 문제로 세지 않고 안내만 하며, `unified`와 `REL_TUNNEL_REFRESH=keep`은 필요 없습니다). 다운로드는 curl이나 wget, 둘 다 없으면 python3 urllib로 합니다.
 
 ## 4. USB 구성
 

@@ -348,8 +348,9 @@ cmd_aadr() {
     # (after preflight, so a release that fails there spends no download) comes before anything reads
     # TUNNEL_DB_DIR; a failed download, checksum or build stops the release, and
     # REL_TUNNEL_REFRESH=keep releases with the existing database deliberately. A host with no database
-    # yet refreshes first, because preflight needs the files the refresh makes.
-    if [ "${REL_TUNNEL_REFRESH:-refresh}" != keep ] && [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.bin" ]; then
+    # yet (or a .bin without its manifest) refreshes first, because preflight needs the files the refresh makes.
+    if [ "${REL_TUNNEL_REFRESH:-refresh}" != keep ] && \
+            { [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.bin" ] || [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.manifest.json" ]; }; then
         tunnel_refresh
         preflight
     else

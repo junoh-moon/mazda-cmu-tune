@@ -56,8 +56,8 @@ the same day do not rebuild: when the three files exist and the manifest's
 `source.md5` equals the server's checksum, the script prints the summary with
 old = new and "already current". A release that crosses Geofabrik's daily
 republish rebuilds once more, so the later gate ZIPs carry a newer database
-than the pinned ZIP. pyosmium is needed only where the refresh actually runs
-(`release.sh check` and `unified` do not need it); the builder runs under
+than the pinned ZIP. pyosmium is needed only where the refresh actually builds
+(not when the database is already current, nor for `release.sh check` and `unified`); the builder runs under
 `nice -n 10`.
 
 Legal: the `json.gz`, the manifest and the `.bin` are an ODbL 1.0 derived

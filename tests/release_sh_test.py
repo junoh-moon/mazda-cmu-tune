@@ -108,16 +108,21 @@ def check_tracked_g11():
           'release.conf sets the candidate G11 arguments against v1.0.19 (%r)' % tracked)
 
 
-def with_tunnel_db(fn):
-    """Run fn(env) with TUNNEL_DB_DIR pointing at a temporary database (release.local.conf, removed after).
+def with_tunnel_db(fn, names=('tunnels-v1.bin', 'tunnels-v1.manifest.json')):
+    """Run fn(env) with TUNNEL_DB_DIR pointing at a database (the settings' own when it exists,
+    else a temporary one named by release.local.conf, removed after).
 
     The files only have to exist: preflight checks that, and the dry run copies nothing."""
+    if names == ('tunnels-v1.bin', 'tunnels-v1.manifest.json') and \
+            (ROOT / conf('TUNNEL_DB_DIR') / 'tunnels-v1.bin').exists():
+        fn(dict(os.environ, RELEASE_DRY_RUN='1'))  # the settings as they are name a database
+        return
     local = ROOT / 'release.local.conf'
     if local.exists():
-        print('skip: release.local.conf exists; the tunnel db order checks need to write one')
+        print('skip: release.local.conf exists and names no database; the order checks need to write one')
         return
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ('tunnels-v1.bin', 'tunnels-v1.manifest.json'):
+        for name in names:
             Path(tmp, name).write_text('{}')
         local.write_text('TUNNEL_DB_DIR=%s\n' % tmp)
         try:
@@ -143,6 +148,16 @@ def check_tunnel_refresh():
               '(%s, %s, %s)' % (pre, refresh, copy))
         check(not any('NOT REFRESHED' in l for l in lines), 'a scheduled refresh does not say NOT REFRESHED')
     with_tunnel_db(with_db)
+
+    def bin_only(env):  # a .bin without its manifest counts as no database: the refresh repairs it first
+        run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT, env=env,
+                             capture_output=True, text=True, timeout=300)
+        lines = run.stdout.splitlines()
+        pre = [i for i, l in enumerate(lines) if l.startswith('== tools')]
+        refresh = [i for i, l in enumerate(lines) if 'refresh_tunnel_db.sh' in l]
+        check(bool(pre) and bool(refresh) and refresh[0] < pre[0],
+              'a .bin without its manifest refreshes before preflight (%s vs %s)' % (refresh, pre))
+    with_tunnel_db(bin_only, names=('tunnels-v1.bin',))
     env = dict(os.environ, RELEASE_DRY_RUN='1')
     run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT,
                          env=dict(env, REL_TUNNEL_REFRESH='keep'), capture_output=True, text=True, timeout=300)

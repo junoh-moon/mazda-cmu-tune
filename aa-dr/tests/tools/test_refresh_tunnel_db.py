@@ -12,6 +12,8 @@ schedules the refresh before the database is copied into the gate run.
 import hashlib
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -87,6 +89,7 @@ class RefreshTunnelDbTest(unittest.TestCase):
                  REFRESH_TUNNEL_BUILDER='python3 ' + str(self.builder),
                  REFRESH_TUNNEL_CACHE=str(self.cache))
         e.update(env)
+        e = {k: v for k, v in e.items() if v is not None}  # None removes a variable
         return subprocess.run([str(SCRIPT), str(self.out)], capture_output=True, text=True, timeout=120, env=e)
 
     def builder_runs(self):
@@ -168,6 +171,44 @@ class RefreshTunnelDbTest(unittest.TestCase):
         self.assertIn('osm_timestamp %s -> %s' % (NEW_TS, NEW_TS), lines[0])
         self.assertIn('chains 42 -> 42', lines[0])
         self.assertEqual((self.out / 'tunnels-v1.bin').read_bytes(), ('stub bin ' + NEW_TS + '\n').encode())
+
+    def no_osmium(self):
+        probe = subprocess.run([sys.executable, '-c', 'import osmium'], capture_output=True)
+        if probe.returncode == 0:
+            self.skipTest('pyosmium is importable on this host; the real-builder cases need it absent')
+
+    def test_a_current_database_needs_no_pyosmium(self):
+        self.no_osmium()
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        r = self.run_script(REFRESH_TUNNEL_BUILDER=None)  # the real builder is selected
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('already current', r.stdout)
+        self.assertNotIn('pyosmium', r.stderr)
+        self.assertEqual(self.builder_runs(), 1)
+
+    def test_a_current_database_needs_no_cached_extract_and_no_download(self):
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        shutil.rmtree(self.cache)
+        (self.server / PBF_NAME).unlink()  # a download now would fail the call
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('already current', r.stdout)
+        self.assertFalse((self.cache / PBF_NAME).exists(), 'no extract was fetched')
+        self.assertEqual(self.builder_runs(), 1)
+
+    def test_a_stale_database_without_pyosmium_stops_before_any_download(self):
+        self.no_osmium()
+        self.previous_db()
+        self.serve()
+        r = self.run_script(REFRESH_TUNNEL_BUILDER=None)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('pyosmium is not installed', r.stderr)
+        self.assertFalse((self.cache / PBF_NAME).exists(), 'nothing was downloaded')
+        self.assertEqual((self.out / 'tunnels-v1.bin').read_bytes(), b'old bin')
 
     def test_a_changed_source_checksum_builds_again(self):
         self.serve()

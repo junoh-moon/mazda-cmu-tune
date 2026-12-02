@@ -131,7 +131,8 @@ class DriveRows(unittest.TestCase):
     def test_exit_withdrawal_groups(self):
         dr = [5998, 260, 225, 130]
         wd = [3000, "cadence_gap"]
-        for groups in ({}, {"dr": dr}, {"wd": wd}, {"dr": dr, "wd": wd}):
+        for groups in ({}, {"dr": dr}, {"wd": wd}, {"dr": dr, "wd": wd},
+                       {"dr": [5998, 260, None, None]}):  # a replacement without a bearing
             with self.subTest(groups=groups):
                 row = dict(exit_jump(1, 165000), **groups)
                 report = consume([boot(), row])
@@ -141,6 +142,7 @@ class DriveRows(unittest.TestCase):
 
     def test_malformed_exit_withdrawal_groups(self):
         for groups in ({"dr": None}, {"dr": [1, 2, 3]}, {"dr": [1, 2, True, 4]},
+                       {"dr": [None, 2, 3, 4]}, {"dr": [1, None, 3, 4]},
                        {"wd": None}, {"wd": [1]}, {"wd": [1.5, "cadence_gap"]},
                        {"wd": [1, "unknown"]}):
             with self.subTest(groups=groups):

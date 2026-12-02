@@ -4987,7 +4987,10 @@ def drive_row_valid(row):
             return False
         if "dr" in row:
             dr = row["dr"]
-            if not (isinstance(dr, list) and len(dr) == 4 and all(integer(v) for v in dr)):
+            # age and radial offset are always numbers; along and cross are null when the
+            # replacement had no bearing (drive_record_log.h prints them through num()).
+            if not (isinstance(dr, list) and len(dr) == 4 and integer(dr[0]) and integer(dr[1])
+                    and all(v is None or integer(v) for v in dr[2:])):
                 return False
         if "wd" in row:
             wd = row["wd"]

@@ -213,7 +213,13 @@ elif name == "dbus-send":
         mode = (d / "mode").read_text()
     print(f"method return\n   int32 {result}\n   int32 " + mode)
 elif name == "pidof":
-    sys.exit(0 if (d / "other-daemon").exists() else 1)
+    # Like BusyBox pidof: the fixture's "other-daemon" file names the running
+    # daemon's comm (empty: some daemon with a name this call does not list).
+    running = d / "other-daemon"
+    if not running.exists():
+        sys.exit(1)
+    comm = running.read_text().strip()
+    sys.exit(0 if not comm or comm in args else 1)
 elif name == "hostapd_cli" and args[4:] == ["deauthenticate", "ff:ff:ff:ff:ff:ff"]:
     assert args[:4] == ["-p", str(d / "ap/control"), "-i", "wlan0"], args
     if (d / "deauth-fails").exists():
@@ -236,6 +242,14 @@ elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "hostapd-status-delay").exists():
         time.sleep(float((d / "hostapd-status-delay").read_text()))
+    # The stock 2.6 client needs the running hostapd's control socket.
+    # The separate early-state fixture supplies a single pre-exit response.
+    if not (d / "hostapd-state").exists():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(str(d / "ap/control/wlan0"))
+            except OSError:
+                sys.exit(1)
     if (d / "no-beacon").exists() or (
         (d / "carrier-gated").exists() and (d / "sys/carrier").read_text().strip() == "0"
     ):
@@ -278,8 +292,6 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
-    if (d / "stop-at-hostapd").exists():  # a stop request right after hostapd's journal
-        (d / "ap/stop").touch()
     if (d / "stop-on-term").exists():
         # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
         import signal
@@ -351,7 +363,21 @@ elif name == "udhcpd":
                "hostapd_cli " not in (d / "calls").read_text()):
             time.sleep(0.025)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
+    # The fixture's stand-in for UDP 67: when the run directory carries a
+    # "dhcp-port" file, every DHCP process binds that ONE fixed port, and a
+    # second bind beside a live holder fails exactly as the stock applet's
+    # bind beside the native child (EADDRINUSE), before any socket is named
+    # in net/udp. The port frees when the holder's process ends, as the
+    # kernel closes its descriptors. Without the file the ephemeral bind of
+    # the older scenarios stands.
+    if (d / "dhcp-port").exists():
+        try:
+            s.bind(("127.0.0.1", int((d / "dhcp-port").read_text())))
+        except OSError:
+            print("bind: Address already in use", file=sys.stderr)
+            sys.exit(1)
+    else:
+        s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino
     (d / "net/udp").write_text("0: 00000000:0043 0 07 0 0 0 0 0 %d\n" % inode)
     # Like udhcpd -f: runs until stopped (ap.sh sends TERM). The old fixed

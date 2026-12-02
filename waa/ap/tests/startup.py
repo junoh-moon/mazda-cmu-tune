@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-startup-") as tmp:
     dd = d / "bin/dd"
     dd.write_text("""#!/bin/sh
 echo "dd $*" >> "$FIXTURE/calls"
-if [ -f "$FIXTURE/other-daemon-at-mark" ]; then touch "$FIXTURE/other-daemon"; fi
+if [ -f "$FIXTURE/other-daemon-at-mark" ]; then cat "$FIXTURE/other-daemon-at-mark" > "$FIXTURE/other-daemon"; fi
 sleep 0.40
 exec /bin/dd "$@"
 """)
@@ -71,6 +71,8 @@ exec /bin/sleep "$@"
             assert all((d / "ap" / name).exists() for name in ("hostapd.conf", "dhcp.conf", "leases")), (
                 "private AP files were not prepared before the stock marker"
             )
+            assert all((d / "ap" / (c + ".start")).is_fifo() and not (d / "ap" / (c + ".child")).exists()
+                       for c in ("hostapd", "dhcp")), "expected private start pipes without radio children"
             before = (d / "calls").read_text() if (d / "calls").exists() else ""
             assert not before and not tried.exists(), f"networking before stock marker: {before}"
             interval = marker_wait.read_text().strip()
@@ -138,6 +140,8 @@ exec /bin/sleep "$@"
     for marker, value, why in (
         ("blm-script", "0 0\n0 1\n", "NMS is using wlan0"),
         ("other-daemon-at-mark", "", "an AP, station or DHCP daemon already owns networking"),
+        ("other-daemon", "waa-dhcp", "an AP, station or DHCP daemon already owns networking"),
+        ("other-daemon-at-mark", "waa-dhcp", "an AP, station or DHCP daemon already owns networking"),
     ):
         (d / marker).write_text(value)
         (d / "calls").write_text("")
@@ -148,9 +152,12 @@ exec /bin/sleep "$@"
                    if line.startswith(("ip addr add", "iptables -A", "hostapd ", "udhcpd "))]
         assert not changed, f"ownership recheck {marker} changed networking: {changed}"
         assert busy.returncode == 1 and f"waa-ap: {why}\n" in busy.stderr, busy.stderr
-        assert not tried.exists() and "try=cleared reason=exit rc=1" in busy.stderr, busy.stderr
+        assert not tried.exists(), busy.stderr
+        if marker != "other-daemon":
+            assert "try=cleared reason=exit rc=1" in busy.stderr, busy.stderr
         (d / marker).unlink()
-        print(f"PASS ownership recheck {marker} refused before changing networking and cleared the try mark")
+        (d / "other-daemon").unlink(missing_ok=True)
+        print(f"PASS ownership check {marker} {value.strip()!r} refused before changing networking")
 
     assert interval == "1", f"stock marker wait used sleep {interval}"
     address_fields = sorted(set(re.findall(r"\b(bssid|ip)=", ready[0])))

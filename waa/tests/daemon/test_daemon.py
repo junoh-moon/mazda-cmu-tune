@@ -1572,6 +1572,35 @@ class Trial(unittest.TestCase):
         self.assertFalse((run / "session").exists())
         self.assertIn("event=exit", (self.state / "volatile.snap").read_text())
 
+    def test_save_logs_detects_native_dhcp_orphan(self):
+        (self.root / ".mx5dr-fixture").touch()
+        (self.root / "data_persist/waa").mkdir(parents=True, mode=0o700)
+        sysdir = self.proc.parent / "sys/kernel/random"
+        sysdir.mkdir(parents=True)
+        shutil.copyfile("/proc/sys/kernel/random/boot_id", sysdir / "boot_id")
+        tools = self.root / "bin"
+        tools.mkdir()
+        sync = tools / "sync"
+        sync.write_text("#!/bin/sh\nexit 0\n")
+        sync.chmod(0o700)
+        orphan = self.proc.parent / "1234"
+        orphan.mkdir()
+        (orphan / "comm").write_text("waa-dhcp\n")
+        helper = HERE.parents[2] / "aa-dr/packaging/stop_waa.sh"
+        for config, expected, status in (
+            (b"/var/run/waa-ap/dhcp.conf.extra", "waa_stop=not_running", 0),
+            (b"/var/run/waa-ap/dhcp.conf", "waa_stop=timeout alive=waa-dhcp", 1),
+        ):
+            with self.subTest(config=config):
+                (orphan / "cmdline").write_bytes(b"waa-daemon\0--ap-dhcp\0" + config + b"\0")
+                result = subprocess.run(
+                    ["sh", str(helper)], capture_output=True, text=True, timeout=10,
+                    env=dict(self.env, MX5DR_FIXTURE_ROOT=str(self.root),
+                             PATH=str(tools) + ":" + os.environ["PATH"]),
+                )
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
+                self.assertEqual(result.returncode, status, result.stderr)
+
     def test_stop_reconciles_dead_daemon(self):
         self.start()
         m, link = self.connect()
@@ -2689,6 +2718,74 @@ class Trial(unittest.TestCase):
         finally:
             os.close(master)
 
+    def test_running_dhcp_fallback_with_real_guard_and_worker(self):
+        """The running-phase DHCP fallback with the real worker, guard and daemon
+        together (v134f 5: each existing test mocks one of the three). The DHCP
+        child alone is stood in: this fixture's unprivileged pod has no wlan0 to
+        bind (SIOCGIFINDEX, SO_BINDTODEVICE, AF_PACKET and bind to UDP 67 all
+        fail there), so the smallest stand-in the kernel fixture allows keeps
+        the real child's outward contract: the real start_child journaling, the
+        lifetime FIFO held open, and one real UDP socket named in the fixture's
+        /proc/net/udp. Everything else — ap.sh's fallback and ready journal, the
+        native guard's FIFO wake, replacement adoption and ready, and the
+        daemon's proof and live admission checks — is real."""
+        self.prepare_guard()
+        fast = self.root / "bin/fast-dhcp"
+        fast.write_text("""#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = --ap-dhcp ] && [ "$2" = "$WAA_AP_RUN/dhcp.conf" ] &&
+[ "$3" = 192.168.53.1 ] || exit 64
+exec 7<>"$WAA_AP_RUN/dhcp.life"
+exec "$FIXTURE/bin/udhcpd" -f "$2"
+""")
+        fast.chmod(0o700)
+        script = Path(self.env["WAA_AP"])
+        source = script.read_text()
+        launch = 'start_child dhcp "$WAA_DHCP" --ap-dhcp'
+        self.assertEqual(source.count(launch), 1)
+        script.write_text(source.replace(launch, f'start_child dhcp "{fast}" --ap-dhcp'))
+        self.start(bus=False, ready=False)
+        self.logged("stations=0 change=baseline", 25)
+        self.logged("dhcp=native", 25)  # the ready row names the serving child
+
+        def proof_fields():
+            text = (self.ap / "ready").read_text().splitlines()
+            return text[0], text[1].split()
+
+        before = proof_fields()
+        native_id = int(before[1][8])
+        self.assertGreater(native_id, 1)
+        os.kill(native_id, signal.SIGKILL)
+        # The word crosses the real pair: the guard's FIFO hang-up request and
+        # the worker's parse are pinned together here (v134f 3: each side was
+        # only pinned to the literal separately, and a format change degraded
+        # the row to why=unknown without either suite noticing).
+        self.logged("dhcp_fallback phase=running why=hup", 15)
+        self.logged("dhcp exited status=137", 15)
+        self.assertEqual(self.log().count("dhcp_fallback "), 1)
+        wait_for(lambda: proof_fields()[1][8] != str(native_id), 15)
+        after = proof_fields()
+        self.assertEqual(after[0], before[0])  # the AP generation kept its supervisor
+        self.assertEqual(after[1][6:8], before[1][6:8])  # hostapd was not restarted
+        self.assertNotEqual(after[1][8], str(native_id))
+        self.assertTrue(Path(f"/proc/{after[1][8]}").exists(), "the stock replacement is not live")
+        self.assertEqual(self.log().count("ready at uptime"), 1)
+        self.assertNotIn("guard releasing AP", self.log())
+
+        master, link = self.connect()
+        try:
+            phone.check_start_request(self.expect_start(link, 6), dict(ip="192.168.53.1", port=5288))
+            # The proof's timestamp is the original ready, so admission takes the
+            # live status path: the worker's dhcp_live on the replacement child.
+            self.logged("ap_ready ip=192.168.53.1 bssid=02:10:20:30:40:50 frequency=2437 dhcp=up source=status")
+            self.assertNotIn("ap-unavailable", self.log())
+            link.quiet(0.2)
+        finally:
+            os.close(master)
+        self.stop_daemon()
+        self.assertEqual(self.daemon.returncode, 0)
+        self.assertFalse((self.ap / "request").exists())
+        self.assertEqual(self.shim.state, "idle")
+
     def test_ap_disappears_during_arm(self):
         self.start()
         self.shim.hold = True
@@ -2977,6 +3074,638 @@ class Trial(unittest.TestCase):
         print(f"readiness checkpoint={len(row[0])} bytes write+sync={end-ready} ms", flush=True)
         self.assertEqual(self.snapshot_syncs(), [])
 
+    def pin_chain_mask(self):
+        """Pin the test process so the forked chain inherits a one-CPU mask;
+        the row's mask fields then have one exact value on any host."""
+        cpus = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {min(cpus)})
+        self.addCleanup(os.sched_setaffinity, 0, cpus)
+        return f"{1 << min(cpus):x}"
+
+    def test_ap_ready_row_reports_the_chain_cpu_and_waits(self):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        # Every GET answers base + add * (GETs so far of that pid): the
+        # coordinator reads itself at begin and end (wait exactly add), the
+        # members are read once at the row (their whole life, born in the
+        # window). Numeric keys pin the pids the test can name before the row;
+        # the guard's race keeps the comm-keyed fallbacks (under qemu the
+        # interpreter's name covers the ARM shard).
+        authors = self.root / "taskstats-authors"
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        mask = self.pin_chain_mask()
+        self.use_clock()
+        self.start(bus=False, ready=False)
+        authors.write_text(f"{self.daemon.pid} 1000000 5000000\n")
+        # The worker is a shebang script: its comm is ap.sh, its cmdline is
+        # "/bin/sh\0<the wrapper>\0up\0...". Match the wrapper's argv pair.
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, AP_STALL_WATCHDOG)  # the daemon forked the worker
+        worker = worker_pid()
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
+        hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
+        dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        authors.write_text(f"{self.daemon.pid} 1000000 5000000\n"   # d: begin 1 ms, end 6 ms
+                           f"{worker} 40000000 0\n"                 # w: 40 ms
+                           f"{hostapd} 2000000 0\n"                # h: 2 ms
+                           f"{dhcp} 0 0\n"                         # c: 0 ms
+                           "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
+                           "qemu-arm 1000000 0\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "
+                        rf"h={mask}/(\d+)/2 c={mask}/(\d+)/0 (?:g={mask}/(\d+)/1|g=late) "
+                        r"busy0=(\d+) busy1=(\d+)$", self.log(), re.M)
+        if row is None:
+            for name, pid in (("worker", worker), ("hostapd", hostapd), ("dhcp", dhcp)):
+                try:
+                    comm = Path(f"/proc/{pid}/comm").read_text().strip()
+                except OSError:
+                    comm = "gone"
+                print(f"S135 comm {name} pid={pid} comm={comm}", file=sys.stderr)
+            guard = self.ap / "guard.child"
+            if guard.exists():
+                print(f"S135 guard.child {guard.read_text().strip()}", file=sys.stderr)
+        self.assertIsNotNone(row, f"no ap_cpu row:\n{self.log()}")
+        start_ts = int(re.search(r"^(\d+) ap_start bds=", self.log(), re.M)[1])
+        check_ts = int(re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)[1])
+        self.assertGreaterEqual(int(row[2]), check_ts - start_ts - 300,
+                                f"win_ms={row[2]} but the driven clock spanned "
+                                f"{check_ts - start_ts} from the launch row to the checkpoint")
+
+    def test_ap_start_failure_row_reports_what_survived(self):
+        authors = self.root / "taskstats-authors"
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        authors.write_text(f"{self.daemon.pid} 3000000 4000000\n")  # d: 3 ms at begin, 7 ms at end
+        # After ap_start: the startup recovery's "down" is past, so this stop
+        # marker reaches the stand-in supervisor instead of being unlinked.
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        (self.ap / "stop").touch()  # the stand-in supervisor exits without ready
+        self.logged("ap_worker_exit status=0", AP_STALL_WATCHDOG)
+        pattern = (rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/4 w={mask}/-/- "
+                   r"h=late c=late g=late busy0=(\d+) busy1=(\d+)$")
+        try:
+            wait_for(lambda: re.search(pattern, self.log(), re.M), AP_STALL_WATCHDOG)
+        except AssertionError:
+            self.fail(f"no ap_cpu failure row:\n{self.log()}")
+        row = re.search(pattern, self.log(), re.M)
+        self.assertIsNotNone(row)
+
+    def test_ap_row_says_unavailable_without_taskstats(self):
+        self.env["WAA_TEST_TASKSTATS"] = "refuse"
+        self.start(bus=False)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+        self.assertNotIn("busy0=", self.log())
+
+    def test_silent_taskstats_stalls_neither_the_chain_nor_the_row(self):
+        # qemu-user's netlink proxy can leave a request unanswered; the row's
+        # begin must cost one bounded poll, not the loop (the ARM shard hung
+        # here before the poll). The chain still reaches ready.
+        self.env["WAA_TEST_TASKSTATS"] = "silent"
+        self.start(bus=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+
+    def ts_file(self, text):
+        """The TASKSTATS fixture's authors file: "<key> <base> <add>" lines
+        author each GET, single-word lines are directives (silent-get,
+        wrong-family, slow-family <ms>, trace <path>, cpus <16>, proc ...)."""
+        authors = self.root / "taskstats-authors"
+        authors.write_text(text)
+        self.env["WAA_TEST_TASKSTATS"] = str(authors)
+        return authors
+
+    def fail_the_start(self):
+        """End the chain through the failure edge: the stand-in supervisor
+        stops without a marker, the worker exits, the row is written."""
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        (self.ap / "stop").touch()
+        self.logged("ap_worker_exit status=", AP_STALL_WATCHDOG)
+
+    def test_late_family_reply_past_the_begin_deadline_is_refused(self):
+        # The begin edge has ONE deadline (20 ms) for all of its requests. A
+        # family reply that arrives after it is a failure of the edge, never
+        # data: the row is unavailable. Before the deadline the code read it
+        # (its poll waited 50 ms for the same reply). The fixture queues the
+        # reply only after the daemon's poll on the socket has timed out, so
+        # it is late by construction, whatever the machine's load.
+        self.ts_file("family-after-timeout\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+
+    def test_a_reply_queued_past_the_deadline_is_still_read(self):
+        # The fixture stops the coordinator right after the family reply is
+        # queued in the socket: it runs again only after the begin edge's
+        # 20 ms deadline has passed, with the answer already there. A queued
+        # answer is still this request's answer and must be read; only the
+        # wait for an answer that is not yet there is bounded by the deadline
+        # (that refusal stays: test_late_family_reply_past_the_begin_deadline).
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\nstop-on-family\ntrace {trace}\n")
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        stat = Path(f"/proc/{self.daemon.pid}/stat")
+        wait_for(lambda: stat.exists() and stat.read_text().split()[2] == "T",
+                 AP_STALL_WATCHDOG)
+        time.sleep(0.1)  # > 20 ms: the begin edge's deadline passes while stopped
+        os.kill(self.daemon.pid, signal.SIGCONT)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu win_ms=", AP_STALL_WATCHDOG)
+
+    def test_silent_family_costs_one_deadline(self):
+        # Silent at the family lookup: the begin edge must cost its one
+        # 20 ms deadline, not a per-request receive timeout and not the loop.
+        # Load-independent where it matters: the fixture counts ONE send and
+        # the row's timestamp bounds the whole edge against a 5 s deadline.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"silent-family\ntrace {trace}\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), AP_STALL_WATCHDOG)
+        sends = [line for line in trace.read_text().splitlines() if " send " in line]
+        self.assertEqual(len(sends), 1, "a silent family lookup must stop the edge at its "
+                         "one request\n" + trace.read_text())
+        first_us = int(sends[0].split()[0])
+        row = re.search(r"^(\d+) ap_cpu unavailable why=family", self.log(), re.M)
+        self.assertIsNotNone(row)
+        wait_ms = int(row[1]) - first_us / 1000
+        print(f"S135B begin edge {wait_ms:.0f} ms", flush=True)
+        self.assertLessEqual(wait_ms, 2000, f"the begin edge cost {wait_ms:.0f} ms: one "
+                             "20 ms deadline for its request, not a 5 s wait")
+        time.sleep(1.5)  # a per-request wait or the loop would have sent again by now
+        self.assertEqual(len([l for l in trace.read_text().splitlines() if " send " in l]), 1,
+                         "the begin edge kept requesting past its silent family\n"
+                         + trace.read_text())
+
+    def test_five_silent_member_queries_cost_one_deadline(self):
+        # Silent after a successful begin: the end edge's member GETs must
+        # share ONE 30 ms deadline in total, not one wait each. The bound is
+        # the coordinator's own time between two of its rows, the
+        # ap_checkpoint row and the ap_cpu row.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        mask = self.pin_chain_mask()
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
+        self.ts_file(f"waa-daemon 1000000 5000000\nsilent-get\ntrace {trace}\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        cpu = re.search(r"^(\d+) (ap_cpu .*)$", self.log(), re.M)
+        check = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
+        self.assertIsNotNone(cpu)
+        self.assertIsNotNone(check)
+        span = int(cpu[1]) - int(check[1])
+        print(f"S135B end edge {span} ms row={cpu[2][:120]}", flush=True)
+        # The end edge sent ONE member request (the coordinator's own): the
+        # other four stopped at the first failure. Five would be one wait
+        # each. Load-independent: the sends are counted by the fixture.
+        sends = len([l for l in trace.read_text().splitlines() if " send " in l])
+        self.assertLessEqual(sends, 4, f"{sends} netlink requests for the end edge: five silent "
+                             "member queries must stop at the first failure")
+        # Liveness, not precision: the one 30 ms deadline shared by all five
+        # queries cannot come near 5 s, so a deadline raised to 5 s goes red
+        # while host load cannot push the row past this bound.
+        self.assertLessEqual(span, 4500, f"the end edge cost {span} ms: five silent member "
+                             "queries must share one 30 ms deadline, not a 5 s wait")
+        # Unknown is not zero: a member whose reply never came prints '-',
+        # never a measured-looking 0.
+        self.assertRegex(cpu[2], rf"d={mask}/(\d+|-)/- w={mask}/(\d+|-)/- "
+                         rf"h={mask}/(\d+|-)/- c={mask}/(\d+|-)/- g=(late|{mask}/(\d+|-)/-)")
+
+    def assert_unavailable_row(self, why):
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged(f"ap_cpu unavailable why={why}", 20)
+
+    def test_taskstats_wrong_family_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-family\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_wrong_sequence_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-seq\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_wrong_pid_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nwrong-pid\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_unsupported_version_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nbad-version\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_truncated_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\ntruncated\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_one_byte_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\none-byte\n")
+        self.assert_unavailable_row("get")
+
+    def test_taskstats_short_stats_reply_is_not_data(self):
+        self.ts_file("waa-daemon 1000000 0\nshort-stats\n")
+        self.assert_unavailable_row("get")
+
+    def test_a_dead_taskstats_source_writes_no_traffic_on_the_next_start(self):
+        # A begin-edge failure turns the wait source off for the rest of this
+        # daemon life: the retry's row is unavailable again and the chain
+        # touches no netlink socket at all (the fixture traces every send).
+        trace = self.root / "ts-trace"
+        self.ts_file(f"silent-family\ntrace {trace}\n")
+        self.start()
+        self.logged("ap_cpu unavailable why=family", AP_STALL_WATCHDOG)
+        supervisor = int((self.ap / "worker").read_text())
+        os.kill(supervisor, signal.SIGSTOP)
+        try:
+            (self.ap / "ready").unlink()
+            (self.ap / "stop").touch()
+            self.logged("ap_retry requires=eligible-dial", AP_STALL_WATCHDOG)
+            calls = self.ap / "calls"
+            wait_for(lambda: calls.read_text().split().count("down") >= 2, AP_STALL_WATCHDOG)
+            time.sleep(0.3)  # that "down" has written its stop
+        finally:
+            os.kill(supervisor, signal.SIGCONT)
+        wait_for(lambda: trace.exists() and "send" in trace.read_text(), AP_STALL_WATCHDOG)
+
+        def ts_sends():
+            return len([l for l in trace.read_text().splitlines() if " send " in l])
+
+        sends = ts_sends()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("ap_retry remaining=0", AP_STALL_WATCHDOG)
+        (self.ap / "ready").touch()
+        link.expect(1, 6)
+        wait_for(lambda: self.log().count(" ap_cpu unavailable why=family") == 2, AP_STALL_WATCHDOG)
+        self.assertEqual(self.log().count(" ap_cpu unavailable why=family"), 2,
+                         "the retry must write the unavailable row again\n" + self.log())
+        self.assertEqual(ts_sends(), sends,
+                         f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
+                         + trace.read_text())
+
+    def test_the_start_after_an_end_edge_failure_writes_its_unavailable_row(self):
+        # An end-edge failure turns the wait source off for this daemon life
+        # AND completes this start's snapshot (the win_ms row still writes,
+        # its waits unknown). The next start's row must be the unavailable
+        # row, with no netlink traffic: the begin's dead branch must clear
+        # the previous start's snapshot flag, or the next end finds snap
+        # still set and writes no row at all.
+        trace = self.root / "ts-trace"
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        self.start(ready=False)
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        time.sleep(0.5)  # the begin's reads are done: now silence the end edge
+        self.ts_file(f"waa-daemon 1000000 5000000\nsilent-get\ntrace {trace}\n")
+        (self.ap / "ready").touch()
+        self.logged("ap_cpu win_ms=", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ ap_cpu win_ms=\d+ d=[0-9a-f]+/(?:\d+|-)/-", self.log(), re.M)
+        self.assertIsNotNone(row, "the first start's end edge did not fail:\n" + self.log())
+
+        def ts_sends():
+            return len([l for l in trace.read_text().splitlines() if " send " in l])
+
+        sends = ts_sends()
+        supervisor = int((self.ap / "worker").read_text())
+        os.kill(supervisor, signal.SIGSTOP)
+        try:
+            (self.ap / "ready").unlink()
+            (self.ap / "stop").touch()
+            self.logged("ap_retry requires=eligible-dial", AP_STALL_WATCHDOG)
+            calls = self.ap / "calls"
+            wait_for(lambda: calls.read_text().split().count("down") >= 2, AP_STALL_WATCHDOG)
+            time.sleep(0.3)  # that "down" has written its stop
+            # The test leaves "stop" alone: removing it here took the daemon's
+            # stop request away, the supervisor never saw one, and the
+            # fixture's "down" returned 0 with the supervisor alive, which the
+            # daemon rightly called fatal. "down" clears it at its end, before
+            # the retry starts (the retry waits for that cleanup child).
+        finally:
+            os.kill(supervisor, signal.SIGCONT)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        # The retry starts only after the cleanup child of the first AP has
+        # ended; under parallel suites that child alone can take seconds.
+        self.logged("ap_retry remaining=0", AP_STALL_WATCHDOG)
+        (self.ap / "ready").touch()
+        link.expect(1, 6)
+        wait_for(lambda: self.log().count(" ap_cpu unavailable why=get") == 1, AP_STALL_WATCHDOG)
+        self.assertEqual(self.log().count(" ap_cpu unavailable why=get"), 1,
+                         "the start after the dead source must write the unavailable row\n"
+                         + self.log())
+        self.assertEqual(ts_sends(), sends,
+                         f"the dead source made {ts_sends() - sends} netlink requests on the retry\n"
+                         + trace.read_text())
+
+    def test_busy_share_needs_both_proc_stat_samples(self):
+        # busyN is -1 unless BOTH /proc/stat samples exist: the baseline read
+        # must not be discarded (a missing baseline used to become a
+        # since-boot busy share, not an unknown).
+        self.ts_file("nostat1\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("busy0=-1 busy1=-1", row[1], "missing the unknown busy shares\n" + row[1])
+
+    def test_malformed_proc_stat_sample_leaves_busy_unknown(self):
+        # A malformed /proc/stat row is not a busy share either.
+        self.ts_file("shortstat\nwaa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        self.fail_the_start()
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("busy0=-1 busy1=-1", row[1])
+
+    def test_a_member_whose_generation_changes_prints_unknown(self):
+        # After sampling, the row checks the member's generation (pid and
+        # start ticks) again: the fixture serves the worker's stat with a
+        # different start tick from the second read on, so the worker it
+        # sampled was replaced mid-read.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file("waa-daemon 1000000 4000000\n")
+        mask = self.pin_chain_mask()
+        self.start(bus=False, ready=False)
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, AP_STALL_WATCHDOG)
+        worker = worker_pid()
+        wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
+        born = Path(f"/proc/{worker}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        self.ts_file(f"waa-daemon 1000000 4000000\nproc {worker} {born} {int(born) + 7} 5 3 0 0\n"
+                     f"{worker} 0 40000000\n")
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertRegex(row[1], rf"w={mask}/-/-",
+                         "the replaced worker must print unknown\n" + row[1])
+
+    def test_the_row_window_ends_at_the_first_ready_observation(self):
+        # A held dial must not extend the row's window: the end snapshot is
+        # taken at the first ready observation, the row is still written at
+        # the publication point, and win_ms is launch-to-first-ready.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file("waa-daemon 1000000 5000000\n")
+        marker = Path(self.env["WAA_BLM_BOOT"])
+        marker.unlink()
+        self.block_ap_sleep('[ ! -f "$WAA_BLM_BOOT" ]')
+        self.use_clock(stepped=True)  # the window is judged on the driven clock, not machine load
+        self.start(bus=False, ready=False)
+        self.waiting_ap_sleep()
+        self.logged("bca_ready", AP_STALL_WATCHDOG)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.shim.hold = True
+        marker.touch()
+        self.logged(" ap_checkpoint ", AP_STALL_WATCHDOG)
+        self.logged("arm_pending", AP_STALL_WATCHDOG)
+        start_row = re.search(r"^(\d+) ap_start bds=", self.log(), re.M)
+        check_row = re.search(r"^(\d+) ap_checkpoint ap_ready_ms=", self.log(), re.M)
+        self.assertIsNotNone(start_row)
+        self.assertIsNotNone(check_row)
+        launch_to_ready = int(check_row[1]) - int(start_row[1])
+        self.advance(5.0)  # the held dial on the driven clock: the old code charged this to the window
+        self.shim.hold = False
+        link.expect(1, 10)
+        self.logged(" ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^(\d+) (ap_cpu win_ms=(\d+).*)$", self.log(), re.M)
+        self.assertIsNotNone(row, self.log())
+        win = int(row[3])
+        print(f"S135B3 launch_to_ready={launch_to_ready} win_ms={win} row={row[2][:110]}", flush=True)
+        self.assertGreaterEqual(win, launch_to_ready,
+                                f"win_ms={win} but launch-to-ready was {launch_to_ready}\n" + row[2])
+        self.assertLess(win, launch_to_ready + 2500,
+                        f"win_ms={win} but launch-to-ready was {launch_to_ready}: the window "
+                        "must end at the first ready observation, not charge the held dial\n" + row[2])
+
+    def ready_row(self, authors_fn, pre=""):
+        """prepare_guard + the real worker through the ready row: authors_fn
+        (worker, hostapd, dhcp, daemon pids) returns the authors text written
+        while the worker is held at the publication barrier; pre joins the
+        begin's authors (directives the begin itself must see)."""
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        # The begin's authors: only the begin's own GET happens now, and the
+        # coordinator's comm is unique, so no assumed member name is needed.
+        self.ts_file(f"{pre}waa-daemon 1000000 5000000\n")
+        mask = self.pin_chain_mask()
+        # Hold the worker at the publication barrier (the mv of ready.tmp,
+        # as the identity tests do). The children are journalled by then and
+        # the DHCP fallback has settled, so reading the journalled identities
+        # here and only then releasing cannot race the row's sampling however
+        # the host loads.
+        mv = self.root / "bin/mv"
+        mv.write_text('''#!/bin/sh
+if [ "${1:-}" != "$WAA_AP_RUN/ready.tmp" ]; then exec /bin/mv "$@"; fi
+: > "$FIXTURE/at-publication"
+while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
+/bin/mv "$@" || exit
+''')
+        mv.chmod(0o700)
+        self.start(bus=False, ready=False)
+        self.addCleanup((self.root / "publish-now").touch)
+        wait_for((self.root / "at-publication").exists, AP_STALL_WATCHDOG)
+        ap = str(self.env["WAA_AP"]).encode() + b"\0up\0"
+
+        def worker_pid():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline.endswith(b"\0") and ap in cmdline:
+                    return int(entry.name)
+            return 0
+
+        wait_for(worker_pid, AP_STALL_WATCHDOG)
+        worker = worker_pid()
+        hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
+        dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        # Author by the journalled identities, not an assumed name: the row
+        # must sample exactly these members.
+        self.ts_file(authors_fn(worker, hostapd, dhcp, self.daemon.pid))
+        (self.root / "publish-now").touch()
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^(\d+) (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row, self.log())
+        return mask, row[2]
+
+    def born_of(self, pid):
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+
+    def test_row_reports_exact_authored_cpu_and_waits(self):
+        # The kernel fixture authors every member's CPU ticks (proc lines)
+        # and every wait (GET counters): the row must print those exact
+        # numbers, so forcing any of them to zero goes red.
+        def authors(worker, hostapd, dhcp, daemon):
+            return (f"{daemon} 1000000 5000000\n"          # d: begin 1 ms, end 6 ms
+                    f"proc {worker} {self.born_of(worker)} {self.born_of(worker)} 4 3 1 2\n"   # w cpu 10 ticks = 100 ms
+                    f"proc {hostapd} {self.born_of(hostapd)} {self.born_of(hostapd)} 2 0 0 0\n" # h cpu 20 ms
+                    f"proc {dhcp} {self.born_of(dhcp)} {self.born_of(dhcp)} 1 0 0 0\n"          # c cpu 10 ms
+                    f"{worker} 40000000 0\n"                 # w wait 40 ms
+                    f"{hostapd} 2000000 0\n"                 # h wait 2 ms
+                    f"{dhcp} 0 0\n")                          # c wait: a measured 0
+        mask, text = self.ready_row(authors)
+        self.assertRegex(text, rf"d={mask}/\d+/5 w={mask}/100/40 h={mask}/20/2 c={mask}/10/0 "
+                         rf"g=(late|{mask}/\d+/\d+) busy0=\d+ busy1=\d+$",
+                         "the row must carry the authored numbers (the real guard may have "
+                         "won its journal race)\n" + text)
+
+    def test_busy_share_is_the_exact_proc_stat_delta(self):
+        # The kernel fixture authors both /proc/stat samples: cpu0 gains 100
+        # busy ticks of 200 (busy0=50), cpu1 gains 30 busy of 80 (busy1=37).
+        spec = ("cpus 10 20 30 40 5 0 0 0 0 0 0 0 0 0 0 0\n"
+                "cpus2 110 20 30 140 5 0 0 0 30 0 0 50 0 0 0 0\n")
+        def authors(worker, hostapd, dhcp, daemon):
+            return spec + f"{daemon} 1000000 5000000\n"
+        mask, text = self.ready_row(authors, pre=spec)
+        self.assertRegex(text, r"busy0=50 busy1=37$", "the busy shares must be the authored "
+                         "deltas\n" + text)
+
+    def test_a_member_whose_identity_born_differs_prints_late(self):
+        # The identity file's start ticks are checked against the live task:
+        # hostapd.child names a pid the fixture serves with other start
+        # ticks, so the identity does not hold and the member is late.
+        def authors(worker, hostapd, dhcp, daemon):
+            return (f"waa-daemon 1000000 5000000\n"
+                    f"proc {hostapd} {int(self.born_of(hostapd)) + 3} {int(self.born_of(hostapd)) + 3} 2 0 0 0\n"
+                    f"{hostapd} 0 2000000\n")
+        mask, text = self.ready_row(authors)
+        self.assertIn("h=late", text, "a mismatching identity must read as late\n" + text)
+
+    def test_a_dead_journalled_guard_prints_late(self):
+        # guard.child names a dead pid: the row must not sample it. The
+        # failure edge samples at once, so the identity cannot be replaced.
+        self.ts_file("waa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        (self.ap / "guard.child").write_text("1 1\n")
+        self.fail_the_start()
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertIn("g=late", row[1], "a dead identity must read as late\n" + row[1])
+
+    def test_a_live_journalled_guard_prints_numbers(self):
+        # guard.child names a live stand-in process: the row must sample it
+        # (its authored wait is 7 ms), so a guard that is always reported
+        # late goes red.
+        self.ts_file("waa-daemon 1000000 0\n")
+        self.start(bus=False, ready=False)
+        sleeper = self.launch(["/usr/bin/python3", "-c", "import time; time.sleep(90)", str(self.root)])
+        born = self.born_of(sleeper.pid)
+        (self.ap / "guard.child").write_text(f"{sleeper.pid} {born}\n")
+        self.ts_file(f"waa-daemon 1000000 0\nproc {sleeper.pid} {born} {born} 0 0 0 0\n"
+                     f"{sleeper.pid} 7000000 0\n")
+        self.fail_the_start()
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        row = re.search(r"^\d+ (ap_cpu win_ms=.*)$", self.log(), re.M)
+        self.assertIsNotNone(row)
+        self.assertRegex(row[1], rf"g=\S+/0/7 ", "a live journaled guard must be sampled\n" + row[1])
+
+    def test_no_netlink_socket_reaches_the_worker_or_survives_the_end(self):
+        # The fixture traces the TASKSTATS socketpair's inodes: neither end
+        # may appear among the worker's descriptors, and the request end must
+        # be gone from the daemon after the row.
+        trace = self.root / "ts-trace"
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.ts_file(f"waa-daemon 1000000 5000000\ntrace {trace}\n")
+        self.start(bus=False, ready=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged("ap_cpu ", AP_STALL_WATCHDOG)
+        wait_for(lambda: trace.exists() and "netlink-fd" in trace.read_text(), AP_STALL_WATCHDOG)
+        inodes = {line.split()[2] for line in trace.read_text().splitlines()
+                  if " netlink-fd " in line or " netlink-peer " in line}
+        self.assertTrue(inodes)
+        worker_links = set()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if cmdline.endswith(b"\0") and str(self.env["WAA_AP"]).encode() + b"\0up\0" in cmdline:
+                worker_links = {os.readlink(f"/proc/{entry.name}/fd/{fd}").split("/")[-1]
+                                for fd in os.listdir(f"/proc/{entry.name}/fd")}
+                break
+        self.assertTrue(worker_links, "the worker was not found")
+        self.assertFalse({f"socket:[{i}]" for i in inodes} & worker_links,
+                         f"the worker inherited the TASKSTATS socketpair: {sorted(worker_links)}")
+        fd_inode = next(l.split()[2] for l in trace.read_text().splitlines()
+                        if " netlink-fd " in l)
+        daemon_links = {os.readlink(f"/proc/{self.daemon.pid}/fd/{fd}").split("/")[-1]
+                        for fd in os.listdir(f"/proc/{self.daemon.pid}/fd")}
+        self.assertNotIn(f"socket:[{fd_inode}]", daemon_links,
+                         "the end left the TASKSTATS socket open")
+
+    def test_guard_child_gone_after_the_orderly_stop(self):
+        # ap.sh's cleanup removes guard.child with the session's records.
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False)
+        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        wait_for(lambda: (self.ap / "guard.child").exists(), AP_STALL_WATCHDOG)
+        self.stop_daemon()
+        try:
+            wait_for(lambda: not (self.ap / "guard.child").exists(), AP_STALL_WATCHDOG)
+        except AssertionError:
+            self.fail("guard.child survived the orderly down")
+
+    def test_the_first_chain_keeps_the_coordinators_stdin_open(self):
+        # The row's begin must never close inherited descriptors: the ARM
+        # shard lost the worker's credentials stdin to a close of fd 0 (the
+        # zero-initialized state made the close guard close it, and the
+        # failed netlink socket left the slot free for the worker's
+        # credentials, which ap.c's cleanup then closed). With the bug the
+        # begin's own netlink socket occupies fd 0; healthy, fd 0 keeps its
+        # inherited target.
+        self.start(bus=False, ready=False)
+        self.logged("ap_start bds=", AP_STALL_WATCHDOG)
+        target = os.readlink(f"/proc/{self.daemon.pid}/fd/0")
+        self.assertFalse(target.startswith("socket:"),
+                        f"the coordinator's stdin became {target}: the chain's begin closed it")
+
     def test_ready_marker_on_poll_return_precedes_status(self):
         self.use_clock()
         publish = self.ap / "ready-on-poll"
@@ -3146,10 +3875,17 @@ class Trial(unittest.TestCase):
 
     def block_ap_sleep(self, condition):
         sleep = self.root / "bin/sleep"
+        # Stock BusyBox 1.19.2 on the 3.0.35 kernel: TERM delivered after
+        # fork but before exec is caught. The child went on to sleep 1 s.
+        # Hold that disposition until the test supplies the actual edge.
+        os.mkfifo(self.root / "timer-block")
         sleep.write_text(f"""#!/bin/sh
 if [ "$1" = 1 ] && {{ {condition}; }}; then
+    exec 3<> "$FIXTURE/timer-block"
+    trap ': > "$FIXTURE/timer-resumed"; exec /bin/sleep 1' TERM
     echo "$$" > "$FIXTURE/waiting-sleep"
-    exec /bin/sleep 1800
+    read -r unused <&3
+    exit 1
 fi
 exec /bin/sleep "$@"
 """)
@@ -3180,6 +3916,7 @@ exec /bin/sleep "$@"
         pid = self.waiting_ap_sleep()
         marker.touch()
         self.logged("starting radio at uptime", AP_STALL_WATCHDOG)
+        self.assertFalse((self.root / "timer-resumed").exists(), "marker wake let the timer run its full tick")
         self.assertFalse(Path(f"/proc/{pid}").exists(), "marker wait sleep was not reaped")
         self.logged("reply=listen-ok", AP_STALL_WATCHDOG)
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
@@ -3271,6 +4008,7 @@ exec /bin/sleep "$@"
         up.write_text("1\n")
         up.replace(carrier)
         self.logged("ready at uptime", AP_STALL_WATCHDOG)
+        self.assertFalse((self.root / "timer-resumed").exists(), "carrier wake let the timer run its full tick")
         self.assertFalse(Path(f"/proc/{pid}").exists(), "carrier wait sleep was not reaped")
 
     @staticmethod
@@ -4253,6 +4991,8 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.env.update(FIXTURE=str(self.root), PATH=f"{bin}:" + os.environ["PATH"])
         # With FIXTURE set the address fixture is the radio's; this AP is ap.py's.
         (self.root / "address").symlink_to(self.ap / "address")
+        # ap.py models the associated station without launching the hostapd process.
+        (self.root / "hostapd-state").write_text("ENABLED\n")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
     def test_old_radio_keeps_session_measurements(self):
@@ -4472,6 +5212,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # The first power-save read is queued at activation. Its result and
         # the next three are consumed on later wakes. Three have the bit set.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
+                    "sto=0/0 "
                     "ps2=3/4/1/0/0 hfp=1 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
@@ -4585,7 +5326,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         """Reconnects are common in a car: four wireless sessions within a minute (one every 14 s), each with
         its dial, start and end rows. With the 6 KiB burst of v1.6.4 they overran the writer's credit and the
         detail rows yielded (counted on a later row); the first drive (cmu-20261124) lost 70 of them after
-        three sessions in two minutes. The 32 KiB burst (the sustained 56 B/s unchanged) keeps every row of
+        three sessions in two minutes. The 33 KiB burst (the sustained 56 B/s unchanged) keeps every row of
         four. The rows a session is read for (projection_activated, tcp_accepted, the stream and vwin rows,
         shim_ended, finish) are never the ones dropped."""
         self.use_clock(stepped=True)

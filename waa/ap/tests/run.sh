@@ -10,6 +10,7 @@ python3 "$tests/teardown.py"
 python3 "$tests/fallback.py"
 python3 "$tests/startup.py"
 python3 "$tests/startup.py" retry
+python3 "$tests/dhcp.py"
 python3 "$tests/rto.py"
 common=$(git -C "$tests" rev-parse --path-format=absolute --git-common-dir)
 main=$(dirname "$common")
@@ -37,4 +38,5 @@ printf '%s\n' "$nopath"
 case $nopath in *'PASS stock ash resolves'*) ;; *) exit 1;; esac
 echo 'PASS stock ARM BusyBox shell'
 python3 "$tests/stock.py" "$qemu" "$stock"
+python3 "$tests/dhcp.py" "$qemu" "$stock"
 python3 "$tests/hostapd_parse.py" "$qemu" "$stock"

@@ -671,7 +671,10 @@ class EvaluatorTest(unittest.TestCase):
 class PrivateRegressionTest(unittest.TestCase):
     """Key numbers of the two 2026-10-14 studies on the owner's recordings
     (Geofabrik extract 2026-10-13). Tolerances cover the studies' method
-    differences (hole fill, seed), not tuning."""
+    differences (hole fill, seed), not tuning. Point MX5DR_MAP_AID_DB at the
+    kept copy of that database (tunnels-v1-2026-10-13.json.gz), not at the
+    refreshed tunnels-v1.json.gz: a release refresh must never move these
+    numbers."""
 
     def test_studies_reproduced(self):
         report, _, _ = M.evaluate([os.environ["MX5DR_MAP_AID_LOGS"]], os.environ["MX5DR_MAP_AID_DB"])

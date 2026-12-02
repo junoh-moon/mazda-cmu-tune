@@ -120,6 +120,7 @@ proc_start() {
     { IFS= read -r proc_line < "/proc/$1/stat"; } 2>/dev/null || return 1
     set -- ${proc_line##*) }
     [ "$#" -ge 20 ] && [ "$1" != Z ] || return 1
+    proc_parent=$2
     proc_born=${20}
 }
 
@@ -129,6 +130,11 @@ identity() {
     [ -r "$s/$1.child" ] && read -r pid born < "$s/$1.child" || return 1
     case $pid in ''|*[!0-9]*|0|1) return 1;; esac
     proc_start "$pid" && [ "$proc_born" = "$born" ] || return 1
+    # A just-forked child may still have this shell's argv. Only its parent
+    # may stop it in that gap, with both its forked PID and journal verified.
+    if [ "${2:-}" = stop ] && [ "$proc_parent" = "$$" ]; then
+        case $1/$pid in hostapd/"${host_pid:-}"|dhcp/"${dhcp_pid:-}") return 0;; esac
+    fi
     tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | has_line "$s/$1.conf"
 }
 
@@ -224,11 +230,11 @@ KIND
 # was still in its driver teardown after the old 3 s.
 stop_child() {
     child=$1
-    if identity "$child"; then
-        kill -TERM "$pid" || { identity "$child" && return 1; }
+    if identity "$child" stop; then
+        kill -TERM "$pid" || { identity "$child" stop && return 1; }
         stop_end=$(($(uptime_ms) + ${2:-3} * 1000))
-        while identity "$child" && [ "$(uptime_ms)" -lt "$stop_end" ]; do sleep 0.2; done
-        if identity "$child"; then
+        while identity "$child" stop && [ "$(uptime_ms)" -lt "$stop_end" ]; do sleep 0.2; done
+        if identity "$child" stop; then
             error "$child did not stop, keeping ownership record"; return 1
         fi
     fi
@@ -341,8 +347,9 @@ cleanup() {
         [ "$#" != 4 ] || log "teardown_kernel remove_peer_failed=$(($3 - $1)) hw_recovery=$(($4 - $2))"
     fi
     [ "$clean_rc" = 0 ] || return 1
-    rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/hostapd.plain" "$s/dhcp.conf" "$s/leases" \
-        "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" || return 1
+    rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/hostapd.plain" "$s/dhcp.conf" "$s/dhcp.life" "$s/dhcp.control" "$s/leases" "$s/leases.tmp" \
+        "$s/hostapd.start" "$s/dhcp.start" "$s/hostapd.child.tmp" "$s/dhcp.child.tmp" \
+        "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" "$s/guard.child" || return 1
     log 'session resources released'
 }
 
@@ -396,7 +403,9 @@ stock_marker_ready() { [ -f "$marker" ]; }
 # A trapped signal interrupts ash's wait even if the child is still alive.
 wake_radio_tick() {
     if [ -n "$radio_sleep" ] && "$1"; then
-        kill "$radio_sleep" 2>/dev/null || :
+        # Before exec, stock ash's timer can still catch the supervisor's
+        # TERM and sleep the full second. This PID is our own fallback sleep.
+        kill -KILL "$radio_sleep" 2>/dev/null || :
     fi
 }
 
@@ -451,7 +460,7 @@ preflight() {
         fi
         elapsed=$((elapsed+1))
     done
-    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    if pidof hostapd wpa_supplicant udhcpd waa-dhcp >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     read -r flags < "$sys/flags" || die 'cannot read wlan0 flags'
     [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
@@ -497,7 +506,7 @@ RULES
 recheck_owner() {
     diag=preflight_evidence
     mode_query; [ "$?" != 1 ] || die "$why"
-    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    if pidof hostapd wpa_supplicant udhcpd waa-dhcp >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
     is_managed "$kind" || die 'wlan0 is not idle in managed mode'
@@ -517,32 +526,32 @@ start_evidence() {
 
 start_child() {
     child=$1; shift
-    # The child holds the session lock through journaling. Even if the parent
-    # dies here, recovery sees a complete identity before it can obtain the lock.
     # Appending lets the guard cap the file on the RAM disk in place (adv1 C5).
-    : > "$s/$child.log" || die "cannot create $child.log"
-    sh -c 'p=$$; born=$(awk "{print \$22}" "/proc/$p/stat") || exit 1
-        printf "%s %s\n" "$p" "$born" > "$1.tmp" && mv "$1.tmp" "$1" || exit 1
-        shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >>"$s/$child.log" 2>&1 &
+    child_output=$s/$child.log
+    : > "$child_output" || die "cannot create $child.log"
+    # Stock udhcpd prints the leased address even without verbose output.
+    if [ "$child" = dhcp ] && [ "$stock_dhcp_only" = yes ]; then child_output=/dev/null; fi
+    # Open both ends first. The child takes a read-only descriptor before
+    # dropping its copy of the writer. Loss of the parent then delivers EOF.
+    exec 7<>"$s/$child.start" || die "cannot open $child start gate"
+    sh -c 'IFS= read -r go <&6 && [ "$go" = go ] || exit 1
+        exec 6<&- 9>&-; exec "$@"' sh "$@" 6<"$s/$child.start" 7>&- 8>&- </dev/null >>"$child_output" 2>&1 &
     started_pid=$!
     case $child in
         hostapd) host_pid=$started_pid; now; hostapd_up=$now_up;;
         dhcp) dhcp_pid=$started_pid;;
     esac
-    # The journal is the child's first command: polled in tenths of a second for
-    # about 3 s (whole seconds cost the car's start about 2 s; fractional sleep
-    # runs on its BusyBox 1.19.2, stop_child uses it too).
-    polls=0
-    while [ "$polls" -lt 30 ]; do
-        [ ! -s "$s/$child.child" ] || return 0
-        kill -0 "$started_pid" 2>/dev/null || return 1
-        sleep 0.1
-        polls=$((polls+1))
-    done
-    [ -s "$s/$child.child" ] || {
-        kill "$started_pid" 2>/dev/null || :
+    # The launcher retains the session lock until it receives the grant.
+    # The rename takes no writer with it, even if the supervisor dies in mv.
+    { proc_start "$started_pid" &&
+        printf '%s %s\n' "$started_pid" "$proc_born" > "$s/$child.child.tmp" &&
+        mv "$s/$child.child.tmp" "$s/$child.child" 7>&- &&
+        { [ -f "$s/stop" ] || printf 'go\n' >&7; }
+    } || {
+        exec 7>&-
         die "could not journal $child"
     }
+    exec 7>&-
 }
 
 start_stop_check() {
@@ -550,6 +559,62 @@ start_stop_check() {
     log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
     start_evidence
     exit 0
+}
+
+fast_dhcp=no
+stock_dhcp_only=no
+start_dhcp() {
+    if [ -n "${WAA_DHCP:-}" ] && [ -n "${WAA_GUARD:-}" ] && [ "$stock_dhcp_only" = no ]; then
+        fast_dhcp=yes
+        if { [ -p "$s/dhcp.life" ] && [ -p "$s/dhcp.control" ] ||
+            mkfifo "$s/dhcp.life" "$s/dhcp.control"; } &&
+            start_child dhcp "$WAA_DHCP" --ap-dhcp "$s/dhcp.conf" "$ap_ip"; then
+            return 0
+        fi
+        dhcp_fallback startup
+    else
+        start_child dhcp udhcpd -f "$s/dhcp.conf"
+    fi
+}
+
+dhcp_fallback() {
+    [ "$fast_dhcp" = yes ] || return 1
+    fast_dhcp=no
+    stock_dhcp_only=yes
+    start_stop_check
+    stop_child dhcp || return 1
+    # stop_child has confirmed the child is gone, or could not identify it at
+    # all (the journal unreadable or damaged, a failed /proc read) and killed
+    # nothing. Wait for the status only once the child is dead or a zombie,
+    # bounded to about 1 s (20 x 0.05 s, fractional sleep works in the stock
+    # 1.19.2 BusyBox): a death still finishing in the kernel (the guard's
+    # POLLHUP wakes this fallback within milliseconds of the exit) hides from
+    # the quick zombie check, and the row naming the child's exit code would
+    # be lost. When the bound runs out on a child that is alive, say so and go
+    # on to the stock replacement anyway: waiting would block the worker for
+    # good, where master ended this case by itself. After the row the child
+    # is killed when it is still this shell's own child (the /proc parent
+    # check makes killing a process whose journal identity was lost safe:
+    # only a pid this shell does not own is spared) and reaped, so no
+    # unstopped native child keeps UDP 67 against the stock replacement's
+    # bind.
+    if [ -n "${dhcp_pid:-}" ]; then
+        n=0
+        while kill -0 "$dhcp_pid" 2>/dev/null && [ "$(awk '{print $3}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != Z ] && [ "$n" -lt 20 ]; do sleep 0.05; n=$((n+1)); done
+        if [ "$n" -lt 20 ]; then wait "$dhcp_pid"; log "dhcp exited status=$?"; else log 'dhcp exit unconfirmed'; [ "$(awk '{print $4}' "/proc/$dhcp_pid/stat" 2>/dev/null)" != "$$" ] || { kill -KILL "$dhcp_pid" 2>/dev/null; wait "$dhcp_pid"; }; fi
+    fi
+    # The guard's request names its cause in one word (hup: the lifetime FIFO
+    # hung up, socket: the socket is definitely gone, unknown: three
+    # unreadable samples in a row); a request without a word (an old guard)
+    # and a startup fallback (the child exited before ready) stay readable on
+    # the same row. No address or name goes into it.
+    case $1 in
+        startup) why=exit;;
+        *)
+            case ${2:-} in hup|socket|unknown) why=$2;; *) why=unknown;; esac;;
+    esac
+    log "dhcp_fallback phase=$1 why=$why"
+    start_child dhcp udhcpd -f "$s/dhcp.conf"
 }
 
 carrier_ready() {
@@ -596,18 +661,21 @@ start_ap() {
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
-    # The same for a stop that came while hostapd journalled itself: no DHCP.
+    # The same for a stop during the hostapd journal handoff: no DHCP.
     [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }
-    start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
+    start_dhcp || die "could not start dhcp, inspect $s/dhcp.log"
     wait_link
     rounds=0
     while [ "$rounds" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
         start_stop_check
         rounds=$((rounds+1))
         if facts start; then ready_facts=yes; return 0; fi
+        if [ "$fast_dhcp" = yes ] && ! kill -0 "$dhcp_pid" 2>/dev/null; then
+            dhcp_fallback startup || die 'could not start fallback DHCP'
+        fi
         sleep 1
         identity hostapd || { failed='hostapd exited during readiness'; fell=tuned-exited; return 1; }
-        identity dhcp || die 'DHCP exited during readiness'
+        identity dhcp || dhcp_fallback startup || die 'DHCP exited during readiness'
     done
     # The readiness check below names everything else (and a plain file that
     # never enabled): only a tuned hostapd that never enabled falls back.
@@ -740,6 +808,12 @@ unset key
 proc_start "$$" || die 'cannot identify supervisor'
 supervisor_born=$proc_born
 : > "$s/leases" || die 'cannot create lease file'
+set -- "$s/hostapd.start" "$s/dhcp.start"
+if [ -n "${WAA_DHCP:-}" ] && [ -n "${WAA_GUARD:-}" ]; then
+    set -- "$@" "$s/dhcp.life" "$s/dhcp.control"
+fi
+# start_dhcp handles a failure of the optional native DHCP FIFOs as usual.
+mkfifo "$@" || { [ -p "$s/hostapd.start" ] && [ -p "$s/dhcp.start" ]; } || die 'cannot create child start gates'
 flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
@@ -842,22 +916,46 @@ else
     log "tcp_tune rto_min=failed rc=$?"
 fi
 [ ! -f "$s/stop" ] || exit 0
-{
-    printf '%s %s %s\n' "$owner" "$$" "$supervisor_born" &&
-    if read -r host_id < "$s/hostapd.child" && read -r dhcp_id < "$s/dhcp.child"; then
-        printf 'v2 %s %s %s %s %s %s %s\n' "${facts_up:--}" "$ip" "$bssid" "$freq" "$dhcp" "$host_id" "$dhcp_id"
-    fi
-} > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
+write_ready() {
+    {
+        printf '%s %s %s\n' "$owner" "$$" "$supervisor_born" &&
+        if read -r host_id < "$s/hostapd.child" && read -r dhcp_id < "$s/dhcp.child"; then
+            printf 'v2 %s %s %s %s %s %s %s\n' "${facts_up:--}" "$ip" "$bssid" "$freq" "$dhcp" "$host_id" "$dhcp_id"
+        fi
+    } > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready"
+}
+write_ready || die 'cannot mark AP ready'
 now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
 # Both generated configurations pin disassoc_low_ack=0, the stock default.
-log "ready at uptime $now_up, channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=0 uapsd=0 hostapd_up=${hostapd_up:--} carrier_up=${carrier_up:--} enabled_up=${enabled_up:--} facts_up=${facts_up:--} link_polls=$link_polls facts_rounds=$facts_rounds"
+# dhcp= names the serving child, so a SAVE LOGS can tell a native start from
+# one that already fell back to the stock applet.
+dhcp_path=stock
+[ "$fast_dhcp" != yes ] || dhcp_path=native
+log "ready at uptime $now_up, channel=$actual_chan dhcp=$dhcp_path start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=0 uapsd=0 hostapd_up=${hostapd_up:--} carrier_up=${carrier_up:--} enabled_up=${enabled_up:--} facts_up=${facts_up:--} link_polls=$link_polls facts_rounds=$facts_rounds"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'
-    "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" &
+    guard_output=/dev/null
+    [ "$fast_dhcp" != yes ] || guard_output=$s/dhcp.control
+    WAA_DHCP_FAST="$fast_dhcp" "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" > "$guard_output" &
     guard_pid=$!
+    if [ "$fast_dhcp" = yes ]; then
+        # The guard's existing poll loop emits only a failure and its recovery.
+        # A guard exit also closes the pipe and wakes this read.
+        while IFS= read -r event; do
+            [ ! -f "$s/stop" ] || break
+            case $event in
+                fallback*) dhcp_fallback running "${event#fallback }" || die 'could not start fallback DHCP';;
+                ready)
+                    if [ "$stock_dhcp_only" = yes ] && dhcp_live; then
+                        # Preserve the original facts and their age.
+                        write_ready || die 'cannot update DHCP identity'
+                    fi;;
+            esac
+        done < "$s/dhcp.control"
+    fi
     wait "$guard_pid"
     guard_rc=$?
     # A signal interrupts wait, runs the stop trap, and the guard observes stop.

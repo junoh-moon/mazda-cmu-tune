@@ -168,11 +168,20 @@ int ap_down_needed(void);
 void ap_log_sync(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);
+/* The running worker supervisor's pid, -1 once it is reaped or before a start. */
+long long ap_worker_pid(void);
 void ap_wake_waiter(const char *file);
 void ap_logs(void);
 int ap_log_fd(void);
 void ap_reap_pending(void);
 int ap_preflight_owner(void);
 int ap_marker_wait_expired(void);
+/* place.c: the AP start chain's CPU placement row, one per AP start. The
+ * begin snapshot is taken as the worker is forked; the row is written when the
+ * daemon accepts the worker's ready marker or the start fails or times out. */
+void place_chain_begin(void);
+void place_chain_sample(void);
+void place_chain_end(void);
 int ap_guard(int argc, char **argv);
+int process_generation_live(long long pid, unsigned long long generation);
 #endif

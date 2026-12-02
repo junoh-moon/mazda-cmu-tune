@@ -101,8 +101,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
 print("PASS busy NMS, DHCP failure rollback, live status, repeated up/down and cleanup")
 
 # The happy path from the radio start to ready (car, v1.6.3: 12.1 s; each readiness read of the
-# facts costs 1-2 s of spawns there): a child's journal is polled for in tenths of a second, not
-# whole seconds, and the facts that ended the wait are not read again at once. A read that finds
+# facts costs 1-2 s of spawns there): journal each launch without a timer, and do not read the
+# facts that ended the wait again at once. A read that finds
 # everything ready is the one that checks the two firewall rules (the && chain stops earlier
 # otherwise), so the rule checks count those reads; add_rules makes the first two.
 with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
         calls = (d / "calls").read_text().splitlines()
         first_read = next(i for i, c in enumerate(calls) if c.startswith("hostapd_cli ") and c.endswith(" status"))
         waits = [c.split()[2] for c in calls[:first_read] if c.startswith(f"sleep {p.pid} ")]
-        assert "1" not in waits, calls[:first_read]
+        assert not waits, f"child startup waited on timers: {waits}"
         assert sum(c.startswith("iptables -C ") for c in calls) == 4, calls
         # What a live status accepts: hostapd's BSSID (a unicast address, any case, never all
         # zero), the AP's own /24 on wlan0, and DHCP's identity holding the UDP port 67 socket.
@@ -155,4 +155,4 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
         if p.poll() is None:
             p.terminate()
             p.wait(10)
-print("PASS the start polls for its children and reads the ready facts once")
+print("PASS child startup without timer waits and one full readiness check")

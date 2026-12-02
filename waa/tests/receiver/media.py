@@ -161,13 +161,18 @@ def play_script(link, channel, codec, ops, step=21333, sent=None):
     stamp, index = int(time.time() * 1e6), 0
     for op in ops:
         if op[0] in ("u", "burst"):
+            # "u": each unit due step us after the op's first one, as a phone paced by its audio clock (a pump of step
+            # after each send ran about 12 % slow: the send and the wake-up add ~3 ms per unit, and the device
+            # starved: zero runs in the capture, s145)
+            due = time.monotonic()
             for frame in op[1]:
                 link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
                 if sent is not None:
                     sent.append(time.monotonic())
                 index += 1
                 if op[0] == "u":
-                    link.pump(step / 1e6)
+                    due += step / 1e6
+                    link.pump(due - time.monotonic())
         elif op[0] == "gap":
             link.pump(op[1])
         elif op[0] == "restart":

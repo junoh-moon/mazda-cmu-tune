@@ -1,5 +1,6 @@
 """Stock-owner refusals, stale-stop admission and crash recovery with the real AP worker."""
 
+import os
 import subprocess
 import tempfile
 import time
@@ -28,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     dd.write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
     dd.chmod(0o755)
     for marker, value, why in [
-        ("other-daemon", "1", "already owns"),
+        ("other-daemon", "udhcpd", "already owns"),
         ("kind", "AP", "managed mode"),
         ("address", "1", "IPv4 address"),
         ("policy", "ACCEPT", "INPUT policy"),
@@ -136,3 +137,40 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
 print(
     "PASS four stock refusals, child exit status, stale stop, crash and link restoration"
 )
+
+# Lose the supervisor while its child's journal rename is in flight. Once the
+# rename returns, the waiting program must have no authority to start on its own.
+for child, command in (("hostapd", "hostapd "), ("dhcp", "udhcpd ")):
+    with tempfile.TemporaryDirectory(prefix="waa-ap-journal-") as tmp:
+        d = Path(tmp)
+        env = radio_fixture(d)
+        (d / "kind").write_text("managed")
+        env["WAA_STATE"] = str(d / "state")
+        (d / "state").mkdir(mode=0o700)
+        env["HOLD_JOURNAL"] = str(d / "ap" / (child + ".child"))
+        mv = d / "bin/mv"
+        mv.write_text('#!/bin/sh\nif [ "$2" = "$HOLD_JOURNAL" ]; then\n'
+                      '    : > "$FIXTURE/at-rename"\n'
+                      '    read -r release < "$FIXTURE/release" || exit 1\nfi\n'
+                      'exec /bin/mv "$@"\n')
+        mv.chmod(0o755)
+        os.mkfifo(d / "release")
+        # Keep the fixture writer open so a failed start cannot hang teardown.
+        with open(d / "release", "r+b", buffering=0) as release, subprocess.Popen(
+            [ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE, text=True
+        ) as worker:
+            try:
+                worker.stdin.write(creds)
+                worker.stdin.close()
+                wait_worker(worker, (d / "at-rename").exists, child + " journal publication")
+                worker.kill()
+                worker.wait(5)
+            finally:
+                release.write(b"go\n")
+                down = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=25)
+            assert down.returncode == 0, down.stderr
+        assert not any(line.startswith(command) for line in (d / "calls").read_text().splitlines()), (
+            child + " started after its supervisor died during journaling")
+        assert (d / "kind").read_text() == "managed" and not (d / "address").exists()
+        assert not (d / "rules").read_text() and not list((d / "ap").glob("*.child"))
+print("PASS a supervisor lost during journal publication cannot launch either child")

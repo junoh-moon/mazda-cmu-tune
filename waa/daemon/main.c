@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "dhcp.h"
 #include "arm.h"
 #include "receiver_pin.h"
 #include "fwread.h"
@@ -1078,6 +1079,9 @@ static int ap_marker_ready(void)
         d.pending_ready_ms = d.ready_ms = wpp_now_ms();
         if (!note_checkpoint("ap_checkpoint ap_ready_ms=%lld dial=%u", (long long)d.ready_ms, d.dial_id))
             note("ap_checkpoint_failed errno=%d", errno);
+        /* The row's end edge runs here, at the first ready observation, and
+           only its journal append waits for the publication point. */
+        place_chain_sample();
     }
     return 1;
 }
@@ -1779,6 +1783,7 @@ static int run(void)
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = alive && !d.record.stopped && !d.ap_released && ap_marker_ready();
             if (!alive || d.record.stopped || d.ap_released || (!ready && (d.ready_ms > 0 || now >= ap_until))) {
+                place_chain_end(); /* the start's CPU placement row: the chain ended without acceptance */
                 int waiting = d.phase == WAIT_AP ||
                               (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
                 note("ap-unavailable offers=suspended");
@@ -1824,6 +1829,7 @@ static int run(void)
                 ap_logs();
                 resource_point("ap-ready");
                 ap_sampled = 1;
+                place_chain_end(); /* the start's CPU placement row, at the accepted-ready edge */
                 no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
                 no_dial_at = d.ready_ms + no_dial_ms;
             }
@@ -2162,6 +2168,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--receiver-pin"))
         return receiver_pin_verify();
+    if (argc > 1 && !strcmp(argv[1], "--ap-dhcp"))
+        return ap_dhcp(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
     int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");

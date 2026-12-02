@@ -36,7 +36,7 @@ DISCONNECTED --on_connect--> CONNECTED (session state reset, counters kept)
   restart_offer(now) → a fresh StartRequest on the open link (one, even if called repeatedly before it
               is queued; waits for set_ap if the AP is down); the handshake-idle timer restarts
   any message, any order, any number of times:
-    2 InfoRequest   → InfoResponse{ssid, key, bssid, 8, 0}  (each time; held until the AP is ready)
+    2 InfoRequest   → InfoResponse{ssid, key, bssid, 8, 0}  (held until the AP is ready, up to 16 pending)
     8 PingRequest   → PingResponse{same timestamp}
     1 StartRequest  → StartResponse{ip, port, 0}, or {status -6} while the AP is down (decided when the
                       answer is queued); event PHONE_REQUESTED_START(the status actually queued)
@@ -54,10 +54,10 @@ DISCONNECTED --on_connect--> CONNECTED (session state reset, counters kept)
 ```
 
 Answers are queued in arrival order while the output has room. When the output buffer (2048
-bytes) is full, nothing blocks and no protocol state is lost. A StartRequest is held as a flag,
+bytes) is full, the caller keeps running. A head-unit StartRequest is held as a flag,
 and InfoRequest and phone-StartRequest answers as counters (up to 16 each). The last 8 ping
-timestamps are kept. All of them are queued as the caller drains. Only pings beyond 8 are dropped (counted in `pings_dropped`), because
-the phone merely logs unanswered pings (§3.1 step 2).
+timestamps are kept (`pings_dropped` counts evictions). Excess InfoRequests or phone StartRequests increment `pending_dropped` and raise PENDING_OVERFLOW.
+Deferred work drains in priority order: head-unit Start, phone Start replies, ready Info replies, then pings.
 
 The timeouts are named constants in `wpp_hu.h`, each with its spec section:
 `WPP_PHONE_FIRST_MSG_TIMEOUT_MS` (12 s), `WPP_PHONE_INFO_RESPONSE_TIMEOUT_MS` (3 s) ×
@@ -79,8 +79,8 @@ so a continuous input stream cannot starve replies, timers or the caller's other
 - **Legacy flow only, never a VersionRequest.** See "Review decisions (round 2)".
 - **AP or receiver not ready at connect.** The coordinator can call `wpp_hu_hold(h, now_ms)` to queue one empty type-9 frame. The call is idempotent per connection. The queued frame suppresses FIRST_FRAME_LATE. A later `set_ap` queues the pending first StartRequest and starts the handshake idle timer. Calling restart_offer as well would send a duplicate. With neither a hold nor an offer, the core still reports FIRST_FRAME_LATE after 12 s.
 - **Re-offer.** After the user leaves AA the RFCOMM link can stay open. A fresh head-unit
-  StartRequest is what offers projection again (§6, §9c). `wpp_hu_restart_offer` provides it; the
-  daemon decides when (a CMU user action, per §9c). Each RFCOMM connection starts a fresh WPP session.
+  StartRequest is what offers projection again (§6, §9c).
+  `wpp_hu_restart_offer` provides it; the shipped daemon never calls it (it has no CMU user-action input). Each RFCOMM connection starts a fresh WPP session.
 - **Oversize length is fatal.** RFCOMM is a reliable stream, so a length above 1024 means the
   stream is broken. The decoder does not try to resync. It stops (sticky), and the caller closes
   the link so the phone re-dials.
@@ -112,8 +112,8 @@ so a continuous input stream cannot starve replies, timers or the caller's other
 
 ```
 cd waa
-make test                    # host: unit, fuzz-lite, C-vs-Python vectors, ASan/UBSan run, PTY e2e
-sh tests/wpp/run_arm.sh      # ARM: m3 gcc 4.9 build, glibc <= 2.11 check, all of the above under qemu-arm
+make test                    # host: unit, fuzz-lite, C-vs-Python vectors, PTY e2e; ASan/UBSan when supported
+sh tests/wpp/run_arm.sh      # ARM: m3 gcc 4.9, glibc <= 2.11, unit/fuzz/smallcap/PTY, vectors and fake-phone e2e under qemu-arm
 make test-arm                # same script; GNU make reports its SKIP (77) as its own error 2
 ```
 

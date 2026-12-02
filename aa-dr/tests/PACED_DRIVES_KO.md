@@ -31,8 +31,8 @@ stay on real primitives: stepping their clock would make the check meaningless.
 
 ## Stepped clock
 
-`MX5DR_TEST_STEP_CLOCK` is defined only for the `test_worker_beta` and
-`test_worker_session` builds in `aa-dr/Makefile` and `tests/run_arm_all.sh`.
+`MX5DR_TEST_STEP_CLOCK` is defined for the `test_worker_beta` and
+`test_worker_session` targets in `aa-dr/Makefile` and `tests/run_arm_all.sh`. The G10 build also links the fixture into the beta and soak binaries, with real time during the soak.
 Both test builds must define it: the first ARM run went red because that
 second build lacked the macro, so the worker never acknowledged and the
 fixture's 2 s watchdog fired (`k-s125h-arm-1130-030126`,

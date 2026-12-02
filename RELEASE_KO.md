@@ -24,11 +24,11 @@ INSTALL 도중 CMU TUNE 설치를 마치고 AA DR을 교체하기 전에 전원�
 
 - 순서는 `check` → (AA DR이 바뀌었으면 `aadr` → `pin`) → `unified` → `draft`입니다. pin 커밋이 aadr와 unified 사이에 있어야 하므로 전부를 한 번에 하는 명령은 없습니다.
 - 결과: AA DR은 `out/aadr-gates/<커밋>-<n>/SUMMARY.txt`, 통합 릴리즈는 `out/release-vX.Y.Z/CI_SUMMARY.txt`입니다. 한 줄에 한 단계(결과, 걸린 시간, 메모)이고, 로그는 같은 폴더에 남습니다. 요약 파일은 처음부터 `result: incomplete`로 쓰고 단계가 끝날 때마다 한 줄씩 더합니다. 종료 코드는 0 통과, 1 실패, 3 통과했지만 단축 실행(`REL_SOAK=fast` 포함)입니다.
-- `unified`는 SKIP이나 도구·입력이 없거나 root라서 건너뛴 검사를 실패로 봅니다. 셸 특성상 건너뛰는 검사는 실패가 아니고 그 줄에 `skips=N`으로 적습니다. meters_daemon만 한 번 다시 돌리고 요약에 적습니다.
+- `unified`는 SKIP이나 도구·입력이 없거나 root라서 건너뛴 검사를 실패로 봅니다. 셸 특성상 건너뛰는 검사는 실패가 아니고 그 줄에 `skips=N`으로 적습니다. meters_daemon도 다른 검사처럼 한 번 실행해 그 결과를 요약에 적습니다.
 - e2e 시험(`tests/e2e_release_test.py`)은 순정 rootfs, 차량 export, qemu-arm을 `release.conf`의 값(`E2E_ROOTFS`, `E2E_EXPORT`, `E2E_QEMU` 환경 변수)으로 받습니다. 직접 돌릴 때 변수가 없으면 저장소 안의 기본 경로를 씁니다.
 - `draft`는 CI_SUMMARY.txt가 그 ZIP(버전, 커밋, sha256)의 것이고 통과일 때만 실행됩니다(`--accept-summary`로 넘기면 그 사실을 `ci/draft-notes.md`에 덧붙인 노트로 올립니다). origin에 같은 태그가 다른 커밋을 가리키면 멈춥니다.
 - 무거운 명령은 `nice -n 10`으로 돌고 `private/research/.heavy.lock`을 잡습니다. 다른 무거운 작업이 잠금을 쥐고 있으면 바로 멈추고, `RELEASE_WAIT=1`이면 기다립니다. `RELEASE_DRY_RUN=1`이면 실행하지 않고 명령만 출력합니다.
-- `aadr`의 `stock` 단계는 무선 AA의 qemu 증명 셋(`waa/tests/aacfix`, `receiver`, `vwin`의 `run.sh`)도 돌립니다(합계 약 6분). 이 게이트의 SKIP(입력·도구 없음)은 언제나 실패이고, `check`가 그 입력(oem-aa-mod 0.10.0의 `libpatch-aap_service.so`·`resources/`, Python cryptography, bash)을 점검합니다.
+- `aadr`의 `stock` 단계는 무선 AA의 qemu 증명 셋(`waa/tests`의 aacfix·receiver·vwin·ping·vpudec·blm·e2e와 daemon ARM 시험)도 돌립니다(걸린 시간은 단계 기록에 남습니다). 이 게이트의 SKIP(입력·도구 없음)은 언제나 실패이고, `check`가 그 입력(oem-aa-mod 0.10.0의 `libpatch-aap_service.so`·`resources/`, Python cryptography, bash)을 점검합니다.
 - 리뷰(아래 3단계)와 게시·재다운로드 확인(7·8단계)은 아직 사람이 합니다.
 
 v1.1.0부터 릴리즈는 저장소 하나에서 나오는 USB ZIP 하나(`mazda-cmu-tune-vX.Y.Z.zip`)입니다. 이 ZIP에 CMU TUNE, mazda-aa-dr(`aa-dr/`), AA TOUCH(oem-aa-mod), DRIVE TOUCH(TouchTune)가 함께 들어 있습니다. 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
@@ -36,12 +36,15 @@ ZIP에 포함된 외부 파일의 출처와 라이선스는 [NOTICE.md](NOTICE.m
 
 ## 버전
 
-**다음 릴리즈 노트**
+**v1.6.10에 포함된 변경**
 
 - 무선 Android Auto를 켜고 AAC 설정으로 시작하면 지도 애니메이션에 최대 60 fps 대신 30 fps를 제안합니다. 그 부팅의 유선 연결에도 적용되며, 순정 설정으로 시작하면 60 fps를 유지합니다. 확인한 Android Auto 앱의 기본값에서는 800×480 영상의 인코더 목표 비트레이트가 약 5.1 Mbit/s에서 2.6 Mbit/s로 내려가므로, 움직이는 지도가 덜 선명해 보일 수 있습니다.
+- AA DR: 지하 차고에서 출발해 움직이기 시작하면 첫 GPS 고정, 1 km, 900초 또는 안전 종료 조건 중 먼저 오는 때까지 바퀴와 자이로로 추정한 방위를 계속 보냅니다(나선 경사로에서 순정 방위로 되돌아가지 않습니다). 정차 중 오래 이어진 NO_FIX 구간에서는 두 방위가 120° 넘게 다를 때만 추정 방위를 보냅니다.
+
+**다음 릴리즈 노트**
+
 - 휴대전화가 초당 60장 안팎을 보낼 때 화면 표시가 밀렸습니다. 핸즈프리 통화 중에는 휴대전화의 2.4 GHz 전파 사용 시간을 Wi-Fi와 Bluetooth 음성 연결이 나눠 씁니다.
 - 휴대전화가 30 fps 제안을 따르는지, 지도 반응과 애니메이션, 통화 음질이 어떻게 달라지는지는 실차에서 확인해야 합니다.
-- AA DR: 지하 나선 경사로에서 방위 보정이 연장된 동안에는 두 방위가 120° 이내로 가까워지면 지도에 보내는 화살표 방향이 오래된 순정 방위로 돌아가고, 다시 멀어지면 바퀴와 자이로로 추정한 방위로 바뀝니다.
 
 **v1.6.5 릴리즈 노트**
 

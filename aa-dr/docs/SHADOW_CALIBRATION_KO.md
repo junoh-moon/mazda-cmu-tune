@@ -57,12 +57,12 @@ GPS 참조는 고정 큐에서 대기한다. yaw 평균 구간이 나중에 도�
 
 ## 로그와 PC 판정
 
-- `shadow_calibration`: 1초 주기로 상태, 적용 영점, 후보, 분산, 근거 시각·개수, 적용 버전을 기록한다.
+- `shadow_calibration`은 1초마다 상태·적용 영점·후보·분산·근거 시각·개수·버전을 만듭니다. 통합 BETA의 persistent 프로필은 보통 10초 간격으로 보관합니다.
 - 기존 `shadow`: 각 위치에 적용된 `yaw_zero`, `calibration_version`을 추가한다.
 - `shadow_holdout`: BEGIN / COMPARED / END / ABORT와 오래된 미제출 GPS
   참조의 SKIPPED를 기록한다. 구간 ID, 기준점·참조·예측 시각, 비교 차이와
   적용 영점도 포함한다. 준비 단계의 중단과 SKIPPED는 구간 ID 0이며
-  SKIPPED는 cooldown을 재시작하지 않는다.
+  SKIPPED는 cooldown을 재시작하지 않습니다. 통합 BETA의 persistent 프로필은 BEGIN·END·ABORT만 남기고 COMPARED·SKIPPED는 생략 수로 셉니다.
 
 후속 소스의 `shadow_holdout`은 실제로 사용한 원본 위치의 `reference_call`과
 `reference_generation`도 기록합니다. 지연된 참조 큐의 Observation에서 값을

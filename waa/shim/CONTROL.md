@@ -131,7 +131,7 @@ activation fallback (B11):
    synchronously; it ends at once, nothing is owed, `ready` returns within about 1 s.
 6. `cleanup=unconfirmed` clears when the receiver later reports the old attempt's terminal status, or when
    a later session (wired) makes progress: the receiver runs one session at a time.
-7. The log rotates once: `log` and `log.1`, at most 2 × 128 KiB.
+7. The log rotates once: `log` and `log.1`, a 128 KiB threshold per file; the crossing row can add up to 299 B before the next append rotates it.
 
 **Changes in v3.2 (review round 4)** — one new command and one new field; a v3.1 daemon keeps working,
 but should adopt `listen` to close the stop-budget exposure:
@@ -183,7 +183,7 @@ but should adopt `listen` to close the stop-budget exposure:
 | `$WAA_DIR` (default `/tmp/waa`) | directory, jciAAPA's uid, mode 0700 | created when jciAAPA initialises |
 | `$WAA_DIR/ctl` | FIFO, 0600 | daemon writes commands |
 | `$WAA_DIR/state` | regular file, 0600 | the shim's only reply/status channel |
-| `$WAA_DIR/log`, `log.1` | regular files, 0600 | diagnostics (one rotation, ≤ 2 × 128 KiB), not an interface |
+| `$WAA_DIR/log`, `log.1` | regular files, 0600 | diagnostics (one rotation, 128 KiB plus up to 299 B per segment), not an interface |
 
 The files appear only in a process that has loaded `/jci/aapa/blmjciaapa.so` and reached the BLM's
 devmgr/CDRP registration (seconds after jciAAPA starts). The shim uses an existing directory, FIFO
@@ -198,6 +198,7 @@ a time (wait for its reply before sending the next). Open the FIFO with `O_WRONL
 containing NUL is discarded through its newline and answered `bad-command`.
 
 ```
+listen <ip> <port>
 arm <key> <ip> <port> [<name>]
 end
 status
@@ -282,8 +283,7 @@ The daemon observes everything through this file (inotify on `$WAA_DIR` for the 
 
 ## Guarantees and bounds
 
-- Nothing armed: wired AA is unaffected; every hook forwards the caller's own arguments and returns
-  the real result.
+- Nothing armed: wired AA events go to their stock handlers, except `aap_create_session`, which on an `aac` start can pass the derived XML (v3.6), so a cable session of that start gets the same 30 fps/AAC offer.
 - A USB AA attach always wins: the wireless attempt ends first; the USB session starts after the
   wireless session's cleanup. USB MTP attaches and CDRP device signals during an attempt are held in one
   queue and delivered in arrival order afterwards; a device that leaves while held is dropped with its

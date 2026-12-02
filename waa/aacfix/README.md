@@ -3,7 +3,7 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
-Its six state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`, `ping`, `gaps`) have one writer, `state.c`
+Its eight state files (`/tmp/waa-aac/{state,video,video-starts,inputs,chswap,vwin,ping,gaps}`) share the writer in `state.c`
 (`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
 over `<name>`, removed on failure; cancellation off for the write).
 
@@ -32,7 +32,7 @@ per Start in `defaulted`. A configuration that comes later wins (gate E2: 44.1 k
 with real AAC sessions, does the same: its decoder starts from a default AudioSpecificConfig built from the
 advertised sink format and replaces it when a valid MEDIA_MESSAGE_CODEC_CONFIG arrives. This is safe only because
 the adapter knows the player IS the AAC player (its codec taken at construction, 8a20e5a); c9d58ca was reverted
-for reading the codec from the shared block. A unit too large for ADTS passes unchanged (`oversize`; AAC-LC stereo
+for reading the codec from the shared block. At the AAC sink, a buffer over 2,048 bytes is treated as PCM (`pcm_bytes`); otherwise a unit whose ADTS frame would exceed 8,191 bytes passes unchanged (`oversize`) (AAC-LC stereo
 is at most 1536 bytes a frame). PCM players and every other call pass through untouched. The
 next definitions are resolved in the constructor. A configuration belongs to one player object: it is kept
 across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
@@ -204,7 +204,7 @@ any media player: the own path, PCM into the AAC sink, and the stock PCM media p
 advert after a verdict, the phone's PCM in an aac-mode start; gate cases P and M). The adapter is in aap_service's
 preload in every wireless start, stock mode or aac (`aa-dr/packaging/common.sh stage_waa_candidate`: the candidate
 configuration always carries it; the stream mode only chooses the attribute file); a start with wireless off never
-loads it, so a wired session has no state line. Per write: the device name and the zero scan, as before; the lock
+loads it. USB takeover of a wireless-start receiver retains the preload and can produce wired state. Per write: the device name and the zero scan, as before; the lock
 only for the one stamp; own AAC also samples the separate player meter. `dev_nz`: non-zero frames (reset at each AAC Start and at each play of the stock PCM media
 player, not at the rescue player's own play; gate case P2); `first_write_ms`: the session's first media push to the first non-zero write; `xrun`: writes answered -EPIPE.
 `own_fail`: the reason of the session's latest pipeline failure (`-` none), also when no verdict followed.
@@ -287,12 +287,12 @@ refusal; `push_fail`, any other answer, is counted on both framing paths but sta
 to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`) only for an adapter that
 reports no playback path. The ladder (SPEC.md "The design"; `waa/daemon/README.md` "Stream mode"): INSTALL runs
 this unit's decoder self-test and writes `aac` only when the marker says `pass`, otherwise `stock
-why=selftest-<reason>` (`aa-dr/packaging/common.sh` `waa_selftest_run`/`waa_selftest_default`); the daemon's start-time re-run and its
-1 s verdict poll write the same marker and mode rules. A derived session the adapter judged healthy keeps `aac`: `path=own` with `own_pcm>0`, or
-`path=stock` with wrapped/ADTS frames after the switch. `path=pcm` with rescued PCM and no AAC unit settles on
-`stock why=phone-pcm` at the session's end; a verdict (`aac-dead`, `aac-he`, `aac-unknown-player`) writes `stock`
-at once, in the running session; a session whose stock log shows a guidance Setup and no media Setup
-writes `stock why=no-media-setup` (daemon README, `stream_setup`). Nothing lifts `stock`: TURN ON and a rebaseline keep it until the next INSTALL.
+why=selftest-<reason>` (`aa-dr/packaging/common.sh` `waa_selftest_run`/`waa_selftest_default`); the daemon's start-time re-run applies the same marker and mode rules. Its
+1 s verdict poll applies the strike rules. Health that clears strike debt requires a verdict-free own path, at least 141 fed units,
+at least 288,768 PCM bytes, a rescue accept and a first device write. Two consecutive accepted wireless PCM-only sessions at the AAC sink
+select `stock why=phone-pcm`; a session can vote at the minute sample or at its end. A fresh decoder verdict requests PCM for this process.
+Decoder strikes on two different boots select persistent `stock why=aac-dead`. An intact wireless Setup trace with guidance only and no media activity can
+select `stock why=no-media-setup`; later AAC-advert media evidence can restore AAC within the same daemon lifetime (see `stream_setup_revoked`). Nothing lifts `stock` selected for decoder strikes or repeated phone PCM: TURN ON and a rebaseline keep it until the next INSTALL.
 The daemon rows are `stream` (whose `media=`/`aac_frames=` tell the truth: `aac_frames=own_units` on the own path),
 `stream-aac advert= path= own_units= own_pcm= own_first_ms= rescued= switch= offer_why= own_wait= session=`,
 `stream-repair`, `stream_verdict why= at= session=` and `stream_selftest <marker line>` at start.
@@ -438,8 +438,8 @@ by session and aligned with the radio rows from the same interval.
   lost row part, missed records and a new process. Gate case W3 (qemu, the stock player): the 6 s gap within the
   driver clock's bounds, counted, and the driver's 2 s from its last unit to its Stop as a lower bound.
 - Cost: on the audio path a few instructions per push under the existing lock; the thread's one wake a second, a
-  copy of a few events, a minute's fold (sorting at most 1,200 events) and one tmpfs write of at most 9 KB a
-  minute. Memory: 24 KiB ring, about 37 KiB of records.
+copy of a few events, a minute's fold (sorting at most 1,200 events) and a tmpfs write when a record finishes, deinit runs or a write needs retry.
+The writer buffer is 15,776 bytes including terminator space. The ring has 1,024 event slots; the publisher holds 1,200 more and eight formatted records.
 
 Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q in
 `gate.py`, and
@@ -482,8 +482,8 @@ the previous arrival, so an interval across Play is excluded. The state field
 `short=<minute>/<eight counts>:<end_ms>/<duration_ms>,…` uses semicolons between minutes
 and `-` for an empty sample. It is independent of the decoder and its sink probe. The daemon
 writes a compact `video_short` row from it; see the daemon README's "Short video arrival gaps".
-That row is a surplus-funded measurement: if the writer has no spare refill after the stall
-paths, the minute has no row and no loss report either; only a `short_overflow` receipt at
+That row uses a separate balance accumulated from refill left after stall paths. A stored balance can pay for a later minute even without new surplus.
+Insufficient balance or main-writer headroom suppresses the minute without an immediate loss report; only a `short_overflow` receipt at
 a teardown the surplus can pay for says how many minutes were refused.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
@@ -512,7 +512,7 @@ and its deinit keeps `starts=1` with `ended=1` (Codex V1; the daemon judges such
 The publisher thread: made with `PTHREAD_EXPLICIT_SCHED` and `SCHED_OTHER` (not the scheduling of the thread that
 asks first: aap_service runs some threads at real-time priorities; the inherited attributes only if the explicit ones
 are refused). Stack: its deepest call is the line of ten gaps; our frames are about 1 KB on ARM (`-fstack-usage`:
-`write_snap` 832 bytes, the 4 KiB line buffer is static, no other large automatic array) plus `snprintf`/`qsort` of
+`write_snap` was measured at 832 bytes in that build; the current 8 KiB line buffer is static) plus `snprintf`/`qsort` of
 libc; case VH measures the whole thread's high-water at about 11 KB of its 64 KiB in its AddressSanitizer build on
 x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
 again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
@@ -525,7 +525,7 @@ start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
 out_gap500 out_max out_at first_ms last_ms starts sid ended probe vdrop`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
-(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
+(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet[/ordered_lag_ms],…`, `oworst=at/gap,…`), and the
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
 a sliding window over the latest 128 arrivals, a few additions per frame). The optional `pics=<arrival ms>/<preceding picture gap ms>,…` records up to 128 recent picture gaps of at least 500 ms, in time order. It covers 90 seconds subject to that capacity. Codec parameter sets do not end a picture gap. The daemon joins these monotonic times to socket recoveries from the existing publication. The complete line must fit the 8 KiB buffer. An oversized publication is skipped (`VIDMON_LINE` in the small-buffer test). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
@@ -686,7 +686,7 @@ so the preload is safe only on the pinned build.
 Consecutive reports up to 500 ms apart form one episode, even across a minute
 boundary or during a continuous drag. Its window is the half-open second
 starting at the first report. The existing arrival and sink probes update at most
-two overlapping windows. They timestamp and count each picture under the
+two overlapping windows. The arrival side counts every nonempty push, including configuration and later-refused pushes; the sink side counts admitted pictures under the
 same lock the publisher uses to close a window. The hand-off time belongs to the first admitted picture at or after the first
 arrival's serial in the same player record. It uses the same ordered match and limitations as the [input-to-sink delay](#input-to-sink-delay). Overall
 sink counts include earlier pictures handed off during the window. An episode
@@ -711,7 +711,7 @@ pins both published monitor files in private RAM before copying either.
 Direct trial menu 3 does this before startup diagnostics. The exporter checks
 the completed snapshot's boot ID and verifies each USB copy before archiving
 it as `wireless/inputs` or `wireless/video`.
-The caps are 11,560 and 4,095 bytes respectively, 15,655 bytes combined.
+SAVE caps the two members at 11,560 and 4,095 bytes (15,655 combined). A valid longer live video line is omitted during capture and reads `missing` if a status row is written.
 `inputs` contains completed input episodes. `video` contains frame counts,
 sizes, timing and monitor state. Neither file contains pictures or control
 values. Saving adds zero bytes per minute to the journal.
@@ -829,15 +829,15 @@ time before a sender needs an ACK. Credits are still counted in frames and retur
 handoff, before decoding. The vwin gate checks Config field 2 and all eight frame ACKs with a 30 fps discovery.
 The car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
-about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the
+about 25 fps) averages about 34 KB a frame, or about 140 KB for four average frames. The credit window limits frame count; actual bytes depend on their sizes. The bound 12 is the
 highest value a public receiver uses for wireless video with a hardware decoder (headunit-revived: 12 wireless, 16
 USB); open-android-auto's troubleshooting guide says >= 10 and openauto-prodigy sends 10; openauto/aasdk and
 headunit (mikereidis) send 1. 8 doubles the stock cushion while staying under the values others run; it does not
 change the frame rate. Whether Gearhead honours it (no public source shows a phone-side clamp; one author reports a
 phone exceeding an announced 12) shows only on the car: the vidmon gap rows of a session with `vwin state=window=8`.
 
-Fallback: `waa/daemon/vwin.c` (`waa/daemon/README.md` "Video window") writes `stock` for the next start when a
-patched CONNECTED session got no video frame. Gate: `waa/tests/vwin/run.sh` (stock aap_service under qemu-user,
+Fallback: for a patched wireless CONNECTED session with a numeric window request, a known Play and exactly zero frames, the daemon selects stock after
+15 s connected, or on the second unexcused shorter miss in that daemon lifetime. Check `vwin` for `why`, `misses` and any `write=failed`. Gate: `waa/tests/vwin/run.sh` (stock aap_service under qemu-user,
 fixture phone; cases in `gate.py`).
 
 ## Ping timeout (`ping.c`)

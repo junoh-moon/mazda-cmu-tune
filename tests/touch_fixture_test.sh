@@ -783,6 +783,12 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; SM17=$(m5 "$F/jci/sm/sm.c
 touch_run 0 2 1 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "logs_not_saved" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$SM17" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
+# export_logs.sh publishes the final archive and checksum before writing the receipt.
+echo tripped > "$F/reb.mode"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
+touch_run 0 2 1 1
+check 'stopped AA DR, archive published but export failed: evidence kept, no reinstall' \
+    '[ "$(kinds)" = "3 |" ] && ls "$U"/logs-*/aa-dr/mx5dr-logs-*.sha256 >/dev/null && grep -q "logs_not_saved" "$DLOG" && ! restarted'
+rm -f "$F/trial3.extra"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 # 17c. an installed AA DR whose check says "pending" (marker or not): treated as stopped, since a stop
 #      cannot be ruled out: INSTALL refuses; REINSTALL saves its logs, then recovers (4) and installs (1)
 echo pending > "$F/reb.mode"
@@ -1229,10 +1235,10 @@ touch_run 0 2 2 1 0
 checkv 'remove, CMU TUNE logs not written to the USB, AA DR in use: the USB named, no restart advice' '[ -d "$CT/logs" ] && [ -d "$MX" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: files NOT deleted." "$DLOG" && grep -q "once the USB can be written" "$DLOG" && ! awk "/CMU TUNE: kept, logs not saved/ {p = 1} p" "$DLOG" | grep -qi "restart" && ! restarted' 'cat "$DLOG"'
 rm -f "$U/cmutune-logs" "$F/trial.purgefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 # 29h. only AA DR's files left and its export fails on the car (not the USB): no USB advice
-rm -rf "$CT"; : > "$F/trial.savefail"
+rm -rf "$CT"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
 touch_run 0 2 2 1 0
 checkv 'remove, AA DR export fails on the car: said the save failed, no USB advice, files kept' '[ -d "$MX" ] && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "Saving the logs failed" "$DLOG" && ! grep -q "USB can be written" "$DLOG" && ! restarted' 'cat "$DLOG"'
-rm -f "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+rm -f "$F/trial3.extra"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 touch_run 0 2 2 1 0; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset   # AA DR's files go
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
@@ -1268,9 +1274,10 @@ check 'remove, CMU TUNE off, AA DR not on stick: the CMU TUNE files go, foreign 
 rm -f "$CC" "$F/jci/scripts/start_wifi.sh" "$F/check-config.foreign"
 mv "$F/bv.away" "$U/bundle-version"; reset
 # 31d. REMOVE of a stopped AA DR saves its logs first; a failed save removes nothing
-echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1
+echo tripped > "$F/reb.mode"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
+touch_run 0 2 2 1
 check 'remove stopped aa dr, save fails: nothing removed, no restart' '[ "$(kinds)" = "3 |" ] && [ -f "$MX/installed.txt" ] && ! restarted'
-rm -f "$F/trial.savefail" "$F/trial.calls" "$U"/mx5dr-logs-*; echo tripped > "$F/reb.mode"; touch_run 0 2 2 1
+rm -f "$F/trial3.extra" "$F/trial.calls" "$U"/mx5dr-logs-*; echo tripped > "$F/reb.mode"; touch_run 0 2 2 1
 [ "$(kinds)" = "3 |4 |" ] || echo "  (31d trial calls: $(kinds); dialog: $(tr '\n' ' ' < "$DLOG" | tail -c 300))"
 check 'remove stopped aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" ] && [ ! -f "$MX/installed.txt" ] && ls "$U"/logs-*/aa-dr/mx5dr-logs-*.sha256 >/dev/null 2>&1'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin

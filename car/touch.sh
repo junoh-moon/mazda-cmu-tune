@@ -704,7 +704,7 @@ dr_save_first() {
     dr_health
     [ "$DRH" = unknown ] && [ "${DR_EXPORTED:-no}" != yes ] || return 0
     show_progress 'Saving AA DR logs first...'
-    d=$(logs_dir) && mx5dr_export "$d" || return 1
+    d=$(logs_dir) && mx5dr_checked_export "$d" || return 1
     DR_EXPORTED=yes
 }
 # AA DR follows the sm files now in place: installed or updated from the stick (trial 1, which
@@ -875,7 +875,7 @@ do_remove() {
         dr_health
         if [ "$DRH" = unknown ]; then   # its records reach the USB before it is removed
             show_progress 'Saving AA DR logs first...'
-            d=$(logs_dir) && mx5dr_export "$d" ||
+            d=$(logs_dir) && mx5dr_checked_export "$d" ||
                 { note 'AA DR logs could not be saved,\nso nothing was removed. AA DR may\nbe paused until a restart.'; return 0; }
         fi
     fi
@@ -945,7 +945,7 @@ finish_remove() {
             fr_dr=kept
             # only the wireless sibling left: menu 3 cannot finish without the package; its stopped
             # export (export_logs.sh) verifies the wireless files on its own
-            if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_export; fi
+            if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_checked_export; fi
             [ -n "$fr_dir" ] || fr_dir=$(logs_dir) || fr_usb=yes
             if [ -n "$fr_dir" ] && "$fr_save" "$fr_dir"; then
                 pr_before=$(md5 "$USB/purge-result.txt")
@@ -1121,6 +1121,8 @@ mx5dr_export() {
     [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
         mkdir -p "$1/aa-dr" && mv "$new" "$new.sha256" "$1/aa-dr/"
 }
+# Before rearming or deleting the source, require the exporter to confirm the saved archive.
+mx5dr_checked_export() { mx5dr_export "$@" && [ "$DR_EXP" = 0 ]; }
 # A new logs-b<boot number>-<boot id> folder on the USB; prints its path. The CMU clock starts at
 # 1970 on every boot, so a date names minutes since the boot and repeats from day to day; the
 # kernel's boot id is random per boot (the CMU TUNE boot records carry the same two values).

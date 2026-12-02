@@ -68,7 +68,7 @@
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
-  - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, 저장에 실패하면 AA DR을 다시 켜지 않습니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
+  - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, USB에 압축 파일과 체크섬을 옮기고 내보내기 결과가 `export_exit=0`일 때만 AA DR을 다시 켭니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
   - 처음 설치가 끊긴 AA DR은 첫 화면에 `failed > <판>`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.

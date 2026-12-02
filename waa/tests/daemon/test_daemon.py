@@ -4901,6 +4901,8 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertEqual(self.arms(), [])
             (self.ap / "ready-on-up").touch()
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=STALL_SECONDS)
+        # Calling the selector directly omits start_wifi's successful ready tail.
+        (radio / "start-ready").write_text("boot=" + first)
         (self.ap / "blm").touch()
         if not daemon_first:
             self.start()

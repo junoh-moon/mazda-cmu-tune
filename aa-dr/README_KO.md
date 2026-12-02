@@ -5,6 +5,10 @@
 
 **AA = Android Auto, DR = Dead Reckoning(추측항법).** 2019 MX-5 ND2의 1세대 Mazda Connect **NA 74.00.324A**에서 차량 위치 전달과 터널 내 추측항법을 연구한다.
 
+단독 AA DR USB의 `CHECK`는 첫 기록을 기다리는 중에도 판정을 표시합니다.
+`WAIT`이면 60초 뒤 다시 점검하십시오. `No verdict.`이면 USB의 `touch-log.txt`를
+확인하십시오. [단독 USB 사용 안내](packaging/TOUCH_START_KO.md)
+
 ## 후진 주차 후의 차체 방위
 
 BETA 차고 운반을 켜면 수동 1~6단 통지, 신선한 휠 속도, 실외 GPS 진행방향이

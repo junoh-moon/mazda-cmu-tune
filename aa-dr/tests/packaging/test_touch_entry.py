@@ -153,6 +153,18 @@ class TouchRouteTests(unittest.TestCase):
         self.assertEqual(run.trial_calls, ['2 0'])
         self.assertIn('REINSTALL to re-enable', run.blocking[1])
 
+    def test_check_before_first_journal_shows_the_trial_verdict(self):
+        # trial: current_status prints startup_verdict even when trial_status
+        # exits 1 (no retained journals); menu 0 propagates the detailed rc.
+        wait = 'WAIT 60 s, then run 2 again'
+        run = self.run_touch([0, 0], installed=True, outputs={'2': wait + '\n'}, codes={'2': 1})
+        self.assertIn('Check: ' + wait, run.blocking[1])
+        self.assertNotIn('REINSTALL', run.blocking[1])
+
+    def test_check_without_a_verdict_points_to_the_log(self):
+        run = self.run_touch([0, 0], installed=True, outputs={'2': 'status unavailable\n'}, codes={'2': 1})
+        self.assertIn('No verdict', run.blocking[1])
+
     def test_installed_save_logs_feeds_three(self):
         run = self.run_touch([1, 1], installed=True)
         self.assertEqual(run.trial_calls, ['3'])

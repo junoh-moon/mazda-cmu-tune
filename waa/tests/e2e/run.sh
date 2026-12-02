@@ -33,6 +33,7 @@ export PYTHONDONTWRITEBYTECODE=1
 # before the car profile can pass (it waits for the daemon's B11 fallback).
 export WAA_CAR_PROFILE=${WAA_CAR_PROFILE:-"$main/private/car-profile"}
 # Both profiles by default (stock, then car); WAA_PROFILE=<stock|car> runs one.
+trap 'sh "$here/../proot_leftovers.sh" "$stock"' EXIT
 rc=0
 for profile in ${WAA_PROFILE:-stock car}; do
     echo "== profile $profile"

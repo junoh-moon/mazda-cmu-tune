@@ -127,12 +127,14 @@ static int display_slot(void *pad, void *buf)
     uint8_t *data;
     memcpy(&data, (const char *)buf + 0x10, sizeof data); /* pinned ARM GstBuffer.data, stock player 0x429c */
     (void)pad;
+    unsigned latest = *data;
+    long long accepted = clock_ms();
     pthread_mutex_lock(&display_mx);
-    panel.latest = *data;
+    panel.latest = latest;
     panel.count++;
-    panel.at = clock_ms();
-    pthread_mutex_unlock(&display_mx);
+    panel.at = accepted;
     gst_mini_object_unref(buf);
+    pthread_mutex_unlock(&display_mx);
     return 0;
 }
 
@@ -152,7 +154,8 @@ static void decoded(output_fn output, void *dec, uint8_t number)
 static int arrive(void *player)
 {
     const uint8_t slice[] = {0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xea};
-    return gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
+    int rc = gst_media_video_player_appsrc_push_buffer(player, 0, slice, sizeof slice, 0, 0);
+    return rc;
 }
 
 static int wait_state(const char *field)
@@ -249,29 +252,38 @@ static int interrupted_event(void *pad, void *ev)
 static void last_picture(output_fn output, void *dec, void *pad, void *player, const char *scenario)
 {
     unsigned bad_push = 0, held = 0, returned = 0;
+    int tail = !strcmp(scenario, "tail");
+    long long first_input_start = tail ? clock_ms() : 0;
     for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
-    if (!strcmp(scenario, "tail")) {
+    if (tail) {
         long long start = clock_ms();
+        long long first_input = start - first_input_start;
         for (unsigned i = 61; i <= 63; i++) {
             decoded(output, dec, i);
             if (!gst_mini_object_is_writable(pool[i]) && busy_buffers() == 1) held++;
         }
+        long long first_decode = clock_ms() - start;
         struct display before_timeout = displayed();
         /* Three decoded pictures for four accepted messages. No fourth picture
          * or further input ever arrives. Only timeout delivery can show 63. */
         int published = wait_state(" out=61 ");
         while (busy_buffers() && clock_ms() - start < 2000) usleep(1000);
         struct display after = displayed();
-        /* Only three pictures so far. An idle screen may outlast the recovery
-         * interval. Complete the old queue, then exercise catch-up again. */
+        long long tail_wall = (after.count > 60 ? after.at : clock_ms()) - start;
+        /* Complete the old queue, then exercise catch-up again. */
         usleep(125000);
         decoded(output, dec, 64);
-        for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
         unsigned before = displayed().count;
+        long long next_start = clock_ms();
+        for (unsigned i = 0; i < 4; i++) bad_push += arrive(player) != 0;
         for (unsigned i = 65; i <= 68; i++) decoded(output, dec, i);
-        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u elapsed_ms=%lld\n",
+        struct display successor = displayed();
+        int shown = successor.count > before;
+        long long next_wall = (shown ? successor.at : clock_ms()) - next_start;
+        printf("\nTEST tail held=%u before=%u count=%u newest=%u busy=%u badpush=%u published=%d next=%u"
+               " next_newest=%u first_input_ms=%lld first_decode_ms=%lld tail_wall_ms=%lld next_wall_ms=%lld\n",
                held, before_timeout.latest, after.count - 60, after.latest, busy_buffers(), bad_push, published,
-               displayed().count - before, after.count > 60 ? after.at - start : -1LL);
+               successor.count - before, successor.latest, first_input, first_decode, tail_wall, next_wall);
     } else {
         edge.output = output;
         edge.dec = dec;

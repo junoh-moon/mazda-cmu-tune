@@ -56,7 +56,31 @@ extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, ui
 extern void AudioActive(uint32_t stream, int active);
 
 static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+
 static long long mono_us(void);
+
+/* Wait for accepted writes before Stop flushes the pipeline. The gate scores
+ * the closed ALSA file and checks the frequency independently. */
+static void wait_content(unsigned goal)
+{
+    FILE *capture = NULL;
+    unsigned heard = 0;
+    long long until = mono_us() + 35000000;
+    while (heard < goal && mono_us() < until) {
+        if (!capture) capture = fopen(getenv("WAA_CAPTURE"), "rb");
+        if (capture) {
+            int16_t stereo[1024][2];
+            size_t n;
+            while ((n = fread(stereo, sizeof stereo[0], 1024, capture)) != 0)
+                for (size_t i = 0; i < n; ++i) heard += stereo[i][0] != 0;
+            clearerr(capture);
+        }
+        if (heard < goal) usleep(20000);
+    }
+    if (capture) fclose(capture);
+    printf("TEST content frames=%u goal=%u\n", heard, goal);
+}
+
 static void *g_h[2]; /* the data player for the threads below */
 static void *stop_thread(void *a) /* the other of two Stops at once */
 {
@@ -94,6 +118,7 @@ static void *push_thread(void *a) /* deinitrace: the last unit again and again *
     printf("TEST pusher pushed=%u\n", n);
     return 0;
 }
+
 static long long mono_us(void)
 {
     struct timespec t;
@@ -152,17 +177,17 @@ int main(int argc, char **argv)
     if (!f || !log) return 1;
     uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0;
     static uint8_t buf[65536];
+    int stop_probe = getenv("WAA_CAPTURE_STOP") != NULL;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffbu) { if (fread(&burst, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffau) { /* a Stop without a Start after it (data queued behind it may follow) */
-            if (getenv("WAA_CAPTURE_STOP")) {
-                struct stat st;
-                if (stat("/tmp/capture.raw", &st)) return 1;
-                printf("TEST capture at Stop %lld time_us=%lld\n", (long long)st.st_size, mono_us());
-            } else usleep(300000);
+            if (!stop_probe) usleep(300000);
+            long long stop_at = stop_probe ? mono_us() : 0;
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
+            if (stop_probe)
+                printf("TEST Stop time_us=%lld\n", stop_at);
             printf("TEST stop-only rc=%d\n", rc);
             usleep(300000);
             continue;
@@ -203,9 +228,13 @@ int main(int argc, char **argv)
             continue;
         }
         if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
+        int first_w37_offer = stop_probe && !n;
         long long before = mono_us();
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
-        fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
+        long long after = mono_us();
+        if (first_w37_offer)
+            printf("TEST first W37 offer wall_us=%lld\n", after - before);
+        fprintf(log, "p %lld %lld %u\n", before, after, size);
         if (size <= sizeof g_unit) memcpy(g_unit, buf, size), g_unit_n = size;
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;
@@ -230,8 +259,12 @@ int main(int argc, char **argv)
         g_pusher_run = 1;
         pthread_create(&pt, 0, push_thread, 0);
         usleep(300000);
-    } else
-        deinit_race = 0, sleep(2);
+    } else if (getenv("WAA_CONTENT_FRAMES")) {
+        wait_content((unsigned)atoi(getenv("WAA_CONTENT_FRAMES")));
+    } else {
+        deinit_race = 0;
+        sleep(2);
+    }
     long long t0 = mono_us();
     rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
     printf("TEST stop rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);

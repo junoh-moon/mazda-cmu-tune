@@ -105,7 +105,8 @@ elif name == "ip":
             print("RTNETLINK answers: No such process", file=sys.stderr)
             sys.exit(2)
         if (d / "route-change-delay").exists():
-            time.sleep(float((d / "route-change-delay").read_text()))
+            from clock_sleep import advance
+            advance(d, (d / "route-change-delay").read_text())
     elif "add" in args:
         address.write_text(args[args.index("add") + 1])
     elif "del" in args:
@@ -143,6 +144,9 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
+        if "PROBE_PREFLIGHT_CS" in os.environ:
+            cs = int(os.environ["PROBE_PREFLIGHT_CS"])
+            (d / "probe-uptime").write_text(f"{100 + cs // 100}.{cs % 100:02} 0.00\n")
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
@@ -167,9 +171,6 @@ elif name == "iw":
         # iw 0.9.21 ("Survey data from %s", "\tfrequency:\t%u MHz", "\tnoise:\t\t%d dBm"):
         # wl12xx.ko's wl1271_op_get_survey answers index 0 only, the current channel and its noise.
         print("Survey data from wlan0\n\tfrequency:\t2437 MHz\n\tnoise:\t\t-92 dBm")
-    elif args == ["dev", "wlan0", "scan"] and (d / "scan-sleep").exists():
-        # Startup's timing regression injects a scan delay and checks the call log.
-        time.sleep(float((d / "scan-sleep").read_text()))
     elif args == ["dev", "wlan0", "info"]:
         print(
             "Interface wlan0\n  type "
@@ -240,8 +241,20 @@ elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
               "rx_packets=1200\ntx_packets=900\nrx_bytes=40000\ntx_bytes=80000\ninactive_msec=40\nconnected_time=12")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
+    # A hostapd doomed by the fail-hostapd fixture has no control interface
+    # to answer (the car's hostapd_cli cannot reach a dead hostapd). The
+    # default ENABLED answer below let a start declare ready while the
+    # doomed child was still booting toward its exit 42: facts succeeded on
+    # round 1 — start_ap's identity check only runs after a failed facts
+    # round — and the death showed up later as "lost AP" instead of
+    # "hostapd exited during readiness" (shared16 battery beside 16 burners,
+    # q-1201-222408-1716321; refusals' two-failure start carries the same
+    # latent dice).
+    if (d / "fail-hostapd").exists():
+        sys.exit(1)
     if (d / "hostapd-status-delay").exists():
-        time.sleep(float((d / "hostapd-status-delay").read_text()))
+        from clock_sleep import advance
+        advance(d, (d / "hostapd-status-delay").read_text())
     # The stock 2.6 client needs the running hostapd's control socket.
     # The separate early-state fixture supplies a single pre-exit response.
     if not (d / "hostapd-state").exists():

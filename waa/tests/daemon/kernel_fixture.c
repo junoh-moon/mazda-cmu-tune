@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #ifdef TEST_PRELOAD
+#include "../physical_clock.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/rtnetlink.h>
@@ -26,6 +27,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -46,10 +48,105 @@ static unsigned queued_links;
 static int route_overflow;
 /* In stepped mode I/O consumes no logical time. Once the test releases
    timeouts, an actual poll expiration advances by exactly its requested wait. */
-enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS };
+enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS, START_TIMEOUT_CLOCK, WALL_AT_POLL };
 static struct timespec clock_origin;
 static unsigned expired_ms;
+static int wall_sampled;
 static const char *driver_sample_log;
+/* Optional radio-work drive. The two processes share the requested waits and
+   the number of worker ticks acknowledged by reentering its poll. */
+static volatile unsigned *radio_work;
+static unsigned worker_ticks;
+static long long worker_ms;
+static int worker_stepped;
+static int step_fd = -1;
+static int response_clock;
+static const char *reap_trace;
+static pid_t reap_owner;
+static volatile unsigned *physical_waits;
+/* The coordinator's own timer work, for driven-cadence verdicts: word 0
+   counts poll expirations (rc == 0, requested wait > 0) in RUN_TIMEOUTS
+   mode, word 1 sums their requested waits as driven ms. A fixture poke or
+   any I/O wake advances neither: a stopped process expires nothing. */
+static volatile unsigned *timer_stats;
+
+/* The test reads this only on StartRequest timeout. No per-poll I/O. */
+static struct {
+    unsigned sequence;
+    int timeout, result;
+    struct pollfd current[COORDINATOR_POLL_FDS], last_wake[COORDINATOR_POLL_FDS];
+} *poll_state;
+static pid_t poll_owner;
+_Static_assert(COORDINATOR_POLL_FDS == 7, "update the test's poll snapshot layout");
+
+/* Count completed waits in the coordinator, including calls outside its
+ * main event loop. A forked worker has its own wakeup budget. */
+static void completed_wait_for(pid_t owner, unsigned ms)
+{
+    if (physical_waits && owner == reap_owner)
+        __atomic_add_fetch(physical_waits, 1, __ATOMIC_RELAXED);
+    if (owner != coordinator) return;
+    if (radio_work)
+        __atomic_add_fetch(&radio_work[3], 1, __ATOMIC_RELAXED);
+    if (response_clock && clock_words[2] == STEPPED) {
+        expired_ms += ms;
+        clock_words[3] += ms;
+    }
+}
+
+static void completed_wait(unsigned ms)
+{
+    completed_wait_for(getpid(), ms);
+}
+
+int usleep(useconds_t us)
+{
+    static int (*real)(useconds_t);
+    if (!real) real = dlsym(RTLD_NEXT, "usleep");
+    int rc = real(us);
+    completed_wait(!rc ? us / 1000 : 0);
+    return rc;
+}
+
+static unsigned duration_ms(const struct timespec *ts)
+{
+    return ts->tv_sec * 1000u + ts->tv_nsec / 1000000;
+}
+
+int nanosleep(const struct timespec *ts, struct timespec *rem)
+{
+    static int (*real)(const struct timespec *, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "nanosleep");
+    int rc = real(ts, rem);
+    completed_wait(!rc ? duration_ms(ts) : 0);
+    return rc;
+}
+
+int clock_nanosleep(clockid_t id, int flags, const struct timespec *ts, struct timespec *rem)
+{
+    static int (*real)(clockid_t, int, const struct timespec *, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_nanosleep");
+    struct timespec before;
+    if (flags & TIMER_ABSTIME) clock_gettime(id, &before);
+    int rc = real(id, flags, ts, rem);
+    unsigned span = duration_ms(ts);
+    if (flags & TIMER_ABSTIME) {
+        unsigned start = duration_ms(&before);
+        span = (int)(span - start) > 0 ? span - start : 0;
+    }
+    completed_wait(!rc ? span : 0);
+    return rc;
+}
+
+int select(int n, fd_set *rd, fd_set *wr, fd_set *ex, struct timeval *tv)
+{
+    static int (*real)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+    if (!real) real = dlsym(RTLD_NEXT, "select");
+    unsigned ms = tv ? tv->tv_sec * 1000u + tv->tv_usec / 1000 : 0;
+    int rc = real(n, rd, wr, ex, tv);
+    completed_wait(!rc ? ms : 0);
+    return rc;
+}
 
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
@@ -57,6 +154,19 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     if (!real_send)
         real_send = dlsym(RTLD_NEXT, "send");
     ssize_t n = real_send(fd, buf, len, flags);
+    /* fwread's periodic reply starts with field=FWR_GATE (0), seq=0,
+       rc=0. Other forked helpers also use poll; only step this worker. */
+    unsigned header[3];
+    if (radio_work && getenv("WAA_TEST_RADIO_STEP") && !worker_stepped && getpid() != coordinator &&
+        flags == (MSG_DONTWAIT | MSG_NOSIGNAL) && n >= (ssize_t)sizeof header) {
+        memcpy(header, buf, sizeof header);
+        if (!header[0] && !header[1] && !header[2]) {
+            struct timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            worker_ms = (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+            worker_stepped = 1;
+        }
+    }
     if (n >= 0 && driver_sample_log) {
         int saved_errno = errno;
         FILE *log = fopen(driver_sample_log, "a");
@@ -77,14 +187,56 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     static int (*real_poll)(struct pollfd *, nfds_t, int);
     if (!real_poll)
         real_poll = dlsym(RTLD_NEXT, "poll");
-    int main_loop = clock_words && count == COORDINATOR_POLL_FDS && getpid() == coordinator;
-    if (main_loop)
+    pid_t owner = count == COORDINATOR_POLL_FDS ? getpid() : 0;
+    int main_loop = clock_words && owner && owner == coordinator;
+    if (main_loop) {
+        if (radio_work)
+            radio_work[0] = timeout;
         clock_words[1] = offset_ms;
+    }
     if (count == 1 && fds[0].fd == route_fd && (queued_links || route_overflow)) {
         fds[0].revents = POLLIN;
         return 1;
     }
-    int rc = real_poll(fds, count, timeout);
+    if (worker_stepped && count == 1 && timeout > 0) {
+        /* The worker closes inherited descriptors. Open the clock input here.
+           Real requests (including EOF) always take priority over a tick. */
+        if (step_fd < 0) {
+            step_fd = open(getenv("WAA_TEST_RADIO_STEP"), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (step_fd < 0) abort();
+        }
+        struct pollfd both[] = {fds[0], {step_fd, POLLIN, 0}};
+        radio_work[1] = timeout;
+        __atomic_store_n(&radio_work[2], worker_ticks + 1, __ATOMIC_RELEASE);
+        int ready = real_poll(both, 2, -1);
+        if (ready < 0) return ready;
+        fds[0].revents = both[0].revents;
+        if (fds[0].revents) return 1;
+        char tick;
+        if (read(step_fd, &tick, 1) != 1 || tick != '+') abort();
+        worker_ms += timeout;
+        worker_ticks++;
+        return 0;
+    }
+    /* The fixture supplies the half-second events in the counted window.
+       Host time spent waiting for the next input cannot expire a logical
+       timer. The requested interval remains visible in radio_work[0]. */
+    int driven = main_loop && radio_work && radio_work[4] && timeout > 0;
+    int record = poll_state && owner && owner == poll_owner;
+    if (record) {
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+        poll_state->timeout = timeout;
+        memcpy(poll_state->current, fds, sizeof poll_state->current);
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+    }
+    int rc = real_poll(fds, count, driven ? -1 : timeout);
+    if (record) {
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+        poll_state->result = rc >= 0 ? rc : -errno;
+        memcpy(poll_state->last_wake, fds, sizeof poll_state->last_wake);
+        __atomic_add_fetch(&poll_state->sequence, 1, __ATOMIC_SEQ_CST);
+    }
+    completed_wait_for(owner ? owner : getpid(), !main_loop && !rc && timeout > 0 ? (unsigned)timeout : 0);
     if (main_loop) {
         const char *wakes = getenv("WAA_TEST_INOTIFY_RETURNS");
         if (wakes && (fds[3].revents & POLLIN)) {
@@ -103,9 +255,29 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
             if (rename(publish, ready))
                 abort();
         }
-        offset_ms = clock_words[0];
-        if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS)
+        if (clock_words[2] == START_TIMEOUT_CLOCK || clock_words[2] == WALL_AT_POLL) {
+            /* Joined gate switches after the last ordinary Handsfree poll.
+             * Continue from current monotonic time on the next loop pass. */
+            struct timespec ts;
+            if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts)) abort();
+            clock_origin = ts;
+            wall_sampled = 1;
+            if (clock_words[2] == START_TIMEOUT_CLOCK) clock_words[2] = RUN_TIMEOUTS;
+        } else if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS) {
             expired_ms += timeout;
+            if (timer_stats) {
+                __atomic_add_fetch(&timer_stats[0], 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&timer_stats[1], timeout, __ATOMIC_RELAXED);
+            }
+        }
+        /* Deliver the minute-boundary step with the BCA socket readiness,
+           even if a timer or the fixture file notification woke us first. */
+        if (!response_clock || !clock_words[4] || (rc > 0 && (fds[0].revents & POLLIN))) {
+            offset_ms = clock_words[0];
+            if (response_clock) clock_words[4] = 0;
+        }
+        if (response_clock)
+            clock_words[3] = duration_ms(&clock_origin) + offset_ms + expired_ms;
     }
     ts_late_after_timeout(fds, count, rc);
     return rc;
@@ -123,12 +295,17 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     int rc = real_clock(id, ts);
     if (!rc && clock_words && id == CLOCK_MONOTONIC) {
-        if (clock_words[2] != WALL_CLOCK && getpid() == coordinator)
+        if ((clock_words[2] == STEPPED || clock_words[2] == RUN_TIMEOUTS ||
+             (clock_words[2] == WALL_AT_POLL && wall_sampled)) && getpid() == coordinator)
             *ts = clock_origin;
         unsigned ms = offset_ms + expired_ms;
         long ns = ts->tv_nsec + (long)(ms % 1000) * 1000000;
         ts->tv_sec += ms / 1000 + ns / 1000000000;
         ts->tv_nsec = ns % 1000000000;
+    }
+    if (!rc && worker_stepped && id == CLOCK_MONOTONIC) {
+        ts->tv_sec = worker_ms / 1000;
+        ts->tv_nsec = (worker_ms % 1000) * 1000000;
     }
     return rc;
 }
@@ -226,7 +403,17 @@ pid_t waitpid(pid_t pid, int *status, int options)
         if (held == pid)
             return 0;
     }
-    return real_wait(pid, status, options);
+    pid_t result = real_wait(pid, status, options);
+    if (result > 0 && reap_trace && getpid() == reap_owner) {
+        int saved_errno = errno;
+        long long cpu = physical_children_cpu_us();
+        long long now = physical_clock_us(CLOCK_MONOTONIC);
+        FILE *trace = fopen(reap_trace, "a");
+        if (!trace || fprintf(trace, "%lld %lld\n", now, cpu) < 0 || fclose(trace))
+            abort();
+        errno = saved_errno;
+    }
+    return result;
 }
 
 static void trial_sync_mark(const char *path, const char *file, const char *edge)
@@ -335,6 +522,18 @@ ssize_t write(int fd, const void *buf, size_t n)
             poll(NULL, 0, atoi(stall));
     }
     ssize_t rc = real_write(fd, buf, n);
+    int saved_errno = errno;
+    if (response_clock && getpid() == coordinator && rc >= 4 && isatty(fd)) {
+        const unsigned char *frame = buf;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
+        long long wall_ns = physical_clock_us(CLOCK_MONOTONIC) * 1000;
+        FILE *f = fopen(getenv("WAA_TEST_RESPONSE_CLOCK"), "a");
+        if (!f) abort();
+        fprintf(f, "%u %u %lld\n", frame[2] * 256u + frame[3], duration_ms(&now), wall_ns);
+        fclose(f);
+    }
+    errno = saved_errno;
     /* WAA_TEST_EVIDENCE_DELAY_MS: the daemon held up right after an act another process reacts to (here a
        whole WPP credential frame, type WPP_INFO_RESPONSE 3, written to the phone's PTY): a row stamped after
        the act then lands later than the other side's reaction (joined.py shim_evidence) */
@@ -412,17 +611,55 @@ int umount(const char *target)
    subprocesses should inherit their normal host or guest loader settings. */
 __attribute__((constructor)) static void private_fixture(void)
 {
+    reap_trace = getenv("WAA_TEST_REAP_CPU");
+    if (reap_trace) reap_owner = getpid();
+    const char *poll_path = getenv("WAA_TEST_POLL_STATE");
+    if (poll_path) {
+        int fd = open(poll_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) abort();
+        poll_state = mmap(NULL, sizeof *poll_state, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (poll_state == MAP_FAILED) abort();
+        close(fd);
+        poll_owner = getpid();
+        unsetenv("WAA_TEST_POLL_STATE");
+    }
+    const char *waits = getenv("WAA_TEST_PHYSICAL_WAITS");
+    if (waits) {
+        int fd = open(waits, O_RDWR);
+        if (fd < 0) abort();
+        physical_waits = mmap(NULL, sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (physical_waits == MAP_FAILED) abort();
+        close(fd);
+    }
+    const char *timers = getenv("WAA_TEST_TIMER_STATS");
+    if (timers) {
+        int fd = open(timers, O_RDWR);
+        if (fd < 0) abort();
+        timer_stats = mmap(NULL, 2 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (timer_stats == MAP_FAILED) abort();
+        close(fd);
+    }
     const char *clock = getenv("WAA_TEST_CLOCK");
     if (clock) {
         int fd = open(clock, O_RDWR);
         if (fd < 0)
             abort();
         clock_gettime(CLOCK_MONOTONIC, &clock_origin);
-        clock_words = mmap(NULL, 3 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        response_clock = getenv("WAA_TEST_RESPONSE_CLOCK") != NULL;
+        clock_words = mmap(NULL, (response_clock ? 5 : 3) * sizeof(unsigned),
+                           PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (clock_words == MAP_FAILED)
             abort();
         close(fd);
         coordinator = getpid();
+        const char *work = getenv("WAA_TEST_RADIO_WORK");
+        if (work) {
+            fd = open(work, O_RDWR);
+            if (fd < 0) abort();
+            radio_work = mmap(NULL, 5 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (radio_work == MAP_FAILED) abort();
+            close(fd);
+        }
         unsetenv("WAA_TEST_CLOCK");
     }
     unsetenv("LD_PRELOAD");

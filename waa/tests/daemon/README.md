@@ -21,7 +21,7 @@ The voice-link reader (`daemon/calllink.c`) has three gates. `make -C waa test-c
 | The DHCP parser's option-walk bound | `make test-dhcp`'s sanitizer run: the fixture's exact-size malformed packets and the deterministic `dhcp_fuzz.c` make any walk past the packet an ASan error. |
 | One unreadable DHCP socket sample replacing the child | `test_guard.py` hides the UDP table for one pass (no fallback), then empties it (fallback at once). |
 | Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
-| Query fallback and slow acknowledgement | `test_query_deadline_pending_ack` observes exactly one hold within 7 s of the dial, then releases the acknowledgement and reads the offer on the same PTY. |
+| Query fallback and slow acknowledgement | The physical lane measures from dial to receipt of the complete empty hold (under 7 s). Both modes check the journal separately, require the daemon's own `since_seen_ms` below 7,000, release the acknowledgement and read the offer on the same PTY. |
 | Reset failures on projection activation (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
 | Count PTY drop after phone data (M8) | `test_refused_probe_and_drop` requires a non-counting refusal and probe followed by a counted drop after a ping and before credentials. |
 | The 80 s credential-written deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |
@@ -36,6 +36,73 @@ The v3.2 listener tests drive separate shim readiness, wlan0 IPv4 assignment, AP
 
 The v3.4 cases track receiver availability, receiver CONNECTED, the in-session pairing request and projection activation independently. The no-accept watch starts with the completed StartRequest. It allows 68 s for a responding peer, or 80 s once credentials have been written. The first successful ConnectStatus sets a 40 s socket deadline. The close-before-status and late-connect tests exercise these deadlines across loss of RFCOMM. After TCP accept the shim owns the 30 s starting deadline. A same-device replacement PTY can advance from a hold to its own offer after the previous attempt times out and the receiver retires it. The activation fallback first queries Handsfree at CONNECTED +2 s, then polls at one-second intervals until +15 s. Sending requires the matching Handsfree peer and the same attempt’s v3.5 StartBtConnection latch. The HMI fixture records each pairing result and returns the stock connected result (100).
 
+If `happy()` times out waiting for the StartRequest, it prints the daemon
+journal tail, the coordinator's most recent poll set and return, the AP
+fixture markers and calls, and the fake phone's sent and received frame
+metadata. The preload keeps the poll snapshot in a shared test file with no
+per-poll I/O. The timeout output omits frame payloads.
+
 On stop, the receiver may publish idle before its terminal callback. The tests require AP release during that interval. They accept the shim's documented fallback only after teardown clears and the daemon records unconfirmed cleanup. Killing the coordinator exercises the AP supervisor's parent-death signal, shell traps and journal cleanup.
 
 The worker-loss export test models SAVE LOGS on a later boot. After killing the coordinator it waits for the AP recovery child to release the daemon's lifetime lock, then checks both archived `ap-lost` snapshots. The same-boot crash test keeps the receiver available and checks that the stop helper reconciles it and writes an `exit` snapshot.
+
+The diagnostic-radio projection tests count six acknowledged coordinator ticks,
+one WLAN sample and one 1,000 ms wait per tick, and zero steady TCP table scans.
+The separate worker drive observes twelve 500 ms waits and the real gate replies
+collected by the parent. The firmware-confirmation fixture starts each standalone
+witness sample with its own pass budget. The redial-counter test waits for the
+listener's acknowledgement before driving the first successful connection.
+
+The offer-order tests receive the hold, StartRequest, ping and credential
+replies on a PTY. They compare snapshot sync records across the exchange.
+For the pre-offer count, the fixture waits for a read on the PTY slave and
+an empty input queue before closing. The disconnect row must count one type 2
+and one type 7. The incident rotation case permits one empty hold before the
+StartRequest within the original four-second deadline.
+At a live redial on the minute boundary, the published live snapshot must
+already contain that dial's hold. The stepped coordinator clock checks the
+first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
+reads the readiness checkpoint at status entry. At arm acknowledgement the
+tests require one status call for 1,000 ms old facts and a second at 1,001 ms.
+
+The response tests time the actual PTY writes. They check the driven
+clock and the wall clock against separate 1,000 ms bounds. Shared runs print
+the wall-clock scores. The physical lane judges them using the common
+machine-disturbance policy in the [WAA test guide](../README.md).
+Timed daemon cases put their private fixture state on `/dev/shm` where it
+is available. The fixture still supplies the flash delays it exercises.
+The fwread stock-file check gives the missing and readable files separate
+passes and waits for the worker's reply under a watchdog. The blocked driver
+test measures the real file-wait budget and the following read in a separate
+process. A physical retry replays the blocked-driver case.
+
+The late-listener mutation in `clock_controls.py --physical-only` runs in
+the lane because the observer is the real receipt time at the shim FIFO.
+The regular control job exercises the authored-clock mutations.
+
+The AAC poll test requires exactly one state read on each of three acknowledged
+active AAC ticks and zero reads on the idle and stock ticks.
+
+The radio count drives six one-second inputs and twelve half-second inputs.
+It allows at most nine and 18 completed waits respectively. Idle, held dial,
+active projection and stock radio retain their completed-wait rate bounds.
+Every run prints CPU usage. In the lane, diagnostic CPU is bounded at
+10 ms/s and on native builds the 0.8 ms/s ceiling needs confirmation in a
+second window before reporting an overage. The diagnostic fixture reaches
+steady work before either window. Retries recreate the entire case.
+
+The held-link HUP case advances the stepped clock by 137 ms before the
+fresh dial. The two RFComm rows must report −1 ms and 137 ms in order.
+The live redial steps to the minute boundary on BCA readiness and compares
+the logged interval with the exact difference from the first observation.
+One completed AP status poll before activation yields 60,010 ms.
+The fixture records precise reaped-child CPU on completed waits. Linux's
+10 ms procfs ticks are too coarse for the 0.8 CPU ms/s verdict.
+The accelerated storage scenarios reserve the fixture's real PID for the
+daemon alias. Synthetic process IDs are above the kernel allocation range.
+
+The storage and radio-row tests wait for the final radio_coex row. The
+coordinator drains the low-priority child's output at EOF. Its own alarm
+is 50 seconds. The test's 120-second watchdog leaves room for the final
+drain. The earlier station, access point, PHY and co-existence row
+assertions still inspect the same batch.

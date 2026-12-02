@@ -2,7 +2,9 @@
 
 import contextlib
 import ctypes
+import functools
 import hashlib
+import operator
 import os
 import re
 from pathlib import Path
@@ -25,6 +27,8 @@ sys.path.insert(0, str(HERE.parent / "wpp"))
 import fake_phone as phone
 
 sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from deadline import process_cpu_ns
+from physical_timing import STALL_SECONDS, physical_attempts
 from radio_fixture import radio_fixture
 
 DAEMON = sys.argv[1:]
@@ -40,6 +44,21 @@ def wait_for(fn, timeout=6):
         time.sleep(0.025)
     if not fn():
         raise AssertionError(f"timed out waiting for {fn}")
+
+
+def physical_case(test):
+    @functools.wraps(test)
+    def run(self):
+        def measure(attempt):
+            if attempt.number > 1:
+                self.assertTrue(self.doCleanups(), "deadline fixture cleanup failed")
+                self.setUp()
+            self.timing = attempt
+            test(self)
+
+        physical_attempts(measure)
+    run.uses_timed_state = True
+    return run
 
 
 class Shim:
@@ -228,10 +247,20 @@ def fixture_processes(root):
 
 FIXTURE_ROOTS = []
 
+# The order is the coordinator's struct pollfd array in daemon/main.c.
+POLL_NAMES = ("bus", "pty", "ap_log", "shim", "address_watch", "address_sync", "pin")
+POLL_HEADER = struct.Struct("=Iii")
+POLL_FD = struct.Struct("=ihh")
+POLL_SIZE = POLL_HEADER.size + 2 * len(POLL_NAMES) * POLL_FD.size
+
 
 class Trial(unittest.TestCase):
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="waa-d-"))
+        test = getattr(self, self._testMethodName)
+        # The timed trials supply their own flash delays. Host disk writeback
+        # would add a second flash device to the same measurement.
+        state_dir = "/dev/shm" if getattr(test, "uses_timed_state", False) and Path("/dev/shm").is_dir() else None
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="waa-d-", dir=state_dir))
         self.root = Path(self.tmp)
         FIXTURE_ROOTS.append(self.root)
         # Runs after every other cleanup, just before the root is removed: an
@@ -278,10 +307,11 @@ class Trial(unittest.TestCase):
         (self.ap / "start_wifi_ready").touch()
         self.hmi_options = []
         self.daemon = None
+        self.poll_state_count = 0
 
     def use_clock(self, stepped=False):
         self.clock = self.root / "clock"
-        self.clock.write_bytes(struct.pack("=III", 0, 0, int(stepped)))
+        self.clock.write_bytes(struct.pack("=IIIII", 0, 0, int(stepped), 0, 0))
         self.env["WAA_TEST_CLOCK"] = str(self.clock)
         self.offset = 0
 
@@ -294,7 +324,7 @@ class Trial(unittest.TestCase):
         wake.replace(self.shim.path / "clock")
 
     def clock_applied(self):
-        return struct.unpack("=III", self.clock.read_bytes())[1] == self.offset
+        return struct.unpack_from("=I", self.clock.read_bytes(), 4)[0] == self.offset
 
     def advance(self, seconds):
         self.request_advance(seconds)
@@ -305,6 +335,14 @@ class Trial(unittest.TestCase):
         with self.clock.open("r+b") as f:
             f.seek(8)
             f.write(struct.pack("=I", 2))
+
+    def start_timeout_clock(self):
+        # From the coordinator's next poll return, its real monotonic becomes
+        # the origin of the driven cadence: only its own timer expirations
+        # advance the clock afterwards (a stopped process expires nothing).
+        with self.clock.open("r+b") as f:
+            f.seek(8)
+            f.write(struct.pack("=I", 3))
 
     def resume_wall_clock(self):
         # Shutdown has its own poll loops and real deadlines outside the
@@ -374,6 +412,10 @@ class Trial(unittest.TestCase):
     def launch_daemon(self, trace=None):
         fixture = str(Path(DAEMON[-1]).with_name("radio-fixture.so"))
         address = self.root / "address" if "FIXTURE" in self.env else self.ap / "address"
+        self.poll_state_count += 1
+        self.poll_state = self.root / f"poll-state-{self.poll_state_count}"
+        self.poll_state.write_bytes(bytes(POLL_SIZE))
+        self.env["WAA_TEST_POLL_STATE"] = str(self.poll_state)
         self.env["WAA_FIXTURE_ADDR"] = str(address)
         self.env["WAA_TEST_ROUTE_ADDR"] = str(address.resolve())
         preload = "LD_PRELOAD=" + fixture
@@ -457,12 +499,58 @@ class Trial(unittest.TestCase):
         self.assertEqual(kind, 1)
         return phone.parse_pb(payload)
 
+    def report_start_timeout(self, link, ssid, key):
+        poll = "unavailable"
+        last_wake = "unavailable"
+        with contextlib.suppress(OSError, struct.error):
+            for _ in range(3):
+                data = self.poll_state.read_bytes()
+                seq, timeout, result = POLL_HEADER.unpack_from(data)
+                if not seq or seq % 2 or data != self.poll_state.read_bytes():
+                    continue
+                split = POLL_HEADER.size + len(POLL_NAMES) * POLL_FD.size
+                current = list(POLL_FD.iter_unpack(data[POLL_HEADER.size:split]))
+                poll = f"timeout_ms={timeout} fd/events=" + repr({
+                    name: (fd, events) for name, (fd, events, _) in zip(POLL_NAMES, current)
+                })
+                if seq >= 4:
+                    wake = POLL_FD.iter_unpack(data[split:])
+                    ready = {name: (fd, revents) for name, (fd, _, revents) in zip(POLL_NAMES, wake) if revents}
+                    last_wake = f"result={result} fd/revents={ready}"
+                break
+        journal = ""
+        with contextlib.suppress(OSError):
+            sanitized = self.log().replace(key, "[redacted]").replace(ssid, "[redacted]")
+            journal = "\n".join(sanitized.splitlines()[-24:])
+        ap_files = ap_calls = None
+        with contextlib.suppress(OSError):
+            ap_files = sorted(p.name for p in self.ap.iterdir())
+        with contextlib.suppress(OSError):
+            ap_calls = (self.ap / "calls").read_text().splitlines()[-6:]
+        print(f"journal tail\n{journal or '(unavailable)'}", file=sys.stderr)
+        print(f"coordinator poll set {poll}\nlast wake {last_wake}", file=sys.stderr)
+        print(f"AP fixture files={ap_files} recent calls={ap_calls} "
+              f"shim={self.shim.state}/{self.shim.reply}", file=sys.stderr)
+        sent = None
+        if len(link.last_sent) == 4:
+            size, kind = struct.unpack(">HH", link.last_sent)
+            sent = (kind, size)
+        received = (link.received[-1], link.last_received_size) if link.received else None
+        print(f"phone last sent (type, payload bytes)={sent} "
+              f"phone last received (type, payload bytes)={received} buffered_bytes={len(link.buf)}",
+              file=sys.stderr)
+
     def happy(self, link, *, start_timeout=4):
         ssid, key = (self.state / "credentials").read_text().splitlines()
         ap = dict(
             ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"
         )
-        phone.check_start_request(self.expect_start(link, start_timeout), ap)
+        try:
+            request = self.expect_start(link, start_timeout)
+        except phone.ReceiveTimeout:
+            self.report_start_timeout(link, ssid, key)
+            raise
+        phone.check_start_request(request, ap)
         phone.handshake(link, ap)
         link.send(phone.frame(6, phone.pb([(1, 0)])))
         started = self.log().count("tcp_accepted source=starting")
@@ -475,86 +563,212 @@ class Trial(unittest.TestCase):
         self.assertNotIn(key, self.log())
         return tcp
 
-    def expect_hold(self, link, since=None):
-        self.assertEqual(link.recv(7, "empty hold"), (9, b""))
-        self.logged("hold_write_ms=")
-        if since is not None:
-            self.assertLess(time.monotonic() - since, 7)
+    def read_hold(self, link):
+        self.assertEqual(link.recv(STALL_SECONDS, "empty hold"), (9, b""))
 
-    def wakeups(self, seconds):
-        """The daemon's wakeups (voluntary context switches) per second over a
-        wall-clock interval, and in self.cpu_ms its own CPU time in ms per
-        second. The CPU time is the scheduler's exact run time (schedstat):
-        utime+stime are sampled in 10 ms ticks, so one unlucky sample in a 3 s
-        window reads 3.3 ms/s for a process that used 0.1 ms. None where the
-        kernel has no schedstat or the daemon runs inside an emulator (the
-        MacBook's ARM run measured 1 tick in 3 s: that is qemu translating,
-        not the daemon working)."""
-        def count():
-            status = Path(f"/proc/{self.daemon.pid}/status").read_text()
-            switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
-            try:
-                ran = int(Path(f"/proc/{self.daemon.pid}/schedstat").read_text().split()[0])
-            except (OSError, ValueError, IndexError):
-                ran = None
-            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran
-        before = count()
-        started = time.monotonic()
-        time.sleep(seconds)
-        after = count()
-        elapsed = time.monotonic() - started
-        # Preemption is scheduling pressure on the test process, not a
-        # coordinator wakeup. Keep it visible without charging it to the cap.
-        self.preemptions = (after[1] - before[1]) / elapsed
-        exact = None not in (before[2], after[2]) and len(DAEMON) == 1
-        self.cpu_ms = (after[2] - before[2]) / 1e6 / elapsed if exact else None
-        return (after[0] - before[0]) / elapsed
+    def expect_hold(self, link):
+        self.read_hold(link)
+        self.logged("hold_write_ms=", STALL_SECONDS)
 
-    def assert_cpu(self, cpu_ms, what):
-        # Measured on the 4-core server while other jobs ran (two runs): idle
-        # 0.08-0.09, held dial 0.26-0.27 (its 180 ms AP poll), active session
-        # 0.09-0.12 ms/s. The v1.6.3 sampler alone cost 1.14 ms/s here (115 ms/s
-        # on the car, whose TCP table walk is far slower). 0.8 ms/s is three
-        # times the largest healthy value and below the regression.
-        if cpu_ms is None:
-            print(f"{what}: CPU not checked (no schedstat, or emulated)", flush=True)
-        else:
-            self.assertLessEqual(cpu_ms, 0.8, f"{what}: CPU ms a second")
+    def measure_hold(self, connect, *, label, limit):
+        with self.timing.watch() as watch:
+            start = time.monotonic()
+            master, link = connect()
+            self.addCleanup(os.close, master)
+            self.read_hold(link)
+            elapsed = time.monotonic() - start
+        self.logged("hold_write_ms=", STALL_SECONDS)
+        self.timing.score(label, elapsed, limit, operator.lt, watch=watch)
+        return link
 
+    def account_child_cpu(self, count_waits=False, count_timers=False):
+        self.reap_times = self.root / "reaped-cpu"
+        self.env["WAA_TEST_REAP_CPU"] = str(self.reap_times)
+        # None until the test engages the driven clock: its cost verdicts
+        # then stay on the host clock (scored physical) and the snapshot's
+        # driven fields are simply absent.
+        self.timer_stats = None
+        if count_waits:
+            self.physical_waits = self.root / "physical-waits"
+            self.physical_waits.write_bytes(bytes(4))
+            self.env["WAA_TEST_PHYSICAL_WAITS"] = str(self.physical_waits)
+        if count_timers:
+            self.timer_stats = self.root / "timer-stats"
+            self.timer_stats.write_bytes(bytes(8))
+            self.env["WAA_TEST_TIMER_STATS"] = str(self.timer_stats)
+
+    def child_cpu_ns_at(self, stamp):
+        # /proc reports reaped CPU in ticks (10 ms here). A single rounding
+        # step would exceed the entire six-second native CPU allowance.
+        total = 0
+        if self.reap_times.exists():
+            for line in self.reap_times.read_text().splitlines(keepends=True):
+                if not line.endswith("\n"):
+                    continue
+                when_us, total_us = map(int, line.split())
+                if when_us * 1000 <= stamp:
+                    total = max(total, total_us * 1000)
+        return total
+
+    def wakeups(self, before, after):
+        """Rates over the window between two snapshots: voluntary context
+        switches (wakeups), completed waits and preemptions per host second,
+        and the charged CPU in ms per host and per driven second. The driven
+        second is the product's own timer work (the fixture's expiration
+        counter); a stopped process expires nothing, so the driven charge
+        cannot be diluted by a stop. Charge CPU time from every daemon
+        thread and its reaped children. The native shard measures daemon
+        work. The ARM shard includes QEMU."""
+        elapsed = (after["now"] - before["now"]) / 1e9
+        self.wake_rate = (after["voluntary"] - before["voluntary"]) / elapsed
+        self.preemptions = (after["nonvoluntary"] - before["nonvoluntary"]) / elapsed
+        self.wait_rate = (after["waits"] - before["waits"]) / elapsed
+        child_cpu = self.child_cpu_ns_at(after["now"]) - self.child_cpu_ns_at(before["now"])
+        self.child_cpu_ms = child_cpu / 1e6
+        self.cpu_s = (after["cpu_ns"] - before["cpu_ns"] + child_cpu) / 1e9
+        self.cpu_ms = self.cpu_s * 1000 / elapsed
+        driven_ms = after["timer_ms"] - before["timer_ms"]
+        self.driven_s = driven_ms / 1000
+        self.timer_rate = (after["timers"] - before["timers"]) / self.driven_s if driven_ms else 0.0
+        self.cpu_driven_ms = self.cpu_s * 1000 / self.driven_s if driven_ms else None
+        return elapsed
+
+    def timer_stats_read(self):
+        if self.timer_stats is None:
+            return (0, 0)
+        return struct.unpack("=II", self.timer_stats.read_bytes())
+
+    def daemon_snapshot(self):
+        status = Path(f"/proc/{self.daemon.pid}/status").read_text()
+        switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
+        timers = self.timer_stats_read()
+        return {"voluntary": int(switches["voluntary"]), "nonvoluntary": int(switches["nonvoluntary"]),
+                "cpu_ns": process_cpu_ns(self.daemon.pid), "now": time.monotonic_ns(),
+                "waits": struct.unpack("=I", self.physical_waits.read_bytes())[0],
+                "timers": timers[0], "timer_ms": timers[1]}
+
+    def wake_window(self, what, min_wakes, deadline_s=90):
+        """One window that spans whole wake periods of the state under test:
+        it starts just after a completed wait and ends just after a later one,
+        with at least `min_wakes` completed waits in between, counted from the
+        fixture's completed-waits counter (never guessed by wall time)."""
+        deadline = time.monotonic() + deadline_s
+
+        def waits():
+            return struct.unpack("=I", self.physical_waits.read_bytes())[0]
+
+        seen = waits()
+        while waits() <= seen:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: no completed wait in {deadline_s} s")
+            time.sleep(0.02)
+        before = self.daemon_snapshot()
+        while True:
+            now = waits()
+            if now >= before["waits"] + min_wakes:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: {now - before['waits']} of {min_wakes} "
+                                     f"completed waits in {deadline_s} s")
+            time.sleep(0.02)
+        return before, self.daemon_snapshot()
+
+    def timer_window(self, what, min_driven_s, deadline_s=90):
+        """The same whole-period window, closed by the driven clock: it ends
+        once the product's own timer expirations have advanced it by
+        `min_driven_s` seconds (fixture wakeups advance neither word)."""
+        deadline = time.monotonic() + deadline_s
+
+        def waits():
+            return struct.unpack("=I", self.physical_waits.read_bytes())[0]
+
+        seen = waits()
+        while waits() <= seen:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: no completed wait in {deadline_s} s")
+            time.sleep(0.02)
+        before = self.daemon_snapshot()
+        while True:
+            after_ms = self.timer_stats_read()[1] - before["timer_ms"]
+            if after_ms >= round(min_driven_s * 1000):
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what}: {after_ms} of {round(min_driven_s * 1000)} driven ms "
+                                     f"in {deadline_s} s (no timer expiration?)")
+            time.sleep(0.02)
+        return before, self.daemon_snapshot()
+
+    def physical_cost(self, what, min_wakes=3, wake_limit=None, diagnostic=False,
+                      timer_limit=None, min_driven_s=0.0, cpu_limit=.8):
+        with self.timing.watch() as watch:
+            if min_driven_s:
+                before, after = self.timer_window(what, min_driven_s)
+            else:
+                before, after = self.wake_window(what, min_wakes)
+        elapsed = self.wakeups(before, after)
+        driven_cpu = "none" if self.cpu_driven_ms is None else f"{self.cpu_driven_ms:.3f}"
+        print(f"coordinator {what} attempt={self.timing.number} wakes={after['waits'] - before['waits']} "
+              f"window={elapsed:.1f}s driven={self.driven_s:.1f}s "
+              f"timers={after['timers'] - before['timers']} timers/s={self.timer_rate:.2f} "
+              f"wakeups/s={self.wake_rate:.2f} "
+              f"cpu_ms/s={self.cpu_ms:.3f} cpu_ms/driven-s={driven_cpu} "
+              f"reaped_cpu_ms={self.child_cpu_ms:.3f} "
+              f"waits/s={self.wait_rate:.2f} preemptions/s={self.preemptions:.2f}", flush=True)
+        # Host-second rates are physical measurements: scored, judged only in
+        # the lane. The driven cadence is the functional verdict.
+        if wake_limit is not None:
+            self.timing.score(what + " completed waits/s", self.wait_rate, wake_limit, operator.le,
+                              watch=watch)
+        if timer_limit is not None:
+            self.assertLessEqual(self.timer_rate, timer_limit,
+                                 f"{what} timer expirations per driven second")
+        if diagnostic:
+            self.timing.score(what + " coarse CPU ms/s", self.cpu_ms, 10, operator.le, watch=watch)
+        if len(DAEMON) != 1:
+            return  # QEMU CPU includes translation.
+        if self.timer_stats is not None:
+            # The driven charge is the functional verdict of the tests that
+            # engaged the driven clock. A test that stayed on the host clock
+            # (the coarse diagnostic coordinator) has no driven window; its
+            # CPU cost is the scored host measurement below.
+            if self.cpu_driven_ms is None:
+                self.fail(f"{what}: no driven timer expiration in the window")
+            self.assertLessEqual(self.cpu_driven_ms, cpu_limit, f"{what} charged CPU ms "
+                                 f"per driven second")
+        self.timing.score(what + " CPU ms/s", self.cpu_ms, .8, operator.le, watch=watch)
+
+    @physical_case
     def test_idle_daemon_sleeps(self):
         # Idle with the AP up and no dial, the daemon must sleep: a few wakeups
         # a second at most (its periodic BCA query, the timers). (The car's
         # v1.6.3 log has no CPU row of the daemon before a session; `self_ms`
         # on the resources rows now records it.)
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.start()
         time.sleep(1)
-        rate = self.wakeups(4)
-        print(f"idle wakeups/s {rate:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
-        self.assertLessEqual(rate, 3, f"idle daemon woke {rate:.1f} times a second")
-        self.assert_cpu(self.cpu_ms, "idle")
+        self.start_timeout_clock()
+        self.physical_cost("idle", min_wakes=3, wake_limit=3)
 
+    @physical_case
     def test_session_daemon_sleeps(self):
         # The same on the car during the session (~690 ticks a minute): a held
         # dial waiting for the AP, then a running projection, both sleep.
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.start(ready=False)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
         time.sleep(1)
-        held = self.wakeups(3)
-        held_cpu = self.cpu_ms
-        print(f"held wakeups/s {held:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
+        self.start_timeout_clock()
+        self.physical_cost("held dial", min_wakes=16, wake_limit=7)
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
         time.sleep(1)
-        active = self.wakeups(3)
-        print(f"active wakeups/s {active:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
-        # (a held dial polls at 180 ms for the AP by design: about 5.5 a second)
-        self.assertLessEqual(held, 7, f"held dial: {held:.1f} wakeups a second")
-        self.assertLessEqual(active, 3, f"active session: {active:.1f} wakeups a second")
-        self.assert_cpu(held_cpu, "held dial")
-        self.assert_cpu(self.cpu_ms, "active session")
+        self.physical_cost("active session", min_wakes=3, wake_limit=3)
         tcp.close()
 
     def diagnostic_radio(self):
@@ -564,16 +778,11 @@ class Trial(unittest.TestCase):
         # Radio copy's WTR2 node from fwread_test.c.
         node.write_bytes(struct.pack("<4s32I", b"WTR2", 1, 1000, 0x103, *([0] * 29)))
 
+    @physical_case
     def test_session_sleeps_with_stock_radio_debugfs(self):
-        self.check_radio_wakeups(diagnostic=False)
-
-    def test_session_sleeps_with_diagnostic_radio_replies(self):
-        self.check_radio_wakeups(diagnostic=True)
-
-    def check_radio_wakeups(self, diagnostic):
+        self.account_child_cpu(count_waits=True, count_timers=True)
+        self.use_clock()
         self.radio_session_fixture()
-        if diagnostic:
-            self.diagnostic_radio()
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -581,15 +790,88 @@ class Trial(unittest.TestCase):
         self.addCleanup(tcp.close)
         self.logged("shim=active")
         time.sleep(2)
-        rate = self.wakeups(6)
-        print(f"radio diagnostic={diagnostic} active wakeups/s {rate:.2f} cpu_ms/s {self.cpu_ms}", flush=True)
-        self.assertLessEqual(rate, 1.5, "active session with radio debugfs")
-        self.assert_cpu(self.cpu_ms, "radio active session")
-        if diagnostic:
-            tcp.close()
-            self.logged("fwgate n=")
-            row = re.search(r"fwgate n=(\d+)/", self.log())
-            self.assertGreaterEqual(int(row[1]), 12, "worker did not sample the gate at 2 Hz")
+        self.start_timeout_clock()
+        # Master's 1.5 was a functional bound on the product's own timer work,
+        # undone here on the driven cadence it named: the fixture counts the
+        # coordinator's poll expirations over a six-driven-second window, and
+        # a fixture wakeup or a stopped process advances neither word. Healthy
+        # is the one-per-second WLAN sample (1.17 with the other periodic
+        # timers); the 650 ms mutant is about 1.7. The completed-waits rate
+        # per host second stays a scored physical measurement (2.0 beside
+        # burners, shared16: healthy about 1.0).
+        self.physical_cost("stock radio active", wake_limit=2.0, timer_limit=1.5, min_driven_s=6)
+
+    def diagnostic_projection(self, stepped):
+        self.use_clock(stepped=stepped)
+        self.radio_session_fixture()
+        self.diagnostic_radio()
+        work = self.root / "radio-work"
+        work.write_bytes(bytes(20))
+        self.env["WAA_TEST_RADIO_WORK"] = str(work)
+        self.start()
+        self.addCleanup(self.resume_wall_clock)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        return work, tcp
+
+    @physical_case
+    def test_session_sleeps_with_diagnostic_radio_replies(self):
+        self.account_child_cpu(count_waits=True)
+        work, _ = self.diagnostic_projection(stepped=True)
+
+        def waits_done():
+            return struct.unpack_from("=I", work.read_bytes(), 12)[0]
+
+        # Either fixture cadence can wake the coordinator only on its
+        # scheduled edge. The initial lookup precedes the measured windows.
+        with work.open("r+b") as control:
+            control.seek(16)
+            control.write(struct.pack("=I", 1))
+        self.advance(1)
+        opens = self.root / "opens"
+        offset = opens.stat().st_size
+        waits = []
+        first = waits_done()
+        for _ in range(6):
+            self.advance(1)
+            waits.append(struct.unpack_from("=I", work.read_bytes())[0])
+            with opens.open("rb") as log:
+                log.seek(offset)
+                paths = [Path(path.decode().strip()).name for path in log]
+                offset = log.tell()
+            self.assertEqual(paths.count("tcp"), 0, "recurring full TCP table scans")
+            self.assertEqual(paths.count("rx_bytes"), 1, "one WLAN sample per coordinator tick")
+            self.assertEqual(paths.count("txdiag_v2"), 0, "worker owns radio diagnostics")
+        self.assertEqual(waits, [1000] * 6, "coordinator requested waits (ms)")
+
+        completed = waits_done() - first
+        print(f"radio work ticks=6 waits_ms={waits} tcp_scans=0 waits_returned={completed}/6 s", flush=True)
+        self.assertLessEqual(completed, 9, "coordinator exceeded 1.5 waits/s at one event/s")
+
+        # Two acknowledged events per logical second, the radio reply cadence.
+        # Include arbitrary waits between loop passes in the same counter.
+        self.advance(.5)  # acknowledge entry into the counted window
+        first = waits_done()
+        for _ in range(12):
+            self.advance(.5)
+            requested = struct.unpack_from("=I", work.read_bytes())[0]
+            self.assertGreaterEqual(requested, 500, "requested wait shorter than stimulus interval")
+        with work.open("r+b") as control:
+            control.seek(16)
+            control.write(bytes(4))
+        completed = waits_done() - first
+        print(f"coordinator wait returns={completed}/6 s", flush=True)
+        self.assertLessEqual(completed, 18, "coordinator exceeded 3 wakeups/s")
+
+        # The counted drive ends at activation +13.5 s. Complete the
+        # one-off +20 s early sample before opening the steady-cost windows.
+        self.advance(7)
+        self.run_poll_timeouts()
+        self.advance(.001)  # release the last driven poll
+        self.physical_cost("diagnostic coordinator", min_wakes=3, diagnostic=True)
 
     def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
         """A real installer mode file and a stand-in for the other track's adapter state file."""
@@ -755,14 +1037,25 @@ class Trial(unittest.TestCase):
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
 
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
-        """Measured with strace: the poll adds one openat of the adapter's state per second while an aac
-        session runs, none while idle and none in a stock start."""
+        """Measured with strace: the poll adds one openat of the adapter's state per driven second while an aac
+        session runs, none while idle and none in a stock start. The seconds are driven ticks (an offset the
+        daemon acknowledges), so a machine that stops the daemon for a while cannot change the count per tick."""
+        self.use_clock(stepped=True)
+        self.addCleanup(self.resume_wall_clock)
         mode, state = self.aac_state()
         trace = self.root / "trace-aac"
         self.start(trace=trace)
         count = lambda: trace.read_text().count(str(state)) if trace.exists() else 0
-        time.sleep(2)
-        idle = count()
+        idle = []
+        for _ in range(2):
+            before = count()
+            self.advance(1)
+            idle.append(count() - before)
+        sample = trace.read_text()
+        # amd64 emulation can return raw syscall numbers even with trace=openat.
+        if re.search(r"(?m)^\d+\s+syscall_0x[0-9a-f]+\(", sample) and not re.search(
+                r"(?m)^\d+\s+(?!syscall_0x)[A-Za-z_]\w*\(", sample):
+            self.skipTest("strace emitted raw syscall numbers only; run the AAC poll check on native arm64")
         master, link = self.connect()
         self.addCleanup(os.close, master)
         try:
@@ -770,12 +1063,13 @@ class Trial(unittest.TestCase):
         except phone.Fail as exc:
             self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
-        mark = count()
-        time.sleep(3)
-        active = count() - mark
-        self.assertGreaterEqual(active, 2, f"no 1 s poll: {active} reads in 3 s")
-        self.assertLessEqual(active, 4, f"the poll read more than one file a second: {active} reads in 3 s")
-        self.assertLessEqual(idle, 1, f"the poll ran outside a session: {idle} reads")
+        active = []
+        for _ in range(3):
+            before = count()
+            self.advance(1)
+            active.append(count() - before)
+        self.assertEqual(active, [1, 1, 1], "expected one AAC state read per acknowledged tick")
+        self.assertEqual(idle, [0, 0], f"the poll ran outside a session: {idle}")
         tcp.close()
         self.logged("shim_ended reason=disconnected")
         # a new offer in a stock start: the poll is not armed at all
@@ -787,11 +1081,15 @@ class Trial(unittest.TestCase):
         except phone.Fail as exc:
             self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
-        mark = count()
-        time.sleep(3)
-        self.assertEqual(count() - mark, 0, "the poll ran in a stock start")
+        stock = []
+        for _ in range(3):
+            before = count()
+            self.advance(1)
+            stock.append(count() - before)
+        self.assertEqual(stock, [0, 0, 0], f"the poll ran in a stock start: {stock}")
         t2.close()
-        print(f"aac poll: {idle} idle reads, {active} reads in 3 s of a session, 0 in a stock session", flush=True)
+        print(f"aac poll: {idle} idle reads, {active} reads per driven second of a session, "
+              f"{stock} in a stock session", flush=True)
 
     def test_handsfree_baseline_and_changes_without_dial(self):
         self.use_clock()
@@ -911,7 +1209,9 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         link.send(phone.frame(8))
         link.expect(9, 2)
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
+        self.logged("reply=listen-ok", 20)
         tcp = self.happy(link)
         self.hangup()
         m2, replacement = self.connect(8)
@@ -970,7 +1270,7 @@ class Trial(unittest.TestCase):
         self.start()
         for count in range(1, 4):
             m, link = self.connect()
-            link.expect(1, 4)
+            self.expect_start(link, 4)
             link.send(phone.frame(8))
             link.expect(9, 2)
             os.close(m)
@@ -1439,33 +1739,52 @@ class Trial(unittest.TestCase):
             self.assertEqual(self.log().count("rfcomm source="), 1)
             self.assertNotIn("end", self.shim.lines)
 
+    @physical_case
     def test_live_redial_is_hold_only(self):
+        self.response_clock()
         self.trace_snapshots(1500)
         self.use_clock(stepped=True)
         self.start()
         tcp = self.happy(self.dial_link())
+        first_seen = int(re.search(r"^(\d+) rfcomm .* dial=1$", self.log(), re.M)[1])
         self.hangup()
         self.logged("bca service=16 status=6")
         self.advance(59.999)
         # Queue the new BCA dial at the minute boundary. Both the hold and
         # the ongoing session's live capture are due on the next loop pass.
+        offset = self.responses.stat().st_size
+        dial_ms = self.coordinator_now() + 1  # the tick delivered with this dial
         self.daemon.send_signal(signal.SIGSTOP)
         try:
+            proc = Path(f"/proc/{self.daemon.pid}/status")
+            wait_for(lambda: re.search(r"^State:\s+T", proc.read_text(), re.M))
             with self.clock.open("r+b") as f:
+                f.seek(16)
+                f.write(struct.pack("=I", 1))  # apply the requested step on BCA readiness
+                f.seek(0)
                 f.write(struct.pack("=I", self.offset + 1))
             m2, link2 = self.connect(8)
             self.addCleanup(os.close, m2)
             self.bca_barrier()
         finally:
-            started = time.monotonic()
+            resumed_at = time.monotonic_ns()
             self.daemon.send_signal(signal.SIGCONT)
-        self.logged("dial=2")
+        dial = self.response_start(dial_ms, resumed_at)
+        # The AP status helper can complete several 10 ms polls before
+        # activation. Compare the exact driven stimulus to the first dial.
+        interval = (dial_ms - first_seen) & 0xffffffff
+        self.assertGreaterEqual(interval, 60000)
+        self.logged(f"redial_interval_ms={interval} dial=2\n")
+        print(f"driven redial_interval_ms={interval} dial=2", flush=True)
         self.shim.save()  # wake the poll serving the new PTY
         self.expect_hold(link2)
-        elapsed = round((time.monotonic() - started) * 1000)
-        print(f"active redial to hold={elapsed} ms", flush=True)
-        self.assertLess(elapsed, 1000)
-        wait_for(lambda: any(r.startswith("live end ") for r in self.snapshot_syncs()))
+        self.response_budget("active redial hold", dial, 9, offset)
+        # The due capture must contain the hold for this second dial even
+        # when the fixture reads the PTY after the whole capture has finished.
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: snap.exists() and "\nevent=live\n" in snap.read_text())
+        holds = re.findall(r"^\d+ hold_write_ms=\d+ .* reason=(\S+)$", snap.read_text(), re.M)
+        self.assertIn("session-live", holds, "live snapshot preceded the redial hold")
         link2.send(phone.frame(2))
         link2.quiet(.3)
         tcp.close()
@@ -1876,6 +2195,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.shim.listens, ["listen 192.168.53.1 5288"] * 2)
         self.assertFalse(self.shim.lines)
 
+    @physical_case
     def test_boot_listen_ready_then_address_retry(self):
         self.check_address_retry("update-info-0x1", 1000)
 
@@ -1890,17 +2210,18 @@ class Trial(unittest.TestCase):
         self.advance(5)  # complete a health tick before the first send
         self.advance(1)  # give the send and the health tick distinct deadlines
         self.assertFalse(self.shim.listens)
-        (self.ap / "assigned").touch()  # address before DHCP or ready marker
-        self.logged("reply=listen-refused:" + refusal)
-        self.advance(.452)
-        self.assertEqual(len(self.shim.listens), 1)
-        self.shim.listen_refusal = None
-        (self.ap / "assigned").unlink()
-        self.logged("listen_address present=0")
-        (self.ap / "assigned").touch()
-        wait_for(lambda: self.log().count("listen_address present=1") == 2)
-        self.run_poll_timeouts()
-        self.logged("reply=listen-ok", 20)
+        with self.timing.watch() if cooldown == 1000 else contextlib.nullcontext() as watch:
+            (self.ap / "assigned").touch()  # address before DHCP or ready marker
+            self.logged("reply=listen-refused:" + refusal)
+            self.advance(.452)
+            self.assertEqual(len(self.shim.listens), 1)
+            self.shim.listen_refusal = None
+            (self.ap / "assigned").unlink()
+            self.logged("listen_address present=0")
+            (self.ap / "assigned").touch()
+            wait_for(lambda: self.log().count("listen_address present=1") == 2)
+            self.run_poll_timeouts()
+            self.logged("reply=listen-ok", 20)
         sends = [int(row.split()[0]) for row in self.log().splitlines() if " listen_sent " in row]
         self.assertEqual(sends[1] - sends[0], cooldown)
         self.assertEqual(len(self.shim.listens), 2)
@@ -1909,7 +2230,7 @@ class Trial(unittest.TestCase):
             # The step supplies 452 ms. Allow over 1.6 s on top of the remaining
             # 548 ms for the two address changes and a loaded host or ARM emulator.
             elapsed = self.shim.listen_arrivals[1] - self.shim.listen_arrivals[0]
-            self.assertLess(elapsed, 2.2, "late listener retry at shim FIFO")
+            self.timing.score("listener retry at shim FIFO seconds", elapsed, 2.2, operator.lt, watch=watch)
         self.assertFalse((self.ap / "ready").exists())
 
     def test_listen_retry_on_ready_edge_is_bounded(self):
@@ -2061,6 +2382,7 @@ class Trial(unittest.TestCase):
             link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.hold = True
+            self.logged("ap_start bds=")
             (self.ap / "ready").touch()
             wait_for(lambda: self.shim.lines)
             self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"])
@@ -2195,12 +2517,29 @@ class Trial(unittest.TestCase):
         snap = self.state / "volatile.snap"
         self.bca_cmd("signal 1 3 7 100 -")
         self.bca_cmd("signal 1 3 7 100 -")
-        master, link = self.connect()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, slave)
+        path = os.ttyname(slave)
+        self.bca_cmd(f"signal 16 3 7 100 {path}")
+        link = phone.Link(master)
         self.expect_hold(link)
-        link.send(phone.frame(2))
-        link.send(phone.frame(7, phone.pb([(3, 0)])))
-        time.sleep(0.3)
-        os.close(master)
+        # IN_ACCESS is delivered after a successful slave read. If the daemon
+        # read only part of our single write, wait for the next read as well.
+        libc = ctypes.CDLL(None, use_errno=True)
+        access = libc.inotify_init1(os.O_CLOEXEC)
+        self.assertGreaterEqual(access, 0, os.strerror(ctypes.get_errno()))
+        try:
+            watch = libc.inotify_add_watch(access, os.fsencode(path), 0x1)  # IN_ACCESS
+            self.assertGreaterEqual(watch, 0, os.strerror(ctypes.get_errno()))
+            link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
+            while True:
+                self.assertTrue(select.select([access], [], [], STALL_SECONDS)[0], "no PTY read acknowledgement")
+                os.read(access, 4096)
+                if not select.select([slave], [], [], 0)[0]:
+                    break
+        finally:
+            os.close(access)
+            os.close(master)
         self.hangup()
         self.logged("rfcomm_down held_link_ms=")
         row = next(r for r in self.log().splitlines() if "rfcomm_down" in r)
@@ -2656,7 +2995,14 @@ class Trial(unittest.TestCase):
         (self.ap / "block-status").touch()
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        self.logged("ap_child_reap_pending")
+        # The note is the product's own chain: the dial-time status timeout
+        # (AP_STATUS_DIAL_MS 5000) plus retire's 500 ms WNOHANG loop, so ~5.5 s
+        # of daemon wall time from the dial. The 6 s liveness default left
+        # ~0.5 s of scheduling headroom and the 4-lane gate ate it
+        # (waa_make_s4 red "missing ap_child_reap_pending" beside a green run
+        # of the same sha, k-s124m-gate2-e898acfa vs k-s124m-gate-e898acfa);
+        # 12 s keeps the watchdog a liveness guard, not a measured verdict.
+        self.logged("ap_child_reap_pending", timeout=12)
         pid = int(delayed.read_text())
         stat = Path(f"/proc/{pid}/stat")
         self.assertEqual(stat.read_text().split(") ")[1][0], "Z")
@@ -2906,19 +3252,18 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.assertFalse((self.ap / "worker").exists())
         self.assertEqual(self.shim.state, "idle")
 
+    @physical_case
     def test_cold_boot(self):
         self.use_clock()
         self.shim.pin = "pending"
         self.shim.save()
         self.start(ready=False)
-        start = time.monotonic()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        self.expect_hold(link, start)
+        link = self.measure_hold(self.connect, label="cold hold seconds", limit=7)
         self.advance(13)
         link.quiet(.2)
         self.shim.pin = "ok"
         self.shim.save()
+        self.logged("ap_start bds=")
         (self.ap / "ready").touch()
         self.happy(link)
         self.assertEqual(self.log().count("hold_write_ms="), 1)
@@ -2960,15 +3305,58 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         The AP facts the arm's own status read are then younger than a second status call would take (969 ms on
         the first drive), which re-read them about 1 s later only to cost every start that second: one status
         call per dial, the StartRequest right after the arm-ok."""
+        self.use_clock(stepped=True)
         self.start()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
+        link = self.dial_link()
         phone.check_start_request(link.expect(1, 4), dict(
             ssid=(self.state / "credentials").read_text().splitlines()[0],
             key=(self.state / "credentials").read_text().splitlines()[1],
             ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"))
         calls = (self.ap / "calls").read_text().split()
         self.assertEqual(calls[calls.index("up") + 1:].count("status"), 1, calls)
+
+    def response_clock(self):
+        self.responses = self.root / "response-times"
+        self.env["WAA_TEST_RESPONSE_CLOCK"] = str(self.responses)
+
+    def coordinator_now(self):
+        # Published uptime in milliseconds at the acknowledged poll and
+        # after each completed wait. One aligned word on stock ARM.
+        return struct.unpack_from("=I", self.clock.read_bytes(), 12)[0]
+
+    def response_start(self, logical=None, stamp=None):
+        window = contextlib.ExitStack()
+        self.addCleanup(window.close)
+        watch = window.enter_context(self.timing.watch())
+        return (self.coordinator_now() if logical is None else logical,
+                time.monotonic_ns() if stamp is None else stamp, watch, window)
+
+    def response_time(self, kind, offset=0):
+        def observed():
+            if self.responses.exists():
+                with self.responses.open() as rows:
+                    rows.seek(offset)
+                    for line in rows:
+                        if not line.endswith("\n"):
+                            break
+                        k, *stamp = map(int, line.split())
+                        if k == kind:
+                            return stamp
+            return None
+        wait_for(observed)
+        return observed()
+
+    def response_budget(self, label, start, kind, offset=0):
+        logical, wall = self.response_time(kind, offset)
+        start_logical, start_wall, watch, window = start
+        window.close()
+        waits_ms = (logical - start_logical) & 0xffffffff
+        wall_s = (wall - start_wall) / 1e9
+        self.assertGreaterEqual(wall_s, 0, label)
+        self.assertLess(waits_ms, 1000, f"{label} driven coordinator time (limit 1000 ms)")
+        self.timing.score(label + " seconds", wall_s, 1, operator.lt, watch=watch)
+
+        return logical
 
     def trace_snapshots(self, delay_ms):
         self.sync = self.root / "snapshot-sync"
@@ -2990,29 +3378,37 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.shim.save()
         self.logged("reply=listen-ok", 12)
 
+    @physical_case
     def test_first_hold_precedes_slow_snapshot(self):
+        self.response_clock()
         self.trace_snapshots(1500)
+        self.use_clock(stepped=True)
         self.boot_listener_before_ready()
+        dial = self.response_start()
         link = self.dial_link()
         self.expect_hold(link)
-        hold = int(re.search(r"hold_write_ms=\d+ since_seen_ms=(\d+)", self.log())[1])
-        print(f"first dial to hold={hold} ms", flush=True)
+        # The product's own row: dial seen to hold written on its clock
+        # (master 26268c50 asserted this unconditionally; restore it in both
+        # modes beside the driven-clock budget below).
+        first_hold_seen = int(re.search(r"hold_write_ms=\d+ since_seen_ms=(\d+)", self.log())[1])
+        self.assertLess(first_hold_seen, 1000, "first hold product since_seen_ms (limit 1000 ms)")
         self.assertEqual(self.snapshot_syncs(), [])
-        self.assertLess(hold, 1000)
-        published = time.monotonic_ns() // 1000000
+        self.response_budget("first hold", dial, 9)
+        self.advance(0.001)
+        ready = self.response_start()
         (self.ap / "ready").touch()
         self.shim.save()
         self.expect_start(link, 6)
         self.logged("pty_write_ms=")
-        offer = int(re.search(r" pty_write_ms=(\d+)", self.log())[1])
-        calls = (self.ap / "calls").read_text().split().count("status")
-        print(f"ready marker to offer={offer-published} ms status={calls}", flush=True)
-        self.assertEqual(calls, 1)
-        self.assertLess(offer - published, 1000)
+        self.response_budget("ready to offer", ready, 1)
+        self.assertEqual(self.snapshot_syncs(), [])
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
         self.logged("sample=ap-ready")
         self.assertLess(self.log().index("pty_write_ms="), self.log().index("sample=ap-ready"))
 
+    @physical_case
     def test_first_live_snapshot_waits_a_minute_after_activation(self):
+        self.response_clock()
         self.trace_snapshots(1500)
         self.use_clock(stepped=True)
         self.boot_listener_before_ready()
@@ -3023,15 +3419,15 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         self.shim.save()
         self.happy(link)
         self.logged("projection_activated")
-        ping = time.monotonic()
+        offset = self.responses.stat().st_size
+        sent = self.response_start()
         link.send(phone.frame(8, phone.pb([(1, 123)])))
         self.assertEqual(phone.one(link.expect(9, 4), 1, 0), 123)
-        elapsed = round((time.monotonic() - ping) * 1000)
-        calls = (self.ap / "calls").read_text().split().count("status")
-        print(f"AP status calls={calls} activation ping={elapsed} ms", flush=True)
-        self.assertLess(elapsed, 1000)
-        self.assertEqual(calls, 1)
-        self.advance(59.999)
+        active = int(re.search(r"^(\d+) projection_activated ", self.log(), re.M)[1])
+        pong = self.response_budget("activation ping", sent, 9, offset)
+        since_active = (pong - active) & 0xffffffff
+        self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
+        self.advance((59999 - since_active) / 1000)
         self.assertEqual(self.snapshot_syncs(), [])
         self.advance(0.001)
         self.logged("result=combined")
@@ -3707,24 +4103,26 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
                         f"the coordinator's stdin became {target}: the chain's begin closed it")
 
     def test_ready_marker_on_poll_return_precedes_status(self):
-        self.use_clock()
+        self.use_clock(stepped=True)
+        self.shim.hold = True
         publish = self.ap / "ready-on-poll"
         self.env["WAA_TEST_READY_ON_POLL"] = str(publish)
         self.boot_listener_before_ready()
         link = self.dial_link()
         self.expect_hold(link)
-        (self.ap / "slow-status").touch()
-        published = time.monotonic_ns() // 1000000
+        held = int(re.search(r" hold_write_ms=(\d+)", self.log())[1])
+        self.advance(0.001)
+        (self.ap / "inspect-checkpoint").touch()
         publish.touch()
         self.shim.save()
+        wait_for(lambda: self.shim.lines)
+        self.advance(1)  # AP facts are still fresh at exactly 1,000 ms
+        self.shim.hold = False
         self.expect_start(link, 6)
         self.stop_daemon()
-        ready = int(re.search(r" ap_snapshot ready_ms=(\d+)", self.log())[1])
-        status = int((self.ap / "status-start").read_text())
-        offer = int(re.search(r" pty_write_ms=(\d+)", self.log())[1])
-        print(f"ready minus status start={ready-status} ms marker to offer={offer-published} ms", flush=True)
-        self.assertLessEqual(published, ready)
-        self.assertLessEqual(ready, status)
+        checkpoint = (self.ap / "checkpoint-at-status").read_text()
+        self.assertIn(f" ap_checkpoint ap_ready_ms={held + 1} dial=1\n", checkpoint)
+        self.assertIn(f" ap_snapshot ready_ms={held + 1} ", self.log())
         self.assertEqual((self.ap / "calls").read_text().split().count("status"), 1)
 
     def test_ready_removed_after_offer_keeps_one_fault_capture(self):
@@ -3803,48 +4201,52 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.assertIn("\nevent=probe\n", snap)
         self.assertRegex(snap, r"\nap_ready_ms=\d+\n")
 
+    @physical_case
     def test_redial_after_probe_checkpoint_precedes_due_live_snapshot(self):
+        self.response_clock()
         self.trace_snapshots(1500)
         self.checkpoint_first_probe()
         self.advance(61)
         before = self.snapshot_syncs()
-        dial = time.monotonic()
+        offset = self.responses.stat().st_size
+        dial = self.response_start()
         self.expect_start(self.dial_link(), 6)
-        elapsed = round((time.monotonic() - dial) * 1000)
-        print(f"later dial to offer={elapsed} ms", flush=True)
+        self.response_budget("later offer", dial, 1, offset)
         self.assertEqual(self.snapshot_syncs(), before)
-        self.assertLess(elapsed, 1000)
 
-    def check_credentials_at_snapshot_deadline(self, seconds):
+    def check_credentials_at_snapshot_deadline(self, label):
         link = self.dial_link()
         self.expect_start(link, 6)
         before = self.snapshot_syncs()
-        self.request_advance(seconds)
+        self.request_advance(1)
         # Send while a regressed coordinator is inside fsync. On the healthy
         # path the next poll acknowledges this clock step immediately.
         wait_for(lambda: self.clock_applied() or self.snapshot_syncs() != before)
-        sent = time.monotonic()
+        offset = self.responses.stat().st_size
+        sent = self.response_start()
         link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
         link.expect(3, 5)
-        elapsed = round((time.monotonic() - sent) * 1000)
-        print(f"credential reply at +{seconds}s={elapsed} ms", flush=True)
+        self.response_budget(label, sent, 3, offset)
         self.assertEqual(self.snapshot_syncs(), before)
-        self.assertLess(elapsed, 1000)
 
+    @physical_case
     def test_live_deadline_crossing_offer_serves_credentials(self):
+        self.response_clock()
         self.trace_snapshots(3200)
         self.checkpoint_first_probe()
         self.advance(59)
-        self.check_credentials_at_snapshot_deadline(1)
+        self.check_credentials_at_snapshot_deadline("live credential reply")
 
+    @physical_case
     def test_deferred_probe_deadline_crossing_offer_serves_credentials(self):
+        self.response_clock()
         self.trace_snapshots(3200)
         self.checkpoint_first_probe()
         self.expect_start(self.dial_link(), 6)
         self.hangup()
         wait_for(lambda: self.log().count("finish reason=probe") == 2)
         self.advance(29)
-        self.check_credentials_at_snapshot_deadline(1)
+        self.check_credentials_at_snapshot_deadline("deferred credential reply")
 
     def test_shutdown_keeps_pending_ready_in_exit_snapshot(self):
         self.start()
@@ -4257,14 +4659,16 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         os.close(master)  # Only a kernel HUP. No BCA disconnect event.
         self.logged("offered=0")
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
+        self.advance(0.137)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
+        wait_for(lambda: self.log().count("hold_write_ms=") >= 2)
         link.quiet(0.3)
         self.assertEqual(self.log().count("hold_write_ms="), 2)
         dials = re.findall(r"^\d+ rfcomm .* redial_interval_ms=(-?\d+) dial=(\d+)$",
                            self.log(), re.M)
-        self.assertEqual(dials, [("-1", "1"), ("0", "2")])
+        self.assertEqual(dials, [("-1", "1"), ("137", "2")])
 
     def test_held_link_serves_ping_and_counts_later_offer(self):
         self.start(ready=False)
@@ -4272,6 +4676,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         try:
             self.expect_hold(link)
             phone.ping(link, 123)
+            self.logged("ap_start bds=")
             (self.ap / "ready").touch()
             link.expect(1, 4)
             link.send(phone.frame(7, phone.pb([(3, -1)])))
@@ -4298,6 +4703,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertEqual(fields["rc"], "0", row)
         self.assertGreaterEqual(int(fields["ms"]), 30000, row)
 
+    @physical_case
     def test_failed_down_waits_for_a_teardown_that_holds_its_lock(self):
         """A "down" that gave up ("timed out waiting for supervisor") while the supervisor's teardown still holds
         its session lock: the daemon waits for that cleanup (up to AP_CLEANUP_WAIT_MS) instead of killing the
@@ -4306,14 +4712,17 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         wait_for(lambda: (self.ap / "worker").exists())
         (self.ap / "teardown-s").write_text("4")
         (self.ap / "down-fails").touch()
-        began = time.monotonic()
-        (self.state / "daemon.stop").mkdir()
-        self.assertEqual(self.daemon.wait(60), 0)
+        with self.timing.watch() as watch:
+            began = time.monotonic()
+            (self.state / "daemon.stop").mkdir()
+            self.assertEqual(self.daemon.wait(STALL_SECONDS), 0)
+            took = time.monotonic() - began
         self.assertTrue((self.ap / "torn-down").exists(), self.log())
-        self.assertGreaterEqual(time.monotonic() - began, 4)
+        self.timing.score("AP cleanup completes after worker seconds", took, 4, operator.ge, watch=watch)
         self.assertRegex(self.log(), r"\n\d+ ap_cleanup_wait ms=\d+ exited=1\n")
         self.assertNotIn("ap_child_reap_pending", self.log())
 
+    @physical_case
     def test_failed_down_retires_a_teardown_past_its_wait(self):
         """The wait is bounded: a teardown that still holds its lock after it is retired as before, and the
         whole stop (down, the wait, the retirement, a second down) fits stop_waa.sh's 100 s entry bound."""
@@ -4321,22 +4730,24 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         wait_for(lambda: (self.ap / "worker").exists())
         (self.ap / "teardown-s").write_text("1000")
         (self.ap / "down-fails").touch()
-        began = time.monotonic()
-        (self.state / "daemon.stop").mkdir()
-        self.assertEqual(self.daemon.wait(60), 0)
-        took = time.monotonic() - began
+        with self.timing.watch() as watch:
+            began = time.monotonic()
+            (self.state / "daemon.stop").mkdir()
+            self.assertEqual(self.daemon.wait(STALL_SECONDS), 0)
+            took = time.monotonic() - began
         self.assertFalse((self.ap / "torn-down").exists())
         self.assertRegex(self.log(), r"\n\d+ ap_cleanup_wait ms=\d+ exited=0\n")
         source = (Path(__file__).resolve().parents[2] / "daemon/ap.c").read_text()
         wait = int(re.search(r"AP_CLEANUP_WAIT_MS = (\d+)", source)[1])
         down = int(re.search(r'command\("down", (\d+),', source)[1])
-        self.assertGreaterEqual(took, wait / 1000)
+        self.timing.score("AP cleanup retires after grace seconds", took, wait / 1000, operator.ge, watch=watch)
         # ap.c ap_down's worst case, term by term (adv14c opus O3): down and the retirement of its timed-out
         # command, the worker's 0.5 s, the wait, the 0.5 s after it, the worker's retirement, down and its
         # retirement again; a second of margin to stop_waa.sh's 100 s entry
         worst = (down + 500) + 500 + wait + 500 + 500 + (down + 500)
         self.assertLessEqual(worst + 1000, 100000, "down, the wait, retire and down again")
 
+    @physical_case
     def test_stopped_dial_during_ap_cleanup(self):
         self.start()
         wait_for(lambda: (self.ap / "worker").exists())
@@ -4344,27 +4755,28 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.shim.pin = "failed"
         self.shim.save()
         self.logged("offers_stopped")
-        dial = time.monotonic()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
-        self.assertEqual(link.recv(2, "hold while AP releases"), (9, b""))
-        self.assertLess(time.monotonic() - dial, 2)
+        link = self.measure_hold(self.connect, label="hold during AP cleanup seconds", limit=2)
         link.quiet(0.3)
 
+    @physical_case
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
-        dial_ms = time.monotonic_ns() // 1000000
-        master, link = self.connect(query=True)
-        self.addCleanup(os.close, master)
         try:
             # The seven-second bound is on the completed hold write. The
-            # fixture's FIFO reader can be descheduled independently.
-            self.expect_hold(link)
+            # fixture's FIFO reader can be descheduled independently. The
+            # request-to-hold seconds are the native lane's physical verdict
+            # on the query path: a delayed dial handler must not pass.
+            link = self.measure_hold(lambda: self.connect(query=True),
+                                     label="query hold seconds", limit=7)
             hold = next(row for row in self.log().splitlines() if "hold_write_ms=" in row)
             fields = dict(field.split("=", 1) for field in hold.split()[1:])
             self.assertEqual(fields["source"], "query")
-            self.assertLess(int(fields["hold_write_ms"]) - dial_ms, 7000)
+            # The product's own deadline on its own clock: dial seen to hold
+            # written. The former host-clock subtraction mixed the test's and
+            # the product's clocks (machine time where the row is authored).
+            self.assertLess(int(fields["since_seen_ms"]), 7000,
+                            "pending-ACK hold write (product deadline, 7000 ms)")
             self.logged("arm_pending")
             link.quiet(5)
             self.shim.hold = False
@@ -4469,7 +4881,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(standins))
         shared = repo / "tests/radio_fixture.sh"
         subprocess.run(["sh", "-ec", '. "$1"; radio_fixture_prepare "$2"; radio_fixture_mount_tools "$3"',
-                        "radio-fixture", str(shared), str(root), str(standins)], env=env, check=True, timeout=10)
+                        "radio-fixture", str(shared), str(root), str(standins)], env=env, check=True, timeout=STALL_SECONDS)
         for name, content in fixtures.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -4478,7 +4890,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         insmod.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]\n')
         insmod.chmod(0o700)
         pins = [hashlib.md5(data).hexdigest() for data in (b"stock\n", b"copy\n")]
-        subprocess.run(["sh", str(selector), "install", *pins], env=env, check=True, timeout=10)
+        subprocess.run(["sh", str(selector), "install", *pins], env=env, check=True, timeout=STALL_SECONDS)
         self.legacy_radio_debugfs()
         if daemon_first:
             (self.ap / "blm").unlink()
@@ -4488,7 +4900,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertFalse((radio / "want").exists())
             self.assertEqual(self.arms(), [])
             (self.ap / "ready-on-up").touch()
-        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
+        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=STALL_SECONDS)
         (self.ap / "blm").touch()
         if not daemon_first:
             self.start()
@@ -4511,7 +4923,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
                     "tmp/cmutune-radio", "tmp/cmutune-radio-bind"):
             (root / rel).unlink(missing_ok=True)
         (radio / "confirm").write_text("boot=" + first)
-        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
+        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=STALL_SECONDS)
         self.shim.restart("fixture-2")
         self.start(bus=False)
         wait_for(lambda: self.arms() == ["a", "a"] and self.channels() == ["6", "6"])
@@ -4539,7 +4951,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
         self.advance(1.6)
         try:
-            self.logged("ap_start bds=", 2)
+            self.logged("ap_start bds=", STALL_SECONDS)
         except AssertionError:
             self.advance(3.9)
             (self.ap / "blm").touch()
@@ -4593,7 +5005,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.advance(59)
         self.assertEqual(self.arms(), [])
         self.advance(2)
-        self.logged("radio_arm_selector_timeout", 2)
+        self.logged("radio_arm_selector_timeout", STALL_SECONDS)
         self.logged("ap_start bds=")
         self.advance(120)
         self.assertEqual(self.log().count("radio_arm_selector_timeout"), 1)
@@ -4999,6 +5411,14 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         (self.root / "hostapd-state").write_text("ENABLED\n")
         (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
 
+    def wait_for_radio_probe(self, last_row="radio_coex "):
+        # The complete low-priority child output is read together at EOF.
+        # Its own 50 s alarm bounds a hung helper. Wait for the final row,
+        # then judge the complete batch, including earlier station rows.
+        start = time.monotonic()
+        self.logged(last_row, timeout=STALL_SECONDS)
+        print(f"radio probe drained in {time.monotonic() - start:.3f} s", flush=True)
+
     def test_old_radio_keeps_session_measurements(self):
         self.use_clock(stepped=True)
         self.radio_session_fixture()
@@ -5023,6 +5443,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.advance(1)
         self.advance(60)
         self.logged("wlfw fx=")
+        self.wait_for_radio_probe()
         self.logged("radio_coex bt_coex_state=")
         tcp.close()
         self.logged("finish reason=disconnected")
@@ -5047,6 +5468,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.bca_cmd("signal 6 3 7 100 -")
         self.logged("bca service=6 status=3")
         self.advance(60)
+        self.wait_for_radio_probe()
         self.logged("radio sta=1 ")
         self.logged("radio_ap state=ENABLED ")
         self.logged("radio_phy bands=1 ")
@@ -5235,7 +5657,8 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
                                      r"( temp_c=-?\d+ temp_ms=\d+)?\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
-        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n", 12)
+        self.wait_for_radio_probe()
+        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n")
         self.logged("radio_ap state=ENABLED olbc=0 num_sta_ht_no_gf=1 num_sta_no_ht=0 num_sta_ht_20_mhz=1 "
                     "olbc_ht=0 ht_op_mode=0x4 channel=6 secondary_channel=0 ieee80211n=1 "
                     "beacon_int=100 dtim_period=2 num_sta=1\n")
@@ -5250,7 +5673,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         (self.root / "ping-fails").touch()
         sco.unlink()
         self.advance(60)
-        self.logged("radio sta=n/a noise=n/a rtt=n/a\n", 12)
+        self.wait_for_radio_probe("radio sta=n/a noise=n/a rtt=n/a\n")
         calls = (self.root / "calls").read_text()
         sco.write_text("closed\n")
         self.advance(60)
@@ -5393,6 +5816,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # Kernel output flow control gives every write EAGAIN until resumed.
         # Filling the flip buffers instead would race the line discipline.
         wait_for(lambda: not termios.tcgetattr(slave)[3] & termios.ICANON)
+        self.logged("ap_start bds=")
         termios.tcflow(slave, termios.TCOOFF)
         (self.ap / "ready").touch()
         self.logged("shim=armed")
@@ -5432,6 +5856,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         self.expect_hold(link)
+        self.logged("ap_start bds=")
         termios.tcflow(slave, termios.TCOOFF)
         (self.ap / "ready").touch()
         self.logged("shim=armed")
@@ -5524,6 +5949,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertEqual((self.state / "disable-next-start").read_text(),
                          f"reason=credentials-unavailable boot={boot}\n")
 
+    @physical_case
     def test_restart_holds_during_recovery_fence(self):
         self.shim.hold = True
         self.start()
@@ -5538,10 +5964,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # published snapshot is still idle and the recovery end is in the FIFO.
         self.assertEqual(self.shim.state, "idle")
         self.start(bus=False)
-        dial = time.monotonic()
-        m, link = self.connect(query=True)
-        self.addCleanup(os.close, m)
-        self.expect_hold(link, dial)
+        link = self.measure_hold(lambda: self.connect(query=True), label="orphan recovery hold seconds", limit=7)
         link.quiet(9)  # the old synchronous recovery abandoned the orphan at 8 s
         self.shim.hold = False
         self.logged("recovered")
@@ -5563,6 +5986,34 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertEqual((self.state / "credentials").stat().st_mode & 0o777, 0o600)
         finally:
             os.close(m)
+
+
+    def test_radio_worker_cadence_and_replies(self):
+        step = self.root / "radio-step"
+        os.mkfifo(step)
+        self.env["WAA_TEST_RADIO_STEP"] = str(step)
+        work, tcp = self.diagnostic_projection(stepped=False)
+
+        def worker_wait():
+            return struct.unpack_from("=II", work.read_bytes(), 4)
+
+        # Acknowledge each elapsed wait at the worker's next poll, after its real
+        # socket send. The final fwgate row counts the replies the parent took.
+        radio_waits = []
+        wait_for(lambda: worker_wait()[1] == 1)
+        with os.fdopen(os.open(step, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as permit:
+            for tick in range(13):
+                wait_for(lambda: worker_wait()[1] == tick + 1)
+                radio_waits.append(worker_wait()[0])
+                if tick < 12:
+                    permit.write(b"+")
+        self.assertEqual(radio_waits[1:], [500] * 12, "radio worker requested waits (ms)")
+        self.assertTrue(0 < radio_waits[0] <= 500, radio_waits)
+        tcp.close()
+        self.logged("fwgate n=")
+        replies = int(re.search(r"fwgate n=(\d+)/", self.log())[1])
+        self.assertGreaterEqual(replies, 12, "radio replies collected")
+        print(f"radio worker waits_ms={radio_waits} replies={replies}", flush=True)
 
 
 def no_fixture_leftovers():

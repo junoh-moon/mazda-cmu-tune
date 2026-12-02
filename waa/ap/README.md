@@ -184,3 +184,28 @@ lacks fails while parsing. To lower the floor the car's rows would need to show 
 All failure-path
 evidence that echoes a command's output (`oneline`) or kernel lines (`start_evidence`)
 masks MAC addresses and IPv4 addresses before `log()` forwards them to `daemon.log`.
+
+The channel-switch tests drive kernel uptime at the regulatory lookup.
+At 1,500 ms the sender runs. At 1,510 ms the shell reports `why=slow`
+and preserves the attempt. The guard-release fixture waits for the supervisor
+to withdraw `ready` before the lookup returns. The stock-shell test runs the
+car's six-second BusyBox timeout against a blocked sender and checks its timeout row.
+Calls to the stock shell and stock iproute2 use a 120 s liveness watchdog.
+The hostapd and control-socket fixtures report the same startup state during refusals.
+The fallback test waits at the production pre-DHCP check until the test
+hostapd has requested stop. It checks the stop row, the mark cleanup, and
+that DHCP was never launched.
+
+The startup test checks the command list and journal for routine diagnostics.
+Private kernel uptime advances by 800 ms for the flash operation. The
+physical preflight score adds that wait to the real elapsed time and uses
+a 2,500 ms ceiling. Separate 400 ms fixture steps exercise STATUS and route
+logging.
+
+The blocked SAVE LOGS run advances the driven clock by 1,500 ms for the
+regulatory lookup, then by six seconds when the stock BusyBox timeout
+kills the sender. The physical score adds the unelapsed regulatory wait
+to the real helper time and enforces the daemon's 9 s cutoff in the lane.
+The authored timeout row must fall in [7,000, 9,000) ms and the authored
+helper exit in [6,000, 9,000) ms in both modes. See the
+[WAA test guide](../tests/README.md) for the verdict policy.

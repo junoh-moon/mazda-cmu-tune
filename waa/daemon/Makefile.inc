@@ -74,7 +74,7 @@ $(ARM_BUILD)/test_fwread: daemon/fwread.c daemon/fwread.h tests/daemon/fwread_te
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldl -lrt -o $@
 .PHONY: test-fwread
 test-fwread: $(BUILD)/test_fwread
-	./$(BUILD)/test_fwread
+	python3 tests/daemon/fwread_timing.py ./$(BUILD)/test_fwread
 test: test-fwread
 
 # The reader of the hands-free voice link (calllink.c) against a constructed /proc tree (no Bluetooth stack);
@@ -90,11 +90,11 @@ test-calllink: $(BUILD)/test_calllink
 	./$(BUILD)/test_calllink
 test: test-calllink
 
-$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
+$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tests/physical_clock.h
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -lpthread -o $@
 
-$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h
+$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tests/physical_clock.h
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -lpthread -o $@
 

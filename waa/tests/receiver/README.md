@@ -30,22 +30,38 @@ makes the adapter open the live file, so discovery has PCM and FPS_60. The test 
 guidance config, audio rescue, tone output, and oem-aa-mod chaining. `--media-only` selects these
 cases for development.
 
-The fake phone paces AAC units on an absolute schedule: within a run of units, unit n is due
-n × 21.333 ms after the run's first one, as a phone paced by its audio clock. A fixed wait after each
-send ran about 12 % slow on an idle node (the send and the timer wake-up add about 3 ms per unit); the
-media device then starved and the capture got 10–15 ms zero runs, so `stop-start` lost its 1.5 kHz
-windows.
+The stop-start, pause-early, mute-x3, three-then-gap, first-start-5 and
+gap-burst cases run twice. The functional drive requires matching nonzero
+samples at the routed stereo device for each Start. It waits for the required
+samples and the completed Stop before starting the next tone. The five-unit
+priming Start may end silently. In mute-x3 the first contribution is proportional
+to the units offered in that Start. The next Start of the same tone must supply
+the remaining original quota, with at least 1,024 matching frames of its own. The encoded-silence case requires device writes
+containing zero samples in both channels.
 
-`three-then-gap` sends three AAC units, waits six seconds, then paces the remaining
-units on that schedule. It requires at least 2.0 seconds of 1 kHz in the media-device
-capture. Each complete 100 ms window earns 0.1 seconds when its left channel has
-180–230 sign changes. Silence inside a window can lower that count.
+The phone paces AAC units from the start of each run, with 21.333 ms
+between scheduled units. A fixed wait after every send previously slowed
+delivery by about 12% and interrupted the 1.5 kHz tone after restart.
+The three-then-gap case sends three units, waits six seconds, and resumes
+that schedule. It requires at least 2.0 seconds of routed 1 kHz sound.
 
-On failure the gate prints the measured phone intervals. `gap_ms` spans sends three
-and four. `post_ms` spans the first to last resumed send. The last two values are
-the median and maximum interval between resumed sends. For each non-silent complete
-capture window it prints the zero-based window index, number of nonzero samples
-(of 4,800), sign changes, and sign changes after omitting zeros. The latter two
-counts give the window frequency (`crossings × 5` Hz) and the frequency during
-sound (`nonzero_crossings × 24000 / nonzero` Hz). This distinguishes interrupted
-tone from a different frequency in windows counted as "other".
+The paced drive preserves the immediate Stop schedule in mute-x3. It
+measures interior silence, time to first routed sound, Stop duration, and
+the amount of routed sound per Start and per tone. In three-then-gap the
+startup clock begins when sending resumes after the six-second gap. After
+a late offer the phone resumes its authored cadence. Functional checks
+also run during the paced drive. See the [WAA test guide](../README.md) for
+the two verdict modes.
+
+Device samples record acceptance time, frame count and whether the write
+contains sound. Codec events contain signed frame counts. The Stop trace
+records entry and return of the real player call.
+
+In mute-x3 the functional drive sends six more units after the tone quota.
+It holds one tagged device write until the real stock PCM Stop enters, then
+checks the exact queued bytes in the ALSA capture. In the physical drive
+each decoded buffer carries a sequence number on the right channel. The
+last decoded tag at each rescue Stop must reach the device. Within each
+continuous passage the left channel may have at most 4,800 consecutive
+silent frames between sounding samples (100 ms at 48 kHz). The scorer splits
+the capture at deliberately scheduled phone pauses.

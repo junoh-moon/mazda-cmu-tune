@@ -25,12 +25,16 @@ event, then N pictures; the pictures are numbered over the whole run.
   held-flush/held-stop/held-deinit  cancel while the probe still owns the picture, before its timer is due.
 """
 import argparse
+import operator
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from physical_timing import physical_attempts
+
 AACFIX = HERE.parent.parent / "aacfix"
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=softfp",
        "-marm"]
@@ -64,6 +68,7 @@ def main():
     ap = argparse.ArgumentParser()
     for n in ("stock", "qemu", "proot", "cross"):
         ap.add_argument("--" + n, required=True)
+    ap.add_argument("--physical-only", action="store_true", help="run the video tail verdict")
     args = ap.parse_args()
     args.stock = Path(args.stock).resolve()
     fails = []
@@ -86,6 +91,31 @@ def main():
         subprocess.run([args.cross + "gcc", *ARM, "-fPIC", "-shared", "-DIN_RECEIVER", "-o",
                         str(work / "receiver_fixture.so"), *fixture], check=True)
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
+
+        def tail_verdict():
+            def measure(attempt):
+                with attempt.watch() as watch:
+                    _, _, text = run(args, work, True, "tail")
+                result = next(x for x in text.splitlines() if x.startswith("TEST tail "))
+                row = {key: int(value) for key, value in (x.split("=") for x in result.split()[2:])}
+                print(result, flush=True)
+                assert row["badpush"] == 0, f"video tail badpush: {result}"
+                for key, limit, compare in (("first_input_ms", 33, operator.le),
+                                            ("first_decode_ms", 34, operator.le),
+                                            ("tail_wall_ms", 150, operator.lt),
+                                            ("next_wall_ms", 100, operator.lt)):
+                    attempt.score("video " + key.replace("_", " "), row[key], limit, compare, watch=watch)
+                # These counts depend on whether the real-time hold expires
+                # before another decoded picture arrives in the same player.
+                for key, expected in (("held", 3), ("before", 60), ("count", 1), ("newest", 63),
+                                      ("published", 1), ("next", 1), ("next_newest", 68), ("busy", 0)):
+                    attempt.score("video tail " + key, row[key], expected, operator.eq, watch=watch)
+
+            physical_attempts(measure)
+
+        if args.physical_only:
+            tail_verdict()
+            return 0
 
         made, rows, text = run(args, work, False)
         print(text, flush=True)
@@ -133,20 +163,16 @@ def main():
             need(result == f"TEST {scenario} even=60 burst=1 newest=68 interrupted={8 if scenario == 'watchdog' else 7} fallback=8 flow=0 busy=0 "
                            f"badpush=0 silent_record={int(scenario == 'watchdog')}",
                  f"{name} one refresh slot for newest of eight, writable buffers and session fallback: {result}")
-        for scenario in ("tail", "published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
+        tail_verdict()
+        for scenario in ("published", "successor", "flush", "stop", "deinit", "held-flush", "held-stop", "held-deinit"):
             _, _, text = run(args, work, True, scenario)
             result = next(x for x in text.splitlines() if x.startswith(f"TEST {scenario} "))
             row = dict(x.split("=") for x in result.split()[2:])
-            if scenario == "tail":
-                elapsed = int(row.pop("elapsed_ms"))
-                need(row == dict(held="3", before="60", count="1", newest="63", busy="0", badpush="0", published="1", next="1")
-                     and 0 <= elapsed < 150, f"{scenario} three decoded pictures, newest reaches sink after silence: {result}")
-            else:
-                latest = {"successor": 62, "published": 61}.get(scenario, 60)
-                need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
-                                 edge="1", count=str(int(latest != 60)),
-                                 newest=str(latest), returned="1", badpush="0"),
-                     f"{scenario} pending timeout cannot render after the winning edge: {result}")
+            latest = {"successor": 62, "published": 61}.get(scenario, 60)
+            need(row == dict(sent="1", held="1", timed=str(int(not scenario.startswith("held-"))),
+                             edge="1", count=str(int(latest != 60)),
+                             newest=str(latest), returned="1", badpush="0"),
+                 f"{scenario} pending timeout cannot render after the winning edge: {result}")
     print(("VPUDEC FAIL " + " ".join(fails)) if fails else "VPUDEC PASS", flush=True)
     return 1 if fails else 0
 

@@ -8,12 +8,14 @@
  * adapter's own) appends "<parent pipeline> <bytes>" to that file. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "../physical_clock.h"
 typedef long (*wfn)(void *, const void *, unsigned long);
 typedef const char *(*nfn)(void *);
 typedef long (*bfn)(void *, long);
@@ -43,11 +45,14 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     static wfn next;
     static nfn name;
     static bfn bytes;
-    static int fd = -2;
+    static int fd = -2, device_trace = -1;
     if (!next) next = (wfn)dlsym(RTLD_NEXT, "snd_pcm_writei");
     if (!next) { void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_NOLOAD); if (h) next = (wfn)dlsym(h, "snd_pcm_writei"); }
     if (!next) return -1;
     if (fd == -2) {
+        const char *path = getenv("WAA_DEVICE_TRACE");
+        device_trace = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+        if (path && device_trace < 0) abort();
         const char *c = getenv("WAA_CAPTURE");
         fd = c && *c ? open(c, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
         name = (nfn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
@@ -85,20 +90,20 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && (size_t)b <= sizeof z) buf = z;
     }
     long r = next(pcm, buf, frames);
-    struct timespec accepted;
-    static int trace = -1;
-    if (trace < 0) trace = getenv("WAA_CAPTURE_STOP") != NULL;
-    if (trace) clock_gettime(CLOCK_MONOTONIC, &accepted);
+    long long accepted = device_trace >= 0 ? physical_clock_us(CLOCK_MONOTONIC) : 0;
     if (fd >= 0 && r > 0 && name && bytes && buf) {
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0) {
-            if (trace) {
+            if (device_trace >= 0) {
                 const unsigned char *p = buf;
                 long i = 0;
                 while (i < b && !p[i]) i++;
-                if (i < b) fprintf(stderr, "TEST sound write %lld us %ld frames\n",
-                                   (long long)accepted.tv_sec * 1000000 + accepted.tv_nsec / 1000, r);
+                if (write(fd, buf, (size_t)b) != b) abort();
+                struct { uint64_t us; uint32_t frames, sound; } event = {
+                    accepted, (uint32_t)r, i != b};
+                if (write(device_trace, &event, sizeof event) != sizeof event) abort();
+                return r;
             }
             if (write(fd, buf, (size_t)b) < 0) { /* best effort */ }
         }

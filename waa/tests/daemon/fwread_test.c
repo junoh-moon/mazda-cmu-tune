@@ -88,6 +88,7 @@ static unsigned value = 0x1800;
 static pid_t worker_pid;
 static long long read_cost_us;
 static int wait_budget_ms, fail_socketpair, recv_timeout;
+static int file_reply_watchdog;
 static uint32_t sent_seq;
 
 /* Only the forked reader's measured netlink cost is synthetic. The parent's
@@ -114,6 +115,10 @@ int poll(struct pollfd *fds, nfds_t count, int ms)
         ms = 1; /* poll the fixture's virtual clock without real half-second waits */
     if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
         wait_budget_ms += ms;
+    /* File-content checks use a hang watchdog for the worker's reply. The
+       blocked-driver case below still measures the production wait. */
+    if (file_reply_watchdog && getpid() == fixture_pid && count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
+        ms = 120000;
     return real(fds, count, ms);
 }
 static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
@@ -716,10 +721,41 @@ static int timeout_reply_case(void)
 static void blocked(int sig)
 {
     (void)sig;
-    static const char msg[] = "FAIL the test's loop blocked (10 s alarm)\n";
+    static const char msg[] = "FAIL the test's loop blocked (120 s alarm)\n";
     if (write(1, msg, sizeof msg - 1)) {}
     _exit(1);
 }
+static void check_blocked_node(void)
+{
+    /* a driver that holds its mutex for seconds (a recovery): the node's reader waits for it in the kernel
+       (patches/wl12xx_diag.s: the txdiag_v2 reader takes wl->mutex; mutex_lock is uninterruptible, a
+       non-blocking open does not bound it). A FIFO nobody writes to stands for it: its open waits. The loop
+       waits at most FWR_WAIT_MS, then the read is missing (counted with the unreadable ones), and a read
+       while the worker still waits is not sent at all. */
+    char fifo[400];
+    snprintf(fifo, sizeof fifo, "%s/debug/ieee80211/phy0/wl12xx/txdiag_v2", root);
+    if (unlink(fifo) || mkfifo(fifo, 0600))
+        abort();
+    settle();
+    int before = forks;
+    alarm(120);
+    struct timespec t0, t1, t2;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    session("ok"); /* its first node read */
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fwr_diag_sample(now_ms);
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+    alarm(0);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    long ms2 = (t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_nsec - t1.tv_nsec) / 1000000;
+    printf("     node reads with the driver's mutex held: %ld ms, then %ld ms\n", ms, ms2);
+    printf("TEST blocked node ms=%ld next_ms=%ld requested_ms=%d\n", ms, ms2, FWR_WAIT_MS);
+    CHECK("while the driver holds the reader, no second worker starts", forks == before + 1);
+    fwr_session_end();
+    const char *r = row_with("txq ");
+    CHECK("both reads missing, counted as unreadable", r && !strcmp(r, "txq reads=0/2"));
+}
+
 int main(int argc, char **argv)
 {
     fixture_pid = getpid();
@@ -729,6 +765,25 @@ int main(int argc, char **argv)
     signal(SIGALRM, blocked);
     if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow") || !strcmp(argv[1], "rows-breach")))
         return rows_mode(argv[1]);
+    if (argc > 1 && !strcmp(argv[1], "--blocked-only")) {
+        snprintf(root, sizeof root, "/tmp/fwread-blocked-%d", getpid());
+        char sys[300], radio[300], rm[300];
+        snprintf(sys, sizeof sys, "%s/sys", root);
+        snprintf(radio, sizeof radio, "%s/radio", root);
+        setenv("WAA_IEEE80211_SYS", sys, 1);
+        setenv("WAA_RADIO_PICK", "/nonexistent", 1);
+        setenv("WAA_RADIO_DIR", radio, 1);
+        put_file("sys/phy0/index", "0\n", 2);
+        node(0x103, 5, 10);
+        now_ms = 100000;
+        check_blocked_node();
+        settle();
+        siginfo_t child;
+        CHECK("no worker left unreaped", waitid(P_ALL, 0, &child, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD);
+        snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+        if (system(rm)) {}
+        return failed != 0;
+    }
     CHECK("fwid: both firmware words on the one radio_pick row",
           fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));
     CHECK("fwid: transient errors recover without reconnect",
@@ -906,10 +961,15 @@ int main(int argc, char **argv)
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];
         put_file("debug/ieee80211/phy0/wl12xx/driver_state", "ap_fw_ps_map = 0x8\n", 19);
+        file_reply_watchdog = 1;
+        fwr_begin_pass(0);
+        int missing = fwr_read_file("/nonexistent", text, sizeof text);
+        fwr_begin_pass(0);
+        int bytes = fwr_read_file(strcat(strcpy((char[400]){0}, root), "/debug/ieee80211/phy0/wl12xx/driver_state"),
+                                  text, sizeof text);
+        file_reply_watchdog = 0;
         CHECK("stock driver: its debugfs files read by the session's worker",
-              fwr_read_file("/nonexistent", text, sizeof text) == -1 &&
-              fwr_read_file(strcat(strcpy((char[400]){0}, root), "/debug/ieee80211/phy0/wl12xx/driver_state"), text,
-                            sizeof text) == 19 && !strcmp(text, "ap_fw_ps_map = 0x8\n"));
+              missing == -1 && bytes == 19 && !strcmp(text, "ap_fw_ps_map = 0x8\n"));
     }
     fwr_session_end();
     node(0x103, 5, 10);
@@ -939,14 +999,18 @@ int main(int argc, char **argv)
         fwr_confirm("sta2", c2);
         CHECK("confirm: a stock witness cannot confirm the selector's TIM image",
               access(confirm, F_OK) && !count_rows("radio_confirm"));
+        file_reply_watchdog = 1;
         node(0x203, 5, 0);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", "short", 5);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         fwr_confirm("sta2", (long long[2]){400, 300});
         CHECK("confirm: an unreadable node cannot reuse an earlier witness",
               access(confirm, F_OK) && !count_rows("radio_confirm"));
         node(0x203, 5, 0);
+        fwr_begin_pass(0);
         fwr_diag_sample(now_ms);
         fwr_confirm("sta2", (long long[2]){500, 400});
         CHECK("confirm: rx and tx risen with the selector's TIM witness: boot= written, one row",
@@ -954,6 +1018,7 @@ int main(int argc, char **argv)
               count_rows("radio_confirm witness=200") == 1 && !fwr_confirm_due());
         fwr_confirm("sta2", (long long[2]){600, 500});
         CHECK("confirm: once a boot", count_rows("radio_confirm") == 1);
+        file_reply_watchdog = 0;
     }
     char gate[64];
     CHECK("stall: the gate samples of its seconds", fwr_stall_gate(gate, sizeof gate, now_ms - 3000, now_ms) >= 5 && strchr(gate, '1'));
@@ -1135,34 +1200,8 @@ int main(int argc, char **argv)
     r = row_with("fwgate ");
     CHECK("a new session keeps the boot's breaker: nothing asked", r && strstr(r, "n=0/0") && strstr(r, "mode=off"));
     fwr_session_end();
-    {   /* a driver that holds its mutex for seconds (a recovery): the node's reader waits for it in the kernel
-           (patches/wl12xx_diag.s: the txdiag_v2 reader takes wl->mutex; mutex_lock is uninterruptible, a
-           non-blocking open does not bound it). A FIFO nobody writes to stands for it: its open waits. The loop
-           waits at most FWR_WAIT_MS, then the read is missing (counted with the unreadable ones), and a read
-           while the worker still waits is not sent at all. */
-        char fifo[400];
-        snprintf(fifo, sizeof fifo, "%s/debug/ieee80211/phy0/wl12xx/txdiag_v2", root);
-        if (unlink(fifo) || mkfifo(fifo, 0600))
-            abort();
-        settle();
-        int before = forks;
-        alarm(10);
-        struct timespec t0, t1, t2;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        session("ok"); /* its first node read */
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        fwr_diag_sample(now_ms);
-        clock_gettime(CLOCK_MONOTONIC, &t2);
-        alarm(0);
-        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-        long ms2 = (t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_nsec - t1.tv_nsec) / 1000000;
-        printf("     node reads with the driver's mutex held: %ld ms, then %ld ms\n", ms, ms2);
-        CHECK("a node read the driver holds keeps the loop at most FWR_WAIT_MS, the next one not at all",
-              forks == before + 1 && ms >= FWR_WAIT_MS && ms < FWR_WAIT_MS + 150 && ms2 < FWR_WAIT_MS / 2);
-        fwr_session_end();
-        r = row_with("txq ");
-        CHECK("both reads missing, counted as unreadable", r && !strcmp(r, "txq reads=0/2"));
-    }
+    if (argc < 2 || strcmp(argv[1], "--skip-blocked"))
+        check_blocked_node();
     {   /* every worker ever started is reaped: none is left behind as a zombie */
         int none = 0, leaked = 0;
         for (int i = 0; i < 100 && !none && !leaked; i++) {

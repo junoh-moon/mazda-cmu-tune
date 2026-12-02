@@ -92,7 +92,9 @@ Fixture: tone-1khz-48k-stereo.aac, our own 1 kHz sine (ffmpeg 6.1.1:
 """
 import argparse
 import array
+from contextlib import nullcontext
 import math
+import operator
 import os
 import re
 from pathlib import Path
@@ -104,6 +106,10 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from deadline import accepted_audio_writes
+from physical_timing import STALL_SECONDS, physical_attempts
+
 AACFIX = HERE.parent.parent / "aacfix"
 AACFIX_SOURCES = sorted(p.name for p in AACFIX.glob("*.c"))  # the library's sources (its Makefile builds them all)
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",
@@ -135,12 +141,21 @@ def records(path, items):
     return path
 
 
+TONE_MIN_FRAMES = 4800
+# Longest gap between sounding writes during synchronized playback. Healthy
+# lane: 120 runs of the six sync cases (pod q-1201-131614-500359) measured
+# 13.1-66.2 ms (the maximum 66.2, M2_stock at load 17.6; the write cadence is
+# 21.3 ms). 250 ms is nearly four times the healthy maximum and far under the
+# 4.15 s stall that used to pass.
+SYNC_GAP_MS = 250
+
+
 def tone(raw):
     """(seconds of non-zero audio, dominant frequency) of s16le stereo 48 kHz."""
     a = array.array("h")
     a.frombytes(raw[:len(raw) // 4 * 4])
     left = [x for x in a[0::2] if x]
-    if len(left) < 4800:
+    if len(left) < TONE_MIN_FRAMES:
         return len(left) / 48000, 0
     zc = sum(1 for i in range(1, len(left)) if (left[i - 1] < 0) != (left[i] < 0))
     return len(left) / 48000, zc / 2 / (len(left) / 48000)
@@ -343,6 +358,8 @@ def selftest(args, work, report, need):
     (t / "hang.sh").write_text("#!/bin/sh\nexec sleep 60\n")  # a decoder that never ends
     (t / "hang.sh").chmod(0o755)
     (t / "noplugins").mkdir()
+    uptime = t / "uptime"
+    uptime.write_text("100.00 0.00\n")
     cases = (("T1", "aac-selftest.aac", "", r"^pass ms=\d+ bytes=(\d+)$", 0),
              ("T2", "bad.aac", "", r"^fail why=(error|eos|short) ms=\d+$", 1),
              ("T3", "aac-selftest.aac", "GST_LAUNCH=/tmp/selftest/hang.sh", r"^fail why=timeout ms=(\d+)$", 1),
@@ -350,26 +367,34 @@ def selftest(args, work, report, need):
     import re
     for label, clip, seam, want, code in cases:
         run_dir = t / "run"
+        # The contents and absence cases need their result even on a busy
+        # emulator. The blocked decoder alone exercises the real watchdog.
+        clock = [] if label == "T3" else ["-b", f"{uptime}:/proc/uptime"]
         (work / "st.sh").write_text(f"export PATH=/usr/bin:/bin:/usr/sbin:/sbin {seam}\n"
                                     f"/bin/sh /tmp/selftest/aac-selftest.sh /tmp/selftest/{clip} /tmp/selftest/run\n"
                                     "echo \"exit=$?\"\n")
-        t0 = time.monotonic()
-        r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev",
-                            "-b", "/proc", "-q", args.qemu, "/bin/sh", "/tmp/st.sh"], env={"PATH": "/usr/bin:/bin"},
-                           capture_output=True, text=True, timeout=300, start_new_session=True)
-        wall = time.monotonic() - t0
-        (report / f"{label}_selftest.log").write_text(r.stdout + r.stderr)
-        lines = r.stdout.strip().splitlines()
-        rc = int(lines.pop()[5:]) if lines and lines[-1].startswith("exit=") else -1
-        m = re.match(want, lines[0]) if len(lines) == 1 else None
-        left = sorted(p.name for p in run_dir.iterdir()) if run_dir.exists() else []
-        ok = m is not None and rc == code and not left
-        if label == "T1":
-            ok = ok and int(m.group(1)) >= 518400
-        if label == "T3":
-            ok = ok and 14000 <= int(m.group(1)) <= 17000 and wall < 60
-        need(ok, f"{label} self-test {clip} {seam or '(stock tools)'}: exit {rc}, {lines}, "
-                 f"{wall:.1f} s under qemu, left in the directory: {left}")
+        def measure(attempt):
+            with attempt.watch() as watch:
+                t0 = time.monotonic()
+                r = run_group([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev",
+                               "-b", "/proc", *clock, "-q", args.qemu, "/bin/sh", "/tmp/st.sh"], STALL_SECONDS)
+                wall = time.monotonic() - t0
+            (report / f"{label}_selftest.log").write_text(r.stdout + r.stderr)
+            lines = r.stdout.strip().splitlines()
+            rc = int(lines.pop()[5:]) if lines and lines[-1].startswith("exit=") else -1
+            m = re.match(want, lines[0]) if len(lines) == 1 else None
+            left = sorted(p.name for p in run_dir.iterdir()) if run_dir.exists() else []
+            ok = m is not None and rc == code and not left
+            if label == "T1":
+                ok = ok and int(m.group(1)) >= 518400
+            if label == "T3":
+                ok = ok and 14000 <= int(m.group(1)) <= 17000
+            need(ok, f"{label} self-test {clip} {seam or '(stock tools)'}: exit {rc}, {lines}, "
+                     f"{wall:.1f} s under qemu, left in the directory: {left}")
+            if label == "T3":
+                attempt.score("AAC self-test blocked decoder seconds", wall, 60, operator.lt, watch=watch)
+
+        physical_attempts(measure)
 
 
 def installer_selftest(args, work, report, need):
@@ -553,7 +578,7 @@ def player_start_controls(host, compiler):
     return "\n".join(lines) + "\n"
 
 
-def host_video(work, report):
+def host_video(work, report, physical_only=False):
     """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
     host = work / "hostv"
     (host / "state").mkdir(parents=True, exist_ok=True)
@@ -561,27 +586,45 @@ def host_video(work, report):
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-fno-omit-frame-pointer"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
-    latency = host / "vidmon_latency"
-    compiler = ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror"]
-    subprocess.run([*compiler, "-o", str(latency),
-                    str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
-    measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
-    ok, text = measured.returncode == 0, measured.stdout + measured.stderr
-    if ok:
-        text += player_start_controls(host, compiler)
-    (report / "VH_latency.log").write_text(text)
+    ok, text = True, ""
+    if not physical_only:
+        latency = host / "vidmon_latency"
+        compiler = ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror"]
+        subprocess.run([*compiler, "-o", str(latency),
+                        str(HERE / "vidmon_latency.c"), "-ldl", "-lpthread"], check=True)
+        measured = subprocess.run([str(latency)], capture_output=True, text=True, timeout=30)
+        ok, text = measured.returncode == 0, measured.stdout + measured.stderr
+        if ok:
+            text += player_start_controls(host, compiler)
+        (report / "VH_latency.log").write_text(text)
     # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
     # without the publisher thread (its creation fails)
     for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),
                              ("host_video_nothread", [], ["nothread"])):
-        for f in (host / "state").iterdir():
-            f.unlink()
+        if physical_only and name == "host_video_nothread":
+            break
         subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
                         str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), str(AACFIX / "state.c"),
                         f"-L{host}", "-lvstandin",
                         f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-        r = subprocess.run([str(host / name), str(host / "state"), *arg], capture_output=True, text=True,
-                           timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+        def measure(attempt):
+            nonlocal r
+            for path in (host / "state").iterdir():
+                path.unlink()
+            cmd = [str(host / name), str(host / "state"), *arg]
+            with attempt.watch() as watch:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=STALL_SECONDS,
+                                   env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+            if r.returncode or "VIDEO PASS" not in r.stdout:
+                raise RuntimeError(r.stdout + r.stderr)
+            scores = [line.removeprefix("TEST timing ").split("\t") for line in r.stdout.splitlines()
+                      if line.startswith("TEST timing ")]
+            assert len(scores) == (0 if name == "host_video_nothread" else 5), r.stdout
+            for what, value, bound in scores:
+                attempt.score(what, int(value), int(bound), operator.lt, watch=watch)
+
+        r = None
+        physical_attempts(measure)
         (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
         ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
         text += f"{name}:\n" + r.stdout + r.stderr[-3000:]
@@ -607,17 +650,30 @@ def run_group(cmd, timeout):
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, 9)
-        out, err = p.communicate()
+        try:
+            out, err = p.communicate(timeout=STALL_SECONDS)
+        except subprocess.TimeoutExpired:  # a double-forked escapee holds the pipe
+            out = err = ""
         return subprocess.CompletedProcess(cmd, "timeout", out, err)
 
 
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so", env=""):
-    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw", work / "appsrc.log"):
+    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw",
+              work / "appsrc.log", work / "device-writes"):
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    content = name in ("B_raw_aacfix", "C_adts_stock", "D_adts_aacfix", "E_noconfig_aacfix",
+                       "M2_stock", "M2_aacfix")
+    if content or "WAA_SYNC_PROBE=1" in env:
+        pre = "/tmp/content_sink.so:" + pre
+    if content:
+        goal = 120001 if name == "C_adts_stock" else 72001  # original >2.5 or >1.5 seconds
+        env += f" WAA_CONTENT_FRAMES={goal}"
     if adapter and "WAA_CAPTURE_STOP=1" in env:
         pre = f"/tmp/{lib}:/tmp/alsa_pace.so"  # timestamp the write submitted by the adapter
+    if name.startswith("W37_device_hole-"):
+        pre = "/tmp/w37_source.so:" + pre
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
                                  f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
@@ -632,6 +688,15 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
                            f"{r.stdout[-1500:]}")
     if "TEST stop" not in r.stdout:
         raise RuntimeError(f"{name}: the player did not finish (rc={r.returncode})\n{r.stdout[-1500:]}")
+    if "WAA_SYNC_PROBE=1" in env and r.returncode:
+        raise RuntimeError(f"{name}: synchronized player exit {r.returncode}")
+    if content:
+        if "TEST content alsasink sync=0" not in r.stderr:
+            raise RuntimeError(f"{name}: missing sample-domain ALSA sink")
+        observation = re.search(r"TEST content frames=(\d+) goal=(\d+)", r.stdout)
+        if not observation or int(observation[2]) != goal:
+            raise RuntimeError(f"{name}: missing device observation before Stop")
+        print(f"{name} {observation[0]}", flush=True)
     out = (work / "out.raw").read_bytes() if (work / "out.raw").exists() else b""
     return out, state(work), r.stdout
 
@@ -757,17 +822,35 @@ def daemon_video_keys():
     return re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
 
 
+def host_meter(work):
+    sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
+    subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
+                    "-ldl", "-lpthread"], check=True)
+    meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=STALL_SECONDS)
+    print(meter_run.stdout, end="", flush=True)
+    assert meter_run.returncode == 0, "AAC meter: functional checks failed"
+
+
 def main():
     ap = argparse.ArgumentParser()
     for n in ("stock", "qemu", "proot", "cross", "oem"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--output", type=Path)
+    ap.add_argument("--case", choices=("sync", "w37", "selftest", "host-video"),
+                    help="select one group with --physical-only")
+    ap.add_argument("--physical-only", action="store_true", help="run the six synchronized cases and W37")
     args = ap.parse_args()
+    if args.case and not args.physical_only:
+        ap.error("--case requires --physical-only")
     args.stock = Path(args.stock).resolve()
     with tempfile.TemporaryDirectory(prefix="waa-aacfix-") as name:
         work = Path(name)
         report = args.output or work / "report"
         report.mkdir(parents=True, exist_ok=True)
+        if args.case == "host-video":
+            ok, details = host_video(work, report, physical_only=True)
+            print(details, flush=True)
+            return int(not ok)
         (work / "data").mkdir()
         (work / "data/asound.conf").write_text(ASOUND)
         (work / "oem").mkdir()  # the library and its configuration side by side, as on the car
@@ -775,23 +858,27 @@ def main():
         shutil.copy(Path(args.oem) / "resources/libpatch.conf", work / "oem/libpatch.conf")
         cc = args.cross + "gcc"
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
-        # the own decode path's fault builds (Makefile OWN_CHAIN, COLD_MS): a chain that cannot be built, one that never
-        # outputs, a slow decoder (30 ms per unit against 21.3 ms of audio), one whose every pipeline posts a bus
-        # ERROR after 100 buffers, and a cold decoder (its streaming thread stalls 5 s at its first buffer)
-        for name, var in (("nochain", "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"),
-                          ("noout", "OWN_CHAIN=aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
-                          ("slow", "OWN_CHAIN=aacparse ! beepdec ! identity sleep-time=30000 ! audioresample"),
-                          ("buserr", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=100 ! audioresample"),
-                          ("buserr5", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=5 ! audioresample"),
-                          ("buserr1500", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=1500 ! audioresample"),
-                          ("stallcycle", "STALL_AFTER=100"), ("transient", "FAIL_FIRST=2"),
-                          ("refuse100", "REFUSE_AFTER=100"),
-                          ("cold", "COLD_MS=5000")):
-            subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
-                            var], check=True)
-            shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
+        if not args.physical_only:
+            # the own decode path's fault builds (Makefile OWN_CHAIN, COLD_MS): a chain that cannot be built, one that never
+            # outputs, a slow decoder (30 ms per unit against 21.3 ms of audio), one whose every pipeline posts a bus
+            # ERROR after 100 buffers, and a cold decoder (its streaming thread stalls 5 s at its first buffer)
+            for name, var in (("nochain", "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"),
+                              ("noout", "OWN_CHAIN=aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
+                              ("slow", "OWN_CHAIN=aacparse ! beepdec ! identity sleep-time=30000 ! audioresample"),
+                              ("buserr", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=100 ! audioresample"),
+                              ("buserr5", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=5 ! audioresample"),
+                              ("buserr1500", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=1500 ! audioresample"),
+                              ("stallcycle", "STALL_AFTER=100"), ("transient", "FAIL_FIRST=2"),
+                              ("refuse100", "REFUSE_AFTER=100"),
+                              ("cold", "COLD_MS=5000")):
+                subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
+                                var], check=True)
+                shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
                         "-ldl"], check=True)
+        for helper in ("content_sink", "w37_source"):
+            subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / f"{helper}.so"),
+                            str(HERE / f"{helper}.c"), "-ldl"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
                         f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
@@ -801,19 +888,20 @@ def main():
                                                  "libgthread-2.0.so.0", "libgmodule-2.0.so.0", "libasound.so.2")],
                         "-Wl,--allow-shlib-undefined",
                         f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
-        subprocess.run([cc, *ARM, "-o", str(work / "xmlopen"), str(HERE / "xmlopen.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer",
-                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
-                                                 "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
-                                                 "libgthread-2.0.so.0", "libgmodule-2.0.so.0", "libasound.so.2")],
-                        "-Wl,--allow-shlib-undefined",
-                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
-        subprocess.run([cc, *ARM, "-o", str(work / "vplayer"), str(HERE / "vplayer.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_vdplayer",
-                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
-                                                 "libgobject-2.0.so.0", "libglib-2.0.so.0")],
-                        "-Wl,--allow-shlib-undefined",
-                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
+        if not args.physical_only:
+            subprocess.run([cc, *ARM, "-o", str(work / "xmlopen"), str(HERE / "xmlopen.c"), f"-L{lib}",
+                            f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer",
+                            *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
+                                                     "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
+                                                     "libgthread-2.0.so.0", "libgmodule-2.0.so.0", "libasound.so.2")],
+                            "-Wl,--allow-shlib-undefined",
+                            f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
+            subprocess.run([cc, *ARM, "-o", str(work / "vplayer"), str(HERE / "vplayer.c"), f"-L{lib}",
+                            f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_vdplayer",
+                            *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
+                                                     "libgobject-2.0.so.0", "libglib-2.0.so.0")],
+                            "-Wl,--allow-shlib-undefined",
+                            f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
         asc, raw, adts = adts_frames((HERE / "tone-1khz-48k-stereo.aac").read_bytes())
         print(f"fixture: {len(raw)} access units, AudioSpecificConfig {asc.hex()}", flush=True)
         f_raw = records(work / "raw.frames", [asc] + raw)
@@ -839,6 +927,137 @@ def main():
             if not cond:
                 fails.append(what)
 
+        offer = ("0xa03", "alone", "offer")
+
+        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True, *, attempt=None):
+            frames = script(work / f"{label}.frames", ops)
+            with attempt.watch() if attempt else nullcontext() as watch:
+                out, st, text = run_case(args, work, report, label, frames, 1, True,
+                                         offer + tuple(extra), lib=lib, env=env)
+            sec, hz = tone(out)
+            cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
+            pipe = re.search(r"TEST aac pipeline=(\S+)", text)
+            log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
+            fed = [int(log[i + 1]) for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1)]
+            others = sum(1 for i in range(0, len(log) - 1, 2) if not pipe or log[i] != pipe.group(1))
+            keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "rescued", "switch", "verdict",
+                    "verdict_why", "win_units", "win_out", "own_rebuild", "own_drop", "own_q_max", "resc_ok",
+                    "resc_wait", "own_nz", "dev_nz", "first_write_ms", "stop_ms_max", "own_cpu_ms", "own_sched",
+                    "own_aff", "sess", "starts", "wrapped", "advert", *STATE_TAIL)
+            summary = " ".join(f"{k}={st.get(k)}" for k in keys)
+            stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
+            ok = check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines
+            summary = (f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
+                       f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
+            if attempt is not None:
+                assert ok, summary
+                return watch
+            need(ok, summary)
+            return st
+
+        def sync_verdicts():
+            for label, frames, adapter, extra in (
+                    ("B_raw_aacfix", f_raw, True, ()), ("C_adts_stock", f_adts, False, ()),
+                    ("D_adts_aacfix", f_adts, True, ()), ("E_noconfig_aacfix", f_nocfg, True, ()),
+                    ("M2_stock", f_adts, False, ("0xa03", "shared-before")),
+                    ("M2_aacfix", f_adts, True, ("0xa03", "shared-before"))):
+                def measure(attempt):
+                    name = f"{label}-sync-{attempt.number}"
+                    with attempt.watch() as watch:
+                        out, _, rows = run_case(args, work, report, name, frames, 1, adapter, extra,
+                                                env="WAA_SYNC_PROBE=1 WAA_DEVICE_TRACE=/tmp/device-writes")
+                    expected = len(raw) + (frames == f_raw)
+                    assert "TEST content alsasink sync=1" in (report / f"{name}.log").read_text(), name
+                    assert f"TEST pushed={expected} failed=0" in rows, name
+                    sec, hz = tone(out)
+                    has_frequency = sec >= TONE_MIN_FRAMES / 48000
+                    content = sec > 0 and (not has_frequency or 900 < hz < 1150)
+                    frequency = f"at {hz:.0f} Hz" if has_frequency else "(frequency unavailable)"
+                    need(content, f"{name} synchronized tone {sec:.2f} s {frequency}")
+                    if content:
+                        attempt.score(f"{label} synchronized tone seconds", sec,
+                                      2.5 if label == "C_adts_stock" else 1.5, operator.gt, watch=watch)
+                        # Total tone can meet its floor across a long write
+                        # stall (v124s7 1: a 4.15 s stall passed). The longest
+                        # gap between sounding writes during playback is a
+                        # physical verdict of the same window.
+                        sounding = [row.accepted_us for row in accepted_audio_writes(work / "device-writes")
+                                    if row.sound]
+                        assert sounding, f"{name}: no sounding writes traced"
+                        gap_ms = max((b - a) / 1000 for a, b in zip(sounding, sounding[1:]))
+                        attempt.score(f"{label} synchronized write gap ms", gap_ms, SYNC_GAP_MS,
+                                      operator.le, watch=watch, detail=f"{len(sounding)} sounding writes")
+
+                physical_attempts(measure)
+
+        def w37_verdict():
+            def measure(attempt):
+                name = f"W37_device_hole-{attempt.number}"
+                (work / "waa-aac/gaps").unlink(missing_ok=True)
+                watch = wcase(name, [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
+                              "libwaa-aacfix.so", "music either side of a device hole",
+                              lambda sec, hz, st, cap: st.get("path") == "own" and st.get("switch") == "0"
+                              and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0",
+                              env="WAA_CAPTURE_STOP=1 WAA_DEVICE_TRACE=/tmp/device-writes", attempt=attempt)
+                rows = (report / f"{name}.log").read_text()
+                assert f"TEST pushed={2 * len(raw)} failed=0" in rows, name
+                captured = (work / "capture.raw").read_bytes()
+                stereo = memoryview(captured).cast("I")
+                marked = sum(1 for frame in stereo if frame & 0x10000)
+                sounding = sum(1 for frame in stereo if frame)
+                assert marked == sounding and marked > 0, (
+                    f"W37 source frames identifiable at device: marked={marked}/{sounding}")
+                init_us = int(re.search(r"TEST first W37 offer wall_us=(\d+)", rows)[1])
+                attempt.score("W37 first hand-over seconds", init_us / 1e6, .250, operator.lt, watch=watch)
+                attempt.score("W37 routed tone seconds", bands(captured).get("a", 0),
+                              4, operator.ge, watch=watch)
+                stop_us = int(re.search(r"TEST Stop time_us=(\d+)", rows)[1])
+                sounding_writes = [row for row in accepted_audio_writes(work / "device-writes") if row.sound]
+                assert sounding_writes, "W37 no sounding writes to measure the Stop tail"
+                tail_ms = max(0, max(row.accepted_us for row in sounding_writes) - stop_us) / 1000
+                period_ms = max(row.frames for row in sounding_writes) / 48
+                records = gap_records(work)
+                tails = [int(r["obs"]["tail"]) for r in records if "tail" in r["obs"]]
+                q = [r["obs"]["q"] for r in records if "q" in r["obs"]]
+                assert q and all(value.split("/")[1:] == ["0", "0"] for value in q), (
+                    f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
+                assert tails and all(tail >= 0 for tail in tails), f"W37 invalid Stop tail record: {tails}"
+                # With a scheduled sink even a correct product can accept its last
+                # write before Stop. Compare the timings including that zero case.
+                attempt.score("W37 Stop tail disagreement ms", abs(max(tails, default=0) - tail_ms),
+                              period_ms, operator.le, watch=watch,
+                              detail=f"product={tails} device={tail_ms:.1f}ms")
+
+                evidence, timed = [], []
+                for rec in records:
+                    pairs = rec["obs"].get("p", "")
+                    for i, (start, end, _, lower_bound) in enumerate(rec["gaps"]):
+                        if not lower_bound and end - start >= 1500:
+                            evidence.append((pairs[2*i:2*i+2], start, end))
+                    for z in rec["obs"].get("z", "0").split(",")[1:]:
+                        at, length = map(int, z.split("/"))
+                        timed.append((rec["start"] + at, length))
+                overlapping = [pair for pair, start, end in evidence
+                               if any(min(end, at) - max(start, at - length) >= 500 for at, length in timed)]
+                assert overlapping, f"W37 timed device silence overlaps starvation: {evidence} {timed}"
+                assert any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1" for pair in overlapping), (
+                    f"W37 upstream lead before and after starvation: {evidence}")
+
+            physical_attempts(measure)
+
+        if args.physical_only:
+            (work / "waa").mkdir()
+            if args.case in (None, "sync"):
+                sync_verdicts()
+            if args.case in (None, "w37"):
+                (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
+                (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
+                host_meter(work)
+                w37_verdict()
+            if args.case == "selftest":
+                selftest(args, work, report, need)
+            return int(bool(fails))
+
         period_bytes = 480 * 4  # 10 ms at 48 kHz, stereo s16
         periods = [pcm[i:i + period_bytes] for i in range(0, len(pcm), period_bytes)]
         distinct = len(set(periods))
@@ -862,11 +1081,7 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
-        sources = [AACFIX / (n + ".c") for n in ("chswap", "gaps", "loopquit", "own_sched", "ping", "state", "vidmon", "vwin")]
-        subprocess.run(["cc", "-O2", "-o", work / "host_meter", HERE / "host_meter.c", *sources,
-                        "-ldl", "-lpthread"], check=True)
-        meter_run = subprocess.run([work / "host_meter"], capture_output=True, text=True, timeout=10)
-        need(meter_run.returncode == 0, "Media retry, passive stock delay and concurrent Stop: " + meter_run.stdout.strip())
+        host_meter(work)
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
@@ -1084,6 +1299,7 @@ def main():
                  f"reactivated={react}: {st}")
 
         pair("M2", f_adts, 1, ("0xa03", "shared-before"), True, "0")
+        sync_verdicts()
         pair("M3", f_adts, 1, ("0xa03", "shared"), False, "1")
         pair("M4", f_pcm, 3, ("0xa03", "shared-before"), True, "0", lo=380, hi=520)
         out, _, _ = run_case(args, work, report, "L_late_stock", f_pcm, 3, False, ("0xa03", "alone", "late"))
@@ -1142,28 +1358,6 @@ def main():
         _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
         _, sil, _ = adts_frames((HERE / "silence-48k-stereo.aac").read_bytes())
         _, quiet, _ = adts_frames((HERE / "quiet-95db-48k-stereo.aac").read_bytes())
-        offer = ("0xa03", "alone", "offer")
-
-        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True):
-            frames = script(work / f"{label}.frames", ops)
-            out, st, text = run_case(args, work, report, label, frames, 1, True, offer + tuple(extra), lib=lib, env=env)
-            sec, hz = tone(out)
-            cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
-            pipe = re.search(r"TEST aac pipeline=(\S+)", text)
-            log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
-            fed = [int(log[i + 1]) for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1)]
-            others = sum(1 for i in range(0, len(log) - 1, 2) if not pipe or log[i] != pipe.group(1))
-            keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "rescued", "switch", "verdict",
-                    "verdict_why", "win_units", "win_out", "own_rebuild", "own_drop", "own_q_max", "resc_ok",
-                    "resc_wait", "own_nz", "dev_nz", "first_write_ms", "stop_ms_max", "own_cpu_ms", "own_sched",
-                    "own_aff", "sess", "starts", "wrapped", "advert", *STATE_TAIL)
-            summary = " ".join(f"{k}={st.get(k)}" for k in keys)
-            stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
-            need(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
-                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
-                 f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
-            return st
-
         num = lambda st, k: int(st.get(k, -9))
         clean = lambda st: st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("switch") == "0"
         own_ok = lambda st: st.get("path") == "own" and clean(st) and st.get("own_rebuild") == "0"
@@ -1172,36 +1366,7 @@ def main():
         # the deinit adds no Start (ls_n == starts)
         latched = lambda st: num(st, "ls_n") == num(st, "starts") == num(st, "stops") and num(st, "ls_dur") > 0 \
             and num(st, "ls_stop") > 0 and num(st, "ls_act") == num(st, "act_ms")
-        wcase("W37_device_hole", [("u", raw), ("gap", 1500), ("u", raw), ("stop",)],
-              "libwaa-aacfix.so", "music either side of a device hole",
-              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 4), env="WAA_CAPTURE_STOP=1")
-        stop_log = (report / "W37_device_hole.log").read_text()
-        offset = int(re.search(r"TEST capture at Stop (\d+)", stop_log)[1])
-        post = (work / "capture.raw").read_bytes()[offset:]
-        frames = sum(bool(x) for x in memoryview(post).cast("I"))
-        tails = [int(r["obs"]["tail"]) for r in gap_records(work) if "tail" in r["obs"]]
-        stop_us = int(re.search(r"TEST capture at Stop \d+ time_us=(\d+)", stop_log)[1])
-        writes = [(int(us), int(n)) for us, n in re.findall(r"TEST sound write (\d+) us (\d+) frames", stop_log)]
-        last_ms = max(0, (max(us for us, _ in writes) - stop_us) // 1000)
-        period = max(n for _, n in writes) / 48
-        need(bool(tails) and abs(max(tails) - last_ms) <= period,
-             f"W37 direct Stop: {frames} nonzero stereo frames accepted after Stop, tail {tails} ms, independent {last_ms} ms ({period:.1f} ms period)")
-        q = [r["obs"]["q"] for r in gap_records(work) if "q" in r["obs"]]
-        need(bool(q) and all(value.split("/")[1:] == ["0", "0"] for value in q),
-             f"W37 direct music q (lead/zero cap drops/zero prefills): {q}")
-        evidence, timed = [], []
-        for rec in gap_records(work):
-            pairs = rec["obs"].get("p", "")
-            for i, (start, end, _, lower_bound) in enumerate(rec["gaps"]):
-                if not lower_bound and end - start >= 1500:
-                    evidence.append((pairs[2*i:2*i+2], start, end))
-            for z in rec["obs"].get("z", "0").split(",")[1:]:
-                offset, length = map(int, z.split("/"))
-                timed.append((rec["start"] + offset, length))
-        need(any(len(pair) == 2 and pair[0] not in "01" and pair[1] == "1"
-                 and any(at >= start and at - length < end and length >= 500 for at, length in timed)
-                 for pair, start, end in evidence),
-             f"W37 upstream lead before and after starvation, timed device silence: {evidence} {timed}")
+        w37_verdict()
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)

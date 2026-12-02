@@ -58,3 +58,15 @@ The controls run the joined gate and require the specific corresponding failure.
 | A disposable daemon accounts the hold write without placing the four bytes on the PTY | The cold phone fails the complete-empty-hold assertion despite a successful-looking daemon log. |
 
 The joined gate uses ordinary allocator settings. E6 reports the BLM's subsequent ServiceTerm outcome on its own line. A clean outcome requires the return marker and the host's exit marker. A post-destroy allocator abort or an eight-second wait ending after the stock HMI shutdown watermark is recorded separately. In the timeout case, after the daemon exits, the test saves the BLM thread waits and issues one bounded `status` probe. It requires the same retired shim to advance `cmd_seq`. A pre-destroy stall, fault in the shim, unclassified crash, missed retirement, stuck control thread or residual AP resource fails the gate. Track J's default gate also exercises shutdown under allocator checking with and without the shim.
+
+E10-hf-withdrawn checks the absence of a fallback, the negative Handsfree
+reply after withdrawal, and the 15,000–15,600 ms timeout independently.
+The offer still uses the shared host clock. Before TCP connect, the fixture
+samples monotonic time at each coordinator poll return so the CONNECTED
+decision and journal row share a timestamp. After the second positive
+Handsfree poll, each expired coordinator wait advances time by its requested
+duration. A paused coordinator therefore resumes at the same logical deadline.
+
+E7-no-hf switches to that driven clock before TCP connect. From CONNECTED
+to the activation-timeout finish, it requires 15,000–15,600 driven ms, both
+Handsfree skip reasons and zero pairing-result calls.

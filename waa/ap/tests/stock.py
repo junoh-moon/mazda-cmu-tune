@@ -7,13 +7,17 @@ import sys
 import tempfile
 import time
 
+from physical_timing import STALL_SECONDS
 from radio_fixture import radio_fixture
 
-qemu, stock = sys.argv[1:]
+qemu, stock, *options = sys.argv[1:]
+assert options in ([], ["--physical-only"]), options
+physical_only = bool(options)
 busybox = [qemu, "-L", stock, stock + "/bin/busybox"]
 shell = busybox + ["sh"]
 ap = shell + [str(Path(__file__).resolve().parents[1] / "ap.sh")]
 creds = "AA #1\n key $with spaces\n"
+
 
 with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     d = Path(tmp)
@@ -43,53 +47,58 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
 
     def call(*args):
         return subprocess.run(ap + list(args), env=env, input=creds, text=True,
-                              capture_output=True, timeout=25)
+                              capture_output=True, timeout=STALL_SECONDS)
 
     def up():
         return call("up", "6", "5288")
 
-    with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE,
-                          env=env, text=True, stderr=subprocess.PIPE) as worker:
-        try:
-            worker.stdin.write(creds)
-            worker.stdin.close()
-            deadline = time.monotonic() + 25
-            while not (d / "ap/ready").exists():
-                assert worker.poll() is None, worker.stderr.read()
-                assert time.monotonic() < deadline, "AP readiness deadline"
-                time.sleep(0.05)
-            r = call("status")
-            assert r.returncode == 0 and "ready=yes" in r.stdout and "dhcp=up" in r.stdout, r
-            assert (d / "rules").read_text().splitlines() == [
-                "INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT",
-                "INPUT -i wlan0 -s 192.168.53.0/24 -d 192.168.53.1 -p tcp --dport 5288 -m state --state NEW -j ACCEPT",
-            ]
-            assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
-            # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
-            assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
-            # The phone still joined at "down": the car's ash drains it first
-            # (fractional sleep, uptime arithmetic, the bounded hostapd_cli).
-            (d / "station-list").write_text("7a:11:22:33:44:55\n")
-        finally:
-            r = call("down")
-            assert r.returncode == 0, r
-            worker.wait(25)
-        rows = worker.stderr.read()
-        assert worker.returncode == 0, rows
-        assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
-        assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
-        assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
-        assert "7a:11" not in rows, rows
-        start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ marker_up=[0-9.]+ restore_up=([0-9.]+) owner_up=[0-9.]+ marker_polls=0 owner_rounds=1 tuned_mark=0 refused=0\n", rows)
-        ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) carrier_up=[0-9.]+ enabled_up=([0-9.]+) facts_up=[0-9.]+ link_polls=\d+ facts_rounds=1\n", rows)
-        assert start and ready, "stock ash startup timestamps are missing"
-        launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
-        assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
-    assert call("status").returncode == 1
-    assert not (d / "address").exists() and not (d / "rules").read_text()
-    assert (d / "kind").read_text() == "managed"
-    assert not list((d / "ap").glob("*.child"))
-
+    if not physical_only:
+        with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE,
+                              env=env, text=True, stderr=subprocess.PIPE) as worker:
+            try:
+                worker.stdin.write(creds)
+                worker.stdin.close()
+                deadline = time.monotonic() + STALL_SECONDS
+                while not (d / "ap/ready").exists():
+                    assert worker.poll() is None, worker.stderr.read()
+                    assert time.monotonic() < deadline, "AP readiness deadline"
+                    time.sleep(0.05)
+                r = call("status")
+                assert r.returncode == 0 and "ready=yes" in r.stdout and "dhcp=up" in r.stdout, r
+                assert (d / "rules").read_text().splitlines() == [
+                    "INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT",
+                    "INPUT -i wlan0 -s 192.168.53.0/24 -d 192.168.53.1 -p tcp --dport 5288 -m state --state NEW -j ACCEPT",
+                ]
+                assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
+                # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
+                assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
+                # The phone still joined at "down": the car's ash drains it first
+                # (fractional sleep, uptime arithmetic, the bounded hostapd_cli).
+                (d / "station-list").write_text("7a:11:22:33:44:55\n")
+            finally:
+                r = call("down")
+                assert r.returncode == 0, r
+                worker.wait(STALL_SECONDS)
+            rows = worker.stderr.read()
+            assert worker.returncode == 0, rows
+            assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
+            assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
+            assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
+            assert "7a:11" not in rows, rows
+            start = re.search(r"waa-ap: starting radio at uptime ([0-9.]+) pre_ms=\d+ marker_up=[0-9.]+ restore_up=([0-9.]+) owner_up=[0-9.]+ marker_polls=0 owner_rounds=1 tuned_mark=0 refused=0\n", rows)
+            ready = re.search(r"waa-ap: ready at uptime ([0-9.]+), .* hostapd_up=([0-9.]+) carrier_up=[0-9.]+ enabled_up=([0-9.]+) facts_up=[0-9.]+ link_polls=\d+ facts_rounds=1\n", rows)
+            assert start and ready, "stock ash startup timestamps are missing"
+            launch, restore, published, spawned, enabled = map(float, (*start.groups(), *ready.groups()))
+            assert restore <= launch <= spawned <= enabled <= published, (start[0], ready[0])
+        assert call("status").returncode == 1
+        assert not (d / "address").exists() and not (d / "rules").read_text()
+        assert (d / "kind").read_text() == "managed"
+        assert not list((d / "ap").glob("*.child"))
+    else:
+        # No physical verdict is left in this test since master removed the
+        # SAVE LOGS channel-switch sender (the stock watchdog measurement).
+        print("PHYSICAL not-judged stock: no scored section")
+        sys.exit(0)
     guard = d / "bin/guard"
     guard.write_text(
         '#!/bin/sh\n'
@@ -203,7 +212,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
 
     def stock_ip(words):
         return subprocess.run([qemu, "-L", stock, "-0", "ip", stock + "/sbin/ip.iproute2", *words],
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=STALL_SECONDS)
     r = stock_ip(route)
     assert r.returncode == 2 and r.stderr.strip() in (
         "RTNETLINK answers: Operation not permitted",  # a user (the gates)

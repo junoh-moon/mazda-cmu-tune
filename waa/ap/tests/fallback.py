@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 from pathlib import Path
+from physical_timing import STALL_SECONDS
 from radio_fixture import radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
@@ -42,7 +43,7 @@ def stopped_start(d, env):
     returns its rows. The worker exits 0 after an orderly cleanup."""
     (d / "hostapd-configs").unlink(missing_ok=True)
     r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True,
-                       capture_output=True, timeout=90)
+                       capture_output=True, timeout=2 * STALL_SECONDS)
     assert r.returncode == 0, r.stderr
     assert "session resources released" in r.stderr, r.stderr
     return r.stderr

@@ -69,7 +69,7 @@ def radio_fixture(d):
     )
 
 
-def wait_worker(worker, predicate, label, timeout=30):
+def wait_worker(worker, predicate, label, timeout=120):
     deadline = time.monotonic() + timeout
     while worker.poll() is None:
         if predicate():
@@ -78,3 +78,22 @@ def wait_worker(worker, predicate, label, timeout=30):
             raise AssertionError("timed out waiting for " + label)
         time.sleep(0.05)
     raise AssertionError(f"AP worker exited {worker.returncode} waiting for {label}")
+
+
+def probe_clock(d, ap, drive_sleeps=False):
+    """Run the shipped controller with a private /proc/uptime input."""
+    copy = d / "probe" / "ap.sh"
+    copy.parent.mkdir()
+    (copy.parent / "lib.sh").symlink_to(ap.with_name("lib.sh"))
+    source = ap.read_text()
+    assert source.count("< /proc/uptime") == 1, "probe uptime input changed"
+    source = source.replace("< /proc/uptime", '< "$FIXTURE/probe-uptime"')
+    if drive_sleeps:
+        # ash can dispatch sleep internally. Route this shell's waits through
+        # the same uptime device as the mocked radio and flash operations.
+        head, body = source.split("\n", 1)
+        source = head + '\nsleep() { "$FIXTURE/bin/clock-sleep" "$@"; }\n' + body
+        (d / "bin/clock-sleep").symlink_to(Path(__file__).with_name("clock_sleep.py"))
+    copy.write_text(source)
+    copy.chmod(0o700)
+    return copy

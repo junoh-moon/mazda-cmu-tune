@@ -533,8 +533,14 @@ static void car_proc(int m)
     static char path[512], self[600];
     snprintf(path, sizeof path, "%s/%d", getenv("FIXTURE_PROC"), m);
     snprintf(self, sizeof self, "%s/%d", path, (int)getpid());
-    if (symlink("daemon", self) && errno != EEXIST)
-        perror("car_proc");
+    if (symlink("daemon", self)) {
+        char target[sizeof "daemon"];
+        if (errno != EEXIST || readlink(self, target, sizeof target) != sizeof "daemon" - 1 ||
+            memcmp(target, "daemon", sizeof "daemon" - 1)) {
+            fprintf(stderr, "car_proc: cannot install the daemon PID alias at %s\n", self);
+            exit(1);
+        }
+    }
     setenv("WAA_PROC", path, 1);
 }
 static void car_rx(long long bytes)

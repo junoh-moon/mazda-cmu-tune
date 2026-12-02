@@ -166,6 +166,10 @@ class Fail(Exception):
     pass
 
 
+class ReceiveTimeout(Fail):
+    pass
+
+
 def check(cond, msg):
     if not cond:
         raise Fail(msg)
@@ -176,6 +180,8 @@ class Link:
         self.fd = fd
         self.buf = b''
         self.received = []  # every frame type seen, in order
+        self.last_sent = b""
+        self.last_received_size = 0
 
     def send(self, data, bytewise=False):
         if bytewise:
@@ -183,6 +189,7 @@ class Link:
                 os.write(self.fd, data[i:i + 1])
         else:
             os.write(self.fd, data)
+        self.last_sent = data[:4]
 
     def pop_frame(self):
         if len(self.buf) < 4:
@@ -194,6 +201,7 @@ class Link:
             return None
         p, self.buf = self.buf[4:4 + n], self.buf[4 + n:]
         self.received.append(t)
+        self.last_received_size = n
         return t, p
 
     def recv(self, timeout, what):
@@ -205,7 +213,8 @@ class Link:
                 check(message[0] not in (4, 10, 11), 'unexpected HU type %s' % message[0])
                 return message
             left = deadline - time.monotonic()
-            check(left > 0, 'timeout waiting for %s (%.1f s)' % (what, timeout))
+            if left <= 0:
+                raise ReceiveTimeout('timeout waiting for %s (%.1f s)' % (what, timeout))
             r, _, _ = select.select([self.fd], [], [], left)
             if r:
                 try:

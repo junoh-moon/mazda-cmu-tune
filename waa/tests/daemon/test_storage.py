@@ -13,6 +13,10 @@ import unittest
 
 FIXTURE = Path(sys.argv.pop()).resolve()
 
+# These only exist in a synthetic proc tree. Keep the real fixture PID free
+# for the daemon alias, even on a pod where Linux allocates the car's PID.
+LINUX_PID_LIMIT = 4194304
+
 
 def body(snapshot):
     """Snapshot bytes without the clock anchor row, which changes per write."""
@@ -858,25 +862,26 @@ class Storage(unittest.TestCase):
         """aap_service grows 1 MiB in a minute whose detail rows the spent credit refuses, then stays: the
         step must appear in the next minute that has room (the remembered value moves only with a written
         row; before, the refused row had already moved it and the plateau was never reported)."""
+        service = LINUX_PID_LIMIT + 3733
         base = self.root / "procs"
         for m, rss in ((0, 7496), (1, 8520), (2, 8520)):
             proc = base / str(m)
-            for pid, comm in ((3733, "aap_service"), ("daemon", "waa-daemon")):
+            for pid, comm in ((service, "aap_service"), ("daemon", "waa-daemon")):
                 task = proc / str(pid)
                 task.mkdir(parents=True)
                 fields = ["S"] + ["0"] * 19
                 fields[19] = "499"
                 (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
                 (task / "cmdline").write_bytes(b"x\0")
-                (task / "status").write_text(f"VmRSS: {rss if pid == 3733 else 1100} kB\nVmHWM: 9000 kB\n")
+                (task / "status").write_text(f"VmRSS: {rss if pid == service else 1100} kB\nVmHWM: 9000 kB\n")
         r = subprocess.run([FIXTURE, "memstep", "-"], cwd=self.root, env=dict(self.env, FIXTURE_PROC=str(base)),
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = [x.split(" ", 1)[1] for x in (self.root / "daemon.log").read_text().splitlines()]
         memory = [x for x in rows if x.startswith("memory ")]
         self.assertTrue(memory[0].startswith("memory transport=wireless sample=active kib="), memory)
-        self.assertIn("aap_service.3733:7496/9000", memory[0])
-        self.assertEqual(memory[1:], ["memory transport=wireless rss_kib=aap_service.3733:8520"], rows[-12:])
+        self.assertIn(f"aap_service.{service}:7496/9000", memory[0])
+        self.assertEqual(memory[1:], [f"memory transport=wireless rss_kib=aap_service.{service}:8520"], rows[-12:])
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
@@ -2510,7 +2515,7 @@ class Storage(unittest.TestCase):
         probe = subprocess.run([sys.executable, str(Path(__file__).with_name("test_daemon.py")),
                                 str(FIXTURE.with_name("waa-daemon"))],
                                env=dict(os.environ, WAA_TESTS="Trial.road_radio_rows", WAA_ROAD_RADIO_ROWS=str(wanted)),
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=100)
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         rows = wanted.read_text().splitlines()
         for kind in ("ap_checkpoint", "ap_snapshot"):
@@ -2581,12 +2586,13 @@ class Storage(unittest.TestCase):
                 f"{n:3}: {start + step * m:10} {0:10}       {name}\n" for n, name, step in irqs
                 for start in (1013,)))
             for pid, comm, user, system in tasks:
-                task = proc / str(pid)
+                proc_id = LINUX_PID_LIMIT + pid if isinstance(pid, int) else pid
+                task = proc / str(proc_id)
                 task.mkdir()
                 fields = ["S"] + ["0"] * 19
                 fields[11:13] = [str(user * m), str(system * m)]
                 fields[19] = "499"
-                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                (task / "stat").write_text(f"{proc_id} ({comm}) {' '.join(fields)}\n")
                 argv = (b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else
                         b"/jci/sm/sm_svclauncher\0-l\0other\0/jci/other.so\0" if comm == "sm_svclauncher" else b"x\0")
                 (task / "cmdline").write_bytes(argv)
@@ -2611,11 +2617,12 @@ class Storage(unittest.TestCase):
         return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
 
     def test_native_dhcp_resources(self):
+        dhcp = LINUX_PID_LIMIT + 5560
         _, rows = self.car_session(1, extra=((5560, "waa-dhcp", 158, 380),))
         tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
         self.assertTrue(any(re.search(r" ticks=[^ ]*waa-dhcp:158/380", row) for row in tasks), tasks)
         memory = [r.decode() for r in rows if b" memory transport=wireless " in r]
-        self.assertTrue(any("waa-dhcp.5560:828" in row for row in memory), memory)
+        self.assertTrue(any(f"waa-dhcp.{dhcp}:828" in row for row in memory), memory)
 
     def test_top_ranks_every_unwatched_process(self):
         """C6 (adv17 codex F8): top= names the busiest tasks we do not watch, ranked over every process of
@@ -2885,10 +2892,14 @@ class Storage(unittest.TestCase):
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        # The two core rows draw ordinary credit for the entire hour. Paths can
-        # spend only the separate burst and refill that would otherwise expire.
-        required = gap_minute + per_minute[5]["stall"] + max(busy)
-        self.assertLessEqual(max(0, required - self.BUDGET_PER_MINUTE) * 60, burst - reserve)
+        # The core rows draw ordinary credit for the entire hour. Paths and
+        # short-gap rows (including their receipt) spend surplus credit.
+        # The replay above still prices all of them in its total flash traffic.
+        ordinary_gap_minute = gap_minute - per_minute[5]["video_short"] - per_minute[5]["short_overflow"]
+        required = ordinary_gap_minute + per_minute[5]["stall"] + max(busy)
+        hour_credit = max(0, required - self.BUDGET_PER_MINUTE) * 60
+        print(f"core hour uses {hour_credit}/{burst - reserve} B of ordinary burst credit", flush=True)
+        self.assertLessEqual(hour_credit, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

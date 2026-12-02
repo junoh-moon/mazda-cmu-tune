@@ -259,7 +259,7 @@ reg_msg() {
         legacy) printf '%s' 'AA DR on this car is too old to\nfollow the change and stays off.\nUse MORE, TOOLS, REINSTALL.';;
         update_failed) printf '%s' 'AA DR could not be updated.';;
         tripped:*) printf '%s' 'AA DR had stopped itself. It\nstays off until MORE, TOOLS,\nREINSTALL.';;
-        partial:*) printf '%s' 'AA DR update stopped half way.\nIt stays off until MORE, TOOLS,\nREINSTALL.';;
+        partial:*) printf '%s' 'AA DR update did not finish.\nCheck AA DR on the first screen.';;
         *:runtime_disabled) printf '%s' 'AA DR is set to stay off at the\nnext start. MORE, TOOLS, REINSTALL\nturns it on.';;
         precheck_failed:locked) printf '%s' 'Another installer was busy, so\nAA DR was not updated.';;
         *) printf '%s' 'AA DR could not be updated.';;   # the touch log has its result word

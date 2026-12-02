@@ -99,7 +99,7 @@ node tests/meters_gui_test.js
 
 mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. 그래서 `sm.conf`가 바뀌면 다시 등록해야 합니다.
 - INSTALL은 `sm.conf`를 바꾸는 단계(AA TOUCH, CMU TUNE)를 모두 마친 뒤 mazda-aa-dr을 설치하거나 다시 등록합니다(`tools/rebaseline.sh`, `aa-dr/docs/INTEROP_KO.md` contract 1).
-- 등록에 실패하면 그 단계에서 멈추고 화면에 알립니다.
+- 등록에 실패하면 그 단계에서 멈추고 화면에 알립니다. 등록이 도중에 끝났다고 나오면 첫 화면에서 AA DR 상태를 확인하십시오. 새 설정을 확인한 뒤 정리만 실패한 경우에도 이 메시지가 나옵니다.
 - 릴리즈 USB의 mazda-aa-dr은 진입 파일(`.up`) 하나만 빼고 `SHA256SUMS`까지 바이트 그대로 넣습니다.
 
 ## 릴리즈 단계의 일상 검증

@@ -270,6 +270,14 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 # one function of the package's touch.sh, as it is (for the checks that call it directly)
 tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
 
+# rebaseline.sh reports partial:cleanup even after guard verify succeeded. The
+# first screen reads registration again for both this and an earlier failure.
+for stage in cleanup enable; do
+    msg=$( { tfn reg_msg; echo "REG_WHY=partial:$stage; reg_msg"; } | "$SHELL_BIN")
+    check "partial registration ($stage): first screen checks AA DR, no forced reinstall" \
+        'echo "$msg" | grep -q "first screen" && ! echo "$msg" | grep -Ei "stays off|REINSTALL"'
+done
+
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 # The wireless-only stock fixture takes the setup above without the radio-trial cases.
 if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.ours" ]; then

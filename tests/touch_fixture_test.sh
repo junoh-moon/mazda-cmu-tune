@@ -284,14 +284,14 @@ if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.
     echo 'FAIL touch fixture requires the diagnostic Wi-Fi recipe: rebuild with tools/build_package.py --arm-cc'
     exit 1
 fi
-touch_run 0 0
+XDG_RUNTIME_DIR=/tmp/s183-private-display touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button
 checkv 'touch log: one row per screen with the button pressed' '[ "$(grep -c "^screen: " "$LOG_U")" = 2 ] && grep -q "^screen: CMU TUNE .* | shown=123 answered=123 button=MORE$" "$LOG_U" && grep -q "^screen: More | shown=123 answered=123 button=CLOSE$" "$LOG_U"' 'grep "^screen" "$LOG_U"'
 # step times on the menu's blocks; once per start, the environment the dialog runs in
 checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit=0 uptime=123-123$" "$LOG_U"' 'grep "^== menu" "$LOG_U"'
-checkv 'touch log: one row with the environment (names only, a few values)' '[ "$(grep -c "^touch: env names=" "$LOG_U")" = 1 ] && grep -q "^touch: env names=.*CMUTUNE_ROOT.* XDG_RUNTIME_DIR=[^ ]* WAYLAND_DISPLAY=[^ ]* HOME=[^ ]* PATH=[^ ]* cwd=/[^ ]* parent=[^ ]" "$LOG_U" && ! grep -q "^touch: env.*CMUTUNE_ROOT=" "$LOG_U"' 'grep "^touch:" "$LOG_U"'
+check 'touch log: launcher reports environment presence only' 'grep -q "^touch: env .*XDG_RUNTIME_DIR=set" "$LOG_U" && ! grep -q "s183-private-display" "$LOG_U"'
 # every first-screen row fits the screen's 36 columns (adv14 D1: CHECK took a row to 37, UPDATE
 # and REPAIR to 38): every text plan() and waa_plan() can put in a row (versions as long as
 # 1.0.14), with every name and every action word, INSTALL included, through the real row()
@@ -1505,7 +1505,9 @@ check 'REFRESH reads again, nothing asked' '[ "$(grep -c "^wireless: boot=" "$LO
 # 40c. TURN ON acts at once (owner 2026-11-22: no CANCEL | TURN ON question): one run, read back,
 # LATER | RESTART every time
 wreset; waa_stick; prepared
+echo 'echo s183-private-helper >&2' > "$F/waa.hook"
 touch_run 1 2 0 0
+check 'turn on: fixed result survives without helper stderr' 'wlog "exit=0 result=armed" && ! wlog "s183-private-helper"'
 check 'turn on: one press, one run of the wrapper, no question' '[ "$(wcalls)" = "arm|" ] && ! seen "Turn wireless Android Auto on?" && ! grep -q "^--confirm|CANCEL|" "$F/dpress"'
 check 'turn on: restart question LATER | RESTART; LATER keeps running' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start. Restart now to use it?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted'
 check 'turn on, LATER: on, starts with the next start, BACK | TURN OFF | RESTART' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start." && grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|0$" "$F/dpress"'

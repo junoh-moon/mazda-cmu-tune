@@ -217,13 +217,11 @@ run_trial() {
 # sh rebaseline.sh [--check]: reg_rc and reg_res (its last stdout line without "result=")
 reg_call() {
     reg_rc=0; t0=$(uptime_s)
-    sh "$REBASE" "$@" < /dev/null > "$OUT" 2> "$OUT.err" || reg_rc=$?
+    sh "$REBASE" "$@" < /dev/null > "$OUT" 2>/dev/null || reg_rc=$?
     reg_res=$(tail -n 1 "$OUT")
     case "$reg_res" in result=*) reg_res=${reg_res#result=};; *) reg_res="no-result:$reg_res";; esac
     log_block "mx5dr rebaseline $* exit=$reg_rc uptime=$t0-$(uptime_s)" "$OUT"
-    log_block "mx5dr rebaseline $* stderr" "$OUT.err"
     note_ro
-    rm -f "$OUT.err"
 }
 
 # Re-register the car's mazda-aa-dr against the current sm files. REG_WHY says why not:
@@ -1661,8 +1659,8 @@ waa_ask() {
 # result line, the last line, ending in a newline, no NUL byte, with an agreeing exit code.
 waa_call() {
     w_rc=0
-    if [ -n "$1" ]; then sh "$USB/waa_arm.sh" "$1" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?
-    else sh "$USB/waa_arm.sh" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?; fi
+    if [ -n "$1" ]; then sh "$USB/waa_arm.sh" "$1" < /dev/null > "$OUT" 2>/dev/null || w_rc=$?
+    else sh "$USB/waa_arm.sh" < /dev/null > "$OUT" 2>/dev/null || w_rc=$?; fi
     W_RES=unknown; W_OFF=
     w_last=$(tail -n 1 "$OUT")
     if [ "$(grep -c '^waa_arm_result=' "$OUT")" = 1 ] && [ -s "$OUT" ] && [ -z "$(tail -c 1 "$OUT")" ] &&
@@ -1678,8 +1676,7 @@ waa_call() {
         case "$w_last" in waa_arm_result=*) ;; *) W_RES=unknown;; esac
     fi
     case "$W_RES" in canceled|off) WAA_LATCH=no;; unknown) WAA_LATCH=yes;; esac
-    log_block "wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES" "$OUT"
-    log_block 'wireless: waa_arm.sh stderr' "$OUT.err"; rm -f "$OUT.err"
+    log_line "wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES"
     note_ro
 }
 # ---- the wireless screens (installer/SCREENS_V4.md, owner-approved): fixed button places on
@@ -2036,10 +2033,8 @@ cannot() {
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
-# the environment the stock scanner starts us in (names only; a few values), for starting these
-# screens from a daemon of our own later
-{ read -r t_pc < "/proc/$PPID/comm"; } 2>/dev/null
-log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?} cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/$$/status 2>/dev/null)"
+# Record which launcher settings were supplied, without copying their values.
+log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '$1 == \"Cpus_allowed_list:\" {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore

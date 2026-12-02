@@ -1065,7 +1065,11 @@ class WirelessEvidence(unittest.TestCase):
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
         (state / 'daemon.log').write_text('evidence\n')
-        (f.root / 'var/run/waa-ap').mkdir(parents=True, mode=0o700)   # an AP ran in this start
+        ap = f.root / 'var/run/waa-ap'
+        ap.mkdir(parents=True, mode=0o700)
+        (ap / 'hostapd.log').write_bytes(b'wlan0: AP-STA-CONNECTED 02-00-00-00-00-37\n'
+                                         b'unknown proprietary detail\n')
+        (ap / 'dhcp.log').write_bytes(b'Sending ACK to 192.0.2.37 (Cabin Violet)\n')
         (f.root / 'tmp').mkdir(exist_ok=True)                         # home of the menu lock
         ap = f.base / 'waa/ap'
         ap.mkdir(parents=True)
@@ -1091,6 +1095,10 @@ class WirelessEvidence(unittest.TestCase):
         self.assertNotIn('Another installer or USB export is active', r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('wireless_export=verified', r.stdout)
+        with f.archive(r) as tar:
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/hostapd.log')).read(),
+                             b'AP-STA-CONNECTED\nunclassified_lines=1\n')
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/dhcp.log')).read(), b'Sending ACK\n')
         # and the lifetime lock does not read as a running daemon
         with (state / 'lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -268,18 +268,30 @@ waa_stage() {
         cap=32768
         case "$member" in shim-log|shim-log.1) cap=139264;; esac
         # Discard the first possibly partial line of a bounded tail.
-        tail -c "$cap" "$file" | awk -v creds="$creds" -v cap="$cap" -v bytes="$(wc -c < "$file")" '
-            BEGIN{getline ssid < creds; getline key < creds; close(creds)}
+        tail -c "$cap" "$file" | awk -v member="$member" -v creds="$creds" -v cap="$cap" -v bytes="$(wc -c < "$file")" '
+            BEGIN {
+                getline ssid < creds; getline key < creds; close(creds)
+                child=(member=="hostapd.log" || member=="dhcp.log")
+                if (child) n=split("AP-ENABLED|AP-DISABLED|AP-STA-CONNECTED|AP-STA-DISCONNECTED|" \
+                    "WPA: pairwise key handshake completed|authentication failed|Could not configure driver mode|" \
+                    "Failed to initialize interface|Failed to set beacon parameters|interface state|Configuration file:|" \
+                    "Sending OFFER|Sending ACK|Sending NAK|no free IP addresses|bind|failed|error|started", events, /[|]/)
+            }
             NR==1 && bytes>cap{next}
             {line=tolower($0)}
             key!="" && index(line,tolower(key)){next}
             ssid!="" && index(line,tolower(ssid)){next}
+            child {
+                for (i=1; i<=n; i++) if (index(line, tolower(events[i]))) {print events[i]; next}
+                unknown++; next
+            }
             line !~ /passphrase|psk|credential|ssid=/{
                 # H14: mask the peer MAC (hostapd) and the leased IP (udhcpd)
                 gsub(/[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]/, "xx:xx:xx:xx:xx:xx")
                 gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "x.x.x.x")
                 print
             }
+            END {if (unknown) print "unclassified_lines=" unknown}
         ' > "$wireless/$member" || return 1
     done
 }

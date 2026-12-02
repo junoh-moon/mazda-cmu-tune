@@ -54,9 +54,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     (d / "fail-hostapd").touch()
     (d / "dmesg").write_text("[ 30.1] usb 2-1: new device\n[ 31.2] wlcore: ERROR firmware boot failed\n"
                              "[ 31.3] cfg80211: Calling CRDA to update world regulatory domain\n"
-                             "[ 31.4] wl12xx: ssid = FIXTURE-NETWORK-NAME\n"
+                             "[ 31.4] wl12xx: ERROR SSID = FIXTURE-NETWORK-NAME\n"
                              "[ 31.5] wl12xx: ERROR No SSID in beacon!\n"
-                             "[ 31.6] wlan0: new bssid 02:10:20:30:40:50\n")
+                             "[ 31.6] wlan0: new bssid 02:10:20:30:40:50 station 02-00-00-00-00-37\n")
     (d / "hostapd-configs").unlink(missing_ok=True)
     r = call("up", "6", "5288")
     # A hostapd that fails with every configuration: the tuned start falls back
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     assert "usb 2-1" not in r.stderr
     # round 11: a row that names the network never; the driver's fixed error rows about it and
     # the rows with the AP's address stay
-    assert "FIXTURE-NETWORK-NAME" not in r.stderr, r.stderr
+    assert "FIXTURE-NETWORK-NAME" not in r.stderr and "02-00-00-00-00-37" not in r.stderr, "private driver arguments reached AP stderr"
     for row in ("kernel [ 31.5] wl12xx: ERROR No SSID in beacon!", "kernel [ 31.6] wlan0: new bssid"):
         assert row in r.stderr, (row, r.stderr)
     # H14: a kernel line that carries a station MAC must not put it on flash.

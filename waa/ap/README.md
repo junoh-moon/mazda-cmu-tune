@@ -181,9 +181,12 @@ lacks fails while parsing. To lower the floor the car's rows would need to show 
 
 ## Measurement completeness (phase 8): masked evidence
 
-All failure-path
-evidence that echoes a command's output (`oneline`) or kernel lines (`start_evidence`)
-masks MAC addresses and IPv4 addresses before `log()` forwards them to `daemon.log`.
+On failure the AP worker records the BLM's mode values, the wlan0 interface type,
+the hostapd state, and up to five kernel events. The kernel events contain a
+numeric boot timestamp and a fixed radio event label. Command arguments,
+unknown response text and kernel message arguments are omitted. On SAVE LOGS,
+`wireless/hostapd.log` and `wireless/dhcp.log` contain recognized child event labels
+and a count of unclassified lines. A line's arguments stay in RAM.
 
 The channel-switch tests drive kernel uptime at the regulatory lookup.
 At 1,500 ms the sender runs. At 1,510 ms the shell reports `why=slow`

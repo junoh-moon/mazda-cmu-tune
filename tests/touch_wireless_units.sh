@@ -39,6 +39,13 @@ reply 'printf "waa_arm_result=armed\n"; exit 1'; check 'parser: exit code disagr
 reply 'printf "x\nwaa_arm_result=off reason=imu_on\n"; exit 1'; check 'parser: off with a reason' '[ "$(res "")" = off ]'
 reply 'printf "waa_arm_result=canceled\n"; exit 0'; check 'parser: canceled for --cancel only' '[ "$(res --cancel)" = canceled ] && [ "$(res "")" = unknown ]'
 
+log_line() { echo "$1" >> "$W/touch.log"; }
+log_block() { log_line "$1"; cat "$2" >> "$W/touch.log"; }
+reply 'echo "Wireless AA is off (guard_check)."; echo private-stderr >&2; echo "waa_arm_result=off reason=guard_check"; exit 1'
+waa_call ''
+check 'touch log records the refusal reason and helper stdout only' \
+    'grep -q "exit=1 result=off reason=guard_check" "$W/touch.log" && grep -qx "Wireless AA is off (guard_check)." "$W/touch.log" && ! grep -q private-stderr "$W/touch.log"'
+
 # 2. the SAVE LOGS verdict (exactly one of each field) and the stopped export's archive + sidecar
 printf 'Saved\nfinish_exit=0\nexport_exit=0\nwireless_export=verified\nprune_exit=1\n' > "$W/v"
 check 'save verdict: all three once' 'waa_save_verdict "$W/v"'

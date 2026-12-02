@@ -1671,12 +1671,14 @@ waa_call() {
             --cancel:0:canceled) W_RES=canceled;;
             arm:1:needs_install) W_RES=needs_install;;
             *:1:off\ reason=*) W_OFF=${w_last#waa_arm_result=off reason=}
-                case "$W_OFF" in ''|*[!a-z0-9_:]*) ;; *) W_RES=off;; esac;;
+                case "$W_OFF" in ''|*[!a-z0-9_:]*) W_OFF=;; *) W_RES=off;; esac;;
         esac
         case "$w_last" in waa_arm_result=*) ;; *) W_RES=unknown;; esac
     fi
     case "$W_RES" in canceled|off) WAA_LATCH=no;; unknown) WAA_LATCH=yes;; esac
-    log_line "wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES"
+    w_summary="wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES${W_OFF:+ reason=$W_OFF}"
+    if [ "$W_RES" = unknown ]; then log_line "$w_summary"
+    else log_block "$w_summary" "$OUT"; fi
     note_ro
 }
 # ---- the wireless screens (installer/SCREENS_V4.md, owner-approved): fixed button places on

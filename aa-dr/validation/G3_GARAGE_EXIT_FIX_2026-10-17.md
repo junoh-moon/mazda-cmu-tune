@@ -19,11 +19,11 @@
 | #10 5a9f9b2b (이전 주행, 구 빌드) | 없음 | UNKNOWN missing | (구 빌드, 송신 없음) | 11회, hv=0 8회 | 해당 없음 |
 | #11 41945267 (구 빌드) | #10의 hv=0 | UNKNOWN no_heading | (송신 없음) | 20회, hv=0 1회(마지막 seq 32) | 해당 없음 |
 | #12 07ea46fa (짧은 주차 부팅, AA 없음) | #11 seq 32(hv=0) | UNKNOWN no_heading | - | 없음 | 차 정지(0.2 km/h 이하 흔들림만) |
-| #13 3121d513 (집 지하 나선 출구로 시작, 이마트 지하에서 끝) | #11 seq 32(hv=0) | UNKNOWN no_heading | `none/no_heading` | 6회(hv=0 3회), 마지막 hv=1 seq 38 at 780.8 s(163.6°, ±7.9°) | 집 출구: 아래 참조 |
-| #14 da8288d5 (이마트 지하 시작, 집 지하에서 끝) | #13 seq 38 | **CARRIED_UNVERIFIED age_unknown**(chain ok, 벽시계 1970) → 127 s `unc_grew`(30.3°, 37 m) | `none/age_unknown` | 10회(hv=0 1회), 마지막 seq 48 hv=1 269.7° ±69.7° | 이마트 출구: 아래 참조 |
+| #13 3121d513 (집 지하 나선 출구로 시작, 마트 A 지하에서 끝) | #11 seq 32(hv=0) | UNKNOWN no_heading | `none/no_heading` | 6회(hv=0 3회), 마지막 hv=1 seq 38 at 780.8 s(163.6°, ±7.9°) | 집 출구: 아래 참조 |
+| #14 da8288d5 (마트 A 지하 시작, 집 지하에서 끝) | #13 seq 38 | **CARRIED_UNVERIFIED age_unknown**(chain ok, 벽시계 1970) → 127 s `unc_grew`(30.3°, 37 m) | `none/age_unknown` | 10회(hv=0 1회), 마지막 seq 48 hv=1 269.7° ±69.7° | 마트 A 출구: 아래 참조 |
 
 - #13 집 출구(FACT, 원시 send 행): 나선을 오르는 동안(144~280 s, 순회전 약 −1,000°) 순정은 LDS 저장값(위치 고정, 방위 322°)을 보냈고, 280~355 s 출구에서 정지한 채 GPS가 돌아온 뒤(328.9 s) 순정 방위는 333~354°(정지 GPS 잡음)였습니다. 이후 확실한 GPS 진행방향(388 s, 60°)에서 요 적분을 거꾸로 돌린 출구 정지 방위는 약 152°입니다. **출구에서 약 40초 동안 순정 방위가 150~180° 틀렸고**, 이어 1~7 km/h로 움직인 360~379 s에는 157, 222, 286, 248, 242, 138, 54°처럼 흩어졌습니다(INFERENCE: 소유자가 말한 증상과 일치). 이 부팅에는 이월할 방위가 없었습니다.
-- #14 이마트 출구(FACT): 첫 GPS 위치는 184.9 s(mode 2, 정확도 198 m) ~189.9 s, 190.9 s부터 mode 1 5.6 m였고 그 진행방향(224~228°, 15~20 km/h)은 혼합 재구성과 대체로 맞습니다. 이 출구에서 순정 방위는 첫 유효(30 m 미만) 위치부터 쓸 만했습니다. 차량의 G3 `course` 행: 저장 방위 163.6°는 GPS 317°와 −153.4°(err_c), 적분한 차체 방위 271.2°는 −45.8°(err_p) 어긋났습니다.
+- #14 마트 A 출구(FACT): 첫 GPS 위치는 184.9 s(mode 2, 정확도 198 m) ~189.9 s, 190.9 s부터 mode 1 5.6 m였고 그 진행방향(224~228°, 15~20 km/h)은 혼합 재구성과 대체로 맞습니다. 이 출구에서 순정 방위는 첫 유효(30 m 미만) 위치부터 쓸 만했습니다. 차량의 G3 `course` 행: 저장 방위 163.6°는 GPS 317°와 −153.4°(err_c), 적분한 차체 방위 271.2°는 −45.8°(err_p) 어긋났습니다.
 - 사전 등록 규칙(G3_RECORD_ONLY v3b)의 쓰기 겹침 검사는 이번 내보내기에서 48회 쓰기, 최대 184.8 ms, 겹침 0으로 **발동하지 않았습니다**(FACT, 분석기).
 
 ## 근본 원인
@@ -35,7 +35,7 @@
 
 ### (b) 150° 차이: 저장 기록이 낡았습니다 (FACT + INFERENCE)
 
-- FACT: #13의 마지막 저장은 780.8 s(163.6°)입니다. 그 뒤 차는 약 1.8 km, 회전 절댓값 약 1,250°(순 +81°)를 더 달려 1,091.3 s에 이마트 지하에 정지했고, 7.5 s 뒤(1,098.8 s) 요 신호가 끊겼습니다(시동 끔, `sensor_silence`). 이 마지막 정차는 (1) 15 s 미만이었고 (2) BETA가 ENGAGED(GPS 상실 교체 중)라 저장이 막혀(`beta_replacing`) 기록되지 않았습니다. 요 신호가 끊긴 뒤에는 파이프라인이 `MISSING_SENSOR`로 계속 재설정되어 바퀴 이벤트가 G3에 오지 않으므로(`wheels_fresh` 거짓) 그 뒤에도 쓸 수 없습니다. 출발 표시(이동 기록)가 없어서 다음 부팅은 780.8 s 기록을 "주차 방위"로 읽었습니다.
+- FACT: #13의 마지막 저장은 780.8 s(163.6°)입니다. 그 뒤 차는 약 1.8 km, 회전 절댓값 약 1,250°(순 +81°)를 더 달려 1,091.3 s에 마트 A 지하에 정지했고, 7.5 s 뒤(1,098.8 s) 요 신호가 끊겼습니다(시동 끔, `sensor_silence`). 이 마지막 정차는 (1) 15 s 미만이었고 (2) BETA가 ENGAGED(GPS 상실 교체 중)라 저장이 막혀(`beta_replacing`) 기록되지 않았습니다. 요 신호가 끊긴 뒤에는 파이프라인이 `MISSING_SENSOR`로 계속 재설정되어 바퀴 이벤트가 G3에 오지 않으므로(`wheels_fresh` 거짓) 그 뒤에도 쓸 수 없습니다. 출발 표시(이동 기록)가 없어서 다음 부팅은 780.8 s 기록을 "주차 방위"로 읽었습니다.
 - INFERENCE(혼합 재구성, 영점 2048): 하강 직전 GPS 진행방향(995.7 s, 47°)에서 하강(순 −181°, |회전| 799°, 이동 96 s)을 적분한 주차 방위는 약 225.5°로, 저장값 163.6°보다 약 62° 다릅니다. 이 주차 방위에서 #14의 상승(이동 81 s, |회전| 622°)을 적분하면 출구 첫 위치들(186.9~189.9 s)에서 GPS와 **+14~+19°**(영점 2047: +8~+12°, 2049: +21~+26°)입니다. 1초 디지스트만 쓴 추정은 +1~+6°였으므로 이 구간의 재구성 불확실성은 약 ±10°입니다. 즉 150° 중 대부분은 낡은 기록 때문이고, 적분 자체의 오차는 수십 도 이하입니다.
 - 불확실도 모델: 규칙 5의 회전 항(|회전|의 10 %)은 지하 나선에서 37 m 만에 30°를 넘겨(`unc_grew`, 127 s) 창을 닫았습니다. 위 재구성에서 |회전| 1,400° 이상 뒤 남은 오차는 약 15~20°였습니다(표본 1개).
 - 출발 시 후진·포화: #14 출구까지 후진 신호(0x118)는 한 번도 오지 않았습니다(첫 이벤트 929 s). 요 레일 포화는 이 구간에 없었습니다(FACT, 디지스트 최댓값). 정차 중 영점은 정차마다 2040.7~2052.3 카운트로 크게 달랐습니다(FACT, `yst/ystn`) — 이동 중 적분은 고정 2048을 씁니다.
@@ -63,13 +63,13 @@
 | 송신 창 | `chain_depart`에서도 열림. 부팅 뒤 이미 움직였어도 열림(출구에서야 첫 FIX가 오므로), 단 첫 바퀴 움직임 뒤 서 있지 않을 때 요 사슬이 끊기면 열지 않음(`none/yaw_break`). 후진 래치(2026-10-18 수정, C1): 유효한 전진이면 열림; 유효하지 않으면(시동 뒤 0x118 변화 없음, 연결 전 메시지 배제, 모든 재설정·래치 지움) 잃어버린 후진 정보가 없고(`reverse_unsure` 0) 시동 뒤 20 m 이상 움직였을 때만 전진으로 봄; 후진이거나 정보를 잃었으면 기다리고, 열린 창은 후진 또는 정보를 잃은 무효 래치로 끝. 그 밖의 끝 조건(신뢰 4회, 충돌 8회, 정책 M, 900 s/60 s, 세션, 이상)은 beta.15 그대로 | `G3_SEND_UNKNOWN_LATCH_MIN_M` 20 m |
 | 행 | 쓰기 결과 행에 `"garage":1`(표시는 `"mark":1`), `shadow_boot` g3에 `"garage":1`, `g3_send start`에 `"garage":1,"moved":0/1`. 분석기: garage의 fsync 없는 쓰기는 GPS 상실과 겹치는 것이 설계이므로 저장 규칙에서 빼고 별도 규칙(아래)으로 셉니다 | - |
 
-근거: 지하 주차의 마지막 정차는 짧고(7.5 s) 교체 중이며 그 뒤 시동이 꺼집니다. fsync 없는 110바이트 rename 쓰기는 저장 스레드에서 수 ms(이번 내보내기 sync 0 쓰기 3.5~67.7 ms)이고, 위험이 컸던 것은 fsync였습니다(v3b). 5 s는 이번 마지막 정차(7.5 s)를 잡는 값입니다. 2 %는 이마트 사슬의 잔여 오차(약 15~20°)를 |회전| 1,400°에 대해 덮고, 순정 출구 방위의 150~180° 오류보다 작은 60° 안에서만 보내기 위한 값입니다(표본 1개라 근거가 약합니다).
+근거: 지하 주차의 마지막 정차는 짧고(7.5 s) 교체 중이며 그 뒤 시동이 꺼집니다. fsync 없는 110바이트 rename 쓰기는 저장 스레드에서 수 ms(이번 내보내기 sync 0 쓰기 3.5~67.7 ms)이고, 위험이 컸던 것은 fsync였습니다(v3b). 5 s는 이번 마지막 정차(7.5 s)를 잡는 값입니다. 2 %는 마트 A 사슬의 잔여 오차(약 15~20°)를 |회전| 1,400°에 대해 덮고, 순정 출구 방위의 150~180° 오류보다 작은 60° 안에서만 보내기 위한 값입니다(표본 1개라 근거가 약합니다).
 
 **새 사전 등록 규칙(분석기에 구현, 단위 시험):** 다음 주행에서 `"garage":1,"sync":0` 쓰기 중 하나라도 `lat_ms` > 500이거나 그 창 [start_ns, end_ns + 2 s]에 `beta_journal_lag` "lagging"이 있으면 다음 빌드는 garage carry를 기본 끔(메뉴 12 선택)으로 합니다. 분석기 출력 `G3 garage writes without fsync: n, lat_ms > 500: k, journal lag overlaps: m`.
 
 ## 미리 정한 수용 기준 (구현·재생 전에 작성, 2026-10-17 22:30 KST)
 
-탐색적 재구성(위 (b)의 이마트 사슬 수치 일부)은 기준 작성 전에 보았습니다. 기준은 그 뒤, 제품 변경과 재생 전에 정했습니다.
+탐색적 재구성(위 (b)의 마트 A 사슬 수치 일부)은 기준 작성 전에 보았습니다. 기준은 그 뒤, 제품 변경과 재생 전에 정했습니다.
 
 - (A) 실제 자료: 새 규칙에서 `CARRIED/chain_depart`로 시작하는 지하 출구(NO_FIX 이동 30 s 이상 뒤 첫 FIX)마다, [첫 FIX, +10 s]의 바꾼 송신이 모두 기준 진행방향(첫 NNG 신뢰 4회 순정 진행방향을 요 적분으로 역전파)과 30° 안. 통과: 그런 출구의 2/3 이상 통과이고 최악 60° 이하. 3개 미만이면 **판정 불가**.
 - (B) 끔이면 비공개 전 부팅 재생이 master와 바이트 동일, 켬이면 바뀐 송신은 바이트 40, 44..47만 다름, 교체 중 fsync 요청 없음, 출발 표시는 방위 없음.
@@ -79,7 +79,7 @@
 
 ## 결과
 
-- **(A) 판정 불가.** 해당 출구는 이마트 1개뿐입니다(#13 집 출구는 이월할 기록이 없었고, 그 전 이동이 로그에 없어 참값 사슬이 없습니다). 이마트 출구의 모델 값(INFERENCE, 혼합 재구성): #13 마지막 정차는 1,096.3 s(BETA ENGAGED)에 fsync 없이 저장되고 불확실도 34.8°(참조 7.9° 가정), #14에서 `chain_depart`로 복원, 출구에서 바꾼 송신 186.9/187.9/188.9/189.9 s의 오차 **+14.3, +19.1, +19.3, +16.1°**(영점 2048; 2047은 +7.6~+12.5, 2049는 +21.0~+26.0), 그때 불확실도 56.6~57.3°(한계 60°까지 약 3°), 189.9 s에 신뢰 4회로 끝. 30° 기준 안이지만 **이 네 송신은 모두 정확도 198 m의 mode 2 위치라 네이버가 30 m 기준으로 무시했을 것**입니다(INFERENCE). 이 출구에서는 190.9 s부터 순정 진행방향이 이미 쓸 만했습니다.
+- **(A) 판정 불가.** 해당 출구는 마트 A 1개뿐입니다(#13 집 출구는 이월할 기록이 없었고, 그 전 이동이 로그에 없어 참값 사슬이 없습니다). 마트 A 출구의 모델 값(INFERENCE, 혼합 재구성): #13 마지막 정차는 1,096.3 s(BETA ENGAGED)에 fsync 없이 저장되고 불확실도 34.8°(참조 7.9° 가정), #14에서 `chain_depart`로 복원, 출구에서 바꾼 송신 186.9/187.9/188.9/189.9 s의 오차 **+14.3, +19.1, +19.3, +16.1°**(영점 2048; 2047은 +7.6~+12.5, 2049는 +21.0~+26.0), 그때 불확실도 56.6~57.3°(한계 60°까지 약 3°), 189.9 s에 신뢰 4회로 끝. 30° 기준 안이지만 **이 네 송신은 모두 정확도 198 m의 mode 2 위치라 네이버가 30 m 기준으로 무시했을 것**입니다(INFERENCE). 이 출구에서는 190.9 s부터 순정 진행방향이 이미 쓸 만했습니다.
 - **(B) 통과.** 20개 부팅(재생 가능 14, 위치 행 없음 6)에서 `--g3-garage off` 대 master 110개 파일(report, csv, journal, g3 행, sends, stdout/stderr; 저장 스레드 시각 필드 정규화) 모두 동일. 켬: g3 행과 send 기록의 주석(phase/g3 상태, 사유 코드)만 다르고 바꾼 송신 0개(persistent 재생은 원시 창 밖에서 `wheel_stale`로 창이 닫힘 — 근거가 아님). 바꾼 송신이 바이트 40, 44..47만 다르다는 것의 근거는 beta.15의 `test_adapter beta_bearing`(어댑터 부호화)과 `tests/runtime/g3_send_identity.py`(워커 전체 페이로드 비교)입니다. 재생 시험의 `--g3-send-out` 기록은 바이트 40과 44..47만 담으므로 그 밖의 바이트가 같다는 것을 보여 주지 않습니다(2026-10-18 정정). 교체 중 fsync 금지와 표시의 방위 없음은 단위 시험.
 - **(C) 통과.** 합성 사슬: A는 137 s 이후 ENGAGED 중 fsync 없이 S(flags 7) 저장, B는 `chain_depart`로 복원, 창은 정차 중 열려 지하 상승(−600°, 45° 회전) 동안 유지, 출구 첫 두 FIX 송신은 원본(BETA가 SPEED_ENGAGED를 떠나는 세대 전환, beta.15와 같음), 세 번째부터 바꿈, 오차 0.05°, 2회 뒤 `trusted`. 끔: 저장 없음(교체 중), 복원 없음, overlay 없음.
 - **(D) 통과.** log_rate persistent 1시간: 쓰기 25회(표시 13회), 추가 6.4 KB/h. 최악 경계: 쓰기는 5 s당 1회라 시간당 720행 × 약 300 B ≈ 216 KB/h(정차·출발이 5 s마다 반복될 때).
@@ -98,7 +98,7 @@
 
 ## 위험과 한계 (첫 판; 아래 "독립 검토 반영"의 "남은 위험"이 우선)
 
-- 실차·폰 미검증. 네이버가 정지·저속에서 차 방위를 어떻게 쓰는지는 여전히 모릅니다(DHU 10 미완). 실제 자료의 근거는 이마트 사슬 1개의 모델입니다.
+- 실차·폰 미검증. 네이버가 정지·저속에서 차 방위를 어떻게 쓰는지는 여전히 모릅니다(DHU 10 미완). 실제 자료의 근거는 마트 A 사슬 1개의 모델입니다.
 - 집 나선 주차장은 회전이 커서(상승 |회전| 약 1,190°, 이동 약 165 s) 모델상 출구에서 불확실도가 50~60°에 이를 수 있습니다. 60°를 넘으면 창은 출구 전에 닫히고 순정으로 돌아갑니다(안전 쪽, 효과 없음).
 - 출발 표시와 정차 기록은 fsync 없이 씁니다. 쓰기 직후 30 s 남짓 안에 전원이 끊기면 이전 내용이 남을 수 있습니다. 최악은 출발 표시가 사라져 오래된 S가 되살아나는 경우입니다(표시는 출발 직후 쓰고 지하 주행은 보통 수십 초 이상이라 그 사이 기록되었을 가능성이 큼, INFERENCE). 이번 #13은 정지 뒤 128 s 이상 CMU가 기록을 계속했습니다(FACT).
 - 제품이 돌지 않은 이동(이번 #11 끝 → #13 시작 사이처럼 로그 없는 이동)은 연쇄 토큰이 바뀌지 않으면 잡지 못합니다. 첫 위치의 위치 검사(50 m + 위치 예산 + 부팅 뒤 바퀴 거리)는 지하에서 수백 m를 달린 뒤라 약합니다. 그런 경우 틀린 이월 방위가 출구에서 신뢰·충돌·한계까지 나갈 수 있습니다.
@@ -128,7 +128,7 @@
 | P1 관측하지 않은 주행 뒤의 S | **고침(부분)** | 직전 제품 부팅 토큰(`logs/g3-last-start`). 분석기 "S records left without a departure mark" 계수. 남는 것은 아래 "남은 위험" |
 | P2 표시가 idle 규칙에 막힘 | **문서화(변경 없음)** | 실제 자료에서 빈도 0/1, 아래 "P2 정량" |
 | P3 교체 중 저장 I/O | **고침(경계)** | 교체 중 S 요청 간격 30 s, 교체 중 출발 표시는 기록 스레드 지연 100 ms 이하일 때만, 분석기의 BETA 상태별 garage 쓰기 줄. 출발 표시 자체는 간격을 두지 않음(아래 "P3") |
-| P4 영점 산포 대 시간 항 | **고침(사전 등록 규칙)** | garage 사슬 시간 항 0.0023 rad/s. 그 결과 이마트 출구는 출구에서 창이 닫힘(아래 "P4") |
+| P4 영점 산포 대 시간 항 | **고침(사전 등록 규칙)** | garage 사슬 시간 항 0.0023 rad/s. 그 결과 마트 A 출구는 출구에서 창이 닫힘(아래 "P4") |
 | P5 집 나선 주차장 | **문서화** | 효과 없을 가능성이 큼(아래) |
 | P6 열린 창의 정차 중 재설정 | **고침(C1과 함께)** | 정보를 잃은 무효 래치로 창 종료 |
 | P7 턴테이블·기계식 주차, 관측 안 된 주행 | **문서화** | 남은 위험과 AGENTS 문안 |
@@ -150,7 +150,7 @@
 
 ### C2 결정
 
-리드가 선호한 안(저장 불확실도는 beta.16의 10 %, 2 %는 이월 전파만)은 택하지 않았습니다. 이유(INFERENCE, 모델): 하강 구간의 회전이 저장 불확실도에 10 %로 들어가면 이마트 기록은 7.9 + 11.0 + 0.10 × 799 ≈ 99°로 60° 한계를 넘어 복원 자체가 거부됩니다. 하강 중 |회전|이 약 400°를 넘는 모든 지하주차장에서 기능이 사라지므로, 남는 것은 위험(새 I/O, C1, P1)뿐입니다. 대신 2 %가 쓰이는 범위를 garage 사슬로 고정했습니다: garage 켠 부팅이 저장하는 기록(모두 플래그 4)의 불확실도와 이월한 플래그 4 기록의 전파. 플래그 4가 없는 이월 기록(beta.16·표식 부팅이 쓴 기록)은 10 %·0.002 rad/s·30°(변이 M8이 살아남았던 경로를 막음). 표식이 있으면 플래그 4 기록은 형식 오류로 거부합니다(beta.16이 플래그 > 3을 형식 오류로 읽는 것과 같음). 그래서 2 %로 자란 기록에 30° 규칙을 적용하는 빌드는 없습니다. 2 % 자체는 표본 1개(이마트 사슬, 잔여 15~20° / |회전| 1,392°)에 근거하며, 이것이 기록을 과신하게 만들 수 있다는 검토의 우려는 그대로 남습니다. 끝 조건(신뢰 4·충돌 8·첫 정책 M 진행방향·60 s/900 s)이 손해를 묶습니다. 부수 효과(첫 판과 같음): garage 켠 부팅에서는 저장할 방위의 불확실도가 덜 자라므로 요로 이어 온 참조 방위가 BETA 자체 방위(10 %로 자람)보다 더 오래 유지됩니다. 시험: `garage_stored_uncertainty`(저장 불확실도 2 %·0.0023 대 10 %·0.002), `garage_codec_restore`(플래그 없는 이월 기록의 30°·10 %, 표식의 형식 거부).
+리드가 선호한 안(저장 불확실도는 beta.16의 10 %, 2 %는 이월 전파만)은 택하지 않았습니다. 이유(INFERENCE, 모델): 하강 구간의 회전이 저장 불확실도에 10 %로 들어가면 마트 A 기록은 7.9 + 11.0 + 0.10 × 799 ≈ 99°로 60° 한계를 넘어 복원 자체가 거부됩니다. 하강 중 |회전|이 약 400°를 넘는 모든 지하주차장에서 기능이 사라지므로, 남는 것은 위험(새 I/O, C1, P1)뿐입니다. 대신 2 %가 쓰이는 범위를 garage 사슬로 고정했습니다: garage 켠 부팅이 저장하는 기록(모두 플래그 4)의 불확실도와 이월한 플래그 4 기록의 전파. 플래그 4가 없는 이월 기록(beta.16·표식 부팅이 쓴 기록)은 10 %·0.002 rad/s·30°(변이 M8이 살아남았던 경로를 막음). 표식이 있으면 플래그 4 기록은 형식 오류로 거부합니다(beta.16이 플래그 > 3을 형식 오류로 읽는 것과 같음). 그래서 2 %로 자란 기록에 30° 규칙을 적용하는 빌드는 없습니다. 2 % 자체는 표본 1개(마트 A 사슬, 잔여 15~20° / |회전| 1,392°)에 근거하며, 이것이 기록을 과신하게 만들 수 있다는 검토의 우려는 그대로 남습니다. 끝 조건(신뢰 4·충돌 8·첫 정책 M 진행방향·60 s/900 s)이 손해를 묶습니다. 부수 효과(첫 판과 같음): garage 켠 부팅에서는 저장할 방위의 불확실도가 덜 자라므로 요로 이어 온 참조 방위가 BETA 자체 방위(10 %로 자람)보다 더 오래 유지됩니다. 시험: `garage_stored_uncertainty`(저장 불확실도 2 %·0.0023 대 10 %·0.002), `garage_codec_restore`(플래그 없는 이월 기록의 30°·10 %, 표식의 형식 거부).
 
 ### 직전 제품 부팅 토큰 (P1)
 
@@ -164,8 +164,8 @@
 
 | 구간 | 원시 바퀴 덮개 | 정차 ≥ 5 s | 필요한 출발 표시 | 막힌 표시 |
 |---|---|---|---|---|
-| #13 이마트 하강(GPS 상실 1005.7 s → 센서 끊김 1098.9 s) | 90/93 s | 마지막 주차 1091.3~1098.9 s 하나(S 요청 1096.3 s, 막힘 없음) | 0(출발 없이 시동 끔) | 0 |
-| #14 이마트 출발·상승(부팅 → 첫 FIX 184.9 s) | 133/143 s | 42.2~100.5 s 하나 | 1(복원된 S에서 100.6 s 출발) | 0(드레인 85.5~87.2 s는 끝남, 지연 0 s) |
+| #13 마트 A 하강(GPS 상실 1005.7 s → 센서 끊김 1098.9 s) | 90/93 s | 마지막 주차 1091.3~1098.9 s 하나(S 요청 1096.3 s, 막힘 없음) | 0(출발 없이 시동 끔) | 0 |
+| #14 마트 A 출발·상승(부팅 → 첫 FIX 184.9 s) | 133/143 s | 42.2~100.5 s 하나 | 1(복원된 S에서 100.6 s 출발) | 0(드레인 85.5~87.2 s는 끝남, 지연 0 s) |
 | #14 집 하강(GPS 상실 908.8 s → 마지막 송신) | 66/66 s | 마지막 주차 965.2 s~ 하나(S 요청 970.2 s, 막힘 없음) | 0 | 0 |
 
 결론: 두 하강 모두 중간 정차가 없어 출발 표시가 필요한 순간은 #14 시작의 한 번뿐이었고 막히지 않았습니다(0/1). 표본이 작아 "드물다"는 주장은 약하지만, 제품 변경(드레인 중 표시 허용)을 정당화할 자료도 없으므로 바꾸지 않았습니다. 다음 주행의 분석기 계수(위 P1)가 실제 빈도를 보여 줍니다.
@@ -181,11 +181,11 @@
 
 ### P4 사전 등록 규칙과 결과
 
-사전 등록(통계와 결과 계산 전, 2026-10-18 00:51 KST): garage 사슬 시간 항 = 비공개 trace의 유효 `yaw_stop` 행(지속 ≥ 5 s, 4095 표지 없음)의 정차 평균 − 2048(G3 적분 영점)의 RMS × 658.615 µrad/s, 0.0001 rad/s 단위 올림, BETA의 0.002 rad/s 아래로는 내리지 않음. 이마트 출구 모델 결과는 어떻게 나오든 보고하고, 창이 출구 전에 닫히면 "유일한 실제 출구에 효과 없음"이라고 적음.
+사전 등록(통계와 결과 계산 전, 2026-10-18 00:51 KST): garage 사슬 시간 항 = 비공개 trace의 유효 `yaw_stop` 행(지속 ≥ 5 s, 4095 표지 없음)의 정차 평균 − 2048(G3 적분 영점)의 RMS × 658.615 µrad/s, 0.0001 rad/s 단위 올림, BETA의 0.002 rad/s 아래로는 내리지 않음. 마트 A 출구 모델 결과는 어떻게 나오든 보고하고, 창이 출구 전에 닫히면 "유일한 실제 출구에 효과 없음"이라고 적음.
 
 결과: 정차 93개(2026-10-10·11·17), 평균 −1.28카운트, sd 3.16, **RMS 3.40카운트 = 0.00224 rad/s** → 0.0023 rad/s(0.132 °/s, BETA보다 15 % 큼); |편차| > 3.04카운트(BETA 시간 항에 해당) 비율 29 %. 영점이 2048보다 평균 약 1.3카운트 낮다는 계통 편차는 이 RMS에 들어 있습니다.
 
-이마트 출구(혼합 재구성 모델, INFERENCE, 영점 2048, 참조 7.9°): 저장 불확실도 34.8° → 36.5°, 출구의 세 번째 이후 FIX 송신 시각 불확실도 56.6/56.9/57.1/57.3° → **59.7/60.0/60.2/60.4°**. 60°를 넘는 순간(187.9~188.9 s 사이) `unc_grew`로 창이 닫히므로 바꾼 송신은 많아야 첫 한두 번(오차 +14.3, +19.1°)이고, 그것들도 정확도 198 m의 mode 2 위치라 네이버가 무시했을 것입니다. 즉 **사전 등록한 시간 항으로는 유일한 실제 지하 출구에서 효과가 없습니다**(안전 쪽). 효과가 남는 것은 회전·이동 시간이 작은 주차장입니다(예: 하강·상승 각 30 s, 각 180°: 8 + 0.132 × 60 + 0.02 × 360 ≈ 23°).
+마트 A 출구(혼합 재구성 모델, INFERENCE, 영점 2048, 참조 7.9°): 저장 불확실도 34.8° → 36.5°, 출구의 세 번째 이후 FIX 송신 시각 불확실도 56.6/56.9/57.1/57.3° → **59.7/60.0/60.2/60.4°**. 60°를 넘는 순간(187.9~188.9 s 사이) `unc_grew`로 창이 닫히므로 바꾼 송신은 많아야 첫 한두 번(오차 +14.3, +19.1°)이고, 그것들도 정확도 198 m의 mode 2 위치라 네이버가 무시했을 것입니다. 즉 **사전 등록한 시간 항으로는 유일한 실제 지하 출구에서 효과가 없습니다**(안전 쪽). 효과가 남는 것은 회전·이동 시간이 작은 주차장입니다(예: 하강·상승 각 30 s, 각 180°: 8 + 0.132 × 60 + 0.02 × 360 ≈ 23°).
 
 ### P5·P7
 
@@ -246,7 +246,7 @@
 ### 남은 위험
 
 - 실차·폰·DHU 미검증. 네이버가 출구의 정지·저속 방위를 어떻게 쓰는지 모릅니다.
-- 2 %와 0.0023 rad/s는 각각 표본 1개(이마트 사슬)와 정차 영점 93개에 근거합니다. 이동 중 영점이 정차 영점과 같은 분포인지 모릅니다. "60° 안"이라고 보낸 방위가 실제로는 더 틀릴 수 있습니다(끝 조건이 손해를 묶음).
+- 2 %와 0.0023 rad/s는 각각 표본 1개(마트 A 사슬)와 정차 영점 93개에 근거합니다. 이동 중 영점이 정차 영점과 같은 분포인지 모릅니다. "60° 안"이라고 보낸 방위가 실제로는 더 틀릴 수 있습니다(끝 조건이 손해를 묶음).
 - 후진: 워커가 첫 움직임 메시지를 받기 전부터 R이었고 20 m 넘게 후진하는 경우(위).
 - 낡은 S: 제품이 시작하지 않은 주행, 턴테이블, 출발 표시 직후 전원 차단(fsync 없음). 그 경우 출구에서 그 주행의 회전만큼 틀린 방위가 신뢰 4회·충돌 8회(게이트를 지난 FIX 기준 약 8 s)·첫 정책 M 진행방향·60 s/900 s까지 나갑니다. 순정이 맞았을 지상 출발에서도 생길 수 있습니다.
 - 교체 중 저장 I/O(G1 터널 경로): 경계를 두었지만 쓰기가 기록 스레드를 막는지는 측정되지 않았고, 사전 등록 규칙은 사후 검출입니다.
@@ -285,7 +285,7 @@
 
 - 주의: (부팅, `mono_ns`)로 중복을 지우면 108개가 됩니다. 서로 다른 정차 세 쌍이 같은 시각에 함께 기록되기 때문이며(한 번의 flush에 닫힌 정차와 열린 정차), 행 텍스트 기준이 맞습니다.
 - 사전 등록 문구는 "비공개 trace"라고만 적어 어느 내보내기인지 정하지 않았습니다. 저자가 쓴 것은 2026-10-17 내보내기 하나였고, 검토의 합집합 규칙이면 0.0022가 나옵니다. **0.0023을 유지합니다**: 네 변형 가운데 가장 큰(보수적인) 값이며, 효과를 위해 줄이지 않습니다.
-- 이마트 출구(혼합 재구성 모델, 영점 2048, INFERENCE)를 0.0022로 다시 계산했습니다: 저장 불확실도 35.9°(0.0023: 36.5°), 출구의 바꾼 송신 시각 불확실도 58.7/59.0/59.2/59.4°(0.0023: 59.7/60.0/60.2/60.4°). **2차 검토의 "0.0022에서도 결론이 같다"는 세부에서 맞지 않습니다**: 0.0022에서는 이 네 송신 동안 60°를 넘지 않아 창이 `unc_grew`로 닫히지 않고, 모델상 네 송신(오차 +14.3/+19.1/+19.3/+16.1°) 뒤 신뢰 조건에서 끝납니다. 차이는 약 1°이지만 60° 경계 바로 위·아래라 창의 끝 사유가 바뀝니다. 그 네 송신은 모두 정확도 198 m의 mode 2 위치라 네이버가 무시했을 것이라는 앞의 추론은 같으므로 "유일한 실제 출구에서 측정할 수 있는 효과는 없음"이라는 결론은 두 값에서 같습니다. 0.0023에서는 창이 첫 송신 뒤 닫히므로 더 보수적입니다.
+- 마트 A 출구(혼합 재구성 모델, 영점 2048, INFERENCE)를 0.0022로 다시 계산했습니다: 저장 불확실도 35.9°(0.0023: 36.5°), 출구의 바꾼 송신 시각 불확실도 58.7/59.0/59.2/59.4°(0.0023: 59.7/60.0/60.2/60.4°). **2차 검토의 "0.0022에서도 결론이 같다"는 세부에서 맞지 않습니다**: 0.0022에서는 이 네 송신 동안 60°를 넘지 않아 창이 `unc_grew`로 닫히지 않고, 모델상 네 송신(오차 +14.3/+19.1/+19.3/+16.1°) 뒤 신뢰 조건에서 끝납니다. 차이는 약 1°이지만 60° 경계 바로 위·아래라 창의 끝 사유가 바뀝니다. 그 네 송신은 모두 정확도 198 m의 mode 2 위치라 네이버가 무시했을 것이라는 앞의 추론은 같으므로 "유일한 실제 출구에서 측정할 수 있는 효과는 없음"이라는 결론은 두 값에서 같습니다. 0.0023에서는 창이 첫 송신 뒤 닫히므로 더 보수적입니다.
 
 ### C3. 시험
 
@@ -325,14 +325,14 @@
 
 - 디스크-S 예외로 교체 중 쓰기가 "표시가 들어가지 못한 출발마다 1회" 늘 수 있습니다(터널 정체에서 표시가 계속 막히면 정차마다 S 한 번; 5 s 비율 제한과 idle 규칙 300 ms는 그대로). 쓰기가 저널 기록 스레드를 막는지는 여전히 측정되지 않았습니다.
 - 표시도 S도 들어가지 못하는 경우(idle 규칙이 마지막 주차 내내 막음, 전원 차단)는 여전히 앞의 S가 남습니다(이전 기록과 같음).
-- 0.0023은 정차 영점 자료로 정한 값이며 이동 중 영점의 분포는 모릅니다. 0.0022와의 차이로 이마트 모델의 창 끝 사유가 바뀌는 것처럼, 결과는 60° 경계에 민감합니다.
+- 0.0023은 정차 영점 자료로 정한 값이며 이동 중 영점의 분포는 모릅니다. 0.0022와의 차이로 마트 A 모델의 창 끝 사유가 바뀌는 것처럼, 결과는 60° 경계에 민감합니다.
 - 이 세 번째 수정은 독립 재검토를 받지 않았습니다.
 
 ## AGENTS.md-Text
 
 리드가 AGENTS.md에 넣을 문단(이 작업에서는 AGENTS.md를 편집하지 않음, 1차 검토 (F) 1~7과 2차 검토 C4·(6) 1~6 반영):
 
-"Explicit BETA exception extension (garage carry, validation/G3_GARAGE_EXIT_FIX_2026-10-17.md with the fixes for validation/G3_GARAGE_EXIT_FIX_REVIEW_FABLE_2026-10-18.md; default on; off with the g3-garage-off marker (menu 12), which restores the beta.16 rules, or with the g3-off marker (menu 8); menu 1 reinstall and menu 4 removal clear the marker): the BETA_BEARING_OVERLAY (choice 6) window of v1.0.0-beta.15 also opens for a heading restored CARRIED with reason chain_depart: a store record written by a garage-on build (flag 4), state S, heading present, stored uncertainty <= 60 deg, boot chain ok, written by another boot that is the previous product boot (logs/g3-last-start, swapped at every BETA worker start before the record is read, also with either marker; otherwise CARRIED_UNVERIFIED not_prev_boot, no window), no wall-clock age needed (the CMU realtime clock stays near 1970). State S means the car stood since the write only as far as the product observed it and only if the departure mark landed (a 110-byte write without fsync under the idle rule and the 5 s rate): a drive without any product start, a non-BETA mode, a boot whose worker did not reach the token swap (stop requested, locale failure, no worker thread), a turntable or mechanical parking system, or a power cut soon after the mark leaves a stale S (a second worker start in the same boot refuses the previous boot's record: not_prev_boot), and the next boot then sends a heading wrong by that drive's rotation (up to 180 deg) until an end condition, also where the stock bearing would have been right. The window may open after the car moved since boot (a garage exit) unless a yaw-chain break happened after the first wheel motion while not standing. Reverse latch: a valid latch saying forward is used; a latch that is not valid (no 0x118 change since the session/bus admission, a message before the admission excluded, or any pipeline reset or latch clear) counts as forward only while no 0x118 information was lost (G3Motion::reverse_unsure zero: no excluded value other than forward, no cleared valid latch, no rejected or reset-discarded REVERSE message, no motion input gap that clears the latch) and only after 20 m of wheel distance since the first wheel motion after the session/bus admission; otherwise the window waits, and an open window ends on a reverse latch or on a latch that became not valid after lost information. Uncounted reverse-information losses: a source-epoch change without a preceding rejection and 0x118 messages before the worker attached. Residual: a car in reverse since before the worker received its first motion message that reverses more than 20 m gets a bearing 180 deg wrong until the first 0x118 change or an end condition. The overlaid send, its bytes (40, 44..47 only), wrapper, return value, errno and every other end condition are those of beta.15. Uncertainty of the garage chain: the stored uncertainty of every record a garage-on boot writes and the propagation of a carried flag-4 record use a 2 % rotation term and a 0.0023 rad/s time term (BETA: 10 %, 0.002 rad/s; 0.0023 is the RMS of the 93 parked yaw zeros of the 2026-10-17 export around the integration zero, pre-registered; the union of all eight private exports gives 111 stops and 0.0022, and 0.0023 is kept as the larger value); the 60 deg limit applies only to flag-4 records; a carried record without flag 4 keeps the BETA terms and the 30 deg limit; with the marker a flag-4 record is rejected as a format error, as beta.16 decodes it. Store I/O: the parked S record needs 5 s of exact standstill and may be written without fsync while BETA replaces; while BETA replaces an S request needs 30 s since the previous S request (any S request, also a cancelled or failed one and the 60 s fsync rewrite), except the rule F taint rewrite and any S request while the record on disk is an S with heading (its departure mark did not land, so the new S replaces a record that would otherwise be carried stale; at most one extra write per such departure); the departure mark is written while the car moves or within the first 5 s of a stop (afterwards only the parked S record is requested), also while BETA replaces (then only with a journal writer lag <= 100 ms). These are the first store writes that run while BETA replaces and while the car moves: the 2026-10-11 H1 'parked write only' invariant no longer holds with the garage carry. The previous-product-boot token write (logs/g3-last-start, temp+rename without fsync) is a further exception to that invariant: it runs at every BETA worker start, with or without the markers, including a mid-drive worker restart in the same boot. No fsync is requested while BETA replaces and an in-flight fsync write is cancelled before its fsync/rename gate; an fsync already executing cannot be interrupted (unchanged residual). The pre-registered rule (a garage write without fsync with lat_ms > 500 or a journal-lag overlap makes the next build default the garage carry off) detects a problem only after a drive. Not vehicle-validated; with the 0.0023 rad/s term the digest model of the only real garage exit (E-Mart, 2026-10-17) closes the window at the exit (unc_grew; at 0.0022 rad/s it would stay below 60 deg for four overlaid sends of 198 m mode-2 fixes and end on trust), and the home spiral garage is expected not to benefit."
+"Explicit BETA exception extension (garage carry, validation/G3_GARAGE_EXIT_FIX_2026-10-17.md with the fixes for validation/G3_GARAGE_EXIT_FIX_REVIEW_FABLE_2026-10-18.md; default on; off with the g3-garage-off marker (menu 12), which restores the beta.16 rules, or with the g3-off marker (menu 8); menu 1 reinstall and menu 4 removal clear the marker): the BETA_BEARING_OVERLAY (choice 6) window of v1.0.0-beta.15 also opens for a heading restored CARRIED with reason chain_depart: a store record written by a garage-on build (flag 4), state S, heading present, stored uncertainty <= 60 deg, boot chain ok, written by another boot that is the previous product boot (logs/g3-last-start, swapped at every BETA worker start before the record is read, also with either marker; otherwise CARRIED_UNVERIFIED not_prev_boot, no window), no wall-clock age needed (the CMU realtime clock stays near 1970). State S means the car stood since the write only as far as the product observed it and only if the departure mark landed (a 110-byte write without fsync under the idle rule and the 5 s rate): a drive without any product start, a non-BETA mode, a boot whose worker did not reach the token swap (stop requested, locale failure, no worker thread), a turntable or mechanical parking system, or a power cut soon after the mark leaves a stale S (a second worker start in the same boot refuses the previous boot's record: not_prev_boot), and the next boot then sends a heading wrong by that drive's rotation (up to 180 deg) until an end condition, also where the stock bearing would have been right. The window may open after the car moved since boot (a garage exit) unless a yaw-chain break happened after the first wheel motion while not standing. Reverse latch: a valid latch saying forward is used; a latch that is not valid (no 0x118 change since the session/bus admission, a message before the admission excluded, or any pipeline reset or latch clear) counts as forward only while no 0x118 information was lost (G3Motion::reverse_unsure zero: no excluded value other than forward, no cleared valid latch, no rejected or reset-discarded REVERSE message, no motion input gap that clears the latch) and only after 20 m of wheel distance since the first wheel motion after the session/bus admission; otherwise the window waits, and an open window ends on a reverse latch or on a latch that became not valid after lost information. Uncounted reverse-information losses: a source-epoch change without a preceding rejection and 0x118 messages before the worker attached. Residual: a car in reverse since before the worker received its first motion message that reverses more than 20 m gets a bearing 180 deg wrong until the first 0x118 change or an end condition. The overlaid send, its bytes (40, 44..47 only), wrapper, return value, errno and every other end condition are those of beta.15. Uncertainty of the garage chain: the stored uncertainty of every record a garage-on boot writes and the propagation of a carried flag-4 record use a 2 % rotation term and a 0.0023 rad/s time term (BETA: 10 %, 0.002 rad/s; 0.0023 is the RMS of the 93 parked yaw zeros of the 2026-10-17 export around the integration zero, pre-registered; the union of all eight private exports gives 111 stops and 0.0022, and 0.0023 is kept as the larger value); the 60 deg limit applies only to flag-4 records; a carried record without flag 4 keeps the BETA terms and the 30 deg limit; with the marker a flag-4 record is rejected as a format error, as beta.16 decodes it. Store I/O: the parked S record needs 5 s of exact standstill and may be written without fsync while BETA replaces; while BETA replaces an S request needs 30 s since the previous S request (any S request, also a cancelled or failed one and the 60 s fsync rewrite), except the rule F taint rewrite and any S request while the record on disk is an S with heading (its departure mark did not land, so the new S replaces a record that would otherwise be carried stale; at most one extra write per such departure); the departure mark is written while the car moves or within the first 5 s of a stop (afterwards only the parked S record is requested), also while BETA replaces (then only with a journal writer lag <= 100 ms). These are the first store writes that run while BETA replaces and while the car moves: the 2026-10-11 H1 'parked write only' invariant no longer holds with the garage carry. The previous-product-boot token write (logs/g3-last-start, temp+rename without fsync) is a further exception to that invariant: it runs at every BETA worker start, with or without the markers, including a mid-drive worker restart in the same boot. No fsync is requested while BETA replaces and an in-flight fsync write is cancelled before its fsync/rename gate; an fsync already executing cannot be interrupted (unchanged residual). The pre-registered rule (a garage write without fsync with lat_ms > 500 or a journal-lag overlap makes the next build default the garage carry off) detects a problem only after a drive. Not vehicle-validated; with the 0.0023 rad/s term the digest model of the only real garage exit (store A, 2026-10-17) closes the window at the exit (unc_grew; at 0.0022 rad/s it would stay below 60 deg for four overlaid sends of 198 m mode-2 fixes and end on trust), and the home spiral garage is expected not to benefit."
 
 ## 네 번째 수정 (2026-10-18): 직전 제품 부팅 토큰의 지연 교체
 
@@ -385,7 +385,7 @@
   1. 322800ef → [094c62b5] → e5584f62(집 나선): HEAD `not_prev_boot` → 새 코드는 직전 제품 부팅 검사를 통과합니다. 그러나 첫 FIX의 한계값 80.5° > 60°라 상승 중 `unc_grew`로 닫혀 송신은 바뀌지 않습니다(운반 오차 −34.3°; L ≥ 90이었다면 62개 FIX).
   2. 0914e18f → [e792f96d, 5d6260d5, 62bb2476, 7ce61caf] → 5a9f9b2b: HEAD `not_prev_boot` → 새 코드는 창이 열립니다(첫 FIX 한계값 51.7°, 운반 오차 +4.9°, `trusted`로 5개 송신). 그 60 s 동안 순정은 30° 넘게 틀린 FIX가 없었으므로(0/0/0) 이득도 손해도 거의 없습니다.
   3. 41945267 → [07ea46fa] → 3121d513(관측 안 된 하강이 사이에 있어 연구에서 뺀 사슬, 운반 오차 +69.5°, 첫 FIX 한계값 49.5°): HEAD는 07ea46fa의 시작 교체로 거부했습니다. 지연 교체만이면 이월되어 60개 FIX를 +69.5° 틀린 채 보냈을 것입니다(그 순간 순정은 더 나빴음: 60개 중 38개가 90° 넘게 틀림). 07ea46fa는 beta.16 설치 부팅으로 보이므로(위) 설치 시 토큰 삭제로 다시 거부됩니다(`prev` "none"). 실제로는 41945267의 마지막 기록이 방위 없음(hv=0)이라 어느 빌드도 이월하지 않았습니다.
-  4. 이마트(3121d513 → da8288d5)와 나머지 직접 사슬 3개: 사이 부팅이 없어 바뀌지 않습니다.
+  4. 마트 A(3121d513 → da8288d5)와 나머지 직접 사슬 3개: 사이 부팅이 없어 바뀌지 않습니다.
 - 손 변이 18개, 각각 단독 적용(패턴이 정확히 한 번 있는지 확인, 빌드 실패는 잡힘으로 세지 않음): **모두 잡힘**. 처음 실행에서 세 개(M4, M6, M17)는 빌드 실패(미사용 매개변수 `-Werror`, 시험 쪽 nonnull 경고)였고, 패키징 두 개(M12, M18)는 시험 모듈 경로를 잘못 불러 가져오기 오류로 실패했습니다. 변이 표현을 고치고(`(void)`·`false &&`) 시험을 null 안전하게 바꾸고 패키징 시험을 올바른 디렉터리에서 불러 다시 돌려 의도한 단언으로 잡히는 것을 확인했습니다.
 
 | 변이 | 내용 | 잡은 시험 |

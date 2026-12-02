@@ -170,7 +170,7 @@ static const uint64_t G3_PLAUSIBLE_UTC_S=1600000000ULL;
 //    record WITHOUT flag 4 (written by beta.16 or with the marker) keeps the
 //    BETA terms and the 30 deg limit. With the marker a flag-4 record is
 //    rejected as a format error, exactly as beta.16 decodes it, so no build
-//    applies the 30 deg rules to a 2 % record. 2 %: the 2026-10-17 E-Mart
+//    applies the 30 deg rules to a 2 % record. 2 %: the 2026-10-17 store A
 //    chain (1,392 deg of |rotation|) left about 15-20 deg of error in the
 //    digest model (one sample). 0.0023 rad/s: the RMS of the 93 parked yaw
 //    zeros (stops >= 5 s, 2026-10-10/11/17) around the integration zero 2048

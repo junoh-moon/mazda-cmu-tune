@@ -24,7 +24,7 @@ RECEIVER = HERE.parent / "receiver"
 SHIM = HERE.parent.parent / "shim"
 sys.path.insert(0, str(RECEIVER))
 from gate import private_queue, child, wait_log  # noqa: E402  (Codex receiver gate helpers)
-sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+sys.path.append(str(HERE.parents[1] / "ap/tests"))
 from physical_timing import physical_attempts  # noqa: E402
 
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",

@@ -21,7 +21,7 @@ The voice-link reader (`daemon/calllink.c`) has three gates. `make -C waa test-c
 | The DHCP parser's option-walk bound | `make test-dhcp`'s sanitizer run: the fixture's exact-size malformed packets and the deterministic `dhcp_fuzz.c` make any walk past the packet an ASan error. |
 | One unreadable DHCP socket sample replacing the child | `test_guard.py` hides the UDP table for one pass (no fallback), then empties it (fallback at once). |
 | Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
-| Query fallback and slow acknowledgement | `test_query_deadline_pending_ack` observes exactly one hold within 7 s of the dial, then releases the acknowledgement and reads the offer on the same PTY. |
+| Query fallback and slow acknowledgement | The physical lane measures from dial to receipt of the complete empty hold (under 7 s). Both modes check the journal separately, require the daemon's own `since_seen_ms` below 7,000, release the acknowledgement and read the offer on the same PTY. |
 | Reset failures on projection activation (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
 | Count PTY drop after phone data (M8) | `test_refused_probe_and_drop` requires a non-counting refusal and probe followed by a counted drop after a ping and before credentials. |
 | The 80 s credential-written deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |
@@ -53,6 +53,10 @@ listener's acknowledgement before driving the first successful connection.
 
 The offer-order tests receive the hold, StartRequest, ping and credential
 replies on a PTY. They compare snapshot sync records across the exchange.
+For the pre-offer count, the fixture waits for a read on the PTY slave and
+an empty input queue before closing. The disconnect row must count one type 2
+and one type 7. The incident rotation case permits one empty hold before the
+StartRequest within the original four-second deadline.
 At a live redial on the minute boundary, the published live snapshot must
 already contain that dial's hold. The stepped coordinator clock checks the
 first live snapshot at 59,999 and 60,000 ms after activation. The AP fixture
@@ -73,6 +77,9 @@ process. A physical retry replays the blocked-driver case.
 The late-listener mutation in `clock_controls.py --physical-only` runs in
 the lane because the observer is the real receipt time at the shim FIFO.
 The regular control job exercises the authored-clock mutations.
+
+The AAC poll test requires exactly one state read on each of three acknowledged
+active AAC ticks and zero reads on the idle and stock ticks.
 
 The radio count drives six one-second inputs and twelve half-second inputs.
 It allows at most nine and 18 completed waits respectively. Idle, held dial,

@@ -563,8 +563,11 @@ class Trial(unittest.TestCase):
         self.assertNotIn(key, self.log())
         return tcp
 
-    def expect_hold(self, link):
+    def read_hold(self, link):
         self.assertEqual(link.recv(STALL_SECONDS, "empty hold"), (9, b""))
+
+    def expect_hold(self, link):
+        self.read_hold(link)
         self.logged("hold_write_ms=", STALL_SECONDS)
 
     def measure_hold(self, connect, *, label, limit):
@@ -572,8 +575,9 @@ class Trial(unittest.TestCase):
             start = time.monotonic()
             master, link = connect()
             self.addCleanup(os.close, master)
-            self.expect_hold(link)
+            self.read_hold(link)
             elapsed = time.monotonic() - start
+        self.logged("hold_write_ms=", STALL_SECONDS)
         self.timing.score(label, elapsed, limit, operator.lt, watch=watch)
         return link
 
@@ -1064,10 +1068,7 @@ class Trial(unittest.TestCase):
             before = count()
             self.advance(1)
             active.append(count() - before)
-        self.assertEqual(sum(active), 3, f"one read per driven second in a session: {active}")
-        # A stop of the daemon can smear a strace line across the boundary
-        # tick; the driven clock still allows only one poll per second.
-        self.assertLessEqual(max(active, default=0), 2, f"a tick polled twice by its own doing: {active}")
+        self.assertEqual(active, [1, 1, 1], "expected one AAC state read per acknowledged tick")
         self.assertEqual(idle, [0, 0], f"the poll ran outside a session: {idle}")
         tcp.close()
         self.logged("shim_ended reason=disconnected")
@@ -1269,7 +1270,7 @@ class Trial(unittest.TestCase):
         self.start()
         for count in range(1, 4):
             m, link = self.connect()
-            link.expect(1, 4)
+            self.expect_start(link, 4)
             link.send(phone.frame(8))
             link.expect(9, 2)
             os.close(m)
@@ -2516,19 +2517,29 @@ class Trial(unittest.TestCase):
         snap = self.state / "volatile.snap"
         self.bca_cmd("signal 1 3 7 100 -")
         self.bca_cmd("signal 1 3 7 100 -")
-        master, link = self.connect()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, slave)
+        path = os.ttyname(slave)
+        self.bca_cmd(f"signal 16 3 7 100 {path}")
+        link = phone.Link(master)
         self.expect_hold(link)
-        link.send(phone.frame(2))
-        link.send(phone.frame(7, phone.pb([(3, 0)])))
-        # The frames must be read BEFORE the close (only pre-close reads are
-        # pre-offer), but the daemon logs nothing until the close row, so
-        # there is no observable to wait on. The 0.3 s window failed two
-        # 4-lane gates under foreign-pod contention (both times
-        # "pre_offer_frames=none": k-s124m-gate3 / k-s124m-gate4, the same
-        # test green solo on a quiet node) — 3 s absorbs the scheduling
-        # stretch and keeps the semantics: still before the close.
-        time.sleep(3.0)
-        os.close(master)
+        # IN_ACCESS is delivered after a successful slave read. If the daemon
+        # read only part of our single write, wait for the next read as well.
+        libc = ctypes.CDLL(None, use_errno=True)
+        access = libc.inotify_init1(os.O_CLOEXEC)
+        self.assertGreaterEqual(access, 0, os.strerror(ctypes.get_errno()))
+        try:
+            watch = libc.inotify_add_watch(access, os.fsencode(path), 0x1)  # IN_ACCESS
+            self.assertGreaterEqual(watch, 0, os.strerror(ctypes.get_errno()))
+            link.send(phone.frame(2) + phone.frame(7, phone.pb([(3, 0)])))
+            while True:
+                self.assertTrue(select.select([access], [], [], STALL_SECONDS)[0], "no PTY read acknowledgement")
+                os.read(access, 4096)
+                if not select.select([slave], [], [], 0)[0]:
+                    break
+        finally:
+            os.close(access)
+            os.close(master)
         self.hangup()
         self.logged("rfcomm_down held_link_ms=")
         row = next(r for r in self.log().splitlines() if "rfcomm_down" in r)

@@ -66,3 +66,7 @@ samples monotonic time at each coordinator poll return so the CONNECTED
 decision and journal row share a timestamp. After the second positive
 Handsfree poll, each expired coordinator wait advances time by its requested
 duration. A paused coordinator therefore resumes at the same logical deadline.
+
+E7-no-hf switches to that driven clock before TCP connect. From CONNECTED
+to the activation-timeout finish, it requires 15,000–15,600 driven ms, both
+Handsfree skip reasons and zero pairing-result calls.

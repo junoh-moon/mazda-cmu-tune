@@ -290,8 +290,8 @@ def clean(text):
 check('no kernel oops or panic from the guest init on', clean(log))
 smods = stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')]
 sw = re.search(r'^wl12xx (\d+) \d+ \S+ Live', smods, re.M)
-check('stock control (selector absent): the stock module through the literal line (Live), no selector line, start_wifi rc 0',
-      bool(sw) and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log and 'FW_MOUNT 0' in stock_log
+check('stock control (selector absent): the stock module through the literal line (Live), stock fallback row, start_wifi rc 0',
+      bool(sw) and 'PICK_LINE radio_pick driver=stock reason=selector-unavailable out=- fw=unknown ' in stock_log and 'FW_MOUNT 0' in stock_log
       and 'START_WIFI rc=0' in stock_log and clean(stock_log))
 print(f'(stock control: wl12xx core size {sw[1] if sw else "?"}; console: {os.path.join(OUT, "console-stock.log")})')
 print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')

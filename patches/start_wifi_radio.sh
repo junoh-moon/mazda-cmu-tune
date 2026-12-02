@@ -197,6 +197,7 @@ radio_follow() {
                     if radio_stock; then
                         # Successful stock insmod returns after kernel init.
                         [ "$radio_late" != yes ] || radio_line='radio_pick driver=stock reason=late out=- fw=unknown'
+                        [ -n "$radio_line" ] || radio_line='radio_pick driver=stock reason=selector-unavailable out=- fw=unknown'
                         return 0
                     fi
                     # The kernel can reject a duplicate before sysfs appears.

@@ -226,6 +226,17 @@ fi\n'''
     return "$boot_read_rc"
 }
 '''
+        firmware_stall = point.startswith("stock-image-hash/") and mode in ("stall", "release")
+        if firmware_stall:
+            # As for the launcher below, leave SIGKILL pending while this
+            # reader is in flash I/O. Its fd still refers to its own inode.
+            header += """kill() {
+    if [ "$1" = -KILL ] && [ "$2" = "${fw_pid:-}" ]; then
+        echo "$2" > "$CASE_DIR/firmware-kill"; return 0
+    fi
+    command kill "$@"
+}
+"""
         # cut sees only stdin. Keep the pipeline and its failure semantics;
         # label each distinct digest (the old recipes use the same pipelines).
         labels = (('head -n', 'record-field'), ('md5sum < "$jt"', 'checksum-field'),
@@ -234,7 +245,7 @@ fi\n'''
         source_lines = []
         for line in selector.splitlines(keepends=True):
             if not args.history and "IFS= read -r " in line and "/proc/sys/kernel/random/boot_id" in line:
-                line = line.replace("IFS= read -r ", "read_boot_id -r ")
+                line = line.replace("IFS= read -r bid", "read_boot_id -r bid")
             if ' | cut -c1-32' in line:
                 label = next((name for signature, name in labels if signature in line), 'other-field')
                 line = line.replace(' | cut -c1-32', f' | FAULT_HASH_FIELD={label} cut -c1-32')
@@ -365,7 +376,7 @@ fi\n''' + marker)
                 while proc.poll() is None:
                     if (case / "hit").exists() and hit_at is None:
                         hit_at = time.monotonic()
-                        if clock == "jump" and (init != "absent" or mode not in ("fail", "kill-helper", "full-tmp")):
+                        if clock == "jump" and not firmware_stall and (init != "absent" or mode not in ("fail", "kill-helper", "full-tmp")):
                             # Rename, so read never observes a truncated clock.
                             (case / "tick").write_text("119.00 0\n")
                             (case / "tick").replace(case / "uptime")
@@ -396,6 +407,9 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if (point, mode) == ("result-row/before", "kill-selector") and not args.history:
+                    assert "out=1" in read(d / "state").splitlines() and not (d / "start-ready").exists()
+                    print(f"committed before reply: out=1 receipt=absent row={before['row']}", flush=True)
                 if before["row"] and not args.history:
                     # Up to six digits per millisecond field. The four pre-wake
                     # intervals share 1749 ticks. The last can reach the path cap.
@@ -429,8 +443,12 @@ fi\n''' + marker)
                     time.sleep(max(0, hit_at + 19.25 - time.monotonic()))
                 if not args.history and mode in ("stall", "release"):
                     pending = read(case / "pending-kill")
-                    assert pending and pending == read(case / "child"), "no pending SIGKILL at fallback"
-                    os.kill(int(pending), signal.SIGKILL)
+                    if firmware_stall:
+                        assert read(case / "firmware-kill") == read(case / "endpoint") and hit_at is not None
+                        assert before["driver"] == "wl12xx-diag.ko" and "reason=armed out=1 fw=unknown" in before["row"], before
+                    else:
+                        assert pending and pending == read(case / "child"), "no pending SIGKILL at fallback"
+                        os.kill(int(pending), signal.SIGKILL)
                 if mode == "stall" and (case / "endpoint").exists():
                     # This syscall never succeeds in this boot. The release case
                     # below instead lets the original operation complete.
@@ -476,6 +494,8 @@ fi\n''' + marker)
                         assert live and view["driver"] in ("wl12xx.ko", "wl12xx-diag.ko"), ("R3", view)
                         assert "ifconfig wlan0 up" in view["trace"], ("continuation", view)
                         assert read(root / "sdio-state") == "live" and read(root / "sdio-image") == view["image"], ("SDIO handoff", view)
+                        if not (case / "full").exists() and not args.history:
+                            assert view["row"], ("missing verdict before SDIO", view)
                         assert read(root / "sdio-row") == view["row"], ("SDIO saw a different verdict", view)
                     else:
                         assert init != "absent" and not view["ready"] and "wl12xx_sdio.ko" not in view["trace"], ("R3", view)

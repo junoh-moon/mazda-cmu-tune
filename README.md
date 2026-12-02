@@ -77,6 +77,9 @@ python3 tests/meters_daemon_test.py      # METERS_CFLAGS="-g -fsanitize=address,
 node tests/meters_gui_test.js
 ```
 
+동시 SAVE LOGS 검사는 두 번째 메뉴가 끝날 때까지 첫 번째 저장 잠금을 유지합니다.
+계기판 검사는 시작한 데몬의 첫 연결을 기다립니다. 페이지 보고를 보낸 뒤에는 같은 연결에서 뒤이어 보낸 Ping의 응답을 받은 다음 로그의 기록 및 생략 여부를 확인합니다.
+
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.

@@ -191,6 +191,10 @@ The original 0.1 baseline is retained in Git history. The subsequent loader, col
 
 ## Development
 
+The recovery fixture stops the wireless guard worker at its existing hang point.
+With the worker still stopped, it kills the parent and checks that stdout reaches
+EOF and the guard lock can be acquired. Both native and ARM tests use the same probe.
+
 On a Linux development host with a C/C++ compiler, make, Python 3, Git, pkg-config and D-Bus development headers:
 
 ```sh

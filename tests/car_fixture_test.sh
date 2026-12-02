@@ -688,15 +688,13 @@ o=$(menu 5)
 check 'export again: a new folder; the first save is not overwritten' '[ -f "$USB_LOGS/save-002/meters.txt.000004.gz" ] && [ ! -e "$L/meters.txt.000004.gz" ] && same_log meters.txt && [ ! -e "$S1/meters.txt.000004.gz" ] && cmp -s "$L/meters.txt" "$USB_LOGS/save-002/meters.txt"'
 # another SAVE LOGS running (it holds the lock): refused, nothing deleted, its mark left alone
 printf 'seg 8\n' | gzip > "$L/meters.txt.000008.gz"
-if command -v flock > /dev/null 2>&1; then
-    flock "$F/tmp/cmutune-save.lock" sh -c ': > "$1/.saving"; sleep 5' x "$L" & holder=$!
-    n=0; while [ ! -e "$L/.saving" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-    o=$(menu 5)
-    check 'export: a second SAVE LOGS at the same time is refused; nothing deleted, the mark stays' 'echo "$o" | grep -q "FAIL: another SAVE LOGS is running" && [ -f "$L/meters.txt.000008.gz" ] && [ -e "$L/.saving" ]'
-    wait "$holder"; rm -f "$L/.saving"
-else
-    echo 'skip concurrent SAVE LOGS check (no flock)'
-fi
+exec 6> "$F/tmp/cmutune-save.lock"
+flock -n 6 || { echo 'FAIL fixture cannot hold the SAVE LOGS lock'; exit 1; }
+: > "$L/.saving"
+o=$(menu 5 6>&-)
+check 'export: a second SAVE LOGS at the same time is refused; nothing deleted, the mark stays' 'echo "$o" | grep -q "FAIL: another SAVE LOGS is running" && [ -f "$L/meters.txt.000008.gz" ] && [ -e "$L/.saving" ]'
+exec 6>&-
+rm -f "$L/.saving"
 rm -f "$L/meters.txt.000008.gz"
 # a gzip still running (its busy file names a live process): waited for, then given up; nothing deleted
 printf 'seg 5\n' | gzip > "$L/meters.txt.000005.gz"

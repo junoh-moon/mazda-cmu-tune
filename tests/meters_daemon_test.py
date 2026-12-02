@@ -74,8 +74,16 @@ def poke(path, name, value):
 
 
 class Ws:
-    def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ==', path='/'):
-        self.s = socket.create_connection(('127.0.0.1', port), timeout=3)
+    def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ==', path='/', *, starting=None):
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                self.s = socket.create_connection(('127.0.0.1', port), timeout=3)
+                break
+            except ConnectionRefusedError:
+                if starting is None or starting.poll() is not None or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         self.s.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                         f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         resp = b''
@@ -139,6 +147,22 @@ class Ws:
         p = text.encode(); mask = b'\x01\x02\x03\x04'
         head = bytes([0x80 | op, 0x80 | len(p)]) if len(p) < 126 else bytes([0x80 | op, 0x80 | 126]) + struct.pack('>H', len(p))
         self.s.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(p)))
+
+    def send_report(self, text):
+        """Read the log only after the daemon has handled this text frame."""
+        self.send_text(text)
+        self.send_text('report', op=9)
+        deadline = time.monotonic() + 30
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            op, data = self.frame(timeout=remaining)
+            if op == 10 and data == b'report':
+                return
+            if op != 1:   # ordinary telemetry can precede the Pong
+                break
+        raise AssertionError("page report was not acknowledged")
 
 
 def wait_for(ws, pred, secs=4.0):
@@ -235,9 +259,8 @@ def window_setting_test(exe, tmp):
         d = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(port), '--log', os.path.join(tmp, 'l_win'),
                               '--state', state, '--pid', os.path.join(tmp, 'p_win'), '--dbus', os.path.join(tmp, 'nobus'),
                               '--idle-after-ms', '0'])   # 0: no boot delay before state-file writes
-        time.sleep(0.3)
         try:
-            ws = Ws(port)
+            ws = Ws(port, starting=d)
             j = wait_for(ws, lambda j: 'win' in j, 3)
             if do:
                 do(ws)
@@ -272,9 +295,8 @@ def dbus_voltage_test(exe, tmp):
     s0 = socket.socket(); s0.bind(('127.0.0.1', 0)); p0 = s0.getsockname()[1]; s0.close()
     d0 = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(p0), '--log', os.path.join(tmp, 'l0'),
                            '--state', os.path.join(tmp, 's0'), '--pid', os.path.join(tmp, 'p0'), '--dbus', os.path.join(tmp, 'nobus')])
-    time.sleep(0.3)
     try:
-        w0 = Ws(p0)
+        w0 = Ws(p0, starting=d0)
         def cpu_s(pid):
             f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
             return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')   # utime, stime
@@ -312,8 +334,7 @@ def dbus_voltage_test(exe, tmp):
     d = subprocess.Popen([exe, '--shm', dshm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'dstate'),
                           '--pid', os.path.join(tmp, 'dpid'), '--dbus', bus, '--shm-history', dh.path])
     try:
-        time.sleep(0.3)
-        ws = Ws(port)
+        ws = Ws(port, starting=d)
         j = wait_for(ws, lambda j: True, 2)
         check(j and j['volt'] is None, 'voltage: null before anything arrived')
         time.sleep(1.0)   # connect, Hello, AddMatch, query
@@ -965,8 +986,7 @@ def fuel_test(exe, tmp):
                 return j
         return None
     try:
-        time.sleep(0.3)
-        ws = Ws(port, key='UUUUUUUUUUUUUUUUUUUUUU==')
+        ws = Ws(port, key='UUUUUUUUUUUUUUUUUUUUUU==', starting=d)
         f0 = fuel_msg(ws)
         check(f0 is not None and f0['avg'] is None and f0['used'] is None and f0['dist'] is None and f0['inst'] is None and
               f0['cutpct'] is None and isinstance(f0['up'], int) and f0['bars'] == [None] * 30 and f0['coarse'] == [None] * 6,
@@ -1207,8 +1227,7 @@ def fuel_gap_test(exe, tmp):
     # unchanged and the Odocount advancing: no CUT before 1.5 s of watching
     db, shm, port, d = run('gapcut', '-1')
     try:
-        time.sleep(0.3)
-        ws = Ws(port, key='XXXXXXXXXXXXXXXXXXXXXX==')
+        ws = Ws(port, key='XXXXXXXXXXXXXXXXXXXXXX==', starting=d)
         for _ in range(15):
             step(shm, 1, 8)
         ws.s.close()
@@ -1227,8 +1246,7 @@ def fuel_gap_test(exe, tmp):
     # page-only mode: a short unwatched pause (1.2 s) loses counts: INSTANT starts its window again
     db, shm, port, d = run('gapshort', '-1')
     try:
-        time.sleep(0.3)
-        ws = Ws(port, key='QRQRQRQRQRQRQRQRQRQRQQ==')
+        ws = Ws(port, key='QRQRQRQRQRQRQRQRQRQRQQ==', starting=d)
         for _ in range(45):
             step(shm, 1, 8)
         ws.s.close()
@@ -1309,8 +1327,7 @@ def slip_rows_cap_test(exe, tmp):
     d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_cap'),
                           '--pid', os.path.join(tmp, 'pid_cap'), '--dbus', bus])
     try:
-        time.sleep(0.3)
-        ws = Ws(port)
+        ws = Ws(port, starting=d)
         wait_for(ws, lambda j: True, 2)
         end = time.time() + 5
         while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
@@ -1368,8 +1385,7 @@ def slip_turn_test(exe, tmp):
     d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_turn'),
                           '--pid', os.path.join(tmp, 'pid_turn'), '--dbus', bus])
     try:
-        time.sleep(0.3)
-        ws = Ws(port)
+        ws = Ws(port, starting=d)
         wait_for(ws, lambda j: True, 2)
         end = time.time() + 5
         while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
@@ -1692,8 +1708,7 @@ def hook_note_test(exe, tmp):
     def text():
         return open(log).read() if os.path.exists(log) else ''
     try:
-        time.sleep(0.3)
-        n = Ws(port, path='/hook')
+        n = Ws(port, path='/hook', starting=d)
         check(b'101 Switching Protocols' in n.head, 'hook note: handshake 101')
         n.send_text('tap n=1 app=system active=0')
         op, data = n.frame(timeout=2)
@@ -1744,7 +1759,7 @@ def hook_note_test(exe, tmp):
         raw.close()
         # the page's first painted frame: one log line with its times (ms from the screen's start, socket open)
         ws = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
-        ws.send_text('{"first_frame":2140,"ws_ms":1870}'); time.sleep(0.3)
+        ws.send_report('{"first_frame":2140,"ws_ms":1870}')
         check(re.search(r'^\d+ first_frame ms=2140 ws_ms=1870$', text(), re.M) is not None and 'page {"first_frame"' not in text(),
               'first_frame from the page: its own log line, not taken for the page report')
         ws.s.close()
@@ -1800,8 +1815,7 @@ def browser_and_report_test(exe, tmp):
             time.sleep(0.05)
         return None
     try:
-        time.sleep(0.3)
-        ws = Ws(port)
+        ws = Ws(port, starting=d)
         first = next_stats()
         check(first == ('0.00%', '4321'), f'stats: the browser found by name once, its CPU use logged (nothing used: {first})')
         task(4321, 'opera', 1500 + 30, 777)   # 300 ms of CPU (at 100 ticks/s) in the next interval
@@ -1829,31 +1843,31 @@ def browser_and_report_test(exe, tmp):
         def logged(s):
             return f'page {s}' in open(log).read()
         r1 = '{"fps":40.1,"draw_ms":3.2,"page":"TRACE","win":60,"paints":120,"paint_ms":17.5,"gfx":"layer","whole":2}'
-        ws.send_text(r1); time.sleep(0.3)
+        ws.send_report(r1)
         check(logged(r1), 'page report with the drawing path and whole drawings: the first one logged as it is')
-        r2 = r1.replace('"whole":2', '"whole":3'); ws.send_text(r2); time.sleep(0.3)
+        r2 = r1.replace('"whole":2', '"whole":3'); ws.send_report(r2)
         check(not logged(r2), 'page report: the next ones within 5 minutes are only kept')
         r3 = '{"fps":12.0,"draw_ms":40.0,"page":"TRACE","win":60,"paints":100,"paint_ms":80.0,"gfx":"direct/error:TypeError","whole":100}'
-        ws.send_text(r3); time.sleep(0.3)
+        ws.send_report(r3)
         check(logged(r3), 'page report: a fallback of the drawing path ("direct/...") is logged at once')
-        r4 = r3.replace('"paints":100', '"paints":101'); ws.send_text(r4); time.sleep(0.3)
+        r4 = r3.replace('"paints":100', '"paints":101'); ws.send_report(r4)
         check(not logged(r4), 'page report: the same fallback again is not logged again')
         r5 = '{"fps":20.0,"draw_ms":30.0,"page":"DRIVE","paints":190,"paint_ms":30.0,"gfx":"direct/pixel"}'
-        ws.send_text(r5); time.sleep(0.3)
+        ws.send_report(r5)
         check(logged(r5), 'page report: another fallback (DRIVE, pixel check) logged at once')
         r6 = '{"fps":20.0,"draw_ms":30.0,"page":"DRIVE","paints":190,"paint_ms":30.0,"new_field":[1,2],"gfx":"direct/pixel"}'
-        ws.send_text(r6); time.sleep(0.3)
+        ws.send_report(r6)
         r7 = '{"fps":27.5,"page":"DRIVE"}'   # an older page: no drawing path
-        ws.send_text(r7); time.sleep(0.3)
+        ws.send_report(r7)
         check(not logged(r6) and not logged(r7) and d.poll() is None, 'page report: unknown fields and an older page\'s report are kept like any other')
         ws.s.close()
-        end = time.time() + 3
-        while time.time() < end and f'page last {r7}' not in open(log).read():
+        end = time.monotonic() + 30
+        while time.monotonic() < end and f'page last {r7}' not in open(log).read():
             time.sleep(0.1)
         check(f'page last {r7}' in open(log).read(), 'page report: the last one is logged when the page leaves')
-        ws = Ws(port); time.sleep(0.2)
+        ws = Ws(port)
         r8 = '{"fps":12.0,"draw_ms":40.0,"page":"TRACE","win":60,"paints":100,"paint_ms":80.0,"gfx":"direct/error:TypeError","whole":7}'
-        ws.send_text(r8); time.sleep(0.3)
+        ws.send_report(r8)
         check(logged(r8), 'page report: a fallback other than the last one logged is logged at once (a new screen)')
     finally:
         d.terminate()
@@ -1889,8 +1903,7 @@ def main():
     d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--pid', pid, '--period-ms', '50',
                           '--idle-after-ms', '-1'])   # only with a page (the gap rules); background_test covers the rest
     try:
-        time.sleep(0.3)
-        ws = Ws(port)
+        ws = Ws(port, starting=d)
         check(b'101 Switching Protocols' in ws.head, 'handshake 101')
         # RFC 6455 sample key -> sample accept
         check(b's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' in ws.head, 'Sec-WebSocket-Accept is the RFC 6455 sample value')
@@ -2007,8 +2020,7 @@ def main():
         time.sleep(0.3)
         check(d.poll() is None, 'ping from a closed peer does not crash the daemon')
         # page report is logged
-        ws.send_text('{"fps":27.5,"page":"DRIVE"}')
-        time.sleep(0.3)
+        ws.send_report('{"fps":27.5,"page":"DRIVE"}')
         check('page {"fps":27.5,"page":"DRIVE"}' in open(log).read(), 'page text frame logged')
         # shift alert settings from the page: kept, rounded and clamped, echoed, saved
         j = ws.latest()

@@ -1078,16 +1078,16 @@ static void a5_event_time(void)
 {
     reset();
     uint32_t w = g_ring_w;
-    long long t0 = mono_ms();
+    uint32_t start = (uint32_t)mono_ms();
+    g_ring[w & 63].t = start - 1; /* An omitted stamp must fail, including at clock wrap. */
     attach(&dev_mtp); /* idle: delivered directly */
-    usleep(30 * 1000);
+    uint32_t end = (uint32_t)mono_ms();
     int direct = 0, okt = 0;
     for (uint32_t i = w; i != g_ring_w; i++) {
         struct ev *e = &g_ring[i & 63];
         if (e->code == EV_DIRECT && e->a == (K_ATTACH | WAA_DEVTYPE_MTP << 8) && e->b == 0x2002) {
             direct = 1;
-            long long d = (long long)e->t - (t0 & 0xffffffffLL);
-            okt = d >= 0 && d < 20; /* stamped when it happened, not at a later drain */
+            okt = e->t - start <= end - start; /* ring timestamps wrap at 32 bits */
         }
     }
     CHECK(direct && okt, "direct delivery not logged with its own time (direct %d time %d)", direct, okt);

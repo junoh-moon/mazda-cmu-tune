@@ -6,7 +6,8 @@
 # a fresh worker start, journal and BETA arm), cycling through the scenario
 # list. Time-scalable.
 #
-#   sh tests/gates/g10_soak.sh [--fast] [WORK]
+#   sh tests/gates/g10_soak.sh [--fast|--build-only] [WORK]
+#   --build-only links both workers for the daily check and exits before running either.
 #
 # Environment (defaults):
 #   SOAK_SECONDS   long-run length in seconds (14400 = 4 h; --fast: 420)
@@ -29,7 +30,11 @@ set -u
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/../.." && pwd)
 fast=0
-[ "${1:-}" = --fast ] && { fast=1; shift; }
+build_only=0
+case ${1:-} in
+    --fast) fast=1; shift ;;
+    --build-only) build_only=1; shift ;;
+esac
 work=${1:-$(mktemp -d "${TMPDIR:-/tmp}/mx5dr-g10.XXXXXX")}
 mkdir -p "$work" || exit 1
 work=$(CDPATH= cd -- "$work" && pwd)
@@ -52,28 +57,37 @@ else
     tc=${MX5_TOOLCHAIN:-$repo/tools/m3-toolchain}
     CROSS_COMPILE=${CROSS_COMPILE:-$tc/bin/arm-cortexa9_neon-linux-gnueabi-}
     QEMU_SYSROOT=${QEMU_SYSROOT:-$tc/arm-cortexa9_neon-linux-gnueabi/sysroot}
-    qemu=${QEMU_ARM:-$(command -v qemu-arm || true)}
-    if [ ! -x "${CROSS_COMPILE}g++" ] || [ ! -d "$QEMU_SYSROOT" ] || [ -z "$qemu" ]; then
-        echo 'SKIP: pinned ARM toolchain or qemu-arm not found (MX5_TOOLCHAIN, CROSS_COMPILE, QEMU_SYSROOT, QEMU_ARM)'; exit 77
+    if [ ! -x "${CROSS_COMPILE}g++" ]; then
+        echo 'SKIP: pinned ARM compiler not found (MX5_TOOLCHAIN, CROSS_COMPILE)'; exit 77
+    fi
+    if [ "$build_only" = 0 ]; then
+        qemu=${QEMU_ARM:-$(command -v qemu-arm || true)}
+        if [ ! -d "$QEMU_SYSROOT" ] || [ -z "$qemu" ]; then
+            echo 'SKIP: qemu-arm or guest sysroot not found (QEMU_ARM, QEMU_SYSROOT)'; exit 77
+        fi
+        run="$qemu -L $QEMU_SYSROOT"
     fi
     cc=${CROSS_COMPILE}gcc; cxx=${CROSS_COMPILE}g++
     arch='-march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -marm'
     srcs="$srcs src/adapter/arm_veneer.S src/adapter/request_veneer.S"
-    run="$qemu -L $QEMU_SYSROOT"
 fi
 warn='-O2 -Wall -Wextra -Werror'
 b=$work/build
 mkdir -p "$b"
 say "G10 soak: seconds=$seconds boots=$boots log_bytes=$logbytes nice=$nicelvl commit=$(git rev-parse HEAD 2>/dev/null) dirty=$(git status --porcelain -- src tests | wc -l)"
-# shellcheck disable=SC2086
-"$cc" -std=c99 $warn -pedantic $arch -Isrc/core -c src/core/dr_core.c -o "$b/core.o" &&
 # test_worker_beta.cpp (also inside soak_worker.cpp) is the stepped-clock test build of
 # the Makefile and run_arm_all.sh: the same define, fixture and fsync wrap. The soak
 # never switches the stepped clock on, so its time stays real.
 step='-DMX5DR_TEST_STEP_CLOCK tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync'
+# shellcheck disable=SC2086
+"$cc" -std=c99 $warn -pedantic $arch -Isrc/core -c src/core/dr_core.c -o "$b/core.o" &&
 "$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/gates/soak_worker.cpp $step -ldl -pthread -lrt -lm -o "$b/soak-worker" &&
 "$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/runtime/test_worker_beta.cpp $step -ldl -pthread -lrt -lm -o "$b/worker-beta-test" ||
     { say 'G10: FAIL (build)'; exit 1; }
+if [ "$build_only" = 1 ]; then
+    say 'G10 build: linked soak-worker and worker-beta-test'
+    exit 0
+fi
 rc=0
 wait_load
 say "== long run ($seconds s) start $(date +%H:%M:%S) load $(cut -d' ' -f1-3 /proc/loadavg)"

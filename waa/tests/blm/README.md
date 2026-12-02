@@ -13,6 +13,12 @@ anything else = failure. Unknown or empty level lists are rejected. Default leve
 2.5–3 min. Runs the real `blmjciaapa.so`, `libaap_interface.so` and `aap_service` (fingerprints in
 `stock.sha256`) under qemu-arm/PRoot and reuses Codex's receiver gate pieces (`../receiver`).
 
+The BLM and joined gates share a stock root with later tests. Teardown stops the
+verifier guest (or requests a coordinator stop) and waits for PRoot to remove
+`host-rootfs` and `etc/ld.so.preload`. An otherwise passing suite fails if
+it leaves one of those empty mode-zero placeholders. The exit hook reports
+and removes the placeholder so the next suite can copy the stock root.
+
 Assertions read the BLM's own log, the peer libraries and the AAP IPC boundary (every request the BLM
 process sends to aap_service passes `msgsnd`; `peer_stubs.c` prints start and device-connection-status
 requests with their DeviceInfo transport and serial). Pin timing and refusal reasons also come from the shim log.

@@ -11,6 +11,9 @@ waa/tests/e2e/run.sh --scenarios E3 E4
 
 Exit 0 means every selected case passed. Exit 77 identifies a missing private input or tool. Fingerprint mismatches and assertion failures return nonzero. The runner uses Track J's four stock fingerprints and a fresh product build directory for every invocation. It locates the stock rootfs, toolchain, qemu-arm, PRoot and libpatch using the main checkout's location. Overrides are `WAA_STOCK`, `CROSS_COMPILE`, `QEMU_ARM`, `WAA_PROOT` and `WAA_LIBPATCH`. The host needs libdbus headers, dbus-daemon, dbus-send, Python cryptography, and system Python with dbus and PyGObject. Each joined run leases a distinct loopback /24 for its lifetime. The kernel allocates both private D-Bus ports. A busy receiver endpoint exits 77 and prints the socket table with its visible process owners.
 
+The joined gate uses the [BLM verifier teardown](../blm/README.md). A passing
+run also requires a clean shared stock root after PRoot exits.
+
 Each case has a fresh filesystem view, queues, PKI and buses. E2 deliberately runs two sessions in one view. A 115 s scenario alarm bounds protocol waits. Cleanup stops the daemon while its peers are still available, reaps children, closes PTYs and sockets, joins phone readers and releases queues. `--output` retains the stock BLM and receiver transcripts and the concatenated rotating daemon logs for each case. Fixture identities and radio credentials live in the temporary run directory.
 
 ## Components

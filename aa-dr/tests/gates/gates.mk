@@ -5,7 +5,7 @@
 #
 #   make gate-zip GATE_ZIP=dist/mazda-aa-dr-TAG.zip [GATE_COMMIT=sha40]
 #   make gate-g7 gate-g8 gate-g9 gate-g16 GATE_CANDIDATE=zip-or-unpacked-dir
-#   make gate-soak-fast | gate-soak
+#   make gate-soak-build | gate-soak-fast | gate-soak
 #   make gate-replay MX5DR_REPLAY_CHAIN=/private/chain.txt
 GATE_PYTHON ?= python3
 GATE_PREVIOUS_TAG ?= v1.0.0-beta.17
@@ -15,7 +15,7 @@ GATE_PREVIOUS ?= $(GATE_WORK)/previous/mazda-aa-dr-$(GATE_PREVIOUS_TAG).zip
 GATE_G8_FLAGS ?=
 GATE_G9_STRIDE ?= 1
 
-.PHONY: gate-zip gate-g7 gate-g8 gate-g9 gate-g16 gate-soak-fast gate-soak gate-replay gate-previous gates-stock
+.PHONY: gate-zip gate-g7 gate-g8 gate-g9 gate-g16 gate-soak-build gate-soak-fast gate-soak gate-replay gate-previous gates-stock
 
 gate-zip:
 	@test -n "$(GATE_ZIP)" || { echo 'set GATE_ZIP'; exit 2; }
@@ -51,6 +51,9 @@ gate-g9:
 	  --stride $(GATE_G9_STRIDE)
 
 gates-stock: gate-g7 gate-g8 gate-g16 gate-g9
+
+gate-soak-build:
+	SOAK_HOST=0 sh tests/gates/g10_soak.sh --build-only "$(GATE_WORK)/soak-build"
 
 gate-soak-fast:
 	sh tests/gates/g10_soak.sh --fast $(GATE_WORK)/soak-fast

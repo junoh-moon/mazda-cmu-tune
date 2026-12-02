@@ -237,6 +237,31 @@ class Rig:
             env["WAA_TEST_PIN_PAUSE"] = "1"
         with log.open("w") as out:
             proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=out, start_new_session=True)
+
+            def stop():
+                if proc.poll() is not None:
+                    return
+                try:
+                    if case in ("daemon", "racing"):
+                        (self.dp / "pin-daemon/daemon.stop").touch()
+                    else:
+                        # PRoot's children are the guest. Leave the tracer alive to
+                        # reap them and remove its own shared-root bind placeholders.
+                        children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+                        for pid in children.read_text().split():
+                            try:
+                                os.kill(int(pid), signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass  # the guest exited during teardown
+                        if case == "breaking":
+                            proc.send_signal(signal.SIGCONT)  # the lease test also stopped the tracer
+                    proc.wait(timeout=15)
+                finally:
+                    # Bound a failed teardown, including a coordinator that never started.
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=10)
+
             try:
                 if case in ("changed", "writable", "killed", "read-error"):
                     rc = proc.wait(timeout=15)
@@ -255,13 +280,10 @@ class Rig:
                     if not ready() or proc.poll() is not None:
                         raise Fail(f"verifier did not publish: rc={proc.poll()} {log.read_text()}")
                 if case == "dead":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=10)
+                    stop()
                 yield proc
             finally:
-                if proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=10)
+                stop()
 
     def cmd(self, extra_binds=()):
         a = self.args

@@ -31,4 +31,5 @@ oem_pkg=$(dirname "$(dirname "$oem_xml")")
 [ -r "$oem_pkg/libpatch-aap_service.so" ] && [ -r "$oem_pkg/resources/libpatch.conf" ] || skip "missing $oem_pkg/libpatch-aap_service.so"
 # the same fingerprint as the aacfix gate's (one file)
 (cd "$oem_pkg" && sha256sum --check --status "$here/../aacfix/oem.sha256") || { echo "FAIL oem-aa-mod fingerprint" >&2; exit 1; }
-exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" --oem-pkg "$oem_pkg" "$@"
+trap 'exec sh "$here/../proot_leftovers.sh" "$stock" "$?"' EXIT
+python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" --oem-pkg "$oem_pkg" "$@"

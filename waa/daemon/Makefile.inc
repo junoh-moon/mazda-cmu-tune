@@ -22,9 +22,10 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 
 # The stream fixture cross-built for QEMU: the daemon's self-test re-run with the REAL payload script
 # under the stock BusyBox ash (tests/daemon/selftest_live.py).
+STREAM_FIXTURE_WRAP = -Wl,--wrap=opendir,--wrap=fsync
 $(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldbus-1 -lrt -o $@
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) -ldbus-1 -lrt -o $@
 
 .PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
@@ -111,7 +112,7 @@ $(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/st
 	@mkdir -p $(@D)
 	# --wrap=opendir: the fixture counts the daemon's /proc walks (the D7 poll cost) without patching stream.c;
 	# --wrap=fsync: it counts the syncs of daemon.log (C10)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=opendir,--wrap=fsync $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-stream
 test-stream: $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture

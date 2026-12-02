@@ -37,7 +37,7 @@ def run(exe, qemu, proot, stock, root, boot_ms="0"):
            "WAA_STREAM_MODE": "/tmp/payload/waa/stream-mode",
            "WAA_AAC_DIR": "/tmp/payload/waa-aac", "WAA_SELFTEST_BOOT_MS": boot_ms,
            "WAA_BOOT_ID": "selftest-live", "WAA_AAP_PID": "4242"}
-    (payload.parent / "waa-aac").mkdir(exist_ok=True)
+    (payload.parent / "waa-aac").mkdir(mode=0o700)
     # proot only sees /tmp and /dev from the host: copy the ARM fixture into the bound tree.
     guest_exe = root / "stream_fixture"
     shutil.copy2(exe, guest_exe)

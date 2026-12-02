@@ -31,9 +31,11 @@ radio_proc_live() {
 radio_probe() {
     "$1" 9>&- &
     radio_reader=$!
-    for radio_tick in 1 2 3 4; do
+    # The answer is usually there within a few ms: look after 10 ms first.
+    # The whole wait stays 0.2 s.
+    for radio_tick in 0.01 0.04 0.05 0.05 0.05; do
         kill -0 "$radio_reader" 2>/dev/null || { wait "$radio_reader"; return; }
-        sleep 0.05 || break
+        sleep "$radio_tick" || break
     done
     if kill -0 "$radio_reader" 2>/dev/null; then
         kill -KILL "$radio_reader" 2>/dev/null || :
@@ -89,7 +91,8 @@ radio_attempt() {
         return
     fi
     IFS= read -r radio_reply 2>/dev/null < "$FW_RAM/reply.$$" || radio_reply=
-    radio_live accept || radio_rc=1
+    radio_live accept; radio_accept=$?
+    [ "$radio_accept" = 0 ] || radio_rc=1
     radio_result
     if ! radio_in_time; then radio_line=; fi
 }
@@ -99,7 +102,10 @@ radio_follow() {
     # and tail; the wireless daemon stops waiting at its own 60 s deadline.
     radio_left=3500; radio_collisions=0
     while :; do
-        radio_live; radio_seen=$?
+        # This shell has just read live for the worker's verdict. A loaded
+        # module is never unloaded: no second reader for the same answer.
+        if [ "$radio_accept" = 0 ]; then radio_seen=0; radio_accept=
+        else radio_live; radio_seen=$?; fi
         case "$radio_seen" in
             0)
                 case "$radio_line" in 'radio_pick driver=diag '*) ;; *)
@@ -138,7 +144,7 @@ radio_follow() {
 radio_lock=/tmp/.mx5dr-mount.lock
 radio_owner=$$
 radio_pid=; radio_rc=1; radio_late=
-radio_line=; radio_last=0; radio_started=
+radio_line=; radio_last=0; radio_started=; radio_accept=
 if radio_clock; then
     radio_start_s=$radio_s; radio_start_cs=$radio_cs; radio_started=yes
 fi

@@ -18,7 +18,9 @@
 #   daemon can confirm), not a calibration boot (check-config.sh's first-check witness, else the
 #   calibration file itself), the admission record readable and not retired, not this boot's second
 #   run, the shared installer mount lock free, the stock module and the copy each with the md5 pinned
-#   in the record.
+#   in the record. The two module files and the stock firmware image (for the row's fw=) are read side by
+#   side, all three before the comparison (hash_all): on the car each read waits behind the services that
+#   start at the same moment, and nothing but the commit runs between the insertion and the row.
 # Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # staged under prepared with its directory fsynced before insertion. An unused
@@ -39,6 +41,7 @@ MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
 FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
+FW_STOCK=$ROOT/lib/firmware/$FW_FILE   # the image the stock helper delivers when nothing overrides it
 FW_SLOT=$ROOT/tmp/cmutune-radio-fw   # legacy tmpfs mount source, used during upgrade/removal
 FW_RAM=$ROOT/var/run/cmutune-radio-fw
 BOUND=$ROOT/tmp/cmutune-radio-bind   # an older install's neutralized disk-backed bind
@@ -75,17 +78,19 @@ j_read() {
         esac
     done < "$STATE"
     [ "$jn" = $((j_v * 2 + 5)) ] && [ "${#j_stock}" = 32 ] && [ "${#j_cand}" = 32 ] &&
-        [ "$(head -n $((jn - 1)) "$STATE" | md5sum | cut -c1-32)" = "$j_sum" ]
+        js=$(head -n $((jn - 1)) "$STATE" | md5sum) && [ "${js%% *}" = "$j_sum" ]
 }
 # boot out retired stock cand fw bad: the next record (version 2), durable before this returns 0
 j_write() {
     jt=$STATE.new
     cut_here 1
-    rm -f "$jt"
+    # a temp left by a cut-off run (or anything else under that name) goes first; usually none: no process
+    if [ -e "$jt" ] || [ -L "$jt" ]; then rm -f "$jt"; fi
     printf 'cmutune-radio 2\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\nfw=%s\nbad=%s\n' "$@" > "$jt" 2>/dev/null ||
         { rm -f "$jt"; return 1; }
     cut_here 2
-    js=$(md5sum < "$jt" | cut -c1-32)
+    js=$(md5sum < "$jt") || { rm -f "$jt"; return 1; }
+    js=${js%% *}
     case "$js" in *[!0-9a-f]*|'') rm -f "$jt"; return 1;; esac
     [ "${#js}" = 32 ] && printf 'sum=%s\n' "$js" >> "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
     jsync "$jt" || { rm -f "$jt"; return 1; }
@@ -160,10 +165,61 @@ fw_override() {
 fw_stock() {
     ! fw_override || return 1
     # Older installs did not record the stock pin alongside the two image pins.
-    stock_pin=$(awk '$1 == "stock" {print $2}' "$D/fw.pins" 2>/dev/null)
+    stock_pin=
+    while read -r pin_name pin_value pin_rest || [ -n "$pin_name" ]; do
+        [ "$pin_name" != stock ] || stock_pin=$stock_pin$pin_value
+    done 2>/dev/null < "$D/fw.pins"
     stock_pin=${stock_pin:-033a38e798f903769f281f516d932c20}
-    stock_sum=$(md5sum "$ROOT/lib/firmware/$FW_FILE" 2>/dev/null) || return 1
-    [ "${stock_sum%% *}" = "$stock_pin" ]
+    # An admitted start has read the image beside the two modules (hash_all). Any other row reads it here.
+    if [ -z "$fw_sum" ]; then
+        fw_sum=$(md5sum "$FW_STOCK" 2>/dev/null) || return 1
+        fw_sum=${fw_sum%% *}
+    fi
+    [ "$fw_sum" = "$stock_pin" ]
+}
+
+# The three flash reads of an admission side by side: the stock module and then the stock firmware image
+# from the root flash, the copy from /data_persist. On the car each read waits for its own device while
+# the Service Manager's services load from the same flash, so one after the other they cost the sum
+# (car rows of boots 80-89: 50-550 ms and 100-300 ms for the two modules; the image was read after the
+# insertion, where it delayed SDIO). Output: "<md5>  <path>" per file as md5sum prints it, "<name>-failed -"
+# for a read that reported an error, "<name>-at <uptime ms>" when each module hash returned.
+hash_all() {
+    {
+        md5sum "$MODULE" || echo 'stock-failed -'
+        radio_clock; echo "stock-at ${radio_now:--}"
+        md5sum "$FW_STOCK" || echo 'fw-failed -'
+    } 2>/dev/null &
+    md5sum "$CAND" 2>/dev/null || echo 'diag-failed -'
+    radio_clock; echo "diag-at ${radio_now:--}"
+    wait
+}
+# hash_all's words in pairs. A failed read leaves its sum empty: no match with any pin.
+hash_take() {
+    module_sum=; cand_sum=; fw_sum=; stock_at=; diag_at=; hash_failed=
+    while [ "$#" -ge 2 ]; do
+        case "$1:$2" in
+            stock-at:*) stock_at=$2;;
+            diag-at:*) diag_at=$2;;
+            *-failed:-) hash_failed="$hash_failed ${1%-failed}";;
+            *:"$MODULE") module_sum=$1;;
+            *:"$CAND") cand_sum=$1;;
+            *:"$FW_STOCK") fw_sum=$1;;
+        esac
+        shift 2
+    done
+    case "$hash_failed " in *' stock '*) module_sum=;; esac
+    case "$hash_failed " in *' diag '*) cand_sum=;; esac
+    case "$hash_failed " in *' fw '*) fw_sum=;; esac
+    fw_sum=${fw_sum:-none}   # read once: the row does not read the image again after the insertion
+}
+# $1 - $2 in ms into radio_lap, "-" when either reading is missing or they run backwards
+radio_span() {
+    radio_lap=-
+    case "$1:$2" in :*|*:|*[!0-9:]*) return 0;; esac
+    [ "$1" -ge "$2" ] || return 0
+    radio_lap=$(($1 - $2))
+    [ "$radio_lap" -le 999999 ] || radio_lap=999999
 }
 
 # Shared with the pinned start_wifi.sh recipe. Only the owner of the decision
@@ -240,7 +296,7 @@ insert_candidate() {
 
 pick() {
     hash_stock_ms=-; hash_diag_ms=-; prepare_ms=-
-    insert_times=-/-; commit_ms=-
+    insert_times=-/-; commit_ms=-; fw_sum=
     [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded unknown; return 1; }
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
@@ -248,7 +304,7 @@ pick() {
     elif [ ! -f "$ROOT/config-mfg/wl1271-nvs.bin" ]; then said stock calibration; return 1
     fi
     [ -e "$STATE" ] || [ -L "$STATE" ] || { said stock not-armed; return 1; }
-    bid=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    IFS= read -r bid 2>/dev/null < "$ROOT/proc/sys/kernel/random/boot_id" || bid=
     case "$bid" in ????????-????-????-????-????????????) ;; *) said stock boot-id; return 1;; esac
     case "$bid" in *[!0-9a-f-]*) said stock boot-id; return 1;; esac
     # A helper returning after REMOVE must still address the old directory
@@ -274,13 +330,14 @@ pick() {
         said stock retired-two-unconfirmed; return 1
     fi
     [ -f "$CAND" ] || { said stock no-candidate; return 1; }
+    radio_clock; hash_from=$radio_now
+    hash_words=$(hash_all)
+    set -f; hash_take $hash_words; set +f
+    radio_span "$stock_at" "$hash_from"; hash_stock_ms=$radio_lap
+    radio_span "$diag_at" "$hash_from"; hash_diag_ms=$radio_lap
     radio_clock; radio_start=$radio_now
-    module_sum=$(md5sum "$MODULE" 2>/dev/null | cut -c1-32)
-    radio_elapsed; hash_stock_ms=$radio_lap
     [ "$module_sum" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
-    module_sum=$(md5sum "$CAND" 2>/dev/null | cut -c1-32)
-    radio_elapsed; hash_diag_ms=$radio_lap
-    [ "$module_sum" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
+    [ "$cand_sum" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
     j_out=$((j_out + 1))
     # Durable preparation is harmless until the kernel has seen an attempt.
     STATE=./prepared

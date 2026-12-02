@@ -571,7 +571,7 @@ def follower_matrix(args, recipe):
         # No external clock process races the shell. Each one-second poll
         # advances the kernel, then supplies the corresponding uptime sample.
         write(tools / "sleep", """#!/bin/sh
-case "$1" in 0.2|0.05) exec /bin/sleep .02;; esac
+case "$1" in 0.2|0.05|0.04|0.01) exec /bin/sleep .02;; esac
 [ "$1" = 1 ] || exit 99
 if [ "$INIT" = frozen ]; then
     echo '119.00 0' > "$CASE_DIR/uptime"
@@ -658,10 +658,11 @@ def main():
                      "36cd2a12": [("insmod/before", "release", "jump", "fail")]}[args.history]
         else:
             _, events = run_case(args, sources, "", "none")
+            # One helper process per step: the boot id and the firmware pin are read by the shell,
+            # the digests are cut by the shell, and a record temp is removed only when one was left.
             steps = {"stock-hash", "diag-hash", "record-read-hash", "record-write",
                      "record-checksum", "record-checksum-write", "record-fsync", "record-rename",
-                     "boot-id", "read-record-body", "record-field", "checksum-field", "stock-field",
-                     "diag-field", "stock-image-pin", "stock-image-hash", "clear-record-temp",
+                     "read-record-body", "stock-image-hash",
                      "admission-fsync", "handoff-rename", "handoff-fsync", "finish-rename",
                      "directory-fsync", "insmod", "result-row"}
             expected = {f"{step}/{side}" for step in steps for side in ("before", "after")}

@@ -154,10 +154,27 @@ if [ -x "$M/md5sum" ]; then mv "$M/md5sum" "$M/md5sum.real"; else ln -s /usr/bin
 cat > "$M/md5sum" <<'SH'
 #!/bin/sh
 if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
+    # The selector reads the three files side by side. The stock module's time is taken before the
+    # firmware hash starts: that start is the event after which the copy's clock may advance.
     case "${1:-}" in
         */wl12xx.ko) printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
-        */wl12xx-diag.ko) printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+        */wl128x-fw-4-sr.bin) : > "$CMUTUNE_ROOT/timed-stock-read";;
+        */wl12xx-diag.ko)
+            n=0
+            while [ ! -f "$CMUTUNE_ROOT/timed-stock-read" ] && [ "$n" -lt 100 ]; do /bin/sleep .05; n=$((n + 1)); done
+            [ -f "$CMUTUNE_ROOT/timed-stock-read" ] || echo 'no firmware hash beside the copy hash' > "$CMUTUNE_ROOT/timed-order"
+            printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
     esac
+fi
+if [ -f "$CMUTUNE_ROOT/fail-hash" ] && [ "${1##*/}" = "$(/bin/cat "$CMUTUNE_ROOT/fail-hash")" ]; then
+    "$0.real" "$@" && exit 1   # valid-looking digest on stdout, failed read
+fi
+# j_read hashes a pipe from head. j_write hashes the temporary regular file.
+if [ "$#" = 0 ] && [ -f "$CMUTUNE_ROOT/fail-checksum" ]; then
+    if [ -p /dev/stdin ]; then input=read; else input=write; fi
+    if [ "$input" = "$(/bin/cat "$CMUTUNE_ROOT/fail-checksum")" ]; then
+        "$0.real" && exit 1
+    fi
 fi
 if [ -f "$CMUTUNE_ROOT/fail-stock-read" ] && [ "${1:-}" = "$CMUTUNE_ROOT/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin" ]; then
     exit 1
@@ -305,11 +322,89 @@ timed_pick() {
     printf '100.96 0.00\n' > "$F/proc/uptime"
     : > "$F/timed-pick"
     wifi
-    check 'radio_pick times each module hash, firmware step, journal step and insmod in ms' \
-        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(said)" = "radio_pick driver=diag reason=armed out=1 fw=stock ms=70/50/-/150/110/170/-/150" ]' \
-        'trace; said; cat "$T/out"'
+    # both module hashes count from their common start: 100.96 -> 101.03 and 100.96 -> 101.08
+    check 'radio_pick times each module hash from their common start, each journal step and insmod in ms' \
+        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ ! -e "$F/timed-order" ] && [ "$(said)" = "radio_pick driver=diag reason=armed out=1 fw=stock ms=70/120/-/150/110/170/-/150" ]' \
+        'trace; said; cat "$T/out" "$F/timed-order"'
 }
 timed_pick
+
+# The helper processes of an admitted start, as the selector starts them. On the car every process start
+# and every flash read on this path waits behind the services the Service Manager starts at the same
+# moment (the same two-process journal step took 20 to 120 ms over boots 80-89), and whatever runs after
+# the copy's insertion delays SDIO directly (kernel stamps of those boots: 0.29 to 0.77 s against 0.02 s).
+mkdir "$T/count"
+for a in awk cat cut flock fsync head insmod md5sum mkdir mv rm; do
+    if [ -x "$M/$a" ]; then next=$M/$a; else next=$(command -v "$a"); fi
+    printf '#!/bin/sh\nlast=-; for last do :; done\necho "%s ${last##*/}" >> "$CMUTUNE_ROOT/applets"\nexec "%s" "$@"\n' "$a" "$next" > "$T/count/$a"
+    chmod +x "$T/count/$a"
+done
+fresh; arm
+CMUTUNE_ROOT=$F CMUTUNE_PATH=$T/count:$M "$SH_DIRECT" "$PICK_SCRIPT" > "$T/out" 2>&1
+sed 's/^rm enter\.[0-9]*$/rm enter.PID/' "$F/applets" > "$T/applets"
+sed '/^insmod /,$d' "$T/applets" | sort | tr '\n' ',' > "$T/applets-before"
+sed '1,/^insmod /d' "$T/applets" | tr '\n' ',' > "$T/applets-after"
+check 'admitted start: one process per hash, lock, record read and journal step before the insertion' \
+    'grep -q "driver=diag reason=armed out=1 fw=stock" "$T/out" && [ "$(cat "$T/applets-before")" = "flock 9,fsync .,fsync .,fsync prepared.new,head state,md5sum -,md5sum -,md5sum wl128x-fw-4-sr.bin,md5sum wl12xx-diag.ko,md5sum wl12xx.ko,mkdir cmutune-radio-fw,mv initializing,mv prepared," ]' \
+    'cat "$T/out" "$T/applets"'
+check 'admitted start: after the insertion only the commit (no hash, no pin lookup) before the row' \
+    '[ "$(cat "$T/applets-after")" = "mv state,fsync .,rm enter.PID," ]' 'cat "$T/applets"'
+for left in file link; do
+    fresh; arm
+    case "$left" in
+        file) echo stale > "${ST%/*}/prepared.new";;
+        link) ln -s "$F/elsewhere" "${ST%/*}/prepared.new";;
+    esac
+    pick
+    check "a stale prepared.new ($left) is cleared before the record is written, never written through" \
+        'grep -q "driver=diag reason=armed out=1" "$T/out" && [ ! -e "$F/elsewhere" ] && [ ! -e "${ST%/*}/prepared.new" ] && [ ! -L "${ST%/*}/prepared.new" ] && [ "$(rec out)" = 1 ]' \
+        'cat "$T/out"; ls -la "${ST%/*}"'
+done
+for module in wl12xx.ko wl12xx-diag.ko; do
+    fresh; arm; echo "$module" > "$F/fail-hash"; wifi
+    check "md5sum error with matching output for $module stays stock" \
+        'ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 0 ]' 'trace; said'
+done
+for operation in read write; do
+    fresh; arm; cp "$ST" "$T/initial-state"; echo "$operation" > "$F/fail-checksum"
+    case "$operation" in read) reason=state-unreadable;; write) reason=state-unwritable;; esac
+    wifi
+    check "record checksum $operation error with matching output preserves state and selects stock" \
+        'ready && [ "$(trace)" = "$STOCK_SEQ" ] && cmp -s "$ST" "$T/initial-state" && said | grep -q "reason=$reason "' 'trace; said'
+done
+fresh; arm; echo wl128x-fw-4-sr.bin > "$F/fail-hash"; wifi
+check 'firmware read error with matching output: the copy is admitted, the image unverified (fw=unknown)' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && said | grep -q "driver=diag reason=armed out=1 fw=unknown"' 'trace; said'
+# The original shell reads the module state itself before SDIO (it does not take the worker's word).
+# Once is the proof: a loaded module is never unloaded, so the follower starts no second reader.
+fresh; arm
+{ echo 'read() { case "$*" in *radio_state*) echo read >> "$CMUTUNE_ROOT/state-reads";; esac; command read "$@"; }'; cat "$W"; } > "$T/probe-start"
+W=$T/probe-start; wifi; W=$T/start_wifi.sh
+check 'accepted copy: the original shell reads initstate once, live, before SDIO' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(cat "$F/sdio-state")" = live ] && [ "$(grep -c read "$F/state-reads")" = 1 ] && said | grep -q "driver=diag reason=armed out=1 fw=stock"' \
+    'cat "$F/state-reads"; trace; said'
+# The reader's answer is there within a few ms: the original shell looks first after 10 ms (the whole
+# wait stays 0.2 s). The reader is held until that first wait has begun, so the order is an event.
+fresh; arm
+cat > "$T/tick-hooks" <<'SH'
+read() {
+    case "$*" in *radio_state*)
+        n=0
+        while [ ! -f "$CMUTUNE_ROOT/first-wait" ] && [ "$n" -lt 100 ]; do command sleep 0.05; n=$((n + 1)); done;;
+    esac
+    command read "$@"
+}
+sleep() {
+    case "$1" in 0.2) ;; *) [ -f "$CMUTUNE_ROOT/first-wait" ] || echo "$1" > "$CMUTUNE_ROOT/first-wait";; esac
+    echo "$1" >> "$CMUTUNE_ROOT/waits"
+    command sleep "$@"
+}
+SH
+{ cat "$T/tick-hooks"; cat "$W"; } > "$T/tick-start"
+W=$T/tick-start; wifi; W=$T/start_wifi.sh
+check 'module state reader: first look after 10 ms, then the rest of the 0.2 s bound' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(cat "$F/first-wait")" = 0.01 ] && said | grep -q "driver=diag reason=armed out=1 fw=stock"' \
+    'cat "$F/first-wait" "$F/waits"; trace; said'
 if [ "${RADIO_TIMING_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
 
 # The shipped kernel publishes sysfs at 0x800b0364 before calling init at

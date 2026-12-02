@@ -553,6 +553,10 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
         number(out, cap, line, "hciError", "hciError", 255);
     } else if (z->keep.list == aap_modules) {
         labels(out, cap, line, (struct words)WORDS(receiver_events, strstr));
+        if (strstr(line, "ERR::")) {
+            if (strstr(line, "certificate is not yet valid")) label(out, cap, "cert_time=not_yet_valid");
+            else if (strstr(line, "Verify returned: certificate has expired")) label(out, cap, "cert_time=expired");
+        }
         number(out, cap, line, "Session state changed to", "state", 255);
         number(out, cap, line, "Read failed rc", "rc", 4095);
         number(out, cap, line, "Errno", "errno", 4095);

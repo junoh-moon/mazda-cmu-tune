@@ -1030,7 +1030,9 @@ written at the first minute sample (once per session), not only at the end.
 The snapshot's OEM section keeps the newest projected events within 16 KiB.
 Up to two BLM_TIME clock rows and a count summary follow that tail. Kept classes
 include stock network-manager rows under Generic, projection receiver modules under
-Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. The real-corpus test
+Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. A receiver certificate
+time error carries `cert_time=not_yet_valid` or `cert_time=expired`. Its certificate
+and peer details stay out of the snapshot. The real-corpus test
 checks privacy, shared-tag row shapes and connection-stage coverage. It reports
 tag counts for diagnosis. The dense snapshot test checks the byte cap. The stock
 archive keeper copies compressed segments raw under its separate 32 MiB budget.

@@ -66,16 +66,15 @@ class Evidence(test_daemon.Trial):
 
 
     # adv3 D1: volatile.first takes the caller's decision, not a reason name.
-    RECEIVER = "00:20:00.000 Std[] Info (: ) ERR::AAP_SESSION::40::certificate is not yet valid"
-
-    def oem_with_receiver_line(self):
+    def oem_with_receiver_line(self, error):
         oem = self.root / "running_log"
-        oem.write_text(self.RECEIVER + "\n")
+        oem.write_text(f"00:20:00.000 Std[] Info (: ) ERR::AAP_SESSION::40::{error} "
+                       "fixture-certificate-subject\n")
         self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(self.root / "absent"),
                         WAA_OEM_KEEP=str(self.root / "oem-keep"))
         return oem
 
-    def rotate_and_stop(self, oem):
+    def rotate_and_stop(self, oem, cert_time):
         # The daemon logs finish before it publishes the first-failure snapshot.
         first_path = self.state / "volatile.first"
         wait_for(first_path.exists)
@@ -84,14 +83,16 @@ class Evidence(test_daemon.Trial):
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(15), 0)
         first = first_path.read_text()
-        self.assertIn("certificate is not yet valid", first)
-        self.assertNotIn("certificate is not yet valid", (self.state / "volatile.snap").read_text())
+        reason = f"00:20:00.000 Std[] ::AAP_SESSION:: cert_time={cert_time}"
+        self.assertIn(reason, first.splitlines())
+        self.assertNotIn("fixture-certificate-subject", first)
+        self.assertNotIn(reason, (self.state / "volatile.snap").read_text().splitlines())
         return first
 
     def test_first_failure_receiver_disconnect(self):
         # claude-b F1 / codex-b history 1: receiver error, TCP closed before
         # activation: the charged end is named "disconnected" by the shim.
-        oem = self.oem_with_receiver_line()
+        oem = self.oem_with_receiver_line("certificate is not yet valid")
         self.shim.activated = self.shim.pairreq = 0
         self.start()
         self.bca_cmd("state 1 6 0 104 -")  # Handsfree not connected: the gate rechecks every second
@@ -106,13 +107,14 @@ class Evidence(test_daemon.Trial):
         self.logged("tcp_accepted source=starting")
         tcp.close()
         self.logged("finish reason=disconnected failures=1")
-        first = self.rotate_and_stop(oem)
+        first = self.rotate_and_stop(oem, "not_yet_valid")
         self.assertIn("event=disconnected\n", first)
 
     def test_first_failure_after_recoverable_ap_unavailable(self):
         # codex-b history 2: a recoverable pre-offer incident does not take the
         # slot; the later charged offered failure does.
-        oem = self.oem_with_receiver_line()
+        # The OEM verifier prints this reason for the expired fixture identity (tests/receiver/gate.py).
+        oem = self.oem_with_receiver_line("Verify returned: certificate has expired")
         self.start(ready=False)
         self.logged("ap_start bds=")
         (self.ap / "stop").touch()
@@ -130,7 +132,7 @@ class Evidence(test_daemon.Trial):
         link.expect(3, 2)
         link.send(test_daemon.phone.frame(6, test_daemon.phone.pb([(1, -11)])))
         self.logged("finish reason=phone-status")
-        first = self.rotate_and_stop(oem)
+        first = self.rotate_and_stop(oem, "expired")
         self.assertIn("event=phone-status\n", first)
 
     def test_disconnect_after_activation_is_not_a_failure(self):

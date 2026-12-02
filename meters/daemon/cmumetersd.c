@@ -2873,7 +2873,7 @@ static void on_term(int s)
 static void port_holders(int port)
 {
     static const char *const files[] = {"/proc/net/tcp", "/proc/net/tcp6"};
-    char line[512], local[64], rem[64], st[8], uid[16], ino[24];
+    char line[512], local[64], st[8], uid[16], ino[24];
     unsigned k;
     int found = 0;
     for (k = 0; k < 2; k++) {
@@ -2884,10 +2884,10 @@ static void port_holders(int port)
             char *c;
             unsigned lp;
             /* sl local rem st tx:rx tr:when retrnsmt uid timeout inode */
-            if (sscanf(line, " %*s %63s %63s %7s %*s %*s %*s %15s %*s %23s", local, rem, st, uid, ino) != 5) continue;
+            if (sscanf(line, " %*s %63s %*s %7s %*s %*s %*s %15s %*s %23s", local, st, uid, ino) != 4) continue;
             c = strrchr(local, ':');
             if (!c || sscanf(c + 1, "%x", &lp) != 1 || (int)lp != port) continue;
-            logf_("port %d held: %s local=%s remote=%s state=%s uid=%s inode=%s", port, k ? "tcp6" : "tcp", local, rem, st, uid, ino);
+            logf_("port %d held: %s state=%s uid=%s inode=%s", port, k ? "tcp6" : "tcp", st, uid, ino);
             found++;
         }
         fclose(f);

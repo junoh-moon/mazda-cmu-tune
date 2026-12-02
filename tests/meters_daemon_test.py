@@ -1652,6 +1652,8 @@ def busy_port_test(exe, tmp):
     log = os.path.join(tmp, 'log_busy'); shm = os.path.join(tmp, 'smdb_busy')
     Smdb(shm).write()
     hold = socket.socket(); hold.bind(('127.0.0.1', 0)); hold.listen(1); port = hold.getsockname()[1]
+    peer = socket.create_connection(hold.getsockname())
+    connected, _ = hold.accept()
     args = [exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_busy'),
             '--pid', os.path.join(tmp, 'pid_busy'), '--dbus', os.path.join(tmp, 'nobus')]
     d = subprocess.Popen(args)
@@ -1660,9 +1662,12 @@ def busy_port_test(exe, tmp):
         text = open(log).read() if os.path.exists(log) else ''
         check(d.poll() is None, 'busy port: the daemon keeps waiting instead of exiting')
         check(f'bind/listen 127.0.0.1:{port} busy' in text and
-              re.search(rf'port {port} held: tcp local=0100007F:{port:04X} remote=00000000:0000 state=0A uid=\d+ inode=\d+', text) is not None,
-              'busy port: the holder is logged (listening socket, uid, inode)')
+              set(re.findall(rf'port {port} held: tcp state=(\w+) uid=\d+ inode=\d+$', text, re.M)) == {'0A', '01'} and
+              'remote=' not in text and 'local=' not in text,
+              'busy port: listening and connected sockets logged without endpoints')
         check(os.path.exists(os.path.join(tmp, 'pid_busy')), 'busy port: pid file already written (meters off can stop it)')
+        peer.close()
+        connected.close()
         hold.close()
         ws = None
         for _ in range(80):   # retried every 5 s

@@ -26,7 +26,7 @@ PBF_NAME = 'south-korea-latest.osm.pbf'
 # A stand-in for tools/osm_tunnels.py: <extract> --out DB --bin BIN; the
 # manifest's osm_timestamp is the extract's first line, the chain count 42.
 STUB_BUILDER = '''
-import json, sys
+import hashlib, json, os, sys
 args = sys.argv[1:]
 extract = [a for a in args if not a.startswith("--")][0]
 out = args[args.index("--out") + 1]
@@ -36,12 +36,16 @@ if FAIL:
     print("stub builder: asked to fail", file=sys.stderr)
     raise SystemExit(FAIL)
 ts = open(extract, "rb").readline().decode().strip()
+# a marker per run: the tests tell whether the builder ran at all
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "builder-runs"), "a") as f:
+    f.write("run\\n")
+md5 = hashlib.md5(open(extract, "rb").read()).hexdigest()
 with open(out, "w") as f:
     f.write("stub json " + ts + "\\n")
 with open(bin_, "w") as f:
     f.write("stub bin " + ts + "\\n")
 with open(out[:-len(".json.gz")] + ".manifest.json", "w") as f:
-    f.write(json.dumps({"source": {"osm_timestamp": ts}, "counts": {"chains": 42}}))
+    f.write(json.dumps({"source": {"osm_timestamp": ts, "md5": md5}, "counts": {"chains": 42}}))
 '''
 
 
@@ -84,6 +88,10 @@ class RefreshTunnelDbTest(unittest.TestCase):
                  REFRESH_TUNNEL_CACHE=str(self.cache))
         e.update(env)
         return subprocess.run([str(SCRIPT), str(self.out)], capture_output=True, text=True, timeout=120, env=e)
+
+    def builder_runs(self):
+        marker = self.builder.parent / 'builder-runs'
+        return len(marker.read_text().splitlines()) if marker.exists() else 0
 
     def leftovers(self):
         return [p.name for p in self.out.iterdir() if p.name.startswith('.refresh')]
@@ -142,6 +150,55 @@ class RefreshTunnelDbTest(unittest.TestCase):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads((self.out / 'tunnels-v1.manifest.json').read_text())['source']['osm_timestamp'], NEW_TS)
+
+    def test_second_call_with_an_unchanged_source_does_not_build(self):
+        self.previous_db()
+        self.serve()
+        self.stub_builder()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 1)
+        self.stub_builder(fail=9)  # a build now would fail the call
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 1, 'the builder did not run again')
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stdout)
+        self.assertIn('already current', lines[0])
+        self.assertIn('osm_timestamp %s -> %s' % (NEW_TS, NEW_TS), lines[0])
+        self.assertIn('chains 42 -> 42', lines[0])
+        self.assertEqual((self.out / 'tunnels-v1.bin').read_bytes(), ('stub bin ' + NEW_TS + '\n').encode())
+
+    def test_a_changed_source_checksum_builds_again(self):
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        (self.server / PBF_NAME).write_text(NEW_TS + '\n' + 'republished extract\n')
+        digest = hashlib.md5((self.server / PBF_NAME).read_bytes()).hexdigest()
+        (self.server / (PBF_NAME + '.md5')).write_text('%s  %s\n' % (digest, PBF_NAME))
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 2)
+        self.assertNotIn('already current', r.stdout)
+
+    def test_a_manifest_without_source_md5_builds(self):
+        self.previous_db()  # the old manifest has no source.md5
+        self.serve()
+        self.stub_builder()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 1)
+        self.assertNotIn('already current', r.stdout)
+
+    def test_an_incomplete_set_of_files_builds(self):
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        (self.out / 'tunnels-v1.json.gz').unlink()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 2)
+        self.assertTrue((self.out / 'tunnels-v1.json.gz').is_file())
 
     def test_missing_checksum_file_fails(self):
         self.serve(with_md5=False)

@@ -178,8 +178,9 @@ cmd_check() {
     if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then ok 'curl or wget (tunnel db refresh)'
     elif command -v python3 >/dev/null 2>&1; then ok 'no curl/wget: the tunnel db refresh fetches with python3 urllib'
     else bad 'tool missing: curl, wget or python3 (tunnel db refresh)'; fi
+    # pyosmium is needed only where the refresh runs; the script names it before any download
     if python3 -c 'import osmium' 2>/dev/null; then ok 'Python osmium (pyosmium, tunnel db refresh)'
-    else bad 'Python osmium missing (tunnel db refresh): pip install --user osmium'; fi
+    else echo 'note: no Python osmium (pyosmium): only the tunnel db refresh needs it (pip install --user osmium)'; fi
     # g10_soak.sh calls GNU time by this path
     if [ -x /usr/bin/time ]; then ok /usr/bin/time; else bad 'tool missing: /usr/bin/time (G10 soak)'; fi
     cc_v=$("$ARM_CC" -dumpversion 2>/dev/null)
@@ -313,6 +314,16 @@ try: print(json.load(open(sys.argv[1]))["source"]["osm_timestamp"])
 except Exception: print("unknown")' "$1/tunnels-v1.manifest.json" 2>/dev/null
 }
 
+tunnel_refresh() {  # the tunnel database of the latest OSM extract, or the kept one (REL_TUNNEL_REFRESH=keep)
+    if [ "${REL_TUNNEL_REFRESH:-refresh}" = keep ]; then
+        tunnel_note="tunnel db: NOT REFRESHED (REL_TUNNEL_REFRESH=keep): osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
+        echo "$tunnel_note"
+    else
+        x "$ROOT/aa-dr/tools/refresh_tunnel_db.sh" "$TUNNEL_DB_DIR"
+        tunnel_note="tunnel db: refreshed: osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
+    fi
+}
+
 cmd_aadr() {
     stages=$AADR_STAGES; shortened=
     while [ $# -gt 0 ]; do
@@ -333,17 +344,18 @@ cmd_aadr() {
         esac
     done
     case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
-    # The owner's rule: every release carries the OSM that is the latest at that time. Rebuild the
-    # tunnel database before anything reads TUNNEL_DB_DIR; a failed download, checksum or build
-    # stops the release, and REL_TUNNEL_REFRESH=keep releases with the existing database deliberately.
-    if [ "${REL_TUNNEL_REFRESH:-refresh}" = keep ]; then
-        tunnel_note="tunnel db: NOT REFRESHED (REL_TUNNEL_REFRESH=keep): osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
-        echo "$tunnel_note"
+    # The owner's rule: every release carries the OSM that is the latest at that time. The refresh
+    # (after preflight, so a release that fails there spends no download) comes before anything reads
+    # TUNNEL_DB_DIR; a failed download, checksum or build stops the release, and
+    # REL_TUNNEL_REFRESH=keep releases with the existing database deliberately. A host with no database
+    # yet refreshes first, because preflight needs the files the refresh makes.
+    if [ "${REL_TUNNEL_REFRESH:-refresh}" != keep ] && [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.bin" ]; then
+        tunnel_refresh
+        preflight
     else
-        x "$ROOT/aa-dr/tools/refresh_tunnel_db.sh" "$TUNNEL_DB_DIR"
-        tunnel_note="tunnel db: refreshed: osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
+        preflight
+        tunnel_refresh
     fi
-    preflight
     commit=$(git rev-parse HEAD) && short=$(git rev-parse --short HEAD) || die 'git rev-parse failed'
     version=$(git show HEAD:aa-dr/packaging/bundle-version) || die 'no committed bundle-version'
     n=1; while [ -e "$OUT/aadr-gates/$short-$n" ]; do n=$((n + 1)); done

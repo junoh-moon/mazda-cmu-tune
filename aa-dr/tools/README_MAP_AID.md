@@ -51,7 +51,14 @@ md5. `REL_TUNNEL_REFRESH=keep` in release.sh is the one deliberate override
 matches the server's checksum file; it is never redistributed. The shipped
 manifest's `source.osm_timestamp` says which data a release carries. The
 refresh is a build step, not verification: no test reads the refreshed files
-(see the private regression below for its fixed input).
+(see the private regression below for its fixed input). Repeated calls on
+the same day do not rebuild: when the three files exist and the manifest's
+`source.md5` equals the server's checksum, the script prints the summary with
+old = new and "already current". A release that crosses Geofabrik's daily
+republish rebuilds once more, so the later gate ZIPs carry a newer database
+than the pinned ZIP. pyosmium is needed only where the refresh actually runs
+(`release.sh check` and `unified` do not need it); the builder runs under
+`nice -n 10`.
 
 Legal: the `json.gz`, the manifest and the `.bin` are an ODbL 1.0 derived
 database of OpenStreetMap data. Any distribution must carry the ODbL notice

@@ -9,7 +9,8 @@
 # tunnels-v1.manifest.json with tools/osm_tunnels.py (today's manifest parameters:
 # default road classes, simplify 2 m, max chain 30 km, .bin from 500 m) and renames
 # the three files into OUTPUT_DIR only after a complete build, so a failed run leaves
-# the previous database untouched. One summary line on stdout: old and new
+# the previous database untouched. When the output already holds all three files and the manifest's
+# source.md5 equals the server's checksum, nothing is built ("already current"). One summary line on stdout: old and new
 # osm_timestamp, chain counts, .bin bytes and .bin md5. Every failure exits non-zero
 # with the cause on stderr; release.sh stops the release on it (REL_TUNNEL_REFRESH=keep
 # there releases with the existing database deliberately).
@@ -126,10 +127,27 @@ else
     old_bytes='-'; old_md5='-'
 fi
 
+# 3b. all three files there and built from this very extract (manifest source.md5 = the server's
+# checksum): nothing to build; the owner's recipe calls release.sh aadr several times per release
+if [ -f "$OUT_DIR/tunnels-v1.json.gz" ] && [ -f "$OUT_DIR/tunnels-v1.bin" ] && [ -f "$OUT_DIR/tunnels-v1.manifest.json" ]; then
+    have_sum=$(python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["source"]["md5"])
+except Exception:
+    pass' "$OUT_DIR/tunnels-v1.manifest.json" 2>/dev/null | tr 'A-Z' 'a-z')
+    if [ -n "$have_sum" ] && [ "$have_sum" = "$remote_sum" ]; then
+        echo "refresh_tunnel_db: already current (built from extract md5 $remote_sum):" \
+             "osm_timestamp $old_ts -> $old_ts; chains $old_chains -> $old_chains;" \
+             "bin bytes $old_bytes -> $old_bytes; bin md5 $old_md5 -> $old_md5"
+        exit 0
+    fi
+fi
+
 # 4. build in a temporary directory beside the output (same filesystem), check, rename
 mkdir -p "$OUT_DIR" || die "cannot create $OUT_DIR"
 TMPDIR_BUILD=$(mktemp -d "$OUT_DIR/.refresh-tunnel.XXXXXX") || die "cannot create a build directory under $OUT_DIR"
-$BUILDER "$PBF" --out "$TMPDIR_BUILD/tunnels-v1.json.gz" --bin "$TMPDIR_BUILD/tunnels-v1.bin" ||
+NICE=; ! command -v nice >/dev/null 2>&1 || NICE='nice -n 10'
+$NICE $BUILDER "$PBF" --out "$TMPDIR_BUILD/tunnels-v1.json.gz" --bin "$TMPDIR_BUILD/tunnels-v1.bin" ||
     die "the database builder failed: $BUILDER (its output is above)"
 for f in tunnels-v1.json.gz tunnels-v1.bin tunnels-v1.manifest.json; do
     [ -s "$TMPDIR_BUILD/$f" ] || die "the builder did not write $f"

@@ -68,3 +68,4 @@ SAVE LOGS의 `stock-resume.txt`와 INSTALL 기록은 최근 순정 오디오 선
 
 진단용 설정 사본에는 `TDE_TRIG_TEST_MODE`와 AA 패치의 `touch`, `use_protocol_v1_6`, `block_headunit_media_play` 참·거짓 값만 기록합니다. 순정 시작 파일과 복구용 원본 사본은 그대로 보관합니다.
 설정 파일이 없으면 회수 묶음에 `persist/` 디렉터리를 보관하고 `collection.txt`에 `persist/testmode.conf=missing`을 기록합니다.
+읽을 프로세스 통계가 없으면 `collection.txt`에 `processes=unavailable` 한 줄을 남깁니다. 이 경우 빈 목록과 종료 코드 파일이 USB 공간을 차지하지 않습니다.

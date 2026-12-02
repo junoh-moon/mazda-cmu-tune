@@ -262,6 +262,15 @@ class DebugExportTests(unittest.TestCase):
             self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/maps.txt')).read(),
                              b'authored mapped libmx5dr.so\n')
 
+    def test_missing_process_stats_use_only_the_collection_report(self):
+        self.assertFalse(any((self.root / 'proc').glob('[0-9]*/stat')))
+        with self.archive(self.run_export()) as tar:
+            sidecars = sorted(Path(m.name).name for m in tar
+                              if m.name.endswith(('/processes.txt', '/processes.exit')))
+            self.assertEqual(sidecars, [], 'empty process capture took space on USB')
+            report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('processes=unavailable', report.splitlines())
+
     def test_process_list_exposes_ticks_without_helper_arguments(self):
         # Layout from the kernel stat used in tests/car_fixture_test.sh.
         proc = self.root / 'proc/765'

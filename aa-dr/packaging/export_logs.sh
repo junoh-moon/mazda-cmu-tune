@@ -355,7 +355,11 @@ bounded_command() {
 # The CMU BusyBox ps includes all command arguments, including link probes.
 # Read stat instead. RSS is in pages; utime and stime are kernel ticks.
 process_summary() {
-    awk 'BEGIN {
+    if [ "$#" -eq 1 ] && [ ! -r "$1" ]; then
+        printf 'processes=unavailable\n' >> "$report"
+        return
+    fi
+    bounded_command processes awk 'BEGIN {
         print "pid comm utime stime rss_pages"
         for (i=1;i<ARGC;i++) {
             path=ARGV[i]
@@ -368,9 +372,9 @@ process_summary() {
             close(path)
         }
         exit
-    }' "$ROOT"/proc/[0-9]*/stat
+    }' "$@"
 }
-bounded_command processes process_summary
+process_summary "$ROOT"/proc/[0-9]*/stat
 if [ -z "$ROOT" ]; then
     bounded_command uname uname -a
     bounded_command kernel-log dmesg

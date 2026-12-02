@@ -178,7 +178,7 @@ struct ProcessScheduler {
             const unsigned tid=std::strtoul(entry->d_name,0,10);
             if(!tid)continue;
             char path[64];
-            std::snprintf(path,sizeof path,"/proc/self/task/%u/schedstat",tid);
+            snprintf(path,sizeof path,"/proc/self/task/%u/schedstat",tid);
             FILE* file=std::fopen(path,"r");
             if(!file) {
                 if(errno!=ENOENT)readable=false;

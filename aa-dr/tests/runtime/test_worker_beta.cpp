@@ -243,9 +243,11 @@ static double fix_kmh(unsigned ms) {
 // written without fsync, third review).
 static std::atomic<int> hook_active(0);
 static std::atomic<int> hook_calls(0);
+static thread_local bool expect_store_fsync;
 static void slow_fsync() {
     hook_calls.fetch_add(1);hook_active.store(1);
     struct timespec t={3,0};nanosleep(&t,0);
+    expect_store_fsync=true;
     hook_active.store(0);
 }
 // Hold the real fsync step until the worker handles stop or audit fault.
@@ -253,7 +255,6 @@ static void slow_fsync() {
 static pthread_mutex_t fsync_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fsync_released=PTHREAD_COND_INITIALIZER;
 static bool release_fsync;
-static thread_local bool expect_store_fsync;
 static std::atomic<unsigned> completed_store_fsyncs(0);
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd) {
@@ -502,6 +503,24 @@ static Rows read_rows(const std::string& logs) {
     return r;
 }
 static bool has_text(const std::string& s,const char* t) { return s.find(t)!=std::string::npos; }
+// The mailbox publishes completion before the worker collects and journals it.
+static bool park_rewrite_written(const std::string& logs,uint64_t parked_at) {
+    std::ifstream trace((logs+"/trace.0.jsonl").c_str());
+    std::string line;
+    while(std::getline(trace,line)) {
+        if(trace.eof())break; // Retry a partial last row on the next fix.
+        if(!has_text(line,"\"kind\":\"g3_store\"") || !has_text(line,"\"event\":\"written\",\"seq\":2,"))continue;
+        const size_t at=line.find("\"start_ns\":");
+        assert(at!=std::string::npos);
+        const uint64_t began=strtoull(line.c_str()+at+11,0,10);
+        const bool off=has_text(line,"\"off\":1"),sync=has_text(line,"\"sync\":1,");
+        fprintf(stderr,"g3_park: seq=2 sync=%d ignition_off=%d parked_ms=%.1f\n",
+                int(sync),int(off),(double(began)-double(parked_at))/1e6);
+        assert(sync && !off && began>=parked_at+60000000000ULL && "expected the 60 s parked rewrite");
+        return true;
+    }
+    return false;
+}
 static bool has(const Rows& r,const char* t) {
     for(size_t i=0;i<r.transitions.size();++i)if(r.transitions[i]==t)return true;
     return false;
@@ -858,10 +877,16 @@ int main(int argc,char** argv) {
     const unsigned gap_end=scenario=="cadence_gap"?23000:18500;
     const bool cadence=lost_gap || scenario=="cadence_gap_speed";
     const bool shifted=!nofix && !cadence && scenario!="no_anchor" && !g3_send_case;
+    const bool g3_park=scenario=="g3_park";
+    // A later park makes the capture-stop test depend on the actual fsync.
+    const unsigned park_at_ms=scenario=="g3_stop"?6000:2000;
+    const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
+    // For g3_park the end is a watchdog: 30 s after the rewrite becomes eligible.
+    const unsigned park_watchdog_ms=park_at_ms+fsync_watch_ms+30000;
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
                                 (scenario=="reverse_reset"||scenario=="reverse_reset_nogap")?9600:
                                 scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
-                                scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
+                                scenario=="cadence_gap_speed"?16000:g3_park?park_watchdog_ms:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?125000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
     // The product sees an authored 20 ms step after each offer and worker
@@ -877,9 +902,6 @@ int main(int argc,char** argv) {
     }
     if(paced)stepped_begin(start);
     const bool g3_move=scenario=="g3_move";
-    // A later park makes the capture-stop test depend on the actual fsync.
-    const unsigned park_at_ms=scenario=="g3_stop"?6000:2000;
-    const unsigned fsync_watch_ms=mx5::runtime::G3_FSYNC_MIN_STOP_NS/1000000ULL;
     uint64_t last_move_yaw_ns=0,move_yaw_gap_ns=0,move_yaw_gap_start=0;
     // reverse_reset: the stamp of the last yaw offered before the authored
     // gap (motion resumes at 5920). The reset-window assertion requires the
@@ -1138,7 +1160,10 @@ int main(int argc,char** argv) {
             }
             // Gap cases withhold wheels only: yaw continues, so a yaw break
             // cannot end the window before the wheel-staleness decision.
-            send_beta_motion(sender,sequence,ms,now,pre_ms,wheel_kmh,send_reverse,
+            // g3_park authors uninterrupted parked motion. A late feeder wake
+            // must not timestamp its queued samples as a yaw hole (ignition off).
+            // The worker, store and journal still run on the real clock.
+            send_beta_motion(sender,sequence,ms,g3_park?due:now,pre_ms,wheel_kmh,send_reverse,
                              contradict || (reset_scenario?ms==pre_ms+200:ms==pre_ms),0,motion_gap);
         }
         if(prelude) {
@@ -1177,7 +1202,7 @@ int main(int argc,char** argv) {
             if(lost ? t%200==0 : t%500==0)oem_call(ms,lost?0:1);
             continue;
         }
-        if(scenario=="g3_park" || scenario=="g3_garage") {
+        if(g3_park || scenario=="g3_garage") {
             // g3_garage (garage carry on): the same POSITION schedule; the car
             // drives off again at 67 s (departure mark while moving).
             // Moving fixes until 2 s, then parked: the stored no-fix value
@@ -1189,6 +1214,13 @@ int main(int argc,char** argv) {
                 const bool stored=t>=2000 && t<19000;
                 const bool replaced=oem_call(ms,1,stored);
                 if(!stored)assert(!replaced);
+                if(g3_park && g3_mailbox.done_seq.load()>=2 &&
+                   park_rewrite_written(logs,start+uint64_t(PRELUDE+park_at_ms)*1000000ULL))break;
+            }
+            if(g3_park && ms==end_ms) {
+                fprintf(stderr,"g3_park: missing written seq=2 sync=1 at %u ms; pending=%u done_seq=%u fsyncs=%u\n",
+                        ms,g3_mailbox.pending.load(),g3_mailbox.done_seq.load(),completed_store_fsyncs.load());
+                assert(!"G3 parked rewrite was not journaled before the watchdog");
             }
             continue;
         }
@@ -2001,11 +2033,8 @@ int main(int argc,char** argv) {
         // G3 record-only (validation/G3_RECORD_ONLY_2026-10-11.md). Every
         // scenario: the boot decision is journaled and nothing was stored
         // before; the sends above are checked by the unchanged assertions.
-        // No scenario but g3_park has a stop of >= 15 s, so none writes.
-        // g3_park: exactly one parked record, only after BETA left the NO_FIX
-        // overlay (never while replacing), written by the store thread in 3 s
-        // while the journal writer (no beta_journal_lag row) and the worker
-        // (beta_summary at most 1.6 s apart) carried on.
+        // g3_park: the short parked write and its synced rewrite follow the
+        // return from NO_FIX. The writer and worker keep up through the fsync.
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         bool boot_field=false,missing=false,failed=false,armed_after_nofix=false,written_while_replacing=false;
         bool lagging=false,prev_row=false;
@@ -2216,15 +2245,16 @@ int main(int argc,char** argv) {
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ENGAGED,clock_ns(0),true,false),"beta_replacing"));
             timing_inconclusive=lag_check(scenario,lagging,max_summary_gap);   // last: every logic check above ran
         } else if(scenario=="g3_park") {
-            printf("g3_park: written=%u with_fsync=%u hook_calls=%d last_latency_ms=%.0f max_summary_gap_ms=%llu lagging=%d\n",
+            printf("g3_park: written=%u with_fsync=%u hook_calls=%d last_latency_ms=%.0f max_summary_gap_ms=%llu lagging=%d fsyncs=%u\n",
                    written,written_sync,hook_calls.load(),latency_ms,(unsigned long long)(max_summary_gap/1000000ULL),
-                   int(lagging));
+                   int(lagging),completed_store_fsyncs.load());
             // Review P1: the previous-product-boot token is swapped also with
             // the g3-garage-off marker (this scenario runs with it).
             { char boot[37];mx5::runtime::read_boot_id(boot);
               std::ifstream tf((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str());std::string token;std::getline(tf,token);
               assert(garage_off && (strlen(boot)!=36 || token==std::string("mx5g3start 1 ")+boot)); }
             // The 15 s write ran no fsync (no hook call), the 60 s write did.
+            assert(completed_store_fsyncs.load()==1 && "G3 parked rewrite must complete its real fsync");
             assert(written==2 && written_sync==1 && hook_calls.load()==1 && latency_ms>=2900 &&
                    load==mx5::runtime::G3_LOAD_OK && stored.state=='S' &&
                    stored.seq==2 && stored.flags==(mx5::runtime::G3_FLAG_HEADING|mx5::runtime::G3_FLAG_POSITION));

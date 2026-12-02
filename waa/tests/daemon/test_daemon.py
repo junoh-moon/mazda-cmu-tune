@@ -3760,7 +3760,7 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         first = self.state / "volatile.first"
         fault = first.read_bytes()
         self.assertEqual((self.state / "volatile.snap").read_bytes(), fault)
-        wait_for(lambda: not stop.exists())  # the first worker's down has finished
+        wait_for(lambda: not stop.exists())  # down consumed the first worker's stop marker
         (self.ap / "ready-on-up").touch()
         self.hangup()
         self.bca_barrier()
@@ -3770,6 +3770,10 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         wait_for(lambda: not stop.exists())  # down follows all captures for this loss
         self.daemon.kill()
         self.daemon.wait(5)
+        # The export fixture represents a later boot. The recovery child can
+        # still hold the lifetime lock after down unlinks stop and the coordinator dies.
+        with (self.state / "lock").open("rb") as lock:
+            subprocess.run(["flock", "-w", "6", "0"], stdin=lock, check=True)
 
         stamps = re.findall(rb"^\d+ ap_checkpoint ap_ready_ms=(\d+) ", self.log().encode(), re.M)
         self.assertEqual(len(stamps), 2)

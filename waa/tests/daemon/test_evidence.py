@@ -83,7 +83,7 @@ class Evidence(test_daemon.Trial):
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(15), 0)
         first = first_path.read_text()
-        reason = f"00:20:00.000 Std[] ::AAP_SESSION:: cert_time={cert_time}"
+        reason = f"00:20:00.000 Std[] Info ERR::AAP_SESSION:: cert_time={cert_time}"
         self.assertIn(reason, first.splitlines())
         self.assertNotIn("fixture-certificate-subject", first)
         self.assertNotIn(reason, (self.state / "volatile.snap").read_text().splitlines())

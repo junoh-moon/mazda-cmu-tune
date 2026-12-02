@@ -34,6 +34,25 @@ the ordinary BETA DR). Record its md5 in the release record; the manifest
 describes the `json.gz` only. The evaluator reads the `json.gz`, the CMU only
 the `.bin`: a rebuilt database replaces both together.
 
+### Release refresh (`tools/refresh_tunnel_db.sh`)
+
+The release rule is "at every release, use the OSM that is the latest at that
+time": `release.sh aadr` runs `tools/refresh_tunnel_db.sh "$TUNNEL_DB_DIR"`
+before anything reads the database. One command, no arguments needed; it
+downloads the extract and the `.md5` Geofabrik publishes beside it, verifies
+the checksum, rebuilds the three files with today's manifest parameters and
+renames them into place only after a complete build (a failed run leaves the
+previous database; release.sh stops and names the cause). It prints one
+summary line: old and new `osm_timestamp`, chain counts, `.bin` bytes and
+md5. `REL_TUNNEL_REFRESH=keep` in release.sh is the one deliberate override
+(the gate summary then says NOT REFRESHED with the database's
+`osm_timestamp`). The extract is cached under
+`${XDG_CACHE_HOME:-$HOME/.cache}/mazda-aa-dr-osm/` and reused while its md5
+matches the server's checksum file; it is never redistributed. The shipped
+manifest's `source.osm_timestamp` says which data a release carries. The
+refresh is a build step, not verification: no test reads the refreshed files
+(see the private regression below for its fixed input).
+
 Legal: the `json.gz`, the manifest and the `.bin` are an ODbL 1.0 derived
 database of OpenStreetMap data. Any distribution must carry the ODbL notice
 ("Contains information from OpenStreetMap, (c) OpenStreetMap contributors"),
@@ -46,7 +65,8 @@ and under 100 MB RSS for the 2026-10-13 extract (276 MB). Do not replace the
 node pass by `osmium.filter.IdFilter`: its id bitmap needs about 1.5 GB.
 The manifest records the source file name, OSM timestamp, md5, counts and the
 ODbL attribution. Refresh it about once a year (tunnel ways change; a missing
-tunnel only means "no match").
+tunnel only means "no match") — a release does it by itself through
+`tools/refresh_tunnel_db.sh` (above).
 
 ## 2. Evaluator (`tools/map_aid_eval.py`, standard library only)
 
@@ -72,5 +92,12 @@ outage: duration, return jump, cross-track, lock, release, chain length and
 the sensor-only jump); without `--map` it is the ordinary BETA DR.
 
 Tests: `tests/tools/test_map_aid.py` (synthetic fixtures; the pyosmium
-fixture test is skipped without pyosmium). Private regression:
-`MX5DR_MAP_AID_LOGS=private-data/vehicle-logs MX5DR_MAP_AID_DB=private-data/osm/tunnels-v1.json.gz make test-tools`.
+fixture test is skipped without pyosmium) and
+`tests/tools/test_refresh_tunnel_db.py` (the release refresh script, on
+local fixtures). Private regression:
+`MX5DR_MAP_AID_LOGS=private-data/vehicle-logs
+MX5DR_MAP_AID_DB=private-data/osm/tunnels-v1-2026-10-13.json.gz make test-tools`.
+The regression's numbers are the two 2026-10-14 studies, so it reads a kept
+copy of the October database, not the refreshed one: a release refresh
+replaces `tunnels-v1.json.gz` in place and leaves
+`tunnels-v1-2026-10-13.json.gz` untouched.

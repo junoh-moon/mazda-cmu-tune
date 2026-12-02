@@ -174,6 +174,12 @@ cmd_check() {
     # the waa receiver and vwin gates make the fixture phone's TLS identities with it
     if python3 -c 'import cryptography' 2>/dev/null; then ok 'Python cryptography'
     else bad 'Python cryptography missing (waa receiver and vwin gates)'; fi
+    # the tunnel database refresh (aa-dr/tools/refresh_tunnel_db.sh) downloads and rebuilds
+    if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then ok 'curl or wget (tunnel db refresh)'
+    elif command -v python3 >/dev/null 2>&1; then ok 'no curl/wget: the tunnel db refresh fetches with python3 urllib'
+    else bad 'tool missing: curl, wget or python3 (tunnel db refresh)'; fi
+    if python3 -c 'import osmium' 2>/dev/null; then ok 'Python osmium (pyosmium, tunnel db refresh)'
+    else bad 'Python osmium missing (tunnel db refresh): pip install --user osmium'; fi
     # g10_soak.sh calls GNU time by this path
     if [ -x /usr/bin/time ]; then ok /usr/bin/time; else bad 'tool missing: /usr/bin/time (G10 soak)'; fi
     cc_v=$("$ARM_CC" -dumpversion 2>/dev/null)
@@ -301,6 +307,12 @@ stage_evidence() {  # the evidence files that hold a stage's checks
     esac
 }
 
+tunnel_osm_timestamp() {  # the manifest's source.osm_timestamp, or unknown
+    python3 -c 'import json, sys
+try: print(json.load(open(sys.argv[1]))["source"]["osm_timestamp"])
+except Exception: print("unknown")' "$1/tunnels-v1.manifest.json" 2>/dev/null
+}
+
 cmd_aadr() {
     stages=$AADR_STAGES; shortened=
     while [ $# -gt 0 ]; do
@@ -321,6 +333,16 @@ cmd_aadr() {
         esac
     done
     case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
+    # The owner's rule: every release carries the OSM that is the latest at that time. Rebuild the
+    # tunnel database before anything reads TUNNEL_DB_DIR; a failed download, checksum or build
+    # stops the release, and REL_TUNNEL_REFRESH=keep releases with the existing database deliberately.
+    if [ "${REL_TUNNEL_REFRESH:-refresh}" = keep ]; then
+        tunnel_note="tunnel db: NOT REFRESHED (REL_TUNNEL_REFRESH=keep): osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
+        echo "$tunnel_note"
+    else
+        x "$ROOT/aa-dr/tools/refresh_tunnel_db.sh" "$TUNNEL_DB_DIR"
+        tunnel_note="tunnel db: refreshed: osm_timestamp $(tunnel_osm_timestamp "$TUNNEL_DB_DIR")"
+    fi
     preflight
     commit=$(git rev-parse HEAD) && short=$(git rev-parse --short HEAD) || die 'git rev-parse failed'
     version=$(git show HEAD:aa-dr/packaging/bundle-version) || die 'no committed bundle-version'
@@ -353,6 +375,7 @@ G11_CAND_ARGS='${G11_CAND_ARGS:-}'"
     begin_summary "$W/SUMMARY.txt" "AA DR $version gate run ${W##*/}" "commit $commit" \
         "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS' REL_WIRELESS=${REL_WIRELESS:-}" \
         "  G11_BASE_COMMIT=$G11_BASE_COMMIT G11_BASE_ARGS='${G11_BASE_ARGS:-}' G11_CAND_ARGS='${G11_CAND_ARGS:-}' previous=$REL_PREVIOUS_TAG" \
+        "$tunnel_note" \
         "shortened:${shortened:- no}"
 
     dbus_env

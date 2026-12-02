@@ -108,6 +108,28 @@ def check_tracked_g11():
           'release.conf sets the candidate G11 arguments against v1.0.19 (%r)' % tracked)
 
 
+def check_tunnel_refresh():
+    # The owner's rule: every release carries the latest OSM extract's tunnel database. The
+    # refresh must be scheduled before the gate run copies TUNNEL_DB_DIR into the fresh clone,
+    # and the explicit override must keep the existing database and say so in the summary.
+    env = dict(os.environ, RELEASE_DRY_RUN='1')
+    run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT, env=env,
+                         capture_output=True, text=True, timeout=300)
+    lines = run.stdout.splitlines()
+    refresh = [i for i, l in enumerate(lines) if 'refresh_tunnel_db.sh' in l]
+    copy = [i for i, l in enumerate(lines) if 'cp' in l and 'tunnels-v1.bin' in l]
+    check(bool(refresh) and bool(copy) and refresh[0] < copy[0],
+          'the dry run schedules the tunnel db refresh before the database copy (%s vs %s)' % (refresh, copy))
+    check(not any('NOT REFRESHED' in l for l in lines), 'a scheduled refresh does not say NOT REFRESHED')
+    run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT,
+                         env=dict(env, REL_TUNNEL_REFRESH='keep'), capture_output=True, text=True, timeout=300)
+    lines = run.stdout.splitlines()
+    check(run.returncode == 0 and not any('refresh_tunnel_db.sh' in l for l in lines),
+          'REL_TUNNEL_REFRESH=keep schedules no tunnel db refresh (rc %d)' % run.returncode)
+    check(any('NOT REFRESHED' in l for l in lines),
+          'the kept database says NOT REFRESHED with its osm_timestamp')
+
+
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
@@ -134,6 +156,7 @@ def main():
           'check prints both G11 argument sets')
     check_stock_inputs(env)
     check_stock_skip()
+    check_tunnel_refresh()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]

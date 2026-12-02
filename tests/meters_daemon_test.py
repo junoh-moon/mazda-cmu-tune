@@ -1663,9 +1663,10 @@ def busy_port_test(exe, tmp):
         text = open(log).read() if os.path.exists(log) else ''
         check(d.poll() is None, 'busy port: the daemon keeps waiting instead of exiting')
         check(f'bind/listen 127.0.0.1:{port} busy' in text and
-              set(re.findall(rf'port {port} held: tcp state=(\w+) uid=\d+ inode=\d+$', text, re.M)) == {'0A', '01'} and
+              set(re.findall(rf'port {port} held: tcp state=(\w+) uid=\d+ inode=\d+ loopback=yes rport=([A-F0-9]{{4}})$', text, re.M)) ==
+              {('0A', '0000'), ('01', f'{peer.getsockname()[1]:04X}')} and
               'remote=' not in text and 'local=' not in text,
-              'busy port: listening and connected sockets logged without endpoints')
+              'busy port: loopback and remote port identify the holder without addresses')
         check(os.path.exists(os.path.join(tmp, 'pid_busy')), 'busy port: pid file already written (meters off can stop it)')
         peer.close()
         connected.close()

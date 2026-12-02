@@ -2873,7 +2873,7 @@ static void on_term(int s)
 static void port_holders(int port)
 {
     static const char *const files[] = {"/proc/net/tcp", "/proc/net/tcp6"};
-    char line[512], local[64], st[8], uid[16], ino[24];
+    char line[512], local[64], remote[64], st[8], uid[16], ino[24];
     unsigned k;
     int found = 0;
     for (k = 0; k < 2; k++) {
@@ -2882,12 +2882,20 @@ static void port_holders(int port)
         if (!fgets(line, sizeof line, f)) { fclose(f); continue; }   /* header */
         while (fgets(line, sizeof line, f)) {
             char *c;
-            unsigned lp;
+            unsigned lp, rp;
             /* sl local rem st tx:rx tr:when retrnsmt uid timeout inode */
-            if (sscanf(line, " %*s %63s %*s %7s %*s %*s %*s %15s %*s %23s", local, st, uid, ino) != 4) continue;
+            if (sscanf(line, " %*s %63s %63s %7s %*s %*s %*s %15s %*s %23s", local, remote, st, uid, ino) != 5) continue;
             c = strrchr(local, ':');
             if (!c || sscanf(c + 1, "%x", &lp) != 1 || (int)lp != port) continue;
-            logf_("port %d held: %s state=%s uid=%s inode=%s", port, k ? "tcp6" : "tcp", st, uid, ino);
+            *c = 0;
+            /* /proc/net/tcp{,6} prints each 32-bit address word in host order on this ARM. */
+            int loopback = !strcmp(local, "00000000000000000000000001000000") ||
+                ((strlen(local) == 8 || (strlen(local) == 32 &&
+                  !strncmp(local, "0000000000000000FFFF0000", 24))) && !strcmp(c - 2, "7F"));
+            c = strrchr(remote, ':');
+            if (!c || sscanf(c + 1, "%4x", &rp) != 1) continue;
+            logf_("port %d held: %s state=%s uid=%s inode=%s loopback=%s rport=%04X",
+                  port, k ? "tcp6" : "tcp", st, uid, ino, loopback ? "yes" : "no", rp);
             found++;
         }
         fclose(f);

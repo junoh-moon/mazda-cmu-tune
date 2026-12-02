@@ -290,10 +290,14 @@ exec /bin/sh "$@"
         # trial with its stock applets under PRoot, injecting only df's
         # POSIX response to represent each size without a physical stick.
         stock = CAR_BUSYBOX.parent.parent
-        arm = Path(os.environ['MX5DR_ARM_BUILD'])
+        # The packaging suite also runs without a build (make test-packaging).
+        arm = Path(os.environ.get('MX5DR_ARM_BUILD', '/nonexistent'))
+        proot = os.environ.get('MX5DR_PROOT')
+        if not (arm / 'mx5dr-sha256').is_file() or not proot:
+            self.skipTest('Set MX5DR_ARM_BUILD and MX5DR_PROOT to run the trial in the stock shell')
         shutil.copy2(arm / 'mx5dr-sha256', self.f.usb / 'mx5dr-sha256')
         self.f.env['PROOT_NO_SECCOMP'] = '1'
-        self.shell = [os.environ['MX5DR_PROOT'], '-q', QEMU, '-r', str(stock),
+        self.shell = [proot, '-q', QEMU, '-r', str(stock),
                       '-b', tempfile.gettempdir(), '-b', '/dev', '-b', '/proc', '-w', '/',
                       '/usr/bin/env', f'PATH={self.bin}:/bin:/usr/bin:/sbin:/usr/sbin', '/bin/sh']
         self.tool('df', '''

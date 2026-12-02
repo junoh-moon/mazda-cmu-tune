@@ -67,8 +67,12 @@ mkdir -p "$b"
 say "G10 soak: seconds=$seconds boots=$boots log_bytes=$logbytes nice=$nicelvl commit=$(git rev-parse HEAD 2>/dev/null) dirty=$(git status --porcelain -- src tests | wc -l)"
 # shellcheck disable=SC2086
 "$cc" -std=c99 $warn -pedantic $arch -Isrc/core -c src/core/dr_core.c -o "$b/core.o" &&
-"$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/gates/soak_worker.cpp -ldl -pthread -lrt -lm -o "$b/soak-worker" &&
-"$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/runtime/test_worker_beta.cpp -ldl -pthread -lrt -lm -o "$b/worker-beta-test" ||
+# test_worker_beta.cpp (also inside soak_worker.cpp) is the stepped-clock test build of
+# the Makefile and run_arm_all.sh: the same define, fixture and fsync wrap. The soak
+# never switches the stepped clock on, so its time stays real.
+step='-DMX5DR_TEST_STEP_CLOCK tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync'
+"$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/gates/soak_worker.cpp $step -ldl -pthread -lrt -lm -o "$b/soak-worker" &&
+"$cxx" -std=c++11 $warn $arch -Isrc $srcs "$b/core.o" tests/runtime/test_worker_beta.cpp $step -ldl -pthread -lrt -lm -o "$b/worker-beta-test" ||
     { say 'G10: FAIL (build)'; exit 1; }
 rc=0
 wait_load

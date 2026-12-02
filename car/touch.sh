@@ -2034,7 +2034,7 @@ cannot() {
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 # Record which launcher settings were supplied, without copying their values.
-log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '$1 == \"Cpus_allowed_list:\" {print $2}' /proc/$$/status 2>/dev/null)"
+log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore

@@ -154,15 +154,22 @@ if [ -x "$M/md5sum" ]; then mv "$M/md5sum" "$M/md5sum.real"; else ln -s /usr/bin
 cat > "$M/md5sum" <<'SH'
 #!/bin/sh
 if [ -f "$CMUTUNE_ROOT/timed-pick" ]; then
-    # The selector reads the three files side by side. The stock module's time is taken before the
-    # firmware hash starts: that start is the event after which the copy's clock may advance.
+    # The selector reads the three files side by side: the stock module's hash returns only once the
+    # copy's hash has started, and the copy's clock advances only once the firmware hash has started
+    # (the stock module's time is taken before that). Events, each with a bound that leaves a note.
+    await() {
+        n=0
+        while [ ! -f "$CMUTUNE_ROOT/$1" ] && [ "$n" -lt 100 ]; do /bin/sleep .05; n=$((n + 1)); done
+        [ -f "$CMUTUNE_ROOT/$1" ] || echo "$2" >> "$CMUTUNE_ROOT/timed-order"
+    }
     case "${1:-}" in
-        */wl12xx.ko) printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
+        */wl12xx.ko)
+            await timed-copy-started 'the copy hash did not start beside the stock module hash'
+            printf '101.03 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
         */wl128x-fw-4-sr.bin) : > "$CMUTUNE_ROOT/timed-stock-read";;
         */wl12xx-diag.ko)
-            n=0
-            while [ ! -f "$CMUTUNE_ROOT/timed-stock-read" ] && [ "$n" -lt 100 ]; do /bin/sleep .05; n=$((n + 1)); done
-            [ -f "$CMUTUNE_ROOT/timed-stock-read" ] || echo 'no firmware hash beside the copy hash' > "$CMUTUNE_ROOT/timed-order"
+            : > "$CMUTUNE_ROOT/timed-copy-started"
+            await timed-stock-read 'no firmware hash beside the copy hash'
             printf '101.08 0.00\n' > "$CMUTUNE_ROOT/proc/uptime";;
     esac
 fi
@@ -228,18 +235,21 @@ map() {   # file from to expected-count
     [ "$n" = "$4" ] || { bad "map $2: $n lines, expected $4 (the stock script changed?)"; return; }
     sed "s#$2#$3#g" "$1" > "$1.m" && mv "$1.m" "$1"
 }
-W=$T/start_wifi.sh
-map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
-map "$W" '< /proc/modules' "< $F/proc/modules" 1
-map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
-map "$W" 'FW_RAM=/var/run/cmutune-radio-fw' "FW_RAM=$F/var/run/cmutune-radio-fw" 1
-map "$W" 'radio_lock=/tmp/.mx5dr-mount.lock' "radio_lock=$F/tmp/.mx5dr-mount.lock" 1
-map "$W" 'radio_report=/tmp/cmutune-radio' "radio_report=$F/tmp/cmutune-radio" 1
-map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
-map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
-map "$W" /var/run/start_wifi_ready "$F/var/run/start_wifi_ready" 1
-map "$W" /data_persist/testmode.conf "$F/data_persist/testmode.conf" 1
-chmod +x "$W"
+map_launcher() {
+    W=$1
+    map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
+    map "$W" '< /proc/modules' "< $F/proc/modules" 1
+    map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
+    map "$W" 'FW_RAM=/var/run/cmutune-radio-fw' "FW_RAM=$F/var/run/cmutune-radio-fw" 1
+    map "$W" 'radio_lock=/tmp/.mx5dr-mount.lock' "radio_lock=$F/tmp/.mx5dr-mount.lock" 1
+    map "$W" 'radio_report=/tmp/cmutune-radio' "radio_report=$F/tmp/cmutune-radio" 1
+    map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
+    map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
+    map "$W" /var/run/start_wifi_ready "$F/var/run/start_wifi_ready" 1
+    map "$W" /data_persist/testmode.conf "$F/data_persist/testmode.conf" 1
+    chmod +x "$W"
+}
+map_launcher "$T/start_wifi.sh"
 ST=$F/data_persist/cmu-tune/radio/state
 PICK=$F/data_persist/cmu-tune/radio/pick
 PICK_SCRIPT=$PICK.script
@@ -287,6 +297,26 @@ if [ "${2:-}" = --base-update ]; then
         '[ ! -e "$rd/want" ] && [ ! -e "$rd/want.seed" ] && [ ! -e "$rd/.want.new" ]'
     exit "$failn"
 fi
+
+# INSTALL can replace the launcher and selector separately.
+mkdir -p "$T/legacy/patches" "$T/legacy/car"
+for tag in v1.6.9 v1.6.10; do
+    for file in patches/radio_select.py patches/start_wifi_radio.sh car/radio-pick; do
+        git -C "$REPO" show "$tag:$file" > "$T/legacy/$file" || exit 1
+    done
+    python3 -I "$T/legacy/patches/radio_select.py" "$STOCKW" "$T/legacy-start" "$STOCKC" "$T/legacy-config" || exit 1
+    for legacy in selector launcher; do
+        fresh; arm
+        if [ "$legacy" = selector ]; then cp "$T/legacy/car/radio-pick" "$PICK_SCRIPT"
+        else map_launcher "$T/legacy-start"
+        fi
+        wifi
+        check "mixed update with $tag $legacy spends one verified attempt" \
+            'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 1 ] && said | grep -q "^radio_pick driver=diag reason=armed out=1 fw=stock"' \
+            'trace; said; cat "$T/out"'
+        W=$T/start_wifi.sh
+    done
+done
 
 matrix() {
     fresh; arm || return 1

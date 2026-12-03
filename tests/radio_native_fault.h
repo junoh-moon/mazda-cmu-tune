@@ -56,6 +56,10 @@ static int barrier(const char *point, const char *side)
 }
 static int fixture_insert(const char *name)
 {
+    char text[4200];
+    snprintf(text, sizeof(text), "insmod %s\n", name);
+    if (getenv("CASE_DIR"))
+        marker("operands", text, 1);
     pid_t p = fork();
     int status;
     if (!p) {
@@ -80,3 +84,34 @@ static void fixture_cancel(pid_t pid)
     }
     kill(pid, SIGKILL);
 }
+/* Observed operands: the file an fsync really reaches (its descriptor's
+ * path), both names of a rename and the inserted module, in call order. */
+__attribute__((unused)) static void operand(const char *text)
+{
+    if (getenv("CASE_DIR"))
+        marker("operands", text, 1);
+}
+__attribute__((unused)) static int fixture_fsync(int fd)
+{
+    char link[64], target[4096] = "?", text[4200];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, target, sizeof(target) - 1);
+    if (n >= 0)
+        target[n] = 0;
+    int rc = fsync(fd);
+    snprintf(text, sizeof(text), "fsync %s\n", target);
+    operand(text);
+    return rc;
+}
+__attribute__((unused)) static int fixture_rename(const char *from, const char *to)
+{
+    char cwd[4096] = "?", text[12500];
+    if (!getcwd(cwd, sizeof(cwd)))
+        strcpy(cwd, "?");
+    snprintf(text, sizeof(text), "rename %s%s%s %s%s%s\n", *from == '/' ? "" : cwd,
+             *from == '/' ? "" : "/", from, *to == '/' ? "" : cwd, *to == '/' ? "" : "/", to);
+    operand(text);
+    return rename(from, to);
+}
+#define fsync(fd) fixture_fsync(fd)
+#define rename(from, to) fixture_rename(from, to)

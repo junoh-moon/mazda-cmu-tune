@@ -605,6 +605,14 @@ fi\n''' + marker)
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before, events)
                     assert ("insmod/before" in events and "handoff-fsync/after" in events[:events.index("insmod/before")]), (
                         "missing durable handoff before insmod", scenario, before, events)
+                    if native:
+                        # The operands the native syscalls reached, not its labels:
+                        # the record temp once, then the directory after each rename.
+                        operands = [line.replace(os.path.realpath(d), "R").replace(str(d), "R")
+                                    for line in read(case / "operands").splitlines()]
+                        assert operands == ["fsync R/prepared.new", "rename R/prepared.new R/prepared", "fsync R",
+                                            "rename R/prepared R/initializing", "fsync R", "insmod R/wl12xx-diag.ko",
+                                            "rename R/initializing R/state", "fsync R"], ("native operands", scenario, operands)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
                     assert before["image"] == "image-stock", ("R2: abandoned request published", before)
                 if mode == "held-read" or clock in ("forward", "backward"):

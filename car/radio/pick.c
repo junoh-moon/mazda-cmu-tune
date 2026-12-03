@@ -66,6 +66,7 @@ static char *first_line(const char *s)
     char *line = NULL;
     size_t size = 0;
     ssize_t n = getline(&line, &size, f);
+    n = drop_nul(line, n);
     fclose(f);
     if (n <= 0 || line[n - 1] != '\n') {
         free(line);
@@ -81,7 +82,7 @@ long radio_now(void)
 {
     FILE *f = fopen(path("/proc/uptime"), "r");
     if (!f)
-        return -1;
+        return NO_CLOCK;
     unsigned long sec, cs;
     char end;
     int ok = fscanf(f, "%lu.%2lu%c", &sec, &cs, &end) == 3 && end == ' ' && sec <= 2147482;
@@ -198,7 +199,9 @@ int stock_pin(char pin[33])
     char *line = NULL;
     size_t cap = 0;
     int seen = 0, rc = 0;
-    while (getline(&line, &cap, f) >= 0) {
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        drop_nul(line, n);
         char *save = NULL, *name = strtok_r(line, " \t\n", &save);
         if (!name || strcmp(name, "stock"))
             continue;

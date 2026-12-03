@@ -81,6 +81,18 @@ static int insert_module(const char *name)
 #endif
 }
 
+/* ash's read skips NUL bytes. Compare a witness line as ash sees it. */
+ssize_t drop_nul(char *line, ssize_t n)
+{
+    ssize_t kept = 0;
+    for (ssize_t i = 0; i < n; i++)
+        if (line[i])
+            line[kept++] = line[i];
+    if (n >= 0)
+        line[kept] = 0;
+    return n < 0 ? n : kept;
+}
+
 /* As ash reads it: one newline-terminated line and nothing after it. */
 int only_line(const char *name, char *out, size_t size)
 {
@@ -90,6 +102,7 @@ int only_line(const char *name, char *out, size_t size)
     char *line = NULL;
     size_t capacity = 0;
     ssize_t n = getline(&line, &capacity, f);
+    n = drop_nul(line, n);
     int rc = n > 0 && line[n - 1] == '\n' && (size_t)n <= size && getc(f) == EOF && !ferror(f) ? 0 : -1;
     if (!rc) {
         memcpy(out, line, n - 1);

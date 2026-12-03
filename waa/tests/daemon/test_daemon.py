@@ -717,6 +717,11 @@ class Trial(unittest.TestCase):
         # Host-second rates are physical measurements: scored, judged only in
         # the lane. The driven cadence is the functional verdict.
         if wake_limit is not None:
+            # The rate is a count, not CPU time: a short poll left in a loop
+            # multiplies it on any worker, so three times the limit is a
+            # verdict everywhere. The CPU bound below misses such a loop.
+            self.assertLessEqual(self.wait_rate, 3 * wake_limit,
+                                 f"{what} completed waits per second: a poll loop")
             self.timing.score(what + " completed waits/s", self.wait_rate, wake_limit, operator.le,
                               watch=watch)
         if timer_limit is not None:

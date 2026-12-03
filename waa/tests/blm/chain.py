@@ -322,8 +322,9 @@ def stock_teardown(text, rc, retired):
     aap_destroy_session returned, nothing faulted before it, no libwaa frame in any crash record, the
     shim retired (if loaded), "HMIEventHandler UnInit out" was logged, then the peer stubs' report of the
     second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang. An allocator
-    report must name that pointer, or come before the stubs' "returned" line of that second destroy (it
-    frees the stale object's inner pointer first, so the abort happened inside the stock call).
+    report must name a pointer whose second destroy began before it, or come between some second destroy
+    and its "returned" line, or after it if it never returned (it frees the stale object's inner pointer
+    first, so the abort happened inside the stock call).
     Returns "clean" or "stock-double-free:<abort|crash|hang>"; raises TeardownFault otherwise."""
     d = text.find("aap_destroy_session returns 0")
     if d < 0:
@@ -347,14 +348,18 @@ def stock_teardown(text, rc, retired):
         raise TeardownFault("teardown: fault or hang after UnInit not preceded by the second "
                             "JCIDBUS_destroy_conn_poll of the same pointer (not the stock double free)")
     # The stock second destroy frees the stale object's inner pointer (+0x1a4) before the object itself, so
-    # a report for another address is that free only while the second destroy has not returned yet.
-    ret = re.search(rf"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr={df[1]} returned", text[df.end():], re.M)
-    ret = df.end() + ret.start() if ret else len(text)
+    # a report for another address is that free only while a second destroy has not returned yet. The
+    # teardown can destroy more than one conn_poll pointer twice: every repeated destroy opens a window.
+    windows = []
+    for again in re.finditer(r"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=(0x[0-9a-fA-F]+) again", text, re.M):
+        ret = re.search(rf"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr={again[1]} returned",
+                        text[again.end():], re.M)
+        windows.append((again.start(), again.end() + ret.start() if ret else len(text), int(again[1], 16)))
     abort = None
     for report in re.finditer(r"glibc detected \*\*\*[^\n]*", text):
         address = re.search(r": double free or corruption \([^)]+\): (0x[0-9a-fA-F]+) \*\*\*", report[0])
-        if not address or (int(address[1], 16) != int(df[1], 16)
-                           and not df.start() < report.start() < ret):
+        if not address or not any(start < report.start() and (int(address[1], 16) == ptr or report.start() < end)
+                                  for start, end, ptr in windows):
             raise TeardownFault("teardown: allocator report does not identify the repeated free")
         if abort is None:
             abort = report.start()
@@ -391,6 +396,9 @@ _SEGV = "PEER crash signal 11 addr=0x171b4d\nPEER crash pc=0x1 /lib/libc.so.6+0x
         "PEER crash lr=0x2 /jci/lib/libjcicommon.so+0xcc1c (MEM_Free)\n"
 _RET = "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25488 returned  @7\n"
 _OTHER = _ABORT.replace("(!prev): 0x00025488", "(out): 0x0001f0a8")  # a stale inner pointer of the freed object
+_TWO = _TD + _RET + "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25490 again from blmjciaapa.so+0x6effc " \
+    "(first @3)  @8\n"  # a second conn_poll pointer destroyed twice, after the first one's repeat returned
+_RET2 = "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25490 returned  @9\n"
 
 
 def teardown_selftest():
@@ -419,6 +427,14 @@ def teardown_selftest():
                 _TD + _RET + _OTHER, 134, True),
             "allocator report for another pointer before the second destroy fails": fails(
                 _TD.replace("PEER stock-double-free", _OTHER + "PEER stock-double-free"), 134, True),
+            "stock abort for an inner pointer inside a later repeated destroy accepted": stock_teardown(
+                _TWO + _OTHER, 134, True) == "stock-double-free:abort",
+            "allocator report for an inner pointer after both repeated destroys returned fails": fails(
+                _TWO + _RET2 + _OTHER, 134, True),
+            "stock abort for the later repeated pointer itself accepted": stock_teardown(
+                _TWO + _ABORT.replace("0x00025488", "0x00025490"), 134, True) == "stock-double-free:abort",
+            "allocator report between one repeat's return and the next repeat fails": fails(
+                _TD + _RET + _OTHER + _TWO[len(_TD + _RET):], 134, True),
             "fault before destroy fails": fails(_SEGV + _TD, 0, True),
             "fault with a libwaa frame fails": fails(_TD + _SEGV.replace("libjcicommon.so+0xcc1c (MEM_Free)",
                                                                          "libwaa-jciaapa.so+0x1234 (?)"), 0, True),

@@ -157,7 +157,8 @@ order: `aap_destroy_session` returned, shim retired (if loaded), `HMIEventHandle
 second destroy, then an allocator double-free report for that pointer, a SIGSEGV in libc free
 called by libjcicommon MEM_Free, or a process still waiting at that point. The stock destroy frees
 the object's inner pointer (offset 0x1a4) before the object, so a double-free report for another
-address passes only after the second destroy started and before its `returned` line. QEMU can deliver
+address passes only after a second destroy started and before its `returned` line (a destroy that never
+returns, the hang case, keeps its window open). QEMU can deliver
 the resulting SIGABRT to another thread. An unrelated diagnostic or crash fails the case.
 The no-shim baseline exhibited the same fault under emulation. Its frequency on the car is unknown. The stop guarantees of our
 code are asserted before this classification. Runs print `stock-teardown-double-free observed=N`.

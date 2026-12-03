@@ -114,12 +114,12 @@ at() {
     # A stock-image-hash fault needs the firmware reader at its point before the
     # selector publishes (and cancels it). Hold the main path's first step after
     # the module hashes until then, as the reader's head start normally gives.
-    # Every other row compares fw=: hold there until the reader has finished.
+    # The clean control compares fw=: hold there until the reader has finished.
     if [ "$point/$1" = record-write/before ]; then
         case "$FAULT_POINT" in
             stock-image-hash/*)
                 while [ ! -e "$CASE_DIR/hit" ]; do /bin/sleep .03; done;;
-            *)
+            '')
                 while ! /bin/grep -qx stock-image-hash/after "$CASE_DIR/events"; do /bin/sleep .03; done;;
         esac
     fi
@@ -197,9 +197,10 @@ def observable(view, mode, clock):
         # The launcher's own core-1 ticks (and with the real clock its own
         # times) come from the host. The selector's fields stay compared.
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
-        if re.search(rb" reason=(?:stock|candidate)-mismatch ", report):
-            # Published right after the module hashes: by design either
-            # selector may still be reading the firmware (fw=unknown) or not.
+        if re.search(rb" driver=stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", report):
+            # Published right after the module hashes or a failed preparation:
+            # by design either selector may still be reading the firmware
+            # (fw=unknown) or not. A full tmpfs also stops the shell's reader.
             report = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", report)
         if clock == "real":
             report = re.sub(rb" path_ms=\S+ cs=\S+", b" path_ms=* cs=*", report)

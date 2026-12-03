@@ -33,8 +33,8 @@ static int barrier(const char *point, const char *side)
         !strncmp(getenv("FAULT_POINT"), "stock-image-hash/", 17))
         while (access(case_path("hit"), F_OK))
             usleep(30000);
-    /* Every other row compares fw=: hold there until the reader has finished. */
-    else if (!strcmp(point, "record-write") && !strcmp(side, "before"))
+    /* The clean control compares fw=: hold there until the reader has finished. */
+    if (!strcmp(point, "record-write") && !strcmp(side, "before") && !*getenv("FAULT_POINT"))
         while (!logged("stock-image-hash/after"))
             usleep(30000);
     char event[100];

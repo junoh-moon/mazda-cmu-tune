@@ -281,6 +281,23 @@ class Storage(unittest.TestCase):
                                         ("ERR::TRANS_USB_ACC",)], strict=True):
             for token in tokens:
                 self.assertIn(token, row)
+        # A parenthesised group in the message is never a source tag; numbers stay
+        # bounded; a saturated row keeps the 383-byte cap and its real source tag.
+        tag = "(" + "F" * 100 + ".cpp:12345 " + "g" * 37 + ")"
+        hostile = ["Std[] Info (: ) (peer.c:2 SyntheticCabin) ERR::AAP_SESSION::1::x",
+                   "BLM_AAPA[9] Info (: ) (x.c:1 SyntheticCabin) StartSession",
+                   "BLM_AAPA[1] Info (a.c:1 SessionStatusCb) iStatus=1234567",
+                   "BLM_AAPA[123456] Error " + tag + " StartSession ReceiveSessionStatus SessionStatusCb "
+                   "SelectConnectMode ProjectionStatusCb StartBTConnection ActivateAapSession DeactivateAapSession "
+                   "PhoneStatusCb ReceiveCdrpConnectedDevice FindConnectedDeviceSettings ReceiveDeviceSettings "
+                   "SetDeviceSettings SaveResumeInfo ResumeLastMode setLastModeStack location iStatus=-65535"]
+        out = subprocess.run([FIXTURE, "filter", "-"], input="".join("00:00:00.001 " + r + "\n" for r in hostile),
+                             text=True, capture_output=True, check=True).stdout.splitlines()
+        self.assertEqual(len(out), 4)
+        self.assertFalse(any("SyntheticCabin" in r for r in out), "message text read as a source tag")
+        self.assertNotIn("1234567", out[2])
+        self.assertLessEqual(max(len(r.split(" ", 1)[1]) + 1 for r in out), 383)
+        self.assertIn(tag, out[3])
 
     def test_external_snapshots_never_copy_unlabelled_arguments(self):
         # All tags and selectors below occur in the stock corpus fixtures.

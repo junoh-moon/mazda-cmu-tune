@@ -3518,13 +3518,14 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
         hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
         dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        # prepare_guard launches the same binary with the same interpreter.
+        guard_comm = Path(f"/proc/{self.daemon.pid}/comm").read_text().strip()
         authors.write_text(f"{self.daemon.pid} 1000000 5000000\n"   # d: begin 1 ms, end 6 ms
                            f"{worker} 40000000 0\n"                 # w: 40 ms
                            f"{hostapd} 2000000 0\n"                # h: 2 ms
                            f"{dhcp} 0 0\n"                         # c: 0 ms
-                           "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
-                           "qemu-arm 1000000 0\n")
-        self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+                           f"{guard_comm} 1000000 0\n")            # g: 1 ms when it won the race
+        self.logged(" ap_cpu ", AP_STALL_WATCHDOG)
         row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "
                         rf"h={mask}/(\d+)/2 c={mask}/(\d+)/0 (?:g={mask}/(\d+)/1|g=late) "
                         r"busy0=(\d+) busy1=(\d+)$", self.log(), re.M)

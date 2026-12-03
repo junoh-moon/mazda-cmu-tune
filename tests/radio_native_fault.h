@@ -66,3 +66,17 @@ static int fixture_insert(const char *name)
         return -2;
     return WEXITSTATUS(status) ? -1 : 0;
 }
+/* The shell matrix leaves SIGKILL pending for a firmware reader held in
+ * flash I/O and records its target. Do the same for the native reader. */
+static void fixture_cancel(pid_t pid)
+{
+    const char *point = getenv("FAULT_POINT"), *mode = getenv("FAULT_MODE");
+    if (getenv("CASE_DIR") && point && mode && !strncmp(point, "stock-image-hash/", 17) &&
+        (!strcmp(mode, "stall") || !strcmp(mode, "release"))) {
+        char text[32];
+        snprintf(text, sizeof(text), "%ld\n", (long)pid);
+        marker("firmware-kill", text, 0);
+        return;
+    }
+    kill(pid, SIGKILL);
+}

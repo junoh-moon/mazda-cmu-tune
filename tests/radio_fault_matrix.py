@@ -184,8 +184,17 @@ def observable(view, mode, clock):
         # The launcher's own core-1 ticks (and with the real clock its own
         # times) come from the host. The selector's fields stay compared.
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
+        if re.search(rb" reason=(?:stock|candidate)-mismatch ", report):
+            # Published right after the module hashes: by design either
+            # selector may still be reading the firmware (fw=unknown) or not.
+            report = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", report)
         if clock == "real":
             report = re.sub(rb" path_ms=\S+ cs=\S+", b" path_ms=* cs=*", report)
+        if mode in ("kill-selector", "kill-child", "failed-revocation"):
+            # No reply: the launcher wakes when the last holder of its wake
+            # writer exits, before or after this harness's clock jump. The
+            # shell's orphaned module-hash helpers hold it a little longer.
+            report = re.sub(rb" path_ms=\S+ cs=[0-9-]+/-/-/-/\S+", b" path_ms=* cs=*/-/-/-/*", report)
     if mode in ("kill-child", "kill-selector", "kill-helper", "stall", "release", "failed-revocation"):
         # These modes kill an actor explicitly or deliver the deferred
         # SIGKILL at fallback. Replay all files, including discarded temps.

@@ -4,7 +4,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -18,6 +20,7 @@
 #include "radio_native_fault.h"
 #else
 #define barrier(point, side) (0)
+#define fixture_cancel(pid) kill(pid, SIGKILL)
 #endif
 
 /* Each message authorizes one operation. An orphan may finish it. EOF
@@ -76,6 +79,25 @@ static int insert_module(const char *name)
     munmap(image, len);
     return rc;
 #endif
+}
+
+/* As ash reads it: one newline-terminated line and nothing after it. */
+int only_line(const char *name, char *out, size_t size)
+{
+    FILE *f = fopen(name, "r");
+    if (!f)
+        return -1;
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t n = getline(&line, &capacity, f);
+    int rc = n > 0 && line[n - 1] == '\n' && (size_t)n <= size && getc(f) == EOF && !ferror(f) ? 0 : -1;
+    if (!rc) {
+        memcpy(out, line, n - 1);
+        out[n - 1] = 0;
+    }
+    free(line);
+    fclose(f);
+    return rc;
 }
 
 static int record_sum(const char *name, int lines, char sum[33])
@@ -138,6 +160,10 @@ static int execute(enum operation op, const char *name, char *arg, const char *p
     if (op == HANDOFF)
         return coordinate(name, atoi(arg), reply);
     (void)point;
+    /* The shell checks the overrides and the pin before it reads the image. */
+    char pin[33];
+    if (op == STOCK_IMAGE && stock_pin(pin))
+        return -1;
     int fd = -1;
     if (op == WRITE_BODY || op == APPEND_SUM) {
         fd = open(name, O_WRONLY | O_CREAT | (op == WRITE_BODY ? O_TRUNC : O_APPEND), 0600);
@@ -154,6 +180,14 @@ static int execute(enum operation op, const char *name, char *arg, const char *p
             break;
         case FILE_HASH:
             rc = md5_file(name, reply->sum);
+            break;
+        case STOCK_IMAGE:
+            rc = md5_file(name, reply->sum);
+            if (!rc && strcmp(reply->sum, pin))
+                rc = 1;
+            break;
+        case READ_LINE:
+            rc = only_line(name, reply->line, sizeof(reply->line));
             break;
         case WRITE_BODY:
         case APPEND_SUM:
@@ -193,7 +227,7 @@ static void serve(int fd)
         char *name = receive(fd, r.name), *arg = receive(fd, r.arg), *point = receive(fd, r.point);
         if (!name || !arg || !point)
             _exit(1);
-        struct answer answer = {.finished = -1, .handoff_ms = -1, .insert_ms = -1};
+        struct answer answer = {.finished = NO_CLOCK, .handoff_ms = -1, .insert_ms = -1};
         answer.status = execute(r.op, name, arg, point, &answer);
         if (!strcmp(point, "stock-hash") || !strcmp(point, "diag-hash"))
             answer.finished = radio_now();
@@ -206,6 +240,19 @@ static void serve(int fd)
     _exit(0);
 }
 
+/* This process's actor command sockets. A new actor closes them. */
+static int sockets[8], held;
+static void hold(int fd, int on)
+{
+    for (int i = 0; i < held; i++)
+        if (sockets[i] == fd) {
+            sockets[i] = sockets[--held];
+            break;
+        }
+    if (on && held < 8)
+        sockets[held++] = fd;
+}
+
 static int start(struct actor *a)
 {
     int socks[2];
@@ -215,13 +262,21 @@ static int start(struct actor *a)
     if (!p) {
         close(socks[0]);
         /* Other actors can be alive. Inheriting their command sockets
-         * would hold them open after the selector dies. */
+         * would hold them open after the selector dies. Like the shell's
+         * helpers, an actor keeps the launcher's wake writer. */
+        for (int i = 0; i < held; i++)
+            if (sockets[i] != socks[1])
+                close(sockets[i]);
+        held = 0;
         if (socks[1] != 3) {
             if (dup2(socks[1], 3) < 0)
                 _exit(1);
             close(socks[1]);
         }
-        for (int i = 4; i <= socks[1]; i++)
+        /* The firmware reader may outlive the worker in flash I/O. Like the
+         * shell's (6>&-) it holds no inherited descriptor, in particular not
+         * the launcher's wake. */
+        for (int i = 4; a->alone && i <= 1023; i++)
             close(i);
         serve(3);
     }
@@ -232,6 +287,7 @@ static int start(struct actor *a)
     }
     a->fd = socks[0];
     a->pid = p;
+    hold(a->fd, 1);
     return 0;
 }
 
@@ -250,11 +306,32 @@ int issue(struct actor *a, enum operation op, const char *name, const char *arg,
 
 void stop_actor(struct actor *a)
 {
-    if (a->fd >= 0)
+    if (a->fd >= 0) {
+        hold(a->fd, 0);
         close(a->fd);
+    }
     if (a->pid > 0) {
         while (waitpid(a->pid, NULL, 0) < 0 && errno == EINTR) {
         }
+    }
+    a->fd = -1;
+    a->pid = 0;
+}
+
+int answered(struct actor *a)
+{
+    struct pollfd p = {a->fd, POLLIN, 0};
+    return a->fd >= 0 && poll(&p, 1, 0) == 1;
+}
+
+/* Never wait for an actor that may be stuck in a read: kill and forget it. */
+void abandon(struct actor *a)
+{
+    if (a->pid > 0)
+        fixture_cancel(a->pid);
+    if (a->fd >= 0) {
+        hold(a->fd, 0);
+        close(a->fd);
     }
     a->fd = -1;
     a->pid = 0;
@@ -266,13 +343,13 @@ struct answer collect(struct actor *a)
     if (a->fd >= 0 && !transfer(a->fd, &reply, sizeof(reply), 0))
         return reply;
     stop_actor(a);
-    return (struct answer){.status = -2, .finished = -1, .handoff_ms = -1, .insert_ms = -1};
+    return (struct answer){.status = -2, .finished = NO_CLOCK, .handoff_ms = -1, .insert_ms = -1};
 }
 
 struct answer perform(struct actor *a, enum operation op, const char *name, const char *arg,
                       const char *point)
 {
     if (issue(a, op, name, arg, point))
-        return (struct answer){.status = -2, .finished = -1, .handoff_ms = -1, .insert_ms = -1};
+        return (struct answer){.status = -2, .finished = NO_CLOCK, .handoff_ms = -1, .insert_ms = -1};
     return collect(a);
 }

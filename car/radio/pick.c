@@ -74,6 +74,9 @@ static char *first_line(const char *s)
     line[n - 1] = 0;
     return line;
 }
+/* Whole seconds of the launcher's entry clock, when it supplied them. */
+static long epoch;
+static int timed;
 long radio_now(void)
 {
     FILE *f = fopen(path("/proc/uptime"), "r");
@@ -83,14 +86,28 @@ long radio_now(void)
     char end;
     int ok = fscanf(f, "%lu.%2lu%c", &sec, &cs, &end) == 3 && end == ' ' && sec <= 2147482;
     fclose(f);
-    return ok ? (long)(sec * 1000 + cs * 10) : -1;
+    return ok ? ((long)sec - epoch) * 1000 + (long)cs * 10 : NO_CLOCK;
 }
-static long span(long a, long b) { return a < 0 || b < a ? -1 : b - a > 999999 ? 999999 : b - a; }
+/* radio_elapsed: any two readings in order */
+static long span(long a, long b)
+{
+    return a == NO_CLOCK || b == NO_CLOCK || b < a ? -1 : b - a > 999999 ? 999999 : b - a;
+}
+/* radio_span: digits only, so a negative reading is unknown */
+static long hash_span(long a, long b) { return a < 0 || b < 0 ? -1 : span(a, b); }
+static char *clock_text(long n) { return n == NO_CLOCK ? "-" : format("%ld", n); }
 static long times[6] = {-1, -1, -1, -1, -1, -1};
+/* The shell's first_hash and radio_start samples for the reply's marks. */
+static long first_hash = NO_CLOCK, mark = NO_CLOCK;
 static char *ms(long n) { return n < 0 ? "-" : format("%ld", n); }
 static int uuid(const char *s)
 {
     return s && strlen(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-';
+}
+/* radio_uuid: the same shape in lowercase hex and dashes only */
+static int boot_uuid(const char *s)
+{
+    return uuid(s) && strspn(s, "0123456789abcdef-") == 36;
 }
 struct record {
     char *boot, *ret, *stock, *cand, *fw, *bad;
@@ -110,11 +127,12 @@ static int get_record(struct record *r, struct actor *a)
         char *line = NULL;
         size_t cap = 0;
         ssize_t n = getline(&line, &cap, f);
-        if (n <= 0 || line[n - 1] != '\n') {
+        if (n <= 0) {
             free(line);
             break;
         }
-        if (count == 9 || memchr(line, 0, n)) {
+        /* A partial last line makes the whole record unreadable. */
+        if (line[n - 1] != '\n' || count == 9 || memchr(line, 0, n)) {
             free(line);
             fclose(f);
             return -1;
@@ -162,48 +180,58 @@ static int get_record(struct record *r, struct actor *a)
 }
 
 static struct actor worker = ACTOR_INIT;
-static char fw_sum[33];
-static int stock_fw(void)
+/* The firmware reader reports fw= only. It never gates the admission. */
+static struct actor reader = {-1, 0, 1};
+
+/* fw_hash: no override of the stock image and one valid stock pin. */
+int stock_pin(char pin[33])
 {
     if (is_file("/lib/firmware/updates/3.0.35/" IMAGE) || is_file("/lib/firmware/updates/" IMAGE) ||
         is_file("/lib/firmware/3.0.35/" IMAGE))
+        return -1;
+    strcpy(pin, "033a38e798f903769f281f516d932c20");
+    if (!is_file(RADIO "/fw.pins"))
         return 0;
-    char pin[33] = "033a38e798f903769f281f516d932c20";
     FILE *f = fopen(path(RADIO "/fw.pins"), "r");
-    if (f) {
-        char *line = NULL;
-        size_t cap = 0, total = 0;
-        while (getline(&line, &cap, f) >= 0) {
-            char *save = NULL, *key = strtok_r(line, " \t\n", &save),
-                 *val = strtok_r(NULL, " \t\n", &save);
-            if (key && !strcmp(key, "stock") && val) {
-                size_t n = strlen(val);
-                if (total + n > 32) {
-                    total = 33;
-                    break;
-                }
-                memcpy(pin + total, val, n);
-                total += n;
-                pin[total] = 0;
-            }
+    if (!f)
+        return -1;
+    char *line = NULL;
+    size_t cap = 0;
+    int seen = 0, rc = 0;
+    while (getline(&line, &cap, f) >= 0) {
+        char *save = NULL, *name = strtok_r(line, " \t\n", &save);
+        if (!name || strcmp(name, "stock"))
+            continue;
+        char *value = strtok_r(NULL, " \t\n", &save), *rest = strtok_r(NULL, " \t\n", &save);
+        if (seen || rest || !value || strlen(value) != 32 ||
+            strspn(value, "0123456789abcdef") != 32) {
+            rc = -1;
+            break;
         }
-        free(line);
-        fclose(f);
-        if (total > 32)
-            return 0;
+        seen = 1;
+        strcpy(pin, value);
     }
-    if (!fw_sum[0]) {
-        struct answer x = perform(&worker, FILE_HASH, path(FW), "", "stock-image-hash");
-        if (x.status)
-            return 0;
-        memcpy(fw_sum, x.sum, 33);
+    free(line);
+    fclose(f);
+    return rc;
+}
+
+/* fw_collect: a finished read reports stock on a match. An unfinished
+ * one is cancelled at publication. */
+static int fw_collect(void)
+{
+    int stock = 0;
+    if (answered(&reader)) {
+        stock = !collect(&reader).status;
+        stop_actor(&reader);
     }
-    return !strcmp(pin, fw_sum);
+    abandon(&reader);
+    return stock;
 }
 
 static int report(const char *driver, const char *reason, int check_fw)
 {
-    const char *fw = check_fw && stock_fw() ? "stock" : "unknown";
+    const char *fw = fw_collect() && check_fw ? "stock" : "unknown";
     char *timing = "";
     for (size_t i = 0; i < 6; i++)
         if (times[i] >= 0) {
@@ -211,7 +239,10 @@ static int report(const char *driver, const char *reason, int check_fw)
                             ms(times[3]), ms(times[4]), ms(times[5]));
             break;
         }
-    char *line = format("- radio_pick driver=%s reason=%s out=%s fw=%s%s\n", driver, reason,
+    const char *marks = "-";
+    if (timed) /* the last worker sample before publishing the result */
+        marks = format("%s/%s/%s", clock_text(first_hash), clock_text(mark), clock_text(radio_now()));
+    char *line = format("%s radio_pick driver=%s reason=%s out=%s fw=%s%s\n", marks, driver, reason,
                         out_count < 0 ? "-" : format("%d", out_count), fw, timing);
     int rc = perform(&worker, REPLY, "", line, "result-row").status;
     stop_actor(&worker);
@@ -265,6 +296,41 @@ int coordinate(const char *entry, pid_t selector, struct answer *reply)
     return rc;
 }
 
+/* radio_store_ready, with the worker's cwd in the installation */
+static void store_ready(const char *proof)
+{
+    struct stat st;
+    if (!lstat("start-ready", &st) && !S_ISREG(st.st_mode))
+        return;
+    int fd = open("start-ready", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+    char *text = format("%s\n", proof);
+    if (write(fd, text, strlen(text)) < 0) {
+    }
+    close(fd);
+}
+
+/* radio_must_recover: 1 only to require stock. An interrupted recovery boot
+ * never spends a debit. Its own ID stops a second run retrying it. */
+static int must_recover(const char *previous, const char *current)
+{
+    if (!boot_uuid(previous) || !boot_uuid(current))
+        return 1;
+    if (!strcmp(previous, current))
+        return 0;
+    char proof[128];
+    if (regular("start-ready") && !only_line("start-ready", proof, sizeof(proof))) {
+        if (!strcmp(proof, format("boot=%s", previous)))
+            return 0;
+        const char *head = format("stock=%s/", previous);
+        if (!strncmp(proof, head, strlen(head)) && boot_uuid(proof + strlen(head)))
+            return !strcmp(proof + strlen(head), current);
+    }
+    store_ready(format("stock=%s/%s", previous, current));
+    return 1;
+}
+
 static int pick(const char *owner)
 {
     if (is_dir("/sys/module/wl12xx"))
@@ -276,8 +342,12 @@ static int pick(const char *owner)
         return report("stock", "calibration", 1);
     if (!exists(RADIO "/state"))
         return report("stock", "not-armed", 1);
-    char *id = first_line("/proc/sys/kernel/random/boot_id");
-    if (!uuid(id) || strspn(id, "0123456789abcdef-") != 36)
+    /* The whole file is one line: the boot id. */
+    struct answer boot = perform(&worker, READ_LINE, path("/proc/sys/kernel/random/boot_id"), "", "boot-id");
+    char *id = boot.status ? NULL : strdup(boot.line);
+    /* Later actors start in the installation: relative names pin its inode. */
+    stop_actor(&worker);
+    if (!boot_uuid(id))
         return report("stock", "boot-id", 1);
     if (chdir(path(RADIO)))
         return report("stock", "not-armed", 1);
@@ -291,11 +361,14 @@ static int pick(const char *owner)
         return report("stock", format("retired-%s", r.ret), 1);
     if (!strcmp(r.boot, id))
         return report("stock", "repeat", 1);
-    if (r.out && regular("confirm")) {
-        char *c = first_line("confirm");
-        if (c && !strcmp(c, format("boot=%s", r.boot)))
-            r.out = 0;
-    }
+    char *c = r.out && regular("confirm") ? first_line("confirm") : NULL;
+    int confirmed = c && !strcmp(c, format("boot=%s", r.boot));
+    /* Readiness before crediting a phone confirmation. Two unpaid attempts
+     * already force stock. */
+    if ((r.out == 1 || (r.out == 2 && confirmed)) && must_recover(r.boot, id))
+        return report("stock", "start-incomplete", 0);
+    if (confirmed)
+        r.out = 0;
     out_count = r.out;
     if (r.out && strcmp(r.fw, "stock") && !strstr(format(",%s,", r.bad), format(",%s,", r.fw)))
         r.bad = !strcmp(r.bad, "-") ? r.fw : format("%s,%s", r.bad, r.fw);
@@ -307,17 +380,15 @@ static int pick(const char *owner)
     if (!is_file(CAND))
         return report("stock", "no-candidate", 1);
     struct actor lane = ACTOR_INIT;
-    long start = radio_now();
+    long start = first_hash = radio_now();
+    issue(&reader, STOCK_IMAGE, path(FW), "", "stock-image-hash");
     issue(&lane, FILE_HASH, path(CAND), "", "diag-hash");
     struct answer stock = perform(&worker, FILE_HASH, path(MODULE), "", "stock-hash");
-    times[0] = span(start, stock.status == -2 ? radio_now() : stock.finished);
-    issue(&worker, FILE_HASH, path(FW), "", "stock-image-hash");
+    times[0] = hash_span(start, stock.status == -2 ? radio_now() : stock.finished);
     struct answer cand = collect(&lane);
-    times[1] = span(start, cand.status == -2 ? radio_now() : cand.finished);
+    times[1] = hash_span(start, cand.status == -2 ? radio_now() : cand.finished);
     stop_actor(&lane);
-    struct answer fw = collect(&worker);
-    strcpy(fw_sum, fw.status ? "none" : fw.sum);
-    start = radio_now();
+    start = mark = radio_now();
     if (stock.status || strcmp(stock.sum, r.stock))
         return report("stock", "stock-mismatch", 1);
     if (cand.status || strcmp(cand.sum, r.cand))
@@ -326,7 +397,8 @@ static int pick(const char *owner)
     r.boot = id;
     r.fw = "stock";
     int rc = update("prepared", &r);
-    times[2] = span(start, radio_now());
+    mark = radio_now();
+    times[2] = span(start, mark);
     if (rc)
         return report("stock", "state-unwritable", 1);
     char *entry = format("/var/run/cmutune-radio-fw/enter.%s", owner);
@@ -336,6 +408,8 @@ static int pick(const char *owner)
     struct answer x = perform(&worker, HANDOFF, entry, format("%ld", (long)getpid()), "");
     times[3] = x.handoff_ms;
     times[4] = x.insert_ms;
+    /* The coordinator owns the init and insmod clocks. */
+    mark = NO_CLOCK;
     if (!is_file("initializing"))
         return report("stock", "state-unwritable", 1);
     if (x.status) {
@@ -346,10 +420,11 @@ static int pick(const char *owner)
         if (!state || strcmp(state, "live"))
             return report("existing", "init-unavailable", 0);
     }
-    start = radio_now();
+    start = mark = radio_now();
     rc = perform(&worker, RENAME, "initializing", "state", "finish-rename").status ||
          perform(&worker, SYNC, ".", "", "directory-fsync").status;
-    times[5] = span(start, radio_now());
+    mark = radio_now();
+    times[5] = span(start, mark);
     if (rc)
         return report("existing", "state-unwritable", 0);
     return x.status ? report("stock", "insert-failed", 1) : report("diag", "armed", 1);
@@ -365,9 +440,15 @@ int main(int argc, char **argv)
         md5_finish(&ctx, result);
         return strcmp(result, "900150983cd24fb0d6963f7d28e17f72") != 0;
     }
-    if (argc != 3 || strcmp(argv[1], "prepare") || !*argv[2] ||
+    if (argc < 3 || argc > 4 || strcmp(argv[1], "prepare") || !*argv[2] ||
         strspn(argv[2], "0123456789") != strlen(argv[2]))
         return 1;
+    /* The launcher's entry second, as the shell accepts it. */
+    if (argc == 4 && *argv[3] && strspn(argv[3], "0123456789") == strlen(argv[3]) &&
+        (argv[3][0] != '0' || !argv[3][1]) && strlen(argv[3]) <= 9) {
+        epoch = atol(argv[3]);
+        timed = 1;
+    }
     signal(SIGPIPE, SIG_IGN);
 #ifdef RADIO_TEST
     prefix = getenv("CMUTUNE_ROOT");

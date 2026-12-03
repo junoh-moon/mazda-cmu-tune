@@ -314,6 +314,20 @@ class Storage(unittest.TestCase):
             self.assertNotIn(absent, row)
         self.assertIn(" INF::CC_IFACE::9::", out[5])
 
+    def test_pairing_status_and_session_start_result_keep_their_number(self):
+        # v188f finding 4: the BCA pairing status and the BLM session start result.
+        rows = ["BCA[2] Info (bca_aapa_handler.c:1 f) AndroidAuto pairing status is 3",
+                "BCA[2] Info (bca_aapa_handler.c:1 f) AndroidAuto pairing status is 300",
+                "BLM_AAPA[3] Info (RaceAap.cpp:2 StartSession) StartSession: aap_start_session returns 0",
+                "BLM_AAPA[3] Info (RaceAap.cpp:2 StartSession) StartSession: aap_start_session returns 70000"]
+        out = subprocess.run([FIXTURE, "filter", "-"], text=True, capture_output=True, check=True,
+                             input="".join(f"00:00:00.001 {r}\n" for r in rows)).stdout.splitlines()
+        self.assertEqual(len(out), len(rows))
+        self.assertTrue(out[0].endswith("AndroidAuto pairing pairing_status=3"), out[0])
+        self.assertNotIn("pairing_status", out[1])
+        self.assertIn("start_rc=0", out[2])
+        self.assertNotIn("start_rc", out[3])
+
     def test_external_snapshots_never_copy_unlabelled_arguments(self):
         # All tags and selectors below occur in the stock corpus fixtures.
         # Every marker is synthetic. Include unlabelled text preceding a fixed kernel error.

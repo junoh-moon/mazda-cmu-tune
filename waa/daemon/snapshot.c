@@ -631,6 +631,7 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
         number(out, cap, line, "Device Id", "device", 255);
         number(out, cap, line, "Posting Event:(", "event", 255);
         number(out, cap, line, ") enable", "enable", 1);
+        number(out, cap, line, "pairing status is", "pairing_status", 255);
     } else if (z->keep.list == bds_words) {
         labels(out, cap, line, (struct words)WORDS(bds_events, strcasestr));
         number(out, cap, line, "hciError", "hciError", 255);
@@ -663,6 +664,7 @@ static void external_line(const char *line, int kernel, char *out, size_t cap)
             number(out, cap, line, "iStatus", "iStatus", 65535);
         }
         if (strstr(line, "OnErrorCb")) number(out, cap, line, "iErrorCode", "iErrorCode", 65535);
+        number(out, cap, line, "aap_start_session returns", "start_rc", 65535);
     }
     if (strlen(out) == before) label(out, cap, "event");
 }

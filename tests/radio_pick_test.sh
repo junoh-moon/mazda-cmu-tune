@@ -356,6 +356,36 @@ for sample in slow during-insert early-refusal failed split missing multiline-id
         'echo "driver=$(cat "$F/module-choice") out=$(rec out) row=$(said)"'
 done
 
+# A prepare call can use the installed native worker. Only its pure
+# protocol check can fall back to the shell on this ignition.
+native_dispatch() {
+    fresh; arm || return 1
+    native_dir=${ST%/*}
+    cat > "$native_dir/pick-native" <<'NATIVE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CMUTUNE_ROOT/native-calls"
+case "$1" in
+    check-v1) [ ! -f "$CMUTUNE_ROOT/reject-check" ];;
+    prepare) exit 93;;
+    *) exit 94;;
+esac
+NATIVE
+    chmod 0755 "$native_dir/pick-native"
+    : > "$F/reject-check"; wifi
+    check 'native preflight rejection admits through shell once' \
+        '[ "$(cat "$F/native-calls")" = check-v1 ] && ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 1 ]'
+    boot 2; rm "$F/reject-check" "$F/native-calls" 2>/dev/null; wifi
+    # The worker gets the owner and the launcher's entry second like the shell.
+    check 'native prepare failure goes to launcher with no second admission' \
+        'sed -n 1p "$F/native-calls" | grep -qx check-v1 && sed -n 2p "$F/native-calls" | grep -Eqx "prepare [0-9]+ [1-9][0-9]*" && [ "$(wc -l < "$F/native-calls")" = 2 ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ] && said | grep -q "^radio_pick driver=stock reason=selector-unavailable out=- fw=unknown "' \
+        'cat "$F/native-calls"; said'
+    boot 3; chmod 0644 "$native_dir/pick-native"; wifi
+    check 'nonexecutable native worker uses the shell' \
+        'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 2 ]'
+}
+native_dispatch
+if [ "${RADIO_NATIVE_DISPATCH_ONLY:-0}" = 1 ]; then echo "$pass passed, $failn failed"; exit "$failn"; fi
+
 # INSTALL can replace the launcher and selector separately.
 mkdir -p "$T/legacy/patches" "$T/legacy/car"
 for tag in v1.6.9 v1.6.10; do

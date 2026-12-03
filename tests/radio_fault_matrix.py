@@ -7,13 +7,17 @@ filesystem and process group. --history runs the same invariants against an
 earlier recipe/selector pair from Git (developer reproduction, not a gate input).
 """
 import argparse
+from functools import partial
 import concurrent.futures
 import fcntl
+import fnmatch
+import hashlib
 import os
 from itertools import product
 from pathlib import Path
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import subprocess
@@ -107,6 +111,14 @@ fi
 hit=0
 trap 'if [ "$hit" = 1 ]; then : > "$CASE_DIR/returned"; fi' EXIT
 at() {
+    # A stock-image-hash fault needs the firmware reader at its point before the
+    # selector publishes (and cancels it). Hold the main path's first step after
+    # the module hashes until then, as the reader's head start normally gives.
+    if [ "$point/$1" = record-write/before ]; then
+        case "$FAULT_POINT" in stock-image-hash/*)
+            while [ ! -e "$CASE_DIR/hit" ]; do /bin/sleep .03; done;;
+        esac
+    fi
     printf '%s\n' "$point/$1" >> "$CASE_DIR/events"
     [ "$point/$1" = "$FAULT_POINT" ] || return 0
     hit=1
@@ -165,17 +177,308 @@ def snapshot(root):
     for tree in (radio / "images", radio / "fw-psi", radio / "fw-tim"):
         partials.extend(str(p.relative_to(root)) for p in tree.rglob("*")
                         if p.is_file() and p.name.endswith((".new", ".tmp")))
-    return dict(image=image, state=read(root / MODULE / "initstate"),
+    journal = {name: (radio/name).read_bytes()
+               for name in ("state", "prepared", "initializing", "state.new", "prepared.new", "initializing.new")
+               if (radio/name).is_file()}
+    return dict(journal=journal, image=image, state=read(root / MODULE / "initstate"),
                 driver=read(root / "module-choice"), lock=free, partial=partials,
                 mounted=bool(read(root / "proc/mounts")), stock_image=read(root / "stock-image"), row=read(root / "tmp/cmutune-radio"),
+                report=(root / "tmp/cmutune-radio").read_bytes() if (root / "tmp/cmutune-radio").exists() else None,
                 ready=(root / "var/run/start_wifi_ready").exists(), trace=read(root / "trace"))
 
-def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="accepted"):
+def observable(view, mode, clock):
+    journal = view["journal"]
+    report = view["report"]
+    if report is not None:
+        # The launcher's own core-1 ticks (and with the real clock its own
+        # times) come from the host. The selector's fields stay compared.
+        report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
+        if re.search(rb" reason=(?:stock|candidate)-mismatch ", report):
+            # Published right after the module hashes: by design either
+            # selector may still be reading the firmware (fw=unknown) or not.
+            report = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", report)
+        if clock == "real":
+            report = re.sub(rb" path_ms=\S+ cs=\S+", b" path_ms=* cs=*", report)
+        if mode in ("kill-selector", "kill-child", "failed-revocation"):
+            # No reply: the launcher wakes when the last holder of its wake
+            # writer exits, before or after this harness's clock jump. The
+            # shell's orphaned module-hash helpers hold it a little longer.
+            report = re.sub(rb" path_ms=\S+ cs=[0-9-]+/-/-/-/\S+", b" path_ms=* cs=*/-/-/-/*", report)
+    if mode in ("kill-child", "kill-selector", "kill-helper", "stall", "release", "failed-revocation"):
+        # These modes kill an actor explicitly or deliver the deferred
+        # SIGKILL at fallback. Replay all files, including discarded temps.
+        journal = {k: v for k, v in journal.items() if k in ("state", "initializing")}
+    return view["state"], view["driver"], report, view["ready"], journal
+
+
+def next_boot(args, persisted, native):
+    # Boot 2 starts with fresh volatile state and exactly the first run's
+    # settled persistent radio directory, including its temporary files.
+    with tempfile.TemporaryDirectory(prefix="radio-ignition-") as tmp:
+        clean = Path(tmp) / "root"
+        shutil.copytree(args.root, clean, symlinks=True)
+        radio = Path("data_persist/cmu-tune/radio")
+        shutil.rmtree(clean / radio)
+        shutil.copytree(persisted, clean / radio, symlinks=True)
+        (clean / "proc/sys/kernel/random/boot_id").write_text("00000002-0000-4000-8000-000000000002\n")
+        (clean / "var/run/cmutune-radio-fw").mkdir(exist_ok=True)
+        return decision(args, clean, native)
+
+
+def decision(args, root, native):
+    env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(args.tools),
+               PATH=f"{args.tools}:{os.environ['PATH']}")
+    if native:
+        command = [os.environ["QEMU_ARM"], "-L", os.environ["MX5DR_STOCK_ROOT"], str(native)]
+    else:
+        command = [str(args.shell), str(REPO / "car/radio-pick")]
+    result = subprocess.run([*command, "prepare", "2"], env=env, capture_output=True, timeout=10)
+    match = re.fullmatch(rb"- radio_pick driver=(\S+) reason=(\S+) out=(\S+) fw=\S+(?: ms=\S+)?\n", result.stdout)
+    assert match, ("no next-boot decision", result.stdout, result.stderr)
+    return match.groups()
+
+
+
+def direct(args, root, native, tools=None):
+    # One prepare run of either selector on a prepared fixture root.
+    first = f"{tools}:" if tools else ""
+    env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=f"{first}{args.tools}",
+               PATH=f"{first}{args.tools}:{os.environ['PATH']}")
+    if native:
+        command = [os.environ["QEMU_ARM"], "-L", os.environ["MX5DR_STOCK_ROOT"], str(native)]
+    else:
+        command = [str(args.shell), str(REPO / "car/radio-pick")]
+    result = subprocess.run([*command, "prepare", "2"], env=env, capture_output=True, timeout=30)
+    radio = root / "data_persist/cmu-tune/radio"
+    files = {}
+    for name in ("state", "prepared", "initializing", "start-ready", "state.new", "prepared.new"):
+        path = radio / name
+        files[name] = "dir" if path.is_dir() else path.read_bytes() if path.is_file() else None
+    return result.stdout, result.returncode, files, read(root / "trace"), read(root / MODULE / "initstate")
+
+
+def check_packaged(args):
+    """The worker the package installs (tools/build_package.py --arm-cc), under PRoot in the
+    stock root with the fixture's car paths bound in, against the shell on the same inputs.
+    Every input refuses before an insertion. The preparation's temporary name is a directory,
+    so a worker that wrongly admits stops at its first durable write and never calls insmod."""
+    packaged = REPO / "out/cmutune/radio-native"
+    if not packaged.is_file():
+        raise SystemExit("FAIL packaged native worker missing: run tools/build_package.py --arm-cc first")
+    radio_rel = Path("data_persist/cmu-tune/radio")
+    module_rel = Path("lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko")
+    boot_rel = Path("proc/sys/kernel/random/boot_id")
+    source = (args.root / radio_rel / "state").read_bytes()
+    body = source[:source.index(b"sum=")]
+    current = (args.root / boot_rel).read_bytes().strip()
+    def seal(data):
+        return data + b"sum=" + hashlib.md5(data).hexdigest().encode() + b"\n"
+    def flip(data):
+        return data[:-1] + bytes([data[-1] ^ 1])
+    def last_digit(field):
+        line = next(l for l in body.split(b"\n") if l.startswith(field + b"="))
+        return seal(body.replace(line, line[:-1] + (b"0" if line[-1:] != b"0" else b"1")))
+    cases = {   # input: expected reason
+        "control": ({}, "state-unwritable"),   # stops at prepared.new
+        "copy-last-byte": ({radio_rel / "wl12xx-diag.ko": flip}, "candidate-mismatch"),
+        "stock-module-last-byte": ({module_rel: flip}, "stock-mismatch"),
+        "stock-pin-last-digit": ({radio_rel / "state": last_digit(b"stock")}, "stock-mismatch"),
+        "copy-pin-last-digit": ({radio_rel / "state": last_digit(b"cand")}, "candidate-mismatch"),
+        "no-copy": ({radio_rel / "wl12xx-diag.ko": False}, "no-candidate"),
+        "firmware-changed": ({Path("lib/firmware") / IMAGE: flip}, "state-unwritable"),
+        "wireless-off": ({Path("data_persist/mx5-aa-dr/guard/waa-on"): False}, "wireless-off"),
+        "calibration": ({Path("tmp/cmutune-radio-cfg"): None}, "calibration"),
+        "same-boot": ({radio_rel / "state": seal(body.replace(b"boot=-", b"boot=" + current))}, "repeat"),
+        "module-loaded": ({Path("sys/module/wl12xx"): None}, "loaded"),
+    }
+    different = []
+    for label, (change, reason) in cases.items():
+        results = []
+        for packaged_run in (False, True):
+            with tempfile.TemporaryDirectory(prefix="radio-packaged-") as tmp:
+                root = Path(tmp) / "root"
+                shutil.copytree(args.root, root, symlinks=True)
+                (root / "proc/uptime").write_text("100.00 0.00\n")
+                (root / "var/run/cmutune-radio-fw").mkdir(parents=True, exist_ok=True)
+                (root / radio_rel / "prepared.new").mkdir()
+                for rel, data in change.items():
+                    path = root / rel
+                    if callable(data):
+                        data = data(path.read_bytes())
+                    if data is None:
+                        path.mkdir(parents=True)
+                    elif data is False:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data)
+                state = (root / radio_rel / "state").read_bytes()
+                stderr = b""
+                if packaged_run:
+                    worker = root / radio_rel / "pick-native"
+                    shutil.copy(packaged, worker)
+                    worker.chmod(0o755)
+                    # The fixture is the guest root. Only the stock loader and libc come
+                    # from the stock root, and only /proc's clock and boot id from the fixture.
+                    stock_lib = Path(os.environ["MX5DR_STOCK_ROOT"]) / "lib"
+                    binds = []
+                    for name in ("ld-linux.so.3", "libc.so.6"):
+                        binds += ["-b", f"{os.path.realpath(stock_lib / name)}:/lib/{name}"]
+                    binds += ["-b", "/proc", "-b", f"{root}/proc/uptime:/proc/uptime",
+                              "-b", f"{root / boot_rel}:/{boot_rel}", "-b", "/dev"]
+                    run = subprocess.run([os.environ["MX5DR_PROOT"], "-q", os.environ["QEMU_ARM"], "-r",
+                                          str(root), *binds, "-w", "/",
+                                          "/" + str(radio_rel / "pick-native"), "prepare", "2"],
+                                         env=dict(os.environ, PROOT_NO_SECCOMP="1"), capture_output=True, timeout=60)
+                    worker.unlink()
+                    stderr = run.stderr[-600:]
+                    radio = root / radio_rel
+                    files = {}
+                    for name in ("state", "prepared", "initializing", "start-ready", "state.new", "prepared.new"):
+                        path = radio / name
+                        files[name] = "dir" if path.is_dir() else path.read_bytes() if path.is_file() else None
+                    result = (run.stdout, run.returncode, files, read(root / "trace"), read(root / MODULE / "initstate"))
+                else:
+                    result = direct(args, root, None)
+                row = result[0]
+                # A changed image never matches its pin, finished or not.
+                fw_ok = label != "firmware-changed" or b" fw=unknown " in row
+                if re.search(rb" reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", row):
+                    # The firmware read may still run at this early publication.
+                    row = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", row)
+                results.append((row, *result[1:]))
+                expected = (row.startswith(b"- radio_pick driver=") and f" reason={reason} ".encode() in row
+                            and result[2]["state"] == state and result[2]["prepared"] is None
+                            and not result[3] and (label == "module-loaded" or not result[4]) and fw_ok)
+                if not expected:
+                    different.append(label)
+                    print("UNEXPECTED", label, "packaged" if packaged_run else "shell", result, stderr, flush=True)
+        if results[0] != results[1]:
+            different.append(label)
+            print("DIFFERENT", label, "shell", results[0], "packaged", results[1], flush=True)
+    print(f"radio packaged worker: {len(cases)} paired inputs, {len(set(different))} different", flush=True)
+    return len(set(different))
+
+
+def check_records(args, native):
+    # Reuse the armed real selector fixture. Exercise the stored bytes the
+    # car may retain over upgrades and an interrupted record replacement,
+    # the boot id, the ready receipt and the firmware pin.
+    radio_rel = Path("data_persist/cmu-tune/radio")
+    source = (args.root / radio_rel / "state").read_bytes()
+    body = source[:source.index(b"sum=")]
+    prior = b"00000000-0000-4000-8000-000000000000"
+    other = b"11111111-0000-4000-8000-000000000001"
+    boot_rel = Path("proc/sys/kernel/random/boot_id")
+    current = (args.root / boot_rel).read_bytes()
+    v1 = body.replace(b"radio 2", b"radio 1").split(b"fw=")[0]
+    def seal(data):
+        return data+b"sum="+hashlib.md5(data).hexdigest().encode()+b"\n"
+    def owed(n, boot=prior):
+        return seal(body.replace(b"boot=-", b"boot="+boot).replace(b"out=0", b"out=%d" % n))
+    debt = owed(2)
+    pins = (args.root / radio_rel / "fw.pins").read_text().splitlines()
+    stock_pin = next(line.split()[1] for line in pins if line.split()[0] == "stock")
+    def with_pins(*rows):
+        return {radio_rel / "fw.pins": "".join(rows).encode()}
+    others = "".join(line + "\n" for line in pins if line.split()[0] != "stock")
+    receipt = radio_rel / "start-ready"
+    cases = {
+        "v1": (seal(v1), {}), "v2": (source, {}),
+        "torn": (source[:40], {}), "wrong-sum": (source.replace(b"out=0",b"out=1"), {}),
+        "bad-fw": (seal(body.replace(b"fw=stock",b"fw=0")), {}),
+        "bad-list": (seal(body.replace(b"bad=-", b"bad=a,,b")), {}),
+        "retire": (debt, {}), "confirm": (debt, {radio_rel / "confirm": b"boot="+prior+b"\n",
+                                               receipt: b"boot="+prior+b"\n"}),
+        "unterminated-tail": (source+b"torn", {}), "missing-newline": (source.rstrip(b"\n"), {}),
+        "partial-out-line": (source[:source.index(b"out=")+5], {}),
+        "boot-id-two-lines": (source, {boot_rel: current+b"junk\n"}),
+        "boot-id-partial-tail": (source, {boot_rel: current+b"junk"}),
+        "boot-id-no-newline": (source, {boot_rel: current.rstrip(b"\n")}),
+        "boot-id-uppercase": (source, {boot_rel: b"0000000A-0000-4000-8000-00000000000A\n"}),
+        "receipt-missing": (owed(1), {}),
+        "receipt-ready": (owed(1), {receipt: b"boot="+prior+b"\n"}),
+        "receipt-this-recovery": (owed(1), {receipt: b"stock="+prior+b"/"+current}),
+        "receipt-earlier-recovery": (owed(1), {receipt: b"stock="+prior+b"/"+other+b"\n"}),
+        "receipt-two-lines": (owed(1), {receipt: b"boot="+prior+b"\nboot="+prior+b"\n"}),
+        "receipt-partial-tail": (owed(1), {receipt: b"boot="+prior+b"\nb"}),
+        "receipt-no-newline": (owed(1), {receipt: b"boot="+prior}),
+        "receipt-other-boot": (owed(1), {receipt: b"boot="+other+b"\n"}),
+        "receipt-bad-recovery": (owed(1), {receipt: b"stock="+prior+b"/zz\n"}),
+        "receipt-directory": (owed(1), {receipt: None}),
+        "confirmed-two-unready": (debt, {radio_rel / "confirm": b"boot="+prior+b"\n"}),
+        "record-boot-uppercase": (owed(1, b"0000000A-0000-4000-8000-00000000000B"), {}),
+        "record-boot-unset-owed": (owed(1, b"-"), {}),
+        "pins-split": (source, with_pins(f"stock {stock_pin[:16]}\nstock {stock_pin[16:]}\n", others)),
+        "pins-two-stock": (source, with_pins(f"stock {stock_pin}\nstock {stock_pin}\n", others)),
+        "pins-rest": (source, with_pins(f"stock {stock_pin} x\n", others)),
+        "pins-tab": (source, with_pins(f"stock\t{stock_pin}\n", others)),
+        "pins-uppercase": (source, with_pins(f"stock {stock_pin.upper()}\n", others)),
+        "pins-last-no-newline": (source, with_pins(others, f"stock {stock_pin}")),
+        "pins-missing": (source, {radio_rel / "fw.pins": False}),
+        "fw-override": (source, {Path("lib/firmware/updates") / IMAGE: b"image-stock\n"}),
+        # insmod returns success, but the module's init has not gone live.
+        "insmod-ok-init-coming": (source, {}),
+    }
+    coming = Path(tempfile.mkdtemp(prefix="radio-coming-"))
+    write(coming / "insmod", """#!/bin/sh
+echo "insmod ${1##*/}" >> "$CMUTUNE_ROOT/trace"
+/bin/mkdir -p "$CMUTUNE_ROOT/sys/module/wl12xx" && echo coming > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+""")
+    different = []
+    for label,(state,extra) in cases.items():
+        results = []
+        for backend in (None,native):
+            with tempfile.TemporaryDirectory(prefix="radio-record-") as tmp:
+                root = Path(tmp)/"root"
+                shutil.copytree(args.root,root,symlinks=True)
+                (root/"proc/uptime").write_text("100.00 0.00\n")
+                (root/radio_rel/"state").write_bytes(state)
+                for rel, data in extra.items():
+                    path = root/rel
+                    path.unlink(missing_ok=True)
+                    if data is None:
+                        path.mkdir(parents=True)
+                    elif data is not False:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                (root/"var/run/cmutune-radio-fw").mkdir(exist_ok=True)
+                results.append(direct(args, root, backend, coming if label == "insmod-ok-init-coming" else None))
+        if label == "insmod-ok-init-coming":
+            assert results[0][0].startswith(b"- radio_pick driver=existing reason=init-unavailable out=1 ") and \
+                results[0][2]["initializing"] and results[0][3] == "insmod wl12xx-diag.ko", results[0]
+        if results[0] != results[1]:
+            different.append(label)
+            print("DIFFERENT", label, "shell", results[0], "native", results[1], flush=True)
+    shutil.rmtree(coming)
+    print(f"radio record equivalence: {len(cases)} paired cases, {len(different)} different", flush=True)
+    return len(different)
+
+
+def paired_case(args, sources, native, *case):
+    reference, candidate = [], []
+    try:
+        shell_time, shell_events = run_case(args, sources, *case, observations=reference)
+    except AssertionError as error:
+        raise AssertionError("shell", *error.args) from None
+    try:
+        native_time, native_events = run_case(args, sources, *case, native=native, observations=candidate)
+    except AssertionError as error:
+        raise AssertionError("native", *error.args) from None
+    assert candidate == reference, ("observations at fallback, after release, next ignition", reference, candidate)
+    if not case[0]:
+        assert native_events == shell_events, ("native operation inventory", native_events ^ shell_events)
+    return max(shell_time, native_time), shell_events
+
+
+def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="accepted", native=None, observations=None):
     recipe, selector = sources
     with tempfile.TemporaryDirectory(prefix="radio-fault-") as tmp:
         case = Path(tmp)
         root = case / "root"
         shutil.copytree(args.root, root, symlinks=True)
+        if not args.history:
+            # Identical valid selector samples make the ms= bytes comparable.
+            (root/"proc/uptime").write_text("100.00 0.00\n")
         d = root / "data_persist/cmu-tune/radio"
         # copytree copies contents; reproduce INSTALL's hard links in the clone.
         for row in (d / "fw.pins").read_text().splitlines():
@@ -253,6 +556,10 @@ fi\n'''
         selector = ''.join(source_lines)
         write(d / "pick.body", selector.replace("#!/bin/sh\n", "#!/bin/sh\n" + header, 1))
         write(d / "pick", f'#!/bin/sh\nexec "{args.shell}" "{d}/pick.body" "$@"\n')
+        if native:
+            binary = shlex.join([os.environ["QEMU_ARM"], "-L", os.environ["MX5DR_STOCK_ROOT"], str(native)])
+            write(d / "pick", '#!/bin/sh\necho $$ > "$CASE_DIR/selector"\nexport FAULT_WORKER=1\n'
+                  f'exec {binary} "$@"\n')
         stock = (Path(os.environ["MX5DR_STOCK_ROOT"]) / "jci/scripts/start_wifi.sh").read_text()
         launcher = stock.replace(recipe["WIFI_OLD"], recipe["WIFI_NEW"])
         # Absolute stock paths only, never the selector's already-rooted variables.
@@ -407,6 +714,8 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if observations is not None:
+                    shutil.copytree(d, case / "fallback-radio", symlinks=True)
                 if (point, mode) == ("result-row/before", "kill-selector") and not args.history:
                     assert "out=1" in read(d / "state").splitlines() and not (d / "start-ready").exists()
                     print(f"committed before reply: out=1 receipt=absent row={before['row']}", flush=True)
@@ -425,6 +734,14 @@ fi\n''' + marker)
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before, events)
                     assert ("insmod/before" in events and "handoff-fsync/after" in events[:events.index("insmod/before")]), (
                         "missing durable handoff before insmod", scenario, before, events)
+                    if native:
+                        # The operands the native syscalls reached, not its labels:
+                        # the record temp once, then the directory after each rename.
+                        operands = [line.replace(os.path.realpath(d), "R").replace(str(d), "R")
+                                    for line in read(case / "operands").splitlines()]
+                        assert operands == ["fsync R/prepared.new", "rename R/prepared.new R/prepared", "fsync R",
+                                            "rename R/prepared R/initializing", "fsync R", "insmod R/wl12xx-diag.ko",
+                                            "rename R/initializing R/state", "fsync R"], ("native operands", scenario, operands)
                 if point and mode in ("stall", "release", "failed-revocation", "kill-selector", "kill-child", "full-tmp"):
                     assert before["image"] == "image-stock", ("R2: abandoned request published", before)
                 if mode == "held-read" or clock in ("forward", "backward"):
@@ -483,7 +800,8 @@ fi\n''' + marker)
                 if replace_install:
                     assert read(d / "state.new") == "new install" and not (d / "initializing").exists(), "R4: stale admission rename hit REINSTALL"
                 if point and not (case / "hit").exists():
-                    raise AssertionError(f"fault point never reached; events={read(case / 'events')}")
+                    raise AssertionError("fault point never reached; last events="
+                                         + ",".join(read(case / "events").splitlines()[-12:]))
                 for view in (before, after):
                     live = view["state"] == "live"
                     admitted = "driver=diag reason=armed " in view["row"] and "fw=tim" in view["row"]
@@ -503,6 +821,13 @@ fi\n''' + marker)
                         assert (d / "initializing").is_file(), ("R3: next boot could retry a stuck init", view)
                     assert view["lock"] and not view["partial"] and not view["mounted"], ("R4", view)
                 assert before["image"] == after["image"] and before["row"] == after["row"], ("late publisher", before, after)
+                if observations is not None:
+                    settled = next_boot(args, d, native)
+                    at_fallback = settled
+                    if replace_install or before["journal"] != after["journal"]:
+                        at_fallback = next_boot(args, case / "fallback-radio", native)
+                    observations.extend((observable(before, mode, clock), observable(after, mode, clock),
+                                         at_fallback, settled))
                 return delay, set(read(case / "events").splitlines())
             finally:
                 (case / "release").touch()
@@ -699,13 +1024,20 @@ def main():
             follower_matrix(args, sources[0])
             return 0
         follower_cases = follower_matrix(args, sources[0]) if not (args.history or selected) else 0
+        native = Path(tmp) / "radio-native"
+        record_failures = 0
+        if not args.history:
+            subprocess.run([os.environ["CROSS_COMPILE"]+"gcc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-DRADIO_TEST", "-I", str(REPO/"tests"), "-o", str(native),
+                            *[str(REPO/"car/radio"/n) for n in ("pick.c", "md5.c", "operation.c")]], check=True)
+            record_failures = check_records(args, native) + check_packaged(args)
         if args.history:
             cases = {"c13c37bb": [("", "old-cut", "real", "absent")],
                      "60c075c5": [("mount/before", "kill-selector", "real", "absent")],
                      "35710ceb": [("record-fsync/before", "release", "real", "absent")],
                      "36cd2a12": [("insmod/before", "release", "jump", "fail")]}[args.history]
         else:
-            _, events = run_case(args, sources, "", "none")
+            _, events = paired_case(args, sources, native, "", "none")
             # One helper process per step: the boot id and the firmware pin are read by the shell,
             # the digests are cut by the shell, and a record temp is removed only when one was left.
             steps = {"stock-hash", "diag-hash", "record-read-hash", "record-write",
@@ -719,7 +1051,7 @@ def main():
             cases = [(event, mode, "jump", "absent") for event in sorted(events) for mode in MODES]
             # Both insert paths now verify the same stock image and commit
             # the diagnostic debit. Neither path stages or corrects an image.
-            _, rejected = run_case(args, sources, "", "none", scenario="insert-failed")
+            _, rejected = paired_case(args, sources, native, "", "none", "jump", "absent", "insert-failed")
             if rejected != expected:
                 raise SystemExit(f"FAIL rejected inventory missing={expected-rejected} extra={rejected-expected}")
             print(f"radio inventory: {len(steps)} stock-only steps; before/after x {len(MODES)} faults", flush=True)
@@ -739,13 +1071,15 @@ def main():
                       ("stock-image-hash/before", "stall", "real", "absent"),
                       ("result-row/after", "stall", "real", "absent")]
         if selected:
-            cases = [c for c in cases if ",".join(c) == selected]
+            # One case, or a family by shell pattern (stock-image-hash/*).
+            cases = [c for c in cases if fnmatch.fnmatchcase(",".join(c), selected)]
             if not cases:
                 raise SystemExit(f"unknown fault case {selected}")
-        failures = 0
+        failures = record_failures
         worst = pending_worst = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            jobs = {pool.submit(run_case, args, sources, *c): c for c in cases}
+            run = partial(run_case, args, sources) if args.history else partial(paired_case, args, sources, native)
+            jobs = {pool.submit(run, *c): c for c in cases}
             for job in concurrent.futures.as_completed(jobs):
                 try:
                     delay, _ = job.result()
@@ -757,6 +1091,9 @@ def main():
                     failures += 1
                     print("FAIL", args.history or "current", *jobs[job], exc, flush=True)
         print(f"radio faults: {len(cases) + follower_cases} cases, {failures} failed, worst R1 decision {worst:.3f} s, pending {pending_worst:.3f} s", flush=True)
+        if not args.history:
+            print(f"compared {len(cases)} cuts per selector, two controls per selector, "
+                  f"{follower_cases} independent launcher cases")
         return bool(failures)
 
 if __name__ == "__main__":

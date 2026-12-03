@@ -465,6 +465,11 @@ case "${1:-}" in
         case "${3:-}" in ''|*[!0-9]*|0?*|??????????*) ;;
             *) radio_epoch=$3; radio_timed=yes;;
         esac
+        native=$D/pick-native
+        if [ -f "$native" ] && [ ! -L "$native" ] && [ -x "$native" ] &&
+           "$native" check-v1 >/dev/null 2>&1; then
+            exec "$native" prepare "$radio_owner" ${radio_timed:+"$radio_epoch"}
+        fi
         pick prepare;;
     unbind-remove) fw_unbind;;
     install)

@@ -16,6 +16,12 @@ static int barrier(const char *point, const char *side)
 {
     if (!getenv("CASE_DIR") || !strcmp(point, "insmod"))
         return 0;
+    /* As the shell wrapper: a stock-image-hash fault holds the first step
+     * after the module hashes until the firmware reader reached its point. */
+    if (!strcmp(point, "record-write") && !strcmp(side, "before") &&
+        !strncmp(getenv("FAULT_POINT"), "stock-image-hash/", 17))
+        while (access(case_path("hit"), F_OK))
+            usleep(30000);
     char event[100];
     snprintf(event, sizeof(event), "%s/%s\n", point, side);
     marker("events", event, 1);

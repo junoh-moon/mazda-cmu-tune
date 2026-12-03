@@ -10,6 +10,7 @@ import argparse
 from functools import partial
 import concurrent.futures
 import fcntl
+import fnmatch
 import hashlib
 import os
 from itertools import product
@@ -110,6 +111,14 @@ fi
 hit=0
 trap 'if [ "$hit" = 1 ]; then : > "$CASE_DIR/returned"; fi' EXIT
 at() {
+    # A stock-image-hash fault needs the firmware reader at its point before the
+    # selector publishes (and cancels it). Hold the main path's first step after
+    # the module hashes until then, as the reader's head start normally gives.
+    if [ "$point/$1" = record-write/before ]; then
+        case "$FAULT_POINT" in stock-image-hash/*)
+            while [ ! -e "$CASE_DIR/hit" ]; do /bin/sleep .03; done;;
+        esac
+    fi
     printf '%s\n' "$point/$1" >> "$CASE_DIR/events"
     [ "$point/$1" = "$FAULT_POINT" ] || return 0
     hit=1
@@ -447,8 +456,14 @@ echo "insmod ${1##*/}" >> "$CMUTUNE_ROOT/trace"
 
 def paired_case(args, sources, native, *case):
     reference, candidate = [], []
-    shell_time, shell_events = run_case(args, sources, *case, observations=reference)
-    native_time, native_events = run_case(args, sources, *case, native=native, observations=candidate)
+    try:
+        shell_time, shell_events = run_case(args, sources, *case, observations=reference)
+    except AssertionError as error:
+        raise AssertionError("shell", *error.args) from None
+    try:
+        native_time, native_events = run_case(args, sources, *case, native=native, observations=candidate)
+    except AssertionError as error:
+        raise AssertionError("native", *error.args) from None
     assert candidate == reference, ("observations at fallback, after release, next ignition", reference, candidate)
     if not case[0]:
         assert native_events == shell_events, ("native operation inventory", native_events ^ shell_events)
@@ -785,7 +800,8 @@ fi\n''' + marker)
                 if replace_install:
                     assert read(d / "state.new") == "new install" and not (d / "initializing").exists(), "R4: stale admission rename hit REINSTALL"
                 if point and not (case / "hit").exists():
-                    raise AssertionError(f"fault point never reached; events={read(case / 'events')}")
+                    raise AssertionError("fault point never reached; last events="
+                                         + ",".join(read(case / "events").splitlines()[-12:]))
                 for view in (before, after):
                     live = view["state"] == "live"
                     admitted = "driver=diag reason=armed " in view["row"] and "fw=tim" in view["row"]
@@ -1055,7 +1071,8 @@ def main():
                       ("stock-image-hash/before", "stall", "real", "absent"),
                       ("result-row/after", "stall", "real", "absent")]
         if selected:
-            cases = [c for c in cases if ",".join(c) == selected]
+            # One case, or a family by shell pattern (stock-image-hash/*).
+            cases = [c for c in cases if fnmatch.fnmatchcase(",".join(c), selected)]
             if not cases:
                 raise SystemExit(f"unknown fault case {selected}")
         failures = record_failures

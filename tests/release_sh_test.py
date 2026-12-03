@@ -104,7 +104,7 @@ def check_tracked_g11():
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on --garage-exit-hold off --park-heading off --garage-reference off|v1.0.21',
+    check(tracked == '--g3-garage on|--g3-garage on|v1.0.21',
           'release.conf sets the candidate G11 arguments against v1.0.21 (%r)' % tracked)
 
 

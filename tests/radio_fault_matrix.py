@@ -729,6 +729,18 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if point.startswith("stock-image-hash/") and not args.history:
+                    # The held firmware reader may outlive the selector. It must hold
+                    # no writable descriptor of the launcher's wake FIFO.
+                    held = Path(f"/proc/{read(case / 'endpoint') or 'none'}")
+                    for fd in (held / "fd").iterdir() if (held / "fd").is_dir() else ():
+                        try:
+                            target = os.readlink(fd)
+                            flags = int(re.search(r"flags:\s*([0-7]+)", (held / "fdinfo" / fd.name).read_text())[1], 8)
+                        except (OSError, TypeError):
+                            continue
+                        assert not ("cmutune-radio-fw.wake." in target and flags & 3), (
+                            "firmware reader holds the wake writer", fd.name, target)
                 if observations is not None:
                     shutil.copytree(d, case / "fallback-radio", symlinks=True)
                 if (point, mode) == ("result-row/before", "kill-selector") and not args.history:

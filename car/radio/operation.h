@@ -32,6 +32,7 @@ struct answer {
 long radio_now(void);
 int stock_pin(char pin[33]);
 int only_line(const char *name, char *line, size_t size);
+ssize_t drop_nul(char *line, ssize_t n);
 int coordinate(const char *entry, pid_t selector, struct answer *answer);
 int issue(struct actor *actor, enum operation op, const char *name, const char *arg,
           const char *point);

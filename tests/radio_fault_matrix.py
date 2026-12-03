@@ -114,9 +114,13 @@ at() {
     # A stock-image-hash fault needs the firmware reader at its point before the
     # selector publishes (and cancels it). Hold the main path's first step after
     # the module hashes until then, as the reader's head start normally gives.
+    # The clean control compares fw=: hold there until the reader has finished.
     if [ "$point/$1" = record-write/before ]; then
-        case "$FAULT_POINT" in stock-image-hash/*)
-            while [ ! -e "$CASE_DIR/hit" ]; do /bin/sleep .03; done;;
+        case "$FAULT_POINT" in
+            stock-image-hash/*)
+                while [ ! -e "$CASE_DIR/hit" ]; do /bin/sleep .03; done;;
+            '')
+                while ! /bin/grep -qx stock-image-hash/after "$CASE_DIR/events"; do /bin/sleep .03; done;;
         esac
     fi
     printf '%s\n' "$point/$1" >> "$CASE_DIR/events"
@@ -193,9 +197,10 @@ def observable(view, mode, clock):
         # The launcher's own core-1 ticks (and with the real clock its own
         # times) come from the host. The selector's fields stay compared.
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
-        if re.search(rb" reason=(?:stock|candidate)-mismatch ", report):
-            # Published right after the module hashes: by design either
-            # selector may still be reading the firmware (fw=unknown) or not.
+        if re.search(rb" driver=stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", report):
+            # Published right after the module hashes or a failed preparation:
+            # by design either selector may still be reading the firmware
+            # (fw=unknown) or not. A full tmpfs also stops the shell's reader.
             report = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", report)
         if clock == "real":
             report = re.sub(rb" path_ms=\S+ cs=\S+", b" path_ms=* cs=*", report)
@@ -416,6 +421,17 @@ def check_records(args, native):
         "pins-last-no-newline": (source, with_pins(others, f"stock {stock_pin}")),
         "pins-missing": (source, {radio_rel / "fw.pins": False}),
         "fw-override": (source, {Path("lib/firmware/updates") / IMAGE: b"image-stock\n"}),
+        # A NUL byte inside a witness line (ash's read drops it) and no clock.
+        "confirm-nul-tail": (debt, {radio_rel / "confirm": b"boot="+prior+b"\0tail\n",
+                                    receipt: b"boot="+prior+b"\n"}),
+        "confirm-nul-end": (debt, {radio_rel / "confirm": b"boot="+prior+b"\0\n",
+                                   receipt: b"boot="+prior+b"\n"}),
+        "receipt-nul-tail": (owed(1), {receipt: b"boot="+prior+b"\0tail\n"}),
+        "receipt-nul-inside": (owed(1), {receipt: b"boot="+prior[:10]+b"\0"+prior[10:]+b"\n"}),
+        "receipt-nul-end": (owed(1), {receipt: b"boot="+prior+b"\0\n"}),
+        "boot-id-nul-inside": (source, {boot_rel: current[:5]+b"\0"+current[5:]}),
+        "pins-nul": (source, with_pins(f"stock {stock_pin}\0tim {stock_pin}\n", others)),
+        "no-clock": (source, {Path("proc/uptime"): False}),
         # insmod returns success, but the module's init has not gone live.
         "insmod-ok-init-coming": (source, {}),
     }
@@ -714,6 +730,18 @@ fi\n''' + marker)
                 delay = (end - int(read(case / "start-ns"))) / 1e9
                 assert 0 <= delay <= (36 if init != "absent" and not args.history else 18), f"decision took {delay:.3f} s"
                 before = snapshot(root)
+                if point.startswith("stock-image-hash/") and not args.history:
+                    # The held firmware reader may outlive the selector. It must hold
+                    # no writable descriptor of the launcher's wake FIFO.
+                    held = Path(f"/proc/{read(case / 'endpoint') or 'none'}")
+                    for fd in (held / "fd").iterdir() if (held / "fd").is_dir() else ():
+                        try:
+                            target = os.readlink(fd)
+                            flags = int(re.search(r"flags:\s*([0-7]+)", (held / "fdinfo" / fd.name).read_text())[1], 8)
+                        except (OSError, TypeError):
+                            continue
+                        assert not ("cmutune-radio-fw.wake." in target and flags & 3), (
+                            "firmware reader holds the wake writer", fd.name, target)
                 if observations is not None:
                     shutil.copytree(d, case / "fallback-radio", symlinks=True)
                 if (point, mode) == ("result-row/before", "kill-selector") and not args.history:

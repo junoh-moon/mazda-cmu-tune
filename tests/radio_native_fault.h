@@ -12,6 +12,17 @@ static void marker(const char *file, const char *text, int append)
     if (!stream || fputs(text, stream) < 0 || fclose(stream))
         _exit(99);
 }
+static int logged(const char *event)
+{
+    char line[128];
+    int found = 0;
+    FILE *f = fopen(case_path("events"), "r");
+    while (f && !found && fgets(line, sizeof(line), f))
+        found = !strncmp(line, event, strlen(event)) && line[strlen(event)] == '\n';
+    if (f)
+        fclose(f);
+    return found;
+}
 static int barrier(const char *point, const char *side)
 {
     if (!getenv("CASE_DIR") || !strcmp(point, "insmod"))
@@ -21,6 +32,10 @@ static int barrier(const char *point, const char *side)
     if (!strcmp(point, "record-write") && !strcmp(side, "before") &&
         !strncmp(getenv("FAULT_POINT"), "stock-image-hash/", 17))
         while (access(case_path("hit"), F_OK))
+            usleep(30000);
+    /* The clean control compares fw=: hold there until the reader has finished. */
+    if (!strcmp(point, "record-write") && !strcmp(side, "before") && !*getenv("FAULT_POINT"))
+        while (!logged("stock-image-hash/after"))
             usleep(30000);
     char event[100];
     snprintf(event, sizeof(event), "%s/%s\n", point, side);

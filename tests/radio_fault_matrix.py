@@ -230,10 +230,11 @@ def decision(args, root, native):
 
 
 
-def direct(args, root, native):
+def direct(args, root, native, tools=None):
     # One prepare run of either selector on a prepared fixture root.
-    env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(args.tools),
-               PATH=f"{args.tools}:{os.environ['PATH']}")
+    first = f"{tools}:" if tools else ""
+    env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=f"{first}{args.tools}",
+               PATH=f"{first}{args.tools}:{os.environ['PATH']}")
     if native:
         command = [os.environ["QEMU_ARM"], "-L", os.environ["MX5DR_STOCK_ROOT"], str(native)]
     else:
@@ -304,7 +305,14 @@ def check_records(args, native):
         "pins-last-no-newline": (source, with_pins(others, f"stock {stock_pin}")),
         "pins-missing": (source, {radio_rel / "fw.pins": False}),
         "fw-override": (source, {Path("lib/firmware/updates") / IMAGE: b"image-stock\n"}),
+        # insmod returns success, but the module's init has not gone live.
+        "insmod-ok-init-coming": (source, {}),
     }
+    coming = Path(tempfile.mkdtemp(prefix="radio-coming-"))
+    write(coming / "insmod", """#!/bin/sh
+echo "insmod ${1##*/}" >> "$CMUTUNE_ROOT/trace"
+/bin/mkdir -p "$CMUTUNE_ROOT/sys/module/wl12xx" && echo coming > "$CMUTUNE_ROOT/sys/module/wl12xx/initstate"
+""")
     different = []
     for label,(state,extra) in cases.items():
         results = []
@@ -323,10 +331,14 @@ def check_records(args, native):
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(data)
                 (root/"var/run/cmutune-radio-fw").mkdir(exist_ok=True)
-                results.append(direct(args,root,backend))
+                results.append(direct(args, root, backend, coming if label == "insmod-ok-init-coming" else None))
+        if label == "insmod-ok-init-coming":
+            assert results[0][0].startswith(b"- radio_pick driver=existing reason=init-unavailable out=1 ") and \
+                results[0][2]["initializing"] and results[0][3] == "insmod wl12xx-diag.ko", results[0]
         if results[0] != results[1]:
             different.append(label)
             print("DIFFERENT", label, "shell", results[0], "native", results[1], flush=True)
+    shutil.rmtree(coming)
     print(f"radio record equivalence: {len(cases)} paired cases, {len(different)} different", flush=True)
     return len(different)
 

@@ -2138,7 +2138,11 @@ class Storage(unittest.TestCase):
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
-        widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
+        # Price even the longest text the selector reader accepts, plus daemon fields.
+        reader = (Path(__file__).resolve().parents[2] / "daemon/fwread.c").read_text()
+        pick_cap = int(re.search(r"static char pick_line\[(\d+)\]", reader)[1])
+        self.assertGreaterEqual(pick_cap, 182, "widest producer row with newline and NUL")
+        widest["radio_pick"] = 12 + (pick_cap - 1) + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

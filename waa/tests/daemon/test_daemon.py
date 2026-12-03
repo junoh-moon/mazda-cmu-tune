@@ -3533,6 +3533,7 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
                            "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
                            "qemu-arm 1000000 0\n")
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
+        self.logged(" ap_cpu ", AP_STALL_WATCHDOG)  # published after the resource sample
         row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "
                         rf"h={mask}/(\d+)/2 c={mask}/(\d+)/0 (?:g={mask}/(\d+)/1|g=late) "
                         r"busy0=(\d+) busy1=(\d+)$", self.log(), re.M)
@@ -4913,6 +4914,8 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertEqual(self.arms(), [])
             (self.ap / "ready-on-up").touch()
         subprocess.run(["sh", str(selector)], env=env, check=True, timeout=STALL_SECONDS)
+        # Calling the selector directly omits start_wifi's successful ready tail.
+        (radio / "start-ready").write_text("boot=" + first)
         (self.ap / "blm").touch()
         if not daemon_first:
             self.start()
@@ -4960,7 +4963,12 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.advance(.5)
         self.assertEqual(self.arms(), [])
         # Boot 73: daemon at 33.915 s, selector at about 36 s, BLM at 40.875 s.
-        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
+        # Conservative width bound, including six saturated step columns.
+        report = ("radio_pick driver=existing reason=state-unwritable out=2 fw=unknown "
+                  "ms=999999/999999/-/999999/999999/999999/-/999999 path_ms=999999 "
+                  "cs=1000/200/200/349/99999 cpu1=99999/99999/99999")
+        self.assertEqual(len(report) + 2, 182)  # newline and C terminator
+        (self.root / "cmutune-radio").write_text(report + "\n")
         self.advance(1.6)
         try:
             self.logged("ap_start bds=", STALL_SECONDS)

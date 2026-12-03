@@ -450,7 +450,7 @@ static unsigned pick_witness;
 static uint32_t image_words[2];
 static char confirm_sta[64];
 static long long confirm_prev[2];
-static char pick_line[160];
+static char pick_line[192]; /* widest launcher report: 182 bytes including newline and NUL */
 static const char *pick_retired = "-";
 static void pick_load(void);
 static void pick_log(void);

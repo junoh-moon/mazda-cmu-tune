@@ -103,7 +103,9 @@ static void *peer_thread(void *u)
 /* Positive identification of the stock teardown double free (stalls/NOTES.md): ServiceRun destroys the
  * D-Bus conn_poll through a local copy of Dbus's pointer, then Dbus::UnInit destroys the same object
  * again. Every destroy is logged, and a pointer this process already destroyed is reported BEFORE the
- * second free runs (that free may abort, fault or hang). Pass-through otherwise. */
+ * second free runs (that free may abort, fault or hang) and again when the stock call returns: it frees
+ * the stale object's inner pointer, then the object, so an abort before "returned" happened inside it.
+ * Pass-through otherwise. */
 static void *cp_destroyed[8];
 static long cp_destroyed_ms[8];
 static unsigned cp_n;
@@ -143,7 +145,12 @@ EXPORT int JCIDBUS_destroy_conn_poll(void **pp)
         if (p && cp_n < 8) { cp_destroyed[cp_n] = p; cp_destroyed_ms[cp_n] = t; cp_n++; }
     }
     fflush(stdout);
-    return real ? real(pp) : 0;
+    int r = real ? real(pp) : 0;
+    if (again >= 0) { /* the repeated destroy came back (its inner free and object free did not abort) */
+        printf("PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=%p returned  @%ld\n", p, now_ms());
+        fflush(stdout);
+    }
+    return r;
 }
 #endif
 

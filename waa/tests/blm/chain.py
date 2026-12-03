@@ -321,7 +321,9 @@ def stock_teardown(text, rc, retired):
     free <- MEM_Free, hangs, or exits cleanly. Accepted as that fault only on a positive signature:
     aap_destroy_session returned, nothing faulted before it, no libwaa frame in any crash record, the
     shim retired (if loaded), "HMIEventHandler UnInit out" was logged, then the peer stubs' report of the
-    second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang.
+    second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang. An allocator
+    report must name that pointer, or come before the stubs' "returned" line of that second destroy (it
+    frees the stale object's inner pointer first, so the abort happened inside the stock call).
     Returns "clean" or "stock-double-free:<abort|crash|hang>"; raises TeardownFault otherwise."""
     d = text.find("aap_destroy_session returns 0")
     if d < 0:
@@ -344,10 +346,15 @@ def stock_teardown(text, rc, retired):
     if not df or df.start() < u or (f and f.start() < df.start()):
         raise TeardownFault("teardown: fault or hang after UnInit not preceded by the second "
                             "JCIDBUS_destroy_conn_poll of the same pointer (not the stock double free)")
+    # The stock second destroy frees the stale object's inner pointer (+0x1a4) before the object itself, so
+    # a report for another address is that free only while the second destroy has not returned yet.
+    ret = re.search(rf"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr={df[1]} returned", text[df.end():], re.M)
+    ret = df.end() + ret.start() if ret else len(text)
     abort = None
     for report in re.finditer(r"glibc detected \*\*\*[^\n]*", text):
         address = re.search(r": double free or corruption \([^)]+\): (0x[0-9a-fA-F]+) \*\*\*", report[0])
-        if not address or int(address[1], 16) != int(df[1], 16):
+        if not address or (int(address[1], 16) != int(df[1], 16)
+                           and not df.start() < report.start() < ret):
             raise TeardownFault("teardown: allocator report does not identify the repeated free")
         if abort is None:
             abort = report.start()
@@ -382,6 +389,8 @@ _ABORT = "*** glibc detected *** /data_persist/blm_host: double free or corrupti
          "PEER crash signal 6 addr=0x1\nPEER crash pc=0x1 /lib/libpthread.so.0+0xb5ec (pthread_cond_wait)\n"
 _SEGV = "PEER crash signal 11 addr=0x171b4d\nPEER crash pc=0x1 /lib/libc.so.6+0x69f54 (cfree)\n" \
         "PEER crash lr=0x2 /jci/lib/libjcicommon.so+0xcc1c (MEM_Free)\n"
+_RET = "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25488 returned  @7\n"
+_OTHER = _ABORT.replace("(!prev): 0x00025488", "(out): 0x0001f0a8")  # a stale inner pointer of the freed object
 
 
 def teardown_selftest():
@@ -402,8 +411,14 @@ def teardown_selftest():
                 _TD + _SEGV.replace("(cfree)", "(poll)"), 0, True),
             "unrelated allocator report after the second destroy fails": fails(
                 _TD + _ABORT.replace("double free or corruption (!prev)", "malloc(): memory corruption"), 134, True),
-            "allocator abort for a different pointer fails": fails(
-                _TD + _ABORT.replace("0x00025488", "0x12345"), 134, True),
+            "allocator abort for a different pointer after the second destroy returned fails": fails(
+                _TD + _RET + _ABORT.replace("0x00025488", "0x12345"), 134, True),
+            "stock abort for an inner pointer inside the second destroy accepted": stock_teardown(
+                _TD + _OTHER, 134, True) == "stock-double-free:abort",
+            "allocator report for an inner pointer after the second destroy returned fails": fails(
+                _TD + _RET + _OTHER, 134, True),
+            "allocator report for another pointer before the second destroy fails": fails(
+                _TD.replace("PEER stock-double-free", _OTHER + "PEER stock-double-free"), 134, True),
             "fault before destroy fails": fails(_SEGV + _TD, 0, True),
             "fault with a libwaa frame fails": fails(_TD + _SEGV.replace("libjcicommon.so+0xcc1c (MEM_Free)",
                                                                          "libwaa-jciaapa.so+0x1234 (?)"), 0, True),

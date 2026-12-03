@@ -605,8 +605,23 @@ radio_clear_want() {
     fi
     sync
 }
+radio_sync_file() {
+    if command -v fsync >/dev/null 2>&1; then fsync "$1"; else sync; fi
+}
+radio_store_native() {
+    [ -f "$HERE/radio-native" ] && [ ! -L "$HERE/radio-native" ] &&
+        IFS= read -r rn_pin < "$HERE/radio-native.md5" || return 1
+    case "$rn_pin" in *[!0-9a-f]*) return 1;; esac
+    [ "${#rn_pin}" = 32 ] &&
+        cp "$HERE/radio-native" "$RADIO/pick-native.new" &&
+        rn_sum=$(md5sum "$RADIO/pick-native.new") && [ "${rn_sum%% *}" = "$rn_pin" ] &&
+        chmod 0755 "$RADIO/pick-native.new" && radio_sync_file "$RADIO/pick-native.new" &&
+        mv -f "$RADIO/pick-native.new" "$RADIO/pick-native" && radio_sync_file "$RADIO"
+}
 radio_on() {
     [ ! -L "$RADIO" ] && mkdir -p "$RADIO" && chmod 0700 "$RADIO" || return 1
+    # Invalidate the previous optional binary before publishing a new dispatcher.
+    rm -f "$RADIO/pick-native" "$RADIO/pick-native.new" && radio_sync_file "$RADIO" || return 1
     # Revoke the old selector's inputs before attempting any optional copy.
     # The stock-only package never interprets recipes left on a reused stick.
     if ! radio_clear_want || ! radio_clean_images; then
@@ -616,6 +631,10 @@ radio_on() {
     { cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed'; return 0; }
+    if ! radio_store_native; then
+        rm -f "$RADIO/pick-native.new" "$RADIO/pick-native" && radio_sync_file "$RADIO" || return 1
+        echo 'WARN: radio: using shell selector'
+    fi
     if [ -d "$RADIO_SAVED" ]; then
         # Publish diagnostic state last. A previous install may have saved want.
         [ ! -L "$RADIO_SAVED" ] && rm -f "$RADIO_SAVED/want" &&

@@ -203,10 +203,12 @@ def observable(view, mode, clock, reader):
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
         # Only a row published while a firmware reader ran. A refusal before the
         # reader started (a failed retirement write) must say fw=unknown.
-        if reader and re.search(rb" driver=stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", report):
-            # Published right after the module hashes or a failed preparation:
-            # by design either selector may still be reading the firmware
-            # (fw=unknown) or not. A full tmpfs also stops the shell's reader.
+        if reader and re.search(rb" driver=(?:stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable|insert-failed)"
+                                rb"|diag reason=armed) ", report):
+            # The rows that carry the firmware reader's result. By design either
+            # selector may still be reading at publication (fw=unknown) or not;
+            # a full tmpfs also stops the shell's reader. The clean control
+            # requires fw=stock exactly.
             report = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", report)
         if clock == "real":
             report = re.sub(rb" path_ms=\S+ cs=\S+", b" path_ms=* cs=*", report)
@@ -867,7 +869,11 @@ fi\n''' + marker)
                     at_fallback = settled
                     if replace_install or before["journal"] != after["journal"]:
                         at_fallback = next_boot(args, case / "fallback-radio", native)
-                    reader = "stock-image-hash/before" in read(case / "events").splitlines()
+                    # The selector waits for the module lane (stock-hash) before the
+                    # three masked refusals; its firmware reader started before that
+                    # but may be cancelled before logging. A retirement write comes
+                    # before the lane and is compared exactly.
+                    reader = "stock-hash/before" in read(case / "events").splitlines()
                     observations.extend((observable(before, mode, clock, reader), observable(after, mode, clock, reader),
                                          at_fallback, settled))
                 return delay, set(read(case / "events").splitlines())

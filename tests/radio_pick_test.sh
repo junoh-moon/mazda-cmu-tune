@@ -363,7 +363,7 @@ native_dispatch() {
     native_dir=${ST%/*}
     cat > "$native_dir/pick-native" <<'NATIVE'
 #!/bin/sh
-printf '%s\n' "$1" >> "$CMUTUNE_ROOT/native-calls"
+printf '%s\n' "$*" >> "$CMUTUNE_ROOT/native-calls"
 case "$1" in
     check-v1) [ ! -f "$CMUTUNE_ROOT/reject-check" ];;
     prepare) exit 93;;
@@ -375,8 +375,10 @@ NATIVE
     check 'native preflight rejection admits through shell once' \
         '[ "$(cat "$F/native-calls")" = check-v1 ] && ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 1 ]'
     boot 2; rm "$F/reject-check" "$F/native-calls" 2>/dev/null; wifi
+    # The worker gets the owner and the launcher's entry second like the shell.
     check 'native prepare failure goes to launcher with no second admission' \
-        '[ "$(cat "$F/native-calls")" = "$(printf "check-v1\nprepare")" ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ] && [ ! -e "$F/tmp/cmutune-radio" ]'
+        'sed -n 1p "$F/native-calls" | grep -qx check-v1 && sed -n 2p "$F/native-calls" | grep -Eqx "prepare [0-9]+ [1-9][0-9]*" && [ "$(wc -l < "$F/native-calls")" = 2 ] && ready && [ "$(trace)" = "$STOCK_SEQ" ] && [ "$(rec out)" = 1 ] && said | grep -q "^radio_pick driver=stock reason=selector-unavailable out=- fw=unknown "' \
+        'cat "$F/native-calls"; said'
     boot 3; chmod 0644 "$native_dir/pick-native"; wifi
     check 'nonexecutable native worker uses the shell' \
         'ready && [ "$(trace)" = "$DIAG_SEQ" ] && [ "$(rec out)" = 2 ]'

@@ -44,7 +44,7 @@ log_block() { log_line "$1"; cat "$2" >> "$W/touch.log"; }
 reply 'echo "Wireless AA is off (guard_check)."; echo private-stderr >&2; echo "waa_arm_result=off reason=guard_check"; exit 1'
 waa_call ''
 check 'touch log records the refusal reason and helper stdout only' \
-    'grep -q "exit=1 result=off reason=guard_check" "$W/touch.log" && grep -qx "Wireless AA is off (guard_check)." "$W/touch.log" && ! grep -q private-stderr "$W/touch.log"'
+    'grep -q "exit=1 result=off reason=guard_check" "$W/touch.log" && grep -q "^Wireless AA is off (guard_check)\\.$" "$W/touch.log" && ! grep -q private-stderr "$W/touch.log"'
 
 # 2. the SAVE LOGS verdict (exactly one of each field) and the stopped export's archive + sidecar
 printf 'Saved\nfinish_exit=0\nexport_exit=0\nwireless_export=verified\nprune_exit=1\n' > "$W/v"

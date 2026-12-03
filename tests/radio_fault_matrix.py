@@ -809,6 +809,11 @@ fi\n''' + marker)
                     else:
                         assert pending and pending == read(case / "child"), "no pending SIGKILL at fallback"
                         os.kill(int(pending), signal.SIGKILL)
+                if not args.history and point in ("stock-image-hash/before", "stock-image-hash/after") and mode in ("fail", "kill-helper"):
+                    # The firmware read failed: it cannot have verified the stock
+                    # image. Compared unmasked, before observable().
+                    assert before["driver"] == "wl12xx-diag.ko" and "reason=armed out=1 fw=unknown " in before["row"], (
+                        "firmware read failed, fw", before["row"])
                 if mode == "stall" and (case / "endpoint").exists():
                     # This syscall never succeeds in this boot. The release case
                     # below instead lets the original operation complete.

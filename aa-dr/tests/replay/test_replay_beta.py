@@ -583,6 +583,18 @@ class ReplayBetaSynthetic(unittest.TestCase):
             p = subprocess.run([TOOL, "--trip", trip, *args], capture_output=True, text=True)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn(damaged.name, p.stderr)
+            # --journal-gz off (G11 against a baseline up to 1.0.21): the
+            # archives are not opened, the result is that of the plain files.
+            off = subprocess.run([TOOL, "--trip", trip, *args, "--journal-gz", "off"],
+                                 capture_output=True, text=True)
+            self.assertNotIn(damaged.name, off.stderr)
+            with tempfile.TemporaryDirectory() as plain:
+                for f in Path(trip).iterdir():
+                    if not f.name.endswith(".gz"):
+                        Path(plain, f.name).write_bytes(f.read_bytes())
+                ref = subprocess.run([TOOL, "--trip", plain, *args], capture_output=True, text=True)
+            self.assertEqual((off.returncode, off.stdout.replace(trip, "T"), off.stderr.replace(trip, "T")),
+                             (ref.returncode, ref.stdout.replace(plain, "T"), ref.stderr.replace(plain, "T")))
 
     def test_private_trip_rejects_cut_raw_gzip_member(self):
         with tempfile.TemporaryDirectory() as trip:

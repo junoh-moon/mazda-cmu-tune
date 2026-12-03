@@ -574,8 +574,13 @@ static void receiver_token(const char *line, char *out, size_t cap)
         for (size_t j = 0; j < sizeof modules / sizeof *modules; j++) {
             size_t n = strlen(modules[j]);
             if (!strncmp(p, modules[j], n) && !strncmp(p + n, "::", 2)) {
+                /* The log macro's statement number, a firmware constant (LEVEL::MODULE::<n>::). */
+                const char *stmt = p + n + 2;
+                size_t digits = strspn(stmt, "0123456789");
+                if (digits > 5 || strncmp(stmt + digits, "::", 2)) digits = 0;
                 char token[48];
-                snprintf(token, sizeof token, "%s%s::", levels[i], modules[j]);
+                snprintf(token, sizeof token, "%s%s::%.*s%s", levels[i], modules[j], (int)digits, stmt,
+                         digits ? "::" : "");
                 label(out, cap, token);
                 return;
             }

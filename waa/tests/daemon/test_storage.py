@@ -299,6 +299,21 @@ class Storage(unittest.TestCase):
         self.assertLessEqual(max(len(r.split(" ", 1)[1]) + 1 for r in out), 383)
         self.assertIn(tag, out[3])
 
+    def test_receiver_row_keeps_the_statement_number(self):
+        # v188f finding 3: the receiver's log macro writes a per-statement number
+        # after the module (LEVEL::MODULE::<n>::); keep up to five digits, nothing else.
+        rows = ["ERR::AAP_SESSION::40::x", "WARN::TRANS_USB_ACC::12345::x", "ERR::AAP_SESSION::123456::x",
+                "ERR::AAP_SESSION::77 x", "ERR::AAP_SESSION::abc::x", "INF::CC_IFACE::9::x"]
+        out = subprocess.run([FIXTURE, "filter", "-"], text=True, capture_output=True, check=True,
+                             input="".join(f"00:00:00.001 Std[] Info (: ) {r}\n" for r in rows)).stdout.splitlines()
+        self.assertEqual(len(out), len(rows))
+        self.assertIn(" ERR::AAP_SESSION::40::", out[0])
+        self.assertIn(" WARN::TRANS_USB_ACC::12345::", out[1])
+        for row, absent in zip(out[2:5], ("123456", "77", "abc")):
+            self.assertRegex(row, r" ERR::AAP_SESSION::(?: |$)")
+            self.assertNotIn(absent, row)
+        self.assertIn(" INF::CC_IFACE::9::", out[5])
+
     def test_external_snapshots_never_copy_unlabelled_arguments(self):
         # All tags and selectors below occur in the stock corpus fixtures.
         # Every marker is synthetic. Include unlabelled text preceding a fixed kernel error.

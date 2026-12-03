@@ -324,21 +324,32 @@ def stock_teardown(text, rc, retired):
     second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang. An allocator
     report must name a pointer whose second destroy began before it, or come between some second destroy
     and its "returned" line, or after it if it never returned (it frees the stale object's inner pointer
-    first, so the abort happened inside the stock call).
+    first, so the abort happened inside the stock call). Two later appearances of the same fault: glibc's
+    pthread_mutex_lock owner assertion inside a repeated destroy (it locks the mutex of the object it
+    already freed), and a SIGSEGV inside libc's allocator entered from malloc/free after the repeated free
+    (the next allocation on the corrupted heap, also in blm_host's linger after ServiceTerm). The exit
+    status is PRoot's and reads 0 for a guest killed by a signal: a clean end needs blm_host's exit line,
+    and an exit()/_exit() call (recorded by the peer stubs) from anything but blm_host is a fault.
     Returns "clean" or "stock-double-free:<abort|crash|hang>"; raises TeardownFault otherwise."""
     d = text.find("aap_destroy_session returns 0")
     if d < 0:
         raise TeardownFault("teardown: aap_destroy_session never returned")
-    f = re.search(r"^PEER crash signal|glibc detected \*\*\*", text, re.M)
+    f = re.search(r"^PEER crash signal|glibc detected \*\*\*|^[^\n]*: Assertion `[^\n]*' failed\.$", text, re.M)
     if f and f.start() < d:
         raise TeardownFault("teardown: fault before aap_destroy_session returned")
+    for call in re.finditer(r"^PEER (_?exit)\((-?\d+)\) from (\S+)", text, re.M):
+        if not re.fullmatch(r"/data_persist/(?:blm_host|sm_svclauncher)\+0x[0-9a-f]+", call[3]):
+            raise TeardownFault(f"teardown: {call[1]}({call[2]}) called from {call[3]}")
     df = re.search(r"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=(0x[0-9a-fA-F]+) again", text, re.M)
     if not f and rc is not None:
+        # rc is PRoot's status: 0 also for a guest killed by a signal once any of its threads had exited,
+        # so only blm_host's own last line after "ServiceTerm -> 0" proves the clean end
         if rc == 0 and "ServiceTerm -> 0" in text[d:] and "blm_host exit" in text[d:]:
             if df:
                 TEARDOWNS["silent"] += 1
             return "clean"
-        raise TeardownFault(f"teardown: unclassified exit rc={rc}")
+        raise TeardownFault(f"teardown: the process ended (PRoot rc={rc}) without blm_host's exit line, "
+                            "a crash record or an exit call")
     if retired is False:
         raise TeardownFault("teardown: fault or hang without the shim's retirement observed first")
     u = text.find("HMIEventHandler UnInit out", d)
@@ -363,15 +374,28 @@ def stock_teardown(text, rc, retired):
             raise TeardownFault("teardown: allocator report does not identify the repeated free")
         if abort is None:
             abort = report.start()
+    for report in re.finditer(r"^[^\n]*: Assertion `[^\n]*' failed\.$", text, re.M):
+        # the repeated destroy locks the mutex inside the object it already freed (owner perturbed): only
+        # inside a repeated destroy that has not returned
+        if not (report[0].endswith(": __pthread_mutex_lock: Assertion `mutex->__data.__owner == 0' failed.")
+                and any(start < report.start() < end for start, end, _ in windows)):
+            raise TeardownFault("teardown: assertion report is not the repeated destroy's mutex lock")
+        if abort is None or report.start() < abort:
+            abort = report.start()
     for rec in re.finditer(r"^PEER crash signal (\d+)[^\n]*\n((?:PEER crash (?!signal)[^\n]*\n?)*)", text, re.M):
         # qemu-user may deliver glibc's SIGABRT to a different thread.
         if rec[1] == "6" and abort is not None and abort < rec.start():
             continue
         if "libwaa" in rec[2]:
             raise TeardownFault("teardown: a crash record names the shim (libwaa)")
+        # SIGSEGV in free <- MEM_Free (the repeated free itself), or inside the allocator entered from
+        # its own entry point (the next allocation on the heap the repeated free corrupted)
         if not (rec[1] == "11"
-                and re.search(r"^PEER crash pc=.* /[^ ]*/libc\.so[^ ]* \((?:c?free)\)$", rec[2], re.M)
-                and re.search(r"^PEER crash lr=.* /[^ ]*/libjcicommon\.so[^ ]* \(MEM_Free\)$", rec[2], re.M)):
+                and (re.search(r"^PEER crash pc=.* /[^ ]*/libc\.so[^ ]* \((?:c?free)\)$", rec[2], re.M)
+                     and re.search(r"^PEER crash lr=.* /[^ ]*/libjcicommon\.so[^ ]* \(MEM_Free\)$", rec[2], re.M)
+                     or re.search(r"^PEER crash pc=.* /[^ ]*/libc\.so[^ ]* \([^)]*\)$", rec[2], re.M)
+                     and re.search(r"^PEER crash lr=.* /[^ ]*/libc\.so[^ ]* \((?:__libc_)?(?:malloc|calloc|realloc|"
+                                   r"memalign|free|cfree)\)$", rec[2], re.M))):
             raise TeardownFault("teardown: crash outside the recorded stock allocator stack")
     kind = "abort" if abort is not None else "crash" if f else "hang"
     if kind == "hang" and "ServiceTerm ->" in text[df.start():]:

@@ -687,14 +687,46 @@ static void on_segv(int sig, siginfo_t *si, void *uc)
     signal(sig, SIG_DFL);
     raise(sig);
 }
+/* Under PRoot the process's exit status is no evidence (it reports 0 for a guest killed by a signal once
+ * any thread has exited), so every exit()/_exit() call through a PLT is recorded with its caller. */
+static int peers_on;
+static void (*real_exit)(int), (*real__exit)(int); /* resolved at load: no dlsym on a corrupted heap */
+static void exit_record(const char *fn, int status, void *from)
+{
+    if (!peers_on) return;
+    Dl_info i;
+    if (dladdr(from, &i) && i.dli_fname)
+        printf("PEER %s(%d) from %s+%#lx (%s)\n", fn, status, i.dli_fname,
+               (unsigned long)from - (unsigned long)i.dli_fbase, i.dli_sname ? i.dli_sname : "?");
+    else
+        printf("PEER %s(%d) from %p\n", fn, status, from);
+    fflush(stdout);
+}
+EXPORT void exit(int status)
+{
+    exit_record("exit", status, __builtin_return_address(0));
+    real_exit(status);
+    __builtin_unreachable();
+}
+EXPORT void _exit(int status)
+{
+    exit_record("_exit", status, __builtin_return_address(0));
+    real__exit(status);
+    __builtin_unreachable();
+}
 __attribute__((constructor)) static void peer_init(void)
 {
+    real_exit = (void (*)(int))dlsym(RTLD_NEXT, "exit");
+    real__exit = (void (*)(int))dlsym(RTLD_NEXT, "_exit");
     pthread_t t;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_segv;
     sa.sa_flags = SA_SIGINFO;
-    if (getenv("WAA_PEERS")) { sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGABRT, &sa, 0); }
+    if (getenv("WAA_PEERS")) { sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGABRT, &sa, 0);
+        int more[] = {SIGPIPE, SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGFPE, SIGTRAP, SIGSYS, SIGUSR1, SIGUSR2,
+                      SIGALRM, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF};
+        for (unsigned i = 0; i < sizeof more / sizeof *more; i++) sigaction(more[i], &sa, 0); }
 #ifdef WAA_BLOCKTRACE
     const char *ol = getenv("WAA_PEER_ONLOG"); /* experiments: "<pattern>|<command>" armed from the start */
     if (ol && strchr(ol, '|')) {
@@ -707,6 +739,7 @@ __attribute__((constructor)) static void peer_init(void)
     if (seed) snprintf(serial_aa, sizeof serial_aa, "%s", seed);
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!getenv("WAA_PEERS")) return; /* only the BLM host process runs peers */
+    peers_on = 1;
     pthread_create(&t, 0, peer_thread, 0);
     pthread_create(&t, 0, ctl_thread, 0);
     pthread_create(&t, 0, watchdog, 0);

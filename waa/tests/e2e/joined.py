@@ -1132,8 +1132,10 @@ def exercise(r, args, product, scenario):
         log = r.text("blm")[mark:]
         try:  # the retirement above (final) was observed before any teardown fault could follow it
             stock = chain.stock_teardown(log, rc, True)
-        except chain.TeardownFault as exc:
-            raise AssertionError(f"{exc} rc={rc}: {log[-1800:]}")
+        except chain.TeardownFault as exc:  # the teardown from the stop on, without the settings dumps
+            tail = "\n".join(line for line in log.splitlines()
+                              if not re.search(r"ReceiveDeviceSettings: (Device\[|settingsBuf=)", line))
+            raise AssertionError(f"{exc} rc={rc}: {tail[-6000:]}")
         print(f"BLM {scenario} stock={stock}", flush=True)
 
 

@@ -190,14 +190,18 @@ def snapshot(root):
                 report=(root / "tmp/cmutune-radio").read_bytes() if (root / "tmp/cmutune-radio").exists() else None,
                 ready=(root / "var/run/start_wifi_ready").exists(), trace=read(root / "trace"))
 
-def observable(view, mode, clock):
+def observable(view, mode, clock, reader):
     journal = view["journal"]
     report = view["report"]
     if report is not None:
+        token = re.search(rb" fw=(\S+)", report)
+        assert not token or token[1] in (b"stock", b"unknown"), ("fw value", report)
         # The launcher's own core-1 ticks (and with the real clock its own
         # times) come from the host. The selector's fields stay compared.
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
-        if re.search(rb" driver=stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", report):
+        # Only a row published while a firmware reader ran. A refusal before the
+        # reader started (a failed retirement write) must say fw=unknown.
+        if reader and re.search(rb" driver=stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", report):
             # Published right after the module hashes or a failed preparation:
             # by design either selector may still be reading the firmware
             # (fw=unknown) or not. A full tmpfs also stops the shell's reader.
@@ -508,6 +512,11 @@ def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="
         (d / "want").write_text("fw=tim gen=1 seq=1\n")
         if scenario == "insert-failed":
             (root / "fail-wl12xx-diag.ko").touch()
+        if scenario == "retire":
+            # Two unpaid attempts: the retirement write precedes any firmware read.
+            body = (d / "state").read_bytes().split(b"sum=")[0]
+            body = body.replace(b"boot=-", b"boot=00000000-0000-4000-8000-000000000000").replace(b"out=0", b"out=2")
+            (d / "state").write_bytes(body + b"sum=" + hashlib.md5(body).hexdigest().encode() + b"\n")
         # An old package stored flat images; only historical runs need them.
         if args.history:
             shutil.copy(d / "fw-tim" / IMAGE, d / "fw-tim.bin")
@@ -760,6 +769,8 @@ fi\n''' + marker)
                     events = read(case / "events").splitlines()
                     control = ("wl12xx-diag.ko", "image-stock") if scenario == "accepted" else ("wl12xx.ko", "image-stock")
                     assert (before["driver"], before["image"]) == control, ("control", scenario, before, events)
+                    # The clean control publishes after the firmware result.
+                    assert " fw=stock " in before["row"] + " ", ("control fw", scenario, before["row"])
                     assert ("insmod/before" in events and "handoff-fsync/after" in events[:events.index("insmod/before")]), (
                         "missing durable handoff before insmod", scenario, before, events)
                     if native:
@@ -854,7 +865,8 @@ fi\n''' + marker)
                     at_fallback = settled
                     if replace_install or before["journal"] != after["journal"]:
                         at_fallback = next_boot(args, case / "fallback-radio", native)
-                    observations.extend((observable(before, mode, clock), observable(after, mode, clock),
+                    reader = "stock-image-hash/before" in read(case / "events").splitlines()
+                    observations.extend((observable(before, mode, clock, reader), observable(after, mode, clock, reader),
                                          at_fallback, settled))
                 return delay, set(read(case / "events").splitlines())
             finally:
@@ -1097,7 +1109,8 @@ def main():
             cases += [("record-fsync/before", "release", "real", "absent"),
                       ("insmod/before", "release", "real", "coming"),
                       ("stock-image-hash/before", "stall", "real", "absent"),
-                      ("result-row/after", "stall", "real", "absent")]
+                      ("result-row/after", "stall", "real", "absent"),
+                      ("record-write/before", "fail", "jump", "absent", "retire")]
         if selected:
             # One case, or a family by shell pattern (stock-image-hash/*).
             cases = [c for c in cases if fnmatch.fnmatchcase(",".join(c), selected)]

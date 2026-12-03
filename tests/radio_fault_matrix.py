@@ -416,6 +416,17 @@ def check_records(args, native):
         "pins-last-no-newline": (source, with_pins(others, f"stock {stock_pin}")),
         "pins-missing": (source, {radio_rel / "fw.pins": False}),
         "fw-override": (source, {Path("lib/firmware/updates") / IMAGE: b"image-stock\n"}),
+        # A NUL byte inside a witness line (ash's read drops it) and no clock.
+        "confirm-nul-tail": (debt, {radio_rel / "confirm": b"boot="+prior+b"\0tail\n",
+                                    receipt: b"boot="+prior+b"\n"}),
+        "confirm-nul-end": (debt, {radio_rel / "confirm": b"boot="+prior+b"\0\n",
+                                   receipt: b"boot="+prior+b"\n"}),
+        "receipt-nul-tail": (owed(1), {receipt: b"boot="+prior+b"\0tail\n"}),
+        "receipt-nul-inside": (owed(1), {receipt: b"boot="+prior[:10]+b"\0"+prior[10:]+b"\n"}),
+        "receipt-nul-end": (owed(1), {receipt: b"boot="+prior+b"\0\n"}),
+        "boot-id-nul-inside": (source, {boot_rel: current[:5]+b"\0"+current[5:]}),
+        "pins-nul": (source, with_pins(f"stock {stock_pin}\0tim {stock_pin}\n", others)),
+        "no-clock": (source, {Path("proc/uptime"): False}),
         # insmod returns success, but the module's init has not gone live.
         "insmod-ok-init-coming": (source, {}),
     }

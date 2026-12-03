@@ -733,8 +733,15 @@ class Trial(unittest.TestCase):
             # CPU cost is the scored host measurement below.
             if self.cpu_driven_ms is None:
                 self.fail(f"{what}: no driven timer expiration in the window")
-            self.assertLessEqual(self.cpu_driven_ms, cpu_limit, f"{what} charged CPU ms "
-                                 f"per driven second")
+            # The charge is CPU time, so it follows the worker's speed: the same
+            # daemon measured 0.15 to 0.97 ms per driven second on one worker
+            # within a day. Everywhere, the verdict is a bound that only a
+            # daemon that does not sleep breaks; the fine limit is a physical
+            # measurement like the host-second rates, judged in the lane.
+            self.assertLessEqual(self.cpu_driven_ms, 10, f"{what} charged CPU ms "
+                                 f"per driven second: the daemon does not sleep")
+            self.timing.score(what + " charged CPU ms per driven second", self.cpu_driven_ms,
+                              cpu_limit, operator.le, watch=watch)
         self.timing.score(what + " CPU ms/s", self.cpu_ms, .8, operator.le, watch=watch)
 
     @physical_case

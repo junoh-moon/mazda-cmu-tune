@@ -1027,6 +1027,41 @@ class Storage(unittest.TestCase):
         for line in drop:
             self.assertNotIn(line.split(") ", 1)[1], snap)
 
+    def test_kernel_section_names_the_driver_event(self):
+        # v188f finding 2: fixed wl12xx/mac80211/rfkill message constants, opposite
+        # states apart, an unlisted driver error as ERROR, an oops frame as backtrace,
+        # and nothing after the phrase.
+        # The addresses are synthetic, locally administered.
+        ring = ["wl12xx: ERROR command complete timeout", "wl12xx: ERROR ELP wakeup timeout",
+                "wl12xx: ERROR Tx stuck", "wl12xx: ERROR command timed out",
+                "wl12xx: ERROR failed to initiate cmd remove peer",
+                "wl12xx: watchdog interrupt received! continue with recovery",
+                "wl12xx: Reading FW panic log", "Powering on wl12xx", "Powering off wl12xx",
+                "wl12xx: removing interface 02:00:00:00:00:01",
+                "ADDRCONF(NETDEV_UP): wlan0: link is not ready",
+                "ADDRCONF(NETDEV_CHANGE): wlan0: link becomes ready",
+                "wlan0: moving STA 02:00:00:00:00:02 to state 3", "wl12xx: state: 2",
+                "wl12xx: ERROR synthetic unlisted failure 1234",
+                "WARNING: at drivers/net/wireless/wl12xx/main.c:1 wl12xx_queue_recovery_work+0x1/0x2()",
+                "[<bf000010>] (wl1271_cmd_send+0x1/0x2 [wl12xx]) from [<bf000020>] (wl12xx_cmd_remove_peer+0x1/0x2)",
+                "rfkill: Bluetooth RF turn on", "rfkill: Bluetooth RF turn off"]
+        expected = ["wl12xx: ERROR command complete timeout", "wl12xx: ERROR ELP wakeup timeout",
+                    "wl12xx: ERROR Tx stuck", "wl12xx: ERROR command timed out",
+                    "wl12xx: ERROR failed to initiate cmd remove peer", "wl12xx: watchdog interrupt received",
+                    "wl12xx: Reading FW panic log", "wl12xx: Powering on", "wl12xx: Powering off",
+                    "wl12xx: removing interface", "wlan0: link is not ready", "wlan0: link becomes ready",
+                    "wlan0: moving STA state=3", "wl12xx: event state=2", "wl12xx: ERROR", "wl12xx: WARNING",
+                    "wl1271: backtrace", "Bluetooth: RF turn on", "Bluetooth: RF turn off"]
+        klog = self.root / "klog"
+        klog.write_text("".join(f"<3>[   20.{i:06}] {line}\n" for i, line in enumerate(ring)))
+        self.env.update(WAA_OEM_LOG=str(self.root / "absent"), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        rows = snap[snap.index("[kernel]\n") + 9:snap.index("[decisions]\n")].splitlines()
+        self.assertEqual(rows[:-1], [f"<3>[   20.{i:06}] {e}" for i, e in enumerate(expected)])
+        self.assertNotIn("02:00:00", snap)
+        self.assertFalse(any(w in r for r in rows for w in ("1234", "synthetic", "bf0000", "cmd_send")))
+
     def test_kernel_evidence_in_a_quiet_session_reaches_flash(self):
         # adv3 D3 (claude-b F3): the kernel tail is part of the comparison; an
         # OOM kill in a quiet session rewrites the snapshot, the OEM log alone not.
@@ -1257,6 +1292,61 @@ class Storage(unittest.TestCase):
         missing = [stage for stage, shape in stages.items()
                    if not any(re.search(shape, row) for row in kept)]
         self.assertEqual(missing, [], "connection stages with no kept line")
+
+    def test_kernel_section_on_the_owners_real_logs(self):
+        """The [kernel] section from the owner's exported kernel rings (v188f finding 2).
+
+        Each distinct kernel-log.txt / dmesg.out.txt member's newest 16 KiB goes
+        through the product path as klogctl would return it. Report only counts.
+        """
+        import tarfile
+        default = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                      cwd=Path(__file__).parent, capture_output=True, text=True).stdout.strip()).parent
+        logs = Path(os.environ.get("WAA_VEHICLE_LOGS", default / "aa-dr/private-data/vehicle-logs"))
+        bundles = [b for pat in ("*/mx5dr-logs-*.tar", "*/logs/mx5dr-logs-*.tar", "*/unpacked/mx5dr-logs-*.tar",
+                                 "*/logs/*/aa-dr/mx5dr-logs-*.tar.gz") for b in sorted(logs.glob(pat))]
+        if not bundles and "WAA_VEHICLE_LOGS" not in os.environ:
+            self.skipTest("the owner's exported logs are not on this machine")
+        seen, rings = set(), []
+        for bundle in bundles:
+            with tarfile.open(bundle) as t:
+                for m in t:
+                    if m.isfile() and m.name.rsplit("/", 1)[-1] in ("kernel-log.txt", "dmesg.out.txt"):
+                        raw = t.extractfile(m).read()
+                        if hashlib.sha256(raw).digest() not in seen:
+                            seen.add(hashlib.sha256(raw).digest())
+                            rings.append(raw[-16384:])
+        self.assertTrue(rings, "no kernel logs in the specified vehicle logs")
+        klog = self.root / "klog"
+        self.env.update(WAA_OEM_LOG=str(self.root / "absent"), WAA_KLOG_FILE=str(klog))
+        stamp = re.compile(r"^(?:<\d>)?\[ *\d+\.\d+\] ")
+        mac = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{1,2}([:-])[0-9a-fA-F]{1,2}(\1[0-9a-fA-F]{1,2}){4}(?![0-9A-Za-z])")
+        rows, bare, bad, widest = 0, collections.Counter(), collections.Counter(), 0
+        for ring in rings:
+            klog.write_bytes(ring)
+            self.run_fixture("snapshot", "incident")
+            snap = (self.root / "volatile.snap").read_bytes().decode("latin-1")
+            section = snap[snap.index("[kernel]\n") + 9:snap.index("[decisions]\n")]
+            kept = section.splitlines()[:-1]
+            self.assertTrue(section.splitlines()[-1].startswith("matched_lines="))
+            self.assertLessEqual(len("".join(r + "\n" for r in kept).encode("latin-1")), 8192)
+            for row in kept:
+                rows += 1
+                widest = max(widest, len(row) + 1)
+                body = stamp.sub("", row)
+                if body.endswith(": event"):
+                    bare[body] += 1
+                for kind, pattern in (("mac", mac), ("ipv4", re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")),
+                                      ("digits", re.compile(r"\d{6,}")), ("quote", re.compile("[\"']")),
+                                      ("non-ascii", re.compile(r"[^\x20-\x7e]"))):
+                    if pattern.search(body):
+                        bad[kind] += 1
+        print(f"\nreal kernel rings: {len(rings)} members, {rows} rows, bare {sum(bare.values())} "
+              f"{sorted(bare.items())}, widest {widest}", flush=True)
+        self.assertGreater(rows, 0)
+        self.assertLessEqual(widest, 383)
+        self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind)")
+        self.assertLessEqual(sum(bare.values()), .03 * rows, "kernel rows that name no event")
 
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session

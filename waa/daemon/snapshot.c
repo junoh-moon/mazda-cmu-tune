@@ -471,7 +471,13 @@ static const char *const kernel_sources[] = {"wl1271", "wl12xx", "wlcore", "cfg8
                                               "mmc", "Bluetooth", "rfcomm", "oom-killer", "Out of memory"};
 static const char *const kernel_events[] = {"ERROR No SSID in beacon!", "ERROR missing hidden SSID",
     "ERROR got a null SSID from beacon/bss", "ERROR SCAN failed", "ERROR firmware boot failed",
-    "card claims to support voltages below the defined range", "queuing unknown CIS tuple", "wext will not work", "firmware booted", "hardware recovery", "remove peer", "deauth", "disconnected", "loaded", "down"};
+    "card claims to support voltages below the defined range", "queuing unknown CIS tuple", "wext will not work",
+    "ERROR ELP wakeup timeout", "ERROR Tx stuck", "ERROR command complete timeout", "ERROR command timed out",
+    "ERROR failed to initiate cmd remove peer", "watchdog interrupt received", "Reading FW panic log", "Powering on",
+    "Powering off", "removing interface", "link is not ready", "link becomes ready", "moving STA",
+    /* the rest of the ring around them: rfkill, the driver's load banner, the oops header */
+    "RF turn on", "RF turn off", "Backport based on", "driver version", "compilation time", "Modules linked in",
+    "firmware booted", "hardware recovery", "remove peer", "deauth", "disconnected", "ERROR", "WARNING", "loaded", "down"};
 static const char *const blm_events[] = {"StartSession", "ReceiveSessionStatus", "SessionStatusCb", "SelectConnectMode",
     "ProjectionStatusCb", "StartBTConnection", "ActivateAapSession", "DeactivateAapSession", "PhoneStatusCb",
     "ReceiveCdrpConnectedDevice", "FindConnectedDeviceSettings", "ReceiveDeviceSettings", "SetDeviceSettings",
@@ -509,7 +515,8 @@ static void kernel_projection(const char *line, char *out, size_t cap)
         }
     }
     const char *source = FIRST(line, kernel_sources, strcasestr);
-    const char *event = FIRST(line, kernel_events, strcasestr);
+    /* An oops frame, "[<addr>] (function+off) from [<addr>] (function+off)": no argument copied. */
+    const char *event = strstr(line, ") from [<") ? "backtrace" : FIRST(line, kernel_events, strcasestr);
     char observed[112];
     if (strstr(line, "Killed process")) {
         label(out, cap, "Out of memory");
@@ -517,6 +524,8 @@ static void kernel_projection(const char *line, char *out, size_t cap)
     } else {
         snprintf(observed, sizeof observed, "%s: %s", source ? source : "kernel", event ? event : "event");
         label(out, cap, observed);
+        number(out, cap, line, "state:", "state", 255);
+        number(out, cap, line, "to state", "state", 255);
     }
 }
 

@@ -24,6 +24,16 @@ for f in "$REPO"/car/*; do
 done
 
 F=$(mktemp -d); trap 'rm -rf "$F"' EXIT
+# On the car /bin/fsync is a link to the stock BusyBox. With qemu-arm -L,
+# ash can stat that guest link but an external exec searches the host.
+# Route that applet through the stock binary, as car_fixture_test.sh does.
+if [ -n "${QEMU_ARM:-}" ]; then
+    mkdir -p "$F/stock-tools"
+    printf '#!/bin/sh\nexec "%s" -L "%s" "%s/bin/busybox" fsync "$@"\n' \
+        "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$F/stock-tools/fsync"
+    chmod 0755 "$F/stock-tools/fsync"
+    PATH=$F/stock-tools:$PATH; export PATH
+fi
 U=$F/tmp/mnt/sda1
 mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/gui/apps/system/js" "$F/jci/opera/opera_home" "$F/jci/scripts" "$F/jci/tools" "$F/data/log" \
          "$F/data_persist/mx5-aa-dr" "$F/proc/sys/kernel/random" "$U"

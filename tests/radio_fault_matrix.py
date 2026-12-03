@@ -248,6 +248,108 @@ def direct(args, root, native, tools=None):
     return result.stdout, result.returncode, files, read(root / "trace"), read(root / MODULE / "initstate")
 
 
+def check_packaged(args):
+    """The worker the package installs (tools/build_package.py --arm-cc), under PRoot in the
+    stock root with the fixture's car paths bound in, against the shell on the same inputs.
+    Every input refuses before an insertion. The preparation's temporary name is a directory,
+    so a worker that wrongly admits stops at its first durable write and never calls insmod."""
+    packaged = REPO / "out/cmutune/radio-native"
+    if not packaged.is_file():
+        raise SystemExit("FAIL packaged native worker missing: run tools/build_package.py --arm-cc first")
+    radio_rel = Path("data_persist/cmu-tune/radio")
+    module_rel = Path("lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko")
+    boot_rel = Path("proc/sys/kernel/random/boot_id")
+    source = (args.root / radio_rel / "state").read_bytes()
+    body = source[:source.index(b"sum=")]
+    current = (args.root / boot_rel).read_bytes().strip()
+    def seal(data):
+        return data + b"sum=" + hashlib.md5(data).hexdigest().encode() + b"\n"
+    def flip(data):
+        return data[:-1] + bytes([data[-1] ^ 1])
+    def last_digit(field):
+        line = next(l for l in body.split(b"\n") if l.startswith(field + b"="))
+        return seal(body.replace(line, line[:-1] + (b"0" if line[-1:] != b"0" else b"1")))
+    cases = {   # input: expected reason
+        "control": ({}, "state-unwritable"),   # stops at prepared.new
+        "copy-last-byte": ({radio_rel / "wl12xx-diag.ko": flip}, "candidate-mismatch"),
+        "stock-module-last-byte": ({module_rel: flip}, "stock-mismatch"),
+        "stock-pin-last-digit": ({radio_rel / "state": last_digit(b"stock")}, "stock-mismatch"),
+        "copy-pin-last-digit": ({radio_rel / "state": last_digit(b"cand")}, "candidate-mismatch"),
+        "no-copy": ({radio_rel / "wl12xx-diag.ko": False}, "no-candidate"),
+        "firmware-changed": ({Path("lib/firmware") / IMAGE: flip}, "state-unwritable"),
+        "wireless-off": ({Path("data_persist/mx5-aa-dr/guard/waa-on"): False}, "wireless-off"),
+        "calibration": ({Path("tmp/cmutune-radio-cfg"): None}, "calibration"),
+        "same-boot": ({radio_rel / "state": seal(body.replace(b"boot=-", b"boot=" + current))}, "repeat"),
+        "module-loaded": ({Path("sys/module/wl12xx"): None}, "loaded"),
+    }
+    different = []
+    for label, (change, reason) in cases.items():
+        results = []
+        for packaged_run in (False, True):
+            with tempfile.TemporaryDirectory(prefix="radio-packaged-") as tmp:
+                root = Path(tmp) / "root"
+                shutil.copytree(args.root, root, symlinks=True)
+                (root / "proc/uptime").write_text("100.00 0.00\n")
+                (root / "var/run/cmutune-radio-fw").mkdir(parents=True, exist_ok=True)
+                (root / radio_rel / "prepared.new").mkdir()
+                for rel, data in change.items():
+                    path = root / rel
+                    if callable(data):
+                        data = data(path.read_bytes())
+                    if data is None:
+                        path.mkdir(parents=True)
+                    elif data is False:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data)
+                state = (root / radio_rel / "state").read_bytes()
+                stderr = b""
+                if packaged_run:
+                    worker = root / radio_rel / "pick-native"
+                    shutil.copy(packaged, worker)
+                    worker.chmod(0o755)
+                    # The fixture is the guest root. Only the stock loader and libc come
+                    # from the stock root, and only /proc's clock and boot id from the fixture.
+                    stock_lib = Path(os.environ["MX5DR_STOCK_ROOT"]) / "lib"
+                    binds = []
+                    for name in ("ld-linux.so.3", "libc.so.6"):
+                        binds += ["-b", f"{os.path.realpath(stock_lib / name)}:/lib/{name}"]
+                    binds += ["-b", "/proc", "-b", f"{root}/proc/uptime:/proc/uptime",
+                              "-b", f"{root / boot_rel}:/{boot_rel}", "-b", "/dev"]
+                    run = subprocess.run([os.environ["MX5DR_PROOT"], "-q", os.environ["QEMU_ARM"], "-r",
+                                          str(root), *binds, "-w", "/",
+                                          "/" + str(radio_rel / "pick-native"), "prepare", "2"],
+                                         env=dict(os.environ, PROOT_NO_SECCOMP="1"), capture_output=True, timeout=60)
+                    worker.unlink()
+                    stderr = run.stderr[-600:]
+                    radio = root / radio_rel
+                    files = {}
+                    for name in ("state", "prepared", "initializing", "start-ready", "state.new", "prepared.new"):
+                        path = radio / name
+                        files[name] = "dir" if path.is_dir() else path.read_bytes() if path.is_file() else None
+                    result = (run.stdout, run.returncode, files, read(root / "trace"), read(root / MODULE / "initstate"))
+                else:
+                    result = direct(args, root, None)
+                row = result[0]
+                # A changed image never matches its pin, finished or not.
+                fw_ok = label != "firmware-changed" or b" fw=unknown " in row
+                if re.search(rb" reason=(?:stock-mismatch|candidate-mismatch|state-unwritable) ", row):
+                    # The firmware read may still run at this early publication.
+                    row = re.sub(rb" fw=(?:stock|unknown) ", b" fw=* ", row)
+                results.append((row, *result[1:]))
+                expected = (row.startswith(b"- radio_pick driver=") and f" reason={reason} ".encode() in row
+                            and result[2]["state"] == state and result[2]["prepared"] is None
+                            and not result[3] and (label == "module-loaded" or not result[4]) and fw_ok)
+                if not expected:
+                    different.append(label)
+                    print("UNEXPECTED", label, "packaged" if packaged_run else "shell", result, stderr, flush=True)
+        if results[0] != results[1]:
+            different.append(label)
+            print("DIFFERENT", label, "shell", results[0], "packaged", results[1], flush=True)
+    print(f"radio packaged worker: {len(cases)} paired inputs, {len(set(different))} different", flush=True)
+    return len(set(different))
+
+
 def check_records(args, native):
     # Reuse the armed real selector fixture. Exercise the stored bytes the
     # car may retain over upgrades and an interrupted record replacement,
@@ -912,7 +1014,7 @@ def main():
             subprocess.run([os.environ["CROSS_COMPILE"]+"gcc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-DRADIO_TEST", "-I", str(REPO/"tests"), "-o", str(native),
                             *[str(REPO/"car/radio"/n) for n in ("pick.c", "md5.c", "operation.c")]], check=True)
-            record_failures = check_records(args, native)
+            record_failures = check_records(args, native) + check_packaged(args)
         if args.history:
             cases = {"c13c37bb": [("", "old-cut", "real", "absent")],
                      "60c075c5": [("mount/before", "kill-selector", "real", "absent")],

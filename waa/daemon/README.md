@@ -146,7 +146,9 @@ The installer exports the two daemon logs, the rolling and first-failure snapsho
 
 ### Snapshot and retention budgets
 
-At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the nonclock headers, shim and AP evidence, kernel tail and decisions. It skips the write and the OEM scan when these match, even if only the OEM log has changed. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
+A short append to the daemon journal rolls back the partial row under the writer lock. Its budget is refunded and the next successful append starts on a row boundary.
+
+At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the nonclock headers, shim and AP evidence, kernel tail and decisions. It skips the write and the OEM scan when these match, even if only the OEM log has changed. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. OEM and kernel sections contain a validated timestamp, a known zone or driver, fixed event labels and bounded event fields. Examples include Bluetooth service and connection state, socket errno, process ID on an OOM kill and the BLM clock samples. OEM rows retain the logger level and its source tag when present. Receiver rows also identify severity and module. BDS disconnects retain their outcome, and session and error callbacks retain bounded numeric codes. Each projected row fits in 383 bytes including its newline. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
 Budget **4,327,424 B for append logs** (two 2,113 KiB segments), plus **384 KiB**
 as a conservative snapshot budget for four exported 64 KiB slots, the pinned BDS incident, and one temporary replacement. The additional 65 KiB
@@ -188,7 +190,10 @@ the count is pending or the closing row was refused. Standalone counts,
 the final stall receipt after path credit runs out, durable AP checkpoints, OEM
 archive-keeper receipts and their pending counts, and the rotation marker write
 outside ordinary credit. Stall paths and short histograms spend their own
-surplus credit, including their funded loss receipts.
+surplus credit, including their funded loss receipts. A failed append leaves a
+video record eligible for retry while its input still exists. The writer counts
+failed event, bulk, path and histogram writes as refusals and keeps a pending
+loss count until its receipt is written.
 
 One segment has a conservative **2,163,328 B** before rotation
 (2,163,712 − 384 B). Subtract 33,792 B of ordinary burst, 8,192 B of key borrow,
@@ -1003,7 +1008,7 @@ after a power cut). The physical row limit is 383 bytes including its timestamp 
 
 | row | keys | scope | written | a power cut loses |
 |---|---|---|---|---|
-| `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added; the minute form carries `gen sess`, the fields that changed since the session's previous stream-aac/aac2 row (all of them on its first) and `session sample` (the unchanged values are on the row before: a reader carries them forward); a minute where none changed writes none | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
+| `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added; the minute form carries `gen sess`, the fields that changed since this group's last written row in the session (all fields until its first successful publication) and `session sample` (the unchanged values are on the row before: a reader carries them forward); a minute where none changed writes none | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
 | `agap r t ms n l ov lost g h q z ad tail k c d p`, `agap r=<rseq>.<i> d p` | audio arrival gaps per minute (`waa/aacfix/README.md` “Every arrival gap”). `r` preload record, `t=<from>/<to>` CLOCK_MONOTONIC ms, `ms` playing time, `n=<100>/<200>/<1000 ms and more>` closed gaps, `l` list threshold, `ov` events lost at the writer of the preload file, `lost` records missed by the daemon, `g` reference generation, `h` five closed-gap counts for 100–199 ms in 20 ms classes and their combined duration in ms. `k` rows of the record, `c` CRC-32 of the list, `d` lists exact intervals at or above `l` (starts at 200 ms and can rise to 500, 1000, 2000 or 5000 ms to fit) (up to 240 characters on the first row, 330 on later rows). Own AAC adds `q` (end lead upstream of ALSA/cap drops/prefills), `z` (count of completed device zero runs ≥50 ms and the longest as end offset/length), `p` (opening/closing upstream lead for each listed interval), optional `ad` (last stock media delay sample, offset ms/frames, unknown when absent) and, on Stop, `tail` (last nonzero write in ms after Stop). The part limits apply to the combined list and lead characters. `waa/tests/daemon/agap.py` reads both generations of rows and prints the paired lead bins in ms. | minute (the preload's) | each minute sample, a session's end, the 2.5 s re-read (the deinit's record) | the records after the last synced sample (the file keeps 8 and the reader drops repeats) |
 | `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; each minute too, with every changing field except the arrival gaps (`audio_ms gap200 gap1000 gap_max gap_at`: the minute's `agap` row carries the counts, histogram and longer intervals) and `gen sess pi` | nothing after the last synced sample; before phase 8 all of it was end-only |
 | `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first; idle stock errors appear on stream-aac2 | session | early and end | the end copy only |
@@ -1025,10 +1030,12 @@ Corrections to older readings: a verdict from an earlier session prints `verdict
 a measured 0 ms `own_first_ms`/`first_write_ms` is `0`, not `-1`; the phone-pcm run is
 written at the first minute sample (once per session), not only at the end.
 
-The snapshot's OEM section keeps the newest complete filtered lines within 16 KiB.
+The snapshot's OEM section keeps the newest projected events within 16 KiB.
 Up to two BLM_TIME clock rows and a count summary follow that tail. Kept classes
 include stock network-manager rows under Generic, projection receiver modules under
-Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. The real-corpus test
+Std, AUDIO_MGR state changes and VBS_BUS_AM mute transitions. A receiver certificate
+time error carries `cert_time=not_yet_valid` or `cert_time=expired`. Its certificate
+and peer details stay out of the snapshot. The real-corpus test
 checks privacy, shared-tag row shapes and connection-stage coverage. It reports
 tag counts for diagnosis. The dense snapshot test checks the byte cap. The stock
 archive keeper copies compressed segments raw under its separate 32 MiB budget.

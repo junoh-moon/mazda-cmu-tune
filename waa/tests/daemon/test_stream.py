@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
         (root / d).mkdir(mode=0o700, exist_ok=True)
     env.update(WAA_PAYLOAD_DIR=str(root / "payload"), WAA_SELFTEST=str(root / "inst/aac-selftest"),
                WAA_SELFTEST_BOOT_MS="0")
-    for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["minute"], ["v3"], ["healthy"], ["pcm"], ["writefail"],
+    for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["aacrefused"], ["minute"], ["v3"], ["healthy"], ["pcm"], ["writefail"],
                  ["selftest-race"], ["session2"], ["minclear"], ["damaged"], ["pcmreset"], ["proccost"], ["genchange"],
                  ["startuprow"], ["pcmarrival"], ["wiredstreak"], ["misswired"], ["malformed"],
                  ["endonly"], ["startupn2"], ["strikefail"], ["privatedir"], ["passrepair"], ["stalerow"],

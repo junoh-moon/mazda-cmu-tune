@@ -52,6 +52,27 @@ def codes(report):
 
 
 class G3Rows(unittest.TestCase):
+    def test_garage_diagnostic_rows_do_not_hide_other_issues(self):
+        # Shapes from the four writers in runtime/g3_heading.h. g3_loc's
+        # receipt time is in d[0] and a delayed gear observation has two times.
+        rows = [dict(kind="g3_gear", mono_ns=10, gen=1, src=0, gear=0),
+                dict(kind="g3_gear", mono_ns=12, at_ns=16, gen=1, src=2, gear=1),
+                dict(kind="g3_raw", mono_ns=17, sensor="wheel", v=[1, 2, 3, 4]),
+                dict(kind="g3_raw", mono_ns=18, sensor="yaw", v=[20, 1]),
+                dict(kind="g3_loc", d=[100, 2, -1, 10, 0, 0, 1, -1]),
+                dict(kind="g3_admit", mono_ns=20, pre=[20.5, -2.0, 0])]
+        _, baseline = consume([boot(BOOT_A)])
+        auditor, report = consume([boot(BOOT_A)] + rows)
+        self.assertEqual(codes(report), codes(baseline))
+        self.assertEqual(auditor.counts["g3_raw"], 2)
+        for bad in (dict(rows[0], mono_ns=None), dict(rows[1], at_ns="x"),
+                    dict(rows[2], v=[1, 2]), dict(rows[3], sensor="unknown"),
+                    dict(rows[4], d=[100]), dict(rows[5], pre=[20, None, 0])):
+            _, report = consume([boot(BOOT_A), bad])
+            self.assertCountEqual(codes(report), ["malformed_g3_row"] + codes(baseline), bad)
+        _, report = consume([boot(BOOT_A), dict(kind="g3_future")])
+        self.assertCountEqual(codes(report), ["unknown_record_kind"] + codes(baseline))
+
     def test_report_per_boot_and_errors(self):
         rows = [boot(BOOT_A),
                 dict(kind="g3_store", mono_ns=1, event="missing", reason="missing", g3="UNKNOWN", age_s=None,

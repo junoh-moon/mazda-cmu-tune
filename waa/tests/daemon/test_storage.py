@@ -54,6 +54,32 @@ class Storage(unittest.TestCase):
         got = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
         self.assertEqual(got, rc if rc is not None else -signal.SIGKILL if cut else 0)
 
+    def test_failed_append_preserves_writer_results_and_receipts(self):
+        # short_credit starts empty. This refusal must remain reportable after a failed receipt.
+        commands = ["short_path 1 video_short missed", "bca seed", "+60000", "bca refill", "!no-space"]
+        for row in ("video_start wanted", "!detail cpu wanted", "stall_path wanted",
+                    "short_path 2 video_short wanted", "!short_final", "!stall_final"):
+            commands.extend((row, "!written"))
+        commands.extend(("!final exit", "!space", "bca recovered", "!short_final", "!written"))
+        result = subprocess.run([FIXTURE, "rows", "-"], input="\n".join(commands) + "\n",
+                                text=True, capture_output=True, cwd=self.root, env=self.env, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["0"] * 6 + ["1"],
+                         "writer reported publication during ENOSPC or lost its pending receipt")
+        log = (self.root / "daemon.log").read_text()
+        self.assertNotIn("wanted", log)
+        self.assertIn("log_rate_limited dropped=1 bulk=1", log)
+        self.assertIn("short_overflow n=2", log)
+
+    def test_short_append_preserves_the_next_row(self):
+        commands = "bca before\n!short-write\nbca partial\n!written\nbca after\n!written\n"
+        result = subprocess.run([FIXTURE, "rows", "-"], input=commands, text=True, capture_output=True,
+                                cwd=self.root, env=self.env, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["0", "1"])
+        rows = (self.root / "daemon.log").read_text().splitlines()
+        self.assertTrue(any(re.fullmatch(r"\d+ log_rate_limited dropped=1 bulk=0", r) for r in rows),
+                        "next receipt glued to short append")
+        self.assertRegex(rows[-1], r"^\d+ bca after$")
+
     def test_two_boots_and_snapshot_publication(self):
         snap = self.root / "volatile.snap"
         older = self.root / "volatile.snap.1"
@@ -104,15 +130,15 @@ class Storage(unittest.TestCase):
         oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
         kernel_part = snap[snap.index("[kernel]\n"):snap.index("[decisions]\n")]
         self.assertRegex(snap, r"\nclock mono_ms=\d+ realtime_ms=\d+ boottime_ms=\d+\n")
-        self.assertIn("hostapd[900] Info (: ) wlan0: STA xx:xx:xx:xx:xx:xx IEEE 802.11: associated", oem_part)
+        self.assertIn("hostapd[900] Info IEEE 802.11: associated", oem_part)
         self.assertIn("AA Wireless connected", oem_part)
-        self.assertIn("newest projection line", oem_part)
+        self.assertIn("00:00:59.000 BLM_AAPA[777]", oem_part)
         self.assertIn("wlcore: down", oem_part)
         self.assertIn("matched_lines=4 redacted_lines=1", oem_part)
         for absent in ("GUI_SCHEDMAINT", "unrelated state", "partial line", "hub_events", key):
             self.assertNotIn(absent, snap)
         self.assertIn("wlcore: firmware booted", kernel_part)
-        self.assertIn("deauth from xx:xx:xx:xx:xx:xx", kernel_part)
+        self.assertIn("cfg80211: deauth", kernel_part)
         self.assertNotIn("hub_events", kernel_part)
         self.assertNotIn(phone, snap.lower())
         # A dense log stays inside the section budget and keeps the newest lines.
@@ -123,7 +149,7 @@ class Storage(unittest.TestCase):
         oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
         oem_rows, _, _ = oem_part.removeprefix("[oem]\n").rpartition("matched_lines=")
         self.assertLessEqual(len(oem_rows.encode()), 16 * 1024)
-        self.assertTrue(oem_rows.endswith("line 19999\n"))
+        self.assertTrue(oem_rows.endswith("00:00:19.000 BLM_AAPA[777] Info (a.c:1 f)\n"))
         self.assertLessEqual(len(snap.encode()), 65536)
 
     def test_oem_filter_keeps_receiver_and_status_drops_private_text(self):
@@ -133,29 +159,29 @@ class Storage(unittest.TestCase):
         key = "0123456789abcdef0123456789abcdef"
         keep = [  # (line, what must appear in the snapshot)
             ("00:24:33.306 Std[] Info (: ) INF::AAP_SESSION::612::Session state changed to 3",
-             "INF::AAP_SESSION::612::Session state changed to 3"),
-            ("00:24:33.310 Std[] Info (: ) ERR::TRANS_USB_ACC::88::Read failed rc -5", "ERR::TRANS_USB_ACC::88"),
-            ("00:24:33.320 Std[] Info (: ) INF::CC_IFACE::201::Control channel open", "INF::CC_IFACE::201"),
+             "state=3"),
+            ("00:24:33.310 Std[] Info (: ) ERR::TRANS_USB_ACC::88::Read failed rc -5", "Read failed rc=-5"),
+            ("00:24:33.320 Std[] Info (: ) INF::CC_IFACE::201::Control channel open", "Control channel open"),
             ("00:32:38.010 BCA[2210] Info (bca_dbus_interface.c:1367 BCA_SendSignal_ConnectionStatusResp) "
-             "Service Id :16  Connection Status :3  Device Id :1", "Service Id :16  Connection Status :3"),
+             "Service Id :16  Connection Status :3  Device Id :1", "service=16 status=3"),
             ("00:32:38.011 BCA[2210] Info (bca_hmi_response.c:61 BCA_sendConnectionStatusResp) Received Service "
-             "ID : 1, Device ID: 1, Connection status: 2, l_storeIndexToUpdateFirst: 1", "Received Service ID : 1,"),
+             "ID : 1, Device ID: 1, Connection status: 2, l_storeIndexToUpdateFirst: 1", "service=1 status=2"),
             ("00:32:37.893 BCA[2210] Info (bca_logger.c:293 BCA_DispDbg) Handsfree                       "
-             "|CONNECTED     |NONE               ||   1    |    1  |", "BCA_DispDbg) Handsfree"),
+             "|CONNECTED     |NONE               ||   1    |    1  |", "Handsfree CONNECTED"),
             ("00:32:39.000 BDS[1494] Info (bds_devicemanager.c:2042 BDS_DeviceManager_Event) Service connected "
-             "for device: 0a:1b:2c:3d:4e:5f, status: Success", "Service connected for device: xx:xx:xx:xx:xx:xx, status: Success"),
+             "for device: 0a:1b:2c:3d:4e:5f, status: Success", "status: Success"),
             ("00:32:39.100 BDS[1494] Info (bds_dbusinterface.c:900 BDS_DbusInterface_Event) Sent:41 "
-             "<BDS_SIGOUT_DISCONNECTED>", "<BDS_SIGOUT_DISCONNECTED>"),
+             "<BDS_SIGOUT_DISCONNECTED>", "BDS_SIGOUT_DISCONNECTED"),
             ("00:32:39.200 BLUEGO[1494] Info (bluego.c:1201 BLUEGO_ServiceConnectEx) pRemoteDevice->addr"
-             "[a:1b:2c:3:4e:5f]", "pRemoteDevice->addr[xx:xx:xx:xx:xx:xx]"),
+             "[a:1b:2c:3:4e:5f]", "ServiceConnect"),
             ("00:32:39.300 BLUEGO[1494] Info (bluego.c:980 BLUEGO_ServiceCreate) service=BLUEGO_SERVICE_SERIAL_PORT",
              "BLUEGO_SERVICE_SERIAL_PORT"),
             ("00:32:40.000 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveSessionStatus) session connected",
-             "ReceiveSessionStatus) session connected"),
+             "ReceiveSessionStatus"),
             ("00:32:40.100 kernel[] Info (: ) [ 1424.000000] wlcore: firmware booted", "wlcore: firmware booted"),
             # The audio manager's method label is not a device name (the name words below still are).
             ("00:32:40.200 AUDIO_MGR[300] Info (am.cpp:10 notify) methodName: audioActive, args: FIXTURE,false",
-             "methodName: audioActive, args: FIXTURE,false"),
+             "methodName: audioActive"),
         ]
         drop = [
             "00:24:33.400 Std[] Info (: ) INF::AP::[CORE-MAZ] [0x1a] enter pushGstBuf_to_appsrc",
@@ -212,8 +238,127 @@ class Storage(unittest.TestCase):
                        "0x00", "00 11 22", "00-11", "02:11:22", "0123456789abcdef", "ASNFZ4", "HomeWifi",
                        "12345678 upper", key.upper(), "0a:1b", "a:1b:2c"):
             self.assertNotIn(secret, part)
-        self.assertIn("STA xx:xx:xx:xx:xx:xx IEEE 802.11: associated", part)
-        self.assertIn("rfcomm peer <hex> xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx caller <num>", part)
+        self.assertIn("IEEE 802.11: associated", part)
+        self.assertIn("ServiceConnect", part)
+
+    def test_snapshot_projects_private_stock_event_arguments(self):
+        # OEM zone/function spellings come from the existing stock corpus fixture.
+        # Addresses use TEST-NET and all device, PIN and place values are invented.
+        oem = self.root / "running_log"
+        source = ("00:33:00.001 udhcpd[10] Sending ACK to 192.0.2.37\n"
+                  "00:33:00.002 BDS[11] Info (bds.c:12 Pairing) Pairing code is 492061 for Test Handset\n"
+                  "00:33:00.003 BLM_AAPA[12] Info (a.cpp:7 ReceiveCdrpConnectedDevice) "
+                  "serial_number: Dev-77Q, display: Cabin Violet\n"
+                  "00:33:00.004 NMS[13] Info (nms.c:8 f) location: VioletBay (12.34567,-23.45678)\n"
+                  "00:33:00.005 BDS[11] Info (bds.c:20 f) Service connected for device: Cabin Violet, "
+                  "status: Success\n"
+                  "00:33:00.006 BLM_AAPA[12] Info (a.cpp:20 SetDeviceSettings) setStr=Desk Cabin Violet\n")
+        oem.write_text(source)
+        klog = self.root / "kmsg"
+        klog.write_text("[ 22.104] wlan0: peer 192.0.2.42 disconnected\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "first:ap-lost")
+        for member in ("volatile.snap", "volatile.first"):
+            snapshot = (self.root / member).read_text()
+            for marker in ("192.0.2.", "492061", "Test Handset", "Dev-77Q", "Cabin Violet",
+                           "VioletBay", "12.34567", "-23.45678"):
+                self.assertNotIn(marker, snapshot, member)
+            for event in ("Sending ACK", "Pairing", "ReceiveCdrpConnectedDevice", "wlan0"):
+                self.assertIn(event, snapshot)
+        self.assertEqual(oem.read_text(), source)
+
+    def test_snapshot_failure_identity(self):
+        rows = ["BDS[1] Warn (sample.c:7 cb) Disconnected the service hciError 3",
+                "BDS[1] Info (sample.c:7 cb) Service connected status: Not Found",
+                "BLM_AAPA[1] Error (sample.cpp:8 SessionStatusCb) iStatus=-17",
+                "Std[] Info (: ) ERR::TRANS_USB_ACC::7::example"]
+        data = "".join("00:00:00.001 " + row + "\n" for row in rows)
+        result = subprocess.run([FIXTURE, "filter", "-"], input=data, text=True,
+                                capture_output=True, check=True).stdout.splitlines()
+        self.assertNotIn("Connected the service", result[0])
+        for row, tokens in zip(result, [("Warn", "(sample.c:7 cb)", "Disconnected the service", "hciError=3"),
+                                        ("status: Not Found",), ("Error", "iStatus=-17"),
+                                        ("ERR::TRANS_USB_ACC",)], strict=True):
+            for token in tokens:
+                self.assertIn(token, row)
+        # A parenthesised group in the message is never a source tag; numbers stay
+        # bounded; a saturated row keeps the 383-byte cap and its real source tag.
+        tag = "(" + "F" * 100 + ".cpp:12345 " + "g" * 37 + ")"
+        hostile = ["Std[] Info (: ) (peer.c:2 SyntheticCabin) ERR::AAP_SESSION::1::x",
+                   "BLM_AAPA[9] Info (: ) (x.c:1 SyntheticCabin) StartSession",
+                   "BLM_AAPA[1] Info (a.c:1 SessionStatusCb) iStatus=1234567",
+                   "BLM_AAPA[123456] Error " + tag + " StartSession ReceiveSessionStatus SessionStatusCb "
+                   "SelectConnectMode ProjectionStatusCb StartBTConnection ActivateAapSession DeactivateAapSession "
+                   "PhoneStatusCb ReceiveCdrpConnectedDevice FindConnectedDeviceSettings ReceiveDeviceSettings "
+                   "SetDeviceSettings SaveResumeInfo ResumeLastMode setLastModeStack location iStatus=-65535"]
+        out = subprocess.run([FIXTURE, "filter", "-"], input="".join("00:00:00.001 " + r + "\n" for r in hostile),
+                             text=True, capture_output=True, check=True).stdout.splitlines()
+        self.assertEqual(len(out), 4)
+        self.assertFalse(any("SyntheticCabin" in r for r in out), "message text read as a source tag")
+        self.assertNotIn("1234567", out[2])
+        self.assertLessEqual(max(len(r.split(" ", 1)[1]) + 1 for r in out), 383)
+        self.assertIn(tag, out[3])
+
+    def test_receiver_row_keeps_the_statement_number(self):
+        # v188f finding 3: the receiver's log macro writes a per-statement number
+        # after the module (LEVEL::MODULE::<n>::); keep up to five digits, nothing else.
+        rows = ["ERR::AAP_SESSION::40::x", "WARN::TRANS_USB_ACC::12345::x", "ERR::AAP_SESSION::123456::x",
+                "ERR::AAP_SESSION::77 x", "ERR::AAP_SESSION::abc::x", "INF::CC_IFACE::9::x"]
+        out = subprocess.run([FIXTURE, "filter", "-"], text=True, capture_output=True, check=True,
+                             input="".join(f"00:00:00.001 Std[] Info (: ) {r}\n" for r in rows)).stdout.splitlines()
+        self.assertEqual(len(out), len(rows))
+        self.assertIn(" ERR::AAP_SESSION::40::", out[0])
+        self.assertIn(" WARN::TRANS_USB_ACC::12345::", out[1])
+        for row, absent in zip(out[2:5], ("123456", "77", "abc")):
+            self.assertRegex(row, r" ERR::AAP_SESSION::(?: |$)")
+            self.assertNotIn(absent, row)
+        self.assertIn(" INF::CC_IFACE::9::", out[5])
+
+    def test_pairing_status_and_session_start_result_keep_their_number(self):
+        # v188f finding 4: the BCA pairing status and the BLM session start result.
+        rows = ["BCA[2] Info (bca_aapa_handler.c:1 f) AndroidAuto pairing status is 3",
+                "BCA[2] Info (bca_aapa_handler.c:1 f) AndroidAuto pairing status is 300",
+                "BLM_AAPA[3] Info (RaceAap.cpp:2 StartSession) StartSession: aap_start_session returns 0",
+                "BLM_AAPA[3] Info (RaceAap.cpp:2 StartSession) StartSession: aap_start_session returns 70000"]
+        out = subprocess.run([FIXTURE, "filter", "-"], text=True, capture_output=True, check=True,
+                             input="".join(f"00:00:00.001 {r}\n" for r in rows)).stdout.splitlines()
+        self.assertEqual(len(out), len(rows))
+        self.assertTrue(out[0].endswith("AndroidAuto pairing pairing_status=3"), out[0])
+        self.assertNotIn("pairing_status", out[1])
+        self.assertIn("start_rc=0", out[2])
+        self.assertNotIn("start_rc", out[3])
+
+    def test_external_snapshots_never_copy_unlabelled_arguments(self):
+        # All tags and selectors below occur in the stock corpus fixtures.
+        # Every marker is synthetic. Include unlabelled text preceding a fixed kernel error.
+        marker = "SyntheticCabin"
+        events = [
+            "hostapd[2] wlan0: STA station IEEE 802.11: associated",
+            "udhcpd[2] Sending ACK to", "AAPVIDEO[] state changed",
+            "BLM_AAPA[2] Info (RaceAap.cpp:2 StartSession) start",
+            "MMUI_ANDROIDAUTO[2] Info (x.c:2 f) update",
+            "BLM_TIME[2] Info (x.c:2 f) blm_time_event",
+            "NMS[2] Info (x.c:2 f) network changed",
+            "Generic[2] Info (blm_nms_hsm.cpp:2 stateTran) state",
+            "Std[] INF::AAP_SESSION::2::session",
+            "BLUEGO[2] Info (bluego.c:20 BLUEGO_ServiceConnectEx) peer",
+            "BCA[2] Info (x.c:2 BCA_PairingResult) completed",
+            "BDS[2] Sent:41 <BDS_SIGOUT_DISCONNECTED>",
+            "AUDIO_MGR[2] Info (x.c:2 f) methodName: audioActive",
+            "VBS_BUS_AM[2] Info (x.c:2 f) SetMute",
+            "kernel[] Error (: ) [ 2.513] wlcore: ERROR firmware boot failed"
+        ]
+        oem = self.root / "running_log"
+        oem.write_text("".join(f"00:00:01.000 {line} {marker}{i}\n" for i, line in enumerate(events)))
+        klog = self.root / "kmsg"
+        klog.write_text(f"<3>[ 2.513] {marker} wl12xx: ERROR No SSID in beacon!\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "first:ap-lost")
+        for member in ("volatile.snap", "volatile.first"):
+            snapshot = (self.root / member).read_text()
+            self.assertNotIn(marker, snapshot, "unlabelled OEM or kernel argument reached " + member)
+            self.assertIn("Sending ACK", snapshot)
+            self.assertIn("No SSID in beacon!", snapshot)
 
     def test_oem_filter_round3(self):
         # adv3: the clock row survives intact (opus-a J1), numbers and device
@@ -255,13 +400,12 @@ class Storage(unittest.TestCase):
         for written in ("volatile.snap", "volatile.first"):
             snap = (self.root / written).read_text()
             part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
-            self.assertIn(clock.format(4, 4, 4, 4), part)
-            self.assertIn(clock.format(3, 3, 3, 3), part)
-            self.assertNotIn(clock.format(2, 2, 2, 2), part)
+            self.assertIn("mae=2030.01.02 03:04:00", part)
+            self.assertIn("ts=2030.01.02 03:03:00", part)
+            self.assertNotIn("mae=2030.01.02 03:02:00", part)
             self.assertIn("clock_rows=5", part)
-            for kept in ("caller <num> incoming", "peer dialled <num> now", "serialId=<serial>, size=12",
-                         "connected Serial: <serial>",
-                         "start AndroidAuto pairing.", "Wait for received BT pairing request"):
+            for kept in ("PhoneStatusCb", "::AAP_SESSION::", "ReceiveCdrpConnectedDevice",
+                         "::AAP_SESS_WORK::", "AndroidAuto pairing", "BT pairing request"):
                 self.assertIn(kept, part, written)
             for unprinted in ("Link Key is not good enough", "Access is granted", "SecProcessToken",
                               "Incoming connection security failure."):
@@ -904,11 +1048,48 @@ class Storage(unittest.TestCase):
         self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
         self.run_fixture("snapshot", "incident")
         snap = (self.root / "volatile.snap").read_text()
-        for line in keep:
-            self.assertIn(line.split(") ", 1)[1], snap)
+        for event in ("hciError=5", "Disconnected with status", "authentication failed",
+                      "No SSID in beacon!", "missing hidden SSID", "SCAN failed",
+                      "Successfully started the video player", "bIsSolicited=1"):
+            self.assertIn(event, snap)
         self.assertIn("got a null SSID from beacon/bss", snap)
         for line in drop:
             self.assertNotIn(line.split(") ", 1)[1], snap)
+
+    def test_kernel_section_names_the_driver_event(self):
+        # v188f finding 2: fixed wl12xx/mac80211/rfkill message constants, opposite
+        # states apart, an unlisted driver error as ERROR, an oops frame as backtrace,
+        # and nothing after the phrase.
+        # The addresses are synthetic, locally administered.
+        ring = ["wl12xx: ERROR command complete timeout", "wl12xx: ERROR ELP wakeup timeout",
+                "wl12xx: ERROR Tx stuck", "wl12xx: ERROR command timed out",
+                "wl12xx: ERROR failed to initiate cmd remove peer",
+                "wl12xx: watchdog interrupt received! continue with recovery",
+                "wl12xx: Reading FW panic log", "Powering on wl12xx", "Powering off wl12xx",
+                "wl12xx: removing interface 02:00:00:00:00:01",
+                "ADDRCONF(NETDEV_UP): wlan0: link is not ready",
+                "ADDRCONF(NETDEV_CHANGE): wlan0: link becomes ready",
+                "wlan0: moving STA 02:00:00:00:00:02 to state 3", "wl12xx: state: 2",
+                "wl12xx: ERROR synthetic unlisted failure 1234",
+                "WARNING: at drivers/net/wireless/wl12xx/main.c:1 wl12xx_queue_recovery_work+0x1/0x2()",
+                "[<bf000010>] (wl1271_cmd_send+0x1/0x2 [wl12xx]) from [<bf000020>] (wl12xx_cmd_remove_peer+0x1/0x2)",
+                "rfkill: Bluetooth RF turn on", "rfkill: Bluetooth RF turn off"]
+        expected = ["wl12xx: ERROR command complete timeout", "wl12xx: ERROR ELP wakeup timeout",
+                    "wl12xx: ERROR Tx stuck", "wl12xx: ERROR command timed out",
+                    "wl12xx: ERROR failed to initiate cmd remove peer", "wl12xx: watchdog interrupt received",
+                    "wl12xx: Reading FW panic log", "wl12xx: Powering on", "wl12xx: Powering off",
+                    "wl12xx: removing interface", "wlan0: link is not ready", "wlan0: link becomes ready",
+                    "wlan0: moving STA state=3", "wl12xx: event state=2", "wl12xx: ERROR", "wl12xx: WARNING",
+                    "wl1271: backtrace", "Bluetooth: RF turn on", "Bluetooth: RF turn off"]
+        klog = self.root / "klog"
+        klog.write_text("".join(f"<3>[   20.{i:06}] {line}\n" for i, line in enumerate(ring)))
+        self.env.update(WAA_OEM_LOG=str(self.root / "absent"), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        rows = snap[snap.index("[kernel]\n") + 9:snap.index("[decisions]\n")].splitlines()
+        self.assertEqual(rows[:-1], [f"<3>[   20.{i:06}] {e}" for i, e in enumerate(expected)])
+        self.assertNotIn("02:00:00", snap)
+        self.assertFalse(any(w in r for r in rows for w in ("1234", "synthetic", "bf0000", "cmd_send")))
 
     def test_kernel_evidence_in_a_quiet_session_reaches_flash(self):
         # adv3 D3 (claude-b F3): the kernel tail is part of the comparison; an
@@ -928,7 +1109,7 @@ class Storage(unittest.TestCase):
             f.write("<3>[  600.000000] Out of memory: Killed process 1234 (jciAAPA)\n")
         self.run_fixture("snapshot", "live")
         self.assertNotEqual(snap.stat().st_ino, inode)
-        self.assertIn("Out of memory: Killed process 1234", snap.read_text())
+        self.assertIn("Out of memory killed_pid=1234", snap.read_text())
 
     def test_rolling_snapshot_written_before_first(self):
         # adv3 D4 (claude-b F6b): when only one file fits, the rolling snapshot is it.
@@ -944,25 +1125,25 @@ class Storage(unittest.TestCase):
         keep = [
             # adv5 fable-a 3: the receiver's wireless endpoint and socket errors.
             ("00:40:00.400 Std[] Info (: ) INF::WIFI::77::Wifi projection endpoint is registered",
-             "INF::WIFI::77::Wifi projection endpoint is registered"),
+             "Wifi projection endpoint is registered"),
             ("00:40:00.410 Std[] Info (: ) ERR::OSAL_SOCKET::90::Socket connect failed. Errno: 113.",
-             "ERR::OSAL_SOCKET::90::Socket connect failed. Errno: 113."),
+             "Socket connect failed errno=113"),
             # adv5 opus-b E-c1: BCA's side of the receiver's Bluetooth start.
             ("00:40:00.500 BCA[2210] Info (bca_aapa_handler.c:80 BCA_StartBtConnection_cb) enter",
-             "BCA_StartBtConnection_cb) enter"),
+             "BCA_StartBtConnection_cb"),
             ("00:40:00.510 BCA[2210] Info (bca_aapa_handler.c:60 BCA_AOASessionStatus_cb) enable 1",
-             "BCA_AOASessionStatus_cb) enable 1"),
+             "BCA_AOASessionStatus_cb enable=1"),
             ("00:40:00.520 BCA[2210] Info (bca_state_machine.c:700 bcaEventQueueThread) Posting Event:(41)-"
              "(BCA_AAPA_START_BT_CONNECTION) to State:(bcaIdleConnectibleState)",
-             "Posting Event:(41)-(BCA_AAPA_START_BT_CONNECTION) to State:(bcaIdleConnectibleState)"),
+             "BCA_AAPA_START_BT_CONNECTION event=41"),
             ("00:40:01.000 NMS[700] Info (nms_list.c:9 NMS_Dump_Net) Interface Name[wlan0] MAC Address[a2:fc:3:d4:e5:6]",
-             "Interface Name[wlan0] MAC Address[xx:xx:xx:xx:xx:xx]"),
+             "Interface wlan0"),
             ("00:40:01.100 Generic[800] Info (blm_nms_hsm.cpp:10 stateTran) BlmNmsHSM:::[ STATE TRAN (Disconnected) ]",
-             "BlmNmsHSM:::[ STATE TRAN (Disconnected) ]"),
+             "STATE TRAN (Disconnected)"),
             ("00:40:02.000 BLM_AAPA[777] Info (AapConnectionManager.cpp:20 SetDeviceSettings) Set DeviceSettings : "
-             "setStr=1d234e56,ABCD1234EF,0,1,,R5CY0000000T,2,3, done", "Set DeviceSettings : setStr=<serial> done"),
+             "setStr=1d234e56,ABCD1234EF,0,1,,R5CY0000000T,2,3, done", "SetDeviceSettings"),
             ("00:40:02.100 BLM_AAPA[777] Info (AapConnectionManager.cpp:21 ReceiveDeviceSettings) ReceiveDeviceSettings: "
-             "settingsBuf=1d234e56,AB12,0,1,", "ReceiveDeviceSettings: settingsBuf=<serial>"),
+             "settingsBuf=1d234e56,AB12,0,1,", "ReceiveDeviceSettings"),
         ]
         drop = [
             # adv5 fable-a 1: class 0x20 stack lines (need logLevel "sparse"),
@@ -1037,42 +1218,39 @@ class Storage(unittest.TestCase):
         # Check each retained row independently of how often the car logs it.
         shapes = {
             "kernel": re.compile(r"wl1271|wl12xx|wlcore|cfg80211|mac80211|mmc|"
-                                 r"Bluetooth|rfcomm|oom-killer|Out of memory|Killed process|wlan0", re.I),
+                                 r"Bluetooth|rfcomm|oom-killer|Out of memory|wlan0", re.I),
             "AUDIO_MGR": re.compile(r"methodName: (?:audioActive|onModeChange|onAudioFocusChange|"
                                     r"onRequestAudioFocusResult)"),
             "VBS_BUS_AM": re.compile(r"SetMute|SetUnMute|EventMute_On|EventMute_Off"),
             "BLM_TIME": re.compile(r"blm_time_event"),
-            "Generic": re.compile(r" \(blm_nms\w*\.cpp:\d+ \w+\)"),
+            "Generic": re.compile(r"blm_nms"),
             "Std": re.compile(r"::(?:AAP_SESSION|AAP_SESS_WORK|SESSION_CB|CC_IFACE|CC_CTRL|"
-                              r"TRANS_[A-Z_]+|VIDEOSINK[A-Z_]*|WIFI|ADSINK_CB|AUDIO_SINK)::|ERR::OSAL_SOCKET::"),
+                              r"TRANS_|VIDEOSINK|WIFI|ADSINK_CB|AUDIO_SINK)|ERR::OSAL_SOCKET::"),
             "BLUEGO": re.compile(r"serial|BGSPP|SPP_|ServiceConnect|Authenticat", re.I),
-            "BCA": re.compile(r"\(bca_aapa_handler\.c:|\)-\(BCA_AAPA_|"
-                              r"^(?=.*BCA_DispDbg)(?=.*\) Handsfree )|"
-                              r"(?i:PairingResult|AA Wireless)|AndroidAuto pairing|BT pairing request"),
             "BDS": re.compile(r"Service Connected|Connected the service|Service Disconnected|"
                               r"SIGOUT_CONNECT|SIGOUT_DISCONNECT|AA Wireless|Serial|Authenticat|"
                               r"Pairing|hciError|Disconnected with status", re.I),
         }
-        # BCA also keeps ConnectionStatus rows for the first service ID (1 or 16).
-        bca_service_id = re.compile(r"ervice id(?:[ :]*([0-9]+))?", re.I)
-        # BLM_AAPA keeps everything that passes privacy except vehicle-state and touch noise.
-        aapa_noise = re.compile(r"\((?:VehicleDataManagerDbusVbsBcm|VehicleDataManagerSendGearInfo|"
-                                r"VehicleDataManagerSendDriveLevel)\.cpp:| SendTouchInput\) ")
         zones = collections.Counter()
         bad = collections.Counter()
+        disconnects = b"\n".join(row for row in data.split(b"\n")
+                                 if b" BDS[" in row and b"disconnected the service" in row.lower())
+        projected = subprocess.run([FIXTURE, "filter", "-"], input=disconnects + b"\n",
+                                   capture_output=True, check=True).stdout.splitlines()
+        self.assertTrue(projected)
+        self.assertFalse(any(b"Disconnected the service" not in r or b" Connected the service" in r
+                             for r in projected), "BDS disconnect mislabelled")
+        bare = collections.Counter()
         unexpected_shapes = collections.Counter()
         for row in kept:
             verdict, line = row.split(" ", 1)
             zone = line.split(" ", 2)[1].split("[")[0]
             zones[zone] += 1
-            if zone == "BLM_AAPA" and aapa_noise.search(line):
-                unexpected_shapes[zone] += 1
+            if re.fullmatch(r"\S+ \S+(?: (?:Info|Warn|Error|Debug|Fatal))?(?: (?:\w+: )?event)?", line):
+                bare[zone] += 1
             shape = shapes.get(zone)
             if shape and not shape.search(line):
-                service = bca_service_id.search(line) if zone == "BCA" else None
-                if not (service and service[1] and service[1].lstrip("0") in ("1", "16")
-                        and "ConnectionStatus" in line):
-                    unexpected_shapes[zone] += 1
+                unexpected_shapes[zone] += 1
             if any(not m.group(0).startswith("xx") for m in mac.finditer(line)):
                 bad["mac", zone] += 1
             if re.search(r"[0-9a-fA-F]{12,}", line):
@@ -1084,6 +1262,11 @@ class Storage(unittest.TestCase):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
+        for zone in sorted(zones):
+            print(f"{zone} rows={zones[zone]} bare={bare[zone]}")
+        self.assertFalse({z: n for z, n in bare.items() if n > .03 * zones[z]})
+        print("widest OEM row including newline =", max(len(row.split(" ", 1)[1]) + 1 for row in kept))
+        self.assertLessEqual(max(len(row.split(" ", 1)[1]) + 1 for row in kept), 383)
         self.assertEqual(unexpected_shapes, collections.Counter(), "unexpected OEM row shapes (counts by tag)")
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         required = {"AAPVIDEO", "AUDIO_MGR", "BCA", "BDS", "BLM_AAPA", "BLM_TIME", "BLUEGO", "Generic",
@@ -1107,37 +1290,92 @@ class Storage(unittest.TestCase):
             line = row.split(" ", 1)[1]
             field, low = line.split(" ", 2)[1], line.lower()
             for tag, nocase, word in words:
-                if field.startswith(tag) and (word.lower() in low if nocase == "1" else word in line):
+                public = "blm_nms" if word == " (blm_nms" else word
+                if field.startswith(tag) and (public.lower() in low if nocase == "1" else public in line):
                     hits[tag, word] += 1
         silent = {(tag, word) for tag, _, word in words if not hits[tag, word]}
         self.assertEqual(silent, set(not_yet), "keep words without a real line, against the named list")
         # adv5 fable-b 1: each connection stage keeps at least one line (a
         # filter that drops the activation stages must fail here).
         stages = {
-            "session start": r"\(RaceAap\.cpp:\d+ StartSession\)",
-            "session status": r"\(RaceAap\.cpp:\d+ SessionStatusCb\)",
-            "connect mode": r"\(AapConnectionManager\.cpp:\d+ SelectConnectMode\)",
-            "projection status": r"\(RaceAap\.cpp:\d+ ProjectionStatusCb\)",
-            "start-Bluetooth": r"\(Bluetooth\.cpp:\d+ StartBTConnection\)",
-            "activate": r"\(AapConnectionManager\.cpp:\d+ ActivateAapSession\)",
-            "deactivate": r"\(AapConnectionManager\.cpp:\d+ DeactivateAapSession\)",
-            "BCA StartBtConnection": r" BCA\[\d+\] .*\(bca_aapa_handler\.c:\d+ BCA_StartBtConnection_cb\)",
-            "BCA session status": r" BCA\[\d+\] .*\(bca_aapa_handler\.c:\d+ BCA_AOASessionStatus_cb\)",
-            "BCA AAPA posting": r" BCA\[\d+\] .*Posting Event:\(\d+\)-\(BCA_AAPA_START_BT_CONNECTION\)",
-            "BCA pairing wait": r" BCA\[\d+\] .*bca_waitForBTPairingRequest\)",
-            "Handsfree connected": r" BCA\[\d+\] .*BCA_DispDbg\) Handsfree +\|CONNECTED ",
-            "Handsfree status": r" BCA\[\d+\] .*BCA_sendConnectionStatusResp\) Received Service ID : 1,",
+            "session start": r" BLM_AAPA\[\d+\] .*StartSession",
+            "session status": r" BLM_AAPA\[\d+\] .*SessionStatusCb",
+            "connect mode": r" BLM_AAPA\[\d+\] .*SelectConnectMode",
+            "projection status": r" BLM_AAPA\[\d+\] .*ProjectionStatusCb",
+            "start-Bluetooth": r" BLM_AAPA\[\d+\] .*StartBTConnection",
+            "activate": r" BLM_AAPA\[\d+\] .*ActivateAapSession",
+            "deactivate": r" BLM_AAPA\[\d+\] .*DeactivateAapSession",
+            "BCA StartBtConnection": r" BCA\[\d+\] .*BCA_StartBtConnection_cb",
+            "BCA session status": r" BCA\[\d+\] .*BCA_AOASessionStatus_cb",
+            "BCA AAPA posting": r" BCA\[\d+\] .*BCA_AAPA_START_BT_CONNECTION event=\d+",
+            "BCA pairing wait": r" BCA\[\d+\] .*BT pairing request",
+            "Handsfree connected": r" BCA\[\d+\] .*Handsfree CONNECTED",
+            "Handsfree status": r" BCA\[\d+\] .*BCA_sendConnectionStatusResp service=1 ",
             "Bluetooth service connected": r" BDS\[\d+\] .*Service Connected",
             "receiver session": r" Std\[\] .*::AAP_SESSION::",
             "receiver video sink": r" Std\[\] .*::VIDEOSINK",
-            # adv6 fable-b M2-M4
-            "Handsfree status signal": r" BCA\[\d+\] .*BCA_SendSignal_ConnectionStatusResp\) Service Id :1 +Connection Status :\d+ +Device Id :\d+",
-            "stack service connect result": r" BDS\[\d+\] .*Connected the service on device \S+ with status: ",
-            "Wi-Fi interface": r" Generic\[\d+\] .*Update WifiIfcId = \d+",
+            "Handsfree status signal": r" BCA\[\d+\] .*BCA_SendSignal_ConnectionStatusResp service=1 status=\d+ device=\d+",
+            "stack service connect result": r" BDS\[\d+\] .*Connected the service",
+            "Wi-Fi interface": r" Generic\[\d+\] .*WifiIfcId=\d+",
         }
         missing = [stage for stage, shape in stages.items()
                    if not any(re.search(shape, row) for row in kept)]
         self.assertEqual(missing, [], "connection stages with no kept line")
+
+    def test_kernel_section_on_the_owners_real_logs(self):
+        """The [kernel] section from the owner's exported kernel rings (v188f finding 2).
+
+        Each distinct kernel-log.txt / dmesg.out.txt member's newest 16 KiB goes
+        through the product path as klogctl would return it. Report only counts.
+        """
+        import tarfile
+        default = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                      cwd=Path(__file__).parent, capture_output=True, text=True).stdout.strip()).parent
+        logs = Path(os.environ.get("WAA_VEHICLE_LOGS", default / "aa-dr/private-data/vehicle-logs"))
+        bundles = [b for pat in ("*/mx5dr-logs-*.tar", "*/logs/mx5dr-logs-*.tar", "*/unpacked/mx5dr-logs-*.tar",
+                                 "*/logs/*/aa-dr/mx5dr-logs-*.tar.gz") for b in sorted(logs.glob(pat))]
+        if not bundles and "WAA_VEHICLE_LOGS" not in os.environ:
+            self.skipTest("the owner's exported logs are not on this machine")
+        seen, rings = set(), []
+        for bundle in bundles:
+            with tarfile.open(bundle) as t:
+                for m in t:
+                    if m.isfile() and m.name.rsplit("/", 1)[-1] in ("kernel-log.txt", "dmesg.out.txt"):
+                        raw = t.extractfile(m).read()
+                        if hashlib.sha256(raw).digest() not in seen:
+                            seen.add(hashlib.sha256(raw).digest())
+                            rings.append(raw[-16384:])
+        self.assertTrue(rings, "no kernel logs in the specified vehicle logs")
+        klog = self.root / "klog"
+        self.env.update(WAA_OEM_LOG=str(self.root / "absent"), WAA_KLOG_FILE=str(klog))
+        stamp = re.compile(r"^(?:<\d>)?\[ *\d+\.\d+\] ")
+        mac = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{1,2}([:-])[0-9a-fA-F]{1,2}(\1[0-9a-fA-F]{1,2}){4}(?![0-9A-Za-z])")
+        rows, bare, bad, widest = 0, collections.Counter(), collections.Counter(), 0
+        for ring in rings:
+            klog.write_bytes(ring)
+            self.run_fixture("snapshot", "incident")
+            snap = (self.root / "volatile.snap").read_bytes().decode("latin-1")
+            section = snap[snap.index("[kernel]\n") + 9:snap.index("[decisions]\n")]
+            kept = section.splitlines()[:-1]
+            self.assertTrue(section.splitlines()[-1].startswith("matched_lines="))
+            self.assertLessEqual(len("".join(r + "\n" for r in kept).encode("latin-1")), 8192)
+            for row in kept:
+                rows += 1
+                widest = max(widest, len(row) + 1)
+                body = stamp.sub("", row)
+                if body.endswith(": event"):
+                    bare[body] += 1
+                for kind, pattern in (("mac", mac), ("ipv4", re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")),
+                                      ("digits", re.compile(r"\d{6,}")), ("quote", re.compile("[\"']")),
+                                      ("non-ascii", re.compile(r"[^\x20-\x7e]"))):
+                    if pattern.search(body):
+                        bad[kind] += 1
+        print(f"\nreal kernel rings: {len(rings)} members, {rows} rows, bare {sum(bare.values())} "
+              f"{sorted(bare.items())}, widest {widest}", flush=True)
+        self.assertGreater(rows, 0)
+        self.assertLessEqual(widest, 383)
+        self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind)")
+        self.assertLessEqual(sum(bare.values()), .03 * rows, "kernel rows that name no event")
 
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session
@@ -1202,9 +1440,9 @@ class Storage(unittest.TestCase):
                 f.write(f"00:00:0{i}.000 BLM_AAPA[1] Info (a.c:1 f) projection row {i}\n")
             self.run_fixture("snapshot", "live")
         self.assertEqual(snap.stat().st_ino, inode)
-        self.assertNotIn("projection row 4", snap.read_text())
+        self.assertNotIn("00:00:04.000 BLM_AAPA[1]", snap.read_text())
         self.run_fixture("snapshot", "first:tcp-timeout")
-        self.assertIn("projection row 4", snap.read_text())
+        self.assertIn("00:00:04.000 BLM_AAPA[1]", snap.read_text())
 
     def test_credentials_mix_hwrng_and_separate_ssid_draw(self):
         # adv1 C6 (opus-a F3): key = SHA-256 over urandom and the hardware RNG,

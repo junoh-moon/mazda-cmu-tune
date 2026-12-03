@@ -322,7 +322,7 @@ class Actor(wpp.AppPhone):
         require(st.get("state") == "armed" and st["last_cmd"] == "arm-ok" and st["serial"] == "WAA-BCA7"
                 and st["why"] == "busy" and st["retired"] == st["overflow"] == "0",
                 "StartRequest without matching arm-ok")
-        armed = re.search(rf"^(\d+) cmd 'arm bca:7 {re.escape(r.env['WAA_AP_IP'])} 5288' -> arm-ok",
+        armed = re.search(r"^(\d+) cmd -> arm-ok$",
                           chain.shim_log(r)[self.shim_mark:], re.M)
         require(armed, "missing real shim arm-ok")
         written = int(r.logged(r"pty_write_ms=(\d+)", self.dm)[1])
@@ -519,7 +519,7 @@ def shim_evidence(r, dm):
     checks = [
         ("pinned", bool(re.search(r"^\d+ pinned blm bias=0x[0-9a-f]+ iface bias=0x[0-9a-f]+ ", log, re.M))),
         ("receiver-request", bool(ev("receiver-request", "0")) and
-         bool(re.search(r"receiver request \S+ on the worker -> 0 \(\d+ ms\)", log))),
+         bool(re.search(r"receiver request on the worker -> 0 \(\d+ ms\)", log))),
         ("bt-signal", bool(ev("bt-signal"))),
         ("pairing-request", bool(ev("pairing-request", "0x1"))),
         ("activated", bool(ev("activated", "0x1"))),

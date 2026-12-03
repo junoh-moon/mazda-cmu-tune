@@ -270,20 +270,28 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 # one function of the package's touch.sh, as it is (for the checks that call it directly)
 tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
 
+# rebaseline.sh reports partial:cleanup even after guard verify succeeded. The
+# first screen reads registration again for both this and an earlier failure.
+for stage in cleanup enable; do
+    msg=$( { tfn reg_msg; echo "REG_WHY=partial:$stage; reg_msg"; } | "$SHELL_BIN")
+    check "partial registration ($stage): first screen checks AA DR, no forced reinstall" \
+        'echo "$msg" | grep -q "first screen" && ! echo "$msg" | grep -Ei "stays off|REINSTALL"'
+done
+
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 # The wireless-only stock fixture takes the setup above without the radio-trial cases.
 if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.ours" ]; then
     echo 'FAIL touch fixture requires the diagnostic Wi-Fi recipe: rebuild with tools/build_package.py --arm-cc'
     exit 1
 fi
-touch_run 0 0
+XDG_RUNTIME_DIR=/tmp/s183-private-display touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button
 checkv 'touch log: one row per screen with the button pressed' '[ "$(grep -c "^screen: " "$LOG_U")" = 2 ] && grep -q "^screen: CMU TUNE .* | shown=123 answered=123 button=MORE$" "$LOG_U" && grep -q "^screen: More | shown=123 answered=123 button=CLOSE$" "$LOG_U"' 'grep "^screen" "$LOG_U"'
 # step times on the menu's blocks; once per start, the environment the dialog runs in
 checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit=0 uptime=123-123$" "$LOG_U"' 'grep "^== menu" "$LOG_U"'
-checkv 'touch log: one row with the environment (names only, a few values)' '[ "$(grep -c "^touch: env names=" "$LOG_U")" = 1 ] && grep -q "^touch: env names=.*CMUTUNE_ROOT.* XDG_RUNTIME_DIR=[^ ]* WAYLAND_DISPLAY=[^ ]* HOME=[^ ]* PATH=[^ ]* cwd=/[^ ]* parent=[^ ]" "$LOG_U" && ! grep -q "^touch: env.*CMUTUNE_ROOT=" "$LOG_U"' 'grep "^touch:" "$LOG_U"'
+check 'touch log: launcher reports environment presence only' 'grep -q "^touch: env .*XDG_RUNTIME_DIR=set" "$LOG_U" && ! grep -q "s183-private-display" "$LOG_U"'
 # every first-screen row fits the screen's 36 columns (adv14 D1: CHECK took a row to 37, UPDATE
 # and REPAIR to 38): every text plan() and waa_plan() can put in a row (versions as long as
 # 1.0.14), with every name and every action word, INSTALL included, through the real row()
@@ -300,10 +308,10 @@ $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
 # every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
 # the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
-# compare_to_start with all four parts changed (its longest value)
-printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nsm|a\n' > "$F/cw.snap0"
+# compare_to_start with all five parts changed (its longest value)
+printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nWIRELESS_AA|a\nsm|a\n' > "$F/cw.snap0"
 { printf 'OUT=%s/cw\n' "$F"; tfn compare_to_start
-  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
+  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nWIRELESS_AA|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
 CW_PARTS=$($SHELL_BIN "$F/cw.sh" 2>&1)
 checkv 'every screen text: each line within 36 columns (all dialog texts, longest values)' 'python3 -I "$REPO/tests/touch_screen_width.py" "$U/cmutune/touch.sh" "PARTS=$CW_PARTS" > "$F/cw.out" 2>&1' 'echo "PARTS=$CW_PARTS"; cat "$F/cw.out"'
 touch_run
@@ -521,6 +529,7 @@ rd=$F/data_persist/cmu-tune/radio
 cp "$rd/state" "$rd/initializing"; cp "$rd/state" "$rd/prepared"
 mkdir -p "$rd-before-touch"; cp "$rd/state" "$rd-before-touch/state"
 touch_run 0 2 2 0
+check 'remove: confirmation covers a deferred restart' 'grep -Fq "Keep the USB in until restart." "$DLOG"'
 check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && ! restarted'
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'
@@ -783,6 +792,12 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; SM17=$(m5 "$F/jci/sm/sm.c
 touch_run 0 2 1 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "logs_not_saved" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$SM17" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
+# export_logs.sh publishes the final archive and checksum before writing the receipt.
+echo tripped > "$F/reb.mode"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
+touch_run 0 2 1 1
+check 'stopped AA DR, archive published but export failed: evidence kept, no reinstall' \
+    '[ "$(kinds)" = "3 |" ] && ls "$U"/logs-*/aa-dr/mx5dr-logs-*.sha256 >/dev/null && grep -q "logs_not_saved" "$DLOG" && ! restarted'
+rm -f "$F/trial3.extra"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 # 17c. an installed AA DR whose check says "pending" (marker or not): treated as stopped, since a stop
 #      cannot be ruled out: INSTALL refuses; REINSTALL saves its logs, then recovers (4) and installs (1)
 echo pending > "$F/reb.mode"
@@ -1229,10 +1244,10 @@ touch_run 0 2 2 1 0
 checkv 'remove, CMU TUNE logs not written to the USB, AA DR in use: the USB named, no restart advice' '[ -d "$CT/logs" ] && [ -d "$MX" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: files NOT deleted." "$DLOG" && grep -q "once the USB can be written" "$DLOG" && ! awk "/CMU TUNE: kept, logs not saved/ {p = 1} p" "$DLOG" | grep -qi "restart" && ! restarted' 'cat "$DLOG"'
 rm -f "$U/cmutune-logs" "$F/trial.purgefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 # 29h. only AA DR's files left and its export fails on the car (not the USB): no USB advice
-rm -rf "$CT"; : > "$F/trial.savefail"
+rm -rf "$CT"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
 touch_run 0 2 2 1 0
 checkv 'remove, AA DR export fails on the car: said the save failed, no USB advice, files kept' '[ -d "$MX" ] && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "Saving the logs failed" "$DLOG" && ! grep -q "USB can be written" "$DLOG" && ! restarted' 'cat "$DLOG"'
-rm -f "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+rm -f "$F/trial3.extra"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 touch_run 0 2 2 1 0; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset   # AA DR's files go
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
@@ -1268,9 +1283,10 @@ check 'remove, CMU TUNE off, AA DR not on stick: the CMU TUNE files go, foreign 
 rm -f "$CC" "$F/jci/scripts/start_wifi.sh" "$F/check-config.foreign"
 mv "$F/bv.away" "$U/bundle-version"; reset
 # 31d. REMOVE of a stopped AA DR saves its logs first; a failed save removes nothing
-echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1
+echo tripped > "$F/reb.mode"; printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"
+touch_run 0 2 2 1
 check 'remove stopped aa dr, save fails: nothing removed, no restart' '[ "$(kinds)" = "3 |" ] && [ -f "$MX/installed.txt" ] && ! restarted'
-rm -f "$F/trial.savefail" "$F/trial.calls" "$U"/mx5dr-logs-*; echo tripped > "$F/reb.mode"; touch_run 0 2 2 1
+rm -f "$F/trial3.extra" "$F/trial.calls" "$U"/mx5dr-logs-*; echo tripped > "$F/reb.mode"; touch_run 0 2 2 1
 [ "$(kinds)" = "3 |4 |" ] || echo "  (31d trial calls: $(kinds); dialog: $(tr '\n' ' ' < "$DLOG" | tail -c 300))"
 check 'remove stopped aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" ] && [ ! -f "$MX/installed.txt" ] && ls "$U"/logs-*/aa-dr/mx5dr-logs-*.sha256 >/dev/null 2>&1'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
@@ -1432,8 +1448,11 @@ ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log 
     touch_run "$@"; awk '/^--[a-z0-9-]*\|/ {skip = index($0, "--info|") == 1} !skip' "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
 }
 # (a first run settles one-time state, e.g. the first press confirming an install, before comparing)
+# The old logger added an empty stderr heading on each rebaseline check.
+# Remove only that heading from the reference. A new one must still fail the comparison.
 same_flow() { [ -s "$F/touch.ref" ] && ab_run "$F/touch.ref" "$@" > /dev/null &&
-              { ab_run "$F/touch.new" "$@" > "$F/ab.new"; ab_run "$F/touch.ref" "$@" > "$F/ab.ref"
+              { ab_run "$F/touch.new" "$@" > "$F/ab.new"
+                ab_run "$F/touch.ref" "$@" | sed '/^== mx5dr rebaseline --check stderr$/d' > "$F/ab.ref"
                 cmp -s "$F/ab.ref" "$F/ab.new" || { diff "$F/ab.ref" "$F/ab.new" | head -n 20 | sed 's/^/  /'; false; }; }; }
 for setup in 'wreset; base_stick' 'wreset; base_stick; prepared'; do
     eval "$setup"
@@ -1470,6 +1489,14 @@ rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 wreset; waa_stick; prepared; no_choice; echo '[ "${1:-arm}" = --cancel ] || { echo "waa_arm_result=off reason=waa_bt_fail"; exit 1; }' > "$F/waa.hook"; touch_run 2 0 0
 check 'INSTALL of the wireless row alone, refused: says so, no restart' 'flat | grep -q "Couldn.t turn on wireless Android Auto. WIRELESS AA on the first screen says why." && ! restarted'
 rm -f "$F/waa.hook"; reset; repin
+# The switch is already on when final Wi-Fi request cleanup encounters a write error.
+wreset; waa_stick; prepared; no_choice
+mkdir -p "$WD"; printf ': > "%s/radio-arm"; chmod 555 "%s"\n' "$WD" "$WD" > "$F/waa.hook"
+touch_run 2 0
+chmod 755 "$WD"; rm -f "$F/waa.hook"
+check 'wireless-only INSTALL, request cleanup fails: changed wireless setting reported' \
+    '[ -e "$G/waa-on" ] && grep -q "Changed: WIRELESS AA" "$DLOG" && grep -q "WIRELESS AA: off > on" "$LOG_U" && ! restarted'
+reset; repin
 # the first screen stays up however often the owner comes back to it (it closed itself at the fifth
 # return: survey 2026-11-22), and MORE likewise after TOOLS, BACK
 wreset; waa_stick; prepared; touch_run 1 0 1 0 1 0 1 0 1 0 1 0
@@ -1482,7 +1509,9 @@ check 'REFRESH reads again, nothing asked' '[ "$(grep -c "^wireless: boot=" "$LO
 # 40c. TURN ON acts at once (owner 2026-11-22: no CANCEL | TURN ON question): one run, read back,
 # LATER | RESTART every time
 wreset; waa_stick; prepared
+echo 'echo s183-private-helper >&2' > "$F/waa.hook"
 touch_run 1 2 0 0
+check 'turn on: fixed result survives without helper stderr' 'wlog "exit=0 result=armed" && ! wlog "s183-private-helper"'
 check 'turn on: one press, one run of the wrapper, no question' '[ "$(wcalls)" = "arm|" ] && ! seen "Turn wireless Android Auto on?" && ! grep -q "^--confirm|CANCEL|" "$F/dpress"'
 check 'turn on: restart question LATER | RESTART; LATER keeps running' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start. Restart now to use it?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted'
 check 'turn on, LATER: on, starts with the next start, BACK | TURN OFF | RESTART' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start." && grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|0$" "$F/dpress"'

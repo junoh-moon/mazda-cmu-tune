@@ -30,10 +30,11 @@ rollback() {
         for it in menus cache meters xmvoice noradio cpidle logquiet usbquiet uiprobe aafade radio; do
             case "$(opt_state "$it")" in on|mixed) opt_left="$opt_left $it";; esac
         done
-        if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ]; then
+        console=$(console_state)
+        if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ] && [ "$console" != on ]; then
             echo stock > "$BASE/state"; rm -f "$BASE/probation" "$BASE/installed-version"; echo 'result=restored'
         else
-            echo "result=incomplete state=$(item_state phase1) optional_left=${opt_left# } (retried next boot)"
+            echo "result=incomplete state=$(item_state phase1) optional_left=${opt_left# } console=$console (retried next boot)"
         fi
         finish_mounts || echo 'WARN: root stays writable until the next restart'
     ) > "$rec" 2>&1

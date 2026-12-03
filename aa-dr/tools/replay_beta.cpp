@@ -51,6 +51,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <sys/wait.h>
@@ -197,19 +198,31 @@ void synth_original(const Fix& f, uint64_t mono, uint8_t out[48]) {
     put32(out + 44, uint32_t(e(std::fmod(std::max(0.0, f.heading), 360.0), 1e6)));
 }
 
+long rotation_index(const std::string& path) {
+    const size_t end = path.rfind(".jsonl"), dot = end == std::string::npos ? end : path.rfind('.', end - 1);
+    if (dot == std::string::npos || dot + 1 >= end) return -1;
+    char* stop = 0;
+    const long n = strtol(path.c_str() + dot + 1, &stop, 10);
+    return stop == path.c_str() + end ? n : -1;
+}
 std::vector<std::string> journal_files(const std::string& dir, const char* prefix) {
-    std::vector<std::string> out;
     DIR* d = opendir(dir.c_str());
-    if (!d) return out;
+    if (!d) return {};
+    std::map<long, std::string> rotations;
     while (struct dirent* e = readdir(d)) {
         const std::string n = e->d_name;
-        if (n.compare(0, strlen(prefix), prefix) == 0 && n.size() > 6 &&
-            n.compare(n.size() - 6, 6, ".jsonl") == 0)
-            out.push_back(dir + "/" + n);
+        const size_t ext = n.find(".jsonl", strlen(prefix));
+        if (n.compare(0, strlen(prefix), prefix) != 0 || ext == std::string::npos ||
+            (n.substr(ext) != ".jsonl" && n.substr(ext) != ".jsonl.gz")) continue;
+        const long index = rotation_index(n);
+        // A manually expanded export can contain both names for one rotation.
+        if (index >= 0 && (n.substr(ext) == ".jsonl" || !rotations.count(index)))
+            rotations[index] = dir + "/" + n;
     }
     closedir(d);
-    std::sort(out.begin(), out.end());
-    return out;
+    std::vector<std::string> files;
+    for (const auto& rotation : rotations) files.push_back(rotation.second);
+    return files;
 }
 
 // Detect a cut journal object, including cuts inside a string or a nested
@@ -233,7 +246,6 @@ bool complete_journal_row(const std::string& line, bool terminated) {
     }
     return false;
 }
-bool read_failed(const std::ifstream& f) { return f.bad() || (f.fail() && !f.eof()); }
 std::string incomplete_row(const std::string& file, size_t line_number) {
     return "incomplete JSONL record in " + file + ":" + std::to_string(line_number);
 }
@@ -244,54 +256,75 @@ std::string incomplete_row(const std::string& file, size_t line_number) {
 // rotated files). Rows before any boot row are otherwise accepted only when a
 // single boot is present.
 struct Row { std::string boot; std::string line; };
-long rotation_index(const std::string& path) {
-    const size_t end = path.rfind(".jsonl"), dot = end == std::string::npos ? end : path.rfind('.', end - 1);
-    if (dot == std::string::npos || dot + 1 >= end) return -1;
-    char* stop = 0;
-    const long n = strtol(path.c_str() + dot + 1, &stop, 10);
-    return stop == path.c_str() + end ? n : -1;
-}
-// newest_boot (optional): the last boot row of the first (newest) file.
-std::vector<Row> read_rows(const std::vector<std::string>& files, const char* boot_kind,
-                           std::vector<std::string>* boots, std::string* error, std::string* newest_boot = 0) {
-    // The boot current at the end of each file, oldest rotation first.
-    std::map<long, std::string> end_boot;
-    std::vector<size_t> order;
-    for (size_t i = 0; i < files.size(); ++i) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return rotation_index(files[a]) > rotation_index(files[b]); });
-    for (size_t k = 0; k < order.size(); ++k) {
-        const long n = rotation_index(files[order[k]]);
-        std::string boot = n >= 0 && end_boot.count(n + 1) ? end_boot[n + 1] : std::string();
-        std::ifstream f(files[order[k]].c_str());
-        std::string line, id;
-        while (std::getline(f, line))
-            if (!line.empty() && line[0] == '{' && kind_of(line) == boot_kind && str_field(line, "boot_id", &id)) boot = id;
-        if (error && read_failed(f)) { *error = "cannot read " + files[order[k]]; return {}; }
-        if (n >= 0) end_boot[n] = boot;
+// On the PC, expand each archived trace/collector file once with the same
+// member and checksum validation as SAVE LOGS. The anonymous file is closed
+// before the next rotation; private inputs stay out of the export directory.
+FILE* open_journal(const std::string& file, bool compressed) {
+    FILE* input = fopen(file.c_str(), "rb");
+    if (!input || !compressed) return input;
+    static mx5::zlibdyn::Api z;
+    static const bool loaded = mx5::zlibdyn::load(z);
+    FILE* expanded = loaded ? tmpfile() : nullptr;
+    if (expanded && (!mx5::zlibdyn::gunzip_fd(z, fileno(input), fileno(expanded)) ||
+                     fseek(expanded, 0, SEEK_SET))) {
+        fclose(expanded);
+        expanded = nullptr;
     }
-    std::vector<Row> rows;
-    for (size_t i = 0; i < files.size(); ++i) {
-        std::ifstream f(files[i].c_str());
-        const long n = rotation_index(files[i]);
-        std::string line, boot = n >= 0 && end_boot.count(n + 1) ? end_boot[n + 1] : std::string();
-        size_t line_number = 0;
-        while (std::getline(f, line)) {
-            ++line_number;
-            if (error && !complete_journal_row(line, !f.eof())) {
-                *error = incomplete_row(files[i], line_number);
+    fclose(input);
+    return expanded;
+}
+
+std::vector<Row> read_rows(const std::vector<std::string>& files, const char* boot_kind,
+                           std::vector<std::string>* boots, bool strict, std::string* error,
+                           std::string* newest_boot = nullptr) {
+    std::vector<std::vector<Row> > rotations(files.size());
+    std::string boot;
+    long previous = -1;
+    for (size_t pos = files.size(); pos > 0; --pos) {
+        const size_t i = pos - 1;
+        const std::string& file = files[i];
+        const long n = rotation_index(file);
+        if (previous != n + 1) boot.clear();
+        previous = n;
+        const bool compressed = file.compare(file.size() - 3, 3, ".gz") == 0;
+        FILE* f = open_journal(file, compressed);
+        if (!f) {
+            if (compressed || strict) {
+                *error = "cannot read " + file + (compressed ? " (invalid or unreadable gzip journal)" : "");
                 return {};
+            }
+            boot.clear();
+            continue;
+        }
+        char* buffer = nullptr;
+        size_t capacity = 0, line_number = 0;
+        ssize_t size;
+        while ((size = getline(&buffer, &capacity, f)) >= 0) {
+            ++line_number;
+            const bool terminated = buffer[size - 1] == '\n';
+            std::string line(buffer, size_t(size) - (terminated ? 1 : 0));
+            if (strict && !complete_journal_row(line, terminated)) {
+                *error = incomplete_row(file, line_number);
+                break;
             }
             if (line.empty() || line[0] != '{') continue;
             if (kind_of(line) == boot_kind && str_field(line, "boot_id", &boot)) {
                 if (std::find(boots->begin(), boots->end(), boot) == boots->end())
                     boots->push_back(boot);
-                if (i == 0 && newest_boot) *newest_boot = boot;
+                if (newest_boot) *newest_boot = boot;
             }
-            Row r; r.boot = boot; r.line = line; rows.push_back(r);
+            rotations[i].push_back({boot, std::move(line)});
         }
-        if (error && read_failed(f)) { *error = "cannot read " + files[i]; return {}; }
+        if (strict && ferror(f)) *error = "cannot read " + file;
+        free(buffer);
+        fclose(f);
+        if (!error->empty()) return {};
     }
+    // The replay has always applied the newest file first. Keep that order
+    // after finding the boot for each row from its older neighbour.
+    std::vector<Row> rows;
+    for (auto& rotation : rotations)
+        rows.insert(rows.end(), std::make_move_iterator(rotation.begin()), std::make_move_iterator(rotation.end()));
     return rows;
 }
 // RAW stream files (src/runtime/raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md):
@@ -400,7 +433,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     std::vector<std::string> trace_boots, collector_boots;
     std::string newest_boot;
     std::string* journal_error = strict_journal ? error : nullptr;
-    std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, journal_error, &newest_boot);
+    std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, strict_journal, error, &newest_boot);
     if (!error->empty()) return false;
     // Raw rows of the RAW stream (motion batches, ORIGINAL sends, FIX
     // POSITION rows) are read with the trace; every row is in one of them.
@@ -409,15 +442,9 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     if (!error->empty()) return false;
     rows.insert(rows.end(), raw.begin(), raw.end());
     in->files += raw_files;
-    std::string boot = want_boot;
-    if (boot.empty()) {
-        // Several boots (rotation keeps an older boot in trace.1; since
-        // 2026-10-10 short boots also append to a small trace.0): default to
-        // the newest boot, the last boot row of trace.0.jsonl, or else the
-        // first boot row found.
-        if (!newest_boot.empty()) boot = newest_boot;
-        else if (!trace_boots.empty()) boot = trace_boots[0];
-    }
+    // A short boot can append to an existing rotation. With no requested
+    // boot, use the last boot header across the numbered trace files.
+    const std::string boot = want_boot.empty() ? newest_boot : want_boot;
     in->boot_id = boot;
     std::map<uint64_t, Fix> positions;     // adapter POSITION rows by call
     Raw pending_rejected = Raw();          // last motion_rejected row
@@ -540,7 +567,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     const bool use_adapter = source == "adapter" || (source == "auto" && !positions.empty());
     std::vector<Row> crow;
     if (strict_journal || !use_adapter) {
-        crow = read_rows(collector, "collector_boot", &collector_boots, journal_error);
+        crow = read_rows(collector, "collector_boot", &collector_boots, strict_journal, error);
         if (!error->empty()) return false;
     }
     if (use_adapter) {

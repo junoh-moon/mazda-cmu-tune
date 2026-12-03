@@ -199,18 +199,17 @@ containing NUL is discarded through its newline and answered `bad-command`.
 
 ```
 listen <ip> <port>
-arm <key> <ip> <port> [<name>]
+arm bca:<n> <ip> <port>
 end
 status
 ```
 
-- `<key>`: stable identity of the phone, either its BT MAC `aa:bb:cc:dd:ee:ff` (case-insensitive) or
-  `bca:<n>` with `n` the BCA `btDeviceId` (decimal digits only, 0..4294967295). It becomes the pseudo
-  USB serial `WAA-<12 lowercase hex>` / `WAA-BCA<n>` that jciAAPA keeps in its SerialID_AA list
-  (10 entries, resume state per serial). Use the same key for the same phone every time; when only the
-  BCA device id is known, `bca:<id>` is the right key.
-- `<ip> <port>`: the AP address the receiver (aap_service) listens on (not 0.0.0.0) and a port 1..65535.
-  `<name>`: optional display name, ≤ 63 bytes.
+- `<n>` is the BCA `btDeviceId` (1–10 decimal digits, 0..4294967295). The stock
+  SerialID_AA list uses the pseudo USB serial `WAA-BCA<n>` for this slot. A hardware address
+  returns `arm-refused:bad-key`. The device descriptor uses the display name `Android` and an
+  empty Bluetooth address. Older callers may send trailing display text, which the shim ignores.
+- `<ip> <port>` specifies the AP address the receiver listens on and a port from 1 to 65535.
+  A completed command writes `cmd -> <reply>`. Worker requests retain the result and duration.
 - `end`: end the current wireless attempt as a cable pull. No-op when nothing is armed. `end` does not
   close the receiver's TCP listener; a later connection is ignored unless armed again.
 - `status`: rewrite the state file; no state change.

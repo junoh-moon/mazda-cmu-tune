@@ -421,7 +421,8 @@ def dbus_voltage_test(exe, tmp):
         text = open(log).read()
         check('fuel total raw=800 via dbus' in text and 'fuel total raw=65534 via dbus' in text, 'TOTAL AVG raw values logged')
         check('dbus connected' in text and 'voltage raw=55 via signal' in text, 'connection and first value logged')
-        check('voltage query refused' in text, 'query without an owner of the name: logged, signal still used')
+        check('voltage query refused (D-Bus error); retrying while the page is open' in text,
+              'voltage query refusal reports the retry while the page is open')
         # VBS owns its name: the query answers (ask every 5 s while a page is open)
         fv = FakeVbs(bus, 51)
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)
@@ -1693,6 +1694,8 @@ def busy_port_test(exe, tmp):
     log = os.path.join(tmp, 'log_busy'); shm = os.path.join(tmp, 'smdb_busy')
     Smdb(shm).write()
     hold = socket.socket(); hold.bind(('127.0.0.1', 0)); hold.listen(1); port = hold.getsockname()[1]
+    peer = socket.create_connection(hold.getsockname())
+    connected, _ = hold.accept()
     args = [exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_busy'),
             '--pid', os.path.join(tmp, 'pid_busy'), '--dbus', os.path.join(tmp, 'nobus')]
     d = subprocess.Popen(args)
@@ -1701,9 +1704,13 @@ def busy_port_test(exe, tmp):
         text = open(log).read() if os.path.exists(log) else ''
         check(d.poll() is None, 'busy port: the daemon keeps waiting instead of exiting')
         check(f'bind/listen 127.0.0.1:{port} busy' in text and
-              re.search(rf'port {port} held: tcp local=0100007F:{port:04X} remote=00000000:0000 state=0A uid=\d+ inode=\d+', text) is not None,
-              'busy port: the holder is logged (listening socket, uid, inode)')
+              set(re.findall(rf'port {port} held: tcp state=(\w+) uid=\d+ inode=\d+ loopback=yes rport=([A-F0-9]{{4}})$', text, re.M)) ==
+              {('0A', '0000'), ('01', f'{peer.getsockname()[1]:04X}')} and
+              'remote=' not in text and 'local=' not in text,
+              'busy port: loopback and remote port identify the holder without addresses')
         check(os.path.exists(os.path.join(tmp, 'pid_busy')), 'busy port: pid file already written (meters off can stop it)')
+        peer.close()
+        connected.close()
         hold.close()
         ws = None
         for _ in range(80):   # retried every 5 s

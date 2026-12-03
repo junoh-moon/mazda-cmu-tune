@@ -956,13 +956,10 @@ class WithGuard(unittest.TestCase):
             installed = self.base / 'tools' / name
             self.assertEqual((installed.read_bytes(), installed.stat().st_mode & 0o777),
                              ((self.bundle / name).read_bytes(), 0o644), name)
-        # v1.6.9 base sticks verify the recovery helper copied to flash.
-        published = subprocess.check_output(
-            ['git', 'show', 'v1.6.9:aa-dr/packaging/waa_export.sh'], cwd=REPO)
+        # A matching base stick authenticates the installed copy with its bundled recovery manifest.
         installed = self.base / 'tools/waa_export.sh'
-        self.assertEqual(sha(installed.read_bytes()), sha(published),
-                         'installed exporter must match published v1.6.9')
-        self.assertEqual(installed.read_bytes(), published)
+        self.assertIn(sha(installed.read_bytes()) + '  waa_export.sh',
+                      (self.bundle / 'waa-recovery.sha256').read_text().splitlines())
         self.assertFalse((self.base / 'tools/waa_save_snapshots.sh').exists())
         # Fallbacks keep today's block: unverified (no guard), guard refusal.
         self.i.install(guard=False)

@@ -98,7 +98,7 @@ static struct {
     int end_reason, arming_lost;
     uint32_t end_detail;
     unsigned ended, seq;
-    char serial[WAA_DEVINFO_FIELD], name[WAA_DEVINFO_FIELD], mac[18];
+    char serial[WAA_DEVINFO_FIELD];
     void *obs_session;         /* session the observer was installed on (retired at the boundary) */
     int activated, pairreq;    /* latest attempt: jciAAPA activated it / the phone's pairing request seen */
     int btstart;               /* latest attempt: jciAAPA emitted StartBtConnection (asks BCA for the BT link) */
@@ -208,7 +208,7 @@ static void *g_devmgr_user, *g_devmgr_proc;
 static unsigned g_reg_gen, g_cdrp_gen;   /* bumped when a registration's target changes */
 static waa_cdrp_device_cb g_cdrp_cb;
 
-static void fill_fake(sDevMgrDeviceInfo *d, const char *serial, const char *name, const char *mac)
+static void fill_fake(sDevMgrDeviceInfo *d, const char *serial)
 {
     memset(d, 0, sizeof *d);
     d->type = WAA_DEVTYPE_AA;
@@ -216,9 +216,8 @@ static void fill_fake(sDevMgrDeviceInfo *d, const char *serial, const char *name
     d->transport = WAA_TRANSPORT_WIFI;
     d->vendor_id = 0x18d1;
     d->product_id = 0x2d00;
-    snprintf(d->name, WAA_DEVINFO_FIELD, "%s", name);
+    memcpy(d->name, "Android", sizeof "Android");
     snprintf(d->usb_serial, WAA_DEVINFO_FIELD, "%s", serial);
-    snprintf(d->bt_mac, sizeof d->bt_mac, "%s", mac);
 }
 #define LOCK() pthread_mutex_lock(&g_mx)
 #define UNLOCK() pthread_mutex_unlock(&g_mx)
@@ -449,7 +448,7 @@ static void enqueue_fake_locked(int kind, unsigned token)
     memset(&h, 0, sizeof h);
     h.kind = kind;
     h.token = token;
-    fill_fake(&h.info, O.serial, O.name, O.mac);
+    fill_fake(&h.info, O.serial);
     if (!append_locked(&h)) { O.overflow = 1; O.seq++; push(EV_OVERFLOW, kind, token); }
 }
 
@@ -1813,7 +1812,7 @@ enum { CMD_NONE, CMD_LISTEN, CMD_ARM };
 static struct {
     int kind;
     char ip[64]; unsigned port;
-    char serial[WAA_DEVINFO_FIELD], mac[18], name[WAA_DEVINFO_FIELD];
+    char serial[WAA_DEVINFO_FIELD];
 } g_cmd; /* control thread only */
 static char g_reply[96];
 static int listener_local(const char *ip, unsigned port)
@@ -1843,7 +1842,6 @@ static void finish_listen(int rc)
     if (!rc) snprintf(g_reply, sizeof g_reply, "listen-ok");
     else if (rc > 0) snprintf(g_reply, sizeof g_reply, "listen-refused:update-info-%#x", (unsigned)rc);
     else snprintf(g_reply, sizeof g_reply, "listen-refused:%s", request_why(rc));
-    lg("listen %s:%u -> %s\n", g_cmd.ip, g_cmd.port, g_reply);
 }
 /* listen <ip> <port>: create the receiver listener now (F1b). The daemon issues it once right after
  * ready=1 at boot, so that the generation's only cold receiver request happens long before any stop;
@@ -1870,7 +1868,6 @@ static int cmd_listen(char *args)
     if (why) snprintf(g_reply, sizeof g_reply, "listen-refused:%s", why);
     if (why || local) {
         if (local) finish_listen(0);
-        else lg("listen %s:%u -> %s\n", g_cmd.ip, g_cmd.port, g_reply);
         return 0;
     }
     return 1;
@@ -1885,8 +1882,6 @@ static void finish_arm(int rc)
         /* the arm wins: publish identity and reset the last result together with the state */
         O.state = ST_ARMED;
         snprintf(O.serial, sizeof O.serial, "%s", g_cmd.serial);
-        snprintf(O.mac, sizeof O.mac, "%s", g_cmd.mac);
-        snprintf(O.name, sizeof O.name, "%s", g_cmd.name[0] ? g_cmd.name : "Android");
         O.end_reason = END_NONE;
         O.end_detail = 0;
         snprintf(g_reply, sizeof g_reply, "arm-ok");
@@ -1900,43 +1895,30 @@ static void finish_arm(int rc)
     O.seq++;
     UNLOCK();
     wake();
-    lg("arm %s %s:%u -> %s\n", g_cmd.serial, g_cmd.ip, g_cmd.port, g_reply);
 }
-/* arm <key> <ip> <port> [name...]; key = BT MAC (aa:bb:cc:dd:ee:ff) or bca:<0..4294967295>.
+/* arm bca:<0..4294967295> <ip> <port>; legacy trailing display text is ignored.
  * Returns 1 if the reply is deferred until the worker reports. */
 static int cmd_arm(char *args)
 {
     char key[40];
     g_last_cmd = g_reply;
     g_cmd.kind = CMD_NONE;
-    g_cmd.name[0] = 0;
-    g_cmd.mac[0] = 0;
-    if (sscanf(args, "%39s %63s %u %63[^\n]", key, g_cmd.ip, &g_cmd.port, g_cmd.name) < 3 || !g_cmd.port ||
-        g_cmd.port > 65535) {
+    if (sscanf(args, "%39s %63s %u", key, g_cmd.ip, &g_cmd.port) != 3 || !g_cmd.port || g_cmd.port > 65535) {
         snprintf(g_reply, sizeof g_reply, "arm-refused:bad-args");
         return 0;
     }
-    if (!strncmp(key, "bca:", 4)) {
-        const char *d = key + 4;
-        size_t k = strlen(d);
-        int ok = k >= 1 && k <= 10 && strspn(d, "0123456789") == k;
-        unsigned long long idn = ok ? strtoull(d, 0, 10) : 0;
-        if (!ok || idn > 0xffffffffULL) { snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key"); return 0; }
-        snprintf(g_cmd.serial, sizeof g_cmd.serial, "WAA-BCA%llu", idn);
-    } else {
-        char hex[13];
-        int k = 0, bad = strlen(key) != 17;
-        for (const char *p = key; *p && !bad; ++p) {
-            int sep = (p - key) % 3 == 2;
-            if (sep ? *p != ':' : !((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) bad = 1;
-            else if (!sep) hex[k++] = *p >= 'A' && *p <= 'F' ? (char)(*p + 32) : *p;
-        }
-        hex[k] = 0;
-        if (bad || k != 12) { snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key"); return 0; }
-        snprintf(g_cmd.serial, sizeof g_cmd.serial, "WAA-%s", hex);
-        memcpy(g_cmd.mac, key, 17); /* validated: exactly 17 characters */
-        g_cmd.mac[17] = 0;
+    if (strncmp(key, "bca:", 4)) {
+        snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key");
+        return 0;
     }
+    const char *digits = key + 4;
+    size_t len = strspn(digits, "0123456789");
+    unsigned long long id = strtoull(digits, NULL, 10);
+    if (!len || len > 10 || digits[len] || id > 0xffffffffULL) {
+        snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key");
+        return 0;
+    }
+    snprintf(g_cmd.serial, sizeof g_cmd.serial, "WAA-BCA%llu", id);
     pthread_mutex_lock(&g_arm_mx); /* the retirement boundary (and so destroy) waits while we touch the session */
     LOCK();
     const char *why = why_not_ready_locked();
@@ -1947,7 +1929,6 @@ static int cmd_arm(char *args)
     if (why) {
         pthread_mutex_unlock(&g_arm_mx);
         snprintf(g_reply, sizeof g_reply, "arm-refused:%s", why);
-        lg("arm %s %s:%u -> %s\n", g_cmd.serial, g_cmd.ip, g_cmd.port, g_reply);
         return 0;
     }
     install_observer(s); /* the BLM's session is live: retirement cannot pass while we hold g_arm_mx */
@@ -1973,12 +1954,13 @@ static int poll_command(void)
     UNLOCK();
     if (!fin) return 0;
     request_done(rc);
-    lg("receiver request %s:%u on the worker -> %d (%lld ms)\n", g_cmd.ip, g_cmd.port, rc, ms);
+    lg("receiver request on the worker -> %d (%lld ms)\n", rc, ms);
     int kind = g_cmd.kind;
     g_cmd.kind = CMD_NONE;
     if (kind == CMD_LISTEN) finish_listen(rc);
     else finish_arm(rc);
     g_last_cmd = g_reply;
+    lg("cmd -> %s\n", g_last_cmd);
     g_cmd_seq++;
     LOCK(); O.seq++; UNLOCK();
     return 1;
@@ -1998,9 +1980,9 @@ static void handle_line(char *l)
         g_last_cmd = "end";
     } else if (!strcmp(l, "status")) g_last_cmd = "status";
     else g_last_cmd = "unknown-command";
-    if (deferred) { g_last_cmd = prev; lg("cmd '%.60s' -> deferred to the worker\n", l); return; }
+    if (deferred) { g_last_cmd = prev; lg("cmd -> deferred to the worker\n"); return; }
     g_cmd_seq++;
-    lg("cmd '%.60s' -> %s\n", l, g_last_cmd);
+    lg("cmd -> %s\n", g_last_cmd);
 }
 
 /* Control-thread deadlines (monotonic ms; 0 = not running). Called with g_mx held. */

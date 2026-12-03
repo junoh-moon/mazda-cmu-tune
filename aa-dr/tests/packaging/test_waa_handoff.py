@@ -175,6 +175,7 @@ kill "$child" 2>/dev/null || :
 wait "$child" || :
 exit "$rc"
 """
+        self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '--extra', 'fixture-private-argument')
         video = (b'161500 video lag=150000/204/987/3021/4567/13/1/1500/1499o\n'
                  b'161500 video_gap sid=1 at=130070 ms=1000 lag=3021o\n'
                  b'161500 video_worst sid=1 at=130000 in=2 out=2 kib=10 lag=12o\n')
@@ -188,7 +189,8 @@ exit "$rc"
             # SM and bds argv found by exe although comm is "[SM]MainThread" / "BdsMainThread"
             argv = {m.name.rsplit('/', 1)[-1]: tar.extractfile(m).read() for m in tar if m.name.endswith('.argv')}
             self.assertEqual(sorted(argv), ['bds-311.argv', 'sm-266.argv'])
-            self.assertEqual(argv['sm-266.argv'], b'\0'.join([b'/jci/sm/sm', b'-f', TRIAL.encode(), b'-e', b'/tmp/smevents.txt']) + b'\0')
+            self.assertEqual(argv['sm-266.argv'], b'sm=trial\n')
+            self.assertEqual(argv['bds-311.argv'], b'bds=unknown\n')
         self.assertTrue((self.state / 'export.verified').is_file())
 
     def test_positive(self):

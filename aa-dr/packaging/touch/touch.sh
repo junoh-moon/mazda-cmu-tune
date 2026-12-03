@@ -114,12 +114,14 @@ do_reinstall() {
 
 do_check() {
     show_progress 'Checking the last boot.\n\nKeep the engine running.'
-    rc=0; run_trial 2 0 || rc=$?
+    run_trial 2 0 || :  # a failed detailed check still prints the owner verdict
     verdict=$(grep -E '^(GO|NO-GO.*|WAIT 60 s, then run 2 again)$' "$OUT" | tail -n 1) || :
-    if [ "$rc" != 0 ] || [ -z "$verdict" ]; then
+    if [ -z "$verdict" ]; then
         ask_two 'No verdict.\n\nRead touch-log.txt on the USB.' OK CLOSE || :
     elif [ "$verdict" = GO ]; then
         ask_two 'Check: GO\n\nDetails: startup-result.txt on the USB.' OK CLOSE || :
+    elif [ "$verdict" = 'WAIT 60 s, then run 2 again' ]; then
+        ask_two "Check: $verdict\n\nPress CHECK again after 60 seconds." OK CLOSE || :
     else
         ask_two "Check: $verdict\n\nNot GO: SAVE LOGS, then REINSTALL to re-enable." OK CLOSE || :
     fi

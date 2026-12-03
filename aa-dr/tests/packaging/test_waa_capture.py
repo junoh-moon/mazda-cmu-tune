@@ -161,8 +161,34 @@ exec {shlex.quote(shutil.which('head'))} "$@"
         self.save(inputs=self.INPUT, video=self.VIDEO)
         self.assertIn(b'frames=31', (self.monitor / 'video').read_bytes())
 
+    def test_monitor_save_keeps_long_video_publication(self):
+        # write_snap() in waa/aacfix/vidmon.c: 64 one-second bins, ten worst gaps
+        # and up to 128 recent picture gaps. All times and counters are synthetic.
+        last = 187654321
+        pics = [last - 600 * i for i in reversed(range(128))]
+        fields = ['vidmon=1 pid=19 resolved=1 pub=thread probe=1 vdrop=off sid=1 ended=0',
+                  'starts=1 frames=30000 out=30000 bytes=15000000 keys=150 fails=0 frame_max=65536',
+                  f'gap100=128 gap250=128 gap500=128 gap_max=600 gap_at={last}',
+                  f'out_gap100=128 out_gap250=128 out_gap500=128 out_max=600 out_at={last}',
+                  f'first_ms={last - 999999} last_ms={last} sec={last // 1000}']
+        for key, value in [('fin', 30), ('fout', 30), ('kib', 256), ('fmax', 64), ('lnear', 12)]:
+            fields.append(key + '=' + ','.join([str(value)] * 64))
+        fields.extend(['worst=' + ','.join(f'{t}/600/4096/30/256/30/256/0/600/12' for t in pics[-10:]),
+                       'oworst=' + ','.join(f'{t}/600' for t in pics[-10:]),
+                       'burst=0/0/0/0/0,0/0/0/0/0',
+                       'short=' + ';'.join(f'{m}/4/0/0/0/0/0/0/0:' +
+                                           ','.join(f'{m * 60000 + i * 1000}/60' for i in range(4))
+                                           for m in range(last // 60000 - 3, last // 60000 + 1)),
+                       'lat=' + ','.join(f'{m}/12/14/18/0/1/0/1800/1800'
+                                         for m in range(last // 60000 - 3, last // 60000 + 1)),
+                       'pics=' + ','.join(f'{t}/600' for t in pics)])
+        video = (' '.join(fields) + '\n').encode()
+        self.assertTrue(4096 < len(video) < 8192)
+        (self.monitor / 'video').write_bytes(video)
+        self.save(inputs=self.INPUT, video=video)
+
     def test_monitor_save_rejects_oversize_and_bounds_the_initial_read(self):
-        (self.monitor / 'video').write_bytes(b'v' * 4096)
+        (self.monitor / 'video').write_bytes(b'v' * 8192)
         self.tool('head', f'''
 case "${{3:-}}" in
     {self.INPUT_SOURCE})
@@ -1065,7 +1091,11 @@ class WirelessEvidence(unittest.TestCase):
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
         (state / 'daemon.log').write_text('evidence\n')
-        (f.root / 'var/run/waa-ap').mkdir(parents=True, mode=0o700)   # an AP ran in this start
+        ap = f.root / 'var/run/waa-ap'
+        ap.mkdir(parents=True, mode=0o700)
+        (ap / 'hostapd.log').write_bytes(b'wlan0: AP-STA-CONNECTED 02-00-00-00-00-37\n'
+                                         b'unknown proprietary detail\n')
+        (ap / 'dhcp.log').write_bytes(b'Sending ACK to 192.0.2.37 (Cabin Violet)\n')
         (f.root / 'tmp').mkdir(exist_ok=True)                         # home of the menu lock
         ap = f.base / 'waa/ap'
         ap.mkdir(parents=True)
@@ -1091,6 +1121,10 @@ class WirelessEvidence(unittest.TestCase):
         self.assertNotIn('Another installer or USB export is active', r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('wireless_export=verified', r.stdout)
+        with f.archive(r) as tar:
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/hostapd.log')).read(),
+                             b'AP-STA-CONNECTED\nunclassified_lines=1\n')
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/dhcp.log')).read(), b'Sending ACK\n')
         # and the lifetime lock does not read as a running daemon
         with (state / 'lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -47,8 +47,10 @@ NA 74.00.324A입니다. 설치하면 BETA 모드가 매 부팅 스스로 실행�
 2. `Check: GO`가 나오면 통과입니다. `NO-GO`나 `WAIT 60 s, then run 2 again`이면 창의 안내를
    따릅니다. `WAIT 60 s, then run 2 again`은 60초 뒤 `CHECK`를 다시 누릅니다. `NO-GO`이면
    `SAVE LOGS`로 로그를 저장한 뒤 `MORE`의 `REINSTALL`로 다시 켤 수 있습니다.
-3. 결과는 USB의 `startup-result.txt`와 `touch-log.txt`에 저장됩니다.
-4. 점검이 끝나면 USB를 빼십시오. 내장 무선 AA가 켜져 있으면 동글을 빼 둔 채로 사용하고, 꺼져 있으면 기존 케이블이나 동글을 사용하십시오.
+3. 설치 직후 첫 기록을 기다리는 동안에도 화면에 판정이 표시됩니다. 판정 자체가
+   없으면 `No verdict.`가 표시됩니다. USB의 `touch-log.txt`를 확인하십시오.
+4. 결과는 USB의 `startup-result.txt`와 `touch-log.txt`에 저장됩니다.
+5. 점검이 끝나면 USB를 빼십시오. 내장 무선 AA가 켜져 있으면 동글을 빼 둔 채로 사용하고, 꺼져 있으면 기존 케이블이나 동글을 사용하십시오.
 
 ## 로그 저장·재설치
 

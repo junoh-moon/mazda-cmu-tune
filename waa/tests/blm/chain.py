@@ -11,7 +11,7 @@ import time
 from gate import private_queue, child  # Codex receiver helpers (sys.path set by gate.py)
 import gateprofile  # noqa: E402  (installs the phone model into peer before anyone imports from it)
 
-PSEUDO = "WAA-02000000000a"
+PSEUDO = "WAA-BCA10"
 PHONE_MAC = "02:00:00:00:00:0a"
 
 BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -562,7 +562,7 @@ def level3(r, ok, levels):
     Fail = r.Fail
     port = free_port()
     r.port = port
-    st = r.ctl(f"arm {PHONE_MAC} 127.0.0.1 {port} Fixture phone")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok" or st["state"] != "armed" or st["serial"] != PSEUDO:
         raise Fail(f"L3 arm refused: {st}\n{shim_log(r)}")
     r.wait("service", rf"IPaddress=127.0.0.1, Port no={port},", 20)
@@ -704,7 +704,7 @@ def shutdown(r, ok, label, port=None):
     # from idle it is cycled with `end` so that arms keep passing the readiness check.
     # The arm reuses this generation's own endpoint (the one its listener was requested for), never a
     # fixed port another worktree could be using.
-    cycle = [f"arm 02:00:00:00:00:0c 127.0.0.1 {port} shutdown phone\n".encode(), b"status\n"] if port \
+    cycle = [f"arm bca:12 127.0.0.1 {port} shutdown phone\n".encode(), b"status\n"] if port \
         else [b"status\n"]
     if label.startswith("idle"):
         cycle.insert(1, b"end\n")
@@ -1015,7 +1015,7 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
         if label.startswith("shutdown-"):
             from peer import connect, version_request
             port = free_port()
-            st = r.ctl(f"arm {PHONE_MAC} 127.0.0.1 {port} Fixture phone")
+            st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
             if st["last_cmd"] != "arm-ok":
                 raise Fail(f"shutdown: arm refused {st}")
             if label == "shutdown-active":
@@ -1049,7 +1049,7 @@ def level2_stream(r, ok):
     from peer import connect, version_request, client_hello, authenticate, discovery
     import stream as rstream
     port = free_port()
-    st = r.ctl(f"arm {PHONE_MAC} 127.0.0.1 {port} Fixture phone")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
         raise r.Fail(f"stream chain: arm refused {st}")
     peer = connect(port, 5)

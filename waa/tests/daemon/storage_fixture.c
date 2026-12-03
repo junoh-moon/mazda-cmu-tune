@@ -86,9 +86,18 @@ int __wrap_rename(const char *src, const char *dest)
     boundary("after-rename");
     return rc;
 }
+static int fail_row_write; /* ENOSPC in the rows fixture */
 ssize_t __real_write(int fd, const void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
 {
+    if (fail_row_write == 2 && n > 1) {
+        fail_row_write = 0;
+        return __real_write(fd, buf, n - 1); /* all but the terminating newline */
+    }
+    if (fail_row_write) {
+        errno = ENOSPC;
+        return -1;
+    }
     /* The stock logger still writing a segment while it is copied (adv4 E1). */
     const char *grow = getenv("FIXTURE_GROW");
     static int grown;
@@ -1485,16 +1494,24 @@ int main(int argc, char **argv)
             printf("%s\n", log_key_row(line) ? "key" : "event");
         return 0;
     }
-    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, "!final <end>" log_final with the last
-                                       row's admission, any other line is one note() row */
+    if (!strcmp(argv[1], "rows")) { /* "+<ms>" advances the clock. "!written" reports the last write;
+                                       "!final <end>" uses the finish/exit result, as in main.c. */
         static char line[1024];
-        int written = 1;
+        int written = 1, end_written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
             if (line[0] == '+')
                 now += atoll(line + 1);
+            else if (!strcmp(line, "!no-space"))
+                fail_row_write = 1;
+            else if (!strcmp(line, "!short-write"))
+                fail_row_write = 2;
+            else if (!strcmp(line, "!space"))
+                fail_row_write = 0;
+            else if (!strcmp(line, "!written"))
+                printf("%d\n", written);
             else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
-                log_final(line + 7, written);
+                log_final(line + 7, end_written);
             else if (!strncmp(line, "!keeper ", 8)) {
                 pid_t pid = fork();
                 if (!pid) {
@@ -1507,7 +1524,7 @@ int main(int argc, char **argv)
             } else if (!strncmp(line, "oem_keep", 8))
                 note_receipt("%s", line);
             else if (!strcmp(line, "!stall_final"))
-                log_stall_overflow(4294967295U, 4294967295U, 1);
+                written = log_stall_overflow(4294967295U, 4294967295U, 1);
             else if (!strncmp(line, "!enddetail ", 11)) {
                 log_detail_key(1);
                 written = note_detail("%s", line + 11);
@@ -1525,9 +1542,12 @@ int main(int argc, char **argv)
                 long long minute = strtoll(line + 11, &end, 10);
                 written = note_measurement(minute, "%s", end + (*end == ' '));
             } else if (!strcmp(line, "!short_final"))
-                log_short_overflow(1);
-            else
+                written = log_short_overflow(1);
+            else {
                 written = note("%s", line);
+                if (!strncmp(line, "finish ", 7) || !strncmp(line, "exit ", 5))
+                    end_written = written;
+            }
         }
         return 0;
     }

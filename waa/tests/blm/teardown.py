@@ -43,7 +43,7 @@ def dispatch_latency(text):
     return f"median {out[len(out) // 2]} ms, max {out[-1]} ms over {len(out)}" if out else "not measured"
 
 
-def _start(r, port, label, key="02:00:00:00:00:0a", auth=False):
+def _start(r, port, label, key="bca:10", auth=False):
     _ready(r)
     st = r.ctl(f"arm {key} 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
@@ -71,7 +71,7 @@ def _wireless_stops_marked_wifi(r, mark, serial, what):
 def level4_inside(r, ok, peer, port):
     Fail = r.Fail
     ended0 = int(r.state()["ended"])
-    st = r.ctl("arm 02:00:00:00:00:0b 127.0.0.1 5288 other phone")
+    st = r.ctl("arm bca:11 127.0.0.1 5288 other phone")
     if st["last_cmd"] != "arm-refused:busy" or st["state"] != "active" or st["ready"] != "0":
         raise Fail(f"L4: a second arm during an active session must be refused: {st}")
 
@@ -206,7 +206,7 @@ def level4_inside(r, ok, peer, port):
     # held by an MTP attach whose BLM callback sleeps 3 s; the USB attach is fired from inside the BLM's own
     # 0x303 status callback, inside that hold. Nothing of the attempt may reach the BLM.
     _ready(r)
-    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
         raise Fail(f"L4h1: arm refused {st}")
     mark = len(r.text("blm"))
@@ -245,7 +245,7 @@ def level4_inside(r, ok, peer, port):
     # callback for it. The attempt reached the BLM: it ends as a cable pull, the old session's ClearDeviceInfo
     # precedes the USB store, and the USB start follows (as d, but before the receiver's CONNECTED).
     _ready(r)
-    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
         raise Fail(f"L4h2: arm refused {st}")
     mark = len(r.text("blm"))
@@ -271,7 +271,7 @@ def level4_inside(r, ok, peer, port):
     # i (T2): the fake attach is delivered by the dispatcher; a 3 s delay between the receiver's TCP
     # accept and the start (the BLM's own callback for the fake attach sleeps) must still start
     _ready(r)
-    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    st = r.ctl(f"arm bca:10 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
         raise Fail(f"L4i: arm refused {st}")
     mark = len(r.text("blm"))

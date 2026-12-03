@@ -598,7 +598,7 @@ CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/prof
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
 # the earlier lines keep their places and formats; the new ones only add lines
-check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- interrupts|--- smp_affinity irq mask|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
+check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- interrupts|--- smp_affinity irq mask|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
 check 'profiler: no polled milestones, one line says where they are' '! grep -q "^milestone " "$log" && [ "$(grep -c "^milestones=smevents$" "$log")" = 1 ]'
 # no /proc/stat and no stock logs in this fixture: said so, nothing else breaks
 check 'profiler: per-core CPU unavailable is said three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 123.45 unavailable$" "$log")" = 3 ]'
@@ -886,6 +886,28 @@ rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
 check 'rollback, optional stuck: next boot finishes it' 'same jci/gui/apps/system/js/systemApp.js && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
+# A quiet syslog config is ours even after the service files have been restored.
+# Reject the replacement while the rollback runs, then allow it on the next boot.
+o=$(menu 3); echo 2 > "$PROB"
+chmod 555 "$F/data/log"; boot; chmod 755 "$F/data/log"
+check 'rollback, console write failed: quiet console leaves probation pending' \
+    '[ -f "$PROB" ] && ! same data/log/syslog-ng.conf && grep -q "^result=incomplete " "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
+check 'rollback, console writable again: next boot restores it' \
+    'same data/log/syslog-ng.conf && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+
+# A foreign console configuration belongs to the other tool. Three boots
+# complete one rollback without changing that tool's destination.
+o=$(menu 3); echo 2 > "$PROB"
+echo '  destination(d_dummy);' >> "$F/data/log/syslog-ng.conf"
+cp "$F/data/log/syslog-ng.conf" "$F.foreign-console"
+boot; boot; boot
+check 'rollback, foreign console: restored once and probation cleared' \
+    '[ ! -f "$PROB" ] && [ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ "$(grep -h "^result=" "$F"/data_persist/cmu-tune/logs/rollback-*.txt)" = result=restored ] && cmp -s "$F.foreign-console" "$F/data/log/syslog-ng.conf"'
+cp "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt "$F.foreign-console"
+
 # phase1 off with an optional file stuck: refused as incomplete, rollback pending (3) so the
 # next boot retries, and the profiler hook cannot be removed meanwhile
 o=$(menu 3); chmod 555 "$F/jci/gui/apps/system/js"; o=$(menu 4)
@@ -935,11 +957,11 @@ printf '           CPU0       CPU1\n 62:         10         20       GIC  uart\n
 echo 0 > "$PROB"; : > "$STUB/ps.calls"; : > "$RL/log"
 READY_AT=121 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
-check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
+check 'stable UI: polled once a second from uptime 120 through confirmation at 125' '[ "$(wc -l < "$STUB/ps.calls")" = 6 ]'
 # the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
 # interrupts per CPU and each IRQ's allowed cores (shapes of the car's /proc: kernel 3.0 stat, interrupts)
 checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && [ "$(sed -n -e "s/^cpu_stat mid .*/mid/p" -e "s/^ticks_mid_at=.*/start/p" -e "s/^ticks_mid 4242 .*/row/p" -e "s/^ticks_mid_end=.*/end/p" "$log" | tr "\n" " ")" = "mid start row end " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
-checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- ps/p" "$log"'
+checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- smctl/p" "$log"'
 # boot.sh moves itself (the profiler, the Meters daemon) off the stock service's core 0 to core 1
 # (BusyBox 1.19.2 taskset -p, run under qemu: the child keeps nice 19 and gets core 1); the record
 # says the profiler's niceness, last core and allowed cores
@@ -992,7 +1014,7 @@ rm -f "$PROB"
 # no probation (a normal boot): no UI polling at all; the profiler sleeps to its fixed reads
 : > "$STUB/ps.calls"
 uiboot 1300
-check 'no probation: no UI polling (ps only in the snapshot), no UI lines' '[ "$(wc -l < "$STUB/ps.calls")" = 1 ] && ! grep -Eq "^(ui_|confirmed|unconfirmed|milestone )" "$log" && grep -q "^snapshot_uptime=120.00" "$log"'
+check 'no probation: no ps calls or UI lines' '[ ! -s "$STUB/ps.calls" ] && ! grep -Eq "^(ui_|confirmed|unconfirmed|milestone )" "$log" && grep -q "^snapshot_uptime=120.00" "$log"'
 printf 'cpu  100 0 50 900 5 0 1 0 0 0\ncpu0 60 0 30 400 3 0 1 0 0 0\ncpu1 40 0 20 500 2 0 0 0 0 0\nintr 12345\n' > "$F/proc/stat"
 cat > "$STUB/sleep" <<'SL'
 #!/bin/sh
@@ -1004,7 +1026,7 @@ if [ "$(PATH=$STUB:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$STUB/sleep" ];
     : > "$STUB/ps.calls"; rm -f "$F/sleep.calls"
     export CMUTUNE_CPU_AT=150; SNAP=180 uiboot 1300; unset CMUTUNE_CPU_AT
     # in 5 s steps, so a SAVE LOGS request is seen within 5 s (one sleep process each)
-    check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ "$(wc -l < "$STUB/ps.calls")" = 1 ] && grep -q "^snapshot_uptime=180.00" "$log"'
+    check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ ! -s "$STUB/ps.calls" ] && grep -q "^snapshot_uptime=180.00" "$log"'
     check 'no probation: per-core CPU at start, middle and snapshot' 'grep -qx "cpu_stat start 120.00 cpu0 60 0 30 400 3 0 1 0 0 0" "$log" && grep -q "^cpu_stat mid 150.00 cpu1 " "$log" && grep -q "^cpu_stat snapshot 180.00 cpu0 " "$log"'
 else
     echo "skip profiler sleep check: $SHELL_BIN runs sleep internally"

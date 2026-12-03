@@ -36,19 +36,16 @@ for pid in 10000 $(seq 100000 100398); do
     if [ "$pid" != 100002 ]; then
         printf 'VmRSS:\t%s kB\n' "$((pid % 3))" >> "$F/proc/$pid/status"
     fi
+    [ "$pid" != 100001 ] || continue   # removed at the first sweep
+    # The fixture supplied these values. Do not parse them back out of stat/status.
+    normalized=$(printf '%s' "$comm" | tr ' ' '_')
+    echo "ticks_mid $pid $normalized $pid 37" >> "$F/expected.mid"
+    echo "$pid ($normalized) $pid 37" >> "$F/expected.cpu"
+    if [ "$pid" != 100002 ]; then
+        echo "$((pid % 3)) $pid $normalized" >> "$F/rss.unsorted"
+    fi
 done
-
-# Previous implementation, used only as the byte-for-byte oracle. Its missing entry
-# is the one the real sweep will lose after the shell has expanded its arguments.
-for d in "$F"/proc/[0-9]*; do
-    [ "$d" != "$F/proc/100001" ] || continue
-    awk '{n = $0; sub(/^[0-9]+ \(/, "", n); sub(/\) [^)]*$/, "", n); gsub(/ /, "_", n)
-          r = $0; sub(/.*\) /, "", r); split(r, f, " "); print "ticks_mid", $1, n, f[12], f[13]}' "$d/stat"
-    awk '{print $1, $2, $14, $15}' "$d/stat" >> "$F/expected.cpu"
-    awk '/^Name:/ {n=$2} /^VmRSS:/ {r=$2} END {if (r != "") print r, n}' "$d/status" |
-        sed "s#^#$(basename "$d") #" >> "$F/rss.unsorted"
-done > "$F/expected.mid"
-awk '{print $2, $1, $3}' "$F/rss.unsorted" | sort -rn > "$F/expected.rss"
+sort -rn "$F/rss.unsorted" > "$F/expected.rss"
 
 # Count real awk starts. Remove a stat/status file at the first invocation of
 # its sweep, when an argument from the batch can still refer to the vanished file.
@@ -130,6 +127,9 @@ PY
 # Native BusyBox ash can run its own awk applet ahead of PATH. The function
 # routes every invocation through the counter, then into the selected real awk.
 cat > "$F/run" <<'RUN'
+# BusyBox ps and top can append the helper command line to its process name.
+ps() { echo '  999 root ping -c1 192.0.2.91'; }
+top() { echo '  999 root ping -c1 192.0.2.91'; }
 awk() { "$CMUTUNE_ROOT/bin/awk" "$@"; }
 . "$1"
 RUN
@@ -143,12 +143,16 @@ sed -n '/^--- rss_kb /,/^--- cpu_ticks /{ /^[0-9]/p; }' "$log" > "$F/actual.rss"
 sed -n '/^--- cpu_ticks /,/^--- interrupts/{ /^[0-9]/p; }' "$log" > "$F/actual.cpu"
 
 failed=0
+if grep -qF '192.0.2.91' "$log"; then
+    echo 'FAIL profiler: helper argument reached persistent boot record'
+    failed=1
+fi
 for kind in mid rss cpu; do
     rows=$(wc -l < "$F/actual.$kind")
     if cmp -s "$F/expected.$kind" "$F/actual.$kind"; then
         echo "ok   profiler $kind: $rows byte-identical rows"
     else
-        echo "FAIL profiler $kind: rows differ from the old sweep ($rows rows)"
+        echo "FAIL profiler $kind: rows differ from fixture values ($rows rows)"
         diff -u "$F/expected.$kind" "$F/actual.$kind" | head -20
         failed=1
     fi

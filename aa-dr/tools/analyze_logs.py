@@ -1564,6 +1564,9 @@ class Auditor:
             self.late_motion(row, source)
         elif kind == "chan_digest":
             self.chan_row(row, source)
+        elif kind in ("g3_gear", "g3_raw", "g3_loc", "g3_admit"):
+            if not g3_diagnostic_valid(row):
+                self.issue("malformed_g3_row", source, "Invalid %s row" % kind)
         elif kind in ("g3_store", "g3_first", "g3_since", "g3_send", "g3_send_conflict"):
             self.g3_row(row, source)
         elif kind in DRIVE_KINDS:
@@ -4259,6 +4262,28 @@ def _deci(value):
 
 def _pair(value):
     return (isinstance(value, list) and len(value) == 2 and all(type(v) is int for v in value))
+
+
+def g3_diagnostic_valid(row):
+    # These rows support input replay. Counts and malformed-row receipts are
+    # sufficient here; they do not change the store state or bearing verdict.
+    kind = row["kind"]
+    if kind == "g3_loc":
+        d = row.get("d")
+        return isinstance(d, list) and len(d) == 8 and all(integer(v) for v in d)
+    if not bounded_int(row.get("mono_ns"), 0, 2**64 - 1):
+        return False
+    if kind == "g3_gear":
+        return (bounded_int(row.get("gen"), 0, 2**32 - 1) and bounded_int(row.get("src"), 0, 2)
+                and bounded_int(row.get("gear"), 0, 255)
+                and ("at_ns" not in row or bounded_int(row["at_ns"], row["mono_ns"], 2**64 - 1)))
+    if kind == "g3_raw":
+        v, sensor = row.get("v"), row.get("sensor")
+        return (sensor in ("wheel", "yaw") and isinstance(v, list)
+                and len(v) == (4 if sensor == "wheel" else 2) and all(bounded_int(x, 0, 2**32 - 1) for x in v))
+    pre = row.get("pre")
+    return (isinstance(pre, list) and len(pre) == 3 and all(finite_number(x) for x in pre[:2])
+            and bounded_int(pre[2], 0, 2**32 - 1))
 
 
 def g3_row_valid(row):

@@ -46,7 +46,7 @@ def wait_blm(r, cond, what, timeout=8):
         time.sleep(0.3)
 
 
-def session(r, port, key=PHONE_MAC):
+def session(r, port, key="bca:10"):
     """arm, connect, authenticate, video sink, BT pairing request -> BTPairingResult(true) -> activation"""
     r.wait_state(lambda s: s["ready"] == "1", "ready=1", 30)
     st = r.ctl(f"arm {key} 127.0.0.1 {port} Fixture phone")
@@ -63,7 +63,7 @@ def session(r, port, key=PHONE_MAC):
     phone.video_setup(1)
     r.wait("blm", r"ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 15, mark)
     phone.open_channel(9)
-    if phone.bt_pairing_request(9, key if ":" in key else PHONE_MAC):
+    if phone.bt_pairing_request(9, PHONE_MAC):
         r.wait("blm", r"RequestBTPairing: Requesting BTPairing", 15, mark)
     rep = r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")  # BCA stand-in (as in L3 d)
     if rep.returncode:
@@ -98,7 +98,7 @@ def drop(r, phone, peer):
     r.wait_state(lambda s: s["ready"] == "1", "ready=1 after the drop", 30)
 
 
-def redial(r, port, key=PHONE_MAC):
+def redial(r, port, key="bca:10"):
     mark, smark = len(r.text("blm")), len(r.text("service"))
     peer, phone = session(r, port, key)
     time.sleep(SETTLE_S)
@@ -196,9 +196,9 @@ def recover(r, ok, product=False):
     r.ctl("end")
 
     # (4) another phone; a hands-free call; more than 45 s: nothing
-    cases = (("another phone", "02:00:00:00:00:0b", None, 0),
-             ("a hands-free call during the redial", PHONE_MAC, "call", 0),
-             ("a redial after 46 s", PHONE_MAC, None, 46))
+    cases = (("another phone", "bca:11", None, 0),
+             ("a hands-free call during the redial", "bca:10", "call", 0),
+             ("a redial after 46 s", "bca:10", None, 46))
     for label, key, call, wait in cases:
         lg = len(shim_log(r))
         peer, phone = session(r, port)

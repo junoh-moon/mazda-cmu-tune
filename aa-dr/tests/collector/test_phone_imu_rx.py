@@ -341,7 +341,8 @@ class PhoneImuReceiverTests(unittest.TestCase):
         self.assertFalse([r for r in self.rows('pimu_link') if r['ev'] == 'connect'])
         self.connect(master, path, via='signal')
         self.bca_cmd(self.bca, 'signal 15 3 3 0 /tmp/not-a-pty')
-        self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['why'] == 'bad_path', what='bad path')
+        bad = self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['why'] == 'bad_path', what='bad path')[0]
+        self.assertEqual(bad['path'], '', 'invalid BCA terminal text reached the journal')
         self.finish()
         drop = self.rows('pimu_drop')
         self.assertTrue(drop and drop[-1]['d'][5] >= 1 and drop[-1]['d'][6] >= 1, drop)
@@ -757,8 +758,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         row = self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'poll_error', what='poll_error')[0]
         self.assertEqual(row['why'], 'error')
         self.assertEqual(row['name'], 'org.freedesktop.DBus.Error.UnknownMethod')
-        self.assertTrue(row['msg'].startswith("Method 'QueryConnectStatus' with signature 'u'"), row)
-        self.assertLessEqual(len(row['msg']), 80)
+        self.assertNotIn('msg', row)
         self.assertEqual(row['n'], 1)
         self.assertIn('query 15\n', self.service_lines)
         self.assertFalse(self.ping_seen(master, 6))
@@ -766,22 +766,24 @@ class PhoneImuReceiverTests(unittest.TestCase):
         # Same error name again: no further row until the 10th failure.
         self.assertEqual(len([r for r in self.rows('pimu_link') if r['ev'] == 'poll_error']), 1)
 
-    def test_poll_error_rows_carry_a_sanitised_capped_name_and_message(self):
+    def test_poll_error_rows_only_identify_known_error_classes(self):
         self.start()
         self.wait_row(lambda r: r['kind'] == 'bt_watch' and r['ev'] == 'ready', what='ready')
-        long_msg = 'quote" back\\slash ' + 'x' * 120
-        self.bca_cmd(self.bca, 'error com.jci.bca.Error.Test ' + long_msg)
+        self.bca_cmd(self.bca, 'error com.jci.bca.Error.PrivateFixture synthetic-private-detail')
         row = self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'poll_error', what='poll_error')[0]
-        self.assertEqual(row['name'], 'com.jci.bca.Error.Test')
-        self.assertEqual(len(row['msg']), 80)
-        self.assertTrue(row['msg'].startswith("quote' back/slash xxx"), row)
-        self.bca_cmd(self.bca, 'error org.freedesktop.DBus.Error.Failed Error: unpredictable error')
+        self.assertEqual(row['name'], 'other')
+        self.assertNotIn('msg', row)
+        self.bca_cmd(self.bca, 'error org.freedesktop.DBus.Error.Failed synthetic-private-detail')
         row2 = self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'poll_error'
-                             and r['name'] == 'org.freedesktop.DBus.Error.Failed', what='second distinct name')[0]
-        self.assertEqual(row2['msg'], 'Error: unpredictable error')
+                             and r['name'] == 'org.freedesktop.DBus.Error.Failed', what='second distinct class')[0]
+        self.assertNotIn('msg', row2)
         self.assertGreaterEqual(row2['n'], 2)
-        for line in (self.root / 'logs/pimu.0.jsonl').read_text().splitlines():
-            self.assertLessEqual(len(line) + 1, 384)
+        for name in ('pimu.0.jsonl', 'pimu.1.jsonl'):
+            journal = self.root / 'logs' / name
+            if journal.exists():
+                text = journal.read_text()
+                self.assertNotIn('PrivateFixture', text)
+                self.assertNotIn('synthetic-private-detail', text)
 
     def test_reply_for_another_service_is_logged_once_and_never_opened(self):
         # The stock BCA answers serviceId 0, connStatus 6 when its table lacks service 15.
@@ -807,7 +809,7 @@ class PhoneImuReceiverTests(unittest.TestCase):
         row = self.wait_row(lambda r: r['kind'] == 'pimu_link' and r['ev'] == 'bus', what='bus row')[0]
         self.assertEqual(row['why'], 'unavailable')
         self.assertTrue(row['name'].startswith('org.freedesktop.DBus.Error.'), row)
-        self.assertLessEqual(len(row['msg']), 80)
+        self.assertNotIn('msg', row)
         self.assertNotIn('query 15\n', self.service_lines + self.bca_lines)
         # The HMI daemon appears later: the 10 s retry connects and the PTY opens.
         late = self.start_daemon('hmi-late')

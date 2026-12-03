@@ -126,13 +126,13 @@ class DebugExportTests(unittest.TestCase):
                  'SerialID_BufGet count=[%d], SerialId=[], lastVideo=[0], lastAudio=[0]' % n for n in range(14)]
         lines += ['00:00:40.000 OTHER[1] Info (x.c:1 f) unrelated line %d' % n for n in range(50)]
         lines += ['00:01:08.490 BLM_AAPA[3266] Info (AapConnectionManager.cpp:833 FindConnectedDeviceSettings) found '
-                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1',
+                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1 peer=192.0.2.91',
                   '00:01:24.692 MMUI_COMMON[1454] Info (uia_common_lookup_tables.c:753 UIA_COMMON_SetCurrentAudioSource) '
-                  'Current Audio Source is =43',
+                  'Current Audio Source is =43 token=PrivateLabel',
                   '00:01:24.692 MMUI_AUDIOAGGREGATOR[1454] Info (uia_audioaggregator.c:413 '
-                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto',
+                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto peer=PrivateLabel',
                   '01:01:09.100 BLM_AAPA[3266] Info (AapConnectionManager.cpp:900 DeactivateAapSession) '
-                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F',
+                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F pin=111111',
                   '01:01:09.200 MMUI_SYSTEM[1454] Info (uia_system_audio_source_manager.c:547 '
                   'UIA_SYSTEM_AudioSourceManager_setLastModeStack) fmradio, NONE, fmradio']
         log.write_text('\n'.join(lines) + '\n')
@@ -142,13 +142,14 @@ class DebugExportTests(unittest.TestCase):
         self.assertEqual(rows[0], 'stock_resume.uptime=123.45')
         self.assertEqual(rows[1], 'stock_resume.status=read lines=5')
         self.assertEqual(rows[2:], [
-            'stock_resume.line=00:01:08.490 BLM_AAPA found registered device: Device[0]:serialId=-, strSize=8, '
-            'connectMode=1, lastVideo=1, lastAudio=1',
+            'stock_resume.line=00:01:08.490 BLM_AAPA FindConnectedDeviceSettings '
+            'connectMode=1 lastVideo=1 lastAudio=1',
             'stock_resume.line=00:01:24.692 MMUI_COMMON Current Audio Source is =43',
             'stock_resume.line=00:01:24.692 MMUI_AUDIOAGGREGATOR Application name: androidauto',
-            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer MAC',
+            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0',
             'stock_resume.line=01:01:09.200 MMUI_SYSTEM fmradio, NONE, fmradio'])
         self.assertNotIn('PHONE-SERIAL', text)
+        self.assertNotIn('PrivateLabel', text)
         # No running log: said so.
         log.unlink()
         self.dest = self.dest.parent / 'usb2'
@@ -181,7 +182,7 @@ class DebugExportTests(unittest.TestCase):
             'stock_resume.status=read lines=3',
             'stock_resume.line=00:03:00.000 BLM_AAPA No Resume',
             'stock_resume.line=00:03:01.000 MMUI_AUDIOAGGREGATOR Application name: fmradio',
-            'stock_resume.line=00:03:11.000 BLM_AAPA ResumeLastMode live'])
+            'stock_resume.line=00:03:11.000 BLM_AAPA ResumeLastMode'])
 
     def test_stock_resume_counts_zero_matches(self):
         log = self.root / 'var/log/running_log/log'
@@ -228,26 +229,70 @@ class DebugExportTests(unittest.TestCase):
 
     def test_diagnostic_helper_failure_keeps_partial_output_and_raw(self):
         (self.fixture.bundle / 'startup_diagnostics.sh').write_text(
-            '#!/bin/sh\necho partial_fact=retained\nexit 7\n')
+            '#!/bin/sh\necho partial_fact=retained\necho fixture-helper-secret >&2\nexit 7\n')
         with self.archive(self.run_export()) as tar:
             data = tar.extractfile(self.member(tar, 'startup-diagnostics.txt')).read()
             self.assertIn(b'partial_fact=retained', data)
+            self.assertNotIn(b'fixture-helper-secret', data)
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             self.assertIn('startup_diagnostics_exit=7', report)
             self.member(tar, 'mx5-aa-dr/logs/trace.0.jsonl')
 
+    def test_absent_testmode_preserves_the_release_diagnostics_directory(self):
+        self.assertFalse((self.root / 'data_persist/testmode.conf').exists())
+        with self.archive(self.run_export()) as tar:
+            self.assertTrue(any(m.isdir() and m.name.endswith('/persist') for m in tar),
+                            'missing released diagnostics/persist directory')
+            self.assertFalse(any(m.name.endswith('/persist/testmode.conf.txt') for m in tar))
+            report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('persist/testmode.conf=missing', report.splitlines())
+
     def test_actual_testmode_and_relevant_process_maps_are_collected(self):
-        (self.root / 'data_persist/testmode.conf').write_text('TDE_TRIG_TEST_MODE\n')
+        (self.root / 'data_persist/testmode.conf').write_text('TDE_TRIG_TEST_MODE\npassword=fixture-only-value\n')
         process = self.root / 'proc/42'
         process.mkdir()
         (process / 'comm').write_text('sm\n')
-        (process / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0/tmp/mx5dr-trial-abcdef/sm.conf\0')
+        (process / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0/tmp/mx5dr-trial-abcdef/sm.conf\0--token\0fixture-only-value\0')
         (process / 'maps').write_text('authored mapped libmx5dr.so\n')
         with self.archive(self.run_export()) as tar:
             self.assertEqual(tar.extractfile(self.member(tar, 'persist/testmode.conf.txt')).read(),
                              b'TDE_TRIG_TEST_MODE\n')
+            self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/cmdline.txt')).read(),
+                             b'sm=unknown\n', 'selected service arguments reached USB')
             self.assertEqual(tar.extractfile(self.member(tar, 'proc/42/maps.txt')).read(),
                              b'authored mapped libmx5dr.so\n')
+
+    def test_missing_process_stats_use_only_the_collection_report(self):
+        self.assertFalse(any((self.root / 'proc').glob('[0-9]*/stat')))
+        with self.archive(self.run_export()) as tar:
+            sidecars = sorted(Path(m.name).name for m in tar
+                              if m.name.endswith(('/processes.txt', '/processes.exit')))
+            self.assertEqual(sidecars, [], 'empty process capture took space on USB')
+            report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('processes=unavailable', report.splitlines())
+
+    def test_process_list_exposes_ticks_without_helper_arguments(self):
+        # Layout from the kernel stat used in tests/car_fixture_test.sh.
+        proc = self.root / 'proc/765'
+        proc.mkdir()
+        (proc / 'stat').write_text('765 (ping) S 1 1 1 0 -1 0 0 0 0 0 123 37 0 0 20 0 1 0 900 1024 11\n')
+        (proc / 'cmdline').write_bytes(b'ping\0-c1\000192.0.2.91\0')
+        with self.archive(self.run_export()) as tar:
+            matches = [m for m in tar if m.name.endswith('/processes.txt')]
+            self.assertTrue(matches, 'SAVE missing process identity and ticks')
+            self.assertIn(b'765 ping 123 37 11\n', tar.extractfile(matches[0]).read())
+
+    def test_bds_export_recognizes_wcp_with_the_phone_imu(self):
+        # edit_bds.awk retains -wcp in the IMU launch on WCP configurations.
+        proc = self.root / 'proc/76'
+        proc.mkdir()
+        (proc / 'comm').write_text('bds\n')
+        argv = ['bds', '-interface', 'dbus', '-wcp', '-configFilePath',
+                '/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml']
+        (proc / 'cmdline').write_bytes(b'\0'.join(x.encode() for x in argv) + b'\0')
+        with self.archive(self.run_export()) as tar:
+            self.assertEqual(tar.extractfile(self.member(tar, 'proc/76/cmdline.txt')).read(),
+                             b'bds=imu\n')
 
     def test_real_launcher_comm_names_of_the_three_services_are_collected(self):
         # Real CMU form (2026-10-04): comm L_<svc>, argv "/jci/sm/sm_svclauncher -l <svc> ...".
@@ -315,13 +360,13 @@ class DebugExportTests(unittest.TestCase):
         mod = self.root / 'data_persist/oem-aa-mod'
         mod.mkdir(parents=True, exist_ok=True)
         (mod / 'libpatch-blmjciaapa.so').write_bytes(b'authored patch bytes')
-        (mod / 'libpatch.conf').write_text('authored conf\n')
+        (mod / 'libpatch.conf').write_text('touch = true\nprivate = fixture-only-value\n')
         with self.archive(self.run_export()) as tar:
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             digest = hashlib.sha256(b'authored patch bytes').hexdigest()
             self.assertIn('oem_aa_mod.libpatch-blmjciaapa.so=sha256:%s bytes=20' % digest, report)
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-aa-mod/libpatch.conf.txt')).read(),
-                             b'authored conf\n')
+                             b'touch = true\n')
 
     def test_oem_redirect_fifos_are_metadata_only_and_log_tails_are_bounded(self):
         redirects = self.root / 'tmp/redirlogs'

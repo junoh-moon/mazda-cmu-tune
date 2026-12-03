@@ -530,13 +530,14 @@ CmuMetersTmplt.prototype._loop = function ()
     // every 10 s: fps = loop turns a second (how often the page looks at the data) and draw_ms = time
     // per turn, as ever; paints = the turns that painted, paint_ms = time per painting turn
     if (t1 - this.fpsSince >= CMUMETERS.FPS_REPORT_MS) {
-        var secs = (t1 - this.fpsSince) / 1000;
+        var secs = (t1 - this.fpsSince) / 1000, page = CMUMETERS.PAGES[CMUMETERS.page];
         var report = '{"fps":' + (this.frames / secs).toFixed(1) + ',"draw_ms":' + (this.drawMs / this.frames).toFixed(1) +
-                     ',"page":"' + CMUMETERS.PAGES[CMUMETERS.page] + '"' +
-                     (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" ? ',"win":' + CMUMETERS.traceSec : "") +
+                     ',"page":"' + page + '"' +
+                     (page === "TRACE" ? ',"win":' + CMUMETERS.traceSec : "") +
                      ',"paints":' + this.paints + ',"paint_ms":' + (this.paints ? this.paintMs / this.paints : 0).toFixed(1) +
                      // TRACE: the drawing path and the whole drawings of the plot in these 10 s
-                     (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" ? ',"gfx":"' + this._gfxName("TRACE") + '","whole":' + this._wholeN : "") + '}';
+                     (page === "TRACE" || (page === "DRIVE" && CMUMETERS.gfx.DRIVE) ? ',"gfx":"' + this._gfxName(page) + '"' : "") +
+                     (page === "TRACE" ? ',"whole":' + this._wholeN : "") + '}';
         try { if (this.ws && this.ws.readyState === 1) { this.ws.send(report); } } catch (e) { /* next time */ }
         this.frames = 0; this.drawMs = 0; this.paints = 0; this.paintMs = 0; this.fpsSince = t1; this._wholeN = 0;
     }

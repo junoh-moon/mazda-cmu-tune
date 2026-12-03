@@ -68,18 +68,15 @@ proc_ticks() {
             for (i = 1; i < ARGC; i++) {
                 file = ARGV[i] "/stat"
                 while ((getline < file) > 0) {
-                    if (sample == "mid") {
-                        n = $0
-                        sub(/^[0-9]+ \(/, "", n)
-                        sub(/\) [^)]*$/, "", n)
-                        gsub(/ /, "_", n)
-                        r = $0
-                        sub(/.*\) /, "", r)
-                        split(r, f, " ")
-                        print "ticks_mid", $1, n, f[12], f[13]
-                    } else {
-                        print $1, $2, $14, $15
-                    }
+                    n = $0
+                    sub(/^[0-9]+ \(/, "", n)
+                    sub(/\) [^)]*$/, "", n)
+                    gsub(/ /, "_", n)
+                    r = $0
+                    sub(/.*\) /, "", r)
+                    split(r, f, " ")
+                    if (sample == "mid") print "ticks_mid", $1, n, f[12], f[13]
+                    else print $1, "(" n ")", f[12], f[13]
                 }
                 close(file)
             }
@@ -95,7 +92,7 @@ proc_rss() {
                 file = ARGV[i] "/status"
                 rss = name = ""
                 while ((getline < file) > 0) {
-                    if (/^Name:/) name = $2
+                    if (sub(/^Name:[[:space:]]*/, "")) { name = $0; gsub(/ /, "_", name) }
                     if (/^VmRSS:/) rss = $2
                 }
                 close(file)
@@ -240,8 +237,6 @@ snapshot() {
         for f in "$ROOT"/proc/irq/[0-9]*/smp_affinity; do
             [ -r "$f" ] || continue; i=${f%/smp_affinity}; echo "${i##*/} $(cat "$f" 2>/dev/null)"
         done
-        echo "--- ps"; ps 2>/dev/null
-        echo "--- top"; top -b -n 1 2>/dev/null | head -40
         echo "--- smctl"; timeout -t 10 /jci/sm/smctl -g 2>&1 | head -200
         echo "--- smevents"; head -c 65536 "$ROOT/tmp/smevents.txt" 2>/dev/null
     } >> "$tmp" 2>/dev/null

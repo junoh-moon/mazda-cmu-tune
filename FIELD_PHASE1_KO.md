@@ -41,7 +41,7 @@
 - `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
   - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
   - `REMOVE`: CMU TUNE을 원래대로 되돌리고 AA DR을 제거한 뒤, 둘이 차에 남긴 파일(기록, 설정 등)을 기록을 USB에 저장한 다음 지웁니다. 차의 AA DR이 이 USB보다 새 판이거나 이 USB에 AA DR이 없으면 AA DR은 그대로 둡니다(`AA DR stays`). AA TOUCH와 DRIVE TOUCH도 그대로 둡니다.
-    - 확인 창에서 다시 `REMOVE`를 누르십시오. 무선 AA를 쓴 흔적이 있으면 제거 뒤 `LATER | RESTART`를 묻습니다. `RESTART`를 누르십시오(`LATER`이면 남은 파일 정리가 다음 재시작 뒤로 미뤄집니다). 그 밖에는 바로 재시작합니다.
+    - 확인 창에서 다시 `REMOVE`를 누르십시오. 무선 AA를 쓴 흔적이 있으면 제거 뒤 `LATER | RESTART`를 묻습니다. `RESTART`를 누르십시오(`LATER`이면 남은 파일 정리가 다음 재시작 뒤로 미뤄집니다). 그 밖에는 바로 재시작합니다. 재시작할 때까지 USB를 꽂아 두십시오.
     - **USB를 꽂아 둔 채로 두십시오.** 재시작 뒤 화면이 다시 떠서 기록을 USB에 저장하고, 남은 파일을 지우고, `Removal finished.`를 보여 줍니다. 그 창을 닫으면 끝입니다. 기록 저장이 안 된 쪽은 지우지 않습니다.
     - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 이어서 지웁니다.
     - `files NOT deleted`가 나오면 재시작한 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오.
@@ -63,12 +63,12 @@
 
 - **`Stopped: … Not restarted.` 창이 뜰 때**(둘째 줄 `Why: …`는 멈춘 이유): 그 단계에서 멈춘 것입니다. 멈춘 뒤 CMU TUNE과 AA TOUCH를 INSTALL 전 상태로 되돌리려고 시도합니다. 단, DRIVE TOUCH 단계에서 멈췄을 때는 앞 단계를 그대로 둡니다. 창에는 INSTALL을 누르기 전과 비교해 **실제로 달라진 것만** 차에서 다시 읽어 보여 줍니다.
   - `Nothing was changed.`: INSTALL 전과 같은 상태입니다.
-  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
+  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). `WIRELESS AA`는 다음 부팅에 쓸 무선 설정이 달라졌다는 뜻입니다. 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
   - 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
-  - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, 저장에 실패하면 AA DR을 다시 켜지 않습니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
+  - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, USB에 압축 파일과 체크섬을 옮기고 내보내기 결과가 `export_exit=0`일 때만 AA DR을 다시 켭니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
   - 처음 설치가 끊긴 AA DR은 첫 화면에 `failed > <판>`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 화면이 두 부팅 연속 확인되지 않으면 세 번째 부팅에서 복원을 시도합니다. 복원한 파일은 다음 부팅부터 적용되며, 복원 작업은 재시작을 요청하지 않습니다. `rollback-*.txt`에서 `result=`와 경고를 함께 확인하십시오.
@@ -135,3 +135,5 @@
 - CMU TUNE은 설치한 뒤 다른 도구가 바꾼 파일을 덮어쓰지 않습니다. 그래서 INSTALL은 AA TOUCH가 필요하면 CMU TUNE을 잠깐 끄고 AA TOUCH를 넣은 뒤 다시 켭니다.
 - AA DR은 `sm.conf`를 바꾸는 작업 뒤에 설치하거나 다시 등록합니다. 라이브러리만 바꾸는 AA TOUCH 업데이트와 DRIVE TOUCH 설치는 AA DR 뒤에 실행할 수 있습니다.
 - 다른 도구(옛 터치 모드 설치기, km/L 패치 등)를 따로 쓰시려면 먼저 `REMOVE`를 하십시오.
+
+USB 터치 로그에는 화면 실행 환경 변수의 설정 여부와 무선 켜기 도우미의 종료 코드 및 판정을 남깁니다. 변수 값이나 도우미의 오류 메시지 원문은 저장하지 않습니다.

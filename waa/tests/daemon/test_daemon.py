@@ -1288,15 +1288,19 @@ class Trial(unittest.TestCase):
             os.close(m)
             self.logged(f"finish reason=pty-drop failures={count}")
         wait_for(lambda: not (self.ap / "worker").exists())
-        oem.write_text("100 kernel[0]: Bluetooth second-incident-sentinel\n")
+        incident = "00:00:01.000 kernel[0] Warn wlcore: ERROR firmware boot failed"
+        later = "00:00:02.000 kernel[0] Info wlcore: firmware booted"
+        oem.write_text("00:00:01.000 kernel[0] Warn (: ) wlcore: ERROR firmware boot failed private-first\n")
         self.identity(101)
         self.logged("bt_fail_marker=present", 8)
         snap = self.state / "volatile.snap"
-        wait_for(lambda: "second-incident-sentinel" in snap.read_text(), 2)
-        oem.write_text("200 kernel[0]: wlcore later-segment\n")
+        wait_for(lambda: incident in snap.read_text().splitlines(), 2)
+        oem.write_text("00:00:02.000 kernel[0] Info (: ) wlcore: firmware booted private-later\n")
         self.stop_daemon()
-        for token in ("event=exit", "second-incident-sentinel", "later-segment"):
-            self.assertIn(token, snap.read_text())
+        rows = snap.read_text().splitlines()
+        for row in ("event=exit", incident, later):
+            self.assertIn(row, rows)
+        self.assertFalse(any("private-first" in r or "private-later" in r for r in rows))
 
     def test_previous_boot_interrupted_bds_exit(self):
         self.state.mkdir(mode=0o700)
@@ -2439,7 +2443,7 @@ class Trial(unittest.TestCase):
         snap = (self.state / "volatile.snap").read_text()
         self.assertLessEqual(len(snap.encode()), 65536)
         for evidence in ("state=idle", "123 state active", "Sending ACK", "exit reason=stop-marker",
-                         "STA xx:xx:xx:xx:xx:xx WPA: pairwise key handshake completed",
+                         "WPA: pairwise key handshake completed",
                          "[kernel]\n<6>[   20.000000] wlcore: loaded\n", "\nclock mono_ms="):
             self.assertIn(evidence, snap)
         self.assertNotIn("6a:11:22", snap)
@@ -3526,12 +3530,13 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
         wait_for(lambda: (self.ap / "hostapd.child").exists() and (self.ap / "dhcp.child").exists(), AP_STALL_WATCHDOG)
         hostapd = int((self.ap / "hostapd.child").read_text().split()[0])
         dhcp = int((self.ap / "dhcp.child").read_text().split()[0])
+        # prepare_guard launches the same binary with the same interpreter.
+        guard_comm = Path(f"/proc/{self.daemon.pid}/comm").read_text().strip()
         authors.write_text(f"{self.daemon.pid} 1000000 5000000\n"   # d: begin 1 ms, end 6 ms
                            f"{worker} 40000000 0\n"                 # w: 40 ms
                            f"{hostapd} 2000000 0\n"                # h: 2 ms
                            f"{dhcp} 0 0\n"                         # c: 0 ms
-                           "waa-daemon 1000000 0\n"                # g: 1 ms when it won the race
-                           "qemu-arm 1000000 0\n")
+                           f"{guard_comm} 1000000 0\n")            # g: 1 ms when it won the race
         self.logged("sample=ap-ready", AP_STALL_WATCHDOG)
         self.logged(" ap_cpu ", AP_STALL_WATCHDOG)  # published after the resource sample
         row = re.search(rf"^(\d+) ap_cpu win_ms=(\d+) d={mask}/(\d+)/5 w={mask}/(\d+)/40 "

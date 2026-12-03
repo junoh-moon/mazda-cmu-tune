@@ -171,13 +171,13 @@ def v2(vm, deadline, idle_minutes=6, cycles=20, phone_steps=True):
         ensure_attrs(vm)
         ok, s0 = wait_state(vm, lambda s: 'seq' in s, 180)
         vm.log('shim state after BT MAC', ok, s0)
-    s = ctl(vm, f'arm {MAC} 10.0.2.15 {PORT} Fixture phone', 60)
+    s = ctl(vm, f'arm bca:10 10.0.2.15 {PORT} Fixture phone', 60)
     vm.log('arm ->', s)
     if s.get('last_cmd', '').startswith('arm-refused:no-'):
         ensure_attrs(vm)
         for _ in range(20):
             vm.idle(15)
-            s = ctl(vm, f'arm {MAC} 10.0.2.15 {PORT} Fixture phone', 60)
+            s = ctl(vm, f'arm bca:10 10.0.2.15 {PORT} Fixture phone', 60)
             vm.log('arm ->', s)
             if s.get('last_cmd') == 'arm-ok' or not s.get('last_cmd', '').startswith('arm-refused:no-'):
                 break
@@ -210,7 +210,7 @@ def v2(vm, deadline, idle_minutes=6, cycles=20, phone_steps=True):
             vm.log('stopping cycles early at', i)
             break
         wait_state(vm, lambda s: s['teardown'] == '0', 30)
-        s = ctl(vm, f'arm {MAC} 10.0.2.15 {PORT} Fixture phone', 60)
+        s = ctl(vm, f'arm bca:10 10.0.2.15 {PORT} Fixture phone', 60)
         if s.get('last_cmd') != 'arm-ok':
             vm.log(f'cycle {i} arm refused', s)
             rows.append((i, 'arm-refused', s.get('last_cmd')))

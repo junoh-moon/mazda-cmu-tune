@@ -8,6 +8,31 @@ dest=$1
 case "$dest" in /*) ;; *) fail 'Destination must be absolute';; esac
 [ -d "$dest" ] && [ ! -L "$dest" ] || fail 'Destination is not a real directory'
 dest=$(CDPATH= cd -P -- "$dest" && pwd -P) || fail 'Cannot resolve export destination'
+# SAVE needs the launch form, including after a stock fallback. Translate
+# NUL boundaries to | and any literal | or newline to ? before matching.
+# Only the selected SM/BDS processes are inspected. No arguments go to USB.
+service_argv() {
+    sa_form=unknown
+    if [ -r "$2" ]; then
+        sa_args=$(head -c 4096 "$2" 2>/dev/null | tr '\000|\n' '|??')
+        case "$1:$sa_args" in
+            sm:'/jci/sm/sm|-f|/tmp/mx5dr-trial-'??????'/sm.conf|-e|/tmp/smevents.txt|') sa_form=trial;;
+            sm:'/jci/sm/sm|-f|/jci/sm/sm.conf|'*|sm:'/jci/sm/sm|-f|/jci/sm/sm_WCP.conf|'*)
+                case "${sa_args#*|-f|}" in
+                    '/jci/sm/sm.conf|'|'/jci/sm/sm.conf|-e|/tmp/smevents.txt|') sa_form=stock;;
+                    '/jci/sm/sm_WCP.conf|'|'/jci/sm/sm_WCP.conf|-e|/tmp/smevents.txt|') sa_form=wcp;;
+                esac;;
+            bds:'bds|'*|bds:'/jci/bds/bds|'*)
+                case "${sa_args#*|}" in
+                    '-interface|dbus|') sa_form=stock;;
+                    '-interface|dbus|-wcp|') sa_form=wcp;;
+                    "-interface|dbus|-configFilePath|$BT_XML|"|"-interface|dbus|-wcp|-configFilePath|$BT_XML|") sa_form=imu;;
+                    "-interface|dbus|-configFilePath|$WAA_XML|") sa_form=wireless;;
+                esac;;
+        esac
+    fi
+    printf '%s=%s\n' "$1" "$sa_form"
+}
 persist_ok=0
 if persist=$(validate_persist; printf '%s\n' "$persist"); then
     persist_ok=1
@@ -117,7 +142,7 @@ bounded_file() {
 
 for source in proc/mounts proc/self/mountinfo proc/sys/kernel/random/boot_id \
               proc/uptime proc/version proc/cmdline proc/meminfo proc/partitions \
-              proc/1/status proc/1/cmdline; do
+              proc/1/status; do
     bounded_file "$source" "$ROOT/$source"
 done
 if [ ! -L "$HERE/reboot-request.txt" ]; then
@@ -127,7 +152,12 @@ if [ ! -L "$HERE/startup-result.txt" ]; then
     bounded_file usb/startup-result "$HERE/startup-result.txt"
 fi
 if [ "$persist_ok" = 1 ] && [ ! -L "$persist/testmode.conf" ]; then
-    bounded_file persist/testmode.conf "$persist/testmode.conf"
+    mkdir -p "$stage/persist"
+    if [ -f "$persist/testmode.conf" ]; then
+        head -c 131072 "$persist/testmode.conf" 2>/dev/null | awk '$0=="TDE_TRIG_TEST_MODE" {print; exit}' > "$stage/persist/testmode.conf.txt"
+    elif [ ! -e "$persist/testmode.conf" ]; then
+        printf 'persist/testmode.conf=missing\n' >> "$report"
+    fi
 fi
 for source in tmp/smevents.txt tmp/redirlogs/stdout tmp/redirlogs/stderr; do
     if [ -L "$ROOT/$source" ]; then
@@ -154,7 +184,12 @@ for proc_dir in "$ROOT"/proc/[0-9]*; do
         diagnostic_partial=1
         break
     fi
-    for detail in comm cmdline status maps limits; do
+    case "$process_name" in
+        sm|bds)
+            mkdir -p "$stage/proc/${proc_dir##*/}"
+            service_argv "$process_name" "$proc_dir/cmdline" > "$stage/proc/${proc_dir##*/}/cmdline.txt";;
+    esac
+    for detail in comm status maps limits; do
         bounded_file "proc/${proc_dir##*/}/$detail" "$proc_dir/$detail"
     done
 done
@@ -290,7 +325,15 @@ if [ "$persist_ok" = 1 ] && [ -d "$persist/oem-aa-mod" ] && [ ! -L "$persist/oem
         printf 'oem_aa_mod.%s=sha256:%s bytes=%s\n' "${oem_mod##*/}" \
             "$(hash "$oem_mod" 2>/dev/null | awk 'NR==1{print $1}')" "$(stat -c %s "$oem_mod" 2>/dev/null || echo unknown)" >> "$report"
     done
-    bounded_file oem-aa-mod/libpatch.conf "$persist/oem-aa-mod/libpatch.conf"
+    patch_conf=$persist/oem-aa-mod/libpatch.conf
+    if [ -f "$patch_conf" ] && [ ! -L "$patch_conf" ]; then
+        mkdir -p "$stage/oem-aa-mod"
+        head -c 131072 "$patch_conf" 2>/dev/null | awk -F= '{
+            sub(/#.*/, ""); gsub(/[[:space:]]/, "")
+            if (NF==2 && $1 ~ /^(touch|use_protocol_v1_6|block_headunit_media_play)$/ && $2 ~ /^(true|false)$/)
+                print $1 " = " $2
+        }' > "$stage/oem-aa-mod/libpatch.conf.txt"
+    fi
 else
     printf 'oem_aa_mod=absent_or_unavailable\n' >> "$report"
 fi
@@ -304,14 +347,36 @@ bounded_command() {
     capture_end=head
     [ "$capture_key" != kernel-log ] || capture_end=tail
     (if "$@"; then capture_rc=0; else capture_rc=$?; fi
-     printf '%s\n' "$capture_rc" > "$stage/$capture_key.exit") 2>&1 |
+     printf '%s\n' "$capture_rc" > "$stage/$capture_key.exit") 2>/dev/null |
         "$capture_end" -c 131073 > "$stage/$capture_key.command"
     bounded_file "$capture_key" "$stage/$capture_key.command" "$capture_end"
     rm -f "$stage/$capture_key.command"
 }
+# The CMU BusyBox ps includes all command arguments, including link probes.
+# Read stat instead. RSS is in pages; utime and stime are kernel ticks.
+process_summary() {
+    if [ "$#" -eq 1 ] && [ ! -r "$1" ]; then
+        printf 'processes=unavailable\n' >> "$report"
+        return
+    fi
+    bounded_command processes awk 'BEGIN {
+        print "pid comm utime stime rss_pages"
+        for (i=1;i<ARGC;i++) {
+            path=ARGV[i]
+            if ((getline line < path)>0) {
+                name=line; sub(/^[0-9]+ \(/,"",name); sub(/\) [^)]*$/,"",name); gsub(/[[:space:]]/,"_",name)
+                pid=line; sub(/ .*/,"",pid)
+                sub(/.*\) /,"",line)
+                if (split(line,f," ")>=22) print pid,name,f[12],f[13],f[22]
+            }
+            close(path)
+        }
+        exit
+    }' "$@"
+}
+process_summary "$ROOT"/proc/[0-9]*/stat
 if [ -z "$ROOT" ]; then
     bounded_command uname uname -a
-    bounded_command processes ps
     bounded_command kernel-log dmesg
     bounded_command usb-space df -Pk "$dest"
     [ "$persist_ok" != 1 ] || bounded_command persist-space df -Pk "$persist"
@@ -324,7 +389,7 @@ if [ -z "$ROOT" ]; then
 else
     printf 'commands=fixture_not_executed\n' >> "$report"
 fi
-if sh "$HERE/startup_diagnostics.sh" > "$stage/startup-diagnostics.txt" 2>&1; then
+if sh "$HERE/startup_diagnostics.sh" > "$stage/startup-diagnostics.txt" 2>/dev/null; then
     diagnostics_rc=0
 else diagnostics_rc=$?; diagnostic_partial=1; fi
 printf 'startup_diagnostics_exit=%s\n' "$diagnostics_rc" >> "$report"

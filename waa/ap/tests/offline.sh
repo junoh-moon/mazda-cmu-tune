@@ -102,3 +102,21 @@ if grep -nE '(^|[;&|{(]|then|do|else)[[:space:]]*sync([[:space:];)]|$)' "$here/a
 fi
 grep -q 'conv=fsync' "$here/ap.sh" || { echo "FAIL ap.sh does not flush the try mark"; exit 1; }
 echo "PASS ap.sh flushes only its own mark"
+
+# Failure evidence uses the car's awk in the stock-shell leg of this fixture.
+eval "$(sed -n '/^start_evidence() {/,/^}/p; /^mode_query() {/,/^}/p' "$here/ap.sh")"
+radio_evidence() { :; }
+log() { echo "$*"; }
+dmesg() { printf '%s\n' 'wlcore: ERROR ELP wakeup timeout! private' \
+    'wl12xx: ERROR Tx stuck (in FW) for 5000 ms. Starting recovery' \
+    'wlcore: WARNING private' 'wlcore: firmware booted (private)' \
+    'wlcore: ERROR command complete timeout private'; }
+start_evidence > "$s/errors"
+for label in 'ELP wakeup timeout' 'Tx stuck' 'WARNING' 'firmware booted' 'command complete timeout'; do
+    grep -Fq "$label" "$s/errors" || { echo "FAIL missing driver label $label"; exit 1; }
+done
+if grep -q private "$s/errors"; then exit 1; fi
+service_call() { echo private; return 19; }
+mode_query || [ "$?" = 2 ]
+[ "$mode_diag" = "unavailable rc=19" ] || { echo "FAIL mode query: $mode_diag"; exit 1; }
+echo "PASS driver failure labels and mode query status"

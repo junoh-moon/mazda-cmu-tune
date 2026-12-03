@@ -13,19 +13,6 @@ net=${WAA_PROC_NET:-/proc/net}
 diag=
 die() { error "$*"; [ -z "$diag" ] || "$diag"; exit 1; }
 log() { printf 'waa-ap: %s\n' "$*" >&2; }
-# One row per command; the AP's SSID never reaches the log (iw shows it in AP mode).
-# H14: the peer's MAC and the phone's leased IP are identifying data. The
-# stock awk has no {n,m} intervals, so the MAC octets use '?'. Every command
-# echo and kernel line on a failure path passes through one of these screens
-# before log() forwards it to daemon.log (ap.c read_logs).
-MASK_AWK='
-function mask_id() {
-    gsub(/[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]/, "xx:xx:xx:xx:xx:xx")
-    gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "x.x.x.x")
-}'
-oneline() { awk "$MASK_AWK"'!/ssid/ {gsub(/[[:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "")
-    mask_id()
-    if ($0 != "") { printf "%s%s", sep, $0; sep = " " } }'; }
 uptime_s() { awk '{print $1}' /proc/uptime; }
 # durable FILE TEXT: FILE holds the line TEXT on flash when this returns 0. Flushed alone: dd
 # conv=fsync (the car's BusyBox 1.19.2 dd fsyncs once it has written, so the text needs one byte),
@@ -70,12 +57,15 @@ REPLY
 
 # Silent query: 0 idle, 1 NMS uses wlan0, 2 indeterminate ($why, raw $mode_reply).
 mode_query() {
+    mode_diag=unavailable
     mode_reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
-        com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_reply="rc=$? ${mode_reply:-}"; why='BLM mode query failed'; return 2; }
-    modes=; sep=
+        com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_diag="unavailable rc=$?"; why='BLM mode query failed'; return 2; }
+    modes=; sep=; mode_diag='method return'
     while read -r type value rest; do
         [ "$type" = int32 ] || continue
+        case $value in -9997|0|1|2) ;; *) value=unknown;; esac
         modes=$modes$sep$value
+        mode_diag="$mode_diag int32 $value"
         sep='
 '
     done <<REPLY
@@ -89,7 +79,7 @@ REPLY
         "0
 1"|"0
 2") why='NMS is using wlan0'; return 1;;
-        *) why="indeterminate BLM mode (reply $modes)"; return 2;;
+        *) why='indeterminate BLM mode'; return 2;;
     esac
 }
 
@@ -158,7 +148,10 @@ read_beacon() {
     # Fields belong to the single BSS actually installed by hostapd.
     while IFS= read -r field; do
         case $field in
-            state=*) raw_state=${field#*=}; [ "$raw_state" != ENABLED ] || enabled=yes;;
+            state=ENABLED) raw_state=ENABLED; enabled=yes;;
+            state=UNINITIALIZED|state=DISABLED|state=COUNTRY_UPDATE|state=ACS|state=HT_SCAN|state=DFS)
+                raw_state=${field#*=};;
+            state=*) raw_state=unknown;;
             bssid\[0\]=*) bssid=${field#*=};;
             channel=*) actual_chan=${field#*=};;
             freq=*) freq=${field#*=};;
@@ -387,12 +380,19 @@ markers() {
 # Failure path only (adv1 C10): which marker, the raw BLM reply, the radio, uptime.
 preflight_evidence() {
     markers || log "preflight missing:$missing"
-    log "preflight blm owner=${owner:-none} reply=$(printf '%s\n' "${mode_reply:-none}" | oneline)"
+    log "preflight blm owner=${owner:-none} reply=${mode_diag:-none}"
     radio_evidence
 }
 radio_evidence() {
     info=$(iw dev wlan0 info 2>&1); rc=$?
-    log "iw dev wlan0 info rc=$rc: $(printf '%s\n' "$info" | oneline)"
+    iface_type=unknown
+    while read -r field value rest; do
+        [ "$field" = type ] || continue
+        case $value in managed|AP|monitor|P2P-device) iface_type=$value;; esac
+    done <<IW_INFO
+$info
+IW_INFO
+    log "iw dev wlan0 info rc=$rc: Interface wlan0 type $iface_type"
     log "uptime $(uptime_s)"
 }
 
@@ -517,11 +517,31 @@ recheck_owner() {
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none} link_polls=${link_polls:-0} facts_rounds=${facts_rounds:-0}"
     radio_evidence
-    # (never a line that names the network: of the rows with "ssid" only the driver's fixed
-    # ERROR rows stay, which carry no value and can be the reason itself; "bssid" rows stay)
-    dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211|wlan0:|phy0:' |
-        awk "$MASK_AWK"'tolower($0) !~ /(^|[^b])ssid/ || / ERROR / {mask_id(); print}' | tail -n 5 |
-        while IFS= read -r line; do log "kernel $line"; done
+    # Kernel errors can include the rejected network name. Emit known labels
+    # and a numeric kernel timestamp; unknown driver errors keep only their source.
+    dmesg 2>/dev/null | awk '
+        /wl1271|wl12xx|wlcore|cfg80211|mac80211|wlan0:|phy0:/ {
+            event=""
+            if (index($0, "wlcore: ERROR firmware boot failed")) event="wlcore: ERROR firmware boot failed"
+            else if (index($0, "cfg80211: Calling CRDA")) event="cfg80211: Calling CRDA"
+            else if (index($0, "wl12xx: ERROR No SSID in beacon!")) event="wl12xx: ERROR No SSID in beacon!"
+            else if (index($0, "wl12xx: ERROR missing hidden SSID")) event="wl12xx: ERROR missing hidden SSID"
+            else if (index($0, "wl12xx: ERROR got a null SSID")) event="wl12xx: ERROR got a null SSID"
+            else if (index($0, "wlan0: new bssid")) event="wlan0: new bssid xx:xx:xx:xx:xx:xx"
+            else if (/wl(core|12xx): (ERROR|WARNING) / || /wl(core|12xx): firmware booted/) {
+                if (match($0, /wl(core|12xx): ERROR (ELP wakeup timeout|Tx stuck|command complete timeout|command timed out|failed to initiate cmd remove peer|SCAN failed)/))
+                    event=substr($0, RSTART, RLENGTH)
+                else if (match($0, /wl(core|12xx): (WARNING|firmware booted)/))
+                    event=substr($0, RSTART, RLENGTH)
+                else event="radio driver error"
+            }
+            else if (/ ERROR /) event="radio driver error"
+            if (event != "") {
+                ts=""
+                if (match($0, /^\[ *[0-9]+\.[0-9]+\]/)) ts=substr($0, RSTART, RLENGTH) " "
+                print ts event
+            }
+        }' | tail -n 5 | while IFS= read -r line; do log "kernel $line"; done
 }
 
 start_child() {

@@ -28,7 +28,7 @@ struct receiver {
 };
 
 const char *setting(const char *name, const char *fallback);
-/* note, note_detail: 1 when the row was written, 0 when the log budget refused it */
+/* note, note_detail: 1 when the row was written, 0 when the budget or the append refused it */
 int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* note with the time of the act it reports, taken before the act (another process reacts to it) */
 int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

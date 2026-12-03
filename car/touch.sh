@@ -217,13 +217,11 @@ run_trial() {
 # sh rebaseline.sh [--check]: reg_rc and reg_res (its last stdout line without "result=")
 reg_call() {
     reg_rc=0; t0=$(uptime_s)
-    sh "$REBASE" "$@" < /dev/null > "$OUT" 2> "$OUT.err" || reg_rc=$?
+    sh "$REBASE" "$@" < /dev/null > "$OUT" 2>/dev/null || reg_rc=$?
     reg_res=$(tail -n 1 "$OUT")
     case "$reg_res" in result=*) reg_res=${reg_res#result=};; *) reg_res="no-result:$reg_res";; esac
     log_block "mx5dr rebaseline $* exit=$reg_rc uptime=$t0-$(uptime_s)" "$OUT"
-    log_block "mx5dr rebaseline $* stderr" "$OUT.err"
     note_ro
-    rm -f "$OUT.err"
 }
 
 # Re-register the car's mazda-aa-dr against the current sm files. REG_WHY says why not:
@@ -259,7 +257,7 @@ reg_msg() {
         legacy) printf '%s' 'AA DR on this car is too old to\nfollow the change and stays off.\nUse MORE, TOOLS, REINSTALL.';;
         update_failed) printf '%s' 'AA DR could not be updated.';;
         tripped:*) printf '%s' 'AA DR had stopped itself. It\nstays off until MORE, TOOLS,\nREINSTALL.';;
-        partial:*) printf '%s' 'AA DR update stopped half way.\nIt stays off until MORE, TOOLS,\nREINSTALL.';;
+        partial:*) printf '%s' 'AA DR update did not finish.\nCheck AA DR on the first screen.';;
         *:runtime_disabled) printf '%s' 'AA DR is set to stay off at the\nnext start. MORE, TOOLS, REINSTALL\nturns it on.';;
         precheck_failed:locked) printf '%s' 'Another installer was busy, so\nAA DR was not updated.';;
         *) printf '%s' 'AA DR could not be updated.';;   # the touch log has its result word
@@ -578,7 +576,8 @@ step_done() { DONE_LIST="$DONE_LIST $1"; }
 
 # ---- what the car is, taken from the car itself (never from which branch ran): one line per part
 # CMU TUNE: off | on <installed-version> | mixed | foreign; AA DR: none | <version> <registration>;
-# AA TOUCH / DRIVE TOUCH: their status scripts' word; sm: the md5 of the two pinned sm files.
+# AA TOUCH / DRIVE TOUCH: their status scripts' word; wireless: next-start setting;
+# sm: the md5 of the two pinned sm files.
 snap() {
     s_p1=$(state 'phase1    :')
     case "$s_p1" in on) s_ct="on $(head -n 1 "$BASE/installed-version" 2>/dev/null)";; *) s_ct=$s_p1;; esac
@@ -593,8 +592,9 @@ snap() {
     s_keys=; for k in bus_bcm_speed_restriction lvds_speed_restriction; do   # a missing key is "enable"
         v=$(cat "$ROOT/sys/class/nvram/nv-config/keys/$k" 2>/dev/null | tr -d '\r\n'); s_keys="$s_keys ${k%%_*}=${v:-enable}"
     done
-    printf 'CMU_TUNE|%s\nAA_DR|%s\nAA_TOUCH|%s\nDRIVE_TOUCH|%s\nsm|%s\n' \
-        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1) Common.js=$(sh "$HERE/drivetouch.sh" common 2>/dev/null)$s_keys" "$(sm_sum)"
+    s_waa=off; ! waa_setting || s_waa=on
+    printf 'CMU_TUNE|%s\nAA_DR|%s\nAA_TOUCH|%s\nDRIVE_TOUCH|%s\nWIRELESS_AA|%s\nsm|%s\n' \
+        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1) Common.js=$(sh "$HERE/drivetouch.sh" common 2>/dev/null)$s_keys" "$s_waa" "$(sm_sum)"
 }
 # Compared with $SNAP0 (taken when INSTALL was pressed): one screen line per part that changed.
 # Sets CHANGED (screen lines) and DR_NOTE (what AA DR's new state means, when it changed for the worse).
@@ -704,7 +704,7 @@ dr_save_first() {
     dr_health
     [ "$DRH" = unknown ] && [ "${DR_EXPORTED:-no}" != yes ] || return 0
     show_progress 'Saving AA DR logs first...'
-    d=$(logs_dir) && mx5dr_export "$d" || return 1
+    d=$(logs_dir) && mx5dr_checked_export "$d" || return 1
     DR_EXPORTED=yes
 }
 # AA DR follows the sm files now in place: installed or updated from the stick (trial 1, which
@@ -817,7 +817,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     # on exit after Phase 1 cleared it. Clear that request before any restart.
     if ! (lock_mounts && radio_clear_want) > "$OUT" 2>&1; then
         log_block 'radio: clearing the request' "$OUT"
-        step_fail CMU_TUNE 'Wi-Fi request not cleared'; return 0
+        step_fail CMU_TUNE 'Wi-Fi cleanup failed'; return 0
     fi
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
@@ -862,7 +862,7 @@ purge_finished() {
 }
 do_remove() {
     answer=0
-    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nRestarts once. Keep the USB in.' CANCEL REMOVE stop || answer=$?
+    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nKeep the USB in until restart.' CANCEL REMOVE stop || answer=$?
     [ "$answer" = 1 ] || return 0
     dr_removable=no
     if { mx5dr_installed || mx5dr_pending; } && mx5dr_present && ! { mx5dr_installed && usb_older; }; then dr_removable=yes; fi
@@ -875,7 +875,7 @@ do_remove() {
         dr_health
         if [ "$DRH" = unknown ]; then   # its records reach the USB before it is removed
             show_progress 'Saving AA DR logs first...'
-            d=$(logs_dir) && mx5dr_export "$d" ||
+            d=$(logs_dir) && mx5dr_checked_export "$d" ||
                 { note 'AA DR logs could not be saved,\nso nothing was removed. AA DR may\nbe paused until a restart.'; return 0; }
         fi
     fi
@@ -945,7 +945,7 @@ finish_remove() {
             fr_dr=kept
             # only the wireless sibling left: menu 3 cannot finish without the package; its stopped
             # export (export_logs.sh) verifies the wireless files on its own
-            if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_export; fi
+            if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_checked_export; fi
             [ -n "$fr_dir" ] || fr_dir=$(logs_dir) || fr_usb=yes
             if [ -n "$fr_dir" ] && "$fr_save" "$fr_dir"; then
                 pr_before=$(md5 "$USB/purge-result.txt")
@@ -1121,6 +1121,8 @@ mx5dr_export() {
     [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
         mkdir -p "$1/aa-dr" && mv "$new" "$new.sha256" "$1/aa-dr/"
 }
+# Before rearming or deleting the source, require the exporter to confirm the saved archive.
+mx5dr_checked_export() { mx5dr_export "$@" && [ "$DR_EXP" = 0 ]; }
 # A new logs-b<boot number>-<boot id> folder on the USB; prints its path. The CMU clock starts at
 # 1970 on every boot, so a date names minutes since the boot and repeats from day to day; the
 # kernel's boot id is random per boot (the CMU TUNE boot records carry the same two values).
@@ -1657,8 +1659,8 @@ waa_ask() {
 # result line, the last line, ending in a newline, no NUL byte, with an agreeing exit code.
 waa_call() {
     w_rc=0
-    if [ -n "$1" ]; then sh "$USB/waa_arm.sh" "$1" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?
-    else sh "$USB/waa_arm.sh" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?; fi
+    if [ -n "$1" ]; then sh "$USB/waa_arm.sh" "$1" < /dev/null > "$OUT" 2>/dev/null || w_rc=$?
+    else sh "$USB/waa_arm.sh" < /dev/null > "$OUT" 2>/dev/null || w_rc=$?; fi
     W_RES=unknown; W_OFF=
     w_last=$(tail -n 1 "$OUT")
     if [ "$(grep -c '^waa_arm_result=' "$OUT")" = 1 ] && [ -s "$OUT" ] && [ -z "$(tail -c 1 "$OUT")" ] &&
@@ -1669,13 +1671,14 @@ waa_call() {
             --cancel:0:canceled) W_RES=canceled;;
             arm:1:needs_install) W_RES=needs_install;;
             *:1:off\ reason=*) W_OFF=${w_last#waa_arm_result=off reason=}
-                case "$W_OFF" in ''|*[!a-z0-9_:]*) ;; *) W_RES=off;; esac;;
+                case "$W_OFF" in ''|*[!a-z0-9_:]*) W_OFF=;; *) W_RES=off;; esac;;
         esac
         case "$w_last" in waa_arm_result=*) ;; *) W_RES=unknown;; esac
     fi
     case "$W_RES" in canceled|off) WAA_LATCH=no;; unknown) WAA_LATCH=yes;; esac
-    log_block "wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES" "$OUT"
-    log_block 'wireless: waa_arm.sh stderr' "$OUT.err"; rm -f "$OUT.err"
+    w_summary="wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES${W_OFF:+ reason=$W_OFF}"
+    if [ "$W_RES" = unknown ]; then log_line "$w_summary"
+    else log_block "$w_summary" "$OUT"; fi
     note_ro
 }
 # ---- the wireless screens (installer/SCREENS_V4.md, owner-approved): fixed button places on
@@ -2032,10 +2035,8 @@ cannot() {
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
-# the environment the stock scanner starts us in (names only; a few values), for starting these
-# screens from a daemon of our own later
-{ read -r t_pc < "/proc/$PPID/comm"; } 2>/dev/null
-log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?} cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/$$/status 2>/dev/null)"
+# Record which launcher settings were supplied, without copying their values.
+log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore

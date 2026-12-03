@@ -564,6 +564,26 @@ class ReplayBetaSynthetic(unittest.TestCase):
             self.assertEqual(report["replaced_with_gps"], 115)
             self.assertNotIn("pre_cap_budget", report)
 
+    def test_replay_reads_retained_trace_and_collector_rotations(self):
+        # Packaging retains trace.4+ and collector.2+ as gzip. Keep the
+        # boot header in the older file and the remaining rows in the next.
+        with tempfile.TemporaryDirectory() as trip:
+            for stem, rotation in (("trace", 4), ("collector", 2)):
+                rows = Path(self.trip, stem + ".0.jsonl").read_bytes().splitlines(keepends=True)
+                mid = len(rows) // 2
+                Path(trip, f"{stem}.{rotation}.jsonl.gz").write_bytes(gzip.compress(b"".join(rows[:mid])))
+                Path(trip, f"{stem}.{rotation - 1}.jsonl").write_bytes(b"".join(rows[mid:]))
+            args = ("--strict-journal", "--sweep", "60:60:1", "--durations", "10")
+            original, sends, _ = self.run_tool(*args)
+            replay, rotated_sends, _ = self.run_tool(*args, trip=trip)
+            self.assertEqual(rotated_sends, sends)
+            self.assertEqual(replay["input"]["boot_id"], original["input"]["boot_id"])
+            damaged = Path(trip, "collector.2.jsonl.gz")
+            damaged.write_bytes(damaged.read_bytes()[:-4])
+            p = subprocess.run([TOOL, "--trip", trip, *args], capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(damaged.name, p.stderr)
+
     def test_private_trip_rejects_cut_raw_gzip_member(self):
         with tempfile.TemporaryDirectory() as trip:
             write_fixture(trip, tunnel=False)

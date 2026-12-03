@@ -399,6 +399,14 @@ _OTHER = _ABORT.replace("(!prev): 0x00025488", "(out): 0x0001f0a8")  # a stale i
 _TWO = _TD + _RET + "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25490 again from blmjciaapa.so+0x6effc " \
     "(first @3)  @8\n"  # a second conn_poll pointer destroyed twice, after the first one's repeat returned
 _RET2 = "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25490 returned  @9\n"
+# The heap the repeated destroy corrupted faults in the next allocation (any thread, also after ServiceTerm).
+_TERM = "LOG 6 ServiceTerm: Terminating AAPA Service END  @8\nServiceTerm -> 0\n"
+_MSEGV = "PEER crash signal 11 addr=0xfa1\nPEER crash pc=0x1 /lib/libc.so.6+0x100 (?)\n" \
+         "PEER crash lr=0x2 /lib/libc.so.6+0x200 (__libc_malloc)\n"
+# The repeated destroy locks a mutex inside the freed (MALLOC_PERTURB_) object: glibc's assertion aborts.
+_MUTEX = "blm_host: pthread_mutex_lock.c:62: __pthread_mutex_lock: Assertion `mutex->__data.__owner == 0' failed.\n" \
+         "PEER crash signal 6 addr=0x1\nPEER crash pc=0x1 /lib/libc.so.6+0x300 (nanosleep)\n"
+_SILENT = _TD + _RET + _TERM  # the process ended in the linger: no crash record, no exit call, no "blm_host exit"
 
 
 def teardown_selftest():
@@ -446,6 +454,32 @@ def teardown_selftest():
                 _TD.replace("LOG 6 UnInit: ANDROIDAUTO", _SEGV + "LOG 6 UnInit: ANDROIDAUTO"), 0, True),
             "fault without the second destroy fails": fails(_TD.split("PEER stock-double-free")[0] + _SEGV, 0, True),
             "unclassified clean-looking exit fails": fails(_TD, 1, True),
+            # PRoot reports 0 for a guest killed by a signal once any thread exited: rc 0 alone proves nothing
+            "rc 0 without blm_host exit fails": fails(_SILENT, 0, True),
+            "rc 0 after ServiceTerm with an exit() call from the shim fails": fails(
+                _SILENT + "PEER exit(0) from /data_persist/waa/libwaa-jciaapa.so+0x10 (?)\nblm_host exit\n", 0, True),
+            "rc 0 after ServiceTerm with an exit() call from stock code fails": fails(
+                _SILENT + "PEER exit(0) from /jci/lib/libjcicommon.so+0x10 (?)\n", 0, True),
+            "clean exit with blm_host's own _exit accepted": stock_teardown(
+                _SILENT + "blm_host exit\nPEER _exit(0) from /data_persist/blm_host+0x10 (main)\n", 0, True) == "clean",
+            "stock SIGSEGV in malloc after the repeated free accepted": stock_teardown(
+                _SILENT + _MSEGV, 0, True) == "stock-double-free:crash",
+            "SIGSEGV in malloc called from the shim fails": fails(
+                _SILENT + _MSEGV.replace("/lib/libc.so.6+0x200 (__libc_malloc)", "/data_persist/waa/libwaa-jciaapa.so+0x9 (?)"),
+                0, True),
+            "SIGSEGV in malloc before the repeated destroy fails": fails(
+                _TD.split("PEER stock-double-free")[0] + _MSEGV + _TD[_TD.find("PEER stock-double-free"):], 0, True),
+            "SIGSEGV outside libc with a malloc lr fails": fails(
+                _SILENT + _MSEGV.replace("/lib/libc.so.6+0x100 (?)", "/jci/lib/libjcicommon.so+0x100 (?)"), 0, True),
+            "stock mutex assertion inside the repeated destroy accepted": stock_teardown(
+                _TD + _MUTEX, 0, True) == "stock-double-free:abort",
+            "mutex assertion after the repeated destroy returned fails": fails(_TD + _RET + _MUTEX, 0, True),
+            "other assertion inside the repeated destroy fails": fails(
+                _TD + _MUTEX.replace("__pthread_mutex_lock: Assertion `mutex->__data.__owner == 0'",
+                                     "__pthread_mutex_unlock_usercnt: Assertion `type == PTHREAD_MUTEX_ERRORCHECK_NP'"),
+                0, True),
+            "signal record other than SIGSEGV/SIGABRT after the repeated free fails": fails(
+                _SILENT + "PEER crash signal 13 addr=0x1\nPEER crash pc=0x1 /lib/libc.so.6+0x100 (send)\n", 0, True),
         }
     finally:
         TEARDOWNS.update(saved)

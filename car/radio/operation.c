@@ -21,6 +21,7 @@
 #else
 #define barrier(point, side) (0)
 #define fixture_cancel(pid) kill(pid, SIGKILL)
+#define replied(op) ((void)0)
 #endif
 
 /* Each message authorizes one operation. An orphan may finish it. EOF
@@ -249,6 +250,7 @@ static void serve(int fd)
         free(point);
         if (transfer(fd, &answer, sizeof(answer), 1))
             break;
+        replied(r.op);
     }
     _exit(0);
 }

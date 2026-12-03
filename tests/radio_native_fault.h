@@ -12,17 +12,6 @@ static void marker(const char *file, const char *text, int append)
     if (!stream || fputs(text, stream) < 0 || fclose(stream))
         _exit(99);
 }
-static int logged(const char *event)
-{
-    char line[128];
-    int found = 0;
-    FILE *f = fopen(case_path("events"), "r");
-    while (f && !found && fgets(line, sizeof(line), f))
-        found = !strncmp(line, event, strlen(event)) && line[strlen(event)] == '\n';
-    if (f)
-        fclose(f);
-    return found;
-}
 static int barrier(const char *point, const char *side)
 {
     if (!getenv("CASE_DIR") || !strcmp(point, "insmod"))
@@ -33,9 +22,10 @@ static int barrier(const char *point, const char *side)
         !strncmp(getenv("FAULT_POINT"), "stock-image-hash/", 17))
         while (access(case_path("hit"), F_OK))
             usleep(30000);
-    /* The clean control compares fw=: hold there until the reader has finished. */
+    /* The clean control requires fw=stock: hold there until the firmware
+     * reader's reply has been sent to the worker. */
     if (!strcmp(point, "record-write") && !strcmp(side, "before") && !*getenv("FAULT_POINT"))
-        while (!logged("stock-image-hash/after"))
+        while (access(case_path("reader-replied"), F_OK))
             usleep(30000);
     char event[100];
     snprintf(event, sizeof(event), "%s/%s\n", point, side);
@@ -136,3 +126,9 @@ __attribute__((unused)) static int fixture_rename(const char *from, const char *
 }
 #define fsync(fd) fixture_fsync(fd)
 #define rename(from, to) fixture_rename(from, to)
+/* Test seam after an answer is sent: the firmware reader's reply is readable. */
+static void replied(enum operation op)
+{
+    if (op == STOCK_IMAGE && getenv("CASE_DIR"))
+        marker("reader-replied", "", 0);
+}

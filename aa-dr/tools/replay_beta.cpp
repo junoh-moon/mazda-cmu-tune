@@ -205,6 +205,9 @@ long rotation_index(const std::string& path) {
     const long n = strtol(path.c_str() + dot + 1, &stop, 10);
     return stop == path.c_str() + end ? n : -1;
 }
+// --journal-gz off: read only plain .jsonl rotations, as releases before
+// 1.0.22 did (G11 compares a candidate with such a baseline on the same input).
+bool g_journal_gz = true;
 std::vector<std::string> journal_files(const std::string& dir, const char* prefix) {
     DIR* d = opendir(dir.c_str());
     if (!d) return {};
@@ -213,7 +216,7 @@ std::vector<std::string> journal_files(const std::string& dir, const char* prefi
         const std::string n = e->d_name;
         const size_t ext = n.find(".jsonl", strlen(prefix));
         if (n.compare(0, strlen(prefix), prefix) != 0 || ext == std::string::npos ||
-            (n.substr(ext) != ".jsonl" && n.substr(ext) != ".jsonl.gz")) continue;
+            (n.substr(ext) != ".jsonl" && (!g_journal_gz || n.substr(ext) != ".jsonl.gz"))) continue;
         const long index = rotation_index(n);
         // A manually expanded export can contain both names for one rotation.
         if (index >= 0 && (n.substr(ext) == ".jsonl" || !rotations.count(index)))
@@ -1622,7 +1625,7 @@ void usage() {
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
-        "                   [--garage-reference on|off] [--map tunnels-v1.bin]\n"
+        "                   [--garage-reference on|off] [--journal-gz on|off] [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
     exit(2);
@@ -1781,6 +1784,11 @@ int main(int argc, char** argv) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") usage();
             opt.garage_exit_hold = v == "on";
+        }
+        else if (a == "--journal-gz" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            g_journal_gz = v == "on";
         }
         else if (a == "--summary-names" && more) {
             const std::string v = argv[++i];

@@ -79,7 +79,7 @@ from this directory. Supply an ordered JSON list with consecutive integer
 observed BETA upgrade at the end of that boot. The replay reads numbered trace
 and collector rotations directly, including the `.jsonl.gz` archives from SAVE
 LOGS. Keep adjacent rotations together so a boot header can identify later
-rows. Replay reports an error if a compressed trace or collector rotation it reads is damaged. Optional `--seed` takes the
+rows. Replay reports an error if a compressed trace or collector rotation it reads is damaged. `--journal-gz off` skips the archives, as releases up to 1.0.21 did, for the G11 comparison with such a baseline. Optional `--seed` takes the
 first boot's incoming store. Pass `--garage-reference off` to replay the earlier
 park selection with the same inputs. The switch also applies to `replay_beta`
 and the G11 release identity arguments. The output includes private packet bytes.

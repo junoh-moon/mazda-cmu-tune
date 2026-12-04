@@ -17,6 +17,7 @@ profiles = {1: (3, 7, 100, "")}
 
 class BCA(dbus.service.Object):
     handsfree_queries = 0
+    disconnects = []  # DisconnectRequest calls, read (and cleared) with the "disconnects" command
 
     @dbus.service.method(bca, in_signature="u", out_signature="(iiii(ay))")
     def QueryConnectStatus(self, service):
@@ -29,6 +30,11 @@ class BCA(dbus.service.Object):
             return (0, 6, 0, 0, (b"",))
         status, device, result, path = profiles[service]
         return (service, status, device, result, (path.encode() + (b"\0" if path else b""),))
+
+    @dbus.service.method(bca, in_signature="uu", out_signature="i")
+    def DisconnectRequest(self, service, device):
+        self.disconnects.append(f"{int(service)}/{int(device)}")
+        return 0
 
     @dbus.service.signal(bca, signature="uuuu(ay)")
     def ConnectionStatusResp(self, service, status, device, result, path):
@@ -44,6 +50,10 @@ class Receiver(dbus.service.Object):
 def issue(line):
     if line == "handsfree-count":
         print(adapter.handsfree_queries, flush=True)
+        return
+    if line == "disconnects":
+        print("disconnects", *adapter.disconnects, flush=True)
+        adapter.disconnects.clear()
         return
     if line == "barrier":
         print("barrier", flush=True)

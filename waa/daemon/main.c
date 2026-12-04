@@ -830,6 +830,28 @@ void activation_handsfree_signal(const dbus_int32_t fields[4])
     }
 }
 
+/* Mazda's own Android Auto policy (bca_disconnectProfileForAndroidAuto, run by the stock only when the
+   phone's AA pairing request comes, about 121 s into a wireless session): phone book (4) and messages (6)
+   of the AA phone are off while AA runs; at AA end the stock connects them again (MAP while HFP is up,
+   PBAP through PBA's auto download). Called for a 4/6 row with status 3 (connected). Not music (2): an HMI
+   disconnect of 2 also clears BCA's lost-link retry data and can save "music off" for the next ignition
+   (codex s204); the stock drops it itself. Hands-free (1) and AA Wireless (16) are never touched. */
+void bca_aa_drop(unsigned service, unsigned device)
+{
+    if (!d.connected_at || !bus || !*owner || device != d.offer_device)
+        return;
+    DBusMessage *m = dbus_message_new_method_call(owner, "/com/jci/bca", "com.jci.bca", "DisconnectRequest");
+    dbus_uint32_t s = service, dev = device;
+    int sent = 0;
+    if (m) {
+        dbus_message_set_no_reply(m, TRUE);
+        sent = dbus_message_append_args(m, DBUS_TYPE_UINT32, &s, DBUS_TYPE_UINT32, &dev, DBUS_TYPE_INVALID) &&
+               dbus_connection_send(bus, m, NULL);
+        dbus_message_unref(m);
+    }
+    note("bca_drop service=%u device=%u sent=%d", service, device, sent);
+}
+
 static const char *handsfree_peer(dbus_int32_t fields[4])
 {
     if (!bus || !*owner)
@@ -865,6 +887,7 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        bca_aa_drop_connected(); /* bus.c: 2/4/6 already connected when AA started */
         if (!d.starting)
             stream_accepted(); /* H2: the accept first seen here (no "starting" state was observed) */
         stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */

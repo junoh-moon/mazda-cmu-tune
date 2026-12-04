@@ -138,10 +138,20 @@ void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
 
 /* Every service's status, change-only: "never dialed", "dial failed" and
    "phone not on Bluetooth at all" must look different (opus-b F3). */
+static struct { dbus_uint32_t v[4]; } seen[24]; /* the latest row of each service */
+static unsigned used;
+static int aa_drops(const dbus_uint32_t v[4])
+{
+    return (v[0] == 4 || v[0] == 6) && v[1] == 3;
+}
+void bca_aa_drop_connected(void)
+{
+    for (unsigned i = 0; i < used; i++)
+        if (aa_drops(seen[i].v))
+            bca_aa_drop(seen[i].v[0], seen[i].v[2]);
+}
 static void status_row(const dbus_uint32_t v[4], int query)
 {
-    static struct { dbus_uint32_t v[4]; } seen[24];
-    static unsigned used;
     unsigned i;
     for (i = 0; i < used && seen[i].v[0] != v[0]; i++) {}
     if (i < used && !memcmp(seen[i].v, v, sizeof seen[i].v))
@@ -153,6 +163,8 @@ static void status_row(const dbus_uint32_t v[4], int query)
     bca_state(v[0], v[1]);
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+    if (aa_drops(v))
+        bca_aa_drop(v[0], v[2]);
     if (v[0] == WAA_SERVICE_ID) {
         int idle = !v[2] && (v[1] == 0 || v[1] == 6) && (v[3] == 0 || v[3] == 103);
         tried16 += !idle;

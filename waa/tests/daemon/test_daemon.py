@@ -1241,6 +1241,48 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected")
         self.assertRegex(self.log(), r"finish reason=disconnected .*pre_offer_frames=8:1")
 
+    def bca_disconnects(self):
+        """The fixture BCA's DisconnectRequest calls since the last call (the daemon's calls go through the bus
+        daemon, this command through stdin: a short wait first)."""
+        time.sleep(.5)
+        self.bca_cmd("disconnects")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
+        return self.bca.stdout.readline().split()[1:]
+
+    def test_aa_drops_phone_book_and_messages_like_the_stock(self):
+        """Mazda's bca_disconnectProfileForAndroidAuto: phone book (4) and messages (6) are off while AA runs,
+        and the stock BCA connects them again when AA ends; it does that only when the phone's AA pairing
+        request comes (~121 s into a wireless session). Music (2) is left to the stock (codex s204: an HMI
+        disconnect of 2 clears BCA's retry data), and another phone's 4/6 is not ours. Uploads ws68/xSJc: these services connected in
+        the power-save sessions. The daemon asks BCA to disconnect them while the wireless session is live:
+        those already connected at the start, then each new connect; never hands-free (1), and nothing
+        outside the session."""
+        self.radio_session_fixture()
+        self.start()
+        self.bca_cmd("signal 4 3 7 100 -")  # connected before the session: dropped at its start
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.logged("bca service=4 status=3 device=7")
+        self.assertEqual(self.bca_disconnects(), [])
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        self.logged("tcp_accepted source=active")
+        self.logged("bca_drop service=4 device=7 sent=1")
+        self.assertEqual(self.bca_disconnects(), ["4/7"])
+        for svc in (6, 2):
+            self.bca_cmd(f"signal {svc} 3 7 100 -")
+        self.bca_cmd("signal 4 3 8 100 -")  # another phone
+        self.logged("bca service=4 status=3 device=8")
+        self.assertEqual(self.bca_disconnects(), ["6/7"])
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        for svc in (4, 6):  # the stock reconnects them when AA ends
+            self.bca_cmd(f"signal {svc} 6 7 103 -")
+            self.bca_cmd(f"signal {svc} 3 7 100 -")
+        wait_for(lambda: self.log().count("bca service=6 status=3 device=7 result=100") == 2)
+        self.assertEqual(self.bca_disconnects(), [])
+        self.assertEqual(self.log().count("bca_drop "), 2)
+
     def test_live_redial_offered_when_session_disconnects(self):
         """Car upload xSJc, boot 92: the phone left the Wi-Fi and dialled again while the session was live.
         The dial was held (session-live). When the receiver ended that session as disconnected, the held

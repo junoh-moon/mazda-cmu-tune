@@ -164,7 +164,9 @@ def execute_guest(root, script):
 
 def export_command_baselines(root):
     """Read actual stock command results without inventing a process/proc tree."""
-    commands = {'uname': 'uname -a', 'processes': 'ps', 'kernel-log': 'dmesg',
+    # No 'processes' baseline: since ebc324fc the export summarises proc/<pid>/stat
+    # (no ps, no arguments); the authored root has no pid directories.
+    commands = {'uname': 'uname -a', 'kernel-log': 'dmesg',
                 'usb-space': 'df -Pk /tmp/mnt/sda1',
                 'persist-space': 'df -Pk /tmp/mnt/data_persist'}
     results = {}
@@ -319,6 +321,8 @@ def check_full_export(root, archive, command_baselines):
         # Since ebc324fc the export never reads proc/1/cmdline (no arguments on USB).
         require(not any(l.startswith('proc/1/cmdline') for l in report.splitlines()),
                 'Export still names proc/1/cmdline as a source')
+        require('processes=unavailable' in report.splitlines() and stage + '/processes.txt' not in members,
+                'Export invented a process summary without proc/<pid>/stat')
         for key, (expected_exit, expected_output) in command_baselines.items():
             output = body(stage + '/' + key + '.txt')
             exit_text = body(stage + '/' + key + '.exit').decode('ascii').strip()

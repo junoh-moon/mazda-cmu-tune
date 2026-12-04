@@ -15,7 +15,7 @@ PACKAGING = REPO / "aa-dr/packaging"
 
 
 def derive(live, mode, out):
-    """out <- the derived file of `live` for mode aac. Raises if the installer refuses."""
+    """out <- the derived file of `live` for the requested AAC mode. Raises if the installer refuses."""
     live, out = Path(live), Path(out)
     with tempfile.TemporaryDirectory(prefix="waa-derive-") as name:
         root = Path(name)
@@ -52,10 +52,10 @@ def oem_video_layout(factory):
                      + b"\n            </resolution>", 1))
 
 
-def with_aac_header(live, body):
+def with_aac_header(live, body, mode="aac"):
     """Add the recorded source and body digests, even for a deliberately unsupported body."""
-    header = "<!-- waa-derived mode=aac src-sha256=%s body-sha256=%s -->\n" % (
-        hashlib.sha256(live).hexdigest(), hashlib.sha256(body).hexdigest())
+    header = "<!-- waa-derived mode=%s src-sha256=%s body-sha256=%s -->\n" % (
+        mode, hashlib.sha256(live).hexdigest(), hashlib.sha256(body).hexdigest())
     declaration, rest = body.split(b"\n", 1)
     return declaration + b"\n" + header.encode() + rest
 

@@ -26,7 +26,7 @@
  *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
  *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
  *                                        activated the session (`activated`)
- *   H12 aap_create_session               stream mode: the installer's derived attribute XML (30 fps and AAC-LC
+ *   H12 aap_create_session               stream mode: the installer's derived attribute XML (30/60 fps and AAC-LC
  *                                        media advertised) instead of the stock path, when safe
  *   H13 aap_send_key_input               recovery (R, CONTROL.md v3.7): one MEDIA_PLAY pair past a later
  *                                        preloaded key filter after the shim's ResumeLastMode call (H10)
@@ -45,6 +45,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <poll.h>
 #include <pthread.h>
@@ -52,6 +53,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -1431,7 +1433,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  * RaceAap::Init (BLM 0x9c64c) hands one of two constant attribute XML paths to
  * aap_create_session once per jciAAPA lifetime (retried on 0x104); aap_service parses that file
  * once into the attributes of every session of this start. In a wireless start the shim hands
- * on the installer's derived copy (AAC-LC media and 30 fps advertised) instead, only when all of
+ * on the installer's derived copy (AAC-LC media and this boot's video offer), only when all of
  * this holds, else the caller's own path:
  *   - the caller is the pinned BLM and the path is one of the two stock paths;
  *   - $STREAM/stream-mode is a private regular file whose first line is aac (read once per start:
@@ -1439,16 +1441,23 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
  *   - $STREAM/<aap-ucp|aap-plain>.<mode>.xml is a private regular file of 256 B..64 KiB whose
  *     header (aa-dr/packaging/common.sh WAA_DERIVE_AWK) names that mode, the SHA-256 of the live stock file
  *     and the SHA-256 of the file without the header line, and both match now;
- *   - undoing the media and video edits produces the source hash again.
+ *   - undoing the media edit and any 30 fps video edits produces the source hash again.
  * Chaining: RTLD_NEXT first (oem-aa-mod's libpatch-blmjciaapa.so exports the same symbol and is
  * preloaded after the shim), else libaap_interface; exactly one call per call. The first call's
  * decision is kept for the retries and logged once (`create-session ...`) by the control thread. */
 #define STREAM_DIR "/data_persist/mx5-aa-dr/waa"
 static char g_stream_dir[96] = STREAM_DIR;
+static char g_dir[96] = "/tmp/waa";
 static struct { const char *stock, *name; } g_xml_map[] = {
     {"/etc/aap_system_attributes_UCP.xml", "aap-ucp"}, {"/etc/aap_system_attributes.xml", "aap-plain"}};
 static char g_xml_derived[160];
-static struct { volatile int state; const char *use; char mode[8], why[24]; } g_cs; /* 1 decided, 2 logged */
+static struct {
+    volatile int state; /* 1 decided, 2 logged */
+    const char *use, *rejected60;
+    unsigned boot, used_fps;
+    int counter_volatile;
+    char mode[8], why[24];
+} g_cs;
 /* The file is ours (the jciAAPA uid, root on the car), regular and not writable by others. */
 static int open_private(const char *p, struct stat *st)
 {
@@ -1456,6 +1465,60 @@ static int open_private(const char *p, struct stat *st)
     if (fd < 0) return errno == ENOENT ? -2 : -1;
     if (fstat(fd, st) || !S_ISREG(st->st_mode) || st->st_uid != geteuid() || (st->st_mode & 022)) { close(fd); return -1; }
     return fd;
+}
+static unsigned read_trial_count(const char *path)
+{
+    struct stat st;
+    int fd = open_private(path, &st);
+    if (fd < 0) return 0;
+    char buf[16], *end;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n < 2 || n != st.st_size || buf[0] < '1' || buf[0] > '9' || buf[n - 1] != '\n') return 0;
+    buf[n - 1] = 0;
+    unsigned long count = strtoul(buf, &end, 10);
+    return end == buf + n - 1 && count <= INT_MAX ? (unsigned)count : 0;
+}
+static int write_trial_count(const char *path, unsigned count, int durable)
+{
+    char tmp[160], buf[16];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    unlink(tmp); /* private directory, serialized by the boot lock */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return 0;
+    int n = snprintf(buf, sizeof buf, "%u\n", count);
+    int ok = write(fd, buf, (size_t)n) == n && (!durable || fsync(fd) == 0);
+    if (close(fd) || !ok || rename(tmp, path)) { unlink(tmp); return 0; }
+    return 1;
+}
+/* The tmpfs marker is published first. If jciAAPA dies between the two renames,
+ * the next process repairs the flash copy with the same count. */
+static unsigned fps_trial_boot(void)
+{
+    char marker[128], saved[128];
+    snprintf(marker, sizeof marker, "%s/fps-trial-boot", g_dir);
+    snprintf(saved, sizeof saved, "%s/fps-trial-count", g_stream_dir);
+    int lock = open(g_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lock < 0 || flock(lock, LOCK_EX)) {
+        if (lock >= 0) close(lock);
+        g_cs.counter_volatile = 1;
+        return 1;
+    }
+    unsigned boot = read_trial_count(marker);
+    unsigned last = read_trial_count(saved);
+    if (!boot) {
+        boot = last == INT_MAX ? 2 : last + 1;
+        if (!write_trial_count(marker, boot, 0)) { boot = 1; g_cs.counter_volatile = 1; }
+    }
+    if (boot != last && !g_cs.counter_volatile) {
+        int dir = open(g_stream_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st;
+        if (dir < 0 || fstat(dir, &st) || st.st_uid != geteuid() || (st.st_mode & 022) ||
+            !write_trial_count(saved, boot, 1) || fsync(dir)) g_cs.counter_volatile = 1;
+        if (dir >= 0) close(dir);
+    }
+    close(lock);
+    return boot;
 }
 /* The installer counts candidates in comments too, but only edits actual fields.
  * Check the locations before undoing the edits in the scratch buffer. */
@@ -1488,29 +1551,34 @@ static int xml_video_matches(const char *xml, const char *pattern)
         pattern += n + 1;
     }
 }
-static int derived_matches_source(char *xml, size_t size, const char *src)
+static int derived_matches_source(char *xml, size_t size, const char *src, int media_only)
 {
     static const char oem_video[] =
         "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n"
-        "<real_density>141</real_density>\n<par>10670</par>\n<fps>30</fps>\n"
+        "<real_density>141</real_density>\n<par>10670</par>\n<fps>60</fps>\n"
         "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
         "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
     static const char factory_video[] =
-        "<video>\n<resolution>\n<value>800x480</value>\n<density>160</density>\n<fps>30</fps>\n"
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>160</density>\n<fps>60</fps>\n"
         "<decoder_additional_depth>3</decoder_additional_depth>\n</resolution>\n"
         "<codec_profile>\n<value>H.264_BP_L3.1</value>\n</codec_profile>\n</video>";
+    static const char factory_live_video[] =
+        "<video>\n<resolution>\n<value>800x480</value>\n<density>141</density>\n</resolution>\n"
+        "<codec_profile>\n<value>H.264_BP_L3.1</value>\n<decoder_additional_depth>3</decoder_additional_depth>\n"
+        "</codec_profile>\n<fps>60</fps>\n</video>";
     static const char aac[] = "<type>AAC_LC_48KHZ_2</type>", pcm[] = "<type>PCM_48KHZ_2</type>";
     char *app = strstr(xml, "<application>");
     if (!app || xml_in_comment(xml, app)) return 0;
     char *video = app + strlen("<application>");
+    char *fps = strstr(video, media_only ? "<fps>60</fps>" : "<fps>30</fps>");
+    if (!fps || strstr(xml, "<fps") != fps || strstr(fps + 1, "<fps")) return 0;
+    fps[5] = '6'; /* restore the one digit before matching and hashing the live video */
     int oem = xml_video_matches(video, oem_video);
-    if (!oem && !xml_video_matches(video, factory_video)) return 0;
+    if (!oem && !xml_video_matches(video, media_only ? factory_live_video : factory_video)) return 0;
 
     char *res = strstr(video, "<resolution>");
     char *res_end = strstr(res, "</resolution>");
     char *end = strstr(res_end, "</video>");
-    char *fps = strstr(res, "<fps>30</fps>");
-    if (strstr(xml, "<fps") != fps || strstr(fps + 1, "<fps")) return 0;
 
     char *type = strstr(end, "<stream_media>");
     if (!type) return 0;
@@ -1519,9 +1587,8 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
     if (strncmp(type, aac, sizeof aac - 1) || xml_in_comment(xml, type)) return 0;
 
     size = replace_xml(xml, size, type, sizeof aac - 1, pcm);
-    fps[5] = '6';
     char got[65];
-    if (oem) {
+    if (oem || media_only) {
         waa_sha256_bytes(xml, size, got);
         return !strcmp(got, src);
     }
@@ -1544,28 +1611,11 @@ static int derived_matches_source(char *xml, size_t size, const char *src)
     waa_sha256_bytes(xml, size, got);
     return !strcmp(got, src);
 }
-static const char *create_choose(const char *xml, char mode[8], const char **why)
+static const char *checked_copy(const char *xml, int k, const char *want, const char **why)
 {
-    char p[160], buf[300];
-    struct stat st;
-    snprintf(mode, 8, "stock");
-    int k = -1;
-    for (int i = 0; xml && i < 2; i++) if (!strcmp(xml, g_xml_map[i].stock)) k = i;
-    if (k < 0) { *why = "unknown-path"; return xml; }
-    snprintf(p, sizeof p, "%s/stream-mode", g_stream_dir);
-    int fd = open_private(p, &st);
-    if (fd == -2) { *why = "mode-absent"; return xml; }
-    ssize_t n = fd < 0 ? -1 : read(fd, buf, 64);
-    if (fd >= 0) close(fd);
-    if (n < 0 || st.st_size > 64) { *why = "mode-invalid"; return xml; }
-    buf[n] = 0;
-    buf[strcspn(buf, "\n")] = 0;
-    if (!strcmp(buf, "stock")) { *why = "mode-stock"; return xml; }
-    if (strcmp(buf, "aac")) { *why = "mode-invalid"; return xml; }
-    char want[8];
-    snprintf(want, sizeof want, "%s", buf);
     snprintf(g_xml_derived, sizeof g_xml_derived, "%s/%s.%s.xml", g_stream_dir, g_xml_map[k].name, want);
-    fd = open_private(g_xml_derived, &st);
+    struct stat st;
+    int fd = open_private(g_xml_derived, &st);
     if (fd == -2) { *why = "derived-absent"; return xml; }
     if (fd < 0 || st.st_size < 256 || st.st_size > 65536) {
         if (fd >= 0) close(fd);
@@ -1573,6 +1623,7 @@ static const char *create_choose(const char *xml, char mode[8], const char **why
         return xml;
     }
     static char file[65536 + 1];
+    ssize_t n;
     size_t have = 0;
     while (have < (size_t)st.st_size && (n = read(fd, file + have, (size_t)st.st_size - have)) > 0) have += (size_t)n;
     close(fd);
@@ -1594,10 +1645,40 @@ static const char *create_choose(const char *xml, char mode[8], const char **why
     if (strcmp(got, body)) { *why = "derived-corrupt"; return xml; }
     if (strcmp(hm, want)) { *why = "derived-mode"; return xml; }
     if (!waa_sha256_file(xml, got) || strcmp(got, src)) { *why = "source-changed"; return xml; }
-    if (!derived_matches_source(file, size, src)) { *why = "derived-corrupt"; return xml; }
-    snprintf(mode, 8, "%s", want);
+    if (!derived_matches_source(file, size, src, !strcmp(want, "aac60"))) { *why = "derived-corrupt"; return xml; }
     *why = "ok";
     return g_xml_derived;
+}
+static const char *create_choose(const char *xml, char mode[8], const char **why)
+{
+    char p[160], buf[65];
+    struct stat st;
+    snprintf(mode, 8, "stock");
+    int k = -1;
+    for (int i = 0; xml && i < 2; i++) if (!strcmp(xml, g_xml_map[i].stock)) k = i;
+    if (k < 0) { *why = "unknown-path"; return xml; }
+    snprintf(p, sizeof p, "%s/stream-mode", g_stream_dir);
+    int fd = open_private(p, &st);
+    if (fd == -2) { *why = "mode-absent"; return xml; }
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, 64);
+    if (fd >= 0) close(fd);
+    if (n < 0 || st.st_size > 64) { *why = "mode-invalid"; return xml; }
+    buf[n] = 0;
+    buf[strcspn(buf, "\n")] = 0;
+    if (!strcmp(buf, "stock")) { *why = "mode-stock"; return xml; }
+    if (strcmp(buf, "aac")) { *why = "mode-invalid"; return xml; }
+    const char *use = xml;
+    if (!(g_cs.boot & 1)) {
+        use = checked_copy(xml, k, "aac60", why);
+        if (use == g_xml_derived) g_cs.used_fps = 60;
+        else g_cs.rejected60 = *why;
+    }
+    if (use != g_xml_derived) {
+        use = checked_copy(xml, k, "aac", why);
+        if (use == g_xml_derived) g_cs.used_fps = 30;
+    }
+    if (use == g_xml_derived) strcpy(mode, "aac");
+    return use;
 }
 typedef int (*waa_create_fn)(const char *, const void *, const void *, void **);
 /* No next definition at all (neither a later preload nor libaap_interface, which the BLM links and
@@ -1622,6 +1703,7 @@ EXPORT int aap_create_session(const char *xml, const void *wifi, const void *cbs
     else if (pinned() && from_blm(__builtin_return_address(0))) {
         const char *why = "";
         e = errno;
+        g_cs.boot = fps_trial_boot();
         use = create_choose(xml, g_cs.mode, &why);
         errno = e;
         snprintf(g_cs.why, sizeof g_cs.why, "%s", why);
@@ -1636,7 +1718,6 @@ EXPORT int aap_create_session(const char *xml, const void *wifi, const void *cbs
 /* ======================================================================================= */
 /* Control thread (all file I/O, hashing, IPC, replay)                                      */
 /* ======================================================================================= */
-static char g_dir[96] = "/tmp/waa";
 static int g_log = -1;
 #define LOG_ROTATE 131072 /* A7: log + log.1, at most 2 x 128 KiB; a session's beginning survives one rotation */
 static const char *g_last_cmd = "none";
@@ -2029,13 +2110,17 @@ static void tick_locked(long long now)
     }
 }
 
-/* H12's decision, one row, from the control thread (the hook may run before it exists) */
+/* H12's decision, logged once from the control thread (the hook may run before it exists) */
 static void log_create_session(void)
 {
     if (g_cs.state != 1) return;
     __sync_synchronize();
     g_cs.state = 2;
     lg("create-session xml=%s mode=%s why=%s\n", g_cs.use == g_xml_derived ? "derived" : "stock", g_cs.mode, g_cs.why);
+    lg("fps_trial boot=%u want=%u used=%s reason=%s%s%s%s\n", g_cs.boot, (g_cs.boot & 1) ? 30u : 60u,
+       g_cs.used_fps == 60 ? "60" : g_cs.used_fps == 30 ? "30" : "stock",
+       g_cs.counter_volatile ? "counter-volatile/" : "",
+       g_cs.rejected60 ? g_cs.rejected60 : "", g_cs.rejected60 ? "/" : "", g_cs.why);
     LOCK(); O.seq++; UNLOCK(); /* publish xml/stream */
 }
 /* R's rows, from the control thread (no phone address: `phone=same|other`) */

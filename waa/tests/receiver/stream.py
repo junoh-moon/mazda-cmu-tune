@@ -112,7 +112,7 @@ def check(label, mode, sinks, raw, stock_raw):
     media = sorted((c, s, a) for _, c, s, a, _ in sinks if s == "MEDIA")
     video = [f for _, c, _, _, f in sinks if c == "H264_BP"]
     want_fps = "FPS_30" if mode == "aac" else "FPS_60"
-    want_media = sorted([PCM_MEDIA] + ([AAC_MEDIA] if mode == "aac" else []))
+    want_media = sorted([PCM_MEDIA] + ([AAC_MEDIA] if mode != "stock" else []))
     if video != [[want_fps]]:
         raise RuntimeError(f"{label}: video frame rates {video}, expected [[{want_fps}]]")
     if media != want_media:
@@ -128,7 +128,7 @@ def check(label, mode, sinks, raw, stock_raw):
                 raise RuntimeError(f"{label}: video fields other than FPS changed: {actual} != {expected}")
         gone = sorted(set(stock_raw) - set(raw))
         aac_ch = [c for c, k, s, *_ in sinks if k == "AAC_LC"]
-        if gone or changed or extra != (aac_ch if mode == "aac" else []):
+        if gone or changed or extra != (aac_ch if mode != "stock" else []):
             raise RuntimeError(f"{label}: services differ from stock beyond the stream mode: "
                                f"changed {changed} added {extra} removed {gone}")
     return (f"video {want_fps}, media "
@@ -143,7 +143,7 @@ def run(args, work, output, run_session):
         live = work / f"{name}.live.xml"
         live.write_text(fixture_text(base))
         stock_raw = stock_properties = None
-        for mode in ("stock", "aac"):
+        for mode in ("stock", "aac", "aac60"):
             label = f"stream-{name}-{mode}"
             if mode == "stock":
                 text = live.read_text()
@@ -166,14 +166,14 @@ def run(args, work, output, run_session):
                 body = b"".join(line for line in (work / f"{label}.xml").read_bytes().splitlines(keepends=True)
                                 if not line.startswith(b"<!-- waa-derived "))
                 restored = body.replace(b"<type>AAC_LC_48KHZ_2</type>", b"<type>PCM_48KHZ_2</type>", 1)
-                if name == "stock-ucp":
+                if mode == "aac" and name == "stock-ucp":
                     depth = b"\n                <decoder_additional_depth>3</decoder_additional_depth>"
                     restored = restored.replace(b"\n                <fps>30</fps>" + depth, b"", 1)
                     restored = restored.replace(b"<density>160</density>", b"<density>141</density>", 1)
                     restored = restored.replace(b"\n            </codec_profile>",
                                                 depth + b"\n            </codec_profile>\n            <fps>60</fps>", 1)
-                else:
+                elif mode == "aac":
                     restored = restored.replace(b"<fps>30</fps>", b"<fps>60</fps>", 1)
                 if restored != live.read_bytes():
-                    raise RuntimeError(f"{label}: undoing the two edits did not restore the live bytes")
+                    raise RuntimeError(f"{label}: undoing the derivation did not restore the live bytes")
             print(f"PASS {label} {what}; no XML error; all other discovery fields unchanged", flush=True)

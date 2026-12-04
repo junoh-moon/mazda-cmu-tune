@@ -481,16 +481,22 @@ def host_slots(work, report):
                    check=True)
     for d in ("waa", "etc"):
         (host / d).mkdir(exist_ok=True)
-    (host / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
-    (host / "etc/aap_system_attributes_UCP.xml").write_text("LIVE\n")
+    paths = []
+    for name, source in (("ucp", "aap_system_attributes_UCP.xml"), ("plain", "aap_system_attributes.xml")):
+        live = host / "etc" / source
+        live.write_text(f"LIVE {name}\n")
+        for mode in ("aac", "aac60"):
+            derived = host / "waa" / f"aap-{name}.{mode}.xml"
+            derived.write_text("DERIVED\n")
+            paths.extend([str(derived), str(live)])
     subprocess.run(["cc", *flags, "-fPIC", "-shared", f'-DWAA_AAC_DIR="{host / "state"}"',
                     f'-DWAA_STREAM_DIR="{host / "waa"}"', f'-DWAA_ETC_DIR="{host / "etc"}"', "-o",
                     str(host / "libwaa-aacfix.so"), *[str(AACFIX / c) for c in AACFIX_SOURCES], "-ldl",
                     "-lpthread"], check=True)
     subprocess.run(["cc", *flags, "-rdynamic", "-o", str(host / "host_slots"), str(HERE / "host_slots.c"),
                     f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-    r = subprocess.run([str(host / "host_slots"), str(host / "state"), str(host / "waa/aap-ucp.aac.xml"),
-                        str(host / "etc/aap_system_attributes_UCP.xml")], capture_output=True, text=True, timeout=60,
+    r = subprocess.run([str(host / "host_slots"), str(host / "state"), *paths],
+                       capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
     (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr

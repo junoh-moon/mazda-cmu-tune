@@ -280,7 +280,9 @@ static fopen_fn n_fopen;
  * waa_stream_prepare; the shim's g_xml_map) */
 static const struct { const char *derived, *live; } g_xml[] = {
     {WAA_STREAM_DIR "/aap-ucp.aac.xml", WAA_ETC_DIR "/aap_system_attributes_UCP.xml"},
-    {WAA_STREAM_DIR "/aap-plain.aac.xml", WAA_ETC_DIR "/aap_system_attributes.xml"}};
+    {WAA_STREAM_DIR "/aap-plain.aac.xml", WAA_ETC_DIR "/aap_system_attributes.xml"},
+    {WAA_STREAM_DIR "/aap-ucp.aac60.xml", WAA_ETC_DIR "/aap_system_attributes_UCP.xml"},
+    {WAA_STREAM_DIR "/aap-plain.aac60.xml", WAA_ETC_DIR "/aap_system_attributes.xml"}};
 static int g_offer, g_first; /* g_mx: 0 the derived file never opened, 1 AAC offered, 2 kept stock; 1 AAC first */
 static const char *g_offer_why = "-"; /* g_mx: why the live file was opened (slot-unarmed, selftest, advert) */
 static int g_advert;                  /* g_mx: WAA_ADVERT_* in force (chswap.c): the list as it really is */

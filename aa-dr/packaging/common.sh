@@ -836,10 +836,10 @@ remove_waa() {
     rmdir "$BASE/waa" 2>/dev/null || :
 }
 # Wireless stream mode (waa/shim/CONTROL.md "Stream mode"): the aac copies advertise AAC-LC
-# media and 30 fps, and leave the live /etc files alone. WAA_DERIVE_AWK checks the two edits
+# media and 30 fps; aac60 keeps the supported live video bytes. WAA_DERIVE_AWK checks the edits
 # and records the source and body SHA-256 for the shim to verify. An unsupported source
 # leaves no copy for that path, so the receiver uses the live file.
-WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
+WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml aap-ucp.aac60.xml aap-plain.aac60.xml'
 # Match the complete video block in the supported factory and oem-aa-mod layouts.
 # Only the factory layout needs its legacy fps and depth moved into resolution.
 # Count candidates in the whole input including comments, and edit the actual video
@@ -852,14 +852,14 @@ END {
     if (index(all,"\r")) die("CRLF unsupported")
     if (header != "") {
         if (mode != "") die("header and mode")
-        if (header !~ /^<!-- waa-derived mode=aac src-sha256=[0-9a-f]+ body-sha256=[0-9a-f]+ -->$/) die("bad header")
+        if (header !~ /^<!-- waa-derived mode=aac(60)? src-sha256=[0-9a-f]+ body-sha256=[0-9a-f]+ -->$/) die("bad header")
         if (substr(all,1,5) == "<?xml") {
             i=index(all,"\n")
             printf "%s%s\n%s", substr(all,1,i), header, substr(all,i+1)
         } else printf "%s\n%s", header, all
         exit 0
     }
-    if (mode != "aac") die("unsupported mode")
+    if (mode != "aac" && mode != "aac60") die("unsupported mode")
     if (index(all,"waa-derived")) die("already derived")
     if (split(all, parts, /<fps([[:space:]\/>])/) != 2) die("expected one fps field")
     if (split(all, parts, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/) != 2)
@@ -885,16 +885,17 @@ END {
     oem=start "<real_density>141</real_density><par>10670</par><fps>60</fps>" depth "</resolution>" codec "</codec_profile></video>"
     factory=start "</resolution>" codec depth "</codec_profile><fps>60</fps></video>"
     video_len=length(video)
-    if (layout == oem) {
+    if (layout != oem && layout != factory) die("expected supported video layout")
+    if (mode == "aac" && layout == oem) {
         sub(/<fps>60<\/fps>/, "<fps>30</fps>", video)
-    } else if (layout == factory) {
+    } else if (mode == "aac") {
         # Move both fields and spell out the density the factory receiver offers (160).
         if (!sub(/<density>141<\/density>\n            <\/resolution>/,
                  "<density>160</density>\n                <fps>30</fps>\n                <decoder_additional_depth>3</decoder_additional_depth>\n            </resolution>", video) ||
             !sub(/\n                <decoder_additional_depth>3<\/decoder_additional_depth>\n            <\/codec_profile>\n            <fps>60<\/fps>\n        $/,
                  "\n            </codec_profile>\n        ", video))
             die("expected factory video layout")
-    } else die("expected supported video layout")
+    }
     all=substr(all,1,video_at-1) video substr(all,video_at+video_len)
     match(all, /<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)
     at=RSTART; len=RLENGTH
@@ -1120,7 +1121,8 @@ waa_stream_derive() {
         waa_s_result=2
         if [ "$waa_s_pinned" = 1 ] && [ ! -L "$waa_s_live" ] && [ -f "$waa_s_live" ]; then
             waa_s_result=0
-            waa_derive "$waa_s_live" aac "$waa_s_out" || waa_s_result=$?
+            waa_s_mode=${waa_s#*.}
+            waa_derive "$waa_s_live" "${waa_s_mode%.xml}" "$waa_s_out" || waa_s_result=$?
         fi
         case "$waa_s_result" in
             0) :;;
@@ -1200,6 +1202,8 @@ waa_stream_remove() {
     # take the durable strike and the tmpfs flag with it, or the next build inherits a verdict debt.
     if [ -z "${1:-}" ]; then
         waa_aac_strike_clear || return 1
+        remove_entry "$BASE/waa/fps-trial-count" || return 1
+        remove_entry "$BASE/waa/fps-trial-count.new" || return 1
     fi
     if [ "${1:-}" = keep-mode ]; then return 0; fi
     remove_entry "$BASE/waa/stream-mode" || return 1

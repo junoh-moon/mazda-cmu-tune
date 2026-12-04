@@ -41,20 +41,27 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
 1. Hook H12 `aap_create_session`. jciAAPA (`RaceAap::Init`) picks one live attribute file before a
    transport connects. The receiver parses it at creation, so the video offer applies to the whole
    CMU start, including cable and dongle sessions. The next CMU start reads the setting afresh.
-   The shim can supply `/data_persist/mx5-aa-dr/waa/<aap-ucp|aap-plain>.aac.xml` for the corresponding
+   The shim can supply `/data_persist/mx5-aa-dr/waa/<aap-ucp|aap-plain>.<aac|aac60>.xml` for the corresponding
    live `/etc/aap_system_attributes_UCP.xml` or `/etc/aap_system_attributes.xml`. It checks the pinned
    caller, a private regular `stream-mode` file whose first line is `aac`, and a private regular copy
-   of 256 B to 64 KiB. The header `<!-- waa-derived mode=aac src-sha256=<live> body-sha256=<body> -->`
-   must have the current mode and both hashes must match. Undoing the media and video edits must
+   of 256 B to 64 KiB. The header `<!-- waa-derived mode=<aac|aac60> src-sha256=<live> body-sha256=<body> -->`
+   must name the requested copy and both hashes must match. Undoing its media and video edits must
    recover the live hash, including on an upgrade from a v1.6.6 copy.
 
-   The installer derives the copy from live bytes while wireless is on and the media player is
-   pinned. It replaces the media type with AAC-LC and the video offer with **30 fps**. In oem-aa-mod's
+   The v1.6.13 test selects **30 fps on odd CMU boots and 60 fps on even boots**. The first pinned
+   H12 call in each wireless boot advances `/data_persist/mx5-aa-dr/waa/fps-trial-count`. A missing
+   or invalid counter starts at 1. The tmpfs marker `/tmp/waa/fps-trial-boot` keeps that number
+   across process restarts and reconnects. Even boots try `aac60`, then `aac`, then the caller's
+   live path. Odd boots try `aac`, then live. Both copies use the saved stream mode `aac`.
+
+   The installer derives both copies from live bytes while wireless is on and the media player is
+   pinned. Both offer AAC-LC. The `aac60` copy keeps the supported live video block byte for byte.
+   The `aac` copy offers **30 fps**. In oem-aa-mod's
    XML this is a direct change to `resolution/fps`. The supported factory 800×480 XML places fps and decoder depth
    outside the resolution where the receiver uses them. Putting both under `resolution` makes fps
    effective. The same exact edit spells out the factory offer's effective density of 160 and depth
    of 3, which the receiver otherwise gets from defaults. The installer accepts the two supported
-   video layouts for both plain and UCP. The shim requires fps and depth directly under
+   video layouts for both plain and UCP. For the 30 fps copy the shim requires fps and depth directly under
    `resolution` in either derived layout. An unsupported live layout produces no copy for that
    path and the installer logs the derivation reason. A supplied copy with an unsupported layout
    gives `why=derived-corrupt`. The discovery gate checks all video fields and audio configs
@@ -73,13 +80,13 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
      so that start can offer 30 fps. A timeout retains the copies for the once-per-boot repair, with
      60 fps while the start still selects stock. A successful repair can give 30 only if it wins
      before the receiver makes its selection. Otherwise it takes effect on a later start.
-   - Missing, unsafe, corrupt, wrong-mode, legacy 60 fps or source-mismatched copy. An unsupported
+   - All copies eligible for this boot are missing, unsafe, corrupt, wrong-mode or source-mismatched. An unsupported
      player or XML can leave the copy absent. The shim passes unknown paths through untouched.
    - The AAC offer guard opens live instead of derived, with `offer=stock` and
      `offer_why=slot-unarmed|selftest|advert`.
    - A daemon lowering that is in force when the next start makes its selection. During a start
      already on the derived file, sending or rescuing PCM, switching later media discovery to PCM,
-     or saving `next=stock` leaves the current 30 fps video offer in force.
+     or saving `next=stock` keeps this boot's selected video offer.
 
    The next definition (oem-aa-mod's own hook when preloaded after the shim, else libaap_interface) is called
    exactly once per call with the chosen path and its result is returned; the first call's decision is kept
@@ -88,7 +95,11 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
 2. State fields `xml=<derived|stock|->`, `stream=<aac|stock|->` (the mode this start runs), `xml_why=<reason|->`
    (`ok`, `mode-absent`, `mode-stock`, `mode-invalid`, `derived-absent`, `derived-unsafe`, `derived-corrupt`,
    `derived-mode`, `source-changed`, `unknown-path`); `-` before H12 ran. One log row per start:
-   `create-session xml=<..> mode=<..> why=<..>`.
+   `create-session xml=<..> mode=<..> why=<..>`. The exported shim log also records one
+   `fps_trial boot=<counter> want=<30|60> used=<30|60|stock> reason=<...>` per H12 decision.
+   `used` identifies the XML passed to the receiver. If 60 fails, the two reasons are in attempt
+   order (for example, `derived-corrupt/ok`). `counter-volatile/` marks a storage error.
+   The receiver's `offer=aac|stock` records its subsequent audio guard decision.
 3. The daemon (waa/daemon/stream.c) logs one `stream ...` row per wireless session and may lower `stream-mode`
    to `stock` for the next start (the fallback table is in stream.c); it never creates the file.
 
@@ -282,7 +293,7 @@ The daemon observes everything through this file (inotify on `$WAA_DIR` for the 
 
 ## Guarantees and bounds
 
-- Nothing armed: wired AA events go to their stock handlers, except `aap_create_session`, which on an `aac` start can pass the derived XML (v3.6), so a cable session of that start gets the same 30 fps/AAC offer.
+- Nothing armed: wired AA events go to their stock handlers, except `aap_create_session`, which on an `aac` start can pass the derived XML (v3.6), so a cable session of that start gets the same video and AAC offer.
 - A USB AA attach always wins: the wireless attempt ends first; the USB session starts after the
   wireless session's cleanup. USB MTP attaches and CDRP device signals during an attempt are held in one
   queue and delivered in arrival order afterwards; a device that leaves while held is dropped with its

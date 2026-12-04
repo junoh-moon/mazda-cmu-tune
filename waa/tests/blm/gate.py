@@ -138,10 +138,16 @@ def level0(args, work, src, report):
     shutil.copyfile(args.stock / "etc/aap_system_attributes_UCP.xml", stream / "live.xml")
     sys.path.insert(0, str(HERE.parent))
     from stream_derive import derive, legacy_aac60, oem_video_layout, with_aac_header
-    derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
+    normal = derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
+    derive(stream / "live.xml", "aac60", stream / "aap-ucp.aac60.xml")
+    (stream / "30-as-60.xml").write_bytes(normal.read_bytes().replace(b"mode=aac ", b"mode=aac60 ", 1))
     (stream / "v166.xml").write_bytes(legacy_aac60((stream / "live.xml").read_bytes()))
     oem = oem_video_layout((stream / "live.xml").read_bytes())
     (stream / "oem-live.xml").write_bytes(oem)
+    oem60 = derive(stream / "oem-live.xml", "aac60", stream / "oem-60.xml").read_bytes()
+    decl, _, rest = oem60.split(b"\n", 2)
+    (stream / "oem-60-rehashed.xml").write_bytes(with_aac_header(
+        oem, (decl + b"\n" + rest).replace(b"<bps>16</bps>", b"<bps>24</bps>", 1), "aac60"))
     derived = derive(stream / "oem-live.xml", "aac", stream / "oem-derived.xml").read_bytes()
     declaration, _, rest = derived.split(b"\n", 2)
     body = declaration + b"\n" + rest
@@ -157,6 +163,7 @@ def level0(args, work, src, report):
         wrapper = b"<codec_profile>%s</codec_profile>"
         live = oem.replace(live_field, wrapper % live_field, 1)
         (stream / f"{name}-live.xml").write_bytes(live)
+        (stream / f"{name}-60.xml").write_bytes(legacy_aac60(live).replace(b"mode=aac ", b"mode=aac60 ", 1))
         (stream / f"{name}-derived.xml").write_bytes(with_aac_header(
             live, body.replace(body_field, wrapper % body_field, 1)))
     # The 1 s publication checks (F3c, R4) time the control thread's open/write/rename of the state

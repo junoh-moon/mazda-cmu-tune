@@ -2,8 +2,7 @@
 "Stream mode"): stream-mode and the derived receiver attribute files exist only while wireless is on.
 
 INSTALL resets stream-mode from the current build's self-test. TURN ON and a rebaseline keep the
-saved mode. An AAC selection derives both live files when supported, changing the video offer to
-30 fps and the media type to AAC-LC. A self-test timeout can keep the copies for a later repair
+saved mode. Each supported live file yields two AAC-LC copies, one for 30 fps and one with live video. A self-test timeout can keep the copies for a later repair
 while the mode stays stock. The live XML and player fixtures come from stock NA 74.00.324A.
 TURN OFF and rebaseline while off remove the copies and keep the mode. REMOVE clears both.
 
@@ -33,9 +32,9 @@ import test_waa_install as w
 sys.path.insert(0, str(test_packaging.PACK.parents[1] / 'waa/tests'))
 from stream_derive import legacy_aac60, oem_video_layout
 
-STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
-AAC = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
+STREAM = ('aap-plain.aac.xml', 'aap-plain.aac60.xml', 'aap-ucp.aac.xml', 'aap-ucp.aac60.xml')
 STOCK = ['stream-mode', 'video-window']
+AAC = sorted([*STREAM, *STOCK])
 LIVE = {'aap-ucp.aac.xml': 'etc/aap_system_attributes_UCP.xml', 'aap-plain.aac.xml': 'etc/aap_system_attributes.xml'}
 PLAYER = 'usr/lib/libaap_adplayer.so'  # the stock media player library the slot repair is built for
 
@@ -100,9 +99,17 @@ class Stream(w.WithGuard):
     def turn_on(self):
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
 
+    def check_aac60(self, name, live):
+        path = self.base / 'waa' / name.replace('.aac.', '.aac60.')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        # v1.6.9's body changes only the media codec. Both digests and the XML
+        # declaration must match byte for byte, with the new copy's own mode.
+        self.assertEqual(path.read_bytes(), legacy_aac60(live).replace(b'mode=aac ', b'mode=aac60 ', 1))
+
     def check_derived(self):
         for name, rel in LIVE.items():
             live = (self.root / rel).read_bytes()
+            self.check_aac60(name, live)
             path = self.base / 'waa' / name
             declaration, header, body = path.read_bytes().split(b'\n', 2)
             body = declaration + b'\n' + body
@@ -124,14 +131,13 @@ class Stream(w.WithGuard):
 
     def test_on_off_install_remove(self):
         stock = ['stream-mode', 'video-window']
-        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
         self.menu1()
         # the first INSTALL turns wireless on with the stock media sink: no derived file
         self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
         # an aac written by hand (a later build): a rebaseline with wireless on derives the files and keeps it
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
         self.check_derived()
         # the daemon lowered it: a rebaseline keeps stock and removes the derived files
         (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
@@ -145,7 +151,7 @@ class Stream(w.WithGuard):
         self.turn_off()
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.turn_on()
-        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
         self.check_derived()
         # an absent mode comes back as stock at TURN ON
         self.turn_off()
@@ -164,7 +170,7 @@ class Stream(w.WithGuard):
                 self.menu1()
                 (self.base / 'waa/stream-mode').write_text('aac\n')
                 self.rebaseline()
-                self.assertEqual(len(self.files()), 4)
+                self.assertEqual(self.files(), AAC)
                 (self.base / 'waa/stream-mode').write_text(before)
                 self.menu1()
                 self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\nwhy=selftest-error\n'))
@@ -203,12 +209,11 @@ class Stream(w.WithGuard):
         self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'aac\n'))
 
     def test_unpinned_player_library_gives_no_derived_file(self):
-        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
         self.menu1()
         # control: the pinned library and a mode that says aac derive the files at a rebaseline
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
         # one byte more than the pinned build: the slot repair would stay unarmed, so no AAC advert is prepared
         with (self.root / PLAYER).open('ab') as f:
             f.write(b'\0')
@@ -238,7 +243,7 @@ class Stream(w.WithGuard):
         # already on (an update without the target guard: no enable, no waa-on): stock again
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual(len(self.files()), 4)
+        self.assertEqual(self.files(), AAC)
         r = self.i.install()
         self.assertIn('it stays on (TURN OFF on the touch screen', r.stdout)
         self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
@@ -382,7 +387,7 @@ class Stream(w.WithGuard):
                 self.menu1()
                 (self.base / 'waa/stream-mode').write_text('aac\n')
                 self.rebaseline()
-                self.assertEqual(len(self.files()), 4)
+                self.assertEqual(self.files(), AAC)
                 self.selftest_install(outcome, target=True)
                 self.assertEqual((self.files(), self.mode()), want)
 
@@ -429,6 +434,8 @@ class Stream(w.WithGuard):
                 self.assertIn('Wireless AA (optional) prepared', r.stdout)
                 self.assertFalse((self.base / 'waa/aap-ucp.aac.xml').exists(),
                                  'unexpected source still produced a derived video file')
+                self.assertFalse((self.base / 'waa/aap-ucp.aac60.xml').exists())
+                self.assertTrue((self.base / 'waa/aap-plain.aac60.xml').is_file())
                 self.assertTrue((self.base / 'waa/aap-plain.aac.xml').is_file())
                 self.assertEqual(ucp.read_bytes(), changed)
 
@@ -443,6 +450,7 @@ class Stream(w.WithGuard):
         depth = b'<decoder_additional_depth>3</decoder_additional_depth>'
         for name, path in sources.items():
             original = originals[name]
+            self.check_aac60(name, original)
             declaration, _, rest = (self.base / 'waa' / name).read_bytes().split(b'\n', 2)
             self.assertEqual(declaration + b'\n' + rest, original.replace(fps, b'<fps>30</fps>').replace(
                 b'<type>PCM_48KHZ_2</type>', b'<type>AAC_LC_48KHZ_2</type>'))
@@ -463,6 +471,7 @@ class Stream(w.WithGuard):
                     self.assertIn('Wireless AA (optional) prepared', r.stdout)
                     self.assertFalse((self.base / 'waa' / name).exists(),
                                      'unexpected OEM source still produced a derived copy')
+                    self.assertFalse((self.base / 'waa' / name.replace('.aac.', '.aac60.')).exists())
                     self.assertIn('derive_aap: expected supported video layout', r.stderr)
                     self.assertEqual(path.read_bytes(), changed)
             path.write_bytes(original)
@@ -486,12 +495,16 @@ class Stream(w.WithGuard):
     def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
         self.selftest_install('pass', target=True)
         marker = self.marker()
+        counter = self.base / 'waa/fps-trial-count'
+        counter.write_text('9\n')
         self.rebaseline()
         self.turn_off()
         self.turn_on()
         self.assertEqual(self.marker(), marker)
+        self.assertEqual(counter.read_text(), '9\n')
         self.i.fx.run_script('uninstall.sh')
         self.assertFalse((self.base / 'waa/aac-selftest').exists())
+        self.assertFalse(counter.exists())
 
     def test_remove_deletes_the_strike_file_and_the_boot_flag(self):
         """Fable B10: REMOVE must take the durable strike and the tmpfs flag with it. Only INSTALL
@@ -549,7 +562,7 @@ class Stream(w.WithGuard):
         self.menu1()
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual(len(self.files()), 4)
+        self.assertEqual(self.files(), AAC)
         (self.base / 'waa/aac-selftest').unlink()        # v1.6.3 wrote no marker
         self.turn_off()
         r = self.selftest_install('pass', target=True)
@@ -653,7 +666,7 @@ class Stream(w.WithGuard):
         self.menu1()
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual(len(self.files()), 4)
+        self.assertEqual(self.files(), AAC)
 
     def cut_install(self, after):
         """INSTALL (an update) with the power cut right after the mv whose target ends with `after`: the

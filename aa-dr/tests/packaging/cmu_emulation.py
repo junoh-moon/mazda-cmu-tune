@@ -313,9 +313,12 @@ def check_full_export(root, archive, command_baselines):
         # Do not fabricate the absent proc data or interpret a ps header as
         # evidence of running OEM processes. dmesg can legitimately fail here.
         for name in ('proc/self/mountinfo', 'proc/version', 'proc/cmdline', 'proc/meminfo',
-                     'proc/partitions', 'proc/1/status', 'proc/1/cmdline'):
+                     'proc/partitions', 'proc/1/status'):
             require(name + '=missing' in report.splitlines(),
                     'Absent authored proc source was reported as captured: ' + name)
+        # Since ebc324fc the export never reads proc/1/cmdline (no arguments on USB).
+        require(not any(l.startswith('proc/1/cmdline') for l in report.splitlines()),
+                'Export still names proc/1/cmdline as a source')
         for key, (expected_exit, expected_output) in command_baselines.items():
             output = body(stage + '/' + key + '.txt')
             exit_text = body(stage + '/' + key + '.exit').decode('ascii').strip()

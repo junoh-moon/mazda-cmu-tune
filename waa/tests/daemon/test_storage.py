@@ -914,7 +914,8 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "input"}
+                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "video_secs", "input",
+                "bca_drop", "rearm_steps", "redial_teardown"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
@@ -2131,7 +2132,7 @@ class Storage(unittest.TestCase):
         "frame_max": "counter", "in_gaps": "counter", "out_gaps": "counter", "probe": "counter",
         "before": "counter", "after": "counter", "size": "counter", "quiet": "ms", "logw": "counter",
         "aac_bytes": "bytes", "pcm_bytes": "bytes", "bytes": "bytes", "audio_ms": "ms", "gap_max": "ms",
-        "gap_at": "time", "at": "time", "first_ms": "time", "last_ms": "time", "in_max": ("ms", "time"),
+        "gap_at": "time", "at": "time", "from": "time", "first_ms": "time", "last_ms": "time", "in_max": ("ms", "time"),
         "out_max": ("ms", "time"), "self_ms": "ms", "free_buf_cache_kib": "kib", "ms": "ms",
         "own_units": "counter", "own_pcm": "bytes", "own_first_ms": "ms", "rescued": "counter", "switch": "playing",
         "own_wait": "counter", "offer_why": "why", "gen": "pid", "sess": "counter", "resc_ok": "counter",
@@ -2174,7 +2175,7 @@ class Storage(unittest.TestCase):
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
         "video_session": [" d=!p"],
-        "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_worst": [" lag=4294967295o", " ", "x" * 80],
+        "video_gap": [" lag=4294967295o", " ", "x" * 180], "video_secs": ["9" * 199], "video_worst": [" lag=4294967295o", " ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -2323,7 +2324,7 @@ class Storage(unittest.TestCase):
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
                            ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream-cush"),
-                           ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("video.c", "video_secs"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("stream.c", "stream_setup"), ("vwin.c", "vwin"),

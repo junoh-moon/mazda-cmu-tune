@@ -57,7 +57,8 @@ def without_receiver_clock(line):
 
 
 class VideoRows(unittest.TestCase):
-    def run_script(self, lines, out=None, inputs=None, starts=None, restart_lines=None):
+    def run_script(self, lines, out=None, inputs=None, starts=None, restart_lines=None, secs=False):
+        """secs: keep the video_secs rows (first three minutes, second by second), which only their own test reads."""
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
             root = Path(name)
             (root / "aac").mkdir(mode=0o700)
@@ -77,7 +78,8 @@ class VideoRows(unittest.TestCase):
                 if out is not None:
                     out.extend(r.stdout.splitlines())
             log = root / "daemon.log"
-            return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+            rows = [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+            return rows if secs else [r for r in rows if not r[1].startswith("video_secs ")]
 
     def test_short_gap_histogram_waits_for_a_complete_snapshot_and_emits_once(self):
         # Exact grammar exercised against the real arrival hook in vidmon_latency.c.
@@ -272,6 +274,26 @@ class VideoRows(unittest.TestCase):
                                 "t 161500", "s wireless minute"])
         self.assertTrue(any(r[1].startswith("video_worst sid=1 at=") and " in=3 out=3 kib=10" in r[1]
                             for r in rows), rows)
+
+    def test_first_three_minutes_second_by_second(self):
+        """A first-start still screen (boots 94/95) needs the frames of each second of the session's first
+        three minutes; later minutes write no such row, and wired sessions none at all."""
+        fin = {s: (0 if 120 <= s < 150 else 30) for s in range(100, 160)}
+        kib = {s: 10 for s in range(100, 160)}
+        rows = self.run_script(["t 100000", "s wireless active", f"w {state(160, fin, fin, kib, kib)}",
+                                "t 161500", "s wireless minute"], secs=True)
+        secs = [r for _, r in rows if r.startswith("video_secs ")]
+        self.assertEqual(len(secs), 1, rows)
+        self.assertTrue(secs[0].startswith("video_secs sid=1 from=100000 in=30,"), secs)
+        self.assertEqual(secs[0].split(" in=")[1].split(",")[20:50], ["0"] * 30, secs)
+        self.assertTrue(all(len(t + " " + r + "\n") <= 383 for t, r in rows), rows)
+        late = {s: 30 for s in range(400, 460)}
+        rows = self.run_script(["t 100000", "s wireless active", f"w {state(460, late, late, late, late)}",
+                                "t 461500", "s wireless minute"], secs=True)
+        self.assertFalse([r for _, r in rows if r.startswith("video_secs ")], rows)
+        rows = self.run_script(["t 100000", "s wired active", f"w {state(160, fin, fin, kib, kib)}",
+                                "t 161500", "s wired minute"], secs=True)
+        self.assertFalse([r for _, r in rows if r.startswith("video_secs ")], rows)
 
     def test_worst_second_includes_a_display_only_stall(self):
         """C6 (adv17 codex F8): a second whose frames arrived (in=30) but did not reach the display

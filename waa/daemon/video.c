@@ -49,6 +49,7 @@ static struct {
     long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
     long long input_from; /* first episode still eligible for this transport */
+    long long start_s; /* the session's first second: video_secs covers start_s .. start_s+179 */
     int input_pid;
     unsigned input_missed; /* producer total at the last admitted row */
     long long worst_at;                   /* H8: newest second already written as video_worst */
@@ -627,6 +628,23 @@ static void minute_row(int end)
             vd.worst_at = at;
         }
     }
+    /* The first three minutes of a wireless session second by second (frames in): a first-start still
+       screen (boots 94/95: a few small frames every ~5 s for 30 s until a touch) shows as a run of 0/1
+       seconds. Only this short window; a row holds at most 64 seconds and stays under the 383-byte cut. */
+    if (!strcmp(vd.transport, "wireless") && n && sec[0] < vd.start_s + 180) {
+        char fr[200];
+        int fl = 0;
+        long long from = -1;
+        for (unsigned i = 0; i < n && fl < (int)sizeof fr - 6; i++) {
+            if (sec[i] < vd.start_s || sec[i] >= vd.start_s + 180)
+                continue;
+            if (from < 0)
+                from = sec[i];
+            fl += snprintf(fr + fl, sizeof fr - fl, "%s%u", fl ? "," : "", in[i] > 999 ? 999 : in[i]);
+        }
+        if (from >= 0)
+            note("video_secs sid=%lld from=%lld in=%s", num("sid", -1), from * 1000, fr);
+    }
     if (write_minute(row, end, now_s, latency) && first_new)
         vd.first_shown = first_new;
     gap_rows(end, latency != NULL);
@@ -914,6 +932,7 @@ void video_sample(const char *transport, enum sample_point point)
         vd.input_from = wpp_now_ms();
         vd.short_from = vd.input_from / 60000;
         vd.done = vd.input_from / 1000 - 1;
+        vd.start_s = vd.input_from / 1000;
         vd.worst_at = 0;
         /* H6: a record already ended when this session starts is an earlier session's (a restarted
          * daemon finds it on disk): its first picture is not this session's */

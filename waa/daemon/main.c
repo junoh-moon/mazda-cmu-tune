@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
-enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
+enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, REDIAL_DEAD_MS = 2000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 enum { HANDSFREE_SIGNAL_MS = 200 };
 /* prepare_start reads the AP's facts again only when the arm's own reading is older than this. A local arm (the
    listener exists: every arm after the boot listen) is answered by the shim's control thread, normally within 0.2 s
@@ -1247,6 +1247,18 @@ static void session_tick(int revents, int check_shim)
     }
     if (d.phase == WAIT_AP && !d.ap_released && ap_marker_ready() && now >= d.retry_arm)
         arm();
+    /* F1 (uploads xSJc boot 92, ws68 boot 95): the phone dialled again while its old session is live and that
+       session's TCP is dead (no data, no ACK, an RTO running). End it now instead of waiting about 10 s for
+       the receiver's ping timeout, then offer the held dial. A Bluetooth close alone is not enough. */
+    if (held_replacement() && d.active) {
+        long long dead = receiver_dead_ms();
+        if (dead >= REDIAL_DEAD_MS) {
+            note("redial_teardown dead_ms=%lld", dead);
+            finish("phone-redialled", 0);
+            rearm_replacement();
+            return;
+        }
+    }
     if (d.phase >= WAIT_ARM && (check_shim || (d.fallback_due && now >= d.fallback_due) ||
                                 (d.activation_due && now >= d.activation_due)))
         receiver_tick();

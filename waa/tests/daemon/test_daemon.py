@@ -1266,6 +1266,54 @@ class Trial(unittest.TestCase):
         self.logged("offer_after_hold_ms=")
         self.assertNotIn("offered=0", self.log())
 
+    def live_redial(self, quiet, retrans, ack):
+        """A projected wireless session, then the phone dials again (held: session-live) while the receiver's
+        connection shows the given TCP_INFO; returns the held replacement link and the old session's socket."""
+        self.radio_session_fixture()
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        self.hangup()
+        m2, replacement = self.connect()
+        self.addCleanup(os.close, m2)
+        self.expect_hold(replacement)
+        self.logged("reason=session-live")
+        self.tcp_info(quiet, retrans, ack)
+        return replacement, tcp
+
+    def test_live_redial_ends_a_dead_session_early(self):
+        """F1, uploads xSJc boot 92 and ws68 boot 95: the phone dialled again while its old session's TCP was
+        dead (no data, no ACK, RTO running); the car waited for the receiver's ~10 s ping timeout before
+        offering the dial. With the connection dead for 2 s the old session ends and the dial gets its
+        StartRequest."""
+        replacement, _ = self.live_redial(3000, 2, 3000)
+        self.logged("redial_teardown dead_ms=3000")
+        self.logged("finish reason=phone-redialled")
+        self.expect_start(replacement, 6)
+        self.logged("offer_after_hold_ms=")
+        self.assertIn("end", self.shim.lines)
+
+    def keeps_live_session(self, quiet, retrans, ack):
+        replacement, tcp = self.live_redial(quiet, retrans, ack)
+        replacement.quiet(3)
+        self.assertNotIn("redial_teardown", self.log())
+        self.assertNotIn("end", self.shim.lines)
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.expect_start(replacement, 6)
+
+    def test_live_redial_keeps_a_session_without_rto(self):
+        """F1 control: quiet but no retransmission timeout running is the session-live hold of v1.6.12;
+        the session ends only when the receiver says so."""
+        self.keeps_live_session(3000, 0, 3000)
+
+    def test_live_redial_keeps_a_session_that_still_acks(self):
+        """F1 control: the phone still ACKs (100 ms ago) though no data came: not dead."""
+        self.keeps_live_session(3000, 2, 100)
+
     @staticmethod
     def write_video(aac, sid, ended, starts, frames):
         lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))
@@ -5405,6 +5453,9 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             f"   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:{rxq:08X} 00:00000000 00000000     0        0 8 1\n"
             "   2: 0100007F:0035 0100007F:D431 01 00000000:00FFFFFF 00:00000000 00000000     0        0 9 1\n"))
         self.tcp(0)
+        # TCP_INFO of that connection: ms since the phone's last data, the RTO count, ms since its last ACK
+        self.tcp_info = lambda quiet, retrans, ack: diag.write_text(
+            f"192.168.53.1 5288 192.168.53.100 50000 0 {quiet} {retrans} {ack}\n")
         (proc / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 600 0 GIC  VPU_CODEC_IRQ\n")
         wlan = self.root / "wlan0"

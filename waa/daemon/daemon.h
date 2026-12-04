@@ -102,6 +102,7 @@ struct tcp_now {
     int expires_ms;  /* type 1 and within TCP_RTO_MAX, -1 otherwise */
 };
 const struct tcp_now *receiver_tcp(void);
+long long receiver_dead_ms(void); /* resources.c: quiet with an RTO running, else -1 */
 /* A wireless session's end as the receiver connection saw it, for the shim_ended row: one lookup now,
    " quiet_ms=<since the last inbound data byte> tcp=<the connection's state>" ("" without a session). */
 void link_end_fields(char *out, size_t cap);

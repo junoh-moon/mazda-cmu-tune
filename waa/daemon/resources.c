@@ -1064,6 +1064,15 @@ const struct tcp_now *receiver_tcp(void)
 {
     return &tcp_last;
 }
+/* How long the receiver connection has been dead as last sampled: no inbound data and no ACK from the phone,
+   with a retransmission timeout running (tcpi_retransmits); -1 without a session, TCP_INFO or a running RTO. */
+long long receiver_dead_ms(void)
+{
+    const struct tcp_now *t = &tcp_last;
+    if (!wl.on || !t->valid || !t->retransmits)
+        return -1;
+    return t->last_data_recv < t->last_ack_recv ? t->last_data_recv : t->last_ack_recv;
+}
 /* struct tcp_info of 3.0 (include/linux/tcp.h): the bytes state, ca_state, retransmits, probes, backoff,
    options, the window scales, then 32-bit words from offset 8: rto (v[2]), ato, snd_mss, rcv_mss,
    unacked (v[6]), sacked, lost, retrans, fackets, last_data_sent, last_ack_sent, last_data_recv (v[13]),

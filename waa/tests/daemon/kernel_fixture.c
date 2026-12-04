@@ -697,7 +697,8 @@ static const char *fixture_file(const char *name, const char *sub)
    3.0 kernel takes it; cookie "none") is answered with an inet_diag_msg whose
    idiag_rqueue is rxq, anything else with NLMSG_ERROR -ENOENT. An optional sixth
    field, ms since the phone's last data, adds INET_DIAG_INFO (3.0's 104-byte
-   struct tcp_info, only tcpi_last_data_recv set) so the daemon can see a stall.
+   struct tcp_info, only tcpi_last_data_recv set) so the daemon can see a stall; optional seventh and
+   eighth fields set tcpi_retransmits and tcpi_last_ack_recv (a dead connection).
    The reply goes through a Unix datagram pair standing for the netlink socket. */
 static int diag_fd = -1, diag_peer = -1;
 
@@ -1205,12 +1206,12 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
     if (fd < 0 || fd != diag_fd)
         return real(fd, buf, n, flags, to, len);
     const unsigned char *q = buf;
-    uint32_t want_l = 0, want_r = 0, rxq = 0, quiet = 0;
+    uint32_t want_l = 0, want_r = 0, rxq = 0, quiet = 0, retrans = 0, ack = 0;
     unsigned lport = 0, rport = 0;
     char l[32], r[32];
     FILE *f = __real_fopen(getenv("WAA_TEST_DIAG"), "r");
-    int fields = f ? fscanf(f, "%31s %u %31s %u %u %u", l, &lport, r, &rport, &rxq, &quiet) : 0;
-    int have = fields >= 5, info = fields == 6;
+    int fields = f ? fscanf(f, "%31s %u %31s %u %u %u %u %u", l, &lport, r, &rport, &rxq, &quiet, &retrans, &ack) : 0;
+    int have = fields >= 5, info = fields >= 6;
     if (f)
         fclose(f);
     if (have) {
@@ -1246,6 +1247,8 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
             memcpy(out + 16 + 72, &alen, 2);
             memcpy(out + 16 + 74, &atype, 2);
             memcpy(out + 16 + 76 + 13 * 4, &quiet, 4);
+            out[16 + 76 + 2] = (unsigned char)retrans;
+            memcpy(out + 16 + 76 + 14 * 4, &ack, 4);
         }
     } else {
         int32_t err = -ENOENT;

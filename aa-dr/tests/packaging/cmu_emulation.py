@@ -174,7 +174,9 @@ def export_command_baselines(root):
         require_mounts_link(root)
         result = subprocess.run(['/usr/sbin/chroot', str(root), '/bin/sh', '-c', command],
                                 env=guest_environment(), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=15)
+                                # stdout only: since e9de8036 the export keeps a
+                                # command's stderr out of the archive.
+                                stderr=subprocess.DEVNULL, timeout=15)
         results[key] = (result.returncode, result.stdout)
         print('Stock diagnostic baseline: ' + json.dumps(
             dict(command=key, exit=result.returncode, bytes=len(result.stdout),

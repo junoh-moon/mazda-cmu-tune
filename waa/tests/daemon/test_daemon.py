@@ -1241,6 +1241,31 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected")
         self.assertRegex(self.log(), r"finish reason=disconnected .*pre_offer_frames=8:1")
 
+    def test_live_redial_offered_when_session_disconnects(self):
+        """Car upload xSJc, boot 92: the phone left the Wi-Fi and dialled again while the session was live.
+        The dial was held (session-live). When the receiver ended that session as disconnected, the held
+        dial must get its StartRequest at once, not stay held until the phone gives up (62 s on the car)."""
+        self.start(ready=False)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        link.send(phone.frame(8))
+        link.expect(9, 2)
+        self.logged("ap_start bds=")
+        (self.ap / "ready").touch()
+        self.logged("reply=listen-ok", 20)
+        tcp = self.happy(link)
+        self.hangup()
+        m2, replacement = self.connect()
+        self.addCleanup(os.close, m2)
+        self.expect_hold(replacement)
+        self.logged("reason=session-live")
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.expect_start(replacement, 6)
+        self.logged("offer_after_hold_ms=")
+        self.assertNotIn("offered=0", self.log())
+
     @staticmethod
     def write_video(aac, sid, ended, starts, frames):
         lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))

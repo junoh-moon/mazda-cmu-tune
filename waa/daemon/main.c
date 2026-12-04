@@ -496,11 +496,14 @@ static void finish(const char *reason, int failed)
         retire_offer();
 }
 
-static void fail_handoff(const char *reason)
+static int held_replacement(void)
 {
-    int replacement = d.phase == OFFERED && d.hold_only && d.pty >= 0 && d.device == d.offer_device;
-    finish(reason, 1);
-    if (!replacement || d.record.stopped || d.wired || d.shim_exit || stopping)
+    return d.phase == OFFERED && d.hold_only && d.pty >= 0 && d.device == d.offer_device;
+}
+
+static void rearm_replacement(void)
+{
+    if (d.record.stopped || d.wired || d.shim_exit || stopping)
         return;
     /* Preserve this PTY's completed hold, parser and first-frame deadline.
        arm() waits for retirement and checks the normal admission fences. */
@@ -511,6 +514,14 @@ static void fail_handoff(const char *reason)
     d.creds_requested = d.creds_written = 0;
     d.event_rows = d.suppressed = 0;
     listen_dial(1);
+}
+
+static void fail_handoff(const char *reason)
+{
+    int replacement = held_replacement();
+    finish(reason, 1);
+    if (replacement)
+        rearm_replacement();
 }
 
 /* Retry transient admission failures on this dial after retiring any old arm. */
@@ -996,8 +1007,14 @@ static void receiver_tick(void)
         note("shim_ended reason=%s detail=%s%s", s.last_end, s.detail, who);
         if (!d.active && strcmp(s.last_end, "usb-aa-attach"))
             fail_handoff(s.last_end);
-        else
+        else {
+            /* A dial held while this session was live (session-live) is the phone coming back:
+               offer it now that the receiver has dropped the session (upload xSJc boot 92). */
+            int replacement = held_replacement() && !strcmp(s.last_end, "disconnected");
             finish(s.last_end, 0);
+            if (replacement)
+                rearm_replacement();
+        }
     } else if (strcmp(s.serial, d.serial)) {
         d.owned = 0;
         finish("shim-identity-changed", 1);

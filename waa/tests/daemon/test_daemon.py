@@ -1265,6 +1265,23 @@ class Trial(unittest.TestCase):
         self.expect_start(replacement, 6)
         self.logged("offer_after_hold_ms=")
         self.assertNotIn("offered=0", self.log())
+        self.check_rearm_steps("disconnected")
+
+    def check_rearm_steps(self, reason):
+        """ws68 boot 95: 3.15 s from finish to the re-offer, of it 0.8 s the AP status. The rearm_steps row
+        gives the start and end of each synchronous step between them, in order, all on the log's clock."""
+        self.logged("rearm_steps ")
+        m = re.search(r"^(\d+) rearm_steps reason=(\S+) fin=(\d+)/(\d+) snap=(\d+)/(\d+) retired=(\d+|-) "
+                      r"rearm=(\d+) arm=(\d+)/(\d+) blocked=(\S+) ap=(\d+|-)/(\d+|-) armed=(\d+) ack=(\d+) "
+                      r"write=(\d+)$", self.log(), re.M)
+        self.assertIsNotNone(m, self.log()[-3000:])
+        self.assertEqual(m[2], reason)
+        at = lambda i: int(m[i])
+        steps = [at(3), at(4), at(5), at(6), at(8), at(9), at(14), at(15), at(16)]
+        self.assertEqual(steps, sorted(steps), m[0])
+        self.assertEqual(at(16), at(1))
+        if m[7] != "-":
+            self.assertLessEqual(at(7), at(14))  # arm() waits for the old offer's retirement
 
     def live_redial(self, quiet, retrans, ack):
         """A projected wireless session, then the phone dials again (held: session-live) while the receiver's
@@ -1295,6 +1312,7 @@ class Trial(unittest.TestCase):
         self.expect_start(replacement, 6)
         self.logged("offer_after_hold_ms=")
         self.assertIn("end", self.shim.lines)
+        self.check_rearm_steps("phone-redialled")
 
     def keeps_live_session(self, quiet, retrans, ack):
         replacement, tcp = self.live_redial(quiet, retrans, ack)

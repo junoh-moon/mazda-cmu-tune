@@ -348,8 +348,19 @@ static void stop_offers(const char *reason)
     }
 }
 
+/* rearm_steps (ws68 boot 95: 3.15 s from finish to a held dial's offer, 0.8 s of it the AP status): the
+   start and end of each synchronous step between the last finish() and a re-armed dial's StartRequest, on
+   the log's clock; one row at that write. Plain stores, nothing read for it. */
+static struct {
+    int64_t fin0, fin1, snap0, snap1, retired, rearm, arm0, ap0, ap1, armed;
+    unsigned calls;
+    char finish[24], blocked[24];
+} rt;
+
 static void drop_arm(void)
 {
+    if (d.retiring)
+        rt.retired = wpp_now_ms();
     d.owned = d.pending = d.retiring = d.end_pending = 0;
 }
 
@@ -424,6 +435,9 @@ static void retire_offer(void)
 
 static void finish(const char *reason, int failed)
 {
+    memset(&rt, 0, sizeof rt);
+    rt.fin0 = wpp_now_ms();
+    snprintf(rt.finish, sizeof rt.finish, "%s", reason);
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
     if (d.active) {
@@ -477,10 +491,12 @@ static void finish(const char *reason, int failed)
         record_offers_stopped("ap-retry-exhausted");
     if (charged || retry_exhausted)
         snapshot_first_next();
+    rt.fin1 = rt.snap0 = wpp_now_ms();
     if ((offered && strcmp(reason, "probe")) || (failed && d.pending_ready_ms))
         snapshot(reason);
     else
         snapshot_soon(reason);
+    rt.snap1 = wpp_now_ms();
     d.active = d.joined = 0;
     d.fallback_due = 0;
     d.starting = d.connected_at = d.activation_due = 0;
@@ -507,6 +523,7 @@ static void rearm_replacement(void)
         return;
     /* Preserve this PTY's completed hold, parser and first-frame deadline.
        arm() waits for retirement and checks the normal admission fences. */
+    rt.rearm = wpp_now_ms();
     d.phase = WAIT_AP;
     d.blocked = NULL;
     d.hold_only = d.peer_data = 0;
@@ -689,7 +706,18 @@ static int arm_memory_ok(void)
     return 1;
 }
 
+static void arm_traced(void);
 static void arm(void)
+{
+    int tracing = rt.rearm && !rt.armed;
+    if (tracing && !rt.arm0)
+        rt.arm0 = wpp_now_ms();
+    rt.calls += tracing;
+    arm_traced();
+    if (tracing && d.blocked)
+        snprintf(rt.blocked, sizeof rt.blocked, "%s", d.blocked);
+}
+static void arm_traced(void)
 {
     struct receiver s;
     if (d.recovery || d.retiring) {
@@ -723,10 +751,15 @@ static void arm(void)
     }
     d.ap_generation = 0;
     int age = ap_ready_proof(d.ready, d.ip, d.mac, &d.freq, &d.ap_generation, AP_DEFAULT_MHZ, AP_FACTS_FRESH_MS);
+    if (age < 0)
+        rt.ap0 = wpp_now_ms();
     if (age < 0 && ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS, AP_DEFAULT_MHZ)) {
+        rt.ap1 = wpp_now_ms();
         defer_admission("ap-facts");
         return;
     }
+    if (age < 0)
+        rt.ap1 = wpp_now_ms();
     d.ap_facts_at = wpp_now_ms() - (age < 0 ? 0 : age);
     d.blocked = NULL;
     if (!arm_memory_ok())
@@ -750,6 +783,8 @@ static void arm(void)
     d.cmd_seq = s.cmd_seq;
     d.ended = s.ended;
     d.arm_until = wpp_now_ms() + 8000;
+    if (rt.rearm && !rt.armed)
+        rt.armed = wpp_now_ms();
     d.phase = WAIT_ARM;
     if (wpp_now_ms() >= d.next_lapse)
         note("arm_pending device=%u listen_boot=1", d.device);
@@ -1313,6 +1348,21 @@ static void session_tick(int revents, int check_shim)
                 d.frame_left = 0;
                 if (d.held)
                     note("offer_after_hold_ms=%lld", (long long)(written - d.held));
+                if (rt.armed) {
+                    char retired[24] = "-", ap0[24] = "-", ap1[24] = "-";
+                    if (rt.retired)
+                        snprintf(retired, sizeof retired, "%lld", (long long)rt.retired);
+                    if (rt.ap0)
+                        snprintf(ap0, sizeof ap0, "%lld", (long long)rt.ap0);
+                    if (rt.ap1)
+                        snprintf(ap1, sizeof ap1, "%lld", (long long)rt.ap1);
+                    note_at(written, "rearm_steps reason=%s fin=%lld/%lld snap=%lld/%lld retired=%s rearm=%lld "
+                            "arm=%lld/%u blocked=%s ap=%s/%s armed=%lld ack=%lld write=%lld",
+                            rt.finish, (long long)rt.fin0, (long long)rt.fin1, (long long)rt.snap0, (long long)rt.snap1, retired, (long long)rt.rearm,
+                            (long long)rt.arm0, rt.calls, rt.blocked[0] ? rt.blocked : "-", ap0, ap1, (long long)rt.armed,
+                            (long long)d.arm_ack_ms, (long long)written);
+                    memset(&rt, 0, sizeof rt);
+                }
                 if (stream_offer_start()) /* stream.c: this session's counts start here; arm the 1 s verdict poll */
                     d.next_aac = now + 1000;
                 d.phase = OFFERED;

@@ -1066,12 +1066,21 @@ const struct tcp_now *receiver_tcp(void)
 }
 /* How long the receiver connection has been dead as last sampled: no inbound data and no ACK from the phone,
    with a retransmission timeout running (tcpi_retransmits); -1 without a session, TCP_INFO or a running RTO. */
-long long receiver_dead_ms(void)
+static long long dead_for(const struct tcp_now *t)
 {
-    const struct tcp_now *t = &tcp_last;
-    if (!wl.on || !t->valid || !t->retransmits)
+    if (!t->valid || !t->retransmits)
         return -1;
     return t->last_data_recv < t->last_ack_recv ? t->last_data_recv : t->last_ack_recv;
+}
+long long receiver_dead_ms(void)
+{
+    if (!wl.on || dead_for(&tcp_last) < 0)
+        return -1;
+    /* The cache can be a second old or a previous connection's: confirm with one lookup of this session's
+       connection now (still established, still dead), before anything is ended on it. */
+    if (receiver_rxq() < 0 || wl_state != 1)
+        return -1;
+    return dead_for(&tcp_last);
 }
 /* struct tcp_info of 3.0 (include/linux/tcp.h): the bytes state, ca_state, retransmits, probes, backoff,
    options, the window scales, then 32-bit words from offset 8: rto (v[2]), ato, snd_mss, rcv_mss,

@@ -39,7 +39,7 @@ static struct {
     struct wpp_hu hu;
     enum phase phase;
     pid_t recovery;
-    int pty, owned, active, peer_data, fatal, connected_status, pending, retiring, end_pending,
+    int pty, owned, active, peer_data, fatal, connected_status, pending, retiring, end_pending, end_resume,
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
@@ -422,7 +422,8 @@ static void retire_offer(void)
         if (!refused && !strcmp(s.state, "idle") && !terminal(&s))
             return;
         if (!refused && strcmp(s.state, "idle") && !strcmp(s.serial, d.serial)) {
-            if (shim_command("end\n"))
+            /* F1: the shim owes the picture/media resume as after a ping end (end-resume) */
+            if (shim_command(d.end_resume ? "end-resume\n" : "end\n"))
                 return;
             d.end_pending = 1;
             d.cmd_seq = s.cmd_seq;
@@ -1289,7 +1290,9 @@ static void session_tick(int revents, int check_shim)
         long long dead = receiver_dead_ms();
         if (dead >= REDIAL_DEAD_MS) {
             note("redial_teardown dead_ms=%lld", dead);
-            finish("phone-redialled", 0);
+            d.end_resume = 1;
+            finish("phone-redialled", 0); /* retire_offer sends the end here or never */
+            d.end_resume = 0;
             rearm_replacement();
             return;
         }

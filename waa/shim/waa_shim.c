@@ -1063,7 +1063,7 @@ static struct {               /* g_mx */
     int passed, rc[2];
     /* rows for the control thread: latch, resume (called or why not), play (window closed) */
     int row_latch, row_resume, row_play;
-    const char *resume_why, *play_why;
+    const char *resume_why, *play_why, *end_why; /* end_why: the latch's end, ping or redial */
     long long after;
     int same, res_v, res_a;
 } R;
@@ -1118,6 +1118,7 @@ static void rx_latch_locked(const struct rx_snap *n, int acc)
     snprintf(R.serial, sizeof R.serial, "%s", O.serial);
     snprintf(R.name, sizeof R.name, "%s", R.cur_attempt == O.attempt ? R.cur_name : "");
     R.latched = R.v || R.a;
+    R.end_why = "ping";
     R.row_latch = 1;
     O.seq++;
 }
@@ -1972,12 +1973,26 @@ static void handle_line(char *l)
     const char *prev = g_last_cmd;
     if (!strncmp(l, "arm ", 4)) deferred = cmd_arm(l + 4);
     else if (!strncmp(l, "listen ", 7)) deferred = cmd_listen(l + 7);
-    else if (!strcmp(l, "end")) {
+    else if (!strcmp(l, "end") || !strcmp(l, "end-resume")) {
+        /* end-resume: the daemon ends a session whose phone has dialled again over a dead connection (F1);
+         * owe the same picture/media resume as the ping watchdog's end would (RX latch), or keep its latch */
+        int keep = l[3] == '-';
+        struct rx_snap snap = {0, 0, 0, 0};
+        int snapped = keep && g_rx.resume && g_pin == PIN_OK && !O.retired;
+        if (snapped) rx_snapshot(&snap);
         LOCK();
+        int acc = g_acm ? *(volatile int *)(g_acm + WAA_ACM_ACC) : WAA_ACC_KEEPS_RESUME;
+        if (snapped && !R.latched && current_wireless_locked() && O.state == ST_ACTIVE && O.activated &&
+            acc != WAA_ACC_KEEPS_RESUME)
+        {
+            rx_latch_locked(&snap, acc);
+            R.end_why = "redial";
+        }
         end_locked(END_CONTROL, 0);
-        rx_cancel_locked("end");
+        if (keep && R.latched) rx_close_locked("end");
+        else rx_cancel_locked("end");
         UNLOCK();
-        g_last_cmd = "end";
+        g_last_cmd = keep ? "end-resume" : "end";
     } else if (!strcmp(l, "status")) g_last_cmd = "status";
     else g_last_cmd = "unknown-command";
     if (deferred) { g_last_cmd = prev; lg("cmd -> deferred to the worker\n"); return; }
@@ -2032,7 +2047,7 @@ static void log_recovery(void)
     R.row_latch = R.row_resume = R.row_play = 0;
     UNLOCK();
     if (l)
-        lg("recover-latch end=ping v=%d a=%d media_focus=%d playing=%d acc=%d -> %s\n", c.v, c.a, c.focus, c.playing,
+        lg("recover-latch end=%s v=%d a=%d media_focus=%d playing=%d acc=%d -> %s\n", c.end_why ? c.end_why : "ping", c.v, c.a, c.focus, c.playing,
            c.acc, c.v || c.a ? "resume owed" : "nothing to resume");
     if (r && !c.resume_why)
         lg("recover-resume called v=%d a=%d after_ms=%lld phone=same play_window=%s\n", c.res_v, c.res_a, c.after,

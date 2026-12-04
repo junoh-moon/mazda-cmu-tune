@@ -210,9 +210,9 @@ class Shim:
                             self.reason, self.detail = "none", 0
                             self.reply = "arm-ok"
                             self.save("armed")
-                    elif line == "end":
+                    elif line in ("end", "end-resume"):
                         self.close_tcp()
-                        self.reply = "end"
+                        self.reply = line
                         self.save("idle", "control", 0)
                     else:
                         raise ValueError(line)
@@ -1283,9 +1283,10 @@ class Trial(unittest.TestCase):
         if m[7] != "-":
             self.assertLessEqual(at(7), at(14))  # arm() waits for the old offer's retirement
 
-    def live_redial(self, quiet, retrans, ack):
+    def live_redial(self, quiet, retrans, ack, before=None):
         """A projected wireless session, then the phone dials again (held: session-live) while the receiver's
-        connection shows the given TCP_INFO; returns the held replacement link and the old session's socket."""
+        connection shows the given TCP_INFO (`before`: what the per-second sample saw before the dial);
+        returns the held replacement link and the old session's socket."""
         self.radio_session_fixture()
         self.start()
         m, link = self.connect()
@@ -1293,6 +1294,10 @@ class Trial(unittest.TestCase):
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
         self.logged("shim=active")
+        if before:
+            self.tcp_info(*before)
+            time.sleep(1.5)  # at least one per-second sample caches it
+            self.tcp_info(quiet, retrans, ack)
         self.hangup()
         m2, replacement = self.connect()
         self.addCleanup(os.close, m2)
@@ -1311,14 +1316,17 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=phone-redialled")
         self.expect_start(replacement, 6)
         self.logged("offer_after_hold_ms=")
-        self.assertIn("end", self.shim.lines)
+        # the shim owes the picture/media resume as after the receiver's ping end (codex s203 P1)
+        self.assertIn("end-resume", self.shim.lines)
+        self.assertNotIn("end", self.shim.lines)
         self.check_rearm_steps("phone-redialled")
 
-    def keeps_live_session(self, quiet, retrans, ack):
-        replacement, tcp = self.live_redial(quiet, retrans, ack)
+    def keeps_live_session(self, quiet, retrans, ack, before=None):
+        replacement, tcp = self.live_redial(quiet, retrans, ack, before)
         replacement.quiet(3)
         self.assertNotIn("redial_teardown", self.log())
         self.assertNotIn("end", self.shim.lines)
+        self.assertNotIn("end-resume", self.shim.lines)
         tcp.close()
         self.logged("finish reason=disconnected")
         self.expect_start(replacement, 6)
@@ -1327,6 +1335,11 @@ class Trial(unittest.TestCase):
         """F1 control: quiet but no retransmission timeout running is the session-live hold of v1.6.12;
         the session ends only when the receiver says so."""
         self.keeps_live_session(3000, 0, 3000)
+
+    def test_live_redial_keeps_a_session_that_recovered_since_the_sample(self):
+        """codex s203 P2: the per-second sample saw the connection dead, then data and ACKs came back before
+        the phone dialled; a fresh lookup at the dial must keep the session."""
+        self.keeps_live_session(20, 0, 10, before=(3100, 2, 3100))
 
     def test_live_redial_keeps_a_session_that_still_acks(self):
         """F1 control: the phone still ACKs (100 ms ago) though no data came: not dead."""

@@ -1450,6 +1450,41 @@ static void rx_no_play_without_media(void)
     ok("RX3 paused media or no media focus: the projection only (ResumeLastMode(1, 0)), no PLAY window; the media alone: "
        "(0, 1); neither: no call");
 }
+/* codex s203 P1: the daemon ends a dead session for the same phone's redial (F1) with end-resume */
+static void rx_redial_end(void)
+{
+    rx_on(1, 1, 1);
+    CHECK(rx_session("bca:10", 1), "%s", rec);
+    cmd("end-resume");
+    CHECK(R.latched && R.v == 1 && R.a == 1 && !strcmp(R.end_why, "redial"), "latch %d v %d a %d", R.latched, R.v, R.a);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f); /* the receiver's late ping end keeps the latch (no second snapshot) */
+    CHECK(R.latched && !has("RES:"), "%s", rec);
+    rec[0] = 0;
+    CHECK(rx_session("bca:10", 1), "%s", rec);
+    worker_service();
+    CHECK(count_tok("RES:1:1:0:acm") == 1 && !R.latched, "resume calls: %s", rec);
+    /* a ping end first, then the daemon's end-resume: the ping's latch stays */
+    rx_on(1, 0, 0);
+    rx_session("bca:10", 1);
+    dispatch(WAA_ST_DISCONNECTED, 0x10f);
+    CHECK(R.latched && !strcmp(R.end_why, "ping"), "%s", rec);
+    cmd("end-resume");
+    dispatch(WAA_ST_INVALID, 0);
+    CHECK(R.latched && R.v == 1 && R.a == 0 && !strcmp(R.end_why, "ping"), "ping latch lost: %s", rec);
+    /* a plain end still owes nothing */
+    rx_on(1, 1, 1);
+    rx_session("bca:10", 1);
+    cmd("end");
+    CHECK(!R.latched, "plain end latched");
+    /* ACC state 1 keeps the stock resume info: no latch on end-resume either */
+    rx_on(1, 1, 1);
+    rx_session("bca:10", 1);
+    rx_acc(1);
+    cmd("end-resume");
+    CHECK(!R.latched, "end-resume latched with ACC 1");
+    ok("RX7 the daemon's end-resume (F1 redial) latches like a ping end, keeps an earlier ping latch, resumes once; "
+       "plain end and ACC 1 latch nothing");
+}
 static void rx_only_the_ping_end(void)
 {
     struct { uint32_t st, detail; int acc, activated; const char *what; } c[] = {
@@ -1920,6 +1955,7 @@ int main(int argc, char **argv)
     rx_deferred_play();
     rx_no_play_without_media();
     rx_only_the_ping_end();
+    rx_redial_end();
     rx_cancels();
     rx_fingerprint();
     memset(&g_rx, 0, sizeof g_rx); /* the cases below run with the feature off */

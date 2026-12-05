@@ -327,9 +327,11 @@ exit "$rc"
         rc, out = self.r.sh('awk -v action=add -f /tmp/mnt/sda1/edit_autostart.awk '
                              '/usr/bin/autostart > /tmp/base-script', 'base editor')
         self.assertEqual(rc, 0, out)
-        # Golden digest of the same OEM input and editor at 987dcab.
+        # Golden digest of the same OEM input and editor at 987dcab, updated on
+        # 2026-12-06 for the one changed line: start_collector.sh runs in the
+        # background (was abffaa6f...).
         self.assertEqual(hashlib.sha256((self.r.root / 'tmp/base-script').read_bytes()).hexdigest(),
-                         'abffaa6ff43b480e8a7fd2aa6e5cb6e3faddbf291f8c2f1859dceb84a33c420a')
+                         '3db08f5b914794630ce5ff9f7c0a92e3a1149476979ba2f663f18ca77710931e')
 
     def test_once_and_timeout(self):
         self.run_launch()

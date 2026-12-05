@@ -429,7 +429,13 @@ class Install(unittest.TestCase):
                                    'startup_diagnostics.sh', 'trial_status.awk'})
         scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()
                              if k != 'data_persist/mx5-aa-dr/logs/install.log'}   # the new install record
-        self.assertEqual(scripts(tree(self.root)), scripts(tree(old.root)))
+        # 2026-12-06: the autostart block starts the collector in the background;
+        # the reference's foreground line is that one line, nothing else.
+        old_tree = {k: (v[:2] + (v[2].replace(
+            b'/bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 || :',
+            b"( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 )"
+            b' </dev/null >/dev/null 2>&1 &'),) if v[0] == 'file' else v) for k, v in tree(old.root).items()}
+        self.assertEqual(scripts(tree(self.root)), scripts(old_tree))
         reference = scripts(self.aa_dr_tree(self.i))
         big = b'x' * (2 * 1024 * 1024 + 1)
         cases = {

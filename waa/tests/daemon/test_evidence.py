@@ -355,6 +355,44 @@ class Evidence(test_daemon.Trial):
         # adv5 codex-b control 4: the copies hold the OEM bytes, not just the names.
         self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 6)])
 
+    def test_a_refused_start_still_keeps_the_ring(self):
+        # Car boot 109 (2026-12-05): the launcher refused the daemon and the
+        # ring dropped log_0000-0010 (900 s) before SAVE LOGS. The launcher
+        # now runs this keeper instead: the same looks, no daemon, no rows
+        # (the save's receipt binds daemon.log), until a stop marker.
+        keep = self.archives(count=3)
+        self.state.mkdir(mode=0o700)
+        boot = "6f0cc61d-98aa-4653-b2b4-02d507da91ab"
+        (self.root / "boot_id").write_text(boot + "\n")
+        env = dict(self.env, WAA_BOOT_ID=str(self.root / "boot_id"))
+        keeper = test_daemon.subprocess.Popen(test_daemon.DAEMON + ["--oem-keep"], env=env)
+        self.addCleanup(lambda: keeper.poll() is not None or (keeper.kill(), keeper.wait()))
+        ring = self.root / "running"
+
+        def kept():
+            names = sorted(p.name for p in keep.iterdir() if not p.name.startswith(".")) if keep.exists() else []
+            for name in names:
+                seq, b, segment = name.split(".", 2)
+                self.assertEqual((len(seq), b), (6, boot), name)
+                if (ring / segment).exists():
+                    self.assertEqual((keep / name).read_bytes(), (ring / segment).read_bytes(), name)
+            return [name.split(".", 2)[2] for name in names]
+
+        wait_for(lambda: len(kept()) == 3, 10)
+        (ring / "log_0001.tar.gz").unlink()
+        finished(ring / "log_0004.tar.gz", b"\x04" * 20000)
+        wait_for(lambda: len(kept()) == 4, 10)
+        self.assertEqual(kept(), [f"log_{i:04}.tar.gz" for i in range(1, 5)])
+        self.assertIsNone(keeper.poll())
+        (self.state / "daemon.stop").touch()
+        self.assertEqual(keeper.wait(10), 0)
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ["daemon.stop"])
+        # Without the stock ring (not a CMU) there is nothing to keep.
+        (self.state / "daemon.stop").unlink()
+        env["WAA_OEM_LOG"] = str(self.root / "absent/log")
+        self.assertEqual(test_daemon.subprocess.run(test_daemon.DAEMON + ["--oem-keep"], env=env,
+                                                    timeout=10).returncode, 0)
+
 
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromNames(

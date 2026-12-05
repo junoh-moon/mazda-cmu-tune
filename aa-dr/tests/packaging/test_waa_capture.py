@@ -827,6 +827,14 @@ class WirelessEvidence(unittest.TestCase):
         with tarfile.open(partial) as tar:
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/startup-stage.txt')).read(),
                              b'snapshot_start\n')
+        # A start the launcher refused (car boot 109) names only that stage.
+        partial.unlink()
+        (f.base / 'guard/waa-startup').write_text(
+            'boot=a1234567-0123-4321-aaaa-bbbbbbbbbbbb refused\nfailed=launch_sm_argv\n')
+        self.assertNotEqual(f.run_export().returncode, 0)
+        partial, = f.dest.glob('*.partial')
+        with tarfile.open(partial) as tar:
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/startup-stage.txt')).read(), b'refused\n')
 
     def test_final_archive_rename_failure_cannot_authorize_reclamation(self):
         f = self.fixture(test_debug_export.DebugExportTests)
@@ -992,6 +1000,47 @@ class WirelessEvidence(unittest.TestCase):
         self.assertEqual(archive.read_bytes(), first)
         r = f.run_export()
         self.assertIn('wireless_oem_released=0 bytes=0', r.stdout, r.stderr)
+
+    def saved_report(self, f):
+        for old in f.dest.glob('mx5dr-logs-*'):
+            old.unlink()
+        r = f.run_export()
+        self.assertIn('wireless_export=verified', r.stdout, r.stderr)
+        with f.archive(r) as tar:
+            return tar.extractfile(f.member(tar, 'collection.txt')).read().decode()
+
+    def test_save_names_the_stock_segments_it_lacks(self):
+        # Car boot 109 (2026-12-05): no daemon ran, nothing kept the ring's
+        # oldest segments, and the save said wireless_oem_kept=0 beside
+        # wireless_complete=yes. The save now names the stock segments of
+        # each boot it holds neither kept nor from the ring, and is partial.
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        ring = f.root / 'var/log/running_log'
+        ring.mkdir(parents=True)
+        (ring / 'log').write_text('live\n')
+        for n in (11, 12):
+            (ring / ('log_%04d.tar.gz' % n)).write_bytes(bytes([n]) * 1000)
+        report = self.saved_report(f)
+        self.assertIn('wireless_oem_missing.%s=0000-0010\n' % boot, report)
+        self.assertIn('wireless_oem_complete=no\n', report)
+        # (diagnostic_partial=1 follows; this fixture is partial anyway.)
+        # Kept 0000-0010 of this boot and the ring's 0011-0012: whole.
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+        for n in range(11):
+            (keep / ('%06d.%s.log_%04d.tar.gz' % (n + 1, boot, n))).write_bytes(b'k' * 100)
+        report = self.saved_report(f)
+        self.assertNotIn('wireless_oem_missing', report)
+        self.assertIn('wireless_oem_complete=yes\n', report)
+        # An earlier boot's kept segments say what of that boot is gone.
+        for seq, n in ((12, 0), (13, 2), (14, 3), (15, 5)):
+            (keep / ('%06d.%s.log_%04d.tar.gz' % (seq, self.OLD_BOOT, n))).write_bytes(b'o' * 100)
+        report = self.saved_report(f)
+        self.assertIn('wireless_oem_missing.%s=0001,0004\n' % self.OLD_BOOT, report)
+        self.assertIn('wireless_oem_complete=no\n', report)
 
     def test_a_segment_kept_after_the_listing_stays_for_the_next_save(self):
         f = self.fixture(test_debug_export.DebugExportTests)

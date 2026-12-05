@@ -1640,6 +1640,11 @@ echo "400.00 1.00" > "$F/proc/uptime"; touch_run 1 0
 check 'this start, after the wait without dated failure: cannot tell if it started' 'screen 2 | grep -q "Can.t tell if wireless Android Auto started."'
 printf 'boot=%s launching\nfailed=storage_open errno=21\n' "$BOOT" > "$G/waa-startup"; touch_run 1 0
 check 'this start, storage failure of this boot: did not start' 'screen 2 | grep -q "did not start this time: a storage problem. BACK, SAVE LOGS keeps the details."'
+# car boot 109: the launcher refused the daemon; the daemon record is the earlier boot's
+mkdir -p "$WD"; printf 'boot=%s refused\nfailed=launch_sm_argv\n' "$BOOT" > "$G/waa-startup"
+echo "0ther000-0000-4000-8000-000000000000 0 0 4242 77 boot 0 0" > "$WD/state"; echo "40.00 1.00" > "$F/proc/uptime"; touch_run 1 0
+check 'this start, the launcher refused the daemon: did not start; an earlier boot record is not shown as this one (car boot 109)' 'screen 2 | grep -q "Wireless Android Auto did not start this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && wlog "daemon=none failures=none ap=no dial=none .* startup=failed=launch_sm_argv .* -> this failed:launch on" && ! wlog "0ther000"'
+rm -f "$WD/state"
 rm -f "$G/waa-startup"; echo "100.00 1.00" > "$F/proc/uptime"; mkdir -p "$WD"
 printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$BOOT" > "$WD/volatile.snap"; touch_run 1 0
 check 'this start, an exit snapshot without SAVE LOGS stop marker: stopped itself this time (T1)' 'screen 2 | grep -q "Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "SAVE LOGS stopped it"'

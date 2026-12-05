@@ -34,6 +34,7 @@ int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int note_checkpoint(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern int receipts_muted;
 int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

@@ -137,15 +137,15 @@ printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretir
 printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
 o=$(menu 3)
 check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
-check 'ordinary phase1 update reports retired Wi-Fi trial' 'echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+check 'ordinary phase1 update: a record an earlier release retired pauses nothing' '! echo "$o" | grep -q "Wi-Fi changes paused"' 'echo "$o"'
 cp "$F.rs" "$RD/initializing"
 sed -n '/^boot=/p' "$F.rs" > "$F.confirm"; cp "$F.confirm" "$RD/confirm"
 menu touch-phase1-off >/dev/null
 check 'temporary AA TOUCH step supplies both original sm files' \
     'same jci/sm/sm.conf && same jci/sm/sm_WCP.conf'
 o=$(menu 3)
-check 'ordinary activation after AA TOUCH preserves admission, pending record and confirmation and clears want' \
-    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && [ ! -e "$RD/want" ] && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+check 'ordinary activation after AA TOUCH preserves admission, pending record (the next boot settles it, no notice) and confirmation and clears want' \
+    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && [ ! -e "$RD/want" ] && ! echo "$o" | grep -q "Wi-Fi changes paused"'
 printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
 o=$(CMUTUNE_RADIO_REARM=1 menu 3)
 check 'REINSTALL phase 1 keeps the budget until all touch steps succeed' \

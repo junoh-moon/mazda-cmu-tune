@@ -168,6 +168,8 @@ waa_stage() {
                 NR==1 && /^boot=[0-9a-f-]+ launching$/ {s="launching"; next}
                 NR==2 && /^failed=storage_open errno=[0-9]+$/ {s="storage_open"; next}
                 NR==2 && /^failed=snapshot_start errno=[0-9]+$/ {s="snapshot_start"; next}
+                NR==1 && /^boot=[0-9a-f-]+ refused$/ {s="refused"; next}
+                NR==2 && s=="refused" && /^failed=launch_[a-z0-9_.-]+$/ {next}
                 {exit 1}
                 END {if (!s) exit 1; print s}' "$file") &&
                 printf '%s\n' "$stage_name" > "$wireless/startup-stage.txt"

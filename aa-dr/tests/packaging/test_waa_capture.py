@@ -827,6 +827,14 @@ class WirelessEvidence(unittest.TestCase):
         with tarfile.open(partial) as tar:
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/startup-stage.txt')).read(),
                              b'snapshot_start\n')
+        # A start the launcher refused (car boot 109) names only that stage.
+        partial.unlink()
+        (f.base / 'guard/waa-startup').write_text(
+            'boot=a1234567-0123-4321-aaaa-bbbbbbbbbbbb refused\nfailed=launch_sm_argv\n')
+        self.assertNotEqual(f.run_export().returncode, 0)
+        partial, = f.dest.glob('*.partial')
+        with tarfile.open(partial) as tar:
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/startup-stage.txt')).read(), b'refused\n')
 
     def test_final_archive_rename_failure_cannot_authorize_reclamation(self):
         f = self.fixture(test_debug_export.DebugExportTests)

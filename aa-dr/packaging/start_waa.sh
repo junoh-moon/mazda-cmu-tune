@@ -59,13 +59,23 @@ refuse() {
         tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" &&
             mv -f "$tmp" "$guard/waa-launch-refusal" && fsync "$guard/waa-launch-refusal" "$guard"
     fi
-    # No daemon this boot, yet its stock log segments are kept as the daemon
-    # keeps them (car boot 109 lost its first 900 s): once per boot, never
-    # beside a running daemon or a stop, until a stop marker.
+    # No daemon this boot (car boot 109): the startup record says so for this
+    # boot (the earlier boot's stayed and SAVE LOGS and the touch status read
+    # it), and its stock log segments are kept as the daemon keeps them (the
+    # first 900 s were lost). Once per boot, never beside a running daemon or
+    # a stop, the keeper until a stop marker.
     case "$once:$1" in
-        yes:daemon_busy|yes:stop_in_progress) ;;
-        yes:*) [ ! -x "$BASE/waa/waa-daemon" ] ||
-            WAA_STATE="$ROOT/data_persist/waa" exec "$BASE/waa/waa-daemon" --oem-keep;;
+        yes:daemon_busy|yes:stop_in_progress|yes:*startup_record) ;;
+        yes:*)
+            startup=$guard/waa-startup
+            if [ ! -L "$BASE" ] && [ -d "$guard" ] && [ ! -L "$guard" ] && [ ! -L "$startup" ] &&
+               { [ ! -e "$startup" ] || safe_file "$startup"; }; then
+                tmp=$(mktemp "$guard/.startup.XXXXXX") &&
+                    printf 'boot=%s refused\nfailed=launch_%s\n' "$boot" "$1" > "$tmp" &&
+                    mv -f "$tmp" "$startup" && fsync "$startup" "$guard"
+            fi
+            [ ! -x "$BASE/waa/waa-daemon" ] ||
+                WAA_STATE="$ROOT/data_persist/waa" exec "$BASE/waa/waa-daemon" --oem-keep;;
     esac
     exit 1
 }

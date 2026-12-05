@@ -1451,16 +1451,18 @@ waa_read() {
     # offering for this boot (its failure limit). Anything but a plain 0/1 reads as not stopped.
     W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4 " " ($3 == "1" ? "stopped" : "offering")}')
     W_DBOOT=${W_DREC%% *}
+    # an earlier boot's record says nothing of this start (car boot 109 logged one as this start's)
+    [ "$W_DBOOT" = "$W_B1" ] || W_DREC=
     W_DSTOP=no; case "$W_DREC" in *' stopped') W_DSTOP=yes;; esac
     # the car's Wi-Fi for the phone: ap.sh marks it ready. The record also says how often the
     # daemon failed, the last reason word and how far its two Wi-Fi tries are (radio=0: the first
     # is still open). Anything that is not such a word prints as "?".
     W_AP=no; [ ! -f "$ROOT/var/run/waa-ap/ready" ] || W_AP=up
-    W_DAP=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {
+    W_DAP=$([ -z "$W_DREC" ] || head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {
         print "failures=" ($2 ~ /^[0-9]+$/ ? $2 : "?") " why=" ($6 ~ /^[a-z0-9-]+$/ ? substr($6, 1, 32) : "?") " radio=" ($8 ~ /^[0-2]$/ ? $8 : "?")}')
     W_RADIO=${W_DAP##*radio=}
     # field 7 of the record (signal_seen; logged only, round 9 D)
-    W_DIAL=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
+    W_DIAL=$([ -z "$W_DREC" ] || head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
     # the installed daemon alive: only asked where it counts (the lifetime lock held); "-" = not asked
     W_DAEMON=-
     if [ "$W_LOCK" = held ]; then
@@ -1572,6 +1574,8 @@ waa_read() {
                 else
                     case "$W_START:$W_STATE" in
                         failed=storage*|failed=snapshot*) WT=failed:storage;;
+                        # the launcher refused the daemon in this start (start_waa.sh)
+                        failed=launch_*) WT=failed:launch;;
                         # it latched itself in this start
                         *:waa_bt_fail|*:waa_disabled) WT=offers_stopped;;
                         *:daemon_stop) WT=ended;;
@@ -1783,6 +1787,7 @@ waa_status_text() {
                         *) W_TEXT=$WAA_SELF_STOP;;
                     esac;;
                 failed:storage) W_TEXT='Wireless Android Auto did not start\nthis time: a storage problem.\nBACK, SAVE LOGS keeps the details.';;
+                failed:launch) W_TEXT='Wireless Android Auto did not start\nthis time; it tries again at the\nnext start. BACK, SAVE LOGS keeps\nthe details.';;
                 unconfirmed) W_TEXT='Can'"'"'t tell if wireless Android\nAuto started.\nBACK, SAVE LOGS keeps the details.';;
                 *)  # ended: only SAVE LOGS' stop marker says who stopped it; a latch comes first
                     case "$W_STATE" in

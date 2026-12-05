@@ -391,6 +391,16 @@ exit "$rc"
                     self.assertFalse(kept.exists(), name)
                 else:
                     self.assertEqual(kept.read_text(), '/data_persist/waa\n', name)
+                # Car boot 109: the startup record (SAVE LOGS'
+                # decision-startup.txt, the touch status) stayed the earlier
+                # boot's. After the once gate a refusal is this boot's record.
+                startup = self.guard / 'waa-startup'
+                if name in ('missing', 'boot', 'negative', 'state-mode', 'missing-state'):
+                    self.assertFalse(startup.exists(), name)
+                else:
+                    self.assertRegex(startup.read_text(), '^boot=%s refused\nfailed=launch_[a-z0-9_.-]+\n$' % BOOT)
+                    if name == 'sm':
+                        self.assertEqual(startup.read_text(), 'boot=%s refused\nfailed=launch_sm_argv\n' % BOOT)
                 if name in ('missing', 'boot', 'negative'):
                     # No decision of this boot, or a declined one (committed=no:
                     # this boot ran the canonical configuration, adv3 fix A3):
@@ -437,6 +447,7 @@ exit "$rc"
                 self.assertTrue(log.endswith(': ' + reason + '\n'), log)
                 # A running daemon or a stop in progress: no second keeper.
                 self.assertEqual((self.r.root / 'tmp/kept').exists(), reason == 'guard_busy')
+                self.assertEqual((self.guard / 'waa-startup').exists(), reason == 'guard_busy')
 
     def test_launch_lock_open_failure_leaves_evidence(self):
         # Fail the gate open after the path check, while observing live BDS.

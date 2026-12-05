@@ -4323,7 +4323,8 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.bca_barrier()
         self.expect_start(self.dial_link(), 10)
         stop.touch()
-        self.logged("offers_stopped reason=ap-retry-exhausted")
+        # Owner 2026-12-05: a loss after the spent retry is retried, spaced.
+        self.logged("ap_retry requires=eligible-dial spaced_ms=30000")
         wait_for(lambda: not stop.exists())  # down follows all captures for this loss
         self.daemon.kill()
         self.daemon.wait(5)
@@ -4344,7 +4345,7 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
                              "exported snapshot lost its worker's readiness stamp")
             self.assertIn(b"\nevent=ap-lost\n", saved)
             self.assertTrue(saved.endswith(b"[end]\n"))
-        self.assertIn(b" offers_stopped reason=ap-retry-exhausted\n", rolling)
+        self.assertNotIn("offers_stopped", self.log())
         kinds = [r.split()[0] for r in self.snapshot_syncs() if " begin " in r]
         self.assertEqual(kinds, ["ap-lost"] * 3)  # both slots on the first loss, rolling on the retry
 
@@ -5322,7 +5323,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             master, link = self.connect()
             try:
                 self.expect_hold(link)
-                self.logged("offers_stopped reason=ap-retry-exhausted", 80)
+                self.logged("ap_retry requires=eligible-dial spaced_ms=30000", 80)   # no stop: retried 30 s later
                 link.quiet(0.25)
             finally:
                 os.close(master)
@@ -5332,31 +5333,47 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertEqual(self.log().count("ap_start bds="), 2)
         self.assertFalse(self.shim.lines)
 
-    def test_boot_radio_budget_survives_restart(self):
+    def test_spent_radio_retry_keeps_retrying(self):
+        """Owner 2026-12-05 ("'항상' 무선"): after the boot's one AP retry is
+        spent, a further worker failure, also across a daemon restart, no
+        longer suspends offers. The AP is retried 30 s and then 60 s apart on
+        the held dial, and the offer goes out once the AP comes up."""
+        self.use_clock()
+        stop = self.ap / "stop"
+        ups = lambda: (self.ap / "calls").read_text().splitlines().count("up")
         self.start(ready=False)
         self.logged("ap_start bds=")
-        (self.ap / "stop").touch()
-        self.logged("ap-unavailable")
-        self.stop_daemon()
-        (self.ap / "stop").unlink(missing_ok=True)
+        stop.touch()                                            # failure 1: the retry stays
+        self.logged("ap_retry requires=eligible-dial remaining=1")
+        wait_for(lambda: not stop.exists())
+        self.stop_daemon()                                      # a daemon restart in the same boot
         registrations = self.log().count("bca_ready")
         self.start(bus=False, ready=False)
         wait_for(lambda: self.log().count("bca_ready") > registrations)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
-        wait_for(lambda: (self.ap / "calls").read_text().splitlines().count("up") == 2)
-        (self.ap / "stop").touch()
-        self.logged("offers_stopped reason=ap-retry-exhausted")
-        self.assertFalse((self.state / "disable-next-start").exists())
-        self.stop_daemon()
+        wait_for(lambda: ups() == 2)                            # the retry, spent
+        self.logged("ap_retry remaining=0")
+        stop.touch()                                            # failure 2
+        self.logged("spaced_ms=30000")
+        wait_for(lambda: not stop.exists())
+        self.advance(31)
+        wait_for(lambda: ups() == 3)
+        stop.touch()                                            # failure 3
+        self.logged("spaced_ms=60000")
+        wait_for(lambda: not stop.exists())
+        self.stop_daemon()                                      # restart with the retry spent
         registrations = self.log().count("bca_ready")
+        (self.ap / "ready-on-up").touch()                       # the stock network is ready now
         self.start(bus=False, ready=False)
         wait_for(lambda: self.log().count("bca_ready") > registrations)
         m, l = self.connect()
         self.addCleanup(os.close, m)
-        self.expect_hold(l)
-        self.assertEqual((self.ap / "calls").read_text().splitlines().count("up"), 2)
+        wait_for(lambda: ups() == 4)
+        self.expect_start(l, 10)
+        self.assertNotIn("offers_stopped", self.log())
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))
 
     def test_wired_and_wireless_resource_deltas(self):
         self.use_clock(stepped=True)

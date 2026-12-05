@@ -1868,11 +1868,7 @@ waa_turn_on() {
     # follows says why (adv14c E3)
     if ! waa_restart_ok; then log_line "wireless: on, but the car reads $WS ${WR:-}; no restart offered"; return 0; fi
     waa_ask 'Wireless Android Auto is on.\nIt starts with the next start.\nRestart now to use it?' LATER RESTART
-    if [ "$answer" = 9 ]; then
-        # the answer was never shown for sure: turn it off while this screen still works
-        log_line 'wireless: the restart question was not confirmed; turning off'
-        waa_withdraw; waa_off_result; return 0
-    fi
+    # TURN ON was confirmed above. Losing this screen at ACC off means LATER.
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on" restarts
     waa_read "$W_FW"

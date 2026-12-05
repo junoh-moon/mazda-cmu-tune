@@ -1554,7 +1554,7 @@ touch_run 1 2 1 0
 check 'guard changed during the restart question: no restart, cannot-tell note' 'flat | grep -q "Can.t tell if wireless Android Auto is on. Nothing was restarted." && ! restarted && wlog "at RESTART the car reads unknown"'
 wreset; waa_stick; prepared
 touch_run 1 2
-check 'restart question fails (no usable answer): checked turn-off at once' '[ "$(wcalls)" = "arm|--cancel|" ] && [ ! -e "$G/waa-on" ] && seen "Wireless Android Auto is off." && ! restarted'
+check 'restart question lost after TURN ON: stays on for the next start' '[ "$(wcalls)" = "arm|" ] && [ -f "$G/waa-on" ] && [ ! -e "$G/waa-owner-off" ] && ! restarted'
 # probation is confirmed only after a usable answer; an answer 2 counts only where three buttons show
 wreset; waa_stick; prepared
 printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"

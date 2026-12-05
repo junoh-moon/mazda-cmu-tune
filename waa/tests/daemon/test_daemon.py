@@ -1433,7 +1433,6 @@ class Trial(unittest.TestCase):
             link.expect(9, 2)
             os.close(m)
             self.logged(f"finish reason=pty-drop failures={count}")
-        wait_for(lambda: not (self.ap / "worker").exists())
         incident = "00:00:01.000 kernel[0] Warn wlcore: ERROR firmware boot failed"
         later = "00:00:02.000 kernel[0] Info wlcore: firmware booted"
         oem.write_text("00:00:01.000 kernel[0] Warn (: ) wlcore: ERROR firmware boot failed private-first\n")

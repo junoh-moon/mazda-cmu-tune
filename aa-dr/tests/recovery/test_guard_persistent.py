@@ -324,69 +324,25 @@ class PersistentRuleOff(Fixture):
         self.assertTrue((logs / 'capture.done').is_symlink())
         self.assertEqual(outside.read_text(), 'o')
 
-    def test_healthy_marker_is_read_but_rule_off_never_fails_boot(self):
+    def test_healthy_marker_is_not_read(self):
+        # No runtime ever wrote logs/healthy and the rule that used it was
+        # off (healthy_previous=no in all 24 car exports up to 2026-12-05).
+        # The guard no longer reads it: a valid marker changes nothing. The
+        # two persist-state lines keep their place (start_waa.sh and
+        # export_logs.sh read that file by line number).
         self.enable()
         for n in range(1, 7):
-            self.product_boot(n)  # no healthy marker at all
-        st = self.state()
-        self.assertEqual((st['fail_count'], st['tripped'], st['healthy_previous']), ('0', 'no', 'no'))
-        self.assertEqual(st['attempts_since_healthy'], '6')
-        self.healthy(6)
-        self.product_boot(7)
-        st = self.state()
-        self.assertEqual((st['healthy_previous'], st['previous'], st['attempts_since_healthy']), ('yes', 'healthy', '1'))
-
-    def test_healthy_marker_validation(self):
-        self.enable()
-        self.product_boot(1)
-        bad = {
-            'wrong_boot': ('boot_id=%s\nuptime_s=130\n' % BOOTS[5]).encode(),
-            'short_uptime': ('boot_id=%s\nuptime_s=119\n' % BOOTS[1]).encode(),
-            'leading_zero': ('boot_id=%s\nuptime_s=0130\n' % BOOTS[1]).encode(),
-            'no_newline': ('boot_id=%s\nuptime_s=130' % BOOTS[1]).encode(),
-            'extra_line': ('boot_id=%s\nuptime_s=130\nx=1\n' % BOOTS[1]).encode(),
-            'uppercase': ('boot_id=%s\nuptime_s=130\n' % BOOTS[1].upper()).encode(),
-            'oversized': ('boot_id=%s\nuptime_s=130\n' % BOOTS[1]).encode() + b' ' * 200,
-            'long_number': ('boot_id=%s\nuptime_s=12345678901\n' % BOOTS[1]).encode(),
-            'nul': ('boot_id=%s\nuptime_s=13\x000\n' % BOOTS[1]).encode(),
-        }
-        n = 1
-        for label, raw in bad.items():
-            with self.subTest(label=label):
-                self.healthy(n, raw=raw)
-                n += 1
-                self.product_boot(n)
-                self.assertEqual(self.state()['healthy_previous'], 'no')
-        # Symlink to a valid marker: never followed.
-        good = self.root / 'good'
-        good.write_text('boot_id=%s\nuptime_s=130\n' % BOOTS[n])
-        marker = self.root / BASE / 'logs/healthy'
-        marker.unlink()
-        marker.symlink_to(good)
-        n += 1
-        self.product_boot(n)
-        self.assertEqual(self.state()['healthy_previous'], 'no')
-        # A FIFO does not block the guard.
-        marker.unlink()
-        os.mkfifo(marker)
-        n += 1
-        self.product_boot(n)
-        self.assertEqual(self.state()['healthy_previous'], 'no')
-        marker.unlink()
-        # A symlinked logs directory is not followed either.
-        logs = self.root / BASE / 'logs'
-        logs.rename(self.root / 'logs-real')
-        (self.root / 'logs-real/healthy').write_text('boot_id=%s\nuptime_s=130\n' % BOOTS[n])
-        logs.symlink_to(self.root / 'logs-real')
-        n += 1
-        self.product_boot(n)
-        self.assertEqual(self.state()['healthy_previous'], 'no')
-        logs.unlink()
-        (self.root / 'logs-real').rename(logs)
-        self.healthy(n)
-        n += 1
-        self.product_boot(n)
-        self.assertEqual(self.state()['healthy_previous'], 'yes')
+            if n > 2:
+                self.healthy(n - 1)
+            self.product_boot(n)
+            st = self.state()
+            self.assertEqual((st['fail_count'], st['tripped']), ('0', 'no'))
+            self.assertEqual(st['previous'], 'none' if n == 1 else 'confirmed')
+            self.assertEqual(st['healthy_previous'], 'none' if n == 1 else 'no')
+            self.assertEqual(st['attempts_since_healthy'], str(n))
+        status = self.call('status').stdout
+        for key in ('healthy_rule=', 'attempts_since_healthy=', 'healthy_previous='):
+            self.assertNotIn(key, status)
 
     def test_bindings_invalidate_without_state_change(self):
         self.enable()
@@ -867,68 +823,6 @@ class PersistentRuleOff(Fixture):
         self.assertEqual(r.stdout, '')
         self.assertEqual(self.state()['tripped'], 'reset_reports')
         self.assertEqual(list((self.root / 'tmp').glob('mx5dr-trial-*/sm.conf')).__len__(), 2)
-
-
-class PersistentRuleOn(Fixture):
-    RULE = ['-DMX5DR_GUARD_HEALTHY_RULE=1']
-
-    def test_manifest_records_rule_on(self):
-        self.enable()
-        self.assertIn('healthy_rule=on\n', (self.root / BASE / 'guard/persist').read_text())
-
-    def test_healthy_sequence(self):
-        self.enable()
-        for n in range(1, 8):
-            if n > 1:
-                self.healthy(n - 1)
-            self.product_boot(n)
-            st = self.state()
-            self.assertEqual((st['fail_count'], st['tripped'], st['attempts_since_healthy']), ('0', 'no', '1'))
-            self.assertEqual(st['previous'], 'none' if n == 1 else 'healthy')
-
-    def test_boot_loop_without_healthy_trips(self):
-        self.enable()
-        self.product_boot(1)
-        self.product_boot(2)
-        self.product_boot(3)
-        st = self.state()
-        self.assertEqual((st['previous'], st['fail_count']), ('confirmed', '0'))  # 2 attempts so far
-        self.product_boot(4)  # boot 3 was the third attempt without healthy
-        st = self.state()
-        self.assertEqual((st['previous'], st['fail_count'], st['tripped']), ('failed_bootloop', '1', 'no'))
-        self.product_boot(5, expect=False)
-        st = self.state()
-        self.assertEqual((st['tripped'], st['fail_count']), ('boot_loop', '2'))
-        self.product_boot(6, expect=False)
-
-    def test_unhealthy_without_failure_keeps_counter_and_healthy_resets(self):
-        self.enable()
-        self.product_boot(1)
-        self.reset_during('b1')
-        self.product_boot(2)
-        self.assertEqual(self.state()['fail_count'], '1')
-        self.product_boot(3)  # boot 2: no reset, no healthy: not a recovery
-        st = self.state()
-        self.assertEqual((st['previous'], st['fail_count']), ('confirmed', '1'))
-        self.healthy(3)
-        self.product_boot(4)
-        st = self.state()
-        self.assertEqual((st['previous'], st['fail_count'], st['attempts_since_healthy']), ('healthy', '0', '1'))
-
-    def test_reset_after_healthy_marker_still_fails(self):
-        self.enable()
-        self.product_boot(1)
-        self.healthy(1)
-        self.reset_during('late crash')
-        self.product_boot(2)
-        st = self.state()
-        self.assertEqual((st['previous'], st['healthy_previous'], st['fail_count']), ('failed_reset', 'yes', '1'))
-
-    def test_rule_off_manifest_declines_in_rule_on_build(self):
-        self.enable()
-        persist = self.root / BASE / 'guard/persist'
-        self.put(BASE + '/guard/persist', persist.read_bytes().replace(b'healthy_rule=on', b'healthy_rule=off'))
-        self.product_boot(1, expect=False)
 
 
 if __name__ == '__main__':

@@ -200,16 +200,14 @@ void clean_stale_temps(){
 // ---- Persistent BETA product mode ------------------------------------------
 // The persistent files never contain our preload either: every boot the guard
 // decides again, from root-owned state, whether to publish a /tmp trial.
-#ifndef MX5DR_GUARD_HEALTHY_RULE
-#define MX5DR_GUARD_HEALTHY_RULE 0
-#endif
-// Boot-loop rule: without the runtime's `healthy` marker for
-// HEALTHY_RULE_ATTEMPTS attempts, an attempt counts as failed. OFF in this
-// build: no runtime writes the marker yet, so only the SM reset-report rule
-// detects failures. The manifest records the value; a mismatch declines.
-const bool healthy_rule=MX5DR_GUARD_HEALTHY_RULE!=0;
+// Only the SM reset-report rules detect failures. The `healthy` marker rule
+// (a runtime marker that no runtime ever wrote; the rule was off in every
+// build) was removed on 2026-12-06. Its lines stay in the on-disk formats:
+// the manifest keeps "healthy_rule=off" (an older guard after a rollback
+// still accepts it), and persist-state keeps attempts_since_healthy (now
+// simply attempts since enable) and healthy_previous (none or no), because
+// start_waa.sh and export_logs.sh read that file by line number.
 const unsigned TRIP_FAILURES=2;          // consecutive failed_reset attempts
-const unsigned HEALTHY_RULE_ATTEMPTS=3;  // attempts since the last healthy marker
 // Guard-owned confirmation (no runtime cooperation): the owned autostart
 // block runs `confirm` CONFIRM_DELAY_S after a selection; it records the boot
 // only while the SM still runs with that boot's trial configuration.
@@ -225,9 +223,10 @@ const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the win
 const unsigned MAX_COUNT=999999;
 const unsigned MAX_REPORTS=64;           // *.out entries considered in /data
 const size_t REPORT_READ_CAP=1024*1024;  // bytes hashed per report
+const char PERSIST_HEAD[]="mx5dr-persist-v1\nmode=BETA\nhealthy_rule=off\n";
 bool uuid36(const std::string&s){return s.size()==36&&valid_boot_record(s+"\n");}
 std::string persist_text(const std::string&expected){
- return std::string("mx5dr-persist-v1\nmode=BETA\nhealthy_rule=")+(healthy_rule?"on":"off")+"\n"+expected;
+ return std::string(PERSIST_HEAD)+expected;
 }
 struct State{
  std::string enabled_boot,probation,recent,attempt_boot,attempt_reports,attempt_trial,confirmed_boot,previous,healthy_previous,tripped;
@@ -239,6 +238,8 @@ const size_t STATE_KEYS=sizeof(state_keys)/sizeof(state_keys[0]);
 bool number(const std::string&s,unsigned&n){if(s.empty()||s.size()>6||(s.size()>1&&s[0]=='0'))return false;n=0;for(size_t i=0;i<s.size();i++){if(s[i]<'0'||s[i]>'9')return false;n=n*10+unsigned(s[i]-'0');}return true;}
 bool hex64(const std::string&s){if(s.size()!=64)return false;for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
 bool one_of(const std::string&s,const char*const*set){for(;*set;set++)if(s==*set)return true;return false;}
+// Values only the removed healthy rule wrote (healthy, failed_bootloop, yes,
+// boot_loop, B) are still accepted: parsing stays as it was.
 const char*const previous_values[]={"none","confirmed","healthy","unconfirmed","failed_reset","failed_bootloop","failed_wireless",0};
 const char*const healthy_values[]={"none","yes","no",0};
 const char*const tripped_values[]={"no","probation","reset_reports","reset_reports_repeated","unconfirmed","boot_loop","runtime_disabled",0};
@@ -301,19 +302,6 @@ bool beta_config(){std::string s;return read_file(prefix+"/data_persist/mx5-aa-d
 bool absent(const char*name){struct stat st;return fstatat(gd,name,&st,AT_SYMLINK_NOFOLLOW)!=0&&errno==ENOENT;}
 // The logs directory belongs to the collector account: untrusted, never followed.
 int open_logs(){int bd=open_base();if(bd<0)return -1;int ld=openat(bd,"logs",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);close(bd);return ld;}
-// `healthy` = "boot_id=<uuid>\nuptime_s=<n>\n", written by the runtime after
-// stable runtime. Untrusted data: regular, small, exact format, same boot.
-bool healthy_marker(const std::string&boot){
- int ld=open_logs();if(ld<0)return false;
- int fd=openat(ld,"healthy",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC);close(ld);if(fd<0)return false;
- struct stat st;std::string s;
- bool ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size<=128&&read_fd(fd,s,128);close(fd);
- if(!ok||s.size()<56||s.compare(0,8,"boot_id=")||s.substr(8,36)!=boot||s.compare(44,10,"\nuptime_s=")||s[s.size()-1]!='\n')return false;
- std::string up=s.substr(54,s.size()-55);
- if(up.empty()||up.size()>10||(up.size()>1&&up[0]=='0'))return false;
- unsigned long long n=0;for(size_t i=0;i<up.size();i++){if(up[i]<'0'||up[i]>'9')return false;n=n*10+unsigned(up[i]-'0');}
- return n>=120;
-}
 // Fail closed: anything but a definitely absent runtime stop marker is present.
 bool runtime_disabled(){int ld=open_logs();if(ld<0)return false;struct stat st;bool present=fstatat(ld,"disable-next-start",&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT;close(ld);return present;}
 // A capture freeze (menu 3) belongs to its boot. Remove only an empty stop
@@ -372,11 +360,10 @@ bool report_fingerprint(std::string&out){
 // Judge the previous product attempt. The result is committed only in the one
 // atomic state write that also replaces the attempt, so nothing counts twice.
 //   R failed_reset: the SM reset reports changed since that selection.
-//   B failed_bootloop: healthy rule only (off in this build).
-//   C confirmed (or healthy): `confirm` recorded that boot.
+//   C confirmed: `confirm` recorded that boot.
 //   U unconfirmed: neither a new report nor a confirmation (never trips).
 // Only a confirmed attempt resets the consecutive counters and ends probation;
-// probation trips only on an unconfirmed failed attempt (R or B), not on U.
+// probation trips only on an unconfirmed failed attempt (R), not on U.
 //   W a reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md): the new
 //     part's: failed_wireless, no product counter moves, probation is neither
 //     ended nor failed; the caller latches the wireless fence when the W marks
@@ -385,27 +372,24 @@ void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
  bool confirmed=s.confirmed_boot==s.attempt_boot;
- bool healthy=healthy_marker(s.attempt_boot);
- s.healthy_previous=healthy?"yes":"no";
+ s.healthy_previous="no";
  if(reset&&wireless_boot){
   s.previous="failed_wireless";
   s.recent=(s.recent=="-"?std::string():s.recent)+'W';
   if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
   return;
  }
- if(healthy)s.attempts=0;
  char mark;
  if(reset){mark='R';s.previous="failed_reset";if(s.fail_count<TRIP_FAILURES)s.fail_count++;}
- else if(healthy_rule&&!healthy&&s.attempts>=HEALTHY_RULE_ATTEMPTS){mark='B';s.previous="failed_bootloop";if(s.fail_count<TRIP_FAILURES)s.fail_count++;}
- else if(confirmed){mark='C';s.previous=healthy?"healthy":"confirmed";if(healthy||!healthy_rule)s.fail_count=0;}
+ else if(confirmed){mark='C';s.previous="confirmed";s.fail_count=0;}
  else{mark='U';s.previous="unconfirmed";if(s.unconfirmed<UNCONFIRMED_CAP)s.unconfirmed++;}
  if(confirmed)s.unconfirmed=0;
  s.recent=(s.recent=="-"?std::string():s.recent)+mark;
  if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
- bool probation_failed=s.probation=="yes"&&!confirmed&&(mark=='R'||mark=='B');
+ bool probation_failed=s.probation=="yes"&&!confirmed&&mark=='R';
  if(confirmed)s.probation="no";
  if(probation_failed)s.tripped="probation";
- else if(s.fail_count>=TRIP_FAILURES)s.tripped=mark=='B'?"boot_loop":"reset_reports";
+ else if(s.fail_count>=TRIP_FAILURES)s.tripped="reset_reports";
  else if(recent_resets(s.recent)>=RECENT_RESET_TRIP)s.tripped="reset_reports_repeated";
 }
 // The SM of this boot still runs with the published trial: argv is
@@ -1132,22 +1116,21 @@ int print_status(bool inputs,const std::string&expected){
  bool last_ok=last_boot_record(last);
  std::string persist_value="absent";
  if(persist){
-  std::string head=std::string("mx5dr-persist-v1\nmode=BETA\nhealthy_rule=")+(healthy_rule?"on":"off")+"\n";
+  const std::string head=PERSIST_HEAD;
   have_state=owned_read("persist",p)&&p.compare(0,head.size(),head)==0&&owned_read("persist-state",raw)&&parse_state(raw,s);
   persist_value=!have_state?"invalid":s.tripped!="no"?"tripped":"enabled";
  }
  out+="persist="+persist_value+"\n";
- out+=std::string("healthy_rule=")+(healthy_rule?"on":"off")+"\n";
  char counts[160];
  if(have_state){
-  snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\nattempts_since_healthy=%u\n",s.fail_count,s.unconfirmed,s.attempts);
+  snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\n",s.fail_count,s.unconfirmed);
   bool selected=boot!="none"&&s.attempt_boot==boot&&last_ok&&last==id;
   out+="tripped="+s.tripped+"\nprobation="+s.probation+"\n"+counts+"recent="+s.recent+"\nprevious="+s.previous+
-   "\nhealthy_previous="+s.healthy_previous+"\nenabled_this_boot="+(s.enabled_boot==boot?"yes":"no")+
+   "\nenabled_this_boot="+(s.enabled_boot==boot?"yes":"no")+
    "\nselected_this_boot="+(selected?"yes":"no")+"\nconfirmed_this_boot="+(!selected?"no":s.confirmed_boot==boot?"yes":"pending")+"\n";
  }else{
-  out+="tripped=none\nprobation=none\nfail_count=none\nunconfirmed_count=none\nattempts_since_healthy=none\nrecent=none\nprevious=none\n"
-   "healthy_previous=none\nenabled_this_boot=no\nselected_this_boot=no\nconfirmed_this_boot=no\n";
+  out+="tripped=none\nprobation=none\nfail_count=none\nunconfirmed_count=none\nrecent=none\nprevious=none\n"
+   "enabled_this_boot=no\nselected_this_boot=no\nconfirmed_this_boot=no\n";
  }
  std::string code=persist?verify_reason(inputs,expected):"absent";
  out+="verify="+code+"\n";

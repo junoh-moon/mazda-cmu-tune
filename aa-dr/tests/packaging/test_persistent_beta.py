@@ -172,11 +172,9 @@ class PersistentBetaTests(unittest.TestCase):
             self.assertIn('startup_state=guard_committed_persistent', text)
             self.assertIn('one_boot=persistent_this_boot', text)
             self.assertIn('guard_config_binding=matched', text)
-            self.assertEqual(verdict[1:8], ['PERSIST enabled (every boot)',
+            self.assertEqual(verdict[1:6], ['PERSIST enabled (every boot)',
                                             'fail count 0 of 2, unconfirmed 0 (info)',
                                             'recent boots ' + ('none' if n == 1 else 'C' * (n - 1)),
-                                            'attempts since healthy %d (rule off)' % n,
-                                            'healthy previous boot ' + ('none' if n == 1 else 'no'),
                                             'this boot selected yes',
                                             'this boot confirmed yes'])
             for row in ('ok   BOOT  product this boot', 'ok   CONF  confirmed', 'ok   GUARD committed',

@@ -41,7 +41,7 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
   ```
 
   `3`으로 기록을 회수해 알려 주십시오. 원인을 이해한 뒤에만 `1`로 다시 켭니다(차단 횟수가 0으로 돌아갑니다).
-- **이 빌드의 한계**: 런타임이 "120초 안정" 표식(`healthy`)을 아직 쓰지 않아 그 규칙은 꺼져 있습니다(`attempts since healthy … (rule off)`). 확인(90초) **뒤에** 보고서 없이 일어나는 재부팅(전원 차단, 커널 패닉)과, 리셋 없이 AA·터치·위치만 이상한 경우는 가드가 알 수 없습니다. 이상하면 메뉴 `4`로 제거하십시오.
+- **이 빌드의 한계**: 실패는 순정 SM 리셋 보고서로만 판단합니다(런타임 "120초 안정" 표식 `healthy`를 쓰던 규칙은 한 번도 켜진 적이 없어 v1.6.14에서 없앴습니다). 확인(90초) **뒤에** 보고서 없이 일어나는 재부팅(전원 차단, 커널 패닉)과, 리셋 없이 AA·터치·위치만 이상한 경우는 가드가 알 수 없습니다. 이상하면 메뉴 `4`로 제거하십시오.
 - **차는 알려 주지 않습니다. 몇 번 운행할 때마다 주차 상태에서 메뉴 `2`를 확인하십시오.** 순정으로 시작한 부팅이면 `NO   BOOT  stock this boot (이유)`가, 다른 도구가 `sm.conf`를 고친 경우 `PERSIST enabled but bindings changed`와 할 일(`run menu 1`)이 나옵니다.
 - **기록 보존(2026-10-10)**: 가능하면 시동을 끄기 전에 메뉴 `3`으로 회수하십시오. 재시동은 더 이상 주행 기록을 밀어내지 않습니다(모든 부팅이 `trace.0`이 16 MiB가 될 때까지 이어 쓰고, 찬 파일만 `trace.1`로 넘깁니다). 기록은 trace 16 MiB×3(48 MiB)이며 2026-10-10 이후 빌드로 다시 설치(메뉴 `1`)해야 적용됩니다. 첫 주행 확인: (1) 재설치 뒤 메뉴 `2`에 `trace_cap_bytes=50331648`과 `guard_config_binding=matched`, (2) 주행 뒤 재시동 1~2번 후에도 메뉴 `2`의 `retained_bytes`가 줄지 않음, (3) 메뉴 `3` 회수본의 `trace.0`에 주행 부팅을 포함한 여러 boot 행이 있고 `trace.0`이 16 MiB가 되기 전에는 `trace.1`이 없음, (4) PC 분석기가 재시동 뒤에도 주행 부팅을 보고함.
 - **상태 보기**: 언제든 주차 상태에서 메뉴 `2`. 판정 블록 위쪽 다섯 줄이 상시 실행 상태입니다.
@@ -50,8 +50,6 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
   PERSIST enabled (every boot)
   fail count 0 of 2, unconfirmed 0 of 3
   recent boots CCC
-  attempts since healthy 3 (rule off)
-  healthy previous boot no
   this boot selected yes
   this boot confirmed yes
   ```
@@ -103,8 +101,6 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
    PERSIST enabled (every boot)
    fail count 0 of 2, unconfirmed 0 of 3
    recent boots none
-   attempts since healthy 1 (rule off)
-   healthy previous boot none
    this boot selected yes
    this boot confirmed yes
    ok   BOOT  product this boot

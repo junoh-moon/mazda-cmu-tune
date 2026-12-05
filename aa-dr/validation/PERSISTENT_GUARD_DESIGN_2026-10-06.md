@@ -5,6 +5,12 @@ N-boot or remove-after-test is not the product. Safety comes from an automatic f
 removal. This record describes the persistent policy of `mx5dr-guard`, its packaging and the
 offline verification. Nothing here ran on a CMU or in the vehicle.
 
+**2026-12-06 (v1.6.14):** the boot-loop rule and the `healthy` marker read below were removed (the rule
+was off in every build and no runtime ever wrote the marker). The manifest still carries
+`healthy_rule=off`, and persist-state keeps `attempts_since_healthy` (now attempts since enable) and
+`healthy_previous` (`none` or `no`), because `start_waa.sh` and `export_logs.sh` read it by line number.
+`status` and menu `2` no longer show these rows.
+
 ## Architecture kept
 
 The one-boot design in [RECOVERY_2026-09-28](../docs/RECOVERY_2026-09-28.md) stays: `/jci/sm/sm.conf` and

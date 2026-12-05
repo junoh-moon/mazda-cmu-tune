@@ -356,6 +356,22 @@ wait "$child"
                         ['-t 15 -s KILL'] if with_timeout and state!='missing' else [])
        self.assertEqual(launches.read_text().splitlines(),[('/tmp/mx5dr-trial-ABC123/sm.conf' if state=='success' else base)])
        self.assertEqual(calls.read_text().splitlines() if calls.exists() else [],[] if state=='missing' else [base])
+ def test_collector_start_does_not_delay_the_sm(self):
+  # The collector start script sources the 84 KB common.sh (0.32-0.35 s
+  # between the guard's end and SM_SERVER_CMD_INIT in five car boots,
+  # survey 2026-12-05), so it runs in the background. The stub looks 2 s
+  # after its start whether the SM launch line has run meanwhile.
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d);helper=root/'guard';calls=root/'calls';launches=root/'launches'
+   collector=root/'collector.sh'
+   collector.write_text('sleep 2\nif [ -s "$LAUNCHES" ]; then w=after_sm; else w=before_sm; fi\necho "collector $1 $w" >> "$CALLS"\n')
+   edited=self.edit(STOCK,'add').stdout.replace('/data_persist/mx5-aa-dr/guard/mx5dr-guard',str(helper)).replace('/data_persist/mx5-aa-dr/tools/start_collector.sh',str(collector)).replace('/usr/bin/timeout',str(root/'no-timeout')).replace('/data_persist/mx5-aa-dr/guard/persist',str(root/'no-persist'))
+   script='taskset() { printf "%s\\n" "$4" >> "$LAUNCHES"; }\n'+edited+'\nwait\n'
+   helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$CALLS"\nprintf "%s\\n" /tmp/mx5dr-trial-ABC123/sm.conf\n');helper.chmod(0o700)
+   r=subprocess.run(['sh'],input=script,text=True,capture_output=True,timeout=30,env=dict(os.environ,BOARD='0',CALLS=str(calls),LAUNCHES=str(launches)))
+   self.assertEqual(r.returncode,0,r.stderr)
+   self.assertEqual(launches.read_text().splitlines(),['/tmp/mx5dr-trial-ABC123/sm.conf'])
+   self.assertEqual(calls.read_text().splitlines(),['select','collector 28800 after_sm'])
  def test_persistent_confirm_is_backgrounded_after_selection(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d);helper=root/'guard';calls=root/'calls';launches=root/'launches';persist=root/'persist'

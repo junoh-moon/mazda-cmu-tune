@@ -16,8 +16,11 @@ function block(v){
  print "case \"$MX5DR_TRIAL\" in"
  print "    /tmp/mx5dr-trial-??????/sm.conf)"
  print "        " v "=$MX5DR_TRIAL"
+ # In the background: sourcing common.sh took 0.32-0.35 s in front of the
+ # SM in every car boot checked (survey 2026-12-05); the script itself only
+ # starts two background jobs.
  print "        if [ -r /data_persist/mx5-aa-dr/tools/start_collector.sh ]; then"
- print "            /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 || :"
+ print "            ( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 ) </dev/null >/dev/null 2>&1 &"
  print "        fi"
  if(wireless==1 && v=="SMCFG_NORMALMODE")
    print "        ( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_waa.sh --worker \"$MX5DR_TRIAL\" ) </dev/null >/dev/null 2>&1 &"

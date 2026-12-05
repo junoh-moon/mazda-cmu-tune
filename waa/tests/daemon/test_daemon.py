@@ -2874,27 +2874,34 @@ class Trial(unittest.TestCase):
         self.shim.restart("fixture-2")
         link.expect(1, 4)
 
-    def test_breaker_survives_daemon_restart(self):
+    def test_failed_sessions_never_stop_offers(self):
+        """Owner 2026-12-05 ("'항상' 무선"): three or more failed sessions in
+        one boot (here pty-drop; ap-lost, phone-silent and first-frame-timeout
+        are charged the same way) no longer stop wireless for the rest of the
+        boot. The next dial is offered, also after a daemon restart."""
         self.start()
-        for n in range(1, 4):
+        for n in range(1, 5):
             master, link = self.connect()
             link.expect(1, 4)
             link.send(phone.frame(8))
             link.expect(9, 2)
             os.close(master)
-            self.logged(f"failures={n}")
+            wait_for(lambda: self.log().count("finish reason=pty-drop") >= n)
             self.hangup()
+        self.assertIn("failures=3 stopped=0", self.log())
+        self.assertNotIn("offers_stopped", self.log())
+        m, link = self.connect()
+        link.expect(1, 4)                                   # offered, not held
+        os.close(m)
+        self.hangup()
         self.stop_daemon()
-        before = len(self.shim.lines)
         previous = self.log().count("bca_ready")
         self.start(bus=False)
         wait_for(lambda: self.log().count("bca_ready") > previous)
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        self.expect_hold(link)
-        link.quiet(0.3)
-        self.assertEqual(len(self.shim.lines), before, self.log())
-        self.assertIn("pty-drop", (self.state / "state").read_text())
+        self.expect_start(link, 6)                          # the AP may still be coming up: one hold, then the offer
+        self.assertNotIn("offers_stopped", self.log())
 
     def reap_fixture_processes(self, wait=20):
         deadline = time.monotonic() + wait

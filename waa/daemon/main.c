@@ -445,10 +445,12 @@ static void finish(const char *reason, int failed)
                          known ? &v : NULL, reason);
     }
     if (charged) {
-        d.record.failures++;
+        /* A count for the logs only (saturating, the record's bound): no
+           number of failed sessions stops offers (owner 2026-12-05, wireless
+           on every boot). Each new session needs a new dial from the phone. */
+        if (d.record.failures < FAILURE_LIMIT)
+            d.record.failures++;
         snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
-        if (d.record.failures >= FAILURE_LIMIT)
-            d.record.stopped = 1;
         persist();
     }
     const char *counts = offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) :

@@ -69,9 +69,10 @@ case "${suffix%/sm.conf}" in *[!a-zA-Z0-9]*) refuse trial_path;; esac
 valid_boot_id "$boot" || refuse boot_id
 policy() {
     private || refuse state_directory
-    for name in bt-fail disable-next-start daemon.stop; do
-        [ ! -e "$state/$name" ] && [ ! -L "$state/$name" ] || refuse "$name"
-    done
+    # Only this boot's stop fence refuses. The cross-boot bt-fail and
+    # disable-next-start of v1.6.13 and earlier stay as evidence (owner
+    # 2026-12-05: wireless starts on every boot).
+    [ ! -e "$state/daemon.stop" ] && [ ! -L "$state/daemon.stop" ] || refuse daemon.stop
     for name in state lock launch.lock; do
         [ ! -L "$state/$name" ] && { [ ! -e "$state/$name" ] || safe_file "$state/$name"; } || refuse "unsafe_$name"
     done
@@ -167,7 +168,14 @@ done
 flock -n 8 || refuse stop_in_progress
 safe_file "$guard/lock" || refuse guard_lock
 { exec 6<&3; } 3<"$guard/lock" || refuse guard_lock
-flock -n 6 || refuse guard_busy
+# The guard holds its lock only for one command (confirm about 90 s after the
+# selection, a menu action): wait for it, bounded, instead of losing the boot.
+waited=0
+until flock -n 6; do
+    [ "$waited" -lt 30 ] || refuse guard_busy
+    sleep 1
+    waited=$((waited+1))
+done
 # status runs the guard's canonical manifest and persist-state parsers, plus
 # the same wireless payload verification used by waa-check at installation.
 status=$("$guard/mx5dr-guard" status) || refuse guard_status

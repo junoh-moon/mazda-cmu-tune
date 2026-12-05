@@ -66,8 +66,8 @@ per process. A later publication does not change an active session.
 A digest mismatch, a change to a verified file, a different mapped inode, or a failed
 interface word check leaves the stock callbacks and XML in place. Failure to read a file
 during the shim's own hash also refuses activation. When the daemon observes `pin=failed`,
-it writes `disable-next-start`. A successful self-check publishes `pin=ok` and leaves later
-boots enabled. A process without the BLM creates no shim files or thread.
+it stops offers for that boot (no file; the next boot checks again). A successful self-check
+publishes `pin=ok`. A process without the BLM creates no shim files or thread.
 
 Successful activation resolves the real functions and creates the FIFO, wake pipe and control
 thread before publishing `pin=ok`. The existing pin row reports `verifier=daemon` for a

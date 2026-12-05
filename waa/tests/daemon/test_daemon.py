@@ -1438,7 +1438,7 @@ class Trial(unittest.TestCase):
         later = "00:00:02.000 kernel[0] Info wlcore: firmware booted"
         oem.write_text("00:00:01.000 kernel[0] Warn (: ) wlcore: ERROR firmware boot failed private-first\n")
         self.identity(101)
-        self.logged("bt_fail_marker=present", 8)
+        self.logged("bds_restarted scope=this_boot", 8)
         snap = self.state / "volatile.snap"
         wait_for(lambda: incident in snap.read_text().splitlines(), 2)
         oem.write_text("00:00:02.000 kernel[0] Info (: ) wlcore: firmware booted private-later\n")
@@ -2141,27 +2141,11 @@ class Trial(unittest.TestCase):
         # The daemon looks at bds once per 5 s tick (QUERY_MS): the usual wait
         # here is 4.5 s, so the default 6 s left 1.4 s and ran out once under
         # the ARM emulation while six reviewers' jobs shared the server.
-        self.logged("bt_fail_marker=present", 15)
-        self.assertTrue((self.state / "bt-fail").is_file())
-
-    def test_bds_after_breaker_marker_error(self):
-        self.start()
-        self.shim.pin = "failed"
-        self.shim.save()
-        self.logged("offers_stopped reason=pin-failed")
-        def block_publication():
-            try:
-                (self.state / ".new").mkdir()
-            except FileExistsError:
-                return False
-            return True
-        wait_for(block_publication)
-        try:
-            self.identity(101)
-            self.logged("bt_fail_write_failed errno=")
-            self.assertFalse((self.state / "bt-fail").exists())
-        finally:
-            (self.state / ".new").rmdir()
+        self.logged("bds_restarted scope=this_boot", 15)
+        # Owner 2026-12-05: wireless starts on every boot. Neither stop leaves a
+        # file that could refuse a later boot.
+        for name in ("bt-fail", "disable-next-start"):
+            self.assertFalse(os.path.lexists(self.state / name), name)
 
     def test_usb_preemption_after_offer(self):
         self.start()
@@ -2616,15 +2600,19 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.daemon.wait(3), 0)
         self.assertEqual(snap.read_bytes(), frozen)
 
-    def test_persistent_disable_blocks_after_state_reset(self):
+    def test_latches_of_an_older_release_do_not_stop_offers(self):
+        # Owner 2026-12-05: wireless starts on every boot. The cross-boot
+        # latches of v1.6.13 and earlier (bt-fail, disable-next-start) are left
+        # alone as evidence and no longer read: the daemon offers.
         self.state.mkdir(mode=0o700)
-        original = "reason=pin-failed boot=older-incident\n"
-        (self.state / "disable-next-start").write_text(original)
-        self.start(bus=False, ready=False)
-        self.logged("offers_stopped reason=disable-next-start")
-        self.stop_daemon()
-        self.assertNotIn("ap_start", self.log())
-        self.assertEqual((self.state / "disable-next-start").read_text(), original)
+        (self.state / "disable-next-start").write_text("reason=pin-failed boot=older-incident\n")
+        (self.state / "bt-fail").write_text("reason=bds-restarted boot=older-incident count=1\n")
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertNotIn("offers_stopped", self.log())
+        self.assertNotIn("offers_suspended", self.log())
 
     def test_preexisting_stop_prevents_delayed_start(self):
         self.state.mkdir(mode=0o700)
@@ -2640,8 +2628,7 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("offers_stopped")
         self.assertFalse(self.shim.lines)
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        self.assertEqual((self.state / "disable-next-start").read_text(), f"reason=pin-failed boot={boot}\n")
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))   # this boot only
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
         self.assertEqual(self.log().count("offers_stopped reason=pin-failed"), 1)
         self.stop_daemon()
@@ -3396,23 +3383,24 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
             link.expect(1, 6)
             self.identity(101)
             self.advance(5)
-            wait_for((self.state / "bt-fail").exists)
+            self.logged("bds_restarted scope=this_boot")
         finally:
             os.close(master)
         self.stop_daemon()
-        self.logged("bds-restarted")
+        self.logged("offers_stopped reason=bds-restarted")
+        # Owner 2026-12-05: the stop is for this boot only; the next boot offers.
+        self.assertFalse(os.path.lexists(self.state / "bt-fail"))
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        marker = (self.state / "bt-fail").read_text()
-        self.assertEqual(marker, f"reason=bds-restarted boot={boot} count=1\n")
         record = self.state / "state"
         record.write_text(
             record.read_text().replace(boot, "00000000-0000-0000-0000-000000000000")
         )
+        before = self.log().count("ap_start bds=")
         self.start(bus=False)
-        self.logged("offers_suspended reason=bt-fail")
-        self.assertEqual((self.state / "bt-fail").read_text(), marker)
-        self.assertFalse((self.ap / "worker").exists())
-        self.assertEqual(self.shim.state, "idle")
+        wait_for(lambda: self.log().count("ap_start bds=") > before)   # the next boot offers again
+        self.assertEqual(self.log().count("offers_stopped"), 1)
+        self.assertNotIn("offers_suspended", self.log())
 
     @physical_case
     def test_cold_boot(self):
@@ -6119,9 +6107,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertNotEqual(self.daemon.returncode, 0)
         self.logged("credentials-unavailable")
         self.assertEqual((self.state / "credentials").read_text(), "broken")
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        self.assertEqual((self.state / "disable-next-start").read_text(),
-                         f"reason=credentials-unavailable boot={boot}\n")
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))   # this boot only
 
     @physical_case
     def test_restart_holds_during_recovery_fence(self):

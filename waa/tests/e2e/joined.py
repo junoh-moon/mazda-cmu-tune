@@ -1065,9 +1065,11 @@ def exercise(r, args, product, scenario):
         r.identity(101)
         r.logged("offers_stopped reason=bds-restarted", actor.dm)
         r.logged("finish reason=quiesce", actor.dm)
-        r.logged("bt_fail_marker=present", actor.dm)
+        r.logged("bds_restarted scope=this_boot", actor.dm)
         wait_for(lambda: not (r.radio / "ap/ready").exists(), "AP release", r=r)
-        require("reason=bds-restarted" in (r.private / "bt-fail").read_text(), "bt-fail latch")
+        # Owner 2026-12-05: a bds restart stops offers for this boot only (no file).
+        require(not (r.private / "bt-fail").exists() and not (r.private / "disable-next-start").exists(),
+                "no cross-boot latch after a bds restart")
         actor.quiet(0.3)
     if scenario.startswith("E6"):
         before = r.state()

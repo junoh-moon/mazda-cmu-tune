@@ -371,8 +371,7 @@ exit "$rc"
             'linked-lock': lambda: (self.state / 'lock').symlink_to('/dev/null'),
             'state-mode': lambda: self.state.chmod(0o755),
         }
-        for marker in ('daemon.stop', 'disable-next-start', 'bt-fail'):
-            checks[marker] = lambda m=marker: (self.state / m).touch()
+        checks['daemon.stop'] = lambda: (self.state / 'daemon.stop').touch()
         for name, change in checks.items():
             with self.subTest(case=name):
                 self.setUp()
@@ -411,12 +410,45 @@ exit "$rc"
                 self.assertNotEqual(self.run_launch(), 0)
                 self.assertTrue((self.state / 'launch.log').read_text().endswith(': ' + reason + '\n'))
 
+    def test_latches_of_an_older_release_do_not_refuse(self):
+        # Owner 2026-12-05: wireless starts on every boot. The daemon's
+        # cross-boot latches of v1.6.13 and earlier stay as evidence and
+        # refuse nothing.
+        for marker in ('disable-next-start', 'bt-fail'):
+            with self.subTest(marker=marker):
+                self.setUp()
+                (self.state / marker).touch()
+                self.run_launch()
+                log = self.state / 'launch.log'
+                self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+
+    def test_launch_waits_for_a_busy_guard(self):
+        # The guard's `confirm` (about 90 s after the selection) or a menu
+        # action can hold the guard lock when the launcher gets there: it
+        # waits for the lock (bounded) instead of refusing (2026-12-05).
+        script = """( exec 9<>/data_persist/mx5-aa-dr/guard/lock; flock 9; touch /tmp/held; sleep 3 ) &
+while [ ! -f /tmp/held ]; do sleep 1; done
+sh /tmp/mnt/sda1/start_waa.sh --worker %s
+wait
+rm -f /tmp/held
+""" % TRIAL
+        rc, screen = self.r.sh(script, 'busy guard')
+        log = self.state / 'launch.log'
+        self.assertTrue((self.r.root / 'tmp/launched').exists(), screen + (log.read_text() if log.exists() else ''))
+
     def test_live_locks_block_launch(self):
         for directory, name, reason in ((self.guard, 'lock', 'guard_busy'),
                                         (self.state, 'lock', 'daemon_busy'),
                                         (self.state, 'launch.lock', 'stop_in_progress')):
             with self.subTest(reason=reason):
                 self.setUp()
+                if reason == 'guard_busy':
+                    # A lock that stays held: refused after the bounded wait
+                    # (sleep returns at once here).
+                    sleeper = self.r.root / 'test-bin/sleep'
+                    sleeper.write_text('#!/bin/sh\nexit 0\n')
+                    sleeper.chmod(0o700)
+                    self.addCleanup(sleeper.unlink, missing_ok=True)
                 with (directory / name).open('a') as held:
                     os.fchmod(held.fileno(), 0o600)
                     fcntl.flock(held, fcntl.LOCK_EX)

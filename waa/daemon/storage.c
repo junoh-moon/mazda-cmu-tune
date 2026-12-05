@@ -680,32 +680,6 @@ int save_record(const struct record *r)
     return atomic_file("state", text);
 }
 
-/* Presence latches the launcher off across boots; preserve the first incident.
- */
-int mark_bds_restart(const struct record *r)
-{
-    struct stat st;
-    if (!lstat("bt-fail", &st))
-        return 0;
-    if (errno != ENOENT)
-        return -1;
-    char buf[128];
-    snprintf(buf, sizeof buf, "reason=bds-restarted boot=%s count=1\n", r->boot);
-    return atomic_file("bt-fail", buf);
-}
-
-int mark_disabled(const struct record *r, const char *reason)
-{
-    struct stat st;
-    if (!lstat("disable-next-start", &st))
-        return 0;
-    if (errno != ENOENT)
-        return -1;
-    char buf[160];
-    snprintf(buf, sizeof buf, "reason=%s boot=%s\n", reason, r->boot);
-    return atomic_file("disable-next-start", buf);
-}
-
 /* Called with the daemon lifetime lock before starting any writer. An
    interrupted export cannot release a different segment with the same size. */
 void reclaim_exported_log(void)

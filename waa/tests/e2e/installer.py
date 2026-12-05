@@ -215,21 +215,22 @@ echo "wireless=$(grep -c /data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so "$trial")
                 rc == 0 and 'wireless=1' in out and not stop.exists())
         # The CMU resets itself in that wireless start: the SM writes a reset report (/data/*.out)
         # before it stops the watchdog, as on the car (guard report_fingerprint).
-        # Round 9 P2 (owner 2026-11-22): AA DR's own reset rules. One reset in a
-        # wireless start changes nothing; a second one without a confirmed start
-        # between (the start after the first reset is wireless and resets too)
-        # latches the wireless part.
+        # Owner 2026-12-05 ("'항상' 무선 동작시키라고"): a reset in a wireless
+        # start is a record mark only; every next start is wireless again and
+        # no latch is written (the reset latch of v1.6.13 is gone).
         rc, out = r.sh('echo "replica reset report" > /data/replica-reset.out', 'SM reset report')
         rc, out = start('start after one reset in a wireless start')
         r.check('one reset in a wireless start: wireless again, nothing latched',
                 rc == 0 and 'wireless=1' in out and not latch.exists())
         rc, out = r.sh('echo "replica reset report 2" > /data/replica-reset.out', 'second SM reset report')
         rc, out = start('start after the second reset in a wireless start')
-        r.check('after two resets in wireless starts: normal, the reset latch written',
-                rc == 0 and 'wireless=0' in out and latch.is_file()
-                and latch.read_text().startswith('reason=reset-in-wireless-boot '))
-        rc, out = start('start with the reset latch')
-        r.check('the latch keeps the next start normal too', rc == 0 and 'wireless=0' in out)
+        r.check('after two resets in wireless starts: still wireless, nothing latched',
+                rc == 0 and 'wireless=1' in out and not latch.exists())
+        # A reset latch that v1.6.13 left on the car: it no longer stops a start.
+        latch.write_text('reason=reset-in-wireless-boot boot=v1613-incident\n')
+        latch.chmod(0o600)
+        rc, out = start('start with an older release\'s reset latch')
+        r.check('an older release\'s latch does not stop wireless', rc == 0 and 'wireless=1' in out)
         # SAVE LOGS in this ordinary start: finish, export, then prune of the verified archive.
         before = {p.name for p in (r.root / 'tmp/mnt/sda1').glob('mx5dr-logs-*')}
         rc, out = r.sh('''echo fixture-journal > /data_persist/mx5-aa-dr/logs/trace.0.jsonl
@@ -243,7 +244,7 @@ MX5DR_FINISH_RC=$? /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1''', 'SAVE 
             rc, out = r.sh('cd /tmp/mnt/sda1 || exit 1\nsh prune_logs.sh "/tmp/mnt/sda1/' + new[0].name + '"',
                            'Prune after the save with the latch')
             ok = rc == 0 and 'waa_latch=cleared' in out
-        r.check('a verified SAVE LOGS clears the reset latch', ok and not latch.exists())
+        r.check('a verified SAVE LOGS clears the older release\'s reset latch', ok and not latch.exists())
         rc, out = start('start after the verified save')
         r.check('wireless again without a new TURN ON', rc == 0 and 'wireless=1' in out)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh', '--cancel'], label='TURN OFF')

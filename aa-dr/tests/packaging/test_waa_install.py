@@ -747,16 +747,18 @@ class WithGuard(unittest.TestCase):
         self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
 
     def test_install_that_the_guard_refuses_leaves_it_off_without_a_choice(self):
-        """A wireless latch of an earlier installation (here the daemon's
-        Bluetooth record, kept until REMOVE) makes the guard refuse the
-        installer's turn-on: INSTALL still succeeds, wireless stays off, no
-        owner choice is recorded (the next INSTALL tries again)."""
+        """A daemon state the guard cannot use (here its lock is a directory)
+        makes the guard refuse the installer's turn-on: INSTALL still
+        succeeds, wireless stays off, no owner choice is recorded (the next
+        INSTALL tries again). The daemon's latches of v1.6.13 and earlier
+        (bt-fail) no longer refuse anything (owner 2026-12-05)."""
         state = self.root / 'data_persist/waa'
         state.mkdir(mode=0o700, exist_ok=True)
         state.chmod(0o700)
         (state / 'bt-fail').write_text('x\n')
+        (state / 'lock').mkdir()
         r = self.i.install(target=True)
-        self.assertIn('Wireless AA (optional) prepared but not turned on: waa_bt_fail.', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared but not turned on: state_unusable.', r.stdout)
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
         self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
 
@@ -1481,10 +1483,14 @@ class WithGuard(unittest.TestCase):
         (self.base / 'bt-off').unlink()                     # menu 11: IMU on
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=imu_on'))
         (self.base / 'bt-off').write_text('off\n')
-        (self.root / 'data_persist/waa/disable-next-start').write_text('x')
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=waa_disabled'))
+        (self.root / 'data_persist/waa/lock').mkdir()
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=state_unusable'))
         self.assertFalse((self.base / 'guard/waa-on').exists())
-        self.assertIn('waa_state=waa_disabled', self.waa_line())
+        self.assertIn('waa_state=state_unusable', self.waa_line())
+        # Owner 2026-12-05: a latch of v1.6.13 and earlier refuses nothing.
+        (self.root / 'data_persist/waa/lock').rmdir()
+        (self.root / 'data_persist/waa/disable-next-start').write_text('x')
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
 
     def test_rebaseline_keeps_the_setting_and_rebuilds_the_candidate(self):
         """Owner decision 2026-11-21: a rebaseline (another tool edited sm.conf;

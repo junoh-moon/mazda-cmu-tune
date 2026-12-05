@@ -494,13 +494,11 @@ def coordinator_latched(rig):
         (state / "daemon.stop").touch()
         if daemon.wait(timeout=30):
             raise Fail("latch check: coordinator did not stop cleanly")
-    latch = state / "disable-next-start"
-    if latch.exists():
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        if latch.read_text() != f"reason=pin-failed boot={boot}\n":
-            raise Fail("latch check: durable pin-failed reason missing")
-        return True
-    return False
+    # Owner 2026-12-05: a failed pin stops offers for this boot only; the
+    # daemon's log row is the evidence, never a file that refuses later boots.
+    if (state / "disable-next-start").exists():
+        raise Fail("latch check: a cross-boot disable-next-start was written")
+    return "offers_stopped reason=pin-failed" in (state / "daemon.log").read_text()
 
 
 def pin_failures(args, work, b, shim, report):

@@ -1072,9 +1072,9 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
             deadline = time.monotonic() + 15
             while not ready.is_file() and time.monotonic() < deadline:
                 time.sleep(.02)
-            if not ready.is_file() or (r.rig.dp / "pin-daemon/disable-next-start").exists() or r.state()["pin"] != "ok":
-                raise Fail("L2 pin-race: late publication or durable latch mismatch")
-            return ok("L2", "receiver ready while daemon verifier was mid-hash; late publication, pin=ok, latch absent")
+            if not ready.is_file() or "offers_stopped reason=pin-failed" in r.text("coordinator") or r.state()["pin"] != "ok":
+                raise Fail("L2 pin-race: late publication or a pin-failed stop")
+            return ok("L2", "receiver ready while daemon verifier was mid-hash; late publication, pin=ok, no pin-failed stop")
         if os.environ.get("WAA_NEG_HANG") and label == "shim-only":
             # gate negative control: a genuine 40 s worker hang (mutex, not libdbus) must fail the
             # waiting step; it must not be credited as the stock race nor extended

@@ -70,7 +70,7 @@ static struct {
 static DBusConnection *bus;
 static char owner[256];
 static volatile sig_atomic_t stopping;
-static int marker_stop, overflow_seen, pin_latched, bds_latched;
+static int marker_stop, overflow_seen, bds_latched;
 static int64_t next_snapshot;
 
 /* Pin the already-filtered capture across AP cleanup, OEM rotation and a
@@ -222,14 +222,6 @@ static int stop_requested(void)
     return 1;
 }
 
-static void disable_next(const char *reason)
-{
-    if (mark_disabled(&d.record, reason)) {
-        note("disable_marker_write_failed errno=%d", errno);
-        d.fatal = 1;
-    }
-}
-
 static void stop_signal(int sig)
 {
     (void)sig;
@@ -322,18 +314,12 @@ static void record_offers_stopped(const char *reason)
 
 static void stop_offers(const char *reason)
 {
-    if (!strcmp(reason, "pin-failed") && !pin_latched) {
-        disable_next(reason);
-        pin_latched = 1;
-    }
+    /* Every stop is for this boot only: no file carries it to the next boot
+       (owner 2026-12-05, wireless starts on every boot). */
     int new_bds = !strcmp(reason, "bds-restarted") && !bds_latched;
     if (new_bds) {
         bds_latched = 1;
-        if (mark_bds_restart(&d.record)) {
-            note("bt_fail_write_failed errno=%d", errno);
-            disable_next("bt-fail-write-failed");
-        } else
-            note("bt_fail_marker=present");
+        note("bds_restarted scope=this_boot");
     }
     if (!d.record.stopped)
         record_offers_stopped(reason);
@@ -2346,17 +2332,11 @@ int main(int argc, char **argv)
         }
         return rc || pending ? 1 : 0;
     }
-    struct stat marker;
-    if (!lstat("bt-fail", &marker) || errno != ENOENT) {
-        note("offers_suspended reason=bt-fail");
-        stop_offers("bt-fail");
-    }
-    if (!lstat("disable-next-start", &marker) || errno != ENOENT)
-        stop_offers("disable-next-start");
+    /* bt-fail and disable-next-start of v1.6.13 and earlier are not read:
+       they stay as evidence and stop nothing (owner 2026-12-05). */
     if (d.record.stopped && !access("credentials", F_OK))
         (void)credentials(d.ssid, d.key); /* filter incident evidence after a same-boot restart */
     if (!d.record.stopped && credentials(d.ssid, d.key)) {
-        disable_next("credentials-unavailable");
         strcpy(d.record.reason, "credentials-unavailable");
         note("credentials-unavailable");
         d.fatal = 1;

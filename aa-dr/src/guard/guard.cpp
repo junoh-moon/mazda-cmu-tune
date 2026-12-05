@@ -111,6 +111,9 @@ void hang_point(const char*stage){
 }
 bool sync_dir(int fd,const char*stage){
 #ifdef MX5DR_GUARD_TESTING
+ // Test-only: the stages that reached a directory fsync, one per line.
+ const char*log=getenv("MX5DR_GUARD_FSYNC_LOG");
+ if(log){FILE*f=fopen(log,"a");if(f){fprintf(f,"%s\n",stage);fclose(f);}}
  const char*fail=getenv("MX5DR_GUARD_FAIL_FSYNC");
  if(fail&&(std::string(",")+fail+",").find(std::string(",")+stage+",")!=std::string::npos){errno=EIO;return false;}
 #else
@@ -128,7 +131,8 @@ bool fail_point(const char*stage){
  (void)stage;return false;
 #endif
 }
-bool atomic_file(const char*name,const std::string&s,bool*published=0){
+// durable=false: temp + rename only, for a record no later boot decides on.
+bool atomic_file(const char*name,const std::string&s,bool*published=0,bool durable=true){
  if(published)*published=false;
  char temp[96];snprintf(temp,sizeof temp,".%s.%ld",name,(long)getpid());
  // A power cut can leave this name behind and a later boot can reuse the PID.
@@ -136,11 +140,11 @@ bool atomic_file(const char*name,const std::string&s,bool*published=0){
  unlinkat(gd,temp,0);
  int fd=openat(gd,temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
  if(fd<0)return false;
- bool ok=write_all(fd,s)&&fsync(fd)==0;
+ bool ok=write_all(fd,s)&&(!durable||fsync(fd)==0);
  int e=close(fd);ok=ok&&e==0;
  if(ok){
   ok=renameat(gd,temp,gd,name)==0;
-  if(ok){if(published)*published=true;ok=sync_dir(gd,name);}
+  if(ok){if(published)*published=true;if(durable)ok=sync_dir(gd,name);}
  }
  if(!ok)unlinkat(gd,temp,0);
  return ok;
@@ -478,10 +482,14 @@ std::string bt_decide(std::string&c){
  if(why.empty())return "yes:ok";
  bt_strip(c);return "no:"+why;
 }
-// guard/bt-last, written before the trial path is published.
+// guard/bt-last, written before the trial path is published. Only use=yes
+// decides a later boot (bt_used_boot: a reset after it writes bt-fail), so
+// only that record is fsynced; a lost use=no record leaves an older one that
+// names another boot (survey 2026-12-05: every fsync here delays the SM).
 bool bt_record(const std::string&boot,const std::string&decision){
  size_t colon=decision.find(':');
- return atomic_file("bt-last","mx5dr-bt-v1\nboot_id="+boot+"\nuse="+decision.substr(0,colon)+"\nreason="+decision.substr(colon+1)+"\n");
+ return atomic_file("bt-last","mx5dr-bt-v1\nboot_id="+boot+"\nuse="+decision.substr(0,colon)+"\nreason="+decision.substr(colon+1)+"\n",
+                    0,decision.compare(0,4,"yes:")==0);
 }
 // The boot of the last bt-last record that used the service, or "".
 std::string bt_used_boot(){

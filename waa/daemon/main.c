@@ -317,10 +317,8 @@ static void stop_offers(const char *reason)
     /* Every stop is for this boot only: no file carries it to the next boot
        (owner 2026-12-05, wireless starts on every boot). */
     int new_bds = !strcmp(reason, "bds-restarted") && !bds_latched;
-    if (new_bds) {
+    if (new_bds)
         bds_latched = 1;
-        note("bds_restarted scope=this_boot");
-    }
     if (!d.record.stopped)
         record_offers_stopped(reason);
     else if (!new_bds)

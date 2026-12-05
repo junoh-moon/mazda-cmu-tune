@@ -480,6 +480,32 @@ rm -f /tmp/held
         log = self.state / 'launch.log'
         self.assertTrue((self.r.root / 'tmp/launched').exists(), screen + (log.read_text() if log.exists() else ''))
 
+    def test_stop_during_guard_wait_prevents_launch(self):
+        # Signal the failed lock attempts, so the real stop and launcher
+        # interleave as in the BusyBox review without guessing their timing.
+        flock = self.r.root / 'test-bin/flock'
+        flock.write_text('#!/bin/sh\nPATH=/bin:/usr/bin:/sbin:/usr/sbin flock "$@" && exit 0\n'
+                         'case "$*" in "-n 6") touch /tmp/guard-wait;; '
+                         '"-n 8") touch /tmp/stop-wait;; esac\nexit 1\n')
+        flock.chmod(0o755)
+        self.addCleanup(flock.unlink)
+        rc, screen = self.r.sh(f'''
+exec 5</data_persist/mx5-aa-dr/guard/lock
+flock 5 || exit 1
+sh /tmp/mnt/sda1/start_waa.sh --worker {TRIAL} 5<&- &
+launcher=$!
+while [ ! -f /tmp/guard-wait ]; do sleep 1; done
+sh /tmp/mnt/sda1/stop_waa.sh 5<&- &
+stop=$!
+while [ ! -f /data_persist/waa/daemon.stop ] && [ ! -f /tmp/stop-wait ]; do sleep 1; done
+exec 5<&-
+wait "$launcher"
+wait "$stop"
+''', 'stop during guard wait', timeout=45)
+        self.assertEqual(rc, 0, screen)
+        self.assertTrue((self.state / 'daemon.stop').is_file())
+        self.assertFalse((self.r.root / 'tmp/launched').exists(), screen)
+
     def test_live_locks_block_launch(self):
         for directory, name, reason in ((self.guard, 'lock', 'guard_busy'),
                                         (self.state, 'lock', 'daemon_busy'),

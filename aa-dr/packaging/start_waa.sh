@@ -188,12 +188,6 @@ while ! observe; do
     sleep 2
     elapsed=$((elapsed+2))
 done
-# stop_waa takes the same gate to publish its fence. The daemon closes fd 8
-# after acquiring its lifetime lock, covering the exec-to-storage_open gap.
-# A redirection failure on ash's special builtin exec terminates the shell.
-# Open on the enclosing group so an I/O error reaches the refusal logger.
-{ exec 8>&3; } 3>>"$state/launch.lock" || refuse launch_lock
-flock -n 8 || refuse stop_in_progress
 safe_file "$guard/lock" || refuse guard_lock
 { exec 6<&3; } 3<"$guard/lock" || refuse guard_lock
 # The guard holds its lock only for one command (confirm about 90 s after the
@@ -215,6 +209,11 @@ case "$imu" in no:off) [ -e "$BASE/bt-off" ] || refuse imu_enabled;;
     no:not_installed) ;; *) refuse imu_decision;; esac
 [ -x "$BASE/waa/waa-daemon" ] && [ -x "$BASE/waa/ap/ap.sh" ] || refuse payload_mode
 observe || refuse process_exited
+# Leave stop_waa free to publish daemon.stop while waiting for the guard.
+# Take the launch gate for the final policy check and the daemon's handoff.
+# Open on the group so an ash redirection error reaches the refusal logger.
+{ exec 8>&3; } 3>>"$state/launch.lock" || refuse launch_lock
+flock -n 8 || refuse stop_in_progress
 if [ -e "$state/lock" ]; then
     ( exec 7<"$state/lock"; flock -n 7 ) || refuse daemon_busy
 fi

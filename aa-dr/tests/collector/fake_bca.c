@@ -6,6 +6,9 @@
  *   --lds: instead of com.jci.bca, owns com.jci.lds.data and answers
  *   GetPosition with mode 2 and the given synthetic coordinates (signature
  *   i t d d i d d d d as the collector reads it; validation/V1_A_PRODUCT_HARDENING_2026-10-18.md).
+ *   It also owns com.jci.lds.control and answers GetSelectedGPS_sync with
+ *   int32 2 (the car's usual answer: 2822 of 2905 rows of the 2026-12-05
+ *   upload, otherwise 0); stdin "receiver <n>" changes it.
  *   --no-object: owns com.jci.bca but registers no /com/jci/bca object, like
  *   the stock BCA's SERVICE-bus connection (the object and the signal exist
  *   only on its HMI-bus connection, validation/BCA_QUERY_CONNECT_STATUS_RE_2026-10-17.md):
@@ -28,6 +31,7 @@
 
 static int st_svc = -1, st_cs, st_st, reply_error, raw_reply, no_object, lds;
 static double lds_lat, lds_lon;
+static int lds_receiver = 2;
 static char st_path[64], err_name[128] = "com.jci.bca.Error", err_msg[200] = "test";
 
 /* --no-object: print the call, then leave it unhandled so libdbus's default
@@ -79,6 +83,7 @@ int main(int argc, char **argv) {
     DBusConnection *c = dbus_connection_open_private(argv[1], &e);
     if (!c || !dbus_bus_register(c, &e)) { fprintf(stderr, "bus: %s\n", e.message ? e.message : "?"); return 1; }
     if (named && dbus_bus_request_name(c, gear ? "com.jci.vbs.bcm" : lds ? "com.jci.lds.data" : "com.jci.bca", DBUS_NAME_FLAG_DO_NOT_QUEUE, &e) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) return 2;
+    if (lds && dbus_bus_request_name(c, "com.jci.lds.control", DBUS_NAME_FLAG_DO_NOT_QUEUE, &e) != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) return 2;
     setvbuf(stdin, 0, _IONBF, 0); /* poll() must see every pending command line */
     if (no_object) dbus_connection_add_filter(c, note_call, 0, 0);
     printf("ready %s\n", dbus_bus_get_unique_name(c)); fflush(stdout);
@@ -89,6 +94,7 @@ int main(int argc, char **argv) {
             if (!fgets(line, sizeof line, stdin) || !strncmp(line, "quit", 4)) break;
             char path[64], name[128]; int a, b, cc, d, used = 0;
             if (no_object) { /* the service-bus connection has no object and sends no signal */ }
+            else if (lds && sscanf(line, "receiver %d", &a) == 1) lds_receiver = a;
             else if (sscanf(line, "state %d %d %d %63s", &a, &b, &cc, path) == 4) {
                 st_svc = a; st_cs = b; st_st = cc; strcpy(st_path, strcmp(path, "-") ? path : ""); reply_error = 0; raw_reply = 0;
             } else if (sscanf(line, "raw %d %d %d %63s", &a, &b, &cc, path) == 4) {
@@ -139,6 +145,11 @@ int main(int argc, char **argv) {
                                          DBUS_TYPE_DOUBLE, &vel, DBUS_TYPE_DOUBLE, &h, DBUS_TYPE_DOUBLE, &v, DBUS_TYPE_INVALID);
                 dbus_connection_send(c, r, 0); dbus_connection_flush(c); dbus_message_unref(r);
                 printf("position\n"); fflush(stdout);
+            } else if (lds && dbus_message_is_method_call(m, "com.jci.lds.control", "GetSelectedGPS_sync")) {
+                dbus_int32_t selected = lds_receiver;
+                DBusMessage *r = dbus_message_new_method_return(m);
+                dbus_message_append_args(r, DBUS_TYPE_INT32, &selected, DBUS_TYPE_INVALID);
+                dbus_connection_send(c, r, 0); dbus_connection_flush(c); dbus_message_unref(r);
             } else if (dbus_message_is_method_call(m, "com.jci.bca", "QueryConnectStatus")) {
                 dbus_uint32_t svc = 0;
                 dbus_message_get_args(m, 0, DBUS_TYPE_UINT32, &svc, DBUS_TYPE_INVALID);

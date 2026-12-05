@@ -336,6 +336,10 @@ DBusMessage *call(DBusConnection *c, const char *dest, const char *path,
   return r;
 }
 #include "park_gear_bus.h"
+// Owner and receiver rows are written on change only: the 2026-12-05 upload
+// had the same owner in 2905 of 2905 rows and receiver 2 or 0 in all 2905.
+char last_owner_row[1100];
+int last_receiver = -2;   // the receiver is >= -1
 void owner_log(Journal &j, DBusConnection *c) {
   DBusMessage *r =
       call(c, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -368,37 +372,21 @@ void owner_log(Journal &j, DBusConnection *c) {
     }
     json_text(owner, eo, sizeof eo);
     json_text(comm, ec, sizeof ec);
-    snprintf(line, sizeof line,
-             "{\"kind\":\"owner_poll\",\"receipt_ns\":%llu,\"owner\":\"%s\","
-             "\"pid\":%u,\"comm\":\"%s\",\"request_provenance\":false}",
-             (unsigned long long)clock_ns(0), eo, pid, ec);
-    j.line(line);
+    char key[sizeof last_owner_row];
+    snprintf(key, sizeof key, "%s\n%u\n%s", eo, pid, ec);
+    if (strcmp(key, last_owner_row)) {
+      memcpy(last_owner_row, key, sizeof key);
+      snprintf(line, sizeof line,
+               "{\"kind\":\"owner_poll\",\"receipt_ns\":%llu,\"owner\":\"%s\","
+               "\"pid\":%u,\"comm\":\"%s\",\"request_provenance\":false}",
+               (unsigned long long)clock_ns(0), eo, pid, ec);
+      j.line(line);
+    }
   }
   dbus_message_unref(r);
 }
-// The poll row's content is constant since the SMDB is no longer read, so it
-// is a heartbeat: written at the first sample, then when a sample begins
-// POLL_HEARTBEAT_NS or more after the previous one (2026-11-22 drive: 1,019
-// identical rows, 49 % of the collector file). Its only liveness reader,
-// trial_status.awk collector_poll_recent, accepts an end_ns up to 8 s old;
-// 4 s plus one sample (1.01 s typical, 3.5 s the slowest seen in the
-// drive) stays inside it. seq stays the sample serial.
-uint64_t poll_heartbeat_ns = 4000000000ULL;   // tests shorten it
-void sensor_log(Journal &j, DBusConnection *c, uint64_t serial, uint64_t *last_poll) {
+void sensor_log(Journal &j, DBusConnection *c, uint64_t serial) {
   char line[4096];
-  uint64_t begin = clock_ns(0);
-  if (!serial || begin - *last_poll >= poll_heartbeat_ns) {
-    *last_poll = begin;
-    snprintf(line, sizeof line,
-             "{\"kind\":\"poll\",\"seq\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,"
-             "\"speed_raw\":\"smdb_disabled\",\"yaw_raw\":\"smdb_disabled\","
-             "\"gear_raw\":\"smdb_disabled\","
-             "\"freshness\":\"unproven_poll\",\"quality\":\"unknown\",\"assist_"
-             "ready\":false}",
-             (unsigned long long)serial, (unsigned long long)begin,
-             (unsigned long long)clock_ns(0));
-    j.line(line);
-  }
   DBusMessage *r = call(c, "com.jci.lds.data", "/com/jci/lds/data",
                         "com.jci.lds.data", "GetPosition");
   if (r) {
@@ -434,7 +422,9 @@ void sensor_log(Journal &j, DBusConnection *c, uint64_t serial, uint64_t *last_p
     if (r) {
       dbus_int32_t selected = -1;
       if (dbus_message_get_args(r, 0, DBUS_TYPE_INT32, &selected,
-                                DBUS_TYPE_INVALID)) {
+                                DBUS_TYPE_INVALID) &&
+          selected != last_receiver) {
+        last_receiver = selected;
         snprintf(
             line, sizeof line,
             "{\"kind\":\"receiver_poll\",\"receipt_ns\":%llu,\"receiver\":%d}",
@@ -509,7 +499,6 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--bus-address") && i + 1 < argc) bus_address = argv[++i];
     else if (!strcmp(argv[i], "--samples") && i + 1 < argc) max_samples = unsigned(atoi(argv[++i]));
-    else if (!strcmp(argv[i], "--poll-heartbeat-ms") && i + 1 < argc) poll_heartbeat_ns = strtoull(argv[++i], 0, 10) * 1000000ULL;
     else if (!strcmp(argv[i], "--bca-bus-address") && i + 1 < argc) bca_bus_address = argv[++i];
     else if (!strcmp(argv[i], "--pimu-proc-root") && i + 1 < argc) pimu_proc = argv[++i];
     else if (!strcmp(argv[i], "--pimu-ready-flag") && i + 1 < argc) pimu_ready = argv[++i];
@@ -611,7 +600,7 @@ int main(int argc, char **argv) {
   journal.flush();
   ParkGearBus park_gear(root);
   DBusConnection *connection = 0;
-  uint64_t serial = 0, started = clock_ns(0), last_poll = 0;
+  uint64_t serial = 0, started = clock_ns(0);
   // Without the receiver the wait is one sleep per sample: an inotify watch
   // on logs/ wakes it when stop_collector.sh creates the marker, and a
   // signal interrupts poll(). The receiver needs its 50 ms drain slices, as
@@ -639,7 +628,7 @@ int main(int argc, char **argv) {
       connection = connect_bus();
       if(connection && config.mode==5)park_gear.start();
     }
-    sensor_log(journal, connection, serial++, &last_poll);
+    sensor_log(journal, connection, serial++);
     journal.flush();
 #ifdef MX5_COLLECTOR_TESTING
     if (max_samples && serial >= max_samples) { reason = "test_sample_limit"; break; }

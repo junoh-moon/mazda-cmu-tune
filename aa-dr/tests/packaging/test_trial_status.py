@@ -51,13 +51,14 @@ class TrialStatusTests(unittest.TestCase):
                           [sensor, sensor, 99000000000, 90000, 0, 0, 0, 0, 1, 0]
                           for sensor in (1, 2, 3)])]
         self.collector = [dict(kind='collector_boot', boot_id=BOOT, schema=1),
-                          dict(kind='poll', end_ns=99000000000, seq=0)]
+                          dict(kind='position_poll_error', reason='unavailable')]
 
     def write(self, name, rows):
         if name.startswith('collector.'):
             # Exact envelope order emitted by collector.cpp Journal::line.
-            rows = [dict(stream='collector', collector_pid=123, observed_at_mono_ns=99000000000,
-                         producer_mono_ns=None, producer_time_status='unknown', **row)
+            # A row may give its own observed_at_mono_ns (same place in the envelope).
+            rows = [dict(dict(stream='collector', collector_pid=123, observed_at_mono_ns=99000000000,
+                              producer_mono_ns=None, producer_time_status='unknown'), **row)
                     for row in rows]
         (self.logs / name).write_text(''.join(json.dumps(row, separators=(',', ':')) + '\n'
                                                for row in rows))
@@ -764,7 +765,7 @@ exec "$MX5DR_REAL_OD" "$@"
         self.assertIn('config_mode=unconfirmed', self.run_status().stdout)
 
     def test_silent_collector_stop_does_not_reuse_eight_second_old_poll(self):
-        self.collector[-1]['end_ns'] = 91000000000
+        self.collector[-1]['observed_at_mono_ns'] = 91000000000
         r = self.run_status()
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn('collector_poll_recent=unavailable window=8s', r.stdout)
@@ -843,10 +844,10 @@ exec "$MX5DR_REAL_OD" "$@"
         # truncated /proc/uptime text, but a later future record must fail.
         for ns, expected in ((100009999999, 0), (100010000000, 0),
                              (100010000001, 1), (100020000000, 1)):
-            self.collector[-1]['end_ns'] = ns
+            self.collector[-1]['observed_at_mono_ns'] = ns
             r = self.run_status()
             self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
-        self.collector[-1]['end_ns'] = 99000000000
+        self.collector[-1]['observed_at_mono_ns'] = 99000000000
         self.trace[2]['mono_ns'] = 100010000001
         self.assertNotEqual(self.run_status().returncode, 0)
         self.trace[2]['mono_ns'] = 69999999999
@@ -862,9 +863,9 @@ exec "$MX5DR_REAL_OD" "$@"
 
     def test_collector_stopped_stale_and_old_boot(self):
         self.assertNotEqual(self.run_status(collector=self.collector + [dict(kind='collector_stop', reason='signal')]).returncode, 0)
-        self.collector[-1]['end_ns'] = 1000000000
+        self.collector[-1]['observed_at_mono_ns'] = 1000000000
         self.assertNotEqual(self.run_status().returncode, 0)
-        self.collector[-1]['end_ns'] = 99000000000
+        self.collector[-1]['observed_at_mono_ns'] = 99000000000
         self.collector[0]['boot_id'] = OLD
         self.assertNotEqual(self.run_status().returncode, 0)
 
@@ -895,16 +896,16 @@ exec "$MX5DR_REAL_OD" "$@"
             deadline = time.monotonic() + 3
             logfile = self.logs / 'collector.0.jsonl'
             while time.monotonic() < deadline:
-                if logfile.exists() and '"kind":"poll"' in logfile.read_text():
+                if logfile.exists() and '"kind":"position_poll' in logfile.read_text():
                     break
                 self.assertIsNone(proc.poll())
                 time.sleep(.01)
             self.assertTrue(logfile.exists())
             for line in logfile.read_text().splitlines():
                 captured.append(line)
-                if '"kind":"poll"' in line:
+                if '"kind":"position_poll' in line:
                     break
-            self.assertTrue(any('"kind":"poll"' in line for line in captured))
+            self.assertTrue(any('"kind":"position_poll' in line for line in captured))
         finally:
             (self.logs / 'collector.stop').mkdir(exist_ok=True)
             try:
@@ -959,7 +960,8 @@ exec "$MX5DR_REAL_OD" "$@"
             dict(kind='shadow', mono_ns=later, domain='model', assist_ready=False, model_valid=False,
                  events=9, intervals=0, result='E_NO_SEED', pipeline='WAITING'),
             dict(kind='capture_end', boot_id=BOOT, mono_ns=later)]
-        collector = self.collector + [dict(kind='poll', end_ns=later, seq=1)]
+        collector = self.collector + [dict(kind='position_poll_error', reason='unavailable',
+                                           observed_at_mono_ns=later)]
         self.write('collector.0.jsonl', collector)
         # A collector stop recorded after `now` (exact production envelope).
         with (self.logs / 'collector.0.jsonl').open('a') as stream:

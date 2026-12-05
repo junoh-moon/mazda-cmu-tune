@@ -143,47 +143,22 @@ class CollectorTests(unittest.TestCase):
             self.assertGreater(row['observed_at_mono_ns'], 0)
             self.assertIsNone(row['producer_mono_ns'])
             self.assertEqual(row['producer_time_status'], 'unknown')
-        poll = next(row for row in rows if row['kind'] == 'poll')
-        self.assertEqual(poll['speed_raw'], 'smdb_disabled')
-        self.assertEqual(poll['yaw_raw'], 'smdb_disabled')
-        self.assertEqual(poll['gear_raw'], 'smdb_disabled')
-        self.assertEqual(poll['freshness'], 'unproven_poll')
         self.assertIn('position_poll_error', [row['kind'] for row in rows])
         self.assertFalse(list((self.root / 'logs').glob('trace.*')))
 
-    def check_heartbeat(self, rows, heartbeat_ms):
-        """The poll row (constant content: the SMDB is not read) is written at
-        the first sample and then once a sample begins heartbeat_ms or more
-        after the previous poll row. Sample times are measured from the
-        per-sample position rows, so the bound follows the run's own pace."""
-        polls = [r for r in rows if r['kind'] == 'poll']
-        samples = [r['observed_at_mono_ns'] for r in rows
-                   if r['kind'] in ('position_poll', 'position_poll_error')]
-        self.assertTrue(polls, rows)
-        self.assertEqual(polls[0]['seq'], 0)
-        pace = max([b - a for a, b in zip(samples, samples[1:])] or [0])
-        for a, b in zip(polls, polls[1:]):
-            gap = b['begin_ns'] - a['begin_ns']
-            self.assertGreaterEqual(gap, heartbeat_ms * 1000000)
-            self.assertLessEqual(gap, heartbeat_ms * 1000000 + pace + 50000000)
-        self.assertLess(len(polls), max(2, len(samples)))
-        return polls
-
-    def test_poll_row_is_a_heartbeat(self):
-        # 2026-11-22 drive: 1,019 identical poll rows were 49 % of the
-        # collector file. Liveness readers (trial_status.awk, window 8 s) need
-        # one at least every few seconds, not every sample.
-        p = self.spawn('--samples', '7', '--poll-heartbeat-ms', '1200')
+    def test_no_constant_poll_row_and_a_position_row_every_sample(self):
+        # The "poll" row only ever said smdb_disabled (the SMDB is not read):
+        # 3,650 of 3,650 rows in the 2026-12-05 upload, 1.3 of 6.8 MB. The
+        # liveness reader (trial_status.awk) uses the position row that every
+        # sample writes, with or without the service bus.
+        p = self.spawn('--samples', '7')
         p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
         rows = self.rows()
+        self.assertNotIn('poll', [r['kind'] for r in rows])
+        self.assertNotIn('smdb_disabled', (self.root / 'logs/collector.0.jsonl').read_text())
         self.assertEqual(len([r for r in rows if r['kind'] == 'position_poll_error']), 7)
-        polls = self.check_heartbeat(rows, 1200)
-        self.assertLess(len(polls), 7)
         self.assertEqual(rows[-1]['samples'], 7)
-        for row in polls:
-            self.assertEqual(row['speed_raw'], 'smdb_disabled')
-            self.assertEqual(row['freshness'], 'unproven_poll')
 
     def long_wait(self):
         """A collector asleep in a 3 s sample wait (its first sample done)."""
@@ -307,8 +282,7 @@ class CollectorTests(unittest.TestCase):
         p = self.spawn('--samples', '1')
         p.communicate(timeout=WATCHDOG_S)
         self.assertEqual(p.returncode, 0)
-        poll = next(row for row in self.rows() if row['kind'] == 'poll')
-        self.assertEqual(poll['speed_raw'], 'smdb_disabled')
+        self.assertIn('position_poll_error', [row['kind'] for row in self.rows()])
 
     def test_symlink_log_file_and_pid_are_rejected(self):
         target = self.root / 'untouched'
@@ -368,9 +342,7 @@ class CollectorTests(unittest.TestCase):
         errors = [r for r in rows if r['kind'] == 'position_poll_error']
         self.assertEqual(len(errors), 3, rows)
         self.assertTrue(all(r['reason'] == 'unavailable' for r in errors))
-        # The constant poll row is a heartbeat (see test_poll_row_is_a_heartbeat):
-        # the first sample writes it, later samples only after 4 s.
-        self.check_heartbeat(rows, 4000)
+        self.assertNotIn('poll', [r['kind'] for r in rows])
         self.assertEqual(rows[-1]['kind'], 'collector_stop')
         self.assertEqual(rows[-1]['samples'], 3)
         self.assertGreaterEqual(len(stuck.conns), 3, 'a new connection per sample')
@@ -404,6 +376,52 @@ class CollectorTests(unittest.TestCase):
         p.communicate(timeout=1.5)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.rows()[-1]['reason'], 'signal')
+
+    def start_lds_bus(self, *lds_args):
+        """A private dbus-daemon and the fake LDS (com.jci.lds.data and
+        com.jci.lds.control) on it; returns (bus path, fake process)."""
+        bus = self.root / 'bus'
+        conf = self.root / 'bus.conf'
+        conf.write_text(BUS_CONF.format(path=bus))
+        daemon = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file', str(conf)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (daemon.kill(), daemon.wait(timeout=WATCHDOG_S)))
+        deadline = time.monotonic() + WATCHDOG_S
+        while not bus.exists():
+            self.assertLess(time.monotonic(), deadline, 'dbus-daemon did not start')
+            time.sleep(.02)
+        lds = subprocess.Popen([str(FAKE_BCA), 'unix:path=' + str(bus), '--lds'] + list(lds_args),
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (lds.kill(), lds.communicate(timeout=WATCHDOG_S)))
+        self.assertTrue(lds.stdout.readline().startswith('ready '))
+        return bus, lds
+
+    @unittest.skipUnless(shutil.which('dbus-daemon') and FAKE_BCA.exists(), 'dbus-daemon or build/fake_bca missing')
+    def test_owner_and_receiver_rows_only_on_change(self):
+        # Every 5th sample asks who owns com.jci.lds.data and which receiver is
+        # selected. The 2026-12-05 upload: owner L_jciLDS in 2905 of 2905 rows,
+        # receiver 2 (2822) or 0 (83). A row is written only when the answer
+        # differs from the last one written.
+        bus, lds = self.start_lds_bus('1', '2')
+        p = subprocess.Popen([str(COLLECTOR), '--root', str(self.root), '--bus-address', 'unix:path=' + str(bus),
+                              '--samples', '21'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.communicate(timeout=WATCHDOG_S)))
+        deadline = time.monotonic() + WATCHDOG_S
+        log = self.root / 'logs/collector.0.jsonl'
+        while not (log.exists() and '"kind":"receiver_poll"' in log.read_text()):
+            self.assertLess(time.monotonic(), deadline, 'no receiver row')
+            time.sleep(.02)
+        lds.stdin.write('receiver 0\n')
+        lds.stdin.flush()
+        p.communicate(timeout=WATCHDOG_S)
+        self.assertEqual(p.returncode, 0)
+        rows = self.rows()
+        self.assertEqual(rows[-1]['samples'], 21)
+        self.assertEqual([r['receiver'] for r in rows if r['kind'] == 'receiver_poll'], [2, 0])
+        owners = [r for r in rows if r['kind'] == 'owner_poll']
+        self.assertEqual(len(owners), 1, owners)
+        self.assertTrue(owners[0]['owner'].startswith(':'))
+        self.assertEqual(len([r for r in rows if r['kind'] == 'position_poll']), 21)
 
     # ---- coordinate rounding (validation/V1_STABLE_PRIVACY_2026-10-18.md) ----
     @unittest.skipUnless(shutil.which('dbus-daemon') and FAKE_BCA.exists(), 'dbus-daemon or build/fake_bca missing')

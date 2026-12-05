@@ -663,7 +663,7 @@ def startup_menu_flow(stock, bundle):
         require((base / 'guard/last-boot').read_text() == new_boot + '\n' and
                 not (base / 'guard/arm').exists(), 'Authored new boot did not consume arm')
         rows = [dict(kind='collector_boot', boot_id=new_boot, schema=1),
-                dict(kind='poll', end_ns=99000000000, seq=0)]
+                dict(kind='position_poll_error', reason='unavailable')]
         (base / 'logs/collector.0.jsonl').write_text(''.join(json.dumps(dict(
             stream='collector', collector_pid=123, observed_at_mono_ns=99000000000,
             producer_mono_ns=None, producer_time_status='unknown', **row),
@@ -911,7 +911,7 @@ def main():
                  dict(kind='shadow_session', mono_ns=99500000000, reset=True)]
         (base / 'logs/trace.0.jsonl').write_text(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in trace))
         collector = [dict(kind='collector_boot', boot_id=current_boot, schema=1),
-                     dict(kind='poll', end_ns=99000000000, seq=0)]
+                     dict(kind='position_poll_error', reason='unavailable')]
         journal.write_text(''.join(json.dumps(dict(stream='collector', collector_pid=123,
             observed_at_mono_ns=99000000000, producer_mono_ns=None,
             producer_time_status='unknown', **row), separators=(',', ':')) + '\n' for row in collector))

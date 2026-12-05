@@ -295,6 +295,43 @@ waa_stage() {
         ' > "$wireless/$member" || return 1
     done
 }
+# Does this save hold each boot's stock log whole? Every segment number from
+# log_0000 up to the boot's newest must be in it, kept (wireless/oem-*) or,
+# for this boot, read from the ring (oem-logs/running, read above). Car boot
+# 109 ran without a daemon: 0000-0010 were gone, yet the save read complete.
+# A kept boot's lost tail (a power cut) cannot be seen here.
+waa_oem_coverage() {
+    waa_boot=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || waa_boot=
+    case "$waa_boot" in ''|*[!0-9a-f-]*) waa_boot=unknown;; esac
+    waa_missing=$(for file in "$wireless"/oem-[0-9]*.tar.gz "$stage"/oem-logs/running/log_[0-9]*.tar.gz.txt; do
+            [ -f "$file" ] && echo "${file##*/}"
+        done | awk -v boot="$waa_boot" '
+            { b = boot; n = $0 }
+            sub(/^oem-[0-9]+\./, "", n) { b = substr(n, 1, index(n, ".") - 1); sub(/^[^.]*\./, "", n) }
+            sub(/^log_/, "", n) && sub(/\.tar\.gz(\.txt)?$/, "", n) && n ~ /^[0-9]+$/ {
+                n += 0; have[b "," n] = 1
+                if (!seen[b] || n > top[b]) top[b] = n
+                seen[b] = 1
+            }
+            END {
+                for (b in seen) {
+                    out = ""
+                    for (i = 0; i <= top[b]; i++) {
+                        if (have[b "," i]) continue
+                        j = i; while (j < top[b] && !have[b "," (j + 1)]) j++
+                        out = out (out == "" ? "" : ",") sprintf("%04d", i) (j > i ? sprintf("-%04d", j) : "")
+                        i = j
+                    }
+                    if (out != "") print "wireless_oem_missing." b "=" out
+                }
+            }' | sort)
+    if [ -n "$waa_missing" ]; then
+        printf '%s\nwireless_oem_complete=no\n' "$waa_missing" >> "$report"
+        diagnostic_partial=1
+    else
+        echo 'wireless_oem_complete=yes' >> "$report"
+    fi
+}
 waa_verify_staged() (
     archive=$1
     # Select only our newly written diagnostic directory. Compare every

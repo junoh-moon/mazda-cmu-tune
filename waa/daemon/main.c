@@ -1631,6 +1631,44 @@ static void keep_final(void)
     keep_reap(1);
 }
 
+/* No daemon this boot (the launcher refused its start, start_waa.sh): the
+   stock ring still drops its oldest segment about once a minute, and car
+   boot 109 lost its first 900 s that way. Keep them as the keeper child
+   does, a look whenever the ring has a segment the last complete look did
+   not see (one directory read every 2 s, on tmpfs), until a stop marker
+   (SAVE LOGS, TURN OFF, an update) or an unusable directory. No rows: no
+   daemon owns daemon.log, and the save's receipt binds its bytes. */
+static int oem_keep_only(void)
+{
+    for (int fd = 3; fd < 1024; fd++)
+        close(fd); /* the launcher's locks and its startup record */
+    umask(077);
+    if (nice(19) < 0) {}
+    receipts_muted = 1;
+    char boot[64], ring[PATH_MAX], stop[PATH_MAX];
+    if (read_text(setting("WAA_BOOT_ID", "/proc/sys/kernel/random/boot_id"), boot, sizeof boot) <= 0)
+        return 1;
+    boot[strcspn(boot, "\n")] = 0;
+    snprintf(ring, sizeof ring, "%s", setting("WAA_OEM_LOG", "/var/log/running_log/log"));
+    char *slash = strrchr(ring, '/');
+    struct stat st;
+    if (!slash || (*slash = 0, stat(ring, &st)) || !S_ISDIR(st.st_mode))
+        return 0; /* no stock ring here: nothing to keep */
+    if (snprintf(stop, sizeof stop, "%s/daemon.stop", setting("WAA_STATE", "/data_persist/waa")) >= (int)sizeof stop)
+        return 1;
+    for (long seen = -1;; sleep(2)) {
+        if (!lstat(stop, &st) || errno != ENOENT)
+            return 0;
+        long newest = oem_newest();
+        if (newest < 0 || newest == seen)
+            continue;
+        int rc = keep_oem_archives("tick", boot);
+        if (rc == 2)
+            return 2;
+        seen = rc ? -1 : newest;
+    }
+}
+
 /* A held dial can outlive the stock owner. Sample only on eligible health
    ticks: each one for 60 s per dial, then at most one per 30 s. */
 static int stock_retry_ready(int health, int64_t now)
@@ -2277,6 +2315,8 @@ int main(int argc, char **argv)
         return ap_dhcp(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--oem-keep"))
+        return oem_keep_only();
     int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");
     if (argc != 1 && !reconcile)
         return 64;

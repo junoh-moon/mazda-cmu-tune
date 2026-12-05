@@ -52,9 +52,13 @@ class Handoff(unittest.TestCase):
         for name in ('ap/ap.sh', 'waa-daemon'):
             path = self.r.base / 'waa' / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('#!/bin/sh\necho started > /tmp/launched\n')
+            # The stock log keeper of a refused start (waa-daemon --oem-keep)
+            # leaves its own mark; the real one runs until a stop marker.
+            path.write_text('#!/bin/sh\n[ "$*" != --oem-keep ] || { echo "$WAA_STATE" > /tmp/kept; exit 3; }\n'
+                            'echo started > /tmp/launched\n')
             path.chmod(0o700)
         (self.r.root / 'tmp/launched').unlink(missing_ok=True)
+        (self.r.root / 'tmp/kept').unlink(missing_ok=True)
         (self.r.root / 'proc/sys/kernel/random/boot_id').write_text(BOOT + '\n')
         self.receipt = self.guard / 'waa-last'
         self.receipt.write_text(f'mx5dr-waa-v1\nboot_id={BOOT}\nrequested=yes\ncommitted=yes\nreason=ok\ntrial={TRIAL}\n')
@@ -379,6 +383,14 @@ exit "$rc"
                 change()
                 self.run_launch()
                 self.assertFalse((self.r.root / 'tmp/launched').exists())
+                # Car boot 109: a refused start still keeps the stock log
+                # segments of its boot. Not before the once gate (no state
+                # directory to keep them in) or without a runnable payload.
+                kept = self.r.root / 'tmp/kept'
+                if name in ('missing', 'boot', 'negative', 'state-mode', 'missing-state', 'not-executable'):
+                    self.assertFalse(kept.exists(), name)
+                else:
+                    self.assertEqual(kept.read_text(), '/data_persist/waa\n', name)
                 if name in ('missing', 'boot', 'negative'):
                     # No decision of this boot, or a declined one (committed=no:
                     # this boot ran the canonical configuration, adv3 fix A3):
@@ -423,6 +435,8 @@ exit "$rc"
                     self.assertNotEqual(self.run_launch(), 0)
                 log = (self.state / 'launch.log').read_text()
                 self.assertTrue(log.endswith(': ' + reason + '\n'), log)
+                # A running daemon or a stop in progress: no second keeper.
+                self.assertEqual((self.r.root / 'tmp/kept').exists(), reason == 'guard_busy')
 
     def test_launch_lock_open_failure_leaves_evidence(self):
         # Fail the gate open after the path check, while observing live BDS.

@@ -250,6 +250,7 @@ oem_log_directory() {
 # a second persistent archive. Their boot/session provenance is not inferred.
 printf 'oem_log_scope=retained_unknown_boot\n' >> "$report"
 oem_log_directory running "$ROOT/var/log/running_log"
+[ -z "$wireless" ] || [ ! -d "$wireless" ] || waa_oem_coverage
 # The wireless daemon's flash copies of the archived segments travel in the
 # private wireless bundle (waa_export.sh), which also deletes them after the
 # verified save.

@@ -59,10 +59,20 @@ refuse() {
         tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" &&
             mv -f "$tmp" "$guard/waa-launch-refusal" && fsync "$guard/waa-launch-refusal" "$guard"
     fi
+    # No daemon this boot, yet its stock log segments are kept as the daemon
+    # keeps them (car boot 109 lost its first 900 s): once per boot, never
+    # beside a running daemon or a stop, until a stop marker.
+    case "$once:$1" in
+        yes:daemon_busy|yes:stop_in_progress) ;;
+        yes:*) [ ! -x "$BASE/waa/waa-daemon" ] ||
+            WAA_STATE="$ROOT/data_persist/waa" exec "$BASE/waa/waa-daemon" --oem-keep;;
+    esac
     exit 1
 }
+once=no
 private || refuse state_directory
 mkdir "$ROOT/tmp/mx5dr-waa-once" 2>/dev/null || refuse already_attempted
+once=yes
 case "$trial" in /tmp/mx5dr-trial-??????/sm.conf) ;; *) refuse trial_path;; esac
 suffix=${trial#/tmp/mx5dr-trial-}
 case "${suffix%/sm.conf}" in *[!a-zA-Z0-9]*) refuse trial_path;; esac

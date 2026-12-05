@@ -185,7 +185,9 @@ On failure the AP worker records the BLM's mode values, the wlan0 interface type
 the hostapd state, and up to five kernel events. The kernel events contain a
 numeric boot timestamp and a fixed radio event label. An unavailable BLM mode query records its exit code. Driver timeouts, a stuck transmit queue, warnings and firmware boot have distinct fixed labels. Unknown response text and kernel message arguments are omitted. On SAVE LOGS,
 `wireless/hostapd.log` and `wireless/dhcp.log` contain recognized child event labels
-and a count of unclassified lines. A line's arguments stay in RAM.
+and a count of unclassified lines. A line's arguments stay in RAM. Both are
+usually empty: stock hostapd runs without `-d` and prints nothing on success,
+and `waa-dhcp` writes no output. Both are absent when no AP started this boot.
 
 SAVE LOGS stops the AP without attempting a channel switch. The stock-shell
 test reports `PHYSICAL not-judged stock: no scored section` for this path.

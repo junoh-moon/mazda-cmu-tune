@@ -503,9 +503,13 @@ int log_short_overflow(int final)
 
 /* The one receipt row of an archive keep, the only record of what was
    kept: outside the ordinary credit (adv5 codex-b 3). Bounded by its
-   callers, one row per keep; the capacity cap still applies. */
+   callers, one row per keep; the capacity cap still applies. The keeper
+   of a refused start (--oem-keep) writes none: no daemon owns the log. */
+int receipts_muted;
 void note_receipt(const char *fmt, ...)
 {
+    if (receipts_muted)
+        return;
     va_list ap;
     va_start(ap, fmt);
     vnote(ROW_RECEIPT, fmt, ap);

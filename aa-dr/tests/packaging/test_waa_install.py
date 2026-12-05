@@ -1069,6 +1069,54 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.select(4), self.i.candidate())
         self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
+    def check_cut_during_update(self, cut):
+        # Kill install.sh without its exit trap. Exercise the installed guard
+        # entry with the real host guard that normally stands in for the
+        # fixture's synthetic ARM binary at install time.
+        self.menu1()
+        candidate = self.i.candidate()
+        installed_guard = self.base / 'guard/mx5dr-guard'
+        shutil.copy2(self.guard, installed_guard)
+        lib = self.bundle / 'libmx5dr.so'
+        lib.write_bytes(lib.read_bytes() + b'updated payload')
+        self.i.fx.set_payload_hash()
+        tools = self.root.parent / 'cut-tools'
+        tools.mkdir()
+        cp = tools / 'cp'
+        cp.write_text('#!/bin/sh\n[ "$1" != "$BUNDLE_GUARD" ] || set -- "$HOST_GUARD" "$2"\n'
+                      'exec /bin/cp "$@"\n')
+        mv = tools / 'mv'
+        mv.write_text('#!/bin/sh\nfor dest do :; done\n'
+                      '[ "$dest" != "$CUT_AT" ] || { kill -KILL "$PPID"; exit 1; }\nexec /bin/mv "$@"\n')
+        cp.chmod(0o755)
+        mv.chmod(0o755)
+        # Stock BusyBox has fsync FILE...; GNU sync with paths uses fsync.
+        (tools / 'fsync').symlink_to(shutil.which('sync'))
+        with patch.dict(os.environ, PATH=str(tools) + ':' + os.environ['PATH'],
+                        HOST_GUARD=str(self.guard), BUNDLE_GUARD=str(self.bundle / 'mx5dr-guard'),
+                        CUT_AT=str(self.base / cut)):
+            update = self.i.install(target=True, ok=False)
+        self.assertEqual(update.returncode, -9, update.stderr)
+        for n in (4, 5):
+            with self.subTest(boot=n):
+                self.boot(n)
+                selected = subprocess.run([installed_guard, 'select', '/jci/sm/sm.conf'],
+                                          env=dict(self.env, MX5DR_GUARD_ROOT=str(self.root),
+                                                   PATH=str(tools) + ':' + os.environ['PATH']),
+                                          capture_output=True, text=True)
+                self.assertEqual(selected.returncode, 0, selected.stderr)
+                self.assertEqual(Path(selected.stdout.strip()).read_text(), candidate)
+                self.assertFalse((self.base / 'pending').exists())
+
+    def test_cut_after_disarm_keeps_wireless(self):
+        self.check_cut_during_update('libmx5dr.so')
+
+    def test_cut_after_changing_a_bound_library_keeps_wireless(self):
+        self.check_cut_during_update('mx5dr-collector')
+
+    def test_cut_during_pending_transaction_keeps_wireless(self):
+        self.check_cut_during_update('installed.txt')
+
     def test_unknown_guard_capability_is_unresolved(self):
         """codex16 item 2: a guard whose bytes cannot be read is not 'legacy':
         menu 1 stops (no raw unlink) and the wrapper reports uncertain."""

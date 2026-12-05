@@ -234,6 +234,7 @@ if [ "$BT" = 1 ]; then stage_bt_config; fi
 if [ "$MODE" != OFF ]; then stash_arm_boot; fi
 # Menu 1 resets the persistent state (guard enable) and acknowledges a runtime
 # disable marker. Keep the previous files first: numbered, no clock, last 3.
+previous=
 if [ "$POLICY" = persistent ]; then
     evidence=''
     for item in "$BASE/guard/persist-state" "$BASE/guard/last-decision" "$BASE/logs/disable-next-start"; do
@@ -241,10 +242,12 @@ if [ "$POLICY" = persistent ]; then
     done
     if [ -n "$evidence" ]; then
         previous_trip=unknown
+        previous_status=
         guard_exec=$BASE/guard/mx5dr-guard
         if [ -n "$ROOT" ]; then guard_exec=${MX5DR_FIXTURE_GUARD:-$ROOT/missing-guard}; fi
         if [ -e "$BASE/guard/persist" ] && [ -f "$guard_exec" ] && [ -x "$guard_exec" ]; then
-            previous_trip=$(MX5DR_GUARD_ROOT=$ROOT "$guard_exec" status 2>/dev/null |
+            previous_status=$(MX5DR_GUARD_ROOT=$ROOT "$guard_exec" status 2>/dev/null) || previous_status=
+            previous_trip=$(printf '%s\n' "$previous_status" |
                 awk -F= '$1=="persist" {p=$2} $1=="tripped" {t=$2} END {if(p=="tripped") print t; else if(p!="") print "no"; else print "unknown"}') ||
                 previous_trip=unknown
             case "$previous_trip" in ''|*[!a-z_]*) previous_trip=unknown;; esac
@@ -262,6 +265,70 @@ if [ "$POLICY" = persistent ]; then
         number=$((number + 1))
         mkdir "$kept/$number"
         for item in $evidence; do cp -pP "$item" "$kept/$number/" || fail 'Cannot keep previous BETA evidence'; done
+        # A wireless update replaces several files bound by one manifest.
+        # Keep their old inodes until the new guard has enabled the new set.
+        if printf '%s\n' "$previous_status" | awk '$0=="verify=ok"{v=1} $0=="waa_on=yes"{w=1}
+            $0=="waa_inputs=ok"{i=1} END{exit !(v && w && i)}'; then
+            previous=$kept/$number/boot
+            (
+                umask 077
+                cd "$BASE"
+                mkdir -p "$previous/files/guard" "$previous/files/tools" "$previous/files/bt" "$previous/files/waa/ap"
+                # Some storage does not support hard links. A failed copy
+                # stops the update here, with the original files still live.
+                keep_file() { regular "$1"; ln "$1" "$2" 2>/dev/null || cp -p "$1" "$2"; }
+                for dir in tools bt waa waa/ap; do [ ! -L "$dir" ] || exit 1; done
+                for file in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr.conf mx5dr-collector installed.txt tunnels-v1.bin \
+                    MAP_DATA_NOTICE.md tunnels-v1.manifest.json guard/persist guard/persist-state \
+                    guard/*.trial guard/*.source.sha256 guard/waa-prepare bt/BdsConfiguration.xml bt/BdsConfiguration.xml.sha256 \
+                    tools/*.sh tools/*.awk tools/*.sha256 tools/mx5dr-sha256 \
+                    waa/payload.sha256 waa/BdsConfiguration.xml waa/BdsConfiguration.xml.sha256; do
+                    [ ! -f "$file" ] || keep_file "$file" "$previous/files/$file"
+                done
+                for entry in $WAA_FILES; do
+                    file=waa/${entry%:*}
+                    keep_file "$file" "$previous/files/$file"
+                done
+                keep_file guard/mx5dr-guard "$previous/old-guard"
+                keep_file guard/mx5dr-guard "$previous/new-guard"
+                cp "$ROOT/proc/sys/kernel/random/boot_id" "$previous/boot-id"
+                cp "$LOCK/pid" "$previous/install-pid"
+            )
+            # Install a temporary guard entry last. A later select restores
+            # the verified files by rename, then invokes their original guard.
+            # The normal boot path has no recovery hook after a finished update.
+            entry=$BASE/guard/mx5dr-guard.new.$$
+            { printf '#!/bin/sh\nset -eu\nbase=${0%%/guard/*}\nprevious=$base/backups/persist-evidence/%s/boot\n' "$number"
+              cat <<'RECOVER'
+# Keep the current guard's capability markers for menu callers: waa_on= waa_cancel=
+if [ "$1" != select ]; then exec "$previous/new-guard" "$@"; fi
+cmp -s "$previous/boot-id" "${MX5DR_GUARD_ROOT:-}/proc/sys/kernel/random/boot_id" && exit 2
+cd "$previous/files"
+for dir in bt tools waa waa/ap; do
+    [ ! -L "$base/$dir" ] || exit 2
+    [ -d "$base/$dir" ] || mkdir -m 700 "$base/$dir"
+done
+for file in * guard/* tools/* bt/* waa/* waa/ap/*; do
+    [ -f "$file" ] || continue
+    [ "$file" -ef "$base/$file" ] || mv -f "$file" "$base/$file"
+done
+rm -f "$base/pending"
+lock=${base%/*}/.mx5dr-install-lock
+if [ -d "$lock" ] && [ ! -L "$lock" ] && [ ! -L "$lock/pid" ] && cmp -s "$lock/pid" "$previous/install-pid"; then
+    rm -f "$lock/pid"; rmdir "$lock"
+fi
+fsync "$base" "$base/guard" "$base/tools" "$base/bt" "$base/waa" "$base/waa/ap"
+mv -f "$previous/old-guard" "$0"
+fsync "$base/guard"
+cd "$base"
+rm -rf "$previous"
+exec "$0" "$@"
+RECOVER
+            } > "$entry"
+            chmod 0700 "$entry"
+            sync
+            mv -f "$entry" "$BASE/guard/mx5dr-guard"
+        fi
         sync
         for entry in "$kept"/[0-9]*; do
             name=${entry##*/}
@@ -274,8 +341,8 @@ if [ "$POLICY" = persistent ]; then
         fi
     fi
 fi
-# No old arm or persistent enablement may survive a partial replacement (the
-# wireless AA authorization was withdrawn at the start).
+# Disarm the files being replaced. A verified wireless update has its
+# previous boot files behind the temporary guard entry above.
 rm -f "$BASE/guard/arm" "$BASE/guard/persist"
 clear_capture_markers
 # Menu 1 returns every owner switch to the v1.0 default: the stable features
@@ -382,6 +449,7 @@ sh -n "$file.mx5dr-new.$$" || fail 'Invalid staged autostart shell'
 for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-guard mx5dr-collector; do
     dest=$BASE/$name
     [ "$name" != mx5dr-guard ] || dest=$BASE/guard/$name
+    if [ "$name" = mx5dr-guard ] && [ -n "$previous" ]; then dest=$previous/new-guard; fi
     cp "$HERE/$name" "$dest.new.$$"
     chmod 0755 "$dest.new.$$"
     if [ -z "$ROOT" ]; then chown 0 "$dest.new.$$"; fi
@@ -501,7 +569,8 @@ for name in $TARGETS; do
 done
 file=$ROOT/usr/bin/autostart
 [ "$(hash "$file")" = "$(cat "$TX/autostart.before.sha256")" ] || fail 'Concurrent autostart edit'
-mv -f "$file.mx5dr-new.$$" "$file"
+# A cut during a wireless update must still enter the old wireless boot block.
+[ -n "$previous" ] || mv -f "$file.mx5dr-new.$$" "$file"
 # Templates bind the current preserved touch settings; later changes decline a trial.
 printf 'mode=%s\npolicy=%s\nbackup=%s\npayload_sha256=%s\ntap_sha256=%s\nlds_tap_sha256=%s\n' "$MODE" "$POLICY" "$TX" "$want" "$tap_want" "$lds_want" > "$BASE/installed.txt.new.$$"
 # Installed release (docs/INTEROP_KO.md): other tools compare it with a USB
@@ -532,6 +601,13 @@ else
     echo 'Fixture staged only; target guard not executed.'
 fi
 PERSIST_PENDING=0
+if [ -n "$previous" ]; then
+    sync
+    mv -f "$previous/new-guard" "$BASE/guard/mx5dr-guard"
+    sync
+    mv -f "$ROOT/usr/bin/autostart.mx5dr-new.$$" "$ROOT/usr/bin/autostart"
+    rm -rf "$previous"
+fi
 # Wireless AA comes with INSTALL (owner 2026-11-22): prepared and accepted by
 # the guard, it is turned on here, after the enable, unless the owner turned it
 # off (guard/waa-owner-off) or it is on already; the restart that follows is

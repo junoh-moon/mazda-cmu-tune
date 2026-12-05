@@ -17,6 +17,7 @@ lost unsynced data; the atomic rename properties are what it exercises.
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import unittest
@@ -31,7 +32,16 @@ def kill_points(text):
     """Line indexes before which a top-level `kill -KILL $$` is valid."""
     lines = text.split('\n')
     points = []
+    delimiter = None
     for i, line in enumerate(lines):
+        # A script written by cat is data here. Inject only into the installer.
+        if delimiter is not None:
+            if line == delimiter:
+                delimiter = None
+            continue
+        heredoc = re.match(r'''^\s*cat\s+<<\s*(['"]?)(\w+)\1\s*$''', line)
+        if heredoc:
+            delimiter = heredoc.group(2)
         if i == 0 or not line or line[0] in ' \t#':
             continue
         if line.split()[0] in CLOSERS:

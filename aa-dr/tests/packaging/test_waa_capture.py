@@ -852,10 +852,8 @@ class WirelessEvidence(unittest.TestCase):
         self.assertFalse((state / 'export.verified').exists())
         self.assertEqual((state / 'daemon.log.1').read_bytes(), b'sealed evidence')
 
-    def test_verified_save_clears_only_the_wireless_stop_marker(self):
-        """Round 4 S3 (lead's decision): after a verified wireless save, prune_logs.sh removes
-        /data_persist/waa/disable-next-start whose exact bytes are in the archive, with one row;
-        never when the export no longer matches; bt-fail and the product's own marker stay."""
+    def test_verified_save_preserves_legacy_markers_and_reverifies(self):
+        """An old wireless stop marker is part of the verified inventory."""
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
@@ -908,32 +906,16 @@ class WirelessEvidence(unittest.TestCase):
         self.assertIn('then failed at trace.0.jsonl', r.stderr)
         self.assertNotIn('waa_latch=', r.stdout)
         self.assertTrue(latch.exists())
-        # the journals are gone and synced, the marker is unlinked, then the sync fails: the row
-        # says so instead of "kept"
-        (tools / 'rm').unlink()
-        (tools / 'sync').write_text('#!/bin/sh\n[ -e %s ] || exit 1\nexec /bin/sync "$@"\n' % latch)
-        (tools / 'sync').chmod(0o755)
-        r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(save())],
-                           env=faulty, capture_output=True, text=True, timeout=30)
-        self.assertIn('waa_latch=unlinked_not_synced file=disable-next-start reason=sync_failed', r.stdout)
-        self.assertFalse(latch.exists())
-        (tools / 'sync').unlink()
-        latch.write_text('reason=reset-in-wireless-boot boot=x\n')
-        # exported and verified: cleared, with its row; bt-fail and the product marker stay
-        r = prune(save())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('waa_latch=cleared file=disable-next-start reason=verified_export archive=mx5dr-logs-', r.stdout)
-        self.assertFalse(latch.exists())
+        archive = save()
+        saved_marker = latch.read_bytes()
+        for _ in range(2):
+            r = prune(archive)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(latch.read_bytes(), saved_marker)
         self.assertTrue(bt.exists())
         self.assertEqual(product.read_text(), 'runtime\n')
-        # no marker: no row
-        r = prune(save())
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn('waa_latch=', r.stdout)
 
     def test_verified_save_keeps_stop_markers_of_other_reasons(self):
-        """Round 5 S2 (opus-a L1): a verified save clears only reason=reset-in-wireless-boot;
-        the daemon's Bluetooth and setup reasons stay until REMOVE + INSTALL."""
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
@@ -951,8 +933,7 @@ class WirelessEvidence(unittest.TestCase):
                 r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(archive)],
                                    env=f.env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn('waa_latch=kept file=disable-next-start reason=not_a_reset', r.stdout)
-                self.assertTrue(latch.exists())
+                self.assertEqual(latch.read_text(), 'reason=%s boot=x\n' % reason)
 
     # Owner 2026-11-21: the stock log segments the daemon kept on flash go
     # whole into the private bundle; only a verified, synced save deletes them
@@ -1041,6 +1022,31 @@ class WirelessEvidence(unittest.TestCase):
         report = self.saved_report(f)
         self.assertIn('wireless_oem_missing.%s=0001,0004\n' % self.OLD_BOOT, report)
         self.assertIn('wireless_oem_complete=no\n', report)
+
+    def test_refused_launch_reports_missing_tail_through_stock_count(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        startup = f.base / 'guard/waa-startup'
+        startup.write_text(f'boot={boot} refused\nfailed=launch_sm_argv\n')
+        ring = f.root / 'var/log/running_log'
+        ring.mkdir(parents=True)
+        # process-log advances the four-byte LE next index only after closing
+        # an archive (car boot 109, snapshot.c:ring_committed). The keeper
+        # stopped before 0001, which exceeds the ordinary export's 128 KiB.
+        (ring / 'count.bin').write_bytes((2).to_bytes(4, 'little'))
+        (ring / 'log_0001.tar.gz').write_bytes(b'x' * 145063)
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+        (keep / f'000001.{boot}.log_0000.tar.gz').write_bytes(b'kept')
+        report = self.saved_report(f)
+        self.assertIn(f'wireless_oem_missing.{boot}=0001\n', report)
+        self.assertIn('wireless_oem_complete=no\n', report)
+        # The first save released 0000. Even an empty listing has a known tail.
+        self.assertIn(f'wireless_oem_missing.{boot}=0000-0001\n', self.saved_report(f))
+        startup.write_text('boot=earlier refused\nfailed=launch_sm_argv\n')
+        self.assertNotIn('wireless_oem_missing', self.saved_report(f))
 
     def test_a_segment_kept_after_the_listing_stays_for_the_next_save(self):
         f = self.fixture(test_debug_export.DebugExportTests)

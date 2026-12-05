@@ -243,8 +243,9 @@ MX5DR_FINISH_RC=$? /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1''', 'SAVE 
         if ok:
             rc, out = r.sh('cd /tmp/mnt/sda1 || exit 1\nsh prune_logs.sh "/tmp/mnt/sda1/' + new[0].name + '"',
                            'Prune after the save with the latch')
-            ok = rc == 0 and 'waa_latch=cleared' in out
-        r.check('a verified SAVE LOGS clears the older release\'s reset latch', ok and not latch.exists())
+            ok = rc == 0 and 'prune=done' in out
+        r.check('a verified SAVE LOGS preserves the earlier reset record',
+                ok and latch.is_file() and latch.read_text() == 'reason=reset-in-wireless-boot boot=v1613-incident\n')
         rc, out = start('start after the verified save')
         r.check('wireless again without a new TURN ON', rc == 0 and 'wireless=1' in out)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh', '--cancel'], label='TURN OFF')

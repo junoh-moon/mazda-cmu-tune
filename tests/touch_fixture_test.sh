@@ -1554,7 +1554,7 @@ touch_run 1 2 1 0
 check 'guard changed during the restart question: no restart, cannot-tell note' 'flat | grep -q "Can.t tell if wireless Android Auto is on. Nothing was restarted." && ! restarted && wlog "at RESTART the car reads unknown"'
 wreset; waa_stick; prepared
 touch_run 1 2
-check 'restart question fails (no usable answer): checked turn-off at once' '[ "$(wcalls)" = "arm|--cancel|" ] && [ ! -e "$G/waa-on" ] && seen "Wireless Android Auto is off." && ! restarted'
+check 'restart question lost after TURN ON: stays on for the next start' '[ "$(wcalls)" = "arm|" ] && [ -f "$G/waa-on" ] && [ ! -e "$G/waa-owner-off" ] && ! restarted'
 # probation is confirmed only after a usable answer; an answer 2 counts only where three buttons show
 wreset; waa_stick; prepared
 printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
@@ -1679,7 +1679,7 @@ ROWS
 # and what buries the reason on a real start: one keeper row a minute, whatever the Wi-Fi does
 i=0; while [ "$i" -lt 30 ]; do echo "$((145000 + i * 60000)) oem_keep why=tick kept=1 bytes=42000" >> "$WD/daemon.log"; i=$((i + 1)); done
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running, the first Wi-Fi try failed (record radio=1): not ready, tries again at the next start (T4)' 'screen 2 | grep -q "Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "Press REFRESH" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
+check 'first Wi-Fi try failed, still offering: retries now, REFRESH' 'screen 2 | grep -q "Wi-Fi is retrying now. Press REFRESH to check again." && ! screen 2 | grep -Eq "next start|SAVE LOGS" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
 check 'Wi-Fi not up: the reason row and what follows it are on the stick (listen_ rows too, round 9 C); periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && wlog "daemon.log 24715 listen_ready" && ! wlog "oem_keep"'
 # the retry failed too and the daemon stopped offering: the stick still gets the reason
 { echo '190001 ap_start bds=4242 start=77'; echo '190500 ap could not start hostapd, inspect /var/run/waa-ap/hostapd.log'; echo '190700 ap_worker_exit status=256'; echo '190701 offers_stopped reason=ap-retry-exhausted'; } >> "$WD/daemon.log"
@@ -1810,10 +1810,10 @@ daemon_up() {    # the installed daemon alive with this start's record ($1 = sto
     [ -n "${2:-}" ] || { mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"; }; }
 NO="Wireless Android Auto can.t be turned on: "
 ON="Wireless Android Auto is on, but it can.t start: "
-RESET="it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on."
+RESET="an earlier version paused it. Use MORE, TOOLS, REINSTALL."
 BT="Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 SETUP="a setup check failed last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
-P_RESET="Wireless Android Auto is paused: the CMU restarted itself while it ran. BACK, SAVE LOGS keeps the details; then it starts again."
+P_RESET="An earlier version paused wireless Android Auto after a CMU restart. Use MORE, TOOLS, REINSTALL."
 P_BT="Wireless Android Auto is paused: Bluetooth problem. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 P_SETUP="Wireless Android Auto is paused: a setup check failed. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 SELF="Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details."
@@ -1886,7 +1886,7 @@ this start, a session on a held redial, the first try's finish row last: running
 this start, a dial during a cable session: waiting, not running (round 11)~this_start; daemon_up 0; receiver_wired; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" "admission_wait reason=wired-session"~Wireless Android Auto is on and waiting for the phone.~and running
 this start, no dial, then a cable session in the daemon's rows: no advice (round 10)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "resources transport=wired sample=start load=1.0,1.0,1.0 free_buf_cache_kib=400000 hz=100"~Wireless Android Auto is on and waiting for the phone.~has not connected
 this start, no dial, the receiver says a cable session now: no advice (round 10)~this_start; daemon_up 0; receiver_wired; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0"~Wireless Android Auto is on and waiting for the phone.~has not connected
-this start running, its first Wi-Fi try over (T4)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details.~REFRESH
+this start running, its Wi-Fi retry spent and still offering~this_start; daemon_up 0 2~Wi-Fi is retrying now. Press REFRESH to check again.~next start\|SAVE LOGS
 this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again.~and running
 this start, offers stopped~this_start; daemon_up 1~$SELF~
 this start, offers stopped after both Wi-Fi tries~this_start; daemon_up 1 2~$SELF~not ready
@@ -1976,7 +1976,7 @@ check 'launcher attempt of this boot but the guard reports none: cannot tell, ne
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run 1 0
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
 for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
-         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
+         'WSTATE=waa_disabled|an earlier version paused it. Use MORE, TOOLS, REINSTALL.'; do
     wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"
     [ "${c%%|*}" != WSTATE=waa_disabled ] || { mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"; }
     touch_run 1 0
@@ -2013,11 +2013,11 @@ printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.e
 touch_run 2 1 0
 check 'save logs: confirmation writes the 10 ms cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'save logs, verified: Wireless logs saved, RESTART offered (LATER)' 'seen "Wireless logs saved." && [ "$(kinds)" = "3 |" ] && ! restarted'
-# S3 (codex-a 5): a save meant to clear the reset latch says whether it did
+# An older release left a reset marker. The current guard ignores it.
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=kept file=disable-next-start reason=remove_failed\n' > "$F/trial3.extra"
 touch_run 2 1 0 0
-check 'save logs, reset latch kept: logs saved, still paused, SAVE LOGS again, no restart offer (S3)' 'flat | grep -q "Wireless Android Auto is still paused: press SAVE LOGS again." && ! seen "Wireless logs saved." && ! restarted'
+check 'verified save with an old reset latch: no second save requested' 'seen "Wireless logs saved." && ! seen "press SAVE LOGS again" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=cleared file=disable-next-start reason=verified_export archive=x\n' > "$F/trial3.extra"
 touch_run 2 1 0

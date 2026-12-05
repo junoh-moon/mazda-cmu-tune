@@ -237,6 +237,26 @@ exit "$rc"
         shutil.rmtree(self.r.root / 'proc/2', ignore_errors=True)
         shutil.rmtree(self.r.root / 'proc/400', ignore_errors=True)
 
+    def test_sm_child_execs_or_exits_between_exe_and_argv(self):
+        # Stock SM forks sm_svclauncher (boot 109). Reproduce the two /proc
+        # reads straddling exec or exit, as in the review's BusyBox run.
+        link = self.r.root / 'test-bin/readlink'
+        self.addCleanup(link.unlink, missing_ok=True)
+        self.addCleanup(shutil.rmtree, self.r.root / 'proc/400', ignore_errors=True)
+        for change in ('rm -r /proc/400',
+                       "ln -sf /jci/sm/sm_svclauncher /proc/400/exe\n"
+                       "printf '%s\\000' /jci/sm/sm_svclauncher -l jciVBS > /proc/400/cmdline"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.argv(400, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt')
+                link.write_text('#!/bin/sh\n/bin/busybox readlink "$@" || exit 1\n'
+                                '[ "$1" != /proc/400/exe ] || {\n' + change + '\n}\n')
+                link.chmod(0o755)
+                rc = self.run_launch()
+                log = self.state / 'launch.log'
+                self.assertEqual(rc, 0, log.read_text() if log.exists() else '')
+                self.assertTrue((self.r.root / 'tmp/launched').exists())
+
     def test_the_poll_reads_exe_links_only_of_sm_and_bds_candidates(self):
         """L (fable-a C): the launcher polls /proc every 2 s in every wireless
         start, when the CMU's first CPU has no idle time. With 40 kernel
@@ -459,6 +479,32 @@ rm -f /tmp/held
         rc, screen = self.r.sh(script, 'busy guard')
         log = self.state / 'launch.log'
         self.assertTrue((self.r.root / 'tmp/launched').exists(), screen + (log.read_text() if log.exists() else ''))
+
+    def test_stop_during_guard_wait_prevents_launch(self):
+        # Signal the failed lock attempts, so the real stop and launcher
+        # interleave as in the BusyBox review without guessing their timing.
+        flock = self.r.root / 'test-bin/flock'
+        flock.write_text('#!/bin/sh\nPATH=/bin:/usr/bin:/sbin:/usr/sbin flock "$@" && exit 0\n'
+                         'case "$*" in "-n 6") touch /tmp/guard-wait;; '
+                         '"-n 8") touch /tmp/stop-wait;; esac\nexit 1\n')
+        flock.chmod(0o755)
+        self.addCleanup(flock.unlink)
+        rc, screen = self.r.sh(f'''
+exec 5</data_persist/mx5-aa-dr/guard/lock
+flock 5 || exit 1
+sh /tmp/mnt/sda1/start_waa.sh --worker {TRIAL} 5<&- &
+launcher=$!
+while [ ! -f /tmp/guard-wait ]; do sleep 1; done
+sh /tmp/mnt/sda1/stop_waa.sh 5<&- &
+stop=$!
+while [ ! -f /data_persist/waa/daemon.stop ] && [ ! -f /tmp/stop-wait ]; do sleep 1; done
+exec 5<&-
+wait "$launcher"
+wait "$stop"
+''', 'stop during guard wait', timeout=45)
+        self.assertEqual(rc, 0, screen)
+        self.assertTrue((self.state / 'daemon.stop').is_file())
+        self.assertFalse((self.r.root / 'tmp/launched').exists(), screen)
 
     def test_live_locks_block_launch(self):
         for directory, name, reason in ((self.guard, 'lock', 'guard_busy'),

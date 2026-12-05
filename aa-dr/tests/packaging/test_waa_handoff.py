@@ -213,6 +213,10 @@ exit "$rc"
                 ('vm comm', lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML, comm='bds'), True),
                 ('odd comm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', comm='x'), True),
                 ('kernel thread', lambda: (self.r.root / 'proc/2').mkdir(exist_ok=True), True),
+                # the stock SM's / bds's fork child before its exec: same exe and argv (car boot 109)
+                ('sm fork child', lambda: self.argv(400, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt'), True),
+                ('bds fork child', lambda: self.argv(400, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML), True),
+                ('second sm with other argv', lambda: self.argv(400, '/jci/sm/sm', '-f', '/jci/sm/sm.conf'), False),
                 ('impostor named sm', lambda: self.argv(400, '/jci/sm/sm', '-f', '/jci/sm/sm.conf', exe='/bin/busybox', comm='sm'), True),
                 ('sm only by comm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', exe='/bin/busybox', comm='sm'), False),
                 ('replaced sm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', exe='/jci/sm/sm (deleted)'), False)):

@@ -107,7 +107,10 @@ policy() {
     [ ! -e "$BASE/logs/disable-next-start" ] && [ ! -L "$BASE/logs/disable-next-start" ] || refuse product_disabled
 }
 # Compare bytes: argv containing spaces, an extra argument, or a missing
-# final NUL cannot compare equal. Require one live instance of each OEM exe.
+# final NUL cannot compare equal. Every live instance of each OEM exe must
+# carry the expected argv. Two can be live at once: the stock SM (system(),
+# posix_spawn) and bds fork children that keep the parent's exe and argv
+# until their exec; refusing the second one lost wireless on car boot 109.
 argv_is() { printf '%s\000' "$@" | cmp -s - "$proc/cmdline"; }
 # OEM processes are found by their executable, never by comm: the stock SM
 # names its main thread "[SM]MainThread" and bds "BdsMainThread" (car process
@@ -132,10 +135,9 @@ observe() {
             '/jci/sm/sm (deleted)') refuse sm_executable;;
             '/jci/bds/bds (deleted)') refuse bds_executable;;
             /jci/sm/sm)
-                [ "$sm" = 0 ] && argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt || refuse sm_argv
-                sm=1;;
+                argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt || refuse sm_argv
+                sm=1;;   # a second one is the SM's own fork before its exec (car boot 109)
             /jci/bds/bds)
-                [ "$bds" = 0 ] || refuse bds_multiple
                 for argv0 in /jci/bds/bds bds; do
                     if argv_is "$argv0" -interface dbus -configFilePath "$WAA_XML"; then bds=1; break; fi
                     argv_is "$argv0" -interface dbus && refuse bds_stock

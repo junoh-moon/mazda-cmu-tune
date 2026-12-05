@@ -1447,7 +1447,10 @@ class NoAuthorizationIsUnchanged(test_guard_persistent.Fixture):
         self.put('jci/sm/sm.conf', (test_guard.CFG + '<!-- other tool -->').encode())
         self.boot(6)
         snap('baseline edited', self.select())
-        status = [l for l in self.call('status').stdout.splitlines() if not l.startswith('waa_')]
+        # healthy_rule, attempts_since_healthy and healthy_previous left the
+        # status output on 2026-12-06 with the unused healthy-marker rule.
+        status = [l for l in self.call('status').stdout.splitlines() if not l.startswith(
+            ('waa_', 'healthy_rule=', 'attempts_since_healthy=', 'healthy_previous='))]
         verify = self.call('verify')
         seen.append(('status', status, (verify.returncode, verify.stdout)))
         return seen

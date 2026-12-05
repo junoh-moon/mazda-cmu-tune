@@ -72,6 +72,23 @@ class PersistentBluetooth(test_guard_persistent.Fixture):
                 marker.unlink()
         self.staged(4, True, 'ok')
 
+    def test_only_a_record_that_uses_the_service_is_fsynced(self):
+        # bt-last decides the next boot only through use=yes (bt_used_boot):
+        # a lost use=no record leaves an older record that names another boot.
+        # So use=no is written without fsync, in front of the SM every boot.
+        log = self.root / 'fsync.log'
+        self.env['MX5DR_GUARD_FSYNC_LOG'] = str(log)
+        (self.root / BASE / 'bt-off').write_text('off\n')
+        self.staged(1, False, 'off')
+        stages = log.read_text().splitlines()
+        self.assertNotIn('bt-last', stages)
+        self.assertIn('persist-state', stages)
+        self.assertIn('last-boot', stages)
+        log.unlink()
+        (self.root / BASE / 'bt-off').unlink()
+        self.staged(2, True, 'ok')
+        self.assertIn('bt-last', log.read_text().splitlines())
+
     def test_runtime_bt_fail_and_unreadable_logs_remove_it(self):
         fail = self.root / BASE / 'logs/bt-fail'
         fail.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=not_ready\n')

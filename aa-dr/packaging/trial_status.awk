@@ -255,7 +255,8 @@ FILENAME ~ /\/collector\.[01]\.jsonl$/ && !/^\{"stream":"collector","collector_p
         }
     }
     if (FILENAME ~ /\/collector\.[01]\.jsonl$/ && collector) {
-        if (kind=="poll" && not_future(field("end_ns"))) poll=field("end_ns")
+        # Every sample writes one position row, with or without an answer.
+        if ((kind=="position_poll" || kind=="position_poll_error") && not_future(field("observed_at_mono_ns"))) poll=field("observed_at_mono_ns")
         if (kind=="collector_stop") stopped=1
     }
 }

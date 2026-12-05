@@ -131,8 +131,6 @@ startup_verdict() {
                 print "fail count " field("persist_fail_count=") " of 2, unconfirmed " field("persist_unconfirmed_count=") " (info)"
                 v=field("persist_recent=")
                 print substr("recent boots " (v=="-"?"none":v),1,40)
-                print substr("attempts since healthy " field("persist_attempts_since_healthy=") " (rule " field("persist_healthy_rule=") ")",1,40)
-                print "healthy previous boot " field("persist_healthy_previous=")
             }
             print "this boot selected " sel
             print "this boot confirmed " conf

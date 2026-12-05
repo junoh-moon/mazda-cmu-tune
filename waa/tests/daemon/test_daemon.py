@@ -1433,12 +1433,11 @@ class Trial(unittest.TestCase):
             link.expect(9, 2)
             os.close(m)
             self.logged(f"finish reason=pty-drop failures={count}")
-        wait_for(lambda: not (self.ap / "worker").exists())
         incident = "00:00:01.000 kernel[0] Warn wlcore: ERROR firmware boot failed"
         later = "00:00:02.000 kernel[0] Info wlcore: firmware booted"
         oem.write_text("00:00:01.000 kernel[0] Warn (: ) wlcore: ERROR firmware boot failed private-first\n")
         self.identity(101)
-        self.logged("bt_fail_marker=present", 8)
+        self.logged("bds_restarted scope=this_boot", 8)
         snap = self.state / "volatile.snap"
         wait_for(lambda: incident in snap.read_text().splitlines(), 2)
         oem.write_text("00:00:02.000 kernel[0] Info (: ) wlcore: firmware booted private-later\n")
@@ -2141,27 +2140,11 @@ class Trial(unittest.TestCase):
         # The daemon looks at bds once per 5 s tick (QUERY_MS): the usual wait
         # here is 4.5 s, so the default 6 s left 1.4 s and ran out once under
         # the ARM emulation while six reviewers' jobs shared the server.
-        self.logged("bt_fail_marker=present", 15)
-        self.assertTrue((self.state / "bt-fail").is_file())
-
-    def test_bds_after_breaker_marker_error(self):
-        self.start()
-        self.shim.pin = "failed"
-        self.shim.save()
-        self.logged("offers_stopped reason=pin-failed")
-        def block_publication():
-            try:
-                (self.state / ".new").mkdir()
-            except FileExistsError:
-                return False
-            return True
-        wait_for(block_publication)
-        try:
-            self.identity(101)
-            self.logged("bt_fail_write_failed errno=")
-            self.assertFalse((self.state / "bt-fail").exists())
-        finally:
-            (self.state / ".new").rmdir()
+        self.logged("bds_restarted scope=this_boot", 15)
+        # Owner 2026-12-05: wireless starts on every boot. Neither stop leaves a
+        # file that could refuse a later boot.
+        for name in ("bt-fail", "disable-next-start"):
+            self.assertFalse(os.path.lexists(self.state / name), name)
 
     def test_usb_preemption_after_offer(self):
         self.start()
@@ -2616,15 +2599,19 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.daemon.wait(3), 0)
         self.assertEqual(snap.read_bytes(), frozen)
 
-    def test_persistent_disable_blocks_after_state_reset(self):
+    def test_latches_of_an_older_release_do_not_stop_offers(self):
+        # Owner 2026-12-05: wireless starts on every boot. The cross-boot
+        # latches of v1.6.13 and earlier (bt-fail, disable-next-start) are left
+        # alone as evidence and no longer read: the daemon offers.
         self.state.mkdir(mode=0o700)
-        original = "reason=pin-failed boot=older-incident\n"
-        (self.state / "disable-next-start").write_text(original)
-        self.start(bus=False, ready=False)
-        self.logged("offers_stopped reason=disable-next-start")
-        self.stop_daemon()
-        self.assertNotIn("ap_start", self.log())
-        self.assertEqual((self.state / "disable-next-start").read_text(), original)
+        (self.state / "disable-next-start").write_text("reason=pin-failed boot=older-incident\n")
+        (self.state / "bt-fail").write_text("reason=bds-restarted boot=older-incident count=1\n")
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertNotIn("offers_stopped", self.log())
+        self.assertNotIn("offers_suspended", self.log())
 
     def test_preexisting_stop_prevents_delayed_start(self):
         self.state.mkdir(mode=0o700)
@@ -2640,8 +2627,7 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("offers_stopped")
         self.assertFalse(self.shim.lines)
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        self.assertEqual((self.state / "disable-next-start").read_text(), f"reason=pin-failed boot={boot}\n")
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))   # this boot only
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
         self.assertEqual(self.log().count("offers_stopped reason=pin-failed"), 1)
         self.stop_daemon()
@@ -2887,27 +2873,34 @@ class Trial(unittest.TestCase):
         self.shim.restart("fixture-2")
         link.expect(1, 4)
 
-    def test_breaker_survives_daemon_restart(self):
+    def test_failed_sessions_never_stop_offers(self):
+        """Owner 2026-12-05 ("'항상' 무선"): three or more failed sessions in
+        one boot (here pty-drop; ap-lost, phone-silent and first-frame-timeout
+        are charged the same way) no longer stop wireless for the rest of the
+        boot. The next dial is offered, also after a daemon restart."""
         self.start()
-        for n in range(1, 4):
+        for n in range(1, 5):
             master, link = self.connect()
             link.expect(1, 4)
             link.send(phone.frame(8))
             link.expect(9, 2)
             os.close(master)
-            self.logged(f"failures={n}")
+            wait_for(lambda: self.log().count("finish reason=pty-drop") >= n)
             self.hangup()
+        self.assertIn("failures=3 stopped=0", self.log())
+        self.assertNotIn("offers_stopped", self.log())
+        m, link = self.connect()
+        link.expect(1, 4)                                   # offered, not held
+        os.close(m)
+        self.hangup()
         self.stop_daemon()
-        before = len(self.shim.lines)
         previous = self.log().count("bca_ready")
         self.start(bus=False)
         wait_for(lambda: self.log().count("bca_ready") > previous)
         m, link = self.connect()
         self.addCleanup(os.close, m)
-        self.expect_hold(link)
-        link.quiet(0.3)
-        self.assertEqual(len(self.shim.lines), before, self.log())
-        self.assertIn("pty-drop", (self.state / "state").read_text())
+        self.expect_start(link, 6)                          # the AP may still be coming up: one hold, then the offer
+        self.assertNotIn("offers_stopped", self.log())
 
     def reap_fixture_processes(self, wait=20):
         deadline = time.monotonic() + wait
@@ -3396,23 +3389,24 @@ exec "$FIXTURE/bin/udhcpd" -f "$2"
             link.expect(1, 6)
             self.identity(101)
             self.advance(5)
-            wait_for((self.state / "bt-fail").exists)
+            self.logged("bds_restarted scope=this_boot")
         finally:
             os.close(master)
         self.stop_daemon()
-        self.logged("bds-restarted")
+        self.logged("offers_stopped reason=bds-restarted")
+        # Owner 2026-12-05: the stop is for this boot only; the next boot offers.
+        self.assertFalse(os.path.lexists(self.state / "bt-fail"))
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        marker = (self.state / "bt-fail").read_text()
-        self.assertEqual(marker, f"reason=bds-restarted boot={boot} count=1\n")
         record = self.state / "state"
         record.write_text(
             record.read_text().replace(boot, "00000000-0000-0000-0000-000000000000")
         )
+        before = self.log().count("ap_start bds=")
         self.start(bus=False)
-        self.logged("offers_suspended reason=bt-fail")
-        self.assertEqual((self.state / "bt-fail").read_text(), marker)
-        self.assertFalse((self.ap / "worker").exists())
-        self.assertEqual(self.shim.state, "idle")
+        wait_for(lambda: self.log().count("ap_start bds=") > before)   # the next boot offers again
+        self.assertEqual(self.log().count("offers_stopped"), 1)
+        self.assertNotIn("offers_suspended", self.log())
 
     @physical_case
     def test_cold_boot(self):
@@ -4328,7 +4322,8 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
         self.bca_barrier()
         self.expect_start(self.dial_link(), 10)
         stop.touch()
-        self.logged("offers_stopped reason=ap-retry-exhausted")
+        # Owner 2026-12-05: a loss after the spent retry is retried, spaced.
+        self.logged("ap_retry requires=eligible-dial spaced_ms=30000")
         wait_for(lambda: not stop.exists())  # down follows all captures for this loss
         self.daemon.kill()
         self.daemon.wait(5)
@@ -4349,7 +4344,7 @@ while [ ! -f "$FIXTURE/publish-now" ]; do sleep 0.01; done
                              "exported snapshot lost its worker's readiness stamp")
             self.assertIn(b"\nevent=ap-lost\n", saved)
             self.assertTrue(saved.endswith(b"[end]\n"))
-        self.assertIn(b" offers_stopped reason=ap-retry-exhausted\n", rolling)
+        self.assertNotIn("offers_stopped", self.log())
         kinds = [r.split()[0] for r in self.snapshot_syncs() if " begin " in r]
         self.assertEqual(kinds, ["ap-lost"] * 3)  # both slots on the first loss, rolling on the retry
 
@@ -5327,7 +5322,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             master, link = self.connect()
             try:
                 self.expect_hold(link)
-                self.logged("offers_stopped reason=ap-retry-exhausted", 80)
+                self.logged("ap_retry requires=eligible-dial spaced_ms=30000", 80)   # no stop: retried 30 s later
                 link.quiet(0.25)
             finally:
                 os.close(master)
@@ -5337,31 +5332,47 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertEqual(self.log().count("ap_start bds="), 2)
         self.assertFalse(self.shim.lines)
 
-    def test_boot_radio_budget_survives_restart(self):
+    def test_spent_radio_retry_keeps_retrying(self):
+        """Owner 2026-12-05 ("'항상' 무선"): after the boot's one AP retry is
+        spent, a further worker failure, also across a daemon restart, no
+        longer suspends offers. The AP is retried 30 s and then 60 s apart on
+        the held dial, and the offer goes out once the AP comes up."""
+        self.use_clock()
+        stop = self.ap / "stop"
+        ups = lambda: (self.ap / "calls").read_text().splitlines().count("up")
         self.start(ready=False)
         self.logged("ap_start bds=")
-        (self.ap / "stop").touch()
-        self.logged("ap-unavailable")
-        self.stop_daemon()
-        (self.ap / "stop").unlink(missing_ok=True)
+        stop.touch()                                            # failure 1: the retry stays
+        self.logged("ap_retry requires=eligible-dial remaining=1")
+        wait_for(lambda: not stop.exists())
+        self.stop_daemon()                                      # a daemon restart in the same boot
         registrations = self.log().count("bca_ready")
         self.start(bus=False, ready=False)
         wait_for(lambda: self.log().count("bca_ready") > registrations)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
-        wait_for(lambda: (self.ap / "calls").read_text().splitlines().count("up") == 2)
-        (self.ap / "stop").touch()
-        self.logged("offers_stopped reason=ap-retry-exhausted")
-        self.assertFalse((self.state / "disable-next-start").exists())
-        self.stop_daemon()
+        wait_for(lambda: ups() == 2)                            # the retry, spent
+        self.logged("ap_retry remaining=0")
+        stop.touch()                                            # failure 2
+        self.logged("spaced_ms=30000")
+        wait_for(lambda: not stop.exists())
+        self.advance(31)
+        wait_for(lambda: ups() == 3)
+        stop.touch()                                            # failure 3
+        self.logged("spaced_ms=60000")
+        wait_for(lambda: not stop.exists())
+        self.stop_daemon()                                      # restart with the retry spent
         registrations = self.log().count("bca_ready")
+        (self.ap / "ready-on-up").touch()                       # the stock network is ready now
         self.start(bus=False, ready=False)
         wait_for(lambda: self.log().count("bca_ready") > registrations)
         m, l = self.connect()
         self.addCleanup(os.close, m)
-        self.expect_hold(l)
-        self.assertEqual((self.ap / "calls").read_text().splitlines().count("up"), 2)
+        wait_for(lambda: ups() == 4)
+        self.expect_start(l, 10)
+        self.assertNotIn("offers_stopped", self.log())
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))
 
     def test_wired_and_wireless_resource_deltas(self):
         self.use_clock(stepped=True)
@@ -6119,9 +6130,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertNotEqual(self.daemon.returncode, 0)
         self.logged("credentials-unavailable")
         self.assertEqual((self.state / "credentials").read_text(), "broken")
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        self.assertEqual((self.state / "disable-next-start").read_text(),
-                         f"reason=credentials-unavailable boot={boot}\n")
+        self.assertFalse(os.path.lexists(self.state / "disable-next-start"))   # this boot only
 
     @physical_case
     def test_restart_holds_during_recovery_fence(self):

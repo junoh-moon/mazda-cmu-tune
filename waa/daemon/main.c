@@ -70,7 +70,7 @@ static struct {
 static DBusConnection *bus;
 static char owner[256];
 static volatile sig_atomic_t stopping;
-static int marker_stop, overflow_seen, pin_latched, bds_latched;
+static int marker_stop, overflow_seen, bds_latched;
 static int64_t next_snapshot;
 
 /* Pin the already-filtered capture across AP cleanup, OEM rotation and a
@@ -222,14 +222,6 @@ static int stop_requested(void)
     return 1;
 }
 
-static void disable_next(const char *reason)
-{
-    if (mark_disabled(&d.record, reason)) {
-        note("disable_marker_write_failed errno=%d", errno);
-        d.fatal = 1;
-    }
-}
-
 static void stop_signal(int sig)
 {
     (void)sig;
@@ -322,18 +314,12 @@ static void record_offers_stopped(const char *reason)
 
 static void stop_offers(const char *reason)
 {
-    if (!strcmp(reason, "pin-failed") && !pin_latched) {
-        disable_next(reason);
-        pin_latched = 1;
-    }
+    /* Every stop is for this boot only: no file carries it to the next boot
+       (owner 2026-12-05, wireless starts on every boot). */
     int new_bds = !strcmp(reason, "bds-restarted") && !bds_latched;
     if (new_bds) {
         bds_latched = 1;
-        if (mark_bds_restart(&d.record)) {
-            note("bt_fail_write_failed errno=%d", errno);
-            disable_next("bt-fail-write-failed");
-        } else
-            note("bt_fail_marker=present");
+        note("bds_restarted scope=this_boot");
     }
     if (!d.record.stopped)
         record_offers_stopped(reason);
@@ -459,10 +445,12 @@ static void finish(const char *reason, int failed)
                          known ? &v : NULL, reason);
     }
     if (charged) {
-        d.record.failures++;
+        /* A count for the logs only (saturating, the record's bound): no
+           number of failed sessions stops offers (owner 2026-12-05, wireless
+           on every boot). Each new session needs a new dial from the phone. */
+        if (d.record.failures < FAILURE_LIMIT)
+            d.record.failures++;
         snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
-        if (d.record.failures >= FAILURE_LIMIT)
-            d.record.stopped = 1;
         persist();
     }
     const char *counts = offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) :
@@ -485,12 +473,11 @@ static void finish(const char *reason, int failed)
         }
     }
     /* Either the session or the worker check can observe this loss first.
-       Include the retry decision in the loss capture before worker cleanup. */
-    int retry_exhausted = offered && d.record.radio == AP_RETRY_USED &&
-                          !d.record.stopped && !strcmp(reason, "ap-lost");
-    if (retry_exhausted)
-        record_offers_stopped("ap-retry-exhausted");
-    if (charged || retry_exhausted)
+       A loss after the spent retry keeps its first-failure capture; it no
+       longer stops offers (owner 2026-12-05: the AP is retried, spaced). */
+    int retry_spent = offered && d.record.radio == AP_RETRY_USED &&
+                      !d.record.stopped && !strcmp(reason, "ap-lost");
+    if (charged || retry_spent)
         snapshot_first_next();
     rt.fin1 = rt.snap0 = wpp_now_ms();
     if ((offered && strcmp(reason, "probe")) || (failed && d.pending_ready_ms))
@@ -1785,8 +1772,10 @@ static int run(void)
     int blm_watch = -1, check_blm = 0;
     d.ready_ms = -1; /* ignore stale markers until our own worker starts */
     d.ap_released = d.record.radio != AP_INITIAL;
-    if (d.record.radio == AP_RETRY_USED)
-        stop_offers("ap-retry-exhausted");
+    /* A spent retry (an earlier daemon of this boot) waits for an eligible
+       dial like any retry; it never suspends the boot (owner 2026-12-05). */
+    int64_t ap_retry_at = 0;
+    unsigned ap_spaced = 0;
     while (!stopping && !d.shim_exit && !d.fatal) {
         int64_t now = wpp_now_ms();
         if (d.recovery) {
@@ -1882,7 +1871,7 @@ static int run(void)
         int start_allowed = !d.record.stopped && !d.recovery && !wifi_boot_pending() &&
                             !cleaning_worker && !worker_started && d.record.pid &&
                             (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
-                            now >= next_memory && stock_retry_ready(health, now);
+                            now >= next_memory && now >= ap_retry_at && stock_retry_ready(health, now);
         if (d.record.stopped) {
             if (d.phase != IDLE)
                 finish("quiesce", 0);
@@ -1937,17 +1926,21 @@ static int run(void)
                 d.ap_released = 1;
                 if (!d.record.stopped) {
                     int yielded = !alive && !d.ready_ms && ap_preflight_owner();
-                    if (d.record.radio == AP_RETRY_USED && !yielded)
-                        stop_offers("ap-retry-exhausted");
-                    else {
+                    if (d.record.radio == AP_RETRY_USED && !yielded) {
+                        /* Spent: keep retrying, 30 s and then 60 s apart, so
+                           the AP returns once the stock network is ready. */
+                        int spacing = ap_spaced++ ? 60000 : 30000;
+                        ap_retry_at = now + spacing;
+                        note("ap_retry requires=eligible-dial spaced_ms=%d", spacing);
+                    } else {
                         if (yielded)
                             strcpy(d.record.reason, "ap-stock-owner");
                         d.record.radio = AP_WAIT_DIAL;
                         persist();
-                        if (waiting && d.pty >= 0)
-                            d.phase = WAIT_AP;
                         note("ap_retry requires=eligible-dial remaining=1");
                     }
+                    if (waiting && d.pty >= 0)
+                        d.phase = WAIT_AP;
                 }
                 /* A dead supervisor can leave the guard holding the session
                    lock. Journal cleanup must finish before either retry or exit. */
@@ -2082,6 +2075,8 @@ static int run(void)
             until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
+        if (ap_retry_at > now && ap_retry_at < until)
+            until = ap_retry_at;
         int link_second = link_tick(d.active ? &until : NULL);
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
@@ -2386,17 +2381,11 @@ int main(int argc, char **argv)
         }
         return rc || pending ? 1 : 0;
     }
-    struct stat marker;
-    if (!lstat("bt-fail", &marker) || errno != ENOENT) {
-        note("offers_suspended reason=bt-fail");
-        stop_offers("bt-fail");
-    }
-    if (!lstat("disable-next-start", &marker) || errno != ENOENT)
-        stop_offers("disable-next-start");
+    /* bt-fail and disable-next-start of v1.6.13 and earlier are not read:
+       they stay as evidence and stop nothing (owner 2026-12-05). */
     if (d.record.stopped && !access("credentials", F_OK))
         (void)credentials(d.ssid, d.key); /* filter incident evidence after a same-boot restart */
     if (!d.record.stopped && credentials(d.ssid, d.key)) {
-        disable_next("credentials-unavailable");
         strcpy(d.record.reason, "credentials-unavailable");
         note("credentials-unavailable");
         d.fatal = 1;

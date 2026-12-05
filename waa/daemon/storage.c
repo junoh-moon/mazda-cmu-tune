@@ -296,7 +296,7 @@ int log_key_row(const char *message)
                                         "radio_coex", "radio_sta", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
-                                        "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
+                                        "credentials_generated", "bds_config_missing", "bds_restarted", "ap_cleanup_wait",
                                         "no_dial_archives", "stall", "tcp_end", "agap", "wlfw",
                                         /* The selector's timings and core ticks share one key row, charged by strlen. */
                                         "fwgate", "fwread", "txq", "peer", "radio_pick", "radio_confirm",
@@ -682,32 +682,6 @@ int save_record(const struct record *r)
     snprintf(text, sizeof text, "%s %u %u %ld %llu %s %u %u\n", r->boot, r->failures, r->stopped,
              r->pid, r->born, r->reason, r->signal_seen, r->radio);
     return atomic_file("state", text);
-}
-
-/* Presence latches the launcher off across boots; preserve the first incident.
- */
-int mark_bds_restart(const struct record *r)
-{
-    struct stat st;
-    if (!lstat("bt-fail", &st))
-        return 0;
-    if (errno != ENOENT)
-        return -1;
-    char buf[128];
-    snprintf(buf, sizeof buf, "reason=bds-restarted boot=%s count=1\n", r->boot);
-    return atomic_file("bt-fail", buf);
-}
-
-int mark_disabled(const struct record *r, const char *reason)
-{
-    struct stat st;
-    if (!lstat("disable-next-start", &st))
-        return 0;
-    if (errno != ENOENT)
-        return -1;
-    char buf[160];
-    snprintf(buf, sizeof buf, "reason=%s boot=%s\n", reason, r->boot);
-    return atomic_file("disable-next-start", buf);
 }
 
 /* Called with the daemon lifetime lock before starting any writer. An

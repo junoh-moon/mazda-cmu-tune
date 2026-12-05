@@ -4,10 +4,11 @@ The host build of the real guard (test_waa_install.setUpModule) on the
 installed fixture tree:
 - A1 (owner 2026-11-22): the probation does not refuse wireless: the start
   after menu 1 is wireless and its confirmation ends the probation.
-- A2: an SM reset in a wireless boot latches the WIRELESS fence and leaves the
-  product's counters, recent-reset window and probation alone; the next boot
-  is the product. An ordinary boot's reset is counted exactly as before, also
-  right after a wireless reset.
+- A2: an SM reset in a wireless boot is a record mark (W) only: it leaves the
+  product's counters, recent-reset window and probation alone, and (owner
+  2026-12-05, wireless on every boot) the next boot is wireless again, with no
+  latch file. An ordinary boot's reset is counted exactly as before, also
+  right after wireless resets.
 Taken over from adv3/opus-a test_opusa_probation.py, adapted.
 """
 import re
@@ -59,67 +60,54 @@ class Accounting(w.WithGuard):
         self.assertEqual(state(self.base)['probation'], 'no')
 
     def test_wireless_resets_leave_the_product_running(self):
-        # Boot 1 is the confirmed (wireless) probation start after INSTALL, boot 2 and
-        # boot 3 are wireless and each ends in an SM board reset. Round 9
-        # P2 (owner 2026-11-22): the wireless part follows AA DR's own reset
-        # rules: one reset (mark W) changes nothing, two without a confirmed
-        # start between latch it. AA DR's counters never move for them.
+        # Boot 1 is the confirmed (wireless) probation start after INSTALL;
+        # boots 2 to 4 are wireless and each ends in an SM board reset. Owner
+        # 2026-12-05: every next boot is wireless again, no latch is written,
+        # AA DR's counters never move for them.
+        fence = self.root / 'data_persist/waa/disable-next-start'
         self.menu1(probation=True)                     # INSTALL turns it on
         self.selected(1)
         self.assertEqual(self.selected(2, confirm=False), self.i.candidate())
         before = state(self.base)
-        self.reset_report(2)                           # boot 2 ends in an SM board reset
-        self.assertEqual(self.selected(3, confirm=False), self.i.candidate())   # one W: wireless again
-        after = state(self.base)
-        self.assertEqual((after['tripped'], after['previous'], after['fail_count'], after['recent'][-1]),
-                         ('no', 'failed_wireless', before['fail_count'], 'W'))
+        for n in (2, 3, 4):
+            self.reset_report(n)                       # boot n ends in an SM board reset
+            self.assertEqual(self.selected(n + 1, confirm=False), self.i.candidate())
+            after = state(self.base)
+            self.assertEqual((after['tripped'], after['previous'], after['fail_count'], after['recent'][-1]),
+                             ('no', 'failed_wireless', before['fail_count'], 'W'))
+            self.assertFalse(fence.exists())
         self.assertEqual(after['recent'].count('R'), before['recent'].count('R'))
-        fence = self.root / 'data_persist/waa/disable-next-start'
-        self.assertFalse(fence.exists())
-        self.reset_report(3)                           # boot 3 (wireless) ends in a reset too
-        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
-        self.assertEqual(self.selected(4, confirm=False), canonical)    # W W: the product, not stock
-        self.assertRegex(fence.read_text(), r'^reason=reset-in-wireless-boot boot=30000003-1234-4234-8234-0123456789ab\n$')
-        latched = state(self.base)
-        self.assertEqual((latched['tripped'], latched['fail_count']), ('no', before['fail_count']))
-        # wireless stays on (owner 2026-11-21); the latch keeps the boots normal
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=already_pending'))
         st = self.guard_call('status').stdout
         self.assertIn('persist=enabled\n', st)
-        self.assertIn('waa_state=waa_disabled\n', st)
-        # The product at fault resets again in an ordinary boot: that one is
-        # counted by the old rules.
-        self.reset_report(4)
-        self.selected(5, confirm=False)
+        self.assertIn('waa_state=ok\n', st)
+        # The product at fault resets in an ordinary boot (wireless turned
+        # off): that one is counted by the old rules.
+        self.owner_off()
+        self.selected(6, confirm=False)                # boot 5's (wireless) judged: no reset
+        plain = state(self.base)
+        self.reset_report(6)
+        self.selected(7, confirm=False)
         again = state(self.base)
         self.assertEqual(again['previous'], 'failed_reset')
-        self.assertEqual(int(again['fail_count']), int(latched['fail_count']) + 1)
-        self.assertEqual(again['recent'], latched['recent'] + 'R')
+        self.assertEqual(int(again['fail_count']), int(plain['fail_count']) + 1)
+        self.assertEqual(again['recent'], (plain['recent'] + 'R')[-10:])
 
-    def test_after_a_cleared_reset_latch_wireless_returns_by_itself(self):
-        """Owner decision 2026-11-21: wireless stays on. Two resets in wireless
-        boots (AA DR's two-reset rule, round 9 P2) latch
-        /data_persist/waa/disable-next-start (later boots normal); a verified
-        SAVE LOGS removes it (prune_logs.sh); the next boot is wireless again
-        without a new TURN ON, and the judged boot is never judged twice."""
+    def test_a_latch_an_older_release_left_does_not_stop_wireless(self):
+        """v1.6.13 and earlier latched /data_persist/waa/disable-next-start
+        after two resets in wireless boots (until a verified SAVE LOGS). Owner
+        2026-12-05: such a file no longer stops the next boot; it stays as
+        evidence (SAVE LOGS still exports it)."""
         latch = self.root / 'data_persist/waa/disable-next-start'
         self.menu1(probation=True)                     # INSTALL turns it on
         self.selected(1)
-        self.assertEqual(self.selected(2, confirm=False), self.i.candidate())   # boot 2: wireless
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=already_pending'))
-        self.reset_report(2)                           # boot 2 ended in a reset
-        self.assertEqual(self.selected(3, confirm=False), self.i.candidate())   # one W: wireless
-        self.reset_report(3)                           # and boot 3 too
-        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
-        self.assertEqual(self.selected(4), canonical)  # boot 4 judges it: latch, normal
+        latch.write_text('reason=reset-in-wireless-boot boot=30000003-1234-4234-8234-0123456789ab\n')
+        latch.chmod(0o600)
+        self.assertEqual(self.selected(2), self.i.candidate())
+        self.assertEqual(self.selected(3), self.i.candidate())
         self.assertTrue(latch.exists())
-        self.assertEqual(self.selected(5), canonical)  # the latch keeps it normal
-        self.assertEqual(state(self.base)['previous'], 'confirmed')
-        latch.unlink()                                 # a verified SAVE LOGS
-        self.assertEqual(self.selected(6), self.i.candidate())
-        self.assertFalse(latch.exists())
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
-        self.assertEqual(self.selected(7), canonical)
+        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
+        self.assertEqual(self.selected(4), canonical)
 
     def test_ordinary_reset_accounting_is_unchanged(self):
         # The same sequence without wireless: byte-for-byte the state the

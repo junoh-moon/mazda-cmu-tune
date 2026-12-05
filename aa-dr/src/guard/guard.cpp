@@ -246,19 +246,6 @@ bool trial_path(const std::string&s){
  return true;
 }
 unsigned recent_resets(const std::string&r){unsigned n=0;for(size_t i=0;i<r.size();i++)if(r[i]=='R')n++;return n;}
-// AA DR's two reset rules applied to the wireless part's own resets (mark W;
-// owner 2026-11-22: wireless that stays on uses AA DR's policy): TRIP_FAILURES
-// W marks without a confirmed start (C) between them, read from the newest
-// back (U and the other marks do not end the run, as only a confirmed start
-// resets fail_count), or RECENT_RESET_TRIP W marks in the window.
-bool waa_reset_trips(const std::string&r){
- unsigned run=0,all=0;bool open=true;
- for(size_t i=r.size();i-->0;){
-  if(r[i]=='C')open=false;
-  if(r[i]=='W'){all++;if(open)run++;}
- }
- return run>=TRIP_FAILURES||all>=RECENT_RESET_TRIP;
-}
 std::string state_text(const State&s){
  char counts[96];snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\n",s.fail_count,s.unconfirmed);
  char attempts[48];snprintf(attempts,sizeof attempts,"attempts_since_healthy=%u\n",s.attempts);
@@ -375,8 +362,8 @@ bool report_fingerprint(std::string&out){
 // probation trips only on an unconfirmed failed attempt (R or B), not on U.
 //   W a reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md): the new
 //     part's: failed_wireless, no product counter moves, probation is neither
-//     ended nor failed; the caller latches the wireless fence when the W marks
-//     meet AA DR's own two rules (waa_reset_trips).
+//     ended nor failed. A record mark only: the next boot is wireless again
+//     (owner 2026-12-05, "'항상' 무선 동작시키라고").
 void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
@@ -511,9 +498,9 @@ std::string bt_apply(std::string&content,const std::string&boot){
 // selection checks the candidate, the XML and the payload manifest for
 // consistency, so an update (menu 1) or a rebaseline keeps the setting. A
 // selection records the boot in guard/waa-last before any optional read and
-// publishes the canonical result on every failure. The fallbacks are the
-// latches (a reset in a wireless boot, Bluetooth) and each boot's own
-// refusals; the one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are
+// publishes the canonical result on every failure. The fallbacks are each
+// boot's own refusals (no reset or daemon latch carries to a later boot,
+// owner 2026-12-05); the one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are
 // never read, only removed by `waa-off` and `waa-cancel`.
 const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
 const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
@@ -605,11 +592,13 @@ std::string waa_inputs(const std::string&canonical,std::string&candidate){
 // as far as it can be checked cheaply before the SM starts (the full table is
 // in validation/WAA_INSTALLER_UNIT2_2026-11-18.md): /data_persist/waa a real
 // directory owned like the guard, permission bits (mask 0777, as the daemon)
-// exactly 0700; no bt-fail, disable-next-start or daemon.stop entry (any
-// type); its `lock` and `state`, when present, regular files that open, the
+// exactly 0700; no daemon.stop entry (any type); its `lock` and `state`, when present, regular files that open, the
 // lock not held. Unlike the daemon the guard never creates the directory
 // (menu 1 does). Anything that cannot be checked refuses. `stop`: daemon.stop
-// is reported separately (TURN ON and the next selection retire it).
+// is reported separately (TURN ON and the next selection retire it). The
+// daemon's cross-boot latches of v1.6.13 and earlier (bt-fail,
+// disable-next-start) are not read: wireless starts on every boot (owner
+// 2026-12-05); they stay as evidence.
 std::string waa_state_check(bool*stop=0){
  if(stop)*stop=false;
  std::string storage;if(!persist_storage(storage))return "state_unreadable";
@@ -617,12 +606,9 @@ std::string waa_state_check(bool*stop=0){
  if(fd<0)return errno==ENOENT?"state_missing":"state_unreadable";
  struct stat st;std::string no;
  if(fstat(fd,&st)||st.st_uid!=expected_owner()||(st.st_mode&0777)!=0700)no="state_invalid";
- const char*const names[]={"bt-fail","disable-next-start","daemon.stop"};
- const char*const why[]={"waa_bt_fail","waa_disabled","daemon_stop"};
- for(unsigned i=0;no.empty()&&i<3;i++){
-  int r=fstatat(fd,names[i],&st,AT_SYMLINK_NOFOLLOW);
-  if(r&&errno==ENOENT)continue;
-  if(i==2&&stop&&!r)*stop=true;else no=why[i];
+ if(no.empty()){
+  int r=fstatat(fd,"daemon.stop",&st,AT_SYMLINK_NOFOLLOW);
+  if(!(r&&errno==ENOENT)){if(stop&&!r)*stop=true;else no="daemon_stop";}
  }
  const char*const files[]={"lock","state"};
  for(unsigned i=0;no.empty()&&i<2;i++){
@@ -635,25 +621,6 @@ std::string waa_state_check(bool*stop=0){
  }
  close(fd);
  return no;
-}
-// The wireless fence after a reset in a wireless boot (adv3 fix A2): the
-// daemon's own latch file (reason=<why> boot=<judged boot>), written the same
-// way (temp, rename, fsync) only when absent, in the existing 0700 directory.
-// A verified SAVE LOGS (prune_logs.sh) removes it. False when not durable.
-bool waa_latch(const std::string&reason,const std::string&boot){
- std::string storage;if(!persist_storage(storage))return false;
- int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;
- struct stat st;bool ok=!fstat(fd,&st)&&st.st_uid==expected_owner()&&(st.st_mode&0777)==0700;
- if(ok&&!fstatat(fd,"disable-next-start",&st,AT_SYMLINK_NOFOLLOW)){close(fd);return true;}
- ok=ok&&errno==ENOENT;
- const std::string text="reason="+reason+" boot="+boot+"\n";
- unlinkat(fd,".guard-latch",0);
- int f=ok?openat(fd,".guard-latch",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600):-1;
- ok=f>=0&&write_all(f,text)&&fsync(f)==0;
- if(f>=0)close(f);
- ok=ok&&renameat(fd,".guard-latch",fd,"disable-next-start")==0&&fsync(fd)==0;
- if(!ok)unlinkat(fd,".guard-latch",0);
- close(fd);return ok;
 }
 // guard/waa-last: what this boot did with the setting. A launcher may
 // start the daemon only for committed=yes of the current boot, and only while
@@ -939,11 +906,8 @@ int select_persistent(unsigned index,const std::string&expected){
  bool judged_wireless=judged_boot!="none"&&waa_active_this_boot(judged_boot);
  if(judged_boot!="none"&&waa_judge_unreadable&&waa_state)judged_wireless=true;
  evaluate(s,reports,judged_wireless);
- // A wireless reset below AA DR's trip rules changes nothing for the next
- // start (owner 2026-11-22). At the rules the latch keeps later boots normal
- // until a verified SAVE LOGS; if it cannot be written, the setting itself
- // goes (fail closed), so a lost latch never lets wireless go on.
- if(s.previous=="failed_wireless"&&waa_reset_trips(s.recent)){waa_imu_veto=true;if(!waa_latch("reset-in-wireless-boot",judged_boot))waa_revoke("waa-latch-failed");}
+ // A wireless reset (W) changes nothing for the next start: wireless starts
+ // on every boot (owner 2026-12-05; the reset latch of v1.6.13 is gone).
 
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;

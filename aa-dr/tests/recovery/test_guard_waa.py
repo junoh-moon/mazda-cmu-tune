@@ -469,10 +469,7 @@ class Waa(test_guard_persistent.Fixture):
                  ('state_invalid', lambda: s.chmod(0o755)),
                  ('state_invalid', lambda: s.chmod(0o710)),
                  ('state_unreadable', lambda: (s.rmdir(), s.write_text('x'))),
-                 ('state_unreadable', lambda: (s.rmdir(), s.symlink_to(self.root / 'tmp'))),
-                 ('waa_bt_fail', lambda: (s / 'bt-fail').write_text('x')),
-                 ('waa_bt_fail', lambda: (s / 'bt-fail').symlink_to('/nonexistent')),
-                 ('waa_disabled', lambda: (s / 'disable-next-start').mkdir())]
+                 ('state_unreadable', lambda: (s.rmdir(), s.symlink_to(self.root / 'tmp')))]
         if os.geteuid() != 0:
             cases.append(('state_unreadable', lambda: s.chmod(0)))
         n = 1
@@ -506,11 +503,22 @@ class Waa(test_guard_persistent.Fixture):
         n += 1
         self.turn_on('daemon_stop')
         shutil.rmtree(s / 'daemon.stop')
+        # Owner 2026-12-05: wireless starts on every boot. The daemon's
+        # cross-boot latches of v1.6.13 and earlier (bt-fail, disable-next-start,
+        # any type) refuse nothing; they stay as evidence.
         (s / 'bt-fail').write_text('x')
         (s / 'daemon.stop').write_text('')
-        self.turn_on('waa_bt_fail')
-        self.assertTrue((s / 'bt-fail').exists() and (s / 'daemon.stop').exists())
+        self.turn_on()
+        self.assertTrue((s / 'bt-fail').exists())
+        self.assertFalse(os.path.lexists(s / 'daemon.stop'))
         self.clear_state()
+        for make in (lambda: (s / 'bt-fail').write_text('x'), lambda: (s / 'bt-fail').symlink_to('/nonexistent'),
+                     lambda: (s / 'disable-next-start').mkdir(), lambda: (s / 'disable-next-start').write_text('x')):
+            make()
+            self.assertEqual(self.status()['waa_state'], 'ok')
+            self.expect_wireless(n)
+            n += 1
+            self.clear_state()
         (s / 'credentials').write_text('other daemon files do not matter')
         self.turn_on()
         self.expect_wireless(n)
@@ -1104,11 +1112,11 @@ class Waa(test_guard_persistent.Fixture):
         self.expect_wireless(3)
         self.assertEqual(self.state()['probation'], 'no')
 
-    def test_resets_in_probation_wireless_starts_follow_aa_drs_rules(self):
+    def test_resets_in_probation_wireless_starts_stay_wireless(self):
         """A reset in a wireless probation start is the wireless part's (W):
-        the probation neither ends nor fails; two W without a confirmed start
-        latch wireless; the next start is then AA DR's own check (normal,
-        still in probation) and its confirmation ends the probation."""
+        the probation neither ends nor fails. Owner 2026-12-05: wireless
+        starts on every boot, so W W changes nothing either: the next start
+        is wireless (still in probation) and its confirmation ends it."""
         self.boot(1)
         self.enable()
         self.turn_on()
@@ -1117,13 +1125,13 @@ class Waa(test_guard_persistent.Fixture):
         st = self.state()
         self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-1]),
                          ('no', 'yes', 'failed_wireless', 'W'))
-        r = self.expect_canonical(4, 'imu_failed', up=False)
-        self.latched(3)
+        r = self.expect_wireless(4, up=False)
+        self.no_latch()
         st = self.state()
         self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-2:]),
                          ('no', 'yes', 'failed_wireless', 'WW'))
         self.stays_up(r)
-        self.expect_canonical(5, 'waa_disabled')
+        self.expect_wireless(5)
         self.assertEqual(self.state()['probation'], 'no')
 
     # ---- round 8: sticks of the one-start versions (v1.6.0, v1.6.1) ----------
@@ -1208,9 +1216,11 @@ class Waa(test_guard_persistent.Fixture):
         self.expect_wireless(n, up=up)
         self.reset_during('wireless boot %d' % n)
 
-    def latched(self, n):
-        self.assertEqual((self.wstate / 'disable-next-start').read_text(),
-                         'reason=reset-in-wireless-boot boot=%s\n' % BOOTS[n])
+    def no_latch(self):
+        """Owner 2026-12-05: wireless starts on every boot; no reset writes
+        a file that could refuse a later one, and the setting stays."""
+        self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
+        self.assertTrue(self.g('waa-on').is_file())
 
     def test_one_wireless_reset_changes_nothing_for_the_next_start(self):
         """A reset in a wireless start is the wireless part's (mark W): no AA DR
@@ -1234,37 +1244,23 @@ class Waa(test_guard_persistent.Fixture):
         self.expect_canonical(4, None)
         self.assertEqual((self.state()['previous'], self.state()['fail_count']), ('failed_reset', '1'))
 
-    def test_two_wireless_resets_latch_until_a_verified_save(self):
-        """W W (TRIP_FAILURES without a confirmed start between): this start
-        normal, the latch; a verified SAVE LOGS (prune_logs.sh) removes it and
-        the setting applies again by itself. The marks stay in the window, so
-        one more wireless reset latches again at once (intended)."""
+    def test_wireless_resets_never_stop_the_next_start(self):
+        """Owner 2026-12-05 ("'항상' 무선 동작시키라고"): W is a record mark
+        only. Five wireless resets in a row: every next start is wireless, no
+        latch, the setting stays, AA DR's counters never move."""
         self.turn_on()
-        self.wireless_reset(1)
-        self.wireless_reset(2)
-        self.expect_canonical(3, 'imu_failed')        # the judging start: the veto
-        self.latched(2)
+        for n in range(1, 6):
+            self.wireless_reset(n)
+        self.expect_wireless(6)
+        self.no_latch()
         st = self.state()
-        self.assertEqual((st['tripped'], st['fail_count'], st['recent'][-2:]), ('no', '0', 'WW'))
-        self.assertTrue(self.g('waa-on').is_file())
-        self.expect_canonical(4, 'waa_disabled')      # the latch
-        (self.wstate / 'disable-next-start').unlink()   # what a verified SAVE LOGS does
-        self.wireless_reset(5)
-        self.expect_canonical(6, 'imu_failed')
-        self.latched(5)
+        self.assertEqual((st['tripped'], st['fail_count'], st['recent'][-5:]), ('no', '0', 'WWWWW'))
 
-    def test_reset_runs_follow_aa_drs_rules(self):
-        """W C W: the confirmed start ends the run, no latch. W C W C W: three
-        in the window, latch. W U W: an unconfirmed start does not end the run,
-        latch. Round 10: three W in exactly ten marks latch; with the first
-        one aged out and a confirmed start between the other two, no latch; a
-        W in a full window is a state the guard still reads. (A W followed by
-        nine unconfirmed starts and another W cannot happen: after three
-        unconfirmed starts no start is wireless until a confirmed one, which
-        ends the run.)"""
-        for i, (seq, latches) in enumerate((('WCW', False), ('WCWCW', True), ('WUW', True),
-                                            ('WCCCWCCCCW', True), ('WCCCCWCCCCW', False),
-                                            ('CCCCCCCCCCW', False), ('WUUW', True))):
+    def test_no_run_of_wireless_resets_pauses_wireless(self):
+        """The sequences that latched under AA DR's two reset rules (round 9
+        P2, removed 2026-12-05) and the ones that did not: the next start is
+        wireless after every one of them."""
+        for i, seq in enumerate(('WCW', 'WCWCW', 'WUW', 'WCCCWCCCCW', 'WCCCCWCCCCW', 'CCCCCCCCCCW', 'WUUW')):
             with self.subTest(seq=seq):
                 if i:
                     self.doCleanups(); self.setUp()       # a fresh car for each sequence
@@ -1275,13 +1271,8 @@ class Waa(test_guard_persistent.Fixture):
                         self.wireless_reset(n)
                     else:
                         self.expect_wireless(n, up=(mark == 'C'))
-                n = 1 + len(seq)
-                if latches:
-                    self.expect_canonical(n, 'imu_failed')
-                    self.latched(n - 1)
-                else:
-                    self.expect_wireless(n)
-                    self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
+                self.expect_wireless(1 + len(seq))
+                self.no_latch()
                 self.assertEqual(self.state()['fail_count'], '0')
 
     def test_an_aa_dr_reset_does_not_count_toward_the_wireless_pause(self):
@@ -1297,18 +1288,23 @@ class Waa(test_guard_persistent.Fixture):
         st = self.state()
         self.assertEqual((st['fail_count'], st['recent'][-2:]), ('1', 'RW'))
 
-    def test_a_latch_that_cannot_be_written_turns_the_setting_off(self):
-        """Fail closed: at the trip rules without the latch, the setting
-        itself goes, so a lost latch never lets wireless go on."""
+    def test_a_latch_an_older_release_left_is_ignored(self):
+        """v1.6.13 and earlier wrote /data_persist/waa/disable-next-start
+        (the guard's reset latch, the daemon's pin/credential latches) and
+        bt-fail (bds restarted). Owner 2026-12-05: the next start is wireless
+        anyway; the files stay as evidence for SAVE LOGS."""
         self.turn_on()
-        self.wireless_reset(1)
-        self.wireless_reset(2)
-        r, text = self.staged(3, env=self.faulty('create:.guard-latch:%d:1' % ENOSPC))
-        self.assertEqual(text, self.canonical)
-        self.assertEqual(self.state()['previous'], 'failed_wireless')
-        self.assertFalse((self.wstate / 'disable-next-start').exists())
-        self.assertFalse(self.g('waa-on').exists())
-        self.expect_canonical(4, None)
+        for n, (name, text) in enumerate((('disable-next-start', 'reason=reset-in-wireless-boot boot=%s\n' % BOOTS[0]),
+                                           ('disable-next-start', 'reason=pin-failed boot=%s\n' % BOOTS[0]),
+                                           ('disable-next-start', 'reason=credentials-unavailable boot=x\n'),
+                                           ('disable-next-start', 'reason=bt-fail-write-failed boot=x\n'),
+                                           ('bt-fail', 'reason=bds-restarted boot=x count=1\n')), 1):
+            with self.subTest(name=name, text=text):
+                (self.wstate / name).write_text(text)
+                self.assertEqual(self.status()['waa_state'], 'ok')
+                self.expect_wireless(n)
+                self.assertEqual((self.wstate / name).read_text(), text)
+                (self.wstate / name).unlink()
 
     def test_a_run_of_unconfirmed_starts_changes_nothing(self):
         """Owner 2026-11-22: the short-start pause is gone (the radio's start
@@ -1347,10 +1343,9 @@ class Waa(test_guard_persistent.Fixture):
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
         self.record(2, 'evidence_unreadable')
         self.wireless_reset(3)
-        self.expect_canonical(4, 'imu_failed')        # W (unreadable) U W: AA DR's two-reset rule
-        self.latched(3)
+        self.expect_wireless(4)                       # W (unreadable) U W: wireless all the same
+        self.no_latch()
         # AA DR only: the setting off, a record that cannot be read: an R as always.
-        (self.wstate / 'disable-next-start').unlink()
         self.call('waa-off')
         self.expect_canonical(5, None)
         self.reset_during('ordinary boot')

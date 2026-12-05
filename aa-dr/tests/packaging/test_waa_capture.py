@@ -1042,6 +1042,31 @@ class WirelessEvidence(unittest.TestCase):
         self.assertIn('wireless_oem_missing.%s=0001,0004\n' % self.OLD_BOOT, report)
         self.assertIn('wireless_oem_complete=no\n', report)
 
+    def test_refused_launch_reports_missing_tail_through_stock_count(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        startup = f.base / 'guard/waa-startup'
+        startup.write_text(f'boot={boot} refused\nfailed=launch_sm_argv\n')
+        ring = f.root / 'var/log/running_log'
+        ring.mkdir(parents=True)
+        # process-log advances the four-byte LE next index only after closing
+        # an archive (car boot 109, snapshot.c:ring_committed). The keeper
+        # stopped before 0001, which exceeds the ordinary export's 128 KiB.
+        (ring / 'count.bin').write_bytes((2).to_bytes(4, 'little'))
+        (ring / 'log_0001.tar.gz').write_bytes(b'x' * 145063)
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+        (keep / f'000001.{boot}.log_0000.tar.gz').write_bytes(b'kept')
+        report = self.saved_report(f)
+        self.assertIn(f'wireless_oem_missing.{boot}=0001\n', report)
+        self.assertIn('wireless_oem_complete=no\n', report)
+        # The first save released 0000. Even an empty listing has a known tail.
+        self.assertIn(f'wireless_oem_missing.{boot}=0000-0001\n', self.saved_report(f))
+        startup.write_text('boot=earlier refused\nfailed=launch_sm_argv\n')
+        self.assertNotIn('wireless_oem_missing', self.saved_report(f))
+
     def test_a_segment_kept_after_the_listing_stays_for_the_next_save(self):
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'

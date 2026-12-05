@@ -301,13 +301,20 @@ waa_stage() {
 # log_0000 up to the boot's newest must be in it, kept (wireless/oem-*) or,
 # for this boot, read from the ring (oem-logs/running, read above). Car boot
 # 109 ran without a daemon: 0000-0010 were gone, yet the save read complete.
-# A kept boot's lost tail (a power cut) cannot be seen here.
+# On a refused launch the keeper can miss the last completed rotation.
+# Only this boot's count.bin names that tail.
 waa_oem_coverage() {
     waa_boot=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || waa_boot=
     case "$waa_boot" in ''|*[!0-9a-f-]*) waa_boot=unknown;; esac
+    waa_last=
+    if [ -f "$wireless/decision-startup.txt" ] &&
+       IFS= read -r header < "$wireless/decision-startup.txt" && [ "$header" = "boot=$waa_boot refused" ]; then
+        waa_last=$(stock_last_segment "$ROOT/var/log/running_log/count.bin") || waa_last=
+    fi
     waa_missing=$(for file in "$wireless"/oem-[0-9]*.tar.gz "$stage"/oem-logs/running/log_[0-9]*.tar.gz.txt; do
             [ -f "$file" ] && echo "${file##*/}"
-        done | awk -v boot="$waa_boot" '
+        done | awk -v boot="$waa_boot" -v last="$waa_last" '
+            BEGIN { if (last != "") { seen[boot] = 1; top[boot] = last + 0 } }
             { b = boot; n = $0 }
             sub(/^oem-[0-9]+\./, "", n) { b = substr(n, 1, index(n, ".") - 1); sub(/^[^.]*\./, "", n) }
             sub(/^log_/, "", n) && sub(/\.tar\.gz(\.txt)?$/, "", n) && n ~ /^[0-9]+$/ {

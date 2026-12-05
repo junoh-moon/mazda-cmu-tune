@@ -432,6 +432,15 @@ OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelma
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).
 G3_TOKEN_FILES='g3-last-start g3-worker-boot'
+stock_last_segment() (
+    # process-log writes the next index as exactly four little-endian bytes.
+    [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+    set -- $(od -An -N5 -tu1 "$1" 2>/dev/null)
+    [ "$#" -eq 4 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ] || exit 1
+    next=$(($2 * 256 + $1))
+    [ "$next" -ge 1 ] && [ "$next" -le 10000 ] || exit 1
+    printf '%d\n' "$((next - 1))"
+)
 # The stock side's last audio source and AA resume lines when a SAVE LOGS or
 # INSTALL stop began (survey 2026-11-25: after such a stop the next boot
 # begins on FM; the stock erases its resume info at an ignition-on end).
@@ -441,20 +450,11 @@ stock_resume_rows() {
     printf 'stock_resume.uptime=%s\n' "$(awk 'NR==1 {print $1}' "$ROOT/proc/uptime" 2>/dev/null)"
     sr_dir=$ROOT/var/log/running_log
     sr_log=$sr_dir/log
-    sr_count=$sr_dir/count.bin
     sr_archive=
-    if [ -f "$sr_count" ] && [ ! -L "$sr_count" ]; then
-        # The little-endian next index is exactly four bytes, from 1 to 10000
-        # after a committed rotation. The next archive may still be incomplete.
-        set -- $(od -An -N5 -tu1 "$sr_count" 2>/dev/null)
-        if [ "$#" -eq 4 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ]; then
-            sr_next=$(($2 * 256 + $1))
-            if [ "$sr_next" -ge 1 ] && [ "$sr_next" -le 10000 ]; then
-                sr_last=$(printf '%s/log_%04d.tar.gz' "$sr_dir" "$((sr_next - 1))")
-                if [ -f "$sr_last" ] && [ ! -L "$sr_last" ] && [ "$(stat -c %s "$sr_last")" -le 131072 ]; then
-                    sr_archive=$sr_last
-                fi
-            fi
+    if sr_index=$(stock_last_segment "$sr_dir/count.bin"); then
+        sr_last=$(printf '%s/log_%04d.tar.gz' "$sr_dir" "$sr_index")
+        if [ -f "$sr_last" ] && [ ! -L "$sr_last" ] && [ "$(stat -c %s "$sr_last")" -le 131072 ]; then
+            sr_archive=$sr_last
         fi
     fi
     [ -f "$sr_log" ] && [ ! -L "$sr_log" ] || sr_log=

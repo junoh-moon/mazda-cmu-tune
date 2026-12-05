@@ -495,16 +495,26 @@ class Stream(w.WithGuard):
     def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
         self.selftest_install('pass', target=True)
         marker = self.marker()
-        counter = self.base / 'waa/fps-trial-count'
-        counter.write_text('9\n')
         self.rebaseline()
         self.turn_off()
         self.turn_on()
         self.assertEqual(self.marker(), marker)
-        self.assertEqual(counter.read_text(), '9\n')
         self.i.fx.run_script('uninstall.sh')
         self.assertFalse((self.base / 'waa/aac-selftest').exists())
-        self.assertFalse(counter.exists())
+
+    def test_install_and_remove_delete_the_v1613_fps_counter(self):
+        """v1.6.13 alternated 30 and 60 fps with a counter on flash. The shim offers 60 fps on
+        every boot now, so INSTALL over v1.6.13 and REMOVE take the leftover counter away."""
+        self.selftest_install('pass', target=True)
+        counters = [self.base / 'waa/fps-trial-count', self.base / 'waa/fps-trial-count.new']
+        for counter in counters:
+            counter.write_text('9\n')
+        self.selftest_install('pass', target=True)
+        self.assertEqual([c.name for c in counters if c.exists()], [])
+        for counter in counters:
+            counter.write_text('9\n')
+        self.i.fx.run_script('uninstall.sh')
+        self.assertEqual([c.name for c in counters if c.exists()], [])
 
     def test_remove_deletes_the_strike_file_and_the_boot_flag(self):
         """Fable B10: REMOVE must take the durable strike and the tmpfs flag with it. Only INSTALL

@@ -48,11 +48,11 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    must name the requested copy and both hashes must match. Undoing its media and video edits must
    recover the live hash, including on an upgrade from a v1.6.6 copy.
 
-   The v1.6.13 test selects **30 fps on odd CMU boots and 60 fps on even boots**. The first pinned
-   H12 call in each wireless boot advances `/data_persist/mx5-aa-dr/waa/fps-trial-count`. A missing
-   or invalid counter starts at 1. The tmpfs marker `/tmp/waa/fps-trial-boot` keeps that number
-   across process restarts and reconnects. Even boots try `aac60`, then `aac`, then the caller's
-   live path. Odd boots try `aac`, then live. Both copies use the saved stream mode `aac`.
+   Every wireless start tries `aac60` (**60 fps**) first, then `aac` (30 fps), then the caller's live
+   path. Both copies use the saved stream mode `aac`. v1.6.13 alternated 30 and 60 fps across boots
+   with a counter on flash; car data showed 60 fps boots smoother (25-26 fps delivered against
+   21-22.5), so the trial ended (2026-12-05). No per-boot state is kept; INSTALL and REMOVE delete
+   v1.6.13's leftover `fps-trial-count` and `fps-trial-count.new`.
 
    The installer derives both copies from live bytes while wireless is on and the media player is
    pinned. Both offer AAC-LC. The `aac60` copy keeps the supported live video block byte for byte.
@@ -68,7 +68,7 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    before and after. The protocol's video enum has `FPS_60=1` and `FPS_30=2`.
    The stock attribute validator at `aap_service:0x1d794` accepts 60 and 30. There is no 45 fps offer.
 
-   A 30 fps offer requires the shim to choose the derived copy and the receiver's AAC offer guard
+   An AAC offer from either copy requires the shim to choose the derived copy and the receiver's AAC offer guard
    to open it. The guard checks that the slot repair is armed, the self-test marker starts with
    `pass`, and the AAC-only advert is armed. It publishes `offer=aac` when it opens the copy.
    For these supported live files, the live path offers **60 fps** in the following cases.
@@ -77,10 +77,10 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    - Missing, invalid or `stock` stream mode. When selecting a default, the installer uses stock for
      a failed, missing, invalid or stale-build self-test. TURN ON can retain a saved `aac` selection.
      If the marker's first word is `pass`, the receiver guard accepts it even with a stale build ID,
-     so that start can offer 30 fps. A timeout retains the copies for the once-per-boot repair, with
-     60 fps while the start still selects stock. A successful repair can give 30 only if it wins
+     so that start can offer the derived copy. A timeout retains the copies for the once-per-boot repair, with
+     60 fps while the start still selects stock. A successful repair can give the derived copy only if it wins
      before the receiver makes its selection. Otherwise it takes effect on a later start.
-   - All copies eligible for this boot are missing, unsafe, corrupt, wrong-mode or source-mismatched. An unsupported
+   - Both copies are missing, unsafe, corrupt, wrong-mode or source-mismatched. An unsupported
      player or XML can leave the copy absent. The shim passes unknown paths through untouched.
    - The AAC offer guard opens live instead of derived, with `offer=stock` and
      `offer_why=slot-unarmed|selftest|advert`.
@@ -96,9 +96,9 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    (`ok`, `mode-absent`, `mode-stock`, `mode-invalid`, `derived-absent`, `derived-unsafe`, `derived-corrupt`,
    `derived-mode`, `source-changed`, `unknown-path`); `-` before H12 ran. One log row per start:
    `create-session xml=<..> mode=<..> why=<..>`. The exported shim log also records one
-   `fps_trial boot=<counter> want=<30|60> used=<30|60|stock> reason=<...>` per H12 decision.
-   `used` identifies the XML passed to the receiver. If 60 fails, the two reasons are in attempt
-   order (for example, `derived-corrupt/ok`). `counter-volatile/` marks a storage error.
+   `fps_trial want=60 used=<60|30|stock> reason=<...>` per H12 decision (the row keeps its v1.6.13
+   name for the log tools; `boot=` is gone). `used` identifies the XML passed to the receiver. If 60
+   fails, the two reasons are in attempt order (for example, `derived-corrupt/ok`).
    The receiver's `offer=aac|stock` records its subsequent audio guard decision.
 3. The daemon (waa/daemon/stream.c) logs one `stream ...` row per wireless session and may lower `stream-mode`
    to `stock` for the next start (the fallback table is in stream.c); it never creates the file.

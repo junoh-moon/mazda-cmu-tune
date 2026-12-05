@@ -209,6 +209,7 @@ install_record "$INSTALL_T0" "install_start boot=$install_boot bundle=${VERSION:
 # The strikes of the previous build do not survive INSTALL (SPEC2 "Installer rules"): clear both
 # the durable counter and the per-boot tmpfs flag before the new daemon can read them.
 waa_aac_strike_clear || echo 'Warning: the previous AAC strike record could not be cleared; the next start may inherit it.'
+waa_fps_counter_clear || echo 'Warning: the old 30/60 fps counter could not be removed.'
 # The on-car decoder self-test runs here (once, or twice when the first result is a timeout): the
 # wireless daemon was stopped above, and this is before the point of no return (the disarm below).
 # Its result decides this INSTALL's stream mode. Then the selection this INSTALL decided is reset

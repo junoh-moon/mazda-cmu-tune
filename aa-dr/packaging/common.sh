@@ -959,6 +959,12 @@ waa_aac_strike_clear() {
     remove_entry "$WAA_AAC_STRIKE" || return 1
     remove_entry "$WAA_AAC_DIR/strike-recorded"
 }
+# v1.6.13 alternated 30 and 60 fps with this counter; the shim no longer keeps one.
+waa_fps_counter_clear() {
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
+    remove_entry "$BASE/waa/fps-trial-count" || return 1
+    remove_entry "$BASE/waa/fps-trial-count.new"
+}
 waa_selftest_build() {
     waa_b_digest=$(hash "$1") || return 1
     printf '%s\n' "${waa_b_digest%${waa_b_digest#????????????}}"
@@ -1202,8 +1208,7 @@ waa_stream_remove() {
     # take the durable strike and the tmpfs flag with it, or the next build inherits a verdict debt.
     if [ -z "${1:-}" ]; then
         waa_aac_strike_clear || return 1
-        remove_entry "$BASE/waa/fps-trial-count" || return 1
-        remove_entry "$BASE/waa/fps-trial-count.new" || return 1
+        waa_fps_counter_clear || return 1
     fi
     if [ "${1:-}" = keep-mode ]; then return 0; fi
     remove_entry "$BASE/waa/stream-mode" || return 1

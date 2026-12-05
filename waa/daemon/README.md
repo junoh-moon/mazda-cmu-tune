@@ -872,10 +872,11 @@ Other events:
   path, written at the minute sample. A verdict mid-session uses `stream_verdict` instead.
 
 **Video offer.** Match the shim’s `create-session xml=derived mode=aac why=ok` or the daemon’s
-`stream mode=aac xml=derived` to the adapter’s `stream-repair offer=aac` to identify a 30 fps boot.
+`stream mode=aac xml=derived` to the adapter’s `stream-repair offer=aac` to identify a derived-copy
+boot; the shim’s `fps_trial used=60|30` says which copy (60 fps first, 30 fps as its fallback).
 If the adapter reports `offer=stock`, its `stream-aac offer_why=` explains why it opened the 60 fps
 live file even though the shim chose the copy. `media=pcm` and `advert=pcm` can occur after the
-derived file was opened, with its 30 fps still in use. `next=stock` takes effect on a later start.
+derived file was opened, with its video offer still in use. `next=stock` takes effect on a later start.
 The `video` rates count frames per monotonic second, and the `lag=` tuple times actual frames in
 milliseconds at either offer. There is no added journal row.
 

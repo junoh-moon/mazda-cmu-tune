@@ -1679,7 +1679,7 @@ static const char *h12_call(const char *xml, const char **why)
     return standin_calls == 1 && r == 0 ? standin_path : "(not chained once)";
 }
 /* A new jciAAPA decision goes through H12 and the normal log writer. A retry must
- * keep the chosen path and must not produce a second trial row. */
+ * keep the chosen path and must not produce a second fps row. */
 static void h12_trial_case(const char *path, const char *expected_row)
 {
     const char *why;
@@ -1706,68 +1706,65 @@ static void h12_trial_case(const char *path, const char *expected_row)
 
 static void h12_fps_trial(const char *dir, const char *persist, const char *aac)
 {
-    char marker[160], count[256], aac60[256];
+    char marker[160], count[256], aac60[256], left[16] = "";
     snprintf(marker, sizeof marker, "%s/fps-trial-boot", g_dir);
     snprintf(count, sizeof count, "%s/fps-trial-count", persist);
     snprintf(aac60, sizeof aac60, "%s/aap-ucp.aac60.xml", persist);
     unlink(marker);
-    unlink(count);
+    /* v1.6.13 left an odd counter: its next boot would have offered 30 fps */
+    h12_write(count, "2\n", 2);
     snprintf(h12_live, sizeof h12_live, "%s/live.xml", dir);
     h12_mode("aac\n");
     h12_put("aap-ucp.aac.xml", "aap-ucp.aac.xml", 0600);
     h12_put("aap-ucp.aac60.xml", "aap-ucp.aac60.xml", 0600);
-    h12_trial_case(aac, " fps_trial boot=1 want=30 used=30 reason=ok\n");
-    h12_trial_case(aac, " fps_trial boot=1 want=30 used=30 reason=ok\n");
-    unlink(marker); /* a CMU reboot clears tmpfs but keeps the installed files */
-    h12_trial_case(aac60, " fps_trial boot=2 want=60 used=60 reason=ok\n");
-    h12_trial_case(aac60, " fps_trial boot=2 want=60 used=60 reason=ok\n");
+    /* every start and every simulated CMU boot (tmpfs cleared) offers 60 fps */
+    for (int i = 0; i < 4; i++) {
+        h12_trial_case(aac60, " fps_trial want=60 used=60 reason=ok\n");
+        unlink(marker);
+    }
+    int fd = open(count, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, left, sizeof left - 1) : -1;
+    if (fd >= 0) close(fd);
+    CHECK(n == 2 && !strcmp(left, "2\n") && access(marker, F_OK), "the shim touched the v1.6.13 counter: %s", left);
+    unlink(count);
+    h12_trial_case(aac60, " fps_trial want=60 used=60 reason=ok\n");
+    CHECK(access(count, F_OK) && access(marker, F_OK), "the shim wrote a per-boot counter");
     h12_mode("stock\n");
-    h12_trial_case(h12_live, " fps_trial boot=2 want=60 used=stock reason=mode-stock\n");
+    h12_trial_case(h12_live, " fps_trial want=60 used=stock reason=mode-stock\n");
     h12_mode("aac\n");
     chmod(aac60, 0620);
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=derived-unsafe/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=derived-unsafe/ok\n");
     h12_put("aap-ucp.aac60.xml", "aap-ucp.aac.xml", 0600);
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=derived-mode/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=derived-mode/ok\n");
     h12_put("aap-ucp.aac60.xml", "30-as-60.xml", 0600);
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=derived-corrupt/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=derived-corrupt/ok\n");
     unlink(aac60);
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=derived-absent/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=derived-absent/ok\n");
     unlink(aac);
-    h12_trial_case(h12_live, " fps_trial boot=2 want=60 used=stock reason=derived-absent/derived-absent\n");
+    h12_trial_case(h12_live, " fps_trial want=60 used=stock reason=derived-absent/derived-absent\n");
 
     snprintf(h12_live, sizeof h12_live, "%s/oem-live.xml", dir);
     h12_put("aap-ucp.aac.xml", "oem-derived.xml", 0600);
     h12_put("aap-ucp.aac60.xml", "aap-ucp.aac60.xml", 0600); /* different live source */
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=source-changed/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=source-changed/ok\n");
     h12_put("aap-ucp.aac60.xml", "oem-60.xml", 0600);
-    h12_trial_case(aac60, " fps_trial boot=2 want=60 used=60 reason=ok\n");
+    h12_trial_case(aac60, " fps_trial want=60 used=60 reason=ok\n");
     h12_put("aap-ucp.aac60.xml", "oem-60-rehashed.xml", 0600);
-    h12_trial_case(aac, " fps_trial boot=2 want=60 used=30 reason=derived-corrupt/ok\n");
+    h12_trial_case(aac, " fps_trial want=60 used=30 reason=derived-corrupt/ok\n");
     snprintf(h12_live, sizeof h12_live, "%s/nested-fps-live.xml", dir);
     h12_put("aap-ucp.aac60.xml", "nested-fps-60.xml", 0600);
-    h12_trial_case(h12_live, " fps_trial boot=2 want=60 used=stock reason=derived-corrupt/source-changed\n");
+    h12_trial_case(h12_live, " fps_trial want=60 used=stock reason=derived-corrupt/source-changed\n");
     snprintf(h12_live, sizeof h12_live, "%s/nested-depth-live.xml", dir);
     h12_put("aap-ucp.aac60.xml", "nested-depth-60.xml", 0600);
-    h12_trial_case(h12_live, " fps_trial boot=2 want=60 used=stock reason=derived-corrupt/source-changed\n");
+    h12_trial_case(h12_live, " fps_trial want=60 used=stock reason=derived-corrupt/source-changed\n");
 
+    /* a valid 60 fps copy never consults the 30 fps one */
     snprintf(h12_live, sizeof h12_live, "%s/oem-live.xml", dir);
     h12_put("aap-ucp.aac60.xml", "oem-60.xml", 0600);
-    /* A process killed after publishing its tmpfs marker still owes the flash write. */
-    h12_write(count, "1\n", 2);
-    h12_trial_case(aac60, " fps_trial boot=2 want=60 used=60 reason=ok\n");
-    unlink(marker);
-    h12_trial_case(aac, " fps_trial boot=3 want=30 used=30 reason=ok\n");
     unlink(aac);
-    h12_trial_case(h12_live, " fps_trial boot=3 want=30 used=stock reason=derived-absent\n");
+    h12_trial_case(aac60, " fps_trial want=60 used=60 reason=ok\n");
     h12_put("aap-ucp.aac.xml", "oem-derived.xml", 0600);
-    unlink(marker);
-    h12_write(count, "12x\n", 4);
-    h12_trial_case(aac, " fps_trial boot=1 want=30 used=30 reason=ok\n");
-    unlink(marker);
-    h12_trial_case(aac60, " fps_trial boot=2 want=60 used=60 reason=ok\n");
-    unlink(marker);
-    unlink(count);
-    if (!g_fail) ok("H12 fps_trial: 30/60/30 across boots, stable on restart, verified 60 -> 30 -> stock, corrupt counter recovers");
+    if (!g_fail) ok("H12 fps: 60 fps on every start and boot, no per-boot counter, verified 60 -> 30 -> stock");
 }
 static void h12_create_session(const char *dir)
 {

@@ -155,6 +155,9 @@ MUTATIONS = {
     56: ("H12: a rehashed OEM or media-only copy bypasses the reverse source hash", ["L0"], [
         ("    if (oem || media_only) {\n        waa_sha256_bytes(xml, size, got);\n        return !strcmp(got, src);\n    }",
          "    if (oem || media_only) return 1;")]),
+    57: ("H12: the 60 fps copy is offered only on every other start (the v1.6.13 30/60 alternation)", ["L0"], [
+        ("    const char *use = checked_copy(xml, k, \"aac60\", why);\n",
+         "    static unsigned starts;\n    const char *use = starts++ & 1 ? xml : checked_copy(xml, k, \"aac60\", why);\n")]),
     # caught by the joined gate (car profile, --negative-controls), not by this gate's levels
     48: ("R5: the shim drops its activation evidence row", ["joined"], [
         ("            push(EV_ACTIVATED, (uint32_t)mine, 0);\n", "")]),

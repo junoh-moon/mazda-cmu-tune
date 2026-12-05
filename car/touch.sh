@@ -652,19 +652,6 @@ step_fail() {
     [ "$mixed" = no ] || do_fix
 }
 
-radio_saved_note() {
-    for rd in "$RADIO" "$RADIO_SAVED"; do
-        [ -d "$rd" ] || continue
-        if [ -f "$rd/initializing" ]; then
-            if [ "$(item_state radio)" = foreign ]; then
-                CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused."
-            else
-                CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused. To retry,\nchoose TOOLS, REINSTALL."
-            fi
-            return
-        fi
-    done
-}
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
 ct_apply() {
     prof_was=$(field "$(state 'profiler  :')")
@@ -689,8 +676,6 @@ install_done_screen() {
             CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes could not resume."
         fi
         log_block 'radio re-arm' "$OUT"
-    else
-        radio_saved_note
     fi
     if [ "$RO_FAILED" = 1 ]; then
         show_progress 'Read-only restore failed.\nRestarting...'
@@ -754,7 +739,6 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     if [ "$TODO" = 0 ]; then
         DRH_REUSE=no
         log_line 'install: nothing left to do at the press'
-        radio_saved_note
         note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no; RO_INSTALL=1

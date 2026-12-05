@@ -144,8 +144,8 @@ menu touch-phase1-off >/dev/null
 check 'temporary AA TOUCH step supplies both original sm files' \
     'same jci/sm/sm.conf && same jci/sm/sm_WCP.conf'
 o=$(menu 3)
-check 'ordinary activation after AA TOUCH preserves admission, pending record and confirmation and clears want' \
-    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && [ ! -e "$RD/want" ] && echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+check 'ordinary activation after AA TOUCH preserves admission, pending record (the next boot settles it, no notice) and confirmation and clears want' \
+    'cmp -s "$F.rs" "$RD/state" && cmp -s "$F.rs" "$RD/initializing" && cmp -s "$F.confirm" "$RD/confirm" && [ ! -e "$RD/want" ] && ! echo "$o" | grep -q "Wi-Fi changes paused"'
 printf 'fw=psi gen=0 seq=0\n' > "$RD/want"
 o=$(CMUTUNE_RADIO_REARM=1 menu 3)
 check 'REINSTALL phase 1 keeps the budget until all touch steps succeed' \

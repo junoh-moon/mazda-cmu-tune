@@ -894,8 +894,8 @@ sed -i '2i echo $$ > "$CMUTUNE_ROOT/selector-pid"' "$PICK_SCRIPT"
 # Once the optional selector dies, no subsequent selector invocation is
 # available to protect the next boot. The original launcher owns that path.
 sed -i '2i [ "${1:-}" != pending ] || exit 71' "$PICK"
-mv "$M/insmod" "$M/insmod.ready"
-cat > "$M/insmod" <<'SH'
+# An ACC cut during the diagnostic insmod: the selector dies there.
+cat > "$M/insmod.cut" <<'SH'
 #!/bin/sh
 case "$1" in */wl12xx-diag.ko)
     /bin/mkdir "$CMUTUNE_ROOT/sys/module/wl12xx"
@@ -905,14 +905,34 @@ case "$1" in */wl12xx-diag.ko)
 esac
 exec "$0.ready" "$@"
 SH
-chmod +x "$M/insmod"; bounded_wifi; mv "$M/insmod.ready" "$M/insmod"
+chmod +x "$M/insmod.cut"
+cut_wifi() { mv "$M/insmod" "$M/insmod.ready"; cp "$M/insmod.cut" "$M/insmod"; bounded_wifi; mv "$M/insmod.ready" "$M/insmod"; }
+cut_wifi
 check 'R3 interrupted init leaves a durable pending admission before any publication' \
     '[ -f "$F/data_persist/cmu-tune/radio/initializing" ] && ! ready' 'trace; said'
-for b in 2 3; do
-    boot "$b"; wifi
-    check "R3 following boot $b uses the stock driver immediately" \
-        'ready && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && ! grep -q wl12xx-diag "$F/trace"' 'trace; said'
+boot 2; wifi
+check 'R3 the boot after an interrupted init uses the stock driver once' \
+    'ready && [ "$(cat "$F/module-choice")" = wl12xx.ko ] && ! grep -q wl12xx-diag "$F/trace" && said | grep -q "driver=stock reason=init-incomplete"' 'trace; said'
+check 'R3 that boot settles the marker: the attempt counts, no REINSTALL needed' \
+    '[ ! -e "${ST%/*}/initializing" ] && [ "$(rec boot)" = 00000001-0000-4000-8000-000000000001 ] && [ "$(rec out)" = 1 ] &&
+     [ "$(cat "${ST%/*}/start-ready")" = stock=00000001-0000-4000-8000-000000000001/00000002-0000-4000-8000-000000000002 ]' 'ls "${ST%/*}"; cat "$ST" "${ST%/*}/start-ready"'
+rm -rf "$F/sys/module/wl12xx"; pick
+check 'R3 a second selector run in that boot stays stock' 'grep -q "driver=stock reason=start-incomplete" "$T/out"' 'cat "$T/out"'
+boot 3; wifi
+check 'R3 the boot after that uses the diagnostic copy again' \
+    'ready && [ "$(trace)" = "$DIAG_SEQ" ] && said | grep -q "driver=diag reason=armed out=2"' 'trace; said'
+# Cuts during insmod on every other boot never stick.
+seq=
+for b in 4 5 6 7 8 9; do
+    boot "$b"
+    if [ $((b % 2)) = 0 ]; then cut_wifi; else wifi; fi
+    if [ -f "${ST%/*}/initializing" ]; then seq="${seq}cut,"
+    elif grep -q 'wl12xx-diag' "$F/trace"; then seq="${seq}diag,"
+    else seq="$seq$(said | sed -n 's/.*reason=\([^ ]*\).*/\1/p'),"; fi
 done
+boot 10; wifi
+check 'R3 repeated insmod cuts alternate with one stock boot and never stick' \
+    '[ "$seq" = cut,init-incomplete,cut,init-incomplete,cut,init-incomplete, ] && ready && [ "$(trace)" = "$DIAG_SEQ" ]' 'echo "$seq"; trace; said'
 # Kill the worker or refuse its post-insert rename, including after a
 # rejected insert. Keep the fault active on every simulated boot.
 if [ -x "$M/mv" ]; then mv "$M/mv" "$M/mv.real"; else ln -s /bin/mv "$M/mv.real"; fi
@@ -962,12 +982,13 @@ mv "$F/at-insert" "$F/cut-journal"
 attempts=$(grep -c '^insmod wl12xx-diag.ko$' "$F/trace")
 rm -f "${ST%/*}/state" "${ST%/*}/prepared" "${ST%/*}/initializing"
 cp "$F/cut-journal/"* "${ST%/*}/"
+seq=
 for b in 2 3 4; do
     boot "$b"; wifi
-    grep -q '^insmod wl12xx-diag.ko$' "$F/trace" && attempts=$((attempts + 1))
+    if grep -q '^insmod wl12xx-diag.ko$' "$F/trace"; then seq="${seq}diag,"; else seq="${seq}stock,"; fi
 done
-check 'power cut at diagnostic insertion preserves the attempt cap' \
-    '[ "$attempts" -ge 1 ] && [ "$attempts" -le 2 ] && ready' 'echo "diagnostic inserts=$attempts"'
+check 'power cut at diagnostic insertion: the next boot stock once, then the copy again' \
+    '[ "$attempts" = 1 ] && [ "$seq" = stock,diag,diag, ] && ready' 'echo "first inserts=$attempts then $seq"'
 for jump in 119.00 99.00; do
     fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
     # Move the clock on return from the launcher's successful initstate read.

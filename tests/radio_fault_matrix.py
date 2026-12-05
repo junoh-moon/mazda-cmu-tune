@@ -861,11 +861,14 @@ fi\n''' + marker)
                     else:
                         assert init != "absent" and not view["ready"] and "wl12xx_sdio.ko" not in view["trace"], ("R3", view)
                         assert "fw=unknown" in view["row"] or (mode == "full-tmp" and not view["row"]), ("ambiguous outcome", view)
-                        assert (d / "initializing").is_file(), ("R3: next boot could retry a stuck init", view)
+                        assert (d / "initializing").is_file(), ("R3: the next boot cannot see the stuck init", view)
                     assert view["lock"] and not view["partial"] and not view["mounted"], ("R4", view)
                 assert before["image"] == after["image"] and before["row"] == after["row"], ("late publisher", before, after)
                 if observations is not None:
                     settled = next_boot(args, d, native)
+                    if not before["ready"]:
+                        # an interrupted init costs the next boot one stock start, never more
+                        assert settled[:2] == (b"stock", b"init-incomplete"), ("R3 next boot", settled)
                     at_fallback = settled
                     if replace_install or before["journal"] != after["journal"]:
                         at_fallback = next_boot(args, case / "fallback-radio", native)

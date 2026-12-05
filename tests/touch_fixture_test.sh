@@ -350,8 +350,8 @@ mkdir -p "$F/lib/firmware/updates"; : > "$F/lib/firmware/updates/foreign"
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
 checkv 'foreign search folder: no challenger setup notice' \
     '! grep -q "Wi-Fi firmware setup skipped" "$DLOG" && left' 'tails "$DLOG"'
-checkv 'paused diagnostic driver appears in the existing restart window' \
-    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused" && left' 'tails "$DLOG"'
+checkv 'an interrupted diagnostic init adds no notice: the next start settles it by itself' \
+    'grep -q "^--info|Done. Restarting" "$DLOG" && ! grep -q "Wi-Fi changes paused" "$DLOG" && left' 'tails "$DLOG"'
 # Other cases start with the original fixture, which has no radio target scripts.
 rm -f "$F/jci/scripts/start_wifi.sh" "$F/jci/scripts/check-config.sh" "$F/lib/firmware/updates/foreign"
 # the INSTALL press plans again from the car (the car can change while the first screen is open)
@@ -516,8 +516,8 @@ mkdir -p "$F/data_persist/cmu-tune/radio"; : > "$F/data_persist/cmu-tune/radio/i
 touch_run 0 0
 check 'update: AA DR row says UPDATE' 'grep -qE "AA DR +1\.0\.4 > 1\.0\.6 +UPDATE" "$DLOG"'
 touch_run 1
-check 'AA DR-only update shows the existing paused diagnostic driver in its result' \
-    'grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
+check 'AA DR-only update adds no notice for an interrupted diagnostic init' \
+    'grep -q "^--info|Done. Restarting" "$DLOG" && ! grep -q "Wi-Fi changes paused" "$DLOG"'
 check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kinds)" = "1 0 |" ] && [ "$(car_v)" = 1.0.6 ] && pin_ok && restarted && [ ! -f "$F/tt.calls" ]'
 reset
 
@@ -638,8 +638,8 @@ echo 9.9.9 > "$U/bundle-version"
 printf 'printf "fw=tim gen=3 seq=7\\n" > "%s/want"\n' "$rd" > "$F/trial1.hook"
 touch_run 1
 rm -f "$F/trial1.hook"
-check 'next ordinary INSTALL restores retirement and clears the request published by the AA DR update' \
-    'history_matches "$rd" && [ ! -e "$rd/want" ] && ct_on && restarted && grep -q "Wi-Fi changes paused" "$DLOG"'
+check 'next ordinary INSTALL restores the saved history and clears the request published by the AA DR update' \
+    'history_matches "$rd" && [ ! -e "$rd/want" ] && ct_on && restarted && ! grep -q "Wi-Fi changes paused" "$DLOG"'
 echo "$prior_bundle" > "$U/bundle-version"
 install_mx5dr "$prior_bundle"
 reset
@@ -664,8 +664,8 @@ reset
 ct_stock_on; cp "$F/retired" "$rd/state"; cp "$F/retired" "$rd/initializing"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
 touch_run 1
 awk '/^--/ {done_screen = /^--info\|Done. Restarting/} done_screen' "$DLOG" > "$F/radio-result"
-check 'AA TOUCH with a foreign radio script still shows the saved interrupted insertion' \
-    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && cmp -s "$F/retired" "$rd-before-touch/initializing" && grep -q "Wi-Fi changes paused" "$F/radio-result" && ! grep -q REINSTALL "$F/radio-result"'
+check 'AA TOUCH with a foreign radio script keeps the saved interrupted insertion, no notice' \
+    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && cmp -s "$F/retired" "$rd-before-touch/initializing" && grep -q . "$F/radio-result" && ! grep -q "Wi-Fi changes paused" "$F/radio-result" && ! grep -q REINSTALL "$F/radio-result"'
 cp -p "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/check-config.sh"; reset
 
 # 9. AA TOUCH fails (package incomplete): CMU TUNE put back on, failure screen, no restart

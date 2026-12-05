@@ -25,8 +25,9 @@
 # retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # staged under prepared with its directory fsynced before insertion. An unused
 # preparation is never a debit. The insertion child moves the row to
-# initializing and syncs the directory before calling insmod. An unresolved
-# handoff stays stock on future boots. A completed attempt moves to state. The
+# initializing and syncs the directory before calling insmod. The next boot
+# that finds an unresolved handoff moves it to state, writes stock=<its boot>/<this boot> to
+# start-ready and starts stock once (init-incomplete). A completed attempt moves to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
 # then clears the debt (out counts up to 2). Unconfirmed attempts never switch the copy off: a boot
@@ -359,11 +360,20 @@ pick() {
     # inode. In particular it cannot rename a new install's state.new.
     cd "$D" || { said stock not-armed; return 1; }
     STATE=./state
+    # An attempt left in initializing (the power went during insmod): this
+    # boot counts it, starts stock once and the next boot tries the copy.
+    unsettled=
     if [ -e ./initializing ] || [ -L ./initializing ]; then
-        said stock retired-init; return 1
+        unsettled=yes
+        [ -f ./initializing ] && [ ! -L ./initializing ] && mv -f ./initializing ./state && jsync . ||
+            { said stock init-incomplete; return 1; }
     fi
     j_read || { said stock state-unreadable; return 1; }
     [ "$j_boot" != "$bid" ] || { said stock repeat; return 1; }
+    if [ -n "$unsettled" ]; then
+        radio_store_ready "stock=$j_boot/$bid" || :
+        said stock init-incomplete; return 1
+    fi
     jc=
     if [ "$j_out" != 0 ] && [ -f ./confirm ] && [ ! -L ./confirm ]; then
         IFS= read -r jc 2>/dev/null < ./confirm || jc=
@@ -484,7 +494,6 @@ case "${1:-}" in
             [ "$j_stock $j_cand" = "$2 $3" ] || j_write "$j_boot" "$j_out" "$j_ret" "$2" "$3" "$j_fw" "$j_bad" ||
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
-        fi
-        if [ -e "$D/initializing" ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
+        fi;;
     *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | unbind-remove]'; exit 2;;
 esac

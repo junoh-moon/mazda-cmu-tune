@@ -354,8 +354,13 @@ static int pick(const char *owner)
         return report("stock", "boot-id", 1);
     if (chdir(path(RADIO)))
         return report("stock", "not-armed", 1);
-    if (exists("initializing"))
-        return report("stock", "retired-init", 1);
+    /* An attempt left in initializing (the power went during insmod): this
+     * boot counts it, starts stock once and the next boot tries the copy. */
+    int unsettled = exists("initializing");
+    if (unsettled && (!regular("initializing") ||
+                      perform(&worker, RENAME, "initializing", "state", "settle-rename").status ||
+                      perform(&worker, SYNC, ".", "", "settle-fsync").status))
+        return report("stock", "init-incomplete", 1);
     struct record r;
     if (get_record(&r, &worker))
         return report("stock", "state-unreadable", 1);
@@ -365,6 +370,10 @@ static int pick(const char *owner)
     r.ret = "-";
     if (!strcmp(r.boot, id))
         return report("stock", "repeat", 1);
+    if (unsettled) {
+        store_ready(format("stock=%s/%s", r.boot, id));
+        return report("stock", "init-incomplete", 1);
+    }
     char *c = r.out && regular("confirm") ? first_line("confirm") : NULL;
     int confirmed = c && !strcmp(c, format("boot=%s", r.boot));
     /* Readiness before crediting a phone confirmation. */

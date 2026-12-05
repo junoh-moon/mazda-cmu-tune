@@ -360,26 +360,21 @@ static int pick(const char *owner)
     if (get_record(&r, &worker))
         return report("stock", "state-unreadable", 1);
     out_count = r.out;
-    if (strcmp(r.ret, "-"))
-        return report("stock", format("retired-%s", r.ret), 1);
+    /* Unconfirmed attempts retire nothing: an earlier release's retirement
+     * is cleared by the next attempt. */
+    r.ret = "-";
     if (!strcmp(r.boot, id))
         return report("stock", "repeat", 1);
     char *c = r.out && regular("confirm") ? first_line("confirm") : NULL;
     int confirmed = c && !strcmp(c, format("boot=%s", r.boot));
-    /* Readiness before crediting a phone confirmation. Two unpaid attempts
-     * already force stock. */
-    if ((r.out == 1 || (r.out == 2 && confirmed)) && must_recover(r.boot, id))
+    /* Readiness before crediting a phone confirmation. */
+    if (r.out && must_recover(r.boot, id))
         return report("stock", "start-incomplete", 0);
     if (confirmed)
         r.out = 0;
     out_count = r.out;
     if (r.out && strcmp(r.fw, "stock") && !strstr(format(",%s,", r.bad), format(",%s,", r.fw)))
         r.bad = !strcmp(r.bad, "-") ? r.fw : format("%s,%s", r.bad, r.fw);
-    if (r.out >= 2) {
-        r.ret = "two-unconfirmed";
-        return report("stock", update("state", &r) ? "state-unwritable" : "retired-two-unconfirmed",
-                      1);
-    }
     if (!is_file(CAND))
         return report("stock", "no-candidate", 1);
     struct actor lane = ACTOR_INIT;
@@ -396,7 +391,8 @@ static int pick(const char *owner)
         return report("stock", "stock-mismatch", 1);
     if (cand.status || strcmp(cand.sum, r.cand))
         return report("stock", "candidate-mismatch", 1);
-    out_count = ++r.out;
+    /* The record holds 0..2: from two on the debt stays at two. */
+    out_count = r.out = r.out < 2 ? r.out + 1 : 2;
     r.boot = id;
     r.fw = "stock";
     int rc = update("prepared", &r);

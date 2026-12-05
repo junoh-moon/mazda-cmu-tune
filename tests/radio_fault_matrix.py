@@ -202,7 +202,7 @@ def observable(view, mode, clock, reader):
         # times) come from the host. The selector's fields stay compared.
         report = re.sub(rb" cpu1=\S+", b" cpu1=*", report)
         # Only a row published while a firmware reader ran. A refusal before the
-        # reader started (a failed retirement write) must say fw=unknown.
+        # reader started must say fw=unknown.
         if reader and re.search(rb" driver=(?:stock reason=(?:stock-mismatch|candidate-mismatch|state-unwritable|insert-failed)"
                                 rb"|diag reason=armed) ", report):
             # The rows that carry the firmware reader's result. By design either
@@ -400,7 +400,7 @@ def check_records(args, native):
         "torn": (source[:40], {}), "wrong-sum": (source.replace(b"out=0",b"out=1"), {}),
         "bad-fw": (seal(body.replace(b"fw=stock",b"fw=0")), {}),
         "bad-list": (seal(body.replace(b"bad=-", b"bad=a,,b")), {}),
-        "retire": (debt, {}), "confirm": (debt, {radio_rel / "confirm": b"boot="+prior+b"\n",
+        "owed-two": (debt, {}), "confirm": (debt, {radio_rel / "confirm": b"boot="+prior+b"\n",
                                                receipt: b"boot="+prior+b"\n"}),
         "unterminated-tail": (source+b"torn", {}), "missing-newline": (source.rstrip(b"\n"), {}),
         "partial-out-line": (source[:source.index(b"out=")+5], {}),
@@ -516,11 +516,6 @@ def run_case(args, sources, point, mode, clock="jump", init="absent", scenario="
         (d / "want").write_text("fw=tim gen=1 seq=1\n")
         if scenario == "insert-failed":
             (root / "fail-wl12xx-diag.ko").touch()
-        if scenario == "retire":
-            # Two unpaid attempts: the retirement write precedes any firmware read.
-            body = (d / "state").read_bytes().split(b"sum=")[0]
-            body = body.replace(b"boot=-", b"boot=00000000-0000-4000-8000-000000000000").replace(b"out=0", b"out=2")
-            (d / "state").write_bytes(body + b"sum=" + hashlib.md5(body).hexdigest().encode() + b"\n")
         # An old package stored flat images; only historical runs need them.
         if args.history:
             shutil.copy(d / "fw-tim" / IMAGE, d / "fw-tim.bin")
@@ -876,8 +871,7 @@ fi\n''' + marker)
                         at_fallback = next_boot(args, case / "fallback-radio", native)
                     # The selector waits for the module lane (stock-hash) before the
                     # three masked refusals; its firmware reader started before that
-                    # but may be cancelled before logging. A retirement write comes
-                    # before the lane and is compared exactly.
+                    # but may be cancelled before logging.
                     reader = "stock-hash/before" in read(case / "events").splitlines()
                     observations.extend((observable(before, mode, clock, reader), observable(after, mode, clock, reader),
                                          at_fallback, settled))
@@ -1122,8 +1116,7 @@ def main():
             cases += [("record-fsync/before", "release", "real", "absent"),
                       ("insmod/before", "release", "real", "coming"),
                       ("stock-image-hash/before", "stall", "real", "absent"),
-                      ("result-row/after", "stall", "real", "absent"),
-                      ("record-write/before", "fail", "jump", "absent", "retire")]
+                      ("result-row/after", "stall", "real", "absent")]
         if selected:
             # One case, or a family by shell pattern (stock-image-hash/*).
             cases = [c for c in cases if fnmatch.fnmatchcase(",".join(c), selected)]

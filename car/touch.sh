@@ -655,7 +655,7 @@ step_fail() {
 radio_saved_note() {
     for rd in "$RADIO" "$RADIO_SAVED"; do
         [ -d "$rd" ] || continue
-        if [ -f "$rd/initializing" ] || grep -q '^retired=two-unconfirmed$' "$rd/state" 2>/dev/null; then
+        if [ -f "$rd/initializing" ]; then
             if [ "$(item_state radio)" = foreign ]; then
                 CT_RADIO_NOTE="$CT_RADIO_NOTE\nWi-Fi changes paused."
             else

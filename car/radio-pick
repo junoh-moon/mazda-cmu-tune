@@ -29,8 +29,11 @@
 # handoff stays stock on future boots. A completed attempt moves to state. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
-# then clears the debt. Two attempts without confirmation: stock from then on (retired=two-unconfirmed),
-# until the owner chooses REINSTALL or REMOVE. An unreadable record stays stock until REINSTALL or REMOVE.
+# then clears the debt (out counts up to 2). Unconfirmed attempts never switch the copy off: a boot
+# without a phone cannot confirm anything. A start that did not reach the stock ready flag costs the
+# next boot one stock start (start-incomplete). A record retired by an earlier release
+# (retired=two-unconfirmed) is cleared by the next attempt. An unreadable record stays stock until
+# REINSTALL or REMOVE.
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 ROOT=${CMUTUNE_ROOT:-}
 [ -z "$ROOT" ] || PATH=${CMUTUNE_PATH:+$CMUTUNE_PATH:}$PATH   # host fixture: its stand-ins first
@@ -360,26 +363,20 @@ pick() {
         said stock retired-init; return 1
     fi
     j_read || { said stock state-unreadable; return 1; }
-    [ "$j_ret" = - ] || { said stock "retired-$j_ret"; return 1; }
     [ "$j_boot" != "$bid" ] || { said stock repeat; return 1; }
     jc=
     if [ "$j_out" != 0 ] && [ -f ./confirm ] && [ ! -L ./confirm ]; then
         IFS= read -r jc 2>/dev/null < ./confirm || jc=
     fi
     # Check readiness before crediting a phone confirmation. The two witnesses
-    # describe different events. Two unpaid attempts already force stock.
-    if { [ "$j_out" = 1 ] || { [ "$j_out" = 2 ] && [ "$jc" = "boot=$j_boot" ]; }; } &&
-       radio_must_recover "$j_boot" "$bid"; then
+    # describe different events.
+    if [ "$j_out" != 0 ] && radio_must_recover "$j_boot" "$bid"; then
         said stock start-incomplete unknown; return 1
     fi
     [ "$jc" != "boot=$j_boot" ] || j_out=0
     # the last attempt's image did not come up (no confirmation): never that image again
     if [ "$j_out" != 0 ] && [ "$j_fw" != stock ]; then
         case ",$j_bad," in *",$j_fw,"*) ;; *) if [ "$j_bad" = - ]; then j_bad=$j_fw; else j_bad=$j_bad,$j_fw; fi;; esac
-    fi
-    if [ "$j_out" -ge 2 ]; then
-        j_write "$j_boot" "$j_out" two-unconfirmed "$j_stock" "$j_cand" "$j_fw" "$j_bad" || { said stock state-unwritable; return 1; }
-        said stock retired-two-unconfirmed; return 1
     fi
     [ -f "$CAND" ] || { said stock no-candidate; return 1; }
     radio_clock; hash_from=$radio_now; first_hash=$radio_now
@@ -392,7 +389,7 @@ pick() {
     radio_clock; radio_start=$radio_now
     [ "$module_sum" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
     [ "$cand_sum" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
-    j_out=$((j_out + 1))
+    [ "$j_out" -ge 2 ] || j_out=$((j_out + 1))   # the record holds 0..2
     # Durable preparation is harmless until the kernel has seen an attempt.
     STATE=./prepared
     j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad"; written=$?
@@ -488,6 +485,6 @@ case "${1:-}" in
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REINSTALL or REMOVE)'; exit 1
         fi
-        if [ -e "$D/initializing" ] || [ "${j_ret:--}" != - ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
+        if [ -e "$D/initializing" ]; then echo 'WARN: radio: Wi-Fi changes paused'; fi;;
     *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | unbind-remove]'; exit 2;;
 esac

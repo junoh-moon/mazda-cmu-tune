@@ -598,8 +598,8 @@ sed -e '/^sum=/d' -e 's/^out=.*/out=2/' -e 's/^retired=.*/retired=two-unconfirme
 printf 'sum=%s\n' "$(md5sum < "$F/retired" | cut -c1-32)" >> "$F/retired"
 cp "$F/retired" "$rd/state"
 touch_run 1
-check 'AA TOUCH added by INSTALL preserves retirement and shows the paused notice' \
-    'cmp -s "$F/retired" "$rd/state" && grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"'
+check 'AA TOUCH added by INSTALL preserves a record an earlier release retired, with no paused notice' \
+    'cmp -s "$F/retired" "$rd/state" && grep -q "^--info|Done. Restarting" "$DLOG" && ! { grep -A4 "^--info|Done. Restarting" "$DLOG" | grep -q "Wi-Fi changes paused"; }'
 check 'aa touch with CMU TUNE on: ends as CMU TUNE over the car export, AA DR follows, restarted' 'ct_on && [ -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && restarted'
 reset
 
@@ -660,12 +660,12 @@ check 'successful DRIVE TOUCH in REINSTALL grants one fresh budget' \
 reset
 
 # A foreign radio script is preserved by both halves of the AA TOUCH install.
-# The radio item cannot be reapplied, so the retirement is still in saved history.
-ct_stock_on; cp "$F/retired" "$rd/state"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
+# The radio item cannot be reapplied, so the interrupted insertion is still in saved history.
+ct_stock_on; cp "$F/retired" "$rd/state"; cp "$F/retired" "$rd/initializing"; echo '# changed by another tool' >> "$F/jci/scripts/check-config.sh"
 touch_run 1
 awk '/^--/ {done_screen = /^--info\|Done. Restarting/} done_screen' "$DLOG" > "$F/radio-result"
-check 'AA TOUCH with a foreign radio script still shows the saved retirement' \
-    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && grep -q "Wi-Fi changes paused" "$F/radio-result" && ! grep -q REINSTALL "$F/radio-result"'
+check 'AA TOUCH with a foreign radio script still shows the saved interrupted insertion' \
+    'ct_on && restarted && cmp -s "$F/retired" "$rd-before-touch/state" && cmp -s "$F/retired" "$rd-before-touch/initializing" && grep -q "Wi-Fi changes paused" "$F/radio-result" && ! grep -q REINSTALL "$F/radio-result"'
 cp -p "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/check-config.sh"; reset
 
 # 9. AA TOUCH fails (package incomplete): CMU TUNE put back on, failure screen, no restart

@@ -85,17 +85,11 @@ radio_work() {
         printf '%s\n' '- radio_pick driver=stock reason=state-unreadable out=- fw=unknown'
         return 1
     fi
-    if [ "$retired" = retired=- ] && [ "$debt" != out=0 ]; then
-        confirmed=
-        if [ "$debt" = out=2 ] && [ -f ./confirm ] && [ ! -L ./confirm ]; then
-            IFS= read -r confirmed < ./confirm || confirmed=
-        fi
-        if [ "$debt" = out=1 ] || { [ "$debt" = out=2 ] && [ "$confirmed" = "$last" ]; }; then
-            IFS= read -r boot < "$radio_boot_id" || boot=
-            if radio_must_recover "${last#boot=}" "$boot"; then
-                printf '%s\n' "- radio_pick driver=stock reason=start-incomplete out=${debt#out=} fw=unknown"
-                return 1
-            fi
+    if [ "$debt" = out=1 ] || [ "$debt" = out=2 ]; then
+        IFS= read -r boot < "$radio_boot_id" || boot=
+        if radio_must_recover "${last#boot=}" "$boot"; then
+            printf '%s\n' "- radio_pick driver=stock reason=start-incomplete out=${debt#out=} fw=unknown"
+            return 1
         fi
     fi
     exec "$radio_pick" prepare "$radio_owner" "$radio_start_s"

@@ -137,7 +137,7 @@ printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretir
 printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
 o=$(menu 3)
 check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
-check 'ordinary phase1 update reports retired Wi-Fi trial' 'echo "$o" | grep -q "^WARN: radio: Wi-Fi changes paused"'
+check 'ordinary phase1 update: a record an earlier release retired pauses nothing' '! echo "$o" | grep -q "Wi-Fi changes paused"' 'echo "$o"'
 cp "$F.rs" "$RD/initializing"
 sed -n '/^boot=/p' "$F.rs" > "$F.confirm"; cp "$F.confirm" "$RD/confirm"
 menu touch-phase1-off >/dev/null

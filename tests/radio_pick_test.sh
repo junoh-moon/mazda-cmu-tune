@@ -5,7 +5,7 @@
 #   1. start_wifi.sh: selector absent, failing, lying, killed by its bound, module already loaded,
 #      calibration boot, wireless off, candidate chosen, candidate insertion failing;
 #   2. the first-check witness line of check-config.sh (the recipe's own line);
-#   3. the record: duplicate runs, confirmation (same boot only), two unconfirmed -> retired,
+#   3. the record: duplicate runs, confirmation (same boot only), unconfirmed attempts never retire,
 #      corruption, hash mismatches, the shared mount lock, INSTALL keeping debts, and a process cut at
 #      every write boundary of the first attempt followed by later boots.
 # Kernel and hardware endpoints are the only stand-ins: insmod (records, and "loads" by creating
@@ -1040,17 +1040,30 @@ check 'a second run in the same boot (module meanwhile gone): stock, no second d
 boot 4; completed_pick
 check 'second boot unconfirmed: second attempt (out 2)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
 boot 5; pick
-check 'third boot after two unconfirmed attempts: stock, retired with its reason' 'grep -q "reason=retired-two-unconfirmed" "$T/out" && [ "$(rec retired)" = two-unconfirmed ] && [ ! -d "$F/sys/module/wl12xx" ]' 'cat "$T/out" "$ST"'
-echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
+check 'third boot after two unconfirmed attempts: the copy again, the debt stays at two, never retired' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ] && [ "$(rec retired)" = - ]' 'cat "$T/out" "$ST"'
 boot 6; pick
-check 'retired stays retired (also with a confirmation)' 'grep -q "reason=retired-two-unconfirmed" "$T/out"' 'cat "$T/out"'
-arm; check 'INSTALL (update) keeps the retirement and the debts' '[ "$(rec retired)" = two-unconfirmed ] && [ "$(rec out)" = 2 ]' 'cat "$ST"'
+check 'start of the third attempt interrupted (no ready receipt): one stock boot, the debt kept' 'grep -q "driver=stock reason=start-incomplete" "$T/out" && [ "$(rec out)" = 2 ] && [ ! -d "$F/sys/module/wl12xx" ]' 'cat "$T/out" "$ST"'
+boot 7; completed_pick
+check 'after the stock boot the copy again' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
+echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
+boot 8; completed_pick
+check 'a confirmation clears the debt of two (this attempt is the only one out)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
+arm; check 'INSTALL (update) keeps the debt' '[ "$(rec retired)" = - ] && [ "$(rec out)" = 1 ]' 'cat "$ST"'
 fresh; arm; completed_pick; echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
 boot 7; completed_pick
 check 'confirmed in the boot of the attempt: the debt is cleared (this attempt is the only one out)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
 echo 'boot=00000001-0000-4000-8000-000000000001' > "$F/data_persist/cmu-tune/radio/confirm"
-boot 8; completed_pick; boot 9; pick
-check 'a confirmation of another boot clears nothing: retired after two' 'grep -q "reason=retired-two-unconfirmed" "$T/out"' 'cat "$T/out" "$ST"'
+boot 8; completed_pick; boot 9; completed_pick
+check 'a confirmation of another boot clears nothing: the debt stays at two' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
+# A record an earlier release retired after two unconfirmed attempts: no longer a reason for stock.
+fresh; arm; sed -e '/^sum=/d' -e 's/^boot=.*/boot=00000001-0000-4000-8000-000000000001/' -e 's/^out=.*/out=2/' \
+    -e 's/^retired=.*/retired=two-unconfirmed/' "$ST" > "$ST.t"
+printf 'sum=%s\n' "$(md5sum < "$ST.t" | cut -c1-32)" >> "$ST.t"; mv "$ST.t" "$ST"
+arm > "$T/arm-out" 2>&1
+check 'INSTALL (update) keeps a record an earlier release retired, without a pause notice' '[ "$(rec retired)" = two-unconfirmed ] && ! grep -q paused "$T/arm-out"' 'cat "$T/arm-out" "$ST"'
+echo 'boot=00000001-0000-4000-8000-000000000001' > "${ST%/*}/start-ready"
+boot 10; completed_pick
+check 'a record an earlier release retired: the copy again, the retirement cleared' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec retired)" = - ] && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
 fresh; arm; head -c 40 "$ST" > "$ST.t"; mv "$ST.t" "$ST"; pick
 check 'a torn record: stock, unscored' 'grep -q "reason=state-unreadable" "$T/out" && [ ! -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
 arm; check 'ordinary INSTALL preserves an unreadable record for explicit REINSTALL or REMOVE' '[ "$(wc -c < "$ST")" = 40 ]'
@@ -1075,8 +1088,8 @@ check 'fsync failing (the applet there): stock, unscored, even though sync works
 fresh; arm; echo 'garbage' > "$F/proc/sys/kernel/random/boot_id"; pick
 check 'unreadable boot id: stock' 'grep -q "reason=boot-id" "$T/out"' 'cat "$T/out"'
 
-# process cut at each write boundary of the first attempt, then four ordinary boots: never more
-# than two insertions of the copy without a confirmation, and the record always readable
+# process cut at each write boundary of the first attempt, then four ordinary boots: the copy on
+# each of them (unconfirmed attempts never retire it), and the record always readable
 for c in 1 2 3 4 5 6; do
     fresh; arm; CUT=$c; pick; rc=$?; CUT=
     [ ! -d "$F/sys/module/wl12xx" ] || rc=inserted
@@ -1085,7 +1098,7 @@ for c in 1 2 3 4 5 6; do
         boot "$b"; completed_pick; cat "$T/out" >> "$T/cutlog"
         if grep -q 'driver=diag' "$T/out"; then seq="${seq}diag,"; n=$((n + 1)); else seq="$seq$(sed -n 's/.*reason=\([^ ]*\).*/\1/p' "$T/out"),"; fi
     done
-    want='diag,diag,retired-two-unconfirmed,retired-two-unconfirmed,'
+    want='diag,diag,diag,diag,'
     check "cut $c of the first attempt (exit $rc, no copy inserted): later boots $seq" '[ "$rc" = 70 ] && [ "$seq" = "$want" ]' 'echo "want=$want"; cat "$T/cutlog" "$ST"'
 done
 

@@ -1679,7 +1679,7 @@ ROWS
 # and what buries the reason on a real start: one keeper row a minute, whatever the Wi-Fi does
 i=0; while [ "$i" -lt 30 ]; do echo "$((145000 + i * 60000)) oem_keep why=tick kept=1 bytes=42000" >> "$WD/daemon.log"; i=$((i + 1)); done
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running, the first Wi-Fi try failed (record radio=1): not ready, tries again at the next start (T4)' 'screen 2 | grep -q "Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "Press REFRESH" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
+check 'first Wi-Fi try failed, still offering: retries now, REFRESH' 'screen 2 | grep -q "Wi-Fi is retrying now. Press REFRESH to check again." && ! screen 2 | grep -Eq "next start|SAVE LOGS" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
 check 'Wi-Fi not up: the reason row and what follows it are on the stick (listen_ rows too, round 9 C); periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && wlog "daemon.log 24715 listen_ready" && ! wlog "oem_keep"'
 # the retry failed too and the daemon stopped offering: the stick still gets the reason
 { echo '190001 ap_start bds=4242 start=77'; echo '190500 ap could not start hostapd, inspect /var/run/waa-ap/hostapd.log'; echo '190700 ap_worker_exit status=256'; echo '190701 offers_stopped reason=ap-retry-exhausted'; } >> "$WD/daemon.log"
@@ -1886,7 +1886,7 @@ this start, a session on a held redial, the first try's finish row last: running
 this start, a dial during a cable session: waiting, not running (round 11)~this_start; daemon_up 0; receiver_wired; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" "admission_wait reason=wired-session"~Wireless Android Auto is on and waiting for the phone.~and running
 this start, no dial, then a cable session in the daemon's rows: no advice (round 10)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "resources transport=wired sample=start load=1.0,1.0,1.0 free_buf_cache_kib=400000 hz=100"~Wireless Android Auto is on and waiting for the phone.~has not connected
 this start, no dial, the receiver says a cable session now: no advice (round 10)~this_start; daemon_up 0; receiver_wired; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0"~Wireless Android Auto is on and waiting for the phone.~has not connected
-this start running, its first Wi-Fi try over (T4)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details.~REFRESH
+this start running, its Wi-Fi retry spent and still offering~this_start; daemon_up 0 2~Wi-Fi is retrying now. Press REFRESH to check again.~next start\|SAVE LOGS
 this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again.~and running
 this start, offers stopped~this_start; daemon_up 1~$SELF~
 this start, offers stopped after both Wi-Fi tries~this_start; daemon_up 1 2~$SELF~not ready

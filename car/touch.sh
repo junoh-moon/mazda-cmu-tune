@@ -1751,9 +1751,9 @@ waa_status_text() {
                 no_dial) W_TEXT='Wireless Android Auto is on, but\nthe phone has not connected.\nOn the phone: Android Auto, forget\nthis car; Bluetooth off and on.\nIf still nothing: pair it again.';;
                 no_bt) W_TEXT=$WAA_NO_BT;;
                 starting) W_TEXT='Wireless Android Auto is on\nand starting. Press REFRESH\nto see the newest state.';;
-                no_wifi)   # REFRESH only while its first Wi-Fi try can still be running
+                no_wifi)
                     case "$W_RADIO" in
-                        1|2) W_TEXT='Wireless Android Auto is on,\nbut its Wi-Fi is not ready.\nIt tries again at the next start.\nBACK, SAVE LOGS keeps the details.';;
+                        1|2) W_TEXT='Wireless Android Auto is on.\nWi-Fi is retrying now.\nPress REFRESH to check again.';;
                         *) W_TEXT='Wireless Android Auto is on,\nbut its Wi-Fi is not ready.\nPress REFRESH to check again.\nBACK, SAVE LOGS keeps the details.';;
                     esac;;
                 offers_stopped)

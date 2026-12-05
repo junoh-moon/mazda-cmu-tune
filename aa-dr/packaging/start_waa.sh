@@ -156,7 +156,15 @@ observe() {
             '/jci/sm/sm (deleted)') refuse sm_executable;;
             '/jci/bds/bds (deleted)') refuse bds_executable;;
             /jci/sm/sm)
-                argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt || refuse sm_argv
+                if ! argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt; then
+                    # A fork child may have exited or exec'd sm_svclauncher
+                    # between the exe and cmdline reads.
+                    case "$(readlink "$proc/exe" 2>/dev/null)" in
+                        /jci/sm/sm) refuse sm_argv;;
+                        '/jci/sm/sm (deleted)') refuse sm_executable;;
+                        *) continue;;
+                    esac
+                fi
                 sm=1;;   # a second one is the SM's own fork before its exec (car boot 109)
             /jci/bds/bds)
                 for argv0 in /jci/bds/bds bds; do

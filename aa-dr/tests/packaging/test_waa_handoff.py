@@ -237,6 +237,26 @@ exit "$rc"
         shutil.rmtree(self.r.root / 'proc/2', ignore_errors=True)
         shutil.rmtree(self.r.root / 'proc/400', ignore_errors=True)
 
+    def test_sm_child_execs_or_exits_between_exe_and_argv(self):
+        # Stock SM forks sm_svclauncher (boot 109). Reproduce the two /proc
+        # reads straddling exec or exit, as in the review's BusyBox run.
+        link = self.r.root / 'test-bin/readlink'
+        self.addCleanup(link.unlink, missing_ok=True)
+        self.addCleanup(shutil.rmtree, self.r.root / 'proc/400', ignore_errors=True)
+        for change in ('rm -r /proc/400',
+                       "ln -sf /jci/sm/sm_svclauncher /proc/400/exe\n"
+                       "printf '%s\\000' /jci/sm/sm_svclauncher -l jciVBS > /proc/400/cmdline"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.argv(400, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt')
+                link.write_text('#!/bin/sh\n/bin/busybox readlink "$@" || exit 1\n'
+                                '[ "$1" != /proc/400/exe ] || {\n' + change + '\n}\n')
+                link.chmod(0o755)
+                rc = self.run_launch()
+                log = self.state / 'launch.log'
+                self.assertEqual(rc, 0, log.read_text() if log.exists() else '')
+                self.assertTrue((self.r.root / 'tmp/launched').exists())
+
     def test_the_poll_reads_exe_links_only_of_sm_and_bds_candidates(self):
         """L (fable-a C): the launcher polls /proc every 2 s in every wireless
         start, when the CMU's first CPU has no idle time. With 40 kernel

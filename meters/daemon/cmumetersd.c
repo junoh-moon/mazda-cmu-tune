@@ -97,7 +97,7 @@ static void mkdir_parent(const char *path)
 }
 
 /* ---------- log files ----------
- * meters.txt, meters.txt.slip and meters.txt.ds are each appended to a live file. Past its segment
+ * meters.txt and meters.txt.ds are each appended to a live file. Past its segment
  * size the live file is renamed to a closed segment <log>.NNNNNN (6 digits, counting up; the
  * highest is the newest). Closed segments are gzipped one at a time by a child (sh and the
  * firmware's busybox gzip at nice 19, idle I/O class; the 20 Hz loop only reaps it with WNOHANG):
@@ -111,11 +111,12 @@ static void mkdir_parent(const char *path)
  * SAVE LOGS makes its mark first, then waits until no busy file of a live process is left.
  * Below LOG_FLOOR_MB free on the log partition (data_persist, shared with the stock system and
  * mazda-aa-dr) lines are counted and dropped instead of written, until LOG_RESUME_MB is free.
- * Budgets (closed segments, .gz): meters.txt 1.5 MB, .slip 5 MB, .ds 10 MB (PHASE2_KO.md, logs). */
-enum { LG_MAIN, LG_SLIP, LG_DS, LG_N };
+ * Budgets (closed segments, .gz): meters.txt 1.5 MB, .ds 10 MB (PHASE2_KO.md, logs). Up to v1.6.13 a
+ * .slip log (the slip study) was kept too; SAVE LOGS still exports and removes what is left of it. */
+enum { LG_MAIN, LG_DS, LG_N };
 typedef struct { char path[600]; long long seg, budget; unsigned last; } lg_t;   /* last: the newest number given */
 static lg_t g_lg[LG_N] = {
-    {"", 65536, 1536LL * 1024, 0}, {"", 131072, 5LL * 1024 * 1024, 0}, {"", 262144, 10LL * 1024 * 1024, 0}
+    {"", 65536, 1536LL * 1024, 0}, {"", 262144, 10LL * 1024 * 1024, 0}
 };
 #define LOG_FLOOR_MB 64
 #define LOG_RESUME_MB 72
@@ -294,10 +295,10 @@ static void logf_(const char *fmt, ...)
     va_end(ap);
 }
 
-/* the paths of the three logs, from --log */
+/* the paths of the two logs, from --log */
 static void log_init(const char *log)
 {
-    static const char *const ext[LG_N] = {"", ".slip", ".ds"};
+    static const char *const ext[LG_N] = {"", ".ds"};
     const char *sl = strrchr(log, '/');
     int k;
     if (!sl) snprintf(g_log_dir, sizeof g_log_dir, ".");
@@ -731,13 +732,8 @@ static uint64_t g_db_next_try, g_db_next_get, g_volt_at;
 static double g_volt;
 static int g_volt_logged, g_get_err_logged;
 
-/* ---------- slip study: recorded only, nothing shown (see slip_row below) ---------- */
 static uint32_t g_gear_serial;
 static int g_ecu_gear = -1;   /* GearPosNotification: this car 0 = neutral, 1-6, 14 = reverse; -1 unknown */
-static void slip_wheels(const int raw[4]);
-static void slip_lamp(int v);
-static void slip_gap(void);
-static void slip_lamp_unknown(void);
 static void ds_gear(int eg, uint64_t t);
 static void fuel_total_dbus(int raw);
 static void fuel_dbus_closed(void);
@@ -749,8 +745,6 @@ static void db_close(const char *why)
     g_db_next_try = now_ms() + 5000;
     g_ecu_gear = -1;   /* sent on change only: unknown until the next connection asks */
     ds_gear(-1, now_ms());
-    slip_gap();
-    slip_lamp_unknown();
     fuel_dbus_closed();
 }
 
@@ -899,20 +893,10 @@ static long db_message(void)
     } else if (type == 3 && reply && reply == g_get_serial && !g_get_err_logged) {
         g_get_err_logged = 1;
         logf_("voltage query refused (D-Bus error); retrying while the page is open");
-    } else if (type == 4 && !strcmp(member, "WheelSpeedNotification") && !strcmp(iface, "com.jci.vbs.bcm") &&
-               !strcmp(sig, "(qqqqqqt)") && blen >= 24) {
-        int w[4], i;   /* struct: frame counter, 0, FL, FR, RL, RR, time stamp */
-        for (i = 0; i < 4; i++) {
-            const unsigned char *q = p + hend + 4 + 2 * i;
-            w[i] = be ? (q[0] << 8 | q[1]) : (q[1] << 8 | q[0]);
-        }
-        slip_wheels(w);
     } else if (((type == 4 && !strcmp(member, "GearPosNotification") && !strcmp(iface, "com.jci.vbs.bcm")) ||
                 (type == 2 && reply && reply == g_gear_serial)) && !strcmp(sig, "y") && blen >= 1) {
         g_ecu_gear = p[hend];
         ds_gear(g_ecu_gear, now_ms());   /* every change on its own, not only the one a tick sees */
-    } else if (type == 4 && !strcmp(member, "DrvSlipCtlLamp_D_Rq") && !strcmp(iface, "com.jci.vbs.vwm") && !strcmp(sig, "y") && blen >= 1) {
-        slip_lamp(p[hend]);
     } else if (type == 3 && reply && reply == g_gear_serial) {
         logf_("gear query refused (D-Bus error)");
         g_gear_serial = 0;
@@ -934,9 +918,7 @@ static void db_read(void)
         unsigned char *nl = memchr(g_db_rx, '\n', g_db_rxn);
         static const char *const rules[] = {
             "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'",
-            "type='signal',interface='com.jci.vbs.bcm',member='WheelSpeedNotification'",   /* slip study */
             "type='signal',interface='com.jci.vbs.bcm',member='GearPosNotification'",
-            "type='signal',interface='com.jci.vbs.vwm',member='DrvSlipCtlLamp_D_Rq'",
             "type='signal',interface='com.jci.vbs.eem',member='CmltAvlFuelE_D_HEC'"   /* FUEL: TOTAL AVG */
         };
         unsigned char body[256];
@@ -1705,240 +1687,6 @@ static double cpu_ms(void)
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-/* ---------- slip study (recorded only, nothing shown) ----------
- * While a page is open the daemon listens on D-Bus (no requests but GetGearPos once per connection):
- *   com.jci.vbs.bcm WheelSpeedNotification (qqqqqqt): frame counter, 0, FL, FR, RL, RR, time stamp;
- *     raw 0.01 km/h, 10000 = 0, from VIM 0x100 (the VIP's average of CAN 0x215). This car (0.7.2):
- *     every ~100 ms, the four wheels in this order; the time stamp is always 0.
- *   com.jci.vbs.bcm GearPosNotification (y) / GetGearPos: the car's gear, on change
- *     (this car, 0.7.2: 0 = neutral, 1-6, 14 = reverse)
- *   com.jci.vbs.vwm DrvSlipCtlLamp_D_Rq (y): slip-control lamp request (CAN 0x415 via VIM 0x104),
- *     expected to flash while TCS/DSC intervenes (not seen yet: TC was off on the 0.7.2 drive)
- * Each wheel message makes a row: the wheels with the latest SMDB values. A row starts an event when
- *   spin: the rears run ahead of the fronts by more than SLIP_SPIN_PCT (the rear axle taken onto the front
- *         axle's longer arc in a turn: sqrt(rear^2 + (yaw x wheelbase)^2) while yaw is known),
- *   lr:   under throttle the rear wheels differ by more than the turn explains (yaw x track):
- *         one inside wheel spinning (open differential) vs both together (limited slip),
- *   lock: under braking one wheel falls behind the four-wheel average by more than SLIP_LOCK_PCT,
- *   lamp: the slip-control lamp request changed.
- * An event (1 s before the first such row to 1 s after the last, at most SLIP_MAX_ROWS) goes to
- * <log>.slip. Every 2 min the log gets the same numbers while cruising: the noise to clear. */
-#define YAW_CENTRE 2047.0
-#define YAW_COUNTS_PER_DPS 26.5
-#define TRACK_REAR_M 1.505
-#define WHEELBASE_M 2.31          /* ND: 2,310 mm */
-#define SLIP_PRE 10
-#define SLIP_POST 10
-#define SLIP_MAX_ROWS 60
-#define SLIP_EVENTS_MAX 6        /* per SLIP_QUOTA_MS from the first event (page changes do not reset it) */
-#define SLIP_ROWS_MAX 360         /* rows written per SLIP_QUOTA_MS (3 a second): a wheel that reads off for good
-                                   * (spare tyre) makes one endless event; this bounds the file for the log budget */
-#define SLIP_SPIN_PCT 5.0
-#define SLIP_LR_PCT 5.0
-#define SLIP_LOCK_PCT 8.0
-#define SLIP_LAMP_LINES 30       /* lamp changes logged per window */
-typedef struct {
-    uint64_t t;
-    double w[4], v, yaw, ay, ax, thr, brk, spin, lr, lock;
-    unsigned char has_v, has_yaw, has_ay, has_ax, has_thr, has_brk, ok_spin, ok_lr, ok_lock;
-    int gear, lamp, why;
-} slip_row_t;
-static slip_row_t g_pre[SLIP_PRE], g_ev[SLIP_MAX_ROWS];
-static int g_pre_n, g_pre_i, g_ev_n, g_ev_post, g_ev_on, g_ev_why, g_ev_id, g_ev_count, g_ev_dropped, g_prev_why;
-static int g_ev_quota;               /* events written in the quota window (not reset by reports) */
-static int g_ev_part;                /* a long event is written in parts of SLIP_MAX_ROWS: 1, 2, ... */
-static int g_rows_quota;             /* rows written in the rows window */
-static long g_rows_cut;              /* rows not written for SLIP_ROWS_MAX (reported every 2 min) */
-static uint64_t g_rows_quota_t0;
-static uint64_t g_ev_t0;             /* the first triggering row (same clock as the log lines) */
-static uint64_t g_ev_quota_t0, g_slip_last_t;   /* quota window start; the last wheel row */
-#define SLIP_QUOTA_MS 120000
-#define SLIP_GAP_MS 500           /* wheel rows come every ~100 ms: a longer pause is a gap */
-static int g_lamp = -1, g_lamp_changed, g_lamp_lines;
-static long g_slip_rows, g_nz_n[3];
-static double g_nz_s[3], g_nz_ss[3], g_nz_ext[3];   /* spin, lr, lock while cruising: sum, squares, extreme */
-
-static void slipf_(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    vlog_to(LG_SLIP, fmt, ap);
-    va_end(ap);
-}
-
-static const char *slip_num(char *b, size_t n, int has, const char *fmt, double v)
-{
-    if (has) snprintf(b, n, fmt, v); else snprintf(b, n, "-");
-    return b;
-}
-
-static void slip_why(char *b, size_t n, int why)
-{
-    snprintf(b, n, "%s%s%s%s", why & 1 ? "spin," : "", why & 2 ? "lr," : "", why & 4 ? "lock," : "", why & 8 ? "lamp," : "");
-    if (*b) b[strlen(b) - 1] = 0;
-}
-
-/* write the collected rows: the whole event (final) or one part of a long one that goes on */
-static void slip_write(int final)
-{
-    char why[32], a[7][16];
-    double pspin = 0, plr = 0, plock = 0;
-    uint64_t t0 = g_ev_t0, t = now_ms();
-    int i, n;
-    if (!g_ev_on) return;
-    if (!g_rows_quota_t0 || t - g_rows_quota_t0 >= SLIP_QUOTA_MS) { g_rows_quota_t0 = t; g_rows_quota = 0; }
-    n = g_ev_n < SLIP_ROWS_MAX - g_rows_quota ? g_ev_n : SLIP_ROWS_MAX - g_rows_quota;   /* the first rows of the part */
-    g_rows_cut += g_ev_n - n;
-    g_rows_quota += n;
-    for (i = 0; i < g_ev_n; i++) {
-        const slip_row_t *r = &g_ev[i];
-        if (r->ok_spin && r->spin > pspin) pspin = r->spin;
-        if (r->ok_lr && fabs(r->lr) > fabs(plr)) plr = r->lr;
-        if (r->ok_lock && r->lock < plock) plock = r->lock;
-    }
-    slip_why(why, sizeof why, g_ev_why);
-    if (n > 0)
-        slipf_("ev %d %s why=%s rows=%d t0=%llu peak spin=%.1f lr=%.1f lock=%.1f%s", g_ev_id, g_ev_part > 1 ? "cont" : "start", why,
-               n, (unsigned long long)t0, pspin, plr, plock, n < g_ev_n ? " cut" : "");
-    for (i = 0; i < n; i++) {
-        const slip_row_t *r = &g_ev[i];
-        slip_why(why, sizeof why, r->why);
-        slipf_("ev %d %+lld v=%s w=%.2f,%.2f,%.2f,%.2f yaw=%s ay=%s ax=%s thr=%s brk=%s gear=%d lamp=%d spin=%.1f lr=%s lock=%.1f%s%s",
-               g_ev_id, (long long)r->t - (long long)t0, slip_num(a[0], 16, r->has_v, "%.1f", r->v),
-               r->w[0], r->w[1], r->w[2], r->w[3], slip_num(a[1], 16, r->has_yaw, "%.1f", r->yaw),
-               slip_num(a[2], 16, r->has_ay, "%.2f", r->ay), slip_num(a[3], 16, r->has_ax, "%.2f", r->ax),
-               slip_num(a[4], 16, r->has_thr, "%.0f", r->thr), slip_num(a[5], 16, r->has_brk, "%.0f", r->brk),
-               r->gear, r->lamp, r->spin, slip_num(a[6], 16, r->ok_lr, "%.1f", r->lr), r->lock,
-               r->why ? " *" : "", why);
-    }
-    g_ev_n = 0;
-    if (final) g_ev_on = 0; else g_ev_part++;
-}
-
-static void slip_flush(void) { slip_write(1); }
-
-/* the wheel messages stopped (page closed, bus gone): an event ends, the next one starts fresh */
-static void slip_gap(void)
-{
-    slip_flush();
-    g_pre_n = 0; g_prev_why = 0; g_slip_last_t = 0;
-}
-
-/* the lamp request is sent on change only: after a disconnection its value is not known */
-static void slip_lamp_unknown(void)
-{
-    g_lamp = -1; g_lamp_changed = 0;
-}
-
-static void slip_lamp(int v)
-{
-    if (g_lamp < 0) {   /* change-only: a first value other than 0 is a change we did not see begin */
-        logf_("slip lamp first %d", v);
-        if (v != 0) g_lamp_changed = 1;
-    }
-    else if (v != g_lamp) {
-        g_lamp_changed = 1;
-        if (g_lamp_lines++ < SLIP_LAMP_LINES) logf_("slip lamp %d -> %d", g_lamp, v);
-    }
-    g_lamp = v;
-}
-
-static void slip_wheels(const int raw[4])
-{
-    slip_row_t r;
-    double front, rear, avg, minw, exp_lr;
-    int k;
-    memset(&r, 0, sizeof r);
-    r.t = now_ms();
-    if (g_slip_last_t && r.t - g_slip_last_t > SLIP_GAP_MS) slip_gap();   /* no old context across a pause */
-    g_slip_last_t = r.t;
-    for (k = 0; k < 4; k++) r.w[k] = (raw[k] - 10000) / 100.0;
-    r.has_v = g_fld[F_SPEED].have && g_fld[F_SPEED].raw >= 0 && g_fld[F_SPEED].raw < 40000;
-    r.v = g_fld[F_SPEED].raw / 100.0;
-    r.has_yaw = g_fld[F_YAW].have && g_fld[F_YAW].raw > 0 && g_fld[F_YAW].raw < 4094;
-    r.yaw = (g_fld[F_YAW].raw - YAW_CENTRE) / YAW_COUNTS_PER_DPS;   /* + = left */
-    r.has_ay = (unsigned char)g_acc_lat.ok; r.ay = g_acc_lat.filt;
-    r.has_ax = (unsigned char)g_acc_lon.ok; r.ax = g_acc_lon.filt;
-    r.has_thr = g_fld[F_THR].have && g_fld[F_THR].raw >= 0 && g_fld[F_THR].raw <= 1023;
-    r.thr = g_fld[F_THR].raw * THR_PCT_PER_COUNT;
-    r.has_brk = g_fld[F_BRK].have && g_fld[F_BRK].raw >= 0 && g_fld[F_BRK].raw < 8192;
-    r.brk = g_fld[F_BRK].raw * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET;
-    if (r.brk < 0) r.brk = 0;
-    r.gear = g_ecu_gear; r.lamp = g_lamp;
-    front = (r.w[0] + r.w[1]) / 2; rear = (r.w[2] + r.w[3]) / 2; avg = (front + rear) / 2;
-    minw = r.w[0];
-    for (k = 1; k < 4; k++) if (r.w[k] < minw) minw = r.w[k];
-    r.ok_spin = front > 10;
-    {   /* in a turn the front axle runs the longer arc: the rear axle's speed on it is sqrt(rear^2 + (yaw x wheelbase)^2)
-         * (the 2026-11-24 drive's garage ramp read down to -12 % without this term) */
-        double wl = r.yaw * M_PI / 180.0 * WHEELBASE_M * 3.6, ra = r.has_yaw && rear > 0 ? sqrt(rear * rear + wl * wl) : rear;
-        r.spin = (ra - front) / (front > 5 ? front : 5) * 100;
-    }
-    r.ok_lr = r.ok_spin && r.has_yaw;
-    exp_lr = r.yaw * M_PI / 180.0 * TRACK_REAR_M * 3.6;   /* turning left: the right wheel is outside */
-    r.lr = ((r.w[3] - r.w[2]) - exp_lr) / (rear > 5 ? rear : 5) * 100;
-    r.ok_lock = avg > 15;
-    r.lock = (minw - avg) / (avg > 5 ? avg : 5) * 100;
-    if (r.ok_spin && r.spin > SLIP_SPIN_PCT) r.why |= 1;
-    if (r.ok_lr && r.has_thr && r.thr >= 30 && fabs(r.lr) > SLIP_LR_PCT) r.why |= 2;
-    if (r.ok_lock && r.has_brk && r.brk >= 10 && r.lock < -SLIP_LOCK_PCT) r.why |= 4;
-    if (g_lamp_changed) { r.why |= 8; g_lamp_changed = 0; }
-    g_slip_rows++;
-    if (!r.why && front > 20 && r.has_thr && r.thr < 20 && r.has_brk && r.brk < 2) {   /* cruising: the noise */
-        double x[3];
-        x[0] = r.spin; x[1] = r.lr; x[2] = r.lock;
-        for (k = 0; k < 3; k++) {
-            if (k == 1 && !r.ok_lr) continue;
-            g_nz_n[k]++; g_nz_s[k] += x[k]; g_nz_ss[k] += x[k] * x[k];
-            if (fabs(x[k]) > fabs(g_nz_ext[k])) g_nz_ext[k] = x[k];
-        }
-    }
-    if (g_ev_on) {
-        if (g_ev_n < SLIP_MAX_ROWS) g_ev[g_ev_n++] = r;
-        if (r.why) { g_ev_why |= r.why; g_ev_post = SLIP_POST; }
-        else if (--g_ev_post <= 0) slip_flush();
-        if (g_ev_on && g_ev_n >= SLIP_MAX_ROWS) slip_write(0);   /* still going: same event, next part */
-    } else if (r.why) {
-        if (!g_ev_quota_t0 || r.t - g_ev_quota_t0 >= SLIP_QUOTA_MS) { g_ev_quota_t0 = r.t; g_ev_quota = 0; }
-        if (g_ev_quota < SLIP_EVENTS_MAX) {
-            int i, start = (g_pre_i - g_pre_n + SLIP_PRE) % SLIP_PRE;
-            g_ev_n = 0;
-            for (i = 0; i < g_pre_n; i++) g_ev[g_ev_n++] = g_pre[(start + i) % SLIP_PRE];
-            g_ev[g_ev_n++] = r;
-            g_ev_on = 1; g_ev_why = r.why; g_ev_post = SLIP_POST; g_ev_id++; g_ev_count++; g_ev_quota++;
-            g_ev_part = 1; g_ev_t0 = r.t;
-        } else if (!g_prev_why) g_ev_dropped++;
-    }
-    g_prev_why = r.why;
-    g_pre[g_pre_i] = r; g_pre_i = (g_pre_i + 1) % SLIP_PRE;
-    if (g_pre_n < SLIP_PRE) g_pre_n++;
-}
-
-/* from the sampling loop: wheel messages that stopped end the event being collected */
-static void slip_tick(uint64_t t)
-{
-    if (g_slip_last_t && t - g_slip_last_t > SLIP_GAP_MS) slip_gap();
-}
-
-/* every 2 min and when the last page closes: the cruising noise and the event count */
-static void slip_report(int end)
-{
-    static const char *const nm[3] = {"spin", "lr", "lock"};
-    char b[3][64];
-    int k;
-    if (end) slip_gap();
-    if (!g_slip_rows) return;
-    for (k = 0; k < 3; k++) {
-        double n = (double)g_nz_n[k], m = n ? g_nz_s[k] / n : 0, v = n ? g_nz_ss[k] / n - m * m : 0;
-        snprintf(b[k], sizeof b[k], "%s n=%ld avg=%.2f sd=%.2f ext=%.2f", nm[k], g_nz_n[k], m, v > 0 ? sqrt(v) : 0, g_nz_ext[k]);
-    }
-    logf_("slip noise %s %s %s", b[0], b[1], b[2]);
-    logf_("slip rows=%ld events=%d dropped=%d rows_cut=%ld", g_slip_rows, g_ev_count, g_ev_dropped, g_rows_cut);
-    g_slip_rows = 0; g_ev_count = 0; g_ev_dropped = 0; g_lamp_lines = 0; g_rows_cut = 0;
-    memset(g_nz_n, 0, sizeof g_nz_n); memset(g_nz_s, 0, sizeof g_nz_s);
-    memset(g_nz_ss, 0, sizeof g_nz_ss); memset(g_nz_ext, 0, sizeof g_nz_ext);
-}
-
 /* ---------- FUEL page (this drive = this CMU boot; nothing is kept on flash) ----------
  * Sources (PHASE2_KO.md, FUEL):
  *   SMDB FuelPulse and Odocount: rolling counters of the ECU (CAN 0x420 bytes 2 and 1, VIP group 0x107),
@@ -2431,7 +2179,7 @@ static void cand_report(void)
     logf_("%s", b);
 }
 
-/* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use and the browser's;
+/* every 2 min (power-off sends no signal): maxima, G sensor use, own CPU use and the browser's;
  * the state file only when it changed, and not during the boot (g_flash_after). Without a page only
  * intervals in which the car was live are logged. */
 static void stats_tick(uint64_t t, int page)
@@ -2454,7 +2202,6 @@ static void stats_tick(uint64_t t, int page)
               g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh,
               (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page, brs, g_br.pid);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
-        slip_report(0);
         ds_report();
         fuel_report();
         cand_report();
@@ -2481,7 +2228,6 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
             g_fld[f].have = 0;
         }
     }
-    slip_tick(t);
     cand_step();
     /* motion values are live while any fast field keeps changing (they jitter even at a standstill
      * with the engine running); frozen values, e.g. engine off, show as no value */
@@ -2950,7 +2696,7 @@ int main(int argc, char **argv)
     /* normal priority: car/boot.sh starts us inside the nice 19 of stage_1.sh (root on the car may lower it;
      * elsewhere this does nothing). The core comes from boot.sh (core 1, beside the browser, our only client) */
     if (!replay && setpriority(PRIO_PROCESS, 0, 0) != 0) errno = 0;
-    log_init(g_log_path);   /* meters.txt, .slip and .ds (exported together by car/menu) */
+    log_init(g_log_path);   /* meters.txt and .ds (exported together by car/menu) */
     for (i = 0; i < LG_N; i++) {
         if (log_seg > 0) g_lg[i].seg = log_seg;
         if (log_budget > 0) g_lg[i].budget = log_budget;
@@ -3037,7 +2783,7 @@ int main(int argc, char **argv)
         errno = 0; k = getpriority(PRIO_PROCESS, 0);
         snprintf(sline, sizeof sline, "start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s nice=%d cpu=%d cpus=%s%s", port, period,
                  idle_after, report_ms, g_cur.path, k, cpu, cpus[0] ? cpus : "-", tries ? " (after a busy port)" : "");
-        logf_("%s", sline); slipf_("%s", sline); dsf_("%s", sline);
+        logf_("%s", sline); dsf_("%s", sline);
     }
 
     while (!g_stop) {
@@ -3073,7 +2819,6 @@ int main(int argc, char **argv)
             save_state_when_allowed();
             if (g_page_report[0]) logf_("page last %s", g_page_report);
             acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
-            slip_report(1);
         }
         was_open = any_open;
         /* without a page: sampled from the moment the SMDB is mapped and valid (looked for every 2 s),
@@ -3176,7 +2921,6 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_close(&g_cl[i], "stop");
     save_state_when_allowed();
-    slip_report(1);   /* an event still being collected is written, not lost */
     if (g_ds_pending) ds_finish();   /* and a downshift and its record, with the samples there are */
     ds_rec_flush(0, 1);
     gz_stop();   /* before the pid file goes: a new daemon's start-up cleanup never meets a live gzip */

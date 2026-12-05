@@ -471,8 +471,8 @@ def dbus_voltage_test(exe, tmp):
         check(lg.count('downshift 3->2 v=60.0 need=4504') == 2 and lg.count('downshift 2->1 v=60.0 need=7661') == 2,
               'two gear notifications between ticks: both downshifts kept')
         rpm(3450); time.sleep(0.2); gear(3); time.sleep(0.2)
-        # slip study: every wheel message is a row; spin, rear left-right, lock and lamp changes are
-        # written as events (1 s before to 1 s after) to <log>.slip, the cruising noise to the log
+        # The slip study is gone (2026-12-06): wheel and slip-lamp signals are not even asked for
+        # (no match rule), so a wheel message is never read and nothing is written for it.
         def rows(ws4, n, vbs=None):
             for _ in range(n):
                 (vbs or fv).send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
@@ -486,50 +486,16 @@ def dbus_voltage_test(exe, tmp):
             check(j is not None and j['gear'] == want, f'car gear {raw} -> frame gear {want}')
         j = wait_for(ws, lambda j: j['live'] == 0, 3)   # the feed freezes: the gear goes with the other values
         check(j is not None and j['gear'] is None and j['v'] is None, f'frozen feed: no car gear either ({j and j["gear"]})')
-        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([0]))
-        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'q', struct.pack('<H', 9))   # wrong signature
-        rows((60, 60, 60, 60), 15)                    # cruising at 10 % throttle: noise only
-        rows((60, 60, 66, 66), 65)                    # rears 10 % ahead for 2 s: spin, longer than one part
-        rows((60, 60, 60, 60), 12)
-        ddb.vals['AccelPedalPosition'] = 500; ddb.write(); time.sleep(0.2)
-        rows((60, 60, 60, 66), 3)                     # 50 % throttle, right rear 10 % ahead, no turn: lr
-        rows((60, 60, 60, 60), 12)
-        # turning left at 10 deg/s: the outer (right) rear runs 0.95 km/h ahead by geometry -> no lr event
-        ddb.vals['YawRate'] = 2047 + 265; ddb.write(); time.sleep(0.2)
-        rows((60, 60, 60, 60.95), 3)
-        rows((60, 60, 60, 60), 2)
-        ddb.vals['YawRate'] = 2047
-        ddb.vals['AccelPedalPosition'] = 0; ddb.vals['BrakePressure'] = 244; ddb.write(); time.sleep(0.2)
-        rows((60, 60, 60, 50), 3)                     # 30 bar, one rear behind: lock
-        rows((60, 60, 60, 60), 12)
-        ddb.vals['BrakePressure'] = 152; ddb.write(); time.sleep(0.2)
         fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([3]))
-        rows((60, 60, 60, 60), 2)
-        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([0]))
-        rows((60, 60, 60, 60), 12)
-        time.sleep(0.8)                               # the wheel messages pause: no old rows as context,
-        rows((60, 60, 66, 66), 1)                     # and when they stop again the event is written
+        rows((60, 60, 66, 66), 30)                    # rears 10 % ahead: was a spin event
         time.sleep(1.0)
-        sl5 = open(log + '.slip').read()
-        check(re.search(r'ev 5 start why=spin rows=1 ', sl5) is not None,
-              'after a pause: no rows before the trigger; wheel messages stopping write the event (1 row)')
-        time.sleep(0.3)
         text = open(log).read()
-        sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
-        heads = re.findall(r'ev (\d+) start why=(\w+(?:,\w+)*) rows=(\d+)', sl)
-        check([h[1] for h in heads] == ['spin', 'lr', 'lock', 'lamp', 'spin'], f'slip events: spin, lr, lock, lamp, spin; none for the turn ({heads})')
-        cont = re.findall(r'ev 1 cont why=spin rows=(\d+) t0=(\d+)', sl)
-        t01 = re.findall(r'ev 1 start why=spin rows=\d+ t0=(\d+)', sl)
-        check(heads and heads[0][2] == '60' and cont and cont[0][0] == '25' and t01 and cont[0][1] == t01[0] and int(t01[0]) > 0,
-              f'long spin event: 10 rows before, 65, 10 after, written as 60 + 25 rows of one event with its trigger time ({heads[:1]}, {cont})')
-        check(re.search(r'ev 1 -\d+ v=60\.0 w=60\.00,60\.00,60\.00,60\.00 yaw=0\.0 ay=- ax=- thr=10 brk=0 gear=3 lamp=0 spin=0\.0 lr=0\.0 lock=0\.0\n', sl) is not None and
-              re.search(r'ev 1 \+0 v=60\.0 w=60\.00,60\.00,66\.00,66\.00 .* spin=10\.0 lr=0\.0 lock=-4\.8 \*spin\n', sl) is not None,
-              'event rows: time from the trigger, wheels, SMDB values, gear, lamp, the numbers and why')
-        check(re.search(r'ev 2 \+0 .*thr=50 .* lr=9\.5 .* \*lr\n', sl) is not None and
-              re.search(r'ev 3 \+0 .*thr=0 brk=30 .* lock=-13\.0 \*lock\n', sl) is not None,
-              'lr needs throttle (rear right +6 km/h -> 9.5 %), lock needs the brake (30 bar, -13 %)')
-        check('slip lamp first 0' in text and 'slip lamp 0 -> 3' in text and 'slip lamp 3 -> 0' in text and 'lamp 0 -> 9' not in text,
-              'lamp changes logged with time; wrong signature ignored')
+        check(not any(n.startswith(os.path.basename(log) + '.slip') for n in os.listdir(os.path.dirname(log))) and
+              not re.search(r'^\d+ slip ', text, re.M),
+              'wheel and slip-lamp signals: no .slip log and no slip lines')
+        binary = open(os.environ.get('METERS_EXE') or exe, 'rb').read()   # not the qemu wrapper
+        check(b'WheelSpeedNotification' not in binary and b'DrvSlipCtlLamp_D_Rq' not in binary,
+              'no match rule for the wheel or slip-lamp signals')
         check('gear query refused' in text, 'gear query without an owner: logged once, nothing else happens')
         fv.close()
         fv.close()
@@ -542,18 +508,6 @@ def dbus_voltage_test(exe, tmp):
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 14.0) < 1e-9, 4)
         check(j and abs(j['volt'] - 14.0) < 1e-9, 'bus restarted -> reconnected, new value 14.0 V')
         check(d.poll() is None, 'daemon alive through the bus restart')
-        # after the reconnection the lamp is unknown: a first value other than 0 is an event
-        fv2 = FakeVbs(bus, 56)
-        time.sleep(0.3)
-        fv2.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([3]))
-        rows((60, 60, 60, 60), 12, fv2)
-        rows((60, 60, 66, 66), 1, fv2); rows((60, 60, 60, 60), 11, fv2)   # the 7th event in 2 min: only counted
-        time.sleep(0.3)
-        sl = open(log + '.slip').read()
-        check(re.search(r'ev 6 start why=lamp rows=11 ', sl) is not None and 'slip lamp first 3' in open(log).read(),
-              'reconnected: the lamp is unknown again; a first value of 3 is an event')
-        check('ev 7 ' not in sl, 'six events in 2 min, the 7th is not written')
-        fv2.close()
         ws.s.close()
         time.sleep(0.5)
         check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
@@ -568,10 +522,6 @@ def dbus_voltage_test(exe, tmp):
         check(ft is not None and ft['total'] is not None and abs(ft['total'] - 10000 / 805) < 0.01,
               f'D-Bus closed: a new value in the stock copy is used again ({ft and ft["total"]})')
         wt.s.close(); time.sleep(0.3)
-        text = open(log).read()
-        m = re.search(r'slip noise spin n=(\d+) avg=0\.00 sd=0\.00 ext=0\.00 lr n=\d+ avg=0\.00 sd=0\.00 ext=0\.00 lock n=\d+', text)
-        check(m is not None and int(m.group(1)) >= 15, f'slip report: cruising noise ({m and m.group(0)})')
-        check(re.search(r'slip rows=\d+ events=6 dropped=1', text) is not None, 'slip report: rows, events, and the 7th event in the window only counted')
     finally:
         d.terminate()
         try:
@@ -1347,123 +1297,6 @@ def fuel_gap_test(exe, tmp):
         stop(d)
 
 
-def slip_rows_cap_test(exe, tmp):
-    """A wheel that reads off for good (spare tyre) makes one endless slip event: at most SLIP_ROWS_MAX
-    (360) rows are written per 2 min, the rest is counted (rows_cut=) so the log budget holds."""
-    import shutil
-    if not shutil.which('dbus-daemon'):
-        print('skip slip rows cap test (no dbus-daemon)')
-        return
-    bus = os.path.join(tmp, 'bus_cap'); addr = 'unix:path=' + bus
-    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(50):
-        if os.path.exists(bus):
-            break
-        time.sleep(0.05)
-    shm = os.path.join(tmp, 'smdb_cap'); log = os.path.join(tmp, 'log_cap')
-    db = Smdb(shm)
-    db.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 100,
-                    'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
-    db.write()
-    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
-    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_cap'),
-                          '--pid', os.path.join(tmp, 'pid_cap'), '--dbus', bus])
-    try:
-        ws = Ws(port, starting=d)
-        wait_for(ws, lambda j: True, 2)
-        end = time.time() + 5
-        while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
-            time.sleep(0.1)
-        fv = FakeVbs(bus, 56)
-        time.sleep(0.3)
-        for _ in range(400):   # the rears 10 % ahead the whole time: one spin event that never ends
-            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
-                    struct.pack('<6H4xQ', 1, 0, *[10000 + int(x * 100) for x in (60, 60, 66, 66)], 0))
-            time.sleep(0.01)
-        time.sleep(0.3)
-        ws.s.close()   # the last page closes: the event ends, the report is written
-        end = time.time() + 3
-        while time.time() < end and 'rows_cut=' not in open(log).read():
-            time.sleep(0.1)
-        fv.close()
-    finally:
-        d.terminate()
-        try:
-            d.wait(3)
-        except subprocess.TimeoutExpired:
-            d.kill()
-        bd.terminate(); bd.wait(3)
-    sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
-    rows = re.findall(r'^\d+ ev 1 [-+]\d+ ', sl, re.M)
-    m = re.search(r'slip rows=(\d+) events=1 dropped=0 rows_cut=(\d+)', open(log).read())
-    check(len(rows) == 360 and m and int(m.group(1)) == 400 and int(m.group(2)) == 40,
-          f'slip: an endless event writes 360 rows in 2 min, the other 40 are counted ({len(rows)} rows, {m and m.group(0)})')
-
-
-def slip_turn_test(exe, tmp):
-    """spin in a tight turn: the front axle runs the longer arc, sqrt(rear^2 + (yaw x wheelbase)^2) (ND: 2.31 m).
-    Synthetic rows of the garage-ramp case (the study's replay of the 2026-11-24 drive: rows below -5 % fell from 187
-    to 2 with this term): 60 deg/s, rears 22 km/h, fronts on the longer arc (23.66) read about -7 % without the
-    term and 0 with it; a real rear spin in the same corner (rears 26) still makes a spin event."""
-    import math, shutil
-    if not shutil.which('dbus-daemon'):
-        print('skip slip turn test (no dbus-daemon)')
-        return
-    bus = os.path.join(tmp, 'bus_turn'); addr = 'unix:path=' + bus
-    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(50):
-        if os.path.exists(bus):
-            break
-        time.sleep(0.05)
-    yaw = 60.0
-    wl = yaw * math.pi / 180 * 2.31 * 3.6                        # km/h: yaw x wheelbase
-    front = math.sqrt(22.0 ** 2 + wl ** 2)                       # 23.66
-    shm = os.path.join(tmp, 'smdb_turn'); log = os.path.join(tmp, 'log_turn')
-    db = Smdb(shm)
-    db.vals.update({'VehicleSpeed': 2300, 'EngineSpeed': 1000, 'YawRate': 2047 + int(yaw * 26.5), 'AccelPedalPosition': 100,
-                    'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
-    db.write()
-    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
-    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_turn'),
-                          '--pid', os.path.join(tmp, 'pid_turn'), '--dbus', bus])
-    try:
-        ws = Ws(port, starting=d)
-        wait_for(ws, lambda j: True, 2)
-        end = time.time() + 5
-        while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
-            time.sleep(0.1)
-        fv = FakeVbs(bus, 56)
-        time.sleep(0.3)
-
-        def rows(ws4, n):
-            for _ in range(n):
-                fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
-                        struct.pack('<6H4xQ', 1, 0, *[10000 + int(round(x * 100)) for x in ws4], 0))
-                time.sleep(0.03)
-        rows((front, front, 22.0, 22.0), 20)          # the tight ramp: no slip, only geometry
-        rows((front, front, 26.0, 26.0), 3)           # the rears spinning in the same corner
-        time.sleep(0.3)
-        ws.s.close()   # the last page closes: the event ends, the report is written
-        end = time.time() + 3
-        while time.time() < end and 'slip rows=' not in open(log).read():
-            time.sleep(0.1)
-        fv.close()
-    finally:
-        d.terminate()
-        try:
-            d.wait(3)
-        except subprocess.TimeoutExpired:
-            d.kill()
-        bd.terminate(); bd.wait(3)
-    text = open(log).read()
-    sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
-    m = re.search(r'slip noise spin n=(\d+) avg=(-?[\d.]+) sd=[\d.]+ ext=(-?[\d.]+) ', text)
-    check(m is not None and int(m.group(1)) == 20 and abs(float(m.group(2))) < 0.3 and abs(float(m.group(3))) < 0.3,
-          f'spin on a 60 deg/s ramp without slip: about 0 % with the yaw x wheelbase term, not -7 % ({m and m.group(0)})')
-    sp = [float(x) for x in re.findall(r'^\d+ ev 1 [-+]\d+ .* spin=(-?[\d.]+) .*\*spin', sl, re.M)]
-    check(re.search(r'ev 1 start why=spin ', sl) is not None and len(sp) == 3 and all(15.0 < x < 17.0 for x in sp),
-          f'a real rear spin in the same corner (rears 26 km/h): a spin event at about +16 % ({sp})')
-
 def candidates_test(exe, tmp):
     """Signals no stock log of this car has shown (DR_ClutchSW, DR_NeutralSW, SteeringWheel, DR_Slope, EngineLoad,
     FuelGaugePosition, TransmissionGearPosition): read like the other fields, min / max / changes in each report;
@@ -1553,11 +1386,11 @@ def log_files_test(exe, tmp):
     # left by 0.7.6 and by a power cut: .1 files, a temp file, a plain segment, a segment with its .gz too
     open(log + '.1', 'w').write('1 old meters\n')
     open(log + '.ds.1', 'w').write('1 old ds\n')
-    open(log + '.slip.000003.gz.tmp.99', 'wb').write(b'\x1f\x8bpartial')
+    open(log + '.ds.000003.gz.tmp.99', 'wb').write(b'\x1f\x8bpartial')
     open(log + '.ds.000004.gz.busy.77', 'w').close(); open(log + '.prune.busy.55', 'w').close()   # cut-off gzip, pruning
     open(log + '.ds.000005', 'w').write('5 closed ds\n' * 50)
-    open(log + '.slip.000002', 'w').write('2 closed slip\n')
-    open(log + '.slip.000002.gz', 'wb').write(gzip.compress(b'2 closed slip\n'))
+    open(log + '.ds.000002', 'w').write('2 closed ds\n')
+    open(log + '.ds.000002.gz', 'wb').write(gzip.compress(b'2 closed ds\n'))
     d = start('--log-segment', '2000', '--log-budget', '2500')
     try:
         ok = wait(lambda: any(n >= 'meters.txt.000006' for n in segs('meters.txt')) and not any(n.endswith(('.ds.000005', '.000001')) or '.tmp.' in n or '.busy.' in n
@@ -1569,8 +1402,8 @@ def log_files_test(exe, tmp):
               'logs: old .1 files taken over, stray gzip and pruning temp files removed')
         check(gzip.decompress(open(log + '.ds.000005.gz', 'rb').read()) == b'5 closed ds\n' * 50 and
               not os.path.exists(log + '.ds.000005'), 'logs: a plain closed segment is gzipped (same bytes), then removed')
-        check(gzip.decompress(open(log + '.slip.000002.gz', 'rb').read()) == b'2 closed slip\n' and
-              not os.path.exists(log + '.slip.000002'), 'logs: a segment cut off after its .gz was renamed is done again')
+        check(gzip.decompress(open(log + '.ds.000002.gz', 'rb').read()) == b'2 closed ds\n' and
+              not os.path.exists(log + '.ds.000002'), 'logs: a segment cut off after its .gz was renamed is done again')
         check(os.path.exists(log + '.ds.000001.gz') and gzip.decompress(open(log + '.ds.000001.gz', 'rb').read()) == b'1 old ds\n',
               'logs: the old .ds.1 became segment 000001 (gzipped)')
         # The oldest segment goes once the gzipped ones pass the budget; with these sizes (about
@@ -1656,8 +1489,8 @@ def log_files_test(exe, tmp):
 
 
 def boot_marker_test(exe, tmp):
-    """meters.txt.slip and meters.txt.ds get the start line meters.txt gets (same time, same text) at every
-    daemon start, so their events can be told apart by boot (car log 2026-11-24: slip/ds events at uptime
+    """meters.txt.ds gets the start line meters.txt gets (same time, same text) at every
+    daemon start, so its events can be told apart by boot (car log 2026-11-24: slip/ds events at uptime
     5101 s and 6156 s inside a 3681 s boot, with nothing to say they were earlier boots')."""
     d0 = os.path.join(tmp, 'bm'); os.makedirs(d0)
     log = os.path.join(d0, 'meters.txt')
@@ -1680,7 +1513,7 @@ def boot_marker_test(exe, tmp):
     check(all(re.search(r' nice=%d cpu=\d+ cpus=[0-9,]+(?: |$)' % me_nice, x) for x in starts) if me_nice == 0 else
           all(re.search(r' nice=-?\d+ cpu=\d+ cpus=[0-9,]+(?: |$)', x) for x in starts),
           f'boot marker: the start line says the niceness, last core and allowed cores ({starts[:1]})')
-    for ext in ('.slip', '.ds'):
+    for ext in ('.ds',):
         text = open(log + ext).read() if os.path.exists(log + ext) else ''
         got = re.findall(r'^\d+ start .*$', text, re.M)
         same = len(got) == len(starts) and all(a.split(' ', 1)[1] == b.split(' ', 1)[1] and
@@ -2345,8 +2178,6 @@ def main():
     busy_port_test(exe, tmp)
     log_files_test(exe, tmp)
     boot_marker_test(exe, tmp)
-    slip_rows_cap_test(exe, tmp)
-    slip_turn_test(exe, tmp)
     candidates_test(exe, tmp)
     hook_note_test(exe, tmp)
     handshake_clock_test(clock_exe, tmp)

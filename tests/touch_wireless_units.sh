@@ -107,7 +107,7 @@ latched() {   # $1 = verify; the guard's view (a current guard: waa_on=) of an o
     printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\nwaa_on=no\\n"\n' "$1" > "$WG/mx5dr-guard"
     chmod +x "$WG/mx5dr-guard"; waa_read ok; waa_status_text; }
 latched ok
-check 'latch, product ok: the reset text with its promise' 'case "$W_TEXT" in *"then it can be turned on."*) true;; *) false;; esac'
+check 'older guard still blocks wireless: reinstall the current version' 'case "$W_TEXT" in *"paused it."*"REINSTALL."*) true;; *) false;; esac'
 latched bad
 check 'latch, AA DR not running: that blocker, no promise' 'case "$W_TEXT" in *"AA DR is not running."*) true;; *) false;; esac'
 rm -f "$USB/waa_arm.sh"; latched ok

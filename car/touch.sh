@@ -1138,8 +1138,6 @@ freeze_waa_save() {
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
     WAA_EV=no; WAA_SAVE=; w_snapshot=
-    # a reset latch that a verified save clears (prune_logs.sh): its outcome is shown
-    w_reset=no; [ "$(waa_latch_word)" != reason=reset-in-wireless-boot ] || w_reset=yes
     if waa_evidence; then   # it also stops wireless AA: say so first
         WAA_EV=yes; answer=0
         ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' save || :
@@ -1221,11 +1219,6 @@ do_save_all() {
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
         if [ "$dr_ran" != 1 ] || [ "$dr" != saved ] || [ "$WAA_SAVE" != complete ]; then
             note "$msg\nWireless logs not complete: stay\nparked and press SAVE LOGS again."; WAA_HELD=yes; return 0
-        fi
-        w_latch=$(awk '/^waa_latch=/ {n++; v = $1} END {if (n == 1) print v}' "$OUT")
-        log_line "save: wireless latch=${w_latch:-none} reset=$w_reset"
-        if [ "$w_reset" = yes ] && [ "$w_latch" != waa_latch=cleared ]; then
-            note "$msg\nWireless Android Auto is still\npaused: press SAVE LOGS again."; WAA_HELD=yes; return 0
         fi
         answer=0
         ask_two "$msg\nWireless logs saved.\nAA DR paused until a restart." LATER RESTART || answer=$?
@@ -1422,8 +1415,7 @@ waa_read() {
     W_WCP=no
     if [ "$W_THIS" = no:wcp ] || [ "$(sed -n 5p "$WG/waa-last" 2>/dev/null)" = reason=wcp ]; then W_WCP=yes; fi
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
-    # why the wireless stop marker was written (its first word): only a reset in a wireless start
-    # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
+    # Older installed guards can still report a latch. Its first word says why.
     W_LATCH=$(waa_latch_word)
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
@@ -1683,7 +1675,7 @@ WAA_SELF_STOP='Wireless Android Auto stopped\nitself this time; it tries again\n
 # why a latch keeps wireless paused (its file's first word; daemon's bt-fail: Bluetooth)
 waa_latch_text() {
     case "$W_STATE:$W_LATCH" in
-        waa_disabled:reason=reset-in-wireless-boot) printf '%s' 'Wireless Android Auto is paused:\nthe CMU restarted itself while it\nran. BACK, SAVE LOGS keeps the\ndetails; then it starts again.';;
+        waa_disabled:reason=reset-in-wireless-boot) printf '%s' 'An earlier version paused wireless\nAndroid Auto after a CMU restart.\nUse MORE, TOOLS, REINSTALL.';;
         waa_disabled:reason=pin-failed|waa_disabled:reason=credentials-unavailable)
             printf '%s' 'Wireless Android Auto is paused:\na setup check failed. BACK, SAVE\nLOGS keeps the details. To try\nagain: REMOVE, then INSTALL.';;
         waa_disabled:reason=bt-fail-write-failed|waa_bt_fail:*)
@@ -1694,10 +1686,9 @@ waa_latch_text() {
 # The reason words of a start that cannot be wireless, after "turned on: " or "can't start: ".
 waa_reason_text() {
     case "$WS:$W_STATE:$WR" in
-        # a Bluetooth or setup stop stays until REMOVE + INSTALL; a reset in a wireless start is
-        # cleared by a verified SAVE LOGS (prune_logs.sh), then TURN ON is offered
+        # Old installed guards can still block on a reset they recorded.
         blocked:waa_disabled:*) case "$W_LATCH" in
-                reason=reset-in-wireless-boot) printf '%s' 'it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
+                reason=reset-in-wireless-boot) printf '%s' 'an earlier version\npaused it. Use MORE, TOOLS,\nREINSTALL.';;
                 reason=bt-fail-write-failed) printf '%s' 'Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
                 reason=pin-failed|reason=credentials-unavailable) printf '%s' 'a setup check failed\nlast time. BACK, SAVE LOGS keeps\nthe details. To try again: REMOVE,\nthen INSTALL.';;
                 *) printf '%s' 'it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;

@@ -1810,10 +1810,10 @@ daemon_up() {    # the installed daemon alive with this start's record ($1 = sto
     [ -n "${2:-}" ] || { mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"; }; }
 NO="Wireless Android Auto can.t be turned on: "
 ON="Wireless Android Auto is on, but it can.t start: "
-RESET="it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on."
+RESET="an earlier version paused it. Use MORE, TOOLS, REINSTALL."
 BT="Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 SETUP="a setup check failed last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
-P_RESET="Wireless Android Auto is paused: the CMU restarted itself while it ran. BACK, SAVE LOGS keeps the details; then it starts again."
+P_RESET="An earlier version paused wireless Android Auto after a CMU restart. Use MORE, TOOLS, REINSTALL."
 P_BT="Wireless Android Auto is paused: Bluetooth problem. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 P_SETUP="Wireless Android Auto is paused: a setup check failed. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
 SELF="Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details."
@@ -1976,7 +1976,7 @@ check 'launcher attempt of this boot but the guard reports none: cannot tell, ne
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run 1 0
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
 for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
-         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
+         'WSTATE=waa_disabled|an earlier version paused it. Use MORE, TOOLS, REINSTALL.'; do
     wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"
     [ "${c%%|*}" != WSTATE=waa_disabled ] || { mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"; }
     touch_run 1 0
@@ -2013,11 +2013,11 @@ printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.e
 touch_run 2 1 0
 check 'save logs: confirmation writes the 10 ms cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'save logs, verified: Wireless logs saved, RESTART offered (LATER)' 'seen "Wireless logs saved." && [ "$(kinds)" = "3 |" ] && ! restarted'
-# S3 (codex-a 5): a save meant to clear the reset latch says whether it did
+# An older release left a reset marker. The current guard ignores it.
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=kept file=disable-next-start reason=remove_failed\n' > "$F/trial3.extra"
 touch_run 2 1 0 0
-check 'save logs, reset latch kept: logs saved, still paused, SAVE LOGS again, no restart offer (S3)' 'flat | grep -q "Wireless Android Auto is still paused: press SAVE LOGS again." && ! seen "Wireless logs saved." && ! restarted'
+check 'verified save with an old reset latch: no second save requested' 'seen "Wireless logs saved." && ! seen "press SAVE LOGS again" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=cleared file=disable-next-start reason=verified_export archive=x\n' > "$F/trial3.extra"
 touch_run 2 1 0

@@ -1426,6 +1426,14 @@ int main(int argc, char **argv)
         resource_point("second");
         return 0;
     }
+    if (!strcmp(argv[1], "irq-windows")) {
+        for (int i = 0; i <= 7; i++) {
+            car_proc(i);
+            if (i) now += i == 7 ? 1000 : 60000;
+            resource_sample("wired", i == 0 ? SAMPLE_ACTIVE : i == 7 ? SAMPLE_END : SAMPLE_MINUTE);
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "temp")) { /* a wireless session's active, minute and end samples, then an AP point */
         resource_sample("wireless", SAMPLE_ACTIVE);
         now += 60000;

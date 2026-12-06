@@ -20,7 +20,7 @@
    - The node (every 10 s with driver_state): host residence of frames, the oldest outstanding frame's
      age, completions by outcome, the power-save bitmap with its status serial.
    - What the phone negotiated (one kernel line per successful add-peer), once per association.
-   Rows (numbers only): fwgate and txq once a minute, peer once per association, the gate samples
+   Rows: fwgate on change and at cost-window ends, txq every five minutes, peer once per association, the gate samples
    inside each stall row, radio_pick once, radio_confirm once a boot. */
 #define _GNU_SOURCE
 #include "daemon.h"
@@ -393,7 +393,7 @@ struct rep {
     uint32_t value, us;
     int64_t at;
 };
-enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
+enum { RING_N = 64, TXQ_MINUTES = 5, GATE_COST_MINUTES = 10 };
 enum { ID_ATTEMPTS = 3 };
 enum { HISTORY_BINS = 32, BIN_TICKS = 64, HISTORY_LEN = 136 + HISTORY_BINS * 48 };
 struct history_bin {
@@ -424,6 +424,8 @@ static struct {
     struct fwr_cost cost;
     struct fwr_gate gate;
     unsigned asked, timeouts, streak_max, streak_n;
+    unsigned shown_gate[5], cost_minutes, cost_max;
+    int have_gate;
     long long field_at[FWR_FIELDS];
     uint32_t field_v[FWR_FIELDS];
     int field_ok[FWR_FIELDS];
@@ -733,7 +735,7 @@ void fwr_session_end(void)
     fr.state_n = -1;
 }
 
-/* Write a notice only when the read changes the mode. Later costs remain in the minute row. */
+/* Write a notice only when the read changes the mode. The cost window keeps the largest read. */
 static void cost_answer(int64_t us, int timeout)
 {
     int before = fr.cost.mode;
@@ -1052,18 +1054,19 @@ static void txq_row(void)
     memset(fr.buckets, 0, sizeof fr.buckets);
 }
 
-void fwr_minute_rows(int full)
+static void gate_row(int full)
 {
-    reap();
-    if (!fr.on)
-        return;
-    fwr_collect(wpp_now_ms());
-    char row[384];
-    if (++fr.minutes >= TXQ_MINUTES)
-        txq_row();
-    unsigned p99, max;
     const struct fwr_gate *g = &fr.gate;
+    unsigned p99, max;
     int b = fwr_cost_minute(&fr.cost, &p99, &max, full && g->n);
+    const unsigned state[] = {g->set, g->err, fr.timeouts, b, fr.cost.mode};
+    if (max > fr.cost_max)
+        fr.cost_max = max;
+    int summary = !full || ++fr.cost_minutes >= GATE_COST_MINUTES;
+    if (!summary && fr.have_gate && !memcmp(fr.shown_gate, state, sizeof state))
+        return;
+
+    char row[384];
     int at = snprintf(row, sizeof row, "fwgate n=%u/%u set=%u", g->n, fr.asked, g->set);
     if (g->set || g->edges) /* the gate's time and edges: only in a minute that saw it set */
         at += snprintf(row + at, sizeof row - (size_t)at, " set_ms=%lld edges=%u bits=%u", g->set_ms, g->edges, g->bits);
@@ -1080,9 +1083,28 @@ void fwr_minute_rows(int full)
         at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%u", (clock - fr.field_v[FWR_ARM]) / 1000);
     else
         at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%s", fr.field_ok[FWR_ARM] ? "0" : "-");
-    snprintf(row + at, sizeof row - (size_t)at, " bfs=%u cost_us=%u/%u mode=%s%s%s", fr.streak_max, p99, max, fr.cost.mode == FWR_FAST ? "2hz" : fr.cost.mode == FWR_SLOW ? "1min" : "off",
-             fr.ready ? "" : " ready=0", b ? " breach=p99" : "");
-    note("%s", row);
+    at += snprintf(row + at, sizeof row - (size_t)at, " bfs=%u mode=%s%s%s", fr.streak_max,
+                   fr.cost.mode == FWR_FAST ? "2hz" : fr.cost.mode == FWR_SLOW ? "1min" : "off",
+                   fr.ready ? "" : " ready=0", b ? " breach=p99" : "");
+    if (summary)
+        snprintf(row + at, sizeof row - (size_t)at, " cost_max_us=%u", fr.cost_max);
+    fr.have_gate = note("%s", row);
+    if (fr.have_gate) {
+        memcpy(fr.shown_gate, state, sizeof state);
+        if (summary)
+            fr.cost_minutes = fr.cost_max = 0;
+    }
+}
+
+void fwr_minute_rows(int full)
+{
+    reap();
+    if (!fr.on)
+        return;
+    fwr_collect(wpp_now_ms());
+    if (++fr.minutes >= TXQ_MINUTES)
+        txq_row();
+    gate_row(full);
     fr.gate.n = fr.gate.set = fr.gate.edges = fr.gate.bits = fr.gate.err = 0;
     fr.gate.set_ms = 0;
     fr.asked = fr.timeouts = fr.streak_max = fr.streak_n = 0;

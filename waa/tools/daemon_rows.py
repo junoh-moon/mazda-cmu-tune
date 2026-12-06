@@ -115,3 +115,35 @@ def observations(lines):
     if pending:
         yield pending
         yield from buffered
+
+
+def minute_observations(lines):
+    """For minute joins, omit windowed IRQ deltas and carry only unchanged gate fields.
+
+    An implied gate sample uses the link row's time and line number. The next
+    wireless resources row closes that sample, after any physical fwgate row.
+    A physical cost_max_us always describes the whole 10-minute or end window.
+    """
+    gate = link = None
+    for number, line in observations(lines):
+        words = line.split()
+        kind = words[1] if len(words) > 1 and words[0].isdigit() else ""
+        if kind == "link":
+            link = number, words[0]
+        elif kind == "fwgate":
+            fields = dict(w.split("=", 1) for w in words[2:] if "=" in w)
+            gate = None
+            if "cost_us" not in fields and "mode" in fields and "set" in fields:
+                gate = " ".join(k + "=" + fields[k] for k in ("set", "err", "to", "breach", "mode") if k in fields)
+            link = None
+        elif kind in ("startup", "finish", "exit", "log_rate_limited"):
+            gate = link = None
+        elif kind == "resources" and "transport=wireless" in words:
+            if gate and link and ("sample=minute" in words or "sample=end" in words):
+                yield link[0], f"{link[1]} fwgate {gate}"
+            link = None
+            if "sample=active" in words or "sample=end" in words:
+                gate = None
+        elif kind == "irq" and any(w.startswith("elapsed_ms=") for w in words):
+            continue
+        yield number, line

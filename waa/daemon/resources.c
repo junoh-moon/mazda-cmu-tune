@@ -40,7 +40,13 @@ struct task {
 };
 struct irq {
     unsigned irq;
-    ticks count;
+    ticks count, reported;
+    int missing;
+};
+struct irq_window {
+    struct irq lines[16];
+    unsigned n;
+    int64_t since, through;
 };
 /* One transport's sample. shown: the RSS last written for each watched process, so a minute's memory
    row names only the processes that moved by MEMORY_STEP_KIB or more since. */
@@ -54,11 +60,10 @@ struct snapshot {
         char comm[16];
     } other[256];
     unsigned others;
-    struct irq irq[16];
     struct {
         long pid, rss;
     } shown[16];
-    unsigned cpus, tasks, irqs, nshown;
+    unsigned cpus, tasks, nshown;
     int have_drops;
     long long rx_drops, tx_drops; /* last successfully written for this session */
     int64_t time;
@@ -384,18 +389,15 @@ static void network_sample(const char *transport, struct snapshot *now, const st
     note_detail("tcp %sin_segs=%lld out_segs=%lld retrans_segs=%lld", measurement_transport(transport), in, out, retrans);
 }
 
-/* The interrupts that answer the session's questions (radio, decoder, flash, USB). At the start each
-   one's total since boot with its name (one row each); then one row a minute and at the end with the
-   increase of each since the previous sample (d=irq:increase,..., the unchanged left out; d=- none),
-   recovering the totals by summing. An interrupt absent from the previous sample (or with a smaller
-   count) gets its own total row again. */
-static void irq_sample(const char *transport, struct snapshot *snap, const struct snapshot *base)
+/* Keep the minute reads so a reset or a disappearing controller starts a new
+   named baseline even when it falls between delta rows. */
+static int irq_read(const char *transport, struct irq_window *w)
 {
     FILE *fp = proc_file("interrupts");
     if (!fp)
-        return;
-    char row[320];
-    int at = snprintf(row, sizeof row, "irq %sd=", measurement_transport(transport)), any = 0;
+        return 0;
+    struct irq seen[sizeof w->lines / sizeof *w->lines];
+    unsigned n = 0, matched = 0;
     char line[1024];
     unsigned cpus = 0;
     if (fgets(line, sizeof line, fp)) {
@@ -429,22 +431,71 @@ static void irq_sample(const char *transport, struct snapshot *snap, const struc
                            strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
                            strcasestr(p, "ohci")))
             continue;
-        if (snap->irqs < sizeof snap->irq / sizeof *snap->irq)
-            snap->irq[snap->irqs++] = (struct irq){irq, count};
         const struct irq *old = NULL;
-        for (unsigned j = 0; base && j < base->irqs && !old; j++)
-            if (base->irq[j].irq == irq && base->irq[j].count <= count)
-                old = &base->irq[j];
-        if (!old)
-            note_detail("irq %sirq=%u count=%llu name=%s", measurement_transport(transport), irq, count, p);
-        else if (count > old->count && at < (int)sizeof row - 24) {
-            at += snprintf(row + at, sizeof row - at, "%s%u:%llu", any ? "," : "", irq, count - old->count);
-            any = 1;
+        for (unsigned j = 0; j < w->n; j++) {
+            if (w->lines[j].irq != irq)
+                continue;
+            matched |= 1u << j;
+            if (!w->lines[j].missing && w->lines[j].count <= count)
+                old = &w->lines[j];
+            break;
         }
+        if (!old && !note_detail("irq %sirq=%u count=%llu name=%s", measurement_transport(transport), irq, count, p))
+            continue; /* retry the total before writing any deltas from it */
+        if (n < sizeof seen / sizeof *seen)
+            seen[n++] = (struct irq){irq, count, old ? old->reported : count, 0};
     }
+    int ok = cpus && !ferror(fp);
     fclose(fp);
-    if (base)
-        note_detail("%s%s", row, any ? "" : "-");
+    if (ok) {
+        /* A removed device can still have an increase due at the next write. */
+        for (unsigned j = 0; j < w->n && n < sizeof seen / sizeof *seen; j++) {
+            if (!(matched & (1u << j)) && w->lines[j].count != w->lines[j].reported) {
+                seen[n] = w->lines[j];
+                seen[n++].missing = 1;
+            }
+        }
+        memcpy(w->lines, seen, n * sizeof *seen);
+        w->n = n;
+    }
+    return ok;
+}
+
+static void irq_sample(const char *transport, enum sample_point point, int64_t now, unsigned minutes)
+{
+    static struct irq_window wireless_irqs, wired_irqs;
+    struct irq_window *w = !strcmp(transport, "wired") ? &wired_irqs : &wireless_irqs;
+    if (point == SAMPLE_ACTIVE)
+        *w = (struct irq_window){.since = now, .through = now};
+    if (irq_read(transport, w))
+        w->through = now;
+    else if (w->through == w->since)
+        return;
+    if (point == SAMPLE_ACTIVE || (point == SAMPLE_MINUTE && minutes % 5))
+        return;
+
+    /* The car's seven controllers fit in one row. Split a wider list between
+       complete pairs and advance only the counters the writer accepted. */
+    unsigned next = 0;
+    do {
+        char row[352];
+        int at = snprintf(row, sizeof row, "irq %selapsed_ms=%lld d=", measurement_transport(transport),
+                          (long long)(w->through - w->since));
+        unsigned first = next;
+        int any = 0;
+        for (; next < w->n && at < (int)sizeof row - 33; next++) {
+            const struct irq *v = &w->lines[next];
+            if (v->count != v->reported) {
+                at += snprintf(row + at, sizeof row - at, "%s%u:%llu", any ? "," : "", v->irq, v->count - v->reported);
+                any = 1;
+            }
+        }
+        if (!note_detail("%s%s", row, any ? "" : "-"))
+            return;
+        for (unsigned i = first; i < next; i++)
+            w->lines[i].reported = w->lines[i].count;
+    } while (next < w->n);
+    w->since = w->through;
 }
 
 /* The VM and sm.conf show this launcher owns the BLM. Children inherit its
@@ -2401,7 +2452,7 @@ void resource_sample(const char *transport, enum sample_point point)
     const char *label = point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute";
     host_sample(transport, label, &now);
     /* An end within 10 s of the previous sample (a minute just written, or a session of a few seconds:
-       reconnects come in bursts) writes no counter detail again, only memory with its high-water marks. */
+       reconnects come in bursts) still flushes IRQs and memory high-water marks. */
     int brief = point == SAMPLE_END && now.time - start->time < 10000;
     /* a session shorter than a minute: its end sample is its only one of the minute rows (log_detail_key) */
     static unsigned minutes[2];
@@ -2411,10 +2462,9 @@ void resource_sample(const char *transport, enum sample_point point)
     else if (point == SAMPLE_MINUTE)
         (*had)++;
     log_detail_key(point == SAMPLE_END && !*had);
-    if (!brief) {
+    if (!brief)
         network_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
-        irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
-    }
+    irq_sample(transport, point, now.time, *had);
     task_sample(&now);
     if (point != SAMPLE_ACTIVE) {
         memcpy(now.shown, start->shown, sizeof now.shown);

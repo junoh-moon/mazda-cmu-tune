@@ -5472,9 +5472,9 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         minute("")
         self.assertIn("memory rss_kib=aap_service.456:8400\n", self.log())
         self.assertNotIn("memory transport=wired rss_kib=", self.log())
-        # Interrupts: the counts at the start (one row each, with the name), then the minute's increase.
-        self.assertIn("irq transport=wired d=-\n", self.log())
-        self.assertIn("irq d=-\n", self.log())
+        # The wired session has ended. The wireless session is still in its first IRQ window.
+        self.assertRegex(self.log(), r"irq transport=wired elapsed_ms=\d+ d=-\n")
+        self.assertNotIn("irq elapsed_ms=", self.log())
         wait_for(lambda: "123 state active" in snap.read_text())
         counters(30)
         (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
@@ -5833,7 +5833,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.assertEqual(sum(p.endswith("/asound/cards") for p in sampled()), 1, sampled())
         self.assertIn("irq irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
-        self.logged("irq d=33:1800\n")
+        self.assertNotIn("irq elapsed_ms=", self.log())
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")
         # Every phase's resources row carries the daemon's own CPU since its start.
         # ... the log writer's stalls since the previous resources row (logw=<n over 50 ms>/<longest ms>) and
@@ -5878,6 +5878,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertNotIn(secret, log)
         tcp.close()
         self.logged("finish reason=disconnected")
+        self.assertRegex(self.log(), r"irq elapsed_ms=\d+ d=33:1800\n")
         # who ended it, as the receiver's connection saw it at the end (this fixture's kernel answers no
         # TCP_INFO: the time since the last data is unknown); the end's last 15 s of the per-second ring
         self.assertRegex(self.log(), r"\n\d+ shim_ended reason=disconnected detail=\S+ quiet_ms=-1 tcp=est\n")

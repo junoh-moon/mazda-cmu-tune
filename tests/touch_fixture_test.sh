@@ -403,50 +403,37 @@ touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$LD" ] && [ -d "$LD-1" ]'
 rm -rf "$U"/logs-*; reset
-# 3a. Publish on the first requested wait step. Record the steps so the
-# verdict checks the installer's polling interval with a fixture clock.
-cat > "$F/profiler-sleep" <<EOF
-#!/bin/sh
-printf '%s\n' "\$*" >> "$F/profiler-waits"
-[ "\$*" = 2 ] || exit 1
-[ "\$(wc -l < "$F/profiler-waits")" -eq "\$PUBLISH_AFTER" ] || exit 0
-case "\$PUBLISH_AFTER" in
-    1) [ -f "$F/tmp/cmutune-snap-now" ] || exit 1
-       echo snapshot_reason=save_logs;;
-    3) echo snapshot_uptime=180.00;;
-esac > "$F/profiler-result" || exit 1
-{ echo schema=1; cat "$F/profiler-result"; } > "$RB/boot-0001-01234567.txt"
-rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"
-EOF
-chmod +x "$F/profiler-sleep"
-# Native BusyBox can resolve its sleep applet ahead of PATH. Scope the
-# function to this copy of the real entry so menu and dialog sleeps stay real.
+# 3a. F9 mock clock (q-1206-032227-1953216): a press at 60 s waited until
+# 210 s for an older profiler, or until 400 s for a record that never appeared.
+# Advance only the touch entry's clock on sleep. Menu 5 logs its actual start.
 PROFILER_TOUCH=$U/cmutune/touch-profiler.sh
 {
-    printf 'sleep() { "%s" "$@"; }\n' "$F/profiler-sleep"
+    cat <<'EOF'
+sleep() {
+    read -r mock_up mock_rest < "$ROOT/proc/uptime"
+    mock_up=$((${mock_up%%.*} + $1))
+    printf '%s.00 1.00\n' "$mock_up" > "$ROOT/proc/uptime"
+    if [ "$PUBLISH_AT" != never ] && [ "$mock_up" -ge "$PUBLISH_AT" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then
+        mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0001-01234567.txt"
+    fi
+}
+EOF
     cat "$TOUCH_SCRIPT"
 } > "$PROFILER_TOUCH"
-printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
-TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=1 touch_run 1 0
-LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-checkv 'save early in a boot: the profiler is asked and its record is saved after one 2 s wait' '[ "$(cat "$F/profiler-waits")" = 2 ] && grep -qx snapshot_reason=save_logs "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "profiler record came after about 2 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
-rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
-# 3b. the start right after an update: the profiler still running is the earlier version's, which
-# does not know the request and publishes on step three, past the bound of
-# one step: the save waits for it and only then says saved (adv14 D04).
-printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
-: > "$F/profiler-waits"
-TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AFTER=3 CMUTUNE_SNAP_WAIT=1 touch_run 1 0
-LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-checkv 'save early, an earlier profiler that ignores the request: its record is waited for, then saved' '[ "$(cat "$F/profiler-waits")" = "$(printf "2\n2\n2")" ] && grep -qx snapshot_uptime=180.00 "$LD/cmu-tune/boot-0001-01234567.txt" && grep -q "CMU TUNE  saved" "$DLOG" && grep -q "profiler record came after about 6 s" "$LOG_U"' 'cat "$F/profiler-waits"; grep "^save" "$LOG_U"'
-rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now" "$PROFILER_TOUCH"; reset
-# 3c. a profiler that never publishes (past 400 s): its record so far is saved, labelled partial,
-# and the screen says partial before RESTART is offered (never "saved" for an incomplete save)
-printf 'schema=1\nprofiler_start=3.10\n' > "$F/tmp/cmutune-profile.4242"; echo "401.00 1.00" > "$F/proc/uptime"
-CMUTUNE_SNAP_WAIT=1 touch_run 1 0
-LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-checkv 'save, this start record never published: a partial copy, the screen says partial, not saved' 'grep -q "CMU TUNE  partial" "$DLOG" && ! grep -q "CMU TUNE  saved" "$DLOG" && cmp -s "$LD/cmu-tune/partial-cmutune-profile.4242.txt" "$F/tmp/cmutune-profile.4242" && grep -q "AA DR paused until a restart" "$DLOG"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"; cat "$DLOG"'
-rm -rf "$U"/logs-* "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; echo "123.45 100.00" > "$F/proc/uptime"; reset
+for publish_at in 210 never; do
+    echo '60.00 1.00' > "$F/proc/uptime"
+    printf 'schema=1\nprofiler_start=3.10\n' > "$F/tmp/cmutune-profile.4242"
+    TOUCH_SCRIPT=$PROFILER_TOUCH PUBLISH_AT=$publish_at touch_run 1 0
+    LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+    copy_at=$(sed -n 's/^== menu 5 exit=0 uptime=\([0-9]*\)-.*/\1/p' "$LOG_U")
+    check "save at 60 s (profiler publication: $publish_at): copy starts at 60 s (actual: $copy_at s)" '[ "$copy_at" = 60 ]'
+    checkv "save at 60 s (profiler publication: $publish_at): snapshot requested and partial copy reported" \
+        '[ -f "$F/tmp/cmutune-snap-now" ] && cmp -s "$F/tmp/cmutune-profile.4242" "$LD/cmu-tune/partial-cmutune-profile.4242.txt" &&
+         grep -q "^save: .* cmu-tune=partial aa-dr=saved$" "$LOG_U" && grep -q "CMU TUNE  partial" "$DLOG" &&
+         grep -q "AA DR paused until a restart" "$DLOG"' 'ls "$LD/cmu-tune"; grep "^save:" "$LOG_U"'
+    rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; reset
+done
+rm -f "$PROFILER_TOUCH"; echo "123.45 100.00" > "$F/proc/uptime"
 # 3d. this start's record must be on the USB before the screen says saved (adv14c E2): the real
 # SAVE LOGS functions with menu 5 replaced by a copy helper that copies what it listed (an earlier
 # boot's record) while the profiler publishes this start's record before the copy returns (the
@@ -454,16 +441,16 @@ rm -rf "$U"/logs-* "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; echo
 D2=$F/d02
 d02() {   # $1 = race | partfail; prints the screens, then the files on the USB
     rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
-    echo "401.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
+    echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
     printf 'schema=1\nprofiler_start=3.10\n' > "$D2/tmp/cmutune-profile.4242"
     printf 'schema=1\nboot=6\n' > "$D2/base/logs/boot-0006-89abcdef.txt"
-    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; MODE=%s; CMUTUNE_SNAP_WAIT=0\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$1"
+    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; MODE=%s\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$1"
       echo 'log_line() { printf "%s\n" "$1" >> "$LOG"; }; show_progress() { echo "progress: $1"; }; note() { echo "note: $1"; }'
       echo 'waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
       echo 'run_menu() { d=$USB/cmutune-logs/save-001; mkdir -p "$d"; cp "$BASE/logs/boot-0006-89abcdef.txt" "$d/"'
-      echo '    if [ "$MODE" = race ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; echo snapshot_uptime=180.00 >> "$BASE/logs/boot-0007-01234567.txt"; fi'
+      echo '    if [ "$MODE" = race ] && [ -f "$ROOT/tmp/cmutune-snap-now" ]; then echo snapshot_reason=save_logs >> "$ROOT/tmp/cmutune-profile.4242"; mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi'
       echo '    echo "Copied 1 logs to USB." > "$OUT"; }'
-      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start freeze_waa_save do_save_all; do tfn "$f"; done
+      for f in boot_logged boot_log_pending not_in logs_dir this_record same_start freeze_waa_save do_save_all; do tfn "$f"; done
       echo 'do_save_all; echo "--"; cd "$USB" && find . -type f | sort'
     } > "$D2/t.sh"
     [ "$1" != partfail ] || chmod 000 "$D2/tmp/cmutune-profile.4242"
@@ -474,41 +461,6 @@ checkv 'save: this start record published while menu 5 copied: copied after it, 
 checkv 'save: a partial copy that cannot be made: not saved, never "partial"' \
     'o=$(d02 partfail); echo "$o" | grep -q "CMU TUNE  failed" && ! echo "$o" | grep -q "partial" && ! echo "$o" | grep -q "not found"' 'd02 partfail'
 chmod 644 "$D2/tmp/cmutune-profile.4242" 2>/dev/null; rm -rf "$D2"
-# 3e. the wait for this start's record says what it waits for and for how long at most (adv14c E5,
-# hy4 E1): an earlier profiler (the start right after an update) ignores the request and publishes
-# about 180-220 s after power-on, so the wait may last until 400 s. Every window shown during the
-# wait names it, and its "Up to N s." is never less than what is still waited; each line fits 36.
-# The real functions; sleep moves the clock; the profiler publishes at $2 s (never: 0).
-d05() {   # $1 = uptime at the press, $2 = publication time; prints "<uptime> progress: <text>" and "<uptime> end"
-    rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
-    echo "$1.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
-    printf 'schema=1\n' > "$D2/tmp/cmutune-profile.4242"
-    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; PUB=%s\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$2"
-      echo 'log_line() { :; }; note() { :; }; waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
-      echo 'show_progress() { printf "%s progress: %s\n" "$(uptime_s)" "$1"; }'
-      echo 'sleep() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; u=$((u + $1)); echo "$u.00 1.00" > "$ROOT/proc/uptime"'
-      echo '    if [ "$PUB" != 0 ] && [ "$u" -ge "$PUB" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi; }'
-      echo 'logs_dir() { echo "$(uptime_s) end" >&2; return 1; }'   # the wait is over: stop here
-      for f in uptime_s boot_logged boot_log_pending freeze_waa_save do_save_all; do tfn "$f"; done
-      echo 'do_save_all 2>&1'
-    } > "$D2/t.sh"
-    $SHELL_BIN "$D2/t.sh" 2>&1
-}
-# each window during the wait: names this start's log, gives a bound that covers the rest of the wait
-wait_ok() { awk '/ end$/ {end = $1} / progress: / {t[++n] = $1; x[n] = $0} END {
-        if (end == "" || n == 0) { print "  no wait or no end"; exit 1 }
-        for (i = 1; i <= n; i++) { s = x[i]
-            if (!index(s, "Waiting for this start" "\047" "s log.")) { print "  does not say what: " s; bad = 1; continue }
-            if (!match(s, /Up to [0-9]+ s\./)) { print "  no bound: " s; bad = 1; continue }
-            b = substr(s, RSTART + 6, RLENGTH - 9) + 0
-            if (t[i] + b < end) { print "  bound " b " s at " t[i] " s, the wait ended at " end " s"; bad = 1 } }
-        exit bad }'; }
-for c in '175 0' '20 0' '20 215' '380 0'; do
-    checkv "save, an earlier profiler (press at ${c% *} s, record at ${c#* } s): the window says what it waits for and for how long" \
-        'o=$(d05 $c); printf "%s\n" "$o" | wait_ok && ! printf "%s\n" "$o" | grep -q -e "About" -e "not found" && printf "%s\n" "$o" | sed "s/^[0-9]* progress: //" | awk "{n = split(\$0, l, /\\\\n/); for (i = 1; i <= n; i++) if (length(l[i]) > 36) bad = 1} END {exit bad}"' \
-        'o=$(d05 $c); printf "%s\n" "$o"; printf "%s\n" "$o" | wait_ok'
-done
-rm -rf "$D2"
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"

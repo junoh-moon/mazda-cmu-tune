@@ -4,7 +4,7 @@
 # export carries only the boots after this one (owner request 2026-11-03,
 # validation/PRUNE_EXPORTED_LOGS_2026-11-03.md). Fail closed: nothing is
 # deleted unless every check passes, and then only the rotating journals
-# (trace.N.jsonl, collector.N.jsonl, pimu.N.jsonl and the collector's gzip
+# (trace.N.jsonl, collector.N.jsonl, older installations' pimu.N.jsonl, and the collector's gzip
 # archives collector.N.jsonl.gz, validation/LOG_COMPRESSION_2026-11-04.md, and
 # the trace archives trace.N.jsonl.gz, validation/LOG_RETENTION_10H_2026-11-13.md,
 # and the RAW stream raw.N.jsonl.gz, validation/TUNNEL_RAW_HOLD_2026-11-15.md).
@@ -58,9 +58,6 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
     { [ -e "$persist/waa/daemon.stop" ] || [ -L "$persist/waa/daemon.stop" ]; } &&
         waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
 fi
-# The old wireless latches are part of the verified evidence. Keep their
-# bytes so the same archive can be checked again by purge.
-
 # 3. Each journal is in the archive with its current size.
 case "$archive" in
     *.tar.gz)

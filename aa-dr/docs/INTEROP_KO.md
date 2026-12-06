@@ -11,8 +11,8 @@ guard는 설치할 때 두 파일의 원본 해시(`guard/normal.source.sha256`,
 - 경로: `/data_persist/mx5-aa-dr/tools/rebaseline.sh`. 메뉴 1(설치)이 함께 설치합니다. 이 파일이 없으면 rebaseline 이전 판(v1.0.3 이하)입니다.
 - 실행: `sh /data_persist/mx5-aa-dr/tools/rebaseline.sh [--check|--version]`. root 권한이 필요합니다. 인자 없이 비대화식으로 돌고 stdin을 읽지 않습니다.
 - 주차 중에만 실행합니다. CMU를 재시작하지 않습니다. OEM 파일(`sm.conf`, `sm_WCP.conf`, `autostart`)을 바꾸지 않습니다.
-- 등록은 두 trial 템플릿과 원본 핀, guard의 `persist`·`persist-state`를 새로 쓰고 이전 증거는 최근 세 묶음까지 보관합니다. 기존 무선 후보는 다시 만들거나 무효화하고 파생 설정도 갱신합니다. 다음 probation 부팅이 짧았으면 다시 시도하며, 확인 전 리셋은 무선 후보 부팅이면 `failed_wireless`, AA DR 자체 부팅이면 `tripped:probation`으로 판정합니다. contract는 1입니다.
-- 바꾸지 않는 것: guard trip, 런타임 중지 요청(`logs/disable-next-start`), 소유자 스위치 표식(`*-off`), 휴대폰 채널 설정. 메뉴 1이 설치한 것과 다른 preload 바이트(`installed.txt`의 해시)나 설정(`mx5dr.conf`)은 승인하지 않습니다.
+- 등록은 두 trial 템플릿과 원본 핀, guard의 `persist`·`persist-state`를 새로 쓰고 이전 증거는 최근 세 묶음까지 보관합니다. 기존 무선 후보는 다시 만들거나 무효화하고 파생 설정도 갱신합니다. 무선 부팅 중 CMU가 리셋되면 가드는 `failed_wireless`를 기록하며 다음 부팅에서도 무선을 선택합니다. contract는 1입니다.
+- 재등록은 guard trip, AA DR의 런타임 중지 요청(`logs/disable-next-start`), 소유자 스위치 표식(`*-off`)을 보존합니다. 메뉴 1이 설치한 것과 다른 preload 바이트(`installed.txt`의 해시)나 설정(`mx5dr.conf`)은 승인하지 않습니다.
 - 잠금: mount lock `/tmp/.mx5dr-mount.lock`(`flock -n`)과 설치 lock(`/data_persist/.mx5dr-install-lock`)을 쓰며 기다리지 않습니다. 이미 잡혀 있으면 바로 `precheck_failed:locked`로 끝납니다. **호출하는 쪽은 mount lock을 쥔 채 부르면 안 됩니다.**
 - guard 한 번은 10초 상한입니다. 바뀐 등록에서는 status/check/enable/verify 및 필요한 무선 처리를 합니다. 이 부팅의 무선 정지가 필요하면 실행기·데몬 잠금을 합쳐 120초까지 기다리고, 수신기 정리는 별도 100초 제한이 있어 전체 등록 시간은 40초를 넘을 수 있습니다.
 - 출력: 등록과 `--check`에서 stdout의 마지막 줄은 언제나 `result=` 한 줄입니다. 진단 문구는 그 앞 줄과 stderr에 나옵니다. 형식을 보장하는 것은 `result=` 줄뿐입니다.
@@ -71,4 +71,4 @@ contract 1로 옮기기 전의 mazda-cmu-tune 0.1.x는 `printf '1\n0\n' | sh tri
 
 USB의 무선 멤버를 다시 읽어 검증한 뒤 최종 아카이브와 `.sha256`을 게시합니다. 동기화와 차량의 `/data_persist/waa/export.verified` 기록을 마친 뒤 `wireless_export=verified`가 나옵니다. 이 영수증은 아카이브 이름·SHA-256과 지정한 상태 파일 목록의 해시를 담습니다. 메뉴 6은 USB 루트와 `logs-*/aa-dr/`에서 대조하므로 둘을 함께 보관하십시오. `.partial`은 미완료입니다.
 
-검증을 마친 메뉴 3은 사본과 여전히 같은 OEM 보관 조각을 차에서 회수하고, 조건을 충족하면 무선 리셋 차단 표식도 지웁니다. 다음 데몬 시작에서는 영수증의 해시와 일치하는 닫힌 `daemon.log.1`을 회수합니다.
+검증을 마친 메뉴 3은 사본과 여전히 같은 OEM 보관 조각을 차에서 회수합니다. 구버전의 무선 장애 기록은 메뉴 6에서 같은 아카이브를 다시 검증할 수 있도록 보존합니다. 다음 데몬 시작에서는 영수증의 해시와 일치하는 닫힌 `daemon.log.1`을 회수합니다.

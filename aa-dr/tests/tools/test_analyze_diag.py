@@ -138,6 +138,15 @@ def diagnostic_drive_v2(arm="CAP", boot_id=BOOT):
     return out
 
 
+def legacy_view(report):
+    # The SAVE LOGS wireless DNS section (8c6eb1d8) is newer than the 5763025 baseline; a trace
+    # without wireless logs reports it as unavailable. Everything else must stay byte-identical.
+    report = dict(report)
+    dns = report.pop("wireless_dns")
+    assert dns["verdict"] == "unavailable" and not dns["sessions"], dns
+    return report
+
+
 def consume(rows, module=audit):
     a = module.Auditor()
     for index, row in enumerate(rows):
@@ -490,7 +499,7 @@ class DiagnosticAnalyzeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             path = Path(tmp) / "trace.0.jsonl"
             for rows in fixtures:
-                self.assertEqual(json.dumps(consume(copy.deepcopy(rows))),
+                self.assertEqual(json.dumps(legacy_view(consume(copy.deepcopy(rows)))),
                                  json.dumps(consume(copy.deepcopy(rows), baseline)))
                 path.write_text("".join(json.dumps(r) + "\n" for r in rows))
                 for args in ([str(path)], ["--json", str(path)]):
@@ -499,7 +508,11 @@ class DiagnosticAnalyzeTests(unittest.TestCase):
                         out = io.StringIO()
                         with contextlib.redirect_stdout(out):
                             code = module.main(args)
-                        outputs.append((code, out.getvalue().encode()))
+                        text = out.getvalue()
+                        if module is audit and "--json" in args:  # main's own dump, without the newer section
+                            text = json.dumps(legacy_view(json.loads(text)), ensure_ascii=False, indent=2,
+                                              allow_nan=False) + "\n"
+                        outputs.append((code, text.encode()))
                     self.assertEqual(outputs[0], outputs[1])
 
 

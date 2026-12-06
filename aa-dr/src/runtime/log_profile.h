@@ -31,7 +31,8 @@
 //    Paced drain (2026-10-08): the first persistent BETA drive flushed the
 //    ~400 KiB window (about 1100 rows) in one burst at every GPS loss and
 //    return; the writer drained it at about 350-630 rows/s, so the journal
-//    lag guard withdrew BETA provenance exactly when BETA should engage.
+//    lag guard (removed 2026-12-06) withdrew BETA provenance exactly when
+//    BETA should engage.
 //    Now the marker is written at the event and the window rows follow at
 //    most DRAIN_ROWS_PER_S (token bucket, DRAIN_BURST rows) from pump(),
 //    which the worker calls every turn and which waits while the journal
@@ -300,12 +301,6 @@ public:
         raw(s,now,emit,context,beta_live_);
     }
     bool beta_live() const { return beta_live_; }
-    // The journal lag guard's state (runtime.cpp journal_current). While it
-    // is false, raw-context POSITION rows are diagnostic class even while
-    // BETA is live: no replacement can be selected then, and a long storage
-    // stall must not fill the evidence ring with FIX rows (2026-10-07). Read
-    // when a row is emitted, so window rows buffered earlier follow it too.
-    void set_journal_current(bool current) { journal_current_=current; }
     // Every accepted motion event, for the digest statistics.
     void motion(const navigation::RawEvent& e) {
         if(total_events_!=UINT64_MAX)++total_events_;
@@ -418,7 +413,7 @@ private:
             }
         }
         ++window_written_;
-        emit(context,scratch_,evidence && journal_current_?unsigned(ROW_KEEP):other);
+        emit(context,scratch_,evidence?unsigned(ROW_KEEP):other);
     }
     static bool periodic_due(uint64_t last,uint64_t now) {
         return !last || now<last || now-last>=PERIODIC_NS;
@@ -444,11 +439,11 @@ private:
         // them behind the window hid them from the lag guard for ~7 s).
         if(sink_) {
             // Evidence keeps its prompt path; everything else is streamed.
-            if(now<raw_until_ && evidence && journal_current_) { ++raw_direct_;emit(context,s,ROW_KEEP);return; }
+            if(now<raw_until_ && evidence) { ++raw_direct_;emit(context,s,ROW_KEEP);return; }
             ++raw_streamed_;sink_(sink_context_,s,strlen(s),now);return;
         }
         if(now<raw_until_) {
-            ++raw_direct_;emit(context,s,evidence && journal_current_?ROW_KEEP:ROW_RAW);return;
+            ++raw_direct_;emit(context,s,evidence?ROW_KEEP:ROW_RAW);return;
         }
         if(!cap_) { ++suppressed_[S_RAW_DROPPED];return; }
         const size_t n=strlen(s),total=HEADER+n;
@@ -647,7 +642,7 @@ private:
         draining_=false;drain_last_ns_=drain_tokens_=0;drains_done_=window_written_=0;
         last_health_=last_shadow_=last_calibration_=last_summary_=0;
         for(unsigned i=0;i<S_COUNT;++i) { fault_since_[i]=0;fault_rows_[i]=0; }
-        have_class_=false;last_class_=0;beta_live_=false;journal_current_=true;have_motion_=false;epoch_=last_seq_=last_motion_ns_=0;total_events_=0;
+        have_class_=false;last_class_=0;beta_live_=false;have_motion_=false;epoch_=last_seq_=last_motion_ns_=0;total_events_=0;
         for(unsigned i=0;i<3;++i)last_received_[i]=0;
         reverse_value_=-1;trigger_[0]=0;
         yaw_.reset();chan_.reset();
@@ -698,7 +693,7 @@ private:
     uint64_t last_health_,last_shadow_,last_calibration_,last_summary_;
     uint64_t fault_since_[S_COUNT];unsigned fault_rows_[S_COUNT];
     uint64_t suppressed_[S_COUNT];
-    bool have_class_;unsigned last_class_;bool beta_live_;bool journal_current_;
+    bool have_class_;unsigned last_class_;bool beta_live_;
     // digest period
     uint64_t total_events_,since_,period_events_,kind_events_[3],seq_gaps_,max_gap_ns_,first_seq_;
     bool have_motion_;uint64_t epoch_,last_seq_,last_motion_ns_,last_received_[3];

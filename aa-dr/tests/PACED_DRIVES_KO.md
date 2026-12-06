@@ -235,7 +235,7 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   (hook reached, injected 300 ms later, mailbox stop, release) completed
   plus a 2 s tail, bounded by the same authored budget; `g3fault_miss`
   names the miss with the newest tick's idle-rule reason
-  (`mx5dr_test_g3_block`, step-clock builds only) and `journal_current`.
+  (`mx5dr_test_g3_block`, step-clock builds only).
 
 ## Shared runs and physical lane
 

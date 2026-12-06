@@ -71,7 +71,7 @@ public:
     // Outside holds a block is released when full or after 60 s.
     static const uint64_t OPEN_MAX_NS=60000000000ULL;
     // The G3 store's idle bound (G3_WRITER_IDLE_LAG_NS): above the writer's
-    // own 250 ms age flush, well below the 1.5 s lag guard.
+    // own 250 ms age flush.
     static const uint64_t RELEASE_LAG_NS=300000000ULL;
     static const uint64_t FILE_BYTES=4ULL*1024*1024;
     // 64 MiB: ten hours at the full raw rate down to a 4.2x ratio

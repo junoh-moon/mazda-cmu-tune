@@ -289,7 +289,7 @@ static void wait_g3_store(bool allow_held) {
     }
 }
 // S125k (test-side): when a hold_fsync drive misses the held fsync, print its
-// own G3 journal rows plus the journal lag and RAW window rows (the strict
+// own G3 journal rows plus the RAW window rows (the strict
 // idle-rule gates the tick evaluates) to stderr so the failure names the event
 // that did not happen and the authored step it was late for.
 static void dump_g3_rows(const std::string& logs) {
@@ -299,7 +299,6 @@ static void dump_g3_rows(const std::string& logs) {
         std::string l;
         while(std::getline(f,l))
             if(l.find("\"kind\":\"g3_")!=std::string::npos ||
-               l.find("\"kind\":\"beta_journal_lag\"")!=std::string::npos ||
                l.find("\"kind\":\"raw_window\"")!=std::string::npos)
                 fprintf(stderr,"g3row trace.%d %s\n",k,l.c_str());
     }
@@ -553,8 +552,7 @@ static bool wait_worker_ready(const std::string& logs) {
 }
 
 // g3_cancel / g3_garage (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md, third
-// fix round): the journal writer kept up (no beta_journal_lag "lagging" row)
-// and the worker's beta_summary rows came at most 1.6 s apart. This is a
+// fix round): the worker's beta_summary rows came at most 1.6 s apart. This is a
 // wall-clock assertion about the journal writer and worker threads getting
 // CPU; each scenario failed it once in a heavily loaded host run (5 of 5
 // passed on a quiet host). The threshold is unchanged; a failure here alone
@@ -562,14 +560,14 @@ static bool wait_worker_ready(const std::string& logs) {
 // every logic assertion of the scenario passed), and
 // tests/runtime/run_worker_beta_timing.sh retries it at most 2 more times
 // and logs each retry (as tests/run_arm_timing.sh does on ARM).
-static bool lag_check(const std::string& scenario,bool lagging,uint64_t max_summary_gap) {
-    if(!lagging && max_summary_gap<1600000000ULL)return false;
+static bool lag_check(const std::string& scenario,uint64_t max_summary_gap) {
+    if(max_summary_gap<1600000000ULL)return false;
     char load[64]="-";
     FILE* f=fopen("/proc/loadavg","r");
     if(f) { if(!fgets(load,sizeof load,f))strcpy(load,"-");fclose(f); }
     load[strcspn(load,"\n")]=0;
-    printf("%s: timing check failed: lagging=%d max_summary_gap_ms=%llu (limit 1600) loadavg=%s\n",scenario.c_str(),
-           int(lagging),(unsigned long long)(max_summary_gap/1000000ULL),load);
+    printf("%s: timing check failed: max_summary_gap_ms=%llu (limit 1600) loadavg=%s\n",scenario.c_str(),
+           (unsigned long long)(max_summary_gap/1000000ULL),load);
     return true;
 }
 static bool timing_inconclusive=false;
@@ -1005,12 +1003,12 @@ int main(int argc,char** argv) {
             if(w_key!=w_last) {
                 w_last=w_key;
                 fprintf(stderr,
-                        "g3watch ms=%u t=%d wall_ms=%.1f pending=%u hook=%d calls=%u stop=%u runs=%llu stage=%d seq=%u jc=%u blk=%s\n",
+                        "g3watch ms=%u t=%d wall_ms=%.1f pending=%u hook=%d calls=%u stop=%u runs=%llu stage=%d seq=%u blk=%s\n",
                         ms,int(ms)-(shifted?int(PRELUDE):0),(fixture_sender_clock_ns()-start)/1e6,
                         g3_mailbox.pending.load(),hook_active.load(),hook_calls.load(),
                         g3_mailbox.stop.load(),(unsigned long long)g3_mailbox.runs.load(),
                         g3_mailbox.done_stage.load(),g3_mailbox.done_seq.load(),
-                        journal_current.load(),blk?blk:"-");
+                        blk?blk:"-");
             }
             // S125m: the turn being judged is the one that acknowledged the
             // previous step: its seam value and mailbox state are final
@@ -2037,7 +2035,7 @@ int main(int argc,char** argv) {
         // return from NO_FIX. The writer and worker keep up through the fsync.
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         bool boot_field=false,missing=false,failed=false,armed_after_nofix=false,written_while_replacing=false;
-        bool lagging=false,prev_row=false;
+        bool prev_row=false;
         unsigned written=0,written_sync=0,cancelled=0,cancelled_rename=0;double latency_ms=0,cancel_latency_ms=0;
         std::vector<std::string> garage_rows;
         std::string cancel_why,early_off_write,missing_sensor_reset;
@@ -2065,7 +2063,6 @@ int main(int argc,char** argv) {
                 }
                 state=to;
             }
-            if(line.find("{\"kind\":\"beta_journal_lag\"")==0 && line.find("\"event\":\"lagging\"")!=std::string::npos)lagging=true;
             if(line.find("{\"kind\":\"beta_summary\"")==0) {
                 const size_t at=line.find("\"mono_ns\":");
                 const uint64_t t=strtoull(line.c_str()+at+10,0,10);
@@ -2135,9 +2132,9 @@ int main(int argc,char** argv) {
             // The write was in flight when the GPS was lost and was cancelled
             // before its rename; nothing was stored; writer and worker kept up.
             const uint64_t begun=cancel_end-uint64_t(cancel_latency_ms*1e6);
-            printf("g3_cancel: cancelled_at_rename=%u why=%s latency_ms=%.0f begun_before_loss=%d short_writes=%u max_summary_gap_ms=%llu lagging=%d\n",
+            printf("g3_cancel: cancelled_at_rename=%u why=%s latency_ms=%.0f begun_before_loss=%d short_writes=%u max_summary_gap_ms=%llu\n",
                    cancelled_rename,cancel_why.c_str(),cancel_latency_ms,int(begun<lost_ns),written,
-                   (unsigned long long)(max_summary_gap/1000000ULL),int(lagging));
+                   (unsigned long long)(max_summary_gap/1000000ULL));
             // The cancel reason is the condition injected: BETA replacing.
             assert(cancelled_rename==1 && cancel_why=="beta_replacing" && cancel_latency_ms>=2900 && lost_ns &&
                    begun<lost_ns);
@@ -2173,13 +2170,13 @@ int main(int argc,char** argv) {
                                   g3_mailbox.done_stage.load()==mx5::runtime::G3_IO_CANCELLED) &&
                                  g3_mailbox.done_step.load()==mx5::runtime::G3_STEP_RENAME)));
             assert(now_load==mx5::runtime::G3_LOAD_OK && now_stored.seq==1 && temp_absent);
-            timing_inconclusive=lag_check(scenario,lagging,max_summary_gap);
+            timing_inconclusive=lag_check(scenario,max_summary_gap);
         } else if(g3_move) {
             // The car drove off (a wheel above zero) during the blocked fsync
             // step: cancelled before the rename, nothing stored.
             printf("g3_move input: yaw_gap_ms=%.1f gap_start_ms=%.1f hook_calls=%d hook_seen_ms=%d "
-                   "capture_stop_ms=%.1f lagging=%d\n",move_yaw_gap_ns/1e6,(move_yaw_gap_start-start)/1e6,
-                   hook_calls.load(),g3_inject_t<0?-1:g3_inject_t+int(PRELUDE),(stop_begin-start)/1e6,int(lagging));
+                   "capture_stop_ms=%.1f\n",move_yaw_gap_ns/1e6,(move_yaw_gap_start-start)/1e6,
+                   hook_calls.load(),g3_inject_t<0?-1:g3_inject_t+int(PRELUDE),(stop_begin-start)/1e6);
             printf("g3_move: cancelled_at_rename=%u why=%s latency_ms=%.0f\n",cancelled_rename,cancel_why.c_str(),
                    cancel_latency_ms);
             const bool temp_absent=access((logs+"/"+mx5::runtime::G3_STORE_TEMP).c_str(),F_OK)!=0;
@@ -2198,7 +2195,7 @@ int main(int argc,char** argv) {
                 assert(cancelled_rename==1 && cancel_why=="wheels_moving" && cancel_latency_ms>=2900);
                 assert(written==1 && !written_sync && load==mx5::runtime::G3_LOAD_OK && stored.seq==1 && temp_absent);
             }
-            assert(!lagging && max_summary_gap<1600000000ULL);
+            assert(max_summary_gap<1600000000ULL);
         } else if(scenario=="g3_stop") {
             assert(written==1 && !written_sync && load==mx5::runtime::G3_LOAD_OK && stored.seq==1);
         } else if(scenario=="g3_fault") {
@@ -2243,11 +2240,11 @@ int main(int argc,char** argv) {
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ENGAGED,clock_ns(0),true,true),"no_writer"));
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_SPEED_ENGAGED,clock_ns(0),false,true),"no_writer"));
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ENGAGED,clock_ns(0),true,false),"beta_replacing"));
-            timing_inconclusive=lag_check(scenario,lagging,max_summary_gap);   // last: every logic check above ran
+            timing_inconclusive=lag_check(scenario,max_summary_gap);   // last: every logic check above ran
         } else if(scenario=="g3_park") {
-            printf("g3_park: written=%u with_fsync=%u hook_calls=%d last_latency_ms=%.0f max_summary_gap_ms=%llu lagging=%d fsyncs=%u\n",
+            printf("g3_park: written=%u with_fsync=%u hook_calls=%d last_latency_ms=%.0f max_summary_gap_ms=%llu fsyncs=%u\n",
                    written,written_sync,hook_calls.load(),latency_ms,(unsigned long long)(max_summary_gap/1000000ULL),
-                   int(lagging),completed_store_fsyncs.load());
+                   completed_store_fsyncs.load());
             // Review P1: the previous-product-boot token is swapped also with
             // the g3-garage-off marker (this scenario runs with it).
             { char boot[37];mx5::runtime::read_boot_id(boot);
@@ -2258,7 +2255,7 @@ int main(int argc,char** argv) {
             assert(written==2 && written_sync==1 && hook_calls.load()==1 && latency_ms>=2900 &&
                    load==mx5::runtime::G3_LOAD_OK && stored.state=='S' &&
                    stored.seq==2 && stored.flags==(mx5::runtime::G3_FLAG_HEADING|mx5::runtime::G3_FLAG_POSITION));
-            assert(!lagging && max_summary_gap<1600000000ULL);
+            assert(max_summary_gap<1600000000ULL);
             // The idle rule as the worker evaluates it (store thread running).
             Journal plain(root);
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ENGAGED,clock_ns(0)),"beta_replacing"));
@@ -2266,9 +2263,6 @@ int main(int argc,char** argv) {
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_SPEED_ENGAGED,clock_ns(0)),"beta_replacing"));
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_NO_FIX,clock_ns(0)),"beta_replacing"));
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ARMED,clock_ns(0)),"no_writer"));
-            journal_current.store(0);
-            assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ARMED,clock_ns(0)),"journal_lagging"));
-            journal_current.store(1);
         } else if(reset_scenario) {
             // No stop of >= 15 s: nothing is stored.
             assert(!written && !written_sync && load==mx5::runtime::G3_LOAD_MISSING);

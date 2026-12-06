@@ -95,28 +95,24 @@ volatile uint32_t audit_fault = 0;
 // observes the failure. Constant-initialized; never set back to 1 in a boot.
 std::atomic<unsigned> journal_ok(1);
 static_assert(ATOMIC_INT_LOCK_FREE==2,"journal_ok is read by OEM threads");
-// 1 while the journal writer keeps up. A storage stall no longer blocks the
-// worker (the writer thread does the I/O), so without this a long eMMC stall
-// would keep BETA replacing while its evidence rows sit only in RAM. The
-// worker lowers it when the oldest unflushed row is older than
-// JOURNAL_LAG_LIMIT_NS and raises it again below JOURNAL_LAG_CLEAR_NS
-// (hysteresis, not sticky). provenance() reads it lock-free with journal_ok.
-std::atomic<unsigned> journal_current(1);
-const uint64_t JOURNAL_LAG_LIMIT_NS=1500000000ULL;
-const uint64_t JOURNAL_LAG_CLEAR_NS=500000000ULL;
+// The journal lag guard (BETA withheld while the oldest unwritten row was
+// older than 1.5 s, 2026-10-07) was removed on 2026-12-06: in 52 h of driving
+// it fired 93 times, 25 of them withdrawing BETA for 0.1-2.1 s in a tunnel,
+// and it guarded only log completeness, never the driver
+// (private/research/aadr-guards-20261206/NOTES.md). A storage stall long
+// enough to fill the evidence ring still fails the journal (OBSERVE).
 // Record-only drive data rows (log_profile.h set_record_gate, 2026-10-13):
 // written only while the prompt rows are younger than this and the
 // diagnostic+evidence rings hold at most RECORD_QUEUE_BYTES; otherwise the
 // row is dropped and counted. A record row therefore never waits behind a
 // backlog and never makes the diagnostic ring drop an older row.
-const uint64_t RECORD_LAG_NS=JOURNAL_LAG_CLEAR_NS;
+const uint64_t RECORD_LAG_NS=500000000ULL;
 const size_t RECORD_QUEUE_BYTES=65536;
 // The writer fflushes on its own once the oldest row handed to stdio since
 // the last fflush is this old (2026-10-07 follow-up). Rows in the stdio
 // buffer count as journal lag, so without it the steady-state lag rose to the
-// worker's 1 s flush period, leaving about 0.4 s of margin to
-// JOURNAL_LAG_LIMIT_NS. At most about 4 fflush calls per second; fsync policy
-// unchanged (capture stop only).
+// worker's 1 s flush period. At most about 4 fflush calls per second; fsync
+// policy unchanged (capture stop only).
 const uint64_t JOURNAL_FLUSH_MAX_AGE_NS=250000000ULL;
 mx5::runtime::Config config = {0, 8388608, 3, 1000, false, mx5::runtime::LOG_PROFILE_FULL};
 const char *boot_result = "not_attempted";
@@ -199,9 +195,7 @@ bool pop(A::Observation *out) { return queue.pop(out); }
 // Domain::QUALIFIED; see beta_provenance() for what each field means.
 bool provenance(void *, const A::PositionContext& context, A::Provenance *out, void *) {
   // A failed journal can no longer record the evidence of a replacement.
-  // A journal that is not writing its rows promptly withholds BETA too.
-  if (!journal_ok.load(std::memory_order_acquire) ||
-      !journal_current.load(std::memory_order_acquire)) { memset(out, 0, sizeof *out); return false; }
+  if (!journal_ok.load(std::memory_order_acquire)) { memset(out, 0, sizeof *out); return false; }
   if (mx5::runtime::beta_provenance(beta_shared, out)) return true;
   memset(out, 0, sizeof *out);
   if(!context.lds_association ||
@@ -532,45 +526,37 @@ struct Journal {
   void line(const char *s,uint64_t now=0) {
     if (failed)
       return;
-    if (filter) { sync_filter(); filter->row(s,now?now:clock_ns(0),emit_to,this); return; }
+    if (filter) { filter->row(s,now?now:clock_ns(0),emit_to,this); return; }
     emit(s);
   }
   // A formatted POSITION/SEND observation row (the profile needs its values).
-  // While the lag guard holds journal_current at 0 no POSITION can select a
-  // replacement (provenance() refuses), so a FIX-class POSITION row is
-  // queued as a diagnostic row: a long storage stall then drops old FIX rows
-  // instead of filling the evidence ring and failing the journal. LOST and
-  // NO_FIX rows stay evidence. Restored when the guard recovers (2026-10-07).
   void observation_line(const char *s, const A::Observation& o) {
     if (failed)
       return;
-    if (filter) { sync_filter(); filter->observation(s, o, clock_ns(0), emit_to, this); return; }
-    emit(s, o.kind == A::Observation::POSITION && o.position_class == A::POSITION_FIX &&
-                !journal_current.load(std::memory_order_acquire) ?
-            mx5::runtime::PersistentLog::ROW_RAW : mx5::runtime::PersistentLog::ROW_KEEP);
+    if (filter) { filter->observation(s, o, clock_ns(0), emit_to, this); return; }
+    emit(s, mx5::runtime::PersistentLog::ROW_KEEP);
   }
   // Every accepted motion event (digest statistics of the quiet profile).
   void note_motion(const N::RawEvent& e) { if (filter) filter->motion(e); }
   // One VIM side-channel datagram (0: rejected). Logging only.
   void note_channels(const N::ChanBatch* b) { if (filter && !failed) filter->channels(b); }
-  void tick(uint64_t now) { if (filter && !failed) { sync_filter(); filter->tick(now, emit_to, this); } }
+  void tick(uint64_t now) { if (filter && !failed) filter->tick(now, emit_to, this); }
   // Every worker turn: the quiet profile's paced RAW window drain. It
   // waits while rows that must be durable promptly are still queued.
   void pump(uint64_t now) {
-    if (filter && !failed && filter->draining()) { sync_filter(); filter->pump(now, emit_to, this, bulk_ready, this); }
+    if (filter && !failed && filter->draining()) filter->pump(now, emit_to, this, bulk_ready, this);
   }
   static bool bulk_ready(void* journal) {
     Journal& j = *static_cast<Journal*>(journal);
     return !j.writer || journal_writer_bulk_ready(j.writer);
   }
-  void sync_filter() { filter->set_journal_current(journal_current.load(std::memory_order_acquire) != 0); }
   // The drive data row gate (RECORD_LAG_NS): a DriveRecordLog::Gate
   // reason. Without a writer thread (start failed, synchronous journal)
   // the rows are never written from the worker.
   static unsigned record_gate(void* journal) {
     typedef mx5::runtime::DriveRecordLog D;
     Journal& j = *static_cast<Journal*>(journal);
-    if (j.failed || !journal_current.load(std::memory_order_acquire)) return D::GATE_JOURNAL;
+    if (j.failed) return D::GATE_JOURNAL;
     if (!j.writer) return D::GATE_NO_WRITER;
     return journal_writer_record_gate(j.writer, clock_ns(0));
   }
@@ -963,34 +949,6 @@ void test_mark_journal(JournalWriter* writer) {
 std::atomic<const char*> mx5dr_test_g3_block(0);
 #endif
 
-// Worker, every turn (BETA only): the journal lag guard described at
-// journal_current. Lowering also revokes the adapter generation so a stored
-// candidate cannot be selected by a POSITION that read provenance earlier.
-// The row is BETA evidence (never dropped by the ring); while the writer is
-// stalled it waits in RAM like every other row.
-void journal_lag_guard(Journal& j,uint64_t now) {
-  if(!j.writer || j.failed)return;
-  const JournalLag lag=journal_writer_lag(j.writer,now);
-  const bool current=journal_current.load(std::memory_order_acquire)!=0;
-  const char* event=0;
-  if(current && lag.oldest_ns>JOURNAL_LAG_LIMIT_NS) {
-    journal_current.store(0,std::memory_order_release);
-    A::invalidate();
-    event="lagging";
-  } else if(!current && lag.oldest_ns<JOURNAL_LAG_CLEAR_NS) {
-    journal_current.store(1,std::memory_order_release);
-    event="current";
-  }
-  if(!event)return;
-  char line[400];
-  const int n=snprintf(line,sizeof line,
-      "{\"kind\":\"beta_journal_lag\",\"mono_ns\":%llu,\"domain\":\"beta\",\"assist_ready\":false,"
-      "\"event\":\"%s\",\"lag_ms\":%llu,\"unwritten_rows\":%llu,\"limit_ms\":%llu,\"clear_ms\":%llu}",
-      (unsigned long long)now,event,(unsigned long long)(lag.oldest_ns/1000000ULL),
-      (unsigned long long)lag.unwritten_rows,(unsigned long long)(JOURNAL_LAG_LIMIT_NS/1000000ULL),
-      (unsigned long long)(JOURNAL_LAG_CLEAR_NS/1000000ULL));
-  if(n>0 && size_t(n)<sizeof line)j.line(line);else j.fail();
-}
 // G3 record-only store (g3_heading.h, validation/G3_RECORD_ONLY_2026-10-11.md).
 // The parked heading record is written by its own detached slow thread, never
 // by the worker, an OEM thread or the journal writer (review H1): one-slot
@@ -1016,8 +974,7 @@ bool g3_store_thread(const char* root) {
   g3_mailbox.started.store(1,std::memory_order_release);
   return true;
 }
-// BETA states in which provenance (and so the replacement) depends on
-// journal_current: no store I/O then.
+// BETA states in which BETA may replace a send: no store I/O then.
 bool g3_beta_replacing(mx5::runtime::BetaState s) {
   return s==mx5::runtime::BETA_GPS_LOST || s==mx5::runtime::BETA_ENGAGED ||
          s==mx5::runtime::BETA_NO_FIX || s==mx5::runtime::BETA_SPEED_ENGAGED;
@@ -1036,17 +993,16 @@ const char* g3_io_block(const Journal& j,mx5::runtime::BetaState state,uint64_t 
   const bool draining=(j.filter && j.filter->draining()) ||
       (j.writer && (strict?!journal_writer_bulk_ready(j.writer):journal_writer_bulk_pending(j.writer)));
   return mx5::runtime::g3_io_block_reason(g3_mailbox.started.load(std::memory_order_acquire)!=0,
-      !garage && g3_beta_replacing(state),journal_current.load(std::memory_order_acquire)!=0,j.writer!=0 && !j.failed,
+      !garage && g3_beta_replacing(state),j.writer!=0 && !j.failed,
       draining,lag.oldest_ns);
 }
 // RAW stream (raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md), every
 // worker turn: live = BETA may replace (the hold); the release gate also
-// needs a current journal whose writer lag is below RELEASE_LAG_NS. Then the
+// needs a journal writer lag below RELEASE_LAG_NS. Then the
 // stream's own rows (raw_hold, raw_release, raw_dropped) go to the journal.
 void raw_turn(Journal& j,bool live,uint64_t now) {
   if(!j.raw || j.failed)return;
-  const bool lag_ok=journal_current.load(std::memory_order_acquire)!=0 &&
-      journal_writer_lag(j.writer,now).oldest_ns<mx5::runtime::RawHold::RELEASE_LAG_NS;
+  const bool lag_ok=journal_writer_lag(j.writer,now).oldest_ns<mx5::runtime::RawHold::RELEASE_LAG_NS;
   j.raw->turn(live,lag_ok,now);
   char line[640];
   while(j.raw->next_row(line,sizeof line,now))j.line(line);
@@ -2041,7 +1997,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     const uint64_t turn_step=stepped_turn?mx5dr_test_step_id.load(std::memory_order_acquire):0;
 #endif
     j.poll();   // adopt a writer-thread failure before any decision below
-    if(beta_requested)journal_lag_guard(j,clock_ns(0));
     const uint64_t cutoff=clock_ns(0);
     source.advance(cutoff);
     // The first LDS submission discovers its bus before issuing the request.
@@ -2285,7 +2240,6 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       if(const char* due=g3.token_sync_due(g3_sample_now.beta_replacing))g3_token_terminal(j,g3,root,boot_id,due);
       mx5::runtime::G3SendView view;
       view.now=g3_now;view.journal_ok=!j.failed;
-      view.journal_current=journal_current.load(std::memory_order_acquire)!=0;
       view.beta_live=beta.live();view.beta_armed=beta.state()==mx5::runtime::BETA_ARMED;
       view.adapter_ok=!A::faulted() && A::mode()==A::BETA && !A::beta_held();
       view.source_epoch=beta_shared.source_epoch.load(std::memory_order_acquire);

@@ -917,10 +917,10 @@ void g3_turn(uint64_t now) {
     R::g3_pre_session(sample, g3_watch);
     // --g3-garage on: the runtime's garage idle rule (a write without fsync
     // may run while BETA replaces; the tracker requests no fsync then).
-    // The runtime's g3_io_block with a store thread, a current journal, a
-    // writer and no drain; only the replacing state and the lag vary.
+    // The runtime's g3_io_block with a store thread, a writer and no
+    // drain; only the replacing state and the lag vary.
     g3.tick(g3_journal, sample, found ? &course : 0,
-            R::g3_io_block_reason(true, sample.beta_replacing && !opt.g3_garage, true, true, false,
+            R::g3_io_block_reason(true, sample.beta_replacing && !opt.g3_garage, true, false,
                                   opt.writer_lag_ns));
     // runtime.cpp g3_pump: a rule F taint end cancels the in-flight write.
     if (g3_job.active) {
@@ -960,7 +960,7 @@ void g3_turn(uint64_t now) {
     // runtime.cpp: the bearing send after the tracker (journal always current here).
     if (opt.g3_send) {
         R::G3SendView v;
-        v.now = now; v.journal_ok = !journal.failed; v.journal_current = true;
+        v.now = now; v.journal_ok = !journal.failed;
         v.beta_live = beta->live(); v.beta_armed = beta->state() == R::BETA_ARMED;
         v.adapter_ok = !A::faulted() && A::mode() == A::BETA && !A::beta_held();
         v.source_epoch = shared.source_epoch.load(); v.session_epoch = shared.storage_epoch.load();

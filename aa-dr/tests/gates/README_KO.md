@@ -81,7 +81,7 @@ v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026
 
 ### G10 — `g10_soak.sh` + `soak_worker.cpp` (soak)
 - 방법: (1) 하나의 오래 사는 ARM(qemu-arm) 프로세스에서 실제 BETA 런타임 워커 스레드·저널 기록 스레드·모션 소켓·어댑터 POSITION/SEND를 제품 옵션(모드 5, persistent 로그 프로파일, 세션 관측 거절)으로 벽시계에 맞춰 돌립니다. `tests/runtime/test_worker_beta.cpp`의 작성된 OEM 끝점과 요청 판독기를 포함으로 재사용합니다. 36 km/h 직진, 12 s GPS fix(앵커는 10 s 필요) 뒤 5~29 s GPS 상실(BETA가 교체)과 복귀를 반복하고, 작은 trace 고리(256 KiB × 3)로 회전을 계속 일으킵니다. (2) 짧은 부팅 N회: 정확한 ARM `worker-beta-test` 시나리오(main budget nofix silence contradict fault no_anchor withdrawn_class cadence_gap nofix_rearm disable)를 각각 새 프로세스로.
-- 증명: 저널 지연 가드 작동(가장 오래된 미기록 행 > 1.5 s, `journal_current` 1→0) 0회와 보존된 `beta_journal_lag lagging` 행 0개, 첫 앵커 뒤 모든 터널에서 교체 송신, trace 파일 3개 이하·각 파일 상한 이하, 힙 사용량(mallinfo)이 실행 25 % 시점 대비 끝에서 1 MiB 이하 증가, 단언 실패(중단) 없음, 짧은 부팅 모두 종료 0(77은 시간 단언 불확정으로 실패에 셈).
+- 증명: 첫 앵커 뒤 모든 터널에서 교체 송신(저널 지연 가드는 2026-12-06에 제거되어 더 보지 않습니다), trace 파일 3개 이하·각 파일 상한 이하, 힙 사용량(mallinfo)이 실행 25 % 시점 대비 끝에서 1 MiB 이하 증가, 단언 실패(중단) 없음, 짧은 부팅 모두 종료 0(77은 시간 단언 불확정으로 실패에 셈).
 - 매일 `aa-dr/`에서 `make gate-soak-build`를 실행하면 고정 ARM 컴파일러로 `soak-worker`와 `worker-beta-test`를 릴리스와 같은 명령으로 링크합니다. 성공하면 `G10 build: linked soak-worker and worker-beta-test`를 출력하고 종료합니다.
 - 실행: `sh tests/gates/g10_soak.sh --fast`(긴 실행 7분 + 12부팅, 약 10분: 연기 시험이지 게이트가 아님) 또는 기본(4 h + 100부팅, 약 5 h). `SOAK_SECONDS`, `SOAK_BOOTS`로 조정. `SOAK_HOST=1`은 개발용 네이티브 빌드이며 게이트 증거가 아닙니다.
 - 증명하지 않는 것: 실제 CMU의 CPU·메모리·플래시 속도, 실제 AA/VBS 입력 시점, collector와 LDS, 차량 재부팅 사이의 trace 이어 쓰기(그 규칙은 `test_journal`이 봄). qemu RSS는 에뮬레이터 자신을 포함하므로 보고만 합니다.

@@ -511,7 +511,7 @@ int main(int argc,char** argv) {
                 }
             }
             mx5::runtime::G3SendView v;
-            v.now=now;v.journal_ok=!j.failed;v.journal_current=journal_current.load()!=0;
+            v.now=now;v.journal_ok=!j.failed;
             v.beta_live=beta.live();v.beta_armed=beta.state()==mx5::runtime::BETA_ARMED;
             v.adapter_ok=!A::faulted() && A::mode()==A::BETA && !A::beta_held();
             v.source_epoch=beta_shared.source_epoch.load();v.session_epoch=beta_shared.storage_epoch.load();

@@ -112,7 +112,7 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 - **AA 설치 프로브(G4)**: 실제 BLM에 제품 preload와 서드파티 `libpatch`를 차량과 같은 순서로 올려 (1) 패치 없음: 설치 ok와 세션 관측, (2) 알려진 경로의 패치: 위치 후킹 설치와 세션 관측만 생략, (3) 알려지지 않은 경로: 안전 실패를 확인합니다. 0.10.0과 0.9.1 두 버전 모두 4/4여야 합니다. 순정 런처 대신 프로브를 쓰므로 차량 검증이 아닙니다.
 - **원본 `bds` 파싱 검사(휴대폰 IMU 채널)**: `pack.sh`가 돌리는 `tests/packaging/test_bds_parse_qemu.py`의 6개 시험이 모두 실행·통과해야 하며 SKIP은 통과가 아닙니다. `bds parse check: radio_open count=8 ids=5,8,9,10,11,12,14,15; exit 1`과 `bds parse check (wcp): …` 줄을 릴리즈 기록에 옮깁니다. 라디오·SDP·RFCOMM·페어링은 이 검사로 확인되지 않습니다. 근거: [휴대폰 IMU 채널 기록](../validation/PHONE_IMU_CHANNEL_2026-10-14.md).
 - **순정 BusyBox 하네스의 한계**: 순정 BusyBox를 사용했다는 사실만으로 파일시스템·mount·전체 기동까지 실제라고 판단하지 않습니다. `/proc/mounts -> self/mounts`처럼 실제 파일 형태를 보존하고, 실 Linux procfs의 직접 확인과 작성한 모델의 결과를 구분합니다(v0.3.9-shadow.1은 이 전제를 놓쳐 실차 회수가 실패했습니다). 메뉴 2의 런타임 증거 줄은 복제에서 'wait'일 수밖에 없으므로 게이트는 "NO 줄 없음"을 봅니다.
-- **G8 플래그**: 새 설치기의 실험 표식·trace 정리 규칙이 들어간 후보는 `REL_GATE_FLAGS='--exp-markers present --trace-cleanup yes'`로 실행합니다(기본은 skip, `tests/gates/README_KO.md`).
+- G8은 현재 릴리스 설정인 `REL_GATE_FLAGS='--trace-cleanup no'`로 업그레이드 후에도 기존 trace가 보존되는지 확인합니다.
 - 원본 펌웨어, 개인 경로, 실차 위치 로그를 공개하지 않습니다. 실행 로그는 비공개 WORK에 두고, 공개 검증 요약에는 실행 환경·커밋·생략·미검증만 적습니다. `replay.sh`는 개수와 파일 이름만 evidence로 옮깁니다.
 - SHA-256은 손상/동일성 검사이며 서명이 아닙니다. ZIP에 원본 펌웨어, 위치 로그, 개인 공유 링크가 없음을 확인합니다(진입 파일은 의도적으로 포함). `INSTALL_KO.md`는 `packaging/SHELL_START_KO.md`와 일치해야 합니다. 묶음 내 파일을 고치면 다시 빌드합니다.
 

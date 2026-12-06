@@ -14,7 +14,7 @@
 # (oem-aa-mod 0.9.1 folder), MX5DR_VEHICLE_EXPORT (private, touch/menu-6 gates),
 # REL_PREVIOUS_TAG and REL_PREVIOUS_SHA256 (previous public ZIP for G8/G16,
 # downloaded with gh), REL_G9_STRIDE (1 = every cut point), REL_GATE_FLAGS
-# (extra G8 flags, e.g. '--exp-markers present --trace-cleanup yes'),
+# (extra G8 flags, e.g. '--trace-cleanup no'),
 # MX5DR_GATE_TOGGLES (G7 menu list of the candidate). The waa gates also use
 # the pinned toolchain (build stage), MX5DR_LIBPATCH's folder (oem-aa-mod
 # 0.10.0: libpatch-aap_service.so, resources/) and Python cryptography.
@@ -103,6 +103,10 @@ gate waa-blm env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_A
 gate waa-e2e env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
     WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" WAA_CAR_PROFILE="$WAA_CAR_PROFILE" \
     sh "$waa"/e2e/run.sh
+set --
+[ "${REL_WIRELESS:-}" != 1 ] || set -- --bundle "$cand"
+gate waa-boot-powercut env CROSS_COMPILE="$cross" MX5DR_PROOT="$pr" MX5DR_ARM_BUILD="$warm" \
+    WAA_LIBPATCH="$MX5DR_LIBPATCH" python3 -I "$waa"/e2e/boot_powercut.py "$@"
 gate waa-daemon-arm env QEMU_ARM="$QEMU_ARM" QEMU_ROOTFS="$MX5DR_STOCK_ROOT" ARM_TOOLCHAIN="$SRC/tools/m3-toolchain" \
     sh "$waa"/daemon/run_arm.sh
 cat "$summary"

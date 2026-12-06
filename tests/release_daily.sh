@@ -90,9 +90,11 @@ for group in "${groups[@]}"; do
                 MX5DR_ARM_SHARD=7/56 sh aa-dr/tests/run_arm_all.sh
             ;;
         stock)
+            arm_build
             bundle
             MX5DR_GATE_WORK="$work/g7" python3 -I aa-dr/tests/gates/g7_menus.py --bundle "$BUNDLE" | tee "$work/g7.log"
             grep -Eq '^SUMMARY G7 menus: [0-9]+/[0-9]+ checks passed, 0 skipped$' "$work/g7.log"
+            MX5DR_GATE_WORK="$work/acc" python3 -I waa/tests/e2e/boot_powercut.py --bundle "$BUNDLE"
             sh waa/tests/vwin/run.sh
             ;;
         blm)

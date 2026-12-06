@@ -1285,7 +1285,7 @@ no_dialog_restore() {
 }
 
 # ---------------------------------------------------------------- wireless AA trial (unit 3b)
-# One supervised, parked, one-boot wireless AA trial (installer/TRIAL_ENTRY_DESIGN.md). The screen
+# Parked controls for the wireless AA setting. The screen
 # exists only when this stick carries the wireless payload and the car has it prepared, or the car
 # holds wireless residue (a request, this boot's trial, a held daemon lock). Otherwise nothing here
 # shows or logs anything. Opening and REFRESH only read; each accepted press runs the AA DR
@@ -1315,8 +1315,6 @@ waa_present() {
 # SAVE LOGS also stops wireless (for the rest of this start): a private state directory, the
 # setting, this boot's attempt or receipt
 waa_evidence() { [ "$WAA_CTX" = yes ] || there "$WAA_DIR" || waa_setting || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_this_receipt; }
-# why the wireless stop marker was written (its first word)
-waa_latch_word() { awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null; }
 waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr($0, length(k) + 2); n++} END {if (n == 1) print v}'; }
 # a live process whose executable is the installed daemon (never by comm). The kernel's link
 # names the resolved file: on the CMU /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt, so
@@ -1394,14 +1392,27 @@ waa_read() {
     # stays after TURN OFF; the board does not change), adv14c E3
     W_WCP=no
     if [ "$W_THIS" = no:wcp ] || [ "$(sed -n 5p "$WG/waa-last" 2>/dev/null)" = reason=wcp ]; then W_WCP=yes; fi
-    W_IMU=on; there "$MX5/bt-off" && W_IMU=off
-    # Older installed guards can still report a latch. Its first word says why.
-    W_LATCH=$(waa_latch_word)
+    # Only an older installed guard can report a cross-boot refusal.
+    W_LATCH=
+    if [ "$W_STATE" = waa_disabled ]; then
+        W_LATCH=$(awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null)
+    fi
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
     elif there "$MX5/pending"; then W_PRODUCT=transaction
     elif [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; then W_PRODUCT=transaction
-    elif there "$WG/bt-fail" || there "$MX5/logs/bt-fail"; then W_PRODUCT=bt_fence; fi
+    else
+        # v1.6.13 reports bt_fail_guard and checks the old phone channel in
+        # waa-on. Current guards omit that field, even after an upgrade.
+        case "$(waa_field bt_fail_guard)" in
+            present) W_PRODUCT=bt_fence;;
+            absent)
+                if there "$MX5/logs/bt-fail"; then W_PRODUCT=bt_fence
+                elif ! there "$MX5/bt-off" && grep -Fq ' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml"' "$WG/normal.trial" 2>/dev/null; then
+                    W_PRODUCT=imu
+                fi;;
+        esac
+    fi
     W_LOCK=absent; if [ -f "$WAA_DIR/lock" ]; then if waa_lock_held; then W_LOCK=held; else W_LOCK=free; fi; fi
     # the daemon's record: "<boot> <failures> <stopped> <pid> ..."; stopped=1 when it stopped
     # offering for this boot (its failure limit). Anything but a plain 0/1 reads as not stopped.
@@ -1570,7 +1581,6 @@ waa_read() {
                 elif [ "$W_INPUTS" != ok ]; then WR=files
                 elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WR=latch
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
-                elif [ "$W_IMU" = on ]; then WR=imu
                 # this start was refused (guard waa_select) for a reason no restart changes: its
                 # own words, never "it starts with the next start" (adv14 D06); the other refusal
                 # words are one start's (turned on in it, a write that failed) or read above
@@ -1585,7 +1595,7 @@ waa_read() {
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST arm=$W_ARM prev=$(waa_field previous) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) owner=$W_OWNER -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST arm=$W_ARM prev=$(waa_field previous) inputs=$W_INPUTS state=$W_STATE this=$W_THIS lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) owner=$W_OWNER -> $WS $WT $WN ${WR:-}"
     [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null
     [ ! -f "$OUT.rows.last" ] || { IFS= read -r W_ROW_LAST < "$OUT.rows.last"; } 2>/dev/null
     rm -f "$OUT.rows" "$OUT.rows.last"

@@ -2,7 +2,7 @@
 # Optional wireless Android Auto (waa): the owner's TURN ON and TURN OFF of
 # the wireless candidate that menu 1 prepared (guard/normal.waa.trial). Once
 # on, every later CMU boot is wireless until TURN OFF or menu 4 (owner
-# decision 2026-11-21); the guard's latches and checks decide each boot.
+# decision 2026-11-21). The guard verifies the candidate on each boot.
 #
 #   sh waa_arm.sh            turn on (from the next boot)
 #   sh waa_arm.sh --new      the same (kept for older callers)

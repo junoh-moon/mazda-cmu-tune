@@ -179,12 +179,15 @@ class WirelessDns:
                 continue
             key = (group, self.boots.get(group), str(at) if monitor else fields.get("session"))
             slot = self.sessions.setdefault(key, dict(queries=0, naver_queries=0, names=set(),
-                                                       incomplete=False, minutes=0, first_row_ms=at))
+                                                       incomplete=False, ended=False, minutes=0,
+                                                       first_row_ms=at))
             slot["last_row_ms"] = at
             if monitor:
                 slot["incomplete"] = True
                 continue
             slot["minutes"] += 1
+            # Only the session's last row has end=1: a power cut leaves none.
+            slot["ended"] |= fields.get("end") == "1"
             slot["queries"] += int(n)
             naver = fields.get("naver", "")
             if re.fullmatch(r"[0-9]{1,10}", naver):
@@ -210,6 +213,7 @@ class WirelessDns:
         queries = naver = 0
         incomplete = not self.sessions
         for (source, boot, start), s in self.sessions.items():
+            s = dict(s, incomplete=s["incomplete"] or not s["ended"])
             sessions.append(dict(s, source=source, boot=boot, session=start, names=sorted(s["names"]),
                                  verdict=self.verdict(s["naver_queries"], s["incomplete"])))
             names.update(s["names"])

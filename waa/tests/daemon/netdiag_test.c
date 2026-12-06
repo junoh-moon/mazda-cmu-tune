@@ -71,6 +71,7 @@ static void worker_session(void)
     netdiag_address(NULL);
     assert(dns_rows == 1 && "quiet offered minute produced an extra DNS row");
     assert(strstr(last_row, " dns n=0 names=- ") && strstr(last_row, "naver=0"));
+    assert(strstr(last_row, " end=1\n") && "the session's last row carries no end mark");
 }
 
 int main(int argc, char **argv)
@@ -96,6 +97,7 @@ int main(int argc, char **argv)
     emit(&s, 61000, 0);
     netdiag_drain();
     assert(strstr(last_row, " dns n=2 names=map.naver.com ") && !s.queries);
+    assert(!strstr(last_row, " end=") && "a minute row looks like the session's end");
     last_row[0] = 0;
     emit(&s, 121000, 0);
     netdiag_drain();

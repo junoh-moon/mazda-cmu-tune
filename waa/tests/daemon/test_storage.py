@@ -60,7 +60,7 @@ class Storage(unittest.TestCase):
         expected = self.rows_at(fill + tail)
         (self.root / "daemon.log").unlink()
         dns = ["dns_monitor udp=1", "dns n=2 names=map.naver.com naver=2 session=1",
-               "dns n=0 names=- naver=0 session=1"]
+               "dns n=0 names=- naver=0 session=1 end=1"]
         actual = self.rows_at(["!dns " + dns[0], *fill, *["!dns " + r for r in dns[1:]], *tail])
         self.assertEqual([r for r in actual if r.startswith("dns")], dns)
         self.assertEqual([r for r in actual if not r.startswith("dns")], expected)
@@ -2611,7 +2611,7 @@ class Storage(unittest.TestCase):
             # Align the teardown to a refill tick after its ordinary write.
             ms = (offset + finish * 1000) // 5000 * 5000
             if ms < duration:
-                events += [(ms, "!dns dns n=0 names=- naver=0 session=1000000000 ready=1"),
+                events += [(ms, "!dns dns n=0 names=- naver=0 session=1000000000 ready=1 end=1"),
                            (ms, "finish reason=disconnected"), (ms, "!stall_final"),
                            (ms, "!final disconnected")]
         events += [(duration, "exit reason=sigterm"), (duration, "!final exit")]

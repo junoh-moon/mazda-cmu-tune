@@ -39,7 +39,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
-    SEG = 2209 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
+    SEG = 2328 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -942,16 +942,19 @@ class Storage(unittest.TestCase):
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
                ("video.c", ""): (2, ["video"]),  # with and without the clock-minute lag tuple
-               ("stream.c", ""): (1, ["stream-aac", "stream-aac2"])}  # their minute forms (changed fields only)
+               ("stream.c", ""): (1, ["stream-aac", "stream-aac2"]),  # their minute forms (changed fields only)
+               # the session-start window's granted rows (storage.c log_window_grant): samples, end, stalls
+               ("swin.c", "_window"): (1, ["swin", "swin_end", "stall_air"])}
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
         generated from the event, detail and receipt format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         # note_at(<time>, "...") is an event row stamped with the act's time
-        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_stall_path|_at|_measurement)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
+        call = re.compile(r'\bnote(_detail|_receipt|_checkpoint|_stall_path|_at|_measurement|_window)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
-        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set(), "_stall_path": set(), "_measurement": set()}
+        found = {"": set(), "_detail": set(), "_receipt": set(), "_checkpoint": set(), "_stall_path": set(), "_measurement": set(),
+                 "_window": set()}
         sites = collections.Counter()
         for name, text in source.items():
             for m in call.finditer(text):
@@ -987,6 +990,8 @@ class Storage(unittest.TestCase):
         self.assertIn("short_credit", source, "the measurement has its own surplus budget")
         self.assertEqual(found["_receipt"] | found["_checkpoint"], self.RECEIPT)
         self.assertEqual(found["_stall_path"], {"stall_path"})
+        # The window's rows spend only their own allowance, never the event credit, borrow or surplus.
+        self.assertEqual(found["_window"], {"swin", "swin_end", "stall_air"})
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
@@ -1664,6 +1669,85 @@ class Storage(unittest.TestCase):
         who = re.search(r"who=\[(.*)\]", r.stdout)[1]
         rows = [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
         return marks, who, rows
+
+    def test_session_start_window_rows(self):
+        """ROWS-BRIEF 2026-12-06: from the accept, 60 s of 100 ms samples in RAM, written only after the window
+        closes; the station's counters from the activation; each early stall's car->phone history; the TCP
+        counters at both ends. tcp_scenario: the phone held 10.2-12.0 s (no frames, data held in the car's
+        receive memory), lost 20.4-23.5 s (retransmissions, duplicates, retries), silent 40-55 s."""
+        from runpy import run_path
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        self.tcp_stall_session("disconnected", {"FIXTURE_STALL_PATH": "1", "FIXTURE_SWIN": "1",
+                                                "WAA_IEEE80211_SYS": str(self.root / "sys")})
+        lines = (self.root / "daemon.log").read_text().splitlines()
+        reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
+        wins = reader["windows"](lines)
+        self.assertEqual([n for _, n in wins], [1])
+        w, = wins.values()
+        end = w["end"]
+        accept, start = int(end["at"]), int(end["at"]) + 600
+        # RAM only while it is open: every window row is written at or after its close
+        written = [int(r.split()[0]) for r in lines if r.split()[1] in ("swin", "swin_end", "stall_air")]
+        self.assertGreaterEqual(min(written), accept + 60000)
+        self.assertEqual((end["act"], end["end"], end["slots"]), ("600", "time", "600/600"))
+        self.assertRegex(end["b"], r"^on:59[0-9]$")
+        self.assertEqual((end["ns"], end["nsd"]), ("-/-/10/2", "-/-/0/0"))
+        slot = lambda t: w["slots"][(t + 600) // 100]  # scenario time (ms after the activation) to its sample
+        self.assertIsNone(slot(-300)["rx"])  # before the activation: no station yet
+        self.assertEqual((slot(5000)["rx"], slot(5000)["data_ms"], slot(5000)["rmem_kib"]), (30, 0, 2))
+        held = slot(11500)
+        self.assertEqual((held["rx"], held["data_ms"], held["rmem_kib"], held["timeouts"]), (0, 1300, 6, 0))
+        lost = [slot(t) for t in range(20500, 23500, 100)]
+        self.assertTrue(all(s["rx"] == 3 and s["dup"] == 2 for s in lost), lost[:3])
+        self.assertEqual(max(s["timeouts"] for s in lost), 3)
+        self.assertGreater(sum(s["retry"] for s in lost), 15)
+        # the early stalls, each with the existing 10 ms history around it
+        ats = {s["at"] - start: s for s in w["stalls"]}
+        self.assertEqual(sorted(ats), [10200, 20400, 30400, 40000])
+        self.assertTrue(all(s["why"] is None and s["bins"] for s in ats.values()))
+        self.assertTrue(any(b["ps"] and b["ps"][0] == 1 for b in ats[10200]["bins"]), ats[10200]["bins"])
+        self.assertTrue(any(b["good"] for b in ats[10200]["bins"]))
+        self.assertTrue(any(b["result"] and b["result"] >> 24 == 3 for b in ats[20400]["bins"]), ats[20400]["bins"])
+        # the existing rows stay: three stall rows and the paths
+        self.assertGreaterEqual(sum(r.split()[1] == "stall" for r in lines), 3)
+        # the window's code holds no write of its own: rows only through the writer, no sync
+        source = (Path(__file__).resolve().parents[2] / "daemon/swin.c").read_text()
+        self.assertIsNone(re.search(r"(?<![\w.])(write|open|fopen|fsync|log_sync|fflush)\(", source))
+
+    def test_stall_air_reader_reads_the_writer(self):
+        """Codex review of the stall rows (7, 8): the reader takes the row tests/daemon/swin_test.c checks the
+        writer for, word for word (a result then its details: m is no hex digit, so they cannot run together),
+        and the window numbers that restart at each daemon start stay apart."""
+        from runpy import run_path
+        reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
+        writer = ("stall_air n=6 at=6005000 ms=1300 end=data k=1/1 "
+                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305,1400:0000000000000000")
+        self.assertIn(f'"{writer[:writer.index(" b=")]} "\n', (Path(__file__).parent / "swin_test.c").read_text())
+        self.assertIn(writer.split(" b=")[1], (Path(__file__).parent / "swin_test.c").read_text())
+        lines = ["1 startup boot=a", "5 swin_end n=6 at=1 act=- end=time slots=1/1 refused=1", f"6 {writer}",
+                 "7 startup boot=b", "9 swin_end n=6 at=2 act=- end=session slots=1/1"]
+        wins = reader["windows"](lines)
+        self.assertEqual(sorted(wins), [(1, 6), (2, 6)])
+        self.assertEqual((wins[(1, 6)]["end"]["end"], wins[(2, 6)]["end"]["end"]), ("time", "session"))
+        self.assertEqual(wins[(2, 6)]["stalls"], [])
+        bins = wins[(1, 6)]["stalls"][0]["bins"]
+        self.assertEqual([b["offset"] for b in bins], [-520, 120, 760, 1400])
+        self.assertEqual(bins[0]["ps"], (1, 40, 580))
+        self.assertEqual(bins[0]["good"], 0x00000001000000ff)
+        self.assertEqual(bins[1]["state"], "-")
+        self.assertEqual((bins[2]["result"], bins[2]["details"]), (0x30c0305, [0x30c0305]))
+        self.assertEqual((bins[3]["result"], bins[3]["details"]), (None, []))
+
+    def test_session_start_window_cost(self):
+        """swin_cost.py on this host (run_arm.sh: the same under qemu-arm): one window, its swin_end row."""
+        sys.path.insert(0, str(Path(__file__).parent))
+        from swin_cost import measure
+        got = measure([str(FIXTURE)], self.root)
+        self.assertEqual((got["slots"], got["due"], got["found"]), (600, 600, 1))
+        self.assertRegex(got["end"]["b"], r"^on:\d+$")  # well under the self-limit on a development host
+        print(f"swin sample (host): cpu mean {got['mean']:.0f} us, max {got['cpu_max']} us (the first sample "
+              f"included); the accept's lookup cpu {got['find_cpu']} us", flush=True)
 
     def test_input_windows_locate_sampled_link_faults(self):
         data = ("input1 3733\n1000005000 -1 -1 0 0 1000 1000\n"
@@ -2449,6 +2533,10 @@ class Storage(unittest.TestCase):
                          "session=1000000000 ready=0 unnamed=1\n")
         names = 8 * 254
         sealed -= 600 * dns_minute + 16 * (names + 2 * dns_minute + 32) + names
+        # The session-start window's own allowance: its burst and its rate for ten hours (storage.c SWIN_*).
+        swin = re.search(r"enum \{ SWIN_BURST = (\d+), SWIN_PER_SEC = (\d+) \};", source)
+        self.assertIsNotNone(swin, "price the session-start window's allowance to retention")
+        sealed -= int(swin[1]) + 36000 * int(swin[2])
         # Preserve at least 1.8 B/s for keeper, AP and teardown receipts
         # and the rotation marker, beyond one worst-case minute count.
         hours = sealed / (int(consts[4]) + count * 1000 / alone + 1.8) / 3600
@@ -3477,6 +3565,25 @@ class Storage(unittest.TestCase):
                           f"widest {widest} B", flush=True)
                     if samples == 4:
                         self.assertGreater(widest, 60, "the padded wide row must be priced")
+
+    def test_spent_window_allowance_keeps_every_reconnect_row(self):
+        """Codex review of the stall rows (4): a refused window or stall wrote swin_refused through note(), so
+        with the window's allowance used up the reconnects' refusals spent the ordinary credit an existing row
+        (stall_path) needed. The worst reconnect replay (two ends and two starts within two minutes) with the
+        windows open from each accept and their allowance spent before each: every other row as without the
+        window, and no row of the window at all (the refusals count on the next granted window row)."""
+        def kinds(rows):
+            return collections.Counter((r.split()[0], r.split()[1]) for r in rows
+                                       if r.split()[1] not in (b"swin", b"swin_end", b"stall_air"))
+        _, base = self.car_session(30, reconnect=True)
+        self.setUp()
+        self.env.update(FIXTURE_SWIN="1", FIXTURE_SWIN_SPENT="1")
+        _, rows = self.car_session(30, reconnect=True)
+        self.assertGreater(sum(r.split()[1] in (b"stall", b"stall_path") for r in base), 0,
+                           "the replay must have stall rows")
+        self.assertEqual(kinds(rows), kinds(base))
+        self.assertEqual([r for r in rows if r.split()[1] in (b"swin", b"swin_end")], [],
+                         "a window row was granted from a spent allowance")
 
     def _busy_rows(self, no_short=False):
         self.setUp()

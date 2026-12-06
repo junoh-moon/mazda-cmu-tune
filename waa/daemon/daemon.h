@@ -36,6 +36,10 @@ int note_checkpoint(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern int receipts_muted;
 int note_stall_path(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The session-start window's rows (swin.c): their own allowance, all of a window or nothing (1 granted and
+   charged), then each granted row appended uncharged. */
+int log_window_grant(size_t bytes);
+int note_window(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int log_stall_overflow(unsigned total, unsigned budget, int final);
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* A short-gap measurement row: the stall path surplus budget, filled after the paths */

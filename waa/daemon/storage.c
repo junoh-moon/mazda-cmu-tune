@@ -55,7 +55,16 @@ int read_text(const char *path, char *buf, size_t cap)
    (the segment keeps the retention arithmetic, the burst the bad minutes). */
 /* Another 96 KiB per segment holds ten hours of sparse DNS receipts without
    spending the event rate, burst or key debt. See the retention arithmetic. */
-enum { LOG_SEGMENT = 2209 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
+/* Another 119 KiB holds the session-start window's own allowance (SWIN_*) for
+   ten hours: its 48 KiB burst and 2 B/s, 72,000 bytes in ten hours. */
+enum { LOG_SEGMENT = 2328 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
+/* The session-start window (swin.c) writes after it closes, all of a window or a
+   stall or nothing, from this allowance alone: never the event credit, the key
+   borrow or the path and short surplus. A window is about 10 KB and a stall's
+   car->phone history up to about 1 KB; 48 KiB holds a worst session start with
+   twelve stalls twice over, and 2 B/s refills a typical one in about 1.5 h. */
+enum { SWIN_BURST = 49152, SWIN_PER_SEC = 2 };
+static int64_t swin_credit = SWIN_BURST * 1000;
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -440,6 +449,35 @@ void log_final(const char *end, int end_written)
              dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
     if (!append_log(row, 0))
         dropped = dropped_bulk = 0;
+}
+
+int log_window_grant(size_t bytes)
+{
+    static int64_t last = -1;
+    int64_t now = wpp_now_ms();
+    if (last >= 0 && now > last) {
+        swin_credit += (now - last) * SWIN_PER_SEC;
+        if (swin_credit > SWIN_BURST * 1000)
+            swin_credit = SWIN_BURST * 1000;
+    }
+    last = now;
+    if (swin_credit < (int64_t)bytes * 1000)
+        return 0;
+    swin_credit -= (int64_t)bytes * 1000;
+    return 1;
+}
+
+/* A row log_window_grant paid for: appended as it is, uncharged. */
+int note_window(const char *fmt, ...)
+{
+    char line[384];
+    int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    strcat(line, "\n");
+    return append_log(line, 0) == 0;
 }
 
 int note_stall_path(const char *fmt, ...)

@@ -23,7 +23,7 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 # The stream fixture cross-built for QEMU: the daemon's self-test re-run with the REAL payload script
 # under the stock BusyBox ash (tests/daemon/selftest_live.py).
 STREAM_FIXTURE_WRAP = -Wl,--wrap=opendir,--wrap=fsync,--wrap=wpp_now_ms
-$(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+$(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) -ldbus-1 -lrt -o $@
 
@@ -103,7 +103,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tes
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -lpthread -o $@
 
-$(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
+$(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
 .PHONY: test-storage
@@ -112,7 +112,24 @@ test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/test_calllink 
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
 
-$(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+# The session-start window (swin.c) against stub reads and a stub writer: the encoding, the self-limit and the
+# all-or-nothing allowance; its clocks are the fixture's (--wrap=clock_gettime).
+$(BUILD)/test_swin: tests/daemon/swin_test.c daemon/swin.c daemon/swin.h daemon/fwread.h daemon/daemon.h
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -Idaemon tests/daemon/swin_test.c daemon/swin.c -Wl,--wrap=clock_gettime -o $@
+.PHONY: test-swin
+test-swin: $(BUILD)/test_swin
+	./$(BUILD)/test_swin
+test: test-swin
+# The storage fixture cross-built for QEMU: one session-start window against this host's real kernel socket and
+# a station directory, the cost of one 100 ms sample as the car's binary spends it (tests/daemon/run_arm.sh).
+# -Wno-error: the toolchain's older GCC warns on the host fixture's own code; the product sources build with
+# -Werror in $(ARM_BUILD)/waa-daemon.
+$(ARM_BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(ARM_CC) $(DAEMON_FLAGS) -Wno-error $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -lrt -o $@
+
+$(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	# --wrap=opendir: the fixture counts the daemon's /proc walks (the D7 poll cost) without patching stream.c;
 	# --wrap=fsync: it counts the syncs of daemon.log (C10)
@@ -132,14 +149,14 @@ test-agap: $(BUILD)/gap_test $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_agap.py $(abspath $(BUILD))/gap_test $(abspath $(BUILD))/stream_fixture
 test: test-agap
 
-$(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c shim/sha256.c $(DAEMON_HEADERS)
+$(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c shim/sha256.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -o $@
 .PHONY: test-video
 test-video: $(BUILD)/video_fixture
 	$(PYTHON) tests/daemon/test_video.py $(abspath $(BUILD))/video_fixture
 test: test-video
-$(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+$(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-vwin

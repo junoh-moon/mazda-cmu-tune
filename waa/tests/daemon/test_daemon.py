@@ -443,6 +443,21 @@ class Trial(unittest.TestCase):
         p = self.state / "daemon.log"
         return p.read_text() if p.exists() else ""
 
+    def past_session_window(self, stepped=False):
+        """Move the daemon's clock past the session-start window (daemon/swin.c: 60 s of 100 ms samples from the
+        accept) and wait for its rows (one written every 50 ms of the daemon's clock once it closed)."""
+        self.advance(61)
+        for k in range(200):
+            if " swin_end " in self.log():
+                if stepped and k % 20:  # back on the whole seconds the measurement steps by
+                    self.advance((20 - k % 20) * .05)
+                return
+            if stepped:
+                self.advance(.05)
+            else:
+                time.sleep(.05)
+        self.fail(f"no swin_end row\n{self.log()[-3000:]}")
+
     def logged(self, token, timeout=6):
         try:
             wait_for(lambda: token in self.log(), timeout)
@@ -779,6 +794,8 @@ class Trial(unittest.TestCase):
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
+        # the session-start window samples every 100 ms for its first 60 s (daemon/swin.c): measured after it
+        self.past_session_window()
         time.sleep(1)
         self.physical_cost("active session", min_wakes=3, wake_limit=3)
         tcp.close()
@@ -801,6 +818,8 @@ class Trial(unittest.TestCase):
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
         self.logged("shim=active")
+        # the session-start window samples every 100 ms for its first 60 s (daemon/swin.c): measured after it
+        self.past_session_window()
         time.sleep(2)
         self.start_timeout_clock()
         # Master's 1.5 was a functional bound on the product's own timer work,
@@ -833,6 +852,8 @@ class Trial(unittest.TestCase):
     def test_session_sleeps_with_diagnostic_radio_replies(self):
         self.account_child_cpu(count_waits=True)
         work, _ = self.diagnostic_projection(stepped=True)
+        # the session-start window samples every 100 ms for its first 60 s (daemon/swin.c): measured after it
+        self.past_session_window(stepped=True)
 
         def waits_done():
             return struct.unpack_from("=I", work.read_bytes(), 12)[0]
@@ -1357,11 +1378,42 @@ class Trial(unittest.TestCase):
         self.logged("redial_teardown dead_ms=3000")
         self.logged("finish reason=phone-redialled")
         self.expect_start(replacement, 6)
+        # the daemon's own end closes the session-start window too (Codex review of the stall rows, 2): its
+        # samples stop at the end, not at 60 s
+        self.logged(" swin_end n=1 ")
+        self.assertRegex(self.log(), r" swin_end n=1 at=\d+ act=\d+ end=session ")
         self.logged("offer_after_hold_ms=")
         # the shim owes the picture/media resume as after the receiver's ping end (codex s203 P1)
         self.assertIn("end-resume", self.shim.lines)
         self.assertNotIn("end", self.shim.lines)
         self.check_rearm_steps("phone-redialled")
+
+    def test_session_start_window_looks_the_connection_up_once(self):
+        """Codex review of the stall rows (1, 2): the phone's accept opens the session-start window, but the
+        phone is gone before the connection is in the table. The window looked it up in /proc/net/tcp (on the
+        car a walk of the whole 131,072-bucket hash) every 500 ms until an activation that never came. Once at
+        the accept, never again; the session's end closes the window and its rows follow."""
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        (self.proc.parent / "net/tcp").write_text("  sl  local_address rem_address   st tx_queue rx_queue\n")
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        self.shim.save("starting")
+        self.logged("tcp_accepted source=starting")
+        for _ in range(30):  # three seconds of the window's 100 ms samples
+            self.advance(.1)
+        tcp = [p for p in (self.root / "opens").read_text().splitlines() if p.endswith("/net/tcp")]
+        self.assertEqual(len(tcp), 1, tcp)
+        self.shim.save("idle", "disconnected", 0x118)
+        for _ in range(100):
+            if " swin_end " in self.log():
+                break
+            self.advance(.05)
+        self.assertIn("finish reason=disconnected", self.log())
+        self.assertRegex(self.log(), r" swin_end n=1 at=\d+ act=-1 end=session slots=\d+/\d+ cpu=\d+/\d+ "
+                                     r"wall=\d+ find=0:\d+/\d+ ")
 
     def keeps_live_session(self, quiet, retrans, ack, before=None):
         replacement, tcp = self.live_redial(quiet, retrans, ack, before)
@@ -5881,9 +5933,11 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["maps"] + ["rx_bytes"] * 3 +
-                         ["stat"] * 3,
+                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["maps"] +
+                         ["rx_bytes"] * 3 + ["rx_packets"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
+        # (rx_packets: the session-start window's station sample, one a step of this clock, open for 60 s from
+        # the accept; this fixture's station has no other counter; re-checked after the window below)
         # "maps": the voice-link reader looks for the stack's library once per stack process (calllink.c). This
         # fixture's stack has none mapped: one n/a row, and the stack's memory is never opened.
         self.assertEqual(self.log().count(" call_link "), 1)
@@ -5936,6 +5990,18 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # Once per association, from hostapd's STA answer: the listen interval, the capability word, the AID and
         # the flags (U-APSD/QoS needs WMM); never the address, the rates or the counters
         self.logged("radio_sta li=10 cap=0x431 aid=1 flags=AUTH,ASSOC,AUTHORIZED,SHORT_PREAMBLE,WMM\n")
+        # The session-start window (daemon/swin.c) closed at 60 s from the accept; its rows go one every 50 ms of
+        # this clock. Read again from there: the seconds after it open none of its station counters.
+        for _ in range(100):
+            if " swin_end " in self.log():
+                break
+            self.advance(.05)
+        self.assertEqual(self.log().count(" swin_end "), 1)
+        before = len(sampled())
+        self.advance(1)
+        self.advance(1)
+        window = ("rx_packets", "rx_duplicates", "tx_retry_count", "tx_retry_failed", "tcp")
+        self.assertEqual([p for p in sampled()[before:] if p.rsplit("/", 1)[1] in window], [], sampled()[before:])
         # A command that fails says n/a once and is not run again this session.
         (self.root / "station-dump-fails").touch()
         (self.root / "survey-fails").touch()

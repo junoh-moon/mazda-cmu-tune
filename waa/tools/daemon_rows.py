@@ -10,6 +10,12 @@ MUSIC = ("starts", "stops", "rx", "aac_bytes", "pcm_bytes", "act_ms", "act_max",
          "own_fail", "own_nz0", "pcm_vote")
 
 
+def _insert_field(line, field, *following):
+    """Restore the writer's field order for readers that also match the row as text."""
+    pos = min((at for key in following if (at := line.find(" " + key + "=")) >= 0), default=len(line))
+    return line[:pos] + " " + field + line[pos:]
+
+
 def observations(lines):
     """Pass rotated segments oldest first, using one iterator per journal."""
     drops, music, compact = {}, {}, {}
@@ -49,10 +55,9 @@ def observations(lines):
             bca = None
 
         if kind in MEASURED and "transport" not in fields:
-            parts.insert(2, "transport=wireless")
-            line = " ".join(parts)
+            line = line.replace(kind, kind + " transport=wireless", 1)
         if kind == "resources" and "hz" not in fields:
-            line += " hz=100"
+            line = _insert_field(line, "hz=100", "self_ms")
         elif kind == "cpu":
             if fields.get("cpu") == "-":
                 line = line.replace(" cpu=-", "")
@@ -60,28 +65,33 @@ def observations(lines):
                   {k for k in fields if k.startswith("cpu")} == {"cpu0", "cpu1"}):
                 cores = [fields[k].split(",") for k in ("cpu0", "cpu1")]
                 if all(len(c) == 8 and all(v.isdecimal() for v in c) for c in cores):
-                    line += " cpu=" + ",".join(str(int(a) + int(b)) for a, b in zip(*cores))
+                    total = ",".join(str(int(a) + int(b)) for a, b in zip(*cores))
+                    line = _insert_field(line, "cpu=" + total, "cpu0")
         elif kind == "link":
             if "bca" in fields:
                 bca = fields["bca"]
             elif bca is not None:
-                line += " bca=" + bca
+                line = _insert_field(line, "bca=" + bca, "sta", "cpu_ms")
         elif kind == "wlan":
             previous = drops.setdefault(transport, {})
             for key in ("rx_drops", "tx_drops"):
                 if key in fields:
                     previous[key] = fields[key]
                 elif key in previous:
-                    line += " " + key + "=" + previous[key]
+                    field = key + "=" + previous[key]
+                    line = _insert_field(line, field, "tx_bytes") if key == "rx_drops" else line + " " + field
         elif kind in ("stream-aac", "stream-aac2", "stream-aac3"):
             # The full first two end rows have no sample tag even in old logs.
             end_key = {"stream-aac": "own_wait", "stream-aac2": "own_sched", "stream-aac3": "pi"}[kind]
+            music_row = kind == "stream-aac3"
             if phase is None and end_key not in fields:
                 phase = "minute"
-                line += " sample=minute"
+                following = ("session",) if music_row else ()
+                line = _insert_field(line, "sample=minute", *following)
             if "session" not in fields and phase == "minute":
-                line += " session=wireless"
-            if kind == "stream-aac3":
+                following = () if music_row else ("sample",)
+                line = _insert_field(line, "session=wireless", *following)
+            if music_row:
                 if pending and pending_session == session and phase == "minute":
                     yield from buffered
                     pending, buffered = None, []

@@ -2959,6 +2959,31 @@ class Storage(unittest.TestCase):
                "3 resources transport=wireless sample=minute hz=100"]
         self.assertEqual([s for _, s in records(old)], old)
 
+        # The IRQ name is the kernel's raw text. Existing text readers also
+        # match 'hz=<n> self_ms=<n>' and the original order of audio tags.
+        core = "1,1,1,1,1,1,1,1"
+        compact = ["1 irq irq=33 count=600 name=GIC  VPU_CODEC_IRQ",
+                   "2 resources sample=active load=1 hz=250 self_ms=1",
+                   "3 resources sample=minute load=1 self_ms=2",
+                   f"4 cpu elapsed_ms=60000 cpu0={core} cpu1={core}",
+                   "5 wlan rx_bytes=0 rx_drops=4 tx_bytes=0 tx_drops=2",
+                   "6 wlan rx_bytes=5 tx_bytes=6",
+                   "7 link n=60 bca=1.3 sta=0/0/0/0/0 cpu_ms=1",
+                   "8 link n=60 cpu_ms=1",
+                   "9 stream-aac gen=1 sess=2 own_units=3",
+                   "10 stream-aac2 gen=1 sess=2 xrun=1 session=wired"]
+        expected = ["1 irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ",
+                    "2 resources transport=wireless sample=active load=1 hz=250 self_ms=1",
+                    "3 resources transport=wireless sample=minute load=1 hz=100 self_ms=2",
+                    f"4 cpu transport=wireless elapsed_ms=60000 cpu=2,2,2,2,2,2,2,2 cpu0={core} cpu1={core}",
+                    "5 wlan transport=wireless rx_bytes=0 rx_drops=4 tx_bytes=0 tx_drops=2",
+                    "6 wlan transport=wireless rx_bytes=5 rx_drops=4 tx_bytes=6 tx_drops=2",
+                    "7 link n=60 bca=1.3 sta=0/0/0/0/0 cpu_ms=1",
+                    "8 link n=60 bca=1.3 cpu_ms=1",
+                    "9 stream-aac gen=1 sess=2 own_units=3 session=wireless sample=minute",
+                    "10 stream-aac2 gen=1 sess=2 xrun=1 session=wired sample=minute"]
+        self.assertEqual([s for _, s in records(compact)], expected)
+
     def test_native_dhcp_resources(self):
         dhcp = LINUX_PID_LIMIT + 5560
         _, rows = self.car_session(1, extra=((5560, "waa-dhcp", 158, 380),))

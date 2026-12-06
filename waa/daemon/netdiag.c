@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 enum { DNS_REPLY_MAX = 12 + 255 + 4, TCP_CLIENTS = 6, TCP_IDLE_MS = 10000, MINUTE = 60000 };
+enum { CONTROL, DATAGRAM, LISTENER, PACKETS, FIRST_CLIENT };
 enum dest { AP, LAN, OFF, DEST_COUNT };
 enum port { UDP53, TCP53, DOT, WEB, TLS, QUIC, TCP, UDP, ICMP, ARP, OTHER, PORT_COUNT };
 static const char *const destinations[] = {"ap", "lan", "off"};
@@ -347,7 +348,6 @@ static void *serve(void *unused)
     (void)prctl(PR_SET_NAME, "waa-netdiag", 0, 0, 0);
     struct sample s;
     memset(&s, 0, sizeof s);
-    enum { CONTROL, DATAGRAM, LISTENER, PACKETS, FIRST_CLIENT };
     struct pollfd f[FIRST_CLIENT + TCP_CLIENTS] = {
         {worker.read, POLLIN, 0}, {dns_socket(SOCK_DGRAM, worker.ip), POLLIN, 0},
         {dns_socket(SOCK_STREAM, worker.ip), POLLIN, 0}, {capture_open(ntohl(worker.ip.s_addr), worker.aa_port), POLLIN, 0}
@@ -379,6 +379,24 @@ static void *serve(void *unused)
             break;
         }
         now = now_ms();
+        /* The stock kernel latches ENETDOWN on a packet socket bound before
+         * wlan0 is up. poll keeps returning POLLERR until SO_ERROR is read,
+         * even while the AP is otherwise idle. The socket remains usable. */
+        for (unsigned i = DATAGRAM; i <= PACKETS; i++) {
+            short fault = f[i].revents & (POLLERR | POLLHUP | POLLNVAL);
+            if (!fault) continue;
+            int error;
+            socklen_t size = sizeof error;
+            if (fault == POLLERR && !getsockopt(f[i].fd, SOL_SOCKET, SO_ERROR, &error, &size))
+                continue;
+            close(f[i].fd);
+            f[i].fd = -1;
+            f[i].revents = 0;
+            s.udp = f[DATAGRAM].fd >= 0;
+            s.tcp = f[LISTENER].fd >= 0;
+            s.capture = f[PACKETS].fd >= 0;
+            s.activity = 1;
+        }
         if (f[DATAGRAM].revents & POLLIN) udp_query(&s, f[DATAGRAM].fd);
         if (f[PACKETS].revents & POLLIN) capture(&s, f[PACKETS].fd, ntohl(worker.ip.s_addr));
         for (unsigned i = 0; i < TCP_CLIENTS; i++) {

@@ -57,7 +57,7 @@ DHCP_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
 .PHONY: test-dhcp
 $(BUILD)/test_netdiag: daemon/netdiag.c daemon/netdiag.h tests/daemon/netdiag_test.c
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) tests/daemon/netdiag_test.c -pthread -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) tests/daemon/netdiag_test.c -Wl,--wrap=poll -pthread -lrt -o $@
 test-dhcp: $(BUILD)/test_dhcp $(BUILD)/test_netdiag
 	./$(BUILD)/test_netdiag
 	./$(BUILD)/test_dhcp

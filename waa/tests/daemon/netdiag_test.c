@@ -11,6 +11,44 @@ int netdiag_write(const char *line)
     return 1;
 }
 
+/* On the stock guest a packet socket bound before wlan0 comes up can wake
+ * poll with POLLERR until SO_ERROR is consumed. A refused datagram produces
+ * the same persistent socket error without a privileged network interface. */
+static int error_fd = -1;
+static unsigned passes;
+int __real_poll(struct pollfd *handles, nfds_t count, int timeout);
+int __wrap_poll(struct pollfd *handles, nfds_t count, int timeout)
+{
+    if (error_fd >= 0) {
+        assert(count == FIRST_CLIENT + TCP_CLIENTS);
+        if (passes++ == 0) {
+            if (handles[PACKETS].fd >= 0) close(handles[PACKETS].fd);
+            handles[PACKETS].fd = error_fd;
+        } else {
+            struct pollfd pending = {error_fd, POLLIN, 0};
+            assert(__real_poll(&pending, 1, 0) == 0 && "socket error keeps the idle worker runnable");
+            shutdown(worker.write, SHUT_WR);
+        }
+    }
+    return __real_poll(handles, count, timeout);
+}
+
+static void idle_after_socket_error(void)
+{
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
+    int dst = socket(AF_INET, SOCK_DGRAM, 0);
+    socklen_t len = sizeof peer;
+    assert(dst >= 0 && !bind(dst, (void *)&peer, len) && !getsockname(dst, (void *)&peer, &len));
+    close(dst);
+    error_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert(error_fd >= 0 && !connect(error_fd, (void *)&peer, len) && send(error_fd, "x", 1, 0) == 1);
+    struct pollfd pending = {error_fd, POLLIN, 0};
+    assert(__real_poll(&pending, 1, 1000) == 1 && (pending.revents & POLLERR));
+    serve(NULL);
+    assert(passes == 2);
+    error_fd = -1; /* closed by serve */
+}
+
 int main(void)
 {
     int pair[2];
@@ -58,7 +96,7 @@ int main(void)
     assert(!refusal(&s, msg, 8, response));
     msg[2] |= 0x80;
     assert(!refusal(&s, msg, 42, response)); /* responses are never answered */
-    close(pair[0]);
+    idle_after_socket_error();
     close(pair[1]);
     puts("PASS DNS refusal, bounded session names and minute counters");
     return 0;

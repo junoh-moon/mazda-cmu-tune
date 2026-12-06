@@ -912,9 +912,9 @@ static void input_row(void)
         len += snprintf(worst + len, sizeof worst - len, "%s%lld/%d/%d/%d/%d/%d/%d/%s",
                         i ? "," : "", r->at, r->first, r->hand, r->frames, r->shown, r->gap, r->out_gap, flags);
     }
-    if (note("input transport=%s n=%u first=%d/%d frames=%u/%u shown=%d/%d"
+    if (note("input %sn=%u first=%d/%d frames=%u/%u shown=%d/%d"
              " shown_n=%u late=%u missed=%u win=%d worst=%s",
-             vd.transport, n, n ? rows[n / 2].first : -1, n ? rows[0].first : -1,
+             measurement_transport(vd.transport), n, n ? rows[n / 2].first : -1, n ? rows[0].first : -1,
              n ? frames[(n - 1) / 2] : 0, n ? frames[0] : 0,
              measured ? (int)shown[(measured - 1) / 2] : -1, measured ? (int)shown[0] : -1,
              measured, late, missed, input_window(dir, pid), worst)) {

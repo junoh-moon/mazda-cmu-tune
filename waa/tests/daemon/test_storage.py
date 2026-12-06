@@ -658,6 +658,7 @@ class Storage(unittest.TestCase):
         self.run_fixture("stall", "70")
         rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
                 if " resources " in r]
+        self.assertNotIn(" hz=100 ", rows[0])
         self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70$")
         self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0$")
         (self.root / "daemon.log").unlink()
@@ -678,7 +679,7 @@ class Storage(unittest.TestCase):
         pcm.write_text("closed\n")
         self.run_fixture("temp")
         rows = log.read_bytes().splitlines(keepends=True)
-        self.assertEqual(sum(b" resources transport=wireless sample=active " in row for row in rows), 2)
+        self.assertEqual(sum(b" resources sample=active " in row for row in rows), 2)
         self.assertEqual([row.split(b" ", 1)[1] for row in rows if b" hfp_source " in row],
                          [expected.lstrip()])
 
@@ -755,7 +756,7 @@ class Storage(unittest.TestCase):
         self.run_fixture("stall-two")
         rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
                 if " resources " in r]
-        got = [(re.search(r"transport=(\w+)", r)[1], re.search(r" logw=(\S+)", r)[1]) for r in rows]
+        got = [(dict(word.split("=", 1) for word in r.split()[1:]).get("transport", "wireless"), re.search(r" logw=(\S+)", r)[1]) for r in rows]
         self.assertEqual(got, [("wired", "1/70"), ("wireless", "1/70"), ("wired", "0/0"), ("wireless", "0/0")])
 
     def test_detail_rows_yield_to_event_rows(self):
@@ -1024,9 +1025,9 @@ class Storage(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = [x.split(" ", 1)[1] for x in (self.root / "daemon.log").read_text().splitlines()]
         memory = [x for x in rows if x.startswith("memory ")]
-        self.assertTrue(memory[0].startswith("memory transport=wireless sample=active kib="), memory)
+        self.assertTrue(memory[0].startswith("memory sample=active kib="), memory)
         self.assertIn(f"aap_service.{service}:7496/9000", memory[0])
-        self.assertEqual(memory[1:], [f"memory transport=wireless rss_kib=aap_service.{service}:8520"], rows[-12:])
+        self.assertEqual(memory[1:], [f"memory rss_kib=aap_service.{service}:8520"], rows[-12:])
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
@@ -1842,7 +1843,7 @@ class Storage(unittest.TestCase):
                                   r"data_ds=150,160,170,180,190(,0){10} ack_ds=150,160,170,180,190(,0){10} "
                                   r"unacked=(1,){14}1$")
         # once a session the connection's TCP options on the active resources row
-        self.assertRegex(next(r for r in rows if r.startswith("resources transport=wireless sample=active")),
+        self.assertRegex(next(r for r in rows if r.startswith("resources sample=active")),
                          r" tcpopt=\S+$")
 
     def test_a_quiet_gap_without_a_car_side_timeout_is_no_freeze(self):
@@ -2181,6 +2182,8 @@ class Storage(unittest.TestCase):
     def row_max(self, kind, fmt):
         """The longest on-flash length of a row of this format: an 11-digit timestamp, a space, the body
         with every field at its widest, a newline."""
+        if kind == "resources":
+            fmt = fmt.replace("%ssample=", "transport=wired sample=").replace("kib=%ld%s", "kib=%ld hz=%ld")
         tails = list(self.TAILS.get(kind, []))
         pieces = re.split(r"(%[a-z]+)", fmt)
         conversions = [i for i, p in enumerate(pieces) if p.startswith("%")]
@@ -2823,8 +2826,9 @@ class Storage(unittest.TestCase):
                 "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
             (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
             (proc / "stat").write_text("".join(
-                f"{cpu} {base_user + 1800 * m} {60 * m} {3500 * m} {idle + 6000 * m} {150 * m} 0 {70 * m} 0\n"
-                for cpu, base_user, idle in (("cpu", 1000, 12345), ("cpu0", 600, 4000), ("cpu1", 400, 8345))))
+                f"{cpu} {base_user + 900 * n} {30 * n} {1750 * n + skew} {idle + 3000 * n} {75 * n} 0 {35 * n} 0\n"
+                for cpu, base_user, idle, n, skew in (("cpu", 1000, 12345, 2*m, int(m >= 2)),
+                                                       ("cpu0", 600, 4000, m, 0), ("cpu1", 400, 8345, m, 0))))
             (proc / "interrupts").write_text("           CPU0       CPU1       \n" + "".join(
                 f"{n:3}: {start + step * m:10} {0:10}       {name}\n" for n, name, step in irqs
                 for start in (1013,)))
@@ -2859,12 +2863,22 @@ class Storage(unittest.TestCase):
         log = (self.root / "daemon.log").read_bytes()
         return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
 
+    def test_cpu_omits_only_an_exact_two_core_sum(self):
+        # v1.6.13, survey of boots 97–109: one aggregate differed from the core sum.
+        _, rows = self.car_session(2)
+        cpu = [r for r in rows if b" cpu " in r]
+        self.assertEqual(len(cpu), 3)
+        self.assertEqual([b" cpu=" in r for r in cpu], [False, True, False])
+        self.assertIn(b" cpu=1800,60,3501,6000,150,0,70,0 ", cpu[1])
+        for row in cpu:
+            self.assertIn(b" cpu0=900,30,1750,3000,75,0,35,0 cpu1=900,30,1750,3000,75,0,35,0", row)
+
     def test_native_dhcp_resources(self):
         dhcp = LINUX_PID_LIMIT + 5560
         _, rows = self.car_session(1, extra=((5560, "waa-dhcp", 158, 380),))
-        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        tasks = [r.decode() for r in rows if b" task " in r]
         self.assertTrue(any(re.search(r" ticks=[^ ]*waa-dhcp:158/380", row) for row in tasks), tasks)
-        memory = [r.decode() for r in rows if b" memory transport=wireless " in r]
+        memory = [r.decode() for r in rows if b" memory " in r]
         self.assertTrue(any(f"waa-dhcp.{dhcp}:828" in row for row in memory), memory)
 
     def test_top_ranks_every_unwatched_process(self):
@@ -2872,7 +2886,7 @@ class Storage(unittest.TestCase):
         the minute's /proc walk, not only over the radio/softirq threads the task row keeps (the car's bds
         at 7 ticks a minute outranks ksoftirqd/1 at 3)."""
         log, rows = self.car_session(3)
-        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        tasks = [r.decode() for r in rows if b" task " in r]
         self.assertTrue(tasks, rows)
         self.assertTrue(all(" top=irq/378-wl12xx:306,ksoftirqd/0:17,bds:7" in t for t in tasks), tasks)
 
@@ -2881,7 +2895,7 @@ class Storage(unittest.TestCase):
         none had ticks) before top= is appended; an sm_svclauncher that is not jciAAPA's is an ordinary
         process in the top= ranking."""
         log, rows = self.car_session(1, extra=((4000, "sm_svclauncher", 0, 50),))
-        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        tasks = [r.decode() for r in rows if b" task " in r]
         self.assertTrue(tasks, rows)
         for t in tasks:
             self.assertRegex(t, r" ticks=([^ ,]+:\d+/\d+,){3}[^ ,]+:\d+/\d+,\+\d+ top=", t)
@@ -2891,7 +2905,7 @@ class Storage(unittest.TestCase):
         """G8: no task of the ticks= list had ticks: "ticks=-", then top= (it used to print
         "ticks= top=...-")."""
         log, rows = self.car_session(1, idle=True)
-        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        tasks = [r.decode() for r in rows if b" task " in r]
         self.assertTrue(tasks, rows)
         self.assertTrue(all(t.endswith(" ticks=- top=bds:7\n") for t in tasks), tasks)
 
@@ -3044,8 +3058,8 @@ class Storage(unittest.TestCase):
             kind = row.split()[1].decode()
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
-        busy = [len(r) for r in rows if b" input transport=wireless " in r]
-        self.assertEqual(sum(b"input transport=wireless n=15 " in r for r in rows), 7)
+        busy = [len(r) for r in rows if b" input " in r]
+        self.assertEqual(sum(b"input n=15 " in r for r in rows), 7)
         busy_minutes = [m for m, kinds in per_minute.items() if kinds["input"]]
         self.assertEqual(busy_minutes, list(range(4, 30, 4)))
         self.assertEqual(len(busy), len(busy_minutes), "one bounded input row per busy minute")
@@ -3155,10 +3169,10 @@ class Storage(unittest.TestCase):
         self.assertGreater(shorts, 0, "the replay must price the short-gap rows")
         print(f"reconnect short rows {shorts}", flush=True)
         self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
-        self.assertEqual(sum(b" resources transport=wireless sample=end " in r for r in rows), 3)
+        self.assertEqual(sum(b" resources sample=end " in r for r in rows), 3)
         self.assertEqual(sum(b" tcp_end why=disconnected " in r for r in rows), 3)
         # the 58 s session never had a minute sample: its end sample of the minute rows
-        ends = [i for i, r in enumerate(rows) if b" resources transport=wireless sample=end " in r]
+        ends = [i for i, r in enumerate(rows) if b" resources sample=end " in r]
         second = [r.split()[1] for r in rows[ends[1]:ends[2]]]
         for kind in (b"wlan", b"tcp", b"irq", b"cpu", b"task"):
             self.assertIn(kind, second[:12], kind)

@@ -573,7 +573,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
         r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "1", "activated=1 pairreq=1", 5)
         act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
-        r.logged(r"resources transport=wireless sample=active load=[\d.]+,", int(act.start()) + dm)
+        r.logged(r"resources sample=active load=[\d.]+,", int(act.start()) + dm)
         time.sleep(1)
         require(calls() == 1 and "activation_fallback" not in daemon(),
                 f"the daemon sent its activation fallback although the phone's pairing request was answered "
@@ -710,7 +710,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
     act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
     require(int(act[1]) >= sent_at, f"activation row before the fallback row: {act[0]} / {fb[0]}")
-    r.logged(r"resources transport=wireless sample=active load=[\d.]+,", int(act.start()) + dm)
+    r.logged(r"resources sample=active load=[\d.]+,", int(act.start()) + dm)
     time.sleep(1)
     require(calls() == 1 and len(re.findall(r"activation_fallback sent=1", daemon())) == 1,
             f"the daemon's fallback reached jciAAPA {calls()} times")
@@ -960,7 +960,7 @@ def exercise(r, args, product, scenario):
         if r.variant == "E2-aac-pcm":
             (r.rig.tmp / "waa-aac/state").write_text(V3_PCM)
         r.logged(r"shim_ended reason=disconnected", actor.dm)
-        r.logged("transport=wireless sample=end", actor.dm)
+        r.logged("resources sample=end", actor.dm)
         r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
         actor.quiet(0.5)
         actor.close()

@@ -2896,6 +2896,62 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(b"rx_drops" in d and b"tx_drops" in d for d in data), 3)
         self.assertEqual(sum(x is not None for x in links), 4)
 
+    def test_daemon_reader_expands_sparse_observations(self):
+        from runpy import run_path
+        path = Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"
+        self.assertTrue(path.is_file(), "missing shared reader for compact daemon.log measurements")
+        records = run_path(str(path))["observations"]
+        trace = """1 startup
+2 resources sample=active
+3 wlan rx_drops=9 tx_drops=-1
+4 stream-aac3 gen=7 sess=1 starts=0 rx=0 sample=early session=wireless
+60 link bca=1.3
+61 resources sample=minute
+62 wlan tx_drops=1
+63 cpu elapsed_ms=60 cpu0=1,2,3,4,5,6,7,8 cpu1=8,7,6,5,4,3,2,1
+120 link
+121 resources sample=minute
+122 wlan rx_drops=0
+123 stream-aac3 starts=1 rx=12
+180 link
+181 resources sample=minute
+183 stream-aac gen=7 sess=1 own_units=2
+190 resources sample=end
+200 resources transport=wired sample=active
+201 wlan transport=wired rx_drops=0 tx_drops=2
+260 resources transport=wired sample=minute
+261 stream-aac3 starts=0 rx=0 session=wired
+262 stream-aac2 gen=7 sess=1 own_sched=1/0 session=wired
+300 startup
+301 resources sample=minute
+302 link
+303 wlan rx_bytes=4
+310 resources sample=active
+311 stream-aac3 gen=8 sess=2 rx=9 sample=early session=wireless
+370 resources sample=minute
+371 stream-aac3 state=unavailable
+430 resources sample=minute"""
+        rows = list(records(trace.splitlines()))
+        def fields(kind):
+            return [dict(x.split("=", 1) for x in line.split()[2:] if "=" in x)
+                    for _, line in rows if line.split()[1] == kind]
+        self.assertEqual([r.get("bca") for r in fields("link")], ["1.3", "1.3", "1.3", None])
+        self.assertEqual([(r.get("rx_drops"), r.get("tx_drops")) for r in fields("wlan")],
+                         [("9", "-1"), ("9", "1"), ("0", "1"), ("0", "2"), (None, None)])
+        self.assertEqual([(r["sample"], r["session"], r["rx"]) for r in fields("stream-aac3") if "rx" in r],
+                         [("early", "wireless", "0"), ("minute", "wireless", "0"),
+                          ("minute", "wireless", "12"), ("minute", "wireless", "12"),
+                          ("minute", "wired", "0"), ("early", "wireless", "9")])
+        self.assertEqual(fields("cpu")[0]["cpu"], ",".join(["9"] * 8))
+        self.assertTrue(all(r["hz"] == "100" for r in fields("resources")))
+        self.assertEqual(fields("stream-aac")[0]["sample"], "minute")
+        self.assertNotIn("sample", fields("stream-aac2")[0])  # full wired end row
+        # Legacy minutes without an audio row already meant no observation.
+        old = ["1 resources transport=wireless sample=active hz=100",
+               "2 stream-aac3 gen=7 sess=1 rx=2 sample=early session=wireless",
+               "3 resources transport=wireless sample=minute hz=100"]
+        self.assertEqual([s for _, s in records(old)], old)
+
     def test_native_dhcp_resources(self):
         dhcp = LINUX_PID_LIMIT + 5560
         _, rows = self.car_session(1, extra=((5560, "waa-dhcp", 158, 380),))

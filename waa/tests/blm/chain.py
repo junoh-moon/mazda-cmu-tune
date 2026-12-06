@@ -174,7 +174,8 @@ def start_stack(r, args, names, binds=(), verifier="valid"):
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"
     extra = {"WAA_PEER_SETTINGS_FAIL": "com.jci.settings.aapa.aapconn"} if getattr(r, "settings_fail", False) else {}
-    for k in ("WAA_PEER_ONLOG", "WAA_BT_PROVOKE", "WAA_BT_PROVOKE_DISPATCH", "WAA_BT_PROVOKE_AFTER_SEND"):  # experiments only (stalls investigation)
+    for k in ("WAA_PEER_ONLOG", "WAA_BT_PROVOKE", "WAA_BT_PROVOKE_DISPATCH", "WAA_BT_PROVOKE_AFTER_SEND",
+              "WAA_BT_STALL_MATCH", "WAA_BT_STALL_MS"):  # experiments only (stalls investigation)
         if os.environ.get(k):
             extra[k] = os.environ[k]
     env = r.guest_env(r.preload(names + ["peers", "msgq"]), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2, WAA_PEERS=1, **extra,

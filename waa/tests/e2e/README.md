@@ -73,3 +73,14 @@ duration. A paused coordinator therefore resumes at the same logical deadline.
 E7-no-hf switches to that driven clock before TCP connect. From CONNECTED
 to the activation-timeout finish, it requires 15,000–15,600 driven ms, both
 Handsfree skip reasons and zero pairing-result calls.
+
+E11-stock-stall (car profile; selectable, NOT in the default set while it is
+red) reproduces, deterministically, the two `STOCK-RACE ... receiver closed
+the projection socket` gate failures of 2026-12-06 (E3, E7-late-hf). The test
+knob `WAA_BT_STALL_MATCH` (blocktrace.h) holds the BLM worker for 25 s in the
+session-start AddMatch for `Veh_V_ActlEng`, the outcome of the stock libdbus
+1.6.4 reply race (the same stock code runs on the car). The daemon's
+activation deadline, CONNECTED + 15 s, ends the session before the stock
+stack resumes at 25 s; a wired session would simply continue. The case
+expects the session to survive; it fails until the product decision on that
+deadline. Evidence: `private/research/wireless-aa-20261118/codex-20261126/e2e-dbus-race/REPORT.md`.

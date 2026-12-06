@@ -678,7 +678,10 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", shim_log(), re.M)
                  if int(t) >= (connected & 0xffffffff)]
         lag = (sent_at & 0xffffffff) - owned[0] if owned else None
-        require(not skips and lag is not None and 0 <= lag <= SLACK_MS and sent_ms < FIRST_CHECK_MS,
+        # E11: the stalled stock worker gives its start only after the 25 s stall; until then every check
+        # skips for the missing start, and the send must still follow that start promptly
+        stalled = r.variant == "E11-stock-stall" and all(m[2] == "btstart" for m in skips)
+        require((stalled or not skips and sent_ms < FIRST_CHECK_MS) and lag is not None and 0 <= lag <= SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection (want at most "
                 f"{SLACK_MS}, before the +{FIRST_CHECK_MS} ms upper bound), skips {skips}")
         print(f"FALLBACK on the stock start: CONNECTED+{sent_ms} ms, {lag} ms after StartBtConnection", flush=True)
@@ -766,9 +769,23 @@ V3_PCM = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=pcm own_
           "own_sched=2/16>other own_aff=0x3 verdict_ms=0\n")
 
 
+# E11: the BLM call that the stock libdbus reply race stalled in both gate failures of 2026-12-06 (an AddMatch
+# of a vehicle-data callback registered at session start, libjcidbus+0x8630); blocktrace.h WAA_BT_STALL_MATCH
+STALL_RULE = "Veh_V_ActlEng"
+
+
 def exercise(r, args, product, scenario):
     cold = scenario == "E3"
     r.variant = scenario
+    if scenario == "E11-stock-stall":
+        # The outcome of the stock libdbus 1.6.4 reply race made deterministic: the BLM worker waits 25 s in
+        # that AddMatch while its dispatch thread reads the reply. On the car the same stock code can do this
+        # (stalls/NOTES.md); without our daemon the session simply continues after 25 s. Expected: the
+        # wireless session survives it like a wired one (same phone link, activation after the stall).
+        os.environ["WAA_BT_STALL_MATCH"] = STALL_RULE
+        r.stack.callback(os.environ.pop, "WAA_BT_STALL_MATCH", None)
+        r.races_before = len(chain.RACES)
+        scenario = "E1"
     r.selftest_fail = scenario == "E2-aac-fail"
     r.repair = scenario == "E2-aac-repair"  # INSTALL settled on timeout; the daemon's boot re-run repairs it
     r.stream = scenario.startswith("E2-aac") and not r.selftest_fail  # aac-only advert with the REAL preload
@@ -913,6 +930,12 @@ def exercise(r, args, product, scenario):
         actor.credentials()
     else:
         drop = actor.session()
+    if r.variant == "E11-stock-stall":
+        end = re.search(r"^PEER injected-stall end fd=\d+ ms=(\d+)", r.text("blm"), re.M)
+        require(end, "E11: the injected 25 s worker stall did not run (rule not seen at session start)")
+        require(len(chain.RACES) > r.races_before, "E11: the stall was not classified as the stock race")
+        print(f"STOCK-STALL survived: worker stalled {end[1]} ms at session start, same phone link activated",
+              flush=True)
     if scenario == "E2":
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
         if r.variant == "E2-aac-fail":
@@ -1156,7 +1179,9 @@ def main():
     scenarios = ["E1", "E2", "E2-aac", "E2-aac-noout", "E2-aac-pcm", "E2-aac-wired", "E2-aac-fail", "E2-aac-repair", "E3", "E4", "E5a", "E5b", "E5c",
                  "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
                  "E10-hf-withdrawn", "E10-hf-recovers"]
-    parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
+    # E11 is red until the product decision on the 15 s activation deadline (stalls/NOTES.md, e2e-dbus-race
+    # REPORT): selectable, not in the default set
+    parser.add_argument("--scenarios", nargs="+", choices=scenarios + ["E11-stock-stall"], default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
@@ -1186,7 +1211,7 @@ def main():
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
         # E7 (Handsfree peer late / never usable) exercises the daemon's activation fallback: car profile only
-        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8", "E9", "E10")) or n in sys.argv]
+        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8", "E9", "E10", "E11")) or n in sys.argv]
         cases = [(name, None, None) for name in chosen]
         if args.negative_controls:
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),

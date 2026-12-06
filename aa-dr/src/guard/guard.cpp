@@ -149,9 +149,17 @@ bool atomic_file(const char*name,const std::string&s,bool*published=0,bool durab
  if(!ok)unlinkat(gd,temp,0);
  return ok;
 }
-bool manifest(std::string&s){
+// Our own libraries (0 libmx5dr.so, 6 vimtap, 7 ldstap) are verified when
+// menu 1 installs them and by menu 2; a boot's selection takes their lines
+// from the installed manifest `own` instead of reading 1.27 MB before the SM
+// starts (2026-12-06, private/research/aadr-guards-20261206/NOTES.md: no
+// decline in any car log; a broken library shows as an SM reset, which the
+// reset rule catches). The configuration files are hashed every time.
+bool own_library(unsigned i){return i==0||i==6||i==7;}
+bool manifest(std::string&s,const std::string*own=0){
  s="mx5dr-one-boot-v3\n";
  for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
+  if(own&&own_library(i)){s+=own->substr(i*65,65);continue;}
   std::string h;if(!digest(prefix+names[i],h)){why=std::string("input_unreadable:")+short_names[i];return false;}
   if(i==2||i==4){
    // Bind a template to the snapshot from which the editor created it. Merely
@@ -1144,9 +1152,14 @@ int run(int argc,char**argv){
  }
  if(cancel)return argc==2?waa_off(strcmp(argv[1],"waa-off")!=0):2;
  clean_stale_temps();
- std::string expected;bool inputs=baseline_clean()&&manifest(expected);
- timing_inputs=timing_now();
  bool persistent_select=!strcmp(argv[1],"select")&&!absent("persist");
+ // A persistent selection reuses the installed lines of our own libraries
+ // (when the installed manifest has the expected shape; else all are read).
+ std::string installed,own;const std::string head=std::string(PERSIST_HEAD)+"mx5dr-one-boot-v3\n";
+ if(persistent_select&&owned_read("persist",installed)&&installed.size()==head.size()+8*65&&!installed.compare(0,head.size(),head))
+  own=installed.substr(head.size());
+ std::string expected;bool inputs=baseline_clean()&&manifest(expected,own.empty()?0:&own);
+ timing_inputs=timing_now();
  if(!inputs){if(persistent_select)record_decision(why);return 2;}
  if(!strcmp(argv[1],"check")){
   std::string id,last;return argc==2&&boot_id(id)&&last_boot_record(last)?0:2;

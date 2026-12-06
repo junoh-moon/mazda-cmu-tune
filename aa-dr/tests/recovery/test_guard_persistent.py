@@ -349,10 +349,9 @@ class PersistentRuleOff(Fixture):
         self.enable()
         self.product_boot(1)
         before = (self.root / BASE / 'guard/persist-state').read_bytes()
+        # Our own libraries are no longer read at a boot (2026-12-06): see
+        # test_a_boot_does_not_read_our_own_libraries.
         changes = [
-            (BASE + '/libmx5dr.so', b'changed payload'),
-            (BASE + '/libmx5dr-vimtap.so', b'changed tap'),
-            (BASE + '/libmx5dr-ldstap.so', b'changed lds'),
             ('jci/sm/sm.conf', (CFG + '<!-- touch edit -->').encode()),
             (BASE + '/guard/wcp.trial', b'other template'),
             (BASE + '/mx5dr.conf', b'mode=BETA\nmax_log_bytes=65536\nmax_log_files=3\nsample_ms=1000\n'),
@@ -632,7 +631,6 @@ class PersistentRuleOff(Fixture):
         self.assertEqual(self.decision(), {'boot_id': BOOTS[1], 'reason': 'same_boot'})
         cases = [
             ('jci/sm/sm.conf', (CFG + '<!-- other tool -->').encode(), 'baseline_edited:sm.conf'),
-            (BASE + '/libmx5dr.so', b'replaced payload', 'binding_changed:libmx5dr.so'),
             (BASE + '/guard/wcp.trial', b'other template', 'binding_changed:wcp.trial'),
         ]
         n = 2
@@ -647,10 +645,11 @@ class PersistentRuleOff(Fixture):
                 self.assertIn('bindings changed', v['message'])
                 self.put(path, saved)
                 n += 1
-        (self.root / BASE / 'libmx5dr-ldstap.so').unlink()
+        conf = (self.root / BASE / 'mx5dr.conf').read_bytes()
+        (self.root / BASE / 'mx5dr.conf').unlink()
         self.product_boot(n, expect=False)
-        self.assertEqual(self.decision()['reason'], 'input_unreadable:libmx5dr-ldstap.so')
-        self.put(BASE + '/libmx5dr-ldstap.so', b'author-fixture-lds-tap')
+        self.assertEqual(self.decision()['reason'], 'input_unreadable:mx5dr.conf')
+        self.put(BASE + '/mx5dr.conf', conf)
         n += 1
         (self.root / 'data').rename(self.root / 'data-away')
         self.product_boot(n, expect=False)
@@ -668,6 +667,23 @@ class PersistentRuleOff(Fixture):
         self.assertEqual(self.verify()['message'], 'tripped (reset_reports): run menu 3, then menu 1')
         self.product_boot(n + 3, expect=False)
         self.assertEqual(self.decision(), {'boot_id': BOOTS[n + 3], 'reason': 'tripped:reset_reports'})
+
+    def test_a_boot_does_not_read_our_own_libraries(self):
+        # 2026-12-06 (aadr-guards-20261206/NOTES.md): a boot's selection no
+        # longer hashes libmx5dr.so and the two tap libraries; menu 1 checks
+        # them when it installs and menu 2 still compares them. The
+        # configuration files are still hashed on every boot.
+        self.enable()
+        self.product_boot(0, expect=False)
+        self.product_boot(1)
+        self.put(BASE + '/libmx5dr.so', b'replaced payload')
+        (self.root / BASE / 'libmx5dr-vimtap.so').unlink()
+        (self.root / BASE / 'libmx5dr-ldstap.so').unlink()
+        self.product_boot(2)
+        self.assertEqual(self.verify()['verify'], 'input_unreadable:libmx5dr-vimtap.so')
+        self.put(BASE + '/libmx5dr-vimtap.so', b'author-fixture-tap')
+        self.put(BASE + '/libmx5dr-ldstap.so', b'author-fixture-lds-tap')
+        self.assertEqual(self.verify()['verify'], 'binding_changed:libmx5dr.so')
 
     def timing(self):
         lines = (self.root / BASE / 'guard/timing').read_text().splitlines()

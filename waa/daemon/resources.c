@@ -1310,6 +1310,10 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
 /* The session-start window's reads (swin.h). The socket: the same exact lookup with MEMINFO. Before the
    projection's activation (link_start) the connection is looked up here, at most every 500 ms; a new accept
    outside a session forgets the previous session's connection. */
+/* the connection the window found before the activation: link_start takes it instead of walking the table again */
+static struct {
+    unsigned local, phone, lport, rport;
+} swin_conn;
 int swin_socket(struct swin_sock *s, int fresh)
 {
     static int64_t find_at;
@@ -1317,7 +1321,7 @@ int swin_socket(struct swin_sock *s, int fresh)
     int state;
     memset(s, 0, sizeof *s);
     if (fresh && !wl.on)
-        wl.lport = 0, find_at = 0;
+        wl.lport = 0, find_at = 0, swin_conn.lport = 0;
     if (!wl.lport && !wl.on) {
         int64_t now = wpp_now_ms();
         if (now < find_at)
@@ -1325,6 +1329,8 @@ int swin_socket(struct swin_sock *s, int fresh)
         find_at = now + 500;
         if (!receiver_find())
             return 0;
+        swin_conn.local = wl.local, swin_conn.phone = wl.phone, swin_conn.lport = wl.lport;
+        swin_conn.rport = wl.rport;
     }
     s->rq = diag_query(&t, &state, &s->rmem);
     if (s->rq < 0 || !t.valid)
@@ -2139,7 +2145,9 @@ static void link_start(void)
     struct tcp_now t;
     int state;
     wl.opt = -1;
-    if (receiver_find() && diag_query(&t, &state, NULL) >= 0 && t.valid)
+    wl.local = swin_conn.local, wl.phone = swin_conn.phone, wl.lport = swin_conn.lport, wl.rport = swin_conn.rport;
+    swin_conn.lport = 0;
+    if ((wl.lport || receiver_find()) && diag_query(&t, &state, NULL) >= 0 && t.valid)
         wl.opt = (int)t.options;
     probe_off = 0;
     debugfs_start();

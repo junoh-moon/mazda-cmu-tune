@@ -6,6 +6,7 @@
 #include "daemon.h"
 #include "fwread.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -83,6 +84,7 @@ static struct {
     unsigned n, next, filled, b_reads, b_slot;
     int64_t at, act;
     char ring[SWIN_SLOTS][SWIN_W]; /* [i][0] 0: slot i missed */
+    long long len;                 /* the window's length: SWIN_MS, or WAA_SWIN_MS (100..60000) */
     long long total, sta[4], cpu_sum, cpu_max, wall_max, ru, ru1, ns[4], ns1[4];
     int have_total, have_sta;
     const char *b_off, *end;
@@ -329,6 +331,10 @@ void swin_accept(int64_t now, int fresh)
     w.n = sess_n = ++seq;
     w.at = sess_at = now;
     w.act = -1;
+    /* WAA_SWIN_MS: a shorter window (the daemon's sleep tests measure the session after it) */
+    w.len = strtoll(setting("WAA_SWIN_MS", "60000"), NULL, 10);
+    if (w.len < SWIN_SLOT_MS || w.len > SWIN_MS)
+        w.len = SWIN_MS;
     w.boot = boot_off != NULL;
     w.ru = rusage_ms();
     swin_netstat(w.ns);
@@ -368,15 +374,15 @@ void swin_tick(int64_t *until)
 {
     int64_t now = wpp_now_ms();
     if (w.open) {
-        if (now - w.at >= SWIN_MS)
+        if (now - w.at >= w.len)
             window_close("time");
         else {
             unsigned slot = (unsigned)((now - w.at) / SWIN_SLOT_MS);
             if (slot >= w.next)
                 sample(now, slot, 0);
             int64_t next = w.at + (int64_t)w.next * SWIN_SLOT_MS;
-            if (next > w.at + SWIN_MS)
-                next = w.at + SWIN_MS;
+            if (next > w.at + w.len)
+                next = w.at + w.len;
             if (until && next < *until)
                 *until = next;
         }

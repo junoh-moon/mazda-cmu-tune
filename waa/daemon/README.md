@@ -938,6 +938,8 @@ touched, and the driver gets no new reads.
   activation accept of the same session does not open a second one. Every 100 ms, on the coordinator's own wake,
   one sample goes into a fixed RAM ring (600 × 15 bytes). Nothing is written while the window is open: the rows
   are written after it closes (60 s, the session's end, or the next accept), with no file sync of their own.
+  `WAA_SWIN_MS` (100–60,000, default 60,000) shortens the window; the daemon's sleep tests use 500 ms so they
+  measure the session after it. During the window the coordinator wakes ten times a second.
 - **Sample** (15 base-62 characters `0-9a-zA-Z`, `-` not read, the top value means "this or more"):
   `d a u t x qq mm | pp y rr f`. From one INET_DIAG exact lookup of the receiver socket (INFO + MEMINFO):
   `d`, `a` the time since the phone's last data byte and last ACK (100 ms units), `u` the car's unacked segments,

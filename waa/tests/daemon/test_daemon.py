@@ -767,6 +767,9 @@ class Trial(unittest.TestCase):
         # The same on the car during the session (~690 ticks a minute): a held
         # dial waiting for the AP, then a running projection, both sleep.
         self.account_child_cpu(count_waits=True, count_timers=True)
+        # The session-start window samples every 100 ms for its first 60 s (daemon/swin.c); a 500 ms window
+        # here, so the sleep is measured on the session after it.
+        self.env["WAA_SWIN_MS"] = "500"
         self.use_clock()
         self.start(ready=False)
         master, link = self.connect()
@@ -793,6 +796,9 @@ class Trial(unittest.TestCase):
     @physical_case
     def test_session_sleeps_with_stock_radio_debugfs(self):
         self.account_child_cpu(count_waits=True, count_timers=True)
+        # The session-start window samples every 100 ms for its first 60 s (daemon/swin.c); a 500 ms window
+        # here, so the sleep is measured on the session after it.
+        self.env["WAA_SWIN_MS"] = "500"
         self.use_clock()
         self.radio_session_fixture()
         self.start()
@@ -832,6 +838,9 @@ class Trial(unittest.TestCase):
     @physical_case
     def test_session_sleeps_with_diagnostic_radio_replies(self):
         self.account_child_cpu(count_waits=True)
+        # The session-start window samples every 100 ms for its first 60 s (daemon/swin.c); a 500 ms window
+        # here, so the sleep is measured on the session after it.
+        self.env["WAA_SWIN_MS"] = "500"
         work, _ = self.diagnostic_projection(stepped=True)
 
         def waits_done():
@@ -5749,6 +5758,9 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         # tell a link ceiling from a latency-bound sender or a slow reader.
         self.use_clock(stepped=True)
         self.radio_session_fixture()
+        # The per-second reads below are the minute sampler's; the session-start window's 100 ms reads
+        # (daemon/swin.c, tests in test_storage.py) end after 500 ms here.
+        self.env["WAA_SWIN_MS"] = "500"
         # NA LHD asound.conf maps narrowband and wideband SCO to hw:1,0.
         # The stock kernel's PCM hw_params first line changes on open.
         sco = self.idle_sco()
@@ -5797,9 +5809,11 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["maps"] + ["rx_bytes"] * 3 +
-                         ["stat"] * 3,
+                         ["hw_params"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["maps"] + ["netstat"] +
+                         ["rx_bytes"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
+        # (netstat: the session-start window's TcpExt counters at its close, once; the window is 500 ms here)
+        self.assertEqual(self.log().count(" swin_end "), 1)
         # "maps": the voice-link reader looks for the stack's library once per stack process (calllink.c). This
         # fixture's stack has none mapped: one n/a row, and the stack's memory is never opened.
         self.assertEqual(self.log().count(" call_link "), 1)

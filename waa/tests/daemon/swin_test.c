@@ -25,6 +25,11 @@ static long long history_until;
 static const char *history_why;
 
 int64_t wpp_now_ms(void) { return now; }
+static const char *window_ms; /* WAA_SWIN_MS */
+const char *setting(const char *name, const char *fallback)
+{
+    return !strcmp(name, "WAA_SWIN_MS") && window_ms ? window_ms : fallback;
+}
 int __real_clock_gettime(clockid_t c, struct timespec *t);
 int __wrap_clock_gettime(clockid_t c, struct timespec *t)
 {
@@ -311,6 +316,14 @@ int main(void)
     air = find("stall_air n=7 at=7010000 ms=15000 end=cap k=1/");
     CHECK(*air && strlen(strstr(air, " b=") + 3) <= 300, "%s", air);
     CHECK(count("stall_air n=7 at=7010000 ") == (unsigned)atoi(strstr(air, " k=1/") + 5), "parts of one stall");
+    /* WAA_SWIN_MS shortens a window (the daemon's sleep tests measure the session after it): 2 s, 20 slots */
+    nrows = 0;
+    window_ms = "2000";
+    now = 8000000;
+    swin_accept(now, 1);
+    window_ms = NULL;
+    run(8002100, 0, 0);
+    CHECK(strstr(find("swin_end n=8 "), " end=time slots=20/20 "), "%s", find("swin_end n=8 "));
 
     printf("swin_test: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
     return failures != 0;

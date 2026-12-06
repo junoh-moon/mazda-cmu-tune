@@ -68,8 +68,8 @@ v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026
 - 증명하지 않는 것: 실제 SM이 trial 설정을 받아들이는지, 실제 마운트·전원·플래시 동작, 실제 기동 순서.
 
 ### G8 — `g8_upgrade.py` (직전 공개 ZIP → 후보)
-- 증명: 직전 ZIP(기본 beta.17, sha256 확인)으로 메뉴 1·5·제품 부팅·메뉴 2, 직전 ZIP 자신의 메뉴로 표식 설정, 작성한 직전 부팅 토큰·워커 부팅 파일·40 MiB 시절의 옛 trace(17 MiB × 3과 trace.3) 위에 후보 ZIP 메뉴 1 → 메뉴 5 → 제품 부팅(일반·WCP) → 메뉴 2. 설치 rc 0, pending 없음, 설치 파일이 후보, `--cleared` 표식 해제, 실험 표식(`--exp-markers`), 토큰 제거(`--token-cleared`), trace 정리(`--trace-cleanup`), 순정 파일 바이트 동일(autostart는 소유 블록 제거 후), 수습 상태, 세 preload를 가진 trial, 확인, NO 줄 없음.
-- 아직 결정되지 않은 규칙은 플래그로 둡니다. **워크스트림 B의 설치기 변경(실험 표식 `g3-garage-off`·`bt-off`를 새 설치기가 만들고, 상한 넘은 trace를 지움)이 들어오기 전까지 기본값은 `--exp-markers skip --trace-cleanup skip`** 입니다. B의 변경이 들어오면 `--exp-markers present --trace-cleanup yes`로 실행하십시오(`REL_GATE_FLAGS`). 토큰 규칙의 기본은 `yes`(master 설치기가 지움)이고 beta.17 자신은 지우지 않으므로 beta.17을 후보로 넣을 때는 `--token-cleared no`입니다.
+- 증명: 직전 ZIP(기본 beta.17, sha256 확인)으로 메뉴 1·5·제품 부팅·메뉴 2, 직전 ZIP 자신의 메뉴로 표식 설정, 작성한 직전 부팅 토큰·워커 부팅 파일·40 MiB 시절의 옛 trace(17 MiB × 3과 trace.3) 위에 후보 ZIP 메뉴 1 → 메뉴 5 → 제품 부팅(일반·WCP) → 메뉴 2. 설치 rc 0, pending 없음, 설치 파일이 후보, `--cleared` 표식 해제, 토큰 제거(`--token-cleared`), trace 정리(`--trace-cleanup`), 순정 파일 바이트 동일(autostart는 소유 블록 제거 후), 수습 상태, 세 preload를 가진 trial, 확인, NO 줄 없음.
+- 직전 ZIP의 메뉴가 만든 표식은 `--cleared`로 확인합니다. 메뉴 11이 있던 판에서 업그레이드할 때는 `bt-off`도 확인합니다. 릴리스 설정 `--trace-cleanup no`는 예전 trace의 보존을 확인합니다. `--token-cleared`의 기본값은 `yes`이며, 토큰을 보존하던 beta.17을 후보로 시험할 때는 `no`를 지정하십시오.
 - 실행: `make gate-g8 GATE_CANDIDATE=후보.zip GATE_G8_FLAGS='...'`. 약 5~8분.
 - 증명하지 않는 것: 직전 버전이 실제 차량에서 남긴 상태 전부(실제 trace 내용, collector 상태), 런타임의 첫 부팅 동작.
 

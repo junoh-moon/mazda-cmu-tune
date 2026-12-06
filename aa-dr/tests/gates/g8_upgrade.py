@@ -3,7 +3,7 @@
 CANDIDATE ZIP over it with digits only (menu 1, menu 5, menu 2).
 
   python3 tests/gates/g8_upgrade.py --previous PREV.zip --previous-sha256 HEX \
-      --candidate CAND.zip [--libpatch DIR] [--exp-markers skip|present|absent] \
+      --candidate CAND.zip [--libpatch DIR] \
       [--trace-cleanup skip|yes|no]
 
 Phases (stock-BusyBox replica, see emu.py):
@@ -15,9 +15,7 @@ Phases (stock-BusyBox replica, see emu.py):
  3. USB swapped to the candidate: menu 1, then the checks below, menu 5,
     product boot (normal and WCP branch), menu 2 GO.
 Checks: install rc 0 and persistent; no pending transaction; owner switches
-listed in --cleared are gone; experimental markers (--exp-markers, default
-skip until the candidate installer creates them) present/absent; previous-
-product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
+listed in --cleared are gone; previous-product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
 every stock file byte-identical (autostart: after removing the owned blocks);
 state fenced to the installing boot; product boot with all three
 preloads; GO.
@@ -42,10 +40,6 @@ def main():
     ap.add_argument('--libpatch', default=os.environ.get('MX5DR_LIBPATCH_DIR'))
     # bt-off: menu 1 clears the switch of the phone channel removed on 2026-12-06.
     ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off,bt-off'))
-    ap.add_argument('--exp-markers', default=os.environ.get('MX5DR_GATE_EXP_MARKERS', 'skip'),
-                    choices=('skip', 'present', 'absent'))
-    # No experimental marker is written by menu 1 since 2026-12-06 (bt-off was the only one).
-    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', ''))
     ap.add_argument('--token-cleared', default=os.environ.get('MX5DR_GATE_TOKEN_CLEARED', 'yes'),
                     choices=('skip', 'yes', 'no'))
     ap.add_argument('--trace-cleanup', default=os.environ.get('MX5DR_GATE_TRACE_CLEANUP', 'skip'),
@@ -112,12 +106,6 @@ def main():
             r.check(f'owner switch {name} cleared by menu 1', not (r.base / name).exists())
         else:
             r.skipped(f'owner switch {name} cleared by menu 1', 'the previous ZIP could not set it')
-    for name in [x for x in a.exp_names.split(',') if x]:
-        label = f'experimental marker {name} {a.exp_markers} after the candidate install'
-        if a.exp_markers == 'skip':
-            r.skipped(label, f'--exp-markers skip (now: {"present" if (r.base / name).exists() else "absent"})')
-        else:
-            r.check(label, (r.base / name).exists() == (a.exp_markers == 'present'))
     if a.token_cleared == 'skip':
         r.skipped('previous-product-boot token removed', '--token-cleared skip')
     else:

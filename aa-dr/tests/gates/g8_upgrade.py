@@ -19,8 +19,8 @@ listed in --cleared are gone; experimental markers (--exp-markers, default
 skip until the candidate installer creates them) present/absent; previous-
 product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
 every stock file byte-identical (autostart: after removing the owned blocks);
-probation fenced to the installing boot; product boot with all three
-preloads; confirmation; GO.
+state fenced to the installing boot; product boot with all three
+preloads; GO.
 Exit 0 pass, 1 fail, 77 skip (missing environment)."""
 import argparse
 import os
@@ -132,14 +132,14 @@ def main():
                 clean == (a.trace_cleanup == 'yes'), str(sizes))
     r.oem_identical('after the candidate install')
     st = r.persist_state()
-    r.check('probation fenced to the installing boot', st.get('enabled_boot') == r.boot_id(r.boot_number)
-            and st.get('probation') == 'yes', str(st))
+    r.check('state fenced to the installing boot', st.get('enabled_boot') == r.boot_id(r.boot_number)
+            and st.get('fail_count') == '0', str(st))
 
     r.emit('\n#### 4. Candidate: menu 5, product boots, menu 2')
     rc, screen = r.menu('5\n', 'candidate: menu 5 reboot (witness)')
     chosen = r.autostart_boot('candidate first product boot')
     r.check('candidate: product boot with all preloads', r.trial_complete(chosen), chosen)
-    r.check('candidate: confirmed by the real ARM guard', r.persist_state().get('confirmed_boot') ==
+    r.check('candidate: selected by the real ARM guard', r.persist_state().get('attempt_boot') ==
             r.boot_id(r.boot_number), str(r.persist_state()))
     screen, block = r.status('candidate product boot')
     r.check('candidate: menu 2 product this boot', 'ok   BOOT  product this boot' in block)

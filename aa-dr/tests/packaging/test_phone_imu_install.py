@@ -278,11 +278,6 @@ class GuardFallback(unittest.TestCase):
         r = self.guard_call('select', '/jci/sm/sm.conf')
         self.assertEqual(r.returncode, 0, r.stderr)
         trial = r.stdout.strip()
-        # The SM runs with the trial (authored /proc entry), then `confirm`.
-        proc = self.root / 'proc/266'
-        proc.mkdir(parents=True, exist_ok=True)
-        (proc / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0' + trial[len(str(self.root)):].encode() + b'\0')
-        self.assertEqual(self.guard_call('confirm').returncode, 0)
         return Path(trial).read_text()
 
     def test_default_install_passes_no_bds_configuration(self):

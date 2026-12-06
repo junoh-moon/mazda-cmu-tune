@@ -349,9 +349,10 @@ exit "$rc"
         self.assertEqual(rc, 0, out)
         # Golden digest of the same OEM input and editor at 987dcab, updated on
         # 2026-12-06 for the one changed line: start_collector.sh runs in the
-        # background (was abffaa6f...).
+        # background (was abffaa6f...), and again the same day for the removed
+        # 90 s `confirm` lines (was 3db08f5b...).
         self.assertEqual(hashlib.sha256((self.r.root / 'tmp/base-script').read_bytes()).hexdigest(),
-                         '3db08f5b914794630ce5ff9f7c0a92e3a1149476979ba2f663f18ca77710931e')
+                         '9f41212ac3ccd7d34bb1270b815f656f85540f937d9154f1f377d4c862fe5e73')
 
     def test_once_and_timeout(self):
         self.run_launch()
@@ -467,7 +468,7 @@ exit "$rc"
                 self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
 
     def test_launch_waits_for_a_busy_guard(self):
-        # The guard's `confirm` (about 90 s after the selection) or a menu
+        # Another guard call or a menu
         # action can hold the guard lock when the launcher gets there: it
         # waits for the lock (bounded) instead of refusing (2026-12-05).
         script = """( exec 9<>/data_persist/mx5-aa-dr/guard/lock; flock 9; touch /tmp/held; sleep 3 ) &

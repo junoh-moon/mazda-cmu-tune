@@ -53,8 +53,8 @@ cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller f
             if not r.check('integration caller installed', rc == 0):
                 return r.summary()
         # Owner 2026-11-22: INSTALL turns wireless on (install.sh on the car path runs the
-        # guard's enable, then its waa-on); the start right after it, AA DR's probation start,
-        # is already wireless with no further press.
+        # guard's enable, then its waa-on); the start right after it is already wireless with
+        # no further press.
         if not r.check('INSTALL turned wireless on', (r.base / 'guard/waa-on').is_file() and
                        'Wireless AA (optional) prepared and turned on' in out):
             return r.summary()
@@ -63,13 +63,10 @@ cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller f
 rm -rf /proc/266; mkdir -p /proc/266/fd
 printf '%s\000' /jci/sm/sm -f "$trial" -e /tmp/smevents.txt > /proc/266/cmdline
 ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /proc/266/maps
-/data_persist/mx5-aa-dr/guard/mx5dr-guard status | grep -e '^probation=' -e '^selected_this_boot=' -e '^confirmed_this_boot=' -e '^waa_this_boot=' ''',
+/data_persist/mx5-aa-dr/guard/mx5dr-guard status | grep -e '^selected_this_boot=' -e '^waa_this_boot=' ''',
                        'Select in the first start after the install')
-        r.check('first start after INSTALL selected wireless, in probation, waiting for its confirm',
-                rc == 0 and 'selected_this_boot=yes' in out and 'confirmed_this_boot=pending' in out
-                and 'probation=yes' in out and 'waa_this_boot=yes:ok' in out)
-        rc, out = r.guest(['/data_persist/mx5-aa-dr/guard/mx5dr-guard', 'confirm'], label='Confirm of the first start')
-        r.check('first start confirmed', rc == 0)
+        r.check('first start after INSTALL selected wireless',
+                rc == 0 and 'selected_this_boot=yes' in out and 'waa_this_boot=yes:ok' in out)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='TURN ON again: already on')
         if not r.check('the setting stayed on', rc == 0 and 'waa_arm_result=already_pending' in out):
             return r.summary()
@@ -206,8 +203,7 @@ exit "$rc"
 rm -rf /proc/266; mkdir -p /proc/266/fd
 printf '%s\000' /jci/sm/sm -f "$trial" -e /tmp/smevents.txt > /proc/266/cmdline
 ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /proc/266/maps
-echo "wireless=$(grep -c /data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so "$trial")"
-/data_persist/mx5-aa-dr/guard/mx5dr-guard confirm''', label)
+echo "wireless=$(grep -c /data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so "$trial")"''', label)
         stop = r.base.parent / 'waa/daemon.stop'
         latch = r.base.parent / 'waa/disable-next-start'
         rc, out = start('start after SAVE LOGS')

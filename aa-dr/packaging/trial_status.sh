@@ -191,7 +191,6 @@ guard_policy=one-boot
 persist_status=absent
 persist_reason=none
 persist_selected=no
-persist_confirmed=no
 persist_enabled_this_boot=no
 persist_verify=absent
 persist_decision=none
@@ -212,12 +211,11 @@ if [ -e "$BASE/guard/persist" ] || [ -L "$BASE/guard/persist" ]; then
        [ "$(guard_status_value status_schema)" = 1 ]; then
         persist_status=$(guard_status_value persist)
         persist_selected=$(guard_status_value selected_this_boot)
-        persist_confirmed=$(guard_status_value confirmed_this_boot)
         persist_enabled_this_boot=$(guard_status_value enabled_this_boot)
         persist_verify=$(guard_status_value verify)
         persist_decision=$(guard_status_value last_decision)
         [ "$persist_status" != tripped ] || persist_reason=$(guard_status_value tripped)
-        persist_line2="persist_fail_count=$(guard_status_value fail_count) persist_trip_at=2 persist_unconfirmed_count=$(guard_status_value unconfirmed_count) persist_unconfirmed_trip_at=off persist_recent=$(guard_status_value recent) persist_probation=$(guard_status_value probation) persist_previous=$(guard_status_value previous)"
+        persist_line2="persist_fail_count=$(guard_status_value fail_count) persist_trip_at=2 persist_previous=$(guard_status_value previous)"
     else
         guard_status=''
     fi
@@ -234,7 +232,7 @@ fi
 echo "guard_policy=$guard_policy persist=$persist_status persist_reason=$persist_reason"
 [ -z "$persist_line2" ] || echo "$persist_line2"
 if [ "$guard_policy" = persistent ]; then
-    echo "persist_selected_this_boot=$persist_selected persist_confirmed_this_boot=$persist_confirmed persist_enabled_this_boot=$persist_enabled_this_boot persist_verify=$persist_verify persist_last_decision=$persist_decision"
+    echo "persist_selected_this_boot=$persist_selected persist_enabled_this_boot=$persist_enabled_this_boot persist_verify=$persist_verify persist_last_decision=$persist_decision"
     [ -z "$guard_status" ] || echo "persist_verify_message: $(guard_status_value verify_message)"
 fi
 # Removal keeps prior guard evidence for export. A disabled, missing, damaged

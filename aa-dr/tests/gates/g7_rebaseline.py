@@ -12,7 +12,7 @@ carries waa_arm.sh and --bt-stock (the pinned stock Bluetooth pair copied into
 the replica so menu 1 prepares the optional wireless candidate): menu 1 turns
 wireless on (owner 2026-11-22); the no-op and the changed register keep it on
 (owner decision 2026-11-21: on until TURN OFF or menu 4); the changed one
-rebuilds the candidate from the edited template; the probation start after it
+rebuilds the candidate from the edited template; the first start after it
 and the one after that are wireless with the edited file. Before the rebaseline.sh fix (validation/WAA_INSTALLER_UNIT2_2026-11-18.md)
 the changed register failed here with 'Cannot resolve directory: enabled'.
 Exit 0 pass, 1 fail, 77 skip."""
@@ -98,7 +98,7 @@ def main():
     for n in (1, 2):
         chosen = r.autostart_boot(f'boot {n} after register')
         text = (r.root / chosen.lstrip('/')).read_text(errors='replace') if r.selected(chosen) else ''
-        wireless = waa                # the probation start is wireless too (owner 2026-11-22)
+        wireless = waa                # the first start is wireless too (owner 2026-11-22)
         r.check(f'boot {n}: complete product with the edited file, ' + ('wireless' if wireless else 'not wireless'),
                 r.trial_complete(chosen) and 'another tool: service trimmed' in text and
                 (WAA_TOKEN in text) == wireless, chosen)

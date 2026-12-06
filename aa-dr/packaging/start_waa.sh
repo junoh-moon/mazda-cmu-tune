@@ -190,8 +190,8 @@ while ! observe; do
 done
 safe_file "$guard/lock" || refuse guard_lock
 { exec 6<&3; } 3<"$guard/lock" || refuse guard_lock
-# The guard holds its lock only for one command (confirm about 90 s after the
-# selection, a menu action): wait for it, bounded, instead of losing the boot.
+# The guard holds its lock only for one command (a selection or a menu
+# action): wait for it, bounded, instead of losing the boot.
 waited=0
 until flock -n 6; do
     [ "$waited" -lt 30 ] || refuse guard_busy

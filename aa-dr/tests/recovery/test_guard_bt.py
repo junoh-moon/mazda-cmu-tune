@@ -51,8 +51,6 @@ class PersistentBluetooth(test_guard_persistent.Fixture):
         status = self.call('status').stdout
         self.assertIn('bt_this_boot=%s:%s\n' % ('yes' if expect_bt else 'no', reason), status)
         self.assertTrue(status.rstrip('\n').splitlines()[-1].startswith('verify_message='))
-        self.sm_process(r.stdout.strip())
-        self.assertEqual(self.call('confirm').returncode, 0)
         return r
 
     def test_valid_configuration_keeps_the_argument(self):

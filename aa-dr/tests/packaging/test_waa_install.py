@@ -407,7 +407,11 @@ class Install(unittest.TestCase):
         # New in this packaging (validation/EVIDENCE_ROWS_2026-11-25.md): the stock
         # resume lines at the INSTALL stop and the install record's end line.
         added = lambda text: re.sub(r'(?m)^(stock_resume\.[a-z_]+=.*|\S+ install_end .*)\n', '', text)
-        self.assertEqual(free(added(r_new.stdout)), free(r_old.stdout))
+        # 2026-12-06: the reset rule's one-line summary changed with the rule.
+        rule = lambda text: text.replace(
+            'Automatic fallback: after 2 CMU resets since the last confirmed boot,',
+            'Automatic fallback: after CMU resets in 2 boots in a row,')
+        self.assertEqual(free(added(r_new.stdout)), free(rule(r_old.stdout)))
         self.assertEqual(r_new.stderr, r_old.stderr)
         # Installed tools: every one is its bundle's file byte for byte, and
         # the ones this change did not touch are equal across both installs.
@@ -430,11 +434,16 @@ class Install(unittest.TestCase):
         scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()
                              if k != 'data_persist/mx5-aa-dr/logs/install.log'}   # the new install record
         # 2026-12-06: the autostart block starts the collector in the background;
-        # the reference's foreground line is that one line, nothing else.
+        # the reference's foreground line is that one line, nothing else. The
+        # 90 s `confirm` lines left the block the same day.
+        CONFIRM_BLOCK = (b'        if [ -f /data_persist/mx5-aa-dr/guard/persist ]; then\n'
+                         b"            ( trap '' HUP; /bin/sleep 90; exec /data_persist/mx5-aa-dr/guard/mx5dr-guard confirm )"
+                         b' </dev/null >/dev/null 2>&1 &\n        fi\n')
         old_tree = {k: (v[:2] + (v[2].replace(
             b'/bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 || :',
             b"( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 )"
-            b' </dev/null >/dev/null 2>&1 &'),) if v[0] == 'file' else v) for k, v in tree(old.root).items()}
+            b' </dev/null >/dev/null 2>&1 &').replace(CONFIRM_BLOCK, b''),) if v[0] == 'file' else v)
+                    for k, v in tree(old.root).items()}
         self.assertEqual(scripts(tree(self.root)), scripts(old_tree))
         reference = scripts(self.aa_dr_tree(self.i))
         big = b'x' * (2 * 1024 * 1024 + 1)
@@ -595,32 +604,26 @@ class WithGuard(unittest.TestCase):
 
     def menu1(self, probation=False):
         """Menu 1 as on the car: install, the guard's enable and, with the
-        wireless parts prepared, wireless turned on (owner 2026-11-22)."""
+        wireless parts prepared, wireless turned on (owner 2026-11-22).
+        `probation`: stop right after it (no earlier product starts)."""
         self.i.install(target=True)
-        self.assertIn('\nprobation=yes\n', self.guard_call('status').stdout)
+        self.assertIn('\npersist=enabled\n', self.guard_call('status').stdout)
         if not probation:
             self.pass_probation()
 
     def pass_probation(self):
-        """The car's real order after menu 1: the next start's owned autostart
-        block selects, its `confirm` follows about 90 s later, and the start
-        after that judges it confirmed, which ends probation (waa-arm refuses
-        in probation, adv3 fix A1). Two fixture starts outside the numbers
-        the tests use (boot(n) = 0x30000000 + n); no state file is edited."""
+        """Two ordinary product starts after menu 1, outside the numbers the
+        tests use (boot(n) = 0x30000000 + n); no state file is edited. (The
+        probation they once ended, and its 90 s `confirm`, were removed on
+        2026-12-06; the name stays.)"""
         boot_file = self.root / 'proc/sys/kernel/random/boot_id'
         before = boot_file.read_text() if boot_file.exists() else None
         for n in (0x0e, 0x0f):
             boot_file.write_text('2f0000%02x-1234-4234-8234-0123456789ab\n' % n)
             r = self.guard_call('select', '/jci/sm/sm.conf')
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            trial = r.stdout.strip()
-            proc = self.root / 'proc/266'
-            proc.mkdir(parents=True, exist_ok=True)
-            (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(self.root)):].encode()]) + b'\0')
-            self.assertEqual(self.guard_call('confirm').returncode, 0)
-            shutil.rmtree(proc)
         st = self.guard_call('status').stdout
-        self.assertIn('\nprobation=no\n', st)
+        self.assertIn('\nprevious=confirmed\n', st)
         if before is not None:
             boot_file.write_text(before)
 
@@ -871,7 +874,7 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'), r.stderr)
         self.assertFalse((self.base / 'guard/waa-on').exists())
         self.assertNotIn(WAA_TOKEN, self.select(2))
-        # Another guard call (a selection or confirm) still holds the lock for
+        # Another guard call (a selection) still holds the lock for
         # two seconds when the cancel starts: the cancel waits for it (five
         # one-second retries) and still confirms absence.
         held = Path(self.root.parent) / 'held-lock-guard'
@@ -1049,7 +1052,7 @@ class WithGuard(unittest.TestCase):
         """Owner decision 2026-11-21: an update (menu 1) never turns wireless off.
         With wireless on every boot is wireless, so menu 1 in a wireless boot
         stops it for the rest of that boot first (stop_waa.sh, as SAVE LOGS and
-        menu 4) and then installs; the update's own start (probation) is
+        menu 4) and then installs; the update's own start is
         wireless again without a new TURN ON (owner 2026-11-22)."""
         self.menu1()                                          # INSTALL turns it on
         self.boot(1)
@@ -1065,7 +1068,7 @@ class WithGuard(unittest.TestCase):
         self.assertTrue((self.root / 'data_persist/waa/daemon.stop').exists())
         self.assertTrue((self.base / 'guard/waa-on').exists())
         self.assertEqual(self.guard_call('enable').returncode, 0)
-        self.assertEqual(self.select(3), self.i.candidate())    # the update's probation start: wireless (owner 2026-11-22)
+        self.assertEqual(self.select(3), self.i.candidate())    # the update's first start: wireless (owner 2026-11-22)
         self.assertEqual(self.select(4), self.i.candidate())
         self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
@@ -1549,7 +1552,7 @@ class WithGuard(unittest.TestCase):
     def test_rebaseline_keeps_the_setting_and_rebuilds_the_candidate(self):
         """Owner decision 2026-11-21: a rebaseline (another tool edited sm.conf;
         the owner registers it) never turns wireless off. The candidate is
-        built again from the new template; the probation start that follows
+        built again from the new template; the start that follows
         is already wireless with the other tool's edit (owner 2026-11-22)."""
         self.menu1()                                          # INSTALL turns it on
         self.boot(1)
@@ -1569,7 +1572,7 @@ class WithGuard(unittest.TestCase):
         self.assertIn('<!-- other tool -->', self.i.candidate())
         self.assertEqual(self.guard_call('waa-check').stdout, 'waa_inputs=ok\n')
         self.assertIn('waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=pending', self.waa_line())
-        self.assertEqual(self.select(2), self.i.candidate())     # the probation start: wireless (owner 2026-11-22)
+        self.assertEqual(self.select(2), self.i.candidate())     # the first start: wireless (owner 2026-11-22)
         self.assertEqual(self.select(3), self.i.candidate())
     def test_rebaseline_that_cannot_rebuild_removes_the_candidate_and_keeps_the_setting(self):
         """The candidate cannot be built from the new template (here the

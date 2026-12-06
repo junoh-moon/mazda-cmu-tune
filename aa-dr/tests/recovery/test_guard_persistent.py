@@ -99,10 +99,9 @@ class Fixture(unittest.TestCase):
             path.unlink()
         path.write_bytes(raw if raw is not None else ('boot_id=%s\nuptime_s=%s\n' % (BOOTS[boot], uptime)).encode())
 
-    def product_boot(self, n, expect=True, name='sm.conf', confirm=True):
-        """New Linux boot n; returns the selection result. A selected boot is
-        confirmed as the autostart block does 90 s later, unless confirm=False
-        (a boot shorter than the confirmation delay)."""
+    def product_boot(self, n, expect=True, name='sm.conf'):
+        """New Linux boot n; returns the selection result. Nothing runs after
+        the selection: the 90 s `confirm` was removed on 2026-12-06."""
         self.boot(n)
         r = self.select(name)
         if expect:
@@ -110,11 +109,6 @@ class Fixture(unittest.TestCase):
             path = pathlib.Path(r.stdout.strip())
             self.assertRegex(r.stdout, r'/tmp/mx5dr-trial-[A-Za-z0-9]{6}/sm\.conf\n$')
             self.assertEqual(path.read_bytes(), (self.root / BASE / 'guard/normal.trial').read_bytes())
-            if confirm:
-                self.sm_process(r.stdout.strip())
-                c = self.call('confirm')
-                self.assertEqual(c.returncode, 0, c.stderr)
-                self.assertEqual(self.state()['confirmed_boot'], BOOTS[n])
         else:
             self.assertNotEqual(r.returncode, 0)
             self.assertEqual(r.stdout, '')
@@ -153,7 +147,9 @@ class PersistentRuleOff(Fixture):
             st = self.state()
             self.assertEqual((st['attempt_boot'], st['fail_count'], st['tripped']), (BOOTS[n], '0', 'no'))
             self.assertEqual(st['previous'], 'none' if n == 1 else 'confirmed')
-            self.assertEqual(st['attempts_since_healthy'], str(n))
+            # Kept lines of the removed rules (start_waa.sh reads the file by line number).
+            self.assertEqual((st['probation'], st['unconfirmed_count'], st['recent'], st['attempts_since_healthy'],
+                              st['confirmed_boot']), ('no', '0', '-', '0', 'none'))
             self.assertEqual((self.root / BASE / 'guard/last-boot').read_text(), BOOTS[n] + '\n')
         self.assertFalse((self.root / BASE / 'guard/consumed').exists())
 
@@ -339,10 +335,15 @@ class PersistentRuleOff(Fixture):
             self.assertEqual((st['fail_count'], st['tripped']), ('0', 'no'))
             self.assertEqual(st['previous'], 'none' if n == 1 else 'confirmed')
             self.assertEqual(st['healthy_previous'], 'none' if n == 1 else 'no')
-            self.assertEqual(st['attempts_since_healthy'], str(n))
+            self.assertEqual(st['attempts_since_healthy'], '0')
         status = self.call('status').stdout
         for key in ('healthy_rule=', 'attempts_since_healthy=', 'healthy_previous='):
             self.assertNotIn(key, status)
+        # Removed 2026-12-06: probation, the unconfirmed counter, the marks, the confirmation.
+        keys = [line.split('=', 1)[0] for line in status.splitlines()]
+        for key in ('probation', 'unconfirmed_count', 'recent', 'confirmed_this_boot'):
+            self.assertNotIn(key, keys)
+        self.assertIn('fail_count', keys)
 
     def test_bindings_invalidate_without_state_change(self):
         self.enable()
@@ -459,13 +460,13 @@ class PersistentRuleOff(Fixture):
         self.assertEqual(r.returncode, 3)
         self.assertIn('unable to confirm durable rollback', r.stderr)
         self.assertFalse((self.root / BASE / 'guard/last-boot').exists())
-        # The undelivered attempts never ran the product; each one counts as
-        # unconfirmed (it can never be confirmed). Since v1.0.5 that never trips.
+        # The undelivered attempts never ran the product: no new report, so
+        # they judge as good boots and never trip.
         st = self.state()
-        self.assertEqual((st['unconfirmed_count'], st['recent']), ('2', 'CUU'))
+        self.assertEqual((st['previous'], st['fail_count']), ('confirmed', '0'))
         self.product_boot(n + 1)
         st = self.state()
-        self.assertEqual((st['tripped'], st['unconfirmed_count'], st['recent']), ('no', '3', 'CUUU'))
+        self.assertEqual((st['tripped'], st['previous'], st['fail_count']), ('no', 'confirmed', '0'))
 
     def test_stale_temporaries_are_removed_under_the_lock(self):
         self.enable()
@@ -527,47 +528,61 @@ class PersistentRuleOff(Fixture):
         # The next boot still works (a hung fsync may have left a temporary).
         self.product_boot(6)
 
-    # ---- guard-owned confirmation, probation and caps (2026-10-06 G2) ----
-    def test_probation_unconfirmed_attempt_keeps_probation(self):
-        """v1.0.5 (validation/UNCONFIRMED_RULE_2026-11-03.md): a probation boot
-        that ends before the confirmation (short drive, parking) does not trip;
-        the next product boot is again a probation boot."""
+    # ---- one rule since 2026-12-06 (private/research/aadr-guards-20261206) ----
+    # A new SM reset report after our selection in two boots in a row: stock
+    # until INSTALL. Any boot whose reports did not change resets the count.
+    # Probation, the confirmation, the unconfirmed counter and the 3-in-10
+    # window are gone.
+    def test_first_boot_after_install_needs_two_resets_too(self):
         self.enable()
-        self.assertEqual(self.state()['probation'], 'yes')
-        self.product_boot(1, confirm=False)
-        self.product_boot(2, confirm=False)
-        st = self.state()
-        self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent']), ('no', 'yes', 'unconfirmed', 'U'))
-        self.product_boot(3)
-        self.product_boot(4)
-        st = self.state()
-        self.assertEqual((st['tripped'], st['probation'], st['recent']), ('no', 'no', 'UUC'))
-
-    def test_probation_reset_trips_immediately(self):
-        """A probation attempt followed by an SM reset report trips at once."""
-        self.enable()
-        self.product_boot(1, confirm=False)
+        self.assertEqual(self.state()['probation'], 'no')
+        self.product_boot(1)
         self.reset_during('boot 1')
-        self.product_boot(2, expect=False)
+        self.product_boot(2)
         st = self.state()
-        self.assertEqual((st['tripped'], st['previous'], st['recent']), ('probation', 'failed_reset', 'R'))
-        for n in range(3, 6):
+        self.assertEqual((st['tripped'], st['previous'], st['fail_count']), ('no', 'failed_reset', '1'))
+        self.reset_during('boot 2')
+        self.product_boot(3, expect=False)
+        st = self.state()
+        self.assertEqual((st['tripped'], st['previous'], st['fail_count']), ('reset_reports', 'failed_reset', '2'))
+        for n in range(4, 6):
             self.product_boot(n, expect=False)
         self.enable()
         self.product_boot(6)
-        self.product_boot(7)
-        self.assertEqual(self.state()['probation'], 'no')
+        self.assertEqual(self.state()['tripped'], 'no')
 
-    def test_unconfirmed_attempts_never_trip(self):
+    def test_alternating_reset_and_good_boots_never_trip(self):
         self.enable()
-        self.product_boot(1)  # probation passed
+        self.product_boot(1)
         for n in range(2, 14):
-            self.product_boot(n, confirm=False)
+            if n % 2 == 0:
+                self.reset_during('boot %d' % (n - 1))
+            self.product_boot(n)
+            st = self.state()
+            self.assertEqual((st['previous'], st['fail_count'], st['tripped']),
+                             ('failed_reset', '1', 'no') if n % 2 == 0 else ('confirmed', '0', 'no'))
+        self.assertEqual(self.state()['recent'], '-')
+
+    def test_old_state_values_are_read_and_rewritten(self):
+        """A persist-state written by v1.6.13 (probation, marks, counters) is
+        accepted; the next selection writes the kept lines in the new form."""
+        self.enable()
+        self.product_boot(1)
+        self.reset_during('boot 1')
+        self.product_boot(2)
+        path = self.root / BASE / 'guard/persist-state'
         st = self.state()
-        self.assertEqual((st['tripped'], st['unconfirmed_count'], st['recent']), ('no', '3', 'UUUUUUUUUU'))
-        self.product_boot(14)
-        self.product_boot(15)
-        self.assertEqual(self.state()['unconfirmed_count'], '0')
+        self.assertEqual(st['fail_count'], '1')
+        text = path.read_text()
+        text = text.replace('probation=no', 'probation=yes').replace('unconfirmed_count=0', 'unconfirmed_count=2')
+        text = text.replace('recent=-', 'recent=CURU').replace('attempts_since_healthy=0', 'attempts_since_healthy=7')
+        text = text.replace('confirmed_boot=none', 'confirmed_boot=%s' % st['attempt_boot'])
+        path.write_text(text)
+        self.product_boot(3)
+        st = self.state()
+        self.assertEqual((st['probation'], st['unconfirmed_count'], st['recent'], st['attempts_since_healthy'],
+                          st['confirmed_boot'], st['previous'], st['fail_count'], st['tripped']),
+                         ('no', '0', '-', '0', 'none', 'confirmed', '0', 'no'))
 
     def test_earlier_unconfirmed_trip_stays_until_menu_1(self):
         """A state tripped `unconfirmed` by v1.0.4 or earlier stays stock."""
@@ -579,7 +594,6 @@ class PersistentRuleOff(Fixture):
         text = text.replace('attempt_boot=%s' % st['attempt_boot'], 'attempt_boot=none')
         text = text.replace('attempt_reports=%s' % st['attempt_reports'], 'attempt_reports=none')
         text = text.replace('attempt_trial=%s' % st['attempt_trial'], 'attempt_trial=none')
-        text = text.replace('confirmed_boot=%s' % st['confirmed_boot'], 'confirmed_boot=none')
         text = text.replace('unconfirmed_count=0', 'unconfirmed_count=3').replace('tripped=no', 'tripped=unconfirmed')
         path.write_text(text)
         self.product_boot(2, expect=False)
@@ -587,103 +601,15 @@ class PersistentRuleOff(Fixture):
         self.enable()
         self.product_boot(3)
 
-    def test_only_a_confirmed_attempt_resets_the_unconfirmed_counter(self):
-        self.enable()
-        self.product_boot(1)
-        self.product_boot(2, confirm=False)
-        self.product_boot(3, confirm=False)
-        self.product_boot(4)          # judges 3: unconfirmed_count 2
-        self.assertEqual(self.state()['unconfirmed_count'], '2')
-        self.product_boot(5, confirm=False)  # judges 4 confirmed: 0
-        self.assertEqual(self.state()['unconfirmed_count'], '0')
-        self.product_boot(6, confirm=False)  # judges 5: 1
-        self.reset_during('boot 6')
-        self.product_boot(7, confirm=False)  # judges 6: reset, counter kept at 1
-        st = self.state()
-        self.assertEqual((st['previous'], st['unconfirmed_count'], st['fail_count']), ('failed_reset', '1', '1'))
-        self.product_boot(8, confirm=False)  # judges 7: 2; fail_count not reset by unconfirmed
-        self.assertEqual((self.state()['unconfirmed_count'], self.state()['fail_count']), ('2', '1'))
-        self.product_boot(9)  # judges 8: 3, no trip since v1.0.5
-        self.assertEqual((self.state()['tripped'], self.state()['unconfirmed_count']), ('no', '3'))
-
-    def test_alternating_reset_and_good_boots_hit_the_cumulative_cap(self):
-        self.enable()
-        self.product_boot(1)
-        outcomes = []
-        for n in range(2, 8):
-            if n % 2 == 0:
-                self.reset_during('boot %d' % (n - 1))
-            r = self.product_boot(n, expect=(n < 6))
-            outcomes.append((n, self.state()['previous'], self.state()['tripped']))
-        # R C R C R within 10 attempts: the third reset trips although no two were consecutive.
-        self.assertEqual(outcomes[4], (6, 'failed_reset', 'reset_reports_repeated'))
-        self.assertEqual(self.state()['recent'], 'RCRCR')
-
-    def test_old_resets_leave_the_ten_attempt_window(self):
-        self.enable()
-        self.product_boot(1)
-        self.reset_during('boot 1')
-        for n in range(2, 12):
-            self.product_boot(n)       # judges 1 (R), then 2..10 (C)
-        self.reset_during('boot 11')
-        self.product_boot(12)          # judges 11: R
-        self.product_boot(13)          # judges 12: C
-        self.reset_during('boot 13')
-        self.product_boot(14)          # judges 13: R; the first R left the window
-        st = self.state()
-        self.assertEqual((st['recent'], st['fail_count'], st['tripped']), ('CCCCCCCRCR', '1', 'no'))
-
-    def test_confirm_rules(self):
-        self.enable()
-        # Installing boot: nothing to confirm.
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        r = self.product_boot(1, confirm=False)
-        trial = r.stdout.strip()
-        # SM not running with this trial (rejected config / stock SM): rejected.
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        self.sm_process(trial.replace('/sm.conf', 'X/sm.conf'), pid='300')
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        stock = self.root / 'proc/301'
-        stock.mkdir(parents=True)
-        (stock / 'cmdline').write_bytes(b'/jci/sm/sm\0-f\0/jci/sm/sm.conf\0-e\0/tmp/smevents.txt\0')
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        self.assertEqual(self.state()['confirmed_boot'], 'none')
-        # The SM of this boot with the published trial: confirmed, then idempotent.
-        self.sm_process(trial)
-        self.assertEqual(self.call('confirm').returncode, 0)
-        before = (self.root / BASE / 'guard/persist-state').read_bytes()
-        self.assertEqual(self.call('confirm').returncode, 0)
-        self.assertEqual((self.root / BASE / 'guard/persist-state').read_bytes(), before)
-        # A confirm that runs after a reboot (different boot id) is rejected.
-        self.boot(2)
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        self.assertEqual((self.root / BASE / 'guard/persist-state').read_bytes(), before)
-        # A missing commit marker (last-boot) is rejected too.
-        r = self.product_boot(2, confirm=False)
-        self.sm_process(r.stdout.strip())
-        (self.root / BASE / 'guard/last-boot').unlink()
-        self.assertNotEqual(self.call('confirm').returncode, 0)
-        self.assertEqual(self.state()['confirmed_boot'], 'none')
-
-    def test_confirm_not_run_counts_as_unconfirmed(self):
-        """Ignition off 30 s after start: the backgrounded confirm never runs."""
-        self.enable()
-        self.product_boot(1)
-        self.product_boot(2, confirm=False)
-        self.product_boot(3)
-        st = self.state()
-        self.assertEqual((st['previous'], st['unconfirmed_count'], st['recent']), ('unconfirmed', '1', 'CU'))
-
-    def test_trip_and_lost_trial_state_cannot_be_confirmed(self):
+    def test_confirm_is_no_longer_a_command(self):
+        """An autostart block written by v1.6.13 still runs `confirm` 90 s
+        after a selection: refused, nothing written."""
         self.enable()
         r = self.product_boot(1)
-        self.reset_during('b1')
-        self.product_boot(2, confirm=False)
-        self.reset_during('b2')
-        self.boot(3)
-        self.assertNotEqual(self.select().returncode, 0)
-        self.assertEqual(self.state()['tripped'], 'reset_reports')
+        self.sm_process(r.stdout.strip())
+        before = (self.root / BASE / 'guard/persist-state').read_bytes()
         self.assertNotEqual(self.call('confirm').returncode, 0)
+        self.assertEqual((self.root / BASE / 'guard/persist-state').read_bytes(), before)
 
     # ---- owner visibility: last-decision and verify (2026-10-06 G2) ----
     def decision(self):

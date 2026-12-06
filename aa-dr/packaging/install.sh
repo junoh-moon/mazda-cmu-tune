@@ -190,7 +190,7 @@ require_trial_space "$payload_bytes"
 # do), here, after every read-only check and before the first write, so a
 # damaged or wrong stick costs nothing (round 8 S4). Replaced files are new
 # inodes: the shim stays mapped in the stock process until the restart; the
-# next boot is the update's normal probation boot.
+# next boot runs the update.
 if [ "$waa_ab" = 0 ]; then
     waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: nothing changed. Try again.'
     [ -n "$ROOT" ] || sleep 1   # the stock log's session-end lines
@@ -675,7 +675,7 @@ else
 fi
 if [ "$POLICY" = persistent ]; then
     echo "Installed $MODE persistent: the guard starts it on every CMU boot. Persistent service configs retain existing touch only. No processes restarted."
-    echo 'Automatic fallback: after 2 CMU resets since the last confirmed boot, the guard starts stock only and keeps the logs. Menu 1 re-enables, menu 4 removes.'
+    echo 'Automatic fallback: after CMU resets in 2 boots in a row, the guard starts stock only and keeps the logs. Menu 1 re-enables, menu 4 removes.'
 fi
 if [ "$WAA" = 1 ]; then install_waa="yes:$WAA_CHECK"; else install_waa="no:$WAA_REASON"; fi
 install_end="install_end boot=$install_boot result=ok waa=$install_waa g3_token=$G3_TOKEN bt=$BT"

@@ -31,11 +31,11 @@ class InstallGuideTests(unittest.TestCase):
             self.assertNotIn(stale, GUIDE)
 
     def test_steps_name_the_exact_screen_texts(self):
-        for quoted in ('Installation finished', 'GO', 'ok   CONF  confirmed', 'WAIT 60 s, then run 2 again',
+        for quoted in ('Installation finished', 'GO', 'ok   BOOT  product this boot', 'WAIT 60 s, then run 2 again',
                        'stock this boot', 'NO-GO: tripped', 'Install lock present', 'Incomplete transaction',
                        'EXP none'):
             self.assertIn('`%s`' % quoted, GUIDE)
-            self.assertIn(quoted.replace('ok   CONF  confirmed', '"CONF","confirmed"'), SCRIPTS)
+            self.assertIn(quoted.replace('ok   BOOT  product this boot', '"BOOT","product this boot"'), SCRIPTS)
 
     def test_menu_table_matches_the_menu(self):
         rows = dict(re.findall(r'^\| ([0-9, ]+) \| (.*) \|$', GUIDE, re.M))

@@ -207,20 +207,17 @@ void clean_stale_temps(){
 // still accepts it), and persist-state keeps attempts_since_healthy (now
 // simply attempts since enable) and healthy_previous (none or no), because
 // start_waa.sh and export_logs.sh read that file by line number.
-const unsigned TRIP_FAILURES=2;          // consecutive failed_reset attempts
-// Guard-owned confirmation (no runtime cooperation): the owned autostart
-// block runs `confirm` CONFIRM_DELAY_S after a selection; it records the boot
-// only while the SM still runs with that boot's trial configuration.
-// v1.0.5 (owner decision 2026-11-03, validation/UNCONFIRMED_RULE_2026-11-03.md):
-// an unconfirmed attempt never trips, also not in probation. A short drive or
-// a parking manoeuvre ends a boot before the confirmation, so the old
-// three-unconfirmed and probation-unconfirmed trips switched the product off
-// in ordinary use. Only the SM reset-report rules trip. The consecutive
-// counter is kept (saturating) for diagnostics only.
-const unsigned UNCONFIRMED_CAP=3;        // saturation of the diagnostic counter
-const unsigned RECENT_WINDOW=10;         // attempts kept in `recent`
-const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the window
-const unsigned MAX_COUNT=999999;
+// One rule since 2026-12-06 (private/research/aadr-guards-20261206/NOTES.md):
+// the SM wrote a new reset report after our selection in two boots in a row
+// -> stock until menu 1. A boot whose reports did not change resets the
+// count. The probation, the 90 s confirmation, the unconfirmed counter and
+// the 3-in-10 window are gone; their persist-state lines stay (start_waa.sh
+// and export_logs.sh read the file by line number, an older guard reads it
+// after a rollback), written as probation=no, unconfirmed_count=0, recent=-,
+// attempts_since_healthy=0 and confirmed_boot=none. Old values still parse.
+const unsigned TRIP_FAILURES=2;          // failed_reset attempts in a row
+const unsigned UNCONFIRMED_CAP=3;        // largest old unconfirmed_count accepted
+const unsigned RECENT_WINDOW=10;         // longest old `recent` accepted
 const unsigned MAX_REPORTS=64;           // *.out entries considered in /data
 const size_t REPORT_READ_CAP=1024*1024;  // bytes hashed per report
 const char PERSIST_HEAD[]="mx5dr-persist-v1\nmode=BETA\nhealthy_rule=off\n";
@@ -250,7 +247,6 @@ bool trial_path(const std::string&s){
  for(size_t i=head.size();i<head.size()+6;i++){char c=s[i];if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')))return false;}
  return true;
 }
-unsigned recent_resets(const std::string&r){unsigned n=0;for(size_t i=0;i<r.size();i++)if(r[i]=='R')n++;return n;}
 std::string state_text(const State&s){
  char counts[96];snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\n",s.fail_count,s.unconfirmed);
  char attempts[48];snprintf(attempts,sizeof attempts,"attempts_since_healthy=%u\n",s.attempts);
@@ -277,11 +273,10 @@ bool parse_state(const std::string&raw,State&s){
  if(!none&&(!uuid36(s.attempt_boot)||!hex64(s.attempt_reports)||!trial_path(s.attempt_trial)))return false;
  if(s.confirmed_boot!="none"&&s.confirmed_boot!=s.attempt_boot)return false;
  if(!one_of(s.previous,previous_values)||!one_of(s.healthy_previous,healthy_values)||!one_of(s.tripped,tripped_values))return false;
- // A tripped state never carries an open attempt; an active one is below every
- // trip cap. (A state tripped `unconfirmed` or `probation` by an earlier build
- // stays tripped until menu 1.)
- if(s.tripped!="no"?!none:(s.fail_count>=TRIP_FAILURES||
-    recent_resets(s.recent)>=RECENT_RESET_TRIP))return false;
+ // A tripped state never carries an open attempt; an active one is below the
+ // trip count. (A state tripped `unconfirmed`, `probation` or
+ // `reset_reports_repeated` by an earlier build stays tripped until menu 1.)
+ if(s.tripped!="no"?!none:s.fail_count>=TRIP_FAILURES)return false;
  return state_text(s)==raw;
 }
 // Mode is bound by the manifest hash too; persistent product mode is BETA only.
@@ -346,58 +341,23 @@ bool report_fingerprint(std::string&out){
 }
 // Judge the previous product attempt. The result is committed only in the one
 // atomic state write that also replaces the attempt, so nothing counts twice.
-//   R failed_reset: the SM reset reports changed since that selection.
-//   C confirmed: `confirm` recorded that boot.
-//   U unconfirmed: neither a new report nor a confirmation (never trips).
-// Only a confirmed attempt resets the consecutive counters and ends probation;
-// probation trips only on an unconfirmed failed attempt (R), not on U.
-//   W a reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md): the new
-//     part's: failed_wireless, no product counter moves, probation is neither
-//     ended nor failed. A record mark only: the next boot is wireless again
-//     (owner 2026-12-05, "'항상' 무선 동작시키라고").
+//   failed_reset: the SM reset reports changed since that selection; two in a
+//     row trip to stock until menu 1.
+//   confirmed: no new report (the old name, so a rolled-back guard reads it);
+//     the count goes back to 0.
+//   failed_wireless: a reset in a wireless boot (adv3 fix A2,
+//     GUARD_ACCOUNTING.md): the new part's, the count does not move. A record
+//     only: the next boot is wireless again (owner 2026-12-05).
 void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
+ // The removed rules' lines, normalized on every write.
+ s.probation="no";s.unconfirmed=0;s.recent="-";s.attempts=0;s.confirmed_boot="none";
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
- bool confirmed=s.confirmed_boot==s.attempt_boot;
  s.healthy_previous="no";
- if(reset&&wireless_boot){
-  s.previous="failed_wireless";
-  s.recent=(s.recent=="-"?std::string():s.recent)+'W';
-  if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
-  return;
- }
- char mark;
- if(reset){mark='R';s.previous="failed_reset";if(s.fail_count<TRIP_FAILURES)s.fail_count++;}
- else if(confirmed){mark='C';s.previous="confirmed";s.fail_count=0;}
- else{mark='U';s.previous="unconfirmed";if(s.unconfirmed<UNCONFIRMED_CAP)s.unconfirmed++;}
- if(confirmed)s.unconfirmed=0;
- s.recent=(s.recent=="-"?std::string():s.recent)+mark;
- if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
- bool probation_failed=s.probation=="yes"&&!confirmed&&mark=='R';
- if(confirmed)s.probation="no";
- if(probation_failed)s.tripped="probation";
- else if(s.fail_count>=TRIP_FAILURES)s.tripped="reset_reports";
- else if(recent_resets(s.recent)>=RECENT_RESET_TRIP)s.tripped="reset_reports_repeated";
-}
-// The SM of this boot still runs with the published trial: argv is
-// "/jci/sm/sm -f <trial> ..." (vehicle ps 2026-10-04 shows exactly this form).
-bool sm_running(const std::string&trial){
- const std::string want=trial.substr(prefix.size());
- int pd=open((prefix+"/proc").c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);if(pd<0)return false;
- int scan=dup(pd);DIR*dir=scan<0?0:fdopendir(scan);
- if(!dir){if(scan>=0)close(scan);close(pd);return false;}
- bool found=false;
- for(unsigned seen=0;!found&&seen<8192;seen++){
-  struct dirent*e=readdir(dir);if(!e)break;
-  const char*n=e->d_name;if(!n[0]||strspn(n,"0123456789")!=strlen(n)||strlen(n)>10)continue;
-  int fd=openat(pd,(std::string(n)+"/cmdline").c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC);if(fd<0)continue;
-  std::string c;bool ok=read_fd(fd,c,4096);close(fd);if(!ok)continue;
-  std::vector<std::string> argv;size_t at=0;
-  while(at<c.size()&&argv.size()<8){size_t end=c.find('\0',at);if(end==std::string::npos)end=c.size();argv.push_back(c.substr(at,end-at));at=end+1;}
-  if(argv.size()>=3&&argv[0]=="/jci/sm/sm"&&argv[1]=="-f"&&argv[2]==want)found=true;
- }
- closedir(dir);close(pd);
- return found;
+ if(reset&&wireless_boot){s.previous="failed_wireless";return;}
+ if(reset){s.previous="failed_reset";if(s.fail_count<TRIP_FAILURES)s.fail_count++;}
+ else{s.previous="confirmed";s.fail_count=0;}
+ if(s.fail_count>=TRIP_FAILURES)s.tripped="reset_reports";
 }
 // Exclusive /tmp/mx5dr-trial-XXXXXX/sm.conf, file and directory fsynced.
 int stage_trial(const std::string&content,std::vector<char>&d){
@@ -413,7 +373,7 @@ int stage_trial(const std::string&content,std::vector<char>&d){
  return td;
 }
 void fresh_state(State&s,const std::string&boot){
- s.enabled_boot=boot;s.probation="yes";s.fail_count=0;s.unconfirmed=0;s.attempts=0;s.recent="-";
+ s.enabled_boot=boot;s.probation="no";s.fail_count=0;s.unconfirmed=0;s.attempts=0;s.recent="-";
  s.attempt_boot="none";s.attempt_reports="none";s.attempt_trial="none";s.confirmed_boot="none";
  s.previous="none";s.healthy_previous="none";s.tripped="no";
 }
@@ -827,10 +787,8 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
 // Persistent normal selection, canonical `content` and IMU decision `bt`
 // known: true when `content` now is the wireless candidate (the canonical
 // bytes then move to `canonical`). Owner 2026-11-22: INSTALL turns wireless
-// on and the start right after it is wireless, so the product's probation
-// does not refuse it (a reset there is the wireless part's W, the probation
-// stays pending), and no run of unconfirmed starts pauses it (the radio's
-// start is measured on the car now; AA DR has no such rule either).
+// on and the start right after it is wireless (a reset there is the wireless
+// part's failed_wireless), and no run of short starts pauses it.
 bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
@@ -850,7 +808,6 @@ int enable_persistent(const std::string&expected){
  // One policy at a time: a pending one-boot arm must be removed first.
  if(!absent("arm")||!beta_config())return 2;
  std::string last,id;if(!last_boot_record(last)||!boot_id(id))return 2;
- // Probation: the first product boot after enabling must be confirmed.
  State s;fresh_state(s,id.substr(0,36));
  // Fresh state first; without `persist` it authorizes nothing.
  if(!atomic_file("persist-state",state_text(s)))return 2;
@@ -912,7 +869,7 @@ int select_persistent(unsigned index,const std::string&expected){
  if(s.tripped!="no"){
   // Stock baseline from now on; the evidence stays. Re-enabling is menu 1.
   // An undurable trip record is re-derived from the same evidence next boot.
-  s.attempt_boot="none";s.attempt_reports="none";s.attempt_trial="none";s.confirmed_boot="none";
+  s.attempt_boot="none";s.attempt_reports="none";s.attempt_trial="none";
   atomic_file("persist-state",state_text(s));
   DECLINE("tripped:"+s.tripped);
  }
@@ -926,8 +883,7 @@ int select_persistent(unsigned index,const std::string&expected){
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");
  std::string result=std::string(&d[0])+"/sm.conf";
- s.attempt_boot=boot;s.attempt_reports=reports;s.attempt_trial=result;s.confirmed_boot="none";
- if(s.attempts<MAX_COUNT)s.attempts++;
+ s.attempt_boot=boot;s.attempt_reports=reports;s.attempt_trial=result;
  // No path is published until the attempt record and boot marker are durable.
  bool ok=atomic_file("persist-state",state_text(s));
  // The wireless record of this boot comes after the attempt record: until
@@ -947,9 +903,9 @@ int select_persistent(unsigned index,const std::string&expected){
  bool last_published=false;
  if(ok)ok=atomic_file("last-boot",id,&last_published);
  if(!ok){
-  // A durable attempt record without a published path only makes the next
-  // evaluation stricter (it can never be confirmed). The visible success
-  // marker is revoked.
+  // A durable attempt record without a published path is judged as any
+  // attempt next boot (a reset in its stock boot still counts). The visible
+  // success marker is revoked.
   bool revoked=true;
   if(last_published){
    revoked=unlinkat(gd,"last-boot",0)==0||errno==ENOENT;
@@ -1020,8 +976,8 @@ bool waa_retire_stop(){
 // `waa-on`: the owner's explicit TURN ON, an installer action only. Prints
 // exactly one waa_on=<ok|reason> line; a setting whose acknowledgement cannot
 // be delivered is turned off again (rc 3 when even that is unconfirmed).
-// Already on: ok. The product's probation does not refuse it (INSTALL itself
-// turns it on; the start after it is wireless).
+// Already on: ok (INSTALL itself turns it on; the start after it is
+// wireless).
 int waa_on(const std::string&expected){
  signal(SIGPIPE,SIG_IGN);
  std::string code,last,id,tmpl,candidate,no,on,b;bool stop=false;
@@ -1085,16 +1041,16 @@ int print_status(bool inputs,const std::string&expected){
   persist_value=!have_state?"invalid":s.tripped!="no"?"tripped":"enabled";
  }
  out+="persist="+persist_value+"\n";
- char counts[160];
+ char counts[48];
  if(have_state){
-  snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\n",s.fail_count,s.unconfirmed);
+  snprintf(counts,sizeof counts,"fail_count=%u\n",s.fail_count);
   bool selected=boot!="none"&&s.attempt_boot==boot&&last_ok&&last==id;
-  out+="tripped="+s.tripped+"\nprobation="+s.probation+"\n"+counts+"recent="+s.recent+"\nprevious="+s.previous+
+  out+="tripped="+s.tripped+"\n"+counts+"previous="+s.previous+
    "\nenabled_this_boot="+(s.enabled_boot==boot?"yes":"no")+
-   "\nselected_this_boot="+(selected?"yes":"no")+"\nconfirmed_this_boot="+(!selected?"no":s.confirmed_boot==boot?"yes":"pending")+"\n";
+   "\nselected_this_boot="+(selected?"yes":"no")+"\n";
  }else{
-  out+="tripped=none\nprobation=none\nfail_count=none\nunconfirmed_count=none\nrecent=none\nprevious=none\n"
-   "enabled_this_boot=no\nselected_this_boot=no\nconfirmed_this_boot=no\n";
+  out+="tripped=none\nfail_count=none\nprevious=none\n"
+   "enabled_this_boot=no\nselected_this_boot=no\n";
  }
  std::string code=persist?verify_reason(inputs,expected):"absent";
  out+="verify="+code+"\n";
@@ -1135,20 +1091,6 @@ int print_status(bool inputs,const std::string&expected){
  // Free text last: the owner message for a failed verify.
  out+="verify_message="+reason_text(code)+"\n";
  return printf("%s",out.c_str())<0||fflush(stdout)?2:0;
-}
-// Run by the owned autostart block about 90 s after a committed selection.
-// Records this boot only if it is the open attempt, the selection was
-// committed (last-boot) and the SM still runs with that trial. Idempotent.
-int confirm_persistent(){
- std::string p,raw,id,last;State s;
- if(!owned_read("persist",p)||!owned_read("persist-state",raw)||!parse_state(raw,s))return 2;
- if(!boot_id(id)||!last_boot_record(last)||last!=id)return 2;
- const std::string boot=id.substr(0,36);
- if(s.tripped!="no"||s.attempt_boot!=boot)return 2;
- if(s.confirmed_boot==boot)return 0;
- if(!sm_running(s.attempt_trial))return 2;
- s.confirmed_boot=boot;
- return atomic_file("persist-state",state_text(s))?0:2;
 }
 // Hard bound for every invocation: the Service Manager waits for `select`.
 // SIGALRM's default action ends the process without cleanup; every path
@@ -1191,10 +1133,9 @@ int run(int argc,char**argv){
  }
  int lock=openat(gd,"lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);if(lock<0||!safe_stat(lock,false))return 2;
  lock_fd=lock;
- // `confirm` runs in the background and may meet a parked menu action, and a
- // menu's `waa-off` may meet the background confirm: retry.
- bool confirm=!strcmp(argv[1],"confirm"),cancel=!strcmp(argv[1],"waa-cancel")||!strcmp(argv[1],"waa-off");
- for(unsigned tries=0;flock(lock,LOCK_EX|LOCK_NB);tries++){if((!confirm&&!cancel)||tries>=5)return 2;sleep(1);}
+ // A menu's `waa-off` may meet another command holding the lock: retry.
+ bool cancel=!strcmp(argv[1],"waa-cancel")||!strcmp(argv[1],"waa-off");
+ for(unsigned tries=0;flock(lock,LOCK_EX|LOCK_NB);tries++){if(!cancel||tries>=5)return 2;sleep(1);}
  timing_lock=timing_now();
  // The wireless setting is read and this boot recorded before anything else
  // of a recognised selection (stale cleanup, pins, reports, IMU, any decline).
@@ -1203,7 +1144,6 @@ int run(int argc,char**argv){
  }
  if(cancel)return argc==2?waa_off(strcmp(argv[1],"waa-off")!=0):2;
  clean_stale_temps();
- if(confirm)return argc==2?confirm_persistent():2;
  std::string expected;bool inputs=baseline_clean()&&manifest(expected);
  timing_inputs=timing_now();
  bool persistent_select=!strcmp(argv[1],"select")&&!absent("persist");

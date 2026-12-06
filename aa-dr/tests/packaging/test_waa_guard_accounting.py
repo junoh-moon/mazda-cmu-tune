@@ -2,13 +2,12 @@
 
 The host build of the real guard (test_waa_install.setUpModule) on the
 installed fixture tree:
-- A1 (owner 2026-11-22): the probation does not refuse wireless: the start
-  after menu 1 is wireless and its confirmation ends the probation.
-- A2: an SM reset in a wireless boot is a record mark (W) only: it leaves the
-  product's counters, recent-reset window and probation alone, and (owner
-  2026-12-05, wireless on every boot) the next boot is wireless again, with no
-  latch file. An ordinary boot's reset is counted exactly as before, also
-  right after wireless resets.
+- A1 (owner 2026-11-22): the start after menu 1 is wireless.
+- A2: an SM reset in a wireless boot is the wireless part's
+  (previous=failed_wireless) only: it leaves the product's count alone, and
+  (owner 2026-12-05, wireless on every boot) the next boot is wireless again,
+  with no latch file. An ordinary boot's reset is counted by the product's
+  one rule (2026-12-06: two in a row trip), also right after wireless resets.
 Taken over from adv3/opus-a test_opusa_probation.py, adapted.
 """
 import re
@@ -33,64 +32,55 @@ def state(base):
 
 
 class Accounting(w.WithGuard):
-    def selected(self, n, confirm=True):
-        """Boot n: the owned autostart block selects; 90 s later `confirm`."""
+    def selected(self, n):
+        """Boot n: the owned autostart block selects (nothing follows since 2026-12-06)."""
         self.boot(n)
         r = self.guard_call('select', '/jci/sm/sm.conf')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        trial = r.stdout.strip()
-        if confirm:
-            proc = self.root / 'proc/266'
-            proc.mkdir(parents=True, exist_ok=True)
-            (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(self.root)):].encode()]) + b'\0')
-            self.assertEqual(self.guard_call('confirm').returncode, 0)
-        return Path(trial).read_text()
+        return Path(r.stdout.strip()).read_text()
 
     def reset_report(self, n):
         (self.root / 'data/dmesg.out').write_text('[ 40.0] reset report %d\n' % n)
 
-    def test_the_start_after_install_is_wireless_in_probation(self):
-        """Owner 2026-11-22: the probation does not refuse wireless; the
-        start after INSTALL (and its TURN ON) is wireless at once, and its
-        confirmation ends the probation."""
+    def test_the_start_after_install_is_wireless(self):
+        """Owner 2026-11-22: the start after INSTALL (and its TURN ON) is
+        wireless at once."""
         self.menu1(probation=True)                     # boot 0: install, enable, turned on
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=already_pending'))   # INSTALL turned it on
-        self.assertEqual(self.selected(1), self.i.candidate())        # boot 1: probation, wireless, confirmed
+        self.assertEqual(self.selected(1), self.i.candidate())
         self.assertEqual(self.selected(2), self.i.candidate())
-        self.assertEqual(state(self.base)['probation'], 'no')
+        self.assertEqual((state(self.base)['probation'], state(self.base)['tripped']), ('no', 'no'))
 
     def test_wireless_resets_leave_the_product_running(self):
-        # Boot 1 is the confirmed (wireless) probation start after INSTALL;
-        # boots 2 to 4 are wireless and each ends in an SM board reset. Owner
-        # 2026-12-05: every next boot is wireless again, no latch is written,
-        # AA DR's counters never move for them.
+        # Boot 1 is the (wireless) start after INSTALL; boots 2 to 4 are
+        # wireless and each ends in an SM board reset. Owner 2026-12-05: every
+        # next boot is wireless again, no latch is written, AA DR's count
+        # never moves for them.
         fence = self.root / 'data_persist/waa/disable-next-start'
         self.menu1(probation=True)                     # INSTALL turns it on
         self.selected(1)
-        self.assertEqual(self.selected(2, confirm=False), self.i.candidate())
+        self.assertEqual(self.selected(2), self.i.candidate())
         before = state(self.base)
         for n in (2, 3, 4):
             self.reset_report(n)                       # boot n ends in an SM board reset
-            self.assertEqual(self.selected(n + 1, confirm=False), self.i.candidate())
+            self.assertEqual(self.selected(n + 1), self.i.candidate())
             after = state(self.base)
-            self.assertEqual((after['tripped'], after['previous'], after['fail_count'], after['recent'][-1]),
-                             ('no', 'failed_wireless', before['fail_count'], 'W'))
+            self.assertEqual((after['tripped'], after['previous'], after['fail_count']),
+                             ('no', 'failed_wireless', before['fail_count']))
             self.assertFalse(fence.exists())
-        self.assertEqual(after['recent'].count('R'), before['recent'].count('R'))
         st = self.guard_call('status').stdout
         self.assertIn('persist=enabled\n', st)
         self.assertIn('waa_state=ok\n', st)
         # The product at fault resets in an ordinary boot (wireless turned
-        # off): that one is counted by the old rules.
+        # off): that one is counted by the product's rule.
         self.owner_off()
-        self.selected(6, confirm=False)                # boot 5's (wireless) judged: no reset
+        self.selected(6)                               # boot 5's (wireless) judged: no reset
         plain = state(self.base)
         self.reset_report(6)
-        self.selected(7, confirm=False)
+        self.selected(7)
         again = state(self.base)
         self.assertEqual(again['previous'], 'failed_reset')
         self.assertEqual(int(again['fail_count']), int(plain['fail_count']) + 1)
-        self.assertEqual(again['recent'], (plain['recent'] + 'R')[-10:])
 
     def test_a_latch_an_older_release_left_does_not_stop_wireless(self):
         """v1.6.13 and earlier latched /data_persist/waa/disable-next-start
@@ -109,31 +99,29 @@ class Accounting(w.WithGuard):
         canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
         self.assertEqual(self.selected(4), canonical)
 
-    def test_ordinary_reset_accounting_is_unchanged(self):
-        # The same sequence without wireless: byte-for-byte the state the
-        # guard wrote before adv3 fix A2 (probation trips on an unconfirmed
-        # reset; outside probation R counts toward fail_count and recent).
+    def test_ordinary_reset_accounting(self):
+        # Without wireless, the product's one rule (2026-12-06): a new SM
+        # reset report after the selection in two boots in a row trips, also
+        # right after INSTALL; a boot without one resets the count.
         self.menu1(probation=True)
         self.owner_off()                               # without wireless
-        self.selected(1, confirm=False)
+        self.selected(1)
         self.reset_report(1)
-        self.boot(2)
+        self.selected(2)
+        s = state(self.base)
+        self.assertEqual((s['previous'], s['fail_count'], s['tripped']), ('failed_reset', '1', 'no'))
+        self.selected(3)                               # boot 2 ended without a report
+        s = state(self.base)
+        self.assertEqual((s['previous'], s['fail_count'], s['tripped']), ('confirmed', '0', 'no'))
+        self.reset_report(3)
+        self.selected(4)
+        self.reset_report(4)
+        self.boot(5)
         r = self.guard_call('select', '/jci/sm/sm.conf')
         self.assertEqual((r.returncode, r.stdout), (2, ''))
-        self.assertEqual(state(self.base)['tripped'], 'probation')
-        self.assertEqual(state(self.base)['previous'], 'failed_reset')
-        # Outside probation: menu1() walks the car's order (two confirmed starts, "CC") first.
-        other = Accounting('test_ordinary_reset_accounting_is_unchanged')
-        other.setUp()
-        self.addCleanup(other.doCleanups)
-        other.menu1()
-        other.owner_off()
-        other.selected(1, confirm=False)
-        other.reset_report(1)
-        other.selected(2, confirm=False)
-        s = state(other.base)
-        self.assertEqual((s['previous'], s['fail_count'], s['recent'], s['tripped']), ('failed_reset', '1', 'CCR', 'no'))
-        self.assertFalse((other.root / 'data_persist/waa/disable-next-start').exists())
+        s = state(self.base)
+        self.assertEqual((s['previous'], s['fail_count'], s['tripped']), ('failed_reset', '2', 'reset_reports'))
+        self.assertFalse((self.root / 'data_persist/waa/disable-next-start').exists())
 
 
 class Launcher(Accounting):

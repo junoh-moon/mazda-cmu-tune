@@ -1355,9 +1355,9 @@ cat > "$G/mx5dr-guard" <<EOF
 # as the real guard reports its standing setting guard/waa-on (aa-dr/src/guard print_status,
 # tests/recovery/test_guard_waa.py): waa_on=yes and, for the menus, waa_arm=pending
 arm=absent; on=no; [ ! -e "$G/waa-on" ] || { arm=pending; on=yes; }
-VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= ON= PROB=no CONF=no SEL=no OLDGEN=
+VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= ON= SEL=no OLDGEN=
 [ ! -f "$F/gs" ] || . "$F/gs"
-printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nselected_this_boot=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$SEL" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
+printf 'status_schema=1\nverify=%s\npersist=%s\nselected_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$SEL" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
 # the guard of v1.6.0/v1.6.1 (OLDGEN=1) has no standing setting: no waa_on= line
 [ -n "\$OLDGEN" ] || printf 'waa_on=%s\n' "\${ON:-\$on}"
 EOF
@@ -1486,7 +1486,7 @@ check 'first screen: the usual rows and WIRELESS AA off OFF (turned off by the o
 check 'off: BACK | REFRESH | TURN ON with the owner text' 'screen 2 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 check 'off: BACK returns to the first screen, nothing turned on' 'screen 3 | grep -q "WIRELESS AA  off  *OFF" && [ ! -f "$F/waa.calls" ]'
 check 'off: the wireless screen and its press are in the touch log' 'wlog "^screen: Wireless Android Auto is off. | shown=[0-9]* answered=[0-9]* button=BACK$" && wlog "^screen: CMU TUNE .* button=WIRELESS AA$"'
-check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled probation=no arm=absent .* owner=off -> ready normal normal"'
+check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled arm=absent .* owner=off -> ready normal normal"'
 # whether the daemon is alive (a readlink per process) is asked only with the lifetime lock held
 check 'off, no lock: the processes are not searched for the daemon' 'wlog " lock=absent .* alive=- "'
 # off without the owner's record (a v1.6.2 car with it off): INSTALL turns it on, so the row says so
@@ -1836,8 +1836,8 @@ an old-generation guard (v1.6.1), off: INSTALL first, no TURN ON (G3)~gs OLDGEN=
 an old-generation guard with its one-start grant pending: on for one start (G3)~gs OLDGEN=1 ARM=pending~Wireless Android Auto is on for the next start only. For every start, press INSTALL first.~until
 this start, exit snapshot, no stop marker: stopped itself (T1)~this_start; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~$SELF~SAVE LOGS stopped it
 this start, exit snapshot and a setup latch: the latch first (T1)~this_start WSTATE=waa_disabled; latch pin-failed; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~$P_SETUP~SAVE LOGS stopped it
-on, AA DR's install start (probation): no probation words (owner 2026-11-22)~: > "\$G/waa-on"; gs PROB=yes SEL=yes CONF=pending~Wireless Android Auto is on. It starts with the next start.~checks
-off, AA DR's install start (probation): the plain off text~gs PROB=yes~Wireless Android Auto is off. Turn it on to use it from the next start on.~checks
+on, the start right after INSTALL: on as in any start (owner 2026-11-22)~: > "\$G/waa-on"; gs SEL=yes~Wireless Android Auto is on. It starts with the next start.~checks
+off, the start right after INSTALL: the plain off text~gs SEL=yes~Wireless Android Auto is off. Turn it on to use it from the next start on.~checks
 on, a run of unconfirmed starts: no pause any more~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~It starts with the next start.~2 minutes
 on, this start refused because it was turned on in it: the next start (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:turned_on_this_boot~Wireless Android Auto is on. It starts with the next start.~can.t start
 on, this start refused: a wireless CarPlay unit, which a restart does not change (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:wcp~${ON}this CMU model is not supported (wireless CarPlay unit).~next start
@@ -1988,10 +1988,10 @@ wreset; waa_stick; prepared no no_space; touch_run 1 0
 check 'cannot be turned on: not enough space' 'screen 2 | grep -q "turned on: not enough space on the CMU."'
 wreset; waa_stick; prepared; rm -f "$MX/bt-off"; touch_run 1 0
 check 'cannot be turned on: the phone motion option' 'screen 2 | grep -q "turned on: the phone motion option is on."'
-# owner 2026-11-22: AA DR's probation (the start after an install) holds nothing back: the plain off
-# text, TURN ON at once, and the restart question as in any start
-wreset; waa_stick; prepared; printf 'PROB=yes\nSEL=yes\nCONF=pending\n' > "$F/gs"; touch_run 1 2 0 0
-check 'probation start: off, TURN ON at once, the restart question, no probation words' '[ "$(wcalls)" = "arm|" ] && screen 2 | grep -q "^--3-button-dialog|Wireless Android Auto is off. Turn it on to use it from the next start on." && seen "Restart now to use it?" && ! seen "checks its install" && ! seen "still checking" && wlog "probation=yes"'
+# owner 2026-11-22: the start right after an install holds nothing back: the plain off text,
+# TURN ON at once, and the restart question as in any start
+wreset; waa_stick; prepared; printf 'SEL=yes\n' > "$F/gs"; touch_run 1 2 0 0
+check 'start after INSTALL: off, TURN ON at once, the restart question, no install-check words' '[ "$(wcalls)" = "arm|" ] && screen 2 | grep -q "^--3-button-dialog|Wireless Android Auto is off. Turn it on to use it from the next start on." && seen "Restart now to use it?" && ! seen "checks its install" && ! seen "still checking"'
 wreset; waa_stick; prepared; echo 'VERIFY=bad' > "$F/gs"; touch_run 1 0
 check 'cannot be turned on: AA DR is not running, with its remedy' 'screen 2 | grep -q "turned on: AA DR is not running. Fix it with MORE, TOOLS, REINSTALL."'
 # an unfinished install (pending marker or abandoned lock) ends at the cannot-install screen: TURN ON

@@ -1148,7 +1148,9 @@ int keep_oem_archives(const char *why, const char *boot)
             list_add(kept, sizeof kept, &kn, &kmore, ring[i].name, n);
             continue;
         }
-        list_add(skipped, sizeof skipped, &sn, &smore, ring[i].name, reason);
+        /* A periodic look that only found a growing segment will retry it. */
+        if (!tick || kn || sn || strcmp(reason, "changed"))
+            list_add(skipped, sizeof skipped, &sn, &smore, ring[i].name, reason);
         /* Kept as never-keepable: too big, or dropped by the ring meanwhile.
            Anything else stops the look so no older segment is passed over. */
         if (strcmp(reason, "size") && strcmp(reason, "gone"))

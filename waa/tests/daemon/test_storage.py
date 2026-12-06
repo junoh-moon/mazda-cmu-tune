@@ -520,6 +520,11 @@ class Storage(unittest.TestCase):
         self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz"])
         self.assertEqual(self.rows()[-1], "oem_keep why=tick kept=log_0001.tar.gz:40000 skipped=log_0002.tar.gz:changed "
                                           "kept_bytes=40000 total_bytes=40000 files=1")
+        # Only the growing file remains at these looks. A named trigger is a receipt of its own.
+        self.look(rc=1)
+        self.assertEqual(len(self.rows()), 1, "periodic look only deferred the current file")
+        self.look("no-dial", rc=1)
+        self.assertIn("why=no-dial kept=none skipped=log_0002.tar.gz:changed", self.rows()[-1])
         del self.env["FIXTURE_GROW"]
         old = time.time() - 10
         os.utime(logs / "log_0002.tar.gz", (old, old))  # it has stopped growing since

@@ -963,7 +963,13 @@ static void observe_activation(const struct receiver *s)
     struct receiver latest;
     now = wpp_now_ms();
     d.fallback_due = now + 1000;
-    if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
+    if (shim_state(&latest))
+        return;
+    /* A start this reread shows before the cutoff counts as seen: the next look may come only after it */
+    if (latest.btstart == 1 && now < d.activation_due && !strcmp(latest.gen, s->gen) &&
+        !strcmp(latest.serial, s->serial))
+        d.btstart_seen = 1;
+    if (strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
         latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
         latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||

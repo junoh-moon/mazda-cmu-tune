@@ -1729,6 +1729,45 @@ class Trial(unittest.TestCase):
         self.assertNotIn("activation_timeout", log)
         self.assertNotIn("skipped=btstart connected_ms=14800", log)  # the in-flight query was not judged
 
+    def test_btstart_read_before_cutoff_keeps_it(self):
+        """review-dbus-race2 1: Handsfree down; the stock start comes during a query that ends at +14.98 s, and
+        the daemon's next look is only after +15 s. The start read at +14.98 s was seen before the cutoff: no
+        extension, activation_timeout at the cutoff."""
+        self.use_clock(stepped=True)
+        self.env["WAA_TEST_CLOCK_EAGER"] = "1"  # time moves while the blocking query is in flight
+        self.hmi_options = ["--slow-handsfree"]
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query")
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # readiness
+        self.bca_cmd("state 1 6 0 104 -")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.advance(2)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")
+        self.logged("skipped=not-connected connected_ms=2000 ")
+        self.request_advance(12.8)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # in flight from +14.8 s
+        # the start in place (no rename: no wake), and +14.98 s for the query's end (no wake either)
+        state = self.shim.path / "state"
+        with state.open("r+") as f:
+            text = f.read().replace("btstart=0 ", "btstart=1 ", 1)
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+        self.shim.btstart = 1
+        self.offset += 180
+        with self.clock.open("r+b") as f:
+            f.write(struct.pack("=I", self.offset))
+        self.logged("skipped=not-connected connected_ms=14980 ")
+        self.assertIn("btstart=1 handsfree=not-connected", self.log())
+        self.advance(.04)  # the next look, after the cutoff
+        self.logged("activation_timeout btstart=1 handsfree=not-connected pairreq=0")
+        self.assertNotIn("activation_extend", self.log())
+
     def test_late_handsfree(self):
         self.shim.activated = self.shim.pairreq = 0
         self.start()

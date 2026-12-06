@@ -40,10 +40,12 @@ def main():
     ap.add_argument('--previous-sha256', default=os.environ.get('MX5DR_GATE_PREVIOUS_SHA256'))
     ap.add_argument('--candidate', default=os.environ.get('MX5DR_GATE_CANDIDATE'))
     ap.add_argument('--libpatch', default=os.environ.get('MX5DR_LIBPATCH_DIR'))
-    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off'))
+    # bt-off: menu 1 clears the switch of the phone channel removed on 2026-12-06.
+    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off,bt-off'))
     ap.add_argument('--exp-markers', default=os.environ.get('MX5DR_GATE_EXP_MARKERS', 'skip'),
                     choices=('skip', 'present', 'absent'))
-    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', 'bt-off'))
+    # No experimental marker is written by menu 1 since 2026-12-06 (bt-off was the only one).
+    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', ''))
     ap.add_argument('--token-cleared', default=os.environ.get('MX5DR_GATE_TOKEN_CLEARED', 'yes'),
                     choices=('skip', 'yes', 'no'))
     ap.add_argument('--trace-cleanup', default=os.environ.get('MX5DR_GATE_TRACE_CLEANUP', 'skip'),

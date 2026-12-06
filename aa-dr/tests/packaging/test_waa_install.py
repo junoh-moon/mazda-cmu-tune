@@ -1170,6 +1170,37 @@ class WithGuard(unittest.TestCase):
         guard its recovery puts back refuses wireless without it (imu_on)."""
         self.check_cut_during_update('installed.txt', release='v1.6.13')
 
+    def test_kept_stock_logs_count_toward_their_allowance(self):
+        """review-cand2-1614 finding 2: 8 MiB of kept stock logs and 228,300 KiB
+        free. v1.6.13 turned wireless on there and its update must too: the
+        kept segments already hold that part of the 32 MiB allowance, and the
+        removed phone channel writes no logs."""
+        def extra():
+            r = subprocess.run(['sh', str(REPO / 'packaging/waa_space.sh')], env=self.env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return int(r.stdout)
+        empty = extra()
+        state = self.root / 'data_persist/waa'
+        state.mkdir(mode=0o700)
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+        for i in range(128):
+            name = '%06d.2f000001-1234-4234-8234-0123456789ab.log_%04d.tar.gz' % (i + 1, i)
+            (keep / name).write_bytes(bytes(65536))
+        (keep / '.000129.2f000001-1234-4234-8234-0123456789ab.log_0128.tar.gz.part').write_bytes(bytes(65536))
+        self.assertEqual(empty - extra(), 8 * 1024 * 1024)
+        fake = self.root.parent / 'df-228300'
+        fake.mkdir()
+        (fake / 'df').write_text('#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
+                                 'echo "fake 99999999 1 228300 1% /"\n')
+        (fake / 'df').chmod(0o755)
+        with patch.dict(os.environ, PATH=str(fake) + os.pathsep + os.environ['PATH']):
+            self.install_release('v1.6.13', self.base / 'guard/mx5dr-guard')
+            r = self.i.install(target=True)
+        self.assertEqual(self.i.prepare_record().splitlines()[-1], 'reason=ok', r.stdout)
+        self.assertEqual(self.select(2), self.i.candidate())
+
     def test_unknown_guard_capability_is_unresolved(self):
         """codex16 item 2: a guard whose bytes cannot be read is not 'legacy':
         menu 1 stops (no raw unlink) and the wrapper reports uncertain."""

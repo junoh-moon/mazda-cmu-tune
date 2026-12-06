@@ -264,10 +264,9 @@ require_trial_space() {
     # mx5dr.conf (set_config) and the collector's own caps for that profile:
     # persistent BETA 3 x 16 MiB trace plus 40 MiB of gzip archives
     # (start_collector.sh) plus the 64 MiB RAW stream (raw.N.jsonl.gz),
-    # collector 2 x 1 MiB plus 4 MiB of gzip archives,
-    # phone channel
-    # 2 x 1 MiB (counted although it is off by default: menu 11 can turn it on
-    # without a new check); one-boot trials 3 x 40 MiB and collector 2 x 4 MiB.
+    # collector 2 x 1 MiB plus 4 MiB of gzip archives; one-boot trials
+    # 3 x 40 MiB and collector 2 x 4 MiB. The phone channel (pimu.N.jsonl) was
+    # removed on 2026-12-06: nothing writes those logs any more.
     validate_persist
     space_free=$(storage_free_kib "$persist") || fail 'Cannot inspect persistent free space'
     space_missing=0
@@ -283,8 +282,7 @@ require_trial_space() {
         # ring while it is being archived (LOG_RETENTION_10H_2026-11-13).
         for entry in trace.0.jsonl:$space_trace trace.1.jsonl:$space_trace trace.2.jsonl:$space_trace \
                      trace.3.jsonl:$space_trace \
-                     collector.0.jsonl:$space_collector collector.1.jsonl:$space_collector \
-                     pimu.0.jsonl:1048576 pimu.1.jsonl:1048576; do
+                     collector.0.jsonl:$space_collector collector.1.jsonl:$space_collector; do
             name=${entry%:*}; cap=${entry#*:}; bytes=0
             if [ -e "$BASE/logs/$name" ] || [ -L "$BASE/logs/$name" ]; then
                 regular "$BASE/logs/$name"

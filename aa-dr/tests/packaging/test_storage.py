@@ -77,18 +77,18 @@ class StorageTests(unittest.TestCase):
 
     def test_persistent_install_budgets_its_own_caps_not_the_one_boot_caps(self):
         # v1.0 stable: the persistent BETA install writes 3 x 16 MiB trace
-        # (mx5dr.conf), the collector keeps 2 x 1 MiB in that profile and the
-        # phone channel 2 x 1 MiB: 52 MiB of logs, not the 130 MiB one-boot
+        # (mx5dr.conf) and the collector keeps 2 x 1 MiB in that profile (the
+        # phone channel's 2 x 1 MiB went on 2026-12-06), not the 130 MiB one-boot
         # bound that refused installs needlessly. The gzip archives add 4 MiB
         # (collector, LOG_COMPRESSION_2026-11-04) and 40 MiB (trace,
         # LOG_RETENTION_10H_2026-11-13); the RAW stream adds 64 MiB
         # (raw.N.jsonl.gz, TUNNEL_RAW_HOLD_2026-11-15).
         with self.free_space(10 ** 7):
             beta = self.fixture.run_script('install.sh', '--mode=BETA')
-        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 176 * 1024)
+        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 174 * 1024)
         need = self.field(beta.stdout, 'required_kib')
         self.assertEqual(self.field(beta.stdout, 'map_db_kib'), 1024)   # the tunnel database
-        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 176 * 1024 + 1)
+        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 174 * 1024 + 1)
         conf = (self.base / 'mx5dr.conf').read_text()
         self.assertIn('max_log_bytes=16777216\nmax_log_files=3\n', conf)
         with self.free_space(need):
@@ -99,7 +99,7 @@ class StorageTests(unittest.TestCase):
         # One-boot trials keep their larger caps (3 x 40 MiB, 2 x 4 MiB, plus the 4 + 40 MiB of archives).
         with self.free_space(10 ** 7):
             shadow = self.fixture.run_script('install.sh', '--mode=SHADOW')
-        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 214 * 1024)
+        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 212 * 1024)
         with self.free_space(need):
             self.fixture.run_script('install.sh', '--mode=SHADOW', ok=False)
 

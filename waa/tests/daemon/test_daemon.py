@@ -1681,7 +1681,14 @@ class Trial(unittest.TestCase):
         self.happy(link)
         self.advance(3)
         self.advance(13)
+        # without the stock start the cutoff moves once to CONNECTED + 30 s (stock libdbus reply race)
+        self.logged("activation_extend reason=no-btstart connected_ms=")
+        self.assertNotIn("activation_timeout", self.log())
+        self.advance(13)
+        self.assertNotIn("activation_timeout", self.log())
+        self.advance(2)
         self.logged("activation_timeout btstart=0 handsfree=qualified pairreq=0")
+        self.assertEqual(self.log().count("activation_extend"), 1)
         self.assertNotIn("activation_fallback sent=", self.log())
 
     def test_late_handsfree(self):

@@ -929,6 +929,13 @@ static void observe_activation(const struct receiver *s)
         }
         return;
     }
+    /* The stock libdbus 1.6.4 reply race can hold the BLM about 25 s before its StartBtConnection; a wired
+       session just starts late then. Without the stock start yet, the cutoff moves once to CONNECTED + 30 s. */
+    if (now >= d.activation_due && !d.btstart_seen && s->btstart != 1 &&
+        d.activation_due < d.connected_at + 30000) {
+        d.activation_due = d.connected_at + 30000;
+        note("activation_extend reason=no-btstart connected_ms=%lld", (long long)(now - d.connected_at));
+    }
     if (now >= d.activation_due) {
         note("activation_timeout btstart=%d handsfree=%s pairreq=%d", s->btstart, d.handsfree, s->pairreq);
         fail_handoff("activation-timeout");

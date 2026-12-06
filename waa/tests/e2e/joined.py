@@ -1178,10 +1178,8 @@ def main():
         parser.add_argument("--" + name, required=True)
     scenarios = ["E1", "E2", "E2-aac", "E2-aac-noout", "E2-aac-pcm", "E2-aac-wired", "E2-aac-fail", "E2-aac-repair", "E3", "E4", "E5a", "E5b", "E5c",
                  "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
-                 "E10-hf-withdrawn", "E10-hf-recovers"]
-    # E11 is red until the product decision on the 15 s activation deadline (stalls/NOTES.md, e2e-dbus-race
-    # REPORT): selectable, not in the default set
-    parser.add_argument("--scenarios", nargs="+", choices=scenarios + ["E11-stock-stall"], default=scenarios)
+                 "E10-hf-withdrawn", "E10-hf-recovers", "E11-stock-stall"]
+    parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()

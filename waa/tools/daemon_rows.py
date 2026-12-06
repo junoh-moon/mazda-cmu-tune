@@ -180,17 +180,23 @@ def _fields(words):
 
 
 def windows(lines):
-    """Session-start windows by number: {"end": swin_end fields (with "time"), "slots": [sample or None] * 600,
-    "stalls": [{"at", "ms", "end", "bins": [(offset_ms, entry)], "why"}], "over": n}."""
+    """Session-start windows by (daemon start, number): the daemon numbers its windows from 1 at each start, so
+    the key counts the startup rows before the window's rows (0: none in the lines given; pass rotated segments
+    oldest first). Each: {"end": swin_end fields (with "time"), "slots": [sample or None] * 600,
+    "stalls": [{"at", "ms", "end", "bins": [air_bin], "why"}], "over": n}."""
     out = {}
+    boot = 0
     for raw in lines:
         words = raw.rstrip("\n").split()
-        if len(words) < 3 or not words[0].isdigit():
+        if len(words) < 2 or not words[0].isdigit():
+            continue
+        if words[1] == "startup":
+            boot += 1
             continue
         kind, f = words[1], _fields(words[2:])
         if kind not in ("swin", "swin_end", "stall_air") or "n" not in f:
             continue
-        w = out.setdefault(int(f["n"]), {"end": None, "slots": [None] * 600, "stalls": [], "over": 0})
+        w = out.setdefault((boot, int(f["n"])), {"end": None, "slots": [None] * 600, "stalls": [], "over": 0})
         if kind == "swin":
             slot, v = int(f["i"]), f["v"]
             while v and slot < 600:
@@ -215,9 +221,10 @@ def windows(lines):
 def air_bin(entry):
     """One stall_air bin: offset (ms from the stall's at), state ('?' no read covered it, '-' no record, 'bin'),
     good (the 64 ticks with a clean car->phone exchange, tick 0 lowest), seen (ms of the bin read), result,
-    details (the timed non-clean completions), ps (peer PS bit, status offset ms, oldest ms) or None."""
+    details (the timed non-clean completions), ps (peer PS bit, status offset ms, oldest ms) or None. Each result
+    and detail: grade << 24 | retries << 16 | status << 8 | its 10 ms tick in the bin (the low six bits)."""
     import re
-    m = re.fullmatch(r"(-?\d+)(\?|-|:([0-9a-f]{16}))(?:~(\d+))?(?:r([0-9a-f]+))?(?:d([0-9a-f.]+))?"
+    m = re.fullmatch(r"(-?\d+)(\?|-|:([0-9a-f]{16}))(?:~(\d+))?(?:r([0-9a-f]+))?(?:m([0-9a-f.]+))?"
                      r"(?:p(\d+)\.(\d+)\.(\d+))?", entry)
     if not m:
         raise ValueError(f"stall_air bin {entry!r}")

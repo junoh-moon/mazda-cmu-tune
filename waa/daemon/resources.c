@@ -1307,31 +1307,33 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
     return -1;
 }
 
-/* The session-start window's reads (swin.h). The socket: the same exact lookup with MEMINFO. Before the
-   projection's activation (link_start) the connection is looked up here, at most every 500 ms; a new accept
-   outside a session forgets the previous session's connection. */
+/* The session-start window's reads (swin.h). The connection is looked up once, at the accept (swin_find): a walk
+   of /proc/net/tcp, which on the car is a pass over the whole table. Not found (the phone left at once): the
+   window's socket columns stay empty until link_start's own lookup at the activation, never a retry here. A new
+   accept outside a session forgets the previous session's connection. The socket: the same exact lookup with
+   MEMINFO. */
 /* the connection the window found before the activation: link_start takes it instead of walking the table again */
 static struct {
     unsigned local, phone, lport, rport;
 } swin_conn;
-int swin_socket(struct swin_sock *s, int fresh)
+int swin_find(void)
 {
-    static int64_t find_at;
+    if (wl.on)
+        return wl.lport != 0;
+    wl.lport = 0, swin_conn.lport = 0;
+    if (!receiver_find())
+        return 0;
+    swin_conn.local = wl.local, swin_conn.phone = wl.phone, swin_conn.lport = wl.lport;
+    swin_conn.rport = wl.rport;
+    return 1;
+}
+int swin_socket(struct swin_sock *s)
+{
     struct tcp_now t;
     int state;
     memset(s, 0, sizeof *s);
-    if (fresh && !wl.on)
-        wl.lport = 0, find_at = 0, swin_conn.lport = 0;
-    if (!wl.lport && !wl.on) {
-        int64_t now = wpp_now_ms();
-        if (now < find_at)
-            return 0;
-        find_at = now + 500;
-        if (!receiver_find())
-            return 0;
-        swin_conn.local = wl.local, swin_conn.phone = wl.phone, swin_conn.lport = wl.lport;
-        swin_conn.rport = wl.rport;
-    }
+    if (!wl.lport)
+        return 0;
     s->rq = diag_query(&t, &state, &s->rmem);
     if (s->rq < 0 || !t.valid)
         return 0;

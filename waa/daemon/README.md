@@ -936,10 +936,12 @@ touched, and the driver gets no new reads.
 
 - **Window.** From each `tcp_accepted` (the first accept of a session, and every reconnection's) for 60 s. An
   activation accept of the same session does not open a second one. Every 100 ms, on the coordinator's own wake,
-  one sample goes into a fixed RAM ring (600 × 15 bytes). Nothing is written while the window is open: the rows
-  are written after it closes (60 s, the session's end, or the next accept), with no file sync of their own.
-  `WAA_SWIN_MS` (100–60,000, default 60,000) shortens the window; the daemon's sleep tests use 500 ms so they
-  measure the session after it. During the window the coordinator wakes ten times a second.
+  one sample goes into a fixed RAM ring (600 × 15 bytes). The window closes at 60 s (fixed), at every end of
+  the session (`main.c` `finish`, whatever ended it: the receiver, the daemon's own redial teardown, a stop) or at
+  the next accept. A close only stamps its time and counters and queues the rows in RAM (48 KiB); the loop then
+  writes one queued row every 50 ms, and only while no window is open, so no end, accept or handoff waits for a
+  batch of writes; at the daemon's exit the rest is written at once. During the window the coordinator wakes ten
+  times a second; those wakes do not count as the timeout that re-reads the receiver's state file.
 - **Sample** (15 base-62 characters `0-9a-zA-Z`, `-` not read, the top value means "this or more"):
   `d a u t x qq mm | pp y rr f`. From one INET_DIAG exact lookup of the receiver socket (INFO + MEMINFO):
   `d`, `a` the time since the phone's last data byte and last ACK (100 ms units), `u` the car's unacked segments,
@@ -950,37 +952,47 @@ touched, and the driver gets no new reads.
   on. A pass that came too late for a slot leaves `.` in it.
 - **Self-limit.** A sample costing over 2 ms of CPU (or 20 ms of wall time, a blocked read), or the window's
   samples over 1 % of a core after its first second, stops the station part for the rest of the boot
-  (`b=off:<cpu|wall|share>@<slot>`; later windows `b=off:...@boot`). The accept's own sample, which looks the
-  connection up again, counts toward the share only.
+  (`b=off:<cpu|wall|share>@<slot>`; later windows `b=off:...@boot`). The first sample counts like any other.
+  The connection is looked up once, at the accept (a walk of `/proc/net/tcp`, on the car the whole established
+  hash), timed apart as `find=`; when it is not found (the phone already left) the socket columns stay `-` until
+  the activation's own lookup, never a retry from the window.
 - **Rows.** `swin n=<window> i=<first slot> v=<samples>` (22 per row);
-  `swin_end n= at=<accept ms> act=<ms to activation|-> end=<time|session|new> slots=<sampled>/<due>
-  cpu=<sum us>/<max us> wall=<max us> ru=<process CPU ms over the window> b=<on:<reads>|none:0|off:...>
+  `swin_end n= at=<accept ms> act=<ms to activation|-> end=<time|session|new|exit> slots=<sampled>/<due>
+  cpu=<sum us>/<max us> wall=<max us> find=<found 0|1>:<cpu us>/<wall us> ru=<process CPU ms over the window>
+  b=<on:<reads>|none:0|off:...>
   ns=<TCPDSACKOldSent>/<TCPDSACKOfoSent>/<TCPTimeouts>/<TCPDSACKRecv> at the accept, nsd=` the same at the
   close minus `ns`.
-- **Early stalls.** Each `stall` of at least 500 ms starting within 90 s of the accept (12 per session; more are
+- **Early stalls.** Each `stall` of at least 500 ms starting within 90 s of the accept, and each one the 100 ms
+  samples saw from the activation on the socket reads already made (the phone's last data stood still for 400 ms
+  of samples and moved on at least 500 ms after it: `end=sample`; the once-a-second detector can miss one under
+  about a second, and its own row replaces the samples' for the same time) (12 per session; more are
   counted as `stall_air n= over=`) keeps the existing 10 ms history of the diagnostic driver around it (500 ms
-  either side): `stall_air n= at= ms= end= k=<row>/<rows> b=<bins>` (rows of up to 300 characters). Each 640 ms bin
+  either side): `stall_air n= at= ms= end= k=<row>/<rows> b=<bins>` (rows of up to 280 characters). Each 640 ms bin
   is `<offset ms from at>` then `?` (no read covered it), `-` (no record) or `:<good ticks, 16 hex>` (the 64 ticks
   with a clean car->phone exchange, tick 0 lowest), `~<ms>` when the read saw only part of the bin, `r<result>`
-  unless the worst completion was clean (sev<<24 | retries<<16 | status<<8 | tick), `d<details>` and
+  unless the worst completion was clean (sev<<24 | retries<<16 | status<<8 | tick), `m<details>` (`.` between;
+  `m` is no hex digit, so it cannot run on from the result) and
   `p<peer PS>.<status offset ms>.<oldest frame ms>` when the firmware reported the phone's PS bit in the bin. It is
   written once the history covers it (or 25 s after the stall, or at the session's end with what exists);
   without the diagnostic driver `history=n/a why=<legacy-132|no-node|no-read|no-bins>`. The `stall` and
   `stall_path` rows are unchanged.
 - **Allowance.** The rows spend only their own allowance (`storage.c` `log_window_grant`: 48 KiB burst, 2 B/s),
-  never the event credit, borrow or surplus; a window or stall that does not fit is dropped whole with
-  `swin_refused n= [air=<at>] bytes=`. A session start costs about 10 KB (28 sample rows and the end row) and
+  never the event credit, borrow or surplus; a window or stall that does not fit is dropped whole and counted
+  as `refused=<n>` on the last row of the next one granted (no row of its own). A session start costs about 10 KB (28 sample rows and the end row) and
   0.6–1 KB per early stall. Ten hours of the allowance are priced into each log segment (above).
-- **Reading.** `tools/daemon_rows.py` `windows(lines)` decodes the samples per slot and the stall bins. The
+- **Reading.** `tools/daemon_rows.py` `windows(lines)` decodes the samples per slot and the stall bins, keyed
+  by (daemon start, window): the numbers restart at 1 with each `startup` row. The
   decision per stall (phone away, phone hears but silent, loss both ways, car holds data) is in the research
   analyzer `private/research/first-start-stall-20261206/rows_decide.py`.
 - **Cost.** One sample under qemu-arm (the car's libc, `tests/daemon/run_arm.sh` → `swin_cost.py`) spends about
   40 µs of CPU, about 25 ms per window. The reads take no driver lock: the station files are mac80211's generic
   debugfs u32 attributes (only the open file's own mutex), and INET_DIAG's `tcp_get_info` takes no socket lock on
   the car's 3.0.35.
-- Tests: `tests/daemon/swin_test.c` (encoding, self-limit, RAM-only window, allowance, stall rows),
-  `test_storage.py` `test_session_start_window_rows` (the daemon's own resources code against a fixture
-  session with a held, a lost and a silent stall) and `test_session_start_window_cost`.
+- Tests: `tests/daemon/swin_test.c` (encoding, self-limit, RAM-only window, queued rows, allowance, stall
+  rows), `test_storage.py` `test_session_start_window_rows` (the daemon's own resources code against a fixture
+  session with a held, a lost and a silent stall), `test_session_start_window_cost`,
+  `test_spent_window_allowance_keeps_every_reconnect_row` and `test_stall_air_reader_reads_the_writer`;
+  `test_daemon.py` `test_session_start_window_looks_the_connection_up_once` and the redial teardown's end.
 
 ## Video window
 

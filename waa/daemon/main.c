@@ -424,6 +424,7 @@ static void retire_offer(void)
 
 static void finish(const char *reason, int failed)
 {
+    swin_end(); /* swin.c: every session end closes the window in RAM; its rows are written later */
     memset(&rt, 0, sizeof rt);
     rt.fin0 = wpp_now_ms();
     snprintf(rt.finish, sizeof rt.finish, "%s", reason);
@@ -1056,7 +1057,6 @@ static void receiver_tick(void)
         if (d.active)
             link_end_fields(who, sizeof who);
         note("shim_ended reason=%s detail=%s%s", s.last_end, s.detail, who);
-        swin_end(); /* swin.c: the session is over; a window still open closes and writes */
         if (!d.active && strcmp(s.last_end, "usb-aa-attach"))
             fail_handoff(s.last_end);
         else {
@@ -2085,7 +2085,8 @@ static int run(void)
             until = ap_until;
         if (ap_retry_at > now && ap_retry_at < until)
             until = ap_retry_at;
-        swin_tick(&until); /* swin.c: the session-start window's 100 ms samples, then its rows */
+        int64_t swin_at = INT64_MAX;
+        swin_tick(&swin_at); /* swin.c: the session-start window's 100 ms samples, then its rows */
         int link_second = link_tick(d.active ? &until : NULL);
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
@@ -2188,9 +2189,15 @@ static int run(void)
             until = next_bus;
         if (bus && d.phase == IDLE && next_query < until)
             until = next_query;
+        /* a wake only for the window's sample or row is not a timeout for the receiver's state file (below) */
+        int swin_wake = swin_at < until;
+        if (swin_wake)
+            until = swin_at;
         int64_t left = until - wpp_now_ms();
         if (left < wait)
             wait = left <= 0 ? 0 : (int)left;
+        else
+            swin_wake = 0;
         const uint8_t *out;
         short pty_events = d.phase == WRITE_START || d.writing_hold ? 0 : POLLIN;
         if (d.phase == WRITE_START ||
@@ -2244,12 +2251,13 @@ static int run(void)
         if (!stopping && (f[2].revents || f[3].revents || f[4].revents || f[5].revents))
             observe_idle_shim(worker_started);
         if (!stopping && !d.shim_exit)
-            session_tick(f[1].revents, shim_watch < 0 || f[3].revents || !rc || health);
+            session_tick(f[1].revents, shim_watch < 0 || f[3].revents || (!rc && !swin_wake) || health);
     }
     if (d.wired)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
         finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
+    swin_exit(); /* swin.c: a window and its stalls still in RAM, written before the daemon goes */
     netdiag_address(NULL);
     if (worker_started && ap_down())
         d.fatal = 1;

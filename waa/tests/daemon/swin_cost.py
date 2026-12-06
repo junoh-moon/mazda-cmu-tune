@@ -1,6 +1,8 @@
 """The session-start window's own cost (daemon/swin.c): storage_fixture's swinbench mode runs one window of
 600 samples against a station directory and the fixture's socket answer, and the window's swin_end row reports
-what its samples spent (cpu=<sum us>/<max us> wall=<max us>). run_arm.sh runs it under qemu-arm with the car's
+what its samples spent (cpu=<sum us>/<max us> wall=<max us>, the first sample included) and, apart, the accept's
+one lookup of the connection in /proc/net/tcp (find=<found>:<cpu us>/<wall us>; the car's table is far larger
+than this fixture's, so its cost there is the car log's to show). run_arm.sh runs it under qemu-arm with the car's
 libc: the per-sample microseconds back the CPU estimate in README "Session-start window".
 
     python3 swin_cost.py <fixture command...>
@@ -49,14 +51,19 @@ def measure(command, root):
     fields = dict(w.split("=", 1) for w in end[0].split()[2:] if "=" in w)
     filled, due = map(int, fields["slots"].split("/"))
     cpu_sum, cpu_max = map(int, fields["cpu"].split("/"))
+    found, find = fields["find"].split(":")
+    find_cpu, find_wall = map(int, find.split("/"))
     return {"rows": rows, "end": fields, "slots": filled, "due": due, "cpu_sum": cpu_sum, "cpu_max": cpu_max,
-            "wall_max": int(fields["wall"]), "mean": cpu_sum / filled if filled else 0}
+            "wall_max": int(fields["wall"]), "mean": cpu_sum / filled if filled else 0, "found": int(found),
+            "find_cpu": find_cpu, "find_wall": find_wall}
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         got = measure(sys.argv[1:], tmp)
     print(f"swin sample: {got['slots']}/{got['due']} slots, cpu mean {got['mean']:.0f} us, max {got['cpu_max']} us, "
-          f"wall max {got['wall_max']} us, station {got['end']['b']}")
+          f"wall max {got['wall_max']} us, station {got['end']['b']}; the accept's lookup "
+          f"cpu {got['find_cpu']} us, wall {got['find_wall']} us")
     assert got["slots"] == got["due"] == 600, got["end"]
+    assert got["found"] == 1, got["end"]
     assert re.fullmatch(r"on:\d+|off:(cpu|wall|share)@\d+", got["end"]["b"]), got["end"]

@@ -932,7 +932,7 @@ class Storage(unittest.TestCase):
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
                 "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst", "video_secs", "input",
-                "bca_drop", "rearm_steps", "redial_teardown", "swin_refused"}
+                "bca_drop", "rearm_steps", "redial_teardown"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
@@ -944,7 +944,7 @@ class Storage(unittest.TestCase):
                ("video.c", ""): (2, ["video"]),  # with and without the clock-minute lag tuple
                ("stream.c", ""): (1, ["stream-aac", "stream-aac2"]),  # their minute forms (changed fields only)
                # the session-start window's granted rows (storage.c log_window_grant): samples, end, stalls
-               ("swin.c", "_window"): (3, ["swin", "swin_end", "stall_air"])}
+               ("swin.c", "_window"): (1, ["swin", "swin_end", "stall_air"])}
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
@@ -1683,8 +1683,8 @@ class Storage(unittest.TestCase):
         lines = (self.root / "daemon.log").read_text().splitlines()
         reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
         wins = reader["windows"](lines)
-        self.assertEqual(list(wins), [1])
-        w = wins[1]
+        self.assertEqual([n for _, n in wins], [1])
+        w, = wins.values()
         end = w["end"]
         accept, start = int(end["at"]), int(end["at"]) + 600
         # RAM only while it is open: every window row is written at or after its close
@@ -1715,14 +1715,39 @@ class Storage(unittest.TestCase):
         source = (Path(__file__).resolve().parents[2] / "daemon/swin.c").read_text()
         self.assertIsNone(re.search(r"(?<![\w.])(write|open|fopen|fsync|log_sync|fflush)\(", source))
 
+    def test_stall_air_reader_reads_the_writer(self):
+        """Codex review of the stall rows (7, 8): the reader takes the row tests/daemon/swin_test.c checks the
+        writer for, word for word (a result then its details: m is no hex digit, so they cannot run together),
+        and the window numbers that restart at each daemon start stay apart."""
+        from runpy import run_path
+        reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
+        writer = ("stall_air n=6 at=6005000 ms=1300 end=data k=1/1 "
+                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305,1400:0000000000000000")
+        self.assertIn(f'"{writer[:writer.index(" b=")]} "\n', (Path(__file__).parent / "swin_test.c").read_text())
+        self.assertIn(writer.split(" b=")[1], (Path(__file__).parent / "swin_test.c").read_text())
+        lines = ["1 startup boot=a", "5 swin_end n=6 at=1 act=- end=time slots=1/1 refused=1", f"6 {writer}",
+                 "7 startup boot=b", "9 swin_end n=6 at=2 act=- end=session slots=1/1"]
+        wins = reader["windows"](lines)
+        self.assertEqual(sorted(wins), [(1, 6), (2, 6)])
+        self.assertEqual((wins[(1, 6)]["end"]["end"], wins[(2, 6)]["end"]["end"]), ("time", "session"))
+        self.assertEqual(wins[(2, 6)]["stalls"], [])
+        bins = wins[(1, 6)]["stalls"][0]["bins"]
+        self.assertEqual([b["offset"] for b in bins], [-520, 120, 760, 1400])
+        self.assertEqual(bins[0]["ps"], (1, 40, 580))
+        self.assertEqual(bins[0]["good"], 0x00000001000000ff)
+        self.assertEqual(bins[1]["state"], "-")
+        self.assertEqual((bins[2]["result"], bins[2]["details"]), (0x30c0305, [0x30c0305]))
+        self.assertEqual((bins[3]["result"], bins[3]["details"]), (None, []))
+
     def test_session_start_window_cost(self):
         """swin_cost.py on this host (run_arm.sh: the same under qemu-arm): one window, its swin_end row."""
         sys.path.insert(0, str(Path(__file__).parent))
         from swin_cost import measure
         got = measure([str(FIXTURE)], self.root)
-        self.assertEqual((got["slots"], got["due"]), (600, 600))
+        self.assertEqual((got["slots"], got["due"], got["found"]), (600, 600, 1))
         self.assertRegex(got["end"]["b"], r"^on:\d+$")  # well under the self-limit on a development host
-        print(f"swin sample (host): cpu mean {got['mean']:.0f} us, max {got['cpu_max']} us", flush=True)
+        print(f"swin sample (host): cpu mean {got['mean']:.0f} us, max {got['cpu_max']} us (the first sample "
+              f"included); the accept's lookup cpu {got['find_cpu']} us", flush=True)
 
     def test_input_windows_locate_sampled_link_faults(self):
         data = ("input1 3733\n1000005000 -1 -1 0 0 1000 1000\n"
@@ -3540,6 +3565,25 @@ class Storage(unittest.TestCase):
                           f"widest {widest} B", flush=True)
                     if samples == 4:
                         self.assertGreater(widest, 60, "the padded wide row must be priced")
+
+    def test_spent_window_allowance_keeps_every_reconnect_row(self):
+        """Codex review of the stall rows (4): a refused window or stall wrote swin_refused through note(), so
+        with the window's allowance used up the reconnects' refusals spent the ordinary credit an existing row
+        (stall_path) needed. The worst reconnect replay (two ends and two starts within two minutes) with the
+        windows open from each accept and their allowance spent before each: every other row as without the
+        window, and no row of the window at all (the refusals count on the next granted window row)."""
+        def kinds(rows):
+            return collections.Counter((r.split()[0], r.split()[1]) for r in rows
+                                       if r.split()[1] not in (b"swin", b"swin_end", b"stall_air"))
+        _, base = self.car_session(30, reconnect=True)
+        self.setUp()
+        self.env.update(FIXTURE_SWIN="1", FIXTURE_SWIN_SPENT="1")
+        _, rows = self.car_session(30, reconnect=True)
+        self.assertGreater(sum(r.split()[1] in (b"stall", b"stall_path") for r in base), 0,
+                           "the replay must have stall rows")
+        self.assertEqual(kinds(rows), kinds(base))
+        self.assertEqual([r for r in rows if r.split()[1] in (b"swin", b"swin_end")], [],
+                         "a window row was granted from a spent allowance")
 
     def _busy_rows(self, no_short=False):
         self.setUp()

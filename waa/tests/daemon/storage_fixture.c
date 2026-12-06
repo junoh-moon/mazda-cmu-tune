@@ -834,7 +834,17 @@ static void car_second(long long *rx)
     now += 1000;
     *rx += 400000;
     car_wlan_counter("rx_bytes", *rx);
+    if (getenv("FIXTURE_SWIN"))
+        swin_tick(&until); /* main.c's order: the window, then the link */
     fixture_link_tick(&until);
+}
+/* FIXTURE_SWIN_SPENT: the window's own allowance used up before the reconnect (storage.c log_window_grant) */
+static void spend_window_allowance(void)
+{
+    if (!getenv("FIXTURE_SWIN_SPENT"))
+        return;
+    while (log_window_grant(1024)) {}
+    while (log_window_grant(1)) {}
 }
 static void car_audio_rows(void)
 {
@@ -865,8 +875,13 @@ static void car_reconnect(int m, int seconds, long long *rx)
         {"credential_written", 45}, {"wpp=CREDENTIALS_SENT", 55}, {"wpp=PHONE_STATUS", 55},
         {"wpp=PHONE_STATUS", 55}, {"shim=starting", 35}, {"tcp_accepted", 37}, {"shim=active", 35},
         {"tcp_accepted", 58}, {"activation_fallback", 100}, {"projection_activated", 45}, {"tcp_tune", 30}};
-    for (unsigned i = 0; i < sizeof start / sizeof *start; i++)
+    spend_window_allowance();
+    int opened = 0;
+    for (unsigned i = 0; i < sizeof start / sizeof *start; i++) {
         car_row(start[i].kind, start[i].length);
+        if (getenv("FIXTURE_SWIN") && !opened && !strcmp(start[i].kind, "tcp_accepted"))
+            swin_accept(now, opened = 1); /* main.c: the accept's window */
+    }
     car_proc(m);
     ++review_sid;
     review_start = now;
@@ -894,6 +909,8 @@ static void car_reconnect(int m, int seconds, long long *rx)
     car_row("tcp_tune", 40);
     car_video_state(m, 1);
     car_proc(m + 1);
+    if (getenv("FIXTURE_SWIN"))
+        swin_end(); /* main.c finish */
     link_end_reason("disconnected");
     resource_sample("wireless", SAMPLE_END);
     car_row("stream", 300);
@@ -1146,6 +1163,8 @@ int main(int argc, char **argv)
                 car_second(&rx);
             car_reconnect(minutes + 4, 190, &rx);
         }
+        if (getenv("FIXTURE_SWIN"))
+            swin_exit(); /* main.c: the daemon's exit writes what is still queued */
         note("last_session_row");
         return 0;
     }
@@ -1409,6 +1428,11 @@ int main(int argc, char **argv)
         link_end_reason(stopped ? "session-stopped" : "disconnected");
         resource_sample("wireless", SAMPLE_END);
         printf("t=70000 q=%u fw=%u\n", diag_queries, fw_reads);
+        for (int64_t end = now + 5000; getenv("FIXTURE_SWIN") && now < end;) { /* the queued rows, one a pass */
+            int64_t until = now + 1000;
+            swin_tick(&until);
+            now = until;
+        }
         return 0;
     }
     if (!strcmp(argv[1], "diag")) {
@@ -1443,13 +1467,15 @@ int main(int argc, char **argv)
         fx.on = 1;
         fx.state = 1;
         fx.rmem = 2048;
-        resource_sample("wireless", SAMPLE_ACTIVE);
-        swin_accept(now, 1);
+        swin_accept(now, 1); /* the accept's one lookup of the connection, then the activation 600 ms later */
         for (int64_t open = now; now < open + SWIN_MS + 100;) {
             int64_t until = now + 1000;
+            if (now - open == 600)
+                resource_sample("wireless", SAMPLE_ACTIVE);
             swin_tick(&until);
             now = until;
         }
+        swin_exit();
         return 0;
     }
     if (!strcmp(argv[1], "burst")) {

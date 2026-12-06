@@ -385,67 +385,12 @@ void fresh_state(State&s,const std::string&boot){
  s.attempt_boot="none";s.attempt_reports="none";s.attempt_trial="none";s.confirmed_boot="none";
  s.previous="none";s.healthy_previous="none";s.tripped="no";
 }
-// ---- Phone IMU Bluetooth service (validation/PHONE_IMU_CHANNEL_2026-10-14.md)
-// The installer adds BT_ARG to the bds args of the trial templates (bound by
-// the manifest like every template byte). Each selection decides again and
-// removes it from the staged copy unless every condition holds: no bt-off
-// marker (menu 11), no bt-fail record (guard: a reset after a boot that used
-// it; collector: bds not ready or restarted), and the generated XML matches
-// the digest the installer recorded. A removed argument is the stock bds
-// command line. The decision is recorded in guard/bt-last before the path is
-// published; it never declines the product itself.
+// ---- Former phone IMU Bluetooth service (removed 2026-12-06,
+// private/research/aadr-guards-20261206/NOTES.md). Templates an older
+// installer wrote may still carry BT_ARG on the bds arguments; every
+// selection removes it, which gives the stock bds command line.
 const char*const BT_ARG=" -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml";
-const char*const BT_XML="/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml";
-const char*const BT_SHA="/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml.sha256";
-size_t bt_count(const std::string&c){size_t n=0;std::string needle=std::string(BT_ARG)+"\"";for(size_t at=c.find(needle);at!=std::string::npos;at=c.find(needle,at+1))n++;return n;}
 void bt_strip(std::string&c){std::string needle=std::string(BT_ARG)+"\"";for(size_t at=c.find(needle);at!=std::string::npos;at=c.find(needle))c.erase(at,strlen(BT_ARG));}
-// Fail closed: anything but a definitely absent entry counts as present.
-bool base_entry_present(const char*name){int bd=open_base();if(bd<0)return true;struct stat st;bool present=fstatat(bd,name,&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT;close(bd);return present;}
-bool logs_entry_present(const char*name){int ld=open_logs();if(ld<0)return true;struct stat st;bool present=fstatat(ld,name,&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT;close(ld);return present;}
-bool bt_xml_valid(){
- std::string xml,want;
- if(!read_file(prefix+BT_XML,xml,256*1024)||!read_file(prefix+BT_SHA,want,80))return false;
- if(want.size()!=65||want[64]!='\n'||!hex64(want.substr(0,64)))return false;
- char h[65];mx5_sha256_bytes(xml.data(),xml.size(),h);return want.compare(0,64,h)==0;
-}
-// Decides for the staged copy `c` of this selection; returns "use:reason".
-std::string bt_decide(std::string&c){
- size_t n=bt_count(c);
- if(!n)return "no:not_installed";
- std::string why;
- if(n!=1)why="template_invalid";
- else if(base_entry_present("bt-off"))why="off";
- else if(!absent("bt-fail"))why="fail_guard";
- else if(logs_entry_present("bt-fail"))why="fail_runtime";
- else if(!bt_xml_valid())why="xml_invalid";
- if(why.empty())return "yes:ok";
- bt_strip(c);return "no:"+why;
-}
-// guard/bt-last, written before the trial path is published. Only use=yes
-// decides a later boot (bt_used_boot: a reset after it writes bt-fail), so
-// only that record is fsynced; a lost use=no record leaves an older one that
-// names another boot (survey 2026-12-05: every fsync here delays the SM).
-bool bt_record(const std::string&boot,const std::string&decision){
- size_t colon=decision.find(':');
- return atomic_file("bt-last","mx5dr-bt-v1\nboot_id="+boot+"\nuse="+decision.substr(0,colon)+"\nreason="+decision.substr(colon+1)+"\n",
-                    0,decision.compare(0,4,"yes:")==0);
-}
-// The boot of the last bt-last record that used the service, or "".
-std::string bt_used_boot(){
- std::string s;if(!owned_read("bt-last",s))return "";
- const std::string head="mx5dr-bt-v1\nboot_id=";
- if(s.size()<head.size()+36+9||s.compare(0,head.size(),head))return "";
- std::string boot=s.substr(head.size(),36);
- if(!uuid36(boot)||s.compare(head.size()+36,9,"\nuse=yes\n"))return "";
- return boot;
-}
-// Selection with a template: decide, record, and on a failed record fall
-// back to the stock bds arguments (fail closed).
-std::string bt_apply(std::string&content,const std::string&boot){
- std::string decision=bt_decide(content);
- if(!bt_record(boot,decision)&&decision.compare(0,4,"yes:")==0){bt_strip(content);decision="no:record_failed";bt_record(boot,decision);}
- return decision;
-}
 // ---- Optional wireless Android Auto (waa): on until turned off, like aa-dr.
 // The installer may prepare a NORMAL-only candidate (guard/normal.waa.trial)
 // from the same source as normal.trial; it differs from the canonical staged
@@ -639,7 +584,6 @@ bool waa_active_this_boot(const std::string&boot){
 int waa_state=0;              // 0 nothing pending, 1 claimed, 2 claim not usable
 bool waa_final=false;         // this invocation wrote its final waa-last
 bool waa_same_boot=false;     // this boot already has a record: never wireless
-bool waa_imu_veto=false;      // an IMU failure observed by this invocation
 std::string waa_request,waa_boot="none";
 void waa_finish(bool committed,const std::string&reason,const std::string&trial="none"){
  if(!waa_state||waa_same_boot)return;
@@ -710,15 +654,7 @@ bool reap(pid_t pid,int*status,long ms){
  }
 }
 int lock_fd=-1;   // the guard lock; never inherited by a worker
-// Positive evidence only: the bt-off marker exists (a lookup error is no proof).
-bool base_entry_exists(const char*name){int bd=open_base();if(bd<0)return false;struct stat st;bool e=fstatat(bd,name,&st,AT_SYMLINK_NOFOLLOW)==0;close(bd);return e;}
-// The IMU file evidence for a decision `bt` that is not yes (in the worker).
-std::string waa_imu_files(const std::string&bt){
- if(bt!="no:not_installed"&&!(bt=="no:off"&&base_entry_exists("bt-off")))return "imu_not_off";
- if(!absent("bt-fail")||logs_entry_present("bt-fail"))return "imu_failed";
- return "";
-}
-// Every wireless-only lookup (IMU files, the daemon's state directory, the
+// Every wireless-only lookup (the daemon's state directory, the
 // optional inputs) runs in a child under its own deadline that leaves the
 // parent time to commit and print the canonical result; the parent keeps
 // stdout. The child holds none of the parent's descriptors but its pipe and
@@ -731,7 +667,7 @@ std::string waa_imu_files(const std::string&bt){
 const long WAA_BUDGET_MS=MX5DR_WAA_BUDGET_S*1000L,WAA_RESERVE_MS=3000;
 int waa_revoke(const char*stage,bool legacy=false);
 bool waa_retire_stop();
-std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,std::string&candidate){
+std::string waa_inputs_bounded(const std::string&canonical,std::string&candidate){
  long budget=WAA_BUDGET_MS;
 #ifdef MX5DR_GUARD_TESTING
  const char*b=getenv("MX5DR_GUARD_WAA_BUDGET");if(b&&atoi(b)>0&&atoi(b)<=30)budget=atoi(b)*1000L;
@@ -753,8 +689,8 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
   close(gd);gd=ng;
   alarm(unsigned(budget/1000+2));signal(SIGPIPE,SIG_IGN);
   hang_point("waa");
-  std::string c,no=waa_imu_files(bt);bool stop=false;
-  if(no.empty()){hang_point("waa-state");no=waa_state_check(&stop);}
+  std::string c,no;bool stop=false;
+  hang_point("waa-state");no=waa_state_check(&stop);
   // SAVE LOGS (stop_waa.sh) stops the daemon for the rest of ITS boot only.
   if(no.empty()&&stop&&!waa_retire_stop())no="daemon_stop";
   if(no.empty())no=waa_inputs(canonical,c);
@@ -792,22 +728,19 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
  candidate.swap(c);
  return "";
 }
-// Persistent normal selection, canonical `content` and IMU decision `bt`
-// known: true when `content` now is the wireless candidate (the canonical
-// bytes then move to `canonical`). Owner 2026-11-22: INSTALL turns wireless
+// Persistent normal selection, canonical `content` known: true when
+// `content` now is the wireless candidate (the canonical bytes then move to
+// `canonical`). Owner 2026-11-22: INSTALL turns wireless
 // on and the start right after it is wireless (a reset there is the wireless
 // part's failed_wireless), and no run of short starts pauses it.
-bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
  if(!waa_parse_on(waa_request,on_boot))no="on_invalid";
  else if(on_boot==boot)no="turned_on_this_boot";
  else if(index!=3)no="wcp";
- else if(bt.compare(0,4,"yes:")==0)no="imu_on";
- else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
- else if(waa_imu_veto)no="imu_failed";
  else if(waa_unknown)no="evidence_unreadable";
- else no=waa_inputs_bounded(content,bt,candidate);
+ else no=waa_inputs_bounded(content,candidate);
  if(!no.empty()){waa_finish(false,no);return false;}
  canonical.swap(content);content.swap(candidate);
  return true;
@@ -865,14 +798,6 @@ int select_persistent(unsigned index,const std::string&expected){
  evaluate(s,reports,judged_wireless);
  // A wireless reset (W) changes nothing for the next start: wireless starts
  // on every boot (owner 2026-12-05; the reset latch of v1.6.13 is gone).
-
- // A reset after a boot that started bds with our configuration stops using
- // it until menu 1, whatever else the product decides (best effort record;
- // a lost record is re-derived only by the collector's checks).
- if(s.previous=="failed_reset"&&judged_boot!="none"&&bt_used_boot()==judged_boot){
-  waa_imu_veto=true;   // wireless never follows it, even if the record below fails
-  if(absent("bt-fail"))atomic_file("bt-fail","mx5dr-bt-fail-v1\nboot_id="+judged_boot+"\nreason=reset_after_bt\n");
- }
  if(s.tripped=="no"&&runtime_disabled())s.tripped="runtime_disabled";
  if(s.tripped!="no"){
   // Stock baseline from now on; the evidence stays. Re-enabling is menu 1.
@@ -882,11 +807,11 @@ int select_persistent(unsigned index,const std::string&expected){
   DECLINE("tripped:"+s.tripped);
  }
  std::string content;if(!read_file(prefix+names[index],content,1024*1024))DECLINE("template_unreadable");
- const std::string bt=bt_apply(content,boot);
- hang_point("bt-recorded");
+ bt_strip(content);
+ hang_point("template-read");
  // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
- bool wireless=waa_select(content,canonical,boot,index,bt);
+ bool wireless=waa_select(content,canonical,boot,index);
  std::vector<char> d;int td=stage_trial(content,d);
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");
@@ -989,14 +914,11 @@ bool waa_retire_stop(){
 int waa_on(const std::string&expected){
  signal(SIGPIPE,SIG_IGN);
  std::string code,last,id,tmpl,candidate,no,on,b;bool stop=false;
- size_t n=0;
  if(waa_on_read(on,b))return printf("waa_on=ok\n")<0||fflush(stdout)?2:0;
  if(!absent("waa-on"))no="on_invalid";
  else if(!last_boot_record(last)||!boot_id(id))no="boot_id_invalid";
  else if((code=verify_reason(true,expected))!="ok")no="product:"+code;
  else if(!read_file(prefix+names[3],tmpl,1024*1024))no="template_unreadable";
- else if((n=bt_count(tmpl))>1||(n==1&&!base_entry_exists("bt-off")))no="imu_on";
- else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
  else if(!(no=waa_state_check(&stop)).empty()){}
  else{bt_strip(tmpl);no=waa_inputs(tmpl,candidate);}
  if(no.empty()&&stop&&!waa_retire_stop())no="daemon_stop";
@@ -1072,16 +994,6 @@ int print_status(bool inputs,const std::string&expected){
   }
  }
  out+="last_decision="+decision+"\n";
- // Phone IMU service decision of this boot (bt-last), and a guard bt-fail.
- std::string b,bt="none";
- if(boot!="none"&&owned_read("bt-last",b)){
-  std::string head="mx5dr-bt-v1\nboot_id="+boot+"\nuse=";
-  if(!b.compare(0,head.size(),head)&&b.size()<head.size()+64&&b[b.size()-1]=='\n'){
-   std::string r=b.substr(head.size(),b.size()-head.size()-1);size_t nl=r.find("\nreason=");
-   if(nl!=std::string::npos){r=r.substr(0,nl)+":"+r.substr(nl+8);if(r.find_first_not_of("abcdefghijklmnopqrstuvwxyz_:")==std::string::npos)bt=r;}
-  }
- }
- out+="bt_this_boot="+bt+"\nbt_fail_guard="+(absent("bt-fail")?"absent":"present")+"\n";
  // Optional wireless AA: the setting (waa_arm keeps its old values for the
  // menus: pending = on); inputs as a selection would check them now (boot
  // fences aside); the daemon's state directory; this boot's validated decision.
@@ -1196,7 +1108,7 @@ int run(int argc,char**argv){
  // in that same Linux boot must not consume the future-boot trial.
  if(last==id||armed==id)return 2;
  std::string content;if(!read_file(prefix+names[index],content,1024*1024))return 2;
- bt_apply(content,id.substr(0,36));
+ bt_strip(content);
  // Temporary parent is a real directory. mkdtemp gives an unguessable exclusive child.
  std::string t=prefix+"/tmp/mx5dr-trial-XXXXXX";std::vector<char> d(t.begin(),t.end());d.push_back(0);
  struct stat tmpst;if(lstat((prefix+"/tmp").c_str(),&tmpst)||!S_ISDIR(tmpst.st_mode))return 2;

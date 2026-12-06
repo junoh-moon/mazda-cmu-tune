@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The single canonical golden-vector generator of PHONE IMU CHANNEL v1
 (validation/PHONE_IMU_CHANNEL_2026-10-14.md): writes tests/phone_imu/golden_frames.json,
-read by the CMU parser tests (tests/collector/test_phone_imu.py) and the phone app tests
+read by the phone app tests (the CMU receiver was removed on 2026-12-06)
 (phone/imu-sender/test.sh: JVM tests and the independent Python decoder).
 
 Deterministic (no randomness). Its own encoder (struct + zlib.crc32), independent of

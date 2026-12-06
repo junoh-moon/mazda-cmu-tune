@@ -87,14 +87,14 @@ regular "$HERE/mx5dr-sha256"
 regular "$HERE/mx5dr-sha256.sha256"
 [ "$(hash "$HERE/mx5dr-sha256")" = "$(awk 'NR==1{print $1}' "$HERE/mx5dr-sha256.sha256")" ] || fail 'Hash helper checksum mismatch'
 verify_firmware
-# Phone IMU channel, stage 1 record-only (validation/PHONE_IMU_CHANNEL_2026-10-14.md):
-# SHADOW/BETA trial templates start the stock bds with our configuration copy.
+# The pinned stock Bluetooth files (bt.sha256) that wireless AA needs. The
+# phone IMU channel that once used them was removed on 2026-12-06; BT=1 now
+# only says the pins match (install_end bt=).
 BT=0
 if [ "$MODE" = SHADOW ] || [ "$MODE" = BETA ]; then
     regular "$HERE/edit_bds.awk"
     regular "$HERE/bt.sha256"
-    if bt_stock_ok; then BT=1
-    else echo 'Phone IMU Bluetooth service not prepared: the stock Bluetooth files differ from the checked ones.'; fi
+    if bt_stock_ok; then BT=1; fi
 fi
 # Optional wireless Android Auto (waa, common.sh): only the persistent BETA
 # product, only a complete checked payload and the pinned stock Bluetooth
@@ -229,7 +229,6 @@ mount_rw "$ROOT/usr/bin"
 mkdir -p "$BASE/guard"
 chmod 0700 "$BASE/guard"
 if [ -z "$ROOT" ]; then chown 0 "$BASE" "$BASE/guard"; fi
-if [ "$BT" = 1 ]; then stage_bt_config; fi
 # A retry must not reuse the old trial's boot marker if later staging fails.
 if [ "$MODE" != OFF ]; then stash_arm_boot; fi
 # Menu 1 resets the persistent state (guard enable) and acknowledges a runtime
@@ -347,19 +346,16 @@ rm -f "$BASE/guard/arm" "$BASE/guard/persist"
 clear_capture_markers
 # Menu 1 returns every owner switch to the v1.0 default: the stable features
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
-# marker diag cleared too), the phone Bluetooth channel OFF (bt-off written)
-# and the garage heading carry ON (g3-garage-off cleared, below), whatever an
-# earlier menu 7-12 set. tunnelmap-off (map-aided tunnel heading) and
-# low-gyro-off (low-speed gyro in GPS outages) are cleared too.
-for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off low-gyro-off; do
+# marker diag cleared too) and the garage heading carry ON (g3-garage-off
+# cleared, below), whatever an earlier menu 7-12 set. tunnelmap-off (map-aided
+# tunnel heading) and low-gyro-off (low-speed gyro in GPS outages) are cleared
+# too, and bt-off, the switch of the phone channel removed on 2026-12-06.
+for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off low-gyro-off bt-off; do
     if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
         if [ -d "$BASE/$name" ] && [ ! -L "$BASE/$name" ]; then fail "Cannot clear $name: it is a directory"; fi
         rm -f "$BASE/$name" || fail "Cannot clear the $name marker"
         echo "Cleared $name (default restored from the next start)."
     fi
-done
-for name in $EXPERIMENTAL_MARKERS; do
-    write_off_marker "$name" || fail "Cannot write the $name marker"
 done
 # Garage heading carry: default ON (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md).
 # The marker an earlier installation or menu 12 wrote is cleared (the marker
@@ -388,8 +384,8 @@ if [ "$MODE" = BETA ] && g3_chain_standing; then
 else
     remove_entry "$BASE/logs/g3-last-start" || fail 'Cannot clear the garage heading chain token'
 fi
-# The automatic phone channel fallback records (collector logs/bt-fail,
-# guard/bt-fail) are cleared as well; the channel itself stays OFF (bt-off).
+# The removed phone channel's fallback records (collector logs/bt-fail,
+# guard/bt-fail) of an older installation are cleared as well.
 for item in "$BASE/logs/bt-fail" "$BASE/guard/bt-fail"; do
     if [ -e "$item" ] || [ -L "$item" ]; then
         regular "$item"
@@ -493,7 +489,7 @@ for name in common.sh edit_service.awk edit_autostart.awk edit_bds.awk bt.sha256
 done
 # Publish local templates while disarmed, and exercise the real guard against
 # the real filesystem/libc before changing the OEM startup script.
-if [ "$BT" = 1 ]; then publish_bt_config; else remove_bt_config || fail 'Cannot remove the old Bluetooth configuration'; fi
+remove_bt_config || fail 'Cannot remove the old Bluetooth configuration'
 mv -f "$BASE/guard/normal.trial.new.$$" "$BASE/guard/normal.trial"
 mv -f "$BASE/guard/wcp.trial.new.$$" "$BASE/guard/wcp.trial"
 mv -f "$BASE/guard/normal.source.sha256.new.$$" "$BASE/guard/normal.source.sha256"
@@ -656,15 +652,8 @@ if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     fi
 fi
 ARM_PENDING=0
-if [ "$BT" = 1 ]; then
-    echo 'Phone Bluetooth channel prepared, OFF (experimental; menu 11 turns it on).'
-fi
-# After every menu 1: the phone Bluetooth channel OFF (bt-off), the garage
-# heading carry ON unless a directory marker keeps it off.
-printf '%s\n' 'Experimental: 11 phone Bluetooth OFF.' \
-    'To turn it on: menu 11, then 5.' \
-    '실험 기능 휴대폰 블루투스는 꺼짐입니다.' \
-    '켜려면 메뉴 11, 그다음 5.'
+# After every menu 1: the garage heading carry ON unless a directory marker
+# keeps it off.
 if [ -d "$BASE/g3-garage-off" ] && [ ! -L "$BASE/g3-garage-off" ]; then
     printf '%s\n' '12 garage heading OFF (marker is a dir).'
 else

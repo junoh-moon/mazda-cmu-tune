@@ -42,14 +42,14 @@ class InstallGuideTests(unittest.TestCase):
         numbers = set()
         for key in rows:
             numbers |= {n.strip() for n in key.split(',')}
-        self.assertEqual(numbers, {'0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12'})
-        self.assertIn('9번은 없습니다', GUIDE)
-        self.assertIn('꺼짐', rows['11'])
+        self.assertEqual(numbers, {'0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '12'})
+        self.assertIn('9번과 11번은 없습니다', GUIDE)
         self.assertIn('켜짐', rows['12'])     # default ON (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md)
         self.assertIn('`5`', rows['3'])
-        for n in ('0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12'):
+        for n in ('0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '12'):
             self.assertRegex(SCRIPTS, r"\n\s+%s\) " % n)
         self.assertNotRegex(SCRIPTS, r"\n\s+9\) ")
+        self.assertNotRegex(SCRIPTS, r"\n\s+11\) ")
 
     def test_removal_and_recovery_sequences(self):
         self.assertIn('`4` → 메뉴를 다시 열어 `5` → 다시 열어 `2`', GUIDE)

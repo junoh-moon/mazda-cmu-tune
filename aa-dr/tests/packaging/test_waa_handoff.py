@@ -71,8 +71,7 @@ class Handoff(unittest.TestCase):
             + f'attempt_trial={TRIAL}\nconfirmed_boot=none\nprevious=none\nhealthy_previous=no\ntripped=no\n')
         guard = self.guard / 'mx5dr-guard'
         guard.write_text("#!/bin/sh\n[ \"$1\" != waa-cancel ] || { echo waa_cancel=absent; exit; }\n[ \"$1\" = status ] && printf '%s\\n' verify=ok persist=enabled "
-                         "selected_this_boot=yes last_decision=none waa_state=ok waa_inputs=ok waa_this_boot=yes:ok "
-                         "bt_this_boot=no:not_installed\n")
+                         "selected_this_boot=yes last_decision=none waa_state=ok waa_inputs=ok waa_this_boot=yes:ok\n")
         for file in self.guard.iterdir():
             file.chmod(0o600)
         guard.chmod(0o700)
@@ -439,19 +438,17 @@ exit "$rc"
                     self.assertTrue(log.read_text().endswith(': ' + reasons[name] + '\n'), log.read_text())
                 self.assertEqual(log.read_text().count('wireless configuration selected but the daemon was not started: '), 1)
 
-    def test_guard_status_fields_and_imu_disposition(self):
+    def test_guard_status_fields(self):
+        # The phone IMU fields (bt_this_boot) and their refusals left on
+        # 2026-12-06 with the channel (owner: wireless starts on every boot).
         for field in ('verify=ok', 'persist=enabled', 'selected_this_boot=yes', 'last_decision=none',
-                      'waa_state=ok', 'waa_inputs=ok', 'waa_this_boot=yes:ok',
-                      'bt_this_boot=no:off', 'bt_this_boot=yes:ok'):
+                      'waa_state=ok', 'waa_inputs=ok', 'waa_this_boot=yes:ok'):
             with self.subTest(field=field):
                 self.setUp()
                 guard = self.guard / 'mx5dr-guard'
-                if field.startswith('bt_this_boot='):
-                    guard.write_text(guard.read_text().replace('bt_this_boot=no:not_installed', field))
-                    reason = 'imu_enabled' if field.endswith('no:off') else 'imu_decision'
-                else:
-                    guard.write_text(guard.read_text().replace(field + ' ', field + ' ' + field + ' '))
-                    reason = field.split('=')[0]
+                guard.write_text(guard.read_text().replace(field + ' ', field + ' ' + field + ' ')
+                                 .replace(field + '\n', field + ' ' + field + '\n'))
+                reason = field.split('=')[0]
                 self.assertNotEqual(self.run_launch(), 0)
                 self.assertTrue((self.state / 'launch.log').read_text().endswith(': ' + reason + '\n'))
 
@@ -463,6 +460,15 @@ exit "$rc"
             with self.subTest(marker=marker):
                 self.setUp()
                 (self.state / marker).touch()
+                self.run_launch()
+                log = self.state / 'launch.log'
+                self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+        # The removed phone IMU channel's records (2026-12-06) refuse nothing either.
+        for record in (self.guard / 'bt-fail', self.r.base / 'logs/bt-fail'):
+            with self.subTest(record=record.name, where=record.parent.name):
+                self.setUp()
+                record.parent.mkdir(exist_ok=True)
+                record.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
                 self.run_launch()
                 log = self.state / 'launch.log'
                 self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')

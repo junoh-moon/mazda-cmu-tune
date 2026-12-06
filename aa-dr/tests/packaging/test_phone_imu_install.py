@@ -1,5 +1,7 @@
-"""Phone IMU Bluetooth service: installer, editors, menu 11, removal and the
-automatic fallback with the real guard (validation/PHONE_IMU_CHANNEL_2026-10-14.md).
+"""The removed phone IMU Bluetooth service (validation/PHONE_IMU_CHANNEL_2026-10-14.md;
+removed 2026-12-06, private/research/aadr-guards-20261206/NOTES.md): menu 1
+prepares nothing of it and clears what an older installation left, menu 11 is
+gone, removal still strips its argument. The bds editor stays (wireless AA).
 
 Authored fixtures (SYNTHETIC, NOT OEM) like test_synthetic_install: a
 stock-shaped BdsConfiguration.xml written here and synthetic bt.sha256 pins.
@@ -9,10 +11,8 @@ the original bds are exercised in test_bds_parse_qemu.py.
 import hashlib
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -153,76 +153,55 @@ class Installer(unittest.TestCase):
     def templates(self):
         return [(self.base / 'guard' / n).read_text() for n in ('normal.trial', 'wcp.trial')]
 
-    def test_beta_install_generates_config_and_template_argument(self):
-        r = self.install()
-        self.assertIn('Phone Bluetooth channel prepared, OFF (experimental; menu 11 turns it on).', r.stdout)
-        # v1.0 default: the copy and the template argument are staged, but
-        # the channel is OFF (bt-off) until menu 11 turns it on.
-        self.assertEqual((self.base / 'bt-off').read_bytes(), b'off\n')
-        xml = (self.base / 'bt/BdsConfiguration.xml').read_bytes()
-        expect = edit(['-v', 'what=xml'], XML).stdout.encode()
-        self.assertEqual(xml, expect)
-        self.assertEqual((self.base / 'bt/BdsConfiguration.xml.sha256').read_text(), hashlib.sha256(xml).hexdigest() + '\n')
-        normal, wcp = self.templates()
-        self.assertIn('args="-interface dbus' + ARG + '"', normal)
-        self.assertIn('args="-interface dbus -wcp' + ARG + '"', wcp)
-        for t in (normal, wcp):
-            self.assertEqual(t.count('-configFilePath'), 1)
-        # Stock files untouched: SM configs, the Bluetooth XML, the bds binary.
+    def assert_nothing_of_the_channel(self, r):
+        for text in ('Phone Bluetooth', 'Phone IMU', 'menu 11', 'Experimental: 11'):
+            self.assertNotIn(text, r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'bt'))
+        self.assertFalse(os.path.lexists(self.base / 'bt-off'))
+        self.assertNotIn('-configFilePath', ''.join(self.templates()))
         self.assertEqual(self.fx.sm.read_bytes(), self.fx.original)
         self.assertEqual(self.fx.wcp.read_bytes(), self.fx.original_wcp)
         self.assertEqual((self.root / 'jci/bds/BdsConfiguration.xml').read_text(), XML)
-        self.assertEqual(oct((self.base / 'bt').stat().st_mode & 0o777), '0o755')
-        self.assertFalse(list(self.base.glob('bt/*.new.*')))
-        for tool in ('edit_bds.awk', 'bt.sha256'):
-            self.assertTrue((self.base / 'tools' / tool).is_file())
-        # Idempotent: a second menu 1 gives the same bytes.
-        first = (xml, self.templates())
-        self.install()
-        self.assertEqual(((self.base / 'bt/BdsConfiguration.xml').read_bytes(), self.templates()), first)
 
-    def test_shadow_yes_observe_no_and_switching_back_removes_config(self):
-        self.install('SHADOW')
-        self.assertTrue((self.base / 'bt/BdsConfiguration.xml').exists())
-        r = self.install('OBSERVE')
-        self.assertNotIn('Phone Bluetooth channel prepared', r.stdout)
-        self.assertFalse((self.base / 'bt').exists())
-        self.assertNotIn('-configFilePath', ''.join(self.templates()))
+    def test_install_prepares_nothing_of_the_channel(self):
+        for mode in ('BETA', 'SHADOW', 'OBSERVE'):
+            with self.subTest(mode=mode):
+                self.assert_nothing_of_the_channel(self.install(mode))
 
-    def test_pin_mismatch_skips_the_service_only(self):
+    def test_stock_bluetooth_files_no_longer_matter_to_aa_dr(self):
+        # A pin mismatch or an unknown stock shape used to skip the service
+        # or refuse the install; aa-dr itself installs the same either way.
         (self.root / 'jci/bds/bds').write_bytes(b'SYNTHETIC, NOT OEM: other bds')
-        r = self.install()
-        self.assertIn('Phone IMU Bluetooth service not prepared', r.stdout)
-        self.assertFalse((self.base / 'bt').exists())
-        self.assertNotIn('-configFilePath', ''.join(self.templates()))
-        self.assertTrue((self.base / 'guard/normal.trial').exists())
-
-    def test_unknown_stock_shape_refuses_the_install_before_autostart(self):
+        self.assert_nothing_of_the_channel(self.install())
         (self.root / 'jci/bds/BdsConfiguration.xml').write_text(XML.replace('id="14"', 'id="15"'))
         self.pin()
-        r = self.install(ok=False)
-        self.assertIn('Unsupported stock Bluetooth configuration', r.stderr)
-        self.assertEqual(self.fx.autostart.read_bytes(), self.fx.original_autostart)
-        self.assertFalse(list(self.base.glob('bt/*')))
+        r = self.install()
+        self.assertNotIn('Unsupported stock Bluetooth configuration', r.stderr)
+        self.assertNotEqual(self.fx.autostart.read_bytes(), self.fx.original_autostart)
+        self.assertNotIn('-configFilePath', ''.join(self.templates()))
 
-    def test_menu1_resets_the_channel_to_off_and_clears_fail_records(self):
-        # v1.0: menu 1 returns the experimental channel to OFF (bt-off) even
-        # when menu 11 had turned it on, and clears both fallback records.
+    def test_menu1_clears_what_an_older_installation_left(self):
         self.install()
-        (self.base / 'bt-off').unlink()                       # menu 11: ON
+        bt = self.base / 'bt'
+        bt.mkdir()
+        (bt / 'BdsConfiguration.xml').write_text('older copy\n')
+        (bt / 'BdsConfiguration.xml.sha256').write_text('0' * 64 + '\n')
+        (self.base / 'bt-off').write_text('off\n')
         (self.base / 'logs/bt-fail').write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=restart\n')
         (self.base / 'guard/bt-fail').write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
         r = self.install()
         self.assertIn('Cleared logs/bt-fail', r.stdout)
         self.assertIn('Cleared guard/bt-fail', r.stdout)
-        self.assertNotIn('Cleared bt-off', r.stdout)
-        self.assertEqual((self.base / 'bt-off').read_bytes(), b'off\n')
+        self.assertIn('Cleared bt-off', r.stdout)
         for p in ('logs/bt-fail', 'guard/bt-fail'):
             self.assertFalse((self.base / p).exists(), p)
-        self.assertTrue(list((self.base / 'backups').glob('bt-fail')))
+        self.assert_nothing_of_the_channel(r)
 
-    def test_uninstall_removes_config_copy_and_keeps_stock(self):
+    def test_uninstall_removes_an_older_config_copy_and_keeps_stock(self):
         self.install()
+        (self.base / 'bt').mkdir()
+        (self.base / 'bt/BdsConfiguration.xml').write_text('older copy\n')
+        (self.base / 'bt-off').write_text('off\n')
         self.fx.run_script('uninstall.sh')
         self.assertFalse((self.base / 'bt').exists())
         self.assertFalse((self.base / 'bt-off').exists())
@@ -237,202 +216,26 @@ class Installer(unittest.TestCase):
         self.fx.run_script('uninstall.sh')
         self.assertEqual(self.fx.sm.read_bytes(), self.fx.original)
 
-    def test_space_budget_counts_the_phone_imu_journal(self):
-        r = self.install()
-        self.assertIn('remaining_log_kib=', r.stdout)
-        common = (self.bundle / 'common.sh').read_text()
-        self.assertIn('pimu.0.jsonl:1048576 pimu.1.jsonl:1048576', common)
-
-
-@unittest.skipUnless(shutil.which('g++'), 'host g++ missing')
-class GuardFallback(unittest.TestCase):
-    """The installer's real templates with the host guard build: bt-off and the
-    collector's logs/bt-fail switch the staged bds args back to the stock ones;
-    menu 1 restores them."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.build = tempfile.TemporaryDirectory()
-        cls.guard = Path(cls.build.name) / 'guard'
-        subprocess.run(shlex.split(os.environ.get('GUARD_CXX', 'g++')) +
-                       ['-std=c++11', '-Wall', '-Wextra', '-Werror', '-DMX5DR_GUARD_TESTING',
-                        str(REPO / 'src/guard/guard.cpp'), str(REPO / 'src/runtime/sha256.cpp'), '-o', str(cls.guard)],
-                       check=True)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.build.cleanup()
-
-    def setUp(self):
-        self.i = Installer()
-        self.addCleanup(self.i.doCleanups)
-        self.i.setUp()
-        self.root, self.base = self.i.root, self.i.base
-
-    def guard_call(self, *args):
-        env = dict(os.environ, MX5DR_GUARD_ROOT=str(self.root))
-        return subprocess.run([str(self.guard)] + list(args), env=env, capture_output=True, text=True)
-
-    def select(self, n):
-        (self.root / 'proc/sys/kernel/random/boot_id').write_text('%08x-1234-4234-8234-0123456789ab\n' % (0x20000000 + n))
-        r = self.guard_call('select', '/jci/sm/sm.conf')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        trial = r.stdout.strip()
-        return Path(trial).read_text()
-
-    def test_default_install_passes_no_bds_configuration(self):
-        # v1.0 default (bt-off written by menu 1): the configuration the
-        # guard generates for SM has no -configFilePath and is byte for byte
-        # the trial configuration an installation without the phone channel
-        # derives from the same stock files (stock bds arguments).
-        self.i.install()
-        for d in ('tmp', 'data'):
-            (self.root / d).mkdir(exist_ok=True)
-        self.assertEqual(self.guard_call('enable').returncode, 0)
-        self.assertTrue((self.base / 'bt-off').exists())
-        selected = self.select(1)
-        self.assertNotIn('-configFilePath', selected)
-        self.assertIn('args="-interface dbus"', selected)
-        plain = Installer()
-        self.addCleanup(plain.doCleanups)
-        plain.setUp()
-        (plain.root / 'jci/bds/bds').write_bytes(b'SYNTHETIC, NOT OEM: other bds')   # no channel
-        self.assertIn('not prepared', plain.install().stdout)
-        self.assertEqual(selected, plain.templates()[0])
-        self.assertEqual(self.i.fx.sm.read_bytes(), self.i.fx.original)
-        self.assertEqual((self.root / 'jci/bds/BdsConfiguration.xml').read_text(), XML)
-        last = (self.base / 'guard/bt-last').read_text()
-        self.assertIn('use=no\nreason=off\n', last)
-
-    def test_fallback_chain(self):
-        self.i.install()
-        for d in ('tmp', 'data'):
-            (self.root / d).mkdir(exist_ok=True)
-        self.assertEqual(self.guard_call('enable').returncode, 0)
-        template = self.i.templates()[0]
-        self.assertIn(ARG, template)
-        self.assertEqual(self.select(1), template.replace(ARG, ''))           # default OFF
-        (self.base / 'bt-off').unlink()                                       # menu 11: ON
-        self.assertEqual(self.select(2), template)
-        (self.base / 'bt-off').write_text('off\n')                            # menu 11: OFF
-        self.assertEqual(self.select(3), template.replace(ARG, ''))
-        (self.base / 'bt-off').unlink()
-        (self.base / 'logs/bt-fail').write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=not_ready\n')
-        self.assertEqual(self.select(4), template.replace(ARG, ''))           # collector fallback
-        (self.root / 'proc/uptime').write_text('100.00 1.00\n')
-        env = dict(os.environ, MX5DR_FIXTURE_ROOT=str(self.root), MX5DR_FIXTURE_GUARD=str(self.guard))
-        r = subprocess.run(['sh', str(self.i.bundle / 'trial_status.sh')], env=env, capture_output=True, text=True)
-        out = r.stdout + r.stderr
-        self.assertIn('bt_fail=runtime:not_ready bt_config=installed bds_args=not_running', out)
-        # Menu 2 reads the kernel command line of the running bds (authored /proc entries).
-        for pid, argv, want in ((301, [b'/jci/bds/bds', b'-interface', b'dbus', b'-configFilePath', ARG.split()[1].encode()], 'with_config'),
-                                (302, [b'bds', b'-interface', b'dbus', b'-wcp', b'-configFilePath', ARG.split()[1].encode()], 'with_config'),
-                                (303, [b'/jci/bds/bds', b'-interface', b'dbus'], 'stock'),
-                                (304, [b'/usr/bin/bdsx', b'-configFilePath', ARG.split()[1].encode()], 'not_running')):
-            proc = self.root / 'proc' / str(pid)
-            proc.mkdir(parents=True)
-            (proc / 'cmdline').write_bytes(b'\0'.join(argv) + b'\0')
-            r = subprocess.run(['sh', str(self.i.bundle / 'trial_status.sh')], env=env, capture_output=True, text=True)
-            self.assertIn('bds_args=' + want, r.stdout + r.stderr, argv)
-            (proc / 'cmdline').unlink()
-            proc.rmdir()
-        self.i.install()                                                      # menu 1 resets to OFF
-        self.assertFalse((self.base / 'logs/bt-fail').exists())
-        self.assertEqual(self.guard_call('enable').returncode, 0)
-        self.assertEqual(self.select(5), self.i.templates()[0].replace(ARG, ''))
-        (self.base / 'bt-off').unlink()
-        self.assertEqual(self.select(6), self.i.templates()[0])
-
 
 class MenuEleven(unittest.TestCase):
-    """Menu 11 turns the experimental phone channel on/off (v1.0 default OFF)."""
+    """Menu 11 (the phone channel switch) is gone (2026-12-06)."""
 
     def setUp(self):
         self.t = test_trial_menu.TrialMenuTests()
         self.addCleanup(self.t.doCleanups)
         self.t.setUp()
 
-    def bluetooth_tree(self):
+    def test_menu_eleven_is_not_offered_and_changes_nothing(self):
         t = self.t
-        for name, args in (('sm.conf', '-interface dbus'), ('sm_WCP.conf', '-interface dbus -wcp')):
-            path = t.root / 'jci/sm' / name
-            path.write_text(path.read_text().replace('</services>', BDS_LINE % args + '</services>'))
-        (t.root / 'jci/bds').mkdir(parents=True)
-        (t.root / 'jci/bds/BdsConfiguration.xml').write_text(XML)
-        (t.root / 'jci/bds/bds').write_bytes(b'SYNTHETIC, NOT OEM: bds')
-        (t.usb / 'bt.sha256').write_text(''.join(
-            '%s  %s\n' % (hashlib.sha256((t.root / n).read_bytes()).hexdigest(), n)
-            for n in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds')))
-        (t.usb / 'bundle-default-mode').write_text('BETA\n')   # the channel is SHADOW/BETA only
-
-    def test_menu_eleven_turns_the_phone_channel_on_and_off(self):
-        t = self.t
-        marker = t.base / 'bt-off'
         result = t.menu('11\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('11 Phone Bluetooth: turn on/off (experimental, default OFF)', result.stdout)
-        self.assertIn('Phone Bluetooth: package not installed;', result.stdout)
-        self.bluetooth_tree()
-        result = t.menu('1\n0\n')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(marker.read_bytes(), b'off\n')
-        config = (t.base / 'mx5dr.conf').read_bytes()
-        status = t.menu('2\n0\n')
-        self.assertIn('bt_marker=present', status.stdout)
-        self.assertIn('EXP ON: 12 garage', status.stdout)   # the garage carry is ON after menu 1
-        self.assertNotIn('BT phone IMU OFF', status.stdout)
-        for keys in ('11\n0\n', '11\n\n0\n', '11\n1\n0\n', '11\n110\n0\n', '11\n12\n0\n'):
-            result = t.menu(keys)
-            self.assertIn('Phone Bluetooth now:\n  OFF 꺼짐', result.stdout)
-            self.assertIn('Enter 11 again to turn it ON,', result.stdout)
-            self.assertIn('Cancelled; nothing changed.', result.stdout)
-            self.assertTrue(marker.exists())
-        result = t.menu('11\n11\n0\n')
-        self.assertIn('Phone Bluetooth turned ON 켜짐(실험).', result.stdout)
-        self.assertFalse(marker.exists())
-        self.assertEqual((t.base / 'mx5dr.conf').read_bytes(), config)
-        out = result.stdout
-        start = out.index('Phone Bluetooth now:')
-        for line in out[start:out.index('(parked reboot) for it to take effect.') + 40].splitlines():
-            line = line.replace('Number, then Enter: ', '')
-            self.assertLessEqual(sum(2 if ord(c) > 0x1100 else 1 for c in line), 40, line)
-        status = t.menu('2\n0\n')
-        self.assertIn('bt_marker=absent', status.stdout)
-        self.assertIn('experimental_on=phone_bt,garage', status.stdout)
-        self.assertIn('EXP ON: 11 phone bt, 12 garage', t.menu('2\n0\n').stdout)
-        result = t.menu('11\n11\n0\n')
-        self.assertIn('Phone Bluetooth now:\n  ON (experimental) 켜짐(실험)', result.stdout)
-        self.assertIn('Phone Bluetooth turned OFF 꺼짐.', result.stdout)
-        self.assertEqual(marker.read_bytes(), b'off\n')
-        self.assertIn('EXP ON: 12 garage', t.menu('2\n0\n').stdout)
-        marker.unlink()
-        marker.mkdir()
-        self.assertIn('Phone Bluetooth: OFF (marker is a dir).', t.menu('11\n11\n0\n').stdout)
-        marker.rmdir()
-        outside = t.base.parent / 'bt-outside'
-        outside.mkdir()
-        marker.symlink_to(outside, target_is_directory=True)
-        self.assertIn('Phone Bluetooth turned ON 켜짐(실험).', t.menu('11\n11\n0\n').stdout)
-        self.assertFalse(marker.is_symlink())
-        self.assertTrue(outside.is_dir())
-        result = t.menu('1\n0\n')                       # reinstall: OFF again
-        self.assertEqual(marker.read_bytes(), b'off\n')
-        result = t.menu('4\n')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(marker.exists())
-
-    def test_menu_eleven_cannot_turn_on_a_channel_that_was_not_prepared(self):
-        # Stock Bluetooth files differ from the pins (here: none at all):
-        # menu 1 prepared no configuration copy, so ON would do nothing.
-        t = self.t
+        self.assertNotIn('Phone Bluetooth', result.stdout)
+        self.assertIn('Enter one of the listed numbers; no action taken.', result.stdout)
         t.fixture.run_script('install.sh')
-        self.assertTrue((t.base / 'bt-off').exists())
-        result = t.menu('11\n11\n0\n')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('Not prepared on this CMU (stock', result.stdout)
-        self.assertNotIn('turned ON', result.stdout)
-        self.assertTrue((t.base / 'bt-off').exists())
-        self.assertIn('experimental_on=garage', t.menu('2\n0\n').stdout)
+        self.assertFalse(os.path.lexists(t.base / 'bt-off'))
+        status = t.menu('2\n0\n').stdout
+        self.assertNotIn('phone', status)
+        self.assertIn('experimental_on=garage', status)
 
 
 if __name__ == '__main__':

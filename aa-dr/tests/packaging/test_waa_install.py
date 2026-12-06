@@ -142,6 +142,9 @@ AAP_SERVICE = ('        <service type="process" name="aap_service" path="/usr/bi
                '        </service>\n')
 
 
+BT_ARG = b' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml'
+
+
 class Installer(imu.Installer):
     def setUp(self):
         super().setUp()
@@ -235,8 +238,7 @@ class Install(unittest.TestCase):
         self.assertEqual((waa / 'payload.sha256').read_text(), manifest(PAYLOAD))
         xml = (waa / 'BdsConfiguration.xml').read_text()
         self.assertEqual(xml, S4_XML)
-        imu_xml = (self.base / 'bt/BdsConfiguration.xml').read_text()
-        self.assertEqual(''.join(l for l in imu_xml.splitlines(True) if 'name="MX5DR IMU"' not in l), imu.XML)
+        self.assertFalse((self.base / 'bt').exists())   # the phone channel left on 2026-12-06
         self.assertEqual((waa / 'BdsConfiguration.xml.sha256').read_text(), sha(xml.encode()) + '\n')
         self.assertEqual((waa / 'BdsConfiguration.xml').stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.base.rglob('*.new.*')))
@@ -411,7 +413,10 @@ class Install(unittest.TestCase):
         rule = lambda text: text.replace(
             'Automatic fallback: after 2 CMU resets since the last confirmed boot,',
             'Automatic fallback: after CMU resets in 2 boots in a row,')
-        self.assertEqual(free(added(r_new.stdout)), free(rule(r_old.stdout)))
+        # 2026-12-06: the phone Bluetooth channel (menu 11) left; its lines with it.
+        phone = lambda text: re.sub(r"(?m)^(Phone Bluetooth channel prepared, OFF .*|Experimental: 11 phone Bluetooth OFF\.|"
+                                    r"To turn it on: menu 11, then 5\.|실험 기능 휴대폰 블루투스는 꺼짐입니다\.|켜려면 메뉴 11, 그다음 5\.)\n", '', text)
+        self.assertEqual(free(added(r_new.stdout)), free(phone(rule(r_old.stdout))))
         self.assertEqual(r_new.stderr, r_old.stderr)
         # Installed tools: every one is its bundle's file byte for byte, and
         # the ones this change did not touch are equal across both installs.
@@ -442,8 +447,10 @@ class Install(unittest.TestCase):
         old_tree = {k: (v[:2] + (v[2].replace(
             b'/bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 || :',
             b"( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 )"
-            b' </dev/null >/dev/null 2>&1 &').replace(CONFIRM_BLOCK, b''),) if v[0] == 'file' else v)
-                    for k, v in tree(old.root).items()}
+            b' </dev/null >/dev/null 2>&1 &').replace(CONFIRM_BLOCK, b'').replace(BT_ARG, b''),) if v[0] == 'file' else v)
+                    for k, v in tree(old.root).items()
+                    # The phone channel's files (2026-12-06): the configuration copy and bt-off.
+                    if not k.startswith('data_persist/mx5-aa-dr/bt') or k == 'data_persist/mx5-aa-dr/bt.sha256'}
         self.assertEqual(scripts(tree(self.root)), scripts(old_tree))
         reference = scripts(self.aa_dr_tree(self.i))
         big = b'x' * (2 * 1024 * 1024 + 1)
@@ -1537,9 +1544,6 @@ class WithGuard(unittest.TestCase):
         self.i.install()                                    # installed, never enabled (no guard enable)
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=product:persist_unreadable'))
         self.assertEqual(self.guard_call('enable').returncode, 0)
-        (self.base / 'bt-off').unlink()                     # menu 11: IMU on
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=imu_on'))
-        (self.base / 'bt-off').write_text('off\n')
         (self.root / 'data_persist/waa/lock').mkdir()
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=state_unusable'))
         self.assertFalse((self.base / 'guard/waa-on').exists())

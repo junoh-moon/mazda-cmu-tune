@@ -6,8 +6,8 @@ every later boot is wireless until TURN OFF or menu 4, like aa-dr itself).
 Host fixtures only; the same harness runs under ARM/QEMU through
 GUARD_CXX/GUARD_RUNNER (the strace oracle and the errno interposer are
 host-only and skip there with the reason). The canonical result is what the
-guard publishes today (the normal template with the IMU argument removed while
-bt-off holds). The candidate is that result with exactly two differences (the
+guard publishes today (the normal template with an older installer's phone
+IMU argument removed; the IMU channel itself was removed on 2026-12-06). The candidate is that result with exactly two differences (the
 shim first in jciAAPA's LD_PRELOAD, the waa XML on the stock bds arguments).
 Only `waa-on` (old name `waa-arm`) creates guard/waa-on. A recognised
 selection records the boot first and publishes the candidate only when
@@ -18,16 +18,22 @@ import hashlib, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_guard  # noqa: E402
 import test_guard_persistent  # noqa: E402
-from test_guard_bt import ARG, XML as BT_XML  # noqa: E402
-import test_guard_bt  # noqa: E402
 WAA_AAC_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so'
 # aap_service as the owner's car has it: oem-aa-mod's preload (vehicle-logs/cmu-20261025 jci/sm/sm.conf).
 AAP = ('<service type="process" name="aap_service" path="/usr/bin/aap_service" autorun="yes">'
        '<environ_var env_name="LD_PRELOAD" env_value="/data_persist/oem-aa-mod/libpatch-aap_service.so"/></service>')
 
 
+# The phone IMU argument an installer before 2026-12-06 added to the bds args;
+# every selection removes it (the stock bds command line).
+ARG = ' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml'
+BDS = ('<service type="process" name="bds" path="/jci/bds/bds" autorun="yes" reset_board="yes" '
+       'retry_count="30" args="-interface dbus%s" ready_flag="/tmp/bds_ready_flag"></service>')
+BT_XML = b'<bdsConfig>generated</bdsConfig>\n'
+
+
 def with_bds(text, arg):
-    return test_guard_bt.with_bds(text, arg).replace('</services>', AAP + '</services>')
+    return text.replace('</services>', BDS % arg + AAP + '</services>')
 
 HERE, BASE, TOKEN = test_guard.HERE, test_guard.BASE, test_guard.TOKEN
 BOOTS = test_guard_persistent.BOOTS
@@ -257,7 +263,7 @@ class Waa(test_guard_persistent.Fixture):
         self.record(n, 'ok', 'yes', r.stdout.strip())
         self.assertTrue(self.g('waa-on').is_file())     # the setting stays
         self.assertEqual(self.state()['attempt_trial'], r.stdout.strip())
-        self.assertRegex(self.g('bt-last').read_text(), 'use=no\nreason=(off|not_installed)\n$')
+        self.assertFalse(os.path.lexists(self.g('bt-last')))   # no IMU decision since 2026-12-06
         return r
 
     def expect_canonical(self, n, reason, name='sm.conf', env=None, up=True):
@@ -343,7 +349,7 @@ class Waa(test_guard_persistent.Fixture):
         first ("claimed"), nothing wireless is published, and the setting stays
         for the next boot."""
         n = 1
-        for stage in ('reports', 'bt-recorded', 'fsync'):
+        for stage in ('reports', 'template-read', 'fsync'):
             with self.subTest(stage=stage):
                 self.turn_on()
                 self.boot(n)
@@ -423,7 +429,7 @@ class Waa(test_guard_persistent.Fixture):
         self.turn_on()
         self.boot(1)
         p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], text=True, stdout=subprocess.PIPE,
-                             env=dict(self.env, MX5DR_GUARD_HANG='bt-recorded', MX5DR_GUARD_ALARM='2'))
+                             env=dict(self.env, MX5DR_GUARD_HANG='template-read', MX5DR_GUARD_ALARM='2'))
         time.sleep(0.5)
         r = self.call('waa-off')
         p.communicate()
@@ -504,70 +510,26 @@ class Waa(test_guard_persistent.Fixture):
         self.turn_on()
         self.expect_wireless(n)
 
-    # ---- U6: IMU evidence ----------------------------------------------------
-    def test_imu_states(self):
-        bt_off = self.root / BASE / 'bt-off'
-        bt_off.unlink()
-        self.turn_on('imu_on')
-        bt_off.write_text('off\n')
-        self.turn_on()
-        bt_off.unlink()
-        r, text = self.staged(1)
-        self.assertEqual(text, self.normal)
-        self.assertEqual(self.last()['reason'], 'imu_on')
-        self.assertIn('use=yes\nreason=ok\n', self.g('bt-last').read_text())
-        bt_off.write_text('off\n')
-        n = 2
+    # ---- U6: the removed phone IMU channel (2026-12-06) ----------------------
+    def test_an_older_imu_install_never_blocks_wireless(self):
+        """Owner 2026-12-05: wireless starts on every boot. What an older
+        installer left of the phone IMU channel (the argument in both
+        templates, its XML, no bt-off, a bt-fail record of the guard or of
+        the collector) changes nothing: the argument is always removed,
+        nothing is recorded about it, and status has no IMU lines."""
+        (self.root / BASE / 'bt-off').unlink()
         for record in (BASE + '/guard/bt-fail', BASE + '/logs/bt-fail'):
-            with self.subTest(record=record):
-                path = self.root / record
-                path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
-                self.turn_on('imu_failed')
-                path.unlink()
-                self.turn_on()
-                path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
-                self.expect_canonical(n, 'imu_failed')
-                path.unlink()
-                n += 1
+            self.put(record, b'mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
         self.turn_on()
-        bt_off.unlink()
-        (self.root / BASE / 'bt/BdsConfiguration.xml').write_bytes(BT_XML + b' ')
-        self.expect_canonical(n, 'imu_not_off')
-        bt_off.write_text('off\n')
-        (self.root / BASE / 'bt/BdsConfiguration.xml').write_bytes(BT_XML)
-        for p, text in (('normal.trial', self.canonical), ('wcp.trial', self.wcp_canonical)):
-            self.put(BASE + '/guard/' + p, text.encode())
-        bt_off.unlink()
-        self.enable()                       # menu 1 again
-        self.turn_on()                      # accepted; the start after it is wireless too
-        self.expect_wireless(n + 1)
-        self.expect_wireless(n + 2)
-        self.assertIn('use=no\nreason=not_installed\n', self.g('bt-last').read_text())
-
-    def test_imu_off_needs_positive_evidence(self):
-        """A bt-off lookup error counts as present for the IMU (unchanged) but
-        is no proof of "off" for wireless."""
-        env = self.faulty('stat:bt-off:%d:99' % EIO)
-        self.turn_on('imu_on', env=env)
-        self.turn_on()
-        r, text = self.staged(1, env=env)
-        self.assertEqual(text, self.canonical)               # the IMU argument still removed
-        self.assertIn('use=no\nreason=off\n', self.g('bt-last').read_text())
-        self.record(1, 'imu_not_off')
-
-    def test_imu_reset_veto_survives_a_failed_record(self):
-        """An IMU boot followed by an SM reset vetoes wireless in the judging
-        invocation even when writing guard/bt-fail fails (errno interposer)."""
-        bt_off = self.root / BASE / 'bt-off'
-        bt_off.unlink()
-        r, text = self.staged(1)
-        self.assertEqual(text, self.normal)              # the IMU boot
-        bt_off.write_text('off\n')
-        self.turn_on()
-        self.reset_during('IMU boot')
-        self.expect_canonical(2, 'imu_failed', env=self.faulty('create:.bt-fail.:%d:9' % ENOSPC))
-        self.assertFalse(self.g('bt-fail').exists())
-        self.assertEqual(self.state()['previous'], 'failed_reset')
+        self.expect_wireless(1)
+        self.expect_wireless(2)
+        status = self.call('status').stdout
+        self.assertNotIn('bt_this_boot=', status)
+        self.assertNotIn('bt_fail_guard=', status)
+        self.call('waa-off')
+        r, text = self.staged(3)
+        self.assertEqual(text, self.canonical)
+        self.assertNotIn(ARG, text)
 
     # ---- round 3 -------------------------------------------------------------
     def test_cancel_is_a_checked_recovery_operation(self):

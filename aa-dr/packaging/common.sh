@@ -416,17 +416,15 @@ prune_backup_sets() {
     done
 }
 # Owner switches (markers in the package directory, read once at CMU start by
-# the guard, runtime and collector). The experimental feature menu 1 switches
-# OFF on every installation: bt-off (phone Bluetooth channel; the guard then
-# starts the stock bds arguments). g3-garage-off (garage heading carry) is an
-# owner switch only: menu 1 clears it (default ON,
+# the runtime and collector). bt-off is the switch of the phone Bluetooth
+# channel removed on 2026-12-06: menu 1 clears it, removal still removes it.
+# g3-garage-off (garage heading carry) is an owner switch only: menu 1 clears it (default ON,
 # validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md), menu 12 writes it.
 # tunnelmap-off (map-aided tunnel heading, default ON,
 # validation/TUNNEL_MAP_STEER_2026-11-14.md) has no menu: a file of that name
 # in the package directory turns the map off; menu 1 clears it. low-gyro-off
 # (low-speed gyro in GPS outages, default ON,
 # validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way.
-EXPERIMENTAL_MARKERS='bt-off'
 OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
@@ -641,19 +639,11 @@ trial_to() {
         cat "$2.tap.$$" > "$2"
         rm -f "$2.tap.$$"
     fi
-    # Phone IMU Bluetooth service (validation/PHONE_IMU_CHANNEL_2026-10-14.md):
-    # only the bds args of this trial template; the guard removes it again on
-    # every selection unless bt-off/bt-fail are absent and the XML is intact.
-    if [ "${BT:-0}" = 1 ]; then
-        awk -v what=args -v action=add -v xml="$BT_XML" -f "$HERE/edit_bds.awk" "$2" > "$2.bt.$$" || fail "Unsupported bds service configuration: $1"
-        cat "$2.bt.$$" > "$2"
-        rm -f "$2.bt.$$"
-    fi
     chmod 0600 "$2"
 }
-# Stock Bluetooth inputs of the phone IMU service: the configuration the XML
-# is generated from and the bds binary the offline parse check ran
-# (tests/packaging/test_bds_parse_qemu.py). A mismatch only skips the service.
+# The pinned stock Bluetooth inputs (bt.sha256): the configuration and the
+# bds binary that wireless AA's offline parse check ran
+# (tests/packaging/test_bds_parse_qemu.py). A mismatch only skips wireless AA.
 bt_stock_ok() {
     while read -r want name; do
         [ -n "$want" ] || continue
@@ -661,28 +651,8 @@ bt_stock_ok() {
         [ "$(hash "$ROOT/$name")" = "$want" ] || return 1
     done < "$HERE/bt.sha256"
 }
-# Generates BASE/bt/BdsConfiguration.xml (+ .sha256 for the guard) from the
-# stock XML with exactly one added serialPort line; never touches /jci/bds.
-stage_bt_config() {
-    [ ! -L "$BASE/bt" ] || fail 'Symlink bt directory'
-    mkdir -p "$BASE/bt"
-    chmod 0755 "$BASE/bt"
-    if [ -z "$ROOT" ]; then chown 0 "$BASE/bt"; fi
-    bt_new=$BASE/bt/BdsConfiguration.xml.new.$$
-    awk -v what=xml -f "$HERE/edit_bds.awk" "$ROOT/jci/bds/BdsConfiguration.xml" > "$bt_new" || fail 'Unsupported stock Bluetooth configuration'
-    bt_lines_in=$(wc -l < "$ROOT/jci/bds/BdsConfiguration.xml")
-    bt_lines_out=$(wc -l < "$bt_new")
-    [ "$bt_lines_out" -eq $((bt_lines_in + 1)) ] || fail 'Bluetooth configuration edit is not one added line'
-    [ "$(grep -c -F 'name="MX5DR IMU"' "$bt_new")" = 1 ] || fail 'Bluetooth configuration edit is not one added line'
-    grep -v -F 'name="MX5DR IMU"' "$bt_new" | cmp -s - "$ROOT/jci/bds/BdsConfiguration.xml" || fail 'Bluetooth configuration edit changed stock lines'
-    hash "$bt_new" > "$BASE/bt/BdsConfiguration.xml.sha256.new.$$" || fail 'Cannot hash the Bluetooth configuration'
-    chmod 0644 "$bt_new" "$BASE/bt/BdsConfiguration.xml.sha256.new.$$"
-    if [ -z "$ROOT" ]; then chown 0 "$bt_new" "$BASE/bt/BdsConfiguration.xml.sha256.new.$$"; fi
-}
-publish_bt_config() {
-    mv -f "$BASE/bt/BdsConfiguration.xml.new.$$" "$BASE/bt/BdsConfiguration.xml"
-    mv -f "$BASE/bt/BdsConfiguration.xml.sha256.new.$$" "$BASE/bt/BdsConfiguration.xml.sha256"
-}
+# The configuration copy an installation before 2026-12-06 generated for the
+# removed phone IMU channel.
 remove_bt_config() {
     [ ! -L "$BASE/bt" ] || fail 'Symlink bt directory'
     [ -d "$BASE/bt" ] || return 0

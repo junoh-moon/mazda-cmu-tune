@@ -13,7 +13,6 @@
 | 설치 중 전원이 꺼짐 | 위와 같음. `4`가 `Removed an install lock left by an interrupted run.`을 보이면 정상 회수입니다 |
 | `4` 끝에 `Recovered an interrupted run: choose 5, or 1 to install again.` | 그대로 `5`(순정), 또는 `1` → `5` → `2`(다시 설치) |
 | 메뉴 2에 `NO   BOOT  stock this boot (...)` | 이 부팅은 가드가 순정을 골랐습니다. 다음 시동에도 같으면 `1` → `5` → `2` |
-| 메뉴 2에 `BT fallback ...: menu 1` | 직접 켠 폰 블루투스 채널이 스스로 꺼졌습니다. 그대로 써도 됩니다. 끄려면 `11`, `11` → `5` |
 | 메뉴 `6`이 `Refused, nothing deleted` | `4` → `5` 뒤 다시 `6`, `6` |
 | 메뉴 3 뒤 운행에서 제품이 안 켜진 것 같음 | 메뉴 3 뒤 `5`를 잊은 경우입니다. 다음 시동부터 다시 켜집니다 |
 

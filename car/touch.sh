@@ -1052,8 +1052,7 @@ boot_logged() {   # this boot's profiler file is published
     b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
     ls "$BASE"/logs/boot-*-"$b".txt >/dev/null 2>&1
 }
-# The profiler of this boot is still writing its record (published about 180 s after power-on).
-# Only a running profiler counts, so a profiler turned on this boot never makes anyone wait.
+# The profiler has a record in RAM and has not yet published this boot's file.
 boot_log_pending() { ls "$ROOT"/tmp/cmutune-profile.* >/dev/null 2>&1 && ! boot_logged; }
 # $2 holds the start of $1 (the profiler may still add lines to its record) and is not empty
 same_start() { ss_n=$(wc -c < "$2" 2>/dev/null) || return 1; ss_n=$((ss_n)); [ "$ss_n" -gt 0 ] && head -c "$ss_n" "$1" 2>/dev/null | cmp -s - "$2"; }
@@ -1145,27 +1144,10 @@ do_save_all() {
     else
         freeze_waa_save
     fi
-    # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
-    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). A profiler of an
-    # earlier version (the start right after an update) does not know the request: its record is
-    # waited for as before, up to 400 s after power-on (adv14 D04). One that still does not come is
-    # saved as it is, labelled partial (below).
+    # Request a snapshot and start copying. After menu 5, this_record picks up
+    # the published file or saves the verified partial record still in RAM.
     if boot_log_pending; then
         printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
-        # the window says what is waited for and the most it can still take (the deadline of this
-        # loop, 2 s past it at most), renewed every 10 s (adv14c E5)
-        sw=${CMUTUNE_SNAP_WAIT:-30}; n=0
-        while boot_log_pending; do
-            u=$(uptime_s)
-            [ "$n" -lt "$sw" ] || { [ "$u" -lt 400 ] && [ "$n" -lt 200 ]; } || break
-            if [ $((n % 5)) = 0 ]; then
-                left=$((402 - u)); [ "$left" -ge $((2 * (sw - n))) ] || left=$((2 * (sw - n)))
-                show_progress "Saving logs...\n\nWaiting for this start's log.\nUp to $left s."
-            fi
-            sleep 2; n=$((n + 1))
-        done
-        if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
-        else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
     fi
     # a record of this start is expected when its profiler runs or has published it
     rec_exp=no; { ls "$ROOT"/tmp/cmutune-profile.* || boot_logged; } >/dev/null 2>&1 && rec_exp=yes

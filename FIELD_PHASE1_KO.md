@@ -53,9 +53,8 @@
 - `MORE` 안의 가운데 버튼은 언제나 쓸 수 있습니다. 모두 최신일 때는 첫 창의 오른쪽 버튼, 실패나 `Cannot install` 창에서도 오른쪽 버튼입니다.
 - CMU TUNE과 AA DR의 기록을 USB의 `logs-b<부팅 번호>-<boot id>` 폴더 하나에 모읍니다(차 시계가 매 부팅 1970년부터 시작해 날짜로는 겹칠 수 있음)(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
 - 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
-- 부팅 후 3분 안에 누르면 이번 부팅의 기록을 그 자리에서 만들게 하고(몇 초) 함께 저장합니다. 그 기록에는 `snapshot_reason=save_logs`가 붙어 3분 시점 비교에서 뺄 수 있습니다.
-  - 이번 부팅 기록이 아직 없으면 기록기에 지금 만들라고 요청하고 기다립니다. 요청을 모르는 이전 판 기록기(업데이트 직후 부팅)면 요청 뒤 60초와 전원 후 400초 중 늦은 때까지 기다립니다. 창은 `Waiting for this start's log.`와 남은 최대 시간 `Up to N s.`를 10초마다 새로 보여 줍니다.
-  - 그래도 기록이 나오지 않으면 지금까지의 내용을 `partial-…` 파일로 저장하고 결과 창에 `CMU TUNE  partial`이라고 씁니다(그 복사도 안 되면 `failed`). 이번 부팅에 기록기가 돌지 않았으면 이번 부팅 기록 없이도 `saved`가 나옵니다.
+- 이번 부팅의 기록을 작성 중이면 기록기에 즉시 스냅샷을 요청하고 USB 복사를 바로 시작합니다. 복사 중에 기록이 완성되면 그 파일을 저장합니다. 요청을 받아 만든 기록에는 `snapshot_reason=save_logs`가 붙어 3분 시점 비교에서 뺄 수 있습니다.
+  - 기록을 아직 작성 중이면 지금까지의 내용을 `partial-…` 파일로 저장합니다. 결과 창에는 `CMU TUNE  partial`, USB의 `cmutune-touch-log.txt`에는 `cmu-tune=partial`이 남습니다. 부분 복사도 실패하면 `failed`가 나옵니다. 이번 부팅에 기록기가 돌지 않았으면 이번 부팅 기록 없이도 `saved`가 나옵니다.
 - AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 무선 AA를 쓰고 있었으면 먼저 `CANCEL | SAVE LOGS`로 묻고, 저장하면 무선 AA도 다음 시동까지 멈춥니다. 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다. 무선 기록이 다 저장되지 않았으면 `RESTART` 대신 `Wireless logs not complete` 또는 `still paused`가 나오고 첫 창으로 돌아갑니다. 주차한 채 `SAVE LOGS`를 다시 누르십시오. 무선 없이 저장했는데 AA DR이 멈춘 것이 확인되지 않으면 `AA DR pause not confirmed`가 나옵니다. 단, AA DR이 안전장치로 이미 멈춘 상태였다면 재시작해도 켜지지 않으니 `MORE` → `TOOLS` → `REINSTALL`을 하십시오.
 - 기록을 보내 주실 때는 `logs-…` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
 

@@ -255,7 +255,9 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (sel == FWR_ID_PSI && !strcmp(mode, "late-psi"))
         usleep(240000); /* beyond the coordinator's stepped 1 s deadline */
     read_cost_us += !strcmp(mode, "slow") ? 6000 : !strcmp(mode, "slow-soft") ? 15000 :
-                    !strcmp(mode, "rows-slow") ? 9000 : !strcmp(mode, "rows") ? 6364 :
+                    !strcmp(mode, "rows-slow") ? 9000 :
+                    !strcmp(mode, "rows") && (worker->now - 100000) / 60000 == 3 ? 6364 :
+                    !strcmp(mode, "rows") ? 2000 :
                     (delayed_error || !strcmp(mode, "two-replies")) ? 0 : 100;
     if (!strcmp(mode, "hold-field")) {
         usleep(300000);
@@ -275,6 +277,8 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     unsigned width = sel >= 7 ? 4 : fwr_width[sel];
     p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);
     uint32_t word = field_values ? field_values[sel] : value;
+    if (sel == FWR_GATE && !strcmp(mode, "rows-changes"))
+        word = ((worker->now - 100000) / 60000) % 2 ? 0x800 : 0;
     if (sel == 7)
         word = 0x80caf080; /* the published TIM image signature */
     if (sel == 8)
@@ -448,14 +452,24 @@ static int rows_mode(const char *m)
     if (!strcmp(m, "rows-breach")) {
         session("slow-soft");
         run_for(1000);
+        fwr_session_end();
+        for (int i = 0; i < nrows; i++)
+            printf("%s\n", rows[i]);
     } else {
         session(m);
-        for (int minute = 0; minute < 30; minute++)
-            worker_minute(!minute || !strcmp(m, "rows"));
+        int printed = 0;
+        for (int minute = 1; minute <= 31; minute++) {
+            if (minute <= 30)
+                worker_minute(minute == 1 || strcmp(m, "rows-slow"));
+            else {
+                run_for(1500);
+                fwr_minute_rows(0);
+                fwr_session_end();
+            }
+            for (; printed < nrows; printed++)
+                printf("%d %s\n", minute, rows[printed]);
+        }
     }
-    fwr_session_end();
-    for (int i = 0; i < nrows; i++)
-        printf("%s\n", rows[i]);
     char rm[300];
     snprintf(rm, sizeof rm, "rm -rf '%s'", root);
     if (system(rm)) {}
@@ -656,11 +670,11 @@ static int two_replies_case(int delayed_error)
             usleep(1000);
         fwr_collect(now_ms);
         int off = count_rows("fwread breach=slow read_us=150000 mode=off") == 1;
-        fwr_minute_rows(1);
+        fwr_minute_rows(0);
         const char *r = row_with("fwgate ");
         char gate[8];
         fwr_stall_gate(gate, sizeof gate, now_ms, now_ms + 500);
-        int ok = worker->gate_messages == 2 && off && r && strstr(r, "cost_us=150000/150000 mode=off") &&
+        int ok = worker->gate_messages == 2 && off && r && strstr(r, "cost_max_us=150000") && strstr(r, "mode=off") &&
                  !strcmp(gate, delayed_error ? "3" : "33") && !strstr(r, " err=");
         fprintf(stderr, "%s: messages=%lld gate=%s %s\n", mode, worker->gate_messages, gate, r ? r : "missing row");
         fwr_session_end();
@@ -696,9 +710,9 @@ static int timeout_reply_case(void)
             usleep(1000);
         }
         int off = count_rows("fwread breach=timeout mode=off") == 1;
-        fwr_minute_rows(1);
+        fwr_minute_rows(0);
         const char *r = row_with("fwgate ");
-        int row_off = r && strstr(r, "err=1 to=1") && strstr(r, "cost_us=1010000/1010000 mode=off");
+        int row_off = r && strstr(r, "err=1 to=1") && strstr(r, "cost_max_us=1010000") && strstr(r, "mode=off");
         fprintf(stderr, "completed receive: %s\n", r ? r : "missing row");
         fwr_session_end();
         settle();
@@ -763,7 +777,7 @@ int main(int argc, char **argv)
     if (worker == MAP_FAILED)
         abort();
     signal(SIGALRM, blocked);
-    if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow") || !strcmp(argv[1], "rows-breach")))
+    if (argc > 1 && (!strcmp(argv[1], "rows") || !strcmp(argv[1], "rows-slow") || !strcmp(argv[1], "rows-breach") || !strcmp(argv[1], "rows-changes")))
         return rows_mode(argv[1]);
     if (argc > 1 && !strcmp(argv[1], "--blocked-only")) {
         snprintf(root, sizeof root, "/tmp/fwread-blocked-%d", getpid());
@@ -982,7 +996,7 @@ int main(int argc, char **argv)
     fwr_minute_rows(1);
     const char *r = row_with("fwgate ");
     CHECK("2 Hz gate reads for a minute: about 120 answered, all set, cost measured", r && strstr(r, " set=") &&
-          strstr(r, "mode=2hz") && !strstr(r, " to=") && !strstr(r, " err=") && strstr(r, " bfs=0 cost_us="));
+          strstr(r, "mode=2hz") && !strstr(r, " to=") && !strstr(r, " err=") && strstr(r, " bfs=0 ") && !strstr(r, "cost"));
     if (r) printf("     %s\n", r);
     int answered = 0;
     if (r)
@@ -1150,9 +1164,10 @@ int main(int argc, char **argv)
         run_for(60000);
         fwr_minute_rows(1);
     }
+    fwr_minute_rows(0);
     r = row_with("fwgate ");
     CHECK("a sustained SLOW minute writes one transition notice, not one per slow read",
-          count_rows("fwread breach=") == 1 && r && strstr(r, "mode=1min") && strstr(r, "cost_us=15000/15000"));
+          count_rows("fwread breach=") == 1 && r && strstr(r, "mode=1min") && strstr(r, "cost_max_us=15000"));
     if (r) printf("     %s\n", r);
     fwr_session_end();
     settle();

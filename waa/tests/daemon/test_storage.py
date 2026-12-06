@@ -2002,7 +2002,7 @@ class Storage(unittest.TestCase):
             self.assertEqual(saved_paths + omitted, minute * 7, f"missing loss count at minute {minute} sync")
         counts = collections.Counter(r.split()[1] for r in rows)
         for kind, count in ((b"ap_checkpoint", 1), (b"ap_snapshot", 1), (b"video_gap", 72), (b"cpu", 25), (b"task", 25), (b"wlan", 26),
-                            (b"irq", 32), (b"tcp", 26), (b"memory", 26), (b"stall", 75)):
+                            (b"irq", 12), (b"tcp", 26), (b"memory", 26), (b"stall", 75)):
             self.assertEqual(counts[kind], count, kind)
         receipt = [r for r in rows if b" stall_overflow " in r][-1]
         match = re.search(rb" n=(\d+) budget=(\d+)", receipt)
@@ -2395,7 +2395,7 @@ class Storage(unittest.TestCase):
         # radio_pick: CMU TUNE's line (car/radio-pick: driver, reason, out) and the record's retirement
         widest["fwgate"] = 12 + len(
             f"fwgate n=999/999 set=999 set_ms={d7}9999 edges=999 bits=3 err=999 to=999 clear_ms={'9' * 10}"
-            f" arm_ms={'9' * 10} bfs=255 cost_us={'9' * 10}/{'9' * 10} mode=1min ready=0 breach=p99") + 1
+            f" arm_ms={'9' * 10} bfs=255 mode=1min ready=0 breach=p99 cost_max_us={'9' * 10}") + 1
         # txq: five minutes (completions 8 digits), every status bucket present
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
@@ -2917,6 +2917,95 @@ class Storage(unittest.TestCase):
         for row in cpu:
             self.assertIn(b" cpu0=900,30,1750,3000,75,0,35,0 cpu1=900,30,1750,3000,75,0,35,0", row)
 
+    def test_irq_windows_preserve_totals_at_five_minutes_and_a_brief_end(self):
+        _, rows = self.car_session(7, short_end=True)
+        baseline = [r for r in rows if b" irq irq=" in r]
+        deltas = [r.split(b" irq ")[1].strip() for r in rows if b" irq " in r and b" d=" in r]
+        # car_proc selects snapshot 8 at end, at the same clock tick as minute 7.
+        self.assertEqual(len(baseline), 7)
+        self.assertEqual(deltas, [
+            b"elapsed_ms=300000 d=44:18560,55:567515,56:7185,75:4045,378:36395",
+            b"elapsed_ms=120000 d=44:11136,55:340509,56:4311,75:2427,378:21837",
+        ])
+
+    def test_irq_windows_rebase_resets_and_reappearing_lines(self):
+        # Same /proc/interrupts layout as car_session. One counter resets and
+        # passes its old value within five minutes. Another line disappears.
+        for m, (vpu, mmc) in enumerate(((10, 900), (20, 910), (5, None), (21, 7),
+                                       (25, 9), (30, 10), (40, 12), (None, None))):
+            proc = self.root / str(m)
+            proc.mkdir()
+            if vpu is not None:
+                lines = f"CPU0 CPU1\n 44: {vpu} 0 GIC VPU_CODEC_IRQ\n"
+                if mmc is not None:
+                    lines += f" 55: {mmc} 0 GIC mmc0\n"
+                # USB disappears before the first checkpoint. Keep its last increase.
+                if m < 3:
+                    lines += f" 75: {2 * m} 0 GIC usb\n"
+                (proc / "interrupts").write_text(lines)
+        self.env["FIXTURE_PROC"] = str(self.root)
+        self.run_fixture("irq-windows")
+        irq = [r.split(" irq transport=wired ")[1] for r in (self.root / "daemon.log").read_text().splitlines()
+               if " irq transport=wired " in r]
+        self.assertEqual(irq, [
+            "irq=44 count=10 name=GIC VPU_CODEC_IRQ", "irq=55 count=900 name=GIC mmc0",
+            "irq=75 count=0 name=GIC usb", "irq=44 count=5 name=GIC VPU_CODEC_IRQ",
+            "irq=55 count=7 name=GIC mmc0", "elapsed_ms=300000 d=44:25,55:3,75:4", "elapsed_ms=60000 d=44:10,55:2",
+        ])
+
+    def test_fwgate_windows_keep_changes_and_the_largest_read(self):
+        for command, changes, maxima in (
+            ("rows", [1, 10, 20, 30, 31], [6364, 2000, 2000, 2000]),
+            ("rows-slow", [1, 10, 20, 30, 31], [9000] * 4),
+            ("rows-changes", list(range(1, 32)), [100] * 4),
+        ):
+            with self.subTest(command=command):
+                out = subprocess.check_output([FIXTURE.with_name("test_fwread"), command], text=True, timeout=30)
+                gates = [(int(m), dict(w.split("=", 1) for w in words)) for m, kind, *words
+                         in map(str.split, out.splitlines()) if kind == "fwgate"]
+                self.assertEqual([m for m, _ in gates], changes)
+                self.assertEqual([(m, int(f["cost_max_us"])) for m, f in gates if "cost_max_us" in f],
+                                 list(zip((10, 20, 30, 31), maxima)))
+                self.assertFalse(any("cost_us" in f for _, f in gates))
+                for m, f in gates:
+                    if 1 < m <= 30:
+                        self.assertEqual(int(f["n"].split("/")[0]), 1 if command == "rows-slow" else 120)
+                    if command == "rows-changes" and m <= 30:
+                        self.assertEqual(int(f["set"]), 120 if m % 2 == 0 else 0)
+
+    def test_minute_reader_keeps_only_observed_or_recoverable_fields(self):
+        from runpy import run_path
+        reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
+        # Writer order is link, gate if due, resources. IRQ deltas follow resources.
+        rows = """0 resources sample=active
+60 link n=60
+61 fwgate n=120/130 set=2 err=1 mode=2hz
+62 resources sample=minute
+120 link n=60
+122 resources sample=minute
+123 irq elapsed_ms=300000 d=44:5000
+180 link n=60
+181 fwgate n=120/130 set=0 mode=2hz cost_max_us=7000
+182 resources sample=minute
+240 link n=60
+241 log_rate_limited dropped=1 bulk=0
+242 resources sample=minute
+300 link n=60
+302 resources sample=end
+303 finish
+360 link n=60
+362 resources sample=minute""".splitlines()
+        self.assertIn("minute_observations", reader.keys())
+        minutes = list(reader["minute_observations"](rows))
+        self.assertEqual([(n, s) for n, s in minutes if " fwgate " in s],
+                         [(3, rows[2]), (5, "120 fwgate set=2 err=1 mode=2hz"), (9, rows[8])])
+        self.assertFalse(any(" d=44:" in s for _, s in minutes))
+        self.assertIn((7, "123 irq transport=wireless elapsed_ms=300000 d=44:5000"),
+                      list(reader["observations"](rows)))
+        old = ["60 fwgate n=12/13 set=0 cost_us=300/500 mode=2hz", "61 irq transport=wireless d=44:50",
+               "120 link", "121 resources transport=wireless sample=minute hz=100"]
+        self.assertEqual(list(reader["minute_observations"](old)), list(enumerate(old, 1)))
+
     def test_link_and_wlan_repeat_state_at_reconnect_and_only_on_change(self):
         _, rows = self.car_session(3, reconnect=True)
         data = [dict(x.split(b"=", 1) for x in r.split()[2:] if b"=" in x)
@@ -3111,8 +3200,8 @@ class Storage(unittest.TestCase):
             ("stream-aac3", 13, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
             ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
             ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
-            ("stream-aac2", 24, 114, 227), ("fwgate", 30, 88, 92), ("stall", 17, 149, 166),
-            ("tcp", 30, 78, 76), ("irq", 30, 74, 74), ("wlfw", 30, 43, 49),
+            ("stream-aac2", 24, 114, 227), ("stall", 17, 149, 166),
+            ("tcp", 30, 78, 76), ("wlfw", 30, 43, 49),
             ("oem_keep", 5, 109, 112), ("video_out_gaps", 12, 68, 195), ("memory", 9, 64, 198),
             ("txq", 6, 86, 75), ("bca", 6, 64, 68), ("stream_stop", 1, 191, 183),
             ("radio_assoc", 2, 95, 91), ("fwread", 3, 50, 54), ("radio_ap", 1, 170, 203),
@@ -3124,7 +3213,16 @@ class Storage(unittest.TestCase):
             ("stall_path", 17, 0, 0),
             ("ap_checkpoint", 1, 0, 0), ("ap_snapshot", 1, 0, 0),
         )
-        samples = self.road_sample_messages(rows, driver_rows)
+        samples = self.road_sample_messages(rows, [r.encode() for _, r in driver_rows])
+        # Actual IRQ windows and diagnostic gate rows have unequal sizes and cadences.
+        timed = collections.defaultdict(list)
+        start = int(rows[0].split()[0])
+        for m in range(1, 31):
+            timed[m].extend(r.decode().split(" ", 1)[1].strip() for r in per_minute_rows(rows, start, m)
+                            if b" irq " in r and b" d=" in r)
+        for m, row in driver_rows:
+            if m <= 30 and row.startswith("fwgate "):
+                timed[m].append(row)
         self.assertEqual({kind for kind, _, _, _ in mix} - samples.keys(), set(), "missing production rows")
         start_bytes = 12 + len(samples["video_start"]) + 1  # 11-digit uptime + space + LF
         self.assertIn(b" c=2147483647 ", samples["video_start"])
@@ -3138,6 +3236,9 @@ class Storage(unittest.TestCase):
         expected = collections.Counter()
         for minute in range(30):
             trace.append("+60000")
+            for row in timed[minute + 1]:
+                trace.append(row)
+                expected[row.split()[0]] += 1
             for family, count, car_width, reference in mix:
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
                 if family in ("ap_checkpoint", "ap_snapshot"):
@@ -3252,27 +3353,32 @@ class Storage(unittest.TestCase):
         for m in ordinary:
             fw, = [r for r in per_minute_rows(rows, start, m) if b" wlfw " in r]
             self.assertIn(b" fx=2220/12000/60/3000/660 ", fw)
-        for command, mode, cost in (("rows-slow", "1min", 9000), ("rows", "2hz", 6364)):
+        # Repeat the same two-stall, changing-music, busy-input minute for an hour.
+        # IRQ and diagnostic rows keep their actual sizes and positions within it.
+        core = gap_minute - sum(per_minute[5][k] for k in ("video_short", "short_overflow", "irq"))
+        core += per_minute[5]["stall"] + max(busy)
+        full_fields = sum(max(len(match[0]) for r in rows if (match := re.search(pattern, r))) for pattern in
+                          (rb" bca=\S+", rb" rx_drops=\S+", rb" tx_drops=\S+", rb" cpu=\S+"))
+        for command, mode in (("rows-changes", "changing gate"), ("rows-slow", "1min"), ("rows", "2hz")):
             with self.subTest(mode=mode):
-                diag = subprocess.check_output([str(FIXTURE.with_name("test_fwread")), command],
-                                               text=True, timeout=30).splitlines()
-                gates = [r for r in diag if r.startswith("fwgate ")]
-                self.assertEqual(len(gates), 30)
-                self.assertEqual(sum(r.startswith("txq ") for r in diag), 6)
-                self.assertTrue(all(f"mode={mode}" in r and f"cost_us={cost}/{cost}" in r for r in gates), gates)
-                for m in ordinary:
-                    n = int(gates[m - 1].split(" n=")[1].split("/")[0])
-                    if mode == "1min":
-                        self.assertEqual(n, 1, gates[m - 1])
-                    else:
-                        self.assertEqual(n, 120, gates[m - 1])
-                # The optional txq precedes its fwgate in the same minute. Price the same 27
-                # windows for all row kinds, including the timestamp, space and newline.
+                output = subprocess.check_output([str(FIXTURE.with_name("test_fwread")), command],
+                                                 text=True, timeout=30).splitlines()
+                diag = [(int(m), row) for m, row in (line.split(" ", 1) for line in output)]
+                self.assertEqual(sum(m <= 30 and r.startswith("txq ") for m, r in diag), 6)
                 diagnostic = collections.Counter()
-                minute = 1
-                for r in diag:
-                    diagnostic[minute] += len(r.encode()) + len(rows[-1].split()[0]) + 2
-                    minute += r.startswith("fwgate ")
+                for m, row in diag:
+                    diagnostic[m] += len(row.encode()) + len(rows[-1].split()[0]) + 2
+                costs = [core + per_minute[m]["irq"] + diagnostic[m] for m in range(1, 31)] * 2
+                allowance = self.BUDGET_PER_MINUTE + (burst - reserve) // 60
+                headroom = (60 * self.BUDGET_PER_MINUTE + burst - reserve - sum(costs)) // 60
+                print(f"core hour {mode}: {sum(costs)} B; headroom {headroom} B/min; "
+                      f"peak {max(costs)} B, repeated peak headroom {allowance - max(costs)} B/min; "
+                      f"with optional counters changing {headroom - full_fields} B/min", flush=True)
+                # Replay the same hour with optional counters changing every minute.
+                credit = burst
+                for size in costs:
+                    credit = min(burst, credit + self.BUDGET_PER_MINUTE) - size - full_fields
+                    self.assertGreaterEqual(credit, reserve)
                 priced = {m: size + diagnostic[m] for m, size in ordinary.items()}
                 peak = max(busy_minutes, key=priced.__getitem__)
                 print(f"largest ordinary input-bearing minute with driver {mode}: {priced[peak]} B (minute {peak})",
@@ -3292,7 +3398,7 @@ class Storage(unittest.TestCase):
         # Full minutes from both v1.6.6 drives measured about 2,450 B/min.
         # This workload includes video, full audio observations, input every minute,
         # firmware, stalls and archive receipts together.
-        road_mean = self.measured_road_mix(rows, [row.encode() for row in diag])
+        road_mean = self.measured_road_mix(rows, diag)
         target = self.BUDGET_PER_MINUTE * 70 // 100
         print(f"car mix {road_mean:.1f} B/min against {self.BUDGET_PER_MINUTE} B/min "
               f"(70% target {target} B/min)", flush=True)
@@ -3303,22 +3409,7 @@ class Storage(unittest.TestCase):
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield
         self.assertEqual(sum(row.count(b" stall ") for row in per_minute_rows(rows, start, 5)), 2)
-        # The core rows draw ordinary credit for the entire hour. Paths and
-        # short-gap rows (including their receipt) spend surplus credit.
-        # The replay above still prices all of them in its total flash traffic.
-        ordinary_gap_minute = gap_minute - per_minute[5]["video_short"] - per_minute[5]["short_overflow"]
-        required = ordinary_gap_minute + per_minute[5]["stall"] + max(busy)
-        hour_credit = max(0, required - self.BUDGET_PER_MINUTE) * 60
-        print(f"core hour uses {hour_credit}/{burst - reserve} B of ordinary burst credit", flush=True)
-        headroom = (burst - reserve) // 60 + self.BUDGET_PER_MINUTE - required
-        # Also price an exceptional hour in which both drop counters, BCA and
-        # a non-additive aggregate have to be written in every bad minute.
-        full_fields = sum(max(len(match[0]) for r in rows if (match := re.search(pattern, r))) for pattern in
-                          (rb" bca=\S+", rb" rx_drops=\S+", rb" tx_drops=\S+", rb" cpu=\S+"))
-        print(f"core minute {required} B; headroom {headroom} B/min; "
-              f"with all optional counters changing {headroom - full_fields} B/min", flush=True)
-        self.assertGreaterEqual(headroom - full_fields, 0)
-        self.assertLessEqual(hour_credit, burst - reserve)
+        self.assertEqual([m for m in range(1, 31) if per_minute[m]["irq"]], list(range(5, 31, 5)))
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):
         """The first drive (cmu-20261124) refused 70 detail rows and 9 others after its fatal stall: the

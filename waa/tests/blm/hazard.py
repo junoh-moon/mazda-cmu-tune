@@ -47,12 +47,12 @@ def _connect(port, rcvbuf=None):
 
 def _stop_metrics(r, mark):
     t = r.text("blm")[mark:]
-    a = re.search(r"StopSession: AAP session stop  @(\d+)", t)
-    b = re.search(r"StopSession: aap_stop_session returns (\d+)  @(\d+)", t)
+    a = re.search(r"StopSession: AAP session stop  @(-?\d+)", t)
+    b = re.search(r"StopSession: aap_stop_session returns (\d+)  @(-?\d+)", t)
     ages = [int(x) for x in re.findall(r"PEER ping-outstanding age=(\d+)ms", t, re.M)]
     lats = [int(x) for x in re.findall(r"PEER ping done=\d+ lat=(-?\d+)ms", t, re.M)]
     return {
-        "stop_ms": int(b.group(2)) - int(a.group(1)) if a and b else None,
+        "stop_ms": (int(b.group(2)) - int(a.group(1))) & 0xffffffff if a and b else None,
         "stop_result": int(b.group(1)) if b else None,
         "worst_ping_ms": max(ages + lats) if ages + lats else None,
         "pings_completed": len(lats),
@@ -145,7 +145,7 @@ def level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, 
         if not self_ended:
             r.ctl("end")
         res = _finish(r, mark)
-        d = re.search(r"eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=(\d+)  @(\d+)", r.text("blm")[mark:])
+        d = re.search(r"eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=(\d+)  @(-?\d+)", r.text("blm")[mark:])
         res["receiver_send_queue"] = _peak(samples)
         res["receiver_ended_itself"] = self_ended
         if d:

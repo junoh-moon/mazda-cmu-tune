@@ -263,6 +263,8 @@ def race_selftest():
                         "op=pthread_mutex_lock obj=0x9 arg=0 owner=200 from peer_stubs.so+0x1 (x)", _RACE_DUMP)
     return {
         "stock race signature credited": bool(race_dumps(_RACE_DUMP)),
+        "credited with negative stamps (32-bit ms after 24.8 days of uptime)": bool(race_dumps(
+            _RACE_DUMP.replace("@10 ", "@-1797467296 ").replace("@11 ", "@-1797467295 "))),
         "no other thread read the reply": not race_dumps(no_reader),
         "reply read only before the request": not race_dumps("\n".join(read_before)),
         "worker hung on a mutex (not libdbus)": not race_dumps(mutex_hang),
@@ -558,7 +560,7 @@ def dbus_reply_race(text):
     if not m or "op=dbus_pending_call_block" not in dump:
         return None
     worker, fd = m.group(1), int(m.group(2), 16)
-    io = re.findall(rf"PEER block   io fd={fd} @(\d+) tid=(\d+) (\S+) (-?\d+)", dump)
+    io = re.findall(rf"PEER block   io fd={fd} @(-?\d+) tid=(\d+) (\S+) (-?\d+)", dump)
     sends = [i for i, e in enumerate(io) if e[1] == worker and e[2] == "sendmsg"]
     if not sends:
         return None
@@ -861,9 +863,9 @@ def shutdown(r, ok, label, port=None):
         raise Fail_(r, f"shutdown {label}: {e}\n{text[-3000:]}")
     how = "clean exit 0" if res == "clean" else \
         f"then the stock conn_poll double free ({res.split(':')[1]}; positively identified, also without the shim)"
-    t0 = re.search(r"ServiceTerm: Terminating AAPA Service  @(\d+)", text)
-    d = re.search(r"aap_destroy_session returns 0  @(\d+)", text)
-    label = f"{label} (ServiceTerm -> destroy {int(d.group(1)) - int(t0.group(1))} ms)" if t0 and d else label
+    t0 = re.search(r"ServiceTerm: Terminating AAPA Service  @(-?\d+)", text)
+    d = re.search(r"aap_destroy_session returns 0  @(-?\d+)", text)
+    label = f"{label} (ServiceTerm -> destroy {(int(d.group(1)) - int(t0.group(1))) & 0xffffffff} ms)" if t0 and d else label
     who = "absent" if label.startswith("absent") else "the shim " + label
     extra = "" if c0 is None or c1 is None else f", shim answered {c1 - c0} commands after destroy"
     ok("L4", f"shutdown with {who}: ServiceRun -> ServiceTerm -> UnInit -> aap_destroy_session, {how}; "
@@ -873,12 +875,13 @@ def shutdown(r, ok, label, port=None):
 
 def _service_stop(r, mark, timeout=60):
     """ms from the stop request to ServiceTerm's start and to aap_destroy_session (BLM log clock)."""
-    t = r.wait("blm", r"aap_destroy_session returns 0  @(\d+)", timeout, mark)
+    t = r.wait("blm", r"aap_destroy_session returns 0  @(-?\d+)", timeout, mark)
     text = r.text("blm")[mark:]
-    stop = re.search(r"PEER stop requested  @(\d+)", text)
-    term = re.search(r"ServiceTerm: Terminating AAPA Service  @(\d+)", text)
-    return (int(term.group(1)) - int(stop.group(1)) if term and stop else None,
-            int(t.group(1)) - int(stop.group(1)) if stop else None)
+    stop = re.search(r"PEER stop requested  @(-?\d+)", text)
+    term = re.search(r"ServiceTerm: Terminating AAPA Service  @(-?\d+)", text)
+    # the ARM BLM's 32-bit ms stamps go negative after 24.8 days of host uptime: differences modulo 2^32
+    return ((int(term.group(1)) - int(stop.group(1))) & 0xffffffff if term and stop else None,
+            (int(t.group(1)) - int(stop.group(1))) & 0xffffffff if stop else None)
 
 
 def stop_without_init(r, ok):

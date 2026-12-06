@@ -83,5 +83,9 @@ session-start AddMatch for `Veh_V_ActlEng`, the outcome of the stock libdbus
 continues after it. The daemon's activation cutoff, CONNECTED + 15 s, moves
 once to CONNECTED + 30 s while the BLM's StartBtConnection has not been seen
 (`activation_extend reason=no-btstart`), so the wireless session survives the
-stall too; the case requires that. Evidence:
+stall too; the case requires that: the stall pinned at 25 s (`WAA_BT_STALL_MS`
+is overridden), one `activation_extend` row at the 15 s cutoff and the send
+after it. E3 and E7-late-hf accept a send after 15 s only under the same rule
+(a classified stock-race dump in that attempt, one `activation_extend` row,
+the send before CONNECTED + 30 s). Evidence:
 `private/research/wireless-aa-20261118/codex-20261126/e2e-dbus-race/REPORT.md`.

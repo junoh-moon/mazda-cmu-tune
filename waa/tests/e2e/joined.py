@@ -451,6 +451,7 @@ FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive 
 FIRST_CHECK_MS = 2000       # the first check without the BLM's StartBtConnection: CONNECTED + 2 s (upper bound)
 RECHECK_MS = 1000           # later checks every second while the peer is unconfirmed
 ACTIVATION_DEADLINE_MS = 15000  # CONNECTED + 15 s: activation-timeout
+EXTENDED_DEADLINE_MS = 30000  # moved once to CONNECTED + 30 s while the BLM's StartBtConnection is missing
 SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 ms tick
 
 
@@ -468,6 +469,14 @@ def observed_poll(r, connected, n):
     return polls()[n - 1]
 
 
+def stalled_ok(r, mark, dm, sent_ms):
+    """A send after the 15 s cutoff is right only when the stock libdbus reply race (E11 injects its outcome)
+    held the BLM in this attempt (a positively classified block dump since mark), the daemon moved its cutoff
+    once (activation_extend) and the send came before the moved cutoff."""
+    return (bool(chain.race_dumps(r.text("blm")[mark:])) and sent_ms < EXTENDED_DEADLINE_MS and
+            r.logs_only()[dm:].count("activation_extend reason=no-btstart") == 1)
+
+
 def stock_order(r, mark, dm, attempt_ms):
     """adv3 codex-a: the fallback answers the BLM's own StartBtConnection, so the stock order must hold:
     video sink setup (BLM) <= StartBtConnection (shim bt-signal a=0x2, btstart=1) <= activation_fallback
@@ -479,7 +488,7 @@ def stock_order(r, mark, dm, attempt_ms):
     log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
                   if (r.rig.tmp / "waa" / f).is_file())
     daemon = r.logs_only()[dm:]
-    sink = re.search(r"ReceiveVideoSinkSetup: Receive VideoSinkSetup callback\s+@(\d+)", blm)
+    sink = re.search(r"ReceiveVideoSinkSetup: Receive VideoSinkSetup callback\s+@(-?\d+)", blm)
     floor = attempt_ms & 0xffffffff
     accepts = [int(t) for t in re.findall(r"^\d+ ev @(\d+) status a=0x303\b", log, re.M) if int(t) >= floor]
     if not accepts:
@@ -489,7 +498,7 @@ def stock_order(r, mark, dm, attempt_ms):
     sent = re.search(r"^(\d+) activation_fallback sent=1 ", daemon, re.M)
     act = [t for t in re.findall(r"^\d+ ev @(\d+) activated a=0x1\b", log, re.M) if int(t) >= since]
     proj = re.search(r"^(\d+) projection_activated ", daemon, re.M)
-    order = [("BLM video sink setup", int(sink[1]) & 0xffffffff if sink else None),
+    order = [("BLM video sink setup", int(sink[1]) & 0xffffffff if sink else None),  # signed on the ARM BLM
              ("shim StartBtConnection", int(start[0]) if start else None),
              ("daemon fallback sent", int(sent[1]) & 0xffffffff if sent else None),
              ("shim activated", int(act[0]) if act else None),
@@ -678,9 +687,10 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", shim_log(), re.M)
                  if int(t) >= (connected & 0xffffffff)]
         lag = (sent_at & 0xffffffff) - owned[0] if owned else None
-        # E11: the stalled stock worker gives its start only after the 25 s stall; until then every check
-        # skips for the missing start, and the send must still follow that start promptly
-        stalled = r.variant == "E11-stock-stall" and all(m[2] == "btstart" for m in skips)
+        # the stock stall (E11, or the libdbus reply race itself in any case) gives the start only after about
+        # 25 s; until then every check skips for the missing start, and the send must still follow that start
+        # promptly, within the extended cutoff
+        stalled = stalled_ok(r, mark, dm, sent_ms) and all(m[2] == "btstart" for m in skips)
         require((stalled or not skips and sent_ms < FIRST_CHECK_MS) and lag is not None and 0 <= lag <= SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection (want at most "
                 f"{SLACK_MS}, before the +{FIRST_CHECK_MS} ms upper bound), skips {skips}")
@@ -707,7 +717,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         first_skip = int(skips[0][3]) if skips else -1
         require(skips and all(m[2] == "not-connected" for m in skips) and
                 0 <= first_skip <= FIRST_CHECK_MS + SLACK_MS and
-                sent_ms >= first_skip + RECHECK_MS and sent_ms < ACTIVATION_DEADLINE_MS,
+                sent_ms >= first_skip + RECHECK_MS and (sent_ms < ACTIVATION_DEADLINE_MS or stalled_ok(r, mark, dm, sent_ms)),
                 f"late Handsfree: skips {skips}, sent at CONNECTED+{sent_ms} ms")
     r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
     r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
@@ -772,6 +782,7 @@ V3_PCM = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=pcm own_
 # E11: the BLM call that the stock libdbus reply race stalled in both gate failures of 2026-12-06 (an AddMatch
 # of a vehicle-data callback registered at session start, libjcidbus+0x8630); blocktrace.h WAA_BT_STALL_MATCH
 STALL_RULE = "Veh_V_ActlEng"
+STALL_MS = 25000  # libdbus's default reply timeout, the length of the race's stall
 
 
 def exercise(r, args, product, scenario):
@@ -784,6 +795,11 @@ def exercise(r, args, product, scenario):
         # wireless session survives it like a wired one (same phone link, activation after the stall).
         os.environ["WAA_BT_STALL_MATCH"] = STALL_RULE
         r.stack.callback(os.environ.pop, "WAA_BT_STALL_MATCH", None)
+        # pinned: a shorter stall would end before the 15 s cutoff and prove nothing about the extension
+        saved = os.environ.get("WAA_BT_STALL_MS")
+        os.environ["WAA_BT_STALL_MS"] = str(STALL_MS)
+        r.stack.callback(lambda: os.environ.pop("WAA_BT_STALL_MS", None) if saved is None else
+                         os.environ.__setitem__("WAA_BT_STALL_MS", saved))
         r.races_before = len(chain.RACES)
         scenario = "E1"
     r.selftest_fail = scenario == "E2-aac-fail"
@@ -934,6 +950,16 @@ def exercise(r, args, product, scenario):
         end = re.search(r"^PEER injected-stall end fd=\d+ ms=(\d+)", r.text("blm"), re.M)
         require(end, "E11: the injected 25 s worker stall did not run (rule not seen at session start)")
         require(len(chain.RACES) > r.races_before, "E11: the stall was not classified as the stock race")
+        require(int(end[1]) == STALL_MS, f"E11: the stall ran {end[1]} ms, not the pinned {STALL_MS} ms")
+        # the stall must cross the original cutoff, and the daemon must move it exactly once
+        daemon = r.logs_only()[actor.dm:]
+        ext = re.findall(r"^\d+ activation_extend reason=no-btstart connected_ms=(\d+)", daemon, re.M)
+        sent = re.search(r"^\d+ activation_fallback sent=1 connected_ms=(\d+)", daemon, re.M)
+        require(len(ext) == 1 and ACTIVATION_DEADLINE_MS <= int(ext[0]) <= ACTIVATION_DEADLINE_MS + SLACK_MS and
+                sent and ACTIVATION_DEADLINE_MS < int(sent[1]) < EXTENDED_DEADLINE_MS and
+                "activation_timeout" not in daemon,
+                f"E11: want one activation_extend at the 15 s cutoff and the send after it, got extend {ext}, "
+                f"sent {sent and sent[1]}")
         print(f"STOCK-STALL survived: worker stalled {end[1]} ms at session start, same phone link activated",
               flush=True)
     if scenario == "E2":

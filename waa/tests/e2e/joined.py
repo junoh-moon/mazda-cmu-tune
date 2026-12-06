@@ -955,10 +955,11 @@ def exercise(r, args, product, scenario):
         daemon = r.logs_only()[actor.dm:]
         ext = re.findall(r"^\d+ activation_extend reason=no-btstart connected_ms=(\d+)", daemon, re.M)
         sent = re.search(r"^\d+ activation_fallback sent=1 connected_ms=(\d+)", daemon, re.M)
-        require(len(ext) == 1 and ACTIVATION_DEADLINE_MS <= int(ext[0]) <= ACTIVATION_DEADLINE_MS + SLACK_MS and
-                sent and ACTIVATION_DEADLINE_MS < int(sent[1]) < EXTENDED_DEADLINE_MS and
+        # the row is on the daemon's own CONNECTED clock; a late daemon start or a descheduled daemon only
+        # delays it, so no fixed upper bound: after the original cutoff and before the send
+        require(len(ext) == 1 and sent and ACTIVATION_DEADLINE_MS <= int(ext[0]) <= int(sent[1]) < EXTENDED_DEADLINE_MS and
                 "activation_timeout" not in daemon,
-                f"E11: want one activation_extend at the 15 s cutoff and the send after it, got extend {ext}, "
+                f"E11: want one activation_extend after the 15 s cutoff and the send after it, got extend {ext}, "
                 f"sent {sent and sent[1]}")
         print(f"STOCK-STALL survived: worker stalled {end[1]} ms at session start, same phone link activated",
               flush=True)

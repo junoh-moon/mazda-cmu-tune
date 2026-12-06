@@ -416,7 +416,10 @@ class Install(unittest.TestCase):
         # 2026-12-06: the phone Bluetooth channel (menu 11) left; its lines with it.
         phone = lambda text: re.sub(r"(?m)^(Phone Bluetooth channel prepared, OFF .*|Experimental: 11 phone Bluetooth OFF\.|"
                                     r"To turn it on: menu 11, then 5\.|실험 기능 휴대폰 블루투스는 꺼짐입니다\.|켜려면 메뉴 11, 그다음 5\.)\n", '', text)
-        self.assertEqual(free(added(r_new.stdout)), free(phone(rule(r_old.stdout))))
+        # Its two 1 MiB logs left the space check with it (review-cand2-1614 finding 2).
+        imu_logs = lambda text: re.sub(r'required_kib=(\d+) remaining_log_kib=(\d+)', lambda m: 'required_kib=%d remaining_log_kib=%d' % (
+            int(m.group(1)) - 2048, int(m.group(2)) - 2048), text)
+        self.assertEqual(free(added(r_new.stdout)), free(imu_logs(phone(rule(r_old.stdout)))))
         self.assertEqual(r_new.stderr, r_old.stderr)
         # Installed tools: every one is its bundle's file byte for byte, and
         # the ones this change did not touch are equal across both installs.
@@ -1079,14 +1082,52 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.select(4), self.i.candidate())
         self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
-    def check_cut_during_update(self, cut):
+    def install_release(self, tag, installed_guard):
+        """Menu 1 of an earlier release: its packaging scripts on the stick and
+        its real guard (a host build from the tag) installed; the next start
+        is wireless. The stick then carries this tree's scripts again."""
+        def show(path):
+            return subprocess.check_output(['git', 'show', '%s:./%s' % (tag, path)], cwd=REPO)
+        build = self.root.parent / ('release-' + tag)
+        for path in ('src/guard/guard.cpp', 'src/runtime/sha256.h', 'src/runtime/sha256.cpp'):
+            (build / path).parent.mkdir(parents=True, exist_ok=True)
+            (build / path).write_bytes(show(path))
+        old = build / 'guard'
+        subprocess.run(shlex.split(os.environ.get('GUARD_CXX', 'g++')) +
+                       ['-std=c++11', '-DMX5DR_GUARD_TESTING', str(build / 'src/guard/guard.cpp'),
+                        str(build / 'src/runtime/sha256.cpp'), '-o', str(old)], check=True)
+        # Only the scripts that changed since: the fixture edits some others.
+        names = subprocess.check_output(['git', 'diff', '--name-only', '--relative', '--diff-filter=M', tag, '--', 'packaging/'],
+                                        cwd=REPO, text=True).splitlines()
+        current = {}
+        for name in names:
+            stick = self.bundle / Path(name).name
+            if stick.is_file() and stick.suffix != '.md':
+                current[stick] = stick.read_bytes()
+                stick.write_bytes(show(name))
+        with patch.dict(globals(), GUARD=old):
+            self.i.install(target=True)
+        for stick, data in current.items():
+            stick.write_bytes(data)
+        shutil.copy2(old, installed_guard)
+        self.boot(1)
+        selected = subprocess.run([installed_guard, 'select', '/jci/sm/sm.conf'],
+                                  env=dict(self.env, MX5DR_GUARD_ROOT=str(self.root)), capture_output=True, text=True)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(Path(selected.stdout.strip()).read_text(), self.i.candidate())
+        self.assertTrue((self.base / 'bt-off').is_file())   # that release's guard needs it for wireless
+
+    def check_cut_during_update(self, cut, release=None):
         # Kill install.sh without its exit trap. Exercise the installed guard
         # entry with the real host guard that normally stands in for the
         # fixture's synthetic ARM binary at install time.
-        self.menu1()
-        candidate = self.i.candidate()
         installed_guard = self.base / 'guard/mx5dr-guard'
-        shutil.copy2(self.guard, installed_guard)
+        if release:
+            self.install_release(release, installed_guard)
+        else:
+            self.menu1()
+            shutil.copy2(self.guard, installed_guard)
+        candidate = self.i.candidate()
         lib = self.bundle / 'libmx5dr.so'
         lib.write_bytes(lib.read_bytes() + b'updated payload')
         self.i.fx.set_payload_hash()
@@ -1126,6 +1167,42 @@ class WithGuard(unittest.TestCase):
 
     def test_cut_during_pending_transaction_keeps_wireless(self):
         self.check_cut_during_update('installed.txt')
+
+    def test_cut_during_an_update_from_v1613_keeps_wireless(self):
+        """review-cand2-1614 finding 1: the update removes bt-off; the v1.6.13
+        guard its recovery puts back refuses wireless without it (imu_on)."""
+        self.check_cut_during_update('installed.txt', release='v1.6.13')
+
+    def test_kept_stock_logs_count_toward_their_allowance(self):
+        """review-cand2-1614 finding 2: 8 MiB of kept stock logs and 228,300 KiB
+        free. v1.6.13 turned wireless on there and its update must too: the
+        kept segments already hold that part of the 32 MiB allowance, and the
+        removed phone channel writes no logs."""
+        def extra():
+            r = subprocess.run(['sh', str(REPO / 'packaging/waa_space.sh')], env=self.env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return int(r.stdout)
+        empty = extra()
+        state = self.root / 'data_persist/waa'
+        state.mkdir(mode=0o700)
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+        for i in range(128):
+            name = '%06d.2f000001-1234-4234-8234-0123456789ab.log_%04d.tar.gz' % (i + 1, i)
+            (keep / name).write_bytes(bytes(65536))
+        (keep / '.000129.2f000001-1234-4234-8234-0123456789ab.log_0128.tar.gz.part').write_bytes(bytes(65536))
+        self.assertEqual(empty - extra(), 8 * 1024 * 1024)
+        fake = self.root.parent / 'df-228300'
+        fake.mkdir()
+        (fake / 'df').write_text('#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
+                                 'echo "fake 99999999 1 228300 1% /"\n')
+        (fake / 'df').chmod(0o755)
+        with patch.dict(os.environ, PATH=str(fake) + os.pathsep + os.environ['PATH']):
+            self.install_release('v1.6.13', self.base / 'guard/mx5dr-guard')
+            r = self.i.install(target=True)
+        self.assertEqual(self.i.prepare_record().splitlines()[-1], 'reason=ok', r.stdout)
+        self.assertEqual(self.select(2), self.i.candidate())
 
     def test_unknown_guard_capability_is_unresolved(self):
         """codex16 item 2: a guard whose bytes cannot be read is not 'legacy':

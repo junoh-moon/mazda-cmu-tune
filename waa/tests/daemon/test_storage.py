@@ -2344,6 +2344,10 @@ class Storage(unittest.TestCase):
                     re.finditer(r'\bnote\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', text)]
             fmts = [f for f in fmts if f.startswith(kind + " ")]
             self.assertTrue(fmts, kind)
+            if kind == "stream-aac3":
+                # The full early/end form includes every minute counter plus the gap and identity fields.
+                fmts = [f for f in fmts if f.startswith("stream-aac3 gen=")]
+                self.assertTrue(fmts)
             if kind == "stream-aac2":
                 # SPEC3: the four new keys belong to the second evidence row, at the real 7/10-digit
                 # widths the preload prints (U7/L10), not the older conservative 8/11/12 classes.

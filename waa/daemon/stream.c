@@ -82,6 +82,8 @@ enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, 
 static char g_state_line[4096]; /* H2/H3: this session's state line, for the additive preload keys */
 static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
 static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
+/* Last admitted music receive sample, including its producer and transport. */
+static char last_aac3[384];
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
@@ -745,6 +747,7 @@ static void pcm_run_sample(const struct stream_in *in)
 int stream_offer_start(void)
 {
     long long s, p, g, u, w;
+    *last_aac3 = 0;
     counters(base, &s, &p, &g, &base_gap_at, &u, &w);
     if (s > base_start) base_start = s;
     if (base[K_SESS] > 0)
@@ -961,13 +964,17 @@ void stream_verdict_check(const char *session)
                    devnz, act);
 }
 
+static const char *minute_session(const char *session)
+{
+    return !strcmp(session, "wired") ? " session=wired" : "";
+}
+
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
  * each minute sample and at the session's end. `idle_err` is the idle stock player's EOS/parser counter in
  * an own session: it is NOT a decoder fault and is never added to aac_err. */
 static void stream_aac_rows(const struct stream_in *in, const char *when, const char *session)
 {
-    const char *tail = !strcmp(when, "minute") ? " sample=minute"
-                     : !strcmp(when, "early") ? " sample=early" : "";
+    const char *tail = !strcmp(when, "early") ? " sample=early" : "";
     if (!strcmp(in->advert, "-") && !strcmp(in->path, "-") && !in->own_units && !in->own_pcm && !in->rescued &&
         !in->switched && !strcmp(in->verdict, "-") && !strcmp(in->offer_why, "-") && !in->own_wait && !*when)
         return;
@@ -1029,7 +1036,7 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
                     at += snprintf(row + at, sizeof row - (size_t)at, " %s", tok[i]);
                     any = 1;
                 }
-            if (any && note("%s session=%s%s", row, session, tail))
+            if (any && note("%s%s", row, minute_session(session)))
                 memcpy(base + first, tok + first, count * sizeof *tok);
         }
         return;
@@ -1074,24 +1081,29 @@ static void stream_histogram_row(const struct stream_in *in, const char *when, c
 static void stream_aac3_row(const struct stream_in *in, const char *when, const char *session)
 {
     stream_histogram_row(in, when, session);
+    /* The prefix scopes the comparison. Only the measured fields go on the minute row. */
+    char sample[sizeof last_aac3];
+    int prefix = snprintf(sample, sizeof sample, "%s/%lld/%s ", in->gen, in->sess, session);
+    char *fields = sample + prefix;
+    snprintf(fields, sizeof sample - (size_t)prefix,
+             "starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld act_ms=%lld act_max=%lld "
+             "own_fail=%s own_nz0=%lld pcm_vote=%d", in->starts, in->stops, in->rx, in->aac_bytes,
+             in->pcm_bytes, in->act_ms, in->act_max, in->own_fail, in->own_nz0, in->pcm_run);
     if (!strcmp(when, "minute")) {
-        /* H3/C4: only the session constants (gen, sess, pi) go in the early and end rows; every changing
-         * field is here, so a drive ended by a power cut keeps them to its last minute */
-        /* the arrival gaps (audio_ms gap200 gap1000 gap_max gap_at) are not repeated here: the minute's agap
-         * row carries the playing time, the counts and every gap of 100 ms or more with its time
-         * (stream_gap_rows); the early and end rows keep them */
-        note("stream-aac3 starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld act_ms=%lld act_max=%lld "
-             "own_fail=%s own_nz0=%lld pcm_vote=%d sample=%s session=%s",
-             in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->act_ms, in->act_max, in->own_fail,
-             in->own_nz0, in->pcm_run, when, session);
+        if (strcmp(last_aac3, sample) && note("stream-aac3 %s%s", fields, minute_session(session)))
+            strcpy(last_aac3, sample);
         return;
     }
-    note("stream-aac3 gen=%s sess=%lld starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld "
+    int wrote = note("stream-aac3 gen=%s sess=%lld starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld "
          "audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%lld act_ms=%lld act_max=%lld "
          "own_fail=%s own_nz0=%lld pi=%d pcm_vote=%d sample=%s session=%s",
          in->gen, in->sess, in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->audio_ms,
          in->gap200, in->gap1000, in->gap_max, in->gap_at, in->act_ms, in->act_max, in->own_fail,
          in->own_nz0, in->pi, in->pcm_run, when, session);
+    if (!strcmp(when, "end"))
+        *last_aac3 = 0;
+    else if (wrote)
+        strcpy(last_aac3, sample);
 }
 
 /* H3: the slot-repair/configuration evidence once at the early sample and at
@@ -1484,8 +1496,11 @@ void stream_minute_row(const char *session)
     long long v[NKEYS];
     g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
     stream_gap_rows();
-    if (!gather(&in, v, 1, 1, session))
+    if (!gather(&in, v, 1, 1, session)) {
+        if (*last_aac3 && note("stream-aac3 state=unavailable%s", minute_session(session)))
+            *last_aac3 = 0;
         return;
+    }
     stream_aac_rows(&in, "minute", session);
     stream_aac3_row(&in, "minute", session);
     stream_setup_check(&in, session, 1);

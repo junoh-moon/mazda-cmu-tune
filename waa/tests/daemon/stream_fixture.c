@@ -1358,14 +1358,33 @@ static void minute_rows(void)
      * fields on stream-aac3 instead (stops rx pcm_bytes act_max own_fail pcm_vote) */
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 rescued=140 resc_ok=140 resc_wait=0 verdict=- "
-                  "verdict_why=- offer_why=- session=wireless sample=minute") &&
+                  "verdict_why=- offer_why=-\n") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
                   "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 "
-                   "idle_err=0 session=wireless sample=minute") &&
+                   "idle_err=0\n") &&
           /* the arrival gaps are on the minute's agap row, not repeated on the minute stream-aac3 */
           has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 act_ms=-1 act_max=-1 own_fail=- "
-                  "own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
+                  "own_nz0=0 pcm_vote=0\n"),
           "no minute stream-aac row with every SPEC2 key");
+    stream_minute_row("wireless");
+    CHECK(count_rows(" stream-aac3 starts=") == 1, "unchanged minute repeated its receive counters");
+    put(aac, "aacfix=1 gen=4242 sess=1 own_rx=1 own_fail=build\n");
+    stream_minute_row("wireless");
+    CHECK(count_rows(" stream-aac3 starts=") == 2 && has_row(" stops=0 rx=1 "),
+          "changed minute lost its receive counters");
+    put(aac, "aacfix=1 gen=4242 sess=2 own_rx=1 own_fail=build\n");
+    stream_minute_row("wireless");
+    CHECK(count_rows(" stream-aac3 starts=") == 3, "new producer session lacks a baseline");
+    stream_offer_start();
+    stream_minute_row("wired");
+    CHECK(has_row("pcm_vote=0 session=wired\n"), "wired minute lost its session tag");
+    unlink(mode);
+    stream_minute_row("wired");
+    stream_minute_row("wired");
+    CHECK(count_rows(" stream-aac3 state=unavailable session=wired") == 1, "missing mode left stale counters");
+    put(mode, "aac\n");
+    stream_minute_row("wired");
+    CHECK(count_rows("pcm_vote=0 session=wired\n") == 2, "returning mode did not restore counters");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the minute row changed the mode: %s", mode_text());
     printf("ok the minute stream-aac row carries every SPEC2 key and does not judge the mode\n");
@@ -1462,10 +1481,10 @@ static void v3_state(void)
     stream_minute_row("wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 rescued=0 resc_ok=140 resc_wait=0 verdict=- "
-                  "verdict_why=- offer_why=- session=wireless sample=minute") &&
+                  "verdict_why=- offer_why=-\n") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
                   "win_units=0 win_out=0 xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 "
-                  "idle_err=0 session=wireless sample=minute"),
+                  "idle_err=0\n"),
           "a 4088-byte healthy v3 line produced no minute row with every key");
     /* Phase 4's decision stands in v3: aac-he is a strike like aac-dead/aac-unknown-player, recorded
      * under its own verdict_why, and one strike keeps the mode aac. */
@@ -1876,7 +1895,7 @@ static void h6(void)
              "verdict_ms=55555 win_units=235 win_out=0\n");
     stream_minute_row("wireless");
     CHECK(has_row("sess=2 advert=aac path=none own_units=0 own_pcm=0") &&
-          has_row("verdict=prev verdict_why=own-noout offer_why=- session=wireless sample=minute"),
+          has_row("verdict=prev verdict_why=own-noout offer_why=-\n"),
           "a verdict of an earlier session was not marked prev");
     /* a measured zero must stay zero */
     put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_units=142 own_pcm=573440 "
@@ -2410,16 +2429,21 @@ static void aac_refused(void)
     CHECK(!has_row("stream-aac gen=4242") && !has_row("stream-aac2 gen=4242"), "early rows unexpectedly admitted");
     writer_clock += 60000;
     stream_minute_row("wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac") && has_row("stream-aac2 gen=4242 sess=1 verdict_ms="),
+    CHECK(has_row(" stream-aac3 starts=") && has_row("stream-aac gen=4242 sess=1 advert=aac") &&
+          has_row("stream-aac2 gen=4242 sess=1 verdict_ms="),
           "first admitted minute omitted fields from refused early rows");
-    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=7 own_drop=3 verdict=-\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=7 own_drop=3 own_rx=9 verdict=-\n");
     exhaust_key_credit();
     stream_minute_row("wireless");
     CHECK(!has_row("own_units=7") && !has_row("own_drop=3"), "changed values unexpectedly admitted");
     writer_clock += 60000;
     stream_minute_row("wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=1 own_units=7") && has_row("stream-aac2 gen=4242 sess=1 own_drop=3"),
+    CHECK(has_row(" stops=0 rx=9 ") && has_row("stream-aac gen=4242 sess=1 own_units=7") &&
+          has_row("stream-aac2 gen=4242 sess=1 own_drop=3"),
           "admitted delta omitted changes from a refused minute");
+    stream_early_sample("wireless");
+    stream_minute_row("wireless");
+    CHECK(count_rows(" stream-aac3 starts=") == 2, "unchanged receive counters repeated after early sample");
     printf("ok first admitted AAC rows recover values from refused observations\n");
 }
 

@@ -220,7 +220,8 @@ class VideoRows(unittest.TestCase):
             script = ["t 100000", f"s {transport} active", "t 160000",
                       f"s {transport} minute", f"s {transport} end"]
             rows = [r for _, r in self.run_script(script, inputs=data) if r.startswith("input ")]
-            self.assertEqual(rows, [f"input transport={transport} n=4 first=81/-1 frames=1/0 shown=1/0 shown_n=4 late=2 missed=0 win=8 "
+            tag = " transport=wired" if transport == "wired" else ""
+            self.assertEqual(rows, [f"input{tag} n=4 first=81/-1 frames=1/0 shown=1/0 shown_n=4 late=2 missed=0 win=8 "
                                     f"worst=102100/-1/-1/0/0/1000/1000/{net},"
                                     f"102650/550/555/1/1/550/555/{net},101000/81/85/2/3/519/535/{net}"])
             self.assertFalse(any(r.startswith("input ") for _, r in self.run_script(script)))

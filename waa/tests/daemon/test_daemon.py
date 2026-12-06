@@ -5431,28 +5431,28 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.logged("memory transport=wired sample=active kib=")
         self.assertIn("aap_service.456:8000/8200", self.log())
         self.assertIn("jciAAPA.457:7240/-1", self.log())
-        def minute(transport):
+        def minute(tag):
             # The sample header precedes the per-task reads. Keep the fixture
             # counters stable until the daemon finishes measuring this task.
             self.advance(59)
-            self.assertNotIn(f"resources transport={transport} sample=minute", self.log(),
+            self.assertNotIn(f"resources{tag} sample=minute", self.log(),
                              "early minute sample")
             self.advance(1)
             # One task row a minute: the sampled tasks' tick deltas (comm:utime/stime), largest first,
             # tasks without ticks left out (n counts all sampled).
-            wait_for(lambda: re.search(f"task transport={transport} n=\\d+ ticks=aap_service:10/5\n", self.log()))
+            wait_for(lambda: re.search(f"task{tag} n=\\d+ ticks=aap_service:10/5\n", self.log()))
             rows = [int(row.split()[0]) for row in self.log().splitlines()
-                    if f"resources transport={transport} sample=" in row]
+                    if f"resources{tag} sample=" in row]
             length = int(synced.read_text()) if synced.exists() else 0
             durable = (self.state / "daemon.log").read_bytes()[:length].decode()
-            self.assertIn(f"resources transport={transport} sample=minute", durable)
+            self.assertIn(f"resources{tag} sample=minute", durable)
             last_sample_row = next(row for row in reversed(self.log().splitlines())
-                                   if f"transport={transport} " in row)
+                                   if f" task{tag} " in row)
             self.assertIn(last_sample_row + "\n", durable)
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1] - rows[0], 60000)
         counters(15)
-        minute("wired")
+        minute(" transport=wired")
         counters(20)
         self.shim.busy = 0
         self.shim.save()
@@ -5462,19 +5462,19 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
-        self.logged("transport=wireless sample=active")
-        self.logged("memory transport=wireless sample=active kib=")
+        self.logged("resources sample=active")
+        self.logged("memory sample=active kib=")
         (service / "status").write_text("VmRSS: 8400 kB\nVmHWM: 8600 kB\n")
         (self.shim.path / "log").write_text("123 state active\n")
         counters(25)
         time.sleep(0.2)
         self.assertEqual(snap.stat().st_ino if snap.exists() else None, before)
-        minute("wireless")
-        self.assertIn("memory transport=wireless rss_kib=aap_service.456:8400\n", self.log())
+        minute("")
+        self.assertIn("memory rss_kib=aap_service.456:8400\n", self.log())
         self.assertNotIn("memory transport=wired rss_kib=", self.log())
         # Interrupts: the counts at the start (one row each, with the name), then the minute's increase.
         self.assertIn("irq transport=wired d=-\n", self.log())
-        self.assertIn("irq transport=wireless d=-\n", self.log())
+        self.assertIn("irq d=-\n", self.log())
         wait_for(lambda: "123 state active" in snap.read_text())
         counters(30)
         (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
@@ -5483,32 +5483,32 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.advance(10)
         tcp.close()
         self.logged("finish reason=disconnected")
-        self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
-        for transport in ("wireless", "wired"):
+        self.assertIn("tcp in_segs=120 out_segs=121 retrans_segs=-1", self.log())
+        for tag in ("", " transport=wired"):
             self.assertIn(
-                f"transport={transport} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=460800",
+                f"resources{tag} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=460800",
                 self.log(),
             )
             # One cpu row: each CPU line's delta (user,nice,system,idle,iowait,irq,softirq,steal).
-            self.assertRegex(self.log(), f"cpu transport={transport} elapsed_ms=\\d+ cpu=5,0,0,0,0,0,5,0 "
+            self.assertRegex(self.log(), f"cpu{tag} elapsed_ms=\\d+ cpu=5,0,0,0,0,0,5,0 "
                                          "cpu0=5,0,0,0,0,0,5,0\n")
-            self.assertRegex(self.log(), f"task transport={transport} n=4 ticks=aap_service:10/5\n")
-            rss = "8000/8200" if transport == "wired" else "8400/8600"
+            self.assertRegex(self.log(), f"task{tag} n=4 ticks=aap_service:10/5\n")
+            rss = "8000/8200" if tag else "8400/8600"
             end = next(row for row in self.log().splitlines()
-                       if f"memory transport={transport} sample=end kib=" in row)
+                       if f"memory{tag} sample=end kib=" in row)
             for entry in (f"aap_service.456:{rss}", "hostapd.459:1800/-1", f"waa-daemon.{self.daemon.pid}:652/-1"):
                 self.assertIn(entry, end.split("kib=")[1].split(","))
 
             for expected in (
-                "wlan transport=%s rx_bytes=5000000000 rx_packets=72 rx_drops=0 tx_bytes=99 tx_packets=18 tx_drops=-1",
-                "tcp transport=%s in_segs=80 out_segs=75 retrans_segs=4",
-                "irq transport=%s irq=45 count=153", "irq transport=%s irq=50 count=19",
-                "irq transport=%s irq=61 count=56",
+                "wlan%s rx_bytes=5000000000 rx_packets=72 rx_drops=0 tx_bytes=99 tx_packets=18 tx_drops=-1",
+                "tcp%s in_segs=80 out_segs=75 retrans_segs=4",
+                "irq%s irq=45 count=153", "irq%s irq=50 count=19",
+                "irq%s irq=61 count=56",
             ):
-                self.assertIn(expected % transport, self.log())
-            self.assertNotIn(f"irq transport={transport} irq=90", self.log())
+                self.assertIn(expected % tag, self.log())
+            self.assertNotIn(f"irq{tag} irq=90", self.log())
             self.assertNotIn("pid=458", self.log())
-        self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
+        self.assertIn("tcp in_segs=120 out_segs=121 retrans_segs=-1", self.log())
 
     def radio_session_fixture(self, debugfs=True):
         """What the car offers a wireless session to measure (perf-20261122)."""
@@ -5616,13 +5616,13 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.addCleanup(tcp.close)
-        self.logged("resources transport=wireless sample=active")
+        self.logged("resources sample=active")
         self.logged("hfp_source exists=1 readable=1 first=closed")
         self.logged("radio_assoc flags=")
         self.bca_cmd("signal 6 3 7 100 -")
         self.logged("bca service=6 status=3")
         self.write_video(state.parent, 1, 0, 1, 30)
-        start = int(re.search(r"(?m)^(\d+) resources transport=wireless sample=active", self.log())[1])
+        start = int(re.search(r"(?m)^(\d+) resources sample=active", self.log())[1])
         (state.parent / "gaps").write_text(
             f"gaps=1 pid=4242 rseq=1\n1 {start} {start+1000} 1000 1 1 0 100 0 1 0 -\n")
         self.advance(1)
@@ -5649,7 +5649,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.addCleanup(self.happy(link).close)
-        self.logged("resources transport=wireless sample=active")
+        self.logged("resources sample=active")
         self.bca_cmd("signal 6 3 7 100 -")
         self.logged("bca service=6 status=3")
         self.advance(60)
@@ -5685,7 +5685,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.addCleanup(self.happy(link).close)
-        self.logged("transport=wireless sample=active")
+        self.logged("resources sample=active")
 
     def test_call_link_refuses_another_library(self):
         """The voice-link row (calllink.c) on the wireless second, with the stack's pid of the boot record:
@@ -5760,7 +5760,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
-        self.logged("transport=wireless sample=active")
+        self.logged("resources sample=active")
         self.logged("hfp_source exists=1 readable=1 first=closed card=ok\n")
         wait_for(lambda: samples.read_text().count("\n") == 1)
         # Once per association, from debugfs: values only, never the address.
@@ -5832,13 +5832,13 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         self.logged("wlfw fx=-/-/-/-/- rd=0/0\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.assertEqual(sum(p.endswith("/asound/cards") for p in sampled()), 1, sampled())
-        self.assertIn("irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
-        self.logged("irq transport=wireless d=33:1800\n")
+        self.assertIn("irq irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
+        self.logged("irq d=33:1800\n")
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")
         # Every phase's resources row carries the daemon's own CPU since its start.
         # ... the log writer's stalls since the previous resources row (logw=<n over 50 ms>/<longest ms>) and
         # the SoC temperature where a thermal zone is readable (this host's own, if it has one).
-        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+ logw=\d+/\d+"
+        self.assertRegex(self.log(), r"resources sample=minute .* self_ms=\d+ logw=\d+/\d+"
                                      r"( temp_c=-?\d+ temp_ms=\d+)?\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
@@ -5898,7 +5898,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
-        self.logged("transport=wireless sample=active")
+        self.logged("resources sample=active")
         self.advance(60)
         self.logged("link kbps=")
         row = next(r for r in self.log().splitlines() if " link kbps=" in r)
@@ -5956,7 +5956,7 @@ awk -v now="$WAA_TEST_BOOT_S.00" 'NR == 2 { $2 = now } { print }' "$1" > "$1.tes
         log = self.log()
         rows = [r.split(" ", 1)[1] for r in log.splitlines()]
         for kind in ("projection_activated ", "tcp_accepted source=starting", "shim_ended ", "stream ", "vwin ",
-                     "video_session ", "link ", "resources transport=wireless sample=end", "finish reason=disconnected"):
+                     "video_session ", "link ", "resources sample=end", "finish reason=disconnected"):
             self.assertEqual(sum(r.startswith(kind) for r in rows), 4, kind)
         # every AP status call of a dial says how long it took (checklist S3), not only a slow or failed one
         status = [r for r in rows if r.startswith("ap_cmd action=status ")]

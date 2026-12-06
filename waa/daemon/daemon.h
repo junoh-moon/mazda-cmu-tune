@@ -83,6 +83,7 @@ int save_record(const struct record *r);
 int credentials(char ssid[33], char key[64]);
 long available_kib(void);
 enum sample_point { SAMPLE_ACTIVE, SAMPLE_MINUTE, SAMPLE_END };
+const char *measurement_transport(const char *transport);
 void resource_sample(const char *transport, enum sample_point point);
 void resource_point(const char *label);
 int link_tick(int64_t *until); /* one when this pass sampled the wireless second */

@@ -100,10 +100,10 @@ check 'guard: read error after open is unknown, the request kept' '[ "$kind" = "
 
 # 7. a latch of an earlier start is judged after the product-level reasons (round 6, opus-a F1): the
 # screen names the real blocker instead of promising "then it can be turned on"
-: > "$MX5/installed.txt"; : > "$MX5/bt-off"; : > "$USB/waa_arm.sh"; rm -f "$WG/waa-last" "$WAA_DIR/volatile.snap"
+: > "$MX5/installed.txt"; : > "$USB/waa_arm.sh"; rm -f "$WG/waa-last" "$WAA_DIR/volatile.snap"
 printf 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n' > "$WG/waa-prepare"
 echo 'reason=reset-in-wireless-boot boot=x' > "$WAA_DIR/disable-next-start"
-latched() {   # $1 = verify; the guard's view (a current guard: waa_on=) of an off start with the stop marker
+latched() {   # $1 = verify; the v1.6.13 guard's view of an off start with the stop marker
     printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\nwaa_on=no\\n"\n' "$1" > "$WG/mx5dr-guard"
     chmod +x "$WG/mx5dr-guard"; waa_read ok; waa_status_text; }
 latched ok

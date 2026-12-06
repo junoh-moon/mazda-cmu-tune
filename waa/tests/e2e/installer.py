@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Authorized-shell candidate handoff on the stock ash/ARM guard replica: INSTALL turns
-wireless on and the start after it is wireless (owner 2026-11-22), SAVE LOGS, resets and the
-latch, TURN OFF kept over an update, REMOVE."""
+wireless on and the start after it is wireless (owner 2026-11-22), SAVE LOGS, resets, legacy failure records, TURN OFF kept over an update, REMOVE."""
 import argparse
 import os
 from pathlib import Path
@@ -14,6 +13,31 @@ sys.path.insert(0, str(ROOT / 'aa-dr/tests/gates'))
 import emu
 
 
+# SM and bds argv and comm from the owner's process listings, as observed by start_waa.sh.
+PROC_VIEW = r'''
+mkdir -p /proc/266/fd /proc/311/fd
+printf '%s\000' /jci/sm/sm -f "$SMCFG_NORMALMODE" -e /tmp/smevents.txt > /proc/266/cmdline
+ln -s /jci/sm/sm /proc/266/exe
+echo '[SM]MainThread' > /proc/266/comm
+printf '%s\000' /jci/bds/bds -interface dbus -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml > /proc/311/cmdline
+ln -s /jci/bds/bds /proc/311/exe
+echo '311 (BdsMainThread) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 3456 0' > /proc/311/stat
+echo BdsMainThread > /proc/311/comm
+touch /proc/266/maps /proc/311/maps
+'''
+
+
+def install(r, bundle):
+    r.build(bundle)
+    for lib in (r.stock / 'usr/lib').glob('libz.so*'):
+        shutil.copy2(lib, r.root / 'usr/lib' / lib.name, follow_symlinks=False)
+    for name in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds'):
+        target = r.root / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copy2(r.stock / name, target)
+    return r.guest(['/bin/sh', '/tmp/mnt/sda1/install.sh'], label='Install shell candidate')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', required=True)
@@ -24,14 +48,7 @@ def main():
     bundle = emu.unpack(opts.bundle, work / 'bundle')
     r = emu.Replica(work, 'wireless-handoff', stock, proot, qemu)
     try:
-        r.build(bundle)
-        for lib in (stock / 'usr/lib').glob('libz.so*'):
-            shutil.copy2(lib, r.root / 'usr/lib' / lib.name, follow_symlinks=False)
-        for name in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds'):
-            target = r.root / name
-            target.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy2(stock / name, target)
-        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/install.sh'], label='Install shell candidate')
+        rc, out = install(r, bundle)
         if not r.check('real guard verified installed wireless candidate', rc == 0 and
                        (r.base / 'guard/waa-prepare').read_text().endswith('prepared=yes\nreason=ok\n')):
             return r.summary()
@@ -83,23 +100,12 @@ ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /p
         # absent in this guest so a 24-hour collector cannot outlive the case.
         collector = r.base / 'tools/start_collector.sh'
         collector.rename(collector.with_suffix('.held'))
-        proc_view = r'''
-mkdir -p /proc/266/fd /proc/311/fd
-printf '%s\000' /jci/sm/sm -f "$SMCFG_NORMALMODE" -e /tmp/smevents.txt > /proc/266/cmdline
-ln -s /jci/sm/sm /proc/266/exe
-echo '[SM]MainThread' > /proc/266/comm
-printf '%s\000' /jci/bds/bds -interface dbus -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml > /proc/311/cmdline
-ln -s /jci/bds/bds /proc/311/exe
-echo '311 (BdsMainThread) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 3456 0' > /proc/311/stat
-echo BdsMainThread > /proc/311/comm
-touch /proc/266/maps /proc/311/maps
-'''
         damaged = r.clone('changed-payload')
         try:
             # Positive selection first, change one byte before the launcher
             # observes BDS. Both the receipt and argv still match the trial.
             rc, out = damaged.sh('SMCFG_NORMALMODE=$(/data_persist/mx5-aa-dr/guard/mx5dr-guard '
-                                 'select /jci/sm/sm.conf) || exit 1\n' + proc_view +
+                                 'select /jci/sm/sm.conf) || exit 1\n' + PROC_VIEW +
                                  'echo changed >> /data_persist/mx5-aa-dr/waa/ap/lib.sh\n'
                                  'sh /data_persist/mx5-aa-dr/tools/start_waa.sh --worker "$SMCFG_NORMALMODE"\n'
                                  'cat /data_persist/waa/launch.log', 'Changed installed payload')
@@ -108,7 +114,7 @@ touch /proc/266/maps /proc/311/maps
                     not (damaged.base.parent / 'waa/daemon.log').exists())
         finally:
             damaged.log.close()
-        script = "SMCFG_NORMALMODE=/jci/sm/sm.conf\n" + block + proc_view + r'''
+        script = "SMCFG_NORMALMODE=/jci/sm/sm.conf\n" + block + PROC_VIEW + r'''
 cd /data_persist/waa
 for i in $(seq 1 40); do
     [ ! -e launch.log ] || { cat launch.log; exit 1; }

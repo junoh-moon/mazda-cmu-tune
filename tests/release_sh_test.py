@@ -81,6 +81,7 @@ def check_stock_skip():
                      'vpudec/run.sh', 'blm/run.sh', 'e2e/run.sh', 'daemon/run_arm.sh'):
             fixture(src.parent, f'waa/tests/{name}', 'exit 0\n')
         fixture(src, 'tests/packaging/replica_clean_uninstall.py', 'raise SystemExit(0)\n')
+        fixture(src.parent, 'waa/tests/e2e/boot_powercut.py', 'raise SystemExit(0)\n')
         fixture(src, 'tools/build_arm.py', 'raise SystemExit(0)\n')
         fixture(src, 'tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc', 'exit 0\n', True)
         fixture(work, 'qemu-arm', '#!/bin/sh\nexit 0\n', True)
@@ -93,9 +94,11 @@ def check_stock_skip():
                              env=env, capture_output=True, text=True, timeout=30)
         summary = (work / 'evidence/stock-summary.txt').read_text().splitlines()
         skipped = [line for line in summary if 'exit=77' in line]
-        check(run.returncode == 1 and len(summary) == 17 and len(skipped) == 1
+        check(any(line.startswith('waa-boot-powercut exit=0 ') for line in summary),
+              'stock runs the wireless ACC-cut gate')
+        check(run.returncode == 1 and len(summary) == 18 and len(skipped) == 1
               and skipped[0].startswith('g7-cmu-emulation exit=77')
-              and sum(line.split()[1] == 'exit=0' for line in summary) == 16,
+              and sum(line.split()[1] == 'exit=0' for line in summary) == 17,
               f'a stock gate skip fails the stage even with REL_ALLOW_SKIP (rc {run.returncode})')
 
 

@@ -296,7 +296,7 @@ int log_key_row(const char *message)
     static const char *const kinds[] = {"finish", "shim_ended", "shim-retired", "shim-restarted", "shim=",
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
                                         "arm_pending", "wpp=", "credential_request", "credential_written",
-                                        "tcp_accepted", "activation_fallback", "projection_activated",
+                                        "tcp_accepted", "activation_fallback", "activation_extend", "projection_activated",
                                         "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream-cush", "stream_late_gap", "stream_setup", "stream_setup_revoked", "stream_connect_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
                                         "stream_mode_write_failed", "stream_dirsync", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
                                          "vwin", "video_session", "video_gap", "video_first", "video_start",

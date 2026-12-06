@@ -206,11 +206,32 @@ EXPORT void *dbus_connection_send_with_reply_and_block(void *c, void *msg, int t
     bt_leave(d);
     return x;
 }
+/* Test knob (e2e E11-stock-stall): the outcome of the stock libdbus reply race (stalls/NOTES.md), made
+ * deterministic. WAA_BT_STALL_MATCH=<text> arms the first dbus_bus_add_match whose rule contains <text>:
+ * its caller then waits WAA_BT_STALL_MS (default 25000 = libdbus's default reply timeout) inside
+ * dbus_pending_call_block, recorded as a poll on the connection's socket, before libdbus blocks. The
+ * request was already written, so the thread that dispatches the connection reads and completes the reply
+ * meanwhile, and libdbus returns at once afterwards: the same thread states, I/O ring and 25 s delay as the
+ * race. The race itself cannot be forced (it needs the dispatch thread to pop the reply between the waiter's
+ * checks, libdbus 1.6.4 complete_pending_call_and_unlock / the NULL re-block at libdbus+0xc434). */
+static volatile int bt_stall_done;
+static __thread int bt_stall_fd = -1;
 EXPORT void dbus_pending_call_block(void *p)
 {
     static void (*r)(void *);
     if (!r) r = (void (*)(void *))bt_dbus("dbus_pending_call_block");
     int d = bt_enter(BT_DBUS_PEND, p, 0, __builtin_return_address(0));
+    if (bt_stall_fd >= 0) {
+        const char *e = getenv("WAA_BT_STALL_MS");
+        int ms = e ? atoi(e) : 25000, fd = bt_stall_fd;
+        bt_stall_fd = -1;
+        int dp = bt_enter(BT_POLL, (void *)(intptr_t)ms, fd, __builtin_return_address(0));
+        struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+        while (nanosleep(&ts, &ts) && errno == EINTR) {}
+        bt_leave(dp);
+        printf("PEER injected-stall end fd=%d ms=%d\n", fd, ms);
+        fflush(stdout);
+    }
     if (r) r(p);
     bt_leave(d);
 }
@@ -218,6 +239,14 @@ EXPORT void dbus_bus_add_match(void *c, const char *rule, void *err)
 {
     static void (*r)(void *, const char *, void *);
     if (!r) r = (void (*)(void *, const char *, void *))bt_dbus("dbus_bus_add_match");
+    const char *s = getenv("WAA_BT_STALL_MATCH");
+    if (s && *s && rule && strstr(rule, s) && __sync_bool_compare_and_swap(&bt_stall_done, 0, 1)) {
+        int (*gs)(void *, int *) = (int (*)(void *, int *))bt_dbus("dbus_connection_get_socket");
+        int fd = -1;
+        if (gs && gs(c, &fd) && fd >= 0) bt_stall_fd = fd;
+        printf("PEER injected-stall armed fd=%d rule=%s\n", fd, rule);
+        fflush(stdout);
+    }
     int d = bt_enter(BT_DBUS_MATCH, c, (long)rule, __builtin_return_address(0));
     if (r) r(c, rule, err);
     bt_leave(d);

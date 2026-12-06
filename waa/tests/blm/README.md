@@ -164,7 +164,8 @@ The no-shim baseline exhibited the same fault under emulation. Its frequency on 
 code are asserted before this classification. Runs print `stock-teardown-double-free observed=N`.
 Experiment-only environment (never set by the gate):
 `WAA_EXP_DBUS_TIMEOUT`, `WAA_PEER_ONLOG`, `WAA_BT_PROVOKE`, `WAA_BT_PROVOKE_DISPATCH`,
-`WAA_BT_PROVOKE_AFTER_SEND`. Notes: `private/research/wireless-aa-20261118/stalls/NOTES.md`.
+`WAA_BT_PROVOKE_AFTER_SEND`. Test knob used by e2e E11 only: `WAA_BT_STALL_MATCH` (+ `WAA_BT_STALL_MS`,
+default 25000), the 25 s worker stall of the stock libdbus reply race on demand. Notes: `private/research/wireless-aa-20261118/stalls/NOTES.md`.
 
 D-Bus daemons bind port 0 and report their live address (`--print-address`); the shutdown spammer
 arms on the chain's own receiver endpoint.

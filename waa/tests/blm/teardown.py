@@ -32,13 +32,13 @@ def dispatch_latency(text):
     """Per accepted connection: ms from the BLM's 0x303 status callback to its EnabledCap for the fake
     device (the dispatcher's added latency included); accepts with an injected event are skipped."""
     out = []
-    for m in re.finditer(r"SessionStatusCb: eCurStatus=UNKNOWN, iStatus=0  @(\d+)", text):
+    for m in re.finditer(r"SessionStatusCb: eCurStatus=UNKNOWN, iStatus=0  @(-?\d+)", text):
         rest = text[m.end():m.end() + 20000]
         if "PEER on-log fired" in rest[:rest.find("DevMgrEnabledCapCb called") + 1 or None]:
             continue
-        e = re.search(r"DevMgrEnabledCapCb called  @(\d+)", rest)
+        e = re.search(r"DevMgrEnabledCapCb called  @(-?\d+)", rest)
         if e:
-            out.append(int(e.group(1)) - int(m.group(1)))
+            out.append((int(e.group(1)) - int(m.group(1))) & 0xffffffff)
     out.sort()
     return f"median {out[len(out) // 2]} ms, max {out[-1]} ms over {len(out)}" if out else "not measured"
 
@@ -96,9 +96,9 @@ def level4_inside(r, ok, peer, port):
     if st["last_detail"] != "0x118":
         raise Fail(f"L4a: expected 0x300/0x118, got {st}")
     r.wait("blm", r"ReceiveSessionStatus : eCurStatus=0,", 20, mark)
-    d, st0 = _order(r, r"DevMgrDisabledCapCb called  @(\d+)", r"SessionStatusCb: eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=\d+  @(\d+)",
+    d, st0 = _order(r, r"DevMgrDisabledCapCb called  @(-?\d+)", r"SessionStatusCb: eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=\d+  @(-?\d+)",
                     mark, "a")
-    gap_a = int(st0.group(1)) - int(d.group(1))
+    gap_a = (int(st0.group(1)) - int(d.group(1))) & 0xffffffff
     _order(r, r"DevMgrDisabledCapCb called", r"ReceiveSessionStatus : eCurStatus=768", mark, "a")
     if re.search(r"NotifyDeviceNotResponding", _after(r, mark)):
         raise Fail("L4a: the BLM took the device-not-responding path")

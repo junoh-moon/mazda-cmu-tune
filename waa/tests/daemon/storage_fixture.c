@@ -815,18 +815,18 @@ static void car_second(long long *rx)
     car_wlan_counter("rx_bytes", *rx);
     fixture_link_tick(&until);
 }
-static void car_gap_rows(void)
+static void car_audio_rows(void)
 {
-    FILE *f = fopen(getenv("FIXTURE_CAR_AGAP"), "r");
+    FILE *f = fopen(getenv("FIXTURE_CAR_AUDIO"), "r");
     if (!f) {
-        perror("open car gap rows");
+        perror("open car audio rows");
         exit(2);
     }
     char row[384];
     while (fgets(row, sizeof row, f)) {
         char *end = strchr(row, '\n');
-        if (strncmp(row, "agap ", 5) || !end) {
-            fprintf(stderr, "invalid car gap row\n");
+        if (!end || (strncmp(row, "agap ", 5) && strncmp(row, "stream-aac", 10))) {
+            fprintf(stderr, "invalid car audio row\n");
             exit(2);
         }
         *end = 0;
@@ -864,13 +864,7 @@ static void car_reconnect(int m, int seconds, long long *rx)
             car_video_state(m, 0);
             car_proc(++m);
             resource_sample("wireless", SAMPLE_MINUTE);
-            /* the minute forms print the fields that changed since the previous row (stream.c stream_aac_rows): in
-             * a playing minute own_units own_pcm rescued resc_ok, and own_cpu_ms own_q_max dev_nz own_nz, at their
-             * widest (319/331 bytes with every field before the agap row) */
-            car_row("stream-aac", 145);
-            car_row("stream-aac2", 146);
-            car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
-            car_gap_rows();
+            car_audio_rows();
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }
     }
@@ -1074,19 +1068,7 @@ int main(int argc, char **argv)
             car_video_state(minute, 0);
             car_proc(minute);
             resource_sample("wireless", SAMPLE_MINUTE);
-            /* Fable S4: the two stream-aac key rows at each minute sample, at their widest (369/376 bytes
-             * with SPEC3's four new keys): an ignition-off drive has no finish row, so the minute rows
-             * are the only path evidence. */
-            /* C4 (adv17): the minute forms without switch/switch_why/own_wait and own_sched/own_aff
-             * (50 and 45 bytes less at the widest) and the third row with its changing fields
-             * (stops rx pcm_bytes act_max own_fail pcm_vote: 95 bytes more; constants only at early/end) */
-            /* the minute forms print the fields that changed since the previous row (stream.c stream_aac_rows): in
-             * a playing minute own_units own_pcm rescued resc_ok, and own_cpu_ms own_q_max dev_nz own_nz, at their
-             * widest (319/331 bytes with every field before the agap row) */
-            car_row("stream-aac", 145);
-            car_row("stream-aac2", 146);
-            car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
-            car_gap_rows();
+            car_audio_rows();
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
             if (minute == 1 && getenv("FIXTURE_AP_SNAPSHOT"))

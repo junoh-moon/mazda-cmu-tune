@@ -1390,6 +1390,24 @@ static void minute_rows(void)
     printf("ok the minute stream-aac row carries every SPEC2 key and does not judge the mode\n");
 }
 
+/* The storage design minute has continuous music. Use the same changed path fields
+ * as its car workload and the producer's U7/L10 envelope (V3_MAX_BASE below). */
+static void budget_music_minute(void)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/state", getenv("WAA_AAC_DIR"));
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(path, "aacfix=1 pid=99999 gen=99999 sess=9999999 path=own advert=aac\n");
+    stream_offer_start();
+    stream_early_sample("wireless");
+    put(path, "aacfix=1 pid=99999 gen=99999 sess=9999999 path=own advert=aac start_ms=1 "
+              "own_units=9999999 own_pcm=9999999999 rescued=9999999 resc_ok=9999999 "
+              "own_cpu_ms=9999999 own_q_max=9999999 dev_nz=9999999999 own_nz=9999999 "
+              "starts=9999999 stops=9999999 own_rx=9999999 aac_bytes=9999999999 pcm_bytes=9999999999 "
+              "act_ms=9999999999 act_max=9999999999 own_fail=own-stall own_nz0=9999999\n");
+    stream_minute_row("wireless");
+}
+
 /* The daemon accepts older producer lines in a 4096-byte buffer. Exercise verdict and healthy states at the
  * reader limit with the longest words v3 can print.
  * pad_line() grows them to exactly 4088 bytes (an ignored extra key) plus the newline. */
@@ -3505,6 +3523,8 @@ int main(int argc, char **argv)
         strike_table();
     else if (argc > 1 && !strcmp(argv[1], "aacrefused"))
         aac_refused();
+    else if (argc > 1 && !strcmp(argv[1], "budget-minute"))
+        budget_music_minute();
     else if (argc > 1 && !strcmp(argv[1], "minute"))
         minute_rows();
     else if (argc > 1 && !strcmp(argv[1], "v3"))

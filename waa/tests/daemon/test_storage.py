@@ -2743,7 +2743,7 @@ class Storage(unittest.TestCase):
     # The car's log writer budget (storage.c BYTES_PER_SEC): what a minute may spend for ever.
     BUDGET_PER_MINUTE = 56 * 60
 
-    def car_gap_rows(self):
+    def car_audio_rows(self):
         # Price the real encoder and daemon formatter, then let the simulated writer add its timestamp.
         work = self.root / "arrival-gaps"
         work.mkdir()
@@ -2760,8 +2760,15 @@ class Storage(unittest.TestCase):
         self.assertRegex(rows[0], rb" q=[0-9A-Za-z_-]/0/0 z=3,58500/220 ")
         self.assertIn(b" tail=7 ad=59000/4800 ", rows[0])
         self.assertEqual(len(b"".join(re.findall(rb" p=([0-9A-Za-z_-]+)", b"".join(rows)))), 36)
-        path = self.root / "car-agap"
-        path.write_bytes(b"".join(rows))
+        (self.root / "car-agap").write_bytes(b"".join(rows))
+        log = work / "state/daemon.log"
+        log.unlink()
+        subprocess.run([FIXTURE.with_name("stream_fixture"), "budget-minute"], env=env, check=True, timeout=30)
+        music = [row.split(b" ", 1)[1] for row in log.read_bytes().splitlines(keepends=True)
+                 if b" stream-aac" in row and b" sample=early" not in row]
+        self.assertEqual([r.split()[0] for r in music], [b"stream-aac", b"stream-aac2", b"stream-aac3"])
+        path = self.root / "car-audio"
+        path.write_bytes(b"".join(music + rows))
         return str(path)
 
     def capture_road_ap(self):
@@ -2862,7 +2869,7 @@ class Storage(unittest.TestCase):
         # (a bad car minute: one held and one lost stall a minute, storage_fixture.c "car")
         self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="car",
                         WAA_THERMAL=str(self.root / "thermal_temp"), FIXTURE_CAR_FWSTATS="1",
-                        FIXTURE_CAR_AGAP=self.car_gap_rows())
+                        FIXTURE_CAR_AUDIO=self.car_audio_rows())
         if short_end:
             self.env["FIXTURE_SHORT_END"] = "1"
         if reconnect:
@@ -3014,7 +3021,8 @@ class Storage(unittest.TestCase):
             subprocess.run([FIXTURE.with_name("stream_fixture"), action], env=env, check=True,
                            capture_output=True, timeout=30)
             fixtures.extend(row.split(b" ", 1)[1] for row in log.read_bytes().splitlines()
-                            if row.split()[1] in kinds and (action == "h4" or b"sample=minute" in row))
+                            if row.split()[1] in kinds and (action == "h4" or
+                                (b" sample=early" not in row and b" session=" not in row)))
 
         self.ring([40000])
         self.look()
@@ -3043,14 +3051,17 @@ class Storage(unittest.TestCase):
         # 69 full boot-clock minutes of the first v1.6.6 upload (36 and 33).
         # The fourth column is the reference formatter width for the synthetic
         # sample. Price changes in its output against the observed car width.
+        # The v1.6.13 survey found roughly 13 changing receive samples per 30
+        # minutes and 5 useful periodic receipts per 7. The core-hour stress
+        # case below still plays music and charges its counters every minute.
         mix = (
             ("link", 30, 237, 225), ("video_short", 30, 0, 0), ("video_gap", 33, 209, 226), ("video", 30, 188, 224),
-            ("stream-aac3", 30, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
+            ("stream-aac3", 13, 166, 153), ("agap", 25, 0, 0), ("task", 30, 160, 166),
             ("resources", 30, 148, 146), ("cpu", 30, 142, 152), ("wlan", 30, 126, 129),
             ("video_worst", 26, 133, 144), ("stream-aac", 24, 127, 228), ("radio", 30, 95, 102),
             ("stream-aac2", 24, 114, 227), ("fwgate", 30, 88, 92), ("stall", 17, 149, 166),
             ("tcp", 30, 78, 76), ("irq", 30, 74, 74), ("wlfw", 30, 43, 49),
-            ("oem_keep", 7, 109, 112), ("video_out_gaps", 12, 68, 195), ("memory", 9, 64, 198),
+            ("oem_keep", 5, 109, 112), ("video_out_gaps", 12, 68, 195), ("memory", 9, 64, 198),
             ("txq", 6, 86, 75), ("bca", 6, 64, 68), ("stream_stop", 1, 191, 183),
             ("radio_assoc", 2, 95, 91), ("fwread", 3, 50, 54), ("radio_ap", 1, 170, 203),
             ("radio_phy", 1, 88, 92), ("radio_sta", 1, 70, 90), ("radio_coex", 1, 34, 38),
@@ -3079,7 +3090,13 @@ class Storage(unittest.TestCase):
                 copies = ((minute + 1) * count // 30) - (minute * count // 30)
                 if family in ("ap_checkpoint", "ap_snapshot"):
                     copies = int(minute == 0)  # one AP start in this half hour
-                payload_width = car_width - reference + len(samples[family])
+                sample = samples[family]
+                # Baselines or changes: ~9% of link rows and ~3% of wlan rows on v1.6.13.
+                if family == "link" and minute % 10:
+                    sample = re.sub(rb" bca=\S+", b"", sample)
+                if family == "wlan" and minute:
+                    sample = re.sub(rb" (rx|tx)_drops=\S+", b"", sample)
+                payload_width = car_width - reference + len(sample)
                 messages = full_rows.get(family, [(family + " ").ljust(payload_width, "x")])
                 if family == "video_short":
                     # A histogram is a measurement. Start asserting coverage once
@@ -3137,6 +3154,12 @@ class Storage(unittest.TestCase):
             kind = row.split()[1].decode()
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
+        audio = [r for r in per_minute_rows(rows, start, 5) if b" stream-aac" in r]
+        self.assertEqual(len(audio), 3, "price a minute of changing music counters")
+        self.assertIn(b" own_units=9999999 ", audio[0])
+        self.assertIn(b" own_cpu_ms=9999999 ", audio[1])
+        self.assertIn(b" rx=9999999 ", audio[2])
+        self.assertFalse(any(b" sample=minute" in r or b" session=wireless" in r for r in audio))
         busy = [len(r) for r in rows if b" input " in r]
         self.assertEqual(sum(b"input n=15 " in r for r in rows), 7)
         busy_minutes = [m for m, kinds in per_minute.items() if kinds["input"]]
@@ -3235,6 +3258,14 @@ class Storage(unittest.TestCase):
         required = ordinary_gap_minute + per_minute[5]["stall"] + max(busy)
         hour_credit = max(0, required - self.BUDGET_PER_MINUTE) * 60
         print(f"core hour uses {hour_credit}/{burst - reserve} B of ordinary burst credit", flush=True)
+        headroom = (burst - reserve) // 60 + self.BUDGET_PER_MINUTE - required
+        # Also price an exceptional hour in which both drop counters, BCA and
+        # a non-additive aggregate have to be written in every bad minute.
+        full_fields = sum(max(len(match[0]) for r in rows if (match := re.search(pattern, r))) for pattern in
+                          (rb" bca=\S+", rb" rx_drops=\S+", rb" tx_drops=\S+", rb" cpu=\S+"))
+        print(f"core minute {required} B; headroom {headroom} B/min; "
+              f"with all optional counters changing {headroom - full_fields} B/min", flush=True)
+        self.assertGreaterEqual(headroom - full_fields, 0)
         self.assertLessEqual(hour_credit, burst - reserve)
 
     def test_two_reconnects_within_two_minutes_keep_every_row(self):

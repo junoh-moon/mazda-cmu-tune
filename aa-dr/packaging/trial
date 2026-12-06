@@ -117,7 +117,7 @@ startup_verdict() {
         }
         if (persistent) {
             p=field("persist="); r=field("persist_reason="); vf=field("persist_verify=")
-            sel=field("persist_selected_this_boot="); conf=field("persist_confirmed_this_boot=")
+            sel=field("persist_selected_this_boot=")
             bindings=(vf ~ /^(baseline_edited|binding_changed|input_unreadable|baseline_has_token)/)
             if (p=="enabled" && vf=="ok") print "PERSIST enabled (every boot)"
             else if (p=="enabled" && bindings) print "PERSIST enabled but bindings changed"
@@ -128,12 +128,9 @@ startup_verdict() {
                 for (i=1;i<=NR;i++) if (index(line[i],"persist_verify_message: ")==1) fold40(substr(line[i],25))
             # Counters only from a state the guard accepted.
             if (p=="enabled" || p=="tripped") {
-                print "fail count " field("persist_fail_count=") " of 2, unconfirmed " field("persist_unconfirmed_count=") " (info)"
-                v=field("persist_recent=")
-                print substr("recent boots " (v=="-"?"none":v),1,40)
+                print "reset count " field("persist_fail_count=") " of 2 in a row"
             }
             print "this boot selected " sel
-            print "this boot confirmed " conf
             if (sel=="yes") show("ok","BOOT","product this boot")
             else if (field("persist_enabled_this_boot=")=="yes") show("NO","BOOT","installed; choose 5")
             else {
@@ -144,10 +141,6 @@ startup_verdict() {
                 if (length(row)<=40) print row
                 else { printf "%-4s %-5s %s\n","NO","BOOT","stock this boot"; fold40(" (" d ")") }
                 bad=1
-            }
-            if (sel=="yes") {
-                if (conf=="yes") show("ok","CONF","confirmed")
-                else show("wait","CONF","confirm after 90 s")
             }
             v=field("startup_state=")
             if (v=="guard_committed_persistent") show("ok","GUARD","committed")
@@ -210,15 +203,13 @@ startup_verdict() {
         }
         # Menu 10 tunnel ceiling: shown only when switched off (not a GO condition).
         if (field("acc_cap_marker=")=="present") print "CAP 25 m tunnel cap OFF (menu 10)"
-        # Experimental features switched ON (menus 11 and 12); not a GO condition.
+        # Experimental features switched ON (menu 12); not a GO condition.
         v=field("experimental_on=")
-        if (v=="none") print "EXP none (11, 12 off)"
+        if (v=="none") print "EXP none (12 off)"
         else if (v!="") {
-            gsub(/phone_bt/,"11 phone bt",v); gsub(/garage/,"12 garage",v); gsub(/,/,", ",v)
+            gsub(/garage/,"12 garage",v); gsub(/,/,", ",v)
             print substr("EXP ON: " v,1,40)
         }
-        v=field("bt_fail=")
-        if (v!="" && v!="absent") print substr("BT fallback " v ": menu 1",1,40)
         for (i=1;i<=NR;i++) if (index(line[i],"BETA NO_FIX: ")==1) print substr(line[i],1,40)
         # The owner-facing BETA count line, folded to the small screen
         # ("BETA so far ...": counted while the capture still runs).
@@ -540,24 +531,6 @@ experimental_toggle() {
     return 0
 }
 
-# Menu 11 (validation/PHONE_IMU_CHANNEL_2026-10-14.md): the phone Bluetooth
-# channel (bds service 15, record only). OFF (bt-off present): the guard
-# starts bds with the stock arguments and the collector starts no receiver.
-# Turning it ON needs the configuration copy menu 1 prepared.
-bt_toggle() {
-    if [ -d "$BASE" ] && [ ! -L "$BASE" ] &&
-       { [ -e "$BASE/bt-off" ] || [ -L "$BASE/bt-off" ]; } &&
-       { [ ! -d "$BASE/bt-off" ] || [ -L "$BASE/bt-off" ]; } &&
-       { [ ! -f "$BASE/bt/BdsConfiguration.xml" ] || [ -L "$BASE/bt/BdsConfiguration.xml" ] || [ -L "$BASE/bt" ]; }; then
-        echo 'Phone Bluetooth now:'
-        echo '  OFF 꺼짐'
-        echo 'Not prepared on this CMU (stock'
-        echo 'Bluetooth files differ); stays OFF.'
-        return 0
-    fi
-    experimental_toggle 11 bt-off 'Phone Bluetooth'
-}
-
 # Menu 12 (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md): the G3 garage
 # heading carry. OFF (g3-garage-off present): the beta.16 G3 rules. Menu 8
 # (g3-off) turns the whole G3 heading off, including this. Default ON: menu 1
@@ -590,7 +563,7 @@ start_text='After install choose 5; keep this USB connected. After restart reope
 installed_text='Installation finished. Choose 5 to request a CMU reboot; ignition off/on is not a reboot check.'
 if [ "$BUNDLE_MODE" = BETA ]; then
     install_text='1 Install or re-enable BETA, every boot'
-    start_text='BETA runs on every boot once installed. After install choose 5 once, then 2 before switching to AA. 2 shows status, 3 saves logs (then 5), 4 removes BETA (then 5); after 4 and a reboot with 5, 6 deletes every file it left. 11 is experimental and OFF after every 1; 12 (garage heading, unverified on the car) is ON after every 1.'
+    start_text='BETA runs on every boot once installed. After install choose 5 once, then 2 before switching to AA. 2 shows status, 3 saves logs (then 5), 4 removes BETA (then 5); after 4 and a reboot with 5, 6 deletes every file it left. 12 (garage heading, unverified on the car) is ON after every 1.'
     installed_text='Installation finished. Choose 5 to start the first BETA boot; later boots start it by themselves.'
 fi
 last_rc=0
@@ -598,7 +571,7 @@ short_menu=0
 while :; do
     if [ "$short_menu" = 1 ]; then
         short_menu=0
-        printf '\n%s\n' '0 Exit (1-8, 10-12 as listed before)'
+        printf '\n%s\n' '0 Exit (1-8, 10, 12 as listed before)'
     else
         printf '\n%s\n' 'Parked USB trial menu' \
             "This USB installs mode $BUNDLE_MODE: $mode_text" \
@@ -611,7 +584,6 @@ while :; do
             '7 VIM side-channel log on/off (log only)' \
             '8 Heading (G3) log and start bearing on/off' \
             '10 Tunnel 25 m cap on/off (BETA)' \
-            '11 Phone Bluetooth: turn on/off (experimental, default OFF)' \
             '12 Garage heading: turn on/off (unverified on the car, default ON)' \
             '0 Exit'
         echo "$start_text"
@@ -642,7 +614,6 @@ while :; do
         7) if ! vim_side_toggle; then exit "$last_rc"; fi;;
         8) if ! g3_toggle; then exit "$last_rc"; fi;;
         10) if ! acc_cap_toggle; then exit "$last_rc"; fi;;
-        11) if ! bt_toggle; then exit "$last_rc"; fi;;
         12) if ! garage_toggle; then exit "$last_rc"; fi;;
         0) exit "$last_rc";;
         *) echo 'Enter one of the listed numbers; no action taken.';;

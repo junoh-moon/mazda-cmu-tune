@@ -836,15 +836,13 @@ struct G3TokenWatch {
 
 // ---- store I/O idle rule and the dedicated store thread -----------------------
 // Why the parked write must wait now (0: it may be handed to the store thread).
-// replacing: BETA is in GPS_LOST, ENGAGED, NO_FIX or SPEED_ENGAGED (its
-// provenance depends on journal_current); draining: a persistent RAW window
+// replacing: BETA is in GPS_LOST, ENGAGED, NO_FIX or SPEED_ENGAGED; draining: a persistent RAW window
 // drain or queued bulk/prompt journal rows; lag_ns: the journal writer's
 // oldest unwritten/unflushed row.
-inline const char* g3_io_block_reason(bool store_ready,bool replacing,bool journal_current,bool writer_ok,
+inline const char* g3_io_block_reason(bool store_ready,bool replacing,bool writer_ok,
                                       bool draining,uint64_t lag_ns) {
     if(!store_ready)return "no_store_thread";
     if(replacing)return "beta_replacing";
-    if(!journal_current)return "journal_lagging";
     if(!writer_ok)return "no_writer";
     if(draining)return "journal_draining";
     if(lag_ns>G3_WRITER_IDLE_LAG_NS)return "writer_busy";

@@ -70,21 +70,12 @@ class PersistentBetaTests(unittest.TestCase):
         self.assertEqual(enabled.returncode, 0, enabled.stderr)
         return result
 
-    def autostart_select(self, confirm=True):
-        """The owned autostart block: select, then (90 s later) confirm while
-        the SM runs with the trial (authored /proc entry, vehicle ps form)."""
+    def autostart_select(self):
+        """The owned autostart block: select (nothing follows since 2026-12-06)."""
         result = self.guard('select', '/jci/sm/sm.conf')
         if result.returncode != 0:
             return None
-        trial = result.stdout.strip()
-        if confirm:
-            proc = self.root / 'proc/266'
-            proc.mkdir(parents=True, exist_ok=True)
-            (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(self.root)):].encode(),
-                                                       b'-e', b'/tmp/smevents.txt']) + b'\0')
-            confirmed = self.guard('confirm')
-            self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
-        return trial
+        return result.stdout.strip()
 
     def status(self):
         result = self.menu('2\n0\n')
@@ -97,7 +88,7 @@ class PersistentBetaTests(unittest.TestCase):
 
     def test_beta_install_is_persistent_and_shadow_stays_one_boot(self):
         result = self.install_beta()
-        self.assertIn('Automatic fallback: after 2 CMU resets since the last confirmed boot', result.stdout)
+        self.assertIn('Automatic fallback: after CMU resets in 2 boots in a row', result.stdout)
         self.assertIn('Choose 5 to start the first BETA boot', result.stdout)
         installed = (self.base / 'installed.txt').read_text()
         self.assertIn('mode=BETA\npolicy=persistent\n', installed)
@@ -172,12 +163,10 @@ class PersistentBetaTests(unittest.TestCase):
             self.assertIn('startup_state=guard_committed_persistent', text)
             self.assertIn('one_boot=persistent_this_boot', text)
             self.assertIn('guard_config_binding=matched', text)
-            self.assertEqual(verdict[1:6], ['PERSIST enabled (every boot)',
-                                            'fail count 0 of 2, unconfirmed 0 (info)',
-                                            'recent boots ' + ('none' if n == 1 else 'C' * (n - 1)),
-                                            'this boot selected yes',
-                                            'this boot confirmed yes'])
-            for row in ('ok   BOOT  product this boot', 'ok   CONF  confirmed', 'ok   GUARD committed',
+            self.assertEqual(verdict[1:4], ['PERSIST enabled (every boot)',
+                                            'reset count 0 of 2 in a row',
+                                            'this boot selected yes'])
+            for row in ('ok   BOOT  product this boot', 'ok   GUARD committed',
                         'ok   PERS  enabled'):
                 self.assertIn(row, verdict)
             self.assertFalse(any(line.startswith('NO   ONCE') for line in verdict))
@@ -188,7 +177,7 @@ class PersistentBetaTests(unittest.TestCase):
         text, verdict = self.status()
         self.assertIn('persist_fail_count=1', text)
         self.assertIn('persist_previous=failed_reset', text)
-        self.assertIn('fail count 1 of 2, unconfirmed 0 (info)', verdict)
+        self.assertIn('reset count 1 of 2 in a row', verdict)
         # Boot 4 also resets: two in a row trip to stock.
         (self.root / 'data/thread_info.out').write_text('stacks during boot 4\n')
         self.set_boot(5)
@@ -243,7 +232,7 @@ class PersistentBetaTests(unittest.TestCase):
             'old schema': good.replace('mx5dr-persist-state-v2', 'mx5dr-persist-state-v1'),
             'extra line': good + 'x=1\n',
             'bad recent': good.replace('recent=-', 'recent=CX'),
-            'foreign confirm': good.replace('confirmed_boot=' + boot_id(1), 'confirmed_boot=' + boot_id(9)),
+            'foreign confirm': good.replace('confirmed_boot=none', 'confirmed_boot=' + boot_id(9)),
             'foreign trial path': good.replace('/tmp/mx5dr-trial-', '/tmp/other-trial-'),
         }
         for label, text in variants.items():
@@ -259,13 +248,13 @@ class PersistentBetaTests(unittest.TestCase):
                 self.assertEqual(verdict[-1], 'NO-GO')
                 # The guard's own selection rejects the same state.
                 self.set_boot(2)
-                self.assertIsNone(self.autostart_select(confirm=False))
+                self.assertIsNone(self.autostart_select())
                 self.set_boot(1)
         state.write_text(good)
         status = dict(line.split('=', 1) for line in self.guard('status').stdout.splitlines())
         screen, verdict = self.status()
-        self.assertIn('persist_fail_count=%s persist_trip_at=2 persist_unconfirmed_count=%s'
-                      % (status['fail_count'], status['unconfirmed_count']), screen)
+        self.assertIn('persist_fail_count=%s persist_trip_at=2 persist_previous=%s'
+                      % (status['fail_count'], status['previous']), screen)
         self.assertIn('PERSIST enabled (every boot)', verdict)
         # Without a runnable guard nothing is claimed.
         self.menu_fixture.env['MX5DR_FIXTURE_GUARD'] = str(self.root / 'missing')
@@ -301,14 +290,15 @@ class PersistentBetaTests(unittest.TestCase):
         self.assertIsNone(self.autostart_select())  # same boot again
         screen, verdict = self.status()
 
-    def test_pending_confirmation_waits(self):
+    def test_a_selected_boot_waits_for_no_confirmation(self):
+        # The 90 s confirmation was removed on 2026-12-06: no CONF row, no wait.
         self.menu1()
         self.set_boot(1)
-        self.assertIsNotNone(self.autostart_select(confirm=False))
+        self.assertIsNotNone(self.autostart_select())
         screen, verdict = self.status()
-        self.assertIn('this boot confirmed pending', verdict)
-        self.assertIn('wait CONF  confirm after 90 s', verdict)
-        self.assertEqual(verdict[-1], 'WAIT 60 s, then run 2 again')
+        self.assertIn('ok   BOOT  product this boot', verdict)
+        self.assertIn('reset count 0 of 2 in a row', verdict)
+        self.assertFalse([line for line in verdict if 'CONF' in line or 'confirm' in line], verdict)
 
     def test_reenable_keeps_trip_and_disable_evidence(self):
         self.menu1()
@@ -361,7 +351,6 @@ class PersistentBetaTests(unittest.TestCase):
         self.assertIsNotNone(self.autostart_select())
         screen, verdict = self.status()
         self.assertIn('ok   BOOT  product this boot', verdict)
-        self.assertIn('ok   CONF  confirmed', verdict)
 
     def test_persistent_install_final_block_prints_the_truth_per_case(self):
         """The owner-facing end block is extracted from install.sh between the

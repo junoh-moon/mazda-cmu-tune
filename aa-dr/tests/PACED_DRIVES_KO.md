@@ -18,7 +18,7 @@ per file, not per assertion, because one shared assertion serves many cases.
 | `runtime/test_worker_beta.cpp` (10) | `g3_send*`, tunnel and cadence drives, `g3_stop`, and `g3_fault` use authored input time. The other store and token drives keep real time. | Freshness and POSITION cadence follow acknowledged steps. The remaining store and token drives correlate live file operations or post-stop samples with the live worker clock. |
 | `runtime/test_g3.cpp` (3) | Kept real; one exact boundary test added. | The store-thread rows measure a real 3 s fsync and a separate thread. `g3_clock_ns(CLOCK_MONOTONIC)` in the store thread is deliberately not the runtime clock. |
 | `runtime/test_journal.cpp` (24), `runtime/test_journal_ring.cpp` (4) | Kept real. | Writer thread, ring condition waits, stdio backlog and file durability. The pure 250 ms flush decision was measured separately in Q17a's journal prototype; changing these live tests would stop testing the real writer. |
-| `collector/test_collector.py` (7), `collector/test_phone_imu_rx.py` (11), `phone_imu/interop/rig.py` (8) | Kept real. | These assert the product's own wall-clock heartbeat, PING, poll and quiesce deadlines under real sockets and a hung peer; input staleness is not the verdict. |
+| `collector/test_collector.py` (7), `collector/test_phone_imu_rx.py` (11) and `phone_imu/interop/rig.py` (8), both removed with the phone channel on 2026-12-06 | Kept real. | These assert the product's own wall-clock heartbeat, PING, poll and quiesce deadlines under real sockets and a hung peer; input staleness is not the verdict. |
 | `gates/soak_worker.cpp` (2), `gates/g7_multiboot.py` (1) | Kept real. | Soak classification and the guard fallback are physical-time behaviour. |
 | `recovery/test_guard.py` (1), `test_guard_persistent.py` (1), `test_guard_waa.py` (5) | The autostart editor checks the requested 15 s KILL and configuration selected after the hung helper starts. Other guard tests keep real alarms. | The stock BusyBox applet runs in G7. |
 | `packaging/test_waa_stream.py` (7), `test_waa_selftest_timeout_qemu.py` (3) | INSTALL checks two requests for 17 s. Each fixture watchdog wakes once its probe enters. The stock-`ash` suite measures real expiry. | Attempt order, fallback, marker and repair files are mandatory in the installer test. |
@@ -235,7 +235,7 @@ seams; the shipping `runtime.o`, `channel.o` and `assist_worker.o` are unchanged
   (hook reached, injected 300 ms later, mailbox stop, release) completed
   plus a 2 s tail, bounded by the same authored budget; `g3fault_miss`
   names the miss with the newest tick's idle-rule reason
-  (`mx5dr_test_g3_block`, step-clock builds only) and `journal_current`.
+  (`mx5dr_test_g3_block`, step-clock builds only).
 
 ## Shared runs and physical lane
 

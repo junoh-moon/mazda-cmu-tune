@@ -6,29 +6,34 @@ every later boot is wireless until TURN OFF or menu 4, like aa-dr itself).
 Host fixtures only; the same harness runs under ARM/QEMU through
 GUARD_CXX/GUARD_RUNNER (the strace oracle and the errno interposer are
 host-only and skip there with the reason). The canonical result is what the
-guard publishes today (the normal template with the IMU argument removed while
-bt-off holds). The candidate is that result with exactly two differences (the
+guard publishes today (the normal template with an older installer's phone
+IMU argument removed; the IMU channel itself was removed on 2026-12-06). The candidate is that result with exactly two differences (the
 shim first in jciAAPA's LD_PRELOAD, the waa XML on the stock bds arguments).
 Only `waa-on` (old name `waa-arm`) creates guard/waa-on. A recognised
 selection records the boot first and publishes the candidate only when
 everything verifies; every other outcome is the canonical result. The setting
-is never consumed: the fallbacks are the latches, the probation and each
-boot's own refusals.
+is never consumed: the fallback is each boot's own refusals.
 """
-import hashlib, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile, time, unittest
+import hashlib, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_guard  # noqa: E402
 import test_guard_persistent  # noqa: E402
-from test_guard_bt import ARG, XML as BT_XML  # noqa: E402
-import test_guard_bt  # noqa: E402
 WAA_AAC_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so'
 # aap_service as the owner's car has it: oem-aa-mod's preload (vehicle-logs/cmu-20261025 jci/sm/sm.conf).
 AAP = ('<service type="process" name="aap_service" path="/usr/bin/aap_service" autorun="yes">'
        '<environ_var env_name="LD_PRELOAD" env_value="/data_persist/oem-aa-mod/libpatch-aap_service.so"/></service>')
 
 
+# The phone IMU argument an installer before 2026-12-06 added to the bds args;
+# every selection removes it (the stock bds command line).
+ARG = ' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml'
+BDS = ('<service type="process" name="bds" path="/jci/bds/bds" autorun="yes" reset_board="yes" '
+       'retry_count="30" args="-interface dbus%s" ready_flag="/tmp/bds_ready_flag"></service>')
+BT_XML = b'<bdsConfig>generated</bdsConfig>\n'
+
+
 def with_bds(text, arg):
-    return test_guard_bt.with_bds(text, arg).replace('</services>', AAP + '</services>')
+    return text.replace('</services>', BDS % arg + AAP + '</services>')
 
 HERE, BASE, TOKEN = test_guard.HERE, test_guard.BASE, test_guard.TOKEN
 BOOTS = test_guard_persistent.BOOTS
@@ -43,8 +48,6 @@ PAYLOAD = [('libwaa-jciaapa.so', b'author-fixture shim, not an ELF'), ('waa-daem
            ('aac-selftest.aac', b'author fixture AAC clip\n')]
 EXEC = ('waa-daemon', 'ap/ap.sh')
 XML = b'<bdsConfig>author fixture waa</bdsConfig>\n'
-# The guard as it was before this unit (last change of guard.cpp); env override.
-REFERENCE = os.environ.get('MX5DR_GUARD_REFERENCE', 'd2f0de3f52e06e9d4cbbcd067c877885fa853e2d')
 TRIAL_RE = re.compile(r'\S*/tmp/mx5dr-trial-[A-Za-z0-9]{6}/sm\.conf')
 # The report fingerprint hashes inode numbers and mtimes of /data/*.out.
 REPORTS_RE = re.compile(r'attempt_reports=[0-9a-f]{64}')
@@ -164,28 +167,20 @@ class Waa(test_guard_persistent.Fixture):
 
     def past_probation(self):
         """Menu 1 in an earlier Linux boot; boot 0 is the product's first boot
-        after it, selected and confirmed (the autostart block's `confirm`
-        90 s later) like on the car. waa-arm refuses until then (adv3 fix A1)."""
+        after it, selected like on the car. (Probation and its 90 s `confirm`
+        were removed on 2026-12-06; the name stays.)"""
         self.put('proc/sys/kernel/random/boot_id', (INSTALL_BOOT + '\n').encode())
         self.enable()
         self.boot(0)
         r = self.select()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.sm_process(r.stdout.strip())
-        c = self.call('confirm')
-        self.assertEqual(c.returncode, 0, c.stderr)
-        self.assertEqual((self.state()['probation'], self.state()['confirmed_boot']), ('yes', BOOTS[0]))
-        shutil.rmtree(self.root / 'proc/266')
+        self.assertEqual((self.state()['probation'], self.state()['confirmed_boot']), ('no', 'none'))
 
     def confirmed_boot(self, n):
-        """Boot n selects and is confirmed 90 s later; probation ends for it."""
+        """Boot n selects (nothing runs after it since 2026-12-06)."""
         self.boot(n)
         r = self.select()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.sm_process(r.stdout.strip())
-        c = self.call('confirm')
-        self.assertEqual(c.returncode, 0, c.stderr)
-        shutil.rmtree(self.root / 'proc/266')
         return r
 
     def tree(self):
@@ -245,9 +240,9 @@ class Waa(test_guard_persistent.Fixture):
                                            trial=trial))
 
     def staged(self, n, name='sm.conf', env=None, up=True):
-        """Boot n selects. `up`: it stays up to its confirmation (the
-        autostart block's `confirm` 90 s later), as an ordinary drive does;
-        False: it ends before (a short drive, a crash without an SM report)."""
+        """Boot n selects. `up` (a boot that stays up, or a short one) no
+        longer matters to the guard: its 90 s `confirm` was removed on
+        2026-12-06. Kept so the sequences below still read as on the car."""
         self.boot(n)
         r = self.select(name, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -258,11 +253,8 @@ class Waa(test_guard_persistent.Fixture):
         return r, text
 
     def stays_up(self, r):
-        """The boot of selection `r` reaches its confirmation."""
-        self.sm_process(r.stdout.strip())
-        c = self.call('confirm')
-        self.assertEqual(c.returncode, 0, c.stderr)
-        shutil.rmtree(self.root / 'proc/266')
+        """The boot of selection `r` stays up: nothing for the guard to do
+        since the 90 s `confirm` was removed (2026-12-06)."""
 
     def expect_wireless(self, n, up=True):
         r, text = self.staged(n, up=up)
@@ -271,7 +263,7 @@ class Waa(test_guard_persistent.Fixture):
         self.record(n, 'ok', 'yes', r.stdout.strip())
         self.assertTrue(self.g('waa-on').is_file())     # the setting stays
         self.assertEqual(self.state()['attempt_trial'], r.stdout.strip())
-        self.assertRegex(self.g('bt-last').read_text(), 'use=no\nreason=(off|not_installed)\n$')
+        self.assertFalse(os.path.lexists(self.g('bt-last')))   # no IMU decision since 2026-12-06
         return r
 
     def expect_canonical(self, n, reason, name='sm.conf', env=None, up=True):
@@ -307,11 +299,6 @@ class Waa(test_guard_persistent.Fixture):
         for n in (1, 2, 3):
             r = self.expect_wireless(n)
             self.ok_status(waa_arm='pending', waa_this_boot='yes:ok')
-            # The usual aa-dr confirmation works on the wireless boot.
-            self.sm_process(r.stdout.strip())
-            self.assertEqual(self.call('confirm').returncode, 0)
-            self.assertEqual(self.state()['confirmed_boot'], BOOTS[n])
-            shutil.rmtree(self.root / 'proc/266')
         self.assertEqual(self.g('waa-on').read_text(), self.turned_on(0))   # never rewritten
         # A second TURN ON while on: "already" (the old command name says pending).
         self.turn_on('already')
@@ -362,7 +349,7 @@ class Waa(test_guard_persistent.Fixture):
         first ("claimed"), nothing wireless is published, and the setting stays
         for the next boot."""
         n = 1
-        for stage in ('reports', 'bt-recorded', 'fsync'):
+        for stage in ('reports', 'template-read', 'fsync'):
             with self.subTest(stage=stage):
                 self.turn_on()
                 self.boot(n)
@@ -442,7 +429,7 @@ class Waa(test_guard_persistent.Fixture):
         self.turn_on()
         self.boot(1)
         p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], text=True, stdout=subprocess.PIPE,
-                             env=dict(self.env, MX5DR_GUARD_HANG='bt-recorded', MX5DR_GUARD_ALARM='2'))
+                             env=dict(self.env, MX5DR_GUARD_HANG='template-read', MX5DR_GUARD_ALARM='2'))
         time.sleep(0.5)
         r = self.call('waa-off')
         p.communicate()
@@ -494,7 +481,7 @@ class Waa(test_guard_persistent.Fixture):
             self.turn_on()
             self.assertFalse(os.path.lexists(s / 'daemon.stop'))
             make()
-            self.confirmed_wireless(n)      # confirmed: three short ones in a row would latch (G2)
+            self.expect_wireless(n)
             self.assertFalse(os.path.lexists(s / 'daemon.stop'))
             n += 1
         (s / 'daemon.stop').mkdir()
@@ -523,72 +510,26 @@ class Waa(test_guard_persistent.Fixture):
         self.turn_on()
         self.expect_wireless(n)
 
-    # ---- U6: IMU evidence ----------------------------------------------------
-    def test_imu_states(self):
-        bt_off = self.root / BASE / 'bt-off'
-        bt_off.unlink()
-        self.turn_on('imu_on')
-        bt_off.write_text('off\n')
-        self.turn_on()
-        bt_off.unlink()
-        r, text = self.staged(1)
-        self.assertEqual(text, self.normal)
-        self.assertEqual(self.last()['reason'], 'imu_on')
-        self.assertIn('use=yes\nreason=ok\n', self.g('bt-last').read_text())
-        bt_off.write_text('off\n')
-        n = 2
+    # ---- U6: the removed phone IMU channel (2026-12-06) ----------------------
+    def test_an_older_imu_install_never_blocks_wireless(self):
+        """Owner 2026-12-05: wireless starts on every boot. What an older
+        installer left of the phone IMU channel (the argument in both
+        templates, its XML, no bt-off, a bt-fail record of the guard or of
+        the collector) changes nothing: the argument is always removed,
+        nothing is recorded about it, and status has no IMU lines."""
+        (self.root / BASE / 'bt-off').unlink()
         for record in (BASE + '/guard/bt-fail', BASE + '/logs/bt-fail'):
-            with self.subTest(record=record):
-                path = self.root / record
-                path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
-                self.turn_on('imu_failed')
-                path.unlink()
-                self.turn_on()
-                path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
-                self.expect_canonical(n, 'imu_failed')
-                path.unlink()
-                n += 1
+            self.put(record, b'mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
         self.turn_on()
-        bt_off.unlink()
-        (self.root / BASE / 'bt/BdsConfiguration.xml').write_bytes(BT_XML + b' ')
-        self.expect_canonical(n, 'imu_not_off')
-        bt_off.write_text('off\n')
-        (self.root / BASE / 'bt/BdsConfiguration.xml').write_bytes(BT_XML)
-        for p, text in (('normal.trial', self.canonical), ('wcp.trial', self.wcp_canonical)):
-            self.put(BASE + '/guard/' + p, text.encode())
-        bt_off.unlink()
-        self.enable()                       # menu 1 again: probation again
-        self.turn_on()                      # accepted; the probation start is wireless too
-        self.expect_wireless(n + 1)
-        self.expect_wireless(n + 2)
-        self.assertIn('use=no\nreason=not_installed\n', self.g('bt-last').read_text())
-
-    def test_imu_off_needs_positive_evidence(self):
-        """A bt-off lookup error counts as present for the IMU (unchanged) but
-        is no proof of "off" for wireless."""
-        env = self.faulty('stat:bt-off:%d:99' % EIO)
-        self.turn_on('imu_on', env=env)
-        self.turn_on()
-        r, text = self.staged(1, env=env)
-        self.assertEqual(text, self.canonical)               # the IMU argument still removed
-        self.assertIn('use=no\nreason=off\n', self.g('bt-last').read_text())
-        self.record(1, 'imu_not_off')
-
-    def test_imu_reset_veto_survives_a_failed_record(self):
-        """An IMU boot followed by an SM reset vetoes wireless in the judging
-        invocation even when writing guard/bt-fail fails (errno interposer)."""
-        bt_off = self.root / BASE / 'bt-off'
-        bt_off.unlink()
-        r, text = self.staged(1)
-        self.assertEqual(text, self.normal)              # the IMU boot
-        self.sm_process(r.stdout.strip())
-        self.assertEqual(self.call('confirm').returncode, 0)
-        bt_off.write_text('off\n')
-        self.turn_on()
-        self.reset_during('IMU boot')
-        self.expect_canonical(2, 'imu_failed', env=self.faulty('create:.bt-fail.:%d:9' % ENOSPC))
-        self.assertFalse(self.g('bt-fail').exists())
-        self.assertEqual(self.state()['previous'], 'failed_reset')
+        self.expect_wireless(1)
+        self.expect_wireless(2)
+        status = self.call('status').stdout
+        self.assertNotIn('bt_this_boot=', status)
+        self.assertNotIn('bt_fail_guard=', status)
+        self.call('waa-off')
+        r, text = self.staged(3)
+        self.assertEqual(text, self.canonical)
+        self.assertNotIn(ARG, text)
 
     # ---- round 3 -------------------------------------------------------------
     def test_cancel_is_a_checked_recovery_operation(self):
@@ -1074,7 +1015,7 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual(r.returncode, 3)
         self.assertIn('unable to confirm durable rollback', r.stderr)
         self.assertFalse(self.g('waa-on').exists())
-        # Boot 0 was confirmed (past probation): two failed resets trip the product.
+        # Two failed resets in a row trip the product.
         self.staged(1)
         self.reset_during('boot1')
         self.staged(2)
@@ -1085,54 +1026,48 @@ class Waa(test_guard_persistent.Fixture):
             self.call(*args)
             self.assertFalse(self.g('waa-on').exists(), args)
 
-    def test_an_update_keeps_the_setting_and_its_probation_start_is_wireless(self):
+    def test_an_update_keeps_the_setting_and_its_first_start_is_wireless(self):
         """Menu 1 again with wireless on (an update): the setting stays and
-        the product's probation start is already wireless (owner 2026-11-22:
-        INSTALL, restart, wireless; no refusal in probation)."""
+        the first start after it is already wireless (owner 2026-11-22:
+        INSTALL, restart, wireless)."""
         self.turn_on()
         self.expect_wireless(1)
         self.boot(2)
-        self.enable()                             # menu 1 in boot 2: probation again
+        self.enable()                             # menu 1 in boot 2
         self.assertTrue(self.g('waa-on').is_file())
-        self.expect_wireless(3)                   # probation start, confirmed
+        self.expect_wireless(3)                   # the first start after it
         self.expect_wireless(4)
 
     def test_install_turns_on_and_the_start_after_it_is_wireless(self):
         """The owner's sequence (2026-11-22): INSTALL (enable, then the
         installer's own waa-on in the same boot) and the automatic restart;
-        that start, the product's probation start, is wireless with no
-        further press, and its confirmation ends the probation."""
+        that start is wireless with no further press."""
         self.boot(1)
-        self.enable()                       # menu 1: probation, nothing confirmed
+        self.enable()                       # menu 1
         self.turn_on()                      # INSTALL turns it on in the same boot
         self.assertEqual(self.g('waa-on').read_text(), self.turned_on(1))
-        r = self.expect_wireless(2, up=False)
-        self.assertEqual(self.state()['probation'], 'yes')
-        self.stays_up(r)
+        self.expect_wireless(2)
         self.expect_wireless(3)
-        self.assertEqual(self.state()['probation'], 'no')
+        self.assertEqual((self.state()['probation'], self.state()['tripped']), ('no', 'no'))
 
-    def test_resets_in_probation_wireless_starts_stay_wireless(self):
-        """A reset in a wireless probation start is the wireless part's (W):
-        the probation neither ends nor fails. Owner 2026-12-05: wireless
+    def test_resets_in_wireless_starts_after_install_stay_wireless(self):
+        """A reset in a wireless start right after INSTALL is the wireless
+        part's (failed_wireless): AA DR's count does not move. Owner 2026-12-05: wireless
         starts on every boot, so W W changes nothing either: the next start
-        is wireless (still in probation) and its confirmation ends it."""
+        is wireless."""
         self.boot(1)
         self.enable()
         self.turn_on()
         self.wireless_reset(2, up=False)
         self.wireless_reset(3, up=False)
         st = self.state()
-        self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-1]),
-                         ('no', 'yes', 'failed_wireless', 'W'))
-        r = self.expect_wireless(4, up=False)
+        self.assertEqual((st['tripped'], st['previous'], st['fail_count']), ('no', 'failed_wireless', '0'))
+        self.expect_wireless(4)
         self.no_latch()
         st = self.state()
-        self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-2:]),
-                         ('no', 'yes', 'failed_wireless', 'WW'))
-        self.stays_up(r)
+        self.assertEqual((st['tripped'], st['previous'], st['fail_count']), ('no', 'failed_wireless', '0'))
         self.expect_wireless(5)
-        self.assertEqual(self.state()['probation'], 'no')
+        self.assertEqual((self.state()['tripped'], self.state()['previous']), ('no', 'confirmed'))
 
     # ---- round 8: sticks of the one-start versions (v1.6.0, v1.6.1) ----------
     def test_an_old_sticks_one_start_request_is_refused(self):
@@ -1171,7 +1106,7 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual((r.returncode, r.stdout), (3, 'waa_cancel=unconfirmed\n'))
         self.expect_wireless(1)
 
-    # ---- round 8: evidence that cannot be read; unconfirmed wireless starts --
+    # ---- round 8: evidence that cannot be read ----------------------------------
     def test_unreadable_evidence_after_a_wireless_start_keeps_its_receipt(self):
         """G1 (codex-a 1): one read error on persist-state in the start after
         a wireless start whose SM reported a reset. The old positive receipt
@@ -1185,8 +1120,7 @@ class Waa(test_guard_persistent.Fixture):
         r, text = self.staged(2, env=self.faulty('open:persist-state:%d:1' % EIO))
         self.assertEqual(text, self.canonical)
         after = self.state()
-        self.assertEqual((after['previous'], after['fail_count'], after['recent'][-1]),
-                         ('failed_wireless', before['fail_count'], 'W'))
+        self.assertEqual((after['previous'], after['fail_count']), ('failed_wireless', before['fail_count']))
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))   # one W: below AA DR's rules
         self.record(2, 'evidence_unreadable')
         # Without a reset: the unreadable start is normal, the next one wireless.
@@ -1201,14 +1135,6 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual(text, self.canonical)
         self.record(6, 'evidence_unreadable')
         self.expect_wireless(7)
-
-    def unconfirmed_wireless(self, n):
-        """Boot n is wireless and ends before its confirmation (a short drive,
-        or a crash that leaves no SM report)."""
-        self.expect_wireless(n, up=False)
-
-    def confirmed_wireless(self, n):
-        self.expect_wireless(n)
 
     # ---- round 9 P2 (owner 2026-11-22): AA DR's own reset rules for wireless --
     def wireless_reset(self, n, up=True):
@@ -1232,12 +1158,11 @@ class Waa(test_guard_persistent.Fixture):
         self.wireless_reset(1)
         self.expect_wireless(2)
         after = self.state()
-        self.assertEqual((after['tripped'], after['previous'], after['fail_count'], after['recent'][-1]),
-                         ('no', 'failed_wireless', before['fail_count'], 'W'))
-        self.assertEqual(after['recent'].count('R'), before['recent'].count('R'))
+        self.assertEqual((after['tripped'], after['previous'], after['fail_count']),
+                         ('no', 'failed_wireless', before['fail_count']))
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
         self.assertFalse(self.g('bt-fail').exists())
-        self.assertIn('recent=' + after['recent'] + '\n', self.call('status').stdout)   # W is read, not refused
+        self.assertIn('previous=failed_wireless\n', self.call('status').stdout)   # read, not refused
         self.call('waa-off')
         self.expect_canonical(3, None)                # boot 2 judged: wireless, no reset
         self.reset_during('ordinary boot')
@@ -1254,7 +1179,7 @@ class Waa(test_guard_persistent.Fixture):
         self.expect_wireless(6)
         self.no_latch()
         st = self.state()
-        self.assertEqual((st['tripped'], st['fail_count'], st['recent'][-5:]), ('no', '0', 'WWWWW'))
+        self.assertEqual((st['tripped'], st['fail_count'], st['previous']), ('no', '0', 'failed_wireless'))
 
     def test_no_run_of_wireless_resets_pauses_wireless(self):
         """The sequences that latched under AA DR's two reset rules (round 9
@@ -1286,7 +1211,7 @@ class Waa(test_guard_persistent.Fixture):
         self.expect_wireless(3)
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
         st = self.state()
-        self.assertEqual((st['fail_count'], st['recent'][-2:]), ('1', 'RW'))
+        self.assertEqual((st['fail_count'], st['previous']), ('1', 'failed_wireless'))
 
     def test_a_latch_an_older_release_left_is_ignored(self):
         """v1.6.13 and earlier wrote /data_persist/waa/disable-next-start
@@ -1306,27 +1231,6 @@ class Waa(test_guard_persistent.Fixture):
                 self.assertEqual((self.wstate / name).read_text(), text)
                 (self.wstate / name).unlink()
 
-    def test_a_run_of_unconfirmed_starts_changes_nothing(self):
-        """Owner 2026-11-22: the short-start pause is gone (the radio's start
-        is measured on the car now). Unconfirmed starts in a row never make a
-        start normal, as for AA DR; no latch, the setting stays."""
-        self.turn_on()
-        for n in (1, 2, 3, 4):
-            self.unconfirmed_wireless(n)
-        self.assertEqual(self.state()['unconfirmed_count'], '3')
-        self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
-        self.expect_wireless(5)
-
-    def test_a_confirmed_start_resets_the_run_of_unconfirmed_starts(self):
-        """U, C, U, U: the run was reset by the confirmed start, so the next
-        start is wireless."""
-        self.turn_on()
-        self.unconfirmed_wireless(1)
-        self.confirmed_wireless(2)
-        self.unconfirmed_wireless(3)
-        self.unconfirmed_wireless(4)
-        self.expect_wireless(5)
-
     def test_an_unreadable_record_at_the_judgement_is_the_wireless_part(self):
         """Round 9 A (codex-a 1, codex-b 1): a confirmed wireless start, an SM
         reset report, one read error on the waa-last read the judgement uses
@@ -1339,7 +1243,7 @@ class Waa(test_guard_persistent.Fixture):
         r, text = self.staged(2, env=self.faulty('open:waa-last:%d:-3' % EIO), up=False)
         self.assertEqual(text, self.canonical)
         st = self.state()
-        self.assertEqual((st['previous'], st['fail_count'], st['recent'][-1]), ('failed_wireless', '0', 'W'))
+        self.assertEqual((st['previous'], st['fail_count']), ('failed_wireless', '0'))
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
         self.record(2, 'evidence_unreadable')
         self.wireless_reset(3)
@@ -1372,29 +1276,10 @@ class Waa(test_guard_persistent.Fixture):
 
 
 class NoAuthorizationIsUnchanged(test_guard_persistent.Fixture):
-    """Without guard/waa-arm the guard's outcomes are those of the guard before
-    this unit (built from git REFERENCE), with or without waa files present."""
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.ref_build = tempfile.TemporaryDirectory()
-        src = pathlib.Path(cls.ref_build.name) / 'src'
-        for rel in ('src/guard/guard.cpp', 'src/runtime/sha256.cpp', 'src/runtime/sha256.h'):
-            data = subprocess.run(['git', '-C', str(HERE), 'show', '%s:./%s' % (REFERENCE, rel)],
-                                  check=True, capture_output=True).stdout
-            (src / rel[4:]).parent.mkdir(parents=True, exist_ok=True)
-            (src / rel[4:]).write_bytes(data)
-        exe = pathlib.Path(cls.ref_build.name) / 'guard'
-        subprocess.run(shlex.split(os.environ.get('GUARD_CXX', 'g++')) + shlex.split(os.environ.get('GUARD_ARCH_FLAGS', '')) +
-                       ['-std=c++11', '-Wall', '-Wextra', '-Werror', '-DMX5DR_GUARD_TESTING',
-                        str(src / 'guard/guard.cpp'), str(src / 'runtime/sha256.cpp'), '-o', str(exe)], check=True)
-        cls.ref_command = shlex.split(os.environ.get('GUARD_RUNNER', '')) + [str(exe)]
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.ref_build.cleanup()
-        super().tearDownClass()
+    """Without guard/waa-arm the guard's outcomes are the same with or without
+    waa files present. (Until 2026-12-06 both were also compared with the guard
+    before the wireless unit, built from git; the reset rule changed that day,
+    so that guard no longer gives the same persist-state.)"""
 
     def scenario(self, with_waa):
         """Returns everything observable: rc, staged bytes, guard files, status."""
@@ -1435,9 +1320,6 @@ class NoAuthorizationIsUnchanged(test_guard_persistent.Fixture):
             r = self.select(name)
             snap('boot%d' % n, r)
             snap('again%d' % n, self.select(name))
-            if r.returncode == 0:
-                self.sm_process(r.stdout.strip())
-                snap('confirm%d' % n, self.call('confirm'))
         (self.root / BASE / 'bt-off').unlink()
         self.boot(4)
         snap('imu on', self.select())
@@ -1460,15 +1342,13 @@ class NoAuthorizationIsUnchanged(test_guard_persistent.Fixture):
         self.command = command
         return self.scenario(with_waa)
 
-    def test_outputs_equal_the_reference_guard(self):
+    def test_outputs_equal_without_waa_files(self):
         new = type(self).command
-        reference = self.run_with(self.ref_command, False)
-        for with_waa in (False, True):
-            with self.subTest(with_waa=with_waa):
-                got = self.run_with(new, with_waa)
-                self.assertEqual(len(got), len(reference))
-                for a, b in zip(got, reference):
-                    self.assertEqual(a, b, a[0])
+        reference = self.run_with(new, False)
+        got = self.run_with(new, True)
+        self.assertEqual(len(got), len(reference))
+        for a, b in zip(got, reference):
+            self.assertEqual(a, b, a[0])
         self.assertIn('wcp', ''.join(str(x) for x in reference))  # the scenario really ran
 
 

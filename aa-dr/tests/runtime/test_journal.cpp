@@ -124,7 +124,7 @@ static void arm_test_mode() {
   // Test-only reset, with no concurrent queue users.
   queue.~ObservationQueue();new(&queue) ObservationQueue;
   assert(A::set_mode(A::SCRUB_STALE));
-  journal_ok.store(1);journal_current.store(1);
+  journal_ok.store(1);
 }
 struct FakeReceiver {
   unsigned calls,limit;
@@ -588,18 +588,19 @@ static void persistent_health_memory(const char* root,const std::string& logs) {
   clear_traces(logs);
   puts("Persistent health memory: kept at 1 s and 67 s, suppressed sample kept the slot");
 }
-// Storage stall with a healthy worker (F3-A): BETA provenance is withheld
-// within the 1.5 s lag bound, a beta_journal_lag row records it, and both
-// recover (hysteresis 0.5 s) once the writer catches up. A boot flush that
-// times out keeps BETA/SCRUB off with journal_not_durable, not a failure.
-static void journal_lag_bound(const char* root,const std::string& logs) {
+// Storage stall with a healthy worker (F3-A). Since 2026-12-06 there is no
+// journal lag guard: a 2.5 s writer stall keeps BETA provenance (journal_ok
+// alone decides), writes no beta_journal_lag row, and the journal does not
+// fail once the writer resumes. A boot flush that times out keeps BETA/SCRUB
+// off with journal_not_durable, not a failure.
+static void journal_stall_keeps_beta(const char* root,const std::string& logs) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=65536;
   A::PositionInput input=A::PositionInput();
   mx5::runtime::request_trace::Trace trace=mx5::runtime::request_trace::Trace();
   const A::PositionContext context={input,mx5::runtime::request_trace::Result(),trace,1,1,0};
   beta_shared.active.store(1);beta_shared.source_epoch.store(1);beta_shared.storage_epoch.store(1);
   A::Provenance out;
-  uint64_t lowered_after=0,raised_after=0,stall_end=0,caught_up=0;
+  uint64_t max_lag=0,stall_end=0;unsigned withheld=0;
   {
     Journal j(root);assert(j.start_writer());
     j.line("{\"kind\":\"fixture\",\"n\":0}");assert(j.flush_wait());
@@ -612,47 +613,31 @@ static void journal_lag_bound(const char* root,const std::string& logs) {
     assert(!strcmp(beta_block_reason(true,true,false,false,true,true,true),"journal_failed"));
     assert(beta_block_reason(true,false,true,false,true,true,true)==0);
     const uint64_t generation=A::generation();
-    // Worker turns every 20 ms while the writer is stalled for 2.5 s; a
-    // flush request every 1 s as the worker loop does (rows in the stdio
-    // buffer count as lag since 2026-10-07).
+    // Worker-like turns every 20 ms while the writer is stalled for 2.5 s; a
+    // flush request every 1 s as the worker loop does.
     unsigned n=2;uint64_t last_flush=begin;
-    while(clock_ns(0)-begin<8000000000ULL && !(raised_after && clock_ns(0)-begin>raised_after+200000000ULL)) {
+    while(clock_ns(0)-begin<4000000000ULL) {
       const uint64_t now=clock_ns(0);
       char row[64];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",n++);j.line(row);
       if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
-      // When the writer has caught up (oldest unwritten row < 0.5 s). Under
-      // emulation the backlog after the stall takes longer to write.
-      if(lowered_after && !caught_up && journal_writer_lag(j.writer,now).oldest_ns<JOURNAL_LAG_CLEAR_NS)
-        caught_up=now-begin;
-      journal_lag_guard(j,now);
-      const bool beta=provenance(0,context,&out,0);
-      if(!lowered_after && !journal_current.load()) { lowered_after=now-begin;assert(!beta && A::generation()!=generation); }
-      if(lowered_after && !raised_after && journal_current.load()) { raised_after=now-begin;assert(beta); }
+      j.poll();
+      const uint64_t lag=journal_writer_lag(j.writer,now).oldest_ns;
+      if(lag>max_lag)max_lag=lag;
+      if(!provenance(0,context,&out,0))++withheld;
       if(!stall_end && j.writer->written.load()>2)stall_end=now-begin;
       usleep(20000);
     }
-    assert(!j.failed);
+    assert(j.flush_wait() && !j.failed && A::generation()==generation);
   }
-  printf("Journal lag bound: writer stalled 2500 ms; provenance withheld after %llu ms, "
-         "writer resumed at %llu ms, caught up at %llu ms, restored after %llu ms\n",
-         (unsigned long long)(lowered_after/1000000ULL),(unsigned long long)(stall_end/1000000ULL),
-         (unsigned long long)(caught_up/1000000ULL),(unsigned long long)(raised_after/1000000ULL));
+  printf("Journal stall: writer stalled 2500 ms (resumed at %llu ms), max lag %llu ms, provenance withheld in %u turns\n",
+         (unsigned long long)(stall_end/1000000ULL),(unsigned long long)(max_lag/1000000ULL),withheld);
   fflush(stdout);
-  assert(lowered_after>=1400000000ULL && lowered_after<=1700000000ULL);
-  // Restored only after the stall ended, in the turn the backlog was caught up.
-  assert(raised_after && raised_after>=stall_end && caught_up && raised_after>=caught_up &&
-         raised_after-caught_up<=60000000ULL);
+  assert(max_lag>=2000000000ULL && !withheld);
   const std::vector<std::string> rows=trace_rows(logs);
-  unsigned lagging=0,current=0;
-  for(size_t i=0;i<rows.size();++i) {
-    if(rows[i].find("{\"kind\":\"beta_journal_lag\"")!=0)continue;
-    if(rows[i].find("\"event\":\"lagging\"")!=std::string::npos) { ++lagging;assert(!current); }
-    if(rows[i].find("\"event\":\"current\"")!=std::string::npos)++current;
-  }
-  assert(lagging==1 && current==1);
+  for(size_t i=0;i<rows.size();++i)assert(rows[i].find("beta_journal_lag")==std::string::npos);
   beta_shared.active.store(0);beta_shared.source_epoch.store(0);beta_shared.storage_epoch.store(0);
   arm_test_mode();clear_traces(logs);
-  puts("Journal lag bound: provenance withheld within 1.5 s, restored after catch-up; boot timeout is journal_not_durable");
+  puts("Journal stall: no lag guard, BETA provenance kept through a 2.5 s writer stall; boot timeout is journal_not_durable");
 }
 
 // 2026-10-07 re-review follow-ups of the writer thread.
@@ -714,8 +699,7 @@ static void writer_lag_and_wakeups(const char* root,const std::string& logs) {
 
 // Age-triggered fflush (2026-10-07 follow-up): rows in the stdio buffer are
 // flushed once the oldest is JOURNAL_FLUSH_MAX_AGE_NS old, so the steady-state
-// lag stays near 250 ms. A single 400 ms fflush must not withdraw BETA; a
-// 1.6 s writer stall must (within the unchanged 1.5 s bound).
+// lag stays near 250 ms; a single 400 ms fflush shows as about 400 ms of lag.
 static void writer_age_flush(const char* root,const std::string& logs) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;
   A::PositionInput input=A::PositionInput();
@@ -723,8 +707,8 @@ static void writer_age_flush(const char* root,const std::string& logs) {
   const A::PositionContext context={input,mx5::runtime::request_trace::Result(),trace,1,1,0};
   beta_shared.active.store(1);beta_shared.source_epoch.store(1);beta_shared.storage_epoch.store(1);
   A::Provenance out;
-  uint64_t first_flush_ms=0,steady_max=0,slow_max=0,lowered_after=0,raised_after=0;
-  unsigned steady_samples=0,lowered_in_steady=0;
+  uint64_t first_flush_ms=0,steady_max=0,slow_max=0;
+  unsigned steady_samples=0;
   {
     Journal j(root);assert(j.start_writer());
     j.line("{\"kind\":\"fixture\",\"n\":0}");assert(j.flush_wait());
@@ -744,7 +728,7 @@ static void writer_age_flush(const char* root,const std::string& logs) {
     while(j.writer->flushed.load()<row) { assert(clock_ns(0)-t0<2000000000ULL);usleep(1000); }
     assert(j.writer->flush_count.load()==flushes+1);   // no request: the same self-flush
     assert(journal_writer_lag(j.writer,clock_ns(0)).oldest_ns<50000000ULL);
-    // (b) Steady state: a row every 20 ms, guard every turn, worker flush
+    // (b) Steady state: a row every 20 ms, worker flush
     // request every 1 s; (c) one 400 ms fflush in the middle.
     unsigned n=2;uint64_t last_flush=clock_ns(0);const uint64_t begin=last_flush;bool slow_armed=false;
     while(clock_ns(0)-begin<6000000000ULL) {
@@ -752,8 +736,6 @@ static void writer_age_flush(const char* root,const std::string& logs) {
       char row[64];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",n++);j.line(row);
       if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
       const uint64_t lag=journal_writer_lag(j.writer,now).oldest_ns;
-      journal_lag_guard(j,now);
-      if(!journal_current.load())++lowered_in_steady;
       assert(provenance(0,context,&out,0));
       if(now-begin<3000000000ULL) { if(lag>steady_max)steady_max=lag;++steady_samples; }
       else {
@@ -763,48 +745,27 @@ static void writer_age_flush(const char* root,const std::string& logs) {
       usleep(20000);
     }
     assert(j.writer->inject_flush_stall_ns.load()==0);   // the slow fflush happened
-    // (d) A 1.6 s writer stall: withheld within the 1.5 s bound, restored after.
-    j.writer->inject_stall_ns.store(1600000000ULL);
-    t0=clock_ns(0);
-    while(clock_ns(0)-t0<5000000000ULL && !(raised_after && clock_ns(0)-t0>raised_after+100000000ULL)) {
-      const uint64_t now=clock_ns(0);
-      char row[64];snprintf(row,sizeof row,"{\"kind\":\"fixture\",\"n\":%u}",n++);j.line(row);
-      if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
-      journal_lag_guard(j,now);
-      if(!lowered_after && !journal_current.load())lowered_after=now-t0;
-      if(lowered_after && !raised_after && journal_current.load())raised_after=now-t0;
-      usleep(20000);
-    }
     assert(!j.failed);
   }
   printf("Writer age flush: first self-flush after %llu ms; steady lag max %.1f ms over %u turns; "
-         "with one 400 ms fflush max %.1f ms (journal_current never lowered: %u); 1.6 s stall lowered after "
-         "%llu ms, restored after %llu ms\n",
-         (unsigned long long)first_flush_ms,steady_max/1e6,steady_samples,slow_max/1e6,lowered_in_steady,
-         (unsigned long long)(lowered_after/1000000ULL),(unsigned long long)(raised_after/1000000ULL));
+         "with one 400 ms fflush max %.1f ms\n",
+         (unsigned long long)first_flush_ms,steady_max/1e6,steady_samples,slow_max/1e6);
   fflush(stdout);
-  assert(steady_max<450000000ULL && lowered_in_steady==0);
-  assert(slow_max>=400000000ULL && slow_max<JOURNAL_LAG_LIMIT_NS);
-  // Measured from the stall's first row; rows already waiting in the stdio
-  // buffer (at most ~250 ms old) count too, so it can trip up to ~0.25 s
-  // earlier than 1.5 s after that row, never later than the bound.
-  assert(lowered_after>=1200000000ULL && lowered_after<=1700000000ULL && raised_after>lowered_after);
+  assert(steady_max<450000000ULL);
+  assert(slow_max>=400000000ULL && slow_max<1500000000ULL);
   beta_shared.active.store(0);beta_shared.source_epoch.store(0);beta_shared.storage_epoch.store(0);
   arm_test_mode();clear_traces(logs);
-  puts("Writer age flush: steady lag near 250 ms; a 400 ms fflush keeps BETA; a 1.6 s stall withdraws it");
+  puts("Writer age flush: steady lag near 250 ms; a 400 ms fflush keeps BETA");
 }
-// (3) While the lag guard is engaged (journal_current 0) FIX-class POSITION
-// rows are diagnostic: a long stall drops old ones instead of filling the
-// evidence ring and failing the journal. LOST rows stay evidence.
-static void writer_lagging_fix_rows(const char* root,const std::string& logs) {
+// (3) POSITION rows are evidence whatever their class (the lag guard that
+// made FIX rows diagnostic during a stall is gone): a stall long enough to
+// fill the evidence ring fails the journal (OBSERVE), for FIX and LOST alike.
+static void writer_stall_position_rows(const char* root,const std::string& logs) {
   A::Observation fix=A::Observation();fix.kind=A::Observation::POSITION;fix.position_class=A::POSITION_FIX;
   A::Observation lost=fix;lost.position_class=A::POSITION_LOST;
   char row[300];
-  for(unsigned c=0;c<3;++c) {
-    // c 0: FIX while lagging (diagnostic); 1: FIX while current (evidence);
-    // 2: LOST while lagging (evidence).
+  for(unsigned c=0;c<2;++c) {
     arm_test_mode();clear_traces(logs);config.max_log_bytes=65536;
-    journal_current.store(c==1?1:0);
     unsigned n=2;bool failed=false;
     {
       Journal j(root);assert(j.start_writer(2048,512));
@@ -813,21 +774,16 @@ static void writer_lagging_fix_rows(const char* root,const std::string& logs) {
       j.line("{\"kind\":\"fixture\",\"n\":1}");usleep(20000);
       while(!j.failed && n<100) {
         snprintf(row,sizeof row,"{\"kind\":\"position\",\"n\":%u,\"pad\":\"%0100u\"}",n,n);++n;
-        j.observation_line(row,c==2?lost:fix);
+        j.observation_line(row,c==1?lost:fix);
       }
       failed=j.failed;
     }
-    journal_current.store(1);
-    const std::vector<std::string> rows=trace_rows(logs);
-    unsigned dropped=0;
-    for(size_t i=0;i<rows.size();++i)if(rows[i].find("journal_dropped")!=std::string::npos)++dropped;
-    printf("Writer lagging FIX rows: case %u rows=%u failed=%d dropped_counters=%u\n",c,n-2,int(failed),dropped);
-    if(c==0) assert(!failed && n==100 && dropped>=1 && journal_ok.load()==1);
-    else assert(failed && n<100 && journal_ok.load()==0 && A::mode()==A::OBSERVE);
+    printf("Writer stall POSITION rows: case %u rows=%u failed=%d\n",c,n-2,int(failed));
+    assert(failed && n<100 && journal_ok.load()==0 && A::mode()==A::OBSERVE);
     clear_traces(logs);
   }
   arm_test_mode();
-  puts("Writer: FIX POSITION rows are diagnostic while the lag guard is engaged; LOST and current FIX stay evidence");
+  puts("Writer: FIX and LOST POSITION rows are evidence; a full evidence ring fails the journal");
 }
 // Drive data rows (log_profile.h set_record_gate, runtime.cpp RECORD_LAG_NS;
 // validation/RELEASE_V100_BETA14_CANDIDATE_2026-10-13.md): written while the
@@ -1185,21 +1141,24 @@ static void route_general_worker(const char* root,const std::string& logs) {
 // RAW window burst at an event (2026-10-08, first persistent BETA drive):
 // about 1100 window rows (400 KiB) written at one GPS loss/return while the
 // vehicle writer managed about 350-630 rows/s; the oldest unwritten row
-// passed the 1.5 s guard and BETA provenance was withdrawn exactly when BETA
-// should engage. Replayed here with the product Journal, writer thread and
-// PersistentLog, the writer slowed to 350 rows/s (a sleep before every row),
-// worker turns every 20 ms (pump, lag guard, 1 s flush) and evidence rows
+// passed the 1.5 s bound of the then lag guard (removed 2026-12-06) and BETA
+// provenance was withdrawn exactly when BETA should engage. Replayed here
+// with the product Journal, writer thread and PersistentLog, the writer
+// slowed to 350 rows/s (a sleep before every row), worker turns every 20 ms
+// (pump, 1 s flush) and evidence rows
 // flowing (LOST POSITION, replaced SEND and beta_summary every second, a raw
 // batch every 100 ms). paced 0 is the beta.3/beta.4 behaviour (the whole
-// window at the event); paced 150 is the product now.
-struct BurstResult { uint64_t max_lag_ns; unsigned lowered,evidence_rows,window_rows,unwritten_max; };
+// window at the event); paced 150 is the product now. `late` counts the
+// times the oldest unwritten row passed PROMPT_BOUND_NS (the old guard's
+// bound, kept as the measure of a prompt journal).
+const uint64_t PROMPT_BOUND_NS=1500000000ULL;
+struct BurstResult { uint64_t max_lag_ns; unsigned late,evidence_rows,window_rows,unwritten_max; };
 static BurstResult window_burst(const char* root,const std::string& logs,unsigned paced,uint64_t stall_ns=0,
-                                uint64_t* lowered_after=0,unsigned writer_rows_per_s=350,
+                                uint64_t* late_after=0,unsigned writer_rows_per_s=350,
                                 uint64_t stall_at_ns=9000000000ULL,bool sparse=false,
                                 uint64_t* live_emit_max_ns=0) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;
-  journal_current.store(1);
-  BurstResult r=BurstResult();
+  BurstResult r=BurstResult();bool was_late=false;
   static unsigned char storage[mx5::runtime::PersistentLog::WINDOW_BYTES+mx5::runtime::PersistentLog::ROW_BYTES];
   mx5::runtime::PersistentLog quiet;quiet.init(storage,N::research_model_profile());quiet.set_paced(paced);
   {
@@ -1253,12 +1212,12 @@ static BurstResult window_burst(const char* root,const std::string& logs,unsigne
       const JournalLag lag=journal_writer_lag(j.writer,now);
       if(lag.oldest_ns>r.max_lag_ns && !(stall_ns && stalled))r.max_lag_ns=lag.oldest_ns;
       if(lag.unwritten_rows>r.unwritten_max)r.unwritten_max=unsigned(lag.unwritten_rows);
-      const bool before=journal_current.load()!=0;
-      journal_lag_guard(j,now);
-      if(before && !journal_current.load()) {
-        ++r.lowered;
-        if(lowered_after && stalled && !*lowered_after)*lowered_after=now-begin-stall_at_ns;
+      const bool late=lag.oldest_ns>PROMPT_BOUND_NS;
+      if(late && !was_late) {
+        ++r.late;
+        if(late_after && stalled && !*late_after)*late_after=now-begin-stall_at_ns;
       }
+      was_late=late;
       usleep(20000);
     }
     // The rest of the window (a writer slower than the drain rate, e.g.
@@ -1269,7 +1228,6 @@ static BurstResult window_burst(const char* root,const std::string& logs,unsigne
     assert(j.flush_wait() && !j.failed);
     j.filter=0;
   }
-  journal_current.store(1);
   const std::vector<std::string> rows=trace_rows(logs);
   unsigned tagged=0,positions=0;
   for(size_t i=0;i<rows.size();++i) {
@@ -1285,8 +1243,8 @@ static BurstResult window_burst(const char* root,const std::string& logs,unsigne
 static void window_burst_lag(const char* root,const std::string& logs) {
   const BurstResult before=window_burst(root,logs,0);
   printf("Window burst, whole window at the event (beta.4): max lag %.0f ms, %u unwritten rows at most, "
-         "journal_current lowered %u times, %u evidence rows, %u window rows\n",
-         before.max_lag_ns/1e6,before.unwritten_max,before.lowered,before.evidence_rows,before.window_rows);
+         "late %u times, %u evidence rows, %u window rows\n",
+         before.max_lag_ns/1e6,before.unwritten_max,before.late,before.evidence_rows,before.window_rows);
   fflush(stdout);
   uint64_t live_emit_max=0;
   const BurstResult after=window_burst(root,logs,mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,0,0,350,
@@ -1294,45 +1252,45 @@ static void window_burst_lag(const char* root,const std::string& logs) {
   printf("Window burst: current raw rows during the drain queued in the journal ring within %.3f ms\n",
          live_emit_max/1e6);
   printf("Window burst, paced %u rows/s (BULK, untimed): max lag %.0f ms, %u unwritten rows at most, "
-         "journal_current lowered %u times, %u evidence rows, %u window rows\n",
-         mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,after.max_lag_ns/1e6,after.unwritten_max,after.lowered,
+         "late %u times, %u evidence rows, %u window rows\n",
+         mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,after.max_lag_ns/1e6,after.unwritten_max,after.late,
          after.evidence_rows,after.window_rows);
   fflush(stdout);
-  // The defect reproduces with the whole-window burst (the guard is right
-  // to trip on it: prompt rows really waited behind 1100 rows)...
-  assert(before.lowered>=1 && before.max_lag_ns>JOURNAL_LAG_LIMIT_NS && before.window_rows==1100);
+  // The defect reproduces with the whole-window burst (prompt rows really
+  // waited behind 1100 rows)...
+  assert(before.late>=1 && before.max_lag_ns>PROMPT_BOUND_NS && before.window_rows==1100);
   // ...and the paced drain keeps every prompt row prompt (host: within the
   // 250 ms age flush; at most one pump of window rows ahead of any row).
-  assert(!after.lowered && after.max_lag_ns<1000000000ULL && after.window_rows==1100);
+  assert(!after.late && after.max_lag_ns<1000000000ULL && after.window_rows==1100);
   assert(after.evidence_rows>=33);
   // A writer slower than the drain rate (90 rows/s, as under QEMU): the
   // drain follows the writer (no new window rows while earlier ones wait).
   const BurstResult slow=window_burst(root,logs,mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,0,0,90);
   printf("Window burst, paced, writer at 90 rows/s: max lag %.0f ms, %u unwritten rows at most, "
-         "journal_current lowered %u times, %u window rows\n",
-         slow.max_lag_ns/1e6,slow.unwritten_max,slow.lowered,slow.window_rows);
+         "late %u times, %u window rows\n",
+         slow.max_lag_ns/1e6,slow.unwritten_max,slow.late,slow.window_rows);
   fflush(stdout);
-  assert(!slow.lowered && slow.max_lag_ns<1000000000ULL && slow.window_rows==1100);
+  assert(!slow.late && slow.max_lag_ns<1000000000ULL && slow.window_rows==1100);
   // A real writer stall (1.6 s) DURING the drain (review L1), with only
   // 1 Hz prompt rows: the writer is blocked on a BULK row, timed from its
-  // pop, so the guard drops within the bound of the stall start, not 1.5 s
-  // after the next prompt row.
+  // pop, so the lag passes the bound within it of the stall start, not 1.5 s
+  // after the next prompt row (the G3 store and RAW release read this lag).
   uint64_t during_after=0;
   const BurstResult during=window_burst(root,logs,mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,1600000000ULL,
                                         &during_after,350,1050000000ULL,true);
-  printf("Window burst, 1.6 s writer stall during the drain (1 Hz prompt rows): journal_current lowered %u times, "
-         "%llu ms after the stall began\n",during.lowered,(unsigned long long)(during_after/1000000ULL));
+  printf("Window burst, 1.6 s writer stall during the drain (1 Hz prompt rows): late %u times, "
+         "%llu ms after the stall began\n",during.late,(unsigned long long)(during_after/1000000ULL));
   fflush(stdout);
-  assert(during.lowered==1 && during_after>=1000000000ULL && during_after<=1700000000ULL);
-  // A real writer stall (1.6 s) during the same traffic still trips it.
-  uint64_t lowered_after=0;
+  assert(during.late==1 && during_after>=1000000000ULL && during_after<=1700000000ULL);
+  // A real writer stall (1.6 s) during the same traffic shows the same way.
+  uint64_t late_after=0;
   const BurstResult stall=window_burst(root,logs,mx5::runtime::PersistentLog::DRAIN_ROWS_PER_S,1600000000ULL,
-                                       &lowered_after);
-  printf("Window burst then a 1.6 s writer stall: journal_current lowered %u times, %llu ms after the stall began\n",
-         stall.lowered,(unsigned long long)(lowered_after/1000000ULL));
+                                       &late_after);
+  printf("Window burst then a 1.6 s writer stall: late %u times, %llu ms after the stall began\n",
+         stall.late,(unsigned long long)(late_after/1000000ULL));
   fflush(stdout);
-  assert(stall.lowered==1 && lowered_after>=1000000000ULL && lowered_after<=1700000000ULL);
-  puts("Window burst: paced drain keeps journal_current while evidence flows; a 1.6 s stall still trips the guard");
+  assert(stall.late==1 && late_after>=1000000000ULL && late_after<=1700000000ULL);
+  puts("Window burst: paced drain keeps the journal prompt while evidence flows; a 1.6 s stall shows in the lag");
 }
 // The in-tunnel lag trigger of 2026-11-13 (validation/TUNNEL_RAW_HOLD_2026-11-15.md)
 // with the RAW stream: a full RAM window (1100 batches) at the GPS loss, the
@@ -1343,13 +1301,12 @@ static void window_burst_lag(const char* root,const std::string& logs) {
 // held row is released (one gzip member per block).
 static void window_burst_hold(const char* root,const std::string& logs) {
   arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;
-  journal_current.store(1);
   static unsigned char storage[mx5::runtime::PersistentLog::WINDOW_BYTES+mx5::runtime::PersistentLog::ROW_BYTES];
   mx5::runtime::PersistentLog quiet;quiet.init(storage,N::research_model_profile());
   mx5::runtime::RawHold* hold=new mx5::runtime::RawHold;
   assert(hold->init(root,"00000000-0000-4000-8000-000000000001",clock_ns,true));
   quiet.set_raw_sink(mx5::runtime::RawHold::sink,hold);
-  unsigned lowered=0,batches=0,live_batches=0;bool drained_once=false;uint64_t max_lag=0;
+  unsigned batches=0,live_batches=0;bool drained_once=false;uint64_t max_lag=0;
   uint64_t written_during_hold=0;
   {
     Journal j(root);assert(j.start_writer(524288,262144,131072));
@@ -1395,9 +1352,6 @@ static void window_burst_hold(const char* root,const std::string& logs) {
       if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
       const JournalLag lag=journal_writer_lag(j.writer,now);
       if(lag.oldest_ns>max_lag)max_lag=lag.oldest_ns;
-      const bool before=journal_current.load()!=0;
-      journal_lag_guard(j,now);
-      if(before && !journal_current.load())++lowered;
       usleep(20000);
     }
     j.writer->inject_row_delay_ns.store(0);
@@ -1407,7 +1361,6 @@ static void window_burst_hold(const char* root,const std::string& logs) {
     assert(j.flush_wait() && !j.failed);
     j.filter=0;j.raw=0;
   }
-  journal_current.store(1);
   const uint64_t ram_left=hold->ram_blocks();
   delete hold;
   const std::vector<std::string> rows=trace_rows(logs);
@@ -1424,14 +1377,14 @@ static void window_burst_hold(const char* root,const std::string& logs) {
     if(raw.lines[i].find("{\"kind\":\"motion_batch\"")==0)++raw_batches;
     if(raw.lines[i].find("{\"kind\":\"raw_block\"")==0)++headers;
   }
-  printf("Hold at the GPS loss: drain started %s, journal_current lowered %u times, max lag %.0f ms, "
+  printf("Hold at the GPS loss: drain started %s, max lag %.0f ms, "
          "%u batches (%u while live), %llu blocks written while live, trace batches %u, raw file %u members, "
          "%u batches, %u holds, %u releases, %llu blocks left in RAM\n",
-         drained_once?"yes":"no",lowered,max_lag/1e6,batches,live_batches,(unsigned long long)written_during_hold,
+         drained_once?"yes":"no",max_lag/1e6,batches,live_batches,(unsigned long long)written_during_hold,
          trace_batches,raw.members,raw_batches,holds,releases,(unsigned long long)ram_left);
   fflush(stdout);
   assert(!drained_once);                       // no drain at the loss
-  assert(!lowered && max_lag<1000000000ULL);   // the evidence writer stayed prompt
+  assert(max_lag<1000000000ULL);               // the evidence writer stayed prompt
   assert(!trace_batches);                      // no raw row in the trace
   assert(written_during_hold==0);              // nothing reached the raw file while held
   assert(raw.truncated==0 && raw_batches==batches && headers==raw.members);
@@ -2081,10 +2034,10 @@ int main(int argc,char** argv) {
     writer_shutdown(root,logs);
     persistent_health_memory(root,logs);
     writer_idle_and_health(root,logs);
-    journal_lag_bound(root,logs);
+    journal_stall_keeps_beta(root,logs);
     writer_lag_and_wakeups(root,logs);
     writer_age_flush(root,logs);
-    writer_lagging_fix_rows(root,logs);
+    writer_stall_position_rows(root,logs);
     writer_record_gate(root,logs);
     window_burst_lag(root,logs);
     window_burst_hold(root,logs);

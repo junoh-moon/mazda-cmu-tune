@@ -12,7 +12,7 @@ Stand-ins (things a PC cannot run as on the car), each said in the report:
   - dbus-send (SafeReboot): logs the request
   - mx5dr-guard: the same source built with MX5DR_GUARD_TESTING (the production build refuses a
     non-root user); the boot is emulated as autostart does it: enable after menu 1, then
-    select + confirm on the next boot
+    select on the next boot
   - sha256: the CMU has no sha256sum, so AA DR uses its ARM helper; here a sha256sum is on PATH
   - TouchTune runs for real with its own root prefix (MZD_ROOT); its NVRAM setters are the stock
     /jci/scripts ones with the /sys path moved under the car root; `mount -o rw|ro,remount /` edits
@@ -244,7 +244,7 @@ def run_touch(*answers, label):
 
 def boot(enable):
     """A restart as the car does it: menu 1's enable (skipped by install.sh in fixture mode), a new
-    boot id, then autostart's select and (90 s later) confirm while the SM runs the trial."""
+    boot id, then autostart's select while the SM runs the trial."""
     out = []
     if enable:
         e = guard('enable'); out.append(f'enable={e.returncode} {e.stderr.strip()}')
@@ -256,8 +256,6 @@ def boot(enable):
     p = proc / '266'; p.mkdir(exist_ok=True); (p / 'maps').write_text(''); (p / 'fd').mkdir(exist_ok=True)
     conf = trial[len(str(F)):].encode() if s.returncode == 0 and trial else b'/jci/sm/sm.conf'
     (p / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', conf, b'-e', b'/tmp/smevents.txt']) + b'\0')
-    if s.returncode == 0 and trial:
-        c = guard('confirm'); out.append(f'confirm={c.returncode} {c.stderr.strip()}')
     print('     boot: ' + '; '.join(out), flush=True)
 
 def collector_ack():

@@ -100,9 +100,9 @@ policy() {
         safe_file "$guard/$name" || refuse "$name"
     done
     [ ! -L "$BASE" ] && [ ! -L "$guard" ] || refuse guard_directory
-    for file in "$guard/bt-fail" "$BASE/logs/bt-fail" "$BASE/pending"; do
-        [ ! -e "$file" ] && [ ! -L "$file" ] || refuse product_fence
-    done
+    # An older release's phone IMU records (guard/bt-fail, logs/bt-fail) no
+    # longer refuse: the channel was removed on 2026-12-06.
+    [ ! -e "$BASE/pending" ] && [ ! -L "$BASE/pending" ] || refuse product_fence
     [ "$(stat -c %s "$guard/waa-last")" -le 256 ] || refuse receipt
     if ! printf '%s\n' mx5dr-waa-v1 "boot_id=$boot" requested=yes committed=yes reason=ok "trial=$trial" |
         cmp -s - "$guard/waa-last"; then
@@ -190,8 +190,8 @@ while ! observe; do
 done
 safe_file "$guard/lock" || refuse guard_lock
 { exec 6<&3; } 3<"$guard/lock" || refuse guard_lock
-# The guard holds its lock only for one command (confirm about 90 s after the
-# selection, a menu action): wait for it, bounded, instead of losing the boot.
+# The guard holds its lock only for one command (a selection or a menu
+# action): wait for it, bounded, instead of losing the boot.
 waited=0
 until flock -n 6; do
     [ "$waited" -lt 30 ] || refuse guard_busy
@@ -204,9 +204,6 @@ status=$("$guard/mx5dr-guard" status) || refuse guard_status
 for field in verify=ok persist=enabled selected_this_boot=yes last_decision=none waa_state=ok waa_inputs=ok waa_this_boot=yes:ok; do
     printf '%s\n' "$status" | awk -v field="$field" '$0==field{n++} END{exit !(n==1)}' || refuse "${field%%=*}"
 done
-imu=$(printf '%s\n' "$status" | awk -F= '$1=="bt_this_boot"{print $2}')
-case "$imu" in no:off) [ -e "$BASE/bt-off" ] || refuse imu_enabled;;
-    no:not_installed) ;; *) refuse imu_decision;; esac
 [ -x "$BASE/waa/waa-daemon" ] && [ -x "$BASE/waa/ap/ap.sh" ] || refuse payload_mode
 observe || refuse process_exited
 # Leave stop_waa free to publish daemon.stop while waiting for the guard.

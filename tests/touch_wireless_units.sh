@@ -104,7 +104,7 @@ check 'guard: read error after open is unknown, the request kept' '[ "$kind" = "
 printf 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n' > "$WG/waa-prepare"
 echo 'reason=reset-in-wireless-boot boot=x' > "$WAA_DIR/disable-next-start"
 latched() {   # $1 = verify; the guard's view (a current guard: waa_on=) of an off start with the stop marker
-    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\nwaa_on=no\\n"\n' "$1" > "$WG/mx5dr-guard"
+    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\nwaa_on=no\\n"\n' "$1" > "$WG/mx5dr-guard"
     chmod +x "$WG/mx5dr-guard"; waa_read ok; waa_status_text; }
 latched ok
 check 'older guard still blocks wireless: reinstall the current version' 'case "$W_TEXT" in *"paused it."*"REINSTALL."*) true;; *) false;; esac'
@@ -120,7 +120,7 @@ note() { printf 'note %s\n' "$1" >> "$W/fix.log"; }; waa_screens() { echo screen
 ask_two() { printf 'ask %s\n' "$1" >> "$W/fix.log"; answer=0; }
 RESTARTED=0; fw=ok; WAA_LATCH=no; : > "$WG/waa-on"; rm -f "$WAA_DIR/disable-next-start"
 fixguard() {   # $1 = the guard's waa_state
-    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=ok\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=pending\\nwaa_inputs=ok\\nwaa_state=%s\\nwaa_this_boot=none\\nwaa_on=yes\\n"\n' "$1" > "$WG/mx5dr-guard"
+    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=ok\\npersist=enabled\\nselected_this_boot=yes\\nwaa_arm=pending\\nwaa_inputs=ok\\nwaa_state=%s\\nwaa_this_boot=none\\nwaa_on=yes\\n"\n' "$1" > "$WG/mx5dr-guard"
     chmod +x "$WG/mx5dr-guard"; rm -f "$W/fix.log"; do_fix; }
 fixguard daemon_lock_held
 check 'FIX directly, unclear reading: held (note, wireless screen), FIX not asked' 'grep -q "^note .*Turn it off first" "$W/fix.log" && grep -q "^screens" "$W/fix.log" && ! grep -q "^ask .*FIX puts" "$W/fix.log"'

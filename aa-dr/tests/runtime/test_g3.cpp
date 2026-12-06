@@ -459,14 +459,13 @@ static G3Sample drive(uint64_t now,double distance,double heading=200) {
 }
 static bool same(const char* a,const char* b) { return a && b && !strcmp(a,b); }
 static void io_rule() {
-    CHECK(!g3_io_block_reason(true,false,true,true,false,0));
-    CHECK(!g3_io_block_reason(true,false,true,true,false,G3_WRITER_IDLE_LAG_NS));
-    CHECK(same(g3_io_block_reason(false,false,true,true,false,0),"no_store_thread"));
-    CHECK(same(g3_io_block_reason(true,true,true,true,false,0),"beta_replacing"));
-    CHECK(same(g3_io_block_reason(true,false,false,true,false,0),"journal_lagging"));
-    CHECK(same(g3_io_block_reason(true,false,true,false,false,0),"no_writer"));
-    CHECK(same(g3_io_block_reason(true,false,true,true,true,0),"journal_draining"));
-    CHECK(same(g3_io_block_reason(true,false,true,true,false,G3_WRITER_IDLE_LAG_NS+1),"writer_busy"));
+    CHECK(!g3_io_block_reason(true,false,true,false,0));
+    CHECK(!g3_io_block_reason(true,false,true,false,G3_WRITER_IDLE_LAG_NS));
+    CHECK(same(g3_io_block_reason(false,false,true,false,0),"no_store_thread"));
+    CHECK(same(g3_io_block_reason(true,true,true,false,0),"beta_replacing"));
+    CHECK(same(g3_io_block_reason(true,false,false,false,0),"no_writer"));
+    CHECK(same(g3_io_block_reason(true,false,true,true,0),"journal_draining"));
+    CHECK(same(g3_io_block_reason(true,false,true,false,G3_WRITER_IDLE_LAG_NS+1),"writer_busy"));
 }
 static void store_policy() {
     Store st;st.dir=temp_dir();
@@ -480,9 +479,9 @@ static void store_policy() {
     // Stopped at 60 s: nothing before 15 s parked ...
     st.tick(park(70*S,160,60*S));st.tick(park(74999*S/1000,160,60*S));
     CHECK(st.written.empty());
-    // ... nothing while the idle rule blocks (BETA replacing, journal lagging) ...
+    // ... nothing while the idle rule blocks (BETA replacing, writer busy) ...
     st.tick(park(75*S,160,60*S),"beta_replacing");
-    st.tick(park(76*S,160,60*S),"journal_lagging");
+    st.tick(park(76*S,160,60*S),"writer_busy");
     st.tick(park(77*S,160,60*S),"journal_draining");
     CHECK(st.written.empty());
     // ... then one parked record when idle.
@@ -1300,7 +1299,7 @@ static adapter::Observation fixv(uint64_t mono,double kmh,double course) {
     o.position.velocity_kmh=kmh;o.position.heading_deg=course;o.call_sequence=++next_call;return o;
 }
 static G3SendView view(uint64_t now) {
-    G3SendView v;v.now=now;v.journal_ok=v.journal_current=v.beta_live=v.beta_armed=v.adapter_ok=true;
+    G3SendView v;v.now=now;v.journal_ok=v.beta_live=v.beta_armed=v.adapter_ok=true;
     v.source_epoch=11;v.session_epoch=12;v.cadence_fences=0;return v;
 }
 static adapter::Observation overlaid(uint64_t mono,int32_t result) {
@@ -1393,14 +1392,14 @@ static void g3_send_rules() {
       r.tick(760*S);CHECK(r.g.active());
       r.tick(760*S+2000);CHECK(!r.g.active() && has(r.end(),"\"reason\":\"cap\",\"why\":\"motion_60s\"")); }
     // Faults: fail closed to the stock LOCATION at once.
-    for(unsigned k=0;k<8;++k) {
+    for(unsigned k=0;k<7;++k) {
         SendRig r;G3SendView v=view(2*S);G3Sample s=sample(2*S);
-        const char* why[]={"journal_failed","writer_lag","beta_not_live","adapter","clock","yaw_break","model","wheel_stale"};
-        if(k==0)v.journal_ok=false;else if(k==1)v.journal_current=false;else if(k==2)v.beta_live=false;
-        else if(k==3)v.adapter_ok=false;else if(k==4)v.now=S/2;
-        else if(k==5) { s=sample(2*S,3,0,1,true);s.motion.breaks=1; }   // a break while moving
-        else if(k==7) { s.wheels_fresh=false; }                         // a dead wheel stream is not "parked"
-        if(k==6)r.g.fail(r.j,2*S,"model_disabled");else r.tick(2*S,&v,&s);
+        const char* why[]={"journal_failed","beta_not_live","adapter","clock","yaw_break","model","wheel_stale"};
+        if(k==0)v.journal_ok=false;else if(k==1)v.beta_live=false;
+        else if(k==2)v.adapter_ok=false;else if(k==3)v.now=S/2;
+        else if(k==4) { s=sample(2*S,3,0,1,true);s.motion.breaks=1; }   // a break while moving
+        else if(k==6) { s.wheels_fresh=false; }                         // a dead wheel stream is not "parked"
+        if(k==5)r.g.fail(r.j,2*S,"model_disabled");else r.tick(2*S,&v,&s);
         CHECK(!r.g.active() && !adapter::bearing_overlay() && !strcmp(r.g.end_reason(),"fault"));
         char want[64];snprintf(want,sizeof want,"\"why\":\"%s",why[k]);CHECK(has(r.end(),want));
     }
@@ -1916,12 +1915,12 @@ static void garage_store() {
     // A first write of a long stop while replacing is requested without fsync.
     { Store st;st.dir=temp_dir();st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
       st.tick(replacing(drive(1*S,50)));
-      for(unsigned k=2;k<=70;++k)st.tick(replacing(park(k*S,50,1*S)),k<65?"journal_lagging":0);
+      for(unsigned k=2;k<=70;++k)st.tick(replacing(park(k*S,50,1*S)),k<65?"writer_busy":0);
       CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"written\""),"\"sync\":0")); }
     // wait_s counts from the 5 s garage threshold (review C3): blocked until 9 s.
     { Store st;st.dir=temp_dir();st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
       st.tick(drive(1*S,50));
-      for(unsigned k=2;k<=9;++k)st.tick(park(k*S,50,1*S),k<9?"journal_lagging":0);
+      for(unsigned k=2;k<=9;++k)st.tick(park(k*S,50,1*S),k<9?"writer_busy":0);
       CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"written\""),"\"wait_s\":3.0")); }
     // Review P3, while BETA replaces (tunnel jam): a second S request within
     // 30 s of the previous one waits ("replacing_rate"); the departure mark
@@ -2043,7 +2042,7 @@ static void garage_store() {
     { Store st;st.dir=temp_dir();st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
       st.tick(drive(1*S,50));for(unsigned k=2;k<=6;++k)st.tick(park(k*S,50,1*S));
       st.tick(drive(8*S,60));CHECK(st.written.size()==1);             // 2 s after the write: rate limit
-      st.tick(drive(11*S,61),"journal_lagging");CHECK(st.written.size()==1);
+      st.tick(drive(11*S,61),"writer_busy");CHECK(st.written.size()==1);
       st.tick(drive(12*S,62),0,G3_IO_CANCELLED);
       CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"cancelled\""),"\"st\":\"M\"") && st.t.store_on());
       st.tick(drive(17*S,70));CHECK(st.written.size()==2 && st.t.disk_state()=='M'); }
@@ -2069,7 +2068,7 @@ static void garage_store() {
       // cancels a mark; the idle rule (io_cancel) still does.
       CHECK(!g3_cancel_reason(0,drive(2*S,3),t));
       G3Sample stale=drive(2*S,3);stale.wheels_fresh=false;CHECK(!g3_cancel_reason(0,stale,t));
-      CHECK(same(g3_cancel_reason("journal_lagging",drive(2*S,3),t),"journal_lagging"));
+      CHECK(same(g3_cancel_reason("writer_busy",drive(2*S,3),t),"writer_busy"));
       CHECK(g3_cancel_ignores_replacing(t));
       G3IoResult ok={G3_IO_OK,0,0,G3_STEP_NONE,0,0};t.store_result(j,3*S,q,ok);CHECK(!t.in_flight_mark()); }
     // A parked record in flight (no fsync): a moving wheel / stale stream cancel
@@ -2767,7 +2766,7 @@ static void token_gate() {
       // the idle rule does.
       s.wheels_moving=true;CHECK(!g3_cancel_reason(0,s,t));
       s.wheels_fresh=false;CHECK(!g3_cancel_reason(0,s,t));
-      CHECK(!strcmp(g3_cancel_reason("journal_lagging",s,t),"journal_lagging"));
+      CHECK(!strcmp(g3_cancel_reason("writer_busy",s,t),"writer_busy"));
       // The mailbox refused: requested again (not a failure).
       t.post_failed();CHECK(!t.in_flight_token() && t.token_wanted());
       s.now=8*S;s.wheels_moving=false;s.wheels_fresh=true;t.tick(j,s,0,0);
@@ -2870,7 +2869,7 @@ static void token_fifth() {
     // also holds the diverted token: the S gate is the whole S gate.
     { const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);b.gps=true;b.replacing=true;b.lag_ns=150000000ULL;b.run(20,3);
-      b.block="journal_lagging";b.run(0,20);CHECK(b.landed.empty());
+      b.block="writer_busy";b.run(0,20);CHECK(b.landed.empty());
       b.block=0;b.run(0,0.2);CHECK(landed(b)=="T"); }
     // P3: token write failures have their own limit and never turn the store
     // off; after three the worker makes ONE synchronous attempt (landed 't'),

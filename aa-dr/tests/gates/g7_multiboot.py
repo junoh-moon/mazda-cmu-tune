@@ -4,17 +4,15 @@
 Tracked port of the beta.17 release harness (persist_sim). Boots are authored
 boot_id changes with /tmp cleared; SM resets are authored /data/*.out
 rewrites; the installed ARM guard runs through the installed owned autostart
-block (confirm after 3 s instead of 90 s, collector replaced by a missing
-path). No OEM PID 1, SM, AA or VBS process is executed.
+block (collector replaced by a missing path). No OEM PID 1, SM, AA or VBS process is executed.
 
   python3 tests/gates/g7_multiboot.py --bundle ZIP|DIR
 
-Scenarios: install (menu 1) and the fenced installing boot; confirmed product
-boots; same-boot double selection refused; two consecutive SM resets trip to
+Scenarios: install (menu 1) and the fenced installing boot; product boots;
+same-boot double selection refused; SM resets in two boots in a row trip to
 stock; menu 3 export keeps the tripped state, menu 1 keeps the evidence and
-re-enables; since v1.0.5 an unconfirmed probation boot (SM never runs the
-trial, or ignition off first) keeps probation and does not trip, and short
-unconfirmed boots never trip (validation/UNCONFIRMED_RULE_2026-11-03.md); a binding edited by another tool is visible and the next
+re-enables; since 2026-12-06 there is no confirmation and no probation: short
+boots and resets that are not in a row never trip; a binding edited by another tool is visible and the next
 boot is stock with the reason; a hanging guard cannot block SM (stock
 `timeout -t 15 -s KILL`); menu 4 restores the autostart byte for byte.
 Exit 0 pass, 1 fail, 77 skip."""
@@ -93,16 +91,15 @@ def main():
     r.check('real ARM guard wrote persist', persist.is_file() and persist.stat().st_size > 0,
             f'{persist.stat().st_size if persist.is_file() else 0} bytes')
     st = r.persist_state()
-    r.check('state fences the installing boot, probation', st.get('enabled_boot') == B(install_boot)
-            and st.get('probation') == 'yes', str(st))
+    r.check('state fences the installing boot', st.get('enabled_boot') == B(install_boot)
+            and st.get('fail_count') == '0', str(st))
     for name in ('jci/sm/sm.conf', 'jci/sm/sm_WCP.conf'):
         r.check(f'{name} carries no package preload', 'mx5-aa-dr' not in (r.root / name).read_text())
     auto = (r.root / 'usr/bin/autostart').read_text()
     r.check('installed autostart has the timeout wrapper',
             '/usr/bin/timeout -t 15 -s KILL /data_persist/mx5-aa-dr/guard/mx5dr-guard select' in auto)
-    r.check('installed autostart backgrounds the confirm',
-            "( trap '' HUP; /bin/sleep 90; exec /data_persist/mx5-aa-dr/guard/mx5dr-guard confirm ) </dev/null >/dev/null 2>&1 &"
-            in auto)
+    r.check('installed autostart runs no background confirm', 'mx5dr-guard confirm' not in auto
+            and '/bin/sleep 90' not in auto)
     screen, block = r.status('install boot')
     width_ok(r, 'install boot', block)
     r.check('install boot: NO BOOT installed; choose 5', 'NO   BOOT  installed; choose 5' in block)
@@ -111,18 +108,18 @@ def main():
     rc, screen = r.menu('5\n', 'menu 5 reboot (witness)')
     r.check('reboot witness', (r.root / 'reboot.witness').exists())
 
-    r.emit('\n#### 2. Product boots, confirmed by the background confirm')
+    r.emit('\n#### 2. Product boots')
     for _ in (1, 2):
         chosen = r.autostart_boot('product')
         n = r.boot_number
         r.check(f'boot {n}: SM gets a complete /tmp trial', r.trial_complete(chosen), chosen)
-        r.check(f'boot {n}: confirmed by the real ARM guard', r.persist_state().get('confirmed_boot') == B(n),
+        r.check(f'boot {n}: selected by the real ARM guard', r.persist_state().get('attempt_boot') == B(n),
                 str(r.persist_state()))
         screen, block = r.status(f'boot {n}')
         width_ok(r, f'boot {n}', block)
         r.check(f'boot {n}: PERSIST enabled', 'PERSIST enabled (every boot)' in block)
-        r.check(f'boot {n}: ok BOOT/CONF', 'ok   BOOT  product this boot' in block and 'ok   CONF  confirmed' in block)
-    r.check('probation ended after the first confirmed boot', r.persist_state().get('probation') == 'no')
+        r.check(f'boot {n}: ok BOOT', 'ok   BOOT  product this boot' in block)
+    r.check('a boot without a new report reads confirmed', r.persist_state().get('previous') == 'confirmed')
     chosen = r.autostart_boot('same Linux boot again (SM restart)', new_boot=False)
     r.check('same boot again: stock (same-boot double selection refused)', chosen == '/jci/sm/sm.conf', chosen)
 
@@ -190,29 +187,26 @@ def main():
     ev = r.base / 'backups/persist-evidence/1/persist-state'
     r.check('evidence copy present', ev.exists() and 'tripped=reset_reports' in ev.read_text())
     st = r.persist_state()
-    r.check('re-enable: tripped no, probation yes, fenced', (st.get('tripped'), st.get('probation'), st.get('enabled_boot'))
-            == ('no', 'yes', B(r.boot_number)), str(st))
+    r.check('re-enable: tripped no, counter 0, fenced', (st.get('tripped'), st.get('fail_count'), st.get('enabled_boot'))
+            == ('no', '0', B(r.boot_number)), str(st))
 
-    r.emit('\n#### 5. Probation: unconfirmed first boot (no report) keeps probation, no trip (v1.0.5)')
-    chosen = r.autostart_boot('SM never runs with the trial', sm_runs=False)
-    r.check('probation: product selected (first attempt)', r.selected(chosen), chosen)
-    r.check('probation: not confirmed', r.persist_state().get('confirmed_boot') == 'none')
-    chosen = r.autostart_boot('after an unconfirmed probation boot')
+    r.emit('\n#### 5. Short boots never trip, the first one after INSTALL included')
+    picks = [r.selected(r.autostart_boot('ignition off at once', sm_runs=False)) for _ in range(4)]
+    r.check('four short boots: product each time', picks == [True] * 4, str(picks))
     st = r.persist_state()
-    r.check('no trip: product again, still probation', r.selected(chosen) and
-            (st.get('tripped'), st.get('probation')) == ('no', 'yes'), str(st))
+    r.check('short boots: tripped no, counter 0', (st.get('tripped'), st.get('fail_count')) == ('no', '0'), str(st))
 
-    r.emit('\n#### 6. Short boots without confirmation never trip (v1.0.5)')
-    r.menu('1\n0\n', 'menu 1 re-enable')
-    chosen = r.autostart_boot('confirmed first boot')
-    r.check('confirmed first boot: product and confirmed', r.selected(chosen) and
-            r.persist_state().get('confirmed_boot') == B(r.boot_number))
-    picks = [r.selected(r.autostart_boot('ignition off before the confirmation', sm_runs=False)) for _ in range(4)]
-    r.check('four unconfirmed boots: product each time', picks == [True] * 4, str(picks))
-    chosen = r.autostart_boot('after four unconfirmed boots')
-    st = r.persist_state()
-    r.check('still product, tripped=no, counter saturated', r.selected(chosen) and
-            (st.get('tripped'), st.get('unconfirmed_count')) == ('no', '3'), str(st))
+    r.emit('\n#### 6. Resets with a quiet boot between them never trip')
+    for i in (1, 2):
+        reset_reports(r, f'boot {r.boot_number}')
+        chosen = r.autostart_boot(f'after reset {i}')
+        st = r.persist_state()
+        r.check(f'reset {i}: product, counter 1', r.selected(chosen) and
+                (st.get('fail_count'), st.get('previous')) == ('1', 'failed_reset'), str(st))
+        chosen = r.autostart_boot(f'after a quiet boot {i}')
+        st = r.persist_state()
+        r.check(f'quiet boot {i}: product, counter back to 0', r.selected(chosen) and
+                (st.get('fail_count'), st.get('previous'), st.get('tripped')) == ('0', 'confirmed', 'no'), str(st))
     screen, block = r.status('after short boots')
     r.check('PERSIST enabled (every boot)', 'PERSIST enabled (every boot)' in block)
 

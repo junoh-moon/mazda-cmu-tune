@@ -7,8 +7,9 @@
 // its writer thread, in REAL time: each row is pushed when its simulated
 // mono_ns is due (rows without one, and older RAW-window rows, at the latest
 // time seen). A worker-like loop turns every 10 ms, requests a flush every
-// 1 s, runs journal_lag_guard and samples journal_writer_lag. Reports the lag
-// distribution, guard withdrawals, fflush calls and the process's write
+// 1 s and samples journal_writer_lag. Reports the lag distribution, the
+// times it passed 1.5 s (the bound of the lag guard removed 2026-12-06),
+// fflush calls and the process's write
 // syscalls (/proc/self/io syscw/wchar). Host storage and scheduling: not the
 // CMU's eMMC. The persistent profile's raw flags are not replayed (rows are
 // classified by kind only); that changes no byte or timing.
@@ -65,7 +66,7 @@ int main(int argc,char** argv) {
   for(unsigned i=0;i<3;++i)unlink((logs+"/trace."+char('0'+i)+".jsonl").c_str());
   config.max_log_files=3;config.max_log_bytes=41943040;
   std::vector<uint64_t> lags;lags.reserve(size_t(span/10000000ULL)+16);
-  unsigned lowered=0;size_t next=0;uint64_t pushed_bytes=0,flushes=0;
+  unsigned late=0;bool was_late=false;size_t next=0;uint64_t pushed_bytes=0,flushes=0;
   Io before=Io(),after=Io();uint64_t elapsed=0;
   {
     Journal j(out.c_str());
@@ -79,9 +80,9 @@ int main(int argc,char** argv) {
       while(next<rows.size() && times[next]<=t) { j.line(rows[next].c_str());pushed_bytes+=rows[next].size()+1;++next; }
       if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
       lags.push_back(journal_writer_lag(j.writer,now).oldest_ns);
-      const bool was=journal_current.load()!=0;
-      journal_lag_guard(j,now);
-      if(was && !journal_current.load())++lowered;
+      const bool is_late=lags.back()>1500000000ULL;
+      if(is_late && !was_late)++late;
+      was_late=is_late;
       if(j.failed)return 71;
       usleep(10000);
     }
@@ -94,10 +95,10 @@ int main(int argc,char** argv) {
   const unsigned long long writes=after.syscw-before.syscw,bytes=after.wchar-before.wchar;
   printf("{\"flush_max_age_ms\":%ld,\"seconds\":%.1f,\"rows\":%zu,\"row_bytes_per_s\":%.0f,"
          "\"lag_ms\":{\"samples\":%zu,\"p50\":%.1f,\"p99\":%.1f,\"p999\":%.1f,\"max\":%.1f},"
-         "\"guard_lowered\":%u,\"fflush_per_s\":%.2f,\"write_syscalls_per_s\":%.2f,\"bytes_per_write\":%.0f}\n",
+         "\"over_1500ms\":%u,\"fflush_per_s\":%.2f,\"write_syscalls_per_s\":%.2f,\"bytes_per_write\":%.0f}\n",
          max_age_ms,sec,next,pushed_bytes/sec,sorted.size(),
          sorted[sorted.size()/2]/1e6,sorted[size_t(sorted.size()*0.99)]/1e6,
          sorted[size_t(sorted.size()*0.999)]/1e6,sorted.back()/1e6,
-         lowered,flushes/sec,writes/sec,writes?double(bytes)/double(writes):0.0);
+         late,flushes/sec,writes/sec,writes?double(bytes)/double(writes):0.0);
   return 0;
 }

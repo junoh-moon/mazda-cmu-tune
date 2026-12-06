@@ -143,7 +143,7 @@ for the matching wireless stick.
 
 **The combined release bundles AA DR v1.0.21. The v1.0.0 validation record documents the earlier safety and rollback release. Neither establishes that tunnel guidance or the underground-garage exit heading problem is solved.**
 During GPS loss in tunnels or garages, BETA replaces position and speed with estimates from vehicle sensors. Even when GPS is working, it can correct stale speed with wheel speed or send an eligible first-connection or garage-exit bearing. Otherwise it forwards the stock data unchanged.
-The 25 m tunnel value is a reporting ceiling for app acceptance, not a position-accuracy claim. A normal install enables garage carry (menu 12) and disables the phone Bluetooth channel (menu 11). OBD yaw-bias correction is absent.
+The 25 m tunnel value is a reporting ceiling for app acceptance, not a position-accuracy claim. A normal install enables garage carry (menu 12); the phone Bluetooth channel (old menu 11) was removed on 2026-12-06. OBD yaw-bias correction is absent.
 The historical validation records do not establish current phone or navigation-screen effects.
 
 - Owner guides (Korean, one page each; the only typed input is `sh /tmp/mnt/sda1/trial` and digits): [docs/OWNER](docs/OWNER/01_INSTALL_KO.md).

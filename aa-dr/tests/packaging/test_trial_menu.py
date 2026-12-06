@@ -226,9 +226,10 @@ class TrialMenuTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         listed = [line.split(' ', 1)[0] for line in result.stdout.splitlines()
                   if line[:1].isdigit() and ' ' in line and line.split(' ', 1)[0].isdigit()]
-        self.assertEqual(listed[:12], ['1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12', '0'])
+        # Menu 11 (the phone Bluetooth channel) left on 2026-12-06.
+        self.assertEqual(listed[:11], ['1', '2', '3', '4', '5', '6', '7', '8', '10', '12', '0'])
         status = self.menu('2\n0\n')
-        self.assertIn('0 Exit (1-8, 10-12 as listed before)', status.stdout)
+        self.assertIn('0 Exit (1-8, 10, 12 as listed before)', status.stdout)
         self.assertNotIn('1-11', status.stdout)
         self.assertNotIn('diag_marker', status.stdout)
         self.assertNotIn('TEST ', status.stdout)
@@ -339,12 +340,12 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('1\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(marker.exists())
-        self.assertEqual((self.base / 'bt-off').read_bytes(), b'off\n')
-        self.assertIn('Experimental: 11 phone Bluetooth OFF.', result.stdout)
+        self.assertFalse((self.base / 'bt-off').exists())
+        self.assertNotIn('Experimental: 11', result.stdout)
         self.assertIn('12 garage heading: ON (unverified).', result.stdout)
         self.assertIn('지하 출구 방위 이월은 켜짐입니다.', result.stdout)
         self.assertNotIn('Cleared g3-garage-off', result.stdout)
-        for line in result.stdout[result.stdout.index('Experimental: 11'):].splitlines()[:6]:
+        for line in result.stdout[result.stdout.index('12 garage heading'):].splitlines()[:4]:
             self.assertLessEqual(sum(2 if ord(c) > 0x1100 else 1 for c in line), 40, line)
         status = self.menu('2\n0\n')
         self.assertIn('g3_garage_marker=absent', status.stdout)
@@ -363,7 +364,7 @@ class TrialMenuTests(unittest.TestCase):
         status = self.menu('2\n0\n')
         self.assertIn('g3_garage_marker=present', status.stdout)
         self.assertIn('experimental_on=none', status.stdout)
-        self.assertIn('EXP none (11, 12 off)', status.stdout)
+        self.assertIn('EXP none (12 off)', status.stdout)
         for keys in ('12\n0\n', '12\n\n0\n', '12\n10\n0\n', '12\n1\n0\n', '12\n11\n0\n'):
             with self.subTest(keys=keys):
                 result = self.menu(keys)
@@ -705,7 +706,7 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('2\n0\n')
         self.assertEqual(result.stdout.count('Parked USB trial menu'), 1)
         out = result.stdout
-        self.assertLess(out.index('---- GO / NO-GO ----'), out.index('0 Exit (1-8, 10-12 as listed before)'))
+        self.assertLess(out.index('---- GO / NO-GO ----'), out.index('0 Exit (1-8, 10, 12 as listed before)'))
         self.assertIn('Startup check saved', out[:out.index('---- GO / NO-GO ----')])
         for line in out[out.index('---- GO / NO-GO ----'):].splitlines():
             self.assertLessEqual(len(line), 40, line)

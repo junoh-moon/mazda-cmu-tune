@@ -14,8 +14,8 @@
 # request or an owner switch, and never authorizes payload or configuration
 # bytes other than the ones menu 1 installed (checked against installed.txt).
 # Only the two trial templates and their source pins are rebuilt, then the
-# guard's own `enable` binds them (a fresh persist-state: the first boot after
-# this is a probation boot, exactly as after menu 1).
+# guard's own `enable` binds them (a fresh persist-state, exactly as after
+# menu 1).
 CONTRACT=1
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ACTION=register
@@ -221,7 +221,7 @@ child() {
     stage verify
     after=$(guard_run verify) || fail "Guard verify after enable: $(field verify "$after")"
     [ "$(field verify "$after")" = ok ] || fail 'Guard verify after enable is not ok'
-    echo "Re-registered BETA for the current sm.conf/sm_WCP.conf (evidence: backups/persist-evidence/$number). The first CMU start from now on is a probation boot. No restart."
+    echo "Re-registered BETA for the current sm.conf/sm_WCP.conf (evidence: backups/persist-evidence/$number). The next CMU start runs BETA. No restart."
     final 0 result=done
 }
 

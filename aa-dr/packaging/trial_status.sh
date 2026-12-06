@@ -191,7 +191,6 @@ guard_policy=one-boot
 persist_status=absent
 persist_reason=none
 persist_selected=no
-persist_confirmed=no
 persist_enabled_this_boot=no
 persist_verify=absent
 persist_decision=none
@@ -212,12 +211,11 @@ if [ -e "$BASE/guard/persist" ] || [ -L "$BASE/guard/persist" ]; then
        [ "$(guard_status_value status_schema)" = 1 ]; then
         persist_status=$(guard_status_value persist)
         persist_selected=$(guard_status_value selected_this_boot)
-        persist_confirmed=$(guard_status_value confirmed_this_boot)
         persist_enabled_this_boot=$(guard_status_value enabled_this_boot)
         persist_verify=$(guard_status_value verify)
         persist_decision=$(guard_status_value last_decision)
         [ "$persist_status" != tripped ] || persist_reason=$(guard_status_value tripped)
-        persist_line2="persist_fail_count=$(guard_status_value fail_count) persist_trip_at=2 persist_unconfirmed_count=$(guard_status_value unconfirmed_count) persist_unconfirmed_trip_at=off persist_recent=$(guard_status_value recent) persist_probation=$(guard_status_value probation) persist_previous=$(guard_status_value previous)"
+        persist_line2="persist_fail_count=$(guard_status_value fail_count) persist_trip_at=2 persist_previous=$(guard_status_value previous)"
     else
         guard_status=''
     fi
@@ -234,7 +232,7 @@ fi
 echo "guard_policy=$guard_policy persist=$persist_status persist_reason=$persist_reason"
 [ -z "$persist_line2" ] || echo "$persist_line2"
 if [ "$guard_policy" = persistent ]; then
-    echo "persist_selected_this_boot=$persist_selected persist_confirmed_this_boot=$persist_confirmed persist_enabled_this_boot=$persist_enabled_this_boot persist_verify=$persist_verify persist_last_decision=$persist_decision"
+    echo "persist_selected_this_boot=$persist_selected persist_enabled_this_boot=$persist_enabled_this_boot persist_verify=$persist_verify persist_last_decision=$persist_decision"
     [ -z "$guard_status" ] || echo "persist_verify_message: $(guard_status_value verify_message)"
 fi
 # Removal keeps prior guard evidence for export. A disabled, missing, damaged
@@ -296,14 +294,14 @@ echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$t
 g3_garage_marker=absent
 if [ -e "$BASE/g3-garage-off" ] || [ -L "$BASE/g3-garage-off" ]; then g3_garage_marker=present; fi
 echo "g3_garage_marker=$g3_garage_marker (read at CMU start; present = garage heading off)"
-# Experimental phone Bluetooth channel (menu 11; v1.0 default OFF: menu 1
-# writes bt-off; validation/PHONE_IMU_CHANNEL_2026-10-14.md).
-# bt_fail names the automatic fallback record (collector or guard); either
-# keeps bds on its stock arguments until menu 1. bds_args reads the kernel's
-# command line of the running stock bds (read-only).
+# The phone Bluetooth channel (validation/PHONE_IMU_CHANNEL_2026-10-14.md)
+# was removed on 2026-12-06: these rows only report what an older
+# installation left (bt-off, a bt-fail record, the configuration copy); none
+# of it changes a start. bds_args reads the kernel's command line of the
+# running stock bds (read-only).
 bt_marker=absent
 if [ -e "$BASE/bt-off" ] || [ -L "$BASE/bt-off" ]; then bt_marker=present; fi
-echo "bt_marker=$bt_marker (read at CMU start; present = phone IMU Bluetooth off)"
+echo "bt_marker=$bt_marker (left by an older installation; read by nothing)"
 bt_fail=absent
 for bt_record in "$BASE/logs/bt-fail:runtime" "$BASE/guard/bt-fail:guard"; do
     bt_path=${bt_record%:*}
@@ -370,15 +368,14 @@ if [ -n "${guard_status:-}" ]; then
     waa_this_boot=$(guard_status_value waa_this_boot); waa_this_boot=${waa_this_boot:-unavailable}
 fi
 echo "waa_prepared=$waa_prepared waa_reason=$waa_reason waa_inputs=$waa_inputs waa_arm=$waa_arm waa_state=$waa_state waa_this_boot=$waa_this_boot"
-# Experimental features switched ON for the next CMU start (menus 11, 12):
-# only for a finished installation; the garage carry also needs the heading
-# (g3-off absent), the phone channel its configuration copy.
+# Experimental features switched ON for the next CMU start (menu 12): only
+# for a finished installation; the garage carry also needs the heading
+# (g3-off absent).
 experimental_on=''
 if [ -f "$BASE/installed.txt" ] && [ ! -L "$BASE/installed.txt" ]; then
-    if [ "$bt_marker" = absent ] && [ "$bt_config" = installed ]; then experimental_on=phone_bt; fi
     if [ "$g3_garage_marker" = absent ] && [ "$g3_marker" = absent ]; then experimental_on=${experimental_on:+$experimental_on,}garage; fi
 fi
-echo "experimental_on=${experimental_on:-none} (read at CMU start; menus 11 and 12)"
+echo "experimental_on=${experimental_on:-none} (read at CMU start; menu 12)"
 guard_config_binding=unconfirmed
 if [ "$startup_state" = guard_committed_after_new_boot ]; then
     # Row 3 of the validated v3 manifest is the configuration digest used by

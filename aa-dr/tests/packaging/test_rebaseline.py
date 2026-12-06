@@ -108,10 +108,10 @@ class RebaselineTests(unittest.TestCase):
         self.assertIn('reason=baseline_edited:sm.conf', (self.base / 'guard/last-decision').read_text())
         rc, line, result = self.rebaseline()
         self.assertEqual((rc, line), (0, 'result=done'), result.stderr)
-        self.assertIn('probation boot', result.stdout)
+        self.assertIn('The next CMU start runs BETA', result.stdout)
         self.assertEqual(self.rebaseline('--check')[:2], (0, 'result=match'))
         state = (self.base / 'guard/persist-state').read_text()
-        self.assertIn('probation=yes', state)
+        self.assertIn('fail_count=0', state)
         self.assertIn('enabled_boot=%s' % boot_id(2), state)
         kept = self.base / 'backups/persist-evidence/1'
         self.assertEqual((kept / 'persist-state').read_text(), old_state)

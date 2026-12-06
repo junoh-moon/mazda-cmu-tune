@@ -118,7 +118,6 @@ inline const char* g3_send_phase_name(G3SendPhase p) {
 struct G3SendView {
     uint64_t now;
     bool journal_ok;        // the journal has not failed
-    bool journal_current;   // the journal lag guard holds the journal current
     bool beta_live;         // BetaController::live()
     bool beta_armed;        // BetaController state ARMED (no BETA candidate in the slot)
     bool adapter_ok;        // Mode::BETA, no sticky adapter fault, no send-result hold
@@ -210,7 +209,7 @@ public:
         const bool parked=s.wheels_fresh && !s.wheels_moving && last_parked_ && std::isfinite(s.motion.distance_m) &&
             std::isfinite(last_m_) && fabs(s.motion.distance_m-last_m_)<G3_SEND_PARKED_BREAK_M;
         if(s.motion.breaks!=breaks_ && parked) { breaks_=s.motion.breaks;++parked_breaks_; }
-        const char* fault=!v.journal_ok?"journal_failed":!v.journal_current?"writer_lag":
+        const char* fault=!v.journal_ok?"journal_failed":
             !v.beta_live?"beta_not_live":!v.adapter_ok?"adapter":
             v.now<last_now_ || v.now<session_ns_?"clock":!s.wheels_fresh?"wheel_stale":
             s.motion.breaks!=breaks_?"yaw_break":0;

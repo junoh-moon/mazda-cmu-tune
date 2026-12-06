@@ -339,8 +339,9 @@ exec "$MX5DR_REAL_OD" "$@"
             self.assertNotIn('diag_marker', self.run_status().stdout)
 
     def test_experimental_on_lists_only_switched_on_features_of_an_installation(self):
-        # menus 11/12: phone_bt needs the configuration copy, garage needs
-        # the heading (g3-off absent); nothing is listed without installed.txt.
+        # menu 12: garage needs the heading (g3-off absent); nothing is listed
+        # without installed.txt. The phone channel (menu 11) left on
+        # 2026-12-06: an older copy and no bt-off list nothing.
         installed = self.base / 'installed.txt'
         existed = installed.exists()
         if not existed:
@@ -348,7 +349,7 @@ exec "$MX5DR_REAL_OD" "$@"
         (self.base / 'bt').mkdir(exist_ok=True)
         (self.base / 'bt/BdsConfiguration.xml').write_text('<x/>\n')
         cases = ((('bt-off', 'g3-garage-off'), 'none'), (('bt-off',), 'garage'),
-                 (('g3-garage-off',), 'phone_bt'), ((), 'phone_bt,garage'),
+                 (('g3-garage-off',), 'none'), ((), 'garage'),
                  (('bt-off', 'g3-off'), 'none'))
         for present, want in cases:
             with self.subTest(present=present):

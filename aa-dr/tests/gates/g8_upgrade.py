@@ -19,8 +19,8 @@ listed in --cleared are gone; experimental markers (--exp-markers, default
 skip until the candidate installer creates them) present/absent; previous-
 product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
 every stock file byte-identical (autostart: after removing the owned blocks);
-probation fenced to the installing boot; product boot with all three
-preloads; confirmation; GO.
+state fenced to the installing boot; product boot with all three
+preloads; GO.
 Exit 0 pass, 1 fail, 77 skip (missing environment)."""
 import argparse
 import os
@@ -40,10 +40,12 @@ def main():
     ap.add_argument('--previous-sha256', default=os.environ.get('MX5DR_GATE_PREVIOUS_SHA256'))
     ap.add_argument('--candidate', default=os.environ.get('MX5DR_GATE_CANDIDATE'))
     ap.add_argument('--libpatch', default=os.environ.get('MX5DR_LIBPATCH_DIR'))
-    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off'))
+    # bt-off: menu 1 clears the switch of the phone channel removed on 2026-12-06.
+    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off,bt-off'))
     ap.add_argument('--exp-markers', default=os.environ.get('MX5DR_GATE_EXP_MARKERS', 'skip'),
                     choices=('skip', 'present', 'absent'))
-    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', 'bt-off'))
+    # No experimental marker is written by menu 1 since 2026-12-06 (bt-off was the only one).
+    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', ''))
     ap.add_argument('--token-cleared', default=os.environ.get('MX5DR_GATE_TOKEN_CLEARED', 'yes'),
                     choices=('skip', 'yes', 'no'))
     ap.add_argument('--trace-cleanup', default=os.environ.get('MX5DR_GATE_TRACE_CLEANUP', 'skip'),
@@ -132,14 +134,14 @@ def main():
                 clean == (a.trace_cleanup == 'yes'), str(sizes))
     r.oem_identical('after the candidate install')
     st = r.persist_state()
-    r.check('probation fenced to the installing boot', st.get('enabled_boot') == r.boot_id(r.boot_number)
-            and st.get('probation') == 'yes', str(st))
+    r.check('state fenced to the installing boot', st.get('enabled_boot') == r.boot_id(r.boot_number)
+            and st.get('fail_count') == '0', str(st))
 
     r.emit('\n#### 4. Candidate: menu 5, product boots, menu 2')
     rc, screen = r.menu('5\n', 'candidate: menu 5 reboot (witness)')
     chosen = r.autostart_boot('candidate first product boot')
     r.check('candidate: product boot with all preloads', r.trial_complete(chosen), chosen)
-    r.check('candidate: confirmed by the real ARM guard', r.persist_state().get('confirmed_boot') ==
+    r.check('candidate: selected by the real ARM guard', r.persist_state().get('attempt_boot') ==
             r.boot_id(r.boot_number), str(r.persist_state()))
     screen, block = r.status('candidate product boot')
     r.check('candidate: menu 2 product this boot', 'ok   BOOT  product this boot' in block)

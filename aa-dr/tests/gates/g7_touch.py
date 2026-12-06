@@ -148,7 +148,7 @@ def main():
     if r.selected(chosen):
         first = (r.root / chosen.lstrip('/')).read_bytes()
         analyse(first, v_sm, 'normal')
-    r.check('confirmed', r.persist_state().get('confirmed_boot') == B(r.boot_number), str(r.persist_state()))
+    r.check('selected', r.persist_state().get('attempt_boot') == B(r.boot_number), str(r.persist_state()))
     oem_files_ok('normal boot')
     screen, block = r.status('normal boot')
     r.check('PERSIST enabled', 'PERSIST enabled (every boot)' in block)

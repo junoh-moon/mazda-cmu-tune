@@ -45,10 +45,10 @@ static void exchange(struct server *s, unsigned type, unsigned client, uint32_t 
         assert(!response_size);
         return;
     }
-    static const uint8_t options[] = {51, 4, 0, 0, 14, 16, 1, 4, 255, 255, 255, 0, 255};
+    static const uint8_t options[] = {51, 4, 0, 0, 14, 16, 1, 4, 255, 255, 255, 0, 6, 4, 192, 168, 53, 1, 255};
     const uint8_t *reply = response + IP_LEN + UDP_LEN;
     const uint8_t *actual = reply + BOOTP_OPTIONS;
-    assert(response_size == IP_LEN + UDP_LEN + BOOTP_OPTIONS + (answer == DHCP_NAK ? 10 : 22));
+    assert(response_size == IP_LEN + UDP_LEN + BOOTP_OPTIONS + (answer == DHCP_NAK ? 10 : 28));
     assert(get_ip(reply + BOOTP_YIADDR) == (address ? htonl(s->prefix + address) : 0));
     assert(get_ip(reply + BOOTP_XID) == get_ip(packet + BOOTP_XID));
     assert(actual[0] == 53 && actual[1] == 1 && actual[2] == answer);

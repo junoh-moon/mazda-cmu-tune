@@ -12,13 +12,13 @@ endif
 DAEMON_FLAGS = -Os -std=c99 -Wall -Wextra -Werror -Iwpp
 $(BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(DAEMON_SRC) $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(DAEMON_SRC) $(DBUS_LIBS) -pthread -lrt -o $@
 $(BUILD)/fake_bca: ../aa-dr/tests/collector/fake_bca.c
 	@mkdir -p $(@D)
 	$(CC) -O2 -std=c99 $(DBUS_CFLAGS) $< $(DBUS_LIBS) -o $@
 $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -lrt -o $@
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -pthread -lrt -o $@
 
 # The stream fixture cross-built for QEMU: the daemon's self-test re-run with the REAL payload script
 # under the stock BusyBox ash (tests/daemon/selftest_live.py).
@@ -55,7 +55,11 @@ $(BUILD)/test_dhcp: daemon/dhcp.c daemon/dhcp.h tests/daemon/dhcp_fixture.c
 # runtime the plain fixture run keeps the fixed packets alone.
 DHCP_SAN = -fsanitize=address,undefined -fno-sanitize-recover=all
 .PHONY: test-dhcp
-test-dhcp: $(BUILD)/test_dhcp
+$(BUILD)/test_netdiag: daemon/netdiag.c daemon/netdiag.h tests/daemon/netdiag_test.c
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) tests/daemon/netdiag_test.c -Wl,--wrap=setsockopt,--wrap=bind,--wrap=poll,--wrap=clock_gettime -pthread -lrt -o $@
+test-dhcp: $(BUILD)/test_dhcp $(BUILD)/test_netdiag
+	./$(BUILD)/test_netdiag
 	./$(BUILD)/test_dhcp
 	@if echo 'int main(void){return 0;}' | $(CC) -x c -fsanitize=address,undefined - -o $(BUILD)/dhcp_san_probe 2>/dev/null; then \
 	    rm -f $(BUILD)/dhcp_san_probe; \

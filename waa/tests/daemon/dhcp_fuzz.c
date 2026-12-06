@@ -34,7 +34,7 @@ static unsigned long replies[9];
 ssize_t __wrap_sendto(int fd, const void *data, size_t bytes, int flags,
                       const struct sockaddr *addr, socklen_t addrlen)
 {
-    assert(fd == 42 && bytes <= 292 && bytes >= 278 && flags == MSG_DONTWAIT);
+    assert(fd == 42 && bytes <= 296 && bytes >= 278 && flags == MSG_DONTWAIT);
     assert(addr && data && addrlen == sizeof(struct sockaddr_ll));
     memcpy(sent, data, bytes);
     sent_size = bytes;

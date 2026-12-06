@@ -4,6 +4,7 @@
 #include "../../daemon/daemon.h"
 #include "../../daemon/video.h"
 #include "../../daemon/fwread.h"
+#include "../../daemon/netdiag.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -1496,7 +1497,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "rows")) { /* "+<ms>" advances the clock. "!written" reports the last write;
                                        "!final <end>" uses the finish/exit result, as in main.c. */
-        static char line[1024];
+        static char line[4096];
         int written = 1, end_written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
@@ -1510,7 +1511,11 @@ int main(int argc, char **argv)
                 fail_row_write = 0;
             else if (!strcmp(line, "!written"))
                 printf("%d\n", written);
-            else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
+            else if (!strncmp(line, "!dns ", 5)) {
+                char row[sizeof line + 32];
+                snprintf(row, sizeof row, "%lld %s\n", (long long)now, line + 5);
+                written = netdiag_write(row);
+            } else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
                 log_final(line + 7, end_written);
             else if (!strncmp(line, "!keeper ", 8)) {
                 pid_t pid = fork();

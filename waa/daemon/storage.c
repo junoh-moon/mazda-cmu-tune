@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "netdiag.h"
 #include "../shim/sha256.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -52,7 +53,9 @@ int read_text(const char *path, char *buf, size_t cap)
    hour-of-bad-minutes model of test_car_session_fits_the_writer_budget over
    the 32 KiB capacity, and the ten-hour bound is exact, so both grew 1 KiB
    (the segment keeps the retention arithmetic, the burst the bad minutes). */
-enum { LOG_SEGMENT = 2113 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
+/* Another 96 KiB per segment holds ten hours of sparse DNS receipts without
+   spending the event rate, burst or key debt. See the retention arithmetic. */
+enum { LOG_SEGMENT = 2209 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -220,11 +223,12 @@ static int append_log_untimed(const char *line, int durable)
     char dropped[80] = "";
     size_t len = strlen(line);
     const off_t reserve = 384;
+    const off_t needed = (off_t)len > reserve ? (off_t)len : reserve;
     if (!lstat("daemon.log", &st)) {
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
         if (exists && errno == ENOENT) {
-            if (st.st_size > LOG_SEGMENT - reserve && seal_log(dir))
+            if (st.st_size > LOG_SEGMENT - needed && seal_log(dir))
                 goto done;
         } else {
             /* A sealed segment stays byte-identical; the active log gets the
@@ -239,7 +243,7 @@ static int append_log_untimed(const char *line, int durable)
                replaces it, so a power cut leaves the old pair or the new
                one, never no log and never more than the cap; only the
                marker row after it can be lost. */
-            if (st.st_size > cap - reserve) {
+            if (st.st_size > cap - needed) {
                 if (seal_log(dir))
                     goto done;
                 snprintf(dropped, sizeof dropped, "%lld log_rotated_unexported bytes=%lld\n",
@@ -270,6 +274,13 @@ static int append_log(const char *line, int durable)
     int rc = append_log_untimed(line, durable);
     log_timed(since);
     return rc;
+}
+
+/* At most one receipt per queried minute plus the AP/session boundaries.
+ * Their segment allowance is separate from the ordinary writer's credit. */
+int netdiag_write(const char *line)
+{
+    return append_log(line, 0) == 0;
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read

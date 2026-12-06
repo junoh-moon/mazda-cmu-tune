@@ -136,11 +136,6 @@ LIMITATIONS = [
 
 
 WIRELESS_LOGS = ("daemon.log.1", "daemon.log")
-# Exact hosts used for Android network validation. DNS does not expose the
-# URL path or calling app. AOSP NetworkStack/res/values/config.xml.
-CONNECTIVITY_HOSTS = frozenset(("connectivitycheck.gstatic.com", "www.google.com",
-                                "play.googleapis.com", "clients3.google.com",
-                                "connectivitycheck.android.com"))
 
 
 def wireless_member(name):
@@ -162,74 +157,67 @@ class WirelessDns:
                 break
             if not raw.endswith(b"\n"):
                 continue
-            match = re.match(rb"^([0-9]{1,18}) (startup boot=|ap_start |ap dns_firewall unavailable=|dns n=)", raw)
+            match = re.match(rb"^([0-9]{1,18}) (startup boot=|ap_start |ap dns_firewall unavailable=|dns_monitor |dns n=)", raw)
             if not match:
                 continue
+            at, kind = int(match[1]), match[2]
             fields = dict(word.split("=", 1) for word in raw.decode("ascii", "replace").split()[2:] if "=" in word)
-            if match[2] != b"dns n=":
-                if match[2] == b"ap dns_firewall unavailable=":
+            if kind in (b"startup boot=", b"ap_start "):
+                self.firewall_failed.discard(group)
+                if kind == b"startup boot=":
+                    self.boots[group] = fields.get("boot")
+                continue
+            if kind == b"ap dns_firewall unavailable=":
+                if fields.get("unavailable") == "dns_udp":
                     self.firewall_failed.add(group)
-                else:
-                    self.firewall_failed.discard(group)
-                    if match[2] == b"startup boot=":
-                        self.boots[group] = fields.get("boot")
+                continue
+            monitor = kind == b"dns_monitor "
+            if monitor and fields.get("udp") == "1" and "missed" not in fields:
                 continue
             n = fields.get("n", "")
-            if not re.fullmatch(r"[0-9]{1,10}", n) or "names" not in fields:
+            if not monitor and (not re.fullmatch(r"[0-9]{1,10}", n) or "names" not in fields):
                 continue
-            key = (group, self.boots.get(group), fields.get("session"))
-            slot = self.sessions.setdefault(key, dict(queries=0, naver_queries=0, names=set(), traffic={},
-                                                       incomplete=False, minutes=0, first_row_ms=int(match[1])))
-            slot["last_row_ms"] = int(match[1])
+            key = (group, self.boots.get(group), str(at) if monitor else fields.get("session"))
+            slot = self.sessions.setdefault(key, dict(queries=0, naver_queries=0, names=set(),
+                                                       incomplete=False, minutes=0, first_row_ms=at))
+            slot["last_row_ms"] = at
+            if monitor:
+                slot["incomplete"] = True
+                continue
             slot["minutes"] += 1
             slot["queries"] += int(n)
-            naver = fields.get("naver", "0")
+            naver = fields.get("naver", "")
             if re.fullmatch(r"[0-9]{1,10}", naver):
                 slot["naver_queries"] += int(naver)
                 if int(naver):
-                    slot.setdefault("first_naver_row_ms", int(match[1]))
-            names = fields["names"].split(",") if fields["names"] != "-" else []
-            slot["names"].update(name for name in names if re.fullmatch(r"[a-z0-9._-]{1,253}", name))
-            if (group in self.firewall_failed or fields.get("missed", "0") != "0" or
-                    fields.get("ready", "1") != "1" or fields.get("unnamed", "0") != "0" or
-                    fields.get("extra", "0") != "0" or (int(n) and not names)):
+                    slot.setdefault("first_naver_row_ms", at)
+            elif int(n):
                 slot["incomplete"] = True
-            for label, pair in fields.items():
-                if re.fullmatch(r"(ap|lan|off)\.(udp53|tcp53|tcp853|tcp80|tcp443|udp443|tcp|udp|icmp|arp|other)", label):
-                    counts = re.fullmatch(r"([0-9]{1,10})/([0-9]{1,20})", pair)
-                    if counts:
-                        total = slot["traffic"].setdefault(label, [0, 0])
-                        total[0] += int(counts[1])
-                        total[1] += int(counts[2])
-            if fields.get("traffic", "1") != "1" or fields.get("lost", "0") != "0":
-                slot["traffic_incomplete"] = True
+            slot["names"].update(name for name in fields["names"].split(",")
+                                 if name != "-" and re.fullmatch(r"[a-z0-9._-]{1,253}", name))
+            if (group in self.firewall_failed or fields.get("missed", "0") != "0" or
+                    fields.get("ready", "1") != "1" or fields.get("unnamed", "0") != "0"):
+                slot["incomplete"] = True
 
     @staticmethod
-    def verdict(names, incomplete, naver):
-        if naver or names - CONNECTIVITY_HOSTS:
-            return "app names"
-        if incomplete:
-            return "unavailable"
-        return "only Android connectivity-check names" if names else "none"
+    def verdict(naver, incomplete):
+        if naver:
+            return "naver"
+        return "unavailable" if incomplete else "no naver"
 
     def report(self):
-        sessions, names, traffic = [], set(), {}
+        sessions, names = [], set()
         queries = naver = 0
         incomplete = not self.sessions
         for (source, boot, start), s in self.sessions.items():
             sessions.append(dict(s, source=source, boot=boot, session=start, names=sorted(s["names"]),
-                                 verdict=self.verdict(s["names"], s["incomplete"], s["naver_queries"])))
+                                 verdict=self.verdict(s["naver_queries"], s["incomplete"])))
             names.update(s["names"])
             incomplete |= s["incomplete"]
             queries += s["queries"]
             naver += s["naver_queries"]
-            for label, (packets, size) in s["traffic"].items():
-                total = traffic.setdefault(label, [0, 0])
-                total[0] += packets
-                total[1] += size
-        return dict(verdict=self.verdict(names, incomplete, naver), queries=queries, naver_queries=naver, names=sorted(names),
-                    traffic=traffic, traffic_incomplete=any(s.get("traffic_incomplete") for s in sessions),
-                    sessions=sessions)
+        return dict(verdict=self.verdict(naver, incomplete), queries=queries, naver_queries=naver,
+                    names=sorted(names), sessions=sessions)
 
 
 def rotation_key(name):
@@ -5547,10 +5535,8 @@ def main(argv=None):
                   (holdout["events"], holdout["position_difference_m"]))
         dns = report["wireless_dns"]
         if dns["sessions"] or any(PurePosixPath(f).name in WIRELESS_LOGS for f in report["files"]):
-            traffic = " ".join("%s=%d/%d" % (label, *pair) for label, pair in sorted(dns["traffic"].items()))
-            print("Wireless AP DNS: %s (queries=%d naver=%d names=%s), packets/bytes %s%s" %
-                  (dns["verdict"], dns["queries"], dns["naver_queries"], ",".join(dns["names"]) or "-", traffic or "-",
-                   " (partial)" if dns["traffic_incomplete"] else ""))
+            print("Wireless AP DNS: %s (queries=%d naver=%d names=%s)" %
+                  (dns["verdict"], dns["queries"], dns["naver_queries"], ",".join(dns["names"]) or "-"))
         beta = report["beta"]
         if beta["boots"] or beta["states"] or beta["replaced_sends"] or beta["speed_overlay_sends"]:
             seconds = beta["engaged_seconds"]

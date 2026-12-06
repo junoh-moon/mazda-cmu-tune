@@ -959,17 +959,6 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "hfp-after-boundary"))
         return hfp_after_boundary(argv[2]);
-    if (!strcmp(argv[1], "dns-burst")) {
-        /* Repeated short sessions at the same clock with eight long names. */
-        char row[2048];
-        snprintf(row, sizeof row, "%lld dns n=8 names=", (long long)now);
-        size_t prefix = strlen(row);
-        memset(row + prefix, 'n', sizeof row - prefix - 2);
-        strcpy(row + sizeof row - 2, "\n");
-        for (int i = 0; i < 60; i++)
-            netdiag_write(row);
-        return 0;
-    }
     if (!strcmp(argv[1], "input-credit")) {
         video_sample("wireless", SAMPLE_ACTIVE);
         now += 60000;
@@ -1508,7 +1497,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "rows")) { /* "+<ms>" advances the clock. "!written" reports the last write;
                                        "!final <end>" uses the finish/exit result, as in main.c. */
-        static char line[1024];
+        static char line[4096];
         int written = 1, end_written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
@@ -1522,7 +1511,11 @@ int main(int argc, char **argv)
                 fail_row_write = 0;
             else if (!strcmp(line, "!written"))
                 printf("%d\n", written);
-            else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
+            else if (!strncmp(line, "!dns ", 5)) {
+                char row[sizeof line + 32];
+                snprintf(row, sizeof row, "%lld %s\n", (long long)now, line + 5);
+                written = netdiag_write(row);
+            } else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
                 log_final(line + 7, end_written);
             else if (!strncmp(line, "!keeper ", 8)) {
                 pid_t pid = fork();

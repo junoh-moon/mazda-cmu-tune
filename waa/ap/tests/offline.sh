@@ -58,7 +58,10 @@ ssid' 'abcdefghijklmnopqrstuvwxyz1234567'; do if (validate); then exit 1; fi; do
 # Record complete rules including matches, in insertion order.
 iptables() {
     action=$1; shift
-    case "$action ${fail_dot:-no} $*" in "-A yes "*"--dport 853 "*) return 1;; esac
+    case "$*" in
+        *"--dport 853 "*|*"-p tcp --dport 53 "*) echo "FAIL unexpected TCP DNS rule: $*" >&2; exit 2;;
+    esac
+    case "$action ${fail_udp:-no} $*" in "-A yes "*"--dport 53 "*) return 1;; esac
     case $action in
         -C) has_line "$*" "$s/rules";;
         -A) echo "$*" >> "$s/rules";;
@@ -71,20 +74,17 @@ for existing in neither dhcp tcp both diagnostics; do
     case $existing in dhcp|both) dhcp_rule -A;; esac
     case $existing in tcp|both) tcp_rule -A;; esac
     if [ "$existing" = diagnostics ]; then
-        echo "INPUT -i wlan0 -s $subnet -d $ap_ip -p tcp --dport 853 -j REJECT --reject-with tcp-reset" >> "$s/rules"
+        echo "INPUT -i wlan0 -s $subnet -d $ap_ip -p udp --dport 53 -j ACCEPT" >> "$s/rules"
     fi
     cp "$s/rules" "$s/before"
     add_rules; add_rules
     tcp_rule -C; dhcp_rule -C
-    for proto in udp tcp; do
-        has_line "INPUT -i wlan0 -s $subnet -d $ap_ip -p $proto --dport 53 -j ACCEPT" "$s/rules"
-    done
-    has_line "INPUT -i wlan0 -s $subnet -d $ap_ip -p tcp --dport 853 -j REJECT --reject-with tcp-reset" "$s/rules"
-    [ "$(wc -l < "$s/rules")" -eq 6 ]
+    has_line "INPUT -i wlan0 -s $subnet -d $ap_ip -p udp --dport 53 -j ACCEPT" "$s/rules"
+    [ "$(wc -l < "$s/rules")" -eq 4 ]
     remove_rules; remove_rules
     cmp "$s/before" "$s/rules"
 done
-fail_dot=yes
+fail_udp=yes
 add_rules
 tcp_rule -C; dhcp_rule -C
 remove_rules

@@ -39,7 +39,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
-    SEG = 2113 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
+    SEG = 2209 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -54,11 +54,16 @@ class Storage(unittest.TestCase):
         got = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
         self.assertEqual(got, rc if rc is not None else -signal.SIGKILL if cut else 0)
 
-    def test_dns_session_rows_share_the_ten_hour_writer_budget(self):
-        self.run_fixture("dns-burst")
-        data = (self.root / "daemon.log").read_bytes()
-        self.assertIn(b" dns n=8 names=", data)
-        self.assertLessEqual(len(data), 33792 + 8192, "DNS spent outside the bounded writer")
+    def test_dns_survives_exhausted_credit_and_preserves_every_other_row(self):
+        fill = [f"radio fill={i} ".ljust(300, "x") for i in range(150)]
+        tail = ["!detail cpu sample=minute", "finish reason=disconnected", "!final disconnected"]
+        expected = self.rows_at(fill + tail)
+        (self.root / "daemon.log").unlink()
+        dns = ["dns_monitor udp=1", "dns n=2 names=map.naver.com naver=2 session=1",
+               "dns n=0 names=- naver=0 session=1"]
+        actual = self.rows_at(["!dns " + dns[0], *fill, *["!dns " + r for r in dns[1:]], *tail])
+        self.assertEqual([r for r in actual if r.startswith("dns")], dns)
+        self.assertEqual([r for r in actual if not r.startswith("dns")], expected)
 
     def test_failed_append_preserves_writer_results_and_receipts(self):
         # short_credit starts empty. This refusal must remain reportable after a failed receipt.
@@ -2424,6 +2429,14 @@ class Storage(unittest.TestCase):
         short_burst = re.search(r"SHORT_BURST = (\d+)", source)
         self.assertIsNotNone(short_burst, "price the short burst to retention")
         sealed -= int(short_burst[1])
+        # DNS receipts have their own room. Price every minute, plus sixteen
+        # sessions (both recorded 10 h cadences have twelve), each with eight
+        # full names, two boundary rows and a monitor start. Allow a long row
+        # at rotation, where the previous 384-byte bound was sufficient.
+        dns_minute = len("1000000000 dns n=4294967295 names=- naver=4294967295 "
+                         "session=1000000000 ready=0 unnamed=1\n")
+        names = 8 * 254
+        sealed -= 600 * dns_minute + 16 * (names + 2 * dns_minute + 32) + names
         # Preserve at least 1.8 B/s for keeper, AP and teardown receipts
         # and the rotation marker, beyond one worst-case minute count.
         hours = sealed / (int(consts[4]) + count * 1000 / alone + 1.8) / 3600
@@ -2478,7 +2491,13 @@ class Storage(unittest.TestCase):
         trace += [row("radio", 280)] * 149 + [row("radio", 176)]
         events = [(ms, row("radio", 280)) for ms in range(5000, duration + 1, 5000)]
         events += [(ms, "bca refused=1") for ms in range(0, duration + 1, 60_000)]
+        # The first eight permitted full-length hostnames once per drive, even
+        # with a lookup in every minute and an extra closing row at disconnect.
+        names = ",".join((("a" * 63 + ".") * 3 + "b" * 60 + str(i)) for i in range(8))
+        dns = "dns n=4294967295 names={} naver=4294967295 session=1000000000 ready=1 unnamed=1"
+        events += [(ms, "!dns " + dns.format("-")) for ms in range(60000, duration + 1, 60000)]
         for offset in range(0, duration, period * 1000):
+            events.append((offset, "!dns " + dns.format(names)))
             when = start + 60_000 + offset
             events.append((offset, f"ap_checkpoint ap_ready_ms={when} dial=0"))
             for i, (second, width) in enumerate(keeper):
@@ -2492,7 +2511,8 @@ class Storage(unittest.TestCase):
             # Align the teardown to a refill tick after its ordinary write.
             ms = (offset + finish * 1000) // 5000 * 5000
             if ms < duration:
-                events += [(ms, "finish reason=disconnected"), (ms, "!stall_final"),
+                events += [(ms, "!dns dns n=0 names=- naver=0 session=1000000000 ready=1"),
+                           (ms, "finish reason=disconnected"), (ms, "!stall_final"),
                            (ms, "!final disconnected")]
         events += [(duration, "exit reason=sigterm"), (duration, "!final exit")]
         now = 0
@@ -2514,6 +2534,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(sum(len(line) for line in contents.splitlines(keepends=True)
                              if b" radio " in line), 88 + 33792 + 8192 + 56 * 36000)
         self.assertEqual(sum(s.startswith("log_rotated_unexported ") for s in messages), 1)
+        self.assertEqual(sum(s.startswith("dns ") for s in messages), sum(s.startswith("!dns ") for s in trace))
         self.assertEqual(sum(s.startswith("ap_checkpoint ") for s in messages),
                          sum(s.startswith("ap_checkpoint ") for s in trace))
         self.assertEqual(sum(s.startswith("oem_keep ") for s in messages),
@@ -2723,7 +2744,7 @@ class Storage(unittest.TestCase):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
         # Saturation drops the ten-hour session's oldest segment, not new rows: about 670 KB a flood at
-        # the sustained rate, seven of them past the two 2,113 KiB segments after the session's 0.6 MB.
+        # the sustained rate, seven of them past the two 2,209 KiB segments after the session's 0.6 MB.
         for _ in range(7):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())

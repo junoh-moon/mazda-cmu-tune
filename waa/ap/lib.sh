@@ -111,11 +111,7 @@ tcp_rule() {
 dhcp_rule() { iptables "$1" INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT; }
 
 dns_udp_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p udp --dport 53 -j ACCEPT; }
-dns_tcp_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport 53 -j ACCEPT; }
-dot_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport 853 -j REJECT --reject-with tcp-reset; }
-
-# The coordinator owns the responder across native and stock DHCP. Standalone
-# ap.sh has no DNS listener. Old journals can still own any of these rules.
+# The daemon owns the responder across native and stock DHCP.
 daemon_dns() { [ -n "${WAA_DHCP:-}" ] && [ -n "${WAA_GUARD:-}" ]; }
 
 add_rule() {
@@ -127,15 +123,13 @@ add_rule() {
 add_rules() {
     add_rule dhcp && add_rule tcp || return 1
     if daemon_dns; then
-        for rule in dns_udp dns_tcp dot; do
-            # Diagnostic setup must never veto wireless projection.
-            add_rule "$rule" || printf 'waa-ap: dns_firewall unavailable=%s\n' "$rule" >&2
-        done
+        # Diagnostic setup must never veto wireless projection.
+        add_rule dns_udp || printf 'waa-ap: dns_firewall unavailable=dns_udp\n' >&2
     fi
 }
 
 remove_rules() {
-    for rule in dot dns_tcp dns_udp tcp dhcp; do
+    for rule in dns_udp tcp dhcp; do
         [ -f "$s/$rule.owned" ] || continue
         if "${rule}_rule" -C 2>/dev/null; then
             "${rule}_rule" -D || { error "could not remove $rule rule"; return 1; }

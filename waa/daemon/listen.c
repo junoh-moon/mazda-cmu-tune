@@ -326,7 +326,7 @@ void listen_address(int worker)
     int present = worker && addr.present;
     if (present != address) {
         address = present;
-        netdiag_address(present ? ip() : NULL, RECEIVER_PORT);
+        netdiag_address(present ? ip() : NULL);
         note("listen_address present=%d ip=%s", address, ip());
         if (address)
             l.edge = 1;

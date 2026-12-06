@@ -32,7 +32,7 @@ class MonitorSave(unittest.TestCase):
     # The caps come from vidmon.c: publish_inputs and VIDMON_LINE.
     INPUT = b'pid=19 missed=0\n10001 32 64 30 30 66 66\n'
     VIDEO = b'pid=19 frames=30 bytes=3210\n'
-    DAEMON = b'100 dns_monitor udp=1 tcp=1 traffic=1\n60100 dns n=1 names=map.naver.com ap.udp53=1/61\n'
+    DAEMON = b'100 dns_monitor udp=1\n60100 dns n=1 names=map.naver.com naver=1 session=100\n'
     INPUT_SOURCE = '*/waa-aac/inputs|*/mx5dr-waa-save.*/.pin-inputs'
     VIDEO_SOURCE = '*/waa-aac/video|*/mx5dr-waa-save.*/.pin-video'
 

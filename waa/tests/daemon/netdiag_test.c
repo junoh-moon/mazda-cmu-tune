@@ -1,61 +1,89 @@
-/* Socket framing and row boundaries use real stream sockets and the product
- * codec. The interface, kernel filter and stock firewall are exercised in the VM. */
+/* The gate has no car wlan0. Use a real ephemeral loopback UDP socket for
+ * the worker. The ARM guest exercises the original interface and port. */
 #include "../../daemon/netdiag.c"
 #include <assert.h>
 
 static char last_row[4096];
+static unsigned dns_rows;
 int netdiag_write(const char *line)
 {
     assert(strlen(line) < sizeof last_row);
     strcpy(last_row, line);
+    if (strstr(line, " dns n=")) dns_rows++;
     return 1;
 }
 
-/* On the stock guest a packet socket bound before wlan0 comes up can wake
- * poll with POLLERR until SO_ERROR is consumed. A refused datagram produces
- * the same persistent socket error without a privileged network interface. */
-static int error_fd = -1;
-static unsigned passes;
-int __real_poll(struct pollfd *handles, nfds_t count, int timeout);
-int __wrap_poll(struct pollfd *handles, nfds_t count, int timeout)
+int __real_setsockopt(int, int, int, const void *, socklen_t);
+int __wrap_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
 {
-    if (error_fd >= 0) {
-        assert(count == FIRST_CLIENT + TCP_CLIENTS);
-        if (passes++ == 0) {
-            if (handles[PACKETS].fd >= 0) close(handles[PACKETS].fd);
-            handles[PACKETS].fd = error_fd;
-        } else {
-            struct pollfd pending = {error_fd, POLLIN, 0};
-            assert(__real_poll(&pending, 1, 0) == 0 && "socket error keeps the idle worker runnable");
-            shutdown(worker.write, SHUT_WR);
-        }
+    if (level == SOL_SOCKET && opt == SO_BINDTODEVICE) {
+        assert(len == sizeof "wlan0" && !memcmp(value, "wlan0", len));
+        return 0;
     }
-    return __real_poll(handles, count, timeout);
+    return __real_setsockopt(fd, level, opt, value, len);
 }
 
-static void idle_after_socket_error(void)
+int __real_bind(int, const struct sockaddr *, socklen_t);
+int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
-    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
-    int dst = socket(AF_INET, SOCK_DGRAM, 0);
-    socklen_t len = sizeof peer;
-    assert(dst >= 0 && !bind(dst, (void *)&peer, len) && !getsockname(dst, (void *)&peer, &len));
-    close(dst);
-    error_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    assert(error_fd >= 0 && !connect(error_fd, (void *)&peer, len) && send(error_fd, "x", 1, 0) == 1);
-    struct pollfd pending = {error_fd, POLLIN, 0};
-    assert(__real_poll(&pending, 1, 1000) == 1 && (pending.revents & POLLERR));
-    serve(NULL);
-    assert(passes == 2);
-    error_fd = -1; /* closed by serve */
+    if (addr->sa_family == AF_INET) {
+        struct sockaddr_in local = *(const struct sockaddr_in *)addr;
+        assert(local.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && local.sin_port == htons(53));
+        local.sin_port = 0;
+        return __real_bind(fd, (void *)&local, len);
+    }
+    return __real_bind(fd, addr, len);
 }
 
-int main(void)
+/* Expire one real worker deadline immediately after it accepts the offer.
+ * The second poll would otherwise spend a minute waiting for a query. */
+static __thread unsigned worker_polls;
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts)
 {
+    int rc = __real_clock_gettime(id, ts);
+    if (!rc && id == CLOCK_MONOTONIC && worker_polls >= 2) ts->tv_sec += 60;
+    return rc;
+}
+
+int __real_poll(struct pollfd *, nfds_t, int);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    if (count > 1 && ++worker_polls == 2) {
+        for (nfds_t i = 0; i < count; i++) fds[i].revents = 0;
+        return 0;
+    }
+    return __real_poll(fds, count, timeout);
+}
+
+static void worker_session(void)
+{
+    netdiag_address("127.0.0.1");
+    struct pollfd notice = {worker.main_fd, POLLIN, 0};
+    if (worker.main_fd >= 0)
+        assert(poll(&notice, 1, 3000) == 1);
+    netdiag_drain();
+    fprintf(stderr, "worker: %s", last_row);
+    assert(strstr(last_row, " dns_monitor udp=1"));
+    dns_rows = 0;
+    netdiag_session(1);
+    netdiag_session(0);
+    netdiag_address(NULL);
+    assert(dns_rows == 1 && "quiet offered minute produced an extra DNS row");
+    assert(strstr(last_row, " dns n=0 names=- ") && strstr(last_row, "naver=0"));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "worker")) {
+        worker_session();
+        return 0;
+    }
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, pair));
-    worker.read = pair[0];
-    worker.write = pair[1];
-    struct sample s = {0};
+    worker.thread_fd = pair[0];
+    worker.main_fd = pair[1];
+    struct sample s = {.session = 1};
     unsigned char msg[300] = {0x12,0x34,1,0,0,1,0,0,0,0,0,1,
                               3,'M','A','P',5,'N','A','V','E','R',3,'C','O','M',0,0,1,0,1,
                               0,0,41,4,208,0,0,0,0,0,0};
@@ -89,6 +117,8 @@ int main(void)
     netdiag_drain();
     assert(strstr(last_row, "dns n=13 names=") && strchr(last_row, '\n') == last_row + strlen(last_row)-1);
     assert(strstr(last_row, " naver=11 "));
+    assert(!strstr(last_row, "map.naver.com") && "a name was logged a second time");
+    assert(!strstr(last_row, "traffic=") && !strstr(last_row, "lost="));
     /* A truncated or compressed first question must never create a false name. */
     msg[12] = 0xc0;
     msg[13] = 12;
@@ -96,8 +126,10 @@ int main(void)
     assert(!refusal(&s, msg, 8, response));
     msg[2] |= 0x80;
     assert(!refusal(&s, msg, 42, response)); /* responses are never answered */
-    idle_after_socket_error();
+    close(pair[0]);
     close(pair[1]);
+    worker.main_fd = -1;
+    worker_session();
     puts("PASS DNS refusal, bounded session names and minute counters");
     return 0;
 }

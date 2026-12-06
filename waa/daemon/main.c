@@ -2245,7 +2245,7 @@ static int run(void)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
         finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
-    netdiag_address(NULL, RECEIVER_PORT);
+    netdiag_address(NULL);
     if (worker_started && ap_down())
         d.fatal = 1;
     int64_t until = wpp_now_ms() + 14000;

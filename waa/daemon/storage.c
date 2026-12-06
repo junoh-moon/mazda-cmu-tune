@@ -53,7 +53,9 @@ int read_text(const char *path, char *buf, size_t cap)
    hour-of-bad-minutes model of test_car_session_fits_the_writer_budget over
    the 32 KiB capacity, and the ten-hour bound is exact, so both grew 1 KiB
    (the segment keeps the retention arithmetic, the burst the bad minutes). */
-enum { LOG_SEGMENT = 2113 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
+/* Another 96 KiB per segment holds ten hours of sparse DNS receipts without
+   spending the event rate, burst or key debt. See the retention arithmetic. */
+enum { LOG_SEGMENT = 2209 * 1024, BURST_BYTES = 33792, BYTES_PER_SEC = 56 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -274,18 +276,11 @@ static int append_log(const char *line, int durable)
     return rc;
 }
 
-/* DNS rows can contain eight full names. Charge their actual length on the
- * coordinator, with the same priority as session measurements. */
+/* At most one receipt per queried minute plus the AP/session boundaries.
+ * Their segment allowance is separate from the ordinary writer's credit. */
 int netdiag_write(const char *line)
 {
-    size_t len = strlen(line);
-    if (spend(len, -KEY_DEBT)) {
-        if (!append_log(line, 0))
-            return 1;
-        credit += (int64_t)len * 1000;
-    }
-    dropped++;
-    return 0;
+    return append_log(line, 0) == 0;
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read

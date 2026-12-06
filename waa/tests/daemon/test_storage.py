@@ -2707,8 +2707,9 @@ class Storage(unittest.TestCase):
         # Every row of the session within the sustained rate: nothing dropped,
         # with the minute fields of the Bluetooth share, BCA's services and noise.
         self.assertNotIn(b"log_rate_limited", history)
-        for field in (b" bt=6/6 ", b" bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=", b" noise=-92 "):
+        for field in (b" bt=6/6 ", b" noise=-92 "):
             self.assertGreaterEqual(history.count(field), 600, field)
+        self.assertEqual(history.count(b" bca=1.3,2.3,4.0,6.3,16.3 "), 1)
         # The video rows at their car length: one a minute and the session's end rows (waa/daemon/video.c).
         self.assertEqual(history.count(b" video transport=wireless n=60 idle=0 lost=0 in=30/30/30/30 "), 600)
         self.assertEqual(history.count(b" b500=31/1180@"), 600)
@@ -2877,6 +2878,19 @@ class Storage(unittest.TestCase):
         self.assertIn(b" cpu=1800,60,3501,6000,150,0,70,0 ", cpu[1])
         for row in cpu:
             self.assertIn(b" cpu0=900,30,1750,3000,75,0,35,0 cpu1=900,30,1750,3000,75,0,35,0", row)
+
+    def test_link_and_wlan_repeat_state_at_reconnect_and_only_on_change(self):
+        _, rows = self.car_session(3, reconnect=True)
+        data = [dict(x.split(b"=", 1) for x in r.split()[2:] if b"=" in x)
+                for r in rows if b" wlan " in r]
+        # Initial value, unchanged minute, changed RX alone, then TX alone.
+        with self.subTest(row="wlan"):
+            self.assertEqual([(d.get(b"rx_drops"), d.get(b"tx_drops")) for d in data[:4]],
+                         [(b"12733", b"12733"), (None, None), (b"12734", None), (None, b"-1")])
+        links = [next((x for x in r.split() if x.startswith(b"bca=")), None) for r in rows if b" link " in r]
+        self.assertEqual(links[:4], [b"bca=1.3,2.3,4.3,6.3,16.3", b"bca=1.3,2.3,4.0,6.3,16.3", None, None])
+        self.assertEqual(sum(b"rx_drops" in d and b"tx_drops" in d for d in data), 3)
+        self.assertEqual(sum(x is not None for x in links), 4)
 
     def test_native_dhcp_resources(self):
         dhcp = LINUX_PID_LIMIT + 5560

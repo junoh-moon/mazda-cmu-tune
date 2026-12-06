@@ -552,13 +552,13 @@ static void car_proc(int m)
     }
     setenv("WAA_PROC", path, 1);
 }
-static void car_rx(long long bytes)
+static void car_wlan_counter(const char *name, long long value)
 {
     char path[512];
-    snprintf(path, sizeof path, "%s/statistics/rx_bytes", getenv("WAA_WLAN_SYS"));
+    snprintf(path, sizeof path, "%s/statistics/%s", getenv("WAA_WLAN_SYS"), name);
     FILE *f = fopen(path, "w");
     if (f) {
-        fprintf(f, "%lld\n", bytes);
+        fprintf(f, "%lld\n", value);
         fclose(f);
     }
 }
@@ -812,7 +812,7 @@ static void car_second(long long *rx)
     int64_t until = INT64_MAX;
     now += 1000;
     *rx += 400000;
-    car_rx(*rx);
+    car_wlan_counter("rx_bytes", *rx);
     fixture_link_tick(&until);
 }
 static void car_gap_rows(void)
@@ -1019,7 +1019,7 @@ int main(int argc, char **argv)
         bca_state(6, 3);
         bca_state(16, 3);
         car_proc(0);
-        car_rx(rx);
+        car_wlan_counter("rx_bytes", rx);
         car_fwstats();
         if (getenv("FIXTURE_BUSY_STALLS"))
             path_history(getenv("WAA_DEBUGFS"), 0);
@@ -1029,7 +1029,7 @@ int main(int argc, char **argv)
                 int64_t until = INT64_MAX;
                 now += 1000;
                 rx += 400000 + (second % 9) * 70000;
-                car_rx(rx);
+                car_wlan_counter("rx_bytes", rx);
                 if (getenv("FIXTURE_BUSY_STALLS")) {
                     int64_t target = now;
                     for (now = target - 900; now < target; now += 100) {
@@ -1043,6 +1043,12 @@ int main(int argc, char **argv)
                     note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
                                  "total_bytes=580221 files=8");
             }
+            if (minute == 2) {
+                bca_state(4, 0);
+                car_wlan_counter("rx_dropped", 12734);
+            }
+            if (minute == 3)
+                unlink("wlan/statistics/tx_dropped");
             if (minute % 10 == 2) /* the stock Bluetooth policy drops and restores profiles (7 rows) */
                 for (int i = 0; i < 7; i++)
                     car_row("bca", 63);
@@ -1216,7 +1222,7 @@ int main(int argc, char **argv)
         char path[600];
         snprintf(path, sizeof path, "%s/stat", getenv("WAA_PROC"));
         long long rx = 1000;
-        car_rx(rx);
+        car_wlan_counter("rx_bytes", rx);
         resource_sample("wireless", SAMPLE_ACTIVE);
         for (int k = 1; k <= 70; k++) {
             FILE *f = fopen(path, "w");
@@ -1228,7 +1234,7 @@ int main(int argc, char **argv)
             int64_t until = INT64_MAX;
             now += 1000;
             rx += k * 100LL * 125;
-            car_rx(rx);
+            car_wlan_counter("rx_bytes", rx);
             fixture_link_tick(&until);
         }
         static char text[4096];
@@ -1258,13 +1264,13 @@ int main(int argc, char **argv)
            the session's start) written at the minute sample and the end. */
         int max = !strcmp(getenv("FIXTURE_DIAG"), "max");
         long long rx = 1000, start = now;
-        car_rx(rx);
+        car_wlan_counter("rx_bytes", rx);
         resource_sample("wireless", SAMPLE_ACTIVE);
         for (int k = 1; k <= 70; k++) {
             int64_t until = INT64_MAX;
             now += 1000;
             rx += max ? 99999LL * 125 : k * 100LL * 125;
-            car_rx(rx);
+            car_wlan_counter("rx_bytes", rx);
             fixture_link_tick(&until);
         }
         static char worst[2048], text[4096];
@@ -1298,7 +1304,7 @@ int main(int argc, char **argv)
                 int64_t until = INT64_MAX;
                 now += 1000;
                 rx += 12500;
-                car_rx(rx);
+                car_wlan_counter("rx_bytes", rx);
                 fixture_link_tick(&until);
             }
             for (int i = 0; i < 300; i++)
@@ -1315,7 +1321,7 @@ int main(int argc, char **argv)
                     int64_t until = INT64_MAX;
                     now += 1000;
                     rx += 12500;
-                    car_rx(rx);
+                    car_wlan_counter("rx_bytes", rx);
                     fixture_link_tick(&until);
                 }
                 char *w = strstr(text, " worst=");

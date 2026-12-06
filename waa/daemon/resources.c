@@ -59,6 +59,8 @@ struct snapshot {
         long pid, rss;
     } shown[16];
     unsigned cpus, tasks, irqs, nshown;
+    int have_drops;
+    long long rx_drops, tx_drops; /* last successfully written for this session */
     int64_t time;
 };
 enum { MEMORY_STEP_KIB = 256 };
@@ -329,12 +331,25 @@ static long long wlan_counter(const char *name)
     return end != text && value >= 0 ? value : -1;
 }
 
-static void network_sample(const char *transport)
+static void network_sample(const char *transport, struct snapshot *now, const struct snapshot *base)
 {
-    note_detail("wlan %srx_bytes=%lld rx_packets=%lld rx_drops=%lld "
-         "tx_bytes=%lld tx_packets=%lld tx_drops=%lld", measurement_transport(transport),
-         wlan_counter("rx_bytes"), wlan_counter("rx_packets"), wlan_counter("rx_dropped"),
-         wlan_counter("tx_bytes"), wlan_counter("tx_packets"), wlan_counter("tx_dropped"));
+    long long rx = wlan_counter("rx_dropped"), tx = wlan_counter("tx_dropped");
+    char rx_field[40] = "", tx_field[40] = "";
+    if (!base || !base->have_drops || rx != base->rx_drops)
+        snprintf(rx_field, sizeof rx_field, " rx_drops=%lld", rx);
+    if (!base || !base->have_drops || tx != base->tx_drops)
+        snprintf(tx_field, sizeof tx_field, " tx_drops=%lld", tx);
+    if (note_detail("wlan %srx_bytes=%lld rx_packets=%lld%s tx_bytes=%lld tx_packets=%lld%s",
+                    measurement_transport(transport), wlan_counter("rx_bytes"), wlan_counter("rx_packets"),
+                    rx_field, wlan_counter("tx_bytes"), wlan_counter("tx_packets"), tx_field)) {
+        now->have_drops = 1;
+        now->rx_drops = rx;
+        now->tx_drops = tx;
+    } else if (base) {
+        now->have_drops = base->have_drops;
+        now->rx_drops = base->rx_drops;
+        now->tx_drops = base->tx_drops;
+    }
 
     long long in = -1, out = -1, retrans = -1;
     FILE *fp = proc_file("net/snmp");
@@ -611,9 +626,14 @@ static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeout
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop",
                                        "TCPSpuriousRTOs", "TCPDSACKRecv", "TCPLossUndo"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop", "srto", "dsack", "lundo"};
+static const unsigned bca_ids[] = {1, 2, 4, 6, WAA_SERVICE_ID};
+static long bca_status[] = {-1, -1, -1, -1, -1};
+
 enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
 static struct {
     int on, mounted;
+    int have_bca;
+    long shown_bca[sizeof bca_ids / sizeof *bca_ids];
     int64_t next, last_ms;
     long long last_rx;
     unsigned kbps[LINK_SECONDS], n;
@@ -1832,9 +1852,6 @@ const char *video_gap_context(long long at_ms)
 
 /* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
    4 phone book, 6 messages, 16 ours; -1 not seen since the daemon started. */
-static const unsigned bca_ids[] = {1, 2, 4, 6, WAA_SERVICE_ID};
-static long bca_status[] = {-1, -1, -1, -1, -1};
-
 void bca_state(unsigned service, unsigned status)
 {
     for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
@@ -1912,11 +1929,14 @@ static void link_minute(int full)
             LPRINT(" %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];
     }
-    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
-        if (bca_status[i] < 0)
-            LPRINT("%s%u.-", i ? "," : " bca=", bca_ids[i]);
-        else
-            LPRINT("%s%u.%ld", i ? "," : " bca=", bca_ids[i], bca_status[i]);
+    int show_bca = !wl.have_bca || memcmp(wl.shown_bca, bca_status, sizeof bca_status);
+    if (show_bca) {
+        for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
+            if (bca_status[i] < 0)
+                LPRINT("%s%u.-", i ? "," : " bca=", bca_ids[i]);
+            else
+                LPRINT("%s%u.%ld", i ? "," : " bca=", bca_ids[i], bca_status[i]);
+    }
     /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
     long long stac[5];
     station_counters(stac);
@@ -1936,7 +1956,10 @@ static void link_minute(int full)
         LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
         wl.cpu_ms = ms;
     }
-    note("%s", row);
+    if (note("%s", row) && show_bca) {
+        memcpy(wl.shown_bca, bca_status, sizeof bca_status);
+        wl.have_bca = 1;
+    }
 #undef LPRINT
     stall_rows();
     stall_paths(full);
@@ -2389,7 +2412,7 @@ void resource_sample(const char *transport, enum sample_point point)
         (*had)++;
     log_detail_key(point == SAMPLE_END && !*had);
     if (!brief) {
-        network_sample(transport);
+        network_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
         irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
     }
     task_sample(&now);

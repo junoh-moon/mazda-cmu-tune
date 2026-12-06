@@ -147,3 +147,82 @@ def minute_observations(lines):
         elif kind == "irq" and any(w.startswith("elapsed_ms=") for w in words):
             continue
         yield number, line
+
+
+B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# swin sample layout (README "Session-start window"): name, width, scale; the largest value of a width is "or more"
+SWIN_FIELDS = (("data_ms", 1, 100), ("ack_ms", 1, 100), ("unacked", 1, 1), ("timeouts", 1, 1), ("retrans", 1, 1),
+               ("rq_kib", 2, 1), ("rmem_kib", 2, 1), ("rx", 2, 1), ("dup", 1, 1), ("retry", 2, 1), ("failed", 1, 1))
+SWIN_WIDTH = sum(w for _, w, _ in SWIN_FIELDS)
+
+
+def swin_sample(text):
+    """One 15-character sample as a dict (None: not read); '.' (a missed slot) gives None."""
+    if text == ".":
+        return None
+    out, at = {}, 0
+    for name, width, scale in SWIN_FIELDS:
+        part = text[at:at + width]
+        at += width
+        if "-" in part:
+            out[name] = None
+            continue
+        value = 0
+        for c in part:
+            value = value * 62 + B62.index(c)
+        out[name] = value * scale
+        out[name + "_sat"] = value == 62 ** width - 1
+    return out
+
+
+def _fields(words):
+    return dict(w.split("=", 1) for w in words if "=" in w)
+
+
+def windows(lines):
+    """Session-start windows by number: {"end": swin_end fields (with "time"), "slots": [sample or None] * 600,
+    "stalls": [{"at", "ms", "end", "bins": [(offset_ms, entry)], "why"}], "over": n}."""
+    out = {}
+    for raw in lines:
+        words = raw.rstrip("\n").split()
+        if len(words) < 3 or not words[0].isdigit():
+            continue
+        kind, f = words[1], _fields(words[2:])
+        if kind not in ("swin", "swin_end", "stall_air") or "n" not in f:
+            continue
+        w = out.setdefault(int(f["n"]), {"end": None, "slots": [None] * 600, "stalls": [], "over": 0})
+        if kind == "swin":
+            slot, v = int(f["i"]), f["v"]
+            while v and slot < 600:
+                width = 1 if v[0] == "." else SWIN_WIDTH
+                w["slots"][slot] = swin_sample(v[:width])
+                v, slot = v[width:], slot + 1
+        elif kind == "swin_end":
+            w["end"] = dict(f, time=int(words[0]))
+        elif "over" in f:
+            w["over"] = int(f["over"])
+        else:
+            key = (int(f["at"]), int(f["ms"]))
+            stall = next((s for s in w["stalls"] if (s["at"], s["ms"]) == key), None)
+            if stall is None:
+                stall = {"at": key[0], "ms": key[1], "end": f["end"], "bins": [], "why": f.get("why")}
+                w["stalls"].append(stall)
+            for entry in f.get("b", "").split(",") if "b" in f else ():
+                stall["bins"].append(air_bin(entry))
+    return out
+
+
+def air_bin(entry):
+    """One stall_air bin: offset (ms from the stall's at), state ('?' no read covered it, '-' no record, 'bin'),
+    good (the 64 ticks with a clean car->phone exchange, tick 0 lowest), seen (ms of the bin read), result,
+    details (the timed non-clean completions), ps (peer PS bit, status offset ms, oldest ms) or None."""
+    import re
+    m = re.fullmatch(r"(-?\d+)(\?|-|:([0-9a-f]{16}))(?:~(\d+))?(?:r([0-9a-f]+))?(?:d([0-9a-f.]+))?"
+                     r"(?:p(\d+)\.(\d+)\.(\d+))?", entry)
+    if not m:
+        raise ValueError(f"stall_air bin {entry!r}")
+    state = "?" if m[2] == "?" else "-" if m[2] == "-" else "bin"
+    return {"offset": int(m[1]), "state": state, "good": int(m[3], 16) if m[3] else 0,
+            "seen": int(m[4]) if m[4] else (0 if state == "?" else 640), "result": int(m[5], 16) if m[5] else None,
+            "details": [int(d, 16) for d in m[6].split(".")] if m[6] else [],
+            "ps": tuple(int(x) for x in m.group(7, 8, 9)) if m[7] else None}

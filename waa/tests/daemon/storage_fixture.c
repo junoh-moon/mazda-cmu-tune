@@ -4,6 +4,7 @@
 #include "../../daemon/daemon.h"
 #include "../../daemon/video.h"
 #include "../../daemon/fwread.h"
+#include "../../daemon/swin.h"
 #include "../../daemon/netdiag.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -139,13 +140,13 @@ int __wrap_statvfs(const char *path, struct statvfs *v)
    "max" answers the largest values a car session can show (for the row length). Unset: the real calls. */
 ssize_t __real_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len);
 ssize_t __real_recv(int fd, void *buf, size_t n, int flags);
-static unsigned char diag_reply[16 + 72 + 4 + 104];
+static unsigned char diag_reply[16 + 72 + 4 + 104 + 4 + 16];
 static size_t diag_pending;
 /* fx (the tcpstall and car modes set it per moment): the connection's TCP_INFO and state instead of the
    clock's pattern; diag_queries counts the sampler's lookups, fw_reads its driver_state reads */
 static struct {
     int on;
-    unsigned state, retransmits, backoff, options, unacked, dr, ar, total, timer, expires, wqueue;
+    unsigned state, retransmits, backoff, options, unacked, dr, ar, total, timer, expires, wqueue, rmem;
 } fx;
 static unsigned diag_queries, fw_reads;
 static int direct_fw_files, direct_ps_samples;
@@ -267,7 +268,8 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     }
     int max = !strcmp(mode, "max"), car = !strcmp(mode, "car");
     uint32_t sec = (uint32_t)(now / 1000), info[26] = {0};
-    uint32_t total = q[19] & 2 ? sizeof diag_reply : 16 + 72, rq = max ? 9999999 : sec % 1000 * 10;
+    /* INET_DIAG_INFO (idiag_ext bit 2) and INET_DIAG_MEMINFO (bit 1, the session-start window's lookup) */
+    uint32_t total = 16 + 72 + (q[19] & 2 ? 4 + 104 : 0) + (q[19] & 1 ? 4 + 16 : 0), rq = max ? 9999999 : sec % 1000 * 10;
     memset(diag_reply, 0, sizeof diag_reply);
     memcpy(diag_reply, &total, 4);
     memcpy(diag_reply + 4, &type, 2);
@@ -357,6 +359,14 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
         info[25] = fx.total;
     }
     memcpy(diag_reply + 92, info, sizeof info);
+    if (q[19] & 1) { /* struct inet_diag_meminfo after the tcp_info: rmem, wmem, fmem, tmem */
+        unsigned char *m = diag_reply + 16 + 72 + (q[19] & 2 ? 4 + 104 : 0);
+        uint16_t mlen = 4 + 16, mtype = 1;
+        uint32_t mem[4] = {fx.on ? fx.rmem : 4096, 0, 0, 0};
+        memcpy(m, &mlen, 2);
+        memcpy(m + 2, &mtype, 2);
+        memcpy(m + 4, mem, sizeof mem);
+    }
     diag_pending = total;
     return (ssize_t)n;
 }
@@ -648,10 +658,18 @@ static void tcp_scenario(int64_t t, int stopped)
     fx.unacked = 1;
     fx.retransmits = fx.backoff = 0;
     fx.total = t >= 23500 ? 103 : 100;
+    fx.rmem = 2048;
+    /* the phone's frames the car received (rx_packets) and their duplicates (rx_duplicates): 30 a 100 ms while
+       the phone sends, none while it is held or silent; in the lost stall a few, most of them duplicates */
+    long long rx = 0, dup = 3;
+    for (long long u = 0; u < t; u += 100)
+        rx += (u >= 10200 && u < 12000) || (u >= 40000 && u < 60000) || (stopped && u >= 66000) ? 0 :
+              u >= 20400 && u < 23500 ? (dup += 2, 3) : 30;
     if (held) {
         fx.dr = fx.ar = (unsigned)(t - 10200);
         fx.unacked = 2;
         ps = 8, alloc = 3, hq = 2, inactive = (unsigned)(t - 10200), retry = t >= 11500 ? 1001 : 1000;
+        fx.rmem = 6000; /* the car holds what it received: rmem stays, nothing is read */
     } else if (lost) {
         fx.dr = fx.ar = (unsigned)(t - 20400);
         fx.unacked = 4;
@@ -732,9 +750,9 @@ static void tcp_scenario(int64_t t, int stopped)
                    "378:   %8lld          0      GPIO  wl12xx\n", irqs);
         fclose(f);
     }
-    const char *names[] = {"tx_retry_count", "tx_retry_failed", "inactive_ms"};
-    unsigned values[] = {retry, failed, inactive};
-    for (int i = 0; i < 3; i++) {
+    const char *names[] = {"tx_retry_count", "tx_retry_failed", "inactive_ms", "rx_packets", "rx_duplicates"};
+    unsigned values[] = {retry, failed, inactive, (unsigned)rx, (unsigned)dup};
+    for (int i = 0; i < (getenv("FIXTURE_SWIN") ? 5 : 3); i++) {
         snprintf(path, sizeof path, "%s/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55/%s", dbg, names[i]);
         if ((f = fopen(path, "w"))) {
             fprintf(f, "%u\n", values[i]);
@@ -799,6 +817,8 @@ static void tcp_run(int64_t start, int64_t end, int stopped)
     while (now < start + end) {
         tcp_scenario(now - start, stopped);
         int64_t until = INT64_MAX;
+        if (getenv("FIXTURE_SWIN"))
+            swin_tick(&until); /* main.c's order: the window, then the link */
         fixture_link_tick(&until);
         if (until <= now)
             until = now + 1;
@@ -1347,9 +1367,18 @@ int main(int argc, char **argv)
            reason, and the stopped one in a silence), the sampler's lookups and driver_state reads printed
            at moments around each stall, the end's fields, then the minute and end rows in daemon.log. */
         int stopped = !strcmp(argv[2], "stopped");
-        int64_t start = now;
         fx.on = 1;
         fx.state = 1;
+        if (getenv("FIXTURE_SWIN")) { /* main.c: the accept opens the window 600 ms before the activation */
+            tcp_scenario(0, stopped);
+            swin_accept(now, 1);
+            for (int64_t open = now; now < open + 600;) {
+                int64_t until = open + 600;
+                swin_tick(&until);
+                now = until;
+            }
+        }
+        int64_t start = now;
         tcp_scenario(0, stopped);
         resource_sample("wireless", SAMPLE_ACTIVE);
         static const int64_t marks[] = {500, 9500, 10500, 12500, 20500, 23999, 40500, 56500, 59500};
@@ -1375,6 +1404,8 @@ int main(int argc, char **argv)
         char who[128];
         link_end_fields(who, sizeof who);
         printf("who=[%s]\n", who);
+        if (getenv("FIXTURE_SWIN"))
+            swin_end(); /* main.c: shim_ended before finish */
         link_end_reason(stopped ? "session-stopped" : "disconnected");
         resource_sample("wireless", SAMPLE_END);
         printf("t=70000 q=%u fw=%u\n", diag_queries, fw_reads);
@@ -1403,6 +1434,22 @@ int main(int argc, char **argv)
         const struct tcp_now *t = receiver_tcp();
         /* TCP_INFO in the same answer: RTO is never 0 on a live connection (at least 200 ms) */
         printf("found=%d rxq=%ld info=%d\n", found, rxq, t->valid && t->rto_us >= 200000 && t->unacked == 0);
+        return 0;
+    }
+    if (!strcmp(argv[1], "swinbench")) {
+        /* The session-start window's cost as this binary spends it (swin_cost.py; run_arm.sh under qemu-arm):
+           a session with the station's counter files under WAA_PROC's debugfs and the socket lookup answered by
+           FIXTURE_DIAG, one window of 600 samples, then its own swin_end row (cpu sum/max, wall max). */
+        fx.on = 1;
+        fx.state = 1;
+        fx.rmem = 2048;
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        swin_accept(now, 1);
+        for (int64_t open = now; now < open + SWIN_MS + 100;) {
+            int64_t until = now + 1000;
+            swin_tick(&until);
+            now = until;
+        }
         return 0;
     }
     if (!strcmp(argv[1], "burst")) {

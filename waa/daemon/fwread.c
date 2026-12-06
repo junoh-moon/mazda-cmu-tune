@@ -1195,6 +1195,52 @@ void fwr_stall_path(long long at, long long detect, long long end, struct fwr_pa
     if (first >= at && first <= covered) p->good = (int)(first - at);
 }
 
+int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, const char **why)
+{
+    *why = NULL;
+    if (!fwr_history_until()) {
+        *why = fr.have_last ? "legacy-132" : fr.node_missing ? "no-node" : "no-read";
+        return 0;
+    }
+    unsigned count = sizeof fr.history / sizeof *fr.history;
+    const struct history_read *n = &fr.history[(fr.history_next + count - 1) % count];
+    /* the bins' first ticks (10 ms) as the newest read maps time to ticks; the tick counter wraps, so step
+       through ticks, not tags (tag = bin + 1 restarts at 1 there) */
+    uint32_t first = (n->tick - (uint32_t)((n->at - from) / 10)) & ~63u;
+    uint32_t bins = ((n->tick - (uint32_t)((n->at - to) / 10) - first) >> 6) + 1;
+    int k = 0;
+    for (uint32_t i = 0; i < bins && k < max; i++, k++) {
+        struct fwr_air_bin *o = &out[k];
+        uint32_t base = first + (i << 6), tag = (base >> 6) + 1;
+        memset(o, 0, sizeof *o);
+        o->state = 2;
+        o->start = n->at - (long long)(int32_t)(n->tick - base) * 10;
+        /* newest first: the fullest copy of the bin, but not from a read's oldest slot (the next older read
+           holds it whole, as fwr_stall_path's 31 safe bins) */
+        for (unsigned i = count; i > 0; i--) {
+            const struct history_read *h = &fr.history[(fr.history_next + i - 1) % count];
+            uint32_t age = h->tick - base;
+            if (!h->at || (int32_t)age < 0 || age >= (HISTORY_BINS - 1) * BIN_TICKS)
+                continue;
+            const struct history_bin *b = &h->bin[(tag - 1) % HISTORY_BINS];
+            o->start = h->at - age * 10LL;
+            o->covered = age >= BIN_TICKS - 1 ? BIN_TICKS * 10 : (int)(age + 1) * 10;
+            o->state = b->tag == tag;
+            if (o->state) {
+                memcpy(o->good, b->good, sizeof o->good);
+                memcpy(o->detail, b->detail, sizeof o->detail);
+                o->result = b->result;
+                o->serial = b->serial;
+                o->ps = b->ps;
+                o->status_tick = b->status_tick - base;
+                o->oldest = b->oldest;
+            }
+            break;
+        }
+    }
+    return k;
+}
+
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to)
 {
     size_t k = 0;

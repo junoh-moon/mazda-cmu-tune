@@ -24,6 +24,7 @@
 #include "../shim/sha256.h"
 #include "video.h"
 #include "fwread.h"
+#include "swin.h"
 
 /* The CMU has two cores; bound output on
    development hosts. Linux's aggregate row still includes every online CPU. */
@@ -769,9 +770,9 @@ static unsigned probe_off;
 static char probe_out[1024], probe_ap[64] = "\n";
 static size_t probe_used;
 
-static void tcpx_read(long long out[NTCPX])
+static void netstat_read(const char *const *names, unsigned count, long long *out)
 {
-    for (unsigned i = 0; i < NTCPX; i++)
+    for (unsigned i = 0; i < count; i++)
         out[i] = -1;
     FILE *fp = proc_file("net/netstat");
     if (!fp)
@@ -782,12 +783,16 @@ static void tcpx_read(long long out[NTCPX])
             continue;
         char *keys, *vals, *key = strtok_r(header + 8, " \n", &keys), *val = strtok_r(values + 8, " \n", &vals);
         for (; key && val; key = strtok_r(NULL, " \n", &keys), val = strtok_r(NULL, " \n", &vals))
-            for (unsigned i = 0; i < NTCPX; i++)
-                if (!strcmp(key, tcpx_key[i]))
+            for (unsigned i = 0; i < count; i++)
+                if (!strcmp(key, names[i]))
                     out[i] = strtoll(val, NULL, 10);
         break;
     }
     fclose(fp);
+}
+static void tcpx_read(long long out[NTCPX])
+{
+    netstat_read(tcpx_key, NTCPX, out);
 }
 
 /* The first station directory under debugfs; its name (an address) stays here. */
@@ -1207,12 +1212,15 @@ static void tcp_info_parse(struct tcp_now *n, const unsigned char *a, const unsi
    four-tuple (0: no answer for it: gone, or the listener answered). A connection the phone closed first is
    still answered (CLOSE_WAIT 8, LAST_ACK 9, with TCP_INFO), one the car closed first too (FIN_WAIT 4/5,
    TIME_WAIT 6 without it). */
-static long diag_query(struct tcp_now *info, int *state);
+static long diag_query(struct tcp_now *info, int *state, long *rmem);
 long receiver_rxq(void)
 {
-    return diag_query(&tcp_last, &wl_state);
+    return diag_query(&tcp_last, &wl_state, NULL);
 }
-static long diag_query(struct tcp_now *info, int *state)
+/* rmem (the session-start window only): also INET_DIAG_MEMINFO (idiag_ext bit 1 << (1 - 1); 3.0's
+   inet_csk_diag_fill copies sk_rmem_alloc, sk_wmem_queued, sk_forward_alloc and sk_wmem_alloc without the
+   socket lock), idiag_rmem in *rmem, -1 without the attribute. */
+static long diag_query(struct tcp_now *info, int *state, long *rmem)
 {
     struct {
         struct nlmsghdr h;
@@ -1222,6 +1230,8 @@ static long diag_query(struct tcp_now *info, int *state)
     } q;
     info->valid = 0;
     *state = 0;
+    if (rmem)
+        *rmem = -1;
     if (!wl.lport)
         return -1;
     if (!wl.diag) {
@@ -1240,7 +1250,7 @@ static long diag_query(struct tcp_now *info, int *state)
     q.dport = htons((uint16_t)wl.rport);
     q.src[0] = wl.local;
     q.dst[0] = wl.phone;
-    q.ext = 1 << (2 - 1);            /* INET_DIAG_INFO */
+    q.ext = 1 << (2 - 1) | (rmem ? 1 : 0); /* INET_DIAG_INFO, INET_DIAG_MEMINFO */
     q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
     q.states = ~0u;
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
@@ -1272,6 +1282,19 @@ static long diag_query(struct tcp_now *info, int *state)
             return -1;
         *state = m[1];
         tcp_info_parse(info, r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
+        for (const unsigned char *a = r.b + NLMSG_HDRLEN + 72, *end = r.b + r.h.nlmsg_len; rmem && a + 4 <= end;) {
+            uint16_t len, type;
+            memcpy(&len, a, 2);
+            memcpy(&type, a + 2, 2);
+            if (len < 4 || a + len > end)
+                break;
+            if (type == 1 && len >= 4 + 16) { /* struct inet_diag_meminfo: rmem, wmem, fmem, tmem */
+                uint32_t v;
+                memcpy(&v, a + 4, 4);
+                *rmem = (long)v;
+            }
+            a += (len + 3u) & ~3u;
+        }
         if (m[1] != 1 /* TCP_ESTABLISHED */)
             return -1;
         uint32_t expires, rq;
@@ -1282,6 +1305,60 @@ static long diag_query(struct tcp_now *info, int *state)
         return rq;
     }
     return -1;
+}
+
+/* The session-start window's reads (swin.h). The socket: the same exact lookup with MEMINFO. Before the
+   projection's activation (link_start) the connection is looked up here, at most every 500 ms; a new accept
+   outside a session forgets the previous session's connection. */
+int swin_socket(struct swin_sock *s, int fresh)
+{
+    static int64_t find_at;
+    struct tcp_now t;
+    int state;
+    memset(s, 0, sizeof *s);
+    if (fresh && !wl.on)
+        wl.lport = 0, find_at = 0;
+    if (!wl.lport && !wl.on) {
+        int64_t now = wpp_now_ms();
+        if (now < find_at)
+            return 0;
+        find_at = now + 500;
+        if (!receiver_find())
+            return 0;
+    }
+    s->rq = diag_query(&t, &state, &s->rmem);
+    if (s->rq < 0 || !t.valid)
+        return 0;
+    s->valid = 1;
+    s->dr = t.last_data_recv;
+    s->ar = t.last_ack_recv;
+    s->unacked = t.unacked;
+    s->retransmits = t.retransmits;
+    s->total = t.total_retrans;
+    return 1;
+}
+/* The station's mac80211 counters (debugfs_sta.c of 3.0, the stock mac80211.ko's names): each a u32 file the
+   kernel's generic debugfs_u32_get serves (simple_attr_read: its own per-open mutex, no driver mutex, rtnl or
+   station lock; read from the car's 3.0.35 image). Only during a session: the station is known from link_start. */
+int swin_station(long long v[4])
+{
+    static const char *const leaf[4] = {"rx_packets", "rx_duplicates", "tx_retry_count", "tx_retry_failed"};
+    char dir[PATH_MAX], text[32];
+    if (!wl.on || !*wl.debugfs || !*wl.sta ||
+        snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) >=
+            (int)sizeof dir)
+        return 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (read_small(dir, leaf[i], text, sizeof text) <= 0)
+            return 0;
+        v[i] = strtoll(text, NULL, 0);
+    }
+    return 1;
+}
+void swin_netstat(long long v[4])
+{
+    static const char *const key[4] = {"TCPDSACKOldSent", "TCPDSACKOfoSent", "TCPTimeouts", "TCPDSACKRecv"};
+    netstat_read(key, 4, v);
 }
 
 /* H9: ONE small /proc/stat read per second, only while a wireless session runs.
@@ -1450,6 +1527,7 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     st.intervals[st.interval_next].end = end;
     st.interval_next = (st.interval_next + 1) % RING;
     s->end = why;
+    swin_stall(s->at, s->ms, why); /* the session-start window's early stalls (swin.c) */
     s->rtx = st.total >= st.total0 ? st.total - st.total0 : 0;
     long long sta[3];
     sta_read(sta);
@@ -1581,7 +1659,7 @@ static void stall_poll(int64_t now)
 {
     struct tcp_now t;
     int state;
-    if (diag_query(&t, &state) < 0)
+    if (diag_query(&t, &state, NULL) < 0)
         t.valid = 0;
     st.next = now + STALL_POLL_MS;
     stall_sample(now, &t);
@@ -1718,7 +1796,7 @@ void link_end_fields(char *out, size_t cap)
         return;
     struct tcp_now t;
     int state;
-    (void)diag_query(&t, &state);
+    (void)diag_query(&t, &state, NULL);
     long long quiet = t.valid ? (long long)t.last_data_recv : wl.data_at ? (long long)(wpp_now_ms() - wl.data_at) : -1;
     snprintf(out, cap, " quiet_ms=%lld tcp=%s", quiet, tcp_state_name(state));
 }
@@ -2061,7 +2139,7 @@ static void link_start(void)
     struct tcp_now t;
     int state;
     wl.opt = -1;
-    if (receiver_find() && diag_query(&t, &state) >= 0 && t.valid)
+    if (receiver_find() && diag_query(&t, &state, NULL) >= 0 && t.valid)
         wl.opt = (int)t.options;
     probe_off = 0;
     debugfs_start();
@@ -2071,6 +2149,7 @@ static void link_start(void)
     memcpy(fws.base, fws.v, sizeof fws.v);
     fws.reads = fws.max_ms = 0;
     wl.next_ps = wl.last_ms;
+    swin_active(wl.last_ms);
 }
 
 /* tcpopt: the receiver connection's tcpi_options at a wireless session's start, on its active resources
@@ -2094,6 +2173,7 @@ static void link_end(void)
     *end_reason = 0;
     ring_n = ring_head = 0; /* the end sample's gap rows were written before (resource_sample): none later */
     radio_probe_stop();
+    swin_flush(); /* the session's early stalls with the history read so far */
     fwr_session_end();
     if (wl.diag)
         close(wl.diag - 1);

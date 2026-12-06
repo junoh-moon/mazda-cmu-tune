@@ -8,6 +8,7 @@
 #include "stream.h"
 #include "tune.h"
 #include "vwin.h"
+#include "swin.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -889,6 +890,7 @@ static void observe_activation(const struct receiver *s)
         d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
              d.starting ? (long long)(now - d.starting) : -1LL);
+        swin_accept(now, 0); /* swin.c: the session-start window, unless the accept opened it */
     }
     if (s->activated == 1 || s->activated < 0) {
         if (s->activated == 1) {
@@ -1044,6 +1046,7 @@ static void receiver_tick(void)
         if (!strcmp(s.state, "starting")) {
             d.starting = wpp_now_ms();
             note("tcp_accepted source=starting");
+            swin_accept(d.starting, 1); /* swin.c: the session-start window from the phone's accept */
             stream_accepted(); /* H2: the Setup follower of this offer starts again at the accept */
         }
     }
@@ -1053,6 +1056,7 @@ static void receiver_tick(void)
         if (d.active)
             link_end_fields(who, sizeof who);
         note("shim_ended reason=%s detail=%s%s", s.last_end, s.detail, who);
+        swin_end(); /* swin.c: the session is over; a window still open closes and writes */
         if (!d.active && strcmp(s.last_end, "usb-aa-attach"))
             fail_handoff(s.last_end);
         else {
@@ -2081,6 +2085,7 @@ static int run(void)
             until = ap_until;
         if (ap_retry_at > now && ap_retry_at < until)
             until = ap_retry_at;
+        swin_tick(&until); /* swin.c: the session-start window's 100 ms samples, then its rows */
         int link_second = link_tick(d.active ? &until : NULL);
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);

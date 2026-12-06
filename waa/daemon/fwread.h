@@ -94,6 +94,16 @@ struct fwr_path {
 };
 long long fwr_history_until(void); /* latest extended snapshot, 0 without one */
 void fwr_stall_path(long long at, long long detect, long long end, struct fwr_path *path);
+/* The car->phone history of [from, to] bin by bin (640 ms each, from the existing ten-second reads, no new driver
+   read) for the session-start window's stall_air rows (swin.c): state 0 no record in a read that covered the bin,
+   1 the bin, 2 no read covered it; covered: ms of the bin the newest read holding it had seen (640 complete).
+   Returns the bins filled (at most max), 0 with *why when there is no extended history. */
+struct fwr_air_bin {
+    long long start;
+    int state, covered;
+    uint32_t good[2], result, detail[4], serial, ps, status_tick, oldest;
+};
+int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, const char **why);
 void fwr_minute_rows(int full); /* full: a streaming minute, not a session-end row */
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);

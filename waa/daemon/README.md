@@ -127,7 +127,7 @@ The effective daemon UID owns a mode-0700 directory. The umask is 077. Atomic wr
 | `volatile.snap`, `volatile.snap.1` | Current Linux boot and the preceding captured boot, each at most 64 KiB. Header identifies the boot and capture event. A complete file ends with `[end]`. |
 | `volatile.first`, `volatile.first.1` | First decisive failure captured in the current boot and the previous saved first failure. For a charged session failure, the daemon logs `finish` before it reads the OEM log. The complete first capture becomes readable when the daemon renames it to `volatile.first`. |
 | `oem/` | The stock logger's archived segments (`log_NNNN.tar.gz`, 25-86 KiB), copied raw as `<seq>.<boot UUID>.log_NNNN.tar.gz` while the daemon runs: every segment not kept yet, oldest first, looked at every 30 s when the RAM ring has a new one, at the first failure, at no dial, at exit and by the guard after a death. When the launcher refuses the daemon after its once-per-boot gate (not beside a running daemon or a stop), it runs `waa-daemon --oem-keep` instead: the same keep, a look whenever the ring has a new segment (checked every 2 s), no `daemon.log` rows, until `daemon.stop`. One nice-19 child at a time (30 s limit, no added fsync), never the coordinator. At most 256 KiB a file and 32 MiB in all (oldest kept files go first); none below 8 MiB + 64 KiB free (`.floor` marks a stop). SAVE LOGS takes every final name whole into the private bundle and deletes exactly those after the verified, synced save. Its `collection.txt` lists per boot the segment numbers from `log_0000` up to the newest that it holds neither kept nor from the ring (`wireless_oem_missing.<boot>=0000-0010`) and then `wireless_oem_complete=no` (diagnostic_partial=1), else `wireless_oem_complete=yes`; a boot's lost tail is not visible there. Dot names are copies in progress. A periodic look that only encounters a growing segment retries it silently. Named triggers and mixed `oem_keep` receipts still list `:changed`. |
-| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 2,209 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
+| `daemon.log`, `daemon.log.1` | Current log and the sealed older segment, normally up to 2,328 KiB each. A retained older 32 KiB generation leaves its unused share for the active segment within the same combined cap. Both carry monotonic milliseconds. When both are full the sealed segment is dropped by one rename of the current log over it, and the new current log starts with `log_rotated_unexported bytes=<n>` (a power cut right after that rename can lose only this row). At the next admitted startup the daemon reclaims a sealed segment only if its SHA-256 matches the verified USB export receipt. |
 
 ### Launcher, SAVE LOGS and REMOVE handoff
 
@@ -149,7 +149,7 @@ A short append to the daemon journal rolls back the partial row under the writer
 
 At attempt end, offer suspension, retirement, overflow and exit the daemon collects evidence directly with bounded reads. At a live snapshot check it compares the nonclock headers, shim and AP evidence, kernel tail and decisions. It skips the write and the OEM scan when these match, even if only the OEM log has changed. Each published snapshot uses file sync, rename and directory sync. The previous boot is rotated once when a different boot header is found; relaunch in the same Linux boot leaves the older boot in place. The shim state has a 2 KiB input budget. The two shim log segments share **16 KiB**. The current `log` gets first claim and `log.1` gets the remainder, presented oldest first. The daemon reads up to **4 KiB each** from `hostapd.log` and `dhcp.log`. The snapshot also budgets 4 KiB for daemon decisions, 16 KiB for filtered OEM lines and 8 KiB for filtered kernel lines. Partial lines are discarded. OEM and kernel sections contain a validated timestamp, a known zone or driver, fixed event labels and bounded event fields. Examples include Bluetooth service and connection state, socket errno, process ID on an OOM kill and the BLM clock samples. OEM rows retain the logger level and its source tag when present. Receiver rows also identify severity and module. BDS disconnects retain their outcome, and session and error callbacks retain bounded numeric codes. Each projected row fits in 383 bytes including its newline. Child stderr can contain credentials: child sections retain ordered event names and counts of unclassified lines, and omit arbitrary message arguments. Raw volatile text is withheld if trusted credentials are unavailable. A reset before the first snapshot can leave only the previous boot or no snapshot on first installation.
 
-Budget **4,524,032 B for append logs** (two 2,209 KiB segments), plus **384 KiB**
+Budget **4,767,744 B for append logs** (two 2,328 KiB segments; 119 KiB each since 2026-12-06 for the session-start window's own allowance, [Session-start window](#session-start-window)), plus **384 KiB**
 as a conservative snapshot budget for four exported 64 KiB slots, the pinned BDS incident, and one temporary replacement.
 The DNS allowance adds 96 KiB per segment. SAVE LOGS reserves three copies based on actual file sizes.
 Allow filesystem blocks, small private state and installation files separately. Ordinary rows use a
@@ -926,6 +926,59 @@ station); the other TCP on the unit is loopback between local processes, which l
 are unix sockets. A USB network link (eth1, CarPlay's USB NCM) present at
 the same time would get the same faster repair. Tests: `tests/daemon/test_tune.py` (fake `/proc` root through
 `WAA_PROC`, the note through `WAA_VAR_RUN`).
+
+## Session-start window
+
+`swin.c` (ROWS-BRIEF 2026-12-06, first-start stall). For each stall in a session's first minute it should tell
+whether the phone's radio was away, the phone heard the car but sent nothing, frames were lost both ways, or the
+car held data it had already received. Diagnostic only: nothing the phone receives changes, no stock process is
+touched, and the driver gets no new reads.
+
+- **Window.** From each `tcp_accepted` (the first accept of a session, and every reconnection's) for 60 s. An
+  activation accept of the same session does not open a second one. Every 100 ms, on the coordinator's own wake,
+  one sample goes into a fixed RAM ring (600 × 15 bytes). Nothing is written while the window is open: the rows
+  are written after it closes (60 s, the session's end, or the next accept), with no file sync of their own.
+- **Sample** (15 base-62 characters `0-9a-zA-Z`, `-` not read, the top value means "this or more"):
+  `d a u t x qq mm | pp y rr f`. From one INET_DIAG exact lookup of the receiver socket (INFO + MEMINFO):
+  `d`, `a` the time since the phone's last data byte and last ACK (100 ms units), `u` the car's unacked segments,
+  `t` the running retransmission timeouts, `x` new retransmissions since the previous sample, `qq` the receive queue
+  and `mm` the receive memory (KiB, rounded up). From the station's mac80211 debugfs counters, deltas since the
+  previous sample (absent before the projection's activation, when the station is known): `pp` frames received
+  from the phone, `y` duplicates among them, `rr` the car's retried frames to the phone, `f` frames the car gave up
+  on. A pass that came too late for a slot leaves `.` in it.
+- **Self-limit.** A sample costing over 2 ms of CPU (or 20 ms of wall time, a blocked read), or the window's
+  samples over 1 % of a core after its first second, stops the station part for the rest of the boot
+  (`b=off:<cpu|wall|share>@<slot>`; later windows `b=off:...@boot`). The accept's own sample, which looks the
+  connection up again, counts toward the share only.
+- **Rows.** `swin n=<window> i=<first slot> v=<samples>` (22 per row);
+  `swin_end n= at=<accept ms> act=<ms to activation|-> end=<time|session|new> slots=<sampled>/<due>
+  cpu=<sum us>/<max us> wall=<max us> ru=<process CPU ms over the window> b=<on:<reads>|none:0|off:...>
+  ns=<TCPDSACKOldSent>/<TCPDSACKOfoSent>/<TCPTimeouts>/<TCPDSACKRecv> at the accept, nsd=` the same at the
+  close minus `ns`.
+- **Early stalls.** Each `stall` of at least 500 ms starting within 90 s of the accept (12 per session; more are
+  counted as `stall_air n= over=`) keeps the existing 10 ms history of the diagnostic driver around it (500 ms
+  either side): `stall_air n= at= ms= end= k=<row>/<rows> b=<bins>` (rows of up to 300 characters). Each 640 ms bin
+  is `<offset ms from at>` then `?` (no read covered it), `-` (no record) or `:<good ticks, 16 hex>` (the 64 ticks
+  with a clean car->phone exchange, tick 0 lowest), `~<ms>` when the read saw only part of the bin, `r<result>`
+  unless the worst completion was clean (sev<<24 | retries<<16 | status<<8 | tick), `d<details>` and
+  `p<peer PS>.<status offset ms>.<oldest frame ms>` when the firmware reported the phone's PS bit in the bin. It is
+  written once the history covers it (or 25 s after the stall, or at the session's end with what exists);
+  without the diagnostic driver `history=n/a why=<legacy-132|no-node|no-read|no-bins>`. The `stall` and
+  `stall_path` rows are unchanged.
+- **Allowance.** The rows spend only their own allowance (`storage.c` `log_window_grant`: 48 KiB burst, 2 B/s),
+  never the event credit, borrow or surplus; a window or stall that does not fit is dropped whole with
+  `swin_refused n= [air=<at>] bytes=`. A session start costs about 10 KB (28 sample rows and the end row) and
+  0.6–1 KB per early stall. Ten hours of the allowance are priced into each log segment (above).
+- **Reading.** `tools/daemon_rows.py` `windows(lines)` decodes the samples per slot and the stall bins. The
+  decision per stall (phone away, phone hears but silent, loss both ways, car holds data) is in the research
+  analyzer `private/research/first-start-stall-20261206/rows_decide.py`.
+- **Cost.** One sample under qemu-arm (the car's libc, `tests/daemon/run_arm.sh` → `swin_cost.py`) spends about
+  40 µs of CPU, about 25 ms per window. The reads take no driver lock: the station files are mac80211's generic
+  debugfs u32 attributes (only the open file's own mutex), and INET_DIAG's `tcp_get_info` takes no socket lock on
+  the car's 3.0.35.
+- Tests: `tests/daemon/swin_test.c` (encoding, self-limit, RAM-only window, allowance, stall rows),
+  `test_storage.py` `test_session_start_window_rows` (the daemon's own resources code against a fixture
+  session with a held, a lost and a silent stall) and `test_session_start_window_cost`.
 
 ## Video window
 

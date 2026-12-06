@@ -1079,14 +1079,52 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.select(4), self.i.candidate())
         self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
-    def check_cut_during_update(self, cut):
+    def install_release(self, tag, installed_guard):
+        """Menu 1 of an earlier release: its packaging scripts on the stick and
+        its real guard (a host build from the tag) installed; the next start
+        is wireless. The stick then carries this tree's scripts again."""
+        def show(path):
+            return subprocess.check_output(['git', 'show', '%s:./%s' % (tag, path)], cwd=REPO)
+        build = self.root.parent / ('release-' + tag)
+        for path in ('src/guard/guard.cpp', 'src/runtime/sha256.h', 'src/runtime/sha256.cpp'):
+            (build / path).parent.mkdir(parents=True, exist_ok=True)
+            (build / path).write_bytes(show(path))
+        old = build / 'guard'
+        subprocess.run(shlex.split(os.environ.get('GUARD_CXX', 'g++')) +
+                       ['-std=c++11', '-DMX5DR_GUARD_TESTING', str(build / 'src/guard/guard.cpp'),
+                        str(build / 'src/runtime/sha256.cpp'), '-o', str(old)], check=True)
+        # Only the scripts that changed since: the fixture edits some others.
+        names = subprocess.check_output(['git', 'diff', '--name-only', '--relative', '--diff-filter=M', tag, '--', 'packaging/'],
+                                        cwd=REPO, text=True).splitlines()
+        current = {}
+        for name in names:
+            stick = self.bundle / Path(name).name
+            if stick.is_file() and stick.suffix != '.md':
+                current[stick] = stick.read_bytes()
+                stick.write_bytes(show(name))
+        with patch.dict(globals(), GUARD=old):
+            self.i.install(target=True)
+        for stick, data in current.items():
+            stick.write_bytes(data)
+        shutil.copy2(old, installed_guard)
+        self.boot(1)
+        selected = subprocess.run([installed_guard, 'select', '/jci/sm/sm.conf'],
+                                  env=dict(self.env, MX5DR_GUARD_ROOT=str(self.root)), capture_output=True, text=True)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(Path(selected.stdout.strip()).read_text(), self.i.candidate())
+        self.assertTrue((self.base / 'bt-off').is_file())   # that release's guard needs it for wireless
+
+    def check_cut_during_update(self, cut, release=None):
         # Kill install.sh without its exit trap. Exercise the installed guard
         # entry with the real host guard that normally stands in for the
         # fixture's synthetic ARM binary at install time.
-        self.menu1()
-        candidate = self.i.candidate()
         installed_guard = self.base / 'guard/mx5dr-guard'
-        shutil.copy2(self.guard, installed_guard)
+        if release:
+            self.install_release(release, installed_guard)
+        else:
+            self.menu1()
+            shutil.copy2(self.guard, installed_guard)
+        candidate = self.i.candidate()
         lib = self.bundle / 'libmx5dr.so'
         lib.write_bytes(lib.read_bytes() + b'updated payload')
         self.i.fx.set_payload_hash()
@@ -1126,6 +1164,11 @@ class WithGuard(unittest.TestCase):
 
     def test_cut_during_pending_transaction_keeps_wireless(self):
         self.check_cut_during_update('installed.txt')
+
+    def test_cut_during_an_update_from_v1613_keeps_wireless(self):
+        """review-cand2-1614 finding 1: the update removes bt-off; the v1.6.13
+        guard its recovery puts back refuses wireless without it (imu_on)."""
+        self.check_cut_during_update('installed.txt', release='v1.6.13')
 
     def test_unknown_guard_capability_is_unresolved(self):
         """codex16 item 2: a guard whose bytes cannot be read is not 'legacy':

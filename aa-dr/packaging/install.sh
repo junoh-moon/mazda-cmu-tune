@@ -277,8 +277,9 @@ if [ "$POLICY" = persistent ]; then
                 # stops the update here, with the original files still live.
                 keep_file() { regular "$1"; ln "$1" "$2" 2>/dev/null || cp -p "$1" "$2"; }
                 for dir in tools bt waa waa/ap; do [ ! -L "$dir" ] || exit 1; done
+                # bt-off: the old guard refuses wireless without it (imu_on).
                 for file in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr.conf mx5dr-collector installed.txt tunnels-v1.bin \
-                    MAP_DATA_NOTICE.md tunnels-v1.manifest.json guard/persist guard/persist-state \
+                    bt-off MAP_DATA_NOTICE.md tunnels-v1.manifest.json guard/persist guard/persist-state \
                     guard/*.trial guard/*.source.sha256 guard/waa-prepare bt/BdsConfiguration.xml bt/BdsConfiguration.xml.sha256 \
                     tools/*.sh tools/*.awk tools/*.sha256 tools/mx5dr-sha256 \
                     waa/payload.sha256 waa/BdsConfiguration.xml waa/BdsConfiguration.xml.sha256; do

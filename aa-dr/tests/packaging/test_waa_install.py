@@ -416,7 +416,10 @@ class Install(unittest.TestCase):
         # 2026-12-06: the phone Bluetooth channel (menu 11) left; its lines with it.
         phone = lambda text: re.sub(r"(?m)^(Phone Bluetooth channel prepared, OFF .*|Experimental: 11 phone Bluetooth OFF\.|"
                                     r"To turn it on: menu 11, then 5\.|실험 기능 휴대폰 블루투스는 꺼짐입니다\.|켜려면 메뉴 11, 그다음 5\.)\n", '', text)
-        self.assertEqual(free(added(r_new.stdout)), free(phone(rule(r_old.stdout))))
+        # Its two 1 MiB logs left the space check with it (review-cand2-1614 finding 2).
+        imu_logs = lambda text: re.sub(r'required_kib=(\d+) remaining_log_kib=(\d+)', lambda m: 'required_kib=%d remaining_log_kib=%d' % (
+            int(m.group(1)) - 2048, int(m.group(2)) - 2048), text)
+        self.assertEqual(free(added(r_new.stdout)), free(imu_logs(phone(rule(r_old.stdout)))))
         self.assertEqual(r_new.stderr, r_old.stderr)
         # Installed tools: every one is its bundle's file byte for byte, and
         # the ones this change did not touch are equal across both installs.

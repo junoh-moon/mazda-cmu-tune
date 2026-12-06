@@ -112,7 +112,7 @@ static void keep_stall(long long at, long long ms, const char *end)
     if (ms < SWIN_STALL_MS || !sess_n || at < sess_at - 1000 || at - sess_at > SWIN_STALL_WITHIN)
         return;
     for (unsigned i = 0; i < npend; i++)
-        if (pend[i].n == sess_n && at <= pend[i].at + pend[i].ms && pend[i].at <= at + ms &&
+        if (pend[i].n == sess_n && at < pend[i].at + pend[i].ms && pend[i].at < at + ms && /* a shared end: two */
             (end == by_sample || pend[i].end == by_sample)) {
             if (end != by_sample)
                 pend[i] = (struct pending){at, ms, end, sess_n};
@@ -128,15 +128,17 @@ static void keep_stall(long long at, long long ms, const char *end)
 
 /* A stall the 100 ms samples saw (from the activation, on the socket reads already made): the phone's last data
    stood still for at least 400 ms of samples, then moved on 500 ms or more after it. resources.c's detector
-   looks once a second until it has a stall, so one under about a second can fall between its looks. */
+   looks once a second until it has a stall, so one under about a second can fall between its looks. Quiet
+   before the activation is not a projection stall: it counts from the activation. */
 static void early(int64_t now, const struct swin_sock *s)
 {
     long long last = (long long)now - s->dr;
     if (w.act < 0)
         return;
     if (!w.have_rx || last > w.rx_last + 20) { /* new data (the kernel's stamp moves in 10 ms steps) */
-        if (w.have_rx && w.rx_quiet >= SWIN_STALL_MS - SWIN_SLOT_MS)
-            keep_stall(w.rx_last, last - w.rx_last, by_sample);
+        long long from = w.rx_last > w.at + w.act ? w.rx_last : w.at + w.act;
+        if (w.have_rx && w.rx_last + w.rx_quiet - from >= SWIN_STALL_MS - SWIN_SLOT_MS)
+            keep_stall(from, last - from, by_sample);
         w.rx_last = last;
         w.rx_quiet = 0;
         w.have_rx = 1;

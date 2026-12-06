@@ -388,6 +388,26 @@ int main(void)
     CHECK(strstr(find("swin_end n=10 "), " end=exit slots=30/30 ") && count("swin n=10 ") == 2, "%u rows: %s", nrows,
           find("swin_end n=10 "));
 
+    /* window 11 (Codex re-review, 5): quiet from before the activation counts from the activation only (0.3 s
+       here: none); two stalls with one packet between them (at 4.0 s) stay two */
+    nrows = 0;
+    now = 11000000;
+    quiet_on = 1;
+    memset(quiet, 0, sizeof quiet);
+    quiet[0][0] = 11000100, quiet[0][1] = 11001300;
+    quiet[1][0] = 11003300, quiet[1][1] = 11004000;
+    quiet[2][0] = 11004000, quiet[2][1] = 11004700;
+    swin_accept(now, 1);
+    run(11001000, 0, 0);
+    swin_active(now);
+    history_until = 11100000;
+    run(11066000, 0, 0);
+    quiet_on = 0;
+    CHECK(count("stall_air n=11 ") == 2, "%u stall rows: %s", count("stall_air n=11 "), find("stall_air n=11 "));
+    CHECK(!*find("stall_air n=11 at=110001"), "pre-activation quiet: %s", find("stall_air n=11 at=110001"));
+    CHECK(strstr(find("stall_air n=11 at=11003300 "), " ms=700 end=sample "), "%s", find("stall_air n=11 at=11003300"));
+    CHECK(strstr(find("stall_air n=11 at=11004000 "), " ms=700 end=sample "), "%s", find("stall_air n=11 at=11004000"));
+
     printf("swin_test: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
     return failures != 0;
 }

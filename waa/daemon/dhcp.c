@@ -1,4 +1,4 @@
-/* Wireless AA's private DHCPv4 pool. No relays, gateway or DNS advertisement. */
+/* Wireless AA's private DHCPv4 pool. Local refusing DNS, no relay or default route. */
 #define _GNU_SOURCE
 #include "dhcp.h"
 
@@ -25,7 +25,7 @@ enum {
     BOOTP_YIADDR = 16, BOOTP_GIADDR = 24, BOOTP_CHADDR = 28, BOOTP_COOKIE = 236,
     DHCP_DISCOVER = 1, DHCP_OFFER, DHCP_REQUEST, DHCP_DECLINE, DHCP_ACK,
     DHCP_NAK, DHCP_RELEASE, DHCP_INFORM,
-    OPT_SUBNET = 1, OPT_REQUEST = 50, OPT_LEASE = 51, OPT_TYPE = 53, OPT_SERVER = 54,
+    OPT_SUBNET = 1, OPT_DNS = 6, OPT_REQUEST = 50, OPT_LEASE = 51, OPT_TYPE = 53, OPT_SERVER = 54,
     OFFER_SECONDS = 60, LEASE_SECONDS = 3600, DECLINE_SECONDS = 3600,
     POOL_START = 100, POOL_COUNT = 6, PORT_SERVER = 67, PORT_CLIENT = 68,
     IP_LEN = 20, UDP_LEN = 8
@@ -179,7 +179,7 @@ static uint8_t *option_ip(uint8_t *p, unsigned code, uint32_t ip)
 static int reply(const struct server *s, const uint8_t *msg, const struct request *r,
                  unsigned type, uint32_t address, uint32_t seconds)
 {
-    uint8_t wire[IP_LEN + UDP_LEN + BOOTP_OPTIONS + 24] = {0};
+    uint8_t wire[IP_LEN + UDP_LEN + BOOTP_OPTIONS + 28] = {0};
     uint8_t *udp = wire + IP_LEN, *bootp = udp + UDP_LEN;
     uint8_t *opts = bootp + BOOTP_OPTIONS;
     bootp[0] = 2;
@@ -197,8 +197,10 @@ static int reply(const struct server *s, const uint8_t *msg, const struct reques
     opts = option_ip(opts, OPT_SERVER, s->ip);
     if (seconds)
         opts = option_ip(opts, OPT_LEASE, htonl(seconds));
-    if (type != DHCP_NAK)
+    if (type != DHCP_NAK) {
         opts = option_ip(opts, OPT_SUBNET, htonl(0xffffff00));
+        opts = option_ip(opts, OPT_DNS, s->ip);
+    }
     *opts++ = 255;
 
     int broadcast = type == DHCP_NAK || !r->ciaddr || (msg[BOOTP_FLAGS] & 0x80);

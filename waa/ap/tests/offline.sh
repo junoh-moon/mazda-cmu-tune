@@ -39,7 +39,13 @@ cmp "$s/plain.expected" "$s/hostapd.conf"
 plain_config
 cmp "$s/plain.expected" "$s/hostapd.conf"
 has_line 'interface wlan0' "$s/dhcp.conf"
-if grep -E '^(opt|option) (router|dns)' "$s/dhcp.conf"; then exit 1; fi
+# A standalone ap.sh has no daemon to answer DNS. The supervised stock
+# fallback has the coordinator's responder even when its DHCP child exits.
+if has_line "option dns $ap_ip" "$s/dhcp.conf"; then echo 'FAIL standalone advertises a missing DNS responder'; exit 1; fi
+WAA_DHCP=/fixture/waa-daemon WAA_GUARD=/fixture/waa-daemon
+write_configs plain
+has_line "option dns $ap_ip" "$s/dhcp.conf" || { echo 'FAIL DHCP must offer the AP as DNS'; exit 1; }
+if grep -E '^(opt|option) router' "$s/dhcp.conf"; then exit 1; fi
 for channel in 0 12 '6=1'; do if (validate); then exit 1; fi; done
 channel=11
 for port in 0 36000 65536 -1 05288; do if (validate); then exit 1; fi; done
@@ -52,6 +58,7 @@ ssid' 'abcdefghijklmnopqrstuvwxyz1234567'; do if (validate); then exit 1; fi; do
 # Record complete rules including matches, in insertion order.
 iptables() {
     action=$1; shift
+    case "$action ${fail_dot:-no} $*" in "-A yes "*"--dport 853 "*) return 1;; esac
     case $action in
         -C) has_line "$*" "$s/rules";;
         -A) echo "$*" >> "$s/rules";;
@@ -59,17 +66,28 @@ iptables() {
         *) return 2;;
     esac
 }
-for existing in neither dhcp tcp both; do
+for existing in neither dhcp tcp both diagnostics; do
     echo 'INPUT -i lo -j ACCEPT' > "$s/rules"
     case $existing in dhcp|both) dhcp_rule -A;; esac
     case $existing in tcp|both) tcp_rule -A;; esac
+    if [ "$existing" = diagnostics ]; then
+        echo "INPUT -i wlan0 -s $subnet -d $ap_ip -p tcp --dport 853 -j REJECT --reject-with tcp-reset" >> "$s/rules"
+    fi
     cp "$s/rules" "$s/before"
     add_rules; add_rules
     tcp_rule -C; dhcp_rule -C
-    [ "$(wc -l < "$s/rules")" -eq 3 ]
+    for proto in udp tcp; do
+        has_line "INPUT -i wlan0 -s $subnet -d $ap_ip -p $proto --dport 53 -j ACCEPT" "$s/rules"
+    done
+    has_line "INPUT -i wlan0 -s $subnet -d $ap_ip -p tcp --dport 853 -j REJECT --reject-with tcp-reset" "$s/rules"
+    [ "$(wc -l < "$s/rules")" -eq 6 ]
     remove_rules; remove_rules
     cmp "$s/before" "$s/rules"
 done
+fail_dot=yes
+add_rules
+tcp_rule -C; dhcp_rule -C
+remove_rules
 echo 'PASS configuration (plain, tuned, fallback), validation, firewall ownership and idempotence'
 # ap.sh's clock and station count (teardown only; ap.sh cannot be sourced): its own
 # definitions, with /proc/uptime replaced by a file of the kernel's format (%lu.%02lu %lu.%02lu).

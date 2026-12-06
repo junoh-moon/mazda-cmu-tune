@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "netdiag.h"
 #include "../shim/sha256.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -220,11 +221,12 @@ static int append_log_untimed(const char *line, int durable)
     char dropped[80] = "";
     size_t len = strlen(line);
     const off_t reserve = 384;
+    const off_t needed = (off_t)len > reserve ? (off_t)len : reserve;
     if (!lstat("daemon.log", &st)) {
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
         if (exists && errno == ENOENT) {
-            if (st.st_size > LOG_SEGMENT - reserve && seal_log(dir))
+            if (st.st_size > LOG_SEGMENT - needed && seal_log(dir))
                 goto done;
         } else {
             /* A sealed segment stays byte-identical; the active log gets the
@@ -239,7 +241,7 @@ static int append_log_untimed(const char *line, int durable)
                replaces it, so a power cut leaves the old pair or the new
                one, never no log and never more than the cap; only the
                marker row after it can be lost. */
-            if (st.st_size > cap - reserve) {
+            if (st.st_size > cap - needed) {
                 if (seal_log(dir))
                     goto done;
                 snprintf(dropped, sizeof dropped, "%lld log_rotated_unexported bytes=%lld\n",
@@ -270,6 +272,20 @@ static int append_log(const char *line, int durable)
     int rc = append_log_untimed(line, durable);
     log_timed(since);
     return rc;
+}
+
+/* DNS rows can contain eight full names. Charge their actual length on the
+ * coordinator, with the same priority as session measurements. */
+int netdiag_write(const char *line)
+{
+    size_t len = strlen(line);
+    if (spend(len, -KEY_DEBT)) {
+        if (!append_log(line, 0))
+            return 1;
+        credit += (int64_t)len * 1000;
+    }
+    dropped++;
+    return 0;
 }
 
 /* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read

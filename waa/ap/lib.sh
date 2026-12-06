@@ -5,7 +5,7 @@ export LC_ALL=C
 PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
 export PATH
 umask 077
-# The first address in the fixed /24 is the gateway. Keep the original
+# The first address in the fixed /24 belongs to the AP. Keep the original
 # address in the session journal so a later down can restore the right rules.
 set_network() {
     case $1 in *[!0-9.]*|.*|*..*|*.) return 1;; esac
@@ -84,7 +84,7 @@ wpa_pairwise=CCMP
 wpa_passphrase=$key
 CONFIG
     [ "$1" = plain ] || tuned_config >> "$s/hostapd.conf" || return 1
-    cat > "$s/dhcp.conf" <<CONFIG
+    cat > "$s/dhcp.conf" <<CONFIG || return 1
 interface wlan0
 start $prefix.100
 end $prefix.105
@@ -94,6 +94,7 @@ option lease 3600
 lease_file $s/leases
 pidfile $s/udhcpd.pid
 CONFIG
+    if daemon_dns; then printf 'option dns %s\n' "$ap_ip" >> "$s/dhcp.conf"; fi
 }
 
 # Drop exactly the lines on stdin from the file in force (the passphrase is no
@@ -109,16 +110,32 @@ tcp_rule() {
 }
 dhcp_rule() { iptables "$1" INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT; }
 
+dns_udp_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p udp --dport 53 -j ACCEPT; }
+dns_tcp_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport 53 -j ACCEPT; }
+dot_rule() { iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport 853 -j REJECT --reject-with tcp-reset; }
+
+# The coordinator owns the responder across native and stock DHCP. Standalone
+# ap.sh has no DNS listener. Old journals can still own any of these rules.
+daemon_dns() { [ -n "${WAA_DHCP:-}" ] && [ -n "${WAA_GUARD:-}" ]; }
+
+add_rule() {
+    "${1}_rule" -C 2>/dev/null && return 0
+    [ "$?" = 1 ] || { error "could not check $1 rule"; return 1; }
+    : > "$s/$1.owned" && "${1}_rule" -A || { error "could not add $1 rule"; return 1; }
+}
+
 add_rules() {
-    for rule in dhcp tcp; do
-        "${rule}_rule" -C 2>/dev/null && continue
-        [ "$?" = 1 ] || { error "could not check $rule rule"; return 1; }
-        : > "$s/$rule.owned" && "${rule}_rule" -A || { error "could not add $rule rule"; return 1; }
-    done
+    add_rule dhcp && add_rule tcp || return 1
+    if daemon_dns; then
+        for rule in dns_udp dns_tcp dot; do
+            # Diagnostic setup must never veto wireless projection.
+            add_rule "$rule" || printf 'waa-ap: dns_firewall unavailable=%s\n' "$rule" >&2
+        done
+    fi
 }
 
 remove_rules() {
-    for rule in tcp dhcp; do
+    for rule in dot dns_tcp dns_udp tcp dhcp; do
         [ -f "$s/$rule.owned" ] || continue
         if "${rule}_rule" -C 2>/dev/null; then
             "${rule}_rule" -D || { error "could not remove $rule rule"; return 1; }

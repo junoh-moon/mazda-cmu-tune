@@ -135,8 +135,107 @@ LIMITATIONS = [
 ]
 
 
+WIRELESS_LOGS = ("daemon.log.1", "daemon.log")
+# Exact hosts used for Android network validation. DNS does not expose the
+# URL path or calling app. AOSP NetworkStack/res/values/config.xml.
+CONNECTIVITY_HOSTS = frozenset(("connectivitycheck.gstatic.com", "www.google.com",
+                                "play.googleapis.com", "clients3.google.com",
+                                "connectivitycheck.android.com"))
+
+
+def wireless_member(name):
+    p = PurePosixPath(name)
+    return p.parent.name == "wireless" and p.name in WIRELESS_LOGS
+
+
+class WirelessDns:
+    def __init__(self):
+        self.sessions = {}
+        self.boots = {}
+        self.firewall_failed = set()
+
+    def read(self, stream, source):
+        # Both log rotations belong to the same directory/archive.
+        group = source.rsplit("/", 1)[0]
+        for raw in iter(lambda: stream.readline(MAX_LINE_BYTES + 1), b""):
+            if len(raw) > MAX_LINE_BYTES:
+                break
+            if not raw.endswith(b"\n"):
+                continue
+            match = re.match(rb"^([0-9]{1,18}) (startup boot=|ap_start |ap dns_firewall unavailable=|dns n=)", raw)
+            if not match:
+                continue
+            fields = dict(word.split("=", 1) for word in raw.decode("ascii", "replace").split()[2:] if "=" in word)
+            if match[2] != b"dns n=":
+                if match[2] == b"ap dns_firewall unavailable=":
+                    self.firewall_failed.add(group)
+                else:
+                    self.firewall_failed.discard(group)
+                    if match[2] == b"startup boot=":
+                        self.boots[group] = fields.get("boot")
+                continue
+            n = fields.get("n", "")
+            if not re.fullmatch(r"[0-9]{1,10}", n) or "names" not in fields:
+                continue
+            key = (group, self.boots.get(group), fields.get("session"))
+            slot = self.sessions.setdefault(key, dict(queries=0, naver_queries=0, names=set(), traffic={},
+                                                       incomplete=False, minutes=0, first_row_ms=int(match[1])))
+            slot["last_row_ms"] = int(match[1])
+            slot["minutes"] += 1
+            slot["queries"] += int(n)
+            naver = fields.get("naver", "0")
+            if re.fullmatch(r"[0-9]{1,10}", naver):
+                slot["naver_queries"] += int(naver)
+                if int(naver):
+                    slot.setdefault("first_naver_row_ms", int(match[1]))
+            names = fields["names"].split(",") if fields["names"] != "-" else []
+            slot["names"].update(name for name in names if re.fullmatch(r"[a-z0-9._-]{1,253}", name))
+            if (group in self.firewall_failed or fields.get("missed", "0") != "0" or
+                    fields.get("ready", "1") != "1" or fields.get("unnamed", "0") != "0" or
+                    fields.get("extra", "0") != "0" or (int(n) and not names)):
+                slot["incomplete"] = True
+            for label, pair in fields.items():
+                if re.fullmatch(r"(ap|lan|off)\.(udp53|tcp53|tcp853|tcp80|tcp443|udp443|tcp|udp|icmp|arp|other)", label):
+                    counts = re.fullmatch(r"([0-9]{1,10})/([0-9]{1,20})", pair)
+                    if counts:
+                        total = slot["traffic"].setdefault(label, [0, 0])
+                        total[0] += int(counts[1])
+                        total[1] += int(counts[2])
+            if fields.get("traffic", "1") != "1" or fields.get("lost", "0") != "0":
+                slot["traffic_incomplete"] = True
+
+    @staticmethod
+    def verdict(names, incomplete, naver):
+        if naver or names - CONNECTIVITY_HOSTS:
+            return "app names"
+        if incomplete:
+            return "unavailable"
+        return "only Android connectivity-check names" if names else "none"
+
+    def report(self):
+        sessions, names, traffic = [], set(), {}
+        queries = naver = 0
+        incomplete = not self.sessions
+        for (source, boot, start), s in self.sessions.items():
+            sessions.append(dict(s, source=source, boot=boot, session=start, names=sorted(s["names"]),
+                                 verdict=self.verdict(s["names"], s["incomplete"], s["naver_queries"])))
+            names.update(s["names"])
+            incomplete |= s["incomplete"]
+            queries += s["queries"]
+            naver += s["naver_queries"]
+            for label, (packets, size) in s["traffic"].items():
+                total = traffic.setdefault(label, [0, 0])
+                total[0] += packets
+                total[1] += size
+        return dict(verdict=self.verdict(names, incomplete, naver), queries=queries, naver_queries=naver, names=sorted(names),
+                    traffic=traffic, traffic_incomplete=any(s.get("traffic_incomplete") for s in sessions),
+                    sessions=sessions)
+
+
 def rotation_key(name):
     p = PurePosixPath(name)
+    if p.name in WIRELESS_LOGS:
+        return (str(p.parent), "daemon.log", WIRELESS_LOGS.index(p.name), p.name)
     # collector.N.jsonl.gz: the collector's gzip archives, older than
     # collector.1 (validation/LOG_COMPRESSION_2026-11-04.md).
     m = re.fullmatch(r"(trace|collector|pimu)\.(\d+)\.jsonl(?:\.gz)?", p.name)
@@ -1026,6 +1125,7 @@ class Auditor:
         self.diagnostic = DiagnosticTrace(self.issue)
         self.files = []
         self.ignored = []
+        self.wireless_dns = WirelessDns()
         self.total_bytes = 0
         self.session = None
         self.trace_group = None
@@ -3500,6 +3600,9 @@ class Auditor:
             return
         self.total_bytes += size
         self.files.append(name)
+        if PurePosixPath(name.split("!")[-1]).name in WIRELESS_LOGS:
+            self.wireless_dns.read(stream, name)
+            return
         if PIMU_FILE.fullmatch(PurePosixPath(name.split("!")[-1]).name):
             self.read_pimu(stream, name)
             return
@@ -3724,6 +3827,7 @@ class Auditor:
                 self.issue("unsafe_input", str(path), "Symlink inputs are refused")
             elif path.is_dir():
                 files = list(path.rglob("*.jsonl")) + list(path.rglob("*.jsonl.gz"))
+                files += [p for p in path.rglob("daemon.log*") if wireless_member(str(p))]
                 files += [p for p in path.rglob('*.storage.json') if p.name in STORAGE_FILES]
                 raw = sorted((p for p in files if RAW_FILE.fullmatch(p.name)),
                              key=lambda p: (str(p.parent), int(RAW_FILE.fullmatch(p.name)[1])))
@@ -3806,7 +3910,8 @@ class Auditor:
                 names.add(name)
                 if member.isfile() and RAW_FILE.fullmatch(PurePosixPath(name).name):
                     raw_members_list.append(member)
-                elif member.isfile() and (name.endswith((".jsonl", ".jsonl.gz")) or PurePosixPath(name).name in STORAGE_FILES):
+                elif member.isfile() and (name.endswith((".jsonl", ".jsonl.gz")) or wireless_member(name) or
+                                          PurePosixPath(name).name in STORAGE_FILES):
                     members.append(member)
                 elif member.isfile():
                     self.ignored.append(name)
@@ -3855,7 +3960,7 @@ class Auditor:
         report = dict(report_schema=1, runtime_release="not_inferred_from_log_schema", status=status,
                     scope="recorded_window_local_invariants_only", phone_acceptance="not_established",
                     dr_accuracy="not_established", limitations=LIMITATIONS,
-                    files=self.files, ignored_archive_members=self.ignored,
+                    files=self.files, ignored_archive_members=self.ignored, wireless_dns=self.wireless_dns.report(),
                     record_counts=dict(self.counts), input_modes=dict(self.modes),
                     motion=dict(samples=self.motion_samples, batches=self.motion_batches,
                                 sensors=dict(self.motion_sensors), producer_time="unknown",
@@ -5440,6 +5545,12 @@ def main(argv=None):
             holdout = report["shadow_holdout"]
             print("Receipt-time MODEL holdout events: %s; GPS position differences (m): %s" %
                   (holdout["events"], holdout["position_difference_m"]))
+        dns = report["wireless_dns"]
+        if dns["sessions"] or any(PurePosixPath(f).name in WIRELESS_LOGS for f in report["files"]):
+            traffic = " ".join("%s=%d/%d" % (label, *pair) for label, pair in sorted(dns["traffic"].items()))
+            print("Wireless AP DNS: %s (queries=%d naver=%d names=%s), packets/bytes %s%s" %
+                  (dns["verdict"], dns["queries"], dns["naver_queries"], ",".join(dns["names"]) or "-", traffic or "-",
+                   " (partial)" if dns["traffic_incomplete"] else ""))
         beta = report["beta"]
         if beta["boots"] or beta["states"] or beta["replaced_sends"] or beta["speed_overlay_sends"]:
             seconds = beta["engaged_seconds"]

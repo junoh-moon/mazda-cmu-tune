@@ -4,6 +4,7 @@
 #include "../../daemon/daemon.h"
 #include "../../daemon/video.h"
 #include "../../daemon/fwread.h"
+#include "../../daemon/netdiag.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -958,6 +959,17 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "hfp-after-boundary"))
         return hfp_after_boundary(argv[2]);
+    if (!strcmp(argv[1], "dns-burst")) {
+        /* Repeated short sessions at the same clock with eight long names. */
+        char row[2048];
+        snprintf(row, sizeof row, "%lld dns n=8 names=", (long long)now);
+        size_t prefix = strlen(row);
+        memset(row + prefix, 'n', sizeof row - prefix - 2);
+        strcpy(row + sizeof row - 2, "\n");
+        for (int i = 0; i < 60; i++)
+            netdiag_write(row);
+        return 0;
+    }
     if (!strcmp(argv[1], "input-credit")) {
         video_sample("wireless", SAMPLE_ACTIVE);
         now += 60000;

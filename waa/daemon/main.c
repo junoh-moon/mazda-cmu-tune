@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "netdiag.h"
 #include "dhcp.h"
 #include "arm.h"
 #include "receiver_pin.h"
@@ -432,6 +433,7 @@ static void finish(const char *reason, int failed)
         resource_sample("wireless", SAMPLE_END);
     }
     if (offered) {
+        netdiag_session(0);
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0, "wireless"); /* stream.c: row, next start */
         d.next_reread = wpp_now_ms() + STREAM_REREAD_MS; /* a gap that ended after the end read */
@@ -1379,6 +1381,7 @@ static void session_tick(int revents, int check_shim)
                 if (stream_offer_start()) /* stream.c: this session's counts start here; arm the 1 s verdict poll */
                     d.next_aac = now + 1000;
                 d.phase = OFFERED;
+                netdiag_session(1);
                 int fd = open(d.session, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd >= 0)
                     close(fd);
@@ -1837,6 +1840,7 @@ static int run(void)
         int health = now >= next_bds;
         fwr_begin_pass(health);
         if (health) {
+            netdiag_drain();
             ap_reap_pending();
             if (stop_requested())
                 break;
@@ -2241,6 +2245,7 @@ static int run(void)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
         finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
+    netdiag_address(NULL, RECEIVER_PORT);
     if (worker_started && ap_down())
         d.fatal = 1;
     int64_t until = wpp_now_ms() + 14000;

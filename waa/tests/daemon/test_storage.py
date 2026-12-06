@@ -54,6 +54,12 @@ class Storage(unittest.TestCase):
         got = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
         self.assertEqual(got, rc if rc is not None else -signal.SIGKILL if cut else 0)
 
+    def test_dns_session_rows_share_the_ten_hour_writer_budget(self):
+        self.run_fixture("dns-burst")
+        data = (self.root / "daemon.log").read_bytes()
+        self.assertIn(b" dns n=8 names=", data)
+        self.assertLessEqual(len(data), 33792 + 8192, "DNS spent outside the bounded writer")
+
     def test_failed_append_preserves_writer_results_and_receipts(self):
         # short_credit starts empty. This refusal must remain reportable after a failed receipt.
         commands = ["short_path 1 video_short missed", "bca seed", "+60000", "bca refill", "!no-space"]

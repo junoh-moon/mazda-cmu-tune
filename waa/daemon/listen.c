@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "netdiag.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -325,6 +326,7 @@ void listen_address(int worker)
     int present = worker && addr.present;
     if (present != address) {
         address = present;
+        netdiag_address(present ? ip() : NULL, RECEIVER_PORT);
         note("listen_address present=%d ip=%s", address, ip());
         if (address)
             l.edge = 1;

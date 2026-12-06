@@ -74,6 +74,62 @@ class AnalyzeTests(unittest.TestCase):
         (self.root / "collector.0.jsonl").write_bytes(encode(current))
         return module.analyze([self.root])
 
+    def test_wireless_dns_in_save_logs(self):
+        # Same current and sealed member names that waa_export.sh stages.
+        wireless = self.root / "wireless"
+        wireless.mkdir()
+        self.audit()
+        log = wireless / "daemon.log"
+        log.write_text("10 dns_monitor udp=1 tcp=1 traffic=1\n")
+        for row, verdict in (
+            ("61000 dns n=0 names=- ap.icmp=1/84", "none"),
+            ("61000 dns n=2 names=connectivitycheck.gstatic.com ap.udp53=2/128",
+             "only Android connectivity-check names"),
+            ("61000 dns n=2 names=connectivitycheck.gstatic.com,map.naver.com off.udp443=1/29",
+             "app names"),
+        ):
+            log.write_text("10 dns_monitor udp=1 tcp=1 traffic=1\n" + row + "\n")
+            result = module.analyze([self.root])
+            self.assertEqual(result["wireless_dns"]["verdict"], verdict)
+            self.assertEqual(result["status"], "local_checks_pass")
+        log.rename(wireless / "daemon.log.1")
+        log.write_text("122000 dns n=0 names=- off.arp=1/28\n")
+        archive = self.root / "save.tar.gz"
+        with tarfile.open(archive, "w:gz") as out:
+            out.add(wireless, arcname="mx5dr-diagnostics-123/wireless")
+            out.add(self.root / "trace.0.jsonl", arcname="logs/trace.0.jsonl")
+        result = module.analyze([archive])["wireless_dns"]
+        self.assertEqual(result["queries"], 2)
+        self.assertEqual(result["traffic"]["off.udp443"], [1, 29])
+        self.assertEqual(result["traffic"]["off.arp"], [1, 28])
+        self.assertEqual(result["verdict"], "app names")
+        cli = subprocess.run([sys.executable, str(TOOL), str(archive)], text=True,
+                             capture_output=True, check=True)
+        self.assertIn("Wireless AP DNS: app names", cli.stdout)
+        log.write_text("123 finish reason=stop-marker\n")
+        self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "unavailable")
+
+    def test_wireless_dns_failed_firewall_cannot_clear_a_session(self):
+        log = self.root / "daemon.log"
+        log.write_text("1 ap_start bds=1 start=0\n"
+                       "2 ap dns_firewall unavailable=dns_tcp\n"
+                       "3 dns_monitor udp=1 tcp=1 traffic=1\n"
+                       "60003 dns n=0 names=- session=3 ready=1 traffic=1\n")
+        self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "unavailable")
+
+    def test_wireless_dns_partial_and_late_naver_lookup(self):
+        log = self.root / "daemon.log"
+        for row in ("n=0 names=- ready=0", "n=1 names=- unnamed=1"):
+            log.write_text("60001 dns " + row + "\n")
+            self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "unavailable")
+        log.write_text("60001 dns n=1 names=connectivitycheck.gstatic.com extra=1 naver=1\n"
+                       "120000 dns n=0 names=- session=120000 ready=1 traffic=0\n")
+        diag = module.analyze([log])["wireless_dns"]
+        self.assertEqual(diag["verdict"], "app names")
+        self.assertEqual(diag["naver_queries"], 1)
+        self.assertTrue(diag["traffic_incomplete"])
+        self.assertEqual([s["verdict"] for s in diag["sessions"]], ["app names", "none"])
+
     def test_primary_pipeline_reset_is_a_named_inconclusive_reason(self):
         reset = dict(kind='shadow_pipeline_reset', mono_ns=35, domain='model',
                      assist_ready=False, reason='LATE', operation='raw', input_ns=20,

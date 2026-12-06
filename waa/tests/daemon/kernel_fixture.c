@@ -61,6 +61,8 @@ static long long worker_ms;
 static int worker_stepped;
 static int step_fd = -1;
 static int response_clock;
+static int eager_clock; /* WAA_TEST_CLOCK_EAGER: the coordinator reads the offset at each clock read, not only at
+                           its main poll return, so a test can move time while a blocking D-Bus call is in flight */
 static const char *reap_trace;
 static pid_t reap_owner;
 static volatile unsigned *physical_waits;
@@ -295,6 +297,8 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     int rc = real_clock(id, ts);
     if (!rc && clock_words && id == CLOCK_MONOTONIC) {
+        if (eager_clock && getpid() == coordinator)
+            offset_ms = clock_words[0];
         if ((clock_words[2] == STEPPED || clock_words[2] == RUN_TIMEOUTS ||
              (clock_words[2] == WALL_AT_POLL && wall_sampled)) && getpid() == coordinator)
             *ts = clock_origin;
@@ -646,6 +650,7 @@ __attribute__((constructor)) static void private_fixture(void)
             abort();
         clock_gettime(CLOCK_MONOTONIC, &clock_origin);
         response_clock = getenv("WAA_TEST_RESPONSE_CLOCK") != NULL;
+        eager_clock = getenv("WAA_TEST_CLOCK_EAGER") != NULL;
         clock_words = mmap(NULL, (response_clock ? 5 : 3) * sizeof(unsigned),
                            PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (clock_words == MAP_FAILED)

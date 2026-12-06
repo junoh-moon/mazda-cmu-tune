@@ -930,9 +930,10 @@ static void observe_activation(const struct receiver *s)
         return;
     }
     /* The stock libdbus 1.6.4 reply race can hold the BLM about 25 s before its StartBtConnection; a wired
-       session just starts late then. Without the stock start yet, the cutoff moves once to CONNECTED + 30 s. */
-    if (now >= d.activation_due && !d.btstart_seen && s->btstart != 1 &&
-        d.activation_due < d.connected_at + 30000) {
+       session just starts late then. Without the stock start yet, the cutoff moves once to CONNECTED + 30 s.
+       Only a start this daemon saw before the cutoff counts: one that came while a Handsfree query blocked
+       across the cutoff (btstart=1 in s, btstart_seen still 0) also moves it, else that session would end. */
+    if (now >= d.activation_due && !d.btstart_seen && d.activation_due < d.connected_at + 30000) {
         d.activation_due = d.connected_at + 30000;
         note("activation_extend reason=no-btstart connected_ms=%lld", (long long)(now - d.connected_at));
     }

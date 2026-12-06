@@ -1691,6 +1691,44 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("activation_extend"), 1)
         self.assertNotIn("activation_fallback sent=", self.log())
 
+    def test_btstart_during_query_across_cutoff(self):
+        """review-dbus-race 1: a Handsfree query starts at +14.8 s without the stock start; the start comes and
+        the clock passes +15 s while the query blocks. The cutoff still moves once (the daemon had not seen the
+        start before it), and the next check sends; no activation_timeout for a session that is fine."""
+        self.use_clock(stepped=True)
+        self.env["WAA_TEST_CLOCK_EAGER"] = "1"  # time moves while the blocking query is in flight
+        self.hmi_options = ["--slow-handsfree"]
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query")
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # readiness
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.advance(2)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")
+        self.logged("skipped=btstart connected_ms=2000 ")
+        self.request_advance(12.8)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # in flight from +14.8 s
+        self.shim.btstart = 1
+        self.shim.save()
+        self.request_advance(.3)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query", self.log()[-600:])
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("activation_fallback sent=1 connected_ms=15100 ")
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated connected_ms=15100 ")
+        log = self.log()
+        self.assertIn("activation_extend reason=no-btstart connected_ms=15100", log)
+        self.assertEqual(log.count("activation_extend"), 1)
+        self.assertNotIn("activation_timeout", log)
+        self.assertNotIn("skipped=btstart connected_ms=14800", log)  # the in-flight query was not judged
+
     def test_late_handsfree(self):
         self.shim.activated = self.shim.pairreq = 0
         self.start()

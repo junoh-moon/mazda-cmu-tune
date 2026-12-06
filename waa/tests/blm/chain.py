@@ -327,7 +327,8 @@ def stock_teardown(text, rc, retired):
     second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang. An allocator
     report must name a pointer whose second destroy began before it, or come between some second destroy
     and its "returned" line, or after it if it never returned (it frees the stale object's inner pointer
-    first, so the abort happened inside the stock call). Two later appearances of the same fault: glibc's
+    first, so the abort happened inside the stock call). Any other glibc heap report (no pointer named, e.g.
+    "free(): corrupted unsorted chunks") counts once some repeated destroy began before it. Two later appearances of the same fault: glibc's
     pthread_mutex_lock owner assertion inside a repeated destroy (it locks the mutex of the object it
     already freed), and a SIGSEGV inside libc's allocator entered from malloc/free after the repeated free
     (the next allocation on the corrupted heap, also in blm_host's linger after ServiceTerm). The exit
@@ -372,8 +373,12 @@ def stock_teardown(text, rc, retired):
     abort = None
     for report in re.finditer(r"glibc detected \*\*\*[^\n]*", text):
         address = re.search(r": double free or corruption \([^)]+\): (0x[0-9a-fA-F]+) \*\*\*", report[0])
-        if not address or not any(start < report.start() and (int(address[1], 16) == ptr or report.start() < end)
-                                  for start, end, ptr in windows):
+        # any other glibc heap report (e2e r3 E6-armed: "free(): corrupted unsorted chunks" right after the
+        # repeated destroy returned) is the heap that repeated free corrupted, caught by a later free, like
+        # the SIGSEGV in malloc below: only after a repeated destroy of the same pointer began
+        if not (any(start < report.start() and (int(address[1], 16) == ptr or report.start() < end)
+                    for start, end, ptr in windows) if address else
+                any(start < report.start() for start, _, _ in windows)):
             raise TeardownFault("teardown: allocator report does not identify the repeated free")
         if abort is None:
             abort = report.start()
@@ -433,6 +438,18 @@ _MSEGV = "PEER crash signal 11 addr=0xfa1\nPEER crash pc=0x1 /lib/libc.so.6+0x10
 # The repeated destroy locks a mutex inside the freed (MALLOC_PERTURB_) object: glibc's assertion aborts.
 _MUTEX = "blm_host: pthread_mutex_lock.c:62: __pthread_mutex_lock: Assertion `mutex->__data.__owner == 0' failed.\n" \
          "PEER crash signal 6 addr=0x1\nPEER crash pc=0x1 /lib/libc.so.6+0x300 (nanosleep)\n"
+# e2e r3 (k-dbusrace-r3-e71ce58c, E6-armed stock profile), excerpt: glibc names a corrupted chunk, not a pointer
+_R3 = ("PEER stop requested  @1972774991\nPEER ctl 'stop' -> 0\n"
+       "PEER conn_poll destroy ptr=0x25018 from blmjciaapa.so+0x61c40  @1972775106\nServiceRun -> 0\n"
+       "LOG 5 ServiceTerm: Terminating AAPA Service  @1972775107\n"
+       "LOG 5 UnInit: aap_destroy_session returns 0  @1972775136\n"
+       "LOG 6 UnInit: ANDROIDAUTO : HMIEventHandler UnInit out   @1972775138\n"
+       "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25018 again from blmjciaapa.so+0x6effc "
+       "(first @1972775106)  @1972775139\n"
+       "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25018 returned  @1972775139\n"
+       "*** glibc detected *** /data_persist/blm_host: free(): corrupted unsorted chunks: 0x000287f0 ***\n"
+       "PEER crash signal 6 addr=0x2a40\nPEER crash pc=0x40a745ec /lib/libpthread.so.0+0xb5ec (pthread_cond_wait)\n"
+       "PEER crash lr=0x40a776b0 /lib/libpthread.so.0+0xe6b0 (?)\n")
 _SILENT = _TD + _RET + _TERM  # the process ended in the linger: no crash record, no exit call, no "blm_host exit"
 
 
@@ -452,8 +469,16 @@ def teardown_selftest():
             "stock hang after the second destroy accepted": stock_teardown(_TD, None, True) == "stock-double-free:hang",
             "unrelated crash after the second destroy fails": fails(
                 _TD + _SEGV.replace("(cfree)", "(poll)"), 0, True),
-            "unrelated allocator report after the second destroy fails": fails(
-                _TD + _ABORT.replace("double free or corruption (!prev)", "malloc(): memory corruption"), 134, True),
+            "heap corruption report after the second destroy accepted": stock_teardown(
+                _TD + _ABORT.replace("double free or corruption (!prev)", "malloc(): memory corruption"),
+                134, True) == "stock-double-free:abort",
+            "r3 corrupted unsorted chunks after the repeated destroy returned accepted": stock_teardown(
+                _R3, 0, True) == "stock-double-free:abort",
+            "r3 corrupted unsorted chunks without the repeated destroy fails": fails(
+                "".join(l + "\n" for l in _R3.splitlines() if "stock-double-free" not in l), 0, True),
+            "heap corruption report before the repeated destroy fails": fails(
+                _R3.replace("PEER stock-double-free", "*** glibc detected *** /data_persist/blm_host: free(): "
+                            "corrupted unsorted chunks: 0x000287f0 ***\nPEER stock-double-free", 1), 0, True),
             "allocator abort for a different pointer after the second destroy returned fails": fails(
                 _TD + _RET + _ABORT.replace("0x00025488", "0x12345"), 134, True),
             "stock abort for an inner pointer inside the second destroy accepted": stock_teardown(

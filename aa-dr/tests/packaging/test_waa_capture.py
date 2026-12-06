@@ -1048,6 +1048,45 @@ class WirelessEvidence(unittest.TestCase):
         startup.write_text('boot=earlier refused\nfailed=launch_sm_argv\n')
         self.assertNotIn('wireless_oem_missing', self.saved_report(f))
 
+    def test_save_skips_the_stock_segment_still_being_compressed(self):
+        # process-log compresses straight into log_NNNN.tar.gz and advances
+        # count.bin only afterwards (snapshot.c ring_committed). A save in
+        # that window copied a truncated 0001 and said complete (review
+        # cand2-1614 finding 3). A segment at or above count.bin is not read;
+        # one that completes during the save is named missing.
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (f.base / 'guard/waa-startup').write_text(f'boot={boot} refused\nfailed=launch_sm_argv\n')
+        ring = f.root / 'var/log/running_log'
+        ring.mkdir(parents=True)
+        (ring / 'log').write_text('live\n')
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700)
+
+        def save():
+            (ring / 'count.bin').write_bytes((1).to_bytes(4, 'little'))
+            (ring / 'log_0001.tar.gz').write_bytes(b'half' * 2500)
+            (keep / f'000001.{boot}.log_0000.tar.gz').write_bytes(b'kept')
+            report = self.saved_report(f)
+            self.assertIn('oem_logs.running.log_0001.tar.gz=open next=1\n', report)
+            self.assertNotIn('log_0001.tar.gz=tail_captured', report)
+            return report
+        self.assertIn('wireless_oem_complete=yes\n', save())
+        # The compressor finishes 0001 while the save copies the ring's files.
+        commands = f.root / 'commands'
+        commands.mkdir()
+        (commands / 'tail').write_text(
+            '#!/bin/sh\nfor a; do last=$a; done\n'
+            'case "$last" in */running_log/count.bin) printf "\\002\\000\\000\\000" > %s;; esac\n'
+            'exec %s "$@"\n' % (shlex.quote(str(ring / 'count.bin')), shlex.quote(shutil.which('tail'))))
+        (commands / 'tail').chmod(0o755)
+        f.env['PATH'] = str(commands) + os.pathsep + os.environ['PATH']
+        report = save()
+        self.assertIn(f'wireless_oem_missing.{boot}=0001\n', report)
+        self.assertIn('wireless_oem_complete=no\n', report)
+
     def test_a_segment_kept_after_the_listing_stays_for_the_next_save(self):
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'

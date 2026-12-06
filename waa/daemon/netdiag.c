@@ -133,8 +133,10 @@ static void emit(struct sample *s, long long now, int final)
                         s->printed == s->used ? "-" : "");
     for (unsigned i = s->printed; i < s->used; i++)
         used += snprintf(row + used, sizeof row - used, "%s%s", i == s->printed ? "" : ",", s->names[i]);
-    used += snprintf(row + used, sizeof row - used, " naver=%u session=%lld%s%s\n",
-                     s->naver, s->session, s->ready ? "" : " ready=0", s->unnamed ? " unnamed=1" : "");
+    /* end=1: the session's last row, so a power cut is told from no lookup. */
+    used += snprintf(row + used, sizeof row - used, " naver=%u session=%lld%s%s%s\n",
+                     s->naver, s->session, s->ready ? "" : " ready=0", s->unnamed ? " unnamed=1" : "",
+                     final ? " end=1" : "");
     send_message(worker.thread_fd, row, used);
     s->printed = s->used;
     s->queries = s->naver = s->unnamed = 0;
@@ -208,7 +210,7 @@ static void *serve(void *unused)
             }
         }
     }
-    emit(&s, now_ms(), active);
+    if (active || s.queries) emit(&s, now_ms(), 1);
     if (f[1].fd >= 0) close(f[1].fd);
     shutdown(worker.thread_fd, SHUT_WR);
     close(worker.thread_fd);

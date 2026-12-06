@@ -201,6 +201,10 @@ oem_log_directory() {
         return
     fi
     log_count=0
+    # process-log compresses into the final log_NNNN.tar.gz name and only
+    # then advances count.bin: a segment at or above it may be half written.
+    # Read count.bin before the listing; one finished meanwhile is missing.
+    log_next=$(stock_next_segment "$log_directory/count.bin") || log_next=
     for log_file in "$log_directory"/*; do
         [ -e "$log_file" ] || [ -L "$log_file" ] || continue
         log_count=$((log_count + 1))
@@ -217,6 +221,15 @@ oem_log_directory() {
             printf 'oem_logs.%s.%s=not_regular\n' "$log_label" "$log_name" >> "$report"
             continue
         fi
+        case "$log_name:$log_next" in log_[0-9]*.tar.gz:[0-9]*)
+            log_index=${log_name#log_}; log_index=${log_index%.tar.gz}
+            case "$log_index" in *[!0-9]*) ;; *)
+                if [ "$log_index" -ge "$log_next" ]; then
+                    printf 'oem_logs.%s.%s=open next=%s\n' "$log_label" "$log_name" "$log_next" >> "$report"
+                    continue
+                fi;;
+            esac;;
+        esac
         mkdir -p "$stage/oem-logs/$log_label"
         log_bytes=$(stat -c %s "$log_file" 2>/dev/null || echo unknown)
         case "$log_name:$log_bytes" in

@@ -82,7 +82,7 @@ class AnalyzeTests(unittest.TestCase):
         log = wireless / "daemon.log"
         names = "dns.google,connectivitycheck.gstatic.com,connectivitycheck.samsung.com"
         log.write_text(f"61000 dns n=3 names={names} naver=0 session=10 ready=1\n"
-                       "121000 dns n=2 names=- naver=0 session=10 ready=1\n")
+                       "121000 dns n=2 names=- naver=0 session=10 ready=1 end=1\n")
         report = module.analyze([self.root])
         diag = report["wireless_dns"]
         self.assertEqual((diag["verdict"], diag["queries"], diag["names"]),
@@ -119,7 +119,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "unavailable")
         with log.open("a") as out:
             out.write("70000 ap_start bds=1 start=0\n70001 ap dns_firewall unavailable=dns_tcp\n"
-                      "73000 dns n=0 names=- naver=0 session=70002 ready=1\n"
+                      "73000 dns n=0 names=- naver=0 session=70002 ready=1 end=1\n"
                       "80000 dns_monitor udp=0\n")
         sessions = module.analyze([log])["wireless_dns"]["sessions"]
         self.assertEqual([s["verdict"] for s in sessions], ["unavailable", "no naver", "unavailable"])
@@ -128,12 +128,25 @@ class AnalyzeTests(unittest.TestCase):
         log = self.root / "daemon.log"
         log.write_text("60001 dns n=2 names=- naver=0 extra=2 session=1 ready=1\n"
                        "61001 dns n=1 names=- naver=1 extra=3 session=1 ready=1 missed=1\n"
-                       "120000 dns n=0 names=- naver=0 session=61001 ready=1 traffic=0 lost=5\n")
+                       "120000 dns n=0 names=- naver=0 session=61001 ready=1 traffic=0 lost=5 end=1\n")
         diag = module.analyze([log])["wireless_dns"]
         self.assertEqual((diag["verdict"], diag["naver_queries"]), ("naver", 1))
         self.assertEqual([s["verdict"] for s in diag["sessions"]], ["naver", "no naver"])
-        log.write_text("10 dns n=9 names=one.example naver=0 extra=1 ready=1\n")
+        log.write_text("10 dns n=9 names=one.example naver=0 extra=1 ready=1 end=1\n")
         self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "no naver")
+
+    def test_wireless_dns_session_cut_before_its_end_row_is_unavailable(self):
+        # Review cand2-1614 finding 4: other names in the first minute, then
+        # map.naver.com, then a power cut. Only the minute row survived and
+        # the session read "no naver". Only the session's last row has end=1.
+        log = self.root / "daemon.log"
+        minute = "61000 dns n=1 names=dns.google naver=0 session=10 ready=1\n"
+        log.write_text(minute)
+        self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "unavailable")
+        log.write_text(minute + "100000 dns n=1 names=- naver=0 session=10 ready=1 end=1\n")
+        self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "no naver")
+        log.write_text(minute + "100000 dns n=1 names=map.naver.com naver=1 session=10 ready=1 end=1\n")
+        self.assertEqual(module.analyze([log])["wireless_dns"]["verdict"], "naver")
 
     def test_primary_pipeline_reset_is_a_named_inconclusive_reason(self):
         reset = dict(kind='shadow_pipeline_reset', mono_ns=35, domain='model',

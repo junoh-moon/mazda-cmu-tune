@@ -428,13 +428,17 @@ OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelma
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).
 G3_TOKEN_FILES='g3-last-start g3-worker-boot'
-stock_last_segment() (
+stock_next_segment() (
     # process-log writes the next index as exactly four little-endian bytes.
     [ -f "$1" ] && [ ! -L "$1" ] || exit 1
     set -- $(od -An -N5 -tu1 "$1" 2>/dev/null)
     [ "$#" -eq 4 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ] || exit 1
     next=$(($2 * 256 + $1))
-    [ "$next" -ge 1 ] && [ "$next" -le 10000 ] || exit 1
+    [ "$next" -le 10000 ] || exit 1
+    printf '%d\n' "$next"
+)
+stock_last_segment() (
+    next=$(stock_next_segment "$1") && [ "$next" -ge 1 ] || exit 1
     printf '%d\n' "$((next - 1))"
 )
 # The stock side's last audio source and AA resume lines when a SAVE LOGS or

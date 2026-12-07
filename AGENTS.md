@@ -11,12 +11,14 @@ a drive record, a capture):
 
 1. Keep it first, exactly as it came, under `aa-dr/private-data/vehicle-logs/`.
 2. Answer the question it was sent for.
-3. Then go through it for everything else: every feature this repository provides, and every
-   feature we have been investigating or plan to provide. For each, ask whether this data
-   confirms it, contradicts it, measures something we had only assumed, or makes a parked idea
-   possible.
+3. THEN GO THROUGH IT FOR EVERYTHING ELSE: EVERY FEATURE THIS REPOSITORY PROVIDES, AND EVERY
+   FEATURE WE HAVE BEEN INVESTIGATING OR PLAN TO PROVIDE. FOR EACH, ASK WHETHER THIS DATA
+   CONFIRMS IT, CONTRADICTS IT, MEASURES SOMETHING WE HAD ONLY ASSUMED, OR MAKES A PARKED IDEA
+   POSSIBLE.
 4. Write down what was found per feature, including "nothing new", so the next upload is not
    read from zero.
+5. Investigate on your own, and keep digging until no ambiguity or open question is left. Answers
+   such as "I don't know" or "this needs more investigation" are not accepted.
 
 The topics so far: AA DR (position and heading, tunnels, the garage start, the guard and its
 records), CMU TUNE (boot time and CPU, the Meters pages, the vehicle signals, the touch

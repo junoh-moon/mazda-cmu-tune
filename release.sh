@@ -1,5 +1,5 @@
 #!/bin/sh
-# release.sh: the release procedure as one script (RELEASE_KO.md, aa-dr/docs/RELEASING_KO.md).
+# release.sh: the release procedure as one script (README.md "릴리즈 절차", aa-dr/tests/gates/README_KO.md).
 #
 #   ./release.sh check [X.Y.Z]   cheap preflight: inputs, tools, versions, pins; runs nothing heavy
 #   ./release.sh aadr [--stages "STAGE..."] [--g9-stride N]

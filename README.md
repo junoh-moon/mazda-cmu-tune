@@ -93,7 +93,7 @@ D-Bus 미연결 상태와 백그라운드 계기판의 CPU 사용량은 실제 �
 ARM 빌드에는 Wi-Fi 드라이버의 부팅 시 사용 여부를 결정하는 실행 파일도 포함됩니다. 설치기는 임시 파일의 MD5를 패키지 값과 대조하고 동기화한 뒤 `radio/pick-native`로 교체합니다. 파일이 없거나 실행할 수 없거나 시작 전 자체 검사에 실패하면 기존 셸이 선택을 수행합니다. 선택을 시작한 뒤 작업자가 중단되면 원래 부팅 스크립트가 커널 상태를 확인합니다. 초기화 기록이 남은 다음 부팅에서는 순정 드라이버를 사용합니다.
 대화창과 재시작 감시가 로그를 닫은 뒤 결과를 읽습니다. 잠금 검사는 파일 잠금을 직접 잡고, 프로파일러 검사는 2초 대기 단계에 맞춰 기록을 발행합니다.
 
-릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
+릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 아래 "릴리즈 절차", 차에서 INSTALL이 도는 순서와 화면은 [car/README.md](car/README.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 화면 동작의 자세한 설명은 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다(ZIP에는 넣지 않습니다. 화면만 보고 쓸 수 있어야 합니다).
@@ -109,6 +109,17 @@ mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. �
 - 무선 AA 전환 도우미가 정상 형식으로 응답하면 터치 로그에 표준 출력과 결과를 기록합니다. 거절된 경우에는 검증된 사유 코드도 기록합니다.
 - 등록에 실패하면 그 단계에서 멈추고 화면에 알립니다. 등록이 도중에 끝났다고 나오면 첫 화면에서 AA DR 상태를 확인하십시오. 새 설정을 확인한 뒤 정리만 실패한 경우에도 이 메시지가 나옵니다.
 - 릴리즈 USB의 mazda-aa-dr은 진입 파일(`.up`) 하나만 빼고 `SHA256SUMS`까지 바이트 그대로 넣습니다.
+
+통합 설치기(`car/touch.sh`)가 mazda-aa-dr에 기대는 것(약속 전체는 `aa-dr/docs/INTEROP_KO.md` contract 1):
+
+| 항목 | 쓰는 곳 |
+|---|---|
+| USB 루트의 `trial` 메뉴 1(설치), 3(로그 저장), 4(제거). 설치 성공은 `installed.txt`가 바뀌었고 설치판이 USB 판과 같으며 `rebaseline.sh --check`가 `match`인 것으로 판단 | INSTALL, REINSTALL, SAVE LOGS, REMOVE |
+| `trial` 메뉴 6(남긴 파일 모두 삭제, 확인으로 6을 한 번 더). 결과는 `/data_persist/mx5-aa-dr`와 `/data_persist/waa`가 모두 없어졌는지, 무선 파일을 지웠으면 이번 부팅의 새 완료 보고로 판단([INTEROP_KO.md](aa-dr/docs/INTEROP_KO.md) 계약) | REMOVE의 재시작 뒤 마무리(CMU TUNE 1.2.3부터) |
+| 차의 `/data_persist/mx5-aa-dr/tools/rebaseline.sh` (`--check`, 등록) | sm 파일이 바뀐 뒤 다시 등록 |
+| `/data_persist/mx5-aa-dr/installed.txt`의 `^version=`과 USB `bundle-version` | 설치할지 업데이트할지 |
+| 공유 잠금 `/tmp/.mx5dr-mount.lock` (`flock -n`) | 두 도구가 동시에 파일을 바꾸지 않게 |
+| ZIP 형식, 세 버전 표시 일치, `rebaseline.sh --version` = `contract=1` | 빌드가 검사 |
 
 ## 릴리즈 단계의 일상 검증
 
@@ -135,6 +146,58 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 빌드가 있는 묶음에서는 그 사례도 실행하며 건너뛴 시험이 있으면 실패합니다. G10 장시간
 실행, 전체 ARM 시험과 전원 차단 지점, 실제 이전 버전과의 주행 재생, 완성된 ZIP의 검증과
 업그레이드 이력은 릴리즈 단계에서 확인합니다.
+
+## 릴리즈 절차
+
+옛 `RELEASE_KO.md`(마지막 판은 커밋 a42976b1)에서 2026-12-07에 옮겼습니다. 스크립트가 대신하게 된 수동 절차(시험 목록, 빌드 명령, ZIP 확인)는 옮기지 않았습니다.
+
+릴리즈 절차는 저장소 루트의 `release.sh`입니다. 입력 경로와 릴리즈별 게이트 설정은 `release.conf`에 있고, 이 기계에만 맞는 값은 `release.local.conf`(Git이 무시함)에 적습니다.
+
+```sh
+./release.sh check [X.Y.Z]                  # 입력·도구·버전·고정값·작업 트리 점검(무거운 일 없음)
+./release.sh aadr                           # AA DR이 바뀌었을 때: HEAD의 AA DR 게이트
+./release.sh pin                            # 게이트를 돌린 AA DR ZIP을 out/과 AA_DR_PUBLISHED에 넣고 커밋
+./release.sh unified X.Y.Z                  # out/cmutune 재빌드, 릴리즈 ZIP, ZIP 검사, 통합 릴리즈 시험
+./release.sh draft X.Y.Z --notes <노트 파일>  # master push, GitHub 초안 릴리즈, ntfy 알림(게시는 하지 않음)
+```
+
+- 순서는 `check` → (AA DR이 바뀌었으면 `aadr` → `pin`) → `unified` → `draft`입니다. pin 커밋이 aadr와 unified 사이에 있어야 하므로 전부를 한 번에 하는 명령은 없습니다.
+- 결과: AA DR은 `out/aadr-gates/<커밋>-<n>/SUMMARY.txt`, 통합 릴리즈는 `out/release-vX.Y.Z/CI_SUMMARY.txt`이고 로그는 `out/release-vX.Y.Z/ci/`에 있습니다(빌드나 ZIP 만들기에서 실패하면 요약과 로그가 `out/release-vX.Y.Z.ci/`에 남습니다). 한 줄에 한 단계(결과, 걸린 시간, 메모)이고, 로그는 같은 폴더에 남습니다. 요약 파일은 처음부터 `result: incomplete`로 쓰고 단계가 끝날 때마다 한 줄씩 더합니다. 종료 코드는 0 통과, 1 실패, 3 통과했지만 단축 실행(`REL_SOAK=fast` 포함)입니다.
+- `unified`는 SKIP이나 도구·입력이 없거나 root라서 건너뛴 검사를 실패로 봅니다. 셸 특성상 건너뛰는 검사는 실패가 아니고 그 줄에 `skips=N`으로 적습니다. meters_daemon도 다른 검사처럼 한 번 실행해 그 결과를 요약에 적습니다.
+- e2e 시험(`tests/e2e_release_test.py`)은 순정 rootfs, 차량 export, qemu-arm을 `release.conf`의 값(`E2E_ROOTFS`, `E2E_EXPORT`, `E2E_QEMU` 환경 변수)으로 받습니다. 직접 돌릴 때 변수가 없으면 저장소 안의 기본 경로를 씁니다.
+- `draft`는 CI_SUMMARY.txt가 그 ZIP(버전, 커밋, sha256)의 것이고 통과일 때만 실행됩니다(`--accept-summary`로 넘기면 그 사실을 `ci/draft-notes.md`에 덧붙인 노트로 올립니다). origin에 같은 태그가 다른 커밋을 가리키면 멈춥니다.
+- 무거운 명령은 `nice -n 10`으로 돌고 `private/research/.heavy.lock`을 잡습니다. 다른 무거운 작업이 잠금을 쥐고 있으면 바로 멈추고, `RELEASE_WAIT=1`이면 기다립니다. `RELEASE_DRY_RUN=1`이면 실행하지 않고 명령만 출력합니다.
+- `aadr`의 `stock` 단계는 무선 AA의 qemu 증명 셋(`waa/tests`의 aacfix·receiver·vwin·ping·vpudec·blm·e2e와 daemon ARM 시험)도 돌립니다(걸린 시간은 단계 기록에 남습니다). 이 게이트의 SKIP(입력·도구 없음)은 언제나 실패이고, `check`가 그 입력(oem-aa-mod 0.10.0의 `libpatch-aap_service.so`·`resources/`, Python cryptography, bash)을 점검합니다.
+- `aadr`는 다른 단계보다 먼저 터널 DB를 그때의 최신 OSM으로 다시 만듭니다(`aa-dr/tools/refresh_tunnel_db.sh`, 설명은 [aa-dr/tools/README_MAP_AID.md](aa-dr/tools/README_MAP_AID.md)). AA DR 게이트 단계와 판정 규칙은 [aa-dr/tests/gates/README_KO.md](aa-dr/tests/gates/README_KO.md)에 있습니다. AA DR·무선 AA 구성요소의 호스트·ARM 시험(`make test` 등)은 `aadr`의 단계에서만 돕니다.
+- `aadr`는 `REL_WIRELESS=1 ./release.sh aadr`로 돌립니다. 그 값이 없으면 AA DR 묶음에 무선 AA가 빠지고, `pack` 단계의 무선 시험이 SKIP되어 게이트가 실패합니다(`REL_ALLOW_PACK_SKIP=1`이 아니면). 무선 AA가 든 묶음이면 `waa/`의 제품 입력이 바뀐 것도 AA DR을 다시 게이트할 이유가 됩니다(`unified`가 검사).
+- `unified`는 항목 `radio`의 선택기를 `tests/radio_pick_test.sh`로 차의 BusyBox와 호스트 셸(`TEST_SHELL=sh`)에서 시험합니다. 차량 셸에서 기록 쓰기와 fsync, 해시, 모듈 삽입, 결과 보고 경계마다 장애를 주입합니다. 진단 초기화가 진행 중이지 않으면 순정 경로 결정이 18초 안에 끝나는지 확인합니다. 원래 셸의 시계를 앞뒤로 바꾸고, 1초부터 37초까지 매초 초기화가 완료되거나 실패하는 경우를 검사합니다. 연속한 두 관측 사이에 이름이 나타나거나 사라지는 순서도 검사합니다. 35초까지 회복하면 순정 설정이 한 번 실행되고, 그때까지 초기화 중이면 준비 표시가 생기지 않아야 합니다. 진단 삽입이 거절된 직후 선택기를 종료하거나 삽입 시점의 기록만 남긴 뒤 네 번의 모의 부팅에서 시도 한도를 확인합니다. 터치 설치 시험에서는 중단한 INSTALL을 재개하거나 REINSTALL이 실패해도 Wi-Fi 중단 기록이 유지되는지 검사합니다. 시스템 VM에서는 영구 저장소를 가린 상태에서 순정 도우미가 받은 바이트를 검사합니다. 이전 결함은 동일한 차량 셸 명령 앞에 `RADIO_HISTORY=<커밋>`을 붙여 재현합니다. 지원하는 커밋은 `c13c37bb`, `60c075c5`, `35710ceb`, `36cd2a12`입니다. `unified`는 Unicorn 시험 `tests/wl12xx_diag_test.py`·`tests/wl128x_fw_test.py`와 시스템 VM 시험 `tests/radio_vm_test.py`(순정 3.0.35 커널의 진단 사본 적재와 순정 대조 부팅, Docker 이미지 `cmutune-qemu:7.2.22`와 순정 커널 필요)도 이 서버에서 돌립니다.
+- `unified`의 실차 재현 시험: `python3 tests/e2e_release_test.py <릴리즈 ZIP> <v0.7.7 ZIP>[,<그 뒤 릴리즈 ZIP>...]`(약 15분, 한 번에 하나씩: 메모리). 직전 릴리즈들은 차가 거친 순서대로 쉼표로 잇습니다(첫 번째는 v0.7.7: export의 AA DR이 1.0.4 이전이라 통합 릴리즈는 거절함). v0.7.7만 주면 TouchTune 경로, v0.7.7,v1.1.0이면 주인 차와 같은 경로입니다. 순정 rootfs 사본에 차의 export를 얹고, 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 직전 릴리즈 설치 → INSTALL → SAVE LOGS → REINSTALL → REMOVE → (재시작 뒤) 남은 파일 삭제 → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. `unified`는 `release.conf`의 `E2E_HISTORY` 전체 경로와 그 첫 ZIP 하나만 거친 경로를 둘 다 돌립니다. 대역(화면, SafeReboot, 테스트용 guard, sha256 등)은 스크립트 머리말에 있습니다. TouchTune은 첫 ZIP만 거친 경로에서 진짜 설치기를 돌립니다.
+
+### 버전
+
+릴리즈 노트는 GitHub 릴리즈 본문에만 씁니다. 저장소 문서에는 노트를 쌓지 않습니다.
+
+- 릴리즈 버전은 저장소 태그 `vX.Y.Z` 하나입니다.
+- 구성요소 버전은 따로 갑니다. 차는 구성요소 버전을 보고 설치할지 건너뛸지 정합니다.
+  - CMU TUNE: `tools/build_package.py`의 `VERSION`
+  - AA DR: `aa-dr/packaging/bundle-version`. 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`, 무선 AA가 든 묶음이면 `waa/`의 제품 입력도)이 바뀐 릴리즈에서만 올립니다. 같은 판은 다시 고정할 수 없습니다. 새 판을 고정하기 전에는 `check`를 버전 없이 돌립니다(버전을 주면 새 고정값까지 확인합니다).
+- 외부 패키지 판과 sha256은 `tools/release_build.py`의 `THIRD_PARTY`에 고정돼 있습니다.
+
+### 사람이 하는 단계
+
+1. **리뷰**: 직전 릴리즈 태그부터 `codex review --base <태그>`로 전체를 다시 보고, 독립 리뷰도 받습니다. 지적이 없을 때까지 고칩니다.
+2. **버전 올리기**: 바뀐 구성요소의 버전을 올리고 커밋한 뒤 push합니다.
+3. **초안**: `release.sh`를 `unified`까지 돌린 뒤, `release_build.py`가 만든 노트 초안에 게이트 결과(`CI_SUMMARY.txt`, AA DR `SUMMARY.txt`)를 채워 `./release.sh draft X.Y.Z --notes <노트 파일>`로 초안 릴리즈를 만듭니다. AA DR을 다시 게이트하지 않은 릴리즈는 노트에 고정된 AA DR ZIP(판, sha256)과 그 게이트 기록을 다시 썼다고 적습니다. 초안에는 ZIP과 `.sha256`이 이미 올라가 있습니다.
+4. **게시**
+   - 먼저 빌드한 커밋에 태그를 답니다. ZIP의 `cmutune/build-info.txt`에 있는 `commit=`과 같아야 합니다.
+     ```sh
+     c=$(unzip -p out/release-vX.Y.Z/<ZIP> cmutune/build-info.txt | sed -n 's/^commit=//p')
+     [ "$c" = "$(git rev-parse HEAD)" ] && git tag -a vX.Y.Z -m vX.Y.Z "$c" && git push origin vX.Y.Z
+     ```
+     태그 없이 게시하면 GitHub가 초안의 대상 커밋에 태그를 만들지만, 태그를 먼저 달아 두어야 origin의 태그가 ZIP과 같은 커밋인지 확인한 뒤 게시할 수 있습니다. 다음 릴리즈의 버전 확인과 변경 노트가 그 태그에서 계산되므로 태그는 ZIP의 커밋이어야 합니다.
+   - 게시 직전에 origin의 태그가 같은 커밋인지 확인합니다: `[ "$(git ls-remote origin 'refs/tags/vX.Y.Z^{}' | cut -f1)" = "$c" ]`.
+   - `gh release edit vX.Y.Z -R junoh-moon/mazda-cmu-tune --draft=false --prerelease=false --verify-tag`로 초안을 게시합니다(`--verify-tag`: 태그가 origin에 없으면 멈춤). 2026-11-30 결정부터 릴리즈는 시험판 표시 없이 정식으로 게시합니다.
+5. **재확인**: 올린 ZIP을 다시 받아 sha256을 대조합니다.
 
 ## 라이선스
 

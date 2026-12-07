@@ -70,7 +70,7 @@ verify_inputs() {
 # store/token drives, and runtime ASSIST against the release DSO.
 # Converted cases run once. Their hard failures reach the shard directly.
 # The report lists each legacy retry as ARM_TIMING_RETRIES
-# (docs/RELEASING_KO.md, validation/ARM_TIMING_STABILISATION_2026-10-10.md).
+# (tests/gates/README_KO.md, validation/ARM_TIMING_STABILISATION_2026-10-10.md).
 timing="sh $project/tests/run_arm_timing.sh"
 timing_report() {
     status=$?

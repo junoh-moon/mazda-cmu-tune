@@ -70,7 +70,7 @@ gate g8-upgrade python3 "$GATES"/g8_upgrade.py --previous "$prev" --previous-sha
 gate g16-rollback python3 "$GATES"/g16_rollback.py --candidate "$cand" --previous "$prev" \
     --previous-sha256 "$REL_PREVIOUS_SHA256"
 gate g9-powerloss python3 "$GATES"/g9_powerloss.py --candidate "$cand" --stride "${REL_G9_STRIDE:-1}"
-# The wireless AA proofs (about 6 min together on the 4-core server, RELEASING_KO.md): built from this
+# The wireless AA proofs (about 6 min together on the 4-core server, tests/gates/README_KO.md): built from this
 # commit's waa/ sources against the stock root, so they run whether or not REL_WIRELESS packs the payload.
 # Both the stock and car profiles are required in release verification.
 unset WAA_PROFILE WAA_PROFILES

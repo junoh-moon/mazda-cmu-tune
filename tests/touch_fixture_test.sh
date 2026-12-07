@@ -1,5 +1,5 @@
 #!/bin/sh
-# Host fixture test for the unified touch installer (car/touch.sh, UNIFIED_RELEASE_KO.md 5/5a)
+# Host fixture test for the unified touch installer (car/touch.sh, car/README.md "통합 설치기")
 # and the USB entry name.
 # A stub jci-dialog answers from a script; stub mazda-aa-dr parts (USB trial and touch.sh, the
 # car's tools/rebaseline.sh) record calls.

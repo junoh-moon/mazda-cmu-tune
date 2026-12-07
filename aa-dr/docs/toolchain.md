@@ -82,7 +82,7 @@ A pass ends the retry loop; exhaustion fails the case. Each attempt prints
 after its output, with `assertion="..."` on failure. The legacy timing retry report lists
 `ARM_TIMING_RETRIES=n` (tests that passed only after a retry) and
 `ARM_TIMING_FAILED=n`. A release states `ARM_TIMING_RETRIES` in its notes
-(`docs/RELEASING_KO.md`). Under QEMU the journal writer needs a real share of
+(`tests/gates/README_KO.md`). Under QEMU the journal writer needs a real share of
 a host CPU; with every core busy at nice 0 and the suite at nice 10 the
 throughput tests fail on every attempt, which is reported, not retried away.
 See `validation/ARM_TIMING_STABILISATION_2026-10-10.md`.

@@ -20,10 +20,10 @@
 
 - `make test`: 호스트 시험. WPP(단위, 퍼즈, 벡터 대조, sanitizer, PTY e2e)와 데몬 계열(데몬, AP 가드, DHCP, 저장소, 오디오·영상 등, `daemon/Makefile.inc`).
 - `make test-arm`: 고정 m3 툴체인으로 만든 ARM 바이너리를 순정 rootfs 위 qemu-arm에서 돌립니다.
-- 릴리즈에서는 `./release.sh aadr`의 `stock` 단계가 `waa/tests`의 qemu 증명 셋을 함께 돌립니다([RELEASE_KO.md](../RELEASE_KO.md)).
+- 릴리즈에서는 `./release.sh aadr`의 `stock` 단계가 `waa/tests`의 qemu 증명 셋을 함께 돌립니다([README](../README.md) "릴리즈 절차").
 
 ## 관련 문서
 
-- 통합 설치와 `WIRELESS AA` 항목: [UNIFIED_RELEASE_KO.md](../UNIFIED_RELEASE_KO.md), 사용 안내 [INSTALL_KO.md](../INSTALL_KO.md)
+- 통합 설치와 `WIRELESS AA` 항목: [car/README.md](../car/README.md) "통합 설치기", 사용 안내 [INSTALL_KO.md](../INSTALL_KO.md)
 - AA DR과의 경계: [aa-dr/docs/INTEROP_KO.md](../aa-dr/docs/INTEROP_KO.md)
 - 설계 근거와 역분석 기록은 공개 저장소에 없는 `private/research/` 아래에 있습니다.

@@ -75,7 +75,7 @@ SAVE LOGS는 `stock-resume.txt`를 쓰고, INSTALL도 같은 요약을 출력합
 | CMU TUNE·무선 AA와의 경계 | [상호운용 계약](docs/INTEROP_KO.md) |
 | 센서 입력의 의미와 시각 | [센서 원천 계약](docs/SENSOR_SOURCE_CONTRACT_KO.md), [SHADOW MODEL 계산 계약](docs/SHADOW_CALIBRATION_KO.md) |
 | 시작 실패 뒤 복구 설계 | [복구 기록](docs/RECOVERY_2026-09-28.md) |
-| 릴리스를 만들고 확인하는 법 | [릴리스 절차](docs/RELEASING_KO.md), [게이트 시험](tests/gates/README_KO.md), [고정 도구체인](docs/toolchain.md) |
+| 릴리스를 만들고 확인하는 법 | [릴리스 절차](../README.md#릴리즈-절차), [게이트 시험](tests/gates/README_KO.md), [고정 도구체인](docs/toolchain.md) |
 | 코드 구조 | [core](src/core/README.md), [adapter](src/adapter/README.md), [navigation](src/navigation/README.md) |
 | 시험이 호스트 부하와 무관한 이유 | [Paced drives](tests/PACED_DRIVES_KO.md) |
 | QEMU의 CMU GPIO, OBD 요 점검, 지도 보조 도구 | [QEMU GPIO](docs/QEMU_CMU_GPIO_KO.md), [OBD 요 점검](docs/OBD_YAW_CHECK_KO.md), [지도 보조](tools/README_MAP_AID.md) |

@@ -151,3 +151,81 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
    - 수신 라이브러리의 `Starting link`, `Phone reported version`
    - `Std`의 `Info` 시각은 버퍼링 때문에 쓰지 않습니다.
 6. **부팅이 시동 전에 시작되는 경우**: 10/25 부팅은 ACC OFF 상태로 깨어나 28초에 ACC ON이 됐습니다(문 열림 등으로 CMU가 먼저 켜짐). 이때 허브는 ACC ON 뒤에 켜집니다. 측정은 시동 부팅만 비교해야 합니다.
+
+## 통합 설치기 (`touch.sh`)
+
+옛 `UNIFIED_RELEASE_KO.md`(마지막 판은 커밋 a42976b1) 5·5a·6절에서 2026-12-07에 옮겼습니다.
+
+### 차에서 INSTALL
+
+진입은 cmu-tune 터치 화면입니다. 각 구성요소의 현재 상태와 할 일을 보여 줍니다. v1.6.10 USB에서는 `MORE | WIRELESS AA | INSTALL`이며, 할 일이 없으면 오른쪽은 `SAVE LOGS`입니다.
+
+**`sm.conf`를 바꾸는 순서 규칙** (조사로 확인한 제약)
+- cmu-tune을 적용한 뒤 다른 도구가 `sm.conf`를 바꾸면 cmu-tune이 그 파일을 foreign으로 보고 거부합니다.
+- aa-dr은 등록한 순간의 `sm.conf`를 고정하므로, `sm.conf`를 바꾸는 단계가 모두 끝난 뒤에 등록해야 합니다.
+
+**순서**
+1. 펌웨어와 현재 상태로 할 일을 계산합니다. 필요할 때 각 설치 단계가 잠금과 공간을 확인합니다. 첫 계획이 비어 있으면 SAVE LOGS를 제시하고, INSTALL을 누른 뒤 다시 읽은 계획이 비어 있으면 아무 단계도 실행하지 않습니다.
+2. **AA 터치**가 필요하면(`sm.conf`에 libpatch `LD_PRELOAD` 줄이 없을 때):
+   1. cmu-tune이 켜져 있으면 먼저 원래 파일로 되돌립니다(기존 `to_original`).
+   2. oem-aa-mod 설치기(`run.sh`, 0.9.1과 0.10.0이 같음)가 하는 일과 같게 합니다(코드는 가져오지 않고 동작만 따름).
+      - DSO와 `libpatch.conf`를 `/data_persist/oem-aa-mod/`에 넣습니다. `aap_service`용 DSO는 `use_protocol_v1_6`이 켜져 있을 때만 넣습니다.
+      - `sm.conf`와 `sm_WCP.conf`에서 `jciAAPA`, `jcinavi`(그리고 v1.6이면 `aap_service`) 여는 줄 바로 다음에 `LD_PRELOAD` 줄을 넣습니다.
+      - `/etc/aap_system_attributes.xml`과 `_UCP.xml`을 패키지 것으로 바꿉니다.
+      - 바꾸는 파일은 모두 백업하고, 실패하면 원래대로 되돌립니다.
+3. **cmu-tune**: 꺼져 있거나 설치판을 알 수 없거나 USB 판보다 낮으면 적용합니다. 차의 설치판이 더 높으면 그대로 둡니다.
+4. **aa-dr**
+   - 미설치이거나 판이 낮으면: trial 1(설치). 지금 `sm.conf`로 등록까지 됩니다.
+   - 같은 판이면 처음에 불일치했거나 INSTALL 중 앞 단계가 SM 파일을 바꿨을 때 다시 등록합니다. REINSTALL은 같은 판도 다시 설치합니다.
+5. **주행 중 터치**: 알려진 순정 Common.js이거나 TouchTune 파일에서 NVRAM 두 키 중 하나라도 `disable`이 아니면 적용합니다. 다른 Common.js는 CHECK로 남깁니다. 적용 뒤 TouchTune의 재시작 요청이 확인되지 않으면 45초 뒤 설치기가 다시 요청합니다.
+6. 5단계를 건너뛰었으면 우리가 SafeReboot합니다(기존 `safe_reboot`).
+
+그 밖의 두 갈래(지금 `car/touch.sh` 기준):
+- 이미 설치된 알려진 이전 판 AA 터치는 `LD_PRELOAD` 줄이 있어도 라이브러리만 바꾸는 UPDATE를 받습니다. 이 단계는 4단계(aa-dr) 뒤에 돌아, 앞 단계가 실패하면 되돌릴 것이 없습니다.
+- USB에 무선 AA가 들어 있고 첫 화면의 `WIRELESS AA` 줄이 ADD면 INSTALL이 4단계에서 무선 AA를 켭니다(aa-dr 설치가 켜거나, aa-dr을 그대로 둘 때 TURN ON 한 번). CHECK면 터치 설치기가 따로 TURN ON을 하지 않습니다(같은 INSTALL에서 aa-dr이 갱신되며 무선 준비를 마치면 aa-dr 쪽에서 켜질 수 있습니다). 소유자가 꺼 둔 경우에는 끈 채로 둡니다.
+
+**실패하면**
+- DRIVE TOUCH 이외 단계가 실패하면 앞에서 적용한 CMU TUNE과 새로 추가한 AA TOUCH도 가능한 범위에서 시작 상태로 되돌립니다. DRIVE TOUCH 실패 때는 현재 상태를 다시 읽습니다.
+- 2~4단계를 거치는 중에는 cmu-tune과 aa-dr이 서로 어긋나지 않게 합니다. 기존 `to_original`과 `ensure_registered` 안전망을 씁니다.
+- 실패 화면(`Stopped: … Not restarted.`)은 멈춘 단계, 이유, 시작 때와 달라진 항목을 보여 주고 USB 로그에도 남기며, 그 화면 자체는 재시작하지 않습니다. 그 뒤 SAVE LOGS 결과의 `RESTART`, 파일이 섞였을 때의 `FIX`, 또는 `One last step did not finish.`의 `RESTART`를 고르면 재시작합니다.
+
+**REMOVE**(`MORE` → `TOOLS` → `REMOVE`): cmu-tune과 이 USB로 제거할 수 있는 aa-dr을 원래대로 되돌리고, 내보낸 뒤 남은 파일을 지웁니다. AA 터치와 주행 중 터치는 남깁니다.
+  - 2026-11-14(CMU TUNE 1.2.3, 차주 결정: "삭제는 처음부터 없었던 상태"): v1.4.0까지는 원래 파일만 되돌리고 `/data_persist/cmu-tune`과 `/data_persist/mx5-aa-dr`의 내용은 남겼습니다.
+  - 두 번에 나눠 합니다. 쓰이고 있는 파일은 확실히 지울 수 없기 때문입니다.
+    1. `REMOVE`를 누른 부팅: 원래 파일을 되돌리고 제거할 수 있는 aa-dr을 제거하고(`trial` 4), USB에 표식(`cmutune-remove-pending.txt`, 그 부팅의 boot id)을 남긴 뒤 재시작합니다. 무선 AA를 쓴 흔적이 있으면 `LATER | RESTART`로 묻습니다. 이미 제거되고 파일만 남았으면 재시작 없이 바로 2단계로 마무리합니다.
+    2. 재시작 뒤(USB가 꽂혀 있어 화면이 다시 뜸): 표식이 다른 부팅의 것이면 남은 것을 지웁니다. 지우기 직전에 그 도구의 기록을 USB의 `logs-*` 폴더에 저장하고(cmu-tune 메뉴 5, aa-dr `trial` 3), 저장이 안 된 쪽은 아무것도 지우지 않습니다. 이때는 기록을 쓰는 프로그램이 없어 마지막 기록까지 담깁니다. 삭제는 cmu-tune 메뉴 8(`/data_persist/cmu-tune` 전체), aa-dr `trial` 6(자기 `purge.sh`, 확인으로 6을 한 번 더)입니다. 재시작은 하지 않고 결과를 한 번 보여 줍니다.
+  - 둘 다 자기 것이 설치돼 있거나, 쓰이고 있거나, 아직 돌고 있으면 거절하고 아무것도 지우지 않습니다. 그때는 화면이 "지우지 못했다"고 알리고, 재시작 뒤 `TOOLS` → `REMOVE`를 다시 누르면(설치된 것이 없으면 재시작 없이) 기록을 저장하고 남은 것을 지웁니다. v1.4.0까지의 `REMOVE`가 남긴 파일도 이 경로로 지웁니다.
+  - 리뷰(2026-11-14, Codex와 별도 에이전트 공통 지적): 처음 구현은 누른 부팅에서만 기록을 저장해, 이미 제거된 뒤 남은 파일만 지우는 경로에서는 저장 없이 지웠습니다. 그래서 저장을 삭제 직전으로 옮겼습니다. 2차 리뷰(Codex) 지적 두 건도 반영했습니다: 화면에 한 번 보여 준 뒤 `logs/seen`으로 옮겨 둔 자동 복구 기록도 저장 폴더(`cmu-tune/seen`)에 복사하고, cmu-tune의 그 부팅 프로세스(boot.sh, 기록기, Meters 데몬)가 아직 돌면 저장도 삭제도 하지 않고 재시작 뒤로 미룹니다(`ours_running`, `car/lib.sh`). 3차 리뷰는 지적 0건입니다.
+  - 그 사이 다시 설치된 쪽의 파일은 지우지 않습니다. AA DR이 차에 남는 경우(USB의 AA DR이 차보다 오래됨 등)에는 cmu-tune 쪽만 지웁니다.
+  - AA 터치는 남으므로, 통합 설치기가 만든 AA 터치 백업(`/data_persist/cmu-tune/aatouch-backup`)은 지우기 전에 USB의 `aatouch-backup-N`으로 복사합니다.
+
+### 화면 (2026-11-05 확정)
+
+순정 `jci-dialog`만 씁니다. 화면 글자는 ASCII(영어)이고, 2버튼 창은 왼쪽이 안전한 쪽입니다.
+
+| 화면 | 내용 | 버튼 |
+|---|---|---|
+| 첫 화면 A (할 일 있음) | 구성요소별 현재 상태와 할 일(ADD/UPDATE/REPAIR/CHECK/OK, 무선 OFF 포함). 무선 부품이 있는 v1.6.10 USB에서는 WIRELESS AA까지 다섯 줄 | `MORE` / `WIRELESS AA`(해당 시) / `INSTALL` |
+| 첫 화면 B (할 일 없음) | 무선 행이 있으면 다섯 줄 표, 없으면 상태에 따라 “Everything is up to date.” 또는 무선 상태 안내 | `MORE` / `WIRELESS AA`(해당 시) / `SAVE LOGS` |
+| 첫 화면 C (진행 불가) | `Cannot install. Nothing changed.` 다음에 이유 표시 | `MORE` / `SAVE LOGS` |
+| 할 일 없음 (INSTALL을 누른 순간 다시 읽은 계획이 비어 있음) | `Nothing to install.` `Everything is up to date.` `Nothing was changed.` 단계도 재시작도 없음 | `CLOSE` / `OK` |
+| 진행 | `Installing N of M. Keep the USB in.`와 완료·진행·대기 단계 표시 | 없음 |
+| 성공 | `Done. Restarting...` 또는 읽기 전용 복구 실패 때 `Read-only restore failed.` 다음 줄에 `Restarting...` | 없음 (재부팅 요청) |
+| 실패 | `Stopped: <단계>. Not restarted.`, `Why:`, 시작 때와 비교한 `Changed:` 항목 또는 `Nothing was changed.`와 해당 복구 안내 | `CLOSE` / `SAVE LOGS` |
+| MORE | (v1.1.0 리뷰 6라운드에서 변경: 설치할 것이 남아 있어도 기록을 저장할 수 있게) | `CLOSE` / `SAVE LOGS` / `TOOLS` |
+| TOOLS | REINSTALL은 확인 창(`CANCEL` / `REINSTALL`, AA DR 옵션이 기본값으로 돌아간다는 안내)을 거칩니다 | `BACK` / `REINSTALL` / `REMOVE` |
+| REMOVE 확인 | 기록을 USB에 저장하고 cmu-tune과 aa-dr의 파일을 차에서 모두 지우며, AA TOUCH와 DRIVE TOUCH는 남으며, 한 번 재시작하니 USB를 꽂아 두라는 안내 | `CANCEL` / `REMOVE` |
+| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` USB에 기록을 쓸 수 없었으면 `kept, logs not saved`와 `It finishes when this USB is in again and can be written.`(USB의 표식이 남아 다음 진입에서 저절로 마침, 재시작 불필요. 표식 없이 남은 파일만 지우던 경우는 `TOOLS, REMOVE again finishes it once the USB can be written.`이고 다시 REMOVE를 눌러야 함). 다른 부분이 `files NOT deleted`여도 원인이 USB면 재시작을 권하지 않습니다. 저장 실패가 USB 탓으로 확인되지 않으면(AA DR 내보내기 실패 등) `Saving the logs failed; it tries again when this USB is in again.` AA DR 파일은 지웠지만 trial 6의 완료 보고가 없으면 `AA DR: deleted; the final report is missing. Checked next time.`을 보여 주고 USB 표식을 남겨 다음 진입에서 trial 6으로 다시 확인합니다. | `CLOSE` / `OK` |
+| SAVE LOGS 결과 | 폴더와 부분별 결과를 표시합니다. 이번 부팅의 미완성 RAM 사본을 확인했으면 `CMU TUNE  partial`입니다. AA DR 정지 확인 여부를 구분하며, 무선 자료가 불완전하면 다시 저장하라고 안내합니다. | AA DR 실행 시 보통 `LATER` / `RESTART`, 건너뜀이나 무선 확인 실패는 결과 안내 |
+| 자동 복구 알림 | `CMU TUNE removed itself (screen did not start twice); logs on the USB.` 기록을 USB에 옮기지 못했으면 `...; logs stay on car.`이고, 닫으면 첫 화면으로 이어짐(adv14 D05) | `CLOSE` / `OK` |
+| 마지막 단계 미완료 (루트가 쓰기 가능으로 남음) | `One last step did not finish.` `Restart the CMU now to finish it?` (시동을 껐다 켜도 CMU는 재시작하지 않음) | `LATER` / `RESTART` |
+
+- INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.
+- aa-dr 자체 메뉴(CHECK, 고급 스위치)로 가는 버튼은 두지 않습니다. 상태는 첫 화면이, 로그는 SAVE LOGS가 맡습니다.
+- REINSTALL은 같은 판이어도 cmu-tune과 aa-dr을 다시 설치합니다.
+
+### SAVE LOGS
+
+- 버튼 하나로 CMU TUNE(menu 5)과 설치되어 있고 USB에도 있는 AA DR(trial 3)을 차례로 저장합니다. USB의 `logs-b<부팅번호 4자리 이상>-<부팅 ID 앞 8자>[-N]/` 아래에 성공한 항목의 `cmu-tune/`, `aa-dr/`가 생깁니다.
+- 각자의 "검증한 뒤에만 지우기" 규칙은 그대로 둡니다.
+- AA DR 마무리 성공은 이번 부팅의 AA DR을 일시 정지하며 무선도 이 부팅 동안 멈춥니다. 정지 여부가 불확실하면 따로 알립니다. 완전한 무선 저장은 재시작을 물으며, 불완전하면 저장을 다시 요청합니다. AA DR을 건너뛰면 결과만 보여 줍니다.

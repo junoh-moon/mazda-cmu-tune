@@ -21,7 +21,7 @@ Stand-ins (things a PC cannot run as on the car), each said in the report:
   - install.sh: in fixture mode it stages only; one line is changed so it runs the guard's enable
     as on the car (the test bundle's SHA256SUMS follows)
 
-Manual pre-release check (about 15 minutes; RELEASE_KO.md step 6). Needs the private inputs
+Pre-release check (about 15 minutes; run by release.sh unified, README.md "릴리즈 절차"). Needs the private inputs
 under private/ and aa-dr/private-data/ (not in Git); without them it says SKIP and exits 0.
 The car's history is one or more previous release ZIPs, installed in order (comma-separated). It
 must start with v0.7.7: the export's AA DR predates 1.0.4, which a unified release refuses. After

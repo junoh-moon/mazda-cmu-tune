@@ -1,8 +1,88 @@
 # 릴리즈 게이트 시험 (tests/gates)
 
-v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026-10-18.md`, 감사 4절의 G5~G11, G16) 중 저장소 밖 임시 스크립트로만 돌던 시험을 추적되는 스크립트로 옮긴 것입니다. 실행 기록과 첫 결과는 `validation/V1_C_GATES_2026-10-18.md`에 있습니다. 릴리즈 절차에서 부르는 방법은 `docs/RELEASING_KO.md`와 `tools/release/`를 보십시오.
+v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026-10-18.md`, 감사 4절의 G5~G11, G16) 중 저장소 밖 임시 스크립트로만 돌던 시험을 추적되는 스크립트로 옮긴 것입니다. 실행 기록과 첫 결과는 `validation/V1_C_GATES_2026-10-18.md`에 있습니다. 릴리즈에서 부르는 순서는 아래 "릴리즈에서 돌리는 순서"와 `tools/release/`를 보십시오.
 
 `make test`에는 들어가지 않습니다. 비공개 입력(순정 펌웨어 트리, 차량 내보내기, 비공개 부팅 목록), PRoot, qemu-arm, 고정 ARM 도구체인이 필요하기 때문입니다. 입력이 없으면 각 스크립트는 이유를 적고 종료 코드 77(SKIP)로 끝납니다. **SKIP은 통과가 아닙니다.** 릴리즈 순정 단계에서 게이트가 종료 77을 반환하면 단계 전체가 실패합니다.
+
+## 릴리즈에서 돌리는 순서 (`./release.sh aadr`)
+
+옛 `docs/RELEASING_KO.md`(마지막 판은 커밋 a42976b1의 `aa-dr/docs/RELEASING_KO.md`)에서 2026-12-07에 옮겼습니다. 그 문서의 단독 저장소 게시 절차(`setup.sh`, `all.sh`, 노트, `draft.sh`·`publish.sh`·`verify.sh`)는 모노레포에서 쓰지 않아 옮기지 않았습니다. 통합 릴리즈 전체 순서는 루트 [README](../../../README.md)의 "릴리즈 절차"에 있습니다.
+
+AA DR 제품 입력이 직전 릴리즈 뒤로 바뀌었으면 `./release.sh aadr`가 HEAD를 `out/aadr-gates/<커밋>-<n>/`에 새로 복제해 아래 단계를 차례로 돌리고, `./release.sh pin`이 그 ZIP을 통합 릴리즈에 고정합니다.
+
+- 입력 경로와 게이트 설정(직전 태그와 sha256, `G11_BASE_COMMIT`, `G11_BASE_ARGS`, `G11_CAND_ARGS`, `REL_GATE_FLAGS`, `REL_SOAK`, `REL_G9_STRIDE`)은 저장소 루트의 `release.conf`에 있습니다. 새 판을 게이트하기 전에 직전 판의 값으로 바꾸십시오. 맞지 않으면 `check`가 알려 줍니다.
+- 결과는 `SUMMARY.txt` 한 파일입니다(단계별 결과·시간·메모, 커밋, ZIP 해시, 실패한 검사 줄). 단계 로그는 `jobs/`, 증거는 `evidence/`에 남습니다. 있는 실행 폴더는 다시 쓰지 않습니다. `--stages "host pack"`(build와 zip은 항상 실행)이나 설정보다 큰 `--g9-stride N`은 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
+- ARM 단계는 추적된 `tests/run_arm_all.sh`를 그대로 씁니다. 게스트 zlib은 `MX5DR_ARM_GUEST_LIBDIR`(순정 루트의 `libz.so.1.2.5` 사본)로 넣습니다.
+- 호스트와 ARM의 `worker-beta-test`는 수신 큐를 채운 뒤 같은 모션 데이터그램이 한 번만 전달되는지 검사합니다. BETA와 세션 시험의 입력 생성기는 일시적인 송신 실패 후 최대 100 ms 동안 같은 순번과 수신 시각으로 재시도하고 재시도 횟수를 출력합니다. 제품 송신기는 비차단 방식으로 동작하며 다음 입력으로 진행합니다.
+- 알려진 실패 목록은 없습니다. 게이트가 하나라도 실패하면 `aadr`는 FAILED이고, 그 상태로는 릴리즈하지 않습니다. 제품을 바꿔 게이트가 깨지면 같은 변경에서 제품이나 기대값을 고쳐 통과시킵니다.
+- G11은 보고서 JSON에서 후보에만 있는 키를 비교에서 빼고 그 이름을 출력합니다(보고서에는 릴리즈마다 진단 필드가 늘어납니다). 빠진 키, 달라진 값, 다른 파일의 차이는 실패입니다. 각 부트는 양쪽 모두 종료 코드 0이거나 "no position rows" 메시지의 2여야 하며, 양쪽이 똑같이 실패하는 것은 통과가 아닙니다. 출력된 키 이름은 릴리즈 기록에 적으십시오.
+- `REL_SOAK=fast`는 G10의 스모크 검사이며 정식 게이트(4시간, 100회 부팅)가 아닙니다. 그래서 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
+- `pin`은 그 실행의 build와 zip 단계가 통과했을 때만 동작하고, 나머지 결과 줄은 화면에 출력합니다. 커밋 메시지에는 전체 결과, 커밋, sha256, `SUMMARY.txt` 경로만 적습니다.
+
+### 묶음이 지켜야 할 것
+
+- 공개 묶음은 **BETA, 상시 실행(persistent)** 입니다: `tools/make_usb_zip.py --default-mode BETA`, build-info `default_mode=BETA`, `install_policy=persistent`, `bundle-default-mode`·설치 안내·릴리즈 노트가 모두 BETA로 일치해야 합니다. live ASSIST(검증 도메인)는 코드에서 차단된 채로 둡니다. 릴리즈 과정에서 설정이나 차단 조건을 바꾸지 않습니다. OBSERVE·SHADOW 묶음은 소유자가 명시적으로 요청할 때만 만들고 같은 일치 규칙을 적용합니다.
+- **설치 ZIP은 그 자체로 완결적이어야 합니다(2026-10-04, 소유자 지시).** 새 공개 묶음에는 `mp3/`(4개)와 `js/run.js`의 셸 진입 파일과 `USB_ENTRY_NOTICE.md`를 **항상 포함합니다**(`make_usb_zip.py`를 `--shell-only` 없이 실행). 진입 파일이 빠진 셸 전용 ZIP(`v0.3.11-shadow.2`, `v0.3.12-shadow.1`·`.2`)은 이 기준을 충족하지 못했습니다. `--shell-only`는 소유자가 명시적으로 요청할 때만 씁니다. 진입 파일의 출처와 라이선스 상태는 `USB_ENTRY_NOTICE.md`에 있는 그대로 보존합니다. `tests/gates/g5g6_zipcheck.py`가 이를 검사합니다.
+- **버전 표시(연동 계약, [INTEROP_KO.md](../../docs/INTEROP_KO.md))**: AA DR 판은 통합 릴리즈 태그와 따로 갑니다(예: v1.6.14에 AA DR 1.0.25). 제품 입력이 바뀌었으면 `packaging/bundle-version`을 올려 커밋하고, `aadr`가 그 값으로 내부 태그(`v<bundle-version>`)와 묶음 이름을 정합니다. `zip.sh`가 `g5g6_zipcheck.py --version`으로 묶음의 `bundle-version`·build-info `version`·태그가 같은지 검사합니다. ZIP 이름 `mazda-aa-dr-v<버전>.zip`도 다른 도구가 기대므로 바꾸지 않습니다.
+- 빌드·호스트·QEMU 성공을 실제 차량 복구, 위치 정확도, 폰/지도 앱 수용 검증으로 표현하지 않습니다.
+
+### 단계와 게이트
+
+| 단계 스크립트 | 게이트 | 하는 일 · 실패 조건 |
+|---|---|---|
+| `build.sh` | G1 | 고정 도구체인(커밋 `61ec0343de84f6fc7c46840056df1d600d44be8a`, GCC 4.9.1, ARMv7 Cortex-A9 NEON **softfp**)으로 `tools/build_arm.py`; 새 빌드 디렉터리만, 여섯 산출물 해시와 `arm-build.json` |
+| `zip.sh` | G5, G6 | `make_usb_zip.py --default-mode BETA`(`--shell-only` 없음), `unzip -t`, `SHA256SUMS`, `g5g6_zipcheck.py`, `elf.txt` |
+| `host.sh` | G2 | `make -k test`(순정 루트·릴리즈 묶음 지정); 종료 0, unittest 합계·SKIP·`WORKER_BETA_TIMING_RETRY` 기록. 이어서 무선 AA 호스트 시험(`make -k -C waa test`, `waa/ap/tests/run.sh`)을 `host-waa-tests.txt`에 남기며 실패·SKIP이면 단계 실패 |
+| `pack.sh` | G2(패키징) | `tests/packaging` 전체; 실패·SKIP 없음(`REL_ALLOW_PACK_SKIP=1`이 아니면), 원본 `bds` 파싱 두 줄 |
+| `arm.sh` | G3, G4 | `tests/run_arm_all.sh`(LDS 순정·AA 순정·libpatch 0.10.0) + AA 설치 프로브 libpatch 0.9.1; 종료 0, `ARM_TIMING_FAILED=0`, 프로브 SKIP 없음 |
+| `stock.sh` | G7, G8, G9, G16 | 순정 BusyBox 하네스(`g7_cmu_emulation`, `g7_multiboot`, `g7_menus`, `g7_touch` A/B, 메뉴 6 복제), 업그레이드(`g8_upgrade`, `release.conf`의 직전 고정 AA DR ZIP. `out/`에 미리 있어야 하고 `check`가 sha256을 확인), 롤백(`g16_rollback`), 전원 차단(`g9_powerloss`, 차단점 간격 `REL_G9_STRIDE`는 `release.conf` 값(지금 8), `--g9-stride 1`이면 모든 차단점), 무선 부팅 중 ACC 차단(`waa-boot-powercut`, `REL_WIRELESS=1`이면 후보 묶음으로), 무선 AA의 순정 `aap_service` 메모리 변경 증명 셋(`waa-aacfix`: 어댑터·슬롯 수리·영상 측정, `waa-receiver`: 가짜 휴대폰과 순정 수신기·AAC 우선·두 싱크·oem-aa-mod 동시, `waa-vwin`: 영상 창, `waa-ping`: ping·수신 시간 제한, `waa-vpudec`: 디코더의 8장마다 1장 표시 누락과 그 해제). waa 게이트는 qemu-user로 이 커밋의 `waa/` 소스를 빌드해 돌리며(`REL_WIRELESS`와 무관), 도구체인·oem-aa-mod 0.10.0(`MX5DR_LIBPATCH` 폴더)·Python cryptography가 없으면 실패합니다. 4코어 서버에서 한 번씩 측정(2026-11-23, nice 10, heavy lock): `waa-aacfix` 4 m 18 s(일부 다른 시험과 겹침), `waa-receiver` 1 m 45 s, `waa-vwin` 9 s, 합계 약 6분; `waa-ping` 72 s(2026-11-25, 수신 시간 제한 케이스 포함); `waa-vpudec` 약 2 s(2026-11-25). 2026-11-25부터 같은 단계에 shim·결합·ARM 데몬 게이트도 있습니다(그 전에는 어느 릴리즈 단계에도 없어서 BLM 게이트의 L4h 실패가 세 릴리즈 동안 보이지 않았습니다): `waa-blm`(`waa/tests/blm/run.sh`, 실제 BLM 안의 shim L0–L5, 두 프리로드 순서; 536–616 s), `waa-e2e`(`waa/tests/e2e/run.sh`, 데몬·BLM·수신기 결합, stock과 car 프로필; 665–770 s), `waa-daemon-arm`(`waa/tests/daemon/run_arm.sh`, 제품 ARM 데몬을 qemu-user로 test_daemon·test_evidence·test_tune; 629 s). blm과 e2e는 무선 페이로드가 든 aa-dr ARM 빌드가 필요해(e2e는 그 `libwaa-aacfix.so`를 프리로드) 이 단계가 같은 소스와 도구체인으로 `$WORK/gates/waa-arm`에 직접 만듭니다(약 32 s, `stock-waa-arm-build.txt`). 셋 모두 다른 게이트가 대신하지 않습니다: 호스트 `make test`는 같은 데몬 시험을 호스트 빌드로 돌릴 뿐 ARM 실행 파일과 glibc 상한을 보지 않고, unified의 e2e는 설치 ZIP의 e2e(`tests/e2e_release_test.py`)라 이 결합 게이트와 다릅니다. 이 셋으로 stock 단계가 약 32분 늘어납니다 |
+| `soak.sh` | G10 | `g10_soak.sh`: QEMU-ARM 4 h 터널 교체 반복 + 100 짧은 부팅(`REL_SOAK=fast`는 연기 시험일 뿐 게이트가 아님) |
+| `replay.sh` | G11 | `g11_replay.sh`: 비공개 전 부팅, 실험 끔, 직전 릴리즈와 바이트 동일(`G11: X/N`) |
+
+G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 사람이 판단하는 게이트이므로 스크립트가 없습니다.
+
+단계가 쓰는 비공개 입력(경로는 환경 변수로만 전달하며 저장소·공개 기록에 넣지 않습니다. `release.sh`는 `release.conf`의 값으로 채웁니다):
+
+| 변수 | 내용 | 쓰는 단계 |
+|---|---|---|
+| `MX5DR_STOCK_ROOT` | 순정 펌웨어 트리(`packaging/firmware.sha256`의 파일, `jci/version.ini`, `jci/sm/sm.conf`, `jci/sm/sm_WCP.conf`, `usr/bin/autostart`, 원본 runtime). **읽기 전용** | arm, host, pack, stock |
+| `MX5DR_LDS_STOCK`, `MX5DR_AA_STOCK` | 원본 LDS runtime, AA 프로브용 순정 루트 | arm (기본: `MX5DR_STOCK_ROOT`) |
+| `MX5DR_LIBPATCH`, `MX5DR_LIBPATCH_091` | 공개된 `libpatch-blmjciaapa.so` 0.10.0과 0.9.1(차량 버전) | arm (G4) |
+| `MX5DR_LIBPATCH_DIR` | 공개된 oem-aa-mod 폴더(0.9.1) | stock |
+| `MX5DR_VEHICLE_EXPORT` | 소유자 차량 내보내기 트리 | stock (터치, 메뉴 6 복제) |
+| `MX5DR_REPLAY_CHAIN` | 비공개 부팅 목록 | replay (G11) |
+| `MX5DR_PROOT`, `QEMU_ARM` | PRoot, qemu-arm | arm, pack, stock, soak (기본: PATH) |
+| `MX5_TOOLCHAIN` | 이미 받은 고정 도구체인(복사해서 씀) | build (`release.sh`가 미리 확인하므로 `tools/fetch_m3_toolchain.py`로 먼저 받아 둡니다) |
+| `HOST_DBUS_FLAGS`, `HOST_DBUS_LIBS` | 호스트 D-Bus 헤더·라이브러리 | host (기본: pkg-config) |
+| `REL_PREVIOUS_TAG`, `REL_PREVIOUS_SHA256` | 직전 공개 ZIP(G8, G16) | stock |
+| `G11_BASE_COMMIT` | 직전 고정 AA DR ZIP이 빌드된 커밋(그 ZIP의 `build-info.json`, 단독 저장소 해시면 모노레포 커밋으로 옮긴 값; `check`가 대조) | replay |
+| `REL_MAX_LOAD`(4), `REL_NICE`(10) | 무거운 단계는 1분 부하가 이 값 미만일 때 시작, nice 값 | 전부 |
+
+### SKIP과 재시도 규칙
+
+- 어느 게이트든 SKIP(종료 77)은 통과가 아닙니다. 순정 단계에서 게이트가 하나라도 종료 77을 반환하면 단계 전체를 실패로 판정합니다.
+- `make test` 종료 코드만으로 판정하지 않습니다. fixture 누락에 따른 packaging skip과 소켓 금지 환경의 exit 77은 전체 명령에서 성공처럼 보일 수 있습니다. 실제 PASS/FAIL/SKIP과 이유를 기록합니다.
+- **ARM 시간 시험 재시도 기록**. [Paced drives](../PACED_DRIVES_KO.md)에 정리한 기존 시간 의존 시험만 `tests/run_arm_timing.sh`로 최대 3회 실행합니다. 변환을 마친 케이스는 한 차례 실행하며 실패를 그대로 보고합니다. 로그 끝의 `== ARM legacy timing retry report`에서 `ARM_TIMING_RETRIES=n`과 `ARM_TIMING_FAILED=n`을 확인하십시오. 릴리즈 노트에는 재시도 횟수를 기록하고, 1회 이상이면 시험 이름과 첫 실패 단언 및 시작 부하를 적으십시오. 호스트의 `g3_garage`, `g3_cancel`, `g3_move`는 기존 `tests/runtime/run_worker_beta_timing.sh`를 사용합니다.
+- `g3_move`는 합성 yaw 이벤트의 송신 간격이 250 ms를 넘은 뒤 `MISSING_SENSOR` 리셋과
+  이른 시동 끔 저장이 이어지면 종료 77로 재시도합니다. 이른 저장은 60초 정차 쓰기의
+  훅 감시 전에 시작하며 `g3_store`의 `event=written,off=1,sync=1` 행으로 확인합니다.
+  첫 시도는 간격, 훅 시각, 모델 리셋과 저장 행을 남깁니다. 통과하려면 한 시도에서
+  정차 쓰기가 2,900 ms 이상 진행된 뒤 `wheels_moving`으로 rename에서 취소되어야
+  합니다. `writer_busy` 취소는 이 호스트 재시도 조건에 해당하지 않습니다.
+- `worker-session-test destroy`가 경계 이전 READY 또는 holdout BEGIN 단언에 실패하면, 첫 시도의 `worker_session_pre_boundary_begin`과 `worker_session_pre_boundary_end` 사이를 확인하십시오. 합성 입력과 워커의 JSONL 행을 경계 탐색 구간 끝까지 기록합니다. 재시도가 통과해도 첫 시도의 행은 ARM 로그에 남습니다.
+- G10 soak의 짧은 부팅에서 종료 77(시간 단언 불확정)은 실패로 셉니다. 부하가 높았던 실행은 부하 기록과 함께 다시 실행합니다.
+
+### 단계별 확인 사항
+
+- **ARM 입력 고정**: ARM 로그 처음과 끝의 `ARM_TEST_INPUTS`에서 `release_verified=true`, 여섯 artifact 해시, 도구체인과 sysroot를 확인합니다. 릴리즈 검사는 `MX5DR_ARM_BUILD`가 필수입니다. 개발용 `make arm`이나 `MX5DR_ARM_LIBRARY` 검사는 릴리즈 검증으로 표시하지 않습니다. ARM runner는 명시한 compiler/sysroot/preload만 사용합니다.
+- **ARM 분할 실행**: 포드마다 별도의 WORK를 사용하고 `MX5DR_ARM_SHARD=1/4`부터 `4/4`까지 `sh tools/release/arm.sh WORK`에 넘기십시오. `sh tools/release/arm.sh --list-cases`는 같은 선택으로 실행할 목록을 출력합니다. libpatch 0.9.1 프로브는 첫 분할에서 실행합니다. 분할마다 `ARM_TIMING_RETRIES`와 `ARM_TIMING_FAILED`를 확인하십시오.
+- **ELF**: ELF32 little-endian ARM, softfp, TEXTREL 없음, GLIBC_2.4만, 동적 libstdc++ 없음. D-Bus는 collector에만 필요하며 AA preload로 돌아가면 안 됩니다. 과거 `elf.txt`를 새 바이너리의 결과로 재사용하지 않습니다.
+- **AA 설치 프로브(G4)**: 실제 BLM에 제품 preload와 서드파티 `libpatch`를 차량과 같은 순서로 올려 (1) 패치 없음: 설치 ok와 세션 관측, (2) 알려진 경로의 패치: 위치 후킹 설치와 세션 관측만 생략, (3) 알려지지 않은 경로: 안전 실패를 확인합니다. 0.10.0과 0.9.1 두 버전 모두 4/4여야 합니다. 순정 런처 대신 프로브를 쓰므로 차량 검증이 아닙니다.
+- **원본 `bds` 파싱 검사(휴대폰 IMU 채널)**: `pack.sh`가 돌리는 `tests/packaging/test_bds_parse_qemu.py`의 시험(무선 AA 서비스 16 검사 포함)이 모두 실행·통과해야 하며 SKIP은 통과가 아닙니다. `bds parse check: radio_open count=8 ids=5,8,9,10,11,12,14,15; exit 1`과 `bds parse check (wcp): …` 줄을 릴리즈 기록에 옮깁니다. 라디오·SDP·RFCOMM·페어링은 이 검사로 확인되지 않습니다. 근거: [휴대폰 IMU 채널 기록](../../validation/PHONE_IMU_CHANNEL_2026-10-14.md).
+- **순정 BusyBox 하네스의 한계**: 순정 BusyBox를 사용했다는 사실만으로 파일시스템·mount·전체 기동까지 실제라고 판단하지 않습니다. `/proc/mounts -> self/mounts`처럼 실제 파일 형태를 보존하고, 실 Linux procfs의 직접 확인과 작성한 모델의 결과를 구분합니다(v0.3.9-shadow.1은 이 전제를 놓쳐 실차 회수가 실패했습니다). 메뉴 2의 런타임 증거 줄은 복제에서 'wait'일 수밖에 없으므로 게이트는 "NO 줄 없음"을 봅니다.
+- G8은 현재 릴리스 설정인 `REL_GATE_FLAGS='--trace-cleanup no'`로 업그레이드 후에도 기존 trace가 보존되는지 확인합니다.
+- 원본 펌웨어, 개인 경로, 실차 위치 로그를 공개하지 않습니다. 실행 로그는 비공개 WORK에 두고, 공개 검증 요약에는 실행 환경·커밋·생략·미검증만 적습니다. `replay.sh`는 개수와 파일 이름만 evidence로 옮깁니다.
+- SHA-256은 손상/동일성 검사이며 서명이 아닙니다. ZIP에 원본 펌웨어, 위치 로그, 개인 공유 링크가 없음을 확인합니다(진입 파일은 의도적으로 포함). 표준 빌드에서 ZIP의 `INSTALL_KO.md`는 `packaging/TOUCH_START_KO.md`, `SHELL_INSTALL_KO.md`는 `packaging/USB_START_KO.md`와 일치해야 합니다. 묶음 내 파일을 고치면 다시 빌드합니다.
 
 ## 시험 판정 작성 원칙
 

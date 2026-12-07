@@ -830,7 +830,7 @@ wifi
 check 'm1-2 late live diagnostic without a result is explicitly unscored' \
     'ready && said | grep -q "driver=existing reason=late .*fw=unknown"' 'trace; said'
 check 'm1-1 documents an 18 second Wi-Fi decision in both release documents' \
-    'grep -q "R1.*18초" "$REPO/car/radio/README.md" && grep -q "radio.*18초" "$REPO/RELEASE_KO.md" && ! grep -Eq "Wi-Fi 시작 지연 상한 20초|순정 삽입이 20초" "$REPO/car/radio/README.md" "$REPO/RELEASE_KO.md"'
+    'grep -q "R1.*18초" "$REPO/car/radio/README.md" && grep -q "radio.*18초" "$REPO/README.md" && ! grep -Eq "Wi-Fi 시작 지연 상한 20초|순정 삽입이 20초" "$REPO/car/radio/README.md" "$REPO/README.md"'
 fresh; arm; echo 'fw=tim gen=1 seq=1' > "$F/data_persist/cmu-tune/radio/want"
 # Fail both old revocation applets even on a tmpfs with space remaining.
 for a in mv rm; do

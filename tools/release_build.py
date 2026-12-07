@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the single release USB ZIP (UNIFIED_RELEASE_KO.md): cmu-tune, aa-dr and the pinned
+"""Build the single release USB ZIP (README.md "릴리즈 절차"): cmu-tune, aa-dr and the pinned
 third-party payloads from one commit, plus a release-notes draft.
 
   release_build.py --version 1.1.0 --car-sm DIR --rootfs DIR --arm-cc CC \\
@@ -231,7 +231,7 @@ Built from commit `{commit}`{' **with uncommitted changes (development build, no
 {aadr_changes(base, commit)}
 
 ## Gates
-TODO: fill in from the gate run (UNIFIED_RELEASE_KO.md section 7).
+TODO: fill in from the gate run (CI_SUMMARY.txt, aa-dr SUMMARY.txt).
 """
 
 

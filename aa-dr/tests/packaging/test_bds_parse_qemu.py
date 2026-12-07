@@ -6,7 +6,7 @@ did: `bds -interface dbus -configFilePath <generated XML>`, -strace, and a
 recording `cp` stand-in for the `cp -vf <xml> /tmp/BdsConfiguration.xml` that
 bds runs through system(). An ARM LD_PRELOAD probe (bds_parse_probe.c, our
 code, it never calls bds code) reads BDS_serialPortCount and the ids in
-BDS_SerialPortList at the radio UART open. Required release step (docs/RELEASING_KO.md).
+BDS_SerialPortList at the radio UART open. Required release step (tests/gates/README_KO.md).
 
 Asserts: no crash before the radio open, serial count 8 (7 stock + ours), our
 id 15 appended to the stock ids 5,8,9,10,11,12,14, bds then ends on the normal "no radio"

@@ -146,6 +146,6 @@ sh tools/release/verify.sh                             # G18
 
 ## 참고
 
-- [게이트 시험 안내](../tests/gates/README_KO.md), [고정 도구체인](toolchain.md), [기여·테스트](../CONTRIBUTING.md)
+- [게이트 시험 안내](../tests/gates/README_KO.md), [고정 도구체인](toolchain.md), [에이전트·호스트 시험 안내](../AGENTS.md)
 - GitHub CLI 공식 문서: [create](https://cli.github.com/manual/gh_release_create), [edit](https://cli.github.com/manual/gh_release_edit), [download](https://cli.github.com/manual/gh_release_download)
 - 자동 릴리즈 GitHub Actions는 없습니다(비공개 입력이 필요하기 때문).

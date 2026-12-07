@@ -348,3 +348,55 @@ The ARM exact-zero check on `G3TokenWatch::distance_m` was wrong: a fused
 multiply-add of the standstill raw count leaves a `3.47e-13 m` residual on ARM
 (default build), while the contract is "no 2 m trigger", not IEEE zero. The test
 now allows a 1 nm residual (three checks). No product arithmetic was changed.
+
+## Fixture summary (moved from the aa-dr README on 2026-12-07)
+
+The recovery fixture stops the wireless guard worker at its existing hang point.
+With the worker still stopped, it kills the parent and checks that stdout reaches
+EOF and the guard lock can be acquired. Both native and ARM tests use the same probe.
+
+In `make test-collector`, the isolation fixture waits for the kernel to
+report that the collector is stopped before running the journal writer and
+AA send checks. It repeats those checks after reaping the killed collector.
+The 120-second watchdog bounds a stuck fixture. The assertions check
+completion and successful exit in each collector state.
+
+The tunnel, cadence, `g3_send*`, `g3_stop`, `g3_fault`, and SHADOW lifecycle
+drives hold an authored timestamp until the worker acknowledges the
+published step and every offered motion record. The `g3_stop` fixture holds the real store fsync
+step until the worker exits, then checks that the original record survived.
+Both G3 drives check the parked write at 15 s and the rewrite at 60 s.
+A clear idle rule must produce a store request in both modes. The native
+physical lane also checks the request deadline when the rule stays blocked.
+
+The real-time `g3_park` drive timestamps wheel and yaw samples on their
+scheduled cadence. It keeps sending those samples and parked fixes until
+the journal reports the second parked write. It checks that this write
+started after 60 s of standstill, that its ignition-off flag is absent, that
+the store thread completed one real fsync, and that sequence 2 reached disk.
+A missing completion fails 30 s after the rewrite is due.
+
+Shared runs print `PHYSICAL ok` or `PHYSICAL not-judged` for each wall-clock
+bound. Authored deadlines, event counts, and record contents are mandatory
+in both modes. ARMv7 emulation supplies functional evidence in shared mode.
+The native physical lane runs with `MX5_PHYSICAL_LANE=1` and retries a
+whole case only when scheduling evidence accounts for an over-limit sample.
+The limit applies on the first undisturbed attempt. Three disturbed
+overruns fail the case with its name.
+
+The lane covers G3 mailbox post, pending and completed reads, G3 worker
+exit during fsync, ASSIST fault withdrawal, journal writer isolation, and
+journal ring waits and acknowledgement stress. A request that needs the
+ring's full 5 s wait timeout fails both modes. The lane also fails when
+the first undisturbed acknowledgement reaches 2 s.
+
+Every stepped BETA and SHADOW drive checks its maximum motion input age
+against 200 ms in the native lane. The feeder stamps each socket send and
+the worker stamps each socket read. Both threads supply scheduler evidence.
+While the worker owes a step acknowledgement, a probe datagram is always in
+flight on the same socket: the feeder sends one after one 20 ms input
+period and the next one whenever the last was read and the acknowledgement
+is still owed 20 ms later. The probe is read and timed before decoding the
+authored stream. The fixture's journal wait runs on the feeder thread, and
+nothing is subtracted from a sample. The fixture names a missing step
+acknowledgement after 15 seconds.

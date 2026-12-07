@@ -4,7 +4,7 @@ The implementation baseline is the previously generated `MX5_v74_AA_DR_Experimen
 
 `validation/source-import.json` records the original archive file hashes. `src/`, `tests/`, `tools/`, `packaging/`, and `Makefile` are imported byte-for-byte. README and status documents are updated; historical documents receive supersession notices. Historical `validation/arm-build.txt` has its transient workspace prefix replaced by `<WORKSPACE>`; its commands/results otherwise retain their historical meaning. The archive's original SHA256SUMS is not presented as a checksum of this modified public tree.
 
-The historical detailed design is preserved in `docs/archive/DESIGN_V1_KO.md`. References to private evidence bundles are descriptions of the original analysis inputs, not downloadable files included in this repository. The same distinction applies to historical `bundle/` references. The compiled project library is omitted as a generated artifact, not misidentified as an OEM library.
+The historical detailed design was deleted on 2026-12-07; read it with `git show aa894e21:aa-dr/docs/archive/DESIGN_V1_KO.md`. References to private evidence bundles are descriptions of the original analysis inputs, not downloadable files included in this repository. The same distinction applies to historical `bundle/` references. The compiled project library is omitted as a generated artifact, not misidentified as an OEM library.
 
 ## Referenced projects
 

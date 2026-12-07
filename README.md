@@ -36,7 +36,7 @@ Meters가 포트 충돌을 감지하면 `meters.txt`의 `port … held:` 줄에 
 
 Meters의 DRIVE 화면에서 배경 캔버스를 쓸 수 없으면 직접 그리기로 전환합니다. 이때 기존 `meters.txt`의 `page` 줄에 `"gfx":"direct/원인"`이 붙습니다.
 
-목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
+목표는 [AGENTS.md](AGENTS.md)의 "Goals", 판마다의 상태는 GitHub 릴리즈 노트, 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
 
 ## 부팅 기록
 

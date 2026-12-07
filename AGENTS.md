@@ -21,7 +21,47 @@ a drive record, a capture):
 The topics so far: AA DR (position and heading, tunnels, the garage start, the guard and its
 records), CMU TUNE (boot time and CPU, the Meters pages, the vehicle signals, the touch
 installer), wireless Android Auto (the radio, the session, the phone), and the items on the
-roadmap (`GOALS_KO.md`, `PHASE2_KO.md`).
+roadmap ("Goals" below, `PHASE1_KO.md`, `PHASE2_KO.md`).
+
+## Goals
+
+What this repository is for. Moved here from `GOALS_KO.md` on 2026-12-07; the file as it was is in
+commit `d79d4d9c`. The state of each release is in its GitHub release notes, not here.
+
+One car: a 2019 MX-5 ND2 with Mazda Connect NA 74.00.324A. What Miatafy (ScreenTune, Meters,
+TrackTune) reports on the same hardware and firmware is the baseline to reach at least, re-measured
+on this car, because the numbers are their claims.
+
+The CMU TUNE stages:
+
+1. **Internal optimisation.** Stop services this car cannot use, enlarge the browser cache, cut
+   boot time and memory pressure. Items G1-x, their baselines and state: `PHASE1_KO.md`.
+2. **A dashboard like Miatafy Meters.** Shipped as `Meters`. Items G2-x and the data limits:
+   `PHASE2_KO.md`.
+3. **UI conveniences (low priority).** G3-1 skip the start-up safety notice (shipped in CMU TUNE
+   1.2.4, recipe item `menus`); G3-2 wrap-around in the main menu and lists; G3-3 a shorter
+   commander-knob scroll delay; G3-4 menu beeps off (vehicle warning sounds stay); G3-5 skip the
+   start-up video, only when the system is confirmed ready; G3-6 remove the rear-camera warning
+   text.
+4. **Track functions (long term, like TrackTune).** Lap timing, USB drive logs (CSV, VBO,
+   RaceChrono, GPX), G plot, corner statistics, shift light. The GPS is probably 2 Hz, and a faster
+   rate would need the stock navigation off the receiver, which conflicts with P-2.
+
+Outside the stages: wireless Android Auto (`waa/`) and AA DR, whose own goals G1-G3 are in
+`aa-dr/docs/STATUS_KO.md` (a different numbering from the stages above).
+
+Every stage keeps these conditions:
+
+- P-1 AA TOUCH and AA DR keep working alongside every change.
+- P-2 The LDS to Android Auto position path stays intact: never disable the Mazda navigation or
+  compass services (Miatafy v1.0.11 fixed Android Auto positions freezing with them off).
+- P-3 Every change can be undone: originals backed up, one-step restore, apply with rollback.
+- P-4 Change only known firmware builds.
+- P-5 Never send control commands on the vehicle CAN; work without a network.
+- P-6 Keep car experiments few: solve with QEMU and static analysis first, then confirm in one drive.
+
+Out of scope: touch while driving and Android Auto touch (already covered by TouchTune and
+oem-aa-mod), wireless CarPlay (not used), ghost touches (no symptom), home-screen themes.
 
 ## Tests come first
 

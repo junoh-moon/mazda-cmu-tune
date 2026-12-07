@@ -18,7 +18,7 @@
 
 ## 쓰는 법
 
-- 차주의 길: 통합 USB의 터치 화면([설치 안내](../FIELD_PHASE1_KO.md)).
+- 차주의 길: 통합 USB의 터치 화면([설치 안내](../INSTALL_KO.md)).
 - 단독 AA DR USB: [터치 안내](packaging/TOUCH_START_KO.md). `CHECK`는 첫 기록을 기다리는 중에도 판정을 표시합니다. `WAIT`이면 60초 뒤 다시 점검하고, `No verdict.`이면 USB의 `touch-log.txt`를 확인하십시오.
 - 터치 대화창이 뜨지 않을 때의 셸 숫자 메뉴: [USB 셸 설치 안내](packaging/USB_START_KO.md)(ZIP 안의 `SHELL_INSTALL_KO.md`), 메뉴별 결과와 문제 해결은 [셸 숫자 메뉴 참고](docs/SHELL_MENU_KO.md). `packaging/SHELL_START_KO.md`는 셸 전용 SHADOW 묶음(`--shell-only`)의 안내입니다.
 - 되돌리기: 주차 중 메뉴 `4` → `5` → `2`에서 `STOCK`.

@@ -23,7 +23,7 @@
 - 1.0.25(2026-12-06)에서 폰 블루투스 IMU 채널과 가드의 `bt-fail` 폴백, 90초 뒤 확인(`CONF`), 부팅마다 하던 우리 라이브러리 세 개의 해시 확인(설치 때와 메뉴 2에서는 계속 확인하고, 설정 파일은 부팅마다 계속 해시함)을 없앴다. 가드 자동 차단은 "AA DR 귀속 리셋이 두 부팅 연달아" 규칙(무선 부팅의 리셋은 세지도 초기화하지도 않음)과, 제품이 후크 복구 실패로 남긴 `disable-next-start`(`runtime_disabled`)다.
 - 설치(INSTALL, 셸 메뉴 `1`)는 `vimchan-off`, `g3-off`, `acc-cap-off`, `g3-garage-off`와 이전 설치의 `bt-off`를 지운다(v1.0.7까지는 `g3-garage-off`를 매번 만들었다; 차주 결정 2026-11-10, G3_GARAGE_DEFAULT_ON_2026-11-10). OBD 0x079 요 영점 보정은 들어 있지 않다(E3b·E3c 불합격).
 - **'안정'의 뜻**(validation/V1_STABLE_DECISIONS_2026-10-18.md): 차를 해치지 않고, 끄기·제거·롤백이 되며, 송신을 바꾸는 기능마다 검증 상태를 정직하게 적는다. 모든 기능이 실차에서 효과를 보였다는 뜻이 아니다.
-- 차주가 쓰는 길은 통합 USB의 터치 화면이다([설치 안내](../../FIELD_PHASE1_KO.md)). 단독 AA DR USB는 [터치 안내](../packaging/TOUCH_START_KO.md), 아래 표의 숫자 메뉴는 셸 경로([셸 숫자 메뉴 참고](SHELL_MENU_KO.md))다. 릴리즈 절차: [RELEASING_KO.md](RELEASING_KO.md). 다른 도구와의 계약: [INTEROP_KO.md](INTEROP_KO.md).
+- 차주가 쓰는 길은 통합 USB의 터치 화면이다([설치 안내](../../INSTALL_KO.md)). 단독 AA DR USB는 [터치 안내](../packaging/TOUCH_START_KO.md), 아래 표의 숫자 메뉴는 셸 경로([셸 숫자 메뉴 참고](SHELL_MENU_KO.md))다. 릴리즈 절차: [RELEASING_KO.md](RELEASING_KO.md). 다른 도구와의 계약: [INTEROP_KO.md](INTEROP_KO.md).
 - v1.0 작업 기록: validation/V1_STABLE_AUDIT_2026-10-18.md(감사), V1_STABLE_DECISIONS_2026-10-18.md(결정), V1_A_PRODUCT_HARDENING_2026-10-18.md, V1_B_INSTALLER_2026-10-18.md, V1_C_GATES_2026-10-18.md, V1_STABLE_PRIVACY_2026-10-18.md, V1_D_DOCS_2026-10-19.md. beta.1~beta.17의 발행 기록은 validation/RELEASE_V100_BETA*_*.md에 있다.
 - v1.0 이전(SHADOW·초기 BETA)의 상태 기록, 0.1 설계·리뷰, 지난 실차 절차 문서는 2026-12-07에 지웠다. 커밋 `aa894e21`에서 `git show aa894e21:aa-dr/docs/<파일>`로 볼 수 있다.
 

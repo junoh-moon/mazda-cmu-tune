@@ -1,6 +1,6 @@
 # 셸 숫자 메뉴 참고
 
-차주가 쓰는 길은 통합 USB의 터치 화면입니다([설치 안내](../../FIELD_PHASE1_KO.md)). 이 문서는 터치 대화창이 뜨지 않을 때 쓰는 셸 경로, 곧 USB 최상위의 `trial` 숫자 메뉴의 참고서입니다. 설치 절차 자체는 단독 ZIP에 든 한 장짜리 안내([USB_START_KO.md](../packaging/USB_START_KO.md), ZIP 안의 `SHELL_INSTALL_KO.md`)에 있습니다. `packaging/SHELL_START_KO.md`는 셸 전용 SHADOW 묶음의 안내이므로 BETA에는 쓰지 않습니다. 단독 AA DR USB의 터치 버튼은 이 메뉴를 그대로 부릅니다(`CHECK` = `2`, `SAVE LOGS` = `3`, `REMOVE` = `4`, `DELETE FILES` = `6`, `6`). 통합 USB의 `REMOVE`는 CMU TUNE도 되돌린 뒤 메뉴 4를 부르므로, 셸의 `4` → `5` → `2`는 AA DR과 함께 든 무선 AA만 끄고 CMU TUNE은 그대로 둡니다.
+차주가 쓰는 길은 통합 USB의 터치 화면입니다([설치 안내](../../INSTALL_KO.md)). 이 문서는 터치 대화창이 뜨지 않을 때 쓰는 셸 경로, 곧 USB 최상위의 `trial` 숫자 메뉴의 참고서입니다. 설치 절차 자체는 단독 ZIP에 든 한 장짜리 안내([USB_START_KO.md](../packaging/USB_START_KO.md), ZIP 안의 `SHELL_INSTALL_KO.md`)에 있습니다. `packaging/SHELL_START_KO.md`는 셸 전용 SHADOW 묶음의 안내이므로 BETA에는 쓰지 않습니다. 단독 AA DR USB의 터치 버튼은 이 메뉴를 그대로 부릅니다(`CHECK` = `2`, `SAVE LOGS` = `3`, `REMOVE` = `4`, `DELETE FILES` = `6`, `6`). 통합 USB의 `REMOVE`는 CMU TUNE도 되돌린 뒤 메뉴 4를 부르므로, 셸의 `4` → `5` → `2`는 AA DR과 함께 든 무선 AA만 끄고 CMU TUNE은 그대로 둡니다.
 
 모든 조작은 주차 중에 합니다. 메뉴를 여는 줄은 `sh /tmp/mnt/sda1/trial`이고, USB가 `sdb1`로 잡히는 차에서는 `sda1`의 `a`만 `b`로 바꿉니다. 확실하지 않으면 AA DR을 **순정으로 되돌리기**(`4` → `5` → `2`가 `STOCK`)가 언제나 안전한 답입니다.
 

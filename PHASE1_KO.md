@@ -220,7 +220,7 @@ AAC 디코더는 디코딩한 PCM을 순정 플레이어에 직접 전달합니�
 
 ## 7. 측정과 실차 적용 (v0.1.2 실차 설치 확인, 2026-11-01)
 
-실차 절차: [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md). 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`).
+실차 절차: [INSTALL_KO.md](INSTALL_KO.md). 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`).
 - 호스트 fixture: 메뉴 엔진 100/100(busybox 99, 동시 수정 시험 1건은 sync 내장이라 생략), 터치 75/75(busybox 74, sleep 대역 시험 1건 생략), 화면 JS 패치 15/15, 릴리즈 빌드 21/21.
 - **첫 실차 실행 (v0.1.2, 2026-11-01)**: 설치, mazda-aa-dr 재설치, 재시작, 화면 확인까지 모두 성공했습니다.
   - 다음 부팅에서 SM이 mazda-aa-dr의 trial 설정으로 떴고, 수집기도 실행됐습니다.

@@ -189,7 +189,7 @@ def aadr_base(prev, mx5dr_version):
 # cmu-tune inputs that reach the car (the package build reads them); a change here needs a new
 # tools/build_package.py VERSION, or cars that have the same version keep the old code.
 CMUTUNE_SHIPPED = ('car', 'meters', 'patches', 'profiles', 'tools/build_package.py', 'tools/make_recipes.py',
-                   'tools/sm_optimize.py', 'tools/make_entry.py', 'FIELD_PHASE1_KO.md')
+                   'tools/sm_optimize.py', 'tools/make_entry.py')
 
 
 def cmutune_version_at(rev):

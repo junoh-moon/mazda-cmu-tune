@@ -36,7 +36,7 @@ Meters가 포트 충돌을 감지하면 `meters.txt`의 `port … held:` 줄에 
 
 Meters의 DRIVE 화면에서 배경 캔버스를 쓸 수 없으면 직접 그리기로 전환합니다. 이때 기존 `meters.txt`의 `page` 줄에 `"gfx":"direct/원인"`이 붙습니다.
 
-목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
+목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
 
 ## 부팅 기록
 
@@ -96,7 +96,7 @@ ARM 빌드에는 Wi-Fi 드라이버의 부팅 시 사용 여부를 결정하는 
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 화면 동작의 자세한 설명은 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다(ZIP에는 넣지 않습니다. 화면만 보고 쓸 수 있어야 합니다).
 
 무선을 켠 차는 매 무선 시동에서 Android Auto에 60 fps 사본(`aac60`)을 먼저 쓰고, 쓸 수 없으면 30 fps 사본(`aac`), 둘 다 쓸 수 없으면 순정 설정(지원 배치에서는 60 fps)으로 시작합니다(`waa/shim/CONTROL.md`). 그래서 60 fps 제안만으로는 `aac60`이 선택됐는지 알 수 없고, 무선 내보내기의 shim 기록(`shim-log`)에서 `fps_trial used=`로 확인합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다.
 

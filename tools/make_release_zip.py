@@ -5,7 +5,6 @@ ZIP layout (USB root):
   $(...).up, CMUTUNE.ID, jci-autoupdate   the only USB entry: starts cmutune/touch.sh on insert
   cmutune/                                touch front end, menu engine, runtime, car-side editors and
                                           recipes
-  CMUTUNE_START_KO.md                     field procedure
   <mazda-aa-dr bundle files>              optional (--mx5dr-zip, 1.0.4 or newer), at the root where its trial expects
                                           them, byte-identical (SHA256SUMS included) except that its own
                                           .up entry is left out: one entry per stick; its screen opens from
@@ -255,7 +254,6 @@ def main():
     if files.get('jci-autoupdate', (b'',))[0] != b'':
         raise SystemExit('jci-autoupdate from mazda-aa-dr is not empty')
     files['jci-autoupdate'] = (b'', 0o644)
-    files['CMUTUNE_START_KO.md'] = (open(os.path.join(REPO, 'FIELD_PHASE1_KO.md'), 'rb').read(), 0o644)
     if sum(n.endswith('.up') for n in files) != 1 or any(n.endswith('.up') and '/' in n for n in files):
         raise SystemExit('the stick must carry exactly one .up entry, at its root')
     partial = a.out + '.partial'

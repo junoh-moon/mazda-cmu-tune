@@ -2,12 +2,13 @@
 
 Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍게 다듬는 도구입니다. 쓰지 않는 서비스를 끄고, 알려진 버그를 고치고, 부팅과 메모리를 측정합니다.
 
-이 저장소에는 두 프로젝트가 함께 있습니다. 릴리즈 USB 하나에 둘을 같이 담기 때문입니다.
+이 저장소에는 세 부분이 함께 있습니다. 릴리즈 USB 하나(cmu suite)에 모두 같이 담기 때문입니다. 최신 릴리즈는 [v1.6.14](https://github.com/junoh-moon/mazda-cmu-tune/releases/tag/v1.6.14)(CMU TUNE 1.2.16, AA DR 1.0.25)입니다.
 
 | 폴더 | 내용 |
 |---|---|
 | 루트 (`car/`, `tools/`, `meters/` 등) | CMU TUNE |
-| [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법. 2026-11-05에 별도 저장소의 히스토리를 그대로 옮겨 왔습니다. 문서에 적힌 예전 커밋 해시는 [`aa-dr/docs/MONOREPO_COMMIT_MAP.txt`](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 새 해시를 찾을 수 있습니다. 태그는 `aa-dr/vX.Y.Z`입니다. |
+| [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법. 2026-11-05에 별도 저장소의 히스토리를 그대로 옮겨 왔습니다. 문서에 적힌 예전 커밋 해시는 [`aa-dr/docs/MONOREPO_COMMIT_MAP.txt`](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 새 해시를 찾을 수 있습니다. 태그는 `aa-dr/vX.Y.Z`입니다. 현재 상태는 [`aa-dr/docs/STATUS_KO.md`](aa-dr/docs/STATUS_KO.md). |
+| [`waa/`](waa/) | 무선 Android Auto: 폰과 CMU를 Wi-Fi로 직접 잇는 구성요소(AP, 데몬, shim, 오디오 수정). 개요는 [`waa/README.md`](waa/README.md). |
 
 - 대상: 2019 MX-5 ND2, Mazda Connect **NA 74.00.324A**. 다른 펌웨어에서는 설치기가 스스로 거부합니다.
 - 상태: 이전 판들은 실차에서 설치·SAVE LOGS·부팅·주행 기록으로 확인했습니다. 판마다의 변경이 실차에서 확인됐는지는 각 릴리즈 노트에 적습니다.
@@ -97,7 +98,7 @@ ARM 빌드에는 Wi-Fi 드라이버의 부팅 시 사용 여부를 결정하는 
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
 
-무선을 켠 차는 Android Auto에 30 fps를 제안합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다(30 fps에서는 드물게 동작합니다).
+무선을 켠 차는 매 무선 시동에서 Android Auto에 60 fps 사본(`aac60`)을 먼저 쓰고, 쓸 수 없으면 30 fps 사본(`aac`), 둘 다 쓸 수 없으면 순정 설정(지원 배치에서는 60 fps)으로 시작합니다(`waa/shim/CONTROL.md`). 그래서 60 fps 제안만으로는 `aac60`이 선택됐는지 알 수 없고, 무선 내보내기의 shim 기록(`shim-log`)에서 `fps_trial used=`로 확인합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다.
 
 설치 제한으로, `INSTALL` 중 새 Android Auto 설정 파일을 쓴 직후 전원이 끊겨 이전 버전으로 부팅되면 설치를 다시 마칠 때까지 그 버전도 30 fps를 제안할 수 있습니다.
 
@@ -140,7 +141,7 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 [MIT](LICENSE). `aa-dr/` 포함 저장소 전체에 적용됩니다. 예외는 [NOTICE.md](NOTICE.md)에 있습니다.
 - `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
 - `aa-dr/packaging/usb-entry/`의 `run.js`는 라이선스가 없는 외부 저장소에서 온 것이라 MIT로 다시 허락하지 않습니다.
-- OSM 터널 데이터(ODbL 1.0)는 `aa-dr-candidates` 브랜치에만 있습니다. v1.1.0의 AA DR 1.0.6에는 지도 데이터가 없습니다.
+- AA DR에 든 OSM 터널 데이터베이스는 ODbL 1.0입니다([`aa-dr/packaging/MAP_DATA_NOTICE.md`](aa-dr/packaging/MAP_DATA_NOTICE.md)).
 
 v0.7.7까지는 GPL-3.0이었습니다. 저작자가 한 사람이라 2026-11-05에 MIT로 바꿨습니다.
 

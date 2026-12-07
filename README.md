@@ -30,13 +30,13 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 | 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
 | 화면 전환 기록 (`uiprobe`) | 순정 화면이 바뀔 때 준비 시간과 애니메이션 콜백 간격을 한 줄로 기록합니다. |
 | Android Auto에서 나오는 전환 (`aafade`) | 실차 기록에서 확인한 순정 화면 네 곳으로 나올 때 목적 화면을 즉시 페이드인합니다. |
-| 계기판 (Meters) | `Applications`에 `Meters`를 더합니다. 데이터 데몬(`meters/daemon`)이 순정 SMDB를 잠금 없이 읽어 로컬 WebSocket으로 보내고, 화면 앱(`meters/gui`)이 캔버스로 그립니다. 근거와 설계는 [PHASE2_KO.md](PHASE2_KO.md). |
+| 계기판 (Meters) | `Applications`에 `Meters`를 더합니다. 데이터 데몬(`meters/daemon`)이 순정 SMDB를 잠금 없이 읽어 로컬 WebSocket으로 보내고, 화면 앱(`meters/gui`)이 캔버스로 그립니다. 근거와 설계는 [meters/README.md](meters/README.md). |
 
 Meters가 포트 충돌을 감지하면 `meters.txt`의 `port … held:` 줄에 로컬 루프백 여부와 원격 포트 번호(16진수 네 자리)를 남깁니다. 상대 주소는 기록하지 않습니다.
 
 Meters의 DRIVE 화면에서 배경 캔버스를 쓸 수 없으면 직접 그리기로 전환합니다. 이때 기존 `meters.txt`의 `page` 줄에 `"gfx":"direct/원인"`이 붙습니다.
 
-목표는 [AGENTS.md](AGENTS.md)의 "Goals", 판마다의 상태는 GitHub 릴리즈 노트, 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
+목표는 [AGENTS.md](AGENTS.md)의 "Goals", 판마다의 상태는 GitHub 릴리즈 노트, 분석 기록은 각 폴더의 README([tools](tools/README.md), [patches](patches/README.md), [car](car/README.md), [vm](vm/README.md)), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
 
 ## 부팅 기록
 

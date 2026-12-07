@@ -1179,7 +1179,7 @@ static ssize_t nl80211(const unsigned char *q, size_t n)
         if (sel >= sizeof(addr) / sizeof(addr[0]))
             abort();
         nl_p32(out + 32, addr[sel]), nl_p32(out + 36, sel == 4 ? 1 : 4);
-        /* The identity signatures are documented in PHASE1_KO.md. */
+        /* The identity signatures are documented in git show 98b3038b:PHASE1_KO.md, line 174. */
         nl_p32(out + 40, sel == 7 ? 0x80caf080 : sel == 8 ? 0xd0582801 : 0);
     } else
         return (ssize_t)n; /* no answer */

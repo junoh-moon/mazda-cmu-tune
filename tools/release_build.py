@@ -190,6 +190,9 @@ def aadr_base(prev, mx5dr_version):
 # tools/build_package.py VERSION, or cars that have the same version keep the old code.
 CMUTUNE_SHIPPED = ('car', 'meters', 'patches', 'profiles', 'tools/build_package.py', 'tools/make_recipes.py',
                    'tools/sm_optimize.py', 'tools/make_entry.py')
+# folder notes inside those inputs that never reach the car (exact paths: meters/gui ships whole)
+CMUTUNE_NOT_SHIPPED = tuple(':(exclude)' + p for p in ('car/README.md', 'car/radio/README.md', 'meters/README.md',
+                                                       'patches/README.md'))
 
 
 def cmutune_version_at(rev):
@@ -262,7 +265,7 @@ def main():
     prev = a.prev_tag or previous_tag(a.version)
     if prev is None:
         raise SystemExit('no previous release tag; pass --prev-tag')
-    if git('diff', '--name-only', prev, 'HEAD', '--', *CMUTUNE_SHIPPED).strip() and \
+    if git('diff', '--name-only', prev, 'HEAD', '--', *CMUTUNE_SHIPPED, *CMUTUNE_NOT_SHIPPED).strip() and \
             cmutune_version == cmutune_version_at(prev):
         raise SystemExit(f'CMU TUNE inputs changed since {prev} but tools/build_package.py VERSION is still '
                          f'{cmutune_version}: cars on that version would keep the old code')

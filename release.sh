@@ -119,7 +119,7 @@ try:
         prev = rb.previous_tag(version)
         say('prev_release', prev or '')
         if prev:
-            changed = rb.git('diff', '--name-only', prev, 'HEAD', '--', *rb.CMUTUNE_SHIPPED).strip()
+            changed = rb.git('diff', '--name-only', prev, 'HEAD', '--', *rb.CMUTUNE_SHIPPED, *rb.CMUTUNE_NOT_SHIPPED).strip()
             say('version_bump', 'needed' if changed and bp.VERSION == rb.cmutune_version_at(prev) else 'ok')
         say('tree', rb.tree_state().replace('\n', '; '))
 except (Exception, SystemExit) as e:

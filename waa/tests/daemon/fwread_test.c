@@ -272,7 +272,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     p16(out + 24, 4 + 576), p16(out + 26, 3);
     uint8_t *d = out + 28;
     /* Installer fixed_row table (dcd8bf8f): 0xf7 and 0xf8. The public
-       PHASE1_KO.md signatures identify the simulated image. */
+       signatures (git show 98b3038b:PHASE1_KO.md, line 174) identify the simulated image. */
     uint32_t addr = sel == 7 ? 0x0000de5c : sel == 8 ? 0x00019318 : fwr_addr[sel];
     unsigned width = sel >= 7 ? 4 : fwr_width[sel];
     p16(d, 10), p16(d + 2, 1), p32(d + 4, addr + !strcmp(mode, "echo")), p32(d + 8, width);

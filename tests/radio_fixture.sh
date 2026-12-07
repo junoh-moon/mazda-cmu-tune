@@ -28,7 +28,7 @@ radio_fixture_mount_tools() {
     mkdir -p "$1"
 # the kernel's bind mount: "mount -o bind SRC DST" shows SRC's files at DST until umount (or the next boot)
 # The stock driver's request_firmware name and search folder come from
-# libexec/rules.d/50-firmware.rules and the stock helper trace (PHASE1_KO.md).
+# libexec/rules.d/50-firmware.rules and the stock helper trace (git show 98b3038b:PHASE1_KO.md, line 177).
 # Model a bind with both a live file view and stat's shared device/inode.
 cat > "$1/mount" <<'SH'
 #!/bin/sh

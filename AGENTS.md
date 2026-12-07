@@ -21,7 +21,7 @@ a drive record, a capture):
 The topics so far: AA DR (position and heading, tunnels, the garage start, the guard and its
 records), CMU TUNE (boot time and CPU, the Meters pages, the vehicle signals, the touch
 installer), wireless Android Auto (the radio, the session, the phone), and the items on the
-roadmap ("Goals" below, `PHASE1_KO.md`, `PHASE2_KO.md`).
+roadmap ("Goals" below; records in the folder READMEs).
 
 ## Goals
 
@@ -35,9 +35,10 @@ on this car, because the numbers are their claims.
 The CMU TUNE stages:
 
 1. **Internal optimisation.** Stop services this car cannot use, enlarge the browser cache, cut
-   boot time and memory pressure. Items G1-x, their baselines and state: `PHASE1_KO.md`.
+   boot time and memory pressure. Items G1-x, their baselines and state: `tools/README.md`,
+   `patches/README.md`, `car/README.md`.
 2. **A dashboard like Miatafy Meters.** Shipped as `Meters`. Items G2-x and the data limits:
-   `PHASE2_KO.md`.
+   `meters/README.md`.
 3. **UI conveniences (low priority).** G3-1 skip the start-up safety notice (shipped in CMU TUNE
    1.2.4, recipe item `menus`); G3-2 wrap-around in the main menu and lists; G3-3 a shorter
    commander-knob scroll delay; G3-4 menu beeps off (vehicle warning sounds stay); G3-5 skip the

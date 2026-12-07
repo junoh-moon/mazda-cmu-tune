@@ -1,8 +1,10 @@
-# 2단계: 대시보드 뷰어 (Meters 대응) — 조사 기록
+# Meters: 대시보드 뷰어 (CMU TUNE 2단계) — 조사와 구현 기록
+
+옛 `PHASE2_KO.md`(마지막 판은 커밋 a42976b1)에서 2026-12-07에 옮겼습니다.
 
 목표와 기준선은 §0에 있습니다. §1~4는 구현 전 조사와 시안이며, 실제 구현과 기록 형식은 §4-1·§4-2에 있습니다.
 
-## 0. 목표와 기준선 (2026-10-31에 세운 계획, GOALS_KO.md에서 옮김)
+## 0. 목표와 기준선 (2026-10-31에 세운 계획, 옛 GOALS_KO.md에서 옮김)
 
 Miatafy Meters가 같은 하드웨어와 펌웨어에서 밝힌 수준이 기준선입니다. 배포된 결과는 `Applications`의 `Meters`입니다.
 
@@ -161,11 +163,11 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 ## 2. 화면 그리기의 제약
 
 - 순정 HMI는 Opera Presto 2.12(Opera 12 계열, 2012)의 HTML/JS입니다. ES5만 되고 CSS는 `-o-` 접두사가 필요합니다.
-- Opera는 1번 코어(affinity 0x02)에 묶여 aap_service, carplayd, JVMM과 함께 돕니다. 부팅 3분 CPU 21초로 가장 큰 사용자입니다(PHASE1 §10).
+- Opera는 1번 코어(affinity 0x02)에 묶여 aap_service, carplayd, JVMM과 함께 돕니다. 부팅 3분 CPU 21초로 가장 큰 사용자입니다([car/README.md](../car/README.md) "부팅 핵심 경로").
 - Miatafy 문서에 따르면 Canvas 2D는 GPU 가속(Vega 백엔드)이고 일반 DOM은 가속이 아닙니다. **게이지는 Canvas로 그려야 합니다.** fps 수치는 어디에도 공개되지 않았습니다.
 - 데이터를 브라우저로 보내려면 로컬 브리지가 필요합니다. 순정 GUI도 WebSocket으로 MMUI와 통신합니다(`Websockets.js`). Miatafy도 "로컬 루프백 서비스에만 접속"한다고 밝힙니다.
 - 커뮤니티 SDK(CASDK)의 폴링은 약 1 Hz라 이 목적에 부족합니다(Miatafy 조사).
-- 개발 환경: 펌웨어 VM은 GPU(Vivante)가 없어 Opera를 띄울 수 없습니다(PHASE1 §9). 같은 Presto 엔진인 데스크톱 Opera 12.16에서 배치와 호환성은 볼 수 있습니다. 성능은 실차에서만 잴 수 있습니다.
+- 개발 환경: 펌웨어 VM은 GPU(Vivante)가 없어 Opera를 띄울 수 없습니다([vm/README.md](../vm/README.md)). 같은 Presto 엔진인 데스크톱 Opera 12.16에서 배치와 호환성은 볼 수 있습니다. 성능은 실차에서만 잴 수 있습니다.
 - 메뉴 등록: 우리는 이미 `systemApp.js`를 고쳐 메뉴 항목을 숨기고 있습니다. 같은 파일과 같은 차량 편집 방식(`car/textedit.awk`)으로 항목을 더할 수 있습니다(미확인, 설계 필요).
 
 ## 3. 사용성 조사
@@ -194,7 +196,7 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 
 ## 4. 설계안 (시안, 미구현)
 
-시안 화면: [design/meters_mockup.html](design/meters_mockup.html)
+시안 화면: [design/meters_mockup.html](../design/meters_mockup.html)
 
 ### 원칙
 1. 계기판에 없는 것을 보여 줍니다. ND 계기판에는 회전계·속도계가 있고 냉각수 온도계는 없습니다(저온·과열 경고등만).
@@ -304,7 +306,7 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 
 ## 4-2. FUEL 페이지 (0.7.5, 실차 미검증)
 
-화면: [design/meters_next_mockup.html](design/meters_next_mockup.html) 최종안 B4. 페이지 순서는 DRIVE → ENGINE → TRACE → VITALS → FUEL → QUIET(점 6개)입니다. 조작은 다른 페이지와 같고, FUEL에서 노브를 누르면 아무 일도 없습니다.
+화면: [design/meters_next_mockup.html](../design/meters_next_mockup.html) 최종안 B4. 페이지 순서는 DRIVE → ENGINE → TRACE → VITALS → FUEL → QUIET(점 6개)입니다. 조작은 다른 페이지와 같고, FUEL에서 노브를 누르면 아무 일도 없습니다.
 
 ### 출처
 - **연료·거리 카운터**: SMDB `vdm_vdt_current_data`의 `FuelPulse`, `Odocount`(스키마 `jci/smdb/vdm_vdt_current_data.xml`에서 이름 확인, int). ECU의 순환 카운터(CAN 0x420 바이트 2·1, VIP 0x107 묶음)이고 바뀔 때만 옵니다. VBS가 D-Bus로 보내기 전에 `VDM_UpdateCVD_FuelPulse`/`_Odocount`로 SMDB에 씁니다. 두 함수는 원시 값 0xFF를 "invalid"로 버립니다. **카운터는 0~254로 돕니다(0.7.6에서 확정)**: 0.7.5 실차 기록에서 두 카운터 모두 최대 254, 255는 한 번도 읽히지 않았고(`s255=0`), 256으로 감아 센 연료가 순정 `PID_Drv1AmntFuel_curr`보다 감길 때마다 약 1카운트씩 많았으며(약 32번 감기는 동안 8309 대 8278), 감기는 변화의 간격(`wrap_int`)이 평소 간격과 같았습니다(256으로 돈다면 두 배가 됨). 순정 트립 계산도 255로 감습니다.

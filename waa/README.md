@@ -24,6 +24,6 @@
 
 ## 관련 문서
 
-- 통합 설치와 `WIRELESS AA` 항목: [car/README.md](../car/README.md) "통합 설치기", 사용 안내 [INSTALL_KO.md](../INSTALL_KO.md)
+- 통합 설치와 `WIRELESS AA` 항목: [car/README.md](../car/README.md) "통합 설치기"
 - AA DR과의 경계: [aa-dr/docs/INTEROP_KO.md](../aa-dr/docs/INTEROP_KO.md)
 - 설계 근거와 역분석 기록은 공개 저장소에 없는 `private/research/` 아래에 있습니다.

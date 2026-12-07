@@ -4,7 +4,7 @@
 
 ## 측정과 실차 적용 (v0.1.2 실차 설치 확인, 2026-11-01)
 
-실차 절차: [INSTALL_KO.md](../INSTALL_KO.md). 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`).
+실차 절차: 아래 "통합 설치기". 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`).
 - 호스트 fixture: 메뉴 엔진 100/100(busybox 99, 동시 수정 시험 1건은 sync 내장이라 생략), 터치 75/75(busybox 74, sleep 대역 시험 1건 생략), 화면 JS 패치 15/15, 릴리즈 빌드 21/21.
 - **첫 실차 실행 (v0.1.2, 2026-11-01)**: 설치, mazda-aa-dr 재설치, 재시작, 화면 확인까지 모두 성공했습니다.
   - 다음 부팅에서 SM이 mazda-aa-dr의 trial 설정으로 떴고, 수집기도 실행됐습니다.
@@ -181,7 +181,7 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
 6. 5단계를 건너뛰었으면 우리가 SafeReboot합니다(기존 `safe_reboot`).
 
 그 밖의 두 갈래(지금 `car/touch.sh` 기준):
-- 이미 설치된 알려진 이전 판 AA 터치는 `LD_PRELOAD` 줄이 있어도 라이브러리만 바꾸는 UPDATE를 받습니다. 이 단계는 4단계(aa-dr) 뒤에 돌아, 앞 단계가 실패하면 되돌릴 것이 없습니다.
+- 이미 설치된 알려진 이전 판 AA 터치(oem-aa-mod 0.7.0~0.9.1)는 `LD_PRELOAD` 줄이 있어도 이미 깔린 라이브러리(2~3개)만 바꾸는 UPDATE를 받습니다(`libpatch.conf`와 sm 파일은 그대로). 이 단계는 4단계(aa-dr) 뒤에 돌아, 앞 단계가 실패하면 되돌릴 것이 없습니다.
 - USB에 무선 AA가 들어 있고 첫 화면의 `WIRELESS AA` 줄이 ADD면 INSTALL이 4단계에서 무선 AA를 켭니다(aa-dr 설치가 켜거나, aa-dr을 그대로 둘 때 TURN ON 한 번). CHECK면 터치 설치기가 따로 TURN ON을 하지 않습니다(같은 INSTALL에서 aa-dr이 갱신되며 무선 준비를 마치면 aa-dr 쪽에서 켜질 수 있습니다). 소유자가 꺼 둔 경우에는 끈 채로 둡니다.
 
 **실패하면**
@@ -229,3 +229,85 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
 - 버튼 하나로 CMU TUNE(menu 5)과 설치되어 있고 USB에도 있는 AA DR(trial 3)을 차례로 저장합니다. USB의 `logs-b<부팅번호 4자리 이상>-<부팅 ID 앞 8자>[-N]/` 아래에 성공한 항목의 `cmu-tune/`, `aa-dr/`가 생깁니다.
 - 각자의 "검증한 뒤에만 지우기" 규칙은 그대로 둡니다.
 - AA DR 마무리 성공은 이번 부팅의 AA DR을 일시 정지하며 무선도 이 부팅 동안 멈춥니다. 정지 여부가 불확실하면 따로 알립니다. 완전한 무선 저장은 재시작을 물으며, 불완전하면 저장을 다시 요청합니다. AA DR을 건너뛰면 결과만 보여 줍니다.
+
+### 설치, 업데이트 (차주가 하는 순서)
+
+옛 `INSTALL_KO.md`(마지막 판은 커밋 80e10ac2)에서 2026-12-07에 옮겼습니다.
+
+주차하고 엔진을 켠 상태에서 하십시오. 끝날 때까지 시동 버튼은 누르지 마십시오.
+
+1. USB를 꽂으십시오. 제목이 `CMU TUNE v…`인 창이 뜹니다. 이미 켜진 CMU에 꽂으면 약 10초, USB를 꽂은 채 시동을 걸면 CMU가 시작 작업으로 바빠 전원이 들어오고 약 1분 뒤입니다(차를 한 번만 읽게 된 판부터의 어림값입니다. 그 전에는 각각 15~23초, 약 75~85초였습니다). 창 본문은 다섯 줄까지만 보이므로(스크롤 안 됨) 모든 창을 다섯 줄 안에 맞췄습니다.
+   - 처음 네 줄에 각 구성요소의 지금 상태와 할 일이, 다섯째 줄에 `WIRELESS AA` 상태가 나옵니다. `ADD`(새로 설치, 무선은 켬), `UPDATE`(새 버전으로), `REPAIR`(멈춘 것을 다시 설치하거나 다시 등록), `OK`(그대로), `CHECK`(손댈 수 없어 건너뜀), 무선 줄의 `OFF`(직접 꺼 둠)입니다. 모든 줄은 화면 너비(36자) 안에 들어갑니다. 설치되지 않은 것은 `not installed`, 차에 USB보다 새 판이 있으면 `(newer)`, 이 USB에 그 부분이 없으면 `not on this USB` 또는 `no copy`로 나옵니다.
+2. 오른쪽 `INSTALL`을 누르십시오. 더 묻지 않고 바로 진행합니다.
+   - INSTALL 시점에 할 일이 모두 끝났으면 `Nothing to install.`, `Everything is up to date.`, `Nothing was changed.`가 나옵니다. 어떤 단계도 실행하거나 재시작하지 않습니다.
+3. `Installing N of M. Keep the USB in.`에서 N은 현재 단계, M은 이번 설치의 전체 단계 수입니다. USB를 빼거나 시동을 끄지 마십시오.
+4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다. DRIVE TOUCH가 있으면(목록에 `(restarts by itself)`) 마지막 단계에서 TouchTune이 스스로 재시작하므로 화면이 갑자기 꺼집니다. 정상입니다. TouchTune의 기록은 USB의 `third_party/touchtune/touchtune.log`에 남습니다.
+5. 화면이 돌아오면 1분 이상 그대로 두십시오. 자동 확인에는 같은 MMUI·Opera 프로세스가 60초 유지되고 이번 Opera의 화면 전환 완료 기록이 필요합니다. 첫 두 부팅에서는 버튼 입력으로도 확인할 수 있습니다.
+   - USB가 꽂혀 있으면 다시 뜨는 첫 창 오른쪽에 `SAVE LOGS`가 보입니다. 창만 닫으려면 왼쪽 `MORE` → `CLOSE`를 누르십시오. 저장 시에는 아래 "SAVE LOGS 자세히"를 따르십시오.
+6. USB를 빼고 Android Auto, 터치, 지도, HUD를 확인하십시오. 무선 AA가 켜져 있으면 휴대폰이 동글 없이 차와 무선으로 연결되고, 전에 쓰던 동글은 빼 둔 채로 둡니다. 무선 AA를 꺼 둔 상태라면 전에 쓰던 케이블이나 동글로 연결하십시오.
+
+모두 최신이면 이 통합 USB의 첫 창에는 다섯 상태 줄과 `MORE | WIRELESS AA | SAVE LOGS` 버튼이 나옵니다.
+
+### MORE와 TOOLS
+
+첫 창의 왼쪽 `MORE`를 누르면 `CLOSE`, `SAVE LOGS`, `TOOLS`가 나옵니다.
+- `CLOSE`: 아무것도 하지 않고 창을 닫습니다.
+- `SAVE LOGS`: 아래 SAVE LOGS와 같습니다. 설치할 것이 남아 있을 때도 여기서 기록을 저장할 수 있습니다.
+- `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
+  - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
+  - `REMOVE`: CMU TUNE을 원래대로 되돌리고 AA DR을 제거한 뒤, 둘이 차에 남긴 파일(기록, 설정 등)을 기록을 USB에 저장한 다음 지웁니다. 차의 AA DR이 이 USB보다 새 판이거나 이 USB에 AA DR이 없으면 AA DR은 그대로 둡니다(`AA DR stays`). AA TOUCH와 DRIVE TOUCH도 그대로 둡니다.
+    - 확인 창에서 다시 `REMOVE`를 누르십시오. 무선 AA를 쓴 흔적이 있으면 제거 뒤 `LATER | RESTART`를 묻습니다. `RESTART`를 누르십시오(`LATER`이면 남은 파일 정리가 다음 재시작 뒤로 미뤄집니다). 그 밖에는 바로 재시작합니다. 재시작할 때까지 USB를 꽂아 두십시오.
+    - **USB를 꽂아 둔 채로 두십시오.** 재시작 뒤 화면이 다시 떠서 기록을 USB에 저장하고, 남은 파일을 지우고, `Removal finished.`를 보여 줍니다. 그 창을 닫으면 끝입니다. 기록 저장이 안 된 쪽은 지우지 않습니다.
+    - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 이어서 지웁니다.
+    - `files NOT deleted`가 나오면 재시작한 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오.
+    - `kept, logs not saved`와 `... once the USB can be written` 또는 `It finishes when this USB is in again and can be written.`이 나오면 USB에 기록을 쓸 수 없었던 것입니다(가득 참). 다른 부분이 `files NOT deleted`여도 이때는 재시작을 권하지 않습니다. `It finishes when this USB is in again`이면 USB에 자리를 만든 뒤 다시 꽂으면 이어서 끝납니다. `... once the USB can be written`(`TOOLS, REMOVE again`)이면 자리를 만든 뒤 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오.
+    - `kept, logs not saved`와 `Saving the logs failed`가 나오면 USB가 아니라 차 쪽에서 기록을 꺼내지 못한 것입니다. `it tries again when this USB is in again`이면 다음에 USB를 꽂을 때 다시 시도하고, `TOOLS, REMOVE again tries again`이면 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오. 되풀이되면 `cmutune-touch-log.txt`를 보내 주십시오.
+
+- 다른 도구(옛 터치 모드 설치기, km/L 패치 등)를 따로 쓰시려면 먼저 `REMOVE`를 하십시오.
+
+### SAVE LOGS 자세히
+
+- `MORE` 안의 가운데 버튼은 언제나 쓸 수 있습니다. 모두 최신일 때는 첫 창의 오른쪽 버튼, 실패나 `Cannot install` 창에서도 오른쪽 버튼입니다.
+- CMU TUNE과 AA DR의 기록을 USB의 `logs-b<부팅 번호>-<boot id>` 폴더 하나에 모읍니다(차 시계가 매 부팅 1970년부터 시작해 날짜로는 겹칠 수 있음)(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
+- 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
+- 이번 부팅의 기록을 작성 중이면 기록기에 즉시 스냅샷을 요청하고 USB 복사를 바로 시작합니다. 복사 중에 기록이 완성되면 그 파일을 저장합니다. 요청을 받아 만든 기록에는 `snapshot_reason=save_logs`가 붙어 3분 시점 비교에서 뺄 수 있습니다.
+  - 기록을 아직 작성 중이면 지금까지의 내용을 `partial-…` 파일로 저장합니다. 결과 창에는 `CMU TUNE  partial`, USB의 `cmutune-touch-log.txt`에는 `cmu-tune=partial`이 남습니다. 부분 복사도 실패하면 `failed`가 나옵니다. 이번 부팅에 기록기가 돌지 않았으면 이번 부팅 기록 없이도 `saved`가 나옵니다.
+- AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 무선 AA를 쓰고 있었으면 먼저 `CANCEL | SAVE LOGS`로 묻고, 저장하면 무선 AA도 다음 시동까지 멈춥니다. 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다. 무선 기록이 다 저장되지 않았으면 `RESTART` 대신 `Wireless logs not complete`가 나오고 첫 창으로 돌아갑니다. 주차한 채 `SAVE LOGS`를 다시 누르십시오. 무선 없이 저장했는데 AA DR이 멈춘 것이 확인되지 않으면 `AA DR pause not confirmed`가 나옵니다. 단, AA DR이 안전장치로 이미 멈춘 상태였다면 재시작해도 켜지지 않으니 `MORE` → `TOOLS` → `REINSTALL`을 하십시오.
+- 기록을 보내 주실 때는 `logs-…` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
+
+### USB 준비 (PC)
+
+옛 `INSTALL_KO.md`(마지막 판은 커밋 80e10ac2)에서 2026-12-07에 옮겼습니다.
+
+1. 릴리즈의 `mazda-cmu-tune-v*.zip`을 받아 `.sha256`과 대조하십시오.
+2. ZIP 안의 **파일 전부**를 빈 FAT32 USB **최상위**에 복사하십시오. 폴더째 넣지 마십시오.
+   - USB 최상위에 `cmutune` 폴더, `third_party` 폴더, `CMUTUNE.ID`, `$(`로 시작하는 긴 이름의 `.up` 파일이 바로 보여야 합니다.
+   - Mac에서 복사하면 `._`로 시작하는 파일이 생깁니다. 두어도 됩니다.
+
+### 문제가 생겼을 때
+
+옛 `INSTALL_KO.md`(마지막 판은 커밋 80e10ac2)에서 2026-12-07에 옮겼습니다. 설치기 창을 쓸 수 없을 때의 수동 복구(`CMUTUNE-RESTORE` 빈 파일)가 여기 있습니다.
+
+- **`Stopped: … Not restarted.` 창이 뜰 때**(둘째 줄 `Why: …`는 멈춘 이유): 그 단계에서 멈춘 것입니다. 멈춘 뒤 CMU TUNE과 AA TOUCH를 INSTALL 전 상태로 되돌리려고 시도합니다. 단, DRIVE TOUCH 단계에서 멈췄을 때는 앞 단계를 그대로 둡니다. 창에는 INSTALL을 누르기 전과 비교해 **실제로 달라진 것만** 차에서 다시 읽어 보여 줍니다.
+  - `Nothing was changed.`: INSTALL 전과 같은 상태입니다.
+  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). `WIRELESS AA`는 다음 부팅에 쓸 무선 설정이 달라졌다는 뜻입니다. 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
+  - 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
+- **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
+  - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
+  - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
+  - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, USB에 압축 파일과 체크섬을 옮기고 내보내기 결과가 `export_exit=0`일 때만 AA DR을 다시 켭니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
+  - 처음 설치가 끊긴 AA DR은 첫 화면에 `failed > <판>`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
+- **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
+  - 화면이 두 부팅 연속 확인되지 않으면 세 번째 부팅에서 복원을 시도합니다. 복원한 파일은 다음 부팅부터 적용되며, 복원 작업은 재시작을 요청하지 않습니다. `rollback-*.txt`에서 `result=`와 경고를 함께 확인하십시오.
+  - 그 뒤 USB를 꽂으면 `CMU TUNE removed itself` 창이 한 번 뜹니다.
+  - 그 창이 `logs stay on car.`로 끝나면 기록을 USB에 옮기지 못한 것입니다(가득 찬 USB 등). 기록은 차에 남고 다음에 꽂을 때 다시 저장합니다. 창을 닫으면 첫 화면으로 이어지므로 `MORE`(`SAVE LOGS`, `TOOLS`)를 그대로 쓸 수 있습니다.
+- **화면이 계속 재시작되어 창을 누를 수 없을 때 (창 없이 원래대로)**:
+  1. PC에서 USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
+     - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오.
+     - Mac/Linux: USB 최상위에서 터미널을 열고 `touch ./CMUTUNE-RESTORE`
+  2. 주차하고 엔진을 켠 상태에서 USB를 꽂으십시오. 창은 뜨지 않습니다. CMU TUNE을 원래 파일로 되돌리고, 바뀐 것이 있고 모든 파일이 돌아왔을 때만 재시작합니다. 일부만 돌아왔으면 재시작하지 않으니 파일 이름을 되돌려 다시 꽂으십시오.
+  3. 쓸 수 있는 USB에서는 시작할 때 이름이 `CMUTUNE-RESTORE.done`으로 바뀝니다. 다시 하려면 이름을 되돌리십시오. 이름을 바꾸지 못하면 다음에 꽂을 때 다시 실행됩니다.
+  4. 진행 기록은 USB의 `cmutune-touch-log.txt`에 남습니다.
+- **`The last install or removal did not finish.` 창이 뜰 때** 오른쪽 `FIX`를 누르십시오. 원래 파일로 되돌리고 재시작합니다. `Fix did not finish.`가 나오면 재시작하지 않습니다. USB를 다시 꽂아 `FIX`를 한 번 더 누르고, 그래도 같으면 USB의 `cmutune-touch-log.txt`를 보내 주십시오.
+
+USB 터치 로그에는 화면 실행 환경 변수의 설정 여부와 무선 켜기 도우미의 종료 코드 및 판정을 남깁니다. 변수 값이나 도우미의 오류 메시지 원문은 저장하지 않습니다.

@@ -36,7 +36,19 @@ Meters가 포트 충돌을 감지하면 `meters.txt`의 `port … held:` 줄에 
 
 Meters의 DRIVE 화면에서 배경 캔버스를 쓸 수 없으면 직접 그리기로 전환합니다. 이때 기존 `meters.txt`의 `page` 줄에 `"gfx":"direct/원인"`이 붙습니다.
 
-목표는 [AGENTS.md](AGENTS.md)의 "Goals", 판마다의 상태는 GitHub 릴리즈 노트, 분석 기록은 각 폴더의 README([tools](tools/README.md), [patches](patches/README.md), [car](car/README.md), [vm](vm/README.md)), 실차 절차는 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다.
+목표는 [AGENTS.md](AGENTS.md)의 "Goals", 판마다의 상태는 GitHub 릴리즈 노트, 분석 기록은 각 폴더의 README([tools](tools/README.md), [patches](patches/README.md), [car](car/README.md), [vm](vm/README.md)), 차에서 쓰는 법과 복구는 [car/README.md](car/README.md)의 "통합 설치기"에 있습니다.
+
+### 차에서 달라지는 것
+
+옛 `INSTALL_KO.md`(마지막 판은 커밋 80e10ac2)에서 2026-12-07에 옮겼습니다.
+
+- 엔터테인먼트 메뉴에서 Aha, Stitcher, Pandora, SiriusXM, DAB, CD, DVD, TV 항목이 사라집니다. FM/AM, 블루투스, USB, Android Auto, AUX는 그대로입니다.
+- 시동 때의 경고 창(`Distraction may cause accidents...`)이 보이지 않습니다. 로고 화면이 이어지다가 바로 홈 화면으로 넘어갑니다(1.2.4부터. 그 전에는 경고 창이 잠깐 보였다가 넘어갔습니다). 그 순간 화면을 누르거나 노브를 돌려도 아무 일도 일어나지 않습니다.
+- 지난번에 Android Auto로 듣다가 시동을 끈 경우, 다음 시동에서 폰이 늦게 붙어도 60초 뒤 FM이 켜지지 않습니다. "다시 연결 중" 창도 뜨지 않고, 폰이 붙을 때까지 조용히 기다립니다(1.2.4부터). 다음은 그대로입니다: 재생 중 케이블이 빠지면 바로 그 전 출처(보통 FM)로 넘어갑니다. 기다리는 중에 엔터테인먼트 버튼을 누르면 FM이 나옵니다. FM을 직접 고르고 시동을 끄면 다음 시동은 FM으로 시작합니다.
+- 순정 음성 인식이 시동 뒤 약 40초 일찍 준비됩니다. SiriusXM을 끈 상태에서 위성 라디오용 음성 플러그인 두 개가 시작을 40초 붙잡던 것을, 두 파일의 이름을 바꿔 읽지 않게 했습니다(1.2.4부터, `REMOVE`하면 이름이 돌아옵니다).
+- 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다.
+- DRIVE TOUCH는 주행 중 화면 제한을 풉니다(TouchTune: `Common.js` 한 줄과 속도 제한 설정 두 개). 주행 중 순정 메뉴도 열리고, Android Auto에도 주행 제한이 약하게 전달됩니다. 운전에 주의하십시오.
+- AA TOUCH와 DRIVE TOUCH의 원본 저작권과 라이선스는 USB의 `third_party/` 폴더에 있습니다.
 
 ## 부팅 기록
 
@@ -96,7 +108,7 @@ ARM 빌드에는 Wi-Fi 드라이버의 부팅 시 사용 여부를 결정하는 
 릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 아래 "릴리즈 절차", 차에서 INSTALL이 도는 순서와 화면은 [car/README.md](car/README.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 화면 동작의 자세한 설명은 [INSTALL_KO.md](INSTALL_KO.md)에 있습니다(ZIP에는 넣지 않습니다. 화면만 보고 쓸 수 있어야 합니다).
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소와 다섯째 `WIRELESS AA`의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 화면 동작과 문제가 생겼을 때의 복구는 [car/README.md](car/README.md) "통합 설치기"에 있습니다. 통합 설치기의 사용 안내서는 ZIP에 넣지 않습니다. 화면만 보고 쓸 수 있어야 합니다.
 
 무선을 켠 차는 매 무선 시동에서 Android Auto에 60 fps 사본(`aac60`)을 먼저 쓰고, 쓸 수 없으면 30 fps 사본(`aac`), 둘 다 쓸 수 없으면 순정 설정(지원 배치에서는 60 fps)으로 시작합니다(`waa/shim/CONTROL.md`). 그래서 60 fps 제안만으로는 `aac60`이 선택됐는지 알 수 없고, 무선 내보내기의 shim 기록(`shim-log`)에서 `fps_trial used=`로 확인합니다. 그림 여러 장이 한꺼번에 늦게 도착하면 묵은 그림을 건너뛰는 따라잡기도 함께 들어 있습니다.
 

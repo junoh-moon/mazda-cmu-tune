@@ -73,7 +73,7 @@ def fetch(item, cache):
 def source_note(item):
     return (f"{item['name']} {item['version']} ({item['license']})\n"
             f"Source: {item['source']}\nArchive: {item['url']}\nsha256: {item['sha256']}\n"
-            'Bundled unmodified by mazda-cmu-tune; see NOTICE.md at the root of this USB.\n')
+            'Bundled unmodified by mazda-cmu-tune.\n')
 
 
 def stage_third_party(payloads):
@@ -293,9 +293,8 @@ def main():
         # the first screen's title, and where this build came from (inside the ZIP, not only the notes)
         title = a.version + ('-dev' if dirty else '')
         extra['cmutune/release.txt'] = (f'{title}\n'.encode(), 0o644)
-        # this repository's license and notices travel with the code they cover
+        # this repository's license travels with the code it covers
         extra['LICENSE.txt'] = (open(os.path.join(src, 'LICENSE'), 'rb').read(), 0o644)
-        extra['NOTICE.md'] = (open(os.path.join(src, 'NOTICE.md'), 'rb').read(), 0o644)
         cc_path = a.arm_cc if os.sep in a.arm_cc else (shutil.which(a.arm_cc) or '')
         if not os.path.isfile(cc_path):
             raise SystemExit(f'--arm-cc {a.arm_cc!r} not found')

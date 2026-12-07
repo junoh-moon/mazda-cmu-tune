@@ -201,9 +201,9 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 
 ## 라이선스
 
-[MIT](LICENSE). `aa-dr/` 포함 저장소 전체에 적용됩니다. 예외는 [NOTICE.md](NOTICE.md)에 있습니다.
+[MIT](LICENSE). `aa-dr/` 포함 저장소 전체에 적용됩니다. 예외는 다음과 같습니다.
 - `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
-- `aa-dr/packaging/usb-entry/`의 `run.js`는 라이선스가 없는 외부 저장소에서 온 것이라 MIT로 다시 허락하지 않습니다.
+- `aa-dr/packaging/usb-entry/`의 `run.js`와 MP3 제목 형식은 라이선스가 없는 외부 저장소에서 온 것이라 MIT로 다시 허락하지 않습니다.
 - AA DR에 든 OSM 터널 데이터베이스는 ODbL 1.0입니다([`aa-dr/packaging/MAP_DATA_NOTICE.md`](aa-dr/packaging/MAP_DATA_NOTICE.md)).
 
 v0.7.7까지는 GPL-3.0이었습니다. 저작자가 한 사람이라 2026-11-05에 MIT로 바꿨습니다.

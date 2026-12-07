@@ -2,7 +2,7 @@
 
 > Android Auto dead reckoning for first-generation Mazda Connect (NA 74.00.324A, 2019 MX-5 ND2): while the stock GPS is lost in tunnels or garages, it sends position, speed and heading estimates from the car's wheel and yaw sensors to Android Auto when its replacement conditions are met; the effect on the phone's map is not yet proven on the road.
 > It ships inside the cmu suite release of [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) (AA DR 1.0.25 in v1.6.14); start with [docs/STATUS_KO.md](docs/STATUS_KO.md).
-> The documentation is in Korean. License: MIT, with the exceptions in [NOTICE.md](../NOTICE.md).
+> The documentation is in Korean. License: MIT, with the exceptions in the root [README](../README.md#라이선스).
 
 **AA = Android Auto, DR = Dead Reckoning(추측항법).** 2019 MX-5 ND2의 1세대 Mazda Connect **NA 74.00.324A**에서 순정이 GPS를 잃은 동안(터널·지하) 차량 센서로 계산한 위치·속도를 Android Auto에 보냅니다.
 
@@ -89,4 +89,4 @@ Linux 호스트에 C/C++ 컴파일러, make, Python 3, Git, pkg-config, D-Bus �
 
 이 저장소에는 작성한 소스, 시험, 기술 해석, 검증 기록만 있습니다. OEM 펌웨어, 추출한 라이브러리·지도, 디스어셈블리 덤프, 개인 다운로드 링크, 차량 위치 로그, 도구체인, 미리 만든 설치 묶음은 빠져 있습니다. 대상을 식별할 수 있도록 펌웨어 해시와 좁은 호환 서명만 남깁니다. 가져온 원본의 신원은 `validation/source-import.json`에 있습니다.
 
-라이선스: MIT. 저장소의 [LICENSE](../LICENSE)와 [NOTICE.md](../NOTICE.md)의 예외(제3자 USB 진입 `run.js`, ODbL 터널 데이터베이스)를 보십시오. 참조한 프로젝트와 가져온 증거의 한계는 [PROVENANCE](docs/PROVENANCE.md)에 있습니다.
+라이선스: MIT. 저장소의 [LICENSE](../LICENSE)와 루트 [README](../README.md#라이선스)의 예외(제3자 USB 진입 `run.js`, ODbL 터널 데이터베이스)를 보십시오. 참조한 프로젝트와 가져온 증거의 한계는 [PROVENANCE](docs/PROVENANCE.md)에 있습니다.

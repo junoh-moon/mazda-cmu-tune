@@ -115,18 +115,17 @@ const put = (c, f) => { c._setFocus(f); c._setHighlight(f); };
   const D = '        // cmu-tune: ';
   const got = hunks(sl, pl).map((h) => ({ del: h.del, add: h.add }));
   const want = [
-    { del: ['    if (index < 0)'], add: [D + 'one turn ccw from the first coin goes to the last (the knob wraps)', '    if (index < 0)'] },
+    { del: [], add: [D + 'one turn ccw from the first coin goes to the last (the knob wraps)'] },
     { del: ['        index = 0;'], add: ['        index = 4;'] },
-    { del: ['    if (index > 4)'], add: [D + 'one turn cw from the last coin goes to the first (the knob wraps)', '    if (index > 4)'] },
+    { del: [], add: [D + 'one turn cw from the last coin goes to the first (the knob wraps)'] },
     { del: ['        index = 4;'], add: ['        index = 0;'] },
-    { del: [sl.find((l) => l.startsWith('MainMenuCtrl.prototype._fastTiltStep = function'))],
-      add: ['MainMenuCtrl.prototype._fastTiltStep = function()',
-        '    // cmu-tune: fast tilt stops at the ends instead of cycling',
-        '    if ((this._fastTiltDirection === -1 && this._getFocus() <= 0) ||',
-        '        (this._fastTiltDirection === 1 && this._getFocus() >= 4))',
-        '    {',
-        '        return;',
-        '    }'] },
+    { del: [], add: [
+      '    // cmu-tune: fast tilt stops at the ends instead of cycling',
+      '    if ((this._fastTiltDirection === -1 && this._getFocus() <= 0) ||',
+      '        (this._fastTiltDirection === 1 && this._getFocus() >= 4))',
+      '    {',
+      '        return;',
+      '    }'] },
   ];
   ok(JSON.stringify(got) === JSON.stringify(want),
     'patched: exactly the known edits changed the file (' + got.length + ' hunks at stock line '

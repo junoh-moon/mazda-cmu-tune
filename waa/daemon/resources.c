@@ -703,6 +703,7 @@ static struct {
     long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
     int opt;                              /* tcpi_options at the session's first lookup (-1 none) */
+    int opt_pending;                      /* the active row had no options to report */
     int64_t data_at;                      /* when the phone's last data arrived, from the newest answer (0 none) */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
     int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
@@ -1156,6 +1157,14 @@ static void *read_receiver(void *unused)
     return NULL;
 }
 
+static long diag_query(struct tcp_now *info, int *state, long *rmem);
+static int receiver_options(void)
+{
+    struct tcp_now t;
+    int state;
+    return diag_query(&t, &state, NULL) >= 0 && t.valid ? (int)t.options : -1;
+}
+
 int receiver_lookup_poll(void)
 {
     if (lookup.running) {
@@ -1163,6 +1172,8 @@ int receiver_lookup_poll(void)
         if (!lookup.discard) {
             conn = lookup.result;
             wl.misses = 0;
+            if (conn.lport && wl.on && wl.opt < 0)
+                wl.opt = receiver_options();
             if (lookup.running == ACCEPT_LOOKUP) {
                 swin_found(conn.lport != 0, lookup.cpu, lookup.wall);
                 if (!conn.lport && wl.on) lookup.requested = LINK_LOOKUP;
@@ -1273,7 +1284,6 @@ static void tcp_info_parse(struct tcp_now *n, const unsigned char *a, const unsi
    four-tuple (0: no answer for it: gone, or the listener answered). A connection the phone closed first is
    still answered (CLOSE_WAIT 8, LAST_ACK 9, with TCP_INFO), one the car closed first too (FIN_WAIT 4/5,
    TIME_WAIT 6 without it). */
-static long diag_query(struct tcp_now *info, int *state, long *rmem);
 long receiver_rxq(void)
 {
     return diag_query(&tcp_last, &wl_state, NULL);
@@ -2113,7 +2123,10 @@ static void link_minute(int full)
     int64_t end = wpp_now_ms();
     hfp_sample(end, 0, 1);
     int sco = hfp_coverage(wl.tcpx_at, end);
-    LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
+    char options[24] = "";
+    if (wl.opt_pending && wl.opt >= 0)
+        tcp_options(options, sizeof options);
+    LPRINT(" hfp=%c%s", sco < 0 ? '-' : sco ? '1' : '0', options);
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
@@ -2131,7 +2144,8 @@ static void link_minute(int full)
     /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
     long long stac[5];
     station_counters(stac);
-    if (*wl.sta && at < (int)sizeof row - 64) {
+    /* Reserve 44 bytes for sta, 13 for cpu_ms and 13 for the timestamp and newline. */
+    if (*wl.sta && at < (int)sizeof row - 70) {
         LPRINT(" sta=");
         for (unsigned i = 0; i < 5; i++)
             if (stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i])
@@ -2147,7 +2161,10 @@ static void link_minute(int full)
         LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
         wl.cpu_ms = ms;
     }
-    if (note("%s", row) && show_bca) {
+    int logged = note("%s", row);
+    if (logged && *options)
+        wl.opt_pending = 0;
+    if (logged && show_bca) {
         memcpy(wl.shown_bca, bca_status, sizeof bca_status);
         wl.have_bca = 1;
     }
@@ -2197,13 +2214,10 @@ static void link_start(void)
     if (!getrusage(RUSAGE_SELF, &self))
         wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
                     (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-    /* the connection's TCP options once a session (tcpi_options: timestamps, SACK, window scaling, ECN) */
-    struct tcp_now t;
-    int state;
-    wl.opt = -1;
+    /* A completed accept already has a tuple. A pending lookup reads the options when it installs one. */
+    wl.opt = conn.lport ? receiver_options() : -1;
     link_lookup();
-    if (diag_query(&t, &state, NULL) >= 0 && t.valid)
-        wl.opt = (int)t.options;
+    wl.opt_pending = wl.opt < 0;
     probe_off = 0;
     debugfs_start();
     fwr_session_start(wl.debugfs, wl.phy); /* before station_rows: its first association's peer row */
@@ -2215,8 +2229,8 @@ static void link_start(void)
     swin_active(wl.last_ms);
 }
 
-/* tcpopt: the receiver connection's tcpi_options at a wireless session's start, on its active resources
-   row (ts timestamps, sack, ws window scaling, ecn; - none of them, ? no answer): a spurious timeout is
+/* tcpopt: the receiver connection's tcpi_options on the active resources row or, if learned later, the next
+   link row (ts timestamps, sack, ws window scaling, ecn; - none of them, ? no answer): a spurious timeout is
    told by timestamps (TCPSpuriousRTOs), a needless retransmission by SACK's DSACK (TCPDSACKRecv). */
 static void tcp_options(char *out, size_t cap)
 {

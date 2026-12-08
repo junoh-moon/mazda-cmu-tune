@@ -1631,7 +1631,7 @@ touch_run 1 0
 checkv 'declined boot makes the provenance of retained sm_argv clear' \
     'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \
     'grep "wireless: launch" "$LOG_U"'
-rm -f "$G/waa-startup" "$WD/launch.log"
+rm -f "$G/waa-startup"; printf 'wireless configuration selected but the daemon was not started: sm_argv\n' > "$WD/launch.log"
 touch_run 1 0
 checkv 'missing startup file does not present a known old sm_argv as current' \
     'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \

@@ -14,7 +14,20 @@ const FUNCS = ['_showFocus', '_handleMCDown', '_handleMCUp', '_handleMCCW', '_ha
   '_getFocussedIndex', '_getRelativeFocussedIndex', '_realToRelativeIndex', '_relativeToRealIndex',
   '_scrollTo', '_performScroll', '_animateScroll', '_setTopListItem', '_getSnapPosition',
   '_scrollDownOne', '_scrollUpOne', '_getNearestEnabledItemByDirection', '_hideFocus', 'hasDataList',
-  '_checkScrollable', '_scrollerAnimationEnd'];
+  '_checkScrollable', '_scrollerAnimationEnd', '_displayWithoutText', 'handleControllerEvent'];
+
+// the setTimeout/setInterval of the stock tilt-hold scheduling, recorded so a test can fire a
+// hold (its first step and its interval) or see a timer cancelled
+function fakeTimers() {
+  const pending = [];
+  return {
+    pending: pending,
+    setTimeout(fn, ms) { pending.push({ fn: fn, ms: ms, cleared: false }); return pending.length; },
+    clearTimeout(id) { if (pending[id - 1]) pending[id - 1].cleared = true; },
+    setInterval(fn, ms) { pending.push({ fn: fn, ms: ms, interval: true, cleared: false }); return pending.length; },
+    clearInterval(id) { if (pending[id - 1]) pending[id - 1].cleared = true; },
+  };
+}
 
 function extract(src, name) {
   const head = 'List2Ctrl.prototype.' + name + ' = function';
@@ -32,9 +45,15 @@ function element() {
 
 // A control as the stock file sees it: n items, the disabled ones in `disabled`, initial focus
 // placed the way a real move places it (absolute _showFocus, which also scrolls it on screen).
-function build(path, n, visibleItems, disabled, focus) {
+// opts.unloaded lists placeholder rows like the phone book's not-yet-loaded contacts (text1
+// empty, a normal itemStyle). handleControllerEvent and the stock scheduling around it are the
+// real code; the methods it calls for effects the tests do not check are stubs on the control.
+function build(path, n, visibleItems, disabled, focus, opts) {
   const src = fs.readFileSync(path, 'latin1');
-  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {} } };
+  const timers = fakeTimers();
+  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {} },
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval };
   vm.createContext(ctx);
   vm.runInContext('function List2Ctrl() {}', ctx);
   vm.runInContext(FUNCS.map((f) => extract(src, f)).join('\n'), ctx);
@@ -45,8 +64,12 @@ function build(path, n, visibleItems, disabled, focus) {
     _showFocusAnimation: false, _lastItemWithFocus: null, _prevTopItem: 0, _scrollNature: '',
     _inScroll: false, _VENDOR: 'webkit', scrollerAnimationEndCallback: null,
     _topItem: 0, _isScrollable: false,   // set up as the real control does before the first paint
+    _inDrag: false, _inSecondaryMulticontroller: false, _lastControllerEvent: '',
+    _itemsWithNoText: ['style28'],
     properties: { itemHeight: 79, visibleItems: visibleItems, scrollingDuringLoading: true,
-      enableItemRequestOnScroll: false },
+      enableItemRequestOnScroll: false,
+      autoscrollTier1Timeout: 1500, autoscrollTier1Interval: 300,
+      autoscrollTier2Timeout: 3000, autoscrollTier2Interval: 100 },
     dataList: { items: [], itemCount: n, itemCountKnown: true },
     scroller: { offsetTop: 0, style: {}, addEventListener() {}, removeEventListener() {} },
     items: [],
@@ -54,9 +77,17 @@ function build(path, n, visibleItems, disabled, focus) {
     _setLetterIndexPosition() {},   // letter index mode is stock and not exercised here
     _updateScrollIndicator() {},    // the scrollbar drawing
     _updateRange() {},              // the DOM window refill
+    _itemRemoveHit() {}, _indexRemoveHit() {}, _beep() {}, _scheduleLetterIndexSelect() {},
+    _scrollDownPage() {}, _scrollUpPage() {}, _reorderItemDown() {}, _reorderItemUp() {},
+    _showFocusLetterIndex() {}, _getFocussedLetterIndex() { return 0; },
+    _requestMoreCalls: [],   // the ask for a not-yet-loaded row's data, recorded
+    _requestMore(i, d) { this._requestMoreCalls.push([i, d]); },
   };
   for (let i = 0; i < n; i++) {
-    ctrl.dataList.items.push({ disabled: disabled.indexOf(i) >= 0, text1Id: 'item' + i });
+    if (opts && opts.unloaded && opts.unloaded.indexOf(i) >= 0)
+      ctrl.dataList.items.push({ disabled: false, text1: '', itemStyle: 'style01' });
+    else
+      ctrl.dataList.items.push({ disabled: disabled.indexOf(i) >= 0, text1Id: 'item' + i });
     ctrl.items.push({ ref: i, domElt: element() });
   }
   for (const f of FUNCS) ctrl[f] = vm.runInContext('List2Ctrl.prototype.' + f, ctx);
@@ -64,6 +95,7 @@ function build(path, n, visibleItems, disabled, focus) {
   ctrl._maxScrollY = -Math.max(0, n - visibleItems) * ctrl.properties.itemHeight;
   ctrl._checkScrollable();
   if (focus != null) ctrl._showFocus(focus);
+  ctrl._timers = timers;
   return ctrl;
 }
 
@@ -115,27 +147,94 @@ for (const [name, path] of [['stock', stockPath], ['patched', patPath]]) {
   p2._handleMCCCW();
   ok(at(p2) === 19 && p2._topItem === 14, 'patched: rotate up at the first item goes to the last, list jumps to the bottom');
   const s3 = build(stockPath, 20, 6, [], 19), p3 = build(patPath, 20, 6, [], 19);
-  s3._handleMCDown();
+  s3.handleControllerEvent('downStart'); s3.handleControllerEvent('down');
   ok(at(s3) === 19, 'stock: single tilt down at the last item stays there');
-  p3._handleMCDown();
+  p3.handleControllerEvent('downStart'); p3.handleControllerEvent('down');
   ok(at(p3) === 0 && p3._topItem === 0, 'patched: single tilt down at the last item wraps to the first');
   const s4 = build(stockPath, 20, 6, [], 0), p4 = build(patPath, 20, 6, [], 0);
-  s4._handleMCUp();
+  s4.handleControllerEvent('upStart'); s4.handleControllerEvent('up');
   ok(at(s4) === 0, 'stock: single tilt up at the first item stays there');
-  p4._handleMCUp();
+  p4.handleControllerEvent('upStart'); p4.handleControllerEvent('up');
   ok(at(p4) === 19 && p4._topItem === 14, 'patched: single tilt up at the first item wraps to the last');
 }
 
-// 3. held tilt auto-scroll never wraps (patched): it may cross once (the press was a single step),
-//    but the interval that follows never wraps again, so a long hold cannot go round for ever.
+// 3. a tilt press at an end defers its wrap to the release (G3-2 review): a quick release wraps,
+//    a tilt held past the stock tier-1 threshold keeps the end. The held auto-scroll itself (the
+//    stock first step and the interval) never wraps, so a long hold cannot go round for ever.
+const fire = (c, ms) => {   // a held tilt: the stock tier-1 timeout fires once...
+  for (const t of c._timers.pending) if (!t.cleared && !t.interval && t.ms === ms) t.fn();
+  return c;
+};
+const ticks = (c, ms, k) => {   // ...and its interval steps k times
+  for (const t of c._timers.pending) if (!t.cleared && t.interval && t.ms === ms)
+    for (let i = 0; i < k; i++) t.fn();
+  return c;
+};
 {
+  const q = build(patPath, 20, 6, [], 19);
+  q.handleControllerEvent('downStart');              // the press
+  ok(at(q) === 19, 'patched: the press of a tilt at the end does not move yet');
+  q.handleControllerEvent('down');                   // the release, before the hold threshold
+  ok(at(q) === 0 && q._topItem === 0, 'patched: a quick release after the press wraps to the first');
+  const q2 = build(patPath, 20, 6, [], 0);
+  q2.handleControllerEvent('upStart');
+  ok(at(q2) === 0, 'patched: the press of a tilt up at the first item does not move yet');
+  q2.handleControllerEvent('up');
+  ok(at(q2) === 19 && q2._topItem === 14, 'patched: a quick release up wraps to the last item');
   const h = build(patPath, 20, 6, [], 19);
-  h._handleMCDown();                                 // downStart: the single step wraps to 0
-  ok(at(h) === 0, 'patched: the press of a held tilt at the end wraps once');
-  const seen = [];
-  for (let i = 0; i < 40; i++) { h._handleMCDown(true); seen.push(at(h)); }
-  ok(seen[seen.length - 1] === 19, 'patched: the held tilt auto-scroll ends at the last item again');
-  ok(seen.indexOf(0) < 0, 'patched: the interval never wraps back to the first item');
+  h.handleControllerEvent('downStart');
+  ok(at(h) === 19, 'patched: the press of a held tilt at the end does not move yet');
+  fire(h, 1500);                                     // held: the stock tier-1 first step
+  ticks(h, 300, 40);                                 // and the interval that follows
+  ok(at(h) === 19 && h._topItem === 14, 'patched: a tilt held past the threshold keeps the end');
+  h.handleControllerEvent('down');                   // released after the hold
+  ok(at(h) === 19 && h._topItem === 14, 'patched: releasing after the hold still keeps the end');
+  const m = build(patPath, 20, 6, [], 10);
+  m.handleControllerEvent('downStart');
+  fire(m, 1500); ticks(m, 300, 40);
+  ok(at(m) === 19 && m._topItem === 14, 'patched: a held tilt from the middle scrolls to the last item and stops');
+}
+
+// 3b. finding 2: a wrap target that is in the list but not loaded yet (the phone book's
+//     placeholder rows) is asked for its data, and the focus stays until it arrives; the next
+//     step then wraps into the filled row.
+{
+  const p = build(patPath, 20, 6, [], 19, { unloaded: [0] });
+  p._handleMCCW();                                   // rotate cw: the wrap target 0 is unloaded
+  ok(at(p) === 19 && p._topItem === 14, 'patched: an unloaded wrap target below is not entered yet');
+  ok(p._requestMoreCalls.length === 1 && p._requestMoreCalls[0][0] === 0 && p._requestMoreCalls[0][1] === 'down',
+    'patched: the unloaded wrap target below asked for its data');
+  p.dataList.items[0].text1 = 'Contact 0';           // the data arrived
+  p._handleMCCW();
+  ok(at(p) === 0 && p._topItem === 0, 'patched: the next step down wraps to the filled row');
+  const u = build(patPath, 20, 6, [], 0, { unloaded: [19] });
+  u._handleMCCCW();                                  // rotate ccw: the wrap target 19 is unloaded
+  ok(at(u) === 0 && u._topItem === 0, 'patched: an unloaded wrap target above is not entered yet');
+  ok(u._requestMoreCalls.length === 1 && u._requestMoreCalls[0][0] === 19 && u._requestMoreCalls[0][1] === 'up',
+    'patched: the unloaded wrap target above asked for its data');
+  u.dataList.items[19].text1 = 'Contact 19';
+  u._handleMCCCW();
+  ok(at(u) === 19 && u._topItem === 14, 'patched: the next step up wraps to the filled row');
+}
+
+// 3c. finding 3: the wrap fires when no enabled item remains in the direction, not only at the
+//     index ends; the target is the first/last enabled item at the other end; a list with one
+//     enabled item does not move.
+{
+  const a = build(patPath, 20, 6, [17, 18, 19], 16);
+  a._handleMCCW();                                   // rotate down: 17..19 disabled, nothing below
+  ok(at(a) === 0 && a._topItem === 0, 'patched: rotate down from the last enabled item wraps to the first');
+  const b = build(patPath, 20, 6, [0, 1, 2, 3], 4);
+  b._handleMCCCW();                                  // rotate up: 0..3 disabled, nothing above
+  ok(at(b) === 19 && b._topItem === 14, 'patched: rotate up from the first enabled item wraps to the last');
+  const g = build(patPath, 20, 6, [17, 18], 16);
+  g._handleMCCW();
+  ok(at(g) === 19 && g._topItem === 14, 'patched: an enabled item below a disabled gap is reached as stock does');
+  const one = build(patPath, 20, 6, [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], 4);
+  one._handleMCCW();
+  ok(at(one) === 4, 'patched: rotate down with one enabled item stays on it');
+  one._handleMCCCW();
+  ok(at(one) === 4, 'patched: rotate up with one enabled item stays on it');
 }
 
 // 4. disabled targets (patched): the wrap lands on the first/last enabled item, never on a
@@ -198,69 +297,134 @@ for (const [name, path] of [['stock', stockPath], ['patched', patPath]]) {
     return out;
   };
   const sl = stock.split('\n'), pl = pat.split('\n');
-  const D = '                // cmu-tune: one more step ';
   const got = hunks(sl, pl).map((h) => ({ del: h.del, add: h.add }));
-  const downBlock = [
-    D + 'down from the last item goes to the first enabled item (the knob wraps)',
-    '                if (true !== autoScroll && this.dataList.itemCount > 1 && lastFocussedIndex+1 > this.dataList.itemCount-1)',
-    '                {',
-    '                    var cmutuneFirst = 0;',
-    '                    while (this.dataList.items[cmutuneFirst].disabled)',
-    '                    {',
-    '                        if (cmutuneFirst >= this.dataList.itemCount-1) { cmutuneFirst = -1; break; }',
-    '                        cmutuneFirst++;',
-    '                    }',
-    '                    if (cmutuneFirst >= 0)',
-    '                    {',
-    '                        nextRealFocussedIndex = cmutuneFirst;',
-    '                        this._scrollTo(cmutuneFirst, 0);   // the item at the top of the screen',
-    '                    }',
-    '                }'];
-  const upBlock = [
-    D + 'up from the first item goes to the last enabled item (the knob wraps)',
-    '                if (true !== autoScroll && this.dataList.itemCount > 1 && lastFocussedIndex-1 < 0)',
-    '                {',
-    '                    var cmutuneLast = this.dataList.itemCount-1;',
-    '                    while (this.dataList.items[cmutuneLast].disabled)',
-    '                    {',
-    '                        if (cmutuneLast <= 0) { cmutuneLast = -1; break; }',
-    '                        cmutuneLast--;',
-    '                    }',
-    '                    if (cmutuneLast >= 0)',
-    '                    {',
-    '                        nextRealFocussedIndex = cmutuneLast;',
-    '                        this._scrollTo(cmutuneLast + 1 - this.properties.visibleItems, 0);   // the item at the bottom of the screen',
-    '                    }',
-    '                }'];
-  const want = [
+  const hold = (dir) => dir === 'Down' ? [
     { del: ['                            this._handleMCDown();                                                       // do the first scroll down'],
       add: ['                            this._handleMCDown(true);                                                   // do the first scroll down'] },
     { del: ['                            this._tiltHoldIntervalId = setInterval(this._handleMCDown.bind(this), this.properties.autoscrollTier1Interval); // schedule auto scroll down for first tier'],
       add: ['                            this._tiltHoldIntervalId = setInterval(this._handleMCDown.bind(this, true), this.properties.autoscrollTier1Interval); // schedule auto scroll down for first tier'] },
+  ] : [
     { del: ['                            this._handleMCUp();                                                       // do the first scroll up'],
       add: ['                            this._handleMCUp(true);                                                   // do the first scroll up'] },
     { del: ['                            this._tiltHoldIntervalId = setInterval(this._handleMCUp.bind(this), this.properties.autoscrollTier1Interval); // schedule auto scroll up for first tier'],
       add: ['                            this._tiltHoldIntervalId = setInterval(this._handleMCUp.bind(this, true), this.properties.autoscrollTier1Interval); // schedule auto scroll up for first tier'] },
-    { del: ['List2Ctrl.prototype._handleMCDown = function()'],
-      add: ['List2Ctrl.prototype._handleMCDown = function(autoScroll)'] },
-    { del: ["                    this._showFocus('down');"],
-      add: ["                    this._showFocus('down', undefined, undefined, undefined, autoScroll);"] },
-    { del: ["                    this._showFocus('down');"],
-      add: ["                    this._showFocus('down', undefined, undefined, undefined, autoScroll);"] },
-    { del: ['List2Ctrl.prototype._handleMCUp = function()'],
-      add: ['List2Ctrl.prototype._handleMCUp = function(autoScroll)'] },
-    { del: ["                    this._showFocus('up');"],
-      add: ["                    this._showFocus('up', undefined, undefined, undefined, autoScroll);"] },
-    { del: ["                    this._showFocus('up');"],
-      add: ["                    this._showFocus('up', undefined, undefined, undefined, autoScroll);"] },
-    { del: [sl.find((l) => l.startsWith('List2Ctrl.prototype._showFocus = function'))],
-      add: ['List2Ctrl.prototype._showFocus = function(item, allowOffscreen, simulationMode, abortMode, autoScroll)'] },
-    { del: [], add: downBlock },
-    { del: [], add: upBlock },
   ];
-  ok(JSON.stringify(got) === JSON.stringify(want),
+  const rel = (dir) => [
+    { del: [], add: [
+      '                    // cmu-tune: a quick release performs the wrap its press deferred (G3-2)',
+      "                    if (this._cmutuneWrapPending === '" + dir.toLowerCase() + "')",
+      '                    {',
+      '                        this._cmutuneWrapPending = null;',
+      "                        this._showFocus('" + dir.toLowerCase() + "');",
+      '                    }',
+      ''] }];
+  const sig = (fn) => [
+    { del: ['List2Ctrl.prototype._handleMC' + fn + ' = function()'],
+      add: ['List2Ctrl.prototype._handleMC' + fn + ' = function(autoScroll)'] },
+    { del: [], add: ['    if (true === autoScroll) { this._cmutuneWrapPending = null; }   // cmu-tune: a held tilt keeps the end'] },
+  ];
+  const knob = (dir) => [
+    { del: ["                    this._showFocus('" + dir.toLowerCase() + "');"],
+      add: ["                    this._cmutunePress = (true === autoScroll) ? null : '" + dir.toLowerCase() + "';",
+            "                    this._showFocus('" + dir.toLowerCase() + "', undefined, undefined, undefined, autoScroll);"] },
+    { del: ["                    this._showFocus('" + dir.toLowerCase() + "');"],
+      add: ["                    this._cmutunePress = (true === autoScroll) ? null : '" + dir.toLowerCase() + "';",
+            "                    this._showFocus('" + dir.toLowerCase() + "', undefined, undefined, undefined, autoScroll);"] },
+  ];
+  const downBlock = [
+    '                // cmu-tune: nothing enabled below -> the knob wraps to the first enabled item (G3-2)',
+    '                if (true !== autoScroll && this.dataList.itemCount > 1)',
+    '                {',
+    '                    var cmutunePress = this._cmutunePress;',
+    '                    this._cmutunePress = null;',
+    '                    var cmutuneScan = -1;',
+    '                    var cmutuneI;',
+    '                    for (cmutuneI = lastFocussedIndex+1; cmutuneI < this.dataList.itemCount; cmutuneI++)',
+    '                    {',
+    '                        if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneScan = cmutuneI; break; }',
+    '                    }',
+    '                    if (cmutuneScan < 0)',
+    '                    {',
+    '                        var cmutuneTarget = -1;',
+    '                        for (cmutuneI = 0; cmutuneI < this.dataList.itemCount; cmutuneI++)',
+    '                        {',
+    '                            if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneTarget = cmutuneI; break; }',
+    '                        }',
+    '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)',
+    '                        {',
+    '                            var cmutuneItem = this.dataList.items[cmutuneTarget];',
+    "                            if (cmutuneItem.text1 == '' && this._displayWithoutText(cmutuneItem))",
+    '                            {',
+    '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives',
+    "                                this._requestMore(cmutuneTarget, 'down');",
+    '                            }',
+    "                            else if (cmutunePress === 'down')",
+    '                            {',
+    '                                // cmu-tune: the press waits for the release; a hold keeps the end',
+    "                                this._cmutuneWrapPending = 'down';",
+    '                            }',
+    '                            else',
+    '                            {',
+    '                                nextRealFocussedIndex = cmutuneTarget;',
+    '                                this._scrollTo(cmutuneTarget, 0);   // the item at the top of the screen',
+    '                            }',
+    '                        }',
+    '                    }',
+    '                }'];
+  const upBlock = [
+    '                // cmu-tune: nothing enabled above -> the knob wraps to the last enabled item (G3-2)',
+    '                if (true !== autoScroll && this.dataList.itemCount > 1)',
+    '                {',
+    '                    var cmutunePress = this._cmutunePress;',
+    '                    this._cmutunePress = null;',
+    '                    var cmutuneScan = -1;',
+    '                    var cmutuneI;',
+    '                    for (cmutuneI = lastFocussedIndex-1; cmutuneI >= 0; cmutuneI--)',
+    '                    {',
+    '                        if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneScan = cmutuneI; break; }',
+    '                    }',
+    '                    if (cmutuneScan < 0)',
+    '                    {',
+    '                        var cmutuneTarget = -1;',
+    '                        for (cmutuneI = this.dataList.itemCount-1; cmutuneI >= 0; cmutuneI--)',
+    '                        {',
+    '                            if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneTarget = cmutuneI; break; }',
+    '                        }',
+    '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)',
+    '                        {',
+    '                            var cmutuneItem = this.dataList.items[cmutuneTarget];',
+    "                            if (cmutuneItem.text1 == '' && this._displayWithoutText(cmutuneItem))",
+    '                            {',
+    '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives',
+    "                                this._requestMore(cmutuneTarget, 'up');",
+    '                            }',
+    "                            else if (cmutunePress === 'up')",
+    '                            {',
+    '                                // cmu-tune: the press waits for the release; a hold keeps the end',
+    "                                this._cmutuneWrapPending = 'up';",
+    '                            }',
+    '                            else',
+    '                            {',
+    '                                nextRealFocussedIndex = cmutuneTarget;',
+    '                                this._scrollTo(cmutuneTarget + 1 - this.properties.visibleItems, 0);   // the item at the bottom of the screen',
+    '                            }',
+    '                        }',
+    '                    }',
+    '                }'];
+  const want = [].concat(
+    hold('Down'), rel('Down'),
+    hold('Up'), rel('Up'),
+    sig('Down'), knob('Down'),
+    sig('Up'), knob('Up'),
+    [{ del: [sl.find((l) => l.startsWith('List2Ctrl.prototype._showFocus = function'))],
+       add: ['List2Ctrl.prototype._showFocus = function(item, allowOffscreen, simulationMode, abortMode, autoScroll)'] }],
+    [{ del: [], add: downBlock }, { del: [], add: upBlock }]);
+  const firstBad = got.findIndex((g, k) => JSON.stringify(g) !== JSON.stringify(want[k]));
+  ok(firstBad < 0,
     'patched: exactly the known edits changed the file (' + got.length + ' hunks at stock line '
-      + hunks(sl, pl).map((h) => sl.indexOf(h.del[0]) + 1).join(',') + ')');
+      + hunks(sl, pl).map((h) => sl.indexOf(h.del[0]) + 1).join(',') + ')'
+      + (firstBad < 0 ? '' : '; first wrong hunk ' + firstBad + ' got '
+        + JSON.stringify(got[firstBad]) + ' want ' + JSON.stringify(want[firstBad])));
 }
 
 process.exit(bad ? 1 : 0);

@@ -66,43 +66,62 @@ def opera_recipe():
 
 def list2wrap_recipe():
     # the two knob calls of each tilt handler are identical lines: the first goes in a region
-    # bounded by the unique comments around it, the second is then the only one left in the file
-    return ('# G3-2 the knob wraps on List2 lists: one step past the first/last item goes to the\n'
-            '# first/last enabled one and the list jumps with it; held tilt still stops at the end (car/textedit.awk)\n'
+    # bounded by the unique comments around it, the second is then the only one left in the file.
+    # The _handleMCDown/_handleMCUp entry rows are region-bounded because a bare `{` line is not
+    # unique in the file; the down and up letter-index comments differ in indent, so each bounds
+    # its own handler. The release rows replace the whole `this._tiltHoldIntervalId = null;`
+    # line inside the release case (the same line also exists in the start case, hence the region).
+    return ('# G3-2 the knob wraps on List2 lists: one step past the first/last enabled item goes to\n'
+            '# the other end and the list jumps with it; a tilt press defers its wrap to the release,\n'
+            '# a hold past the stock threshold keeps the end, and a wrap target that is not loaded yet\n'
+            '# is asked for its data instead (car/textedit.awk)\n'
             + row('line', '-', '-', lw.SHOW_SIG, lw.SHOW_SIG_NEW)
             + row('line', '=' + lw.DOWN_ANCHOR.rstrip('\n'), '^};', lw.DOWN_ANCHOR.rstrip('\n'),
                   (lw.DOWN_ANCHOR + lw.DOWN_BLOCK).rstrip('\n'))
             + row('line', '=' + lw.UP_ANCHOR.rstrip('\n'), '^};', lw.UP_ANCHOR.rstrip('\n'),
                   (lw.UP_ANCHOR + lw.UP_BLOCK).rstrip('\n'))
             + row('line', '-', '-', lw.DOWN_SIG, lw.DOWN_SIG_NEW)
+            + row('line', '=' + lw.DOWN_SIG_NEW, '=' + lw.DOWN_ENTRY_END.rstrip('\n'),
+                  '{', ('{\n' + lw.DOWN_ENTRY).rstrip('\n'))
             + row('line', '=' + lw.DOWN_FIRST_FREE.rstrip('\n'), '=' + lw.DOWN_AT_END.rstrip('\n'),
                   lw.DOWN_CALLS.rstrip('\n'), lw.DOWN_CALLS_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.DOWN_CALLS.rstrip('\n'), lw.DOWN_CALLS_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.UP_SIG, lw.UP_SIG_NEW)
+            + row('line', '=' + lw.UP_SIG_NEW, '=' + lw.UP_ENTRY_END.rstrip('\n'),
+                  '{', ('{\n' + lw.UP_ENTRY).rstrip('\n'))
             + row('line', '=' + lw.UP_FIRST_FREE.rstrip('\n'), '=' + lw.UP_AT_BEGIN.rstrip('\n'),
                   lw.UP_CALLS.rstrip('\n'), lw.UP_CALLS_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.UP_CALLS.rstrip('\n'), lw.UP_CALLS_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.FIRST_DOWN.rstrip('\n'), lw.FIRST_DOWN_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.INTERVAL_DOWN.rstrip('\n'), lw.INTERVAL_DOWN_NEW.rstrip('\n'))
             + row('line', '-', '-', lw.FIRST_UP.rstrip('\n'), lw.FIRST_UP_NEW.rstrip('\n'))
-            + row('line', '-', '-', lw.INTERVAL_UP.rstrip('\n'), lw.INTERVAL_UP_NEW.rstrip('\n')))
+            + row('line', '-', '-', lw.INTERVAL_UP.rstrip('\n'), lw.INTERVAL_UP_NEW.rstrip('\n'))
+            + row('line', '=' + lw.REL_DOWN_START.rstrip('\n'), '=' + lw.REL_END.rstrip('\n'),
+                  lw.REL_CLEAR.rstrip('\n'), lw.REL_PERFORM_DOWN.rstrip('\n'))
+            + row('line', '=' + lw.REL_UP_START.rstrip('\n'), '=' + lw.REL_END.rstrip('\n'),
+                  lw.REL_CLEAR.rstrip('\n'), lw.REL_PERFORM_UP.rstrip('\n')))
 
 
 def mainmenuwrap_recipe():
-    # after the first clamp swaps 0 for 4 the second `index = 4;` is not unique any more:
-    # the second edit is bounded by its own `if (index > 4)`. The notes go in after the swaps:
-    # car/textedit.awk stores a multi-line replacement as one line, so a region must not start
-    # at a line an earlier edit consumed.
+    # the clamps of _offsetFocus become the wrap (a tilt press defers it: _lastControllerStartEvent
+    # is its direction only while a press is open). After the left clamp swaps 0 for 4 the right
+    # row is still bounded by its own `if (index > 4)` (the swapped line is indented deeper).
+    # The release rows replace the `this._cancelFastTilt();` line inside each release case (the
+    # same line exists in _startTiltHoldTimer and in _cancelFastTilt, hence the region).
     return ('# G3-2 the knob wraps on the main menu coins: one turn past the first/last coin goes to\n'
-            '# the last/first one; held fast tilt still stops at the ends (car/textedit.awk)\n'
-            + row('line', '-', '-', mw.LEFT_OLD.rstrip('\n'), mw.LEFT_NEW.rstrip('\n'))
-            + row('line', '=' + mw.RIGHT_IF.rstrip('\n'), '^};', mw.RIGHT_OLD.rstrip('\n'), mw.RIGHT_NEW.rstrip('\n'))
-            + row('line', '=' + mw.LEFT_IF.rstrip('\n'), '^};', mw.LEFT_IF.rstrip('\n'),
-                  (mw.LEFT_NOTE + mw.LEFT_IF).rstrip('\n'))
-            + row('line', '=' + mw.RIGHT_IF.rstrip('\n'), '^};', mw.RIGHT_IF.rstrip('\n'),
-                  (mw.RIGHT_NOTE + mw.RIGHT_IF).rstrip('\n'))
+            '# the other end; a tilt press at an end defers its wrap to the release, a hold past the\n'
+            '# stock tiltHoldTime keeps the end, and held fast tilt still stops at the ends\n'
+            '# (car/textedit.awk)\n'
+            + row('line', '=' + mw.LEFT_IF.rstrip('\n'), '=' + mw.RIGHT_IF.rstrip('\n'),
+                  mw.LEFT_OLD.rstrip('\n'), mw.LEFT_NEW.rstrip('\n'))
+            + row('line', '=' + mw.RIGHT_IF.rstrip('\n'), '=' + mw.STEP_KEEP_LINE.rstrip('\n'),
+                  mw.RIGHT_OLD.rstrip('\n'), mw.RIGHT_NEW.rstrip('\n'))
             + row('line', '=' + mw.STEP_SIG_LINE, '^};', mw.STEP_OFFSET_LINE,
-                  (mw.STEP_GUARD_LINES + '\n' + mw.STEP_OFFSET_LINE).rstrip('\n')))
+                  (mw.STEP_GUARD_LINES + '\n' + mw.STEP_OFFSET_LINE).rstrip('\n'))
+            + row('line', '=' + mw.LEFT_REL_CASE.rstrip('\n'), '^' + mw.REL_LAST_LINE.rstrip('\n'),
+                  mw.REL_LINE.rstrip('\n'), mw.LEFT_REL_NEW.rstrip('\n'))
+            + row('line', '=' + mw.RIGHT_REL_CASE.rstrip('\n'), '^' + mw.REL_LAST_LINE.rstrip('\n'),
+                  mw.REL_LINE.rstrip('\n'), mw.RIGHT_REL_NEW.rstrip('\n')))
 
 
 def stage1_recipe():

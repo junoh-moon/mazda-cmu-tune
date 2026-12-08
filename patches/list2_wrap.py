@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """The knob wraps on the stock List2 list (part of the "wrap" item, G3-2).
 
-One more step down from the last item goes to the first enabled item, one more
-step up from the first goes to the last enabled one, and the list jumps with
-the focus (to the top, or to the bottom row). Held tilt auto-scroll keeps the
-stock behaviour: it stops at the end instead of cycling. The wrap is a new
-`autoScroll` argument of _showFocus, false only while the held-tilt interval
-calls _handleMCDown/_handleMCUp; every knob path (rotate cw/ccw, single tilt,
-secondary handlers) leaves it undefined and wraps.
+One more step down from the last enabled item goes to the first enabled one,
+one more step up from the first goes to the last enabled one, and the list
+jumps with the focus (to the top, or to the bottom row). Held tilt auto-scroll
+keeps the stock behaviour: it stops at the end instead of cycling. The wrap is
+a new `autoScroll` argument of _showFocus, true only while the held-tilt
+interval calls _handleMCDown/_handleMCUp; every knob path (rotate cw/ccw,
+single tilt, secondary handlers) leaves it undefined and wraps.
+
+A tilt press at an end defers its wrap to the release (`_cmutuneWrapPending`,
+performed by the stock release case): a hold is then told apart from a quick
+release, and a held tilt keeps the end, as stock does. A wrap target that is
+in the list but not loaded yet (the phone book's placeholder rows) is asked
+for its data instead (`_requestMore`), and the focus stays until it arrives.
 
 The disabled-item rule is the stock one: the wrap target is the first/last
 item the stock skip loop would accept, so focus never lands on a disabled
@@ -24,40 +30,88 @@ SHOW_SIG_NEW = SHOW_SIG[:-1] + ', autoScroll)'
 
 DOWN_ANCHOR = '                var nextRealFocussedIndex = this.m.min(lastFocussedIndex+1, this.dataList.itemCount-1);\n'
 DOWN_BLOCK = (
-    '                // cmu-tune: one more step down from the last item goes to the first enabled'
-    ' item (the knob wraps)\n'
-    '                if (true !== autoScroll && this.dataList.itemCount > 1 && lastFocussedIndex+1 > this.dataList.itemCount-1)\n'
+    '                // cmu-tune: nothing enabled below -> the knob wraps to the first enabled'
+    ' item (G3-2)\n'
+    '                if (true !== autoScroll && this.dataList.itemCount > 1)\n'
     '                {\n'
-    '                    var cmutuneFirst = 0;\n'
-    '                    while (this.dataList.items[cmutuneFirst].disabled)\n'
+    '                    var cmutunePress = this._cmutunePress;\n'
+    '                    this._cmutunePress = null;\n'
+    '                    var cmutuneScan = -1;\n'
+    '                    var cmutuneI;\n'
+    '                    for (cmutuneI = lastFocussedIndex+1; cmutuneI < this.dataList.itemCount; cmutuneI++)\n'
     '                    {\n'
-    '                        if (cmutuneFirst >= this.dataList.itemCount-1) { cmutuneFirst = -1; break; }\n'
-    '                        cmutuneFirst++;\n'
+    '                        if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneScan = cmutuneI; break; }\n'
     '                    }\n'
-    '                    if (cmutuneFirst >= 0)\n'
+    '                    if (cmutuneScan < 0)\n'
     '                    {\n'
-    '                        nextRealFocussedIndex = cmutuneFirst;\n'
-    '                        this._scrollTo(cmutuneFirst, 0);   // the item at the top of the screen\n'
+    '                        var cmutuneTarget = -1;\n'
+    '                        for (cmutuneI = 0; cmutuneI < this.dataList.itemCount; cmutuneI++)\n'
+    '                        {\n'
+    '                            if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneTarget = cmutuneI; break; }\n'
+    '                        }\n'
+    '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)\n'
+    '                        {\n'
+    '                            var cmutuneItem = this.dataList.items[cmutuneTarget];\n'
+    '                            if (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem))\n'
+    '                            {\n'
+    '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
+    '                                this._requestMore(cmutuneTarget, \'down\');\n'
+    '                            }\n'
+    '                            else if (cmutunePress === \'down\')\n'
+    '                            {\n'
+    '                                // cmu-tune: the press waits for the release; a hold keeps the end\n'
+    '                                this._cmutuneWrapPending = \'down\';\n'
+    '                            }\n'
+    '                            else\n'
+    '                            {\n'
+    '                                nextRealFocussedIndex = cmutuneTarget;\n'
+    '                                this._scrollTo(cmutuneTarget, 0);   // the item at the top of the screen\n'
+    '                            }\n'
+    '                        }\n'
     '                    }\n'
     '                }\n')
 
 UP_ANCHOR = '                var nextRealFocussedIndex = this.m.max(lastFocussedIndex-1, 0);\n'
 UP_BLOCK = (
-    '                // cmu-tune: one more step up from the first item goes to the last enabled'
-    ' item (the knob wraps)\n'
-    '                if (true !== autoScroll && this.dataList.itemCount > 1 && lastFocussedIndex-1 < 0)\n'
+    '                // cmu-tune: nothing enabled above -> the knob wraps to the last enabled'
+    ' item (G3-2)\n'
+    '                if (true !== autoScroll && this.dataList.itemCount > 1)\n'
     '                {\n'
-    '                    var cmutuneLast = this.dataList.itemCount-1;\n'
-    '                    while (this.dataList.items[cmutuneLast].disabled)\n'
+    '                    var cmutunePress = this._cmutunePress;\n'
+    '                    this._cmutunePress = null;\n'
+    '                    var cmutuneScan = -1;\n'
+    '                    var cmutuneI;\n'
+    '                    for (cmutuneI = lastFocussedIndex-1; cmutuneI >= 0; cmutuneI--)\n'
     '                    {\n'
-    '                        if (cmutuneLast <= 0) { cmutuneLast = -1; break; }\n'
-    '                        cmutuneLast--;\n'
+    '                        if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneScan = cmutuneI; break; }\n'
     '                    }\n'
-    '                    if (cmutuneLast >= 0)\n'
+    '                    if (cmutuneScan < 0)\n'
     '                    {\n'
-    '                        nextRealFocussedIndex = cmutuneLast;\n'
-    '                        this._scrollTo(cmutuneLast + 1 - this.properties.visibleItems, 0);'
+    '                        var cmutuneTarget = -1;\n'
+    '                        for (cmutuneI = this.dataList.itemCount-1; cmutuneI >= 0; cmutuneI--)\n'
+    '                        {\n'
+    '                            if (this.dataList.items[cmutuneI] && !this.dataList.items[cmutuneI].disabled) { cmutuneTarget = cmutuneI; break; }\n'
+    '                        }\n'
+    '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)\n'
+    '                        {\n'
+    '                            var cmutuneItem = this.dataList.items[cmutuneTarget];\n'
+    '                            if (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem))\n'
+    '                            {\n'
+    '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
+    '                                this._requestMore(cmutuneTarget, \'up\');\n'
+    '                            }\n'
+    '                            else if (cmutunePress === \'up\')\n'
+    '                            {\n'
+    '                                // cmu-tune: the press waits for the release; a hold keeps the end\n'
+    '                                this._cmutuneWrapPending = \'up\';\n'
+    '                            }\n'
+    '                            else\n'
+    '                            {\n'
+    '                                nextRealFocussedIndex = cmutuneTarget;\n'
+    '                                this._scrollTo(cmutuneTarget + 1 - this.properties.visibleItems, 0);'
     '   // the item at the bottom of the screen\n'
+    '                            }\n'
+    '                        }\n'
     '                    }\n'
     '                }\n')
 
@@ -66,11 +120,23 @@ DOWN_SIG_NEW = 'List2Ctrl.prototype._handleMCDown = function(autoScroll)'
 UP_SIG = 'List2Ctrl.prototype._handleMCUp = function()'
 UP_SIG_NEW = 'List2Ctrl.prototype._handleMCUp = function(autoScroll)'
 
-# the two knob _showFocus calls inside each tilt handler (16-space deeper than the rotate ones)
+# a held auto-scroll step (the first one and the interval's) keeps the end: any wrap a press
+# deferred is dropped (G3-2 review: the held tilt must not wrap)
+DOWN_ENTRY = '    if (true === autoScroll) { this._cmutuneWrapPending = null; }   // cmu-tune: a held tilt keeps the end\n'
+UP_ENTRY = DOWN_ENTRY
+# the recipe (car/textedit.awk) bounds the entry insert the same way: the only `{` line between
+# the signature and the handler's own letter-index comment (8 spaces down, 6 spaces up)
+DOWN_ENTRY_END = '        // are we in letter index multicontroller mode?\n'
+UP_ENTRY_END = '      // are we in letter index multicontroller mode?\n'
+
+# the two knob _showFocus calls inside each tilt handler (16-space deeper than the rotate ones);
+# a press marks itself so _showFocus can defer its wrap to the release, a held step clears it
 DOWN_CALLS = '                    this._showFocus(\'down\');\n'
-DOWN_CALLS_NEW = '                    this._showFocus(\'down\', undefined, undefined, undefined, autoScroll);\n'
+DOWN_CALLS_NEW = ('                    this._cmutunePress = (true === autoScroll) ? null : \'down\';\n'
+                  '                    this._showFocus(\'down\', undefined, undefined, undefined, autoScroll);\n')
 UP_CALLS = '                    this._showFocus(\'up\');\n'
-UP_CALLS_NEW = '                    this._showFocus(\'up\', undefined, undefined, undefined, autoScroll);\n'
+UP_CALLS_NEW = ('                    this._cmutunePress = (true === autoScroll) ? null : \'up\';\n'
+                '                    this._showFocus(\'up\', undefined, undefined, undefined, autoScroll);\n')
 
 # the two knob calls of each tilt handler are identical lines; the recipe (car/textedit.awk) takes
 # them one at a time, region-bounded by these unique comments around them (20 spaces; the rotate
@@ -98,11 +164,46 @@ INTERVAL_UP = ('                            this._tiltHoldIntervalId = setInterv
 INTERVAL_UP_NEW = ('                            this._tiltHoldIntervalId = setInterval(this._handleMCUp.bind(this, true),'
                    ' this.properties.autoscrollTier1Interval); // schedule auto scroll up for first tier\n')
 
+# the stock release cases: a quick release performs the wrap its press deferred (G3-2 review)
+REL_DOWN_START = "                if ('downStart' === this._lastControllerEvent)\n"
+REL_UP_START = "                if ('upStart' === this._lastControllerEvent)\n"
+REL_END = '                    // schedule letter index select\n'
+REL_CLEAR = '                    this._tiltHoldIntervalId = null;\n'
+REL_PERFORM_DOWN = (
+    '                    this._tiltHoldIntervalId = null;\n'
+    '\n'
+    '                    // cmu-tune: a quick release performs the wrap its press deferred (G3-2)\n'
+    '                    if (this._cmutuneWrapPending === \'down\')\n'
+    '                    {\n'
+    '                        this._cmutuneWrapPending = null;\n'
+    '                        this._showFocus(\'down\');\n'
+    '                    }\n')
+REL_PERFORM_UP = (
+    '                    this._tiltHoldIntervalId = null;\n'
+    '\n'
+    '                    // cmu-tune: a quick release performs the wrap its press deferred (G3-2)\n'
+    '                    if (this._cmutuneWrapPending === \'up\')\n'
+    '                    {\n'
+    '                        this._cmutuneWrapPending = null;\n'
+    '                        this._showFocus(\'up\');\n'
+    '                    }\n')
+
 
 def once(text, anchor, where):
     n = text.count(anchor)
     if n != 1:
         raise SystemExit(f'expected exactly one {anchor.strip()[:60]!r} ({where}), found {n}')
+
+
+def region_replace(text, start, end, old, new, where):
+    """Replace the only `old` between `start` and `end` (both with the region rules of textedit.awk)."""
+    a = text.index(start)
+    b = text.index(end, a + len(start))
+    seg = text[a:b]
+    n = seg.count(old)
+    if n != 1:
+        raise SystemExit(f'expected exactly one {old.strip()[:60]!r} in the {where} region, found {n}')
+    return text[:a] + seg.replace(old, new) + text[b:]
 
 
 def func_body(text, sig):
@@ -115,6 +216,8 @@ def patch(text):
     # 0. the recipe's region bounds around the identical knob calls (fail closed as well)
     for c in (DOWN_FIRST_FREE, DOWN_AT_END, UP_FIRST_FREE, UP_AT_BEGIN):
         once(text, c, 'knob call comment anchor')
+    once(text, REL_DOWN_START, 'down release case')
+    once(text, REL_UP_START, 'up release case')
 
     # 1. the wrap in _showFocus ('down' and 'up' branches, real mode only)
     once(text, SHOW_SIG, '_showFocus signature')
@@ -124,8 +227,9 @@ def patch(text):
     once(text, UP_ANCHOR, 'up next index')
     text = text.replace(UP_ANCHOR, UP_ANCHOR + UP_BLOCK)
 
-    # 2. _handleMCDown/_handleMCUp take the flag and pass it on; the held auto-scroll
-    #    (its own first step and the interval that follows) always passes true
+    # 2. _handleMCDown/_handleMCUp take the flag; a held step drops a wrap a press deferred; the
+    #    knob calls mark the press (a held step clears it) and pass the flag on; the held
+    #    auto-scroll (its own first step and the interval that follows) always passes true
     once(text, DOWN_SIG, '_handleMCDown signature')
     s, e = func_body(text, DOWN_SIG)
     body = text[s:e]
@@ -134,6 +238,9 @@ def patch(text):
     body = body.replace(DOWN_CALLS, DOWN_CALLS_NEW)
     text = text[:s] + body + text[e:]
     text = text.replace(DOWN_SIG, DOWN_SIG_NEW)
+    # the entry: the stock `{` after the signature, before the first body line
+    text = region_replace(text, DOWN_SIG_NEW + '\n', DOWN_ENTRY_END,
+                          '{\n', '{\n' + DOWN_ENTRY, '_handleMCDown entry')
     for a, n in ((FIRST_DOWN, FIRST_DOWN_NEW), (INTERVAL_DOWN, INTERVAL_DOWN_NEW)):
         once(text, a, 'held down call site')
         text = text.replace(a, n)
@@ -146,9 +253,16 @@ def patch(text):
     body = body.replace(UP_CALLS, UP_CALLS_NEW)
     text = text[:s] + body + text[e:]
     text = text.replace(UP_SIG, UP_SIG_NEW)
+    # the entry: the stock `{` after the signature, before the first body line
+    text = region_replace(text, UP_SIG_NEW + '\n', UP_ENTRY_END,
+                          '{\n', '{\n' + UP_ENTRY, '_handleMCUp entry')
     for a, n in ((FIRST_UP, FIRST_UP_NEW), (INTERVAL_UP, INTERVAL_UP_NEW)):
         once(text, a, 'held up call site')
         text = text.replace(a, n)
+
+    # 3. the release performs the wrap its press deferred
+    text = region_replace(text, REL_DOWN_START, REL_END, REL_CLEAR, REL_PERFORM_DOWN, 'down release')
+    text = region_replace(text, REL_UP_START, REL_END, REL_CLEAR, REL_PERFORM_UP, 'up release')
     return text
 
 

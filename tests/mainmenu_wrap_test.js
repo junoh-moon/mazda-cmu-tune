@@ -8,7 +8,21 @@
 const fs = require('fs');
 const vm = require('vm');
 
-const FUNCS = ['_getFocus', '_setFocus', '_offsetFocus', '_fastTiltStep'];
+const FUNCS = ['_getFocus', '_setFocus', '_offsetFocus', '_fastTiltStep',
+  'handleControllerEvent', '_startTiltHoldTimer', '_cancelFastTilt', '_startFastTiltInterval'];
+
+// the setTimeout/setInterval of the stock tilt-hold scheduling and of the wrap's cancel timer,
+// recorded so a test can fire a hold or see a timer cancelled
+function fakeTimers() {
+  const pending = [];
+  return {
+    pending: pending,
+    setTimeout(fn, ms) { pending.push({ fn: fn, ms: ms, cleared: false }); return pending.length; },
+    clearTimeout(id) { if (pending[id - 1]) pending[id - 1].cleared = true; },
+    setInterval(fn, ms) { pending.push({ fn: fn, ms: ms, interval: true, cleared: false }); return pending.length; },
+    clearInterval(id) { if (pending[id - 1]) pending[id - 1].cleared = true; },
+  };
+}
 
 function extract(src, name) {
   const head = 'MainMenuCtrl.prototype.' + name + ' = function';
@@ -21,7 +35,11 @@ function extract(src, name) {
 
 function build(path) {
   const src = fs.readFileSync(path, 'latin1');
-  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {} } };
+  const timers = fakeTimers();
+  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {} },
+    framework: { common: { beep() {} } },
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval };
   vm.createContext(ctx);
   vm.runInContext('function MainMenuCtrl() {}', ctx);
   vm.runInContext(FUNCS.map((f) => extract(src, f)).join('\n'), ctx);
@@ -30,10 +48,13 @@ function build(path) {
     // highlight as the test sees it (the real one drives the DOM)
     _highlight: -1,
     _setHighlight(index) { this._highlight = index; },
+    _allowInput: true, _prvFocus: -1, _lastControllerStartEvent: '',
+    properties: { tiltHoldTime: 1500, tiltStepTime: 100 },
   };
   for (let i = 0; i < 5; i++) ctrl._coins.push({ hasFocus: false });
   for (const f of FUNCS) ctrl[f] = vm.runInContext('MainMenuCtrl.prototype.' + f, ctx);
   ctrl._setFocus(2); ctrl._setHighlight(2);
+  ctrl._timers = timers;
   return ctrl;
 }
 
@@ -76,21 +97,39 @@ const put = (c, f) => { c._setFocus(f); c._setHighlight(f); };
   ok(at(p2) === 4 && p2._highlight === 4, 'patched: ccw at the first coin goes to the last');
 }
 
-// 3. held fast tilt never cycles (patched): the press of a held tilt wraps once, then the sweep
-//    walks back to the same end and stops there, so a long hold cannot go round for ever.
+// 3. a tilt press at an end defers its wrap to the release (G3-2 review): a quick release wraps,
+//    a tilt held past the stock tiltHoldTime keeps the end (the press's cancel timer runs then).
+//    A press away from the ends keeps the stock single step and hold.
+const fire = (c, ms) => {   // fire the not-yet-cleared one-shot timers of this duration
+  for (const t of c._timers.pending) if (!t.cleared && !t.interval && t.ms === ms) t.fn();
+  return c;
+};
 {
+  const p = build(patPath);
+  put(p, 4);
+  p.handleControllerEvent('rightStart');             // the press
+  ok(at(p) === 4, 'patched: the press of a tilt at the last coin does not move yet');
+  p.handleControllerEvent('right');                  // the quick release
+  ok(at(p) === 0 && p._highlight === 0, 'patched: a quick release wraps to the first coin');
+  const p2 = build(patPath);
+  put(p2, 0);
+  p2.handleControllerEvent('leftStart');
+  ok(at(p2) === 0, 'patched: the press of a tilt at the first coin does not move yet');
+  p2.handleControllerEvent('left');
+  ok(at(p2) === 4 && p2._highlight === 4, 'patched: a quick release left wraps to the last coin');
   const h = build(patPath);
-  h._fastTiltDirection = 1; h._setFocus(4);
-  h._offsetFocus(h._fastTiltDirection);           // leftStart/rightStart: the single step wraps
-  ok(at(h) === 0, 'patched: the press of a held fast tilt at the end wraps once');
-  for (let i = 0; i < 10; i++) h._fastTiltStep(); // the interval that follows
-  ok(at(h) === 4, 'patched: the held fast tilt sweep ends at the last coin again');
-  const k = build(patPath);
-  k._fastTiltDirection = -1; k._setFocus(0);
-  k._offsetFocus(k._fastTiltDirection);
-  ok(at(k) === 4, 'patched: the press of a held fast tilt at the start wraps once');
-  for (let i = 0; i < 10; i++) k._fastTiltStep();
-  ok(at(k) === 0, 'patched: the held fast tilt sweep ends at the first coin again');
+  put(h, 4);
+  h.handleControllerEvent('rightStart');
+  fire(h, 1500);                                     // held past tiltHoldTime: the cancel timer
+  ok(at(h) === 4, 'patched: a tilt held past the threshold keeps the last coin');
+  h.handleControllerEvent('right');                  // released after the hold
+  ok(at(h) === 4, 'patched: releasing after the hold still keeps the end');
+  const m = build(patPath);
+  put(m, 2);
+  m.handleControllerEvent('rightStart');
+  ok(at(m) === 3, 'patched: a press away from the ends steps as stock');
+  m.handleControllerEvent('right');
+  ok(at(m) === 3, 'patched: the release away from the ends does not wrap');
 }
 
 // 4. the wiring: a line diff (LCS) of stock and patched consists of exactly the known edits.
@@ -113,12 +152,35 @@ const put = (c, f) => { c._setFocus(f); c._setHighlight(f); };
     return out;
   };
   const D = '        // cmu-tune: ';
+  const R = '                // cmu-tune: ';
+  const defer = (dir, pend, clamp) => [
+    D + 'one turn ' + (dir === -1 ? 'ccw from the first coin goes to the last' : 'cw from the last coin goes to the first') + ' (the knob wraps);',
+    '        // a tilt press defers its wrap to the release, a hold past the threshold keeps it',
+    '        if (this._lastControllerStartEvent === "' + (dir === -1 ? 'leftStart' : 'rightStart') + '")',
+    '        {',
+    '            this._cmutuneWrapPending = ' + pend + ';',
+    '            clearTimeout(this._cmutuneWrapTimerId);',
+    '            this._cmutuneWrapTimerId = setTimeout(function() { this._cmutuneWrapPending = null; }.bind(this), this.properties.tiltHoldTime);',
+    '            index = this._getFocus();   // the press stays; the release performs the wrap',
+    '        }',
+    '        else',
+    '        {',
+    '            index = ' + clamp + ';',
+    '        }'];
+  const perform = (pend, step) => [
+    R + 'the release performs the wrap a press at the end deferred (G3-2)',
+    '                if (this._cmutuneWrapPending === ' + pend + ')',
+    '                {',
+    '                    this._cmutuneWrapPending = null;',
+    '                    clearTimeout(this._cmutuneWrapTimerId);',
+    '                    this._cmutuneWrapTimerId = null;',
+    '                    this._lastControllerStartEvent = "";   // the stock line below sets it as well',
+    '                    this._offsetFocus(' + step + ');',
+    '                }'];
   const got = hunks(sl, pl).map((h) => ({ del: h.del, add: h.add }));
   const want = [
-    { del: [], add: [D + 'one turn ccw from the first coin goes to the last (the knob wraps)'] },
-    { del: ['        index = 0;'], add: ['        index = 4;'] },
-    { del: [], add: [D + 'one turn cw from the last coin goes to the first (the knob wraps)'] },
-    { del: ['        index = 4;'], add: ['        index = 0;'] },
+    { del: ['        index = 0;'], add: defer(-1, -1, 4) },
+    { del: ['        index = 4;'], add: defer(1, 1, 0) },
     { del: [], add: [
       '    // cmu-tune: fast tilt stops at the ends instead of cycling',
       '    if ((this._fastTiltDirection === -1 && this._getFocus() <= 0) ||',
@@ -126,14 +188,16 @@ const put = (c, f) => { c._setFocus(f); c._setHighlight(f); };
       '    {',
       '        return;',
       '    }'] },
+    { del: [], add: perform(-1, -1) },
+    { del: [], add: perform(1, 1) },
   ];
   ok(JSON.stringify(got) === JSON.stringify(want),
     'patched: exactly the known edits changed the file (' + got.length + ' hunks at stock line '
       + hunks(sl, pl).map((h) => sl.indexOf(h.del[0]) + 1).join(',') + ')');
   const count = (t, s) => t.split(s).length - 1;
-  ok(count(pat, 'this._offsetFocus(-1)') === count(stock, 'this._offsetFocus(-1)')
-     && count(pat, 'this._offsetFocus(1)') === count(stock, 'this._offsetFocus(1)'),
-    'the ccw/cw call sites stay as stock (wrap is the default there)');
+  ok(count(pat, 'this._offsetFocus(-1)') === count(stock, 'this._offsetFocus(-1)') + 1
+     && count(pat, 'this._offsetFocus(1)') === count(stock, 'this._offsetFocus(1)') + 1,
+    'the ccw/cw call sites stay as stock, one perform added to each release');
   ok(count(pat, 'this._offsetFocus(this._fastTiltDirection);') === 3,
     'the tilt start and fast tilt call sites stay as stock');
 }

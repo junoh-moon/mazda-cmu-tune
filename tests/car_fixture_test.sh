@@ -27,10 +27,12 @@ if [ -n "${QEMU_ARM:-}" ]; then
     PATH=$F/stock-tools:$PATH; export PATH
 fi
 mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/gui/apps/system/js" "$F/jci/opera/opera_home" "$F/jci/scripts" "$F/data/log" "$F/data_persist" "$F/tmp" \
-         "$F/proc/sys/kernel/random"
+         "$F/jci/gui/common/controls/List2/js" "$F/jci/gui/apps/system/controls/MainMenu/js" "$F/proc/sys/kernel/random"
 cp "$VERSION_INI" "$F/jci/version.ini"
 cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
 cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
+cp "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$F/jci/gui/common/controls/List2/js/"
+cp "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"   # G3-2: the knob wraps on both
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
@@ -62,7 +64,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
+for p in $GUI_FILES jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/gui/common/controls/List2/js/List2Ctrl.js jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -97,6 +99,9 @@ check 'phase1 on: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = phase1 ]
 check 'phase1 on: version recorded' '[ "$(cat "$F/data_persist/cmu-tune/installed-version")" = "$(cat "$PKG/version.txt")" ]'
 check 'phase1 on: cache raised too' '[ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ] && menu | grep -q "^cache     : on"'
 check 'phase1 on: menus hidden too' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ] && menu | grep -q "^menus     : on"'
+L2=$F/jci/gui/common/controls/List2/js/List2Ctrl.js; MM=$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js
+check 'phase1 on: the knob wraps on List2 lists and the main menu (G3-2, always on, originals kept)' \
+    '[ "$(m5 "$L2")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$MM")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__gui__common__controls__List2__js__List2Ctrl.js.orig" "$ORIG/jci/gui/common/controls/List2/js/List2Ctrl.js" && cmp -s "$F/data_persist/cmu-tune/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig" "$ORIG/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js"'
 check 'phase1 on: mx5dr reminder' 'echo "$o" | grep -q "mx5dr: run its menu 1"'
 ML=$F/jci/gui/apps/_cmumeters; MT=/data_persist/cmu-tune/meters/gui/_cmumeters
 check 'phase1 on: meters app copied' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ -f "$F$MT/templates/CmuMeters/js/CmuMetersTmplt.js" ]'

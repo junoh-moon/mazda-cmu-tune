@@ -42,6 +42,10 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     ('phase1', '/jci/sm/sm.conf', 'sm', 'phase1.sm', 'sm.conf'),
     ('phase1', '/jci/sm/sm_WCP.conf', 'sm', 'phase1.sm', 'sm_WCP.conf'),
     ('phase1', '/jci/gui/framework/js/Websockets.js', 'text', 'websockets.txt', 'Websockets.js'),
+    # G3-2: the knob wraps one step past the first/last item or coin, always on (patches/list2_wrap.py,
+    # patches/mainmenu_wrap.py); held tilt still stops at the end
+    ('phase1', '/jci/gui/common/controls/List2/js/List2Ctrl.js', 'text', 'list2wrap.txt', 'List2Ctrl.js'),
+    ('phase1', '/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js', 'text', 'mainmenuwrap.txt', 'MainMenuCtrl.js'),
     ('menus', '/jci/gui/apps/system/js/systemApp.js', 'text', 'systemapp.txt', 'systemApp.js'),
     ('cache', '/jci/opera/opera_home/opera.ini', 'text', 'opera.txt', 'opera.ini'),
     ('profiler', '/jci/scripts/stage_1.sh', 'text', 'stage1.txt', 'stage_1.sh'),
@@ -84,6 +88,8 @@ def main():
     # oracle: the host patchers on this car's sm files and the stock rootfs
     src = {'sm.conf': os.path.join(a.car_sm, 'sm.conf'), 'sm_WCP.conf': os.path.join(a.car_sm, 'sm_WCP.conf'),
            'Websockets.js': os.path.join(a.rootfs, 'jci/gui/framework/js/Websockets.js'),
+           'List2Ctrl.js': os.path.join(a.rootfs, 'jci/gui/common/controls/List2/js/List2Ctrl.js'),
+           'MainMenuCtrl.js': os.path.join(a.rootfs, 'jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js'),
            'systemApp.js': os.path.join(a.rootfs, 'jci/gui/apps/system/js/systemApp.js'),
            'opera.ini': os.path.join(a.rootfs, 'jci/opera/opera_home/opera.ini'),
            'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh'),
@@ -102,6 +108,10 @@ def main():
     run(['node', os.path.join(REPO, 'tests/websockets_isstack_test.js'), src['Websockets.js'], os.path.join(oracle, 'Websockets.js')])
     run(py + [os.path.join(REPO, 'patches/systemapp_hide_sources.py'), src['systemApp.js'], os.path.join(oracle, 'systemApp.js')])
     run(['node', os.path.join(REPO, 'tests/systemapp_hide_sources_test.js'), src['systemApp.js'], os.path.join(oracle, 'systemApp.js')])
+    run(py + [os.path.join(REPO, 'patches/list2_wrap.py'), src['List2Ctrl.js'], os.path.join(oracle, 'List2Ctrl.js')])
+    run(['node', os.path.join(REPO, 'tests/list2_wrap_test.js'), src['List2Ctrl.js'], os.path.join(oracle, 'List2Ctrl.js')])
+    run(py + [os.path.join(REPO, 'patches/mainmenu_wrap.py'), src['MainMenuCtrl.js'], os.path.join(oracle, 'MainMenuCtrl.js')])
+    run(['node', os.path.join(REPO, 'tests/mainmenu_wrap_test.js'), src['MainMenuCtrl.js'], os.path.join(oracle, 'MainMenuCtrl.js')])
     run(py + [os.path.join(REPO, 'patches/opera_cache.py'), src['opera.ini'], os.path.join(oracle, 'opera.ini')])
     shutil.copyfile(os.path.join(REPO, 'car/stage_1.sh'), os.path.join(oracle, 'stage_1.sh'))
     run(py + [os.path.join(REPO, 'patches/uiasystem_no_radio.py'), src['libjciuiasystem.so'], os.path.join(oracle, 'libjciuiasystem.so')])
@@ -115,7 +125,7 @@ def main():
             src[name] = os.path.join(a.rootfs, target.lstrip('/'))
             run(py + [os.path.join(REPO, 'patches/ui_transitions.py'), src[name], os.path.join(oracle, name)])
     run(['node', os.path.join(REPO, 'tests/ui_transitions_test.js'), a.rootfs, oracle])
-    # a real ES5 parse of the three generated files (acorn inside node, hence --expose-internals)
+    # a real ES5 parse of the five generated GUI files (acorn inside node, hence --expose-internals)
     run(['node', '--expose-internals', os.path.join(REPO, 'tests/ui_es5_test.js'), a.rootfs, oracle])
     run(py + [os.path.join(REPO, 'patches/radio_select.py'), src['start_wifi.sh'], os.path.join(oracle, 'start_wifi.sh'),
               src['check-config.sh'], os.path.join(oracle, 'check-config.sh')])

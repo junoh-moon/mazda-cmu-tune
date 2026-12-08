@@ -19,6 +19,8 @@ import gui_log_quiet as gl          # noqa: E402
 import ui_transitions as ui
 import radio_select as rs           # noqa: E402
 import wl128x_fw as wf              # noqa: E402
+import list2_wrap as lw             # noqa: E402
+import mainmenu_wrap as mw          # noqa: E402
 
 
 def esc(s):
@@ -60,6 +62,47 @@ def systemapp_recipe():
 
 def opera_recipe():
     return '# G1-5 opera.ini [Cache] (car/textedit.awk)\n' + ''.join(row('line', '=[Cache]', '^[', o, n) for o, n in oc.EDITS)
+
+
+def list2wrap_recipe():
+    # the two knob calls of each tilt handler are identical lines: the first goes in a region
+    # bounded by the unique comments around it, the second is then the only one left in the file
+    return ('# G3-2 the knob wraps on List2 lists: one step past the first/last item goes to the\n'
+            '# first/last enabled one and the list jumps with it; held tilt still stops at the end (car/textedit.awk)\n'
+            + row('line', '-', '-', lw.SHOW_SIG, lw.SHOW_SIG_NEW)
+            + row('line', '=' + lw.DOWN_ANCHOR.rstrip('\n'), '^};', lw.DOWN_ANCHOR.rstrip('\n'),
+                  (lw.DOWN_ANCHOR + lw.DOWN_BLOCK).rstrip('\n'))
+            + row('line', '=' + lw.UP_ANCHOR.rstrip('\n'), '^};', lw.UP_ANCHOR.rstrip('\n'),
+                  (lw.UP_ANCHOR + lw.UP_BLOCK).rstrip('\n'))
+            + row('line', '-', '-', lw.DOWN_SIG, lw.DOWN_SIG_NEW)
+            + row('line', '=' + lw.DOWN_FIRST_FREE.rstrip('\n'), '=' + lw.DOWN_AT_END.rstrip('\n'),
+                  lw.DOWN_CALLS.rstrip('\n'), lw.DOWN_CALLS_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.DOWN_CALLS.rstrip('\n'), lw.DOWN_CALLS_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.UP_SIG, lw.UP_SIG_NEW)
+            + row('line', '=' + lw.UP_FIRST_FREE.rstrip('\n'), '=' + lw.UP_AT_BEGIN.rstrip('\n'),
+                  lw.UP_CALLS.rstrip('\n'), lw.UP_CALLS_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.UP_CALLS.rstrip('\n'), lw.UP_CALLS_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.FIRST_DOWN.rstrip('\n'), lw.FIRST_DOWN_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.INTERVAL_DOWN.rstrip('\n'), lw.INTERVAL_DOWN_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.FIRST_UP.rstrip('\n'), lw.FIRST_UP_NEW.rstrip('\n'))
+            + row('line', '-', '-', lw.INTERVAL_UP.rstrip('\n'), lw.INTERVAL_UP_NEW.rstrip('\n')))
+
+
+def mainmenuwrap_recipe():
+    # after the first clamp swaps 0 for 4 the second `index = 4;` is not unique any more:
+    # the second edit is bounded by its own `if (index > 4)`. The notes go in after the swaps:
+    # car/textedit.awk stores a multi-line replacement as one line, so a region must not start
+    # at a line an earlier edit consumed.
+    return ('# G3-2 the knob wraps on the main menu coins: one turn past the first/last coin goes to\n'
+            '# the last/first one; held fast tilt still stops at the ends (car/textedit.awk)\n'
+            + row('line', '-', '-', mw.LEFT_OLD.rstrip('\n'), mw.LEFT_NEW.rstrip('\n'))
+            + row('line', '=' + mw.RIGHT_IF.rstrip('\n'), '^};', mw.RIGHT_OLD.rstrip('\n'), mw.RIGHT_NEW.rstrip('\n'))
+            + row('line', '=' + mw.LEFT_IF.rstrip('\n'), '^};', mw.LEFT_IF.rstrip('\n'),
+                  (mw.LEFT_NOTE + mw.LEFT_IF).rstrip('\n'))
+            + row('line', '=' + mw.RIGHT_IF.rstrip('\n'), '^};', mw.RIGHT_IF.rstrip('\n'),
+                  (mw.RIGHT_NOTE + mw.RIGHT_IF).rstrip('\n'))
+            + row('line', '=' + mw.STEP_SIG_LINE, '^};', mw.STEP_OFFSET_LINE,
+                  (mw.STEP_GUARD_LINES + '\n' + mw.STEP_OFFSET_LINE).rstrip('\n')))
 
 
 def stage1_recipe():
@@ -118,7 +161,8 @@ RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systema
            'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
                                          rs.WIFI_OLD, rs.WIFI_NEW),
            'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
-                                           rs.CFG_OLD, rs.CFG_NEW)}
+                                           rs.CFG_OLD, rs.CFG_NEW),
+           'list2wrap.txt': list2wrap_recipe, 'mainmenuwrap.txt': mainmenuwrap_recipe}
 
 if __name__ == '__main__':
     out = sys.argv[1]

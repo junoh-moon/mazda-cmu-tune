@@ -32,6 +32,8 @@ for A in "$@"; do
     done
     te "$A" "$T/rec/websockets.txt" "$ROOTFS/jci/gui/framework/js/Websockets.js" "$T/out" || bad "[$tag] websockets rc"; same "$T/out" "$PAY/Websockets.js" "[$tag] Websockets.js identical"
     te "$A" "$T/rec/systemapp.txt" "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$T/out" || bad "[$tag] systemapp rc"; same "$T/out" "$PAY/systemApp.js" "[$tag] systemApp.js identical"
+    te "$A" "$T/rec/list2wrap.txt" "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$T/out" || bad "[$tag] list2wrap rc"; same "$T/out" "$PAY/List2Ctrl.js" "[$tag] List2Ctrl.js identical"
+    te "$A" "$T/rec/mainmenuwrap.txt" "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$T/out" || bad "[$tag] mainmenuwrap rc"; same "$T/out" "$PAY/MainMenuCtrl.js" "[$tag] MainMenuCtrl.js identical"
     te "$A" "$T/rec/opera.txt" "$ROOTFS/jci/opera/opera_home/opera.ini" "$T/out" || bad "[$tag] opera rc"; same "$T/out" "$PAY/opera.ini" "[$tag] opera.ini identical"
     te "$A" "$T/rec/stage1.txt" "$ROOTFS/jci/scripts/stage_1.sh" "$T/out" || bad "[$tag] stage1 rc"; same "$T/out" "$PAY/stage_1.sh" "[$tag] stage_1.sh identical"
     te "$A" "$T/rec/rules.txt" "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$T/out" || bad "[$tag] rules rc"; same "$T/out" "$PAY/rules.xml" "[$tag] rules.xml identical"

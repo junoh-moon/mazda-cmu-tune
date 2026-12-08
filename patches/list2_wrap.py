@@ -72,6 +72,14 @@ DOWN_CALLS_NEW = '                    this._showFocus(\'down\', undefined, undef
 UP_CALLS = '                    this._showFocus(\'up\');\n'
 UP_CALLS_NEW = '                    this._showFocus(\'up\', undefined, undefined, undefined, autoScroll);\n'
 
+# the two knob calls of each tilt handler are identical lines; the recipe (car/textedit.awk) takes
+# them one at a time, region-bounded by these unique comments around them (20 spaces; the rotate
+# handlers and the letter-index branches use the same words at other indents). The patcher proves them.
+DOWN_FIRST_FREE = '                    // we are free to move the focus down\n'
+DOWN_AT_END = '                    // we are at the end -> move the focus to the last item\n'
+UP_FIRST_FREE = '                    // we are free to move the focus up\n'
+UP_AT_BEGIN = '                    // we are at the beginning -> move the focus to the first item\n'
+
 # the held auto-scroll sites in the tilt-hold scheduling (the interval and its first step)
 FIRST_DOWN = ('                            this._handleMCDown();'
               '                                                       // do the first scroll down\n')
@@ -104,6 +112,10 @@ def func_body(text, sig):
 
 
 def patch(text):
+    # 0. the recipe's region bounds around the identical knob calls (fail closed as well)
+    for c in (DOWN_FIRST_FREE, DOWN_AT_END, UP_FIRST_FREE, UP_AT_BEGIN):
+        once(text, c, 'knob call comment anchor')
+
     # 1. the wrap in _showFocus ('down' and 'up' branches, real mode only)
     once(text, SHOW_SIG, '_showFocus signature')
     once(text, DOWN_ANCHOR, 'down next index')

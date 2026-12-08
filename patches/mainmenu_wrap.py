@@ -22,17 +22,16 @@ RIGHT_NOTE = '        // cmu-tune: one turn cw from the last coin goes to the fi
 RIGHT_OLD = '        index = 4;\n'
 RIGHT_NEW = '        index = 0;\n'
 
-STEP_SIG = 'MainMenuCtrl.prototype._fastTiltStep = function()\n{\n    this._offsetFocus(this._fastTiltDirection);\n};\n'
-STEP_NEW = ('MainMenuCtrl.prototype._fastTiltStep = function()\n'
-            '{\n'
-            '    // cmu-tune: fast tilt stops at the ends instead of cycling\n'
-            '    if ((this._fastTiltDirection === -1 && this._getFocus() <= 0) ||\n'
-            '        (this._fastTiltDirection === 1 && this._getFocus() >= 4))\n'
-            '    {\n'
-            '        return;\n'
-            '    }\n'
-            '    this._offsetFocus(this._fastTiltDirection);\n'
-            '};\n')
+STEP_SIG_LINE = 'MainMenuCtrl.prototype._fastTiltStep = function()'
+STEP_OFFSET_LINE = '    this._offsetFocus(this._fastTiltDirection);'
+STEP_GUARD_LINES = ('    // cmu-tune: fast tilt stops at the ends instead of cycling\n'
+                    '    if ((this._fastTiltDirection === -1 && this._getFocus() <= 0) ||\n'
+                    '        (this._fastTiltDirection === 1 && this._getFocus() >= 4))\n'
+                    '    {\n'
+                    '        return;\n'
+                    '    }').rstrip('\n')
+STEP_BODY_OLD = STEP_SIG_LINE + '\n{\n' + STEP_OFFSET_LINE + '\n'
+STEP_BODY_NEW = STEP_SIG_LINE + '\n{\n' + STEP_GUARD_LINES + '\n' + STEP_OFFSET_LINE + '\n'
 
 
 def patch(text):
@@ -46,8 +45,10 @@ def patch(text):
     once(text, RIGHT_IF + '    {\n' + RIGHT_OLD, 'index > 4 clamp body')
     text = text.replace(LEFT_IF + '    {\n' + LEFT_OLD, LEFT_IF + '    {\n' + LEFT_NEW)
     text = text.replace(RIGHT_IF + '    {\n' + RIGHT_OLD, RIGHT_IF + '    {\n' + RIGHT_NEW)
-    once(text, STEP_SIG, '_fastTiltStep')
-    text = text.replace(STEP_SIG, STEP_NEW)
+    once(text, STEP_SIG_LINE, '_fastTiltStep')
+    once(text, STEP_BODY_OLD, '_fastTiltStep body')
+    # the guard goes in front of the stock call; the opening and closing braces stay as they are
+    text = text.replace(STEP_BODY_OLD, STEP_BODY_NEW)
     return text
 
 

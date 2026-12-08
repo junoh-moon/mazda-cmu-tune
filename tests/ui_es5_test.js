@@ -1,4 +1,4 @@
-// The car's Opera runs ES5 only. Parse the three complete generated GUI files
+// The car's Opera runs ES5 only. Parse the five complete generated GUI files
 // (as the recipes produce them from the stock files) and patches/uiprobe.js with
 // a real ES5 parser: acorn, which node ships as an internal dependency, so
 // run with `node --expose-internals`. Nothing is downloaded or vendored.
@@ -25,7 +25,8 @@ function test(title, fn) {
     try {fn(); console.log('PASS', title);}
     catch (e) {console.error('FAIL', title, e.stack); failed = true;}
 }
-const files = ['GuiFramework.js', 'Transitions.js', 'TransitionsGen.js'].map(name => [name, path.join(oracle, name)])
+const files = ['GuiFramework.js', 'Transitions.js', 'TransitionsGen.js', 'List2Ctrl.js', 'MainMenuCtrl.js']
+    .map(name => [name, path.join(oracle, name)])
     .concat([['patches/uiprobe.js', path.join(__dirname, '..', 'patches/uiprobe.js')]]);
 for (const [name, file] of files) test('ES5 parse of ' + name, () => parse(fs.readFileSync(file, 'utf8')));
 // Each of these, appended to a real file's text (a scratch copy in memory), must be rejected.

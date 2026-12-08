@@ -1669,6 +1669,38 @@ checkv 'current startup_record refusal is never dated earlier' \
     'wlog "wireless: launch.log wireless configuration selected but the daemon was not started: startup_record" && ! wlog "an earlier boot"' \
     'grep "wireless: launch" "$LOG_U"'
 rm -f "$WD/launch.log" "$G/waa-startup"
+# the reviewer's two-boot case (touch-review2, pod q-1209-080149-3241): a boot's record fsync failed
+# (start_waa.sh:224), so the record kept `boot=<A> launching` beside its startup_record refusal in
+# launch.log; the next ignition rewrote the record and ran the daemon. What decides is the daemon's
+# own state record of this boot (storage_open saves it before any startup row, waa/daemon/storage.c:805;
+# only the daemon writes it): present, no startup_record line can be this boot's, because the launcher
+# refuses before it execs the daemon and runs once per boot. The committed receipt is not that
+# evidence (the guard writes it at selection, before the launcher runs, guard.cpp waa_record: a
+# committed=yes boot can still refuse startup_record), and a daemon.log startup row can be rotated or
+# lost while the daemon ran.
+wreset; waa_stick; prepared; : > "$G/waa-on"
+printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
+echo 'THIS=yes:ok' > "$F/gs"
+printf 'boot=%s launching\n' "$BOOT" > "$G/waa-startup"
+mkdir -p "$WD"; printf 'wireless configuration selected but the daemon was not started: startup_record\n' > "$WD/launch.log"
+touch_run 1 0
+checkv 'fsync-failed start keeps its own startup_record refusal current' \
+    'wlog "wireless: launch.log wireless configuration selected but the daemon was not started: startup_record" && ! wlog "an earlier boot"' \
+    'grep "wireless: launch" "$LOG_U"'
+rm -f "$WD/launch.log"
+# next ignition: a new boot id, the launcher rewrote the record, the daemon runs
+echo 72d60002-1234-4234-8234-0123456789ab > "$F/proc/sys/kernel/random/boot_id"
+BOOT2=$(cat "$F/proc/sys/kernel/random/boot_id")
+printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT2" > "$G/waa-last"
+printf 'boot=%s launching\n' "$BOOT2" > "$G/waa-startup"
+echo "$BOOT2 0 0 4242 77 boot 0 0" > "$WD/state"
+printf 'wireless configuration selected but the daemon was not started: startup_record\n' > "$WD/launch.log"
+touch_run 1 0
+checkv 'next boot with the daemon running dates the retained startup_record earlier' \
+    'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: startup_record" && ! wlog "wireless: launch.log wireless configuration"' \
+    'grep "wireless: launch" "$LOG_U"'
+rm -f "$WD/launch.log" "$G/waa-startup" "$WD/state"
+echo "$BOOT" > "$F/proc/sys/kernel/random/boot_id"
 # without a record of this boot (the state directory stayed unusable, so the launcher could write
 # neither the record nor launch.log, only the guard's spare file) the boot cannot be told
 printf 'wireless configuration selected but the daemon was not started: state_directory\n' > "$G/waa-launch-refusal"

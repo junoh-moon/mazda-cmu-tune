@@ -41,6 +41,9 @@ cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
 cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
 cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
+mkdir -p "$F/jci/gui/common/controls/List2/js" "$F/jci/gui/apps/system/controls/MainMenu/js"
+cp "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$F/jci/gui/common/controls/List2/js/"
+cp "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
 mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
@@ -485,6 +488,34 @@ check 'REINSTALL confirmation gives the possible two-start wireless AA interrupt
     'grep -A4 "^--confirm|Reinstall CMU TUNE and AA DR?" "$DLOG" | tr "\n" " " | grep -q "Wireless AA may be unavailable.*for up to two starts"'
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
+
+# 5b. an upgrade on a partly updated car (review 2026-12-09 F1): the newer stick's two wrap targets
+# are still stock on the car, without records, so phase1 reads mixed; the normal update path must
+# take it (FIX is for an install or removal that did not finish)
+CTB=$F/data_persist/cmu-tune
+echo 1.2.15 > "$CTB/installed-version"
+rm -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" \
+      "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec"
+cp -p "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$F/jci/gui/common/controls/List2/js/"
+cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+touch_run 0 0
+check 'upgrade on a partly updated car: the first screen offers UPDATE, no FIX' \
+    'grep -qE "CMU TUNE +1\.2\.15 > 1\.2\.16 +UPDATE" "$DLOG" && ! grep -q "did not" "$DLOG"'
+check 'upgrade on a partly updated car: phase1 reads mixed' \
+    'grep -q "^phase1    : mixed" "$LOG_U"'
+touch_run 1
+checkv 'upgrade on a partly updated car: INSTALL updates, the wrap targets patched, restarted' \
+    'ct_on && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && [ -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && restarted' \
+    'tails "$LOG_U"'
+reset
+# 5c. the same mixed with a record on the off target (an install that did not finish): FIX, even
+# with a newer stick
+echo 1.2.15 > "$CTB/installed-version"
+cp -p "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
+touch_run 0 0
+check 'mixed with a record: FIX, never the update path' \
+    'grep -q "did not" "$DLOG" && ! grep -qE "CMU TUNE +1\.2\.15 >" "$DLOG"'
+printf '3\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
 
 # 6. TOOLS, REMOVE: CMU TUNE and AA DR go; AA TOUCH and DRIVE TOUCH stay
 rd=$F/data_persist/cmu-tune/radio

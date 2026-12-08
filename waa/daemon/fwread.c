@@ -459,7 +459,7 @@ static void pick_log(void);
 
 enum fwr_image_status fwr_image_check(enum fwr_image claim, unsigned seen, const uint32_t words[2])
 {
-    /* Chip signatures documented in PHASE1_KO.md. Each word excludes all
+    /* Chip signatures: git show 98b3038b:PHASE1_KO.md, line 174. Each word excludes all
        images that cannot contain that word, even before the other arrives. */
     if (claim == PICK_UNKNOWN)
         return IMAGE_PENDING;

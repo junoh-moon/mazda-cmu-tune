@@ -1,6 +1,6 @@
 # AA DR 단독 USB 터치 설치 안내
 
-통합 USB(`CMUTUNE_START_KO.md`가 함께 든 USB)에서는 화면이 다르니 이 안내 대신 `CMUTUNE_START_KO.md`를 따르십시오.
+통합 USB(`CMUTUNE.ID`가 함께 든 USB)에서는 화면이 다르니 이 안내가 맞지 않습니다. 그 화면은 저장소 `car/README.md`의 "통합 설치기 (`touch.sh`)"에 설명되어 있습니다.
 
 **무엇입니까.** USB를 꽂으면 화면에 뜨는 버튼만 눌러 설치·점검·로그 저장·재설치·제거·삭제를
 합니다. 키보드와 명령 입력이 필요 없습니다. 대상은 2019 MX-5 ND2, 1세대 Mazda Connect

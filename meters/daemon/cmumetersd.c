@@ -7,7 +7,7 @@
  * Battery voltage is not in the SMDB: it is listened to on the service D-Bus (see "battery voltage").
  * FUEL reads two more stock databases the same way (vdm_history_data, vdm; see "FUEL page").
  *
- * Safety rules (see PHASE2_KO.md):
+ * Safety rules (see meters/README.md, section 1, SMDB lock risk):
  *   - The SMDB is only mapped read-only. Its POSIX semaphore is never opened or taken: a reader that
  *     dies while holding it blocks the VDT writer and the Service Manager resets the unit (mazda-aa-dr
  *     field trial 2026-10-04). Aligned 32-bit reads cannot tear on ARM; values from one tick are not
@@ -19,7 +19,7 @@
  *     writes of the state file wait until 60 s after start (--idle-after-ms, the boot); the log gets
  *     the 2-minute report, the moment the SMDB became ready and a few rate-limited event lines.
  *
- * SMDB layout (checked in the firmware VM with the stock smdb-write, PHASE2_KO.md):
+ * SMDB layout (checked in the firmware VM with the stock smdb-write, meters/README.md section 1):
  *   u32 total_size, u32 entry_count, u32, u32, then entry_count records of
  *   { u32 name_offset, u32 size, u32 type (1 = int, 3 = binary), u32 data_offset }.
  * Entries are looked up by name; nothing depends on fixed offsets.
@@ -111,7 +111,7 @@ static void mkdir_parent(const char *path)
  * SAVE LOGS makes its mark first, then waits until no busy file of a live process is left.
  * Below LOG_FLOOR_MB free on the log partition (data_persist, shared with the stock system and
  * mazda-aa-dr) lines are counted and dropped instead of written, until LOG_RESUME_MB is free.
- * Budgets (closed segments, .gz): meters.txt 1.5 MB, .ds 10 MB (PHASE2_KO.md, logs). Up to v1.6.13 a
+ * Budgets (closed segments, .gz): meters.txt 1.5 MB, .ds 10 MB (meters/README.md, section 4-2). Up to v1.6.13 a
  * .slip log (the slip study) was kept too; SAVE LOGS still exports and removes what is left of it. */
 enum { LG_MAIN, LG_DS, LG_N };
 typedef struct { char path[600]; long long seg, budget; unsigned last; } lg_t;   /* last: the newest number given */
@@ -951,7 +951,7 @@ static void db_read(void)
 
 /* ---------- derived values ---------- */
 
-/* Scales (PHASE2_KO.md):
+/* Scales (meters/README.md, section 1):
  *   VehicleSpeed raw/100 km/h (checked on this car against the wheel average, ratio 1.000)
  *   EngineSpeed raw*2 rpm (CAN 0x202 13-bit field; community MZD-AIO uses the same)
  *   YawRate 12-bit, centre 2047, 26.5 counts per deg/s, count increases in a left turn; 4094/4095 invalid
@@ -1688,7 +1688,7 @@ static double cpu_ms(void)
 }
 
 /* ---------- FUEL page (this drive = this CMU boot; nothing is kept on flash) ----------
- * Sources (PHASE2_KO.md, FUEL):
+ * Sources (meters/README.md, section 4-2):
  *   SMDB FuelPulse and Odocount: rolling counters of the ECU (CAN 0x420 bytes 2 and 1, VIP group 0x107),
  *     written by VBS before it sends them on D-Bus; sent on change only. They run 0..254 and then 0 again:
  *     VDM drops a raw 0xff as invalid (VDM_UpdateCVD_FuelPulse/_Odocount) and the stock trip computer
@@ -2377,7 +2377,7 @@ static int ds_replay(const char *path)
 #define NOTE_MS 3000              /* a note: closed this long after the accept whatever it did */
 
 #define NOTE_MAX 10            /* "hook" lines of at most 400 bytes per NOTE_WINDOW_MS: at most 120 KB/h,
-                                * so meters.txt keeps its 10 h in the worst case (PHASE2_KO.md) */
+                                * so meters.txt keeps its 10 h in the worst case (meters/README.md 4-2) */
 #define NOTE_WINDOW_MS 120000
 
 typedef struct {

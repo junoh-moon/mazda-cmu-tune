@@ -1,6 +1,6 @@
 /*
  * cmu-tune Meters dashboard template (Opera Presto 2.12, ES5 only; canvas, the GPU-accelerated
- * path of this engine). Design: design/meters_mockup.html, rules: PHASE2_KO.md section 4.
+ * path of this engine). Design: design/meters_mockup.html, rules: meters/README.md section 4.
  *
  * Data: the cmu-tune meters daemon on ws://127.0.0.1:52764 sends a JSON object about every 50 ms
  * (values about 10 Hz; null = no trustworthy value). Bars, needles and the G dot follow the data

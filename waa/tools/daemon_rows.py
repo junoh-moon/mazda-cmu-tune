@@ -221,15 +221,20 @@ def windows(lines):
 def air_bin(entry):
     """One stall_air bin: offset (ms from the stall's at), state ('?' no read covered it, '-' no record, 'bin'),
     good (the 64 ticks with a clean car->phone exchange, tick 0 lowest), seen (ms of the bin read), result,
-    details (the timed non-clean completions), ps (peer PS bit, status offset ms, oldest ms) or None. Each result
+    details (the timed non-clean completions), ps (peer PS bit, status offset ms, oldest ms) or None.
+    The oldest age is None when there was no pending frame. Each result
     and detail: grade << 24 | retries << 16 | status << 8 | its 10 ms tick in the bin (the low six bits)."""
     import re
     m = re.fullmatch(r"(-?\d+)(\?|-|:([0-9a-f]{16}))(?:~(\d+))?(?:r([0-9a-f]+))?(?:m([0-9a-f.]+))?"
-                     r"(?:p(\d+)\.(\d+)\.(\d+))?", entry)
+                     r"(?:p(\d+)\.(\d+)\.(\d+|-))?", entry)
     if not m:
         raise ValueError(f"stall_air bin {entry!r}")
     state = "?" if m[2] == "?" else "-" if m[2] == "-" else "bin"
+    ps = None
+    if m[7]:
+        oldest = None if m[9] in ("-", "4294967286") else int(m[9])
+        ps = (int(m[7]), int(m[8]), oldest)
     return {"offset": int(m[1]), "state": state, "good": int(m[3], 16) if m[3] else 0,
             "seen": int(m[4]) if m[4] else (0 if state == "?" else 640), "result": int(m[5], 16) if m[5] else None,
             "details": [int(d, 16) for d in m[6].split(".")] if m[6] else [],
-            "ps": tuple(int(x) for x in m.group(7, 8, 9)) if m[7] else None}
+            "ps": ps}

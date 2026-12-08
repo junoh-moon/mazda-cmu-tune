@@ -57,11 +57,13 @@ def without_receiver_clock(line):
 
 
 class VideoRows(unittest.TestCase):
-    def run_script(self, lines, out=None, inputs=None, starts=None, restart_lines=None, secs=False):
+    def run_script(self, lines, out=None, inputs=None, starts=None, restart_lines=None, secs=False, play=None):
         """secs: keep the video_secs rows (first three minutes, second by second), which only their own test reads."""
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
             root = Path(name)
             (root / "aac").mkdir(mode=0o700)
+            if play is not None:
+                (root / "aac/video-play").write_text(play + "\n")
             if starts is not None:
                 (root / "aac/video-starts").write_text(starts)
             if inputs is not None:
@@ -301,12 +303,12 @@ class VideoRows(unittest.TestCase):
         # published frame was at 108.007 s. The player had not deinitialized.
         frames = {s: 30 for s in range(58, 109)}
         frames.update({58: 6, 95: 0, 108: 1})
-        for edges in ({}, {"play": "58856/108605"}):
-            with self.subTest(edges=edges):
+        for play in (None, "4242 1 58856/108605", "4242 2 57000/0"):
+            with self.subTest(play=play):
                 record = state(108, frames, frames, {}, {}, first_ms=58945,
-                               last_ms=108007, frames=sum(frames.values()), **edges)
+                               last_ms=108007, frames=sum(frames.values()))
                 rows = self.run_script(["t 57123", "s wireless active", f"w {record}",
-                                        "t 117127", "s wireless minute", "t 174147", "s wireless end"], secs=True)
+                                        "t 117127", "s wireless minute", "t 174147", "s wireless end"], secs=True, play=play)
                 worst, = [r for _, r in rows if r.startswith("video_worst ")]
                 self.assertIn(" at=95000 in=0 out=0 ", worst)
                 summary = next(r for _, r in rows if r.startswith("video transport="))
@@ -318,14 +320,21 @@ class VideoRows(unittest.TestCase):
 
     def test_video_rates_follow_stop_and_resume_within_one_record(self):
         frames = {59: 30, 60: 30, 63: 1, 64: 3, 65: 30}
-        record = state(65, frames, frames, {}, {}, starts=2, first_ms=59001, last_ms=65900,
-                       play="59000/61000,63900/0")
+        record = state(65, frames, frames, {}, {}, starts=2, first_ms=59001, last_ms=65900)
         rows = self.run_script(["t 58000", "s wireless active", f"w {record}",
-                                "t 68000", "s wireless minute"], secs=True)
+                                "t 68000", "s wireless minute"], secs=True, play="4242 1 59000/61000,63900/0")
         worst, = [r for _, r in rows if r.startswith("video_worst ")]
         self.assertIn(" at=64000 in=3 out=3 ", worst)
         secs, = [r for _, r in rows if r.startswith("video_secs ")]
         self.assertEqual(secs, "video_secs sid=1 from=59000 in=30,30,-,-,1,3,30")
+
+    def test_late_video_sample_counts_only_lost_playing_seconds(self):
+        frames = {s: 30 for s in range(300, 305)}
+        record = state(304, frames, frames, {}, {}, starts=2, first_ms=59001, last_ms=304900)
+        rows = self.run_script(["t 58000", "s wireless active", f"w {record}",
+                                "t 307000", "s wireless minute"], play="4242 1 59000/61000,300000/0")
+        summary, = [r for _, r in rows if r.startswith("video transport=")]
+        self.assertIn(" n=5 idle=0 lost=2 ", summary)
 
     def test_worst_second_includes_a_display_only_stall(self):
         """C6 (adv17 codex F8): a second whose frames arrived (in=30) but did not reach the display
@@ -542,7 +551,7 @@ class VideoRows(unittest.TestCase):
         fmax = {s: 20 for s in range(100, 160)}
         fmax.update({130: 96, 160: 15})
         # The busiest 500 ms of clock minute 2: 25 frames, 600 KiB, arrived over 480 ms, made over 800 ms.
-        a = state(160, fin, fout, kib, fmax, play="100000/0", burst="2/130200/25/600/480/800,1/0/0/0/0/0")
+        a = state(160, fin, fout, kib, fmax, burst="2/130200/25/600/480/800,1/0/0/0/0/0")
         late = state(400, {s: 30 for s in range(337, 401)}, {s: 30 for s in range(337, 401)},
                      {s: 50 for s in range(337, 401)}, {s: 10 for s in range(337, 401)},
                      sid=3, vdrop="off", ended=1, starts=2, frames=2000, out=1990, bytes=20000000, keys=12, frame_max=98765,
@@ -563,7 +572,7 @@ class VideoRows(unittest.TestCase):
             "t 402500", "s wireless end",
             "t 500000", "s wireless active", "t 501000", "s wireless end",  # the same record again
         ]
-        rows = self.run_script(script)
+        rows = self.run_script(script, play="4242 1 100000/0")
         worst_rows = [r for r in rows if r[1].startswith("video_worst ")]
         rows = [r for r in rows if not r[1].startswith("video_worst ")]
         self.assertTrue(worst_rows and worst_rows[0][1].startswith("video_worst sid=1 at=121000 in=0 out=0 "),
@@ -589,8 +598,10 @@ class VideoRows(unittest.TestCase):
             ["401500", "video_gap sid=3 at=360000 ms=300 size=4000 before=30/90 after=29/88 key=0 quiet=-1"],
             ["401500", "video_gap sid=3 at=370000 ms=150 size=4100 before=31/95 after=30/90 key=0 quiet=-1"],
             ["401500", "video_out_gaps sid=3 at=350100/700,360100/280"],
-            ["402500", "video transport=wireless n=1 idle=0 lost=0 in=30/30/30/30 out=30/30/30/30 "
-                       "in_lt=0/0/0@400000 out_lt=0/0/0@400000 all=30/30/30/30 zero=0 frames=30/30 burst_kib=50@400000 fmax_kib=10 g=0/0/0 keys=0"],
+            # No matching Play history for sid=3. Its last frame at 400.900
+            # witnesses only part of second 400, and still contributes 30 frames.
+            ["402500", "video transport=wireless n=0 idle=0 lost=0 frames=30/30 burst_kib=50@400000 "
+                       "fmax_kib=10 g=0/0/0 keys=0"],
             ["402500", "video_gap sid=3 at=340000 ms=130 size=3500 before=30/85 after=30/88 key=0 quiet=-1"],
             ["402500", "video_gap sid=3 at=399500 ms=120 size=3000 before=30/80 after=2/6 key=0 quiet=-1"],
             ["402500", "video_session transport=wireless sid=3 ended=1 starts=2 frames=2000/1990 bytes=20000000 "
@@ -603,7 +614,7 @@ class VideoRows(unittest.TestCase):
             self.assertLess(len(row) + 12, 384, row)  # storage.c's row limit, with the time prefix
         # the preload's layout without the receiver's clock (worst= entries of 9 fields, burst= of 5): the same
         # rows, so the daemon and the preload can be updated in either order (never state=none)
-        again = self.run_script([without_receiver_clock(x) for x in script])
+        again = self.run_script([without_receiver_clock(x) for x in script], play="4242 1 100000/0")
         self.assertEqual([r for r in again if not r[1].startswith("video_worst ")], rows)
 
     def test_no_state_other_transport_no_probe_and_foreign_layout(self):

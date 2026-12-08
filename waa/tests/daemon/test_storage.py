@@ -2834,7 +2834,9 @@ class Storage(unittest.TestCase):
             self.assertGreaterEqual(history.count(field), 600, field)
         self.assertEqual(history.count(b" bca=1.3,2.3,4.0,6.3,16.3 "), 1)
         # The video rows at their car length: one a minute and the session's end rows (waa/daemon/video.c).
-        self.assertEqual(history.count(b" video transport=wireless n=60 idle=0 lost=0 in=30/30/30/30 "), 600)
+        # The first observed frame is halfway through the session's first second.
+        for seconds, count in ((59, 1), (60, 599)):
+            self.assertEqual(history.count(f" video transport=wireless n={seconds} idle=0 lost=0 in=30/30/30/30 ".encode()), count)
         self.assertEqual(history.count(b" b500=31/1180@"), 600)
         self.assertEqual(history.count(b" video_session transport=wireless sid=1 "), 1)
         self.assertEqual(history.count(b" video_gap sid=1 "), 10)

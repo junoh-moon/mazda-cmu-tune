@@ -796,8 +796,18 @@ static void car_fwstats(void)
         }
     }
 }
+/* The table is already populated in these accelerated scenarios. Finish its
+   read before jumping the simulated clock; test_daemon.py drives a blocked read. */
+static int finish_lookup(void)
+{
+    int found;
+    while ((found = receiver_lookup_poll()) < 0)
+        usleep(1000);
+    return found;
+}
 static void fixture_link_tick(int64_t *until)
 {
+    finish_lookup();
     if (worker_time) {
         *worker_time = now;
         usleep(2500);
@@ -1262,8 +1272,8 @@ int main(int argc, char **argv)
         static char text[4096];
         int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 vdrop=off sid=1 ended=0 starts=1 frames=1 "
                           "out=1 bytes=1 keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 "
-                          "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
-                          (long long)now / 1000);
+                          "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=%lld last_ms=%lld sec=%lld",
+                          (long long)now - 70000, (long long)now, (long long)now / 1000);
         const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
         int low = atoi(argv[2]);
         for (unsigned k = 0; k < 4; k++) {
@@ -1398,6 +1408,7 @@ int main(int argc, char **argv)
             }
         }
         int64_t start = now;
+        review_start = start;
         tcp_scenario(0, stopped);
         resource_sample("wireless", SAMPLE_ACTIVE);
         static const int64_t marks[] = {500, 9500, 10500, 12500, 20500, 23999, 40500, 56500, 59500};
@@ -1453,7 +1464,8 @@ int main(int argc, char **argv)
         if (srv < 0 || send(c, data, sizeof data, 0) != (ssize_t)sizeof data)
             return 5;
         usleep(200000);
-        int found = receiver_find();
+        swin_find();
+        int found = finish_lookup();
         long rxq = receiver_rxq();
         const struct tcp_now *t = receiver_tcp();
         /* TCP_INFO in the same answer: RTO is never 0 on a live connection (at least 200 ms) */
@@ -1468,6 +1480,7 @@ int main(int argc, char **argv)
         fx.state = 1;
         fx.rmem = 2048;
         swin_accept(now, 1); /* the accept's one lookup of the connection, then the activation 600 ms later */
+        finish_lookup();
         for (int64_t open = now; now < open + SWIN_MS + 100;) {
             int64_t until = now + 1000;
             if (now - open == 600)

@@ -212,6 +212,60 @@ static struct start_trace current_start, start_history[START_KEEP];
 static unsigned starts_saved, starts_published;
 static int start_accepted, start_closed;
 
+/* Stop can be the last event for minutes. Keep these edges out of the frame file:
+ * its publication age is an input to video-window recovery. All changes hold v_mx. */
+static struct play_history {
+    unsigned sid, count;
+    long long from[START_KEEP], to[START_KEEP];
+} plays;
+static unsigned play_revision, play_published;
+static long long stop_during_play;
+
+static void play_begin(long long at)
+{
+    unsigned i = plays.count ? (plays.count - 1) % START_KEEP : 0;
+    if (plays.count && !plays.to[i]) return;
+    if (!plays.count || plays.to[i] != at) {
+        i = plays.count++ % START_KEEP;
+        plays.from[i] = at;
+    }
+    plays.to[i] = stop_during_play >= at ? stop_during_play : 0;
+    play_revision++;
+}
+
+static void play_end(long long at)
+{
+    stop_during_play = at;
+    if (!plays.count) return;
+    unsigned i = (plays.count - 1) % START_KEEP;
+    if (!plays.to[i] && at >= plays.from[i]) {
+        plays.to[i] = at;
+        play_revision++;
+        publish_signal();
+    }
+}
+
+static void publish_plays(void)
+{
+    pthread_mutex_lock(&v_mx);
+    unsigned revision = play_revision;
+    if (revision == play_published) {
+        pthread_mutex_unlock(&v_mx);
+        return;
+    }
+    struct play_history h = plays;
+    pthread_mutex_unlock(&v_mx);
+    char buf[START_KEEP * 44 + 40];
+    int len = sprintf(buf, "%d %u ", (int)getpid(), h.sid);
+    unsigned first = h.count > START_KEEP ? h.count - START_KEEP : 0;
+    for (unsigned n = first; n < h.count; n++) {
+        unsigned i = n % START_KEEP;
+        len += sprintf(buf + len, "%s%lld/%lld", n == first ? "" : ",", h.from[i], h.to[i]);
+    }
+    buf[len++] = '\n';
+    if (!waa_state_write("video-play", buf, (size_t)len)) play_published = revision;
+}
+
 static void close_start(void)
 {
     if (!current_start.at) return;
@@ -506,6 +560,8 @@ static void begin_locked(void)
         memset(&V.lat[i], 0, offsetof(struct lag_minute, ms));
     V.sid = sid;
     V.sec = V.pub_sec = -1;
+    plays = (struct play_history){.sid = sid};
+    play_revision++;
 }
 /* v_mx held: the per-second slots up to second s (zeroing the seconds without an event) */
 static unsigned slot_locked(long long s)
@@ -742,6 +798,7 @@ static long long publish_due(void)
             due = 0;
         pthread_mutex_unlock(&v_mx);
         if (!due) {
+            publish_plays();
             publish_starts();
             return publish_inputs();
         }
@@ -1163,13 +1220,23 @@ EXPORT int gst_media_video_player_stop(void *p, int hi)
     if (!n_stop) return 1;
     int e = errno;
     pthread_mutex_lock(&v_mx);
+    unsigned sid = V.sid;
+    long long at = mono_ms();
     end_start();
     V.stopped = 1;
     struct picture_refs refs = abandon_held();
     pthread_mutex_unlock(&v_mx);
     release_picture(refs);
     errno = e;
-    return n_stop(p, hi);
+    int r = n_stop(p, hi);
+    e = errno;
+    if (!r) {
+        pthread_mutex_lock(&v_mx);
+        if (V.sid == sid && !V.ended) play_end(at);
+        pthread_mutex_unlock(&v_mx);
+    }
+    errno = e;
+    return r;
 }
 EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
 {
@@ -1180,6 +1247,8 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     forget_pending();
     end_start();
     long long play_at = mono_ms();
+    unsigned sid = V.sid;
+    stop_during_play = 0;
     current_start = (struct start_trace){.at = play_at, .pre = g_probes == 1 && !g_probe_failed ? 0 : -1};
     start_accepted = start_closed = 0;
     V.stopped = 0;
@@ -1192,6 +1261,7 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     if (current_start.at == play_at) {
         if (r) current_start.at = 0;
         else {
+            if (V.sid == sid) play_begin(play_at);
             start_accepted = 1;
             if (start_closed) close_start();
         }
@@ -1213,6 +1283,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     int due = V.sid && !V.ended;
     struct picture_refs refs = abandon_held();
     if (due) { /* this record, before a next frame can start the next one; published by the publisher */
+        play_end(mono_ms());
         forget_pending();
         V.ended = 1;
         copy_record(&E, &V);

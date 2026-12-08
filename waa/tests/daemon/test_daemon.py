@@ -1453,10 +1453,14 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected")
         for _ in range(10):
             self.advance(.05)
-        end = re.search(r" swin_end n=1 .*?slots=(\d+)/(\d+).*? find=1:", self.log())
-        self.assertIsNotNone(end, self.log())
-        self.assertEqual(end[1], end[2], end[0])
-        self.assertGreaterEqual(int(end[1]), 13)
+        from runpy import run_path
+        decode = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))["windows"]
+        window, = decode(self.log().splitlines()).values()
+        sampled, due = map(int, window["end"]["slots"].split("/"))
+        self.assertEqual(sampled, due)
+        self.assertGreaterEqual(sampled, 13)
+        self.assertTrue(all(s is not None and s["data_ms"] is None for s in window["slots"][:13]))
+        self.assertTrue(window["end"]["find"].startswith("1:"), window["end"])
 
     def keeps_live_session(self, quiet, retrans, ack, before=None):
         replacement, tcp = self.live_redial(quiet, retrans, ack, before)

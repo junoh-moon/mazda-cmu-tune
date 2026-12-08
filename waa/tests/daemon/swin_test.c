@@ -70,13 +70,13 @@ int log_window_grant(size_t bytes)
     credit -= (int64_t)bytes;
     return 1;
 }
-int swin_find(void)
+void swin_find(void)
 {
     find_calls++;
-    cpu_us += find_cpu;
-    wall_us += find_cpu + 100;
-    return find_ok;
+    swin_found(find_ok, find_cpu, find_cpu + 100);
 }
+int receiver_lookup_poll(void) { return find_ok; }
+void receiver_lookup_cancel(void) {}
 int swin_socket(struct swin_sock *s)
 {
     memset(s, 0, sizeof *s);

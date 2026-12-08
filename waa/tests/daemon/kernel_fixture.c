@@ -702,7 +702,7 @@ static const char *fixture_file(const char *name, const char *sub)
    3.0 kernel takes it; cookie "none") is answered with an inet_diag_msg whose
    idiag_rqueue is rxq, anything else with NLMSG_ERROR -ENOENT. An optional sixth
    field, ms since the phone's last data, adds INET_DIAG_INFO (3.0's 104-byte
-   struct tcp_info, only tcpi_last_data_recv set) so the daemon can see a stall; optional seventh and
+   struct tcp_info) so the daemon can see a stall; optional seventh and
    eighth fields set tcpi_retransmits and tcpi_last_ack_recv (a dead connection).
    The reply goes through a Unix datagram pair standing for the netlink socket. */
 static int diag_fd = -1, diag_peer = -1;
@@ -1251,6 +1251,7 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
             uint16_t alen = 4 + 104, atype = 2;
             memcpy(out + 16 + 72, &alen, 2);
             memcpy(out + 16 + 74, &atype, 2);
+            out[16 + 76 + 5] = 7; /* tcpi_options: qr05 boot 111 daemon.log:18296, ts,sack,ws */
             memcpy(out + 16 + 76 + 13 * 4, &quiet, 4);
             out[16 + 76 + 2] = (unsigned char)retrans;
             memcpy(out + 16 + 76 + 14 * 4, &ack, 4);

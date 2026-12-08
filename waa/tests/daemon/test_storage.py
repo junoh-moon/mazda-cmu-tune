@@ -2471,11 +2471,16 @@ class Storage(unittest.TestCase):
         # and sto= take stall='s own count/total digits (events begin at the once-per-second lookup,
         # so a count stays two digits even in a late flush; the totals mirror stall=)
         d7 = "9" * 7
-        widest["link"] = 12 + len(
+        before_sta = len(
             f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
             f" stall=99/999999/99999 sto=99/999999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} hfp=1 bca=1.99,2.99,4.99,6.99,16.99"
-            f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+            " ps2=999/999/999/999/999 tcpopt=ts,sack,ws,ecn")
+        # link_minute omits station counters if the preceding fields leave too little room.
+        reserve = int(re.search(r"\*wl\.sta && at < \(int\)sizeof row - (\d+)",
+                                (daemon / "resources.c").read_text())[1])
+        with_sta = min(before_sta, 384 - reserve - 1) + len(f" sta={d7}/{d7}/{d7}/{d7}/{d7}")
+        widest["link"] = 12 + max(before_sta, with_sta) + len(" cpu_ms=99999") + 1
         # Five saturated deltas, ten stall reads plus the boundary read, and a uint32 millisecond cost.
         widest["wlfw"] = 12 + len("wlfw fx=" + "/".join(["999999+"] * 5) + " rd=11/4294967295") + 1
         # fwgate, txq, radio_pick (fwread.c, built piece by piece): counts of a minute 3 digits (2 Hz), ms and

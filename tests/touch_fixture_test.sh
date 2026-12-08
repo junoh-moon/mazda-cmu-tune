@@ -1599,7 +1599,21 @@ check 'this start, storage failure of this boot: did not start' 'screen 2 | grep
 mkdir -p "$WD"; printf 'boot=%s refused\nfailed=launch_sm_argv\n' "$BOOT" > "$G/waa-startup"
 echo "0ther000-0000-4000-8000-000000000000 0 0 4242 77 boot 0 0" > "$WD/state"; echo "40.00 1.00" > "$F/proc/uptime"; touch_run 1 0
 check 'this start, the launcher refused the daemon: did not start; an earlier boot record is not shown as this one (car boot 109)' 'screen 2 | grep -q "Wireless Android Auto did not start this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && wlog "daemon=none failures=none ap=no dial=none .* startup=failed=launch_sm_argv .* -> this failed:launch on" && ! wlog "0ther000"'
-rm -f "$WD/state"
+# the same refusal in launch.log, this boot's: shown as this start's (the launcher appends the bare
+# message with no boot id; only the startup record names the boot)
+printf 'wireless configuration selected but the daemon was not started: sm_argv\n' > "$WD/launch.log"; touch_run 1 0
+check 'this start, the launcher refused the daemon: launch.log shown as this start' 'wlog "wireless: launch.log wireless configuration selected but the daemon was not started: sm_argv"'
+rm -f "$WD/state" "$WD/launch.log"
+# and the stale copy of the same line once this boot's daemon launched (car boots 110 and 111 showed
+# boot 109's sm_argv line while their daemon ran): an earlier boot's record, not this start's
+wreset; waa_stick; prepared; : > "$G/waa-on"
+printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
+echo 'THIS=yes:ok' > "$F/gs"; printf 'boot=%s launching\n' "$BOOT" > "$G/waa-startup"
+mkdir -p "$WD"; printf 'wireless configuration selected but the daemon was not started: sm_argv\n' > "$WD/launch.log"
+touch_run 1 0
+checkv 'stale launch.log refusal, this boot started the daemon: an earlier boot record, not this start (car boot 109 on 110/111)' \
+    'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \
+    'grep "wireless: launch" "$LOG_U"'
 rm -f "$G/waa-startup"; echo "100.00 1.00" > "$F/proc/uptime"; mkdir -p "$WD"
 printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$BOOT" > "$WD/volatile.snap"; touch_run 1 0
 check 'this start, an exit snapshot without SAVE LOGS stop marker: stopped itself this time (T1)' 'screen 2 | grep -q "Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "SAVE LOGS stopped it"'

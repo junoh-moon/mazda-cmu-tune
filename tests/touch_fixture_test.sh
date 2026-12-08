@@ -1614,6 +1614,7 @@ touch_run 1 0
 checkv 'stale launch.log refusal, this boot started the daemon: an earlier boot record, not this start (car boot 109 on 110/111)' \
     'wlog "wireless: launch.log (an earlier boot) wireless configuration selected but the daemon was not started: sm_argv" && ! wlog "wireless: launch.log wireless configuration"' \
     'grep "wireless: launch" "$LOG_U"'
+rm -f "$WD/launch.log"
 rm -f "$G/waa-startup"; echo "100.00 1.00" > "$F/proc/uptime"; mkdir -p "$WD"
 printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$BOOT" > "$WD/volatile.snap"; touch_run 1 0
 check 'this start, an exit snapshot without SAVE LOGS stop marker: stopped itself this time (T1)' 'screen 2 | grep -q "Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "SAVE LOGS stopped it"'

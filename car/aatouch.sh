@@ -1,5 +1,5 @@
 #!/bin/sh
-# AA touch (oem-aa-mod) on the car, for the unified INSTALL (UNIFIED_RELEASE_KO.md section 5).
+# AA touch (oem-aa-mod) on the car, for the unified INSTALL (README.md "릴리즈 절차").
 #   sh aatouch.sh status    prints one line: "aatouch: on | old <version> | off | partial"
 #                           (old: every installed library is a known older release's)
 #   sh aatouch.sh check     what install would check, changing nothing; "AA touch can be added"

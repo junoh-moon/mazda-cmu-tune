@@ -24,6 +24,16 @@
 | G1-7 | 부팅 단축 | 부팅 기록기 구현. 시각과 CPU 줄은 [car/README.md](../car/README.md)에 있습니다. | `car/profiler.sh` |
 | G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | [tools/README.md](../tools/README.md) |
 | G1-9 후보 | CPU 코어 재배치 | 근거 확인([tools/README.md](../tools/README.md) "Service Manager 동작 규칙"). 부팅 3분간 CPU: Opera 21 s, ffxread01 11.5 s, VBS 9.2 s, **jciCARPLAY 9.0 s**, vim_app 8.1 s, natp 7.9 s. CarPlay 끄기는 소유자 판단으로 하지 않음(과함). 코어 이동만 후보 | - |
+| G3-2 | 노브가 목록 끝에서 처음으로 돌아오기 | **구현**(2026-12-09, 1단계에 항상 켜짐, 메뉴 선택 없음): 커맨더 노브로 마지막 항목에서 한 칸 더 내려가면 첫 (고릴 수 있는) 항목으로, 첫 항목에서 한 칸 더 올라가면 마지막으로 돌아옵니다. 홈 메인 메뉴의 동전 5개와 공용 목록 컨트롤(`List2Ctrl.js`, 앱 약 30곳이 사용). 누른 채 기다리는 자동 스크롤과 메인 메뉴의 빠른 틸트는 끝에서 멈춥니다(순정대로). 실차 미검증 | 아래 "노브 랩", `patches/list2_wrap.py`, `patches/mainmenu_wrap.py`, `tests/list2_wrap_test.js`, `tests/mainmenu_wrap_test.js` |
+
+### 노브 랩 (2026-12-09, G3-2, 1단계에 묶음)
+
+- **순정 동작**: 목록 컨트롤은 마지막 항목에서 노브를 한 칸 더 내리면 포커스가 제자리에 머무릅니다(`_showFocus`의 `min(lastFocussedIndex+1, itemCount-1)`). 홈 메인 메뉴의 다섯 동전도 `_offsetFocus`가 0..4로 눌러 닫습니다.
+- **수정**: `List2Ctrl.js`는 `_showFocus`에 `autoScroll` 인자를 더하고, 'down'·'up' 갈래에서 "마지막/처음을 벗어나려는" 한 걸음에 첫/마지막 (장애 항목을 건너뛴) 항목으로 포커스를 옮기고 목록도 함께 점프합니다(`_scrollTo`로 맨 위/맨 아래 줄로). `_handleMCDown`/`_handleMCUp`이 그 인자를 받아 노브 갈래 두 곳에 전달합니다. `MainMenuCtrl.js`는 눌림 값을 바꿉니다: `index < 0`이면 0 대신 4, `index > 4`이면 4 대신 0.
+- **그대로 둔 것**: 누른 채 기다리는 자동 스크롤(목록)과 빠른 틸트(메인 메뉴)는 그 첫 걸음과 반복 걸음에 `autoScroll=true`를 넘겨 끝에서 멈춥니다. 즉 한 번 눌러 잡으면 끝으로 가서 멈춥니다. 회전(ccw/cw) 갈래와 보조 핸들러는 인자를 주지 않아(기본값) 랩합니다. 글자 색인 모드와 목록 순서 바꾸기 모드는 순정 그대로입니다. 항목 0개·1개 목록은 변화가 없습니다. 장애 항목으로는 포커스가 가지 않고, 전부 장애 항목이면 아무것도 움직이지 않습니다(순정 "못 찾음" 경로).
+- **설치기**: 두 파일 모두 매니페스트 종류 `text`의 1단계 대상입니다(`list2wrap.txt`, `mainmenuwrap.txt`). 항목 `wrap`은 따로 없고 1단계에 묶여 항상 켜집니다. 백업·한 번에 원복·부팅 롤백은 1단계 경로를 그대로 씁니다.
+- **검증**: `tests/list2_wrap_test.js`(42 검사), `tests/mainmenu_wrap_test.js`(19 검사)가 순정 파일과 수정본의 실제 코드를 읽어 장면별로 비교합니다(마지막→첫, 첫→마지막, 랩 뒤 스크롤 위치, 누른 채 자동 스크롤이 끝에서 멈춤, 장애 항목, 1항목, 보통 이동). `tests/recipe_test.sh`가 차 쪽 편집기(awk)가 호스트 패처 결과와 바이트까지 같은지 확인하고, `tests/ui_es5_test.js`가 두 결과 파일을 ES5 문법으로 해석합니다. 설치기 시험(`tests/car_fixture_test.sh`)에 두 대상이 들어갔습니다.
+- **차에서만 알 수 있는 것**: 스크롤 점프의 애니메이션이(`_scrollTo`가 동기로 `_setTopListItem`을 부릅니다) 랩 순간에 튀어 보이는지, 약 30개 앱의 목록에서 예상 밖의 목록(글자 색인·순서 바꾸기를 쓰는 앱)이 있는지.
 
 ### 음성 서비스 시작 지연 (2026-11-14, 항목 `xmvoice`)
 

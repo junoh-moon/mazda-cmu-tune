@@ -1371,15 +1371,33 @@ waa_exit_snapshot() {
 # One refusal record line: $1 = the log word (launch.log or refusal), $2 = the message. The
 # launcher appends the bare message with no boot id (start_waa.sh log_refusal: launch.log
 # rotated at 4 KiB and never cleared, the guard's waa-launch-refusal only when that write
-# fails), so the message alone cannot say which boot refused. While this boot's startup
-# record says the daemon launched, no refusal can be this boot's (a refusal means the daemon
-# was not started), so the line belongs to an earlier boot and is labeled as one; car boots
-# 110 and 111 showed boot 109's sm_argv refusal as their own (cmu-20261208-qr05). This boot's
-# refusal (the record says failed=) or no record of this boot: shown as before.
+# fails), so the message alone cannot say which boot refused. This boot's startup record
+# decides, and each file's reason is matched against it on its own: a refusal whose reason is
+# the record's own failed=launch_<reason> is this boot's; while the record is a plain
+# `launching` of this boot the daemon was started, so any other refusal is an earlier boot's
+# (car boots 110 and 111 showed boot 109's sm_argv refusal as their own, cmu-20261208-qr05) —
+# but the record's own startup_record refusal is this boot's too (start_waa.sh leaves
+# `boot=<this> launching` standing when its fsync fails); a reason the record contradicts (a
+# daemon-side failed=storage_open or failed=snapshot_start, or another launch reason) is an
+# earlier boot's. With no record of this boot, this boot's declined receipt (start_waa.sh
+# current_receipt exits before it writes anything) proves the line an earlier boot's; without
+# that, which boot wrote it cannot be told.
 waa_refusal_line() {
     case "$2" in
         "wireless configuration selected but the daemon was not started: "*)
-            if [ "${W_START:-}" = launching ]; then log_line "wireless: $1 (an earlier boot) $2"; return; fi;;
+            w_why=${2##*: }
+            if [ "${W_START:-none}" = "failed=launch_$w_why" ] ||
+               { [ "${W_START:-none}" = launching ] && [ "$w_why" = startup_record ]; }; then
+                :   # this boot's own refusal: shown as before
+            elif [ "${W_START:-none}" = none ]; then
+                if [ "$(sed -n 2p "$WG/waa-last" 2>/dev/null)" = "boot_id=$W_B1" ] &&
+                   [ "$(sed -n 4p "$WG/waa-last" 2>/dev/null)" = "committed=no" ]; then
+                    log_line "wireless: $1 (an earlier boot) $2"; return
+                fi
+                log_line "wireless: $1 (boot unknown) $2"; return
+            else
+                log_line "wireless: $1 (an earlier boot) $2"; return
+            fi;;
     esac
     log_line "wireless: $1 $2"
 }

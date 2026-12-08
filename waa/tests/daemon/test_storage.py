@@ -936,7 +936,7 @@ class Storage(unittest.TestCase):
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     MEASURE = {"video_short"}  # surplus-funded: it must not displace a master row
     RECEIPT = {"ap_checkpoint", "oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
-    # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
+    # String-prefixed note() sites and their row kinds (checked against the source literals below).
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "radio_sta", "clock"]),
                ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
@@ -959,13 +959,13 @@ class Storage(unittest.TestCase):
         for name, text in source.items():
             for m in call.finditer(text):
                 kind = re.split(r"[ \\]", m[2], 1)[0]
-                if kind.startswith("%s"):
+                if kind.startswith(("%s", "%.*s")):
                     sites[name, "" if m[1] == "_at" else m[1] or ""] += 1
                     continue
                 found["" if m[1] == "_at" else m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
         everything = "\n".join(source.values())
         for (name, how), (count, kinds) in self.DYNAMIC.items():
-            self.assertEqual(sites[name, how], count, f"note{how}(\"%s\", ...) sites in {name}: classify the new one")
+            self.assertEqual(sites[name, how], count, f"string-prefixed note{how}() sites in {name}: classify the new one")
             for kind in kinds:
                 self.assertRegex(everything, r"[\"'=]" + kind + r"[ =\\\"']", f"{kind}: no row literal")
                 found[how].add(kind)

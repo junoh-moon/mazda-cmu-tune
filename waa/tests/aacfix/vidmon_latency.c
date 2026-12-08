@@ -478,6 +478,33 @@ static void trace_play(long long at)
     if (gst_media_video_player_play(NULL, 0, 0, 0)) abort();
 }
 
+static int play_interval_rows(void)
+{
+    trace_play(58856);
+    input(58945);
+    publish_due();
+    int ok = strstr(line, " play=58856/0 ") != NULL;
+    stamp = 108605;
+    n_stop = stop_ok;
+    gst_media_video_player_stop(NULL, 0);
+    publish_due(); /* the Stop must publish even without a later frame or deinit */
+    ok &= strstr(line, " play=58856/108605 ") != NULL;
+    stamp = 115000;
+    n_play = refused_play;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    ok &= strstr(line, " play=58856/108605 ") != NULL;
+    stamp = 120001;
+    n_play = play_ok;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    ok &= strstr(line, " play=58856/108605,120001/0 ") != NULL;
+    stamp = 121000;
+    n_deinit = play_ok;
+    gst_media_video_player_deinit(NULL, 0, 0, 0);
+    ok &= strstr(line, " play=58856/108605,120001/121000 ") != NULL;
+    printf("%s accepted Play, Stop, resume and deinit intervals\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 static int trace_row(const char *label, long long at, const char *expected)
 {
     publish_due();
@@ -1193,6 +1220,7 @@ int main(void)
     ok &= startup_trace();
     ok &= startup_decode_table();
     ok &= start_pairing();
+    ok &= play_interval_rows();
     ok &= parameter_sets();
     ok &= catchup();
     ok &= cancelled_delivery();

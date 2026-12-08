@@ -1722,7 +1722,7 @@ class Storage(unittest.TestCase):
         from runpy import run_path
         reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
         writer = ("stall_air n=6 at=6005000 ms=1300 end=data k=1/1 "
-                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305,1400:0000000000000000")
+                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305p0.290.-,1400:0000000000000000p0.550.0")
         self.assertIn(f'"{writer[:writer.index(" b=")]} "\n', (Path(__file__).parent / "swin_test.c").read_text())
         self.assertIn(writer.split(" b=")[1], (Path(__file__).parent / "swin_test.c").read_text())
         lines = ["1 startup boot=a", "5 swin_end n=6 at=1 act=- end=time slots=1/1 refused=1", f"6 {writer}",
@@ -1734,6 +1734,10 @@ class Storage(unittest.TestCase):
         bins = wins[(1, 6)]["stalls"][0]["bins"]
         self.assertEqual([b["offset"] for b in bins], [-520, 120, 760, 1400])
         self.assertEqual(bins[0]["ps"], (1, 40, 580))
+        self.assertEqual(bins[2]["ps"], (0, 290, None))
+        self.assertEqual(bins[3]["ps"], (0, 550, 0))
+        # qr05 boot 111 daemon.log:18351, written before the sentinel fix.
+        self.assertEqual(reader["air_bin"]("-170:0020020200410004p0.540.4294967286")["ps"], (0, 540, None))
         self.assertEqual(bins[0]["good"], 0x00000001000000ff)
         self.assertEqual(bins[1]["state"], "-")
         self.assertEqual((bins[2]["result"], bins[2]["details"]), (0x30c0305, [0x30c0305]))

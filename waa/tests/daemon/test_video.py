@@ -296,6 +296,37 @@ class VideoRows(unittest.TestCase):
                                 "t 161500", "s wired minute"], secs=True)
         self.assertFalse([r for _, r in rows if r.startswith("video_secs ")], rows)
 
+    def test_video_rates_exclude_time_before_play_and_after_stop(self):
+        # qr05 daemon.log:18319-18320,18354-18355,18383,18392. The last
+        # published frame was at 108.007 s. The player had not deinitialized.
+        frames = {s: 30 for s in range(58, 109)}
+        frames.update({58: 6, 95: 0, 108: 1})
+        for edges in ({}, {"play": "58856/108605"}):
+            with self.subTest(edges=edges):
+                record = state(108, frames, frames, {}, {}, first_ms=58945,
+                               last_ms=108007, frames=sum(frames.values()), **edges)
+                rows = self.run_script(["t 57123", "s wireless active", f"w {record}",
+                                        "t 117127", "s wireless minute", "t 174147", "s wireless end"], secs=True)
+                worst, = [r for _, r in rows if r.startswith("video_worst ")]
+                self.assertIn(" at=95000 in=0 out=0 ", worst)
+                summary = next(r for _, r in rows if r.startswith("video transport="))
+                self.assertIn(" n=49 idle=0 ", summary)
+                self.assertIn(" in_lt=1/1/1@95000 ", summary)
+                secs = [r for _, r in rows if r.startswith("video_secs ")]
+                self.assertEqual(secs, ["video_secs sid=1 from=58000 in=" +
+                                        ",".join(str(frames[s]) for s in range(58, 109))])
+
+    def test_video_rates_follow_stop_and_resume_within_one_record(self):
+        frames = {59: 30, 60: 30, 63: 1, 64: 3, 65: 30}
+        record = state(65, frames, frames, {}, {}, starts=2, first_ms=59001, last_ms=65900,
+                       play="59000/61000,63900/0")
+        rows = self.run_script(["t 58000", "s wireless active", f"w {record}",
+                                "t 68000", "s wireless minute"], secs=True)
+        worst, = [r for _, r in rows if r.startswith("video_worst ")]
+        self.assertIn(" at=64000 in=3 out=3 ", worst)
+        secs, = [r for _, r in rows if r.startswith("video_secs ")]
+        self.assertEqual(secs, "video_secs sid=1 from=59000 in=30,30,-,-,1,3,30")
+
     def test_worst_second_includes_a_display_only_stall(self):
         """C6 (adv17 codex F8): a second whose frames arrived (in=30) but did not reach the display
         (out=2) is a stutter the driver sees; with the display probe installed the worst-second row names
@@ -511,7 +542,7 @@ class VideoRows(unittest.TestCase):
         fmax = {s: 20 for s in range(100, 160)}
         fmax.update({130: 96, 160: 15})
         # The busiest 500 ms of clock minute 2: 25 frames, 600 KiB, arrived over 480 ms, made over 800 ms.
-        a = state(160, fin, fout, kib, fmax, burst="2/130200/25/600/480/800,1/0/0/0/0/0")
+        a = state(160, fin, fout, kib, fmax, play="100000/0", burst="2/130200/25/600/480/800,1/0/0/0/0/0")
         late = state(400, {s: 30 for s in range(337, 401)}, {s: 30 for s in range(337, 401)},
                      {s: 50 for s in range(337, 401)}, {s: 10 for s in range(337, 401)},
                      sid=3, vdrop="off", ended=1, starts=2, frames=2000, out=1990, bytes=20000000, keys=12, frame_max=98765,
@@ -527,7 +558,7 @@ class VideoRows(unittest.TestCase):
         script = [
             "t 100000", "s wireless active", f"w {a}",
             "t 161500", "s wireless minute",   # seconds 100..159; 160 is still the preload's current second
-            "t 221500", "s wireless minute",   # nothing published since: 160, then 58 seconds without a frame
+            "t 221500", "s wireless minute",   # still playing: 160, then 58 seconds without a frame
             f"w {late}", "t 401500", "s wireless minute",  # three minutes late: only the ring's 64 s are left
             "t 402500", "s wireless end",
             "t 500000", "s wireless active", "t 501000", "s wireless end",  # the same record again

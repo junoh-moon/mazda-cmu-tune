@@ -1415,6 +1415,49 @@ class Trial(unittest.TestCase):
         self.assertRegex(self.log(), r" swin_end n=1 at=\d+ act=-1 end=session slots=\d+/\d+ cpu=\d+/\d+ "
                                      r"wall=\d+ find=0:\d+/\d+ ")
 
+    def test_blocked_receiver_lookup_allows_pairing_and_window_samples(self):
+        # qr05 boot 111 daemon.log:18287-18291,18322,18350. Hold the table read
+        # until the pairing result has actually reached the BCA peer.
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        table = self.proc.parent / "net/tcp"
+        row = table.read_bytes()
+        table.unlink()
+        os.mkfifo(table)
+        fd = os.open(table, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            self.shim.save("starting")
+            self.logged("tcp_accepted source=starting")
+            wait_for(lambda: str(table) in (self.root / "opens").read_text(), 6)
+            self.shim.save("active")
+            self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0],
+                            "pairing waited for the diagnostic TCP table")
+            self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+            self.shim.activated = 1
+            self.shim.save()
+            self.logged("projection_activated")
+            for _ in range(12):
+                self.advance(.1)
+        finally:
+            os.write(fd, row)
+            os.close(fd)
+            table.unlink()
+            table.write_bytes(row)
+        self.advance(.1)
+        self.shim.save("idle", "disconnected", 0x118)
+        self.logged("finish reason=disconnected")
+        for _ in range(10):
+            self.advance(.05)
+        end = re.search(r" swin_end n=1 .*?slots=(\d+)/(\d+).*? find=1:", self.log())
+        self.assertIsNotNone(end, self.log())
+        self.assertEqual(end[1], end[2], end[0])
+        self.assertGreaterEqual(int(end[1]), 13)
+
     def keeps_live_session(self, quiet, retrans, ack, before=None):
         replacement, tcp = self.live_redial(quiet, retrans, ack, before)
         replacement.quiet(3)

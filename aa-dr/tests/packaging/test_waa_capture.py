@@ -585,6 +585,25 @@ class WirelessEvidence(unittest.TestCase):
         fixture.setUp()
         return fixture
 
+    def stopped_ap(self, f):
+        run = f.root / 'var/run/waa-ap'
+        run.mkdir(parents=True, mode=0o700)
+        source = Path(__file__).resolve().parents[3] / 'waa/ap'
+        ap = f.base / 'waa/ap'
+        ap.mkdir(parents=True)
+        for name in ('ap.sh', 'lib.sh'):
+            shutil.copy(source / name, ap / name)
+        (ap.parent / 'payload.sha256').write_text(''.join(
+            '%s  ap/%s\n' % (hashlib.sha256((ap / name).read_bytes()).hexdigest(), name)
+            for name in ('ap.sh', 'lib.sh')))
+        tools = f.root.parent / 'car-tools'
+        tools.mkdir()
+        (tools / 'busybox').write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.join(
+            [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX)]))
+        (tools / 'busybox').chmod(0o755)
+        f.env.update(PATH=str(tools) + os.pathsep + f.env['PATH'], WAA_AP_RUN=str(run))
+        return run
+
     def test_export_names_and_credential_bytes(self):
         f = self.fixture(test_debug_export.DebugExportTests)
         private = f.base.parent / 'waa'
@@ -709,6 +728,7 @@ class WirelessEvidence(unittest.TestCase):
             self.assertFalse(any(b'foreign-network-name' in tar.extractfile(m).read()
                                  for m in tar.getmembers() if m.isfile()))
 
+    @unittest.skipIf(CAR_SKIP, f'SKIP AP log export on the car BusyBox: {CAR_SKIP}')
     def test_empty_child_logs_are_explained_in_the_collection_report(self):
         # qr05, daemon.log:18264 and volatile.snap:41-43. Both children were
         # ready, but neither wrote a line. The second case exercises screening.
@@ -721,8 +741,7 @@ class WirelessEvidence(unittest.TestCase):
                 state = f.base.parent / 'waa'
                 state.mkdir(mode=0o700)
                 (state / 'credentials').write_bytes(b'Cabin Violet\nprivate-passphrase\n')
-                ap = f.root / 'var/run/waa-ap'
-                ap.mkdir(parents=True, mode=0o700)
+                ap = self.stopped_ap(f)
                 members = ('hostapd.log', 'dhcp.log')
                 for member, data in zip(members, (hostapd, dhcp)):
                     if data is not None:
@@ -1211,26 +1230,12 @@ class WirelessEvidence(unittest.TestCase):
         state = f.base.parent / 'waa'
         state.mkdir(mode=0o700)
         (state / 'daemon.log').write_text('evidence\n')
-        ap = f.root / 'var/run/waa-ap'
-        ap.mkdir(parents=True, mode=0o700)
+        ap = self.stopped_ap(f)
         (ap / 'hostapd.log').write_bytes(b'wlan0: AP-STA-CONNECTED 02-00-00-00-00-37\n'
                                          b'unknown proprietary detail\n')
         (ap / 'dhcp.log').write_bytes(b'Sending ACK to 192.0.2.37 (Cabin Violet)\n')
         (f.root / 'tmp').mkdir(exist_ok=True)                         # home of the menu lock
-        ap = f.base / 'waa/ap'
-        ap.mkdir(parents=True)
-        (ap / 'ap.sh').write_text('#!/bin/sh\n[ "$*" = down ]\n')
-        (ap / 'ap.sh').chmod(0o755)
-        (ap / 'lib.sh').write_text('# fixture\n')
-        (f.base / 'waa/payload.sha256').write_text(''.join(
-            '%s  ap/%s\n' % (hashlib.sha256((ap / name).read_bytes()).hexdigest(), name)
-            for name in ('ap.sh', 'lib.sh')))
-        tools = f.root.parent / 'car-tools'
-        tools.mkdir()
-        (tools / 'busybox').write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.join(
-            [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX)]))
-        (tools / 'busybox').chmod(0o755)
-        f.env.update(PATH=str(tools) + os.pathsep + f.env['PATH'], MX5DR_FIXTURE_MOUNT_LOCK='1')
+        f.env['MX5DR_FIXTURE_MOUNT_LOCK'] = '1'
         boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
         (f.base / 'logs/capture.done').write_text(boot + '\n')
         r = subprocess.run(['sh', str(f.fixture.bundle / 'finish_capture.sh')], env=f.env,

@@ -348,6 +348,26 @@ item_state() {
     else echo off; fi
 }
 
+# Whether every target an item leaves off is stock that the installed release never touched (no
+# applied record): a newer manifest carries more files than the car's installed release wrote, so
+# "phase 1 on" installs them like any update. An off link or hide needs the record machinery and
+# anything not on or off is foreign or mixed: none of those are. Sets ro_rc (0 = yes). [item]
+recordless_off() {
+    manifest_lines "$1" > "$ROOT/tmp/cmutune.r.$$"
+    ro_rc=0
+    while read -r _ path kind recipe; do
+        file_state_set "$path"
+        case "$fs" in
+            on) ;;
+            off) case "$kind" in link|hide) ro_rc=1;; *) [ ! -f "$(rec_name "$path")" ] || ro_rc=1;; esac;;
+            *) ro_rc=1;;
+        esac
+        [ "$ro_rc" = 0 ] || break
+    done < "$ROOT/tmp/cmutune.r.$$"
+    rm -f "$ROOT/tmp/cmutune.r.$$"
+    return "$ro_rc"
+}
+
 # Binary edit (recipe kind "bin"). Recipe lines (comments and empty lines aside):
 #   <offset> <old hex> <new hex>      one per place to change (1 to 16 bytes each), then
 #   md5 <md5 of the stock file> <md5 of the result>

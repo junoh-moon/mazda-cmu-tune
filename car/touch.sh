@@ -411,6 +411,16 @@ dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
 # (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
 row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
 
+# A mixed phase 1 that a newer stick can simply update (review 2026-12-09 F1): the installed
+# version is older, and every target it left off is stock it never touched (lib.sh
+# recordless_off), so "phase 1 on" installs them like any update. Anything else mixed -- a target
+# off with a record, an install or removal that did not finish -- needs FIX.
+mixed_updatable() {
+    uv=$(head -n 1 "$HERE/version.txt")
+    iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null)
+    { [ -n "$iv" ] && ver_lt "$iv" "$uv"; } && recordless_off 'phase1'
+}
+
 # Sets CT_DO, DR_DO (add | update | repair | register | none | block), AT_DO, DT_DO (add | none |
 # check), ROWS (the first-screen table), TODO (how many parts change) and BLOCK (why INSTALL
 # cannot run; empty when it can). $1=reinstall: CMU TUNE and AA DR again, never older than the car.
@@ -1929,7 +1939,9 @@ main_menu() {
     case "$p1:$prof" in
         on:*|off:off) ;;
         off:*) if optional_left_screen || ! ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_fix; return 0; fi;;
-        mixed:*) do_fix; return 0;;
+        # a partly updated car under a newer stick takes the normal update path (review F1);
+        # any other mixed state is an unfinished install or removal: FIX
+        mixed:*) if mixed_updatable; then :; else do_fix; return 0; fi;;
         *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then

@@ -771,9 +771,11 @@ legacy_install() {
     rm -rf "$AP"
 }
 legacy_install
-check 'old install: recognised as on' 'menu | grep -q "^phase1    : on" && menu | grep -q "^menus     : on" && menu | grep -q "^profiler  : on"'
+# 0.1.x-0.3.0 did not touch the wrap targets (List2Ctrl.js, MainMenuCtrl.js), so an old install
+# leaves phase1 mixed: the old targets ours, those two still stock (recoverable: menu 1 installs them)
+check 'old install: recognised (old targets on, the wrap targets still stock)' 'menu | grep -q "^phase1    : mixed" && menu | grep -q "^menus     : on" && menu | grep -q "^profiler  : on"'
 o=$(menu 3)
-check 'old install, phase1 on again: records written, files unchanged' '[ -f "$AP/jci__sm__sm.conf.rec" ] && [ -f "$AP/jci__gui__apps__system__js__systemApp.js.rec" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ "$(head -n 1 "$AP/jci__sm__sm.conf.rec")" = "$(m5 "$ORIG/jci/sm/sm.conf")" ]'
+check 'old install, phase1 on again: records written, files unchanged' '[ -f "$AP/jci__sm__sm.conf.rec" ] && [ -f "$AP/jci__gui__apps__system__js__systemApp.js.rec" ] && [ -f "$AP/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && [ -f "$AP/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(head -n 1 "$AP/jci__sm__sm.conf.rec")" = "$(m5 "$ORIG/jci/sm/sm.conf")" ]'
 o=$(menu 4)
 check 'old install: off restores the originals' 'all_orig && same jci/gui/apps/system/js/systemApp.js && same jci/opera/opera_home/opera.ini'
 legacy_install; o=$(menu 4)

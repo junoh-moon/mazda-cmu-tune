@@ -190,7 +190,9 @@ runs without `-d` and normally prints nothing on success. `waa-dhcp` writes no
 output. When a child log is empty, SAVE LOGS omits the file and records
 `wireless_child_log=<name> status=silent` in `collection.txt`. If screening
 removes all output from a nonempty log, the status is `filtered`. A missing
-source has no file or status row.
+source has no file or status row. After a `waa-dhcp` failure the stock udhcpd
+fallback writes to /dev/null, so `dhcp.log` is also `silent`; the daemon row
+`ap dhcp_fallback` shows that case.
 
 SAVE LOGS stops the AP without attempting a channel switch. The stock-shell
 test reports `PHYSICAL not-judged stock: no scored section` for this path.

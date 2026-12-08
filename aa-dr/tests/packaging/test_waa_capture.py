@@ -709,6 +709,32 @@ class WirelessEvidence(unittest.TestCase):
             self.assertFalse(any(b'foreign-network-name' in tar.extractfile(m).read()
                                  for m in tar.getmembers() if m.isfile()))
 
+    def test_empty_child_logs_are_explained_in_the_collection_report(self):
+        # qr05, daemon.log:18264 and volatile.snap:41-43. Both children were
+        # ready, but neither wrote a line. The second case exercises screening.
+        for hostapd, dhcp, statuses in (
+            (b'', b'', ('silent', 'silent')),
+            (b'Cabin Violet\n', None, ('filtered', None)),
+        ):
+            with self.subTest(statuses=statuses):
+                f = self.fixture(test_debug_export.DebugExportTests)
+                state = f.base.parent / 'waa'
+                state.mkdir(mode=0o700)
+                (state / 'credentials').write_bytes(b'Cabin Violet\nprivate-passphrase\n')
+                ap = f.root / 'var/run/waa-ap'
+                ap.mkdir(parents=True, mode=0o700)
+                members = ('hostapd.log', 'dhcp.log')
+                for member, data in zip(members, (hostapd, dhcp)):
+                    if data is not None:
+                        (ap / member).write_bytes(data)
+                with f.archive(f.run_export()) as tar:
+                    suffixes = tuple('/wireless/' + name for name in members)
+                    self.assertEqual([name for name in tar.getnames() if name.endswith(suffixes)], [])
+                    report = tar.extractfile(f.member(tar, 'collection.txt')).read().decode().splitlines()
+                    self.assertEqual([row for row in report if row.startswith('wireless_child_log=')],
+                                     [f'wireless_child_log={name} status={status}'
+                                      for name, status in zip(members, statuses) if status])
+
     def test_child_log_export_masks_mac_and_ip(self):
         """H14: the AP child logs (hostapd, udhcpd) carry the peer's MAC and the
         phone's leased IP. The awk that screens them for the export must mask

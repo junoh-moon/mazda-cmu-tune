@@ -282,7 +282,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     if (sel == 7)
         word = 0x80caf080; /* the published TIM image signature */
     if (sel == 8)
-        word = !strcmp(mode, "psi-ambiguous") ? 0xd0582801 : 0x800ea909;
+        word = !strcmp(mode, "psi-ambiguous") || !strcmp(mode, "stock") ? 0xd0582801 : 0x800ea909;
     p32(d + 12, word);
     if (!strcmp(mode, "short"))
         return 40;
@@ -527,6 +527,7 @@ static int fwid_case(const char *m, const char *expected, int reconnect, int mis
         put_file("sys/phy0/index", "0\n", 2);
         const char *line = !strcmp(m, "only-psi") || !strcmp(m, "late-psi") || !strcmp(m, "psi-ambiguous") || reconnect
             ? "radio_pick driver=diag reason=armed out=1 fw=psi\n"
+            : !strcmp(m, "stock") ? "radio_pick driver=diag reason=armed out=2 fw=stock\n"
             : !strcmp(m, "only-tim") ? "radio_pick driver=diag reason=armed out=1 fw=stock\n"
             : "radio_pick driver=diag reason=armed out=1 fw=tim\n";
         put_file("cmutune-radio", line, strlen(line));
@@ -800,6 +801,10 @@ int main(int argc, char **argv)
     }
     CHECK("fwid: both firmware words on the one radio_pick row",
           fwid_case("ok", " fwid=80caf080/800ea909", 0, 0, 1));
+    /* qr05 daemon.log:18185,18188. Boot 110 used stock and then confirmed it. */
+    CHECK("radio_pick: two unconfirmed attempts still admit and confirm stock firmware",
+          fwid_case("stock", "driver=diag reason=armed unconfirmed=2 fw=stock retired=- fwid=80caf080/d0582801 ident=chip",
+                    0, 0, 1));
     CHECK("fwid: transient errors recover without reconnect",
           fwid_case("transient", " fwid=80caf080/800ea909 ident=chip", 0, 0, 1));
     CHECK("fwid: two exhausted reads on a working node credit the marked claim",
@@ -964,7 +969,7 @@ int main(int argc, char **argv)
     now_ms = 100000;
     session("ok");
     CHECK("radio_pick: preserve step times, wake times and core ticks on the one admission row", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim "
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed unconfirmed=1 fw=tim "
                   "ms=999999/999999/-/999999/999999/999999/-/999999 path_ms=999999 cs=1000/200/200/349/99999 cpu1=99999/99999/99999 "
                   "retired=- fwid=- ident=pending"));
     CHECK("a missing driver directory cannot authorize legacy credit", fwr_firmware_unverified());

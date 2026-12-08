@@ -2488,7 +2488,8 @@ class Storage(unittest.TestCase):
         reader = (Path(__file__).resolve().parents[2] / "daemon/fwread.c").read_text()
         pick_cap = int(re.search(r"static char pick_line\[(\d+)\]", reader)[1])
         self.assertGreaterEqual(pick_cap, 182, "widest producer row with newline and NUL")
-        widest["radio_pick"] = 12 + (pick_cap - 1) + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
+        label_growth = len("unconfirmed=") - len("out=")
+        widest["radio_pick"] = 12 + (pick_cap - 1) + label_growth + len(" retired=two-unconfirmed fwid=01234567/89abcdef ident=refuted") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

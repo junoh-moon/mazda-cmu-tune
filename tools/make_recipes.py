@@ -71,10 +71,12 @@ def list2wrap_recipe():
     # unique in the file; the down and up letter-index comments differ in indent, so each bounds
     # its own handler. The release rows replace the whole `this._tiltHoldIntervalId = null;`
     # line inside the release case (the same line also exists in the start case, hence the region).
+    # The calls pages are grown off the file's last line, the framework registration (unique).
     return ('# G3-2 the knob wraps on List2 lists: one step past the first/last enabled item goes to\n'
             '# the other end and the list jumps with it; a tilt press defers its wrap to the release,\n'
-            '# a hold past the stock threshold keeps the end, and a wrap target that is not loaded yet\n'
-            '# is asked for its data instead (car/textedit.awk)\n'
+            '# a hold past the stock threshold keeps the end, a wrap target that is not loaded yet\n'
+            '# is asked for its data instead, and a phone calls tab loads its empty rows page by page\n'
+            '# from the first unloaded one (car/textedit.awk)\n'
             + row('line', '-', '-', lw.SHOW_SIG, lw.SHOW_SIG_NEW)
             + row('line', '=' + lw.DOWN_ANCHOR.rstrip('\n'), '^};', lw.DOWN_ANCHOR.rstrip('\n'),
                   (lw.DOWN_ANCHOR + lw.DOWN_BLOCK).rstrip('\n'))
@@ -99,7 +101,9 @@ def list2wrap_recipe():
             + row('line', '=' + lw.REL_DOWN_START.rstrip('\n'), '=' + lw.REL_END.rstrip('\n'),
                   lw.REL_CLEAR.rstrip('\n'), lw.REL_PERFORM_DOWN.rstrip('\n'))
             + row('line', '=' + lw.REL_UP_START.rstrip('\n'), '=' + lw.REL_END.rstrip('\n'),
-                  lw.REL_CLEAR.rstrip('\n'), lw.REL_PERFORM_UP.rstrip('\n')))
+                  lw.REL_CLEAR.rstrip('\n'), lw.REL_PERFORM_UP.rstrip('\n'))
+            + row('line', '-', '-', lw.REGISTER_LINE.rstrip('\n'),
+                  (lw.REGISTER_LINE + lw.CALLS_PAGE).rstrip('\n')))
 
 
 def mainmenuwrap_recipe():

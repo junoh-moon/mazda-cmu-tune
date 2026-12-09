@@ -11,9 +11,20 @@ single tilt, secondary handlers) leaves it undefined and wraps.
 
 A tilt press at an end defers its wrap to the release (`_cmutuneWrapPending`,
 performed by the stock release case): a hold is then told apart from a quick
-release, and a held tilt keeps the end, as stock does. A wrap target that is
-in the list but not loaded yet (the phone book's placeholder rows) is asked
-for its data instead (`_requestMore`), and the focus stays until it arrives.
+release, and a held tilt keeps the end, as stock does. The press marks itself
+in a new `pressMark` argument of _showFocus (a held step passes null), not in
+a field: the stock loading early-return of _showFocus then simply loses the
+mark, so a tilt pressed while a page is loading leaves nothing behind.
+
+A wrap target that is in the list but not loaded yet is asked for its data
+instead (`_requestMore`), and the focus stays until it arrives. A not-loaded
+row is one whose text is still empty (the phone book's placeholder rows) or
+whose itemStyle is 'empty' (the recent/missed calls rows, which have no text
+at all and crash the app when selected). On a phone calls tab such a wrap
+asks for the first unloaded page from row 0 (`_cmutuneRequestCallPage`, one
+page per reply, driven from updateItems), because the calls app fills its
+list from an accumulated count and a lone reply for the target row would
+leave every row before it empty.
 
 The disabled-item rule is the stock one: the wrap target is the first/last
 item the stock skip loop would accept, so focus never lands on a disabled
@@ -26,7 +37,7 @@ Usage: list2_wrap.py <in List2Ctrl.js> <out List2Ctrl.js>
 import sys
 
 SHOW_SIG = 'List2Ctrl.prototype._showFocus = function(item, allowOffscreen, simulationMode, abortMode)'
-SHOW_SIG_NEW = SHOW_SIG[:-1] + ', autoScroll)'
+SHOW_SIG_NEW = SHOW_SIG[:-1] + ', autoScroll, pressMark)'
 
 DOWN_ANCHOR = '                var nextRealFocussedIndex = this.m.min(lastFocussedIndex+1, this.dataList.itemCount-1);\n'
 DOWN_BLOCK = (
@@ -34,8 +45,7 @@ DOWN_BLOCK = (
     ' item (G3-2)\n'
     '                if (true !== autoScroll && this.dataList.itemCount > 1)\n'
     '                {\n'
-    '                    var cmutunePress = this._cmutunePress;\n'
-    '                    this._cmutunePress = null;\n'
+    '                    var cmutunePress = pressMark;\n'
     '                    var cmutuneScan = -1;\n'
     '                    var cmutuneI;\n'
     '                    for (cmutuneI = lastFocussedIndex+1; cmutuneI < this.dataList.itemCount; cmutuneI++)\n'
@@ -52,7 +62,7 @@ DOWN_BLOCK = (
     '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)\n'
     '                        {\n'
     '                            var cmutuneItem = this.dataList.items[cmutuneTarget];\n'
-    '                            if (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem))\n'
+    '                            if (cmutuneItem.itemStyle === \'empty\' || (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem)))\n'
     '                            {\n'
     '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
     '                                this._requestMore(cmutuneTarget, \'down\');\n'
@@ -65,7 +75,7 @@ DOWN_BLOCK = (
     '                            else\n'
     '                            {\n'
     '                                nextRealFocussedIndex = cmutuneTarget;\n'
-    '                                this._scrollTo(cmutuneTarget, 0);   // the item at the top of the screen\n'
+    '                                this._scrollTo(this.m.max(cmutuneTarget - 1, 0), 0);   // the item at the top of the screen\n'
     '                            }\n'
     '                        }\n'
     '                    }\n'
@@ -77,8 +87,7 @@ UP_BLOCK = (
     ' item (G3-2)\n'
     '                if (true !== autoScroll && this.dataList.itemCount > 1)\n'
     '                {\n'
-    '                    var cmutunePress = this._cmutunePress;\n'
-    '                    this._cmutunePress = null;\n'
+    '                    var cmutunePress = pressMark;\n'
     '                    var cmutuneScan = -1;\n'
     '                    var cmutuneI;\n'
     '                    for (cmutuneI = lastFocussedIndex-1; cmutuneI >= 0; cmutuneI--)\n'
@@ -95,10 +104,19 @@ UP_BLOCK = (
     '                        if (cmutuneTarget >= 0 && cmutuneTarget !== lastFocussedIndex)\n'
     '                        {\n'
     '                            var cmutuneItem = this.dataList.items[cmutuneTarget];\n'
-    '                            if (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem))\n'
+    '                            if (cmutuneItem.itemStyle === \'empty\' || (cmutuneItem.text1 == \'\' && this._displayWithoutText(cmutuneItem)))\n'
     '                            {\n'
-    '                                // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
-    '                                this._requestMore(cmutuneTarget, \'up\');\n'
+    '                                if (this.uiaId === \'phone\' && this.properties.tabsButtonConfig.tabsGroup === \'phone\' && cmutuneItem.itemStyle === \'empty\')\n'
+    '                                {\n'
+    '                                    // cmu-tune: the calls pages start at the first unloaded row\n'
+    '                                    this._cmutuneCallPage = cmutuneTarget;\n'
+    '                                    this._cmutuneRequestCallPage();\n'
+    '                                }\n'
+    '                                else\n'
+    '                                {\n'
+    '                                    // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
+    '                                    this._requestMore(cmutuneTarget, \'middle\');\n'
+    '                                }\n'
     '                            }\n'
     '                            else if (cmutunePress === \'up\')\n'
     '                            {\n'
@@ -108,7 +126,7 @@ UP_BLOCK = (
     '                            else\n'
     '                            {\n'
     '                                nextRealFocussedIndex = cmutuneTarget;\n'
-    '                                this._scrollTo(cmutuneTarget + 1 - this.properties.visibleItems, 0);'
+    '                                this._scrollTo(this.m.min(cmutuneTarget + 1, this.dataList.itemCount - 1) + 1 - this.properties.visibleItems, 0);'
     '   // the item at the bottom of the screen\n'
     '                            }\n'
     '                        }\n'
@@ -130,13 +148,13 @@ DOWN_ENTRY_END = '        // are we in letter index multicontroller mode?\n'
 UP_ENTRY_END = '      // are we in letter index multicontroller mode?\n'
 
 # the two knob _showFocus calls inside each tilt handler (16-space deeper than the rotate ones);
-# a press marks itself so _showFocus can defer its wrap to the release, a held step clears it
+# a press passes its direction as the pressMark argument so _showFocus can defer its wrap to the
+# release, a held step passes null (and the stock loading early-return then loses the mark, so a
+# press while a page is loading leaves nothing behind)
 DOWN_CALLS = '                    this._showFocus(\'down\');\n'
-DOWN_CALLS_NEW = ('                    this._cmutunePress = (true === autoScroll) ? null : \'down\';\n'
-                  '                    this._showFocus(\'down\', undefined, undefined, undefined, autoScroll);\n')
+DOWN_CALLS_NEW = '                    this._showFocus(\'down\', undefined, undefined, undefined, autoScroll, (true === autoScroll) ? null : \'down\');\n'
 UP_CALLS = '                    this._showFocus(\'up\');\n'
-UP_CALLS_NEW = ('                    this._cmutunePress = (true === autoScroll) ? null : \'up\';\n'
-                '                    this._showFocus(\'up\', undefined, undefined, undefined, autoScroll);\n')
+UP_CALLS_NEW = '                    this._showFocus(\'up\', undefined, undefined, undefined, autoScroll, (true === autoScroll) ? null : \'up\');\n'
 
 # the two knob calls of each tilt handler are identical lines; the recipe (car/textedit.awk) takes
 # them one at a time, region-bounded by these unique comments around them (20 spaces; the rotate
@@ -189,6 +207,48 @@ REL_PERFORM_UP = (
     '                    }\n')
 
 
+# the calls pages: the phone recent/missed calls lists fill from an accumulated count, so a
+# request for the wrap target's row alone would leave every row before it empty; the pages are
+# asked for from the first unloaded row on, one per reply, driven from updateItems
+CALLS_PAGE = (
+    'List2Ctrl.prototype._cmutuneRequestCallPage = function()\n'
+    '{\n'
+    '    // cmu-tune: the calls app fills from an accumulated count, so the pages are asked for from\n'
+    '    // the first unloaded row on, one per reply, until the wrap target itself is loaded\n'
+    '    var target = this._cmutuneCallPage;\n'
+    '    if (typeof target !== \'number\') { return; }\n'
+    '    var items = this.dataList.items;\n'
+    '    if (!items[target] || items[target].itemStyle !== \'empty\')\n'
+    '    {\n'
+    '        this._cmutuneCallPage = null;\n'
+    '        this._cmutuneCallPageLast = null;\n'
+    '        return;\n'
+    '    }\n'
+    '    for (var cmutuneI = 0; cmutuneI <= target; cmutuneI++)\n'
+    '    {\n'
+    '        if (items[cmutuneI].itemStyle === \'empty\')\n'
+    '        {\n'
+    '            if (!this._inLoading && this._cmutuneCallPageLast !== cmutuneI)\n'
+    '            {\n'
+    '                this._cmutuneCallPageLast = cmutuneI;\n'
+    '                this._requestMore(cmutuneI, \'middle\');\n'
+    '            }\n'
+    '            return;\n'
+    '        }\n'
+    '    }\n'
+    '};\n'
+    'List2Ctrl.prototype._cmutuneUpdateItems = List2Ctrl.prototype.updateItems;\n'
+    'List2Ctrl.prototype.updateItems = function(first, last)\n'
+    '{\n'
+    '    this._cmutuneUpdateItems(first, last);\n'
+    '    this._cmutuneRequestCallPage();\n'
+    '};\n')
+
+
+# the file's last line: the recipe (car/textedit.awk) grows the calls pages off it (it is unique)
+REGISTER_LINE = "framework.registerCtrlLoaded('List2Ctrl');\n"
+
+
 def once(text, anchor, where):
     n = text.count(anchor)
     if n != 1:
@@ -218,6 +278,7 @@ def patch(text):
         once(text, c, 'knob call comment anchor')
     once(text, REL_DOWN_START, 'down release case')
     once(text, REL_UP_START, 'up release case')
+    once(text, REGISTER_LINE, 'framework registration')
 
     # 1. the wrap in _showFocus ('down' and 'up' branches, real mode only)
     once(text, SHOW_SIG, '_showFocus signature')
@@ -263,7 +324,9 @@ def patch(text):
     # 3. the release performs the wrap its press deferred
     text = region_replace(text, REL_DOWN_START, REL_END, REL_CLEAR, REL_PERFORM_DOWN, 'down release')
     text = region_replace(text, REL_UP_START, REL_END, REL_CLEAR, REL_PERFORM_UP, 'up release')
-    return text
+
+    # 4. the calls pages: the phone calls lists fill page by page from row 0 (finding 5)
+    return text + CALLS_PAGE
 
 
 def main():

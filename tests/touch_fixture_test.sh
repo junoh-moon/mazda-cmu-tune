@@ -354,6 +354,14 @@ checkv 'AA hand-back: state 4 only in the live log: sent' '[ "$AA_CALLS" = "$AX_
 # The first archive (log_0000) missing means older lines were dropped: unknown, and AA is assumed.
 AA_NOARCH=1 AA_ARCH=log_0012.tar.gz AA_ARCH_LINE='00:33:51.888 BLM_AAPA[3469] Info (x) unrelated' aa_case dropped 'unrelated'
 checkv 'AA hand-back: the state line rotated away on a long drive: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# The same long drive with the stock screen in focus (car log 2026-11-04 2v8b: archives 0024-0033 kept,
+# no BLM state, MMUI's last focus system/1015): the last MMUI focus line decides, AA only for androidauto.
+FSYS='00:32:26.075 MMUI_ANDROIDAUTO[1397] Info (uia_androidauto.c:511 UIA_ANDROIDAUTO_ContextChangeNotificationCallback) Context Change Focused AppId=1(system) contextId=1015 priority 20'
+FAA='00:32:30.000 MMUI_ANDROIDAUTO[1397] Info (uia_androidauto.c:511 UIA_ANDROIDAUTO_ContextChangeNotificationCallback) Context Change Focused AppId=43(androidauto) contextId=1001 priority 20'
+AA_NOARCH=1 AA_ARCH=log_0024.tar.gz AA_ARCH_LINE=$FAA aa_case droppedsys "$FSYS"
+checkv 'AA hand-back: state line rotated away, a stock screen focused last: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+AA_NOARCH=1 AA_ARCH=log_0024.tar.gz AA_ARCH_LINE=$FSYS aa_case droppedaa "$FAA"
+checkv 'AA hand-back: state line rotated away, AA focused last: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
 AA_NOARCH=1 AA_ARCH=log_0000.tar.gz AA_ARCH_LINE='00:00:10.000 BLM_AAPA[3469] Info (x) unrelated' aa_case never 'unrelated'
 checkv 'AA hand-back: the whole boot kept and AA never took the screen: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
 # The stock writer rotating during the read (count.bin advances): the read is repeated; when it
@@ -361,6 +369,10 @@ checkv 'AA hand-back: the whole boot kept and AA never took the screen: nothing 
 mkdir -p "$AAC/rot"; printf '#!/bin/sh\nprintf x >> "%s/rotating/var/log/running_log/count.bin"\nexec "%s" "$@"\n' "$AAC" "$(command -v tar)" > "$AAC/rot/tar"; chmod +x "$AAC/rot/tar"
 AA_PATH=$AAC/rot aa_case rotating "$S6" "$S4"
 checkv 'AA hand-back: the log rotates during every read: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# one rotation, then quiet: the second read decides (sent here)
+mkdir -p "$AAC/rot1"; printf '#!/bin/sh\nm=%s/once/marker; [ -f "$m" ] || { : > "$m"; printf x >> "%s/once/var/log/running_log/count.bin"; }\nexec "%s" "$@"\n' "$AAC" "$AAC" "$(command -v tar)" > "$AAC/rot1/tar"; chmod +x "$AAC/rot1/tar"
+AA_PATH=$AAC/rot1 aa_case once "$S6" "$S4"
+checkv 'AA hand-back: the log rotates once during the read: read again, sent' '[ "$AA_CALLS" = "$AX_WANT" ] && [ -f "$AAC/once/marker" ]' 'echo "$AA_CALLS / $AA_ROW"'
 # The later runs have AA off screen: the send's 3 s watcher would advance the mock clocks below.
 rm -rf "$F/var/log/running_log"
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'

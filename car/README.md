@@ -158,9 +158,14 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
 
 ### 차에서 INSTALL
 
-진입은 cmu-tune 터치 화면입니다. 각 구성요소의 현재 상태와 할 일을 보여 줍니다.
+진입은 cmu-tune 터치 화면입니다. 각 구성요소의 현재 상태와 할 일을 보여 줍니다. v1.6.10 USB에서는 `MORE | WIRELESS AA | INSTALL`이며, 할 일이 없으면 오른쪽은 `SAVE LOGS`입니다.
 
-첫 화면 전에 설치기는 Android Auto를 화면에서 내립니다. AA가 화면에 있으면 oem-aa-mod가 대화창의 터치까지 휴대폰으로 보내기 때문입니다(2026-12-09). 휴대폰이 화면을 놓을 때 순정 AA 서비스가 보내는 신호(`com.jci.aapa.VideoProjectionRequestFromMD`, 값 1)를 한 번 보냅니다. 그러면 MMUI가 순정 순서대로 차의 앱 목록 화면으로 옮기고 BLM에 Video Projection Event 1을 보냅니다. 무선 연결은 유지됩니다. 설치기가 끝난 뒤 AA 아이콘을 누르면 AA로 돌아갑니다. AA가 화면에 없으면 아무 일도 일어나지 않습니다. 근거는 `private/research/dialog-touch-aa-20261209/gohome2/REPORT.md`와 2026-11-22 차량 기록입니다. 첫 화면은 신호를 보내고 2초 뒤에 뜹니다. 터치 기록에는 `touch: AA screen handed back rc=` 행이 남습니다. v1.6.10 USB에서는 `MORE | WIRELESS AA | INSTALL`이며, 할 일이 없으면 오른쪽은 `SAVE LOGS`입니다.
+첫 화면 전에 설치기는 Android Auto가 화면에 있으면 내립니다. AA가 화면에 있으면 oem-aa-mod가 대화창의 터치까지 휴대폰으로 보내기 때문입니다(2026-12-09). 휴대폰이 화면을 놓을 때 순정 AA 서비스가 보내는 신호(`com.jci.aapa.VideoProjectionRequestFromMD`, 값 1)를 HMI 버스(`/tmp/dbus_hmi_socket`)로 한 번 보냅니다. 순정 BLM이 보내고 MMUI가 듣는 버스가 이것입니다. 서비스 버스로 보내면 아무도 받지 않는데도 성공으로 끝납니다. 그러면 MMUI가 순정 순서대로 차량 화면(앱 목록이나 홈)으로 옮기고 BLM에 Video Projection Event 1을 보냅니다. 연결은 유지되고, 설치기가 끝난 뒤 AA 아이콘을 누르면 AA로 돌아갑니다.
+
+- AA가 화면에 있는지는 이번 부팅의 순정 RAM 로그(`/var/log/running_log`)에서 BLM의 마지막 `VideoStateControl) VideoState[N]`이 4이고 그 뒤에 `StopSession`이 없는지로 정합니다. 알 수 없으면 보내지 않습니다. AA가 화면에 없을 때 보내면 MMUI에 표시가 남아, 다음 순정 경고창에서 휴대폰이 잠시 비켜 주는 대신 화면을 완전히 놓게 됩니다.
+- 보내기는 3초로 제한합니다. 성공하면 첫 화면은 2초 뒤에 뜹니다. 터치 기록에는 `touch: AA on screen, hand-back signal rc=` 또는 `touch: AA not on screen, nothing handed back` 행이 남습니다.
+- 대화창이 떠 있는 동안 휴대폰이 새로 연결되어 AA가 화면을 얻는 경우는 막지 못합니다.
+- 근거: `private/research/dialog-touch-aa-20261209/gohome2/REPORT.md`, `review/REPORT.md`, 2026-11-22 차량 기록.
 
 **`sm.conf`를 바꾸는 순서 규칙** (조사로 확인한 제약)
 - cmu-tune을 적용한 뒤 다른 도구가 `sm.conf`를 바꾸면 cmu-tune이 그 파일을 foreign으로 보고 거부합니다.

@@ -345,6 +345,8 @@ checkv 'AA hand-back: a failed send is logged as failed' '[ "$AA_ROW" = "touch: 
 AA_SEND='sleep 30' aa_case hang "$S4"
 checkv 'AA hand-back: a bus that never answers holds the installer at most a few seconds' \
     '[ "$AA_SECS" -le 6 ] && case "$AA_ROW" in "touch: AA on screen, hand-back signal rc="*) [ "${AA_ROW##*=}" != 0 ];; *) false;; esac' 'echo "$AA_SECS s / $AA_ROW"'
+# The later runs have AA off screen: the send's 3 s watcher would advance the mock clocks below.
+rm -rf "$F/var/log/running_log"
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button

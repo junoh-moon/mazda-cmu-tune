@@ -1415,6 +1415,102 @@ class Trial(unittest.TestCase):
         self.assertRegex(self.log(), r" swin_end n=1 at=\d+ act=-1 end=session slots=\d+/\d+ cpu=\d+/\d+ "
                                      r"wall=\d+ find=0:\d+/\d+ ")
 
+    @contextlib.contextmanager
+    def blocked_receiver_table(self):
+        table = self.proc.parent / "net/tcp"
+        row = table.read_bytes()
+        table.unlink()
+        os.mkfifo(table)
+        fd = os.open(table, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            yield table
+        finally:
+            # A queued lookup must open the current table when the old reader exits.
+            table.unlink()
+            table.write_bytes(row)
+            os.write(fd, row)
+            os.close(fd)
+
+    def test_blocked_receiver_lookup_allows_pairing_and_window_samples(self):
+        # qr05 boot 111 daemon.log:18287-18296,18322,18350. Hold the table read
+        # until the pairing result has actually reached the BCA peer.
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.tcp_info(100, 0, 100)
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        with self.blocked_receiver_table() as table:
+            self.shim.save("starting")
+            self.logged("tcp_accepted source=starting")
+            wait_for(lambda: str(table) in (self.root / "opens").read_text(), 6)
+            self.shim.save("active")
+            self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0],
+                            "pairing waited for the diagnostic TCP table")
+            self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+            self.shim.activated = 1
+            self.shim.save()
+            self.logged("projection_activated")
+            for _ in range(12):
+                self.advance(.1)
+        for _ in range(10):
+            self.advance(.1)
+        self.shim.save("idle", "disconnected", 0x118)
+        self.logged("finish reason=disconnected")
+        for _ in range(10):
+            self.advance(.05)
+        from runpy import run_path
+        decode = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))["windows"]
+        window, = decode(self.log().splitlines()).values()
+        sampled, due = map(int, window["end"]["slots"].split("/"))
+        self.assertEqual(sampled, due)
+        self.assertGreaterEqual(sampled, 13)
+        self.assertTrue(all(s is not None and s["data_ms"] is None for s in window["slots"][:13]))
+        self.assertTrue(window["end"]["find"].startswith("1:"), window["end"])
+        self.assertTrue(any(s and s["data_ms"] == 100 for s in window["slots"][13:sampled]))
+        active, = (r for r in self.log().splitlines() if " resources sample=active " in r)
+        self.assertIn(" tcpopt=?", active)
+        end, = (r for r in self.log().splitlines() if " link kbps=" in r)
+        self.assertIn("tcpopt=ts,sack,ws", end.split())
+
+    def test_replacement_activates_with_previous_receiver_lookup_pending(self):
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.tcp_info(100, 0, 100)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_start(link, 6)
+        with self.blocked_receiver_table() as table:
+            self.shim.save("starting")
+            self.logged("tcp_accepted source=starting")
+            opens = self.root / "opens"
+            wait_for(lambda: str(table) in opens.read_text())
+            self.shim.save("idle")
+            self.logged("finish reason=disconnected")
+            master, link = self.connect()
+            self.addCleanup(os.close, master)
+            self.expect_start(link, 6)
+            self.shim.save("active")  # the replacement's first observed accept
+            self.logged("resources sample=active")
+        self.advance(.1)
+        wait_for(lambda: opens.read_text().splitlines().count(str(table)) == 2)
+        self.advance(1)
+        self.advance(60)
+        self.logged("resources sample=minute")
+        self.shim.save("idle")
+        self.logged("resources sample=end")
+        self.stop_daemon()  # drain both windows
+        log = self.log()
+        self.assertRegex(log, r" swin_end n=1 [^\n]* find=-1:0/0 ")
+        self.assertRegex(log, r" swin_end n=2 [^\n]* find=1:")
+        first, end = (r for r in log.splitlines() if " link kbps=" in r)
+        self.assertIn("rxq=0/0", first.split())
+        self.assertIn("tcpopt=ts,sack,ws", first.split())
+        self.assertNotIn(" tcpopt=", end)
+
     def keeps_live_session(self, quiet, retrans, ack, before=None):
         replacement, tcp = self.live_redial(quiet, retrans, ack, before)
         replacement.quiet(3)

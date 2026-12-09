@@ -3,7 +3,7 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
-Its eight state files (`/tmp/waa-aac/{state,video,video-starts,inputs,chswap,vwin,ping,gaps}`) share the writer in `state.c`
+Its nine state files (`/tmp/waa-aac/{state,video,video-play,video-starts,inputs,chswap,vwin,ping,gaps}`) share the writer in `state.c`
 (`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
 over `<name>`, removed on failure; cancellation off for the write).
 
@@ -469,6 +469,11 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
+
+The publisher writes accepted Play and Stop entry times in boot milliseconds to `video-play`.
+Each record holds `<pid> <sid> <play>/<stop>,…` for the last 16 playback intervals.
+A zero end marks ongoing playback. Deinit closes the last interval. A Stop updates this file
+independently because the video-window recovery check uses the frame file's modification time.
 
 The frame counts use monotonic one-second bins, and the display lag uses actual arrival and sink
 times. Both apply at 30 fps with the same gap thresholds, timestamps and `lag=` tuple.

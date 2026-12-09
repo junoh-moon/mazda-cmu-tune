@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -682,6 +683,8 @@ static const unsigned bca_ids[] = {1, 2, 4, 6, WAA_SERVICE_ID};
 static long bca_status[] = {-1, -1, -1, -1, -1};
 
 enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
+struct receiver_tuple { unsigned local, phone, lport, rport; };
+static struct receiver_tuple conn; /* stays in memory from the accept through the projection */
 static struct {
     int on, mounted;
     int have_bca;
@@ -691,8 +694,6 @@ static struct {
     unsigned kbps[LINK_SECONDS], n;
     unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max, bt_set, bt_n;
     unsigned long long rxq_sum, txq_sum;
-    unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
-    unsigned local, lport, rport; /* the receiver's connection (found once), memory only */
     int diag;                     /* inet_diag netlink socket + 1; 0 none */
     unsigned misses;              /* consecutive seconds without an answer for that tuple */
     unsigned diag_seq;
@@ -702,6 +703,7 @@ static struct {
     long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
     int opt;                              /* tcpi_options at the session's first lookup (-1 none) */
+    int opt_pending;                      /* the active row had no options to report */
     int64_t data_at;                      /* when the phone's last data arrived, from the newest answer (0 none) */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
     int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
@@ -1110,32 +1112,102 @@ static void radio_ten_seconds(int64_t now)
 }
 
 /* The receiver's established connection in /proc/net/tcp (one walk of the
-   kernel's tables): its address pair stays in memory. 1 found. Only one on
+   kernel's tables): its address pair stays in memory. Only one on
    the AP's own address (WAA_AP_IP, as listen.c binds it): another flow on the
    receiver's port (a wired or loopback peer) is not the phone's (adv14 C1). */
-int receiver_find(void)
+static struct receiver_tuple receiver_find(void)
 {
     FILE *fp = proc_file("net/tcp");
     char line[256];
     struct in_addr ap;
     if (!inet_aton(setting("WAA_AP_IP", "192.168.53.1"), &ap))
         ap.s_addr = 0;
-    wl.lport = 0;
-    wl.misses = 0;
+    struct receiver_tuple found = {0};
     while (fp && fgets(line, sizeof line, fp)) {
         unsigned la, lp, ra, rp, st;
         if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x", &la, &lp, &ra, &rp, &st) == 5 && lp == RECEIVER_PORT &&
             st == 1 && la == ap.s_addr) {
-            wl.local = la; /* as printed: the address's bytes in memory order */
-            wl.phone = ra;
-            wl.lport = lp;
-            wl.rport = rp;
+            found = (struct receiver_tuple){la, ra, lp, rp}; /* addresses in memory order */
             break;
         }
     }
     if (fp)
         fclose(fp);
-    return wl.lport != 0;
+    return found;
+}
+
+/* One reader for the whole daemon. Only the coordinator installs a completed
+   tuple. A new accept can queue behind an obsolete scan without using its answer. */
+enum lookup_kind { NO_LOOKUP, ACCEPT_LOOKUP, LINK_LOOKUP };
+static struct {
+    pthread_t thread;
+    enum lookup_kind running, requested;
+    int discard;
+    struct receiver_tuple result;
+    long long cpu, wall;
+} lookup;
+
+static void *read_receiver(void *unused)
+{
+    (void)unused;
+    long long cpu = swin_clock_us(CLOCK_THREAD_CPUTIME_ID), wall = swin_clock_us(CLOCK_MONOTONIC);
+    lookup.result = receiver_find();
+    lookup.cpu = swin_clock_us(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    lookup.wall = swin_clock_us(CLOCK_MONOTONIC) - wall;
+    return NULL;
+}
+
+static long diag_query(struct tcp_now *info, int *state, long *rmem);
+static int receiver_options(void)
+{
+    struct tcp_now t;
+    int state;
+    return diag_query(&t, &state, NULL) >= 0 && t.valid ? (int)t.options : -1;
+}
+
+int receiver_lookup_poll(void)
+{
+    if (lookup.running) {
+        if (pthread_tryjoin_np(lookup.thread, NULL)) return -1;
+        if (!lookup.discard) {
+            conn = lookup.result;
+            wl.misses = 0;
+            if (conn.lport && wl.on && wl.opt < 0)
+                wl.opt = receiver_options();
+            if (lookup.running == ACCEPT_LOOKUP) {
+                swin_found(conn.lport != 0, lookup.cpu, lookup.wall);
+                if (!conn.lport && wl.on) lookup.requested = LINK_LOOKUP;
+            }
+        }
+        lookup.running = NO_LOOKUP;
+        lookup.discard = 0;
+    }
+    if (lookup.requested) {
+        pthread_attr_t attr;
+        if (!pthread_attr_init(&attr)) {
+            size_t min_stack = PTHREAD_STACK_MIN;
+            if (!pthread_attr_setstacksize(&attr, min_stack > 65536 ? min_stack : 65536) &&
+                !pthread_create(&lookup.thread, &attr, read_receiver, NULL))
+                lookup.running = lookup.requested;
+            pthread_attr_destroy(&attr);
+        }
+        lookup.requested = NO_LOOKUP;
+    }
+    return lookup.running ? -1 : conn.lport != 0;
+}
+
+void receiver_lookup_cancel(void)
+{
+    lookup.requested = NO_LOOKUP;
+    lookup.discard = lookup.running != NO_LOOKUP;
+}
+
+static void link_lookup(void)
+{
+    if (!conn.lport && receiver_lookup_poll() == 0) {
+        lookup.requested = LINK_LOOKUP;
+        receiver_lookup_poll();
+    }
 }
 
 /* Its receive queue (rcv_nxt - copied_seq, the rx_queue column of
@@ -1212,7 +1284,6 @@ static void tcp_info_parse(struct tcp_now *n, const unsigned char *a, const unsi
    four-tuple (0: no answer for it: gone, or the listener answered). A connection the phone closed first is
    still answered (CLOSE_WAIT 8, LAST_ACK 9, with TCP_INFO), one the car closed first too (FIN_WAIT 4/5,
    TIME_WAIT 6 without it). */
-static long diag_query(struct tcp_now *info, int *state, long *rmem);
 long receiver_rxq(void)
 {
     return diag_query(&tcp_last, &wl_state, NULL);
@@ -1232,7 +1303,7 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
     *state = 0;
     if (rmem)
         *rmem = -1;
-    if (!wl.lport)
+    if (!conn.lport)
         return -1;
     if (!wl.diag) {
         int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 4 /* NETLINK_INET_DIAG */);
@@ -1246,10 +1317,10 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
     q.h.nlmsg_flags = NLM_F_REQUEST;
     q.h.nlmsg_seq = ++wl.diag_seq;
     q.family = AF_INET;
-    q.sport = htons((uint16_t)wl.lport);
-    q.dport = htons((uint16_t)wl.rport);
-    q.src[0] = wl.local;
-    q.dst[0] = wl.phone;
+    q.sport = htons((uint16_t)conn.lport);
+    q.dport = htons((uint16_t)conn.rport);
+    q.src[0] = conn.local;
+    q.dst[0] = conn.phone;
     q.ext = 1 << (2 - 1) | (rmem ? 1 : 0); /* INET_DIAG_INFO, INET_DIAG_MEMINFO */
     q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
     q.states = ~0u;
@@ -1277,8 +1348,8 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
         uint32_t src, dst;
         memcpy(&src, m + 8, 4);
         memcpy(&dst, m + 24, 4);
-        if (m[0] != AF_INET || memcmp(m + 4, &q.sport, 2) || memcmp(m + 6, &q.dport, 2) || src != wl.local ||
-            dst != wl.phone)
+        if (m[0] != AF_INET || memcmp(m + 4, &q.sport, 2) || memcmp(m + 6, &q.dport, 2) || src != conn.local ||
+            dst != conn.phone)
             return -1;
         *state = m[1];
         tcp_info_parse(info, r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
@@ -1307,32 +1378,25 @@ static long diag_query(struct tcp_now *info, int *state, long *rmem)
     return -1;
 }
 
-/* The session-start window's reads (swin.h). The connection is looked up once, at the accept (swin_find): a walk
-   of /proc/net/tcp, which on the car is a pass over the whole table. Not found (the phone left at once): the
-   window's socket columns stay empty until link_start's own lookup at the activation, never a retry here. A new
-   accept outside a session forgets the previous session's connection. The socket: the same exact lookup with
-   MEMINFO. */
-/* the connection the window found before the activation: link_start takes it instead of walking the table again */
-static struct {
-    unsigned local, phone, lport, rport;
-} swin_conn;
-int swin_find(void)
+/* A fresh accept starts a table walk. Activation reuses its pending or completed lookup.
+   Socket samples use the exact query with MEMINFO once the connection is known. */
+void swin_find(void)
 {
-    if (wl.on)
-        return wl.lport != 0;
-    wl.lport = 0, swin_conn.lport = 0;
-    if (!receiver_find())
-        return 0;
-    swin_conn.local = wl.local, swin_conn.phone = wl.phone, swin_conn.lport = wl.lport;
-    swin_conn.rport = wl.rport;
-    return 1;
+    if (wl.on) {
+        swin_found(conn.lport != 0, 0, 0);
+        return;
+    }
+    receiver_lookup_cancel();
+    conn = (struct receiver_tuple){0};
+    lookup.requested = ACCEPT_LOOKUP;
+    receiver_lookup_poll();
 }
 int swin_socket(struct swin_sock *s)
 {
     struct tcp_now t;
     int state;
     memset(s, 0, sizeof *s);
-    if (!wl.lport)
+    if (!conn.lport)
         return 0;
     s->rq = diag_query(&t, &state, &s->rmem);
     if (s->rq < 0 || !t.valid)
@@ -1840,8 +1904,8 @@ static void link_second(int64_t now)
         if (rxq > wl.rxq_max)
             wl.rxq_max = rxq;
         wl.misses = 0;
-    } else if (wl.lport && ++wl.misses >= DIAG_MISSES)
-        wl.lport = 0; /* gone: looked for again at the next minute row, not before */
+    } else if (conn.lport && ++wl.misses >= DIAG_MISSES)
+        conn.lport = 0; /* gone: looked for again at the next minute row, not before */
     /* a stall begins or ends with this second's answer (an answer that is not the established connection
        is no sample) */
     struct tcp_now t = tcp_last;
@@ -2059,7 +2123,10 @@ static void link_minute(int full)
     int64_t end = wpp_now_ms();
     hfp_sample(end, 0, 1);
     int sco = hfp_coverage(wl.tcpx_at, end);
-    LPRINT(" hfp=%c", sco < 0 ? '-' : sco ? '1' : '0');
+    char options[24] = "";
+    if (wl.opt_pending && wl.opt >= 0)
+        tcp_options(options, sizeof options);
+    LPRINT(" hfp=%c%s", sco < 0 ? '-' : sco ? '1' : '0', options);
     wl.tcpx_at = end;
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
@@ -2077,7 +2144,8 @@ static void link_minute(int full)
     /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
     long long stac[5];
     station_counters(stac);
-    if (*wl.sta && at < (int)sizeof row - 64) {
+    /* Reserve 44 bytes for sta, 13 for cpu_ms and 13 for the timestamp and newline. */
+    if (*wl.sta && at < (int)sizeof row - 70) {
         LPRINT(" sta=");
         for (unsigned i = 0; i < 5; i++)
             if (stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i])
@@ -2093,7 +2161,10 @@ static void link_minute(int full)
         LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
         wl.cpu_ms = ms;
     }
-    if (note("%s", row) && show_bca) {
+    int logged = note("%s", row);
+    if (logged && *options)
+        wl.opt_pending = 0;
+    if (logged && show_bca) {
         memcpy(wl.shown_bca, bca_status, sizeof bca_status);
         wl.have_bca = 1;
     }
@@ -2104,8 +2175,8 @@ static void link_minute(int full)
     st.count = st.to_count = 0;
     st.sum_ms = st.max_ms = st.to_sum_ms = 0;
     fwr_minute_rows(full);
-    if (wl.on && !wl.lport)
-        receiver_find();
+    if (wl.on && full)
+        link_lookup();
     if (wl.on)
         station_rows(1);
 
@@ -2143,14 +2214,10 @@ static void link_start(void)
     if (!getrusage(RUSAGE_SELF, &self))
         wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
                     (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-    /* the connection's TCP options once a session (tcpi_options: timestamps, SACK, window scaling, ECN) */
-    struct tcp_now t;
-    int state;
-    wl.opt = -1;
-    wl.local = swin_conn.local, wl.phone = swin_conn.phone, wl.lport = swin_conn.lport, wl.rport = swin_conn.rport;
-    swin_conn.lport = 0;
-    if ((wl.lport || receiver_find()) && diag_query(&t, &state, NULL) >= 0 && t.valid)
-        wl.opt = (int)t.options;
+    /* A completed accept already has a tuple. A pending lookup reads the options when it installs one. */
+    wl.opt = conn.lport ? receiver_options() : -1;
+    link_lookup();
+    wl.opt_pending = wl.opt < 0;
     probe_off = 0;
     debugfs_start();
     fwr_session_start(wl.debugfs, wl.phy); /* before station_rows: its first association's peer row */
@@ -2162,8 +2229,8 @@ static void link_start(void)
     swin_active(wl.last_ms);
 }
 
-/* tcpopt: the receiver connection's tcpi_options at a wireless session's start, on its active resources
-   row (ts timestamps, sack, ws window scaling, ecn; - none of them, ? no answer): a spurious timeout is
+/* tcpopt: the receiver connection's tcpi_options on the active resources row or, if learned later, the next
+   link row (ts timestamps, sack, ws window scaling, ecn; - none of them, ? no answer): a spurious timeout is
    told by timestamps (TCPSpuriousRTOs), a needless retransmission by SACK's DSACK (TCPDSACKRecv). */
 static void tcp_options(char *out, size_t cap)
 {
@@ -2191,6 +2258,8 @@ static void link_end(void)
     if (wl.mounted && umount(wl.debugfs))
         note("radio debugfs_umount errno=%d", errno);
     wl.on = wl.mounted = 0;
+    receiver_lookup_cancel();
+    conn = (struct receiver_tuple){0};
 }
 
 /* Output lines of the probe: only "radio..." rows of plain fields; nothing
@@ -2288,9 +2357,9 @@ void radio_probe_start(void)
     snprintf(probe_ap, sizeof probe_ap, "%s", id);
     snprintf(skip, sizeof skip, "%s%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt " : "",
              probe_off & PROBE_NOISE ? "noise" : "");
-    if (wl.phone)
-        snprintf(phone, sizeof phone, "%u.%u.%u.%u", wl.phone & 255, wl.phone >> 8 & 255,
-                 wl.phone >> 16 & 255, wl.phone >> 24);
+    if (conn.phone)
+        snprintf(phone, sizeof phone, "%u.%u.%u.%u", conn.phone & 255, conn.phone >> 8 & 255,
+                 conn.phone >> 16 & 255, conn.phone >> 24);
     snprintf(ctrl, sizeof ctrl, "%s/control", run);
     int f[2];
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
@@ -2385,6 +2454,7 @@ static void ps_tick(int64_t now)
 /* Every loop pass (main.c). until: NULL outside a wireless session. */
 int link_tick(int64_t *until)
 {
+    receiver_lookup_poll();
     probe_read();
     if (!wl.on || !until)
         return 0;

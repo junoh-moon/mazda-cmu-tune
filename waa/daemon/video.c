@@ -398,6 +398,52 @@ static void short_rows(long long newest)
     }
 }
 
+struct play_span { long long from, to; }; /* monotonic ms, exclusive end; zero while playing */
+enum { PLAY_KEEP = 16 }; /* vidmon.c START_KEEP */
+
+static unsigned play_spans(struct play_span spans[PLAY_KEEP], long long first, long long newest)
+{
+    if (!own_record()) return 0;
+    char path[256], buf[1024];
+    snprintf(path, sizeof path, "%s/video-play", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    int pos;
+    long long pid, sid;
+    if (read_text(path, buf, sizeof buf) > 0 && sscanf(buf, "%lld %lld %n", &pid, &sid, &pos) == 2 &&
+        pid == num("pid", -1) && sid == num("sid", -1)) {
+        const char *p = buf + pos;
+        unsigned n = 0;
+        while (*p >= '0' && *p <= '9' && n < PLAY_KEEP) {
+            p = short_uint(p, LLONG_MAX, &spans[n].from);
+            if (!p || *p != '/') return 0;
+            p = short_uint(p + 1, LLONG_MAX, &spans[n].to);
+            if (!p || (spans[n].to && spans[n].to < spans[n].from)) return 0;
+            n++;
+            if (*p != ',') break;
+            p++;
+        }
+        return !*p || *p == '\n' ? n : 0;
+    }
+    /* Older frame files have no Stop. Only the interval witnessed by the frames
+       is usable. Without an endpoint, stay inside the published seconds. */
+    long long from = num("first_ms", 0), last = num("last_ms", 0);
+    spans[0].from = from > 0 ? from : first * 1000;
+    spans[0].to = last > 0 && last < LLONG_MAX ? last + 1 : (newest + 1) * 1000;
+    return 1;
+}
+
+enum { OUTSIDE_PLAY, PART_PLAY, FULL_PLAY };
+static int play_coverage(const struct play_span *spans, unsigned count, long long sec)
+{
+    long long from = sec * 1000, to = from + 1000;
+    int coverage = OUTSIDE_PLAY;
+    for (unsigned i = 0; i < count; i++) {
+        if (spans[i].to == spans[i].from || spans[i].from >= to || (spans[i].to && spans[i].to <= from)) continue;
+        if (spans[i].from <= from && (!spans[i].to || spans[i].to >= to)) return FULL_PLAY;
+        coverage = PART_PLAY;
+    }
+    return coverage;
+}
+
 static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
@@ -424,30 +470,45 @@ static void minute_row(int end)
         limit = now_s - 3; /* quiet since the newest publication: no frame in those seconds */
     unsigned lost = 0, n = 0, in[WINDOW], out[WINDOW], k[WINDOW], m[WINDOW];
     long long sec[WINDOW];
-    int idle[WINDOW], part[WINDOW];
-    if (limit - first + 1 > WINDOW) {
-        lost += (unsigned)(limit - WINDOW + 1 - first);
-        first = limit - WINDOW + 1;
-    }
-    for (long long s = first; s <= limit; s++) {
-        if (s < newest - SECS + 1) {
-            lost++;
-            continue;
+    int idle[WINDOW], scope[WINDOW];
+    struct play_span spans[PLAY_KEEP];
+    unsigned nspans = play_spans(spans, first, newest);
+    if (nspans && first < spans[0].from / 1000) first = spans[0].from / 1000;
+    if (nspans && spans[nspans - 1].to && limit > (spans[nspans - 1].to - 1) / 1000)
+        limit = (spans[nspans - 1].to - 1) / 1000;
+    /* Count expired playing seconds once, even across long pauses or two
+       playback intervals that touch the same second. */
+    long long oldest = newest - SECS + 1;
+    if (oldest < limit - WINDOW + 1) oldest = limit - WINDOW + 1;
+    if (oldest > limit + 1) oldest = limit + 1;
+    for (unsigned i = 0; first < oldest && i < nspans; i++) {
+        if (spans[i].to == spans[i].from) continue;
+        long long start = spans[i].from / 1000;
+        long long stop = spans[i].to ? (spans[i].to - 1) / 1000 + 1 : limit + 1;
+        if (start < first) start = first;
+        if (stop > oldest) stop = oldest;
+        if (start < stop) {
+            lost += (unsigned)(stop - start);
+            first = stop;
         }
-        unsigned i = (unsigned)(s - (newest - SECS + 1)), quiet = s > newest;
+    }
+    if (first < oldest) first = oldest;
+    for (long long s = first; nspans && s <= limit; s++) {
+        int coverage = play_coverage(spans, nspans, s);
+        unsigned i = (unsigned)(s - (newest - SECS + 1)), quiet = s > newest || coverage == OUTSIDE_PLAY;
         in[n] = quiet ? 0 : fin[i], out[n] = quiet ? 0 : fout[i];
         k[n] = quiet ? 0 : kib[i], m[n] = quiet ? 0 : fmax[i];
         /* The preload publishes at the first frame of a second; the newest second before a silence holds
            only what had arrived by then, never corrected: a lower bound, kept out of the floors. */
-        part[n] = !end && s == newest && limit > newest;
+        scope[n] = coverage == FULL_PLAY && !end && s == newest && now_s - 3 > newest ? PART_PLAY : coverage;
         sec[n++] = s;
     }
-    if (limit >= first)
+    if (nspans && limit > vd.done)
         vd.done = limit;
     unsigned idles = 0, used = 0;
     for (unsigned i = 0; i < n;) { /* zero runs of IDLE_RUN seconds or more */
         unsigned j = i;
-        while (j < n && !in[j] && (!probe || !out[j]))
+        while (j < n && scope[j] == FULL_PLAY && !in[j] && (!probe || !out[j]))
             j++;
         for (unsigned x = i; x < j; x++)
             idle[x] = j - i >= IDLE_RUN;
@@ -462,7 +523,7 @@ static void minute_row(int end)
     unsigned all[WINDOW], na = 0, runs = 0, longest = 0, run = 0;
     long long run_at = -1, longest_at = -1;
     for (unsigned i = 0; i < n; i++) {
-        if (part[i]) {
+        if (scope[i] != FULL_PLAY) {
             run = 0;
             continue;
         }
@@ -478,11 +539,11 @@ static void minute_row(int end)
     }
     qsort(all, na, sizeof *all, by_value);
     for (unsigned i = 0; i < n; i++)
-        idle[i] = idle[i] || part[i]; /* from here: left out of the active-only floor */
+        idle[i] = idle[i] || scope[i] != FULL_PLAY; /* from here: left out of the active-only floor */
     unsigned frames = 0, shown = 0, burst = 0, big = 0;
     long long burst_at = -1;
     for (unsigned i = 0; i < n; i++) {
-        used += !idle[i] && !part[i];
+        used += !idle[i];
         frames += in[i], shown += out[i];
         if (k[i] > burst)
             burst = k[i], burst_at = sec[i];
@@ -593,7 +654,7 @@ static void minute_row(int end)
         for (unsigned i = 0; i < n; i++) {
             /* C6: a display-only stall (frames arrived, few shown) counts too when the probe measures it */
             unsigned v = probe && out[i] < in[i] ? out[i] : in[i];
-            if (!idle[i] && !part[i] && v < 10 && v < worst) {
+            if (!idle[i] && v < 10 && v < worst) {
                 worst = v, wi = i, have = 1;
             }
         }
@@ -635,13 +696,20 @@ static void minute_row(int end)
         char fr[200];
         int fl = 0;
         long long from = -1;
+        int last = 0;
         for (unsigned i = 0; i < n && fl < (int)sizeof fr - 6; i++) {
             if (sec[i] < vd.start_s || sec[i] >= vd.start_s + 180)
                 continue;
+            if (from < 0 && scope[i] == OUTSIDE_PLAY) continue;
             if (from < 0)
                 from = sec[i];
-            fl += snprintf(fr + fl, sizeof fr - fl, "%s%u", fl ? "," : "", in[i] > 999 ? 999 : in[i]);
+            if (scope[i] != OUTSIDE_PLAY) {
+                fl += snprintf(fr + fl, sizeof fr - fl, "%s%u", fl ? "," : "", in[i] > 999 ? 999 : in[i]);
+                last = fl;
+            } else
+                fl += snprintf(fr + fl, sizeof fr - fl, ",-");
         }
+        fr[last] = 0;
         if (from >= 0)
             note("video_secs sid=%lld from=%lld in=%s", num("sid", -1), from * 1000, fr);
     }

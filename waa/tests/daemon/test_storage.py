@@ -1722,7 +1722,7 @@ class Storage(unittest.TestCase):
         from runpy import run_path
         reader = run_path(str(Path(__file__).resolve().parents[2] / "tools/daemon_rows.py"))
         writer = ("stall_air n=6 at=6005000 ms=1300 end=data k=1/1 "
-                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305,1400:0000000000000000")
+                  "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305p0.290.-,1400:0000000000000000p0.550.0")
         self.assertIn(f'"{writer[:writer.index(" b=")]} "\n', (Path(__file__).parent / "swin_test.c").read_text())
         self.assertIn(writer.split(" b=")[1], (Path(__file__).parent / "swin_test.c").read_text())
         lines = ["1 startup boot=a", "5 swin_end n=6 at=1 act=- end=time slots=1/1 refused=1", f"6 {writer}",
@@ -1734,6 +1734,10 @@ class Storage(unittest.TestCase):
         bins = wins[(1, 6)]["stalls"][0]["bins"]
         self.assertEqual([b["offset"] for b in bins], [-520, 120, 760, 1400])
         self.assertEqual(bins[0]["ps"], (1, 40, 580))
+        self.assertEqual(bins[2]["ps"], (0, 290, None))
+        self.assertEqual(bins[3]["ps"], (0, 550, 0))
+        # qr05 boot 111 daemon.log:18351, written before the sentinel fix.
+        self.assertEqual(reader["air_bin"]("-170:0020020200410004p0.540.4294967286")["ps"], (0, 540, None))
         self.assertEqual(bins[0]["good"], 0x00000001000000ff)
         self.assertEqual(bins[1]["state"], "-")
         self.assertEqual((bins[2]["result"], bins[2]["details"]), (0x30c0305, [0x30c0305]))
@@ -2467,11 +2471,16 @@ class Storage(unittest.TestCase):
         # and sto= take stall='s own count/total digits (events begin at the once-per-second lookup,
         # so a count stays two digits even in a late flush; the totals mirror stall=)
         d7 = "9" * 7
-        widest["link"] = 12 + len(
+        before_sta = len(
             f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
             f" stall=99/999999/99999 sto=99/999999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} hfp=1 bca=1.99,2.99,4.99,6.99,16.99"
-            f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+            " ps2=999/999/999/999/999 tcpopt=ts,sack,ws,ecn")
+        # link_minute omits station counters if the preceding fields leave too little room.
+        reserve = int(re.search(r"\*wl\.sta && at < \(int\)sizeof row - (\d+)",
+                                (daemon / "resources.c").read_text())[1])
+        with_sta = min(before_sta, 384 - reserve - 1) + len(f" sta={d7}/{d7}/{d7}/{d7}/{d7}")
+        widest["link"] = 12 + max(before_sta, with_sta) + len(" cpu_ms=99999") + 1
         # Five saturated deltas, ten stall reads plus the boundary read, and a uint32 millisecond cost.
         widest["wlfw"] = 12 + len("wlfw fx=" + "/".join(["999999+"] * 5) + " rd=11/4294967295") + 1
         # fwgate, txq, radio_pick (fwread.c, built piece by piece): counts of a minute 3 digits (2 Hz), ms and
@@ -2831,7 +2840,9 @@ class Storage(unittest.TestCase):
             self.assertGreaterEqual(history.count(field), 600, field)
         self.assertEqual(history.count(b" bca=1.3,2.3,4.0,6.3,16.3 "), 1)
         # The video rows at their car length: one a minute and the session's end rows (waa/daemon/video.c).
-        self.assertEqual(history.count(b" video transport=wireless n=60 idle=0 lost=0 in=30/30/30/30 "), 600)
+        # The first observed frame is halfway through the session's first second.
+        for seconds, count in ((59, 1), (60, 599)):
+            self.assertEqual(history.count(f" video transport=wireless n={seconds} idle=0 lost=0 in=30/30/30/30 ".encode()), count)
         self.assertEqual(history.count(b" b500=31/1180@"), 600)
         self.assertEqual(history.count(b" video_session transport=wireless sid=1 "), 1)
         self.assertEqual(history.count(b" video_gap sid=1 "), 10)

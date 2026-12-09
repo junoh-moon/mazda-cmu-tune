@@ -1,6 +1,6 @@
 /* The session-start window (swin.h, README "Session-start window"). One window per accepted phone connection:
-   600 samples of 15 characters in a fixed RAM ring, taken on the coordinator's own wake (main.c swin_tick, no
-   thread), written as rows only once the window has closed. */
+   600 samples of 15 characters in a fixed RAM ring, taken on the coordinator's own wake (main.c swin_tick)
+   and written as rows once the window has closed. */
 #define _GNU_SOURCE
 #include "swin.h"
 #include "daemon.h"
@@ -61,7 +61,7 @@ const char *swin_limit(long long cpu_us, long long wall_us, long long cpu_sum_us
     return NULL;
 }
 
-static long long clock_us(clockid_t c)
+long long swin_clock_us(clockid_t c)
 {
     struct timespec t;
     if (clock_gettime(c, &t))
@@ -148,7 +148,7 @@ static void early(int64_t now, const struct swin_sock *s)
 
 static void sample(int64_t now, unsigned slot)
 {
-    long long cpu0 = clock_us(CLOCK_THREAD_CPUTIME_ID), wall0 = clock_us(CLOCK_MONOTONIC);
+    long long cpu0 = swin_clock_us(CLOCK_THREAD_CPUTIME_ID), wall0 = swin_clock_us(CLOCK_MONOTONIC);
     struct swin_sock s;
     long long x = -1, v[4], d[4];
     if (!swin_socket(&s))
@@ -173,7 +173,7 @@ static void sample(int64_t now, unsigned slot)
     swin_encode(w.ring[slot], &s, x, sta);
     w.next = slot + 1;
     w.filled++;
-    long long cpu = clock_us(CLOCK_THREAD_CPUTIME_ID) - cpu0, wall = clock_us(CLOCK_MONOTONIC) - wall0;
+    long long cpu = swin_clock_us(CLOCK_THREAD_CPUTIME_ID) - cpu0, wall = swin_clock_us(CLOCK_MONOTONIC) - wall0;
     w.cpu_sum += cpu;
     if (cpu > w.cpu_max)
         w.cpu_max = cpu;
@@ -295,6 +295,7 @@ static void window_close(const char *end)
 {
     if (!w.open)
         return;
+    receiver_lookup_poll();
     w.open = 0;
     w.end = end;
     w.ru1 = rusage_ms();
@@ -332,8 +333,13 @@ static size_t air_entries(const struct pending *p, char *out, size_t cap, const 
             k += (size_t)snprintf(out + k, cap - k, "r%x", b->result);
         for (unsigned j = 0; j < 4 && b->detail[j]; j++)
             k += (size_t)snprintf(out + k, cap - k, j ? ".%x" : "m%x", b->detail[j]);
-        if (b->serial && b->ps <= 1 && b->status_tick < 64)
-            k += (size_t)snprintf(out + k, cap - k, "p%u.%u.%u", b->ps, b->status_tick * 10, b->oldest * 10);
+        if (b->serial && b->ps <= 1 && b->status_tick < 64) {
+            k += (size_t)snprintf(out + k, cap - k, "p%u.%u.", b->ps, b->status_tick * 10);
+            if (b->oldest == UINT32_MAX)
+                k += (size_t)snprintf(out + k, cap - k, "-");
+            else
+                k += (size_t)snprintf(out + k, cap - k, "%llu", b->oldest * 10ULL);
+        }
     }
     return k;
 }
@@ -430,12 +436,17 @@ void swin_accept(int64_t now, int fresh)
     w.ru = rusage_ms();
     swin_netstat(w.ns);
     kept = over = 0;
-    /* the connection's one lookup (a walk of /proc/net/tcp), timed apart from the samples: never repeated */
-    long long cpu0 = clock_us(CLOCK_THREAD_CPUTIME_ID), wall0 = clock_us(CLOCK_MONOTONIC);
-    w.found = swin_find();
-    w.find_cpu = clock_us(CLOCK_THREAD_CPUTIME_ID) - cpu0;
-    w.find_wall = clock_us(CLOCK_MONOTONIC) - wall0;
+    w.found = -1;
+    swin_find();
     sample(now, 0);
+}
+
+void swin_found(int found, long long cpu_us, long long wall_us)
+{
+    if (!w.open) return;
+    w.found = found;
+    w.find_cpu = cpu_us;
+    w.find_wall = wall_us;
 }
 
 void swin_active(int64_t now)
@@ -447,6 +458,7 @@ void swin_active(int64_t now)
 void swin_end(void)
 {
     window_close("session");
+    receiver_lookup_cancel();
 }
 
 void swin_flush(void)
@@ -457,6 +469,7 @@ void swin_flush(void)
 void swin_exit(void)
 {
     window_close("exit");
+    receiver_lookup_cancel();
     air_due(wpp_now_ms(), 1);
     while (ob_head < ob_tail)
         drain_one();
@@ -471,6 +484,7 @@ void swin_tick(int64_t *until)
 {
     int64_t now = wpp_now_ms();
     if (w.open) {
+        receiver_lookup_poll();
         if (now - w.at >= SWIN_MS)
             window_close("time");
         else {

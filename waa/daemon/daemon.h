@@ -97,7 +97,6 @@ void bca_state(unsigned service, unsigned status);
 void bca_aa_drop(unsigned service, unsigned device); /* main.c: the stock AA policy, see there */
 void bca_aa_drop_connected(void);                   /* bus.c */
 /* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
-int receiver_find(void);
 long receiver_rxq(void);
 /* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds;
    last_data_recv and last_ack_recv: ms since the last data segment and the last ACK from the phone). */

@@ -2085,6 +2085,31 @@ printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.e
 touch_run 2 1 0
 check 'save logs: confirmation writes the 10 ms cutoff' '[ "$(cat "$F/tmp/waa-aac/radio-stop")" = 123450 ]'
 check 'save logs, verified: Wireless logs saved, RESTART offered (LATER)' 'seen "Wireless logs saved." && [ "$(kinds)" = "3 |" ] && ! restarted'
+# kJUs 2026-12-09: the owner pressed LATER on "Saved to", switched the car off and pulled the USB at
+# once; the save's last log lines and the screen row were lost (written after the save's sync).
+# A stub sync notes how many log lines were on the USB at that moment.
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; mkdir -p "$F.ss"
+printf '#!/bin/sh\necho "SYNC $(wc -l < "%s")" >> "%s"\n' "$LOG_U" "$DLOG" > "$F.ss/sync"; chmod +x "$F.ss/sync"
+# the end of a run sums sm.conf (seconds on the car) before its last sync: a marker shows that order
+printf '#!/bin/sh\necho MD5 >> "%s"\nexec "%s" "$@"\n' "$DLOG" "$(command -v md5sum)" > "$F.ss/md5sum"; chmod +x "$F.ss/md5sum"
+if [ "$(PATH=$F.ss:$PATH "$SHELL_BIN" -c 'command -v sync')" != "$F.ss/sync" ]; then
+    echo "skip save sync: $SHELL_BIN runs sync internally"
+else
+    PATH=$F.ss:$PATH touch_run 2 1 0
+    ss_at=$(grep -n '^save: wireless=complete$' "$LOG_U" | cut -d: -f1)
+    ss_before=$(grep -B1 '^--confirm|Saved to logs-' "$DLOG" | head -n 1)
+    checkv 'save logs: the save result lines are on the USB before "Saved to" shows' \
+        '[ -n "$ss_at" ] && [ "${ss_before#SYNC }" != "$ss_before" ] && [ "${ss_before#SYNC }" -ge "$ss_at" ]' \
+        'echo "line=$ss_at before=$ss_before"; cat "$DLOG"'
+    # the owner pressed LATER and switched the car off at once: the press is on the USB before the
+    # run's slower end steps (the sm.conf sum) start
+    ss_row=$(grep -n '^screen: Saved to logs-.*button=LATER$' "$LOG_U" | cut -d: -f1)
+    ss_after=$(awk '/^--confirm\|Saved to logs-/ {f = 1; next} f && /^(SYNC|MD5)/ {print; exit}' "$DLOG")
+    checkv 'save logs: the LATER press is on the USB before the run ends' \
+        '[ -n "$ss_row" ] && [ "$ss_after" = "SYNC $ss_row" ] && sed -n "/^--confirm|Saved to logs-/,\$p" "$DLOG" | grep -q "^MD5"' \
+        'echo "row=$ss_row after=$ss_after"; grep "^SYNC\|^MD5" "$DLOG" | tr "\n" " "'
+fi
+rm -rf "$F.ss"
 # An older release left a reset marker. The current guard ignores it.
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
 touch_run 2 1 0

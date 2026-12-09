@@ -2073,6 +2073,58 @@ log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
+# With Android Auto on screen, oem-aa-mod forwards every touch to the phone, our dialogs' included
+# (owner 2026-12-09). Send the signal the stock AA service sends when the phone gives the screen
+# back: MMUI itself then leaves AA for a car screen and tells BLM (Video Projection Event 1), the
+# session stays up and the AA icon brings it back (car log 2026-11-22, gohome2/REPORT.md). Both
+# stock ends use the HMI bus, not the service bus (review/REPORT.md). Only while AA is on screen:
+# sent otherwise, it leaves an MMUI flag that turns the phone's next stock-warning pause into a
+# full hand-back. Not covered: a phone that connects while our dialogs are already up.
+# AA is on screen when the last BLM video state in this boot's stock RAM log (its archives, then
+# the live log; /var is tmpfs) is 4 and no session stop came after it. BLM writes the state only on a
+# change and the stock writer keeps about ten archives, so on a long drive the line can be gone
+# (car log 2026-12-05: state 4 in log_0002, touches still forwarded in log_0014): with the first
+# archive (log_0000) gone and no state left, MMUI's last focus line decides (car log 2026-11-04:
+# system/1015 focused, no BLM state kept), and with none of those either AA is assumed. A rotation
+# during the read (count.bin moves) means a second read; still moving means unknown: nothing sent.
+aa_on_screen() {
+    d=$ROOT/var/log/running_log
+    for try in 1 2; do
+        c0=$(od -An -tu4 "$d/count.bin" 2>/dev/null)
+        set --
+        for f in "$d"/log_[0-9][0-9][0-9][0-9].tar.gz; do [ -f "$f" ] && set -- "$@" "$f"; done
+        dropped=no; [ "$#" -gt 0 ] && [ ! -f "$d/log_0000.tar.gz" ] && dropped=yes
+        lines=$({ for f; do nice -n 19 tar -xzOf "$f"; done; cat "$d/log"; } 2>/dev/null |
+            grep -F -e 'VideoStateControl) VideoState[' -e 'StopSession)' -e 'Context Change Focused AppId=' 2>/dev/null)
+        [ "$(od -An -tu4 "$d/count.bin" 2>/dev/null)" = "$c0" ] || continue
+        last=$(echo "$lines" | grep -v 'Context Change Focused AppId=' | tail -n 1)
+        case "$last" in
+            *'VideoStateControl) VideoState[4]'*) return 0;;
+            ?*) return 1;;
+        esac
+        [ "$dropped" = yes ] || return 1
+        case "$(echo "$lines" | grep -F 'Context Change Focused AppId=' | tail -n 1)" in
+            ''|*'(androidauto)'*) return 0;;
+        esac
+        return 1
+    done
+    return 1
+}
+# The send is bounded: dbus-send waits for the bus to accept it, and a hung bus would hold the
+# installer before any dialog. MMUI leaves AA within about a second (car logs: 0.6-0.9 s to BLM
+# state 0), so the next screen comes 2 s later.
+aa_hand_back() {
+    aa_on_screen || { log_line "touch: AA not on screen, nothing handed back"; return 0; }
+    "$ROOT/usr/bin/dbus-send" --address=unix:path=/tmp/dbus_hmi_socket --type=signal \
+        /com/jci/aapa com.jci.aapa.VideoProjectionRequestFromMD uint32:1 >/dev/null 2>&1 &
+    p=$!
+    ( trap 'kill $s 2>/dev/null; exit 0' TERM; sleep 3 & s=$!; wait $s; kill -9 $p ) >/dev/null 2>&1 &
+    w=$!
+    wait $p; rc=$?; kill $w 2>/dev/null
+    log_line "touch: AA on screen, hand-back signal rc=$rc"
+    [ "$rc" != 0 ] || sleep "${CMUTUNE_AA_SETTLE:-2}"
+}
+[ "$NO_DIALOG" = 1 ] || aa_hand_back
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore
 elif finish_pending_remove; then :
 else main_menu; fi

@@ -233,9 +233,10 @@ echo safereboot >> "$F/tt.calls"
 EOF
 dt_on() { cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"; echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"; }
 dt_off() { cp "$ROOTFS/jci/gui/common/js/Common.js" "$F/jci/gui/common/js/Common.js"; rm -f "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; }
-mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
+# the fake dbus-send also records each call: the number of dialogs shown so far, then its arguments
+mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "$(grep -c "" "%s/alldialogs" 2>/dev/null)|$*" >> "%s/dbus.calls"\necho "   int32 100"\n' "$F" "$F" > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
 
-export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
+export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_AA_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
 TOUCH_SCRIPT=$U/cmutune/touch.sh
 # The background dialogs and detached reboot watcher inherit fd 6 from this
@@ -297,7 +298,86 @@ if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.
     echo 'FAIL touch fixture requires the diagnostic Wi-Fi recipe: rebuild with tools/build_package.py --arm-cc'
     exit 1
 fi
+# Android Auto on screen: the stock RAM log's last BLM video state is 4 (in an archive here)
+mkdir -p "$F/aa-arch/var/log/running_log" "$F/var/log/running_log"
+printf '00:00:49.940 BLM_AAPA[3469] Info (VideoManager.cpp:317 VideoStateControl) VideoState[4],  1=Pending/0=Done[0]\n' > "$F/aa-arch/log"
+tar -czf "$F/var/log/running_log/log_0000.tar.gz" -C "$F/aa-arch" log
+printf '00:00:50.100 MMUI_ANDROIDAUTO[1397] Info (x) unrelated\n' > "$F/var/log/running_log/log"
+AD0=$(grep -c "" "$F/alldialogs" 2>/dev/null); rm -f "$F/dbus.calls"
 XDG_RUNTIME_DIR=/tmp/s183-private-display touch_run 0 0
+# 2026-12-09: with Android Auto on screen every touch on our dialogs also reached the phone (oem-aa-mod
+# forwards while AA has the video focus). Before the first screen the installer sends the stock
+# signal the phone's own exit uses (VideoProjectionRequestFromMD 1); MMUI then leaves AA itself.
+# Never the direct VideoProjectionEventToMD, which would change BLM behind MMUI's back.
+AX=$(grep "VideoProjection" "$F/dbus.calls" 2>/dev/null)
+# The signal goes on the HMI bus: stock BLM sends it there and MMUI's AA app subscribes there
+# (review 2026-12-09: on the service bus it reached no one and dbus-send still returned 0).
+AX_WANT="--address=unix:path=/tmp/dbus_hmi_socket --type=signal /com/jci/aapa com.jci.aapa.VideoProjectionRequestFromMD uint32:1"
+checkv 'AA on screen: the hand-back request goes once, on the HMI bus, before the first screen' \
+    '[ "$AX" = "$AD0|$AX_WANT" ] && grep -q "^touch: AA on screen, hand-back signal rc=0$" "$LOG_U"' 'echo "dialogs before=$AD0"; cat "$F/dbus.calls"; grep "touch: AA" "$LOG_U"'
+# The same two functions alone, for the cases where nothing may be sent. Sent while AA is not on
+# screen, the signal leaves a flag in MMUI that turns the phone's next stock-warning pause into a
+# full hand-back (review 2026-12-09), so unknown counts as not on screen.
+AAC=$F/aa-cases
+aa_case() {   # name, then lines for the live log ('-' = no RAM log at all); env AA_SEND = fake body
+    d=$AAC/$1; shift; rm -rf "$d"; mkdir -p "$d/usr/bin" "$d/var/log/running_log"
+    [ -n "${AA_NOARCH:-}" ] || cp "$F/var/log/running_log/log_0000.tar.gz" "$d/var/log/running_log/"
+    [ -z "${AA_ARCH:-}" ] || { printf '%s\n' "$AA_ARCH_LINE" > "$d/arch-log"; tar -czf "$d/var/log/running_log/$AA_ARCH" -C "$d" arch-log; }
+    if [ "$1" = - ]; then rm -rf "$d/var/log/running_log"; else printf '%s\n' "$@" > "$d/var/log/running_log/log"; fi
+    printf '#!/bin/sh\necho "$*" >> "%s/calls"\n%s\n' "$d" "${AA_SEND:-exit 0}" > "$d/usr/bin/dbus-send"; chmod +x "$d/usr/bin/dbus-send"
+    t0=$(date +%s)
+    { tfn aa_on_screen; tfn aa_hand_back; echo 'log_line() { echo "$*" >> "$ROOT/row"; }'
+      echo "PATH=${AA_PATH:+$AA_PATH:}\$PATH ROOT=$d CMUTUNE_AA_SETTLE=0; aa_hand_back"; } | "$SHELL_BIN" >/dev/null 2>&1
+    AA_SECS=$(($(date +%s) - t0)); AA_ROW=$(cat "$d/row" 2>/dev/null); AA_CALLS=$(cat "$d/calls" 2>/dev/null)
+}
+S6='00:01:00.000 BLM_AAPA[3469] Info (VideoManager.cpp:317 VideoStateControl) VideoState[6],  1=Pending/0=Done[0]'
+S4='00:01:30.000 BLM_AAPA[3469] Info (VideoManager.cpp:317 VideoStateControl) VideoState[4],  1=Pending/0=Done[0]'
+STOP='00:02:00.000 BLM_AAPA[3469] Info (RaceAap.cpp:463 StopSession) aap_stop_session returns 0'
+aa_case arch4 'unrelated'
+checkv 'AA hand-back: state 4 in an archive, nothing later: sent on the HMI bus' \
+    '[ "$AA_CALLS" = "$AX_WANT" ] && [ "$AA_ROW" = "touch: AA on screen, hand-back signal rc=0" ]' 'echo "$AA_CALLS / $AA_ROW"'
+aa_case left6 "$S6"
+checkv 'AA hand-back: AA already left (state 6 after 4): nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+aa_case stopped "$S6" "$S4" "$STOP"
+checkv 'AA hand-back: session stopped after state 4: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+aa_case nolog -
+checkv 'AA hand-back: no stock RAM log (state unknown): nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+aa_case back4 "$S6" "$S4"
+checkv 'AA hand-back: back on AA (4 after 6, live log): sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+AA_SEND='exit 1' aa_case fail "$S4"
+checkv 'AA hand-back: a failed send is logged as failed' '[ "$AA_ROW" = "touch: AA on screen, hand-back signal rc=1" ]' 'echo "$AA_ROW"'
+AA_SEND="echo \$\$ > $AAC/hang.pid; exec sleep 30" aa_case hang "$S4"
+HPID=$(cat "$AAC/hang.pid" 2>/dev/null)
+checkv 'AA hand-back: a bus that never answers: dbus-send is killed after 3 s, nothing left running' \
+    '[ "$AA_SECS" -ge 2 ] && [ "$AA_SECS" -le 6 ] && [ "$AA_ROW" = "touch: AA on screen, hand-back signal rc=137" ] && [ -n "$HPID" ] && ! kill -0 "$HPID" 2>/dev/null' 'echo "$AA_SECS s / $AA_ROW / pid $HPID"; ps -p "$HPID" 2>&1'
+AA_NOARCH=1 aa_case live4 "$S4"
+checkv 'AA hand-back: state 4 only in the live log: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# A long drive: the stock writer keeps about ten archives, so the line where AA took the screen can
+# be gone (car log 2026-12-05 boot 108: state 4 in log_0002, touches still forwarded in log_0014).
+# The first archive (log_0000) missing means older lines were dropped: unknown, and AA is assumed.
+AA_NOARCH=1 AA_ARCH=log_0012.tar.gz AA_ARCH_LINE='00:33:51.888 BLM_AAPA[3469] Info (x) unrelated' aa_case dropped 'unrelated'
+checkv 'AA hand-back: the state line rotated away on a long drive: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# The same long drive with the stock screen in focus (car log 2026-11-04 2v8b: archives 0024-0033 kept,
+# no BLM state, MMUI's last focus system/1015): the last MMUI focus line decides, AA only for androidauto.
+FSYS='00:32:26.075 MMUI_ANDROIDAUTO[1397] Info (uia_androidauto.c:511 UIA_ANDROIDAUTO_ContextChangeNotificationCallback) Context Change Focused AppId=1(system) contextId=1015 priority 20'
+FAA='00:32:30.000 MMUI_ANDROIDAUTO[1397] Info (uia_androidauto.c:511 UIA_ANDROIDAUTO_ContextChangeNotificationCallback) Context Change Focused AppId=43(androidauto) contextId=1001 priority 20'
+AA_NOARCH=1 AA_ARCH=log_0024.tar.gz AA_ARCH_LINE=$FAA aa_case droppedsys "$FSYS"
+checkv 'AA hand-back: state line rotated away, a stock screen focused last: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+AA_NOARCH=1 AA_ARCH=log_0024.tar.gz AA_ARCH_LINE=$FSYS aa_case droppedaa "$FAA"
+checkv 'AA hand-back: state line rotated away, AA focused last: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+AA_NOARCH=1 AA_ARCH=log_0000.tar.gz AA_ARCH_LINE='00:00:10.000 BLM_AAPA[3469] Info (x) unrelated' aa_case never 'unrelated'
+checkv 'AA hand-back: the whole boot kept and AA never took the screen: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# The stock writer rotating during the read (count.bin advances): the read is repeated; when it
+# keeps moving the state is unknown and nothing is sent, never an old state 4.
+mkdir -p "$AAC/rot"; printf '#!/bin/sh\nprintf x >> "%s/rotating/var/log/running_log/count.bin"\nexec "%s" "$@"\n' "$AAC" "$(command -v tar)" > "$AAC/rot/tar"; chmod +x "$AAC/rot/tar"
+AA_PATH=$AAC/rot aa_case rotating "$S6" "$S4"
+checkv 'AA hand-back: the log rotates during every read: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# one rotation, then quiet: the second read decides (sent here)
+mkdir -p "$AAC/rot1"; printf '#!/bin/sh\nm=%s/once/marker; [ -f "$m" ] || { : > "$m"; printf x >> "%s/once/var/log/running_log/count.bin"; }\nexec "%s" "$@"\n' "$AAC" "$AAC" "$(command -v tar)" > "$AAC/rot1/tar"; chmod +x "$AAC/rot1/tar"
+AA_PATH=$AAC/rot1 aa_case once "$S6" "$S4"
+checkv 'AA hand-back: the log rotates once during the read: read again, sent' '[ "$AA_CALLS" = "$AX_WANT" ] && [ -f "$AAC/once/marker" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# The later runs have AA off screen: the send's 3 s watcher would advance the mock clocks below.
+rm -rf "$F/var/log/running_log"
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button
@@ -1594,8 +1674,9 @@ sed -i "s/%-12s %-18s %s/%-12s %-15s %s/" "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)
-# (also without the rows that came later: the screen rows, the environment row, step times)
-no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
+# (also without the rows that came later: the screen rows, the environment row, the AA hand-back
+# row, step times)
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^touch: AA / || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
     skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset

@@ -70,13 +70,13 @@ int log_window_grant(size_t bytes)
     credit -= (int64_t)bytes;
     return 1;
 }
-int swin_find(void)
+void swin_find(void)
 {
     find_calls++;
-    cpu_us += find_cpu;
-    wall_us += find_cpu + 100;
-    return find_ok;
+    swin_found(find_ok, find_cpu, find_cpu + 100);
 }
+int receiver_lookup_poll(void) { return find_ok; }
+void receiver_lookup_cancel(void) {}
 int swin_socket(struct swin_sock *s)
 {
     memset(s, 0, sizeof *s);
@@ -129,6 +129,10 @@ int fwr_air(long long from, long long to, struct fwr_air_bin *out, int max, cons
         out[n].detail[0] = n == 2 ? out[n].result : 0;
         if (n == 0)
             out[n].serial = 9, out[n].ps = 1, out[n].status_tick = 4, out[n].oldest = 58;
+        if (n == 2) /* wl12xx_diag.s stamp_oldest: no outstanding frame for this peer */
+            out[n].serial = 10, out[n].ps = 0, out[n].status_tick = 29, out[n].oldest = UINT32_MAX;
+        if (n == 3)
+            out[n].serial = 11, out[n].ps = 0, out[n].status_tick = 55, out[n].oldest = 0;
     }
     return n;
 }
@@ -320,7 +324,7 @@ int main(void)
     CHECK(count("stall_air") == 1, "%u stall rows", count("stall_air"));
     const char *air = find("stall_air n=6 ");
     CHECK(!strcmp(air, "stall_air n=6 at=6005000 ms=1300 end=data k=1/1 "
-                       "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305,1400:0000000000000000"),
+                       "b=-520:00000001000000ffp1.40.580,120-,760:0000000000000000r30c0305m30c0305p0.290.-,1400:0000000000000000p0.550.0"),
           "%s", air);
     for (int i = 0; i < 13; i++)
         swin_stall(6030000 + i * 1000, 15000, "cap");

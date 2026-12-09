@@ -7,6 +7,7 @@
    (storage.c log_window_grant): a close queues them in RAM and the loop writes one every SWIN_DRAIN_MS while no
    window is open, so no session end, accept or handoff waits for the batch. */
 #include <stdint.h>
+#include <time.h>
 
 enum { SWIN_MS = 60000, SWIN_SLOT_MS = 100, SWIN_SLOTS = SWIN_MS / SWIN_SLOT_MS, SWIN_W = 15, SWIN_PER_ROW = 22,
        SWIN_STALL_MS = 500, SWIN_STALL_WITHIN = 90000, SWIN_STALLS = 12, SWIN_DRAIN_MS = 50,
@@ -20,10 +21,14 @@ struct swin_sock {
     unsigned dr, ar, unacked, retransmits, total;
     long rq, rmem;
 };
-/* resources.c: the accept's one lookup of the connection (1 found; never repeated by the window), the socket by
-   the connection known (0 none), the station's rx_packets, rx_duplicates, tx_retry_count and tx_retry_failed
-   (1 all four read), and TcpExt's TCPDSACKOldSent, TCPDSACKOfoSent, TCPTimeouts and TCPDSACKRecv (-1 missing). */
-int swin_find(void);
+/* resources.c starts one background table walk per accept. The coordinator polls it
+   and calls swin_found with the reader's CPU and wall time. */
+void swin_find(void);
+int receiver_lookup_poll(void); /* -1 pending, 0 absent, 1 found; never waits */
+void receiver_lookup_cancel(void);
+void swin_found(int found, long long cpu_us, long long wall_us);
+long long swin_clock_us(clockid_t clock);
+/* Exact socket query (0 none), station counters (1 all four), TcpExt counters (-1 missing). */
 int swin_socket(struct swin_sock *s);
 int swin_station(long long v[4]);
 void swin_netstat(long long v[4]);

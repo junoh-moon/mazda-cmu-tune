@@ -459,7 +459,7 @@ static void pick_log(void);
 
 enum fwr_image_status fwr_image_check(enum fwr_image claim, unsigned seen, const uint32_t words[2])
 {
-    /* Chip signatures documented in PHASE1_KO.md. Each word excludes all
+    /* Chip signatures: git show 98b3038b:PHASE1_KO.md, line 174. Each word excludes all
        images that cannot contain that word, even before the other arrives. */
     if (claim == PICK_UNKNOWN)
         return IMAGE_PENDING;
@@ -1335,8 +1335,13 @@ static void pick_log(void)
                         fwr_firmware_claim() ? "claim" : "chip";
     if (pick_logged)
         note("radio_identity fwid=%s ident=%s", fwid, ident);
-    else
-        note("%s retired=%s fwid=%s ident=%s", pick_line, pick_retired, fwid, ident);
+    else {
+        /* The selector's out= counts attempts awaiting phone confirmation. */
+        const char *out = strstr(pick_line, " out=");
+        int prefix = out ? (int)(out - pick_line) : (int)strlen(pick_line);
+        note("%.*s%s%s retired=%s fwid=%s ident=%s", prefix, pick_line,
+             out ? " unconfirmed=" : "", out ? out + 5 : "", pick_retired, fwid, ident);
+    }
     pick_reported = state;
     pick_logged = 1;
 }

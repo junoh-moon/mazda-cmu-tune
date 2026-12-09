@@ -50,9 +50,14 @@ static int before_accounting(pthread_mutex_t *mutex)
     return pthread_mutex_lock(mutex);
 }
 
-static char line[8192], episodes[12288], start_rows[4096];
+static char line[8192], episodes[12288], start_rows[4096], play_rows[1024];
 int waa_state_write(const char *name, const char *buf, size_t n)
 {
+    if (!strcmp(name, "video-play") && n < sizeof play_rows) {
+        memcpy(play_rows, buf, n);
+        play_rows[n] = 0;
+        return 0;
+    }
     if (!strcmp(name, "video-starts") && n < sizeof start_rows) {
         memcpy(start_rows, buf, n);
         start_rows[n] = 0;
@@ -469,6 +474,7 @@ static int refused_play(void *p, int hi, int a, int b)
     return !play_ok(p, hi, a, b);
 }
 static int stop_ok(void *p, int hi) { (void)p; (void)hi; return 0; }
+static int refused_stop(void *p, int hi) { return !stop_ok(p, hi); }
 
 static void trace_play(long long at)
 {
@@ -476,6 +482,46 @@ static void trace_play(long long at)
     stamp = at;
     n_play = play_ok;
     if (gst_media_video_player_play(NULL, 0, 0, 0)) abort();
+}
+
+static int play_interval_rows(void)
+{
+    trace_play(58856);
+    input(58945);
+    publish_due();
+    char before_stop[sizeof line];
+    strcpy(before_stop, line);
+    int ok = strstr(play_rows, " 58856/0\n") != NULL;
+    stamp = 108605;
+    n_stop = stop_ok;
+    gst_media_video_player_stop(NULL, 0);
+    publish_due(); /* the Stop must publish even without a later frame or deinit */
+    ok &= strstr(play_rows, " 58856/108605\n") != NULL;
+    ok &= !strcmp(before_stop, line); /* Stop must not refresh the video-window policy's frame record */
+    stamp = 115000;
+    n_play = refused_play;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    ok &= strstr(play_rows, " 58856/108605\n") != NULL;
+    stamp = 120001;
+    n_play = play_ok;
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    ok &= strstr(play_rows, " 58856/108605,120001/0\n") != NULL;
+    stamp = 120200;
+    n_stop = refused_stop;
+    ok &= gst_media_video_player_stop(NULL, 0) != 0;
+    publish_due();
+    ok &= strstr(play_rows, " 58856/108605,120001/0\n") != NULL;
+    stamp = 120400; /* no measurable pause between these two stock calls */
+    n_stop = stop_ok;
+    gst_media_video_player_stop(NULL, 0);
+    gst_media_video_player_play(NULL, 0, 0, 0);
+    ok &= strstr(play_rows, " 58856/108605,120001/0\n") != NULL;
+    stamp = 121000;
+    n_deinit = play_ok;
+    gst_media_video_player_deinit(NULL, 0, 0, 0);
+    ok &= strstr(play_rows, " 58856/108605,120001/121000\n") != NULL;
+    printf("%s accepted Play, Stop, resume and deinit intervals\n", ok ? "ok" : "FAIL");
+    return ok;
 }
 
 static int trace_row(const char *label, long long at, const char *expected)
@@ -1193,6 +1239,7 @@ int main(void)
     ok &= startup_trace();
     ok &= startup_decode_table();
     ok &= start_pairing();
+    ok &= play_interval_rows();
     ok &= parameter_sets();
     ok &= catchup();
     ok &= cancelled_delivery();

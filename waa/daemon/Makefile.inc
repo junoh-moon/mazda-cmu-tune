@@ -25,7 +25,7 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 STREAM_FIXTURE_WRAP = -Wl,--wrap=opendir,--wrap=fsync,--wrap=wpp_now_ms
 $(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) -ldbus-1 -lrt -o $@
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) -ldbus-1 -lrt -pthread -o $@
 
 .PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
@@ -105,7 +105,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c daemon/daemon.h tes
 
 $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -pthread -o $@
 .PHONY: test-storage
 test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread $(BUILD)/test_calllink $(BUILD)/gap_test $(BUILD)/stream_fixture \
               $(BUILD)/waa-daemon $(BUILD)/fake_bca $(BUILD)/radio-fixture.so
@@ -127,13 +127,13 @@ test: test-swin
 # -Werror in $(ARM_BUILD)/waa-daemon.
 $(ARM_BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(ARM_CC) $(DAEMON_FLAGS) -Wno-error $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -lrt -o $@
+	$(ARM_CC) $(DAEMON_FLAGS) -Wno-error $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=fwr_read_state,--wrap=poll,--wrap=socket,--wrap=bind,--wrap=recvfrom -lrt -pthread -o $@
 
 $(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	# --wrap=opendir: the fixture counts the daemon's /proc walks (the D7 poll cost) without patching stream.c;
 	# --wrap=fsync: it counts the syncs of daemon.log (C10)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(STREAM_FIXTURE_WRAP) $(DBUS_LIBS) -lrt -pthread -o $@
 .PHONY: test-stream
 test-stream: $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture
@@ -151,14 +151,14 @@ test: test-agap
 
 $(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c shim/sha256.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -pthread -o $@
 .PHONY: test-video
 test-video: $(BUILD)/video_fixture
 	$(PYTHON) tests/daemon/test_video.py $(abspath $(BUILD))/video_fixture
 test: test-video
 $(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/swin.c daemon/fwread.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -o $@
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -pthread -o $@
 .PHONY: test-vwin
 test-vwin: $(BUILD)/vwin_fixture
 	$(PYTHON) tests/daemon/test_vwin.py $(abspath $(BUILD))/vwin_fixture

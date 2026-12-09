@@ -1,5 +1,5 @@
 #!/bin/sh
-# Touch while driving (TouchTune), for the unified INSTALL (UNIFIED_RELEASE_KO.md section 5).
+# Touch while driving (TouchTune), for the unified INSTALL (README.md "릴리즈 절차").
 #   sh drivetouch.sh status    prints one line: "drivetouch: on | off | unknown <why>"
 #   sh drivetouch.sh common    prints Common.js as TouchTune knows it: stock | patched | other
 #   sh drivetouch.sh install   runs TouchTune's own installer; exit status:

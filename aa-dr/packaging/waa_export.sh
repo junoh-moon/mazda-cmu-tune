@@ -270,7 +270,8 @@ waa_stage() {
         cap=32768
         case "$member" in shim-log|shim-log.1) cap=139264;; esac
         # Discard the first possibly partial line of a bounded tail.
-        tail -c "$cap" "$file" | awk -v member="$member" -v creds="$creds" -v cap="$cap" -v bytes="$(wc -c < "$file")" '
+        bytes=$(wc -c < "$file") || return 1
+        tail -c "$cap" "$file" | awk -v member="$member" -v creds="$creds" -v cap="$cap" -v bytes="$bytes" '
             BEGIN {
                 getline ssid < creds; getline key < creds; close(creds)
                 child=(member=="hostapd.log" || member=="dhcp.log")
@@ -295,6 +296,13 @@ waa_stage() {
             }
             END {if (unknown) print "unclassified_lines=" unknown}
         ' > "$wireless/$member" || return 1
+        case "$member" in
+            hostapd.log|dhcp.log)
+                [ -s "$wireless/$member" ] && continue
+                rm "$wireless/$member" || return 1
+                if [ "$bytes" -eq 0 ]; then child_status=silent; else child_status=filtered; fi
+                printf 'wireless_child_log=%s status=%s\n' "$member" "$child_status" >> "$report" || return 1;;
+        esac
     done
 }
 # Does this save hold each boot's stock log whole? Every segment number from

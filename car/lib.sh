@@ -267,7 +267,13 @@ file_state_set() {
         elif [ "$rr_cur" = "$r_orig" ]; then fs=off
         else fs=foreign; fi
     elif [ "$rr_legacy" = 1 ]; then fs=foreign
-    else fs=off; fi
+    else
+        fs=off
+        # an unrecorded file is the stock original only if the package ships its stock md5 and the
+        # file still has it (review 2026-12-09 round 2 F4); any other bytes are another tool's
+        fs_sh=$(stock_hash "$1")
+        [ -z "$fs_sh" ] || [ "$fs_sh" = "$rr_cur" ] || fs=foreign
+    fi
 }
 file_state() { file_state_set "$1"; echo "$fs"; }
 write_rec() {   # path orig "new recipe"...   (atomic)
@@ -365,6 +371,10 @@ manifest_core_on() {
     rm -f "$ROOT/tmp/cmutune.c.$$"
     return "$mc_rc"
 }
+
+# The stock md5 of a target that the package ships (stock-md5.txt, written with the package): the
+# only proof that an unrecorded file is the stock original. Empty when there is none for $1.
+stock_hash() { awk -v t="$1" '$1 == t {print $2; exit}' "$HERE/stock-md5.txt" 2>/dev/null; }
 
 # Whether every target an item leaves off is stock that the installed release never touched (no
 # applied record): a newer manifest carries more files than the car's installed release wrote, so

@@ -156,6 +156,14 @@ def main():
     with open(os.path.join(oracle, 'expected.txt'), 'w') as e:
         e.write('# target original_md5 result_md5 oracle_file (this car / stock rootfs)\n' + '\n'.join(expected) + '\n')
 
+    # the stock md5 of the two G3-2 wrap targets, shipped for the car-side state check (lib.sh
+    # stock_hash): an unrecorded file that is not the stock original is another tool's and refused
+    with open(os.path.join(out, 'stock-md5.txt'), 'w') as s:
+        s.write('# target stock_md5 (this car / stock rootfs)\n')
+        for item, target, kind, recipe, name in TARGETS:
+            if recipe in ('list2wrap.txt', 'mainmenuwrap.txt'):
+                s.write(f'{target} {md5(src[name])}\n')
+
     with open(os.path.join(out, 'manifest.txt'), 'w') as m:
         m.write('# item target recipe_kind recipe (edited on the car; nothing OEM-derived is shipped)\n')
         for item, target, kind, recipe, _ in TARGETS:

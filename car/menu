@@ -35,7 +35,8 @@ status() {
     ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 && echo "ROLLBACK happened: see export"
 }
 
-# Runtime copies used at boot (boot.sh needs lib.sh and the manifest for an automatic rollback).
+# Runtime copies used at boot (boot.sh needs lib.sh and the manifest for an automatic rollback,
+# and lib.sh stock_hash reads stock-md5.txt when the file state is checked from $BASE).
 # Order matters for an interrupted copy: legacy.txt first (an older lib ignores it), then lib.sh
 # (it reads only the target column of either manifest format, and recognises 0.1.x-0.3.0 files
 # through legacy.txt), then the manifest and the scripts that call them.
@@ -46,7 +47,7 @@ install_runtime() {
         cp "$BASE/manifest.txt" "$BASE/legacy-manifest.txt.new" && mv -f "$BASE/legacy-manifest.txt.new" "$BASE/legacy-manifest.txt" ||
             fail 'cannot keep the old manifest'
     fi
-    for f in legacy.txt lib.sh manifest.txt profiler.sh boot.sh; do
+    for f in legacy.txt lib.sh manifest.txt profiler.sh boot.sh stock-md5.txt; do
         cp "$HERE/$f" "$BASE/$f.new" && mv -f "$BASE/$f.new" "$BASE/$f" || fail "cannot copy $f"
     done
     chmod 0755 "$BASE/boot.sh" "$BASE/profiler.sh"

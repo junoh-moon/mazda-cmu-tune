@@ -625,6 +625,55 @@ checkv 'precheck fails before a write: the running CMU TUNE is untouched' \
     'tails "$DLOG" "$LOG_U"'
 ct_sm_reset; ct_healthy
 
+# 5j. a MainMenu another tool changed (tilt hold 1500 -> 700), never recorded: it is foreign at
+# the first screen, never adopted as an original and replaced
+ct_healthy
+sed -e 's/"tiltHoldTime" : 1500/"tiltHoldTime" : 700/' \
+    "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" \
+    > "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js"
+rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+      "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+touch_run 0 0
+check 'unrecorded foreign MainMenu: screen C, nothing adopted' \
+    'grep -q "Another tool changed" "$DLOG" && ! grep -q "did not" "$DLOG"'
+cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+      "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+ct_healthy
+
+# 5k. F4 at the write boundary: file_state_set and item_on on an unrecorded MainMenu, stock
+# versus a foreign one. The stock file is original (off); the foreign one is refused, and item_on
+# writes nothing.
+cat > "$F/fs4.sh" <<EOF
+HERE=$PKG
+ROOT=$F
+BASE=$CTB
+. "\$HERE/lib.sh"
+case "\$1" in
+    fs) file_state_set /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js; echo "fs=\$fs";;
+    on) item_on phase1 > "\$ROOT/fs4.out" 2>&1; echo "rc=\$?";;
+esac
+EOF
+fs4() { $SHELL_BIN "$F/fs4.sh" "$1"; }
+cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+      "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+o4=$(fs4 fs)
+check 'file_state_set: an unrecorded stock MainMenu is off' '[ "$o4" = fs=off ]'
+sed -e 's/"tiltHoldTime" : 1500/"tiltHoldTime" : 700/' \
+    "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" \
+    > "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js"
+o4=$(fs4 fs)
+check 'file_state_set: an unrecorded foreign MainMenu is foreign' '[ "$o4" = fs=foreign ]'
+MMSUM=$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")
+o4=$(fs4 on)
+checkv 'item_on refuses a foreign MainMenu: rc 1, byte-for-byte, no record or backup' \
+    '[ "$o4" = rc=1 ] && grep -q "changed by another tool" "$F/fs4.out" && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$MMSUM" ] && [ ! -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" ] && [ ! -f "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig" ]' \
+    'cat "$F/fs4.out"; fs4 fs'
+rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+      "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+ct_healthy
 
 # 6. TOOLS, REMOVE: CMU TUNE and AA DR go; AA TOUCH and DRIVE TOUCH stay
 rd=$F/data_persist/cmu-tune/radio

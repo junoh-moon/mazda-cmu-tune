@@ -2054,15 +2054,28 @@ ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 # stock ends use the HMI bus, not the service bus (review/REPORT.md). Only while AA is on screen:
 # sent otherwise, it leaves an MMUI flag that turns the phone's next stock-warning pause into a
 # full hand-back. Not covered: a phone that connects while our dialogs are already up.
-# AA is on screen when the last BLM video state in this boot's stock RAM log (the newest 8 archives,
-# then the live log; /var is tmpfs) is 4 and no session stop came after it. Unknown counts as no.
+# AA is on screen when the last BLM video state in this boot's stock RAM log (its archives, then
+# the live log; /var is tmpfs) is 4 and no session stop came after it. BLM writes the state only on a
+# change and the stock writer keeps about ten archives, so on a long drive the line can be gone
+# (car log 2026-12-05: state 4 in log_0002, touches still forwarded in log_0014): with the first
+# archive (log_0000) gone and no state left, AA is assumed. A rotation during the read (count.bin
+# moves) means a second read; still moving means unknown, and nothing is sent.
 aa_on_screen() {
-    set --
-    for f in "$ROOT"/var/log/running_log/log_[0-9][0-9][0-9][0-9].tar.gz; do [ -f "$f" ] && set -- "$@" "$f"; done
-    while [ "$#" -gt 8 ]; do shift; done
-    last=$({ for f; do nice -n 19 tar -xzOf "$f"; done; cat "$ROOT/var/log/running_log/log"; } 2>/dev/null |
-        grep -F -e 'VideoStateControl) VideoState[' -e 'StopSession)' 2>/dev/null | tail -n 1)
-    case "$last" in *'VideoStateControl) VideoState[4]'*) return 0;; esac
+    d=$ROOT/var/log/running_log
+    for try in 1 2; do
+        c0=$(od -An -tu4 "$d/count.bin" 2>/dev/null)
+        set --
+        for f in "$d"/log_[0-9][0-9][0-9][0-9].tar.gz; do [ -f "$f" ] && set -- "$@" "$f"; done
+        dropped=no; [ "$#" -gt 0 ] && [ ! -f "$d/log_0000.tar.gz" ] && dropped=yes
+        last=$({ for f; do nice -n 19 tar -xzOf "$f"; done; cat "$d/log"; } 2>/dev/null |
+            grep -F -e 'VideoStateControl) VideoState[' -e 'StopSession)' 2>/dev/null | tail -n 1)
+        [ "$(od -An -tu4 "$d/count.bin" 2>/dev/null)" = "$c0" ] || continue
+        case "$last" in
+            *'VideoStateControl) VideoState[4]'*) return 0;;
+            '') [ "$dropped" = yes ]; return;;
+            *) return 1;;
+        esac
+    done
     return 1
 }
 # The send is bounded: dbus-send waits for the bus to accept it, and a hung bus would hold the

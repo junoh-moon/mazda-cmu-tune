@@ -230,9 +230,10 @@ echo safereboot >> "$F/tt.calls"
 EOF
 dt_on() { cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"; echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"; }
 dt_off() { cp "$ROOTFS/jci/gui/common/js/Common.js" "$F/jci/gui/common/js/Common.js"; rm -f "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; }
-mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
+# the fake dbus-send also records each call: the number of dialogs shown so far, then its arguments
+mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "$(grep -c "" "%s/alldialogs" 2>/dev/null)|$*" >> "%s/dbus.calls"\necho "   int32 100"\n' "$F" "$F" > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
 
-export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
+export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_AA_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
 TOUCH_SCRIPT=$U/cmutune/touch.sh
 # The background dialogs and detached reboot watcher inherit fd 6 from this
@@ -294,7 +295,16 @@ if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.
     echo 'FAIL touch fixture requires the diagnostic Wi-Fi recipe: rebuild with tools/build_package.py --arm-cc'
     exit 1
 fi
+AD0=$(grep -c "" "$F/alldialogs" 2>/dev/null); rm -f "$F/dbus.calls"
 XDG_RUNTIME_DIR=/tmp/s183-private-display touch_run 0 0
+# 2026-12-09: with Android Auto on screen every touch on our dialogs also reached the phone (oem-aa-mod
+# forwards while AA has the video focus). Before the first screen the installer sends the stock
+# signal the phone's own exit uses (VideoProjectionRequestFromMD 1); MMUI then leaves AA itself.
+# Never the direct VideoProjectionEventToMD, which would change BLM behind MMUI's back.
+AX=$(grep "VideoProjection" "$F/dbus.calls" 2>/dev/null)
+AX_WANT="--address=unix:path=/tmp/dbus_service_socket --type=signal /com/jci/aapa com.jci.aapa.VideoProjectionRequestFromMD uint32:1"
+checkv 'AA leaves the screen once, by the stock signal, before the first screen' \
+    '[ "$AX" = "$AD0|$AX_WANT" ] && grep -q "^touch: AA screen handed back" "$LOG_U"' 'echo "dialogs before=$AD0"; cat "$F/dbus.calls"'
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button

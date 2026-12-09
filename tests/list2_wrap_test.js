@@ -5,9 +5,12 @@
 // last enabled one; the list jumps with it. Held tilt auto-scroll (_handleMCDown/Up(true), the way
 // the stock interval calls them) never wraps; it stops at the end as stock does. Letter index and
 // list reorder are stock. Touch scrolling is not touched by the patch and not tested here.
-// The last section runs the whole files on a fake DOM beside the phone and USB app callbacks of
-// this firmware (the review2 HMI probe): paging, requests and selects along the real paths.
-// Usage: node list2_wrap_test.js <stock List2Ctrl.js> <patched List2Ctrl.js>
+// The real-app sections drive the actual phone and USB app code of this firmware out of its rootfs
+// (the third argument): the app's own request, reply, error, timeout and select callbacks run on
+// the patched control, with only the framework around them faked. The requests the apps send are
+// recorded together with the bound reply callback, so a test injects the reply the way
+// appsdk/dbapi would and the rows the app itself builds are the ones the wrap has to load.
+// Usage: node list2_wrap_test.js <stock List2Ctrl.js> <patched List2Ctrl.js> <firmware root>
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -125,7 +128,106 @@ const at = (c) => c._getFocussedIndex();
 
 let bad = 0;
 const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) bad++; };
-const stockPath = process.argv[2], patPath = process.argv[3];
+const stockPath = process.argv[2], patPath = process.argv[3], fwRoot = process.argv[4];
+if (!fwRoot) { console.log('FAIL the firmware root (the stock rootfs with the app files) is required'); process.exit(1); }
+
+// A control the way the app files see it: the real stock control code (setDataList, updateItems,
+// _requestMore, _needDataTimeoutCallback, the public setLoading) runs out of the patched file with
+// the patched calls-page append over it, and only the DOM/pool effects the app paths do not check
+// are stubbed. dataList starts empty: the apps build it with their own replies. The stock
+// topItem/focussedItem/inLoading getters and the topItem setter (a scroll) are the stock ones.
+const FULL_FUNCS = FUNCS.concat(['setDataList', 'hasDataList', 'updateItems', 'setLoading', '_setLoading']);
+
+function buildFull(path, opts, timers) {
+  const src = fs.readFileSync(path, 'latin1');
+  timers = timers || fakeTimers();
+  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {}, addSrcFile() {} },
+    console: { assert() {}, warn() {}, error() {} },
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval };
+  vm.createContext(ctx);
+  vm.runInContext('function List2Ctrl() {}', ctx);
+  vm.runInContext(FULL_FUNCS.map((f) => extract(src, f)).join('\n'), ctx);
+  // the file-end append of the patch, over the stock _setLoading/updateItems it wraps
+  const tail = src.indexOf('List2Ctrl.prototype._cmutuneRequestCallPage = function');
+  if (tail < 0) throw new Error('patched file has no calls-page append');
+  vm.runInContext(src.slice(tail), ctx);
+  const ctrl = {
+    m: { min: Math.min, max: Math.max, abs: Math.abs },
+    _hasFocus: true, _inputMode: 'controller', _reorderTouchElt: null, _inLoading: false,
+    _reorderCurrentIndex: -1, _inListReorder: false, _inLetterIndexMulticontroller: false,
+    _inSecondaryMulticontroller: false, _currentSecondaryMulticontrollerItem: -1,
+    _showFocusAnimation: false, _lastItemWithFocus: 0, _prevTopItem: 0, _scrollNature: '',
+    _inScroll: false, _VENDOR: 'webkit', scrollerAnimationEndCallback: null,
+    _topItem: 0, _isScrollable: false, _inDrag: false, _lastControllerEvent: '',
+    _itemsWithNoText: ['style28'], _hasFill: false, _needDataTimeoutId: null,
+    _secondaryRequestCount: 0, _appIsAtSpeed: false, _loadingData: {},
+    _EVENTS: { DATALIST_CHANGE: 'dataListChange' },
+    properties: { itemHeight: 79, visibleItems: opts.visibleItems, itemsBefore: 5, itemsAfter: 9,
+      requestSize: opts.requestSize, needDataTimeout: 3000,
+      loadingOverlayEnabled: false, showLoadingOverlayTimeout: 0, hideLoadingOverlayTimeout: 0,
+      scrollingDuringLoading: false, enableSecondaryItemRequest: true, secondaryRequestLimit: 5,
+      protectDataList: false, focussedItem: 0, scrollTo: -1, tabsButtonConfig: {},
+      autoscrollTier1Timeout: 1500, autoscrollTier1Interval: 300 },
+    dataList: null,
+    mask: { get offsetHeight() { return ctrl.properties.visibleItems * ctrl.properties.itemHeight; } },
+    scroller: { offsetTop: 0, style: {}, addEventListener() {}, removeEventListener() {},
+      get offsetHeight() {
+        return ((ctrl.dataList && ctrl.dataList.itemCount) || 0) * ctrl.properties.itemHeight; } },
+    items: [],
+    _maxScrollY: -Math.max(0, opts.items - opts.visibleItems) * opts.itemHeight || 0,
+    _getDOMItem(i) { return this.items[i] ? this.items[i].domElt : null; },
+    // the DOM/pool effects: the fill marks _hasFill (the rows are rendered) and the scrollable
+    // check the real _fill/_updateDisplay end with; the empty-DOM check finds nothing (so no
+    // secondary request), letter index and reorder are not exercised here
+    _fill(first, last) { this._hasFill = true; this._checkScrollable(); },
+    _updateDisplay(first, last) { this._checkScrollable(); },
+    _updateRange() {},
+    setTitle() {},
+    _prepareItems() {}, _localizeItems() {}, _updateModifiedTimestamps() {},
+    _getEmptyDOMElement() { return null; },
+    _canGainFocus(i) { return i; }, _manageFocus() {},
+    _listEvent() {}, _setScrollerHeight() {}, _emptyScroller() {},
+    _scrollIndicatorReset() {}, _scrollIndicatorBuild() {}, setLineNumbers() {},
+    getEmptyRange() { return []; }, _updateScrollIndicator() {}, _setLetterIndexPosition() {},
+    _itemRemoveHit() {}, _indexRemoveHit() {}, _beep() {}, _scheduleLetterIndexSelect() {},
+    _scrollDownPage() {}, _scrollUpPage() {}, _reorderItemDown() {}, _reorderItemUp() {},
+    _showFocusLetterIndex() {}, _getFocussedLetterIndex() { return 0; },
+    _dataRequests: [],
+  };
+  for (let i = 0; i < opts.items; i++) ctrl.items.push({ ref: i, domElt: element() });
+  for (const f of FULL_FUNCS.concat(['_cmutuneRequestCallPage', '_cmutuneUpdateItems', '_cmutuneSetLoading'])) {
+    ctrl[f] = vm.runInContext('List2Ctrl.prototype.' + f, ctx);
+  }
+  Object.defineProperty(ctrl, 'topItem', { get() { return ctrl._topItem; }, set(v) { ctrl._scrollTo(v, 0); } });
+  Object.defineProperty(ctrl, 'focussedItem', { get() { return ctrl._getFocussedIndex(); }, set(v) { ctrl._manageFocus(v); } });
+  Object.defineProperty(ctrl, 'inLoading', { get() { return ctrl._inLoading; } });
+  if (opts.uiaId) ctrl.uiaId = opts.uiaId;
+  if (opts.tabsGroup) ctrl.properties.tabsButtonConfig = { tabsGroup: opts.tabsGroup };
+  ctrl._timers = timers;
+  return ctrl;
+}
+
+// The app the way the framework sees it: the whole real app file of this firmware runs in a context
+// with only the framework around it faked. The requests it sends are recorded together with the
+// bound reply callback, so the test injects the reply the way appsdk/dbapi would.
+function loadApp(root, rel, ctor, uiaId, rec, timers) {
+  const src = fs.readFileSync(path.join(root, 'jci/gui/apps', rel), 'latin1');
+  const ctx = { log: { debug() {}, info() {}, warn() {}, error() {}, addSrcFile() {} },
+    utility: { formatTime() { return '12:00'; }, formatDate() { return '12/09'; }, loadScript() {} },
+    framework: { debugMode: false, registerAppLoaded() {},
+      sendEventToMmui(uiaId, evt, params, fromVui) { rec.events.push({ evt: evt, params: params, fromVui: fromVui }); },
+      sendRequestToDbapi(uiaId, cb, bus, req, params) { rec.reqs.push({ bus: bus, req: req, params: params, cb: cb }); },
+      sendRequestToAppsdk(uiaId, cb, bus, req, params) { rec.reqs.push({ bus: bus, req: req, params: params, cb: cb }); } },
+    baseApp: { init(app, id) { app.uiaId = id; } },
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx, { filename: rel });
+  const app = new ctx[ctor](uiaId);
+  app.appInit();
+  return app;
+}
 
 // 1. ordinary moves are unchanged (both files)
 for (const [name, path] of [['stock', stockPath], ['patched', patPath]]) {
@@ -259,17 +361,46 @@ const ticks = (c, ms, k) => {   // ...and its interval steps k times
   ok(at(one) === 4, 'patched: rotate up with one enabled item stays on it');
 }
 
-// 3d. finding 6: the wrap up into the not-yet-loaded last row of the USB song lists asks for it
-//     with the unadjusted index ('middle'), so the app's own -1 (usbaudioApp.js) still covers the
-//     last row; the next step then selects it.
+// 3d. the USB song lists along the real app code (uiaId 'usbaudio'): the wrap up into the
+//     not-yet-loaded last row of FolderAllSongs asks for it with the plain index ('middle'), and
+//     the app's own -1 (_requestMoreDataCallback) turns that into BrowseContext offset 98 for row
+//     99; the app's real reply callback fills rows 98 and 99, the next step selects row 99, and
+//     its click sends the real PlaySongIndex payload for song 99.
 {
-  const u = build(patPath, 100, 5, [], 0, { unloaded: [99] });
-  u._handleMCCCW();                                  // rotate ccw: the wrap target 99 is unloaded
-  ok(at(u) === 0 && u._dataRequests.join(',') === '99',
-    'patched: the wrap up into the last USB row asks with the unadjusted index 99');
-  u.dataList.items[99].text1 = 'Song 99';            // the data arrived
-  u._handleMCCCW();
-  ok(at(u) === 99 && u._topItem === 95, 'patched: the next step up selects the last USB row');
+  const rec = { events: [], reqs: [] };
+  const timers = fakeTimers();
+  const ctrl = buildFull(patPath, { items: 100, visibleItems: 5, requestSize: 20, uiaId: 'usbaudio' }, timers);
+  const app = loadApp(fwRoot, 'usbaudio/js/usbaudioApp.js', 'usbaudioApp', 'usbaudio', rec, timers);
+  app._currentContext = { ctxtId: 'Folders', params: { payload: { folderId: 1, folderName: '/', path: 'FolderAllSongs' } } };
+  app._currentContextTemplate = { list2Ctrl: ctrl };
+  ctrl.properties.needDataCallback = (index) => { ctrl._dataRequests.push(index); app._requestMoreDataCallback(index); };
+  // the ready path places the configured focus (properties.focussedItem 0) before the first reply
+  ctrl.items[0].domElt.classList.add('focus');
+  app._FoldersContextReady();                        // the real ready path: BrowseContext offset 0
+  ok(rec.reqs.length >= 1 && rec.reqs[0].req === 'BrowseContext' && rec.reqs[0].params.browseContext.offset === 0,
+    'usbaudio: the Folders ready path asks BrowseContext for offset 0');
+  rec.reqs[0].cb({ msgType: 'methodResponse', params: { browseContextReply: { result: 0, totalCount: 100,
+    itemList: Array.from({ length: 20 }, (x, i) => ({ itemName: 'Song ' + i, itemId: i,
+      itemType: app._itemType.USBMS_ItemType_PlayableFile })) } } });
+  ok(ctrl.dataList && ctrl.dataList.itemCount === 100 && ctrl.dataList.items[0].text1 === 'Song 0'
+     && ctrl.dataList.items[20].itemStyle === 'empty',
+    'usbaudio: the reply fills rows 0..19 through _populateList, 20..99 stay empty');
+  ctrl._handleMCCCW();                               // rotate ccw at row 0: the wrap target 99 is empty
+  ok(at(ctrl) === 0 && ctrl._inLoading, 'usbaudio: the wrap up into the last row stays on row 0 and loads');
+  const browse = rec.reqs.filter((r) => r.req === 'BrowseContext').pop();
+  ok(browse.params.browseContext.offset === 98 && browse.params.browseContext.count === 20,
+    'usbaudio: the wrap asked BrowseContext offset 98 (the app\'s index-1 of the \'middle\' 99)');
+  browse.cb({ msgType: 'methodResponse', params: { browseContextReply: { result: 0, totalCount: 100,
+    itemList: [ { itemName: 'Song 98', itemId: 98, itemType: app._itemType.USBMS_ItemType_PlayableFile },
+                { itemName: 'Song 99', itemId: 99, itemType: app._itemType.USBMS_ItemType_PlayableFile } ] } } });
+  ok(ctrl.dataList.items[98].text1 === 'Song 98' && ctrl.dataList.items[99].text1 === 'Song 99'
+     && !ctrl._inLoading, 'usbaudio: the app\'s real reply callback filled rows 98 and 99');
+  ctrl._handleMCCCW();
+  ok(at(ctrl) === 99 && ctrl._topItem === 95, 'usbaudio: the next step up selects the last row 99');
+  app._listItemClickCallback(ctrl, ctrl.dataList.items[99].appData, { itemIndex: 99 });
+  const play = rec.events.pop();
+  ok(play.evt === 'PlaySongIndex' && play.params.payload.objectId === 99,
+    'usbaudio: clicking row 99 sends PlaySongIndex objectId 99');
 }
 
 // 3e. finding 8: a tilt press while a page is loading must not leave a press mark behind; the
@@ -291,37 +422,163 @@ const ticks = (c, ms, k) => {   // ...and its interval steps k times
   ok(at(c) === 1, 'patched: the next rotation moves on from the filled row');
 }
 
-// 3f. finding 5: the calls rows (itemStyle 'empty', no text1) are not loaded rows too: neither
-//     direction enters one, and on a phone calls tab the wrap asks for the first unloaded page,
-//     one page per reply, until the target row is loaded.
+// 3f. the phone calls tabs along the real app code (uiaId 'phone', tabsGroup 'phone'): the wrap
+//     up into the empty rows asks for the first unloaded page (the calls app fills from an
+//     accumulated count, so a lone reply for the target row would leave every row before it
+//     empty), one page per reply, driven from the patched updateItems, until the target row is
+//     loaded; the click then calls the number the app's own reply carried.
+function phoneCallsSetup(tab) {
+  const rec = { events: [], reqs: [] };
+  const timers = fakeTimers();
+  const ctrl = buildFull(patPath, { items: 50, visibleItems: 5, requestSize: 6, uiaId: 'phone', tabsGroup: 'phone' }, timers);
+  const app = loadApp(fwRoot, 'phone/js/phoneApp.js', 'phoneApp', 'phone', rec, timers);
+  app._currentContext = { ctxtId: 'RecentCalls', params: { payload: {} } };
+  app._currentContextTemplate = { list2Ctrl: ctrl };
+  app._callHistoryDbOpenStatus = true;               // the DB is open: the real state after the open reply
+  app._cachedRecentTab = tab;
+  ctrl.properties.needDataCallback = (index) => { ctrl._dataRequests.push(index); app._RecentCallsNeedDataCallback(index); };
+  // the ready path places the configured focus (properties.focussedItem 0) before the first reply
+  ctrl.items[0].domElt.classList.add('focus');
+  return { rec: rec, timers: timers, ctrl: ctrl, app: app };
+}
+const callRec = (i) => ({ id: i, displayName: 'Caller ' + i, number: '5550000' + i, category: 'Received', timestamp: 0 });
+const replyCalls = (rec, offset, count, total) =>
+  rec.reqs.filter((r) => r.req === 'GetCallHistory').pop()
+    .cb({ msgContent: { params: { eCode: 0, count: count, totalCount: total, offset: offset,
+      callHistories: Array.from({ length: count }, (x, k) => callRec(offset + k)) } } });
+const callReqs = (rec) => rec.reqs.filter((r) => r.req === 'GetCallHistory');
+
 {
-  const e = build(patPath, 20, 6, [], 19, { emptyRows: [0] });
-  e._handleMCCW();                                   // rotate cw at an empty-style row below
-  ok(at(e) === 19 && e._dataRequests.join(',') === '0',
-    'patched: an empty-style row below is asked for, not entered');
-  e.dataList.items[0].itemStyle = 'style01';
-  e.dataList.items[0].text1 = 'Contact 0';
-  e._handleMCCW();
-  ok(at(e) === 0 && e._topItem === 0, 'patched: the next step down enters the filled row');
-  const ph = build(patPath, 50, 5, [], 0, { emptyRows: Array.from({ length: 40 }, (x, i) => i + 10),
-    uiaId: 'phone', tabsGroup: 'phone' });
-  ph._handleMCCCW();                                 // rotate ccw at the last row: 49 is empty-style
-  ok(at(ph) === 0 && ph._dataRequests.join(',') === '10',
-    'patched: a phone calls tab asks for its first unloaded page (10), not for the target row');
-  if (typeof ph._cmutuneRequestCallPage === 'function') {
-    for (let i = 10; i < 20; i++) { ph.dataList.items[i].itemStyle = 'style01'; ph.dataList.items[i].text1 = 'Call ' + i; }
-    ph._setLoading(false);                           // the reply ends the loading, then re-asks
-    ph._cmutuneRequestCallPage();
-    ok(ph._dataRequests.join(',') === '10,20', 'patched: the next unloaded page is asked for once the first reply is in');
-    ph._cmutuneRequestCallPage();
-    ok(ph._dataRequests.join(',') === '10,20', 'patched: the same page is not asked for twice in a row');
-    for (let i = 20; i < 50; i++) { ph.dataList.items[i].itemStyle = 'style01'; ph.dataList.items[i].text1 = 'Call ' + i; }
-    ph._setLoading(false);
-    ph._cmutuneRequestCallPage();
-    ok(ph._dataRequests.join(',') === '10,20', 'patched: nothing more is asked once the target row is loaded');
-    ph._handleMCCCW();
-    ok(at(ph) === 49 && ph._topItem === 45, 'patched: the next step up wraps into the filled target');
-  }
+  const s = phoneCallsSetup(1);
+  s.app._RecentCallsNeedDataCallback(0);             // the real initial request
+  ok(callReqs(s.rec).length === 1 && s.rec.reqs[0].params.offset === 0 && s.rec.reqs[0].params.limit === 10
+     && s.rec.reqs[0].params.category === 'LastAll',
+    'phone calls: the need-data callback asks GetCallHistory offset 0, limit 10');
+  replyCalls(s.rec, 0, 10, 50);
+  ok(s.ctrl.dataList.itemCount === 50 && s.ctrl.dataList.items[9].text1 === 'Caller 9'
+     && s.ctrl.dataList.items[10].itemStyle === 'empty',
+    'phone calls: the first reply fills rows 0..9, the control pads 10..49 empty');
+  s.ctrl._handleMCCCW();                             // rotate ccw at row 0: the target 49 is empty
+  ok(at(s.ctrl) === 0 && s.ctrl._inLoading && s.ctrl._dataRequests.join(',') === '10',
+    'phone calls: the wrap asks for the first unloaded page (10), not for the target row');
+  replyCalls(s.rec, 10, 10, 50);
+  ok(s.ctrl._dataRequests.join(',') === '10,20',
+    'phone calls: the reply drives the next page (20) through the patched updateItems');
+  replyCalls(s.rec, 20, 10, 50);
+  replyCalls(s.rec, 30, 10, 50);
+  replyCalls(s.rec, 40, 10, 50);
+  ok(s.ctrl._dataRequests.join(',') === '10,20,30,40' && s.ctrl.dataList.items[49].text1 === 'Caller 49',
+    'phone calls: pages 20,30,40 follow one per reply and the target row 49 is filled');
+  s.ctrl._handleMCCCW();
+  ok(at(s.ctrl) === 49 && s.ctrl._topItem === 45,
+    'phone calls: the next step up wraps into the filled target row');
+  s.app._listItemClickCallback(s.ctrl, s.ctrl.dataList.items[49].appData, { itemIndex: 49 });
+  const ev = s.rec.events.pop();
+  ok(ev.evt === 'CallRecent' && ev.params.payload.phoneNumber === '555000049',
+    'phone calls: clicking row 49 calls the number the real reply carried');
+}
+
+// 3g. finding 5 on the real app: a page request that fails (the app's error reply clears the
+//     loading) must be askable again; the suppression only holds while the request is in flight.
+{
+  const s = phoneCallsSetup(1);
+  s.app._RecentCallsNeedDataCallback(0);
+  replyCalls(s.rec, 0, 10, 50);
+  s.ctrl._handleMCCCW();                             // the wrap asks page 10
+  ok(callReqs(s.rec).length === 2 && callReqs(s.rec).pop().params.offset === 10,
+    'phone calls: the wrap asked page 10');
+  callReqs(s.rec).pop().cb({ msgContent: { params: { eCode: 1 } } });   // the DB error reply
+  ok(!s.ctrl._inLoading, 'phone calls: the error reply ended the loading');
+  s.ctrl._handleMCCCW();                             // a later wrap may ask again
+  ok(callReqs(s.rec).length === 3 && callReqs(s.rec).pop().params.offset === 10,
+    'phone calls: after the error the same page is asked again (finding 5)');
+  replyCalls(s.rec, 10, 10, 50);                     // the retried page arrives, the pages follow
+  replyCalls(s.rec, 20, 10, 50);
+  replyCalls(s.rec, 30, 10, 50);
+  replyCalls(s.rec, 40, 10, 50);
+  s.ctrl._handleMCCCW();
+  ok(at(s.ctrl) === 49 && s.ctrl.dataList.items[49].text1 === 'Caller 49',
+    'phone calls: the retried pages fill the list and the wrap lands on row 49');
+}
+
+// 3h. finding 5 on the real app: a page request that times out (the stock need-data timeout
+//     clears the loading) must be askable again.
+{
+  const s = phoneCallsSetup(1);
+  s.app._RecentCallsNeedDataCallback(0);
+  replyCalls(s.rec, 0, 10, 50);
+  s.ctrl._handleMCCCW();                             // the wrap asks page 10 and schedules the stock timeout
+  const timeout = s.timers.pending.filter((t) => !t.cleared && !t.interval && t.ms === 3000);
+  ok(timeout.length === 1, 'phone calls: the page request scheduled the stock need-data timeout');
+  timeout[0].fn();                                   // the reply never comes: the timeout clears the loading
+  ok(!s.ctrl._inLoading, 'phone calls: the timeout ended the loading');
+  s.ctrl._handleMCCCW();
+  ok(callReqs(s.rec).length === 3 && callReqs(s.rec).pop().params.offset === 10,
+    'phone calls: after the timeout the same page is asked again (finding 5)');
+}
+
+// 3i. the missed-calls tab along the real app code: the pages go through the tab-2 request and
+//     its own accumulator, and the wrap lands on the filled row.
+{
+  const s = phoneCallsSetup(2);
+  s.app._RecentCallsNeedDataCallback(0);
+  ok(s.rec.reqs[0].params.category === 'Missed', 'phone missed: the tab-2 need-data callback asks Missed');
+  s.rec.reqs[0].cb({ msgContent: { params: { eCode: 0, count: 10, totalCount: 50, offset: 0,
+    callHistories: Array.from({ length: 10 }, (x, k) => { const r = callRec(k); r.category = 'Missed'; return r; }) } } });
+  ok(s.ctrl.dataList.itemCount === 50 && s.ctrl.dataList.items[9].text1 === 'Caller 9',
+    'phone missed: the missed callback filled rows 0..9');
+  s.ctrl._handleMCCCW();
+  replyCalls(s.rec, 10, 10, 50);
+  replyCalls(s.rec, 20, 10, 50);
+  replyCalls(s.rec, 30, 10, 50);
+  replyCalls(s.rec, 40, 10, 50);
+  ok(s.ctrl._dataRequests.join(',') === '10,20,30,40' && s.ctrl.dataList.items[49].text1 === 'Caller 49',
+    'phone missed: the pages follow one per reply through the missed callback');
+  s.ctrl._handleMCCCW();
+  ok(at(s.ctrl) === 49, 'phone missed: the wrap lands on the filled row 49');
+}
+
+// 3j. the phone contacts list along the real app code (uiaId 'phone', no tabsGroup): the wrap
+//     target is a placeholder row of the app's own first reply (style01, no text), not an 'empty'
+//     one, so the wrap asks for it with the stock 'up' direction and the control's requestSize 6:
+//     max(99-6+1, 0) = 94; the app fills rows 94..99 from its own reply and the landing page shows
+//     real names.
+{
+  const rec = { events: [], reqs: [] };
+  const timers = fakeTimers();
+  const ctrl = buildFull(patPath, { items: 100, visibleItems: 5, requestSize: 6, uiaId: 'phone' }, timers);
+  const app = loadApp(fwRoot, 'phone/js/phoneApp.js', 'phoneApp', 'phone', rec, timers);
+  app._currentContext = { ctxtId: 'ChoosePhoneContact', params: { payload: {} } };
+  app._currentContextTemplate = { list2Ctrl: ctrl };
+  app._contactsDbOpenStatus = true;                  // the DB is open: the real state after the open reply
+  app._DbResponse = true;
+  ctrl.properties.needDataCallback = (index) => { ctrl._dataRequests.push(index); app._choosePhoneContactsNeedDataCallback(index); };
+  // the ready path places the configured focus (properties.focussedItem 0) before the first reply
+  ctrl.items[0].domElt.classList.add('focus');
+  app._choosePhoneContactsNeedDataCallback(0);
+  ok(rec.reqs.length === 1 && rec.reqs[0].req === 'GetContacts' && rec.reqs[0].params.offset === 0
+     && rec.reqs[0].params.limit === 20,
+    'contacts: the need-data callback asks GetContacts offset 0, limit 20');
+  rec.reqs[0].cb({ msgContent: { params: { eCode: 0, count: 20, totalCount: 100, offset: 0,
+    contacts: Array.from({ length: 20 }, (x, i) => ({ displayName: 'Contact ' + i, contactId: i, ctoPath: null })) } } });
+  ok(ctrl.dataList.itemCount === 100 && ctrl.dataList.items[19].text1 === 'Contact 19'
+     && ctrl.dataList.items[20].text1 === '' && ctrl.dataList.items[20].itemStyle === 'style01',
+    'contacts: the first reply fills 0..19 and leaves the app\'s own placeholders 20..99');
+  ctrl._handleMCCCW();                               // rotate ccw at row 0: the target 99 is a placeholder
+  ok(at(ctrl) === 0 && ctrl._inLoading && ctrl._dataRequests.join(',') === '94',
+    'contacts: the wrap asked offset 94 (\'up\' with requestSize 6), not the plain 99');
+  ok(rec.reqs[1].params.offset === 94 && rec.reqs[1].params.limit === 20,
+    'contacts: GetContacts went out for offset 94');
+  rec.reqs[1].cb({ msgContent: { params: { eCode: 0, count: 6, totalCount: 100, offset: 94,
+    contacts: Array.from({ length: 6 }, (x, i) => ({ displayName: 'Contact ' + (94 + i), contactId: 94 + i, ctoPath: null })) } } });
+  ok(ctrl.dataList.items[94].text1 === 'Contact 94' && ctrl.dataList.items[99].text1 === 'Contact 99',
+    'contacts: the reply filled rows 94..99 with the real names');
+  ctrl._handleMCCCW();
+  ok(at(ctrl) === 99 && ctrl._topItem === 95, 'contacts: the next step up lands on the filled row 99');
+  app._listItemClickCallback(ctrl, ctrl.dataList.items[99].appData, { itemIndex: 99 });
+  const sel = rec.reqs.pop();
+  ok(sel.req === 'GetContactDetails' && sel.params.contactId === 99,
+    'contacts: clicking row 99 asks the details of the selected contact');
 }
 
 // 4. disabled targets (patched): the wrap lands on the first/last enabled item, never on a
@@ -502,8 +759,19 @@ const ticks = (c, ms, k) => {   // ...and its interval steps k times
     '                                }',
     '                                else',
     '                                {',
-    '                                    // cmu-tune: not loaded yet: ask for its data and stay until it arrives',
-    "                                    this._requestMore(cmutuneTarget, 'middle');",
+    '                                    // cmu-tune: not loaded yet: ask for its data and stay until it',
+    '                                    // arrives. The phone app fills its lists from the requested',
+    "                                    // offset on, so the page before the target row is asked for",
+    "                                    // too ('up'); the other apps adjust the row themselves and",
+    "                                    // keep the plain index ('middle')",
+    "                                    if (this.uiaId === 'phone')",
+    '                                    {',
+    "                                        this._requestMore(cmutuneTarget, 'up');",
+    '                                    }',
+    '                                    else',
+    '                                    {',
+    "                                        this._requestMore(cmutuneTarget, 'middle');",
+    '                                    }',
     '                                }',
     '                            }',
     "                            else if (cmutunePress === 'up')",
@@ -549,8 +817,23 @@ const ticks = (c, ms, k) => {   // ...and its interval steps k times
     'List2Ctrl.prototype._cmutuneUpdateItems = List2Ctrl.prototype.updateItems;',
     'List2Ctrl.prototype.updateItems = function(first, last)',
     '{',
+    '    // cmu-tune: the rows arriving here are the reply to the pending page; the loading',
+    '    // clears that go with them are what keeps the page suppression',
+    '    this._cmutuneUpdated = true;',
     '    this._cmutuneUpdateItems(first, last);',
+    '    this._cmutuneUpdated = false;',
     '    this._cmutuneRequestCallPage();',
+    '};',
+    'List2Ctrl.prototype._cmutuneSetLoading = List2Ctrl.prototype._setLoading;',
+    'List2Ctrl.prototype._setLoading = function(show)',
+    '{',
+    '    this._cmutuneSetLoading(show);',
+    '    // cmu-tune: a loading that clears without rows having arrived is a failed or timed',
+    '    // out request: the page may be asked for again (G3-2 review finding 5)',
+    '    if (!show && !this._cmutuneUpdated)',
+    '    {',
+    '        this._cmutuneCallPageLast = null;',
+    '    }',
     '};'];
   const want = [].concat(
     hold('Down'), rel('Down'),

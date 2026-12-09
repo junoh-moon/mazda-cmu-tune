@@ -109,7 +109,7 @@ def main():
     run(py + [os.path.join(REPO, 'patches/systemapp_hide_sources.py'), src['systemApp.js'], os.path.join(oracle, 'systemApp.js')])
     run(['node', os.path.join(REPO, 'tests/systemapp_hide_sources_test.js'), src['systemApp.js'], os.path.join(oracle, 'systemApp.js')])
     run(py + [os.path.join(REPO, 'patches/list2_wrap.py'), src['List2Ctrl.js'], os.path.join(oracle, 'List2Ctrl.js')])
-    run(['node', os.path.join(REPO, 'tests/list2_wrap_test.js'), src['List2Ctrl.js'], os.path.join(oracle, 'List2Ctrl.js')])
+    run(['node', os.path.join(REPO, 'tests/list2_wrap_test.js'), src['List2Ctrl.js'], os.path.join(oracle, 'List2Ctrl.js'), a.rootfs])
     run(py + [os.path.join(REPO, 'patches/mainmenu_wrap.py'), src['MainMenuCtrl.js'], os.path.join(oracle, 'MainMenuCtrl.js')])
     run(['node', os.path.join(REPO, 'tests/mainmenu_wrap_test.js'), src['MainMenuCtrl.js'], os.path.join(oracle, 'MainMenuCtrl.js')])
     run(py + [os.path.join(REPO, 'patches/opera_cache.py'), src['opera.ini'], os.path.join(oracle, 'opera.ini')])

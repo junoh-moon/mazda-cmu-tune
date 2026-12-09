@@ -395,7 +395,7 @@ retire_rollbacks() {
 }
 
 # ---------------------------------------------------------------- unified INSTALL (v1.1.0)
-# One button brings every part to this stick (UNIFIED_RELEASE_KO.md section 5):
+# One button brings every part to this stick (README.md "릴리즈 절차"):
 #   AA TOUCH (oem-aa-mod, only when missing) -> CMU TUNE -> AA DR -> DRIVE TOUCH (TouchTune, only
 #   when missing; its installer requests the one SafeReboot) -> otherwise our SafeReboot.
 # Order rule: AA TOUCH edits sm.conf, so CMU TUNE phase 1 is turned off first and on again after
@@ -1368,6 +1368,45 @@ waa_exit_snapshot() {
         END {exit !(h && e && l == "[end]")}' "$WAA_DIR/volatile.snap" 2>/dev/null
 }
 
+# One refusal record line: $1 = the log word (launch.log or refusal), $2 = the message. The
+# launcher appends the bare message with no boot id (start_waa.sh log_refusal: launch.log
+# rotated at 4 KiB and never cleared, the guard's waa-launch-refusal only when that write
+# fails), so the message alone cannot say which boot refused. This boot's startup record
+# decides, and each file's reason is matched against it on its own: a refusal whose reason is
+# the record's own failed=launch_<reason> is this boot's; any other refusal beside a plain
+# `launching` of this boot is an earlier boot's (car boots 110 and 111 showed boot 109's
+# sm_argv refusal as their own, cmu-20261208-qr05) — with one case: a startup_record refusal
+# is this boot's while the daemon left no state record of this boot (start_waa.sh leaves
+# `boot=<this> launching` standing when the record's fsync fails and refuses before it execs
+# the daemon; the state record the daemon's storage_open saves is the evidence: present, the
+# daemon ran and no startup_record line can be this boot's. The committed receipt is not that
+# evidence — the guard writes it at selection, before the launcher runs — and a daemon.log
+# startup row can be rotated or lost while the daemon ran); a reason the record contradicts (a
+# daemon-side failed=storage_open or failed=snapshot_start, or another launch reason) is an
+# earlier boot's. With no record of this boot, this boot's declined receipt (start_waa.sh
+# current_receipt exits before it writes anything) proves the line an earlier boot's; without
+# that, which boot wrote it cannot be told.
+waa_refusal_line() {
+    case "$2" in
+        "wireless configuration selected but the daemon was not started: "*)
+            w_why=${2##*: }
+            if [ "${W_START:-none}" = "failed=launch_$w_why" ] ||
+               { [ "${W_START:-none}" = launching ] && [ "$w_why" = startup_record ] &&
+                 [ -z "${W_DREC:-}" ]; }; then
+                :   # this boot's own refusal: shown as before
+            elif [ "${W_START:-none}" = none ]; then
+                if [ "$(sed -n 2p "$WG/waa-last" 2>/dev/null)" = "boot_id=$W_B1" ] &&
+                   [ "$(sed -n 4p "$WG/waa-last" 2>/dev/null)" = "committed=no" ]; then
+                    log_line "wireless: $1 (an earlier boot) $2"; return
+                fi
+                log_line "wireless: $1 (boot unknown) $2"; return
+            else
+                log_line "wireless: $1 (an earlier boot) $2"; return
+            fi;;
+    esac
+    log_line "wireless: $1 $2"
+}
+
 # One reading of the car. Sets WS (unknown ready on this blocked unavailable), WT (this
 # start), WN (the setting: on or normal), WR (the reason word); logs every field on one line. $1 = the
 # firmware check's word (only ok allows a new request; withdrawal never depends on it).
@@ -1599,8 +1638,8 @@ waa_read() {
     [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null
     [ ! -f "$OUT.rows.last" ] || { IFS= read -r W_ROW_LAST < "$OUT.rows.last"; } 2>/dev/null
     rm -f "$OUT.rows" "$OUT.rows.last"
-    [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
-    [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
+    [ ! -f "$WAA_DIR/launch.log" ] || waa_refusal_line launch.log "$(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
+    [ ! -f "$WG/waa-launch-refusal" ] || waa_refusal_line refusal "$(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
 }
 # One wireless dialog: two buttons ($2 $3) or three ($2 $3 $4). answer = 0, 1 (or 2 when a third

@@ -24,12 +24,15 @@ at all and crash the app when selected). On a phone calls tab such a wrap
 asks for the first unloaded page from row 0 (`_cmutuneRequestCallPage`, one
 page per reply, driven from updateItems), because the calls app fills its
 list from an accumulated count and a lone reply for the target row would
-leave every row before it empty. A page request that fails (the app's error
-reply) or times out is never asked for again by the wrap: the wrap then
-simply does not reach the end until the screen is entered again. The retry
-would have needed a loading-end hook that also sees the late original reply
-of a re-issued page, and the double count of that race raises stock
-phoneApp exceptions.
+leave every row before it empty, and the chain belongs to the dataList it
+started on: when the app replaces the list (the stock DbGreyOut refresh after
+a DB change), the chain ends with it - a later reply of the app's own fresh
+request does not continue it, and only a new rotation starts a fresh chain.
+A page request that fails (the app's error reply) or times out is never asked
+for again by the wrap: the wrap then simply does not reach the end until the
+screen is entered again. The retry would have needed a loading-end hook that
+also sees the late original reply of a re-issued page, and the double count
+of that race raises stock phoneApp exceptions.
 
 The disabled-item rule is the stock one: the wrap target is the first/last
 item the stock skip loop would accept, so focus never lands on a disabled
@@ -113,8 +116,9 @@ UP_BLOCK = (
     '                            {\n'
     '                                if (this.uiaId === \'phone\' && this.properties.tabsButtonConfig.tabsGroup === \'phone\' && cmutuneItem.itemStyle === \'empty\')\n'
     '                                {\n'
-    '                                    // cmu-tune: the calls pages start at the first unloaded row\n'
+    '                                    // cmu-tune: the calls pages start at the first unloaded row, on this list\n'
     '                                    this._cmutuneCallPage = cmutuneTarget;\n'
+    '                                    this._cmutuneCallPageList = this.dataList;\n'
     '                                    this._cmutuneRequestCallPage();\n'
     '                                }\n'
     '                                else\n'
@@ -230,9 +234,17 @@ CALLS_PAGE = (
     'List2Ctrl.prototype._cmutuneRequestCallPage = function()\n'
     '{\n'
     '    // cmu-tune: the calls app fills from an accumulated count, so the pages are asked for from\n'
-    '    // the first unloaded row on, one per reply, until the wrap target itself is loaded\n'
+    '    // the first unloaded row on, one per reply, until the wrap target itself is loaded. The\n'
+    '    // chain belongs to the dataList it started on: when the app replaces the list (the stock\n'
+    '    // DbGreyOut refresh), the chain ends here - no further page request without a new rotation.\n'
     '    var target = this._cmutuneCallPage;\n'
     '    if (typeof target !== \'number\') { return; }\n'
+    '    if (this.dataList !== this._cmutuneCallPageList)\n'
+    '    {\n'
+    '        this._cmutuneCallPage = null;\n'
+    '        this._cmutuneCallPageLast = null;\n'
+    '        return;\n'
+    '    }\n'
     '    var items = this.dataList.items;\n'
     '    if (!items[target] || items[target].itemStyle !== \'empty\')\n'
     '    {\n'

@@ -24,7 +24,10 @@ at all and crash the app when selected). On a phone calls tab such a wrap
 asks for the first unloaded page from row 0 (`_cmutuneRequestCallPage`, one
 page per reply, driven from updateItems), because the calls app fills its
 list from an accumulated count and a lone reply for the target row would
-leave every row before it empty.
+leave every row before it empty. A page request that fails (the app's error
+reply) or times out clears its suppression (`_cmutuneCallPageLast`), so a
+later wrap can ask for the same page again; the clears that go with arriving
+rows do not.
 
 The disabled-item rule is the stock one: the wrap target is the first/last
 item the stock skip loop would accept, so focus never lands on a disabled
@@ -114,8 +117,19 @@ UP_BLOCK = (
     '                                }\n'
     '                                else\n'
     '                                {\n'
-    '                                    // cmu-tune: not loaded yet: ask for its data and stay until it arrives\n'
-    '                                    this._requestMore(cmutuneTarget, \'middle\');\n'
+    '                                    // cmu-tune: not loaded yet: ask for its data and stay until it\n'
+    '                                    // arrives. The phone app fills its lists from the requested\n'
+    '                                    // offset on, so the page before the target row is asked for\n'
+    '                                    // too (\'up\'); the other apps adjust the row themselves and\n'
+    '                                    // keep the plain index (\'middle\')\n'
+    '                                    if (this.uiaId === \'phone\')\n'
+    '                                    {\n'
+    '                                        this._requestMore(cmutuneTarget, \'up\');\n'
+    '                                    }\n'
+    '                                    else\n'
+    '                                    {\n'
+    '                                        this._requestMore(cmutuneTarget, \'middle\');\n'
+    '                                    }\n'
     '                                }\n'
     '                            }\n'
     '                            else if (cmutunePress === \'up\')\n'
@@ -240,8 +254,23 @@ CALLS_PAGE = (
     'List2Ctrl.prototype._cmutuneUpdateItems = List2Ctrl.prototype.updateItems;\n'
     'List2Ctrl.prototype.updateItems = function(first, last)\n'
     '{\n'
+    '    // cmu-tune: the rows arriving here are the reply to the pending page; the loading\n'
+    '    // clears that go with them are what keeps the page suppression\n'
+    '    this._cmutuneUpdated = true;\n'
     '    this._cmutuneUpdateItems(first, last);\n'
+    '    this._cmutuneUpdated = false;\n'
     '    this._cmutuneRequestCallPage();\n'
+    '};\n'
+    'List2Ctrl.prototype._cmutuneSetLoading = List2Ctrl.prototype._setLoading;\n'
+    'List2Ctrl.prototype._setLoading = function(show)\n'
+    '{\n'
+    '    this._cmutuneSetLoading(show);\n'
+    '    // cmu-tune: a loading that clears without rows having arrived is a failed or timed\n'
+    '    // out request: the page may be asked for again (G3-2 review finding 5)\n'
+    '    if (!show && !this._cmutuneUpdated)\n'
+    '    {\n'
+    '        this._cmutuneCallPageLast = null;\n'
+    '    }\n'
     '};\n')
 
 

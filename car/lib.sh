@@ -348,6 +348,24 @@ item_state() {
     else echo off; fi
 }
 
+# Whether the car's own manifest ($BASE/manifest.txt, the copy the installed release wrote) has
+# every file row of $1 applied and recorded. The USB's manifest lists what a new release would
+# write; the car's is what the installed one wrote, so an install or removal that did not finish
+# fails here. A missing manifest (nothing of ours installed), no rows for $1, or any row not on:
+# no (sets mc_rc).
+manifest_core_on() {
+    mc_rc=1
+    [ -f "$BASE/manifest.txt" ] || return 1
+    grep -v '^#' "$BASE/manifest.txt" | awk -v i="$1" '$1 == i && NF == 4' > "$ROOT/tmp/cmutune.c.$$"
+    while read -r _ path kind recipe; do
+        mc_rc=0
+        file_state_set "$path"
+        [ "$fs" = on ] || { mc_rc=1; break; }
+    done < "$ROOT/tmp/cmutune.c.$$"
+    rm -f "$ROOT/tmp/cmutune.c.$$"
+    return "$mc_rc"
+}
+
 # Whether every target an item leaves off is stock that the installed release never touched (no
 # applied record): a newer manifest carries more files than the car's installed release wrote, so
 # "phase 1 on" installs them like any update. An off link or hide needs the record machinery and

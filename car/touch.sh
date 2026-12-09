@@ -411,14 +411,16 @@ dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
 # (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
 row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
 
-# A mixed phase 1 that a newer stick can simply update (review 2026-12-09 F1): the installed
-# version is older, and every target it left off is stock it never touched (lib.sh
-# recordless_off), so "phase 1 on" installs them like any update. Anything else mixed -- a target
-# off with a record, an install or removal that did not finish -- needs FIX.
+# A mixed phase 1 that a newer stick can simply update (review 2026-12-09 F1, round 2 F2): the
+# installed release's own manifest says every phase-1 file row it wrote is applied and recorded
+# (lib.sh manifest_core_on), and every target it leaves off is stock it never touched (lib.sh
+# recordless_off; the shipped stock md5 proves the wrap targets are stock), so "phase 1 on"
+# installs them like any update. Anything else mixed -- an install or removal that did not
+# finish, a file another tool changed -- needs FIX.
 mixed_updatable() {
     uv=$(head -n 1 "$HERE/version.txt")
     iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null)
-    { [ -n "$iv" ] && ver_lt "$iv" "$uv"; } && recordless_off 'phase1'
+    [ -n "$iv" ] && manifest_core_on 'phase1' && recordless_off 'phase1'
 }
 
 # Sets CT_DO, DR_DO (add | update | repair | register | none | block), AT_DO, DT_DO (add | none |
@@ -632,11 +634,15 @@ step_fail() {
     log_line "install: stopped at $1 ($2)"
     mixed=no
     if [ "$1" != DRIVE_TOUCH ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        if [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; then to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes; fi
+        # back toward the start only if phase 1 wrote something this run (CT_WROTE, review
+        # 2026-12-09 round 2 F3); a step that failed without writing leaves the car as it was
+        if { [ "$CT_RAN" = yes ] || [ "$ct_was" = on ]; } && [ "${CT_WROTE:-yes}" != no ]; then
+            to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes
+        fi
         if [ "$AT_RAN" = yes ]; then
             sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"; note_ro
         fi
-        if [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$p1" != on ] && ! ct_apply; then   # p1: to_original's
+        if [ "${CT_WROTE:-yes}" != no ] && [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$p1" != on ] && ! ct_apply; then   # p1: to_original's
             # it failed again: all the way off (profiler too), or FIX when even that leaves it mixed
             to_original noalign "$ct_off_choice" >/dev/null; [ $? = 1 ] && mixed=yes
         fi
@@ -663,16 +669,21 @@ step_fail() {
 }
 
 # CMU TUNE phase 1 (and the profiler that guards its first boot) on, as INSTALL always did.
+# Sets CT_WROTE=yes when any menu run said a file was written ("on : "), so a later failure
+# restores only what changed (review 2026-12-09 round 2 F3).
 ct_apply() {
+    CT_WROTE=no
     prof_was=$(field "$(state 'profiler  :')")
     if [ "$prof_was" != on ] && ! { run_menu 1 && menu_said 'Profiler on'; }; then
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
+        grep -q '^on : ' "$OUT" && CT_WROTE=yes
         return 1
     fi
     # BusyBox 1.19 ash needs an explicit export across run_menu's child sh.
     CMUTUNE_RADIO_REARM=0; [ "${1:-}" != reinstall ] || CMUTUNE_RADIO_REARM=1
     export CMUTUNE_RADIO_REARM
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
+    grep -q '^on : ' "$OUT" && CT_WROTE=yes
     unset CMUTUNE_RADIO_REARM
     CT_REARM_PINS=$(sed -n 's/^radio-rearm //p' "$OUT")
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
@@ -752,7 +763,10 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         note "Nothing to install.\nEverything is up to date.\nNothing was changed.$CT_RADIO_NOTE"; return 0
     fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no; RO_INSTALL=1
-    ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
+    # to_original below sets p1; this keeps what the car had when INSTALL was pressed. Mixed is
+    # files in place and running: treated as on (review 2026-12-09 round 2 F3), so an AA TOUCH
+    # add still turns CMU TUNE off first and a failure puts it back.
+    case "$p1" in off) ct_was=off;; *) ct_was=on;; esac
     ct_off_choice=4
     if [ "$ct_was" = on ] || [ -d "$RADIO_SAVED" ] || [ -d "$RADIO" ]; then
         ct_off_choice=touch-phase1-off

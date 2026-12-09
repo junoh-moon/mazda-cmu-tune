@@ -489,23 +489,47 @@ check 'REINSTALL confirmation gives the possible two-start wireless AA interrupt
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 
-# 5b. an upgrade on a partly updated car (review 2026-12-09 F1): the newer stick's two wrap targets
-# are still stock on the car, without records, so phase1 reads mixed; the normal update path must
-# take it (FIX is for an install or removal that did not finish)
+# Review 2026-12-09 round 2 helpers. The healthy car here: CMU TUNE on over the car's sm export,
+# every target applied and recorded, the car's manifest and installed-version the stick's own.
 CTB=$F/data_persist/cmu-tune
-echo 1.2.15 > "$CTB/installed-version"
-rm -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" \
-      "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec"
-cp -p "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$F/jci/gui/common/controls/List2/js/"
-cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+UV=$(head -n 1 "$U/cmutune/version.txt")
+upd="CMU TUNE +1\\.2\\.15 > $UV +UPDATE"
+ct_healthy() {   # profiler and phase1 on again over whatever the previous test left; use after
+                 # restoring the files a test changed
+    printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
+}
+ct_wrap_stock() {   # the two wrap targets stock and unrecorded, as an old release left them
+    cp -p "$ROOTFS/jci/gui/common/controls/List2/js/List2Ctrl.js" "$F/jci/gui/common/controls/List2/js/"
+    cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+    rm -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" \
+          "$CTB/backup/jci__gui__common__controls__List2__js__List2Ctrl.js.orig" \
+          "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+          "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+}
+ct_oldrelease() {   # the car runs 1.2.15: its manifest has no wrap rows, the wraps stock, unrecorded
+    echo 1.2.15 > "$CTB/installed-version"
+    grep -vE 'list2wrap|mainmenuwrap' "$PKG/manifest.txt" > "$CTB/manifest.txt.new" &&
+        mv -f "$CTB/manifest.txt.new" "$CTB/manifest.txt"
+    ct_wrap_stock
+}
+ct_sm_reset() {   # the sm records back to what a fresh install over the car's export leaves
+    rm -f "$CTB/applied/jci__sm__sm.conf.rec" "$CTB/applied/jci__sm__sm_WCP.conf.rec" \
+          "$CTB/backup/jci__sm__sm.conf.orig" "$CTB/backup/jci__sm__sm_WCP.conf.orig"
+    cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
+}
+
+# 5b. an upgrade on a real 1.2.15 car (review 2026-12-09 F1): its own manifest has no wrap rows and
+# neither wrap target has a record or backup, so phase1 reads mixed on the newer stick; the normal
+# update path must take it (FIX is for an install or removal that did not finish)
+ct_oldrelease
 touch_run 0 0
 check 'upgrade on a partly updated car: the first screen offers UPDATE, no FIX' \
-    'grep -qE "CMU TUNE +1\.2\.15 > 1\.2\.16 +UPDATE" "$DLOG" && ! grep -q "did not" "$DLOG"'
+    "grep -qE \"$upd\" \"\$DLOG\" && ! grep -q 'did not' \"\$DLOG\""
 check 'upgrade on a partly updated car: phase1 reads mixed' \
     'grep -q "^phase1    : mixed" "$LOG_U"'
 touch_run 1
-checkv 'upgrade on a partly updated car: INSTALL updates, the wrap targets patched, restarted' \
-    'ct_on && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && [ -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && restarted' \
+checkv 'upgrade on a partly updated car: INSTALL updates, the wrap targets patched and recorded, restarted' \
+    'ct_on && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && [ -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && [ -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" ] && [ "$(cat "$CTB/installed-version")" = "$UV" ] && restarted' \
     'tails "$LOG_U"'
 reset
 # 5c. the same mixed with a record on the off target (an install that did not finish): FIX, even
@@ -516,6 +540,91 @@ touch_run 0 0
 check 'mixed with a record: FIX, never the update path' \
     'grep -q "did not" "$DLOG" && ! grep -qE "CMU TUNE +1\.2\.15 >" "$DLOG"'
 printf '3\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
+
+# Review 2026-12-09 round 2, F2: the update path is only for a car whose own manifest (the
+# installed release's) has every target still on, with the two new wrap files stock and unrecorded.
+# 5d. an update interrupted right after the List2 swap (MainMenu still stock, unrecorded): FIX,
+# never UPDATE
+ct_healthy
+echo 1.2.15 > "$CTB/installed-version"
+cp -p "$ROOTFS/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js" "$F/jci/gui/apps/system/controls/MainMenu/js/"
+rm -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" \
+      "$CTB/backup/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.orig"
+touch_run 0 0
+check 'interrupted update (MainMenu unswapped): FIX, never the update path' \
+    'grep -q "did not" "$DLOG" && ! grep -qE "CMU TUNE +1\.2\.15 >" "$DLOG"'
+ct_healthy
+
+# 5e. an old-release removal interrupted after the first sm.conf went back (record and backup
+# gone, the file its original): a core file of the car's manifest is off; FIX, never UPDATE
+ct_oldrelease
+cp -p "$CTB/backup/jci__sm__sm.conf.orig" "$F/jci/sm/sm.conf"
+rm -f "$CTB/applied/jci__sm__sm.conf.rec" "$CTB/backup/jci__sm__sm.conf.orig"
+touch_run 0 0
+check 'interrupted removal (a core file back, its record gone): FIX, never the update path' \
+    'grep -q "did not" "$DLOG" && ! grep -qE "CMU TUNE +1\.2\.15 >" "$DLOG"'
+ct_sm_reset; ct_healthy
+
+# 5f. a healthy v1.6.14 (CMU TUNE 1.2.16, its manifest has no wrap rows, the two wrap files stock
+# and unrecorded) with the same-version development stick: everything is up to date, never FIX
+ct_healthy
+echo "$UV" > "$CTB/installed-version"
+grep -vE 'list2wrap|mainmenuwrap' "$PKG/manifest.txt" > "$CTB/manifest.txt.new" &&
+    mv -f "$CTB/manifest.txt.new" "$CTB/manifest.txt"
+ct_wrap_stock
+touch_run 0 0
+check 'healthy same-version install with a wrap-less manifest: no FIX' \
+    "grep -qE \"CMU TUNE +$UV +OK\" \"\$DLOG\" && ! grep -q 'did not' \"\$DLOG\""
+ct_healthy
+
+# 5g. an AA DR-only failure after a successful update must leave CMU TUNE as it was (running),
+# not turned off with the profiler: the re-apply after a step failure ran only when the plan had
+# read plain "on", not when the strict update test passed a mixed reading
+ct_healthy
+ct_oldrelease
+echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+touch_run 1 0
+checkv 'update fails at AA DR: CMU TUNE stays on, the wraps and the version stay' \
+    'grep -q "Stopped: AA DR" "$DLOG" && ! restarted && ct_on && [ "$(cat "$CTB/installed-version")" = "$UV" ] && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && pin_ok' \
+    'tails "$DLOG" "$LOG_U"'
+echo "$(car_v)" > "$U/bundle-version"; reset
+
+# 5h. adding AA TOUCH while an old release's CMU TUNE updates: the temporary phase1 off must
+# happen (the strict update test passed, so the car was running), or CMU TUNE refuses the sm
+# files AA TOUCH just edited
+printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1
+cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"
+cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; rm -rf "$CTB/aatouch-backup"
+cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"
+printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; repin
+ct_oldrelease
+touch_run 0 0
+check 'old release plus an AA TOUCH add: the first screen offers both' \
+    "grep -qE \"$upd\" \"\$DLOG\" && grep -qE 'AA TOUCH +not installed +ADD' \"\$DLOG\""
+touch_run 1 0
+checkv 'AA TOUCH added during an update: CMU TUNE ends on over the car export, restarted' \
+    'ct_on && [ -f "$OA/libpatch-blmjciaapa.so" ] && restarted' \
+    'tails "$DLOG" "$LOG_U"'
+ct_sm_reset; ct_healthy
+
+# 5i. a precheck failure before anything is written must leave the running CMU TUNE exactly as it
+# was (the old code put every file back and retried). A 1.2.15 car whose sm record's last recipe
+# md5 no longer matches (the recipe changed since) and whose sm backup is corrupt: the precheck
+# refuses the backup, nothing is written
+ct_healthy
+echo 1.2.15 > "$CTB/installed-version"
+SMREC=$CTB/applied/jci__sm__sm.conf.rec
+SMBKG=$CTB/backup/jci__sm__sm.conf.orig
+mmrec=$(m5 "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec")
+awk '{l[NR]=$0} END {for (i = 1; i < NR; i++) print l[i]; sub(/ [0-9a-f]+$/, " 0000000000000000000000000000000e", l[NR]); print l[NR]}' "$SMREC" > "$SMREC.new" &&
+    mv -f "$SMREC.new" "$SMREC"
+echo corrupt > "$SMBKG"
+touch_run 1 0
+checkv 'precheck fails before a write: the running CMU TUNE is untouched' \
+    'grep -q "Nothing was changed." "$DLOG" && grep -q "Stopped: CMU TUNE" "$DLOG" && ! restarted && ct_on && pin_ok && [ "$(m5 "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec")" = "$mmrec" ]' \
+    'tails "$DLOG" "$LOG_U"'
+ct_sm_reset; ct_healthy
+
 
 # 6. TOOLS, REMOVE: CMU TUNE and AA DR go; AA TOUCH and DRIVE TOUCH stay
 rd=$F/data_persist/cmu-tune/radio

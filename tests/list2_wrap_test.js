@@ -630,6 +630,79 @@ const answerContacts = (req, total) => {
     'contacts: clicking row 99 asks the details of the selected contact');
 }
 
+// 3k. review 5: a pending calls chain does not survive a list replacement. After a page 20 that
+//     times out (the stock need-data timeout) or fails (the app's DB error reply), the stock
+//     DbGreyOut refresh of the same tab resets the app's lists and its fresh page-0 reply
+//     replaces the control's dataList (a new object, rows 0..9 again). The chain the wrap
+//     started on the old list ends with it: no page request follows without a new rotation, the
+//     late reply of the timed-out page raises no exception and the chain it was already bound to
+//     stays ended, and a new rotation starts a fresh chain that fills the target row again.
+//     (Which list a late reply fills is the stock callback's own runtime choice - review 5
+//     finding 2, the same race stock touch scrolling has - so the tests put no per-request guard
+//     on it.)
+const pendingCall = (rec, offset) =>
+  callReqs(rec).filter((r) => !r.done && r.params.offset === offset).pop();
+const refreshScenario = (tab, fail) => {
+  const label = (tab === 1 ? 'phone calls' : 'phone missed') + ' + ' + fail + ' refresh';
+  const category = tab === 1 ? 'Received' : 'Missed';
+  const s = phoneCallsSetup(tab);
+  s.app._RecentCallsNeedDataCallback(0);
+  answerCalls(s.rec.reqs[0], 50, category);          // page 0: rows 0..9 filled
+  s.ctrl._handleMCCCW();                             // the wrap asks page 10
+  answerCalls(pendingCall(s.rec, 10), 50, category); // the chain asks page 20
+  ok(callReqs(s.rec).length === 3 && callReqs(s.rec)[2].params.offset === 20,
+    label + ': the chain asked page 20');
+  if (fail === 'timeout')
+  {
+    const t = s.timers.pending.filter((x) => !x.cleared && !x.interval && x.ms === 3000);
+    ok(t.length === 1, label + ': page 20 scheduled the stock need-data timeout');
+    t[0].fn();                                       // page 20 never answers
+  }
+  else
+  {
+    once(callReqs(s.rec)[2]).cb({ msgContent: { params: { eCode: 1 } } });   // the DB error reply
+  }
+  ok(!s.ctrl._inLoading, label + ': the failed page 20 ended the loading');
+  const oldList = s.ctrl.dataList;
+  s.app._DbGreyOutMsgHandler({ params: { payload: { ContactsDb: true, CallHistoryDb: false } } });
+  const n = callReqs(s.rec).length;
+  ok(n === 4 && callReqs(s.rec)[3].params.offset === 0,
+    label + ': the stock refresh asked page 0 again');
+  answerCalls(pendingCall(s.rec, 0), 50, category);  // the fresh page 0: a new dataList
+  ok(s.ctrl.dataList !== oldList && s.ctrl.dataList.items[9].text1 === 'Caller 9'
+     && s.ctrl.dataList.items[49].itemStyle === 'empty',
+    label + ': the refresh rebuilt the list (a new dataList, rows 0..9 again, 49 empty)');
+  ok(s.ctrl._cmutuneCallPage === null && callReqs(s.rec).length === n,
+    label + ': the replacement ended the pending chain - no page request without a new rotation');
+  const beforeRot = callReqs(s.rec).length;
+  s.ctrl._handleMCCCW();                             // a new rotation after the refresh
+  ok(callReqs(s.rec).length === beforeRot + 1 && pendingCall(s.rec, 10),
+    label + ': a new rotation after the refresh starts a fresh chain (asks page 10 again)');
+  answerCalls(pendingCall(s.rec, 10), 50, category); // the fresh chain's page 10
+  ok(s.ctrl.dataList.items[19].text1 === 'Caller 19',
+    label + ': the fresh chain filled rows 10..19 again');
+  if (fail === 'timeout')
+  {
+    let threw = null;                                // the late reply of the timed-out page 20
+    try { answerCalls(callReqs(s.rec)[2], 50, category); } catch (e) { threw = e; }
+    ok(threw === null, label + ': the late reply of the timed-out page raised no exception');
+    ok(s.ctrl.dataList.items[29].text1 === 'Caller 29' && pendingCall(s.rec, 30),
+      label + ': the late reply filled rows 20..29 and the fresh chain went on to page 30');
+  }
+  else
+  {
+    answerCalls(pendingCall(s.rec, 20), 50, category);
+  }
+  answerCalls(pendingCall(s.rec, 30), 50, category);
+  answerCalls(pendingCall(s.rec, 40), 50, category);
+  ok(s.ctrl.dataList.items[49].text1 === 'Caller 49',
+    label + ': the fresh chain filled the target row 49 again');
+  s.ctrl._handleMCCCW();
+  ok(at(s.ctrl) === 49 && s.ctrl._topItem === 45,
+    label + ': a rotation after the fresh chain lands on row 49');
+};
+for (const tab of [1, 2]) for (const fail of ['timeout', 'dberror']) refreshScenario(tab, fail);
+
 // 4. disabled targets (patched): the wrap lands on the first/last enabled item, never on a
 //    disabled one; if every item is disabled nothing moves. The arrival leaves one row of
 //    screen travel free past the arrival (finding 7), so reversing the direction does not
@@ -802,8 +875,9 @@ const answerContacts = (req, total) => {
     '                            {',
     "                                if (this.uiaId === 'phone' && this.properties.tabsButtonConfig.tabsGroup === 'phone' && cmutuneItem.itemStyle === 'empty')",
     '                                {',
-    '                                    // cmu-tune: the calls pages start at the first unloaded row',
+    '                                    // cmu-tune: the calls pages start at the first unloaded row, on this list',
     '                                    this._cmutuneCallPage = cmutuneTarget;',
+    '                                    this._cmutuneCallPageList = this.dataList;',
     '                                    this._cmutuneRequestCallPage();',
     '                                }',
     '                                else',
@@ -840,9 +914,17 @@ const answerContacts = (req, total) => {
     'List2Ctrl.prototype._cmutuneRequestCallPage = function()',
     '{',
     '    // cmu-tune: the calls app fills from an accumulated count, so the pages are asked for from',
-    '    // the first unloaded row on, one per reply, until the wrap target itself is loaded',
+    '    // the first unloaded row on, one per reply, until the wrap target itself is loaded. The',
+    '    // chain belongs to the dataList it started on: when the app replaces the list (the stock',
+    '    // DbGreyOut refresh), the chain ends here - no further page request without a new rotation.',
     '    var target = this._cmutuneCallPage;',
     "    if (typeof target !== 'number') { return; }",
+    '    if (this.dataList !== this._cmutuneCallPageList)',
+    '    {',
+    '        this._cmutuneCallPage = null;',
+    '        this._cmutuneCallPageLast = null;',
+    '        return;',
+    '    }',
     '    var items = this.dataList.items;',
     "    if (!items[target] || items[target].itemStyle !== 'empty')",
     '    {',

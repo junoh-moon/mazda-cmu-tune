@@ -25,9 +25,11 @@ asks for the first unloaded page from row 0 (`_cmutuneRequestCallPage`, one
 page per reply, driven from updateItems), because the calls app fills its
 list from an accumulated count and a lone reply for the target row would
 leave every row before it empty. A page request that fails (the app's error
-reply) or times out clears its suppression (`_cmutuneCallPageLast`), so a
-later wrap can ask for the same page again; the clears that go with arriving
-rows do not.
+reply) or times out is never asked for again by the wrap: the wrap then
+simply does not reach the end until the screen is entered again. The retry
+would have needed a loading-end hook that also sees the late original reply
+of a re-issued page, and the double count of that race raises stock
+phoneApp exceptions.
 
 The disabled-item rule is the stock one: the wrap target is the first/last
 item the stock skip loop would accept, so focus never lands on a disabled
@@ -254,23 +256,8 @@ CALLS_PAGE = (
     'List2Ctrl.prototype._cmutuneUpdateItems = List2Ctrl.prototype.updateItems;\n'
     'List2Ctrl.prototype.updateItems = function(first, last)\n'
     '{\n'
-    '    // cmu-tune: the rows arriving here are the reply to the pending page; the loading\n'
-    '    // clears that go with them are what keeps the page suppression\n'
-    '    this._cmutuneUpdated = true;\n'
     '    this._cmutuneUpdateItems(first, last);\n'
-    '    this._cmutuneUpdated = false;\n'
     '    this._cmutuneRequestCallPage();\n'
-    '};\n'
-    'List2Ctrl.prototype._cmutuneSetLoading = List2Ctrl.prototype._setLoading;\n'
-    'List2Ctrl.prototype._setLoading = function(show)\n'
-    '{\n'
-    '    this._cmutuneSetLoading(show);\n'
-    '    // cmu-tune: a loading that clears without rows having arrived is a failed or timed\n'
-    '    // out request: the page may be asked for again (G3-2 review finding 5)\n'
-    '    if (!show && !this._cmutuneUpdated)\n'
-    '    {\n'
-    '        this._cmutuneCallPageLast = null;\n'
-    '    }\n'
     '};\n')
 
 

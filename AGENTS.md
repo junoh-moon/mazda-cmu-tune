@@ -105,3 +105,20 @@ under the car's BusyBox, what a stock daemon answers) must name its evidence: a 
 owner's car logs, the stock code, or a run of the car's own tool under emulation. Three car
 failures of v1.6.0 and v1.6.1 were fixtures that encoded a belief the car's own records
 contradicted.
+
+## How a change reaches master
+
+The owner wants to be able to cut a release from master at any moment (2026-11-28), so master
+holds only finished work and nothing finished waits outside it.
+
+1. **One branch per feature or fix**, from master, in its own worktree at
+   `<repository top>/.worktrees/<name>`. No branch that collects several features: a finished one
+   must not wait for a slow one.
+2. **It goes in when it is finished**: its tests first (see "Tests come first"), reviews by a
+   model other than the one that wrote it, and the whole test set green (rule 4 above).
+3. **Then, in the same step, fast-forward master and push it to origin/master.** Do not hold
+   finished work back locally (2026-12-02: master ran 184 commits ahead of origin for three
+   days; 2026-12-09: 20 commits for hours). If the push is refused, ask the owner at once.
+4. **Tags, GitHub releases and test ZIPs only on the owner's word.** The release procedure is in
+   `README.md`.
+5. **Remove the worktree and its branch right after the merge**, once `git status` in it is clean.

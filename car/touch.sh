@@ -94,7 +94,7 @@ radio_owner_stop() {
 }
 ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
-    dismiss; answer=0; shown=$(uptime_s)
+    dismiss; sync; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
     case "$answer" in 0|1) ;; *) answer=9;; esac   # two buttons: any other code is no press (adv14c E4)
     answered=
@@ -111,7 +111,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
     ST_KEEP=no; ! no_screen "$1" || return 0
-    dismiss; answer=0; shown=$(uptime_s)
+    dismiss; sync; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
     answered=
@@ -123,6 +123,8 @@ ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button
 }
 # One touch-log row per dialog (the presses were inferred from times before): its first text line,
 # the uptime it was shown and answered, the button pressed (none(<code>) without a usable answer).
+# Every screen starts and ends with a sync: the owner may switch the car off and pull the USB as soon
+# as a screen is up or a button is pressed (kJUs 2026-12-09: LATER, key off, USB out at once).
 # shown and answered are read right before the dialog and right after it returned, once: the row
 # and screen_ok use the same two values (a slow append to the USB log in between is not time on
 # screen: adv14 D01).
@@ -130,6 +132,7 @@ screen_row() {
     sr_l=${1%%\\n*}; sr_b="none($answer)"
     case "$answer" in 0) sr_b=$2;; 1) sr_b=${3:-$sr_b};; 2) sr_b=${4:-$sr_b};; esac
     log_line "screen: $sr_l | shown=$shown answered=$answered button=$sr_b"
+    sync
 }
 note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 

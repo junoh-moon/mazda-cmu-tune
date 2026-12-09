@@ -298,7 +298,7 @@ fi
 # Android Auto on screen: the stock RAM log's last BLM video state is 4 (in an archive here)
 mkdir -p "$F/aa-arch/var/log/running_log" "$F/var/log/running_log"
 printf '00:00:49.940 BLM_AAPA[3469] Info (VideoManager.cpp:317 VideoStateControl) VideoState[4],  1=Pending/0=Done[0]\n' > "$F/aa-arch/log"
-tar -czf "$F/var/log/running_log/log_0001.tar.gz" -C "$F/aa-arch" log
+tar -czf "$F/var/log/running_log/log_0000.tar.gz" -C "$F/aa-arch" log
 printf '00:00:50.100 MMUI_ANDROIDAUTO[1397] Info (x) unrelated\n' > "$F/var/log/running_log/log"
 AD0=$(grep -c "" "$F/alldialogs" 2>/dev/null); rm -f "$F/dbus.calls"
 XDG_RUNTIME_DIR=/tmp/s183-private-display touch_run 0 0
@@ -318,12 +318,13 @@ checkv 'AA on screen: the hand-back request goes once, on the HMI bus, before th
 AAC=$F/aa-cases
 aa_case() {   # name, then lines for the live log ('-' = no RAM log at all); env AA_SEND = fake body
     d=$AAC/$1; shift; rm -rf "$d"; mkdir -p "$d/usr/bin" "$d/var/log/running_log"
-    cp "$F/var/log/running_log/log_0001.tar.gz" "$d/var/log/running_log/"
+    [ -n "${AA_NOARCH:-}" ] || cp "$F/var/log/running_log/log_0000.tar.gz" "$d/var/log/running_log/"
+    [ -z "${AA_ARCH:-}" ] || { printf '%s\n' "$AA_ARCH_LINE" > "$d/arch-log"; tar -czf "$d/var/log/running_log/$AA_ARCH" -C "$d" arch-log; }
     if [ "$1" = - ]; then rm -rf "$d/var/log/running_log"; else printf '%s\n' "$@" > "$d/var/log/running_log/log"; fi
     printf '#!/bin/sh\necho "$*" >> "%s/calls"\n%s\n' "$d" "${AA_SEND:-exit 0}" > "$d/usr/bin/dbus-send"; chmod +x "$d/usr/bin/dbus-send"
     t0=$(date +%s)
     { tfn aa_on_screen; tfn aa_hand_back; echo 'log_line() { echo "$*" >> "$ROOT/row"; }'
-      echo "ROOT=$d CMUTUNE_AA_SETTLE=0; aa_hand_back"; } | "$SHELL_BIN" >/dev/null 2>&1
+      echo "PATH=${AA_PATH:+$AA_PATH:}\$PATH ROOT=$d CMUTUNE_AA_SETTLE=0; aa_hand_back"; } | "$SHELL_BIN" >/dev/null 2>&1
     AA_SECS=$(($(date +%s) - t0)); AA_ROW=$(cat "$d/row" 2>/dev/null); AA_CALLS=$(cat "$d/calls" 2>/dev/null)
 }
 S6='00:01:00.000 BLM_AAPA[3469] Info (VideoManager.cpp:317 VideoStateControl) VideoState[6],  1=Pending/0=Done[0]'
@@ -342,9 +343,24 @@ aa_case back4 "$S6" "$S4"
 checkv 'AA hand-back: back on AA (4 after 6, live log): sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
 AA_SEND='exit 1' aa_case fail "$S4"
 checkv 'AA hand-back: a failed send is logged as failed' '[ "$AA_ROW" = "touch: AA on screen, hand-back signal rc=1" ]' 'echo "$AA_ROW"'
-AA_SEND='sleep 30' aa_case hang "$S4"
-checkv 'AA hand-back: a bus that never answers holds the installer at most a few seconds' \
-    '[ "$AA_SECS" -le 6 ] && case "$AA_ROW" in "touch: AA on screen, hand-back signal rc="*) [ "${AA_ROW##*=}" != 0 ];; *) false;; esac' 'echo "$AA_SECS s / $AA_ROW"'
+AA_SEND="echo \$\$ > $AAC/hang.pid; exec sleep 30" aa_case hang "$S4"
+HPID=$(cat "$AAC/hang.pid" 2>/dev/null)
+checkv 'AA hand-back: a bus that never answers: dbus-send is killed after 3 s, nothing left running' \
+    '[ "$AA_SECS" -ge 2 ] && [ "$AA_SECS" -le 6 ] && [ "$AA_ROW" = "touch: AA on screen, hand-back signal rc=137" ] && [ -n "$HPID" ] && ! kill -0 "$HPID" 2>/dev/null' 'echo "$AA_SECS s / $AA_ROW / pid $HPID"; ps -p "$HPID" 2>&1'
+AA_NOARCH=1 aa_case live4 "$S4"
+checkv 'AA hand-back: state 4 only in the live log: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# A long drive: the stock writer keeps about ten archives, so the line where AA took the screen can
+# be gone (car log 2026-12-05 boot 108: state 4 in log_0002, touches still forwarded in log_0014).
+# The first archive (log_0000) missing means older lines were dropped: unknown, and AA is assumed.
+AA_NOARCH=1 AA_ARCH=log_0012.tar.gz AA_ARCH_LINE='00:33:51.888 BLM_AAPA[3469] Info (x) unrelated' aa_case dropped 'unrelated'
+checkv 'AA hand-back: the state line rotated away on a long drive: sent' '[ "$AA_CALLS" = "$AX_WANT" ]' 'echo "$AA_CALLS / $AA_ROW"'
+AA_NOARCH=1 AA_ARCH=log_0000.tar.gz AA_ARCH_LINE='00:00:10.000 BLM_AAPA[3469] Info (x) unrelated' aa_case never 'unrelated'
+checkv 'AA hand-back: the whole boot kept and AA never took the screen: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
+# The stock writer rotating during the read (count.bin advances): the read is repeated; when it
+# keeps moving the state is unknown and nothing is sent, never an old state 4.
+mkdir -p "$AAC/rot"; printf '#!/bin/sh\nprintf x >> "%s/rotating/var/log/running_log/count.bin"\nexec "%s" "$@"\n' "$AAC" "$(command -v tar)" > "$AAC/rot/tar"; chmod +x "$AAC/rot/tar"
+AA_PATH=$AAC/rot aa_case rotating "$S6" "$S4"
+checkv 'AA hand-back: the log rotates during every read: nothing sent' '[ -z "$AA_CALLS" ] && [ "$AA_ROW" = "touch: AA not on screen, nothing handed back" ]' 'echo "$AA_CALLS / $AA_ROW"'
 # The later runs have AA off screen: the send's 3 s watcher would advance the mock clocks below.
 rm -rf "$F/var/log/running_log"
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'

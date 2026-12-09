@@ -1059,7 +1059,8 @@ arm; check 'INSTALL writes the record: out 0, not retired, the two pins' '[ "$(r
 completed_pick; rm -rf "$F/sys/module/wl12xx"; pick
 check 'a second run in the same boot (module meanwhile gone): stock, no second debit' 'grep -q "reason=repeat" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
 boot 4; completed_pick
-check 'second boot unconfirmed: second attempt (out 2)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
+check 'prior boot without phone confirmation: second diagnostic attempt with stock firmware' \
+    'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ] && [ "$(rec fw)" = stock ] && [ "$(rec retired)" = - ]' 'cat "$T/out" "$ST"'
 boot 5; pick
 check 'third boot after two unconfirmed attempts: the copy again, the debt stays at two, never retired' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ] && [ "$(rec retired)" = - ]' 'cat "$T/out" "$ST"'
 boot 6; pick
@@ -1068,7 +1069,8 @@ boot 7; completed_pick
 check 'after the stock boot the copy again' 'grep -q "driver=diag reason=armed out=2 " "$T/out" && [ "$(rec out)" = 2 ]' 'cat "$T/out" "$ST"'
 echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
 boot 8; completed_pick
-check 'a confirmation clears the debt of two (this attempt is the only one out)' 'grep -q "driver=diag" "$T/out" && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
+check 'a confirmation clears the debt of two: only the new stock-firmware attempt is outstanding' \
+    'grep -q "driver=diag reason=armed out=1 " "$T/out" && [ "$(rec out)" = 1 ] && [ "$(rec fw)" = stock ]' 'cat "$T/out" "$ST"'
 arm; check 'INSTALL (update) keeps the debt' '[ "$(rec retired)" = - ] && [ "$(rec out)" = 1 ]' 'cat "$ST"'
 fresh; arm; completed_pick; echo "boot=$(cat "$F/proc/sys/kernel/random/boot_id")" > "$F/data_persist/cmu-tune/radio/confirm"
 boot 7; completed_pick

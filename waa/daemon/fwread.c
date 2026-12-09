@@ -1335,8 +1335,13 @@ static void pick_log(void)
                         fwr_firmware_claim() ? "claim" : "chip";
     if (pick_logged)
         note("radio_identity fwid=%s ident=%s", fwid, ident);
-    else
-        note("%s retired=%s fwid=%s ident=%s", pick_line, pick_retired, fwid, ident);
+    else {
+        /* The selector's out= counts attempts awaiting phone confirmation. */
+        const char *out = strstr(pick_line, " out=");
+        int prefix = out ? (int)(out - pick_line) : (int)strlen(pick_line);
+        note("%.*s%s%s retired=%s fwid=%s ident=%s", prefix, pick_line,
+             out ? " unconfirmed=" : "", out ? out + 5 : "", pick_retired, fwid, ident);
+    }
     pick_reported = state;
     pick_logged = 1;
 }

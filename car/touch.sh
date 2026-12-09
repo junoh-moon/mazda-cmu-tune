@@ -2058,8 +2058,9 @@ ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 # the live log; /var is tmpfs) is 4 and no session stop came after it. BLM writes the state only on a
 # change and the stock writer keeps about ten archives, so on a long drive the line can be gone
 # (car log 2026-12-05: state 4 in log_0002, touches still forwarded in log_0014): with the first
-# archive (log_0000) gone and no state left, AA is assumed. A rotation during the read (count.bin
-# moves) means a second read; still moving means unknown, and nothing is sent.
+# archive (log_0000) gone and no state left, MMUI's last focus line decides (car log 2026-11-04:
+# system/1015 focused, no BLM state kept), and with none of those either AA is assumed. A rotation
+# during the read (count.bin moves) means a second read; still moving means unknown: nothing sent.
 aa_on_screen() {
     d=$ROOT/var/log/running_log
     for try in 1 2; do
@@ -2067,14 +2068,19 @@ aa_on_screen() {
         set --
         for f in "$d"/log_[0-9][0-9][0-9][0-9].tar.gz; do [ -f "$f" ] && set -- "$@" "$f"; done
         dropped=no; [ "$#" -gt 0 ] && [ ! -f "$d/log_0000.tar.gz" ] && dropped=yes
-        last=$({ for f; do nice -n 19 tar -xzOf "$f"; done; cat "$d/log"; } 2>/dev/null |
-            grep -F -e 'VideoStateControl) VideoState[' -e 'StopSession)' 2>/dev/null | tail -n 1)
+        lines=$({ for f; do nice -n 19 tar -xzOf "$f"; done; cat "$d/log"; } 2>/dev/null |
+            grep -F -e 'VideoStateControl) VideoState[' -e 'StopSession)' -e 'Context Change Focused AppId=' 2>/dev/null)
         [ "$(od -An -tu4 "$d/count.bin" 2>/dev/null)" = "$c0" ] || continue
+        last=$(echo "$lines" | grep -v 'Context Change Focused AppId=' | tail -n 1)
         case "$last" in
             *'VideoStateControl) VideoState[4]'*) return 0;;
-            '') [ "$dropped" = yes ]; return;;
-            *) return 1;;
+            ?*) return 1;;
         esac
+        [ "$dropped" = yes ] || return 1
+        case "$(echo "$lines" | grep -F 'Context Change Focused AppId=' | tail -n 1)" in
+            ''|*'(androidauto)'*) return 0;;
+        esac
+        return 1
     done
     return 1
 }

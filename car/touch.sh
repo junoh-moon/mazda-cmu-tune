@@ -2047,6 +2047,17 @@ log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WAYLAND_DISPLAY+set} HOME=${HOME+set} PATH=${PATH+set} cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
+# With Android Auto on screen, oem-aa-mod forwards every touch to the phone, our dialogs' included
+# (owner 2026-12-09). Send the signal the stock AA service sends when the phone gives the screen
+# back: MMUI itself then leaves AA for the car's app list and tells BLM (Video Projection Event 1),
+# the session stays up and the AA icon brings it back (car log 2026-11-22, gohome2/REPORT.md).
+# Only MMUI's AA app listens, so it does nothing when AA is not on screen.
+if [ "$NO_DIALOG" != 1 ]; then
+    "$ROOT/usr/bin/dbus-send" --address=unix:path=/tmp/dbus_service_socket --type=signal \
+        /com/jci/aapa com.jci.aapa.VideoProjectionRequestFromMD uint32:1 >/dev/null 2>&1
+    log_line "touch: AA screen handed back rc=$?"
+    sleep "${CMUTUNE_AA_SETTLE:-2}"
+fi
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore
 elif finish_pending_remove; then :
 else main_menu; fi

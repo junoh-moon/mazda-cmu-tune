@@ -1415,8 +1415,9 @@ sed -i "s/%-12s %-18s %s/%-12s %-15s %s/" "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)
-# (also without the rows that came later: the screen rows, the environment row, step times)
-no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
+# (also without the rows that came later: the screen rows, the environment row, the AA hand-back
+# row, step times)
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^touch: AA screen handed back/ || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
     skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset

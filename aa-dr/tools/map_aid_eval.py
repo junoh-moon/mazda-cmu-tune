@@ -41,9 +41,10 @@ Yaw-mismatch release (validation/MAP_AID_YAW_RELEASE_2026-11-12.md):
   TANG    TAN, but every second the change of the sensor heading over the
           last 10 s is compared with the change of the chain tangent over the
           same stretch; when they differ by more than 20 deg the map is
-          dropped for the rest of the episode and the heading continues as
-          tangent(window start) + sensor rotation. Past the chain end the
-          heading is the last tangent + sensor rotation. TANG15 is the same
+          dropped for the rest of the episode and the heading is the
+          sensor-only heading itself (pipeline.cpp tunnel_steer). Past the
+          chain end the heading is the last tangent + sensor rotation (the
+          sensor turn rate continued from the last reached heading). TANG15 is the same
           with 15 deg (shown for sensitivity only). The sensor heading is the
           bearing of the product's replacement LOCATIONs (real episodes) or
           the GPS course (synthetic losses of the scan).

@@ -292,6 +292,23 @@ for stage in cleanup enable; do
         'echo "$msg" | grep -q "first screen" && ! echo "$msg" | grep -Ei "stays off|REINSTALL"'
 done
 
+# version order (README.md "시험판"): a test build is <last official>.<n>, between that release and
+# the next; X.Y.Z-tag.N stays below X.Y.Z; anything else is no version (exit 2)
+{ tfn ver_lt; cat <<'VL'
+for p in 1.2.16-rc.1:1.2.16 1.2.16:1.2.16.1 1.2.16.1:1.2.16.2 1.2.16.2:1.2.17 1.2.16.9:1.2.16.10 \
+         1.2.16.1-dev.5:1.2.16.1 1.2.16-dev.9:1.2.16.1 1.0.25:1.0.25.1 1.2.9.3:1.2.10; do
+    a=${p%:*}; b=${p#*:}; ver_lt "$a" "$b"; r1=$?; ver_lt "$b" "$a"; r2=$?
+    echo "lt $a $b $r1 $r2"
+done
+for p in 1.2.16.1:1.2.16.1 1.2.16:1.2.16; do ver_lt "${p%:*}" "${p#*:}"; echo "eq $p $?"; done
+for v in 1.2 1.2.16.1.1 v1.2.16 1.2.16. 1.2.16.x; do ver_lt "$v" 1.2.16; echo "bad $v $?"; done
+VL
+} > "$F/verlt.sh"
+VL_OUT=$($SHELL_BIN "$F/verlt.sh" 2>&1)
+checkv 'version order: X.Y.Z-tag.N < X.Y.Z < X.Y.Z.1 < X.Y.Z.2 < X.Y.(Z+1); equal is not older; others exit 2' \
+    '[ "$(echo "$VL_OUT" | grep -c "^lt .* 0 1$")" = 9 ] && [ "$(echo "$VL_OUT" | grep -c "^eq .* 1$")" = 2 ] && [ "$(echo "$VL_OUT" | grep -c "^bad .* 2$")" = 5 ]' \
+    'echo "$VL_OUT"'
+
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 # The wireless-only stock fixture takes the setup above without the radio-trial cases.
 if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.ours" ]; then
@@ -1001,6 +1018,13 @@ reset
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
 touch_run 0 2 1 1
 check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -qE "CMU TUNE +9\.9\.9 \(newer\) +OK" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
+cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
+# 16i2. test builds on the car (README.md "시험판"): the stick's later release updates a test build
+# of an earlier one, and a test build above the stick's version is newer than the stick
+echo 1.2.15.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
+check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep -qF "CMU TUNE     1.2.15.1 > $UV" "$DLOG" && grep "CMU TUNE     1.2.15.1 > " "$DLOG" | grep -q " UPDATE$"'
+reset; echo 9.9.9.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
+check 'test build 9.9.9.1 on the car: the first screen keeps it (newer)' 'grep -qE "CMU TUNE +9\.9\.9\.1 \(newer\) +OK" "$DLOG"'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 # 16j. a stick without the third-party packages never plans to add them
 mv "$U/third_party" "$F/tp.away"; dt_off

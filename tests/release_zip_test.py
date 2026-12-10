@@ -106,6 +106,14 @@ with tempfile.TemporaryDirectory() as t:
 
     k = m.version_key
     check('version order', k('1.0.3') < k('1.0.4-rc.1') < k('1.0.4-rc.2') < k('1.0.4') < k('1.0.10'))
+    # test builds (README.md "시험판"): <last official>.<n>, above that release and below the next
+    check('test build order', k('1.0.25') < k('1.0.25.1') < k('1.0.25.2') < k('1.0.25.10') < k('1.0.26'))
+    for v in ('1.0.25.1.1', '1.0.25.1-rc.1', '1.0'):
+        try:
+            k(v)
+            check(f'{v} is not a version', False)
+        except SystemExit:
+            check(f'{v} is not a version', True)
     try:
         k('v1.0.4')
         check('tag with v is not a version', False)

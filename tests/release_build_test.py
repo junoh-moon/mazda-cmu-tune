@@ -115,6 +115,8 @@ with tempfile.TemporaryDirectory() as t:
 
     check('previous tag: highest vX.Y.Z below the release, aa-dr/ tags ignored',
           rb.previous_tag('1.1.0') == 'v0.7.7' and rb.previous_tag('0.7.7') is None)
+    check('previous tag of a test build X.Y.Z.N: its release vX.Y.Z', rb.previous_tag('0.7.7.1') == 'v0.7.7')
+    check('newest release tag: v0.7.7', rb.newest_tag() == 'v0.7.7')
     check('aa-dr notes base: bundled aa-dr tag when the previous release had no aa-dr/',
           rb.aadr_base('v0.7.7', '1.0.6') == 'aa-dr/v1.0.6')
     check('aa-dr unchanged: notes say so and count repository-only commits',
@@ -129,6 +131,21 @@ with tempfile.TemporaryDirectory() as t:
     write('car/touch.sh', 'edited\n')
     check('tree state: an edit is dirty', 'car/touch.sh' in rb.tree_state())
     g('checkout', '--', 'car/touch.sh')
+
+# the numbering rule (README.md "시험판"): official releases X.Y.Z carry official component
+# versions; a test build is <newest release>.<n> and its components are test numbers or unchanged
+vr = rb.version_rule
+check('official release with official components: ok', vr('1.6.16', '1.6.15', '1.2.17', '1.2.16', '1.0.26', '1.0.25') == '')
+check('official release with a test CMU TUNE: refused', 'CMU TUNE 1.2.16.1' in vr('1.6.16', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
+check('official release with a test AA DR: refused', 'AA DR 1.0.25.1' in vr('1.6.16', '1.6.15', '1.2.17', '1.2.16', '1.0.25.1', '1.0.25'))
+check('test build with test or unchanged components: ok',
+      vr('1.6.15.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25') == ''
+      and vr('1.6.15.2', '1.6.15', '1.2.16', '1.2.16', '1.0.25.1', '1.0.25') == '')
+check('test build not on the newest release: refused', 'v1.6.15' in vr('1.6.14.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
+check('test build taking an official CMU TUNE number: refused', 'CMU TUNE 1.2.17' in vr('1.6.15.1', '1.6.15', '1.2.17', '1.2.16', '1.0.25', '1.0.25'))
+check('test build taking an official AA DR number: refused', 'AA DR 1.0.26' in vr('1.6.15.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.26', '1.0.25'))
+check('neither X.Y.Z nor X.Y.Z.N: refused', vr('1.6', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != ''
+      and vr('1.6.15.1.1', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != '')
 
 print(f'{ok}/{ok + bad} passed')
 sys.exit(1 if bad else 0)

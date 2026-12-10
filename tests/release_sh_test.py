@@ -197,6 +197,30 @@ def check_osmium_not_a_problem():
               'dry run of %s has no pyosmium problem' % ' '.join(args))
 
 
+def check_test_builds():
+    # README.md "시험판": a test build is X.Y.Z.N, built by `test` only, never tagged or released;
+    # the official commands keep three numbers
+    env = dict(os.environ, RELEASE_DRY_RUN='1')
+
+    def rs(*args):
+        return subprocess.run(['./release.sh', *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    r = rs('test', '1.6.15.1')
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and any('tools/release_build.py --version 1.6.15.1 ' in l for l in out.splitlines()),
+          'test 1.6.15.1: the dry run builds the test ZIP (rc %d)' % r.returncode)
+    check(any('python3 tests/e2e_release_test.py' in l and 'mazda-cmu-tune-v1.6.15.1.zip' in l for l in out.splitlines()),
+          'test 1.6.15.1: the dry run runs the upgrade test on the test ZIP')
+    check(not any(w in out for w in ('gh release', 'git tag', 'git push', 'ntfy')),
+          'test 1.6.15.1: no tag, GitHub release, push or notification')
+    for args in (('test', '1.6.15'), ('test', '1.6.15.1.1'), ('unified', '1.6.15.1'),
+                 ('draft', '1.6.15.1', '--notes', 'README.md')):
+        r = rs(*args)
+        check(r.returncode == 2, '%s: refused with the usage (rc %d)' % (' '.join(args), r.returncode))
+    r = rs('check', '1.6.15.1')
+    check(r.returncode != 2 and '== unified v1.6.15.1' in r.stdout,
+          'check 1.6.15.1: a test build number is checked (rc %d)' % r.returncode)
+
+
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
@@ -225,6 +249,7 @@ def main():
     check_stock_skip()
     check_tunnel_refresh()
     check_osmium_not_a_problem()
+    check_test_builds()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]

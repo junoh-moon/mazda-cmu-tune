@@ -409,7 +409,7 @@ class Trial(unittest.TestCase):
         self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "barrier")
 
-    def launch_daemon(self, trace=None):
+    def launch_daemon(self, trace=None, stall=None):
         fixture = str(Path(DAEMON[-1]).with_name("radio-fixture.so"))
         address = self.root / "address" if "FIXTURE" in self.env else self.ap / "address"
         self.poll_state_count += 1
@@ -422,15 +422,18 @@ class Trial(unittest.TestCase):
         cmd = [*DAEMON[:-1], "-E", preload] if len(DAEMON) > 1 else ["env", preload]
         if trace is not None:  # syscalls of this daemon, to measure the 1 s aac poll's file reads
             cmd = ["strace", "-f", "-e", "trace=openat", "-o", str(trace), *cmd]
+        if stall is not None:  # every open of this one file is held 1 s: a slow read, at the worst moment
+            cmd = ["strace", "-f", "-qq", "-o", os.devnull, "-P", str(stall), "-e", "trace=openat",
+                   "-e", "inject=openat:delay_enter=1000000", *cmd]
         self.daemon = subprocess.Popen([*cmd, DAEMON[-1]], env=self.env)
         self.addCleanup(self.stop_daemon)
 
-    def start(self, bus=True, ready=True, trace=None):
+    def start(self, bus=True, ready=True, trace=None, stall=None):
         if ready:
             (self.ap / "ready-on-up").touch()
         if bus:
             self.bus()
-        self.launch_daemon(trace)
+        self.launch_daemon(trace, stall)
         if bus:
             self.logged("bca_ready")
             if ready:
@@ -1068,6 +1071,29 @@ class Trial(unittest.TestCase):
                       "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "
                       "verdict_why=- offer_why=- session=wired", self.log())
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
+
+    def test_aac_wired_session_counts_from_its_active_row(self):
+        """The wired `sample=active` row is the session's start: the adapter counts the session is measured from
+        are read before it, however slow that read is. A rescue counted after the row is this session's.
+        (gate k-tbn-merge-a4facc9a-1210-174901 E2-aac-wired: the row was written, then the base was read after
+        the test's rescued=71, so the session showed rescued=0 resc_ok=71.) strace holds every open of the
+        adapter's state 1 s, so the base read is slow on every run."""
+        mode, state = self.aac_state()
+        self.start(stall=self.root / "waa-aac/state")
+        self.shim.busy = 1
+        self.shim.save()
+        attached = time.monotonic()
+        self.logged("transport=wired sample=active")
+        self.assertGreaterEqual(time.monotonic() - attached, 0.9,
+                                "the wired active row was written before the held read of the session's base")
+        state.write_text("gen=4242 sess=1 advert=aac path=pcm rescued=300 resc_ok=300 verdict=- verdict_ms=0\n")
+        self.shim.busy = 0
+        self.shim.save()
+        self.logged("sample=end session=wired", timeout=10)  # the last row of the session's end
+        self.assertIn("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
+                      "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "
+                      "verdict_why=- offer_why=- session=wired", self.log())
+        self.assertEqual(mode.read_text(), "aac\n", "a wired PCM session counted as phone-pcm")
 
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
         """Measured with strace: the poll adds one openat of the adapter's state per driven second while an aac

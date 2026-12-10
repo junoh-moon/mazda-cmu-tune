@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(REPO, 'tools'))
 import make_release_zip as mrz  # noqa: E402
 
 RELEASE_VERSION = re.compile(r'^\d+\.\d+\.\d+$')
-TEST_VERSION = re.compile(r'^\d+\.\d+\.\d+\.\d+$')   # a test build: never tagged (README.md "시험판")
+TEST_VERSION = re.compile(r'^\d+\.\d+\.\d+\.[1-9]\d*$')   # a test build: never tagged (README.md "시험판")
 ZIP_NAME = 'mazda-cmu-tune-v{}.zip'
 
 # Third-party payloads, fetched at build time and pinned by sha256. Nothing of them is kept in Git.
@@ -204,9 +204,18 @@ def component_rule(name, v, prev, changed=None):
         return f'{name} {v} does not follow {prev}: {prev}, {" or ".join(next_versions(prev))}, or a test {prev}.<n>'
     if changed is False:
         return f'{name} {v} is refused: its shipped inputs are unchanged since the newest release, so it keeps {prev}'
-    if TEST_VERSION.match(v) and int(v.rsplit('.', 1)[1]) >= 1 and (prev is None or v.rsplit('.', 1)[0] == prev):
+    if TEST_VERSION.match(v) and (prev is None or v.rsplit('.', 1)[0] == prev):
         return ''
-    return f'{name} {v} is outside the rule: keep {prev}, use the next number, or test it as {prev}.<n> with n 1 or more'
+    return f'{name} {v} is outside the rule: keep {prev}, use the next number, or test it as {prev}.<n> with n 1 or more, no leading zero'
+
+
+def test_pair_rule(cmutune, aadr):
+    """'' unless both version files hold test numbers with different N: no test build X.Y.Z.N carries
+    both (version_rule), so release.sh refuses the pair before the AA DR gates and the pin."""
+    if TEST_VERSION.match(cmutune) and TEST_VERSION.match(aadr) and cmutune.rsplit('.', 1)[1] != aadr.rsplit('.', 1)[1]:
+        return (f'AA DR {aadr} and CMU TUNE {cmutune} are tests with different numbers; '
+                f'a test build X.Y.Z.N gives both the same .N')
+    return ''
 
 
 def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev, changed=None):
@@ -227,11 +236,9 @@ def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev, change
                if prev and RELEASE_VERSION.match(prev) and v != prev and v not in next_versions(prev)]
         return f'official release {version} skips component numbers: {", ".join(bad)}' if bad else ''
     if not TEST_VERSION.match(version):
-        return f'release version must be X.Y.Z or a test build X.Y.Z.N: {version!r}'
+        return f'release version must be X.Y.Z or a test build X.Y.Z.N (N 1 or more, no leading zero): {version!r}'
     if version.rsplit('.', 1)[0] != newest:
         return f'test build {version} must be v{newest}.<n> (the newest release)'
-    if int(version.rsplit('.', 1)[1]) < 1:
-        return f'test build {version}: the test number must be 1 or more'
     # a component changed since the newest release is <its version there>.N with the test build's own N,
     # so a later test build never repeats a number the car already holds (car/touch.sh skips the same
     # number); an unchanged one keeps its version (changed: {name: bool}, None or a missing name unknown)

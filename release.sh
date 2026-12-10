@@ -123,7 +123,8 @@ try:
     newest = rb.newest_tag() or 'v'
     changed = rb.changed_since(newest) if newest != 'v' else None
     aadr_prev = rb.file_at(newest, 'aa-dr/packaging/bundle-version')
-    say('aadr_rule', rb.component_rule('AA DR', bundle, aadr_prev, changed and changed['AA DR']) or 'ok')
+    say('aadr_rule', rb.component_rule('AA DR', bundle, aadr_prev, changed and changed['AA DR'])
+        or rb.test_pair_rule(bp.VERSION, bundle) or 'ok')
     if version:
         say('cmutune_version', bp.VERSION)
         say('version_rule', rb.version_rule(version, newest[1:], bp.VERSION, rb.file_at(newest, 'tools/build_package.py')

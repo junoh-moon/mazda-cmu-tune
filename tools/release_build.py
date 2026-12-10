@@ -296,8 +296,9 @@ CMUTUNE_NOT_SHIPPED = tuple(':(exclude)' + p for p in ('car/README.md', 'car/rad
 
 
 def cmutune_version_at(rev):
-    m = re.search(r"^VERSION = '([^']+)'", git('show', f'{rev}:tools/build_package.py'), re.M)
-    return m.group(1) if m else None
+    """tools/build_package.py VERSION at rev, a plain string in either quote style; None otherwise."""
+    m = re.search(r"""^VERSION = (['"])([^'"]+)\1[ \t]*(#.*)?$""", git('show', f'{rev}:tools/build_package.py'), re.M)
+    return m.group(2) if m else None
 
 
 def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_items, zip_name, zip_sha, commit, dirty):

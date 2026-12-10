@@ -29,7 +29,7 @@
 - `engaged N times`: BETA가 `ENGAGED`로 들어간 횟수. 한 터널 안에서 멈췄다 다시 이어지면 두 번 셀 수 있으므로 지하·터널 진입 횟수와 대략 비슷하면 됩니다. 예산은 마지막으로 받아들인 기준점부터 흐르므로 느린 주차장 진입에서는 0이 나올 수 있습니다.
 - `BETA so far`: 기록이 아직 도는 동안의 중간 수입니다. 기록이 끝났거나 이전 부팅이면 `BETA:`로 시작합니다.
 - `replaced M sends (rc!=0: R)`: 위치까지 바꿔 보낸 LOCATION 수(GPS 끊김 구간, 1초에 대략 1건)와 그중 송신 반환값이 0이 아닌 수. R은 0이 기대값입니다.
-- `speed overlay sends S (rc!=0: Z)`: fix가 없는 NO_FIX(utc 0) 구간에서 바퀴 속도를 덮어 보낸 수(choice 4, 지하 출구 방위가 함께 실릴 수 있음)와 그중 반환값이 0이 아닌 수. Z는 0이 기대값입니다. 낡은 속도 교정(choice 7)과 GPS 상실 직후 속도(choice 8)는 이 줄에 들어가지 않습니다.
+- `speed overlay sends S (rc!=0: Z)`: fix가 없는 NO_FIX(utc 0) 구간에서 바퀴 속도를 덮어 보낸 수(choice 4, 지하 출구 방위가 함께 실릴 수 있음)와 그중 반환값이 0이 아닌 수. Z는 0이 기대값입니다. 낡은 속도 교정(choice 7), GPS 상실 직후 속도(choice 8)와 GPS 위치를 지금 차가 있는 곳으로 옮긴 송신(choice 9)은 이 줄에 들어가지 않습니다.
 - `hold K`: 바꾼 송신이 실패해 BETA가 물러난 횟수. 0이 기대값입니다.
 - `last state`: 마지막으로 기록된 상태와 이유. 지상에서 확인하면 보통 `ARMED (gps_returned)`이고, `NO_FIX`나 `SPEED_ENGAGED`이면 마지막 기록 때 fix가 없었던 것입니다.
 - `scope previous_boot`: 앞의 숫자가 이미 끝난 부팅(시동을 껐거나 CMU가 재부팅됨)의 기록이라는 표지입니다.

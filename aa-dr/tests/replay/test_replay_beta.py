@@ -83,9 +83,16 @@ def truth(speed=speed_kmh, end=END):
     return out
 
 
-def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None):
+# What the product takes as the age of a fix whose LDS write time it does not
+# know (adapter.h GPS_LAG_DEFAULT_NS; validation/GPS_LAG_SHIFT_2026-12-11.md).
+GPS_LAG_S = 1.25
+
+
+def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0):
     """yaw_end: the yaw stream stops after this time (ignition off) while the
-    wheel stream goes on to `end`."""
+    wheel stream goes on to `end`. gps_lag_s: every poll reports where the car
+    was that long ago, as the real receiver does (0: a receiver without lag,
+    the fixture the pins of the other features were measured on)."""
     states = truth(speed, end)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -122,7 +129,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
         frozen = None
         for k in range(2, int(end)):
             t = k + 0.37
-            s = states[int(round(t / 0.01))]
+            s = states[max(0, int(round((t - gps_lag_s) / 0.01)))]
             row = {"stream": "collector", "kind": "position_poll", "receipt_ns": ns(t), "mode": 1,
                    "utc_s": 1700000000 + k, "lat": s[1], "lon": s[2], "heading": round(s[3], 1),
                    "kmh": round(s[4]), "request_provenance": False}
@@ -145,6 +152,10 @@ class ReplayBetaSynthetic(unittest.TestCase):
         cls.trip = os.path.join(cls.tmp.name, "logs")
         os.mkdir(cls.trip)
         write_fixture(cls.trip)
+        # The same drive seen by a receiver that lags like the real one.
+        cls.lag_trip = os.path.join(cls.tmp.name, "lag-logs")
+        os.mkdir(cls.lag_trip)
+        write_fixture(cls.lag_trip, gps_lag_s=GPS_LAG_S)
 
     @classmethod
     def tearDownClass(cls):
@@ -163,7 +174,10 @@ class ReplayBetaSynthetic(unittest.TestCase):
         return data, sends, p.stderr
 
     def test_pseudo_outage_sweep_passes_check(self):
-        r, sends, _ = self.run_tool("--sweep", "20:190:5", "--durations", "10,30,60", "--check")
+        # The product default moves every fix to the present (GPS lag shift), so
+        # the drive is the one a lagging receiver reports: on the receiver
+        # without lag the estimate would turn GPS_LAG_S late in the curve.
+        r, sends, _ = self.run_tool("--sweep", "20:190:5", "--durations", "10,30,60", "--check", trip=self.lag_trip)
         self.assertEqual(r["check"], "pass")
         self.assertEqual(r["windows"]["crashed"], 0)
         self.assertGreaterEqual(r["windows"]["engaged"], 40)
@@ -198,7 +212,11 @@ class ReplayBetaSynthetic(unittest.TestCase):
         # send of the recorded tunnel is choice 8.
         def payloads(flag):
             out = os.path.join(self.tmp.name, "payload-%s.txt" % flag)
-            self.run_tool("--real-only", "--check", "--stale-speed", flag, "--payload-out", out)
+            # Without the GPS lag shift: it moves the coordinates by the motion
+            # table that comes with the stale-speed candidate, and by the GPS
+            # speed without it (test_replay_position_shift.py).
+            self.run_tool("--real-only", "--check", "--stale-speed", flag, "--payload-out", out,
+                          "--position-shift", "off")
             with open(out) as f:
                 return [line.split() for line in f]
         on, off = payloads("on"), payloads("off")
@@ -247,8 +265,11 @@ class ReplayBetaSynthetic(unittest.TestCase):
                 payload = os.path.join(trip, "payload")
                 journal = os.path.join(trip, "journal")
                 evidence = "off" if case == "frozen-1.0.16" else "on"
+                # The pins below were measured on the receiver without lag and
+                # without the GPS lag shift (its outage entry on a lagging
+                # receiver: test_replay_position_shift.py).
                 self.run_tool("--trip", trip, "--real-only", "--payload-out", payload, "--journal", journal,
-                              "--wheel-evidence", evidence)
+                              "--wheel-evidence", evidence, "--position-shift", "off")
                 with open(journal) as f:
                     anchors = [json.loads(line) for line in f if '"kind":"beta_anchor"' in line]
                 entries = [a for a in anchors if "entry" in a]
@@ -393,8 +414,11 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertGreater(min(early) - max(late), 3.0)
         for row in replaced:
             self.assertLess(abs(float(row["speed_mps"]) - float(row["wheel_mps"])), 0.6, row)
+        # After the return: the stock fix again, its place moved to the
+        # present (choice 9) or as it is.
         after = [row for row in sends if float(row["t_s"]) >= TUNNEL[1]]
-        self.assertTrue(after and all(row["choice"] == "0" for row in after))
+        self.assertTrue(after and all(row["choice"] in ("0", "9") for row in after))
+        self.assertIn("9", [row["choice"] for row in after])
         # Tunnel mode (v1.0.0-beta.6): no budget withdrawal; the replacement
         # runs until the GPS return and a return jump is measured and reported.
         self.assertNotIn(("ENGAGED", "WITHDRAWN"), transitions)
@@ -537,7 +561,7 @@ class ReplayBetaSynthetic(unittest.TestCase):
             collector.write_bytes(b"".join(rows[split:]))
             p, ceiling, _ = self.run_private_trip(trip, "130:130:1")
             self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-            self.assertEqual(ceiling["coverage"], 0.719)
+            self.assertEqual(ceiling["coverage"], 0.7)      # 0.719 before the GPS lag shift
             self.assertEqual(ceiling["replaced_with_gps"], 160)
 
             for damage, error in (("unreadable", "cannot read"),
@@ -561,7 +585,9 @@ class ReplayBetaSynthetic(unittest.TestCase):
             report, _, _ = self.run_tool("--sweep", "130:130:1", "--check", trip=trip)
             self.assertEqual(report["check"], "pass")
             self.assertEqual(report["coverage"], 1.0)
-            self.assertEqual(report["replaced_with_gps"], 115)
+            # 115 before the GPS lag shift: a fix is now compared at the time it
+            # was measured, 1.25 s before its receipt, so the truth ends earlier.
+            self.assertEqual(report["replaced_with_gps"], 112)
             self.assertNotIn("pre_cap_budget", report)
 
     def test_replay_reads_retained_trace_and_collector_rotations(self):

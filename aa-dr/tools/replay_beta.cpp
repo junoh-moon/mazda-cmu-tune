@@ -87,6 +87,9 @@ struct Fix {
     int32_t altitude;
     bool has_send, has_original;
     uint8_t original[48];
+    // The recorded LDS association of this POSITION (result UNAVAILABLE: the
+    // row had none); call and generation are those of the recorded run.
+    R::lds_association::Owned association;
 };
 struct Wheel { uint64_t t; double mps; };
 
@@ -157,6 +160,58 @@ bool i64_field(const std::string& l, const char* key, int64_t* out,
     char* end = 0;
     *out = strtoll(l.c_str() + p, &end, 10);
     return end != l.c_str() + p;
+}
+// The "lds_association" object of a recorded position row (runtime.cpp
+// format_association), every field the adapter checks before it keeps one.
+bool pair_field(const std::string& l, const char* key, uint64_t* a, uint64_t* b) {
+    const std::string k = std::string("\"") + key + "\":[";
+    const size_t p = l.find(k);
+    if (p == std::string::npos) return false;
+    unsigned long long x = 0, y = 0;
+    if (sscanf(l.c_str() + p + k.size(), "%llu,%llu]", &x, &y) != 2) return false;
+    *a = x; *b = y;
+    return true;
+}
+void parse_association(const std::string& row, R::lds_association::Owned* out) {
+    namespace L = R::lds_association;
+    namespace T = mx5::sensors::nmea_course_token;
+    *out = L::Owned();
+    const size_t at = row.find("\"lds_association\":{\"result\":\"matched_locked_for_send\"");
+    if (at == std::string::npos) return;
+    const std::string l = row.substr(at);
+    L::Owned a = L::Owned();
+    uint64_t revision = 0, layout = 0;
+    if (!u64_field(l, "revision", &revision) || !u64_field(l, "layout", &layout) ||
+        !u64_field(l, "source_instance", &a.source_instance) || !u64_field(l, "record_sequence", &a.record_sequence) ||
+        !u64_field(l, "locked_observed_ns", &a.locked_observed_ns) ||
+        !pair_field(l, "request", &a.request_id, &a.request_epoch) ||
+        !pair_field(l, "worker", &a.worker_id, &a.worker_epoch) || revision > UINT32_MAX || layout > UINT32_MAX)
+        return;
+    u64_field(l, "map_loss_epoch", &a.map_loss_epoch);
+    u64_field(l, "cache_lifetime", &a.cache_lifetime);
+    u64_field(l, "write_sequence", &a.write_sequence);
+    size_t p = l.find("\"fields\":[");
+    if (p == std::string::npos) return;
+    p += 10;
+    for (unsigned i = 0; i < mx5::sensors::lds_lineage::FIELD_COUNT; ++i) {
+        unsigned long long seq = 0, ns = 0;
+        int used = 0;
+        if (sscanf(l.c_str() + p, "[%llu,%llu]%n", &seq, &ns, &used) != 2 || !used) return;
+        a.fields[i].write_sequence = seq; a.fields[i].observed_ns = ns;
+        p += size_t(used);
+        if (l[p] == ',') ++p;
+    }
+    std::string text;
+    a.heading_presence = T::UNKNOWN;
+    if (str_field(l, "heading_presence", &text))
+        a.heading_presence = text == "empty" ? T::EMPTY : text == "present" ? T::PRESENT : T::UNKNOWN;
+    a.heading_rmc_status = T::RMC_UNKNOWN;
+    if (str_field(l, "heading_rmc_status", &text))
+        a.heading_rmc_status = text == "empty" ? T::RMC_EMPTY : text == "a" ? T::RMC_A : text == "v" ? T::RMC_V :
+                               text == "other" ? T::RMC_OTHER : T::RMC_UNKNOWN;
+    a.result = L::MATCHED_LOCKED_FOR_SEND; a.stage = L::LOCKED_FOR_SEND;
+    a.view_revision = uint32_t(revision); a.layout_version = uint32_t(layout);
+    *out = a;
 }
 std::string kind_of(const std::string& l) {
     std::string k;
@@ -555,6 +610,7 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
             num_field(l, "vertical", &f.vertical, limit);
             i64_field(l, "altitude_m", &alt, limit);
             f.mode = int32_t(mode); f.utc = utc; f.altitude = int32_t(alt);
+            parse_association(l, &f.association);
             positions[call] = f;
         } else if (k == "send") {
             const size_t limit = l.find("\"request\":");
@@ -695,6 +751,16 @@ struct Options {
     // check's values (private output).
     bool stale_speed;
     std::string speed_out;
+    // --position-shift off: the owner marker gpslag-off
+    // (validation/GPS_LAG_SHIFT_2026-12-11.md): every send as before the GPS
+    // lag shift. On (default, like the product): the recorded LDS association
+    // of each POSITION reaches the adapter through the same two readers as on
+    // the car, so the shift gets the latitude write time the product way.
+    // --shift-out FILE: one line per LOCATION send of the recorded run:
+    // receipt time, mode, class, choice, what moved the coordinates
+    // (adapter::ShiftSource), the age in ms, adapter::ShiftWhy (private output).
+    bool position_shift;
+    std::string shift_out;
     // G11 against 1.0.16: wheel-confirmed GPS evidence and garage bearing on NO_FIX sends.
     bool wheel_evidence, nofix_bearing, garage_exit_budget, garage_exit_hold;
     // --summary-names old: the beta_summary/beta_state field names before
@@ -788,6 +854,10 @@ struct SendRecord {
     // Stale speed check of this send (adapter Observation).
     int32_t position_class, speed_check, band_lo_e3, band_hi_e3, wheel_e3;
     bool loss_first, g3_bearing;
+    // GPS lag shift of this send (adapter Observation).
+    bool shift_ran;
+    int32_t shift_source, shift_why;
+    uint32_t shift_age_ms;
     // The pipeline's wheel speed at the send (speed_publication, mm/s, -1 none):
     // the reference of --speed-out, whatever the check decided.
     int32_t ref_e3;
@@ -798,6 +868,27 @@ struct SendRecord {
     double pre_cap_radius_m;
 };
 std::vector<SendRecord> sends;
+// --position-shift on: the recorded association of the POSITION being
+// replayed, handed over the way runtime.cpp does (request reader, then the
+// association reader; the adapter itself decides whether it matches). The
+// call and generation are those of this run: the recorded ones named the
+// recorded run's calls.
+const R::lds_association::Owned* replay_association;
+R::request_trace::Result request_fn(const void*, R::request_trace::Trace* out, void*) {
+    *out = R::request_trace::Trace();
+    if (!replay_association || replay_association->result != R::lds_association::MATCHED_LOCKED_FOR_SEND)
+        return R::request_trace::NOT_FOUND;
+    out->request.id = replay_association->request_id; out->request.epoch = replay_association->request_epoch;
+    out->worker.id = replay_association->worker_id; out->worker.epoch = replay_association->worker_epoch;
+    return R::request_trace::OK;
+}
+bool association_fn(const A::PositionContext& c, R::lds_association::Owned* out, void*) {
+    if (!replay_association || replay_association->result != R::lds_association::MATCHED_LOCKED_FOR_SEND)
+        return false;
+    *out = *replay_association;
+    out->call_sequence = c.call_sequence; out->prediction_generation = c.prediction_generation;
+    return true;
+}
 
 void g3_send_record(const Fix& f, uint64_t t, const SendRecord& r);
 // One OEM POSITION callback with at most one LOCATION send.
@@ -812,7 +903,9 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
     putd(position + 40, f.heading); putd(position + 48, f.kmh);
     putd(position + 56, f.horizontal); putd(position + 64, f.vertical);
     const N::SpeedPublication ref = nav.speed_publication(t);
+    replay_association = synthetic ? 0 : &f.association;
     A::position_enter(&manager_object, position);
+    replay_association = 0;
     if (f.has_send) {
         uint8_t original[48];
         if (original_or_null) memcpy(original, original_or_null, 48);
@@ -842,6 +935,8 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
                 r.band_hi_e3 = pending[i].band_hi_e3; r.wheel_e3 = pending[i].wheel_e3;
                 r.loss_first = pending[i].loss_first;
                 r.g3_bearing = pending[i].g3_bearing;
+                r.shift_ran = pending[i].shift_ran; r.shift_source = pending[i].shift_source;
+                r.shift_why = pending[i].shift_why; r.shift_age_ms = pending[i].shift_age_ms;
             }
         // The controller saves this alongside the last successfully published
         // snapshot. A replacement is the send that consumed that snapshot.
@@ -1107,7 +1202,9 @@ bool start_product(uint64_t t) {
     // The vehicle case: libpatch owns the session slots and install_v74
     // declined session observation, so every send session is UNOBSERVED.
     o.sessions_declined = true;
+    if (opt.position_shift) { o.request_reader = request_fn; o.association_reader = association_fn; }
     if (!A::configure(fake_send, o) || !A::set_mode(A::OBSERVE)) return false;
+    A::set_position_shift(opt.position_shift);
     const mx5_dr_context x = {1, 1, 1};
     R::BetaProfile profile=R::beta_profile_tunnel();
     profile.wheel_evidence=opt.wheel_evidence;
@@ -1132,6 +1229,7 @@ bool start_product(uint64_t t) {
     // given stopped-accuracy constants (the pipeline does not read them).
     if ((opt.stopped_rule_set() || opt.acc_cap_off) && !controller.set_profile(bridge_profile())) return false;
     if (!controller.set_stale_speed(opt.stale_speed)) return false;
+    if (!controller.set_position_shift(opt.position_shift)) return false;
     if (!controller.set_old_names(opt.old_names)) return false;
     g_now = t;
     if (!beta->enable(journal, t, 0) || A::mode() != A::BETA) return false;
@@ -1221,15 +1319,33 @@ double wrap180(double a) {
     if (a <= -180) a += 360;
     return a;
 }
+// The time each truth fix stands for. --position-shift off: when it reached
+// the POSITION hook, as before. On: when the receiver measured it (hook time
+// minus adapter::gps_fix_age_ns, the same age the product uses), because the
+// sends are then meant to be where the car is at the send, not where the
+// newest fix was measured. Never decreasing.
+std::vector<uint64_t> truth_time;
+void set_truth_time() {
+    truth_time.resize(in.truth.size());
+    for (size_t i = 0; i < in.truth.size(); ++i) {
+        uint64_t t = in.truth[i].t;
+        if (opt.position_shift) {
+            const uint64_t age = A::gps_fix_age_ns(t, in.truth[i].association);
+            t = t > age ? t - age : 0;
+        }
+        truth_time[i] = i && t < truth_time[i - 1] ? truth_time[i - 1] : t;
+    }
+}
 bool truth_at(uint64_t t, double* lat, double* lon, double* kmh, double* course, bool* has_course) {
     const uint64_t q = t + opt.truth_lag_ns;
     const std::vector<Fix>& v = in.truth;
     size_t lo = 0, hi = v.size();
-    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (v[mid].t <= q) lo = mid + 1; else hi = mid; }
+    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (truth_time[mid] <= q) lo = mid + 1; else hi = mid; }
     if (!lo || lo >= v.size()) return false;
     const Fix& a = v[lo - 1]; const Fix& b = v[lo];
-    if (b.t - a.t > opt.truth_gap_ns) return false;
-    const double w = b.t > a.t ? double(q - a.t) / double(b.t - a.t) : 0;
+    const uint64_t ta = truth_time[lo - 1], tb = truth_time[lo];
+    if (tb - ta > opt.truth_gap_ns) return false;
+    const double w = tb > ta ? double(q - ta) / double(tb - ta) : 0;
     *lat = a.lat + (b.lat - a.lat) * w; *lon = a.lon + (b.lon - a.lon) * w;
     *kmh = a.kmh + (b.kmh - a.kmh) * w;
     const Fix& n = w < 0.5 ? a : b;
@@ -1263,6 +1379,15 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     s.cls = classify(r.mode, r.utc);
     uint8_t out[48];
     memcpy(out, r.outgoing, 48);
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): a stock
+    // position whose coordinates the hook moved is judged with the stock
+    // coordinates (the change classes below are about the other fields); the
+    // move has its own rule: only with the switch on, only bytes 8..15, and
+    // choice 9 exactly when nothing else changed.
+    const bool moved = r.shift_ran && r.shift_source >= int32_t(A::SHIFT_TABLE) &&
+                       r.shift_source <= int32_t(A::SHIFT_HELD) && r.choice != int32_t(A::BETA_REPLACEMENT);
+    const bool coordinates = memcmp(out + 8, r.original + 8, 8) != 0;
+    if (moved) memcpy(out + 8, r.original + 8, 8);
     s.replaced = memcmp(out, r.original, 48) != 0;
     if (s.replaced && opt.corrupt == "payload") out[0] ^= 1;       // checker self-test only
     if (s.replaced && opt.corrupt == "accuracy") put32(out + 20, 41000);
@@ -1283,7 +1408,11 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     const int32_t speed_choice = s.cls == CLASS_NO_FIX ? int32_t(A::BETA_SPEED_OVERLAY) :
                                  s.cls == CLASS_FIX ? int32_t(A::BETA_STALE_SPEED) :
                                  s.cls == CLASS_LOST ? int32_t(A::BETA_LOSS_SPEED) : -1;
-    s.contract_ok = r.one_call && (!r.g3_bearing || combined) &&
+    const bool other_choice = r.choice == int32_t(A::BETA_SPEED_OVERLAY) || r.choice == int32_t(A::BETA_STALE_SPEED) ||
+                              r.choice == int32_t(A::BETA_LOSS_SPEED) || r.choice == int32_t(A::BETA_BEARING_OVERLAY);
+    const bool shift_ok = (!moved || opt.position_shift) && (r.choice != int32_t(A::BETA_POSITION_SHIFT) || !s.replaced) &&
+                          ((r.choice == int32_t(A::BETA_POSITION_SHIFT)) == (moved && coordinates && !other_choice));
+    s.contract_ok = r.one_call && shift_ok && (!r.g3_bearing || combined) &&
                     (s.change != CHANGE_REPLACED || r.choice == int32_t(A::BETA_REPLACEMENT)) &&
                     (s.change != CHANGE_SPEED || r.choice == speed_choice) &&
                     (s.change != CHANGE_BEARING || r.choice == int32_t(A::BETA_BEARING_OVERLAY)) &&
@@ -1291,6 +1420,7 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
                     // and the first mode-0 speed the frozen stock speed (the
                     // wheels did what the receiver last reported).
                     (s.change != CHANGE_NONE || r.choice == int32_t(A::ORIGINAL) ||
+                     r.choice == int32_t(A::BETA_POSITION_SHIFT) ||
                      r.choice == int32_t(A::BETA_BEARING_OVERLAY) ||
                      (r.choice == int32_t(A::BETA_LOSS_SPEED) && s.cls == CLASS_LOST));
     s.payload_ok = !combined || out[40] == 1;
@@ -1623,6 +1753,7 @@ void usage() {
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
+        "                   [--position-shift on|off] [--shift-out FILE]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
         "                   [--garage-reference on|off] [--journal-gz on|off] [--map tunnels-v1.bin]\n"
@@ -1644,6 +1775,7 @@ int main(int argc, char** argv) {
     opt.acc_cap_off = false;
     opt.low_gyro = true;
     opt.stale_speed = true;
+    opt.position_shift = true;
     opt.wheel_evidence = true;
     opt.nofix_bearing = true;
     opt.garage_exit_budget = true;
@@ -1765,6 +1897,12 @@ int main(int argc, char** argv) {
             opt.stale_speed = v == "on";
         }
         else if (a == "--speed-out" && more) opt.speed_out = argv[++i];
+        else if (a == "--position-shift" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.position_shift = v == "on";
+        }
+        else if (a == "--shift-out" && more) opt.shift_out = argv[++i];
         else if (a == "--wheel-evidence" && more) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") usage();
@@ -1815,6 +1953,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "replay_beta: %s\n", error.c_str());
         return 2;
     }
+    set_truth_time();
 
     // --reverse-fence/--motion-fence runtime: before the first recorded row of a fence kind
     // the runtime has no input; a kind never recorded (older builds) admits.
@@ -1850,6 +1989,7 @@ int main(int argc, char** argv) {
         nav.set_tunnel_map(tunnel_map);
     }
     nav.set_low_speed_gyro(opt.low_gyro);
+    nav.set_position_shift(opt.position_shift);
     if (!opt.record_out.empty()) {
         record_on = true;
         record.set_model(N::research_model_profile());
@@ -2213,6 +2353,15 @@ int main(int argc, char** argv) {
             fprintf(f, "\n");
         }
         if (fclose(f)) { perror(opt.payload_out.c_str()); return 2; }
+    }
+    if (!opt.shift_out.empty()) {
+        FILE* f = fopen(opt.shift_out.c_str(), "w");
+        if (!f) { perror(opt.shift_out.c_str()); return 2; }
+        for (size_t i = 0; i < sends.size(); ++i)
+            fprintf(f, "%llu %d %d %d %d %u %d\n", (unsigned long long)sends[i].t, sends[i].mode,
+                    sends[i].position_class, sends[i].choice, sends[i].shift_ran ? sends[i].shift_source : -1,
+                    sends[i].shift_age_ms, sends[i].shift_why);
+        if (fclose(f)) { perror(opt.shift_out.c_str()); return 2; }
     }
     if (!opt.speed_out.empty()) {
         // t_ns, mode, class, choice, reason, sc (adapter SpeedCheck), stock and

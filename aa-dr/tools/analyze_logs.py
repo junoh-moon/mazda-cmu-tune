@@ -25,13 +25,24 @@ STORAGE_FILES = ('trace.storage.json', 'collector.storage.json')
 CLEAR_BYTES = (32, 36, 37, 38, 39, 40, 44, 45, 46, 47)
 # src/adapter/adapter.h Choice/Reason (exact enum order).
 CHOICES = {0: "ORIGINAL", 1: "SCRUBBED", 2: "DR_REPLACEMENT", 3: "BETA_REPLACEMENT",
-           4: "BETA_SPEED_OVERLAY", 6: "BETA_BEARING_OVERLAY", 7: "BETA_STALE_SPEED", 8: "BETA_LOSS_SPEED"}
+           4: "BETA_SPEED_OVERLAY", 6: "BETA_BEARING_OVERLAY", 7: "BETA_STALE_SPEED", 8: "BETA_LOSS_SPEED",
+           9: "BETA_POSITION_SHIFT"}
 # Stale speed check (validation/STALE_SPEED_2026-11-25.md): choice 7 on a FIX
 # send whose stock speed lies outside the send row's "sc" band by more than
 # the margin (adapter STALE_SPEED_MARGIN_*); choice 8 on the first LOCATION of
 # a loss ("loss_first"). Both change only bytes 32 and 36..39.
 STALE_SPEED_MARGIN_ABS_E3, STALE_SPEED_MARGIN_REL = 3000.0 / 3.6, 0.03
 SPEED_CHECK_OUTCOMES = {0: "none", 1: "in_band", 2: "stale", 3: "no_stock"}
+# GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): a send whose
+# LOCATION the shift considered carries "ps":[source, age ms, why] (adapter
+# ShiftSource, ShiftWhy). Choice 9 moves only latitude/longitude (bytes
+# 8..15); choices 4/6/7/8 may take the same move (source 1..3) on top of their
+# own bytes; a BETA replacement (3) is advanced by its own age (source 4).
+# A move is at most GPS_LAG_MAX_SHIFT_M per axis (+1 m rounding).
+POSITION_SHIFT_SOURCES = {0: "none", 1: "table", 2: "gps_speed", 3: "held", 4: "estimate_age"}
+POSITION_SHIFT_WHY_MAX = 10
+POSITION_SHIFT_BYTES = tuple(range(8, 16))
+POSITION_SHIFT_MAX_M = 251.0
 REASONS = ("PASS", "NO_CONTEXT", "NESTED_CALL", "EXTRA_LOCATION", "BAD_LENGTH",
            "DISABLED", "LOCK_BUSY", "NOT_UNKNOWN", "NOT_READY", "EPOCH_MISMATCH",
            "EXPIRED", "BAD_ENCODING", "BAD_PROVENANCE", "CONTEXT_UNAVAILABLE", "HELD",
@@ -1225,6 +1236,10 @@ class Auditor:
         self.loss_speed_sends = 0
         self.speed_check_outcomes = Counter()
         self.loss_rows = Counter()
+        # GPS lag shift: choice-9 sends, their non-zero results, "ps" sources.
+        self.position_shift_sends = 0
+        self.position_shift_nonzero = 0
+        self.position_shift_sources = Counter()
         self.beta_speed_overlay_nonzero = 0
         self.beta_speed_overlay_mps = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlay_wheel = Counter()  # checked / unverified (no wheel row in the lease)
@@ -2966,7 +2981,10 @@ class Auditor:
         # A choice-4/6/7 overlay is checked (and rejected outside NO_FIX/FIX) below.
         if isinstance(row.get("sc"), list) and row["sc"] and integer(row["sc"][0]):
             self.speed_check_outcomes[SPEED_CHECK_OUTCOMES.get(row["sc"][0], "unknown")] += 1
-        if row["mode"] in (1, 2, 3) and choice not in (4, 6, 7) and (original != outgoing or choice != 0):
+        # Checked here, before each choice's own byte rules see the original
+        # with the shift applied (choices 4/6/7/8/9 with source 1..3).
+        original = self.position_shift(row, original, outgoing, source)
+        if row["mode"] in (1, 2, 3) and choice not in (4, 6, 7, 9) and (original != outgoing or choice != 0):
             self.issue("native_mode_mutation", source, "Native mode1/2/3 must remain ORIGINAL and identical", True)
         if choice == 0 and original != outgoing:
             self.issue("original_payload_changed", source, "ORIGINAL payload differs", True)
@@ -2992,6 +3010,65 @@ class Auditor:
             self.beta_bearing(row, original, outgoing, source)
         elif choice in (7, 8):
             self.beta_speed_check(row, original, outgoing, source)
+        elif choice == 9:
+            self.beta_position_shift(row, source)
+
+    def position_shift(self, row, original, outgoing, source):
+        """GPS lag shift "ps" (validation/GPS_LAG_SHIFT_2026-12-11.md): the
+        source must fit the choice, and a move of latitude/longitude must stay
+        within POSITION_SHIFT_MAX_M per axis. Returns the original with the
+        checked move applied, so each choice's own byte rules are unchanged;
+        otherwise the original itself (a choice 0 keeps identical bytes)."""
+        choice, ps = row["choice"], row.get("ps")
+        if ps is None:
+            if choice == 9:
+                self.issue("position_shift_without_ps", source, "BETA_POSITION_SHIFT without its ps values", True)
+            return original
+        if not (isinstance(ps, list) and len(ps) == 3 and all(integer(v) and v >= 0 for v in ps) and
+                ps[0] in POSITION_SHIFT_SOURCES and ps[2] <= POSITION_SHIFT_WHY_MAX):
+            self.issue("position_shift_bad_ps", source, "ps must be [source 0..4, age ms, why 0..10]: %r" % (ps,), True)
+            return original
+        self.position_shift_sources[POSITION_SHIFT_SOURCES[ps[0]]] += 1
+        moved = ps[0] in (1, 2, 3)
+        if (choice == 3 and moved) or (choice != 3 and ps[0] == 4) or (choice == 9 and not moved):
+            self.issue("position_shift_source_mismatch", source,
+                       "ps source %d does not fit choice %d" % (ps[0], choice), True)
+            return original
+        if not moved or choice not in (4, 6, 7, 8, 9):
+            return original
+        changed = [i for i in range(48) if original[i] != outgoing[i]]
+        if choice == 9 and (not changed or any(i not in POSITION_SHIFT_BYTES for i in changed)):
+            self.issue("position_shift_payload_mismatch", source,
+                       "Only latitude/longitude (8..15) may differ, and must (changed %s)" % changed, True)
+            return original
+        lat0, lon0 = (int.from_bytes(original[i:i + 4], 'little', signed=True) / 1e7 for i in (8, 12))
+        lat1, lon1 = (int.from_bytes(outgoing[i:i + 4], 'little', signed=True) / 1e7 for i in (8, 12))
+        north = abs(lat1 - lat0) * 111320.0
+        east = abs(lon1 - lon0) * 111320.0 * math.cos(math.radians(lat0))
+        if max(north, east) > POSITION_SHIFT_MAX_M:
+            self.issue("position_shift_out_of_range", source,
+                       "Moved %.0f m north, %.0f m east (at most %.0f m per axis)" % (north, east, POSITION_SHIFT_MAX_M), True)
+            return original
+        return original[:8] + outgoing[8:16] + original[16:]
+
+    def beta_position_shift(self, row, source):
+        """BETA_POSITION_SHIFT (choice 9): a LOCATION of class FIX, LOST,
+        NO_FIX_STALE or UTC_STALL (mode 0 only with LOST) with only its
+        latitude/longitude moved (checked in position_shift); reason PASS,
+        BETA configuration (validation/GPS_LAG_SHIFT_2026-12-11.md)."""
+        s = self.session
+        self.lag_violation(row, source, "BETA_POSITION_SHIFT")
+        self.position_shift_sends += 1
+        if row["result"] != 0:
+            self.position_shift_nonzero += 1
+        if s["boot"] is not None and s["boot"].get("mode") != 5:
+            self.issue("beta_without_beta_config", source, "BETA_POSITION_SHIFT requires boot configuration BETA=5", True)
+        if row["reason"] != 0:
+            self.issue("beta_nonpass_reason", source, "BETA_POSITION_SHIFT must have reason PASS", True)
+        cls = row.get("class")
+        if row["mode"] not in (0, 1, 2) or cls not in (1, 2, 3, 5) or (row["mode"] == 0) != (cls == POSITION_CLASS_LOST):
+            self.issue("position_shift_wrong_class", source,
+                       "BETA_POSITION_SHIFT on mode %d class %r" % (row["mode"], cls), True)
 
     def beta_boot(self, row, source):
         beta = row.get("beta")
@@ -3114,7 +3191,7 @@ class Auditor:
                     "withdrawals", "replaced_sends", "replaced_nonzero", "replaced_result_nonzero",
                     "original_mode0_sends", "transitions", "bridge", "accuracy_m", "position_class", "payload",
                     "speed_publications", "speed_overlay_sends", "speed_overlay_nonzero",
-                    "speed_overlay_result_nonzero", "original_nofix_sends", "speed_check") if k in row}
+                    "speed_overlay_result_nonzero", "original_nofix_sends", "speed_check", "position_shift") if k in row}
         elif kind == "beta_loss":
             # One row per loss: what its first mode-0 send carried ([choice,
             # reason]: 8 the wheel speed, 0 stock), the stock and wheel speed,
@@ -4095,6 +4172,12 @@ class Auditor:
                            speed_check_outcomes=dict(self.speed_check_outcomes), loss_first_sends=dict(self.loss_rows))
         if any(speed_check.values()):
             report["beta"].update(speed_check)
+        # The GPS lag shift (choice 9 and "ps"; GPS_LAG_SHIFT_2026-12-11.md): likewise only when a log has it.
+        position_shift = dict(position_shift_sends=self.position_shift_sends,
+                              position_shift_nonzero=self.position_shift_nonzero,
+                              position_shift_sources=dict(self.position_shift_sources))
+        if any(position_shift.values()):
+            report["beta"].update(position_shift)
         # Only with drive data rows: reports of earlier logs stay byte-identical.
         if self.drive_rows:
             report["drive_data"] = drive_report(self.drive_rows)

@@ -471,7 +471,7 @@ if arm_case proc-mem-test; then
     env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/proc-mem-test"
 fi
 if arm_case beta-and-beta-cadence; then
-    for name in navigation/test_beta runtime/test_beta_cadence; do
+    for name in navigation/test_beta runtime/test_beta_cadence runtime/test_position_shift; do
         out=$build/$(basename "$name" | tr _ -)
         "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"
         env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$out"

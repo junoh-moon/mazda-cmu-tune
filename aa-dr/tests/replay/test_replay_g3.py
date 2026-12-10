@@ -136,7 +136,10 @@ class G3BearingSendReplay(unittest.TestCase):
                         [base.TOOL, "--trip", trip, "--report", prefix + ".json", "--csv", prefix + ".csv",
                          "--journal", prefix + ".jsonl", "--g3", "on", "--g3-store", store, "--g3-rt", str(rt),
                          "--g3-out", prefix + ".g3.jsonl", "--g3-send", mode, "--g3-send-out", prefix + ".sends.jsonl",
-                         "--real-only", "--check"],
+                         # Without the GPS lag shift: inside a bearing window the
+                         # worker publishes no motion table, so on and off would
+                         # also differ in what moved the coordinates.
+                         "--position-shift", "off", "--real-only", "--check"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
                     self.assertEqual(result.returncode, 0, result.stderr)
                 out_rows[mode] = dict(journal=read(prefix + ".jsonl"), g3=g3_rows(prefix + ".g3.jsonl"),

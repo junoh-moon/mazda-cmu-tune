@@ -121,6 +121,25 @@ class TunnelMapReplay(unittest.TestCase):
         self.assertEqual((exits[0]["map"], exits[0]["map_len"], exits[0]["map_rel"]), (1, 600, "none"))
         self.assertAlmostEqual(exits[0]["sens_jump_m"], outage["sens_jump_m"], delta=0.11)
 
+    def test_chain_distance_starts_at_the_moved_fix(self):
+        # GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): the outage
+        # starts at the last fix moved to where the car is now, while the chain
+        # is matched with the fix where the receiver measured it. The distance
+        # along the chain must start at the moved place too: every later
+        # along-chain distance is ahead of the unmoved run by the move of the
+        # anchor (1.25 s at 40 km/h; the collector rows of the fixture carry no
+        # LDS write time, so the default age applies).
+        def exit_s(name, *extra):
+            out = os.path.join(self.tmp.name, name)
+            result = run(self.trip, out, "--map", os.path.join(self.tmp.name, "match", "tunnels-v1.bin"), *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out + ".rec.jsonl") as f:
+                exits = [json.loads(line) for line in f if '"exit_jump"' in line]
+            self.assertEqual((len(exits), exits[0]["map"], exits[0]["map_rel"]), (1, 1, "none"))
+            return exits[0]["map_s"]
+        unmoved, moved = exit_s("s-off", "--position-shift", "off"), exit_s("s-on", "--position-shift", "on")
+        self.assertAlmostEqual(moved - unmoved, 1.25 * 40.0 / 3.6, delta=0.5)
+
 
 
 @unittest.skipUnless(os.access(base.TOOL, os.X_OK), "build/replay_beta not built (make test-replay-beta)")

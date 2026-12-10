@@ -120,6 +120,27 @@ static std::atomic<unsigned> diag_on(0);
 // G3 bearing overlay (validation/G3_SEND_2026-10-13.md). Written by the worker
 // only; 0 keeps every FIX LOCATION on the beta.14 path.
 static std::atomic<unsigned> bearing_on(0);
+// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md). shift_on and
+// shift_epoch are written by the worker only. The remembered fixes and the
+// last motion table are read and written inside OEM calls only, under the
+// one-shot try flag shift_busy: a concurrent call does not shift, never waits.
+static std::atomic<unsigned> shift_on(0), shift_epoch(0), shift_busy(0);
+struct ShiftFix {
+    bool valid, have_last;
+    int32_t latitude_e7, longitude_e7;
+    double course_deg, speed_mps;   // the fix's own GPS course (-1: none) and speed
+    uint64_t measured_ns;           // when the receiver measured it (hook - gps_fix_age_ns)
+    uint64_t utc_seconds;           // its GPS time: the same second and place again is the same fix
+    double last_north_m, last_east_m; // the last shift a send of this fix carried
+};
+static unsigned shift_seen_epoch = 0;
+static ShiftFix shift_fix[2];       // the two newest fixes, newest first
+static DrSnapshot shift_table = DrSnapshot();
+static bool shift_table_ok = false;
+// The newest shift any send carried and when: what a fix without a usable
+// course takes while the car is still moving.
+static double shift_last_north_m = 0, shift_last_east_m = 0;
+static uint64_t shift_last_ns = 0;
 // encode_bearing_overlay range in bearing_e6 units: (0.01, 359.99] deg.
 static const int32_t BEARING_OVERLAY_MIN_E6 = 10000;
 static const int32_t BEARING_OVERLAY_MAX_E6 = 359990000;
@@ -275,7 +296,7 @@ Reason choose_dr(Context& ctx, uint64_t time,
 // non-nested LOCATION and no fault. Anything not matching passes the original.
 Reason choose_beta(Context& ctx, uint64_t time,
                    const runtime::session_trace::Snapshot& session,
-                   const uint8_t original[48], uint8_t bytes[48], uint8_t* arm) {
+                   const uint8_t original[48], uint8_t bytes[48], uint8_t* arm, uint64_t* frontier_ns) {
     // Only class LOST may receive a DR position. classify() maps every
     // decoded mode 0 to LOST today; this keeps the replacement bound to the
     // class even if classification ever changes (BETA_DECISIONS 1).
@@ -310,6 +331,7 @@ Reason choose_beta(Context& ctx, uint64_t time,
     if (prediction_generation.load(std::memory_order_acquire) != live_generation)
         return EPOCH_MISMATCH;
     *arm = s.diag_arm;
+    *frontier_ns = s.frontier_mono_ns;
     return PASS;
 }
 Reason check_bearing_snapshot(const DrSnapshot& s, const Context& ctx, uint32_t generation, uint64_t time) {
@@ -533,6 +555,12 @@ Mode mode() { return static_cast<Mode>(run_mode.load(std::memory_order_acquire))
 void set_diag(bool on) { diag_on.store(on ? 1u : 0u, std::memory_order_release); }
 bool diag() { return diag_on.load(std::memory_order_acquire) != 0; }
 void set_bearing_overlay(bool on) { bearing_on.store(on ? 1u : 0u, std::memory_order_release); }
+void set_position_shift(bool on) {
+    // The hooks forget the remembered fixes and the table at their next call.
+    if (on) shift_epoch.fetch_add(1, std::memory_order_acq_rel);
+    shift_on.store(on ? 1u : 0u, std::memory_order_release);
+}
+bool position_shift() { return shift_on.load(std::memory_order_acquire) != 0; }
 bool bearing_overlay() { return bearing_on.load(std::memory_order_acquire) != 0; }
 const char* diag_arm_name(DiagArm a) {
     // A20 and S5: beta.12 values, retired (never assigned).
@@ -689,6 +717,152 @@ bool encode_beta_location(const DrSnapshot& in, const uint8_t original[48], uint
     out[40] = in.stopped ? 0 : 1; put32(out + 44, uint32_t(bearing_e6));
     return true;
 }
+// ---- GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md) ----
+struct ShiftGuard {
+    bool held;
+    ShiftGuard() : held(!shift_busy.exchange(1, std::memory_order_acq_rel)) {
+        const unsigned epoch = shift_epoch.load(std::memory_order_acquire);
+        if (held && shift_seen_epoch != epoch) {
+            shift_fix[0] = shift_fix[1] = ShiftFix(); shift_table_ok = false; shift_last_ns = 0;
+            shift_seen_epoch = epoch;
+        }
+    }
+    ~ShiftGuard() { if (held) shift_busy.store(0, std::memory_order_release); }
+};
+// Under the guard. A motion table stays usable for MOTION_TABLE_MAX_AGE_NS
+// whatever happens to its candidate afterwards: it says how the car moved, it
+// claims no position.
+static void shift_keep_table(const DrSnapshot& s, uint32_t generation) {
+    if (s.ready && s.beta && s.speed_check && s.motion_slots > 0 && s.motion_slots <= MOTION_SLOTS &&
+        s.prediction_generation == generation) { shift_table = s; shift_table_ok = true; }
+}
+// Under the guard, POSITION hook: remember a fix and when it was measured.
+static void shift_remember(const Context& ctx, const Observation& event) {
+    if (ctx.position_class != POSITION_FIX || !ctx.decoded || !ctx.coordinates_e7) return;
+    const uint64_t age = gps_fix_age_ns(event.mono_ns, ctx.lds_association);
+    if (event.mono_ns <= age) return;
+    const PositionInput& p = event.position;
+    ShiftFix f = ShiftFix();
+    f.valid = true; f.latitude_e7 = ctx.latitude_e7; f.longitude_e7 = ctx.longitude_e7;
+    f.course_deg = (std::isfinite(p.heading_deg) && p.heading_deg >= 0 && p.heading_deg < 360) ? p.heading_deg : -1;
+    f.speed_mps = (std::isfinite(p.velocity_kmh) && p.velocity_kmh > 0) ? p.velocity_kmh / 3.6 : 0;
+    f.measured_ns = event.mono_ns - age; f.utc_seconds = p.utc_seconds;
+    if (shift_fix[0].valid && shift_fix[0].latitude_e7 == f.latitude_e7 && shift_fix[0].longitude_e7 == f.longitude_e7) {
+        if (shift_fix[0].utc_seconds == f.utc_seconds) {
+            // The same fix polled again: it was measured when it was first seen.
+            if (shift_fix[0].measured_ns <= f.measured_ns) return;
+            f.have_last = shift_fix[0].have_last;
+            f.last_north_m = shift_fix[0].last_north_m; f.last_east_m = shift_fix[0].last_east_m;
+        }
+        // A later fix at the same place (standing, or a receiver that stopped
+        // moving its position) is a measurement of its own, with its own speed.
+    } else shift_fix[1] = shift_fix[0];
+    shift_fix[0] = f;
+}
+static void shift_put(uint8_t bytes[48], double north_m, double east_m) {
+    static const double RAD = 3.14159265358979323846 / 180;
+    double lat = int32_t(get32(bytes + 8)) / 1e7, lon = int32_t(get32(bytes + 12)) / 1e7;
+    lat += north_m / 111320.0; lon += east_m / (111320.0 * std::cos(lat * RAD));
+    put32(bytes + 8, uint32_t(int32_t(::lround(lat * 1e7))));
+    put32(bytes + 12, uint32_t(int32_t(::lround(lon * 1e7))));
+}
+// Under the guard, send hook: move the coordinates in bytes (a remembered fix)
+// by the way the car went since that fix was measured. Returns the source.
+static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], uint32_t* age_ms, uint8_t* why) {
+    static const double RAD = 3.14159265358979323846 / 180;
+    const int32_t la = int32_t(get32(bytes + 8)), lo = int32_t(get32(bytes + 12));
+    ShiftFix* f = 0;
+    for (int k = 0; k < 2 && !f; ++k) if (shift_fix[k].valid) {
+        const int64_t dla = int64_t(la) - shift_fix[k].latitude_e7, dlo = int64_t(lo) - shift_fix[k].longitude_e7;
+        if (dla >= -1 && dla <= 1 && dlo >= -1 && dlo <= 1) f = &shift_fix[k];
+    }
+    if (!f) { *why = SHIFT_WHY_NOT_A_FIX; return SHIFT_NONE; }
+    if (time <= f->measured_ns) { *why = SHIFT_WHY_TIME; return SHIFT_NONE; }
+    const uint64_t age_ns = time - f->measured_ns;
+    const double age = double(age_ns) / 1e9;
+    *age_ms = age_ns / 1000000ULL > UINT32_MAX ? UINT32_MAX : uint32_t(age_ns / 1000000ULL);
+    if (pthread_mutex_trylock(&snapshot_mutex) == 0) {
+        const DrSnapshot s = candidate;
+        pthread_mutex_unlock(&snapshot_mutex);
+        shift_keep_table(s, prediction_generation.load(std::memory_order_acquire));
+    }
+    double north = 0, east = 0;
+    ShiftSource source = SHIFT_NONE;
+    if (f->course_deg < 0) *why = SHIFT_WHY_NO_COURSE;
+    else {
+        const double c = f->course_deg * RAD;
+        const DrSnapshot& t = shift_table;
+        if (shift_table_ok && time >= t.motion_ns && time - t.motion_ns <= MOTION_TABLE_MAX_AGE_NS) {
+            // The table ends at motion_ns: read it at the part of the age
+            // before that, and cover the time since with the wheel speed.
+            const double since = double(time - t.motion_ns) / 1e9;
+            const double u = (age > since ? age - since : 0.0) / (double(MOTION_STEP_NS) / 1e9);
+            const int i = int(u), top = int(t.motion_slots);
+            const double w = u - i;
+            if (i < top || (i == top && w < 1e-6)) {
+                const int j = i < top ? i + 1 : i;
+                double along = t.motion_along_m[i] + (t.motion_along_m[j] - t.motion_along_m[i]) * w;
+                const double cross = t.motion_cross_m[i] + (t.motion_cross_m[j] - t.motion_cross_m[i]) * w;
+                const double h = c + t.motion_turn_rad[i] + (t.motion_turn_rad[j] - t.motion_turn_rad[i]) * w;
+                if (std::isfinite(t.band_now_mps) && t.band_now_mps > 0) along += t.band_now_mps * (age > since ? since : age);
+                north = along * std::cos(h) - cross * std::sin(h); east = along * std::sin(h) + cross * std::cos(h);
+                source = SHIFT_TABLE;
+            } else *why = SHIFT_WHY_TABLE_SHORT;
+        } else *why = SHIFT_WHY_NO_TABLE;
+        if (source == SHIFT_NONE && age_ns <= GPS_LAG_SPEED_AGE_MAX_NS) {
+            const double d = f->speed_mps * age;
+            north = d * std::cos(c); east = d * std::sin(c); source = SHIFT_GPS_SPEED;
+        }
+    }
+    if (source != SHIFT_NONE) {
+        const double ramp = gps_lag_ramp(f->speed_mps * 3.6);
+        north *= ramp; east *= ramp;
+        if (!std::isfinite(north) || !std::isfinite(east) || std::fabs(north) > GPS_LAG_MAX_SHIFT_M ||
+            std::fabs(east) > GPS_LAG_MAX_SHIFT_M) { source = SHIFT_NONE; *why = SHIFT_WHY_RANGE; }
+        else { f->have_last = true; f->last_north_m = north; f->last_east_m = east; }
+    }
+    // Never back to the measured place while the car moves: the last shift
+    // of this fix, or (a new fix without a usable course) the shift of the
+    // send before it, by this fix's share.
+    if (source == SHIFT_NONE && f->have_last) { north = f->last_north_m; east = f->last_east_m; source = SHIFT_HELD; }
+    else if (source == SHIFT_NONE && shift_last_ns && time >= shift_last_ns &&
+             time - shift_last_ns <= MOTION_TABLE_MAX_AGE_NS) {
+        const double ramp = gps_lag_ramp(f->speed_mps * 3.6);
+        north = shift_last_north_m * ramp; east = shift_last_east_m * ramp; source = SHIFT_HELD;
+        f->have_last = true; f->last_north_m = north; f->last_east_m = east;
+    }
+    if (source != SHIFT_NONE) {
+        shift_last_north_m = north; shift_last_east_m = east; shift_last_ns = time;
+        shift_put(bytes, north, east);
+    }
+    return source;
+}
+// A full BETA replacement is as old as its estimate: advance it along its own
+// bearing by its own speed times that age (at most max_snapshot_age_ns).
+static bool shift_replacement(uint8_t bytes[48], uint64_t time, uint64_t frontier_ns, uint32_t* age_ms) {
+    static const double RAD = 3.14159265358979323846 / 180;
+    if (time < frontier_ns) return false;
+    const uint64_t age_ns = time - frontier_ns;
+    *age_ms = uint32_t(age_ns / 1000000ULL);
+    if (!bytes[32] || !bytes[40]) return false;
+    const double d = int32_t(get32(bytes + 36)) / 1000.0 * (double(age_ns) / 1e9);
+    const double b = int32_t(get32(bytes + 44)) / 1e6 * RAD;
+    if (!std::isfinite(d) || !(d >= 0) || d > GPS_LAG_MAX_SHIFT_M) return false;
+    shift_put(bytes, d * std::cos(b), d * std::sin(b));
+    return true;
+}
+// The same boundary as the other BETA changes of a stock LOCATION
+// (choose_stale_speed): not while held, outside the BETA domain or across a
+// session boundary.
+static ShiftWhy shift_gate(const Context& ctx, const runtime::session_trace::Snapshot& session) {
+    if (beta_hold.load(std::memory_order_acquire)) return SHIFT_WHY_HOLD;
+    if (!options.allow_beta || !options.clock || ctx.provenance.domain != Provenance::Domain::BETA)
+        return SHIFT_WHY_PROVENANCE;
+    if (session.result != runtime::session_trace::OBSERVED &&
+        !(session.result == runtime::session_trace::UNOBSERVED && options.sessions_declined))
+        return SHIFT_WHY_SESSION;
+    return SHIFT_OK;
+}
 void position_enter(void* manager, const void* input) {
     const int saved_errno = errno;
     ++tls.depth;
@@ -733,12 +907,13 @@ void position_enter(void* manager, const void* input) {
     // that is current right now, before the revocation below makes it
     // unselectable (BETA_LOSS_SPEED; used only by this POSITION's send).
     const uint32_t before_revoke = generation();
-    bool handover = false;
+    bool handover = false, handover_read = false;
     if (ctx.position_class == POSITION_LOST && mode() == BETA &&
         previous_class.load(std::memory_order_acquire) == int(POSITION_FIX) &&
         pthread_mutex_trylock(&snapshot_mutex) == 0) {
         ctx.handover = candidate;
         pthread_mutex_unlock(&snapshot_mutex);
+        handover_read = true;
         handover = ctx.handover.speed_check && ctx.handover.prediction_generation == before_revoke;
     }
     // Revoke before queuing the observation: async estimator cannot preserve an
@@ -773,6 +948,14 @@ void position_enter(void* manager, const void* input) {
     event.lds_association = ctx.lds_association;
     event.position_class = ctx.position_class;
     event.mono_ns = now();
+    if (shift_on.load(std::memory_order_acquire)) {
+        const ShiftGuard guard;
+        if (guard.held) {
+            // The table of the candidate this POSITION is about to lose.
+            if (handover_read) shift_keep_table(ctx.handover, before_revoke);
+            shift_remember(ctx, event);
+        }
+    }
     if (mode() != OFF) emit(event);
     completion_guard.complete=true;
     errno = saved_errno;
@@ -843,6 +1026,7 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
     // Read once: the diagnostic path below runs only when the owner marker
     // enabled it; it only records (arm, type-21 observation).
     const bool diagnostic = diag_on.load(std::memory_order_acquire) != 0;
+    const bool shifting = shift_on.load(std::memory_order_acquire) != 0;
     if (data) {
         event.type = data->type; event.length = data->length;
         // Decision G: the AA GEAR shape only (type 8, exactly 4 bytes), only
@@ -904,11 +1088,17 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                 // Mode 0: choose_beta also requires class LOST.
                 event.mono_ns = now();
                 uint8_t arm = DIAG_ARM_NONE;
+                uint64_t frontier_ns = 0;
                 event.reason = choose_beta(*ctx, event.mono_ns, event.send_session,
-                                           event.original, replacement, &arm);
+                                           event.original, replacement, &arm, &frontier_ns);
                 if (event.reason == PASS) {
                     event.choice = BETA_REPLACEMENT;
                     if (diagnostic) { ctx->diag_arm = arm; event.diag_arm = arm; }
+                    if (shifting) {
+                        event.shift_ran = true;
+                        if (shift_replacement(replacement, event.mono_ns, frontier_ns, &event.shift_age_ms))
+                            event.shift_source = SHIFT_ESTIMATE_AGE;
+                    }
                 } else if (ctx->handover_ok) {
                     // The reason now says why the speed was not replaced.
                     event.reason = choose_loss_speed(*ctx, event.mono_ns, event.send_session,
@@ -926,6 +1116,33 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                 event.mono_ns = now();
                 event.reason = choose_dr(*ctx, event.mono_ns, event.send_session, replacement);
                 if (event.reason == PASS) event.choice = DR_REPLACEMENT;
+            }
+            // GPS lag shift: a stock position (class FIX, or the frozen fix
+            // of a LOST / NO_FIX_STALE / UTC_STALL send), whatever else this
+            // send changed.
+            if (shifting && current == BETA && ctx && ctx->decoded && ctx->location_count == 1 && !reentrant &&
+                tls.depth == 1 && event.choice != BETA_REPLACEMENT && !fault.load(std::memory_order_acquire) &&
+                (ctx->position_class == POSITION_FIX || ctx->position_class == POSITION_LOST ||
+                 ctx->position_class == POSITION_NO_FIX_STALE || ctx->position_class == POSITION_UTC_STALL)) {
+                if (!event.mono_ns) event.mono_ns = now();
+                event.shift_ran = true;
+                event.shift_why = uint8_t(shift_gate(*ctx, event.send_session));
+                if (event.shift_why == SHIFT_OK) {
+                    const ShiftGuard guard;
+                    if (!guard.held) event.shift_why = SHIFT_WHY_BUSY;
+                    else {
+                        uint8_t moved[48];
+                        std::memcpy(moved, event.choice == ORIGINAL ? event.original : replacement, 48);
+                        event.shift_source = uint8_t(shift_location(event.mono_ns, moved, &event.shift_age_ms,
+                                                                    &event.shift_why));
+                        // Below the ramp the bytes stay the stock's: an ORIGINAL send.
+                        if (event.shift_source != SHIFT_NONE &&
+                            (event.choice != ORIGINAL || std::memcmp(moved, event.original, 48))) {
+                            std::memcpy(replacement, moved, 48);
+                            if (event.choice == ORIGINAL) { event.choice = BETA_POSITION_SHIFT; event.reason = PASS; }
+                        }
+                    }
+                }
             }
             if (event.choice != ORIGINAL) {
                 local = *data; local.payload = replacement; selected = &local;
@@ -946,7 +1163,7 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
     // OEM path itself is seen succeeding again with its own payload.
     if ((event.choice == BETA_REPLACEMENT || event.choice == BETA_SPEED_OVERLAY ||
          event.choice == BETA_BEARING_OVERLAY || event.choice == BETA_STALE_SPEED ||
-         event.choice == BETA_LOSS_SPEED) && result != 0) {
+         event.choice == BETA_LOSS_SPEED || event.choice == BETA_POSITION_SHIFT) && result != 0) {
         // Revoke first: the failed candidate is unselectable even after a
         // later ORIGINAL 0 clears the hold (BETA_DECISIONS 3.6).
         invalidate();

@@ -173,13 +173,15 @@ $(BUILD)/test_beta_cadence: tests/runtime/test_beta_cadence.cpp $(NAVIGATION) $(
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_stale_speed: tests/runtime/test_stale_speed.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_position_shift: tests/runtime/test_position_shift.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_tunnel_map_switch: tests/runtime/test_tunnel_map_switch.cpp src/runtime/tunnel_map_switch.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_tunnel_map_switch.cpp -o $@
 $(BUILD)/test_proc_mem: tests/runtime/test_proc_mem.cpp src/runtime/proc_mem.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_proc_mem.cpp -o $@
 $(BUILD)/test_worker_thread: tests/runtime/test_worker_thread.cpp src/runtime/worker_thread.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_worker_thread.cpp -pthread -o $@
-test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed test-request-publication test-journal-boundaries
+test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed $(BUILD)/test_position_shift test-request-publication test-journal-boundaries
 	$(BUILD)/test_worker_thread
 	$(BUILD)/test_g3
 	$(BUILD)/test_acc_cap
@@ -188,6 +190,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_proc_mem
 	$(BUILD)/test_beta_cadence
 	$(BUILD)/test_stale_speed
+	$(BUILD)/test_position_shift
 	@set -e; for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do $(BUILD)/test_runtime_lds_association $$scenario; done
 	$(BUILD)/test_assist_worker
 	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_runtime_assist $$scenario; done
@@ -223,7 +226,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 # Shared runtime tests and the native physical lane use the same drive lists.
 .PHONY: test-stepped-beta test-stepped-g3-send test-stepped-shadow
 test-stepped-beta: $(BUILD)/test_worker_beta
-	@set -e; for case in main main_no_reverse contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
+	@set -e; for case in main main_no_reverse gps_lag contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
 
 test-stepped-g3-send: $(BUILD)/test_worker_beta
 	@set -e; for case in g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done

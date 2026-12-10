@@ -137,7 +137,11 @@ public:
                  // speed was replaced, first mode-0 sends whose speed was
                  // replaced, first mode-0 sends that left as stock.
                  check_publications, stale_speed_sends, stale_speed_nonzero,
-                 loss_speed_sends, loss_speed_nonzero, loss_first_stock;
+                 loss_speed_sends, loss_speed_nonzero, loss_first_stock,
+                 // GPS lag shift: sends whose only change was the moved
+                 // coordinates (choice 9) and their non-zero results; sends
+                 // of any choice by what moved them (adapter::ShiftSource 1..4).
+                 shift_sends, shift_nonzero, shift_by_source[5];
     };
     explicit BetaController(BetaShared& shared)
         : shared_(shared),profile_(beta_profile_tunnel()),state_(BETA_DISABLED),reason_("not_enabled"),withdrawn_ns_(0),
@@ -152,7 +156,7 @@ public:
           last_position_ns_(0),last_send_ns_(0),position_gap_(false),send_gap_(false),
           position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0),
           cadence_hold_(false),cadence_reset_due_(false),cadence_gap_start_(0),cadence_fenced_at_(0),
-          cadence_epoch_(0),stale_speed_on_(true),check_published_(false),old_names_(false),
+          cadence_epoch_(0),stale_speed_on_(true),position_shift_on_(false),check_published_(false),old_names_(false),
           loss_pending_(false),loss_t_(0),loss_stock_kmh_(NAN),loss_wheel_kmh_(NAN),loss_choice_(-1),
           loss_reason_(-1),last_fix_kmh_(NAN),first_bearing_(NAN),last_fix_ns_(0) {}
     BetaState state() const { return state_; }
@@ -172,6 +176,14 @@ public:
     bool set_stale_speed(bool on) {
         if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
         stale_speed_on_=on;return true;
+    }
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): the speed_check
+    // candidate also carries the motion table. Off by default; the worker
+    // turns it on unless the owner marker gpslag-off exists. Only before
+    // enable().
+    bool set_position_shift(bool on) {
+        if(state_!=BETA_DISABLED || strcmp(reason_,"not_enabled")) return false;
+        position_shift_on_=on;return true;
     }
     // Replay/test hook (replay_beta --summary-names old, the G11 comparison
     // with 1.0.15): the beta_summary/beta_state names before 2026-11-25
@@ -269,7 +281,11 @@ public:
             loss_wheel_kmh_=o.choice==adapter::BETA_LOSS_SPEED?sent*0.0036:NAN;
             if(o.choice==adapter::ORIGINAL)++counters_.loss_first_stock;
         }
-        if(o.choice==adapter::BETA_REPLACEMENT) {
+        if(o.shift_source>adapter::SHIFT_NONE && o.shift_source<=adapter::SHIFT_ESTIMATE_AGE)
+            ++counters_.shift_by_source[o.shift_source];
+        if(o.choice==adapter::BETA_POSITION_SHIFT) {
+            ++counters_.shift_sends;if(o.result)++counters_.shift_nonzero;
+        } else if(o.choice==adapter::BETA_REPLACEMENT) {
             ++counters_.replaced_sends;if(o.result)++counters_.replaced_nonzero;
         } else if(o.choice==adapter::BETA_SPEED_OVERLAY) {
             ++counters_.speed_overlay_sends;if(o.result)++counters_.speed_overlay_nonzero;
@@ -438,7 +454,7 @@ private:
     // Stale speed check: switch (replay/test only), whether the slot holds
     // our candidate; the pending
     // beta_loss row (first mode-0 send of a loss) and the newest FIX speed.
-    bool stale_speed_on_,check_published_,old_names_;
+    bool stale_speed_on_,position_shift_on_,check_published_,old_names_;
     bool loss_pending_;
     uint64_t loss_t_;
     double loss_stock_kmh_,loss_wheel_kmh_;
@@ -882,6 +898,11 @@ private:
             s.band_now_mps=(sp.stopped?0.0:sp.speed_mps)*scale;
             // No position, bearing or accuracy claim; qualified flags stay false.
             s.ready=true;s.beta=true;s.speed_check=true;
+            if(position_shift_on_) {
+                const int slots=nav.motion_table(now,s.motion_along_m,s.motion_cross_m,s.motion_turn_rad,
+                                                 adapter::MOTION_SLOTS);
+                s.motion_ns=now;s.motion_slots=uint8_t(slots>0?slots:0);
+            }
             if(!adapter::publish_snapshot(s))skip="publish_rejected";
             else { ++counters_.check_publications;check_published_=true;return; }
         }
@@ -959,7 +980,20 @@ private:
                        (unsigned long long)c.stale_speed_sends,(unsigned long long)c.stale_speed_nonzero,
                        (unsigned long long)c.loss_speed_sends,(unsigned long long)c.loss_speed_nonzero,
                        (unsigned long long)c.loss_first_stock);
-        if(n<0 || n>=200) out[0]=0;
+        if(n<0 || n>=200) { out[0]=0;n=0; }
+        // GPS lag shift, only once a send was moved: "position_shift":[sends
+        // whose only change was the coordinates (choice 9), their non-zero
+        // results, sends moved by the motion table, by the fix's GPS speed,
+        // kept at their last shift, replacements advanced by their age].
+        const unsigned long long moved=c.shift_by_source[1]+c.shift_by_source[2]+c.shift_by_source[3]+
+            c.shift_by_source[4];
+        if(c.shift_sends || moved) {
+            const int m=snprintf(out+n,size_t(200-n),",\"position_shift\":[%llu,%llu,%llu,%llu,%llu,%llu]",
+                       (unsigned long long)c.shift_sends,(unsigned long long)c.shift_nonzero,
+                       (unsigned long long)c.shift_by_source[1],(unsigned long long)c.shift_by_source[2],
+                       (unsigned long long)c.shift_by_source[3],(unsigned long long)c.shift_by_source[4]);
+            if(m<0 || m>=200-n) out[n]=0;
+        }
     }
     static void number_or_null(double v,char out[48]) {
         if(std::isfinite(v) && v>=0)snprintf(out,48,"%.17g",v);else strcpy(out,"null");

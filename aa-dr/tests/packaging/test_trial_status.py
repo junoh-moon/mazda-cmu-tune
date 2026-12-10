@@ -385,6 +385,19 @@ exec "$MX5DR_REAL_OD" "$@"
         marker.rmdir()
         self.assertIn('acc_cap_marker=absent', self.run_status().stdout)
 
+    def test_gps_lag_marker(self):
+        # GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): no menu; any
+        # marker type is present (off).
+        self.assertIn('gps_lag_marker=absent', self.run_status().stdout)
+        marker = self.base / 'gpslag-off'
+        marker.write_text('')
+        self.assertIn('gps_lag_marker=present', self.run_status().stdout)
+        marker.unlink()
+        marker.mkdir()
+        self.assertIn('gps_lag_marker=present', self.run_status().stdout)
+        marker.rmdir()
+        self.assertIn('gps_lag_marker=absent', self.run_status().stdout)
+
     def test_g3_garage_marker(self):
         # Menu 12 G3 garage heading (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md):
         # any marker type is present (off).

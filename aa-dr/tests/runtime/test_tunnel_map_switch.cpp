@@ -54,6 +54,19 @@ int main(void) {
     assert(R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME));
     rmdir((root + "/low-gyro-off").c_str());
     assert(R::owner_off_marker(0, R::LOW_GYRO_OFF_NAME) && R::owner_off_marker(root.c_str(), 0));
+    // The GPS lag shift marker (validation/GPS_LAG_SHIFT_2026-12-11.md): the
+    // same reader under its own name; anything but a definitely absent marker
+    // leaves every position as before the shift.
+    assert(!strcmp(R::GPS_LAG_OFF_NAME, "gpslag-off"));
+    assert(!R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME));
+    write_file(root + "/gpslag-off", "", 0);
+    assert(R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME) && !R::tunnel_map_off_marker(root.c_str()) &&
+           !R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME));
+    unlink((root + "/gpslag-off").c_str());
+    assert(mkdir((root + "/gpslag-off").c_str(), 0700) == 0);
+    assert(R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME));
+    rmdir((root + "/gpslag-off").c_str());
+    assert(R::owner_off_marker(0, R::GPS_LAG_OFF_NAME));
     // Cleanup.
     unlink((root + "/file").c_str());
     rmdir(root.c_str());

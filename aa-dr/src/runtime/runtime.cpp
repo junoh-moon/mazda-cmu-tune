@@ -332,7 +332,7 @@ bool format_observation(char* line,size_t capacity,const A::Observation& o) {
     // band low, band high, wheel mm/s] (every fix's band is in its fix1 row);
     // the first LOCATION of a loss carries "loss_first":true. Other rows are
     // unchanged.
-    char check[96]="";
+    char check[160]="";
     if(o.speed_check==A::SPEED_CHECK_STALE) {
       const int32_t stock=o.has_payload && o.original[32]?int32_t(uint32_t(o.original[36])|(uint32_t(o.original[37])<<8)|
           (uint32_t(o.original[38])<<16)|(uint32_t(o.original[39])<<24)):-1;
@@ -340,6 +340,16 @@ bool format_observation(char* line,size_t capacity,const A::Observation& o) {
                int(o.band_lo_e3),int(o.band_hi_e3),int(o.wheel_e3));
     }
     if(o.loss_first)strcat(check,",\"loss_first\":true");
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md), only while it is
+    // on and considered this LOCATION: "ps":[what moved the coordinates
+    // (0 nothing, 1 motion table, 2 the fix's GPS speed, 3 the last shift
+    // kept, 4 a replacement advanced by its age), age of the fix or estimate
+    // in ms, why not the table / why nothing (adapter::ShiftWhy)].
+    if(o.shift_ran) {
+      const size_t used=strlen(check);
+      snprintf(check+used,sizeof check-used,",\"ps\":[%u,%u,%u]",unsigned(o.shift_source),
+               unsigned(o.shift_age_ms),unsigned(o.shift_why));
+    }
     n=snprintf(line,capacity,
       "{\"kind\":\"send\",\"call\":%u,\"generation\":%u,\"mono_ns\":%llu,\"mode\":%d,"
       "\"type\":%u,\"length\":%u,\"choice\":%u,\"reason\":%u,\"result\":%d,"
@@ -1853,6 +1863,15 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   // Low-speed gyro owner marker (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md), read once.
   navigation.set_low_speed_gyro(!mx5::runtime::owner_off_marker(root,mx5::runtime::LOW_GYRO_OFF_NAME));
   mx5::runtime::BetaController beta(beta_shared);
+  // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): on unless the
+  // owner marker gpslag-off exists (or its state is unreadable), read once.
+  // The adapter switch never outlives this worker.
+  const bool position_shift=beta_core && !mx5::runtime::owner_off_marker(root,mx5::runtime::GPS_LAG_OFF_NAME);
+  struct ShiftOffOnExit { ~ShiftOffOnExit() { A::set_position_shift(false); } } shift_off_on_exit;
+  (void)shift_off_on_exit;
+  navigation.set_position_shift(position_shift);
+  beta.set_position_shift(position_shift);
+  A::set_position_shift(position_shift);
   // Tunnel reporting ceiling off switch (owner menu 10, runtime/acc_cap.h):
   // read once; present = the beta.12 numbers (40 m ceiling, stopped rule).
   const bool acc_cap_off=beta_requested && mx5::runtime::acc_cap_off_marker(root);
@@ -1923,12 +1942,13 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   // (BETA, no g3-off marker); one window per worker, never re-armed.
   mx5::runtime::G3Send g3_send;
   g3_send.start(g3.active(),g3.garage());
-  char g3_fields[160]="";
+  char g3_fields[200]="";
   if(beta_requested) {
     g3.boot_fields(g3_fields,sizeof g3_fields);
     // The tunnel reporting ceiling of this boot (0: off by acc-cap-off).
     const size_t used=strlen(g3_fields);
-    snprintf(g3_fields+used,sizeof g3_fields-used,",\"acc_cap_m\":%.4g",beta.profile().tunnel_report_cap_m);
+    snprintf(g3_fields+used,sizeof g3_fields-used,",\"acc_cap_m\":%.4g,\"gps_lag_shift\":%s",
+             beta.profile().tunnel_report_cap_m,position_shift?"true":"false");
   }
   if(config.mode==4 || beta_requested) {
     snprintf(line,sizeof line,

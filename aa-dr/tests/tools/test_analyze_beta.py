@@ -699,6 +699,96 @@ class BetaAnalyzeTests(unittest.TestCase):
         self.assertIn("speed_check_payload_mismatch",
                       self.codes(self.audit(self.stale_drive(extra_byte=True)), "violation"))
 
+    def shift_drive(self, north_m=20.0, ps=(1, 1250, 0), extra_byte=False, **changes):
+        """drive() with the GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md):
+        the FIX send of call 1 moved north by north_m (choice 9, class FIX)."""
+        rows = drive()
+        fix = original_payload()
+        out = bytearray(fix)
+        put32(out, 8, round((LAT + north_m * M_LAT) * 1e7), True)
+        if extra_byte:
+            out[40] = 1
+        for row in rows:
+            if row["kind"] == "send" and row["call"] == 1:
+                row.update(choice=9, outgoing_hex=bytes(out).hex(), **{"class": 2})
+                if ps is not None:
+                    row["ps"] = list(ps)
+                row.update(changes)
+        return rows
+
+    def test_position_shift_send_is_accepted_and_counted(self):
+        rows = self.shift_drive()
+        rows[1:1] = [dict(kind="shadow_boot", mono_ns=12, domain="model", source="test", active=True, assist_ready=False,
+                          acc_cap_m=40, gps_lag_shift=True)]
+        for row in rows:
+            if row["kind"] == "beta_summary":
+                row["position_shift"] = [1, 0, 1, 0, 0, 0]
+        report = self.audit(rows)
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        beta = report["beta"]
+        self.assertEqual(report["send_choices"]["BETA_POSITION_SHIFT"], 1)
+        self.assertEqual((beta["position_shift_sends"], beta["position_shift_nonzero"]), (1, 0))
+        self.assertEqual(beta["position_shift_sources"], {"table": 1})
+        self.assertEqual(beta["last_summary"]["position_shift"], [1, 0, 1, 0, 0, 0])
+        report = self.audit(self.shift_drive(result=-1))
+        self.assertEqual(report["beta"]["position_shift_nonzero"], 1)
+        # Old journals: no position shift keys in the report.
+        self.assertNotIn("position_shift_sends", self.audit(drive())["beta"])
+
+    def test_position_shift_send_violations(self):
+        def violations(rows):
+            return self.codes(self.audit(rows), "violation")
+        self.assertIn("position_shift_without_ps", violations(self.shift_drive(ps=None)))
+        self.assertIn("position_shift_payload_mismatch", violations(self.shift_drive(extra_byte=True)))
+        self.assertIn("position_shift_payload_mismatch", violations(self.shift_drive(north_m=0.0)))
+        self.assertIn("position_shift_out_of_range", violations(self.shift_drive(north_m=300.0)))
+        self.assertNotIn("position_shift_out_of_range", violations(self.shift_drive(north_m=240.0)))
+        rows = self.shift_drive()
+        rows[0] = boot(mode=4)
+        self.assertIn("beta_without_beta_config", violations(rows))
+        self.assertIn("beta_nonpass_reason", violations(self.shift_drive(reason=8)))
+        self.assertIn("position_shift_wrong_class", violations(self.shift_drive(**{"class": 4})))
+        self.assertIn("position_shift_wrong_class", violations(self.shift_drive(mode=0)))
+        self.assertIn("position_shift_source_mismatch", violations(self.shift_drive(ps=(0, 1250, 9))))
+        self.assertIn("position_shift_source_mismatch", violations(self.shift_drive(ps=(4, 1250, 0))))
+        for bad in ([1, -1, 0], [1, 2], "x", [True, 0, 0], [5, 0, 0], [1, 0, 11]):
+            with self.subTest(ps=bad):
+                self.assertIn("position_shift_bad_ps", violations(self.shift_drive(ps=bad)))
+
+    def test_position_shift_on_other_choices(self):
+        # Choice 7 with the shift: coordinates may move too.
+        def stale_shift(ps):
+            rows = self.stale_drive()
+            for row in rows:
+                if row["kind"] == "send" and row["call"] == 1:
+                    out = bytearray.fromhex(row["outgoing_hex"])
+                    put32(out, 8, round((LAT + 20 * M_LAT) * 1e7), True)
+                    row["outgoing_hex"] = bytes(out).hex()
+                    if ps is not None:
+                        row["ps"] = list(ps)
+            return rows
+        report = self.audit(stale_shift((1, 1250, 0)))
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        self.assertIn("speed_check_payload_mismatch", self.codes(self.audit(stale_shift(None)), "violation"))
+        self.assertIn("position_shift_source_mismatch",
+                      self.codes(self.audit(stale_shift((4, 1250, 0))), "violation"))
+        # Choice 0: "ps" source 0 is fine, moved coordinates are not.
+        rows = drive()
+        self.replace_send(rows, 1, ps=[0, 1250, 6], **{"class": 2})
+        report = self.audit(rows)
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        rows = self.shift_drive(choice=0)
+        self.assertIn("original_payload_changed", self.codes(self.audit(rows), "violation"))
+        # Choice 3: advanced by its age (source 4) only.
+        rows = drive()
+        self.replace_send(rows, 3, ps=[4, 500, 0])
+        report = self.audit(rows)
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        self.assertEqual(report["beta"]["position_shift_sources"], {"estimate_age": 1})
+        rows = drive()
+        self.replace_send(rows, 3, ps=[1, 500, 0])
+        self.assertIn("position_shift_source_mismatch", self.codes(self.audit(rows), "violation"))
+
     def test_overlay_text_report(self):
         self.path.write_text("".join(json.dumps(row) + "\n" for row in nofix_drive()))
         out = io.StringIO()

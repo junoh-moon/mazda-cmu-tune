@@ -288,6 +288,11 @@ if [ -e "$BASE/tunnels-v1.bin" ] || [ -L "$BASE/tunnels-v1.bin" ]; then
     fi
 fi
 echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$tunnel_map_db_bytes (read at CMU start; marker present or database missing/unreadable = ordinary tunnel DR)"
+# GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): ON by default for
+# BETA; a marker of any type leaves every position as the receiver reported it.
+gps_lag_marker=absent
+if [ -e "$BASE/gpslag-off" ] || [ -L "$BASE/gpslag-off" ]; then gps_lag_marker=present; fi
+echo "gps_lag_marker=$gps_lag_marker (read at CMU start; present = positions not moved to the present)"
 # Owner switch of the G3 garage heading carry (menu 12; default ON: menu 1
 # clears the marker, validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md); read once
 # at start. Any marker type counts as present (beta.16 G3 rules).

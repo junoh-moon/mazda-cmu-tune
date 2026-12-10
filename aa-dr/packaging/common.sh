@@ -422,8 +422,10 @@ prune_backup_sets() {
 # validation/TUNNEL_MAP_STEER_2026-11-14.md) has no menu: a file of that name
 # in the package directory turns the map off; menu 1 clears it. low-gyro-off
 # (low-speed gyro in GPS outages, default ON,
-# validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way.
-OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off'
+# validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way,
+# and so does gpslag-off (GPS lag shift: positions moved to where the car is
+# now, default ON, validation/GPS_LAG_SHIFT_2026-12-11.md).
+OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off gpslag-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).

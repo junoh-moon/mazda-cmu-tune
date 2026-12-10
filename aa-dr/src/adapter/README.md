@@ -190,6 +190,24 @@ a hold (`HELD`) that only an ORIGINAL LOCATION send returning 0 clears; both
 transitions call the optional `beta_event` hook. This is host/QEMU-tested logic,
 not vehicle or phone validation.
 
+GPS lag shift (`set_position_shift(true)`, worker only; default of the product
+unless the owner marker `gpslag-off` exists;
+[record](../../validation/GPS_LAG_SHIFT_2026-12-11.md)): in `Mode::BETA` a
+LOCATION whose POSITION is a GPS fix leaves with only latitude and longitude
+(bytes 8..15) moved from where the receiver measured the fix
+(`gps_fix_age_ns` before its POSITION hook) to where the car is at the send.
+The way comes from the motion table of the speed_check snapshot
+(`DrSnapshot::motion_*`, at most `MOTION_TABLE_MAX_AGE_NS` old), else from the
+fix's GPS speed and course, else the last shift is kept; `gps_lag_ramp` scales
+it by the fix's GPS speed and `GPS_LAG_MAX_SHIFT_M` bounds it. A send that
+nothing else changed is choice `BETA_POSITION_SHIFT` (9); the speed and bearing
+overlays (4, 6, 7, 8) keep their choice and take the same shift; a replacement
+(3) is advanced by its payload speed over its own age. The hold, provenance
+and session conditions are those of a replacement, and a shifted send that
+returns non-zero sets the hold. `Observation::shift_ran`, `shift_source`,
+`shift_age_ms` and `shift_why` say what happened. With the shift off no byte
+and no Observation field differs from the build before it.
+
 ## Exact backend evidence and restrictions
 
 * BLM SHA-256: `10e7235bfce075b44c1a8ffc99bbc9b63af85d9262df868ca1874ec36d8d3b71`.

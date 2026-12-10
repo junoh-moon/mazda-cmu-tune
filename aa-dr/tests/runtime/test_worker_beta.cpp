@@ -213,8 +213,15 @@ struct Call { unsigned ms;int mode;bool replaced,overlay;int32_t result;uint32_t
               uint64_t sent_ns;uint8_t sent_bytes[48];
               // Stale speed check (validation/STALE_SPEED_2026-11-25.md): a
               // speed-only send of a mode-0 (choice 8) or FIX (choice 7) call.
-              bool loss_speed,stale_speed; };
+              bool loss_speed,stale_speed;
+              // GPS lag shift: how far north the coordinates left from the
+              // stock ones (0: not moved); sent_bytes holds what left.
+              double shift_m; };
 static std::vector<Call> calls;
+// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md). Only the scenario
+// gps_lag runs with it (the product default); every other scenario runs with
+// the owner marker gpslag-off.
+static bool lag_shift_on=false;
 static int manager;
 static double kmh=36;
 static void* storage_a=&manager;
@@ -409,6 +416,21 @@ static bool oem_call(unsigned ms,int mode,bool stored=false,bool mismatched_loca
     const int32_t result=A::send_vehicle_data(storage,&data);
     A::position_leave();
     assert(sent_type==1);
+    // GPS lag shift: a stock position may leave with only its coordinates
+    // (8..15) moved to where the car is now. That move is judged on its own
+    // (Call::shift_m); the stock coordinates are put back here so that the
+    // checks below, written before the shift, judge the rest of the send. A
+    // dead-reckoned replacement (it sets hasAccuracy, 16) is not such a send.
+    uint8_t left[48];memcpy(left,sent,48);
+    double shift_m=0;
+    if(memcmp(sent+8,original+8,8) && sent[16]==original[16] && !memcmp(sent+20,original+20,4)) {
+        assert(lag_shift_on && !stored);
+        // The fixes head north: the move is along the meridian (a few cm of
+        // yaw noise aside).
+        assert(abs(int32_t(get32(sent+12))-int32_t(get32(original+12)))<=20);
+        shift_m=(int32_t(get32(sent+8))-int32_t(get32(original+8)))/1e7*111320.0;
+        memcpy(sent+8,original+8,8);
+    }
     bool replaced=memcmp(sent,original,48)!=0;
     const bool overlay=replaced && stored;
     // Only hasSpeed (32) and speed (36..39) changed on a non-stored call: the
@@ -424,8 +446,8 @@ static bool oem_call(unsigned ms,int mode,bool stored=false,bool mismatched_loca
     for(unsigned i=0;i<48 && bearing;++i)if(i!=40 && !(i>=44 && i<48) && sent[i]!=original[i])bearing=false;
     if(replaced && !stored && mode!=0)assert(bearing && sent[40]==1);
     Call c={ms,mode,replaced && !overlay && !bearing,overlay,result,get32(sent+20),get32(sent+36),bearing || stored_bearing,get32(sent+44),
-            clock_ns(0),{0},loss_speed,stale_speed};
-    memcpy(c.sent_bytes,sent,48);
+            clock_ns(0),{0},loss_speed,stale_speed,shift_m};
+    memcpy(c.sent_bytes,left,48);
     calls.push_back(c);
     if(speed_only)return false;   // not a DR replacement (counted through calls[].loss_speed)
     if(bearing)return true;
@@ -590,7 +612,15 @@ int main(int argc,char** argv) {
     // the file silently (no diag_boot/diag_episode row, no "diag" send field,
     // the product 25 m ceiling on every replaced send).
     const bool stale_diag=std::string(argv[1])=="budget_stale_diag";
-    const std::string scenario=no_reverse?std::string("main"):(cap_off||stale_diag)?std::string("budget"):std::string(argv[1]);
+    // gps_lag (validation/GPS_LAG_SHIFT_2026-12-11.md): the main drive at the
+    // product default, the GPS lag shift on. Every check of main holds (the
+    // stock coordinates are put back in oem_call), and the moved sends, their
+    // journal rows and the counters are checked on top. Every other scenario
+    // runs with the owner marker gpslag-off and must see no moved send, so
+    // the marker gives the sends of the time before the shift.
+    const bool lag_on=std::string(argv[1])=="gps_lag";
+    lag_shift_on=lag_on;
+    const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):std::string(argv[1]);
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||
            scenario=="nofix_rearm"||scenario=="cadence_gap"||scenario=="cadence_gap_speed"||
@@ -633,6 +663,8 @@ int main(int argc,char** argv) {
     const std::string logs=std::string(root)+"/logs";
     assert(!mkdir(logs.c_str(),0700));
     if(cap_off) { const int fd=open((std::string(root)+"/acc-cap-off").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
+    const std::string lag_marker=std::string(root)+"/"+mx5::runtime::GPS_LAG_OFF_NAME;
+    if(!lag_on) { const int fd=open(lag_marker.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
     if(stale_diag) {
         const int fd=open((std::string(root)+"/diag").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
         assert(fd>=0 && write(fd,"on\n",3)==3);close(fd);
@@ -854,6 +886,7 @@ int main(int argc,char** argv) {
         unlink((logs+"/"+mx5::runtime::G3_STORE_NAME).c_str());
         if(scenario=="g3_token_dir")rmdir(token_file.c_str());else unlink(token_file.c_str());
         unlink((logs+"/"+mx5::runtime::G3_WORKER_BOOT_NAME).c_str());
+        unlink(lag_marker.c_str());
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
         puts("BETA runtime wiring checks passed");
         return 0;
@@ -1695,6 +1728,7 @@ int main(int argc,char** argv) {
             if(rmdir(path.c_str()))unlink(path.c_str());
         }
         closedir(d);
+        unlink(lag_marker.c_str());
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
         if(stepped_motion_result(sequence))return 77;
         puts("G3 bearing send runtime checks passed");
@@ -1737,6 +1771,61 @@ int main(int argc,char** argv) {
     for(size_t i=0;i<rows.transitions.size();++i)printf("  %s\n",rows.transitions[i].c_str());
     fflush(stdout);
     assert(rows.boot_beta_ok==1);
+    {
+        // GPS lag shift. The boot row says whether it is on; a moved send
+        // whose only change is the coordinates is choice 9; every LOCATION
+        // the shift considered says what moved it and how old the fix was
+        // ("ps":[source, age ms, why]); the summary counts them.
+        unsigned moved_calls=0,moved_only=0,rows9=0,rows_ps=0,rows_moved=0,boot_on=0,boot_off=0,summary_rows=0;
+        unsigned long long summary_first=0;
+        for(size_t i=0;i<calls.size();++i)if(calls[i].shift_m!=0) {
+            ++moved_calls;
+            assert(!calls[i].replaced && !calls[i].overlay);
+            if(!calls[i].loss_speed && !calls[i].stale_speed && !calls[i].bearing)++moved_only;
+            // Forward, and never further than the car goes in the 2.6 s a
+            // fix can be old at the hook (0.60 s + at most 2 s of wait).
+            assert(calls[i].shift_m>0 && calls[i].shift_m<kmh/3.6*2.6+1.0);
+        }
+        for(size_t i=0;i<rows.lines.size();++i) {
+            const std::string& l=rows.lines[i];
+            if(has_text(l,"\"gps_lag_shift\":true"))++boot_on;
+            if(has_text(l,"\"gps_lag_shift\":false"))++boot_off;
+            const size_t at=l.find("\"position_shift\":[");
+            if(has_text(l,"\"kind\":\"beta_summary\"") && at!=std::string::npos) {
+                ++summary_rows;summary_first=strtoull(l.c_str()+at+18,0,10);
+            }
+            if(!has_text(l,"\"kind\":\"send\""))continue;
+            const size_t ps=l.find("\"ps\":[");
+            if(ps!=std::string::npos) {
+                ++rows_ps;
+                unsigned source=9,age=0,why=99;
+                assert(sscanf(l.c_str()+ps,"\"ps\":[%u,%u,%u]",&source,&age,&why)==3 && source<=4 && why<=10);
+                if(source>=1 && source<=3)++rows_moved;
+                // A fix is 0.60 s old at the least; an estimate at most 1 s.
+                if(source==1 || source==2)assert(age>=600 && age<=3500);
+                if(source==4)assert(has_text(l,"\"choice\":3,") && age<=1000);
+            }
+            if(has_text(l,"\"choice\":9,")) {
+                ++rows9;
+                assert(ps!=std::string::npos && has_text(l,"\"reason\":0,") && has_text(l,"\"mode\":1,"));
+                assert(field(l,"original_hex")!=field(l,"outgoing_hex"));
+                // Only the coordinates (hex 16..31) differ from the stock bytes.
+                const std::string a=field(l,"original_hex"),b=field(l,"outgoing_hex");
+                assert(a.size()==96 && b.size()==96 && a.substr(0,16)==b.substr(0,16) && a.substr(32)==b.substr(32));
+            }
+        }
+        printf("%s: gps lag shift %s: moved calls=%u (coordinates only %u) rows choice9=%u ps=%u summary rows=%u first=%llu\n",
+               argv[1],lag_on?"on":"off (marker)",moved_calls,moved_only,rows9,rows_ps,summary_rows,summary_first);
+        if(lag_on) {
+            assert(boot_on==1 && !boot_off);
+            // Every FIX send of the drive at 36 km/h is moved: more than ten.
+            assert(moved_only>10 && rows9==moved_only && rows_moved>=moved_calls && rows_ps>=rows_moved);
+            assert(summary_rows>=1 && summary_first>=1 && summary_first<=rows9);
+        } else {
+            assert(boot_off==1 && !boot_on);
+            assert(!moved_calls && !rows9 && !rows_ps && !summary_rows);
+        }
+    }
     assert(rows.replaced_rows==replaced_total+double_send_replaced && !rows.replaced_bad_mode);
     assert(rows.overlay_rows==overlay_total);
     if(scenario=="main") {
@@ -2324,6 +2413,7 @@ int main(int argc,char** argv) {
     // Lazy token (garage carry on): every garage-on worker start marks its boot.
     unlink((logs+"/"+mx5::runtime::G3_WORKER_BOOT_NAME).c_str());
     if(cap_off)unlink((std::string(root)+"/acc-cap-off").c_str());
+    unlink(lag_marker.c_str());
     if(stale_diag)unlink((std::string(root)+"/diag").c_str());
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);

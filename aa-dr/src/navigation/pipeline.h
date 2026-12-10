@@ -356,6 +356,14 @@ public:
     // Stale stock speed check input: the band of [from_ns, to_ns] (SpeedBand).
     // Only with a BETA-enabled MODEL pipeline; a reset clears it.
     SpeedBand speed_band(uint64_t from_ns, uint64_t to_ns) const;
+    // GPS lag shift: the way (north, east, m) the car went over [now - age,
+    // now], heading the direction of travel at now. False without a complete
+    // wheel history of that time.
+    bool motion_since(uint64_t now,uint64_t age_ns,double heading_rad,double* north_m,double* east_m) const;
+    // The heading change over [from, now]. The yaw history ends up to a few
+    // hundred ms before the worker's now: its newest rate stands for that rest
+    // (at most 0.5 s). 0 without a complete history.
+    double motion_turn(uint64_t from,uint64_t now) const;
     bool beta_enabled() const { return beta_enabled_; }
     BetaAnchorGate beta_gate() const { return beta_gate_; }
     mx5_dr_result beta_core_result() const { return beta_core_result_; }
@@ -449,6 +457,21 @@ public:
     // on by default; the owner marker low-gyro-off (read once at worker
     // start) turns it off, which is the 1.0.9 outage heading exactly.
     void set_low_speed_gyro(bool on) { low_gyro_on_=on; }
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md; off by default,
+    // the worker turns it on unless the owner marker gpslag-off exists). On: a
+    // BETA anchor starts where the car is when its fix arrives, not where the
+    // receiver measured it (adapter::gps_fix_age_ns earlier), the M3 entry
+    // comparison uses the same moved fix, and tunnel_lock matches the map
+    // with the measured fix and adds the move to the along-chain position.
+    void set_position_shift(bool on) { position_shift_on_=on; }
+    bool position_shift() const { return position_shift_on_; }
+    // The motion table of adapter::DrSnapshot at now: slot k (1..slots) is the
+    // way over the last k * adapter::MOTION_STEP_NS (wheel band mean, scaled
+    // to GPS units, turned by the yaw since each piece) in the frame of the
+    // heading at now, and the yaw over it. Returns the number of valid slots
+    // (0: no wheel history; a wheel gap > 0.5 s ends the table there). Each
+    // array holds slots + 1 values; value 0 is zero.
+    int motion_table(uint64_t now,float* along_m,float* cross_m,float* turn_rad,int slots) const;
     int tunnel_mode() const { return tunnel_.mode; }
     GpsAnchorGate anchor_gate() const { return gps_wheel_.gate(); }
     mx5_dr_context context() const { return core_.estimate.context; }
@@ -611,6 +634,11 @@ private:
     // second), accepted by the BETA gate or not: the lock's fix-age gate.
     uint64_t tunnel_fix_ns_, tunnel_fix_utc_;
     bool low_gyro_on_;
+    // GPS lag shift: the measured fix of the newest anchor when that anchor
+    // was moved (shift_anchor_id_ 0: it was not) and the move along its heading.
+    bool position_shift_on_;
+    uint64_t shift_anchor_id_;
+    double shift_raw_lat_,shift_raw_lon_,shift_along_m_;
     mx5_dr_core sensor_core_;   // sensor-only shadow of a locked outage (record only)
     void tunnel_lock(const adapter::Observation&);
     double tunnel_steer(const mx5_dr_interval&,double sensor_rate);

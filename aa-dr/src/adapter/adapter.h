@@ -31,9 +31,59 @@ enum Mode { OFF = 0, OBSERVE = 1, SCRUB_STALE = 2, ASSIST = 3, BETA = 4 };
 // LOST), which no dead-reckoned candidate can reach yet; only hasSpeed (32)
 // and speed_e3 (36..39) take the wheel speed of the speed_check candidate
 // that was current when the loss was reported.
+// BETA_POSITION_SHIFT (validation/GPS_LAG_SHIFT_2026-12-11.md, owner approved
+// 2026-12-11): the original 48 bytes with only latitude and longitude (8..15)
+// moved from where the receiver measured the fix to where the car is at the
+// send (the way it went in between). A send that another choice already
+// changed (4, 6, 7, 8) keeps that choice and takes the same shift; a full
+// replacement (3) is advanced by its own age. Observation::shift_source says
+// which. Speed and bearing bytes are never touched by the shift.
 enum Choice { ORIGINAL = 0, SCRUBBED = 1, DR_REPLACEMENT = 2, BETA_REPLACEMENT = 3,
               BETA_SPEED_OVERLAY = 4, DIAG_SATELLITE_RETIRED = 5, BETA_BEARING_OVERLAY = 6,
-              BETA_STALE_SPEED = 7, BETA_LOSS_SPEED = 8 };
+              BETA_STALE_SPEED = 7, BETA_LOSS_SPEED = 8, BETA_POSITION_SHIFT = 9 };
+// GPS lag shift. A fix reaches the POSITION hook late: the receiver needs
+// about 0.60 s to produce it (fit over the stored drives) and it then waits in
+// the LDS cache, 0.14 to 1.13 s, for the next request. The wait of each fix is
+// the time from the LDS latitude assignment (lds_association) to the hook;
+// without that time (no association, or a wait outside 0..2 s) the mean lag
+// 1.25 s stands in.
+static const uint64_t GPS_LAG_RECEIVER_NS = 600000000ULL;
+static const uint64_t GPS_LAG_DEFAULT_NS = 1250000000ULL;
+static const uint64_t GPS_LAG_WAIT_MAX_NS = 2000000000ULL;
+// Age of a fix at its POSITION hook (hook_ns: that observation's mono_ns).
+inline uint64_t gps_fix_age_ns(uint64_t hook_ns, const runtime::lds_association::Owned& a) {
+    const uint64_t written = a.fields[sensors::lds_lineage::LATITUDE].observed_ns;
+    if (written && written <= hook_ns && hook_ns - written <= GPS_LAG_WAIT_MAX_NS)
+        return GPS_LAG_RECEIVER_NS + (hook_ns - written);
+    return GPS_LAG_DEFAULT_NS;
+}
+// Share of the shift by the fix's own GPS speed: none at a standstill or a
+// crawl (GPS course and speed are noise there), all of it from 10 km/h.
+inline double gps_lag_ramp(double gps_kmh) {
+    return !(gps_kmh > 5.0) ? 0.0 : gps_kmh >= 10.0 ? 1.0 : (gps_kmh - 5.0) / 5.0;
+}
+// The motion table of a speed_check candidate: slot k (1..MOTION_SLOTS) is the
+// way the car went over the last k * MOTION_STEP_NS before motion_ns, in the
+// frame of its heading at motion_ns (along: forward, cross: to the right, m),
+// and how far it turned over that time (rad, clockwise positive like a
+// bearing). Slot 0 is zero. Wheel speeds and yaw rate only: no position.
+enum { MOTION_SLOTS = 14 };
+static const uint64_t MOTION_STEP_NS = 250000000ULL;
+// The send hook uses a table for at most this long after motion_ns (the time
+// since then is covered by the wheel speed at motion_ns); older: the fix's own
+// GPS speed times its age, for a fix at most GPS_LAG_SPEED_AGE_MAX_NS old;
+// else the last shift of that fix is kept. A shift is never larger than
+// GPS_LAG_MAX_SHIFT_M per axis.
+static const uint64_t MOTION_TABLE_MAX_AGE_NS = 3000000000ULL;
+static const uint64_t GPS_LAG_SPEED_AGE_MAX_NS = 3500000000ULL;
+static const double GPS_LAG_MAX_SHIFT_M = 250.0;
+// What moved the coordinates of a send (Observation::shift_source).
+enum ShiftSource { SHIFT_NONE = 0, SHIFT_TABLE = 1, SHIFT_GPS_SPEED = 2, SHIFT_HELD = 3,
+                   SHIFT_ESTIMATE_AGE = 4 };
+// Why the motion table was not used, or nothing was done (Observation::shift_why).
+enum ShiftWhy { SHIFT_OK = 0, SHIFT_WHY_HOLD = 1, SHIFT_WHY_PROVENANCE = 2, SHIFT_WHY_SESSION = 3,
+                SHIFT_WHY_BUSY = 4, SHIFT_WHY_NOT_A_FIX = 5, SHIFT_WHY_TIME = 6, SHIFT_WHY_NO_COURSE = 7,
+                SHIFT_WHY_TABLE_SHORT = 8, SHIFT_WHY_NO_TABLE = 9, SHIFT_WHY_RANGE = 10 };
 // The stale speed band margin: the stock speed is stale when it lies below
 // lo - (ABS + REL * lo) or above hi + (ABS + REL * hi) (m/s; lo/hi the
 // speed_check band) and also outside now +- (ABS + REL * now) of the wheel
@@ -145,6 +195,12 @@ struct DrSnapshot {
     // rejects it.
     bool speed_check;
     double band_lo_mps, band_hi_mps, band_now_mps;
+    // GPS lag shift: the motion table of a speed_check candidate (see
+    // MOTION_SLOTS). motion_slots 0: no table (the shift is off, or no wheel
+    // history); otherwise slots 1..motion_slots are valid.
+    uint64_t motion_ns;
+    uint8_t motion_slots;
+    float motion_along_m[MOTION_SLOTS + 1], motion_cross_m[MOTION_SLOTS + 1], motion_turn_rad[MOTION_SLOTS + 1];
 };
 
 struct Observation {
@@ -190,6 +246,14 @@ struct Observation {
     bool loss_first;
     bool g3_bearing; // Choice 4 also carried the G3 heading.
     int32_t band_lo_e3, band_hi_e3, wheel_e3;
+    // GPS lag shift (SEND of a LOCATION while set_position_shift(true)):
+    // shift_ran: the shift was considered for this send; shift_source what
+    // moved the coordinates (ShiftSource; NONE: unchanged), shift_why why the
+    // motion table was not used or nothing was done (ShiftWhy), shift_age_ms
+    // the age of the fix (of the estimate for SHIFT_ESTIMATE_AGE) at the send.
+    bool shift_ran;
+    uint8_t shift_source, shift_why;
+    uint32_t shift_age_ms;
 };
 
 // All callbacks run in an OEM call. They MUST be bounded, nonblocking,
@@ -267,6 +331,15 @@ bool diag();
 // LOCATION or an eligible garage NO_FIX speed overlay may carry the G3 bearing.
 void set_bearing_overlay(bool on);
 bool bearing_overlay();
+// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md). Worker only, before
+// BETA is enabled. false (default, and with the owner marker gpslag-off):
+// every send takes exactly the earlier paths, byte for byte. true: in
+// Mode::BETA a LOCATION of class FIX (and one of class LOST, NO_FIX_STALE or
+// UTC_STALL that still carries a remembered fix) has its coordinates moved to where the
+// car is at the send, and a full BETA replacement is advanced by its age.
+// Turning it on forgets the remembered fixes and the motion table.
+void set_position_shift(bool on);
+bool position_shift();
 Mode mode();
 uint32_t invalidate(); // Bounded atomic revocation; no waits.
 // Retire one owned generation only if it is still current. A newer adapter

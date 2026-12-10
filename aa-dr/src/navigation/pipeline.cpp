@@ -53,7 +53,8 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     reverse_exit_seen_(false), beta_reverse_suspect_(false), reverse_any_seen_(false),
     keep_latch_on_reset_(false), last_latch_clear_(LATCH_CLEAR_RESET), beta_reverse_fast_since_(0),
     beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0), tunnel_map_(0),
-    tunnel_fix_ns_(0), tunnel_fix_utc_(0), low_gyro_on_(true) {
+    tunnel_fix_ns_(0), tunnel_fix_utc_(0), low_gyro_on_(true), position_shift_on_(false),
+    shift_anchor_id_(0), shift_raw_lat_(0), shift_raw_lon_(0), shift_along_m_(0) {
     std::memset(beta_records_,0,sizeof beta_records_);
     std::memset(&tunnel_,0,sizeof tunnel_); std::memset(&sensor_core_,0,sizeof sensor_core_);
     std::memset(&g3_,0,sizeof g3_); g3_.first_move_reverse=-1;
@@ -1576,26 +1577,32 @@ void Pipeline::tunnel_lock(const adapter::Observation& o) {
     // anchor's.
     const double age_s=tunnel_fix_ns_&&o.mono_ns>=tunnel_fix_ns_?double(o.mono_ns-tunnel_fix_ns_)/1e9:-1.0;
     TunnelMatch m;
-    if (!tunnel_map_match(tunnel_map_,a.latitude_deg,a.longitude_deg,a.body_heading_rad*180.0/PI,
-                          speed_kmh,age_s,&m)) return;
+    // GPS lag shift: the map is matched where the receiver measured the fix
+    // (a moved anchor can lie past the portal, or beside a curved chain), and
+    // the move is added to the along-chain position below.
+    const bool moved=shift_anchor_id_&&a.anchor_id==shift_anchor_id_;
+    if (!tunnel_map_match(tunnel_map_,moved?shift_raw_lat_:a.latitude_deg,moved?shift_raw_lon_:a.longitude_deg,
+                          a.body_heading_rad*180.0/PI,speed_kmh,age_s,&m)) return;
     // The core's distance counts from the anchor (mx5_dr_seed zeroes it), so
     // s = s_anchor + distance also catches up the wheel distance travelled
     // between the anchor fix and the loss transition.
     const double d0=beta_core_.estimate.distance_m;
     const double mlat=tunnel_map_m_per_deg_lat(a.latitude_deg),mlon=tunnel_map_m_per_deg_lon(a.latitude_deg);
     if (!finite(d0)||d0<0||!(mlat>1.0)||!(mlon>1.0)) return;
-    tunnel_.mode=TUNNEL_MAP; tunnel_.chain=m.chain_index; tunnel_.s_anchor=m.s_m;
+    // The baseline of every later s (s_anchor + distance), not only of the
+    // first sample: the moved anchor lies shift_along_m_ past the match.
+    tunnel_.mode=TUNNEL_MAP; tunnel_.chain=m.chain_index; tunnel_.s_anchor=m.s_m+(moved?shift_along_m_:0.0);
     tunnel_.length_m=tunnel_map_->chains[m.chain_index].length_m;
     tunnel_.m_lat=mlat; tunnel_.m_lon=mlon;
     tunnel_.sens_heading_rad=beta_core_.estimate.body_heading_rad; tunnel_.sens_turn_rad=0;
     const uint64_t t0=beta_core_.estimate.frontier_ns;
     tunnel_.next_check_ns=add(t0,uint64_t(TUNNEL_MAP_RELEASE_CHECK_S*1e9));
-    tunnel_.samples[0].t=t0; tunnel_.samples[0].s=m.s_m+d0; tunnel_.samples[0].turn=0;
+    tunnel_.samples[0].t=t0; tunnel_.samples[0].s=tunnel_.s_anchor+d0; tunnel_.samples[0].turn=0;
     tunnel_.nsamples=1; tunnel_.next_sample=1;
     // Sensor-only shadow (record only): the same core, never steered.
     sensor_core_=beta_core_;
     wheel_ep_.map=true; wheel_ep_.sens_ok=true; wheel_ep_.map_rel=TUNNEL_REL_NONE; wheel_ep_.map_rel_ns=0;
-    wheel_ep_.map_len_m=tunnel_.length_m; wheel_ep_.map_s_m=m.s_m+d0; wheel_ep_.map_dev_deg=0;
+    wheel_ep_.map_len_m=tunnel_.length_m; wheel_ep_.map_s_m=tunnel_.s_anchor+d0; wheel_ep_.map_dev_deg=0;
     const mx5_dr_snapshot& e=beta_core_.estimate;
     wheel_ep_.core_lat=wheel_ep_.sens_lat=e.latitude_deg; wheel_ep_.core_lon=wheel_ep_.sens_lon=e.longitude_deg;
     wheel_ep_.core_heading_rad=e.body_heading_rad;
@@ -1773,6 +1780,30 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         } else beta_carry_across_return(o,carried,carried_stop_dwell);
     }
     beta_mode_=mode;
+    // GPS lag shift: the way the car went since the receiver measured this
+    // fix. Above 10 km/h the direction is the fix's own course turned by the
+    // yaw since (the direction of travel whatever the gear); below, the
+    // carried heading, only with a forward reverse record. The same share by
+    // GPS speed as the send hook (adapter::gps_lag_ramp).
+    double shift_north=0,shift_east=0; bool shifted=false;
+    if (position_shift_on_&&valid) {
+        const uint64_t age=adapter::gps_fix_age_ns(o.mono_ns,o.lds_association);
+        const double ramp=adapter::gps_lag_ramp(o.position.velocity_kmh);
+        double h=0; bool have=false;
+        if (finite(o.position.heading_deg)&&o.position.heading_deg>=0&&o.position.heading_deg<360&&
+            o.position.velocity_kmh>=10.0) {
+            h=o.position.heading_deg*PI/180+(o.mono_ns>age?motion_turn(o.mono_ns-age,o.mono_ns):0.0); have=true;
+        } else if (have_heading) {
+            SensorRecord latched;
+            const SensorRecord* reverse=beta_reverse_at(o.mono_ns,&latched);
+            if (reverse&&reverse->value==0) { h=carried.body_heading_rad; have=true; }
+        }
+        if (have&&ramp>0&&motion_since(o.mono_ns,age,h,&shift_north,&shift_east)) {
+            shift_north*=ramp; shift_east*=ramp;
+            shifted=finite(shift_north)&&finite(shift_east)&&std::fabs(shift_north)<=adapter::GPS_LAG_MAX_SHIFT_M&&
+                std::fabs(shift_east)<=adapter::GPS_LAG_MAX_SHIFT_M;
+        }
+    }
     // Before a heading exists both ends of its evidence must be usable:
     // a bad-HDOP fix cannot start the pair preceding the course chord.
     const bool cold_bad_hdop=beta_.wheel_evidence&&valid&&beta_.continuous_anchor&&!have_heading&&
@@ -1827,8 +1858,14 @@ void Pipeline::beta_position(const adapter::Observation& o) {
             adapter::PositionInput at=o.position;
             at.latitude_deg=e.latitude_deg; at.longitude_deg=e.longitude_deg;
             double course;
+            // The estimate says where the car is now: compare the moved fix.
+            adapter::PositionInput fix=o.position;
+            if (shifted) {
+                fix.latitude_deg+=shift_north/111320.0;
+                fix.longitude_deg+=shift_east/(111320.0*std::cos(fix.latitude_deg*PI/180));
+            }
             if (e.frontier_ns!=o.mono_ns||e.reason!=MX5_DR_OK||
-                !(fix_distance(o.position,at,&course)<=
+                !(fix_distance(fix,at,&course)<=
                   e.error_budget_m+beta_rotation_budget_m_+beta_.position_slack_m))
                 beta_fix_agrees_=false;
         }
@@ -1851,6 +1888,14 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     a.anchor_id=a.position_seq=++beta_position_seq_; a.measured_ns=o.mono_ns;
     a.utc_ns=o.position.utc_seconds*1000000000ULL;
     a.latitude_deg=o.position.latitude_deg; a.longitude_deg=o.position.longitude_deg;
+    shift_anchor_id_=0;
+    if (shifted) {
+        shift_raw_lat_=a.latitude_deg; shift_raw_lon_=a.longitude_deg; shift_anchor_id_=a.anchor_id;
+        shift_along_m_=shift_north*std::cos(heading)+shift_east*std::sin(heading);
+        if (!(shift_along_m_>0)) shift_along_m_=0;
+        a.latitude_deg+=shift_north/111320.0;
+        a.longitude_deg+=shift_east/(111320.0*std::cos(a.latitude_deg*PI/180));
+    }
     a.body_heading_rad=heading;
     a.position_error_m=beta_.anchor_error_m; a.heading_error_rad=heading_error;
     a.quality=MX5_DR_MODEL;
@@ -2191,6 +2236,86 @@ SpeedPublication Pipeline::speed_publication(uint64_t now) const {
     out.speed_mps=out.stopped?0.0:e.value;
     out.measured_ns=e.time; out.received_ns=e.received; out.ok=true;
     return out;
+}
+double Pipeline::motion_turn(uint64_t from,uint64_t now) const {
+    if (!beta_yaw_size_||from>=now) return 0;
+    const YawRecord& y=beta_yaw_[(beta_yaw_next_+HISTORY_CAPACITY-1)%HISTORY_CAPACITY];
+    const uint64_t end=y.end<now?y.end:now;
+    double rest=0,turn=0;
+    if (end<now) {
+        if (now-end>500000000ULL||!finite(y.rate)) return 0;
+        rest=y.rate*double(now-max64(from,end))/1e9;
+    }
+    if (from<end&&!beta_yaw_turn(from,end,&turn)) return 0;
+    return turn+rest;
+}
+int Pipeline::motion_table(uint64_t now,float* along_m,float* cross_m,float* turn_rad,int slots) const {
+    along_m[0]=cross_m[0]=turn_rad[0]=0;
+    if (!band_size_||slots<1) return 0;
+    double scale=wheel_calibration().active_scale;
+    if (!finite(scale)||scale<=0) scale=1;
+    // motion_turn(from,now) for times that only go back from now: the sum over
+    // the yaw history is kept between the calls (one pass over that history
+    // for the whole table instead of one per piece; the same terms in the
+    // same order, so the same value).
+    bool broken=!beta_yaw_size_; uint64_t yaw_end=0,covered=0; double newest_rate=0,full=0; size_t yj=0;
+    if (!broken) {
+        const YawRecord& y=beta_yaw_[(beta_yaw_next_+HISTORY_CAPACITY-1)%HISTORY_CAPACITY];
+        yaw_end=y.end<now?y.end:now; newest_rate=y.rate; covered=yaw_end;
+        if (yaw_end<now&&(now-yaw_end>500000000ULL||!finite(y.rate))) broken=true;
+    }
+    auto turn_since=[&](uint64_t from)->double {
+        if (broken||from>=now) return 0.0;
+        const double rest=yaw_end<now?newest_rate*double(now-max64(from,yaw_end))/1e9:0.0;
+        if (from>=yaw_end) return rest;
+        while (covered>from) {
+            if (yj>=beta_yaw_size_) { broken=true; return 0.0; }
+            const YawRecord& y=beta_yaw_[(beta_yaw_next_+HISTORY_CAPACITY-1-yj)%HISTORY_CAPACITY];
+            if (y.begin>=covered) { ++yj; continue; }
+            if (y.end<covered||!finite(y.rate)) { broken=true; return 0.0; }
+            if (y.begin<=from) return full+y.rate*double(covered-from)/1e9+rest;
+            full+=y.rate*double(covered-y.begin)/1e9; covered=y.begin; ++yj;
+        }
+        return full+rest;
+    };
+    // One pass back through the wheel ring, cut at the slot edges.
+    double ax=0,ay=0; uint64_t later=now; int k=1;
+    for (size_t j=0;j<band_size_&&k<=slots;++j) {
+        const BandRecord& b=band_[(band_next_+BAND_CAPACITY-1-j)%BAND_CAPACITY];
+        if (b.time>=later) continue;
+        if (later-b.time>500000000ULL||!finite(b.mean)||b.mean<0) break;
+        while (k<=slots) {
+            if (now<uint64_t(k)*adapter::MOTION_STEP_NS) return k-1;
+            const uint64_t edge=now-uint64_t(k)*adapter::MOTION_STEP_NS,seg=max64(b.time,edge);
+            const double t=turn_since(seg+(later-seg)/2);
+            const double d=b.mean*scale*double(later-seg)/1e9;
+            ax+=d*std::cos(t); ay-=d*std::sin(t);
+            later=seg;
+            if (seg!=edge) break;
+            along_m[k]=float(ax); cross_m[k]=float(ay); turn_rad[k]=float(turn_since(edge)); ++k;
+            if (b.time>=edge) break;
+        }
+    }
+    return k-1;
+}
+bool Pipeline::motion_since(uint64_t now,uint64_t age,double heading,double* north,double* east) const {
+    *north=*east=0;
+    if (!band_size_||!age||age>adapter::GPS_LAG_SPEED_AGE_MAX_NS||now<age) return false;
+    const uint64_t from=now-age;
+    double scale=wheel_calibration().active_scale;
+    if (!finite(scale)||scale<=0) scale=1;
+    uint64_t later=now;
+    for (size_t j=0;j<band_size_;++j) {
+        const BandRecord& b=band_[(band_next_+BAND_CAPACITY-1-j)%BAND_CAPACITY];
+        if (b.time>=later) continue;
+        if (later-b.time>500000000ULL||!finite(b.mean)||b.mean<0) return false;
+        const uint64_t seg=max64(b.time,from);
+        const double h=heading-motion_turn(seg+(later-seg)/2,now),d=b.mean*scale*double(later-seg)/1e9;
+        *north+=d*std::cos(h); *east+=d*std::sin(h);
+        later=seg;
+        if (b.time<=from) return true;
+    }
+    return false;
 }
 SpeedBand Pipeline::speed_band(uint64_t from,uint64_t to) const {
     SpeedBand out;

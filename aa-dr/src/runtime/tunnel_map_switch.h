@@ -16,6 +16,10 @@ static const char TUNNEL_MAP_OFF_NAME[]="tunnelmap-off";
 // (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md): present = the 1.0.9
 // outage heading (front wheels also in tight turns).
 static const char LOW_GYRO_OFF_NAME[]="low-gyro-off";
+// The same convention for the GPS lag shift
+// (validation/GPS_LAG_SHIFT_2026-12-11.md): present = every position leaves
+// as before the shift (the stock coordinates, the BETA estimate unadvanced).
+static const char GPS_LAG_OFF_NAME[]="gpslag-off";
 
 // Fail closed towards the earlier behaviour: anything except a definitely
 // absent marker is present.

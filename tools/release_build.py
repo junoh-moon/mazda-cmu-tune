@@ -173,6 +173,30 @@ def next_versions(version):
     return (f'{a}.{b}.{c + 1}', f'{a}.{b + 1}.0', f'{a + 1}.0.0')
 
 
+def aadr_pins(bundle, published=None):
+    """The pins an AA DR bundle-version is compared with, oldest first. An official number is compared
+    with official pins only: a kept test pin (1.0.25.1) never stands for an official number, so it neither
+    makes 1.0.25 older nor pins 1.0.26. A test number is compared with every pin."""
+    published = AA_DR_PUBLISHED if published is None else published
+    return sorted((p for p in published if TEST_VERSION.match(bundle) or RELEASE_VERSION.match(p)),
+                  key=mrz.version_key)
+
+
+def component_rule(name, v, prev):
+    """The numbering rule (version_rule) for one component on its own, '' when kept: v is prev (its
+    version in the newest release; None: unknown), the next official number, or a test of prev
+    (<prev>.<n>, n 1 or more). release.sh applies it to AA DR before the gates and the pin."""
+    if v == prev:
+        return ''
+    if RELEASE_VERSION.match(v):
+        if not prev or not RELEASE_VERSION.match(prev) or v in next_versions(prev):
+            return ''
+        return f'{name} {v} does not follow {prev}: {prev}, {" or ".join(next_versions(prev))}, or a test {prev}.<n>'
+    if TEST_VERSION.match(v) and int(v.rsplit('.', 1)[1]) >= 1 and (prev is None or v.rsplit('.', 1)[0] == prev):
+        return ''
+    return f'{name} {v} is outside the rule: keep {prev}, use the next number, or test it as {prev}.<n> with n 1 or more'
+
+
 def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev):
     """The numbering rule (README.md "시험판"), '' when kept. An official release X.Y.Z is the next
     number after the newest release and carries official component versions, each the version in

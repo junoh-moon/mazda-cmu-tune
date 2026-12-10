@@ -106,7 +106,7 @@ try:
     def commit_of(z):  # the bundle's source commit as a commit of this repository
         with zipfile.ZipFile(z) as f:
             return mrz.mx5dr_commit_here(json.loads(f.read('build-info.json')).get('source_commit'))
-    pins = sorted(rb.AA_DR_PUBLISHED, key=key)
+    pins = rb.aadr_pins(bundle)
     lower = [p for p in pins if key(p) < key(bundle)]
     say('newest_pin', pins[-1])
     say('bundle_vs_pin', 'newer' if key(bundle) > key(pins[-1]) else 'same' if bundle == pins[-1] else 'older')
@@ -120,9 +120,10 @@ try:
         say('drift', f'unknown ({e})')
     if os.path.exists(prev_zip):
         say('prev_commit', commit_of(prev_zip))
+    newest = rb.newest_tag() or 'v'
+    say('aadr_rule', rb.component_rule('AA DR', bundle, rb.file_at(newest, 'aa-dr/packaging/bundle-version')) or 'ok')
     if version:
         say('cmutune_version', bp.VERSION)
-        newest = rb.newest_tag() or 'v'
         say('version_rule', rb.version_rule(version, newest[1:], bp.VERSION, rb.file_at(newest, 'tools/build_package.py')
             and rb.cmutune_version_at(newest), bundle, rb.file_at(newest, 'aa-dr/packaging/bundle-version')) or 'ok')
         prev = rb.previous_tag(version)
@@ -227,6 +228,8 @@ cmd_check() {
             if [ -n "$v" ]; then bad "AA DR $BUNDLE_VERSION is not pinned yet: unified needs a pinned AA DR"; fi ;;
         *) bad "bundle-version $BUNDLE_VERSION is older than the newest pin $newest" ;;
     esac
+    if [ "$(fact aadr_rule)" = ok ]; then ok "AA DR number $BUNDLE_VERSION follows the newest release"
+    else bad "AA DR number: $(fact aadr_rule)"; fi
     prev=$(fact prev_pin)
     if [ "$REL_PREVIOUS_TAG" = "v$prev" ]; then ok "REL_PREVIOUS_TAG $REL_PREVIOUS_TAG (newest pin below $BUNDLE_VERSION)"
     else bad "REL_PREVIOUS_TAG is $REL_PREVIOUS_TAG; the newest pin below $BUNDLE_VERSION is v$prev"; fi
@@ -354,6 +357,9 @@ cmd_aadr() {
         esac
     done
     case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
+    # a wrong AA DR number stops here, before any download or gate (a dry run too)
+    FACTS=$(facts "$(git show HEAD:aa-dr/packaging/bundle-version)")
+    [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)$(fact error)"
     # The owner's rule: every release carries the OSM that is the latest at that time. The refresh
     # (after preflight, so a release that fails there spends no download) comes before anything reads
     # TUNNEL_DB_DIR; a failed download, checksum or build stops the release, and
@@ -483,6 +489,7 @@ cmd_pin() {
     FACTS=$(facts "$v")
     [ -z "$(fact error)" ] || die "release tools: $(fact error)"
     [ -z "$(fact pin_sha)" ] || die "AA DR $v is already in AA_DR_PUBLISHED"
+    [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)"
     [ ! -e "$OUT/$NAME.zip" ] || die "out/$NAME.zip exists"
     git diff --quiet -- tools/release_build.py && git diff --cached --quiet ||
         die 'tools/release_build.py has edits or the index has staged changes'

@@ -296,9 +296,10 @@ private:
         // Stale speed check of this fix's LOCATION (km/h x 10, -1 none).
         long long band_lo,band_hi,wheel_now;
         // GPS lag shift of this fix's LOCATION: ps when the shift looked at
-        // it (the send row's "ps" values and the move of the coordinates in
-        // 1e-7 deg), moved when it left at other coordinates (sent_*).
-        bool ps,moved; unsigned ps_source,ps_age,ps_why; long long ps_dlat,ps_dlon; double sent_lat,sent_lon;
+        // it (the send row's "ps" values, the stock LOCATION's coordinates
+        // and the move of the sent ones from them, 1e-7 deg), moved when it
+        // left at other coordinates (sent_*).
+        bool ps,moved; unsigned ps_source,ps_age,ps_why; long long ps_lat,ps_lon,ps_dlat,ps_dlon; double sent_lat,sent_lon;
     };
     static long long limited(long long v,long long limit) { return v>limit?limit:v<-limit?-limit:v; }
     static double deg360(double rad) {
@@ -339,6 +340,7 @@ private:
             if(o.shift_ran) {
                 pending_.ps=true;pending_.ps_source=o.shift_source;pending_.ps_why=o.shift_why;
                 pending_.ps_age=o.shift_age_ms>99999U?99999U:o.shift_age_ms;
+                pending_.ps_lat=int32_t(get32(o.original+8));pending_.ps_lon=int32_t(get32(o.original+12));
                 pending_.ps_dlat=limited(dlat,999999);pending_.ps_dlon=limited(dlon,999999);
             }
             if(dlat || dlon) {
@@ -489,8 +491,11 @@ private:
     // the fix's LOCATION, five more values: the send row's "ps" (what moved
     // the coordinates, the age of the fix in ms (at most 99999), why not the
     // table) and the sent coordinates minus the stock ones (lat, lon in
-    // 1e-7 deg, each at most +-999999). In the persistent profile this is the
-    // record of a moved fix (log_profile.h).
+    // 1e-7 deg, each at most +-999999). lat and lon of such a row are the
+    // stock LOCATION's own coordinates (the stock does not round the
+    // POSITION's as this row does: one step off in most fixes), so that the
+    // sums are the coordinates that were sent, to the bit. In the persistent
+    // profile this is the record of a moved fix (log_profile.h).
     void write_fix1(const Pending& p,Sink sink,void* context) {
         const int sat=p.sat>=0 && p.sat<=255?int(p.sat):-1;
         const double wheel=p.acc.wn?p.acc.wsum/double(p.acc.wn):-1;
@@ -501,7 +506,7 @@ private:
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
             "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld,%lld,%lld,%lld",
-            (unsigned long long)(p.t/MS),int(p.mode),scaled(p.lat,1e7),scaled(p.lon,1e7),
+            (unsigned long long)(p.t/MS),int(p.mode),p.ps?p.ps_lat:scaled(p.lat,1e7),p.ps?p.ps_lon:scaled(p.lon,1e7),
             is_finite(p.kmh) && p.kmh>=0?scaled(p.kmh/3.6,1000.0):-1LL,brg_e6,
             p.paired && p.acc_m>=0?scaled(p.acc_m,1000.0):-1LL,sat,
             (unsigned long long)(p.acc.since && p.t>p.acc.since?(p.t-p.acc.since)/MS:0),

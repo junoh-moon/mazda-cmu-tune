@@ -203,7 +203,9 @@ bool oem_position(const Truth& x,int mode,uint64_t utc,bool stored,const Truth& 
     uint8_t original[48];
     for(unsigned i=0;i<48;++i)original[i]=uint8_t(0xA0+i);
     put64(original,1700000000000ULL+clock_ns(0)/1000000ULL);
-    put32(original+8,uint32_t(int32_t(lround(lat*1e7))));put32(original+12,uint32_t(int32_t(lround(lon*1e7))));
+    // The stock's coordinates are not the POSITION's rounded (in the car three
+    // of four fixes are one step off in an axis): the digits are cut off here.
+    put32(original+8,uint32_t(int32_t(lat*1e7)));put32(original+12,uint32_t(int32_t(lon*1e7)));
     original[16]=mode?1:0;put32(original+20,mode?uint32_t(hdop*2000):0);
     original[32]=1;put32(original+36,uint32_t(lround((stored?4.0:p.kmh)/3.6*1000)));
     original[40]=1;put32(original+44,uint32_t(lround((stored?335.0:p.heading)*1e6)));

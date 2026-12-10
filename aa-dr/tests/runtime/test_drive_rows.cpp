@@ -87,7 +87,7 @@ struct Drive {
     int fd,rd;   // v1.0.7: half the front (slot 0 - 1) and rear (slot 2 - 3) differences, raw counts
     Drive():t(100*SEC),utc(1000),call(0),lat(37.5),lon(127.0),heading(90.0),kmh(36.0),yaw_mean(2048.0),honest(-1),
             yaw_on(true),fd(0),rd(0),check(0),check_lo(0),check_hi(0),check_wheel(0),ps_source(-1),ps_why(0),ps_age(0),
-            ps_dlat(0),ps_dlon(0) {
+            ps_dlat(0),ps_dlon(0),stock_dlat(0),stock_dlon(0) {
         log.set_model(model());log.set_zero_in_use(2048.0);
     }
     void motion(double seconds) {   // 10 Hz wheels and yaw windows of 5 samples
@@ -117,19 +117,22 @@ struct Drive {
     // why, age ms) and how far its sent coordinates are from the stock ones
     // (1e-7 deg); ps_source -1: the shift did not look at the send.
     int ps_source;unsigned ps_why,ps_age;int32_t ps_dlat,ps_dlon;
+    // How far the stock LOCATION's coordinates are from the POSITION's
+    // rounded ones (1e-7 deg; in the car one step in three of four fixes).
+    int32_t stock_dlat,stock_dlon;
     void fix(uint32_t accuracy_mm=4000,bool send=true) {
         A::Observation p=position(1,A::POSITION_FIX,++utc);
         log.observation(p,honest,t,sink,0);
         if(!send)return;
         A::Observation s=A::Observation();s.kind=A::Observation::SEND;s.type=1;s.has_payload=true;
         s.call_sequence=p.call_sequence;s.mono_ns=t+2*MS;s.choice=A::ORIGINAL;
-        put32(s.original+8,uint32_t(int32_t(lround(lat*1e7))));put32(s.original+12,uint32_t(int32_t(lround(lon*1e7))));
+        const int32_t stock_lat=int32_t(lround(lat*1e7))+stock_dlat,stock_lon=int32_t(lround(lon*1e7))+stock_dlon;
+        put32(s.original+8,uint32_t(stock_lat));put32(s.original+12,uint32_t(stock_lon));
         s.original[16]=1;put32(s.original+20,accuracy_mm);memcpy(s.outgoing,s.original,48);
         s.speed_check=check;s.band_lo_e3=check_lo;s.band_hi_e3=check_hi;s.wheel_e3=check_wheel;
         if(ps_source>=0) {
             s.shift_ran=true;s.shift_source=uint8_t(ps_source);s.shift_why=uint8_t(ps_why);s.shift_age_ms=ps_age;
-            put32(s.outgoing+8,uint32_t(int32_t(lround(lat*1e7))+ps_dlat));
-            put32(s.outgoing+12,uint32_t(int32_t(lround(lon*1e7))+ps_dlon));
+            put32(s.outgoing+8,uint32_t(stock_lat+ps_dlat));put32(s.outgoing+12,uint32_t(stock_lon+ps_dlon));
             if(ps_dlat || ps_dlon)s.choice=A::BETA_POSITION_SHIFT;
         }
         log.observation(s,honest,t+2*MS,sink,0);
@@ -414,15 +417,21 @@ static void fix1_rows() {
     // looked at the fix's LOCATION, five more values: the send row's "ps"
     // (what moved it, the age of the fix in ms (at most 99999), why not the
     // table) and how far the sent coordinates are from the stock ones
-    // (1e-7 deg, at most +-999999). The stock coordinates stay in their places.
+    // (1e-7 deg, at most +-999999). The coordinates of such a row are the
+    // stock LOCATION's own (here one step off the POSITION's rounded ones),
+    // so that the two sums are the coordinates that were sent, to the bit.
+    d.stock_dlat=-1;d.stock_dlon=1;
     d.ps_source=1;d.ps_why=0;d.ps_age=1250;d.ps_dlat=-12;d.ps_dlon=1415;d.motion(1.0);d.fix(1000);
-    assert(has(rows("fix1").back(),",1,375123456,1270654321,") && has(rows("fix1").back(),",0,0,-1,-1,-1,1,1250,0,-12,1415]}"));
+    if(!has(rows("fix1").back(),",1,375123455,1270654322,"))fprintf(stderr,"fix1 of a moved fix: %s\n",rows("fix1").back().c_str());
+    assert(has(rows("fix1").back(),",1,375123455,1270654322,") && has(rows("fix1").back(),",0,0,-1,-1,-1,1,1250,0,-12,1415]}"));
     d.ps_source=0;d.ps_why=7;d.ps_age=4000000000U;d.ps_dlat=0;d.ps_dlon=0;d.motion(1.0);d.fix(1000);
     assert(has(rows("fix1").back(),",0,0,-1,-1,-1,0,99999,7,0,0]}"));
     d.ps_source=3;d.ps_why=9;d.ps_age=3600;d.ps_dlat=2000000;d.ps_dlon=-2000000;d.motion(1.0);d.fix(1000);
     assert(has(rows("fix1").back(),",0,0,-1,-1,-1,3,3600,9,999999,-999999]}"));
+    // The shift did not look: the POSITION's coordinates, as before.
     d.ps_source=-1;d.motion(1.0);d.fix(1000);
-    assert(has(rows("fix1").back(),",0,0,-1,-1,-1]}"));
+    assert(has(rows("fix1").back(),",1,375123456,1270654321,") && has(rows("fix1").back(),",0,0,-1,-1,-1]}"));
+    d.stock_dlat=d.stock_dlon=0;
     // A bearing that rounds to 360 deg is 0 (as the adapter encodes it).
     d.motion(1.0);d.heading=359.9999996;d.fix();
     assert(has(rows("fix1").back(),",11111,0,4000,") || has(rows("fix1").back(),",10000,0,4000,"));

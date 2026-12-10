@@ -466,14 +466,19 @@ def main(argv=None):
         return 0
     if not args.extract:
         parser.error("an OSM extract (or --from-db) is required")
+    bin_out = None if args.no_bin else (args.bin or bin_path(args.out))
+    deployed = bin_out is not None and same(bin_out, bin_path(args.out))
+    if not deployed and os.path.exists(bin_path(args.out)):
+        # the database and manifest beside a deployed .bin this run does not write would no
+        # longer describe it (the manifest would lose its floor and bin.md5)
+        parser.error("%s sits beside the deployed %s, which this run does not write: give --out a path of "
+                     "its own for an experimental --bin or --no-bin" % (args.out, bin_path(args.out)))
     ways, coords, header = read_osm(args.extract, classes, log)
     chains = build(ways, coords, args.simplify_m)
     stat = os.stat(args.extract)
     source = dict(file=os.path.basename(args.extract), bytes=stat.st_size, md5=md5_file(args.extract),
                   file_mtime_utc=datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc)
                   .strftime("%Y-%m-%dT%H:%M:%SZ"), osm_timestamp=header, tunnel_ways=len(ways))
-    bin_out = None if args.no_bin else (args.bin or bin_path(args.out))
-    deployed = bin_out is not None and same(bin_out, bin_path(args.out))
     params = dict(classes=list(classes), simplify_m=args.simplify_m, max_chain_m=MAX_CHAIN_M,
                   bin_min_length_m=args.min_length_m if deployed else None, built_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     db = make_db(chains, source, params)

@@ -31,7 +31,9 @@ matcher never uses (`TUNNEL_MAP_MIN_LENGTH_M`). When the deployed `.bin` (the
 one beside the database, also via `--from-db` without `--bin`) is written, the
 manifest records its cut as `params.bin_min_length_m` and its md5 as
 `bin.md5`; a `.bin` written elsewhere with `--bin` leaves both out, so an
-experimental file never vouches for the deployed one. The `.bin` is not committed; it is
+experimental file never vouches for the deployed one. Reading an extract with
+`--bin` elsewhere (or `--no-bin`) needs an `--out` with no `.bin` beside it:
+the generator refuses to rewrite the database and manifest of a deployed set. The `.bin` is not committed; it is
 generated for a release bundle, where the worker loads `tunnels-v1.bin` from
 the package root once at start (`src/runtime/tunnel_map_switch.h`: the owner
 marker `tunnelmap-off` skips it; a missing or invalid file means no map and
@@ -55,8 +57,9 @@ md5. `REL_TUNNEL_REFRESH=keep` in release.sh is the one deliberate override
 `params.bin_min_length_m` than `osm_tunnels.py` `BIN_MIN_LENGTH_M` (or none, as
 every database before 2026-12-10), or whose `bin.md5` is not the md5 of the
 `tunnels-v1.bin` beside it, is rebuilt even from the same extract. After the
-refresh, and also with `REL_TUNNEL_REFRESH=keep`, release.sh stops unless the
-`.bin` it packages has the recorded md5 and a recorded cut equal to
+refresh, and also with `REL_TUNNEL_REFRESH=keep`, release.sh checks the copy
+in the gate run folder (the shared files may change while `RELEASE_WAIT=1`
+waits for the lock) and stops unless the `.bin` it packages has the recorded md5 and a recorded cut equal to
 `tunnel_map.h` `TUNNEL_MAP_MIN_LENGTH_M` of the commit it builds. The extract is cached under
 `${XDG_CACHE_HOME:-$HOME/.cache}/mazda-aa-dr-osm/` and reused while its md5
 matches the server's checksum file; it is never redistributed. The shipped

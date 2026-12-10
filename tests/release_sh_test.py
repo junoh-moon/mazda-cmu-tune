@@ -360,6 +360,14 @@ def check_tunnel_db_matches_the_build():
                                      env=dict(os.environ, RELEASE_DRY_RUN='1', REL_TUNNEL_REFRESH=mode),
                                      capture_output=True, text=True, timeout=300)
                 lines = run.stdout.splitlines()
+                # re-review 2026-12-11: the check reads what is packaged, after the copy into the run
+                # folder (RELEASE_WAIT=1 may wait for the lock while the shared file changes)
+                copy = [i for i, l in enumerate(lines) if 'cp' in l and 'tunnels-v1.bin' in l]
+                told = [i for i, l in enumerate(lines) if l.startswith(('would stop: tunnel db', 'ok: tunnel db'))]
+                if mode == 'keep':
+                    check(bool(copy) and bool(told) and copy[0] < told[0],
+                          'REL_TUNNEL_REFRESH=keep with %s: checked after the copy into the run folder (%s, %s)'
+                          % (what, copy, told))
                 stop = [l for l in lines if l.startswith('would stop: tunnel db')]
                 good = [l for l in lines if l.startswith('ok: tunnel db')]
                 later = [l for l in lines if l.startswith('would check: tunnel db')]

@@ -123,11 +123,12 @@ class RefreshTunnelDbTest(unittest.TestCase):
     def real_builder(self):
         self.builder.write_text(REAL_BUILDER)
 
-    def generator(self, *args):
+    def generator(self, *args, rc=0, cwd=None):
         """The builder (stub or real) called by hand, as an owner or agent would run osm_tunnels.py."""
         r = subprocess.run([sys.executable, str(self.builder), *map(str, args)], capture_output=True, text=True,
-                           timeout=120)
-        self.assertEqual(r.returncode, 0, r.stderr)
+                           timeout=120, cwd=cwd)
+        self.assertEqual(r.returncode, rc, r.stderr)
+        return r
 
     def builder_runs(self):
         marker = self.builder.parent / 'builder-runs'
@@ -313,7 +314,8 @@ class RefreshTunnelDbTest(unittest.TestCase):
         # Review 2026-12-10, Codex's second sequence: a 500 m set in place, then the new generator
         # on the same extract with --out at the deployed database but --bin elsewhere. Before the fix
         # the manifest recorded the 300 m default for a .bin it did not write, and the refresh
-        # passed the one-chain deployed file.
+        # passed the one-chain deployed file. Since the re-review the generator refuses to write a
+        # database beside a deployed .bin it does not write; the 500 m set keeps its own record.
         self.serve()
         self.real_builder()
         self.out.mkdir(parents=True)
@@ -321,13 +323,37 @@ class RefreshTunnelDbTest(unittest.TestCase):
         self.generator(pbf, '--out', self.out / 'tunnels-v1.json.gz', '--min-length-m', '500')
         self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 1)
         experimental = Path(self.tmp.name) / 'experimental-300.bin'
-        self.generator(pbf, '--out', self.out / 'tunnels-v1.json.gz', '--bin', experimental)
-        self.assertEqual(bin_chains(experimental), 2)
+        self.generator(pbf, '--out', self.out / 'tunnels-v1.json.gz', '--bin', experimental, rc=2)
         self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 1)
+        self.assertEqual(json.loads((self.out / 'tunnels-v1.manifest.json').read_text())['params']['bin_min_length_m'], 500.0)
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('already current', r.stdout)
         self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 2)
+
+    def test_real_generator_extract_with_bin_elsewhere_keeps_the_deployed_manifest(self):
+        # Codex re-review 2026-12-11: `osm_tunnels.py <extract> --bin /tmp/compare-500.bin
+        # --min-length-m 500` (default --out, the deployed database) rewrote the deployed manifest
+        # without its floor and bin.md5, and the next keep release stopped on "bin.md5 missing".
+        # Now it stops before writing anything; with an --out of its own it writes only there.
+        self.out = Path(self.tmp.name) / 'private-data' / 'osm'  # the default --out below this cwd
+        self.serve()
+        self.real_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        files = {f: (self.out / f).read_bytes() for f in ('tunnels-v1.json.gz', 'tunnels-v1.bin', 'tunnels-v1.manifest.json')}
+        pbf = self.server / PBF_NAME
+        compare = Path(self.tmp.name) / 'compare-500.bin'
+        r = self.generator(pbf, '--bin', compare, '--min-length-m', '500', rc=2, cwd=self.tmp.name)
+        self.assertIn('--out', r.stderr)
+        self.assertFalse(compare.exists())
+        self.assertEqual({f: (self.out / f).read_bytes() for f in files}, files)
+        side = Path(self.tmp.name) / 'compare' / 'tunnels-v1.json.gz'
+        self.generator(pbf, '--out', side, '--bin', compare, '--min-length-m', '500', cwd=self.tmp.name)
+        self.assertEqual(bin_chains(compare), 1)
+        self.assertEqual({f: (self.out / f).read_bytes() for f in files}, files)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('already current', r.stdout)
 
     def test_real_generator_comparison_bin_elsewhere_keeps_the_set_current(self):
         # A comparison .bin from --from-db with its own --bin leaves the deployed files and their

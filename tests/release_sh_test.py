@@ -107,8 +107,85 @@ def check_tracked_g11():
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on|v1.0.24',
-          'release.conf sets the candidate G11 arguments against v1.0.24 (%r)' % tracked)
+    # the previous ZIP is the newest pin below the candidate (release.sh check), so a test AA DR's
+    # committed release.conf (README.md "시험판") passes as well as the release's
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import release_build as rb
+    bundle = (ROOT / 'aa-dr/packaging/bundle-version').read_text().strip()
+    lower = [p for p in getattr(rb, 'aadr_pins', lambda b: sorted(rb.AA_DR_PUBLISHED, key=rb.mrz.version_key))(bundle)
+             if rb.mrz.version_key(p) < rb.mrz.version_key(bundle)]
+    prev = 'v' + lower[-1] if lower else '(none)'
+    check(tracked == '--g3-garage on|--g3-garage on|' + prev,
+          'release.conf sets the candidate G11 arguments against %s, the newest pin below %s (%r)'
+          % (prev, bundle, tracked))
+
+
+def check_aadr_numbers():
+    # review 2026-12-10: a kept AA DR test pin must not block the next official release with an
+    # unchanged AA DR, a test pin never stands for an official number, and a wrong AA DR test number
+    # (1.0.26.1 after v1.6.14's 1.0.25) is refused by check, at the start of aadr and before pin writes it.
+    # Each case runs release.sh in a clone of this tree's HEAD with the release files as they are here.
+    rel = ('release.sh', 'release.conf', 'tools/release_build.py', 'tools/make_release_zip.py',
+           'tools/build_package.py')
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp, 'r')
+
+        def g(*args):
+            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                  cwd=work, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(['git', 'clone', '-q', '--shared', str(ROOT), str(work)], check=True)
+        for f in rel:
+            (work / f).write_bytes((ROOT / f).read_bytes())
+        g('commit', '-qam', 'release files as in the tested tree', '--allow-empty')
+        base = g('rev-parse', 'HEAD')
+        published = (work / 'tools/release_build.py').read_text()
+        env = dict(os.environ, RELEASE_DRY_RUN='1', REL_TUNNEL_REFRESH='keep')
+
+        def case(bundle, pins=()):  # a commit on top: HEAD's bundle-version and pins
+            (work / 'aa-dr/packaging/bundle-version').write_text(bundle + '\n')
+            (work / 'tools/release_build.py').write_text(published.replace('\nAA_DR_PUBLISHED = {\n', '\nAA_DR_PUBLISHED = {\n' + ''.join(
+                    "    '%s': '%s',\n" % (v, hashlib.sha256(v.encode()).hexdigest()) for v in pins), 1))
+            g('commit', '-qam', 'case AA DR %s' % bundle, '--allow-empty')
+
+        def rs(*args):
+            r = subprocess.run(['./release.sh', *args], cwd=work, env=env, capture_output=True, text=True, timeout=300)
+            return r.returncode, r.stdout + r.stderr
+
+        case('1.0.25', ['1.0.25.1'])
+        rc, out = rs('check')
+        check('is older than the newest pin' not in out and ('ok: bundle-version 1.0.25 is pinned' in out
+                                                             or 'cannot tell whether AA DR changed since 1.0.25:' in out),
+              'official AA DR 1.0.25 after a kept 1.0.25.1 test pin: not older than a pin')
+        check('ok: REL_PREVIOUS_TAG v1.0.24 ' in out,
+              'official AA DR 1.0.25 after a kept 1.0.25.1 test pin: the previous ZIP is still v1.0.24')
+        case('1.0.26', ['1.0.26.1'])
+        rc, out = rs('check')
+        check('AA DR needs gating: bundle-version 1.0.26 is newer than the newest pin 1.0.25' in out,
+              'official AA DR 1.0.26 with only a 1.0.26.1 test pin: still needs its own gates and pin')
+        for bundle, good in (('1.0.25.1', True), ('1.0.26', True), ('1.0.26.1', False), ('1.0.27', False)):
+            case(bundle)
+            rc, out = rs('check')
+            bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
+            check(not bad if good else bool(bad) and bundle in bad[0],
+                  'check: AA DR %s after v1.6.14 %s' % (bundle, 'keeps the number rule' if good else 'is a problem'))
+            rc, out = rs('aadr', '--stages', 'zip')
+            check((rc == 0 and '== AA DR %s gates on' % bundle in out) if good else
+                  (rc != 0 and 'AA DR number' in out and 'gates on' not in out and 'refresh_tunnel_db' not in out),
+                  'aadr: AA DR %s %s' % (bundle, 'starts' if good else 'stops before any gate'))
+            # pin: a finished gate run of HEAD that built this number
+            short = g('rev-parse', '--short', 'HEAD')
+            w = work / 'out/aadr-gates' / ('%s-1' % short)
+            (w / 'dist').mkdir(parents=True)
+            (w / 'SUMMARY.txt').write_text('PASS  build 1\nPASS  zip 1\nresult: passed\n')
+            (w / 'release.env').write_text("TAG='v%s'\nCOMMIT='%s'\nNAME='mazda-aa-dr-v%s'\n" % (bundle, base, bundle))
+            z = w / 'dist' / ('mazda-aa-dr-v%s.zip' % bundle)
+            z.write_bytes(b'fixture')
+            Path(str(z) + '.sha256').write_text(hashlib.sha256(b'fixture').hexdigest() + '  ' + z.name + '\n')
+            rc, out = rs('pin')
+            check((rc == 0 and "    '%s': " % bundle in out) if good else
+                  (rc != 0 and 'AA DR number' in out and "    '%s': " % bundle not in out),
+                  'pin: AA DR %s %s' % (bundle, 'is written' if good else 'is refused before the pin is written'))
+            subprocess.run(['rm', '-rf', str(work / 'out')], check=True)
 
 
 def with_tunnel_db(fn, names=('tunnels-v1.bin', 'tunnels-v1.manifest.json')):
@@ -254,6 +331,7 @@ def main():
     check_tunnel_refresh()
     check_osmium_not_a_problem()
     check_test_builds()
+    check_aadr_numbers()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]

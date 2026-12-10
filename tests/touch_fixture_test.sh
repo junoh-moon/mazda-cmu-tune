@@ -1031,7 +1031,8 @@ cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; res
 # 16i2. test builds on the car (README.md "시험판"): the stick's later release updates a test build
 # of an earlier one, and a test build above the stick's version is newer than the stick
 echo 1.2.15.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
-check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep -qF "CMU TUNE     1.2.15.1 > $UV" "$DLOG" && grep "CMU TUNE     1.2.15.1 > " "$DLOG" | grep -q " UPDATE$"'
+# (the row shows "1.2.15.1 > $UV", or only $UV when that is longer than the row allows)
+check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep "CMU TUNE     " "$DLOG" | grep -F "$UV" | grep -q " UPDATE$"'
 reset; echo 9.9.9.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
 check 'test build 9.9.9.1 on the car: the first screen keeps it (newer)' 'grep -qE "CMU TUNE +9\.9\.9\.1 \(newer\) +OK" "$DLOG"'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset

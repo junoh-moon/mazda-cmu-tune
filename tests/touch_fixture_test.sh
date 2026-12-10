@@ -404,13 +404,13 @@ checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit
 check 'touch log: launcher reports environment presence only' 'grep -q "^touch: env .*XDG_RUNTIME_DIR=set" "$LOG_U" && ! grep -q "s183-private-display" "$LOG_U"'
 # every first-screen row fits the screen's 36 columns (adv14 D1: CHECK took a row to 37, UPDATE
 # and REPAIR to 38): every text plan() and waa_plan() can put in a row (versions as long as
-# 1.0.14 and as long as the test build 1.2.16.10), with every name and every action word, INSTALL
-# included, through the real row()
+# 1.0.14; "<old> > <new>" also with the test build 1.2.16.10), with every name and every action
+# word, INSTALL included, through the real row()
 rw_texts() { awk '/^plan\(\) \{/ {p = 1} /^# AA DR.s state, classified/ {p = 0} !p {next}
     { l = $0; while (match(l, /(ct|dr|at|dt|wt)=("[^"]*"|\047[^\047]*\047)/)) {
         t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH); sub(/^[a-z]+=/, "", t); t = substr(t, 2, length(t) - 2)
         u = t; gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.0.14", t); print t
-        gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.2.16.10", u); print u } }' "$U/cmutune/touch.sh" | sort -u; }
+        gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.2.16.10", u); if (u ~ / > /) print u } }' "$U/cmutune/touch.sh" | sort -u; }
 rw_names() { awk '{ l = $0; while (match(l, /"[A-Z][A-Z ]*\|\$|row "[A-Z][A-Z ]*"/)) { t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
     gsub(/^row "|"$|^"|\|\$$/, "", t); print t } }' "$U/cmutune/touch.sh" | sort -u; }
 rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep -o 'w=[A-Z][A-Z]*;' "$U/cmutune/touch.sh" | tr -d 'w=;'; echo INSTALL; } | sort -u; }
@@ -420,9 +420,11 @@ $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
 # a test build (README.md "시험판") makes "<old> > <new>" too long for the row: only the new
 # number is shown; a row that fits keeps the old number
-{ tfn row; for n in "CMU TUNE" "AA DR"; do printf 'row "%s" "%s" UPDATE\n' "$n" "1.2.16 > 1.2.16.1" "$n" "1.2.16.1 > 1.2.16.2" "$n" "1.2.15 > 1.2.16"; done; } > "$F/rowt.sh"
+{ tfn row; for n in "CMU TUNE" "AA DR"; do printf 'row "%s" "%s" UPDATE\n' "$n" "1.2.16 > 1.2.16.1" "$n" "1.2.16.1 > 1.2.16.2" "$n" "1.2.15 > 1.2.16"; done
+  # the other texts with a long version, each with the word plan() gives it
+  printf 'row "%s" "%s" %s\n' "CMU TUNE" "1.2.16.10 (newer)" OK "AA DR" "1.2.16.10 (newer)" OK "AA DR" "1.2.16.10, no copy" OK "AA DR" "1.2.16.10 stopped" CHECK; } > "$F/rowt.sh"
 $SHELL_BIN "$F/rowt.sh" > "$F/rowt.out" 2>&1
-checkv 'first screen: a test build row fits 36 columns and shows the new number' 'awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rowt.out" && [ "$(grep -c "^CMU TUNE     1\.2\.16\.1  *UPDATE$" "$F/rowt.out")" = 1 ] && [ "$(grep -c "^AA DR        1\.2\.16\.2  *UPDATE$" "$F/rowt.out")" = 1 ] && grep -q "^AA DR        1\.2\.15 > 1\.2\.16 UPDATE$" "$F/rowt.out"' 'cat "$F/rowt.out"'
+checkv 'first screen: a test build row fits 36 columns and shows the new number' 'awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rowt.out" && [ "$(grep -c "^CMU TUNE     1\.2\.16\.1  *UPDATE$" "$F/rowt.out")" = 1 ] && [ "$(grep -c "^AA DR        1\.2\.16\.2  *UPDATE$" "$F/rowt.out")" = 1 ] && grep -q "^AA DR        1\.2\.15 > 1\.2\.16 UPDATE$" "$F/rowt.out" && grep -q "^AA DR        1\.2\.16\.10 stopped CHECK$" "$F/rowt.out" && [ "$(wc -l < "$F/rowt.out")" = 10 ]' 'cat "$F/rowt.out"'
 # every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
 # the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
 # compare_to_start with all five parts changed (its longest value)

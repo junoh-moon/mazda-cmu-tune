@@ -7,10 +7,11 @@
 # time. This downloads the Geofabrik South Korea extract and the md5 file published
 # beside it, verifies the download, rebuilds tunnels-v1.json.gz, tunnels-v1.bin and
 # tunnels-v1.manifest.json with tools/osm_tunnels.py (today's manifest parameters:
-# default road classes, simplify 2 m, max chain 30 km, .bin from 500 m) and renames
+# default road classes, simplify 2 m, max chain 30 km, .bin from BIN_MIN_LENGTH_M) and renames
 # the three files into OUTPUT_DIR only after a complete build, so a failed run leaves
-# the previous database untouched. When the output already holds all three files and the manifest's
-# source.md5 equals the server's checksum, nothing is built ("already current"). One summary line on stdout: old and new
+# the previous database untouched. When the output already holds all three files, the manifest's
+# source.md5 equals the server's checksum and its params.bin_min_length_m equals osm_tunnels.py
+# BIN_MIN_LENGTH_M, nothing is built ("already current"). One summary line on stdout: old and new
 # osm_timestamp, chain counts, .bin bytes and .bin md5. Every failure exits non-zero
 # with the cause on stderr; release.sh stops the release on it (REL_TUNNEL_REFRESH=keep
 # there releases with the existing database deliberately).
@@ -112,15 +113,24 @@ else
     old_bytes='-'; old_md5='-'
 fi
 
-# 3. all three files there and built from this very extract (manifest source.md5 = the server's
-# checksum): nothing to build; the owner's recipe calls release.sh aadr several times per release
+# 3. all three files there, built from this very extract (manifest source.md5 = the server's
+# checksum) and cut at today's length (params.bin_min_length_m = osm_tunnels.py BIN_MIN_LENGTH_M):
+# nothing to build; the owner's recipe calls release.sh aadr several times per release
 if [ -f "$OUT_DIR/tunnels-v1.json.gz" ] && [ -f "$OUT_DIR/tunnels-v1.bin" ] && [ -f "$OUT_DIR/tunnels-v1.manifest.json" ]; then
     have_sum=$(python3 -c 'import json, sys
 try:
     print(json.load(open(sys.argv[1]))["source"]["md5"])
 except Exception:
     pass' "$OUT_DIR/tunnels-v1.manifest.json" 2>/dev/null | tr 'A-Z' 'a-z')
-    if [ -n "$have_sum" ] && [ "$have_sum" = "$remote_sum" ]; then
+    same_cut=$(python3 -c 'import json, sys
+sys.path.insert(0, sys.argv[2])
+import osm_tunnels
+try:
+    cut = json.load(open(sys.argv[1]))["params"]["bin_min_length_m"]
+    print(1 if float(cut) == osm_tunnels.BIN_MIN_LENGTH_M else 0)
+except Exception:
+    print(0)' "$OUT_DIR/tunnels-v1.manifest.json" "$HERE" 2>/dev/null)
+    if [ -n "$have_sum" ] && [ "$have_sum" = "$remote_sum" ] && [ "$same_cut" = 1 ]; then
         echo "refresh_tunnel_db: already current (built from extract md5 $remote_sum):" \
              "osm_timestamp $old_ts -> $old_ts; chains $old_chains -> $old_chains;" \
              "bin bytes $old_bytes -> $old_bytes; bin md5 $old_md5 -> $old_md5"

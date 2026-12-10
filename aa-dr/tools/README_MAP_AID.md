@@ -25,8 +25,10 @@ python3 tools/osm_tunnels.py --from-db private-data/osm/tunnels-v1.json.gz --bin
 
 The `.bin` is the little-endian `MX5TUN02` v2 format (int32 1e-7 degree points; v1 float files are rejected) described in
 `src/navigation/tunnel_map.h`. `--bin PATH` places it elsewhere, `--no-bin`
-skips it. `--min-length-m` (default 500) leaves out chains the device matcher
-never uses (`TUNNEL_MAP_MIN_LENGTH_M`). The `.bin` is not committed; it is
+skips it. `--min-length-m` (default 300 since 2026-12-10, 500 before;
+`validation/TUNNEL_MAP_SHORT_2026-12-10.md`) leaves out chains the device
+matcher never uses (`TUNNEL_MAP_MIN_LENGTH_M`); the manifest records it as
+`params.bin_min_length_m`. The `.bin` is not committed; it is
 generated for a release bundle, where the worker loads `tunnels-v1.bin` from
 the package root once at start (`src/runtime/tunnel_map_switch.h`: the owner
 marker `tunnelmap-off` skips it; a missing or invalid file means no map and
@@ -46,7 +48,9 @@ previous database; release.sh stops and names the cause). It prints one
 summary line: old and new `osm_timestamp`, chain counts, `.bin` bytes and
 md5. `REL_TUNNEL_REFRESH=keep` in release.sh is the one deliberate override
 (the gate summary then says NOT REFRESHED with the database's
-`osm_timestamp`). The extract is cached under
+`osm_timestamp`). A database whose manifest records another
+`params.bin_min_length_m` than `osm_tunnels.py` `BIN_MIN_LENGTH_M` (or none, as
+every database before 2026-12-10) is rebuilt even from the same extract. The extract is cached under
 `${XDG_CACHE_HOME:-$HOME/.cache}/mazda-aa-dr-osm/` and reused while its md5
 matches the server's checksum file; it is never redistributed. The shipped
 manifest's `source.osm_timestamp` says which data a release carries. The

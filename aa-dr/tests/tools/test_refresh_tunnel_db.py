@@ -21,6 +21,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'tools' / 'refresh_tunnel_db.sh'
+sys.path.insert(0, str(ROOT / 'tools'))
+import osm_tunnels  # noqa: E402  BIN_MIN_LENGTH_M, the cut the manifest records
 OLD_TS = '2026-10-13T20:21:31Z'
 NEW_TS = '2026-12-01T20:21:31Z'
 PBF_NAME = 'south-korea-latest.osm.pbf'
@@ -47,8 +49,9 @@ with open(out, "w") as f:
 with open(bin_, "w") as f:
     f.write("stub bin " + ts + "\\n")
 with open(out[:-len(".json.gz")] + ".manifest.json", "w") as f:
-    f.write(json.dumps({"source": {"osm_timestamp": ts, "md5": md5}, "counts": {"chains": 42}}))
-'''
+    f.write(json.dumps({"source": {"osm_timestamp": ts, "md5": md5}, "counts": {"chains": 42},
+                        "params": {"bin_min_length_m": CUT}}))
+'''.replace('CUT', repr(osm_tunnels.BIN_MIN_LENGTH_M))
 
 
 class RefreshTunnelDbTest(unittest.TestCase):
@@ -221,6 +224,23 @@ class RefreshTunnelDbTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.builder_runs(), 2)
         self.assertNotIn('already current', r.stdout)
+
+    def test_a_database_cut_at_another_length_builds_again(self):
+        # Same extract, but the .bin was cut at another --min-length-m (or the
+        # manifest predates params.bin_min_length_m): the release must not ship it.
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        manifest = self.out / 'tunnels-v1.manifest.json'
+        for params in ({"bin_min_length_m": osm_tunnels.BIN_MIN_LENGTH_M + 200.0}, {}):
+            m = json.loads(manifest.read_text())
+            m['params'] = params
+            manifest.write_text(json.dumps(m))
+            runs = self.builder_runs()
+            r = self.run_script()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.builder_runs(), runs + 1, params)
+            self.assertNotIn('already current', r.stdout)
 
     def test_a_manifest_without_source_md5_builds(self):
         self.previous_db()  # the old manifest has no source.md5

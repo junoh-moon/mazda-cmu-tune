@@ -362,8 +362,10 @@ BIN_MAGIC = b"MX5TUN02"
 BIN_VERSION = 2
 BIN_CHAIN = 32
 # The device matcher ignores chains shorter than this (tunnel_map.h
-# TUNNEL_MAP_MIN_LENGTH_M), so the shipped file leaves them out.
-BIN_MIN_LENGTH_M = 500.0
+# TUNNEL_MAP_MIN_LENGTH_M), so the shipped file leaves them out. The manifest
+# records it (params.bin_min_length_m): refresh_tunnel_db.sh rebuilds a
+# database whose .bin was cut at another length.
+BIN_MIN_LENGTH_M = 300.0
 
 
 def bin_image(db, min_length_m=0.0):
@@ -451,7 +453,7 @@ def main(argv=None):
                   file_mtime_utc=datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc)
                   .strftime("%Y-%m-%dT%H:%M:%SZ"), osm_timestamp=header, tunnel_ways=len(ways))
     params = dict(classes=list(classes), simplify_m=args.simplify_m, max_chain_m=MAX_CHAIN_M,
-                  built_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                  bin_min_length_m=None if args.no_bin else args.min_length_m, built_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     db = make_db(chains, source, params)
     path = write_db(db, args.out)
     bin_out = None if args.no_bin else (args.bin or bin_path(args.out))

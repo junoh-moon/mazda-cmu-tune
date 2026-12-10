@@ -50,8 +50,33 @@ with open(bin_, "w") as f:
     f.write("stub bin " + ts + "\\n")
 with open(out[:-len(".json.gz")] + ".manifest.json", "w") as f:
     f.write(json.dumps({"source": {"osm_timestamp": ts, "md5": md5}, "counts": {"chains": 42},
-                        "params": {"bin_min_length_m": CUT}}))
+                        "params": {"bin_min_length_m": CUT},
+                        "bin": {"md5": hashlib.md5(open(bin_, "rb").read()).hexdigest()}}))
 '''.replace('CUT', repr(osm_tunnels.BIN_MIN_LENGTH_M))
+
+# The real tools/osm_tunnels.py with only its pyosmium reader replaced (the test images have no
+# pyosmium): every "extract" holds two one-way tunnels, 350 m and 700 m long, so a .bin cut at
+# 300 m has two chains and one cut at 500 m has one. The osm_timestamp is the extract's first line.
+REAL_BUILDER = '''
+import os, sys
+sys.path.insert(0, TOOLS)
+import osm_tunnels as T
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "builder-runs"), "a") as f:
+    f.write("run\\n")
+def read_osm(path, classes=T.DEFAULT_CLASSES, log=None):
+    tags = dict(highway="primary", tunnel="yes", oneway="yes")
+    coords = {1: (37.0, 127.0), 2: (37.0015, 127.0), 3: (37.00315, 127.0),
+              11: (37.0, 127.01), 12: (37.003, 127.01), 13: (37.0063, 127.01)}
+    ways = {100: dict(tags=tags, nodes=[1, 2, 3]), 200: dict(tags=tags, nodes=[11, 12, 13])}
+    return ways, coords, open(path, "rb").readline().decode().strip()
+T.read_osm = read_osm
+sys.exit(T.main(sys.argv[1:]))
+'''.replace('TOOLS', repr(str(ROOT / 'tools')))
+
+
+def bin_chains(path):
+    """The chain count in a tunnels-v1.bin header."""
+    return int.from_bytes(Path(path).read_bytes()[12:16], 'little')
 
 
 class RefreshTunnelDbTest(unittest.TestCase):
@@ -94,6 +119,15 @@ class RefreshTunnelDbTest(unittest.TestCase):
         e.update(env)
         e = {k: v for k, v in e.items() if v is not None}  # None removes a variable
         return subprocess.run([str(SCRIPT), str(self.out)], capture_output=True, text=True, timeout=120, env=e)
+
+    def real_builder(self):
+        self.builder.write_text(REAL_BUILDER)
+
+    def generator(self, *args):
+        """The builder (stub or real) called by hand, as an owner or agent would run osm_tunnels.py."""
+        r = subprocess.run([sys.executable, str(self.builder), *map(str, args)], capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def builder_runs(self):
         marker = self.builder.parent / 'builder-runs'
@@ -241,6 +275,77 @@ class RefreshTunnelDbTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self.builder_runs(), runs + 1, params)
             self.assertNotIn('already current', r.stdout)
+
+    def test_a_bin_changed_beside_its_manifest_builds_again(self):
+        # Review 2026-12-10: the manifest is checked against the .bin release.sh packages, not only
+        # against the extract: another tunnels-v1.bin under the same manifest is rebuilt.
+        self.serve()
+        self.stub_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        (self.out / 'tunnels-v1.bin').write_bytes(b'a .bin from some other build')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.builder_runs(), 2)
+        self.assertNotIn('already current', r.stdout)
+        self.assertEqual((self.out / 'tunnels-v1.bin').read_bytes(), ('stub bin ' + NEW_TS + '\n').encode())
+
+    def test_real_generator_rewritten_in_place_at_500_m_builds_again(self):
+        # Review 2026-12-10, Codex's first sequence: a correct 300 m set, then
+        # `osm_tunnels.py --from-db tunnels-v1.json.gz --min-length-m 500` (no --bin: it overwrites
+        # the deployed .bin). Before the fix the refresh said "already current" and the release
+        # carried one chain of two.
+        self.serve()
+        self.real_builder()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 2)
+        r = subprocess.run([sys.executable, str(ROOT / 'tools' / 'osm_tunnels.py'), '--from-db',
+                            str(self.out / 'tunnels-v1.json.gz'), '--min-length-m', '500'],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 1)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('already current', r.stdout)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 2)
+
+    def test_real_generator_experimental_bin_elsewhere_leaves_the_deployed_set_stale(self):
+        # Review 2026-12-10, Codex's second sequence: a 500 m set in place, then the new generator
+        # on the same extract with --out at the deployed database but --bin elsewhere. Before the fix
+        # the manifest recorded the 300 m default for a .bin it did not write, and the refresh
+        # passed the one-chain deployed file.
+        self.serve()
+        self.real_builder()
+        self.out.mkdir(parents=True)
+        pbf = self.server / PBF_NAME
+        self.generator(pbf, '--out', self.out / 'tunnels-v1.json.gz', '--min-length-m', '500')
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 1)
+        experimental = Path(self.tmp.name) / 'experimental-300.bin'
+        self.generator(pbf, '--out', self.out / 'tunnels-v1.json.gz', '--bin', experimental)
+        self.assertEqual(bin_chains(experimental), 2)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 1)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('already current', r.stdout)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 2)
+
+    def test_real_generator_comparison_bin_elsewhere_keeps_the_set_current(self):
+        # A comparison .bin from --from-db with its own --bin leaves the deployed files and their
+        # manifest as they were: still current, nothing rebuilt.
+        self.serve()
+        self.real_builder()
+        self.assertEqual(self.run_script().returncode, 0)
+        compare = Path(self.tmp.name) / 'compare-500.bin'
+        r = subprocess.run([sys.executable, str(ROOT / 'tools' / 'osm_tunnels.py'), '--from-db',
+                            str(self.out / 'tunnels-v1.json.gz'), '--bin', str(compare), '--min-length-m', '500'],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(bin_chains(compare), 1)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('already current', r.stdout)
+        self.assertEqual(self.builder_runs(), 1)
+        self.assertEqual(bin_chains(self.out / 'tunnels-v1.bin'), 2)
 
     def test_a_manifest_without_source_md5_builds(self):
         self.previous_db()  # the old manifest has no source.md5

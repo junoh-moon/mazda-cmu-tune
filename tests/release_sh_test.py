@@ -328,6 +328,52 @@ def check_tunnel_refresh():
               'without a database the refresh runs first, so preflight finds the files (%s vs %s)' % (refresh, pre))
 
 
+def check_tunnel_db_matches_the_build():
+    # review 2026-12-10: release.sh packages TUNNEL_DB_DIR/tunnels-v1.bin. With REL_TUNNEL_REFRESH=keep
+    # (the gate pods' setting) and after any refresh, that file must be the one its manifest records
+    # (bin.md5) and be cut at the device matcher's floor (params.bin_min_length_m = tunnel_map.h
+    # TUNNEL_MAP_MIN_LENGTH_M); otherwise the release stops (a dry run says it would). The pod input
+    # of 2026-12-10 was a 500 m .bin whose manifest records no floor and no .bin md5.
+    header = subprocess.run(['git', 'show', 'HEAD:aa-dr/src/navigation/tunnel_map.h'], cwd=ROOT,
+                            capture_output=True, text=True, check=True).stdout
+    floor = float(re.search(r'TUNNEL_MAP_MIN_LENGTH_M=([0-9.]+);', header).group(1))
+    binary = b'MX5TUN02 fixture'
+    md5 = hashlib.md5(binary).hexdigest()
+    src = {'osm_timestamp': '2026-12-08T21:21:32Z'}
+    cases = (('the old 500 m pod input (no floor, no .bin md5)', {'source': src, 'params': {}}, 'keep', 'stop'),
+             ('a 500 m .bin its manifest records', {'source': src, 'params': {'bin_min_length_m': 500.0},
+                                                    'bin': {'md5': md5}}, 'keep', 'stop'),
+             ('another .bin than the manifest records', {'source': src, 'params': {'bin_min_length_m': floor},
+                                                         'bin': {'md5': '0' * 32}}, 'keep', 'stop'),
+             ('the .bin the manifest records, cut at the floor', {'source': src, 'params': {'bin_min_length_m': floor},
+                                                                   'bin': {'md5': md5}}, 'keep', 'ok'),
+             ('the old pod input before a refresh', {'source': src, 'params': {}}, 'refresh', 'later'))
+    local = ROOT / 'release.local.conf'
+    saved = local.read_bytes() if local.exists() else None
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            local.write_bytes((saved or b'') + ('\nTUNNEL_DB_DIR=%s\n' % tmp).encode())
+            for what, manifest, mode, want in cases:
+                Path(tmp, 'tunnels-v1.bin').write_bytes(binary)
+                Path(tmp, 'tunnels-v1.manifest.json').write_text(json.dumps(manifest))
+                run = subprocess.run(['./release.sh', 'aadr', '--stages', 'zip'], cwd=ROOT,
+                                     env=dict(os.environ, RELEASE_DRY_RUN='1', REL_TUNNEL_REFRESH=mode),
+                                     capture_output=True, text=True, timeout=300)
+                lines = run.stdout.splitlines()
+                stop = [l for l in lines if l.startswith('would stop: tunnel db')]
+                good = [l for l in lines if l.startswith('ok: tunnel db')]
+                later = [l for l in lines if l.startswith('would check: tunnel db')]
+                got = 'stop' if stop and not good else 'ok' if good and not stop else 'later' if later and not (stop or good) else '?'
+                check(got == want, 'REL_TUNNEL_REFRESH=%s with %s: %s (%s)' % (
+                    mode, what, {'stop': 'the release would stop', 'ok': 'the database is packaged',
+                                 'later': 'checked after the refresh'}[want], (stop or good or later or [run.stdout[-300:]])[0]))
+        finally:
+            if saved is None:
+                local.unlink()
+            else:
+                local.write_bytes(saved)
+
+
 def check_osmium_not_a_problem():
     # pyosmium is needed only where the refresh runs (refresh_tunnel_db.sh names it before any
     # download); a host without it must still pass check, and so release.sh unified and
@@ -400,6 +446,7 @@ def main():
     check_stock_inputs(env)
     check_stock_skip()
     check_tunnel_refresh()
+    check_tunnel_db_matches_the_build()
     check_osmium_not_a_problem()
     check_test_builds()
     check_aadr_numbers()

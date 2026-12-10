@@ -201,8 +201,9 @@ The way comes from the motion table of the speed_check snapshot
 fix's GPS speed and course (either only for a fix at most
 `GPS_LAG_SPEED_AGE_MAX_NS` old), else the last shift is kept. The course is
 `gps_fix_course_deg` (0 is north only when the LDS marks the field present);
-without one the shift goes along the bearing the send carries (choice 6) or
-is kept. `gps_lag_ramp` scales it by the larger of the fix's GPS speed and the
+without one the shift is kept. A send that carries our bearing in place of the
+stock course (choice 6) always goes along that bearing, whatever the stock
+course says. `gps_lag_ramp` scales it by the larger of the fix's GPS speed and the
 live table's wheel speed and `GPS_LAG_MAX_SHIFT_M` bounds it.
 `forget_position_shift()` (session storage change, worker withdrawal) drops
 the remembered fixes, the table and the last shift. A send that

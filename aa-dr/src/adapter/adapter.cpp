@@ -776,7 +776,9 @@ static void shift_put(uint8_t bytes[48], double north_m, double east_m) {
 // Under the guard, send hook: move the coordinates in bytes (a remembered fix)
 // by the way the car went since that fix was measured. Returns the source.
 // heading_deg: the bearing this send carries in place of the stock one
-// (BETA_BEARING_OVERLAY), or -1; the direction of a fix without a GPS course.
+// (BETA_BEARING_OVERLAY), or -1. Such a send moves along that bearing,
+// whatever course the fix reports: the overlay is there because the stock
+// course is not trusted yet (a number from before the car parked).
 static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], double heading_deg, uint32_t* age_ms,
                                   uint8_t* why) {
     static const double RAD = 3.14159265358979323846 / 180;
@@ -803,8 +805,8 @@ static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], double headi
     // A receiver that holds its position reports the speed 0 while the wheels turn.
     const double wheel_kmh = table && std::isfinite(t.band_now_mps) ? t.band_now_mps * 3.6 : 0.0;
     const double ramp = gps_lag_ramp(std::max(f->speed_mps * 3.6, wheel_kmh));
-    const bool sent_heading = f->course_deg < 0 && heading_deg >= 0;
-    if (f->course_deg < 0 && !sent_heading) *why = SHIFT_WHY_NO_COURSE;
+    const bool sent_heading = heading_deg >= 0;
+    if (!sent_heading && f->course_deg < 0) *why = SHIFT_WHY_NO_COURSE;
     else if (age_ns > GPS_LAG_SPEED_AGE_MAX_NS) *why = SHIFT_WHY_TABLE_SHORT;
     else {
         const double c = (sent_heading ? heading_deg : f->course_deg) * RAD;

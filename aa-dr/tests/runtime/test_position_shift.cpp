@@ -576,27 +576,33 @@ void course() {
 
 void bearing() {
     // The garage bearing overlay (choice 6, validation/G3_SEND_2026-10-13.md)
-    // replaces a stock course of 0 with the carried heading (east here). The
+    // sends the carried heading (east here) in place of the stock course,
+    // whatever that says: nothing (0 without the LDS flag) or a number the
+    // receiver still holds from before the car parked (200, 335 deg). The
     // coordinates of the same send move along the bearing that is sent.
-    Car c(true, true);
-    uint64_t t = settle(c, S, 6, 72.0);
-    A::set_bearing_overlay(true);
-    course_number = 0;
-    for (unsigned k = 0; k < 3; ++k) {
-        t += S; c.run(t);
-        A::Provenance p;
-        CHECK(R::beta_provenance(shared, &p));
-        A::DrSnapshot b = A::DrSnapshot();
-        b.prediction_generation = A::generation(); b.source_epoch = p.source_epoch; b.session_epoch = p.session_epoch;
-        b.frontier_mono_ns = t; b.valid_until_mono_ns = t + S; b.travel_bearing_deg = 90.0;
-        b.ready = b.beta = b.bearing_only = true;
-        CHECK(A::publish_snapshot(b));
-        const Sent s = c.fix(1, 1250, -1, 72.0);
-        if (c.error(s) >= 0.5) show(c, s, "bearing overlay");
-        CHECK(s.choice == A::BETA_BEARING_OVERLAY && s.ran && get32(s.bytes + 44) == 90000000U);
-        CHECK(fabs(s.north - north_of(s.original)) < 0.05 && fabs(s.east - east_of(s.original) - 25.0) < 0.5 && c.error(s) < 0.5);
+    namespace T = mx5::sensors::nmea_course_token;
+    static const double stock[3] = {0, 200, 335};
+    for (unsigned n = 0; n < 3; ++n) {
+        Car c(true, true);
+        uint64_t t = settle(c, S, 6, 72.0);
+        A::set_bearing_overlay(true);
+        course_number = stock[n]; course_presence = n ? T::PRESENT : T::UNKNOWN;
+        for (unsigned k = 0; k < 3; ++k) {
+            t += S; c.run(t);
+            A::Provenance p;
+            CHECK(R::beta_provenance(shared, &p));
+            A::DrSnapshot b = A::DrSnapshot();
+            b.prediction_generation = A::generation(); b.source_epoch = p.source_epoch; b.session_epoch = p.session_epoch;
+            b.frontier_mono_ns = t; b.valid_until_mono_ns = t + S; b.travel_bearing_deg = 90.0;
+            b.ready = b.beta = b.bearing_only = true;
+            CHECK(A::publish_snapshot(b));
+            const Sent s = c.fix(1, 1250, -1, 72.0);
+            if (c.error(s) >= 0.5) show(c, s, n ? "bearing overlay, stock course" : "bearing overlay");
+            CHECK(s.choice == A::BETA_BEARING_OVERLAY && s.ran && get32(s.bytes + 44) == 90000000U);
+            CHECK(fabs(s.north - north_of(s.original)) < 0.05 && fabs(s.east - east_of(s.original) - 25.0) < 0.5 && c.error(s) < 0.5);
+        }
+        A::set_bearing_overlay(false); course_number = NO_NUMBER; course_presence = T::UNKNOWN;
     }
-    A::set_bearing_overlay(false); course_number = NO_NUMBER;
     RESULT("bearing\n");
 }
 

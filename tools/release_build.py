@@ -167,21 +167,40 @@ def newest_tag():
     return 'v' + max(tags, key=mrz.version_key) if tags else None
 
 
+def next_versions(version):
+    """The official numbers that may follow X.Y.Z: the next patch, minor or major number."""
+    a, b, c = (int(x) for x in version.split('.'))
+    return (f'{a}.{b}.{c + 1}', f'{a}.{b + 1}.0', f'{a + 1}.0.0')
+
+
 def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev):
-    """The numbering rule (README.md "시험판"), '' when kept: an official release X.Y.Z carries
-    official component versions; a test build is <newest release>.<n>, and each of its components
-    keeps the newest release's version or has a test number, so no official number is used up."""
+    """The numbering rule (README.md "시험판"), '' when kept. An official release X.Y.Z is the next
+    number after the newest release and carries official component versions, each the version in
+    the newest release (unchanged) or the next one: no number is skipped. A test build is
+    <newest release>.<n>, and each of its components keeps the newest release's version or is a test
+    of it (<that version>.<n>), so no official number is used up; every <n> is 1 or more (X.Y.Z.0
+    sorts with X.Y.Z on the car). cmutune_prev and aadr_prev are the newest release's (None: unknown)."""
     parts = (('CMU TUNE', cmutune, cmutune_prev), ('AA DR', aadr, aadr_prev))
     if RELEASE_VERSION.match(version):
         bad = [f'{n} {v}' for n, v, _ in parts if not RELEASE_VERSION.match(v)]
-        return f'official release {version} carries test versions: {", ".join(bad)}' if bad else ''
+        if bad:
+            return f'official release {version} carries test versions: {", ".join(bad)}'
+        if RELEASE_VERSION.match(newest or '') and version not in next_versions(newest):
+            return f'official release {version} must follow v{newest}: {" or ".join(next_versions(newest))}'
+        bad = [f'{n} {v} (after {prev}: {prev} or {" or ".join(next_versions(prev))})' for n, v, prev in parts
+               if prev and RELEASE_VERSION.match(prev) and v != prev and v not in next_versions(prev)]
+        return f'official release {version} skips component numbers: {", ".join(bad)}' if bad else ''
     if not TEST_VERSION.match(version):
         return f'release version must be X.Y.Z or a test build X.Y.Z.N: {version!r}'
     if version.rsplit('.', 1)[0] != newest:
         return f'test build {version} must be v{newest}.<n> (the newest release)'
-    bad = [f'{n} {v}' for n, v, prev in parts if v != prev and not TEST_VERSION.match(v)]
-    return (f'test build {version} takes official numbers: {", ".join(bad)} (use X.Y.Z.N, or keep '
-            f'the v{newest} version)') if bad else ''
+    if int(version.rsplit('.', 1)[1]) < 1:
+        return f'test build {version}: the test number must be 1 or more'
+    bad = [f'{n} {v}' for n, v, prev in parts
+           if v != prev and not (TEST_VERSION.match(v) and int(v.rsplit('.', 1)[1]) >= 1
+                                 and (prev is None or v.rsplit('.', 1)[0] == prev))]
+    return (f'test build {version} has component numbers outside the rule: {", ".join(bad)} (keep the '
+            f'v{newest} version, or test it as <that version>.<n> with n 1 or more)') if bad else ''
 
 
 def file_at(rev, path):

@@ -472,8 +472,9 @@ plan() {
             if aa_on_stick; then AT_DO=update; av=$(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null); at="${s#old } > $av"
             else AT_DO=none; at=installed; fi;;
         off) if ! aa_on_stick; then AT_DO=none; at='not on this USB'
-             elif [ "$p1" = on ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
-                 # adding it turns CMU TUNE off and on again from this stick: never an older one
+             elif [ "$p1" != off ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
+                 # adding it turns CMU TUNE off and on again from this stick (do_all: on and mixed
+                 # alike): never an older one
                  AT_DO=check; at='needs newer USB'
              elif sh "$HERE/aatouch.sh" check > "$OUT" 2>&1 && grep -q '^AA touch can be added' "$OUT"; then
                  AT_DO=add; at='not installed'

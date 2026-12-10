@@ -2961,8 +2961,8 @@ static void tunnel_map_no_lock_is_identical(const SynthMap& m,const char* what) 
     std::printf("tunnel map: %s, no lock, %zu publications identical\n",what,in[0].size());
 }
 static void tunnel_map_no_match_cases() {
-    {   // 499 m: shorter than TUNNEL_MAP_MIN_LENGTH_M.
-        SynthMap m; m.straight(0.0,50.0,0.0,499.0); tunnel_map_no_lock_is_identical(m,"499 m chain");
+    {   // 299 m: shorter than TUNNEL_MAP_MIN_LENGTH_M.
+        SynthMap m; m.straight(0.0,50.0,0.0,299.0); tunnel_map_no_lock_is_identical(m,"299 m chain");
     }
     {   // Two parallel same-direction chains 8 m apart: ambiguous.
         SynthMap m; m.straight(0.0,50.0,-4.0,800.0); m.straight(0.0,50.0,4.0,800.0);

@@ -41,9 +41,10 @@ Yaw-mismatch release (validation/MAP_AID_YAW_RELEASE_2026-11-12.md):
   TANG    TAN, but every second the change of the sensor heading over the
           last 10 s is compared with the change of the chain tangent over the
           same stretch; when they differ by more than 20 deg the map is
-          dropped for the rest of the episode and the heading continues as
-          tangent(window start) + sensor rotation. Past the chain end the
-          heading is the last tangent + sensor rotation. TANG15 is the same
+          dropped for the rest of the episode and the heading is the
+          sensor-only heading itself (pipeline.cpp tunnel_steer). Past the
+          chain end the heading is the last tangent + sensor rotation (the
+          sensor turn rate continued from the last reached heading). TANG15 is the same
           with 15 deg (shown for sensitivity only). The sensor heading is the
           bearing of the product's replacement LOCATIONs (real episodes) or
           the GPS course (synthetic losses of the scan).
@@ -538,7 +539,9 @@ class Heading:
 
 def run_guarded(ch, s0, t0, steps, sensor, limit, trace=None):
     """TAN with the yaw-mismatch release and the sensor heading past the
-    chain end. steps: metres per STEP_S from t0. Returns the end (x, y), the
+    chain end, as the product (pipeline.cpp tunnel_steer): after a release
+    the sensor-only heading itself, past the end the last tangent turned by
+    the sensor. steps: metres per STEP_S from t0. Returns the end (x, y), the
     end heading, the end s and what the rule did. trace collects (t, x, y)."""
     x = y = 0.0
     s, t = s0, t0
@@ -566,7 +569,7 @@ def run_guarded(ch, s0, t0, steps, sensor, limit, trace=None):
             dev = (sensor.at(t) - sensor.at(tw)) - ang(ch.tangent(s) - ch.tangent(sw))
             info["max_dev"] = max(info["max_dev"], abs(dev))
             if abs(dev) > limit:
-                anchor = (ch.tangent(sw) + sensor.at(t) - sensor.at(tw), sensor.at(t))
+                anchor = (sensor.at(t), sensor.at(t))
                 info["released_s"] = round(t - t0, 1)
                 info["release_dev"] = round(dev, 1)
     return (x, y), h % 360.0, s, info

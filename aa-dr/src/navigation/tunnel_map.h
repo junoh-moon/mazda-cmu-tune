@@ -75,7 +75,10 @@ static const double TUNNEL_MAP_MIN_KMH=5.0;
 static const double TUNNEL_MAP_MAX_AGE_S=2.0;
 // Shorter chains are never candidates (nor counted for the uniqueness check);
 // tools/osm_tunnels.py --min-length-m leaves them out of the shipped file.
-static const double TUNNEL_MAP_MIN_LENGTH_M=500.0;
+// 300 m since 2026-12-10 (validation/TUNNEL_MAP_SHORT_2026-12-10.md): 300-500 m
+// tunnels lock on every recorded drive without a harmful match; below 300 m the
+// replayed drives have matches beside the tunnel that end up to 336 m off.
+static const double TUNNEL_MAP_MIN_LENGTH_M=300.0;
 // Loader limit on the points of one chain (the real database: at most 55).
 static const uint16_t TUNNEL_MAP_MAX_POINTS=4096;
 static const uint16_t TUNNEL_MAP_FLAG_ONEWAY=1u;

@@ -340,6 +340,39 @@ tunnel_refresh() {  # the tunnel database of the latest OSM extract, or the kept
     fi
 }
 
+tunnel_verify() {  # tunnel_verify DIR COMMIT: DIR's .bin is the one its manifest records, cut at COMMIT's floor
+    if [ "$DRY" = 1 ] && [ "${REL_TUNNEL_REFRESH:-refresh}" != keep ]; then
+        echo "would check: tunnel db after the refresh: tunnels-v1.bin md5 = manifest bin.md5, floor = tunnel_map.h"
+        return 0
+    fi
+    floor=$(git show "$2:aa-dr/src/navigation/tunnel_map.h" 2>/dev/null |
+        sed -n 's/^static const double TUNNEL_MAP_MIN_LENGTH_M=\([0-9.]*\);.*/\1/p')
+    why=$(python3 -c 'import hashlib, json, sys
+d, floor = sys.argv[1], sys.argv[2]
+try:
+    m = json.load(open(d + "/tunnels-v1.manifest.json"))
+    have = hashlib.md5(open(d + "/tunnels-v1.bin", "rb").read()).hexdigest()
+    rec = (m.get("bin") or {}).get("md5")
+    cut = (m.get("params") or {}).get("bin_min_length_m")
+except Exception as e:
+    print("cannot read it: %s" % e); sys.exit()
+if not floor:
+    print("cannot read TUNNEL_MAP_MIN_LENGTH_M from tunnel_map.h of the build commit")
+elif rec != have:
+    print("tunnels-v1.bin md5 %s is not the .bin its manifest records (bin.md5 %s)" % (have, rec or "missing"))
+elif cut is None or float(cut) != float(floor):
+    print("the manifest records a .bin cut at %s m, tunnel_map.h TUNNEL_MAP_MIN_LENGTH_M is %s m" % (cut, floor))
+else:
+    print("")' "$1" "$floor" 2>&1)
+    if [ -z "$why" ]; then
+        ok "tunnel db: tunnels-v1.bin is the one its manifest records, cut at $floor m (tunnel_map.h)"
+        return 0
+    fi
+    why="tunnel db $1 (from $TUNNEL_DB_DIR) does not match this build: $why; run release.sh aadr without REL_TUNNEL_REFRESH=keep, which rebuilds it"
+    [ "$DRY" = 1 ] || die "$why"
+    echo "would stop: $why"
+}
+
 cmd_aadr() {
     stages=$AADR_STAGES; shortened=
     while [ $# -gt 0 ]; do
@@ -368,7 +401,9 @@ cmd_aadr() {
     # The owner's rule: every release carries the OSM that is the latest at that time. The refresh
     # (after preflight, so a release that fails there spends no download) comes before anything reads
     # TUNNEL_DB_DIR; a failed download, checksum or build stops the release, and
-    # REL_TUNNEL_REFRESH=keep releases with the existing database deliberately. A host with no database
+    # REL_TUNNEL_REFRESH=keep releases with the existing database deliberately; either way tunnel_verify
+    # (on the copy in the run folder) stops unless that .bin is the one its manifest records, cut at
+    # tunnel_map.h's floor. A host with no database
     # yet (or a .bin without its manifest) refreshes first, because preflight needs the files the refresh makes.
     if [ "${REL_TUNNEL_REFRESH:-refresh}" != keep ] && \
             { [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.bin" ] || [ ! -f "$TUNNEL_DB_DIR/tunnels-v1.manifest.json" ]; }; then
@@ -395,6 +430,8 @@ cmd_aadr() {
     x ln -s mono/aa-dr "$W/source"
     x mkdir -p "$W/mono/aa-dr/private-data/osm"
     x cp "$TUNNEL_DB_DIR/tunnels-v1.bin" "$TUNNEL_DB_DIR/tunnels-v1.manifest.json" "$W/mono/aa-dr/private-data/osm/"
+    # the copy is what the run packages; the shared files may change while RELEASE_WAIT=1 waits for the lock
+    if [ "$DRY" = 1 ]; then tunnel_verify "$TUNNEL_DB_DIR" "$commit"; else tunnel_verify "$W/mono/aa-dr/private-data/osm" "$commit"; fi
     x cp "$PREVIOUS_ZIP" "$W/previous/"
     if [ "$DRY" != 1 ]; then [ "$(sha "$W/previous/${PREVIOUS_ZIP##*/}")" = "$REL_PREVIOUS_SHA256" ] || die 'previous ZIP hash'; fi
     x cp "$MX5DR_STOCK_ROOT/usr/lib/libz.so.1.2.5" "$W/guestlib/libz.so.1"

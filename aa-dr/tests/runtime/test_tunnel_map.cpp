@@ -344,13 +344,13 @@ void ambiguous_cases(const char* root) {
     N::tunnel_map_free(m);
 }
 
-// TUNNEL_MAP_MIN_LENGTH_M: a chain shorter than 500 m is never a candidate,
+// TUNNEL_MAP_MIN_LENGTH_M: a chain shorter than 300 m is never a candidate,
 // alone (no match) or next to a long one (not counted: the long one is unique).
 void min_length_cases(const char* root) {
     char path[512];
     path_join(path, sizeof path, root, "short.bin");
     ChainSpec spec[2];
-    const ChainSpec short_chain = {START_LAT, START_LON, 499.0, 0.0, 499.0f};
+    const ChainSpec short_chain = {START_LAT, START_LON, 299.0, 0.0, 299.0f};
     const ChainSpec long_chain = {START_LAT, START_LON, 800.0, 0.0, 800.0f};
     spec[0] = short_chain;
     write_db(path, spec, 1);
@@ -359,9 +359,9 @@ void min_length_cases(const char* root) {
     N::TunnelMatch mt;
     assert(!N::tunnel_map_match(m, portal.lat, portal.lon, 0.0, 50.0, 0.5, &mt));
     N::tunnel_map_free(m);
-    // Exactly 500 m is a candidate (s <= min(150, 500 - 100)).
-    spec[0].length_m = 500.0f;
-    spec[0].north_m = 500.0;
+    // Exactly 300 m is a candidate (s <= min(150, 300 - 100)).
+    spec[0].length_m = 300.0f;
+    spec[0].north_m = 300.0;
     write_db(path, spec, 1);
     m = must_load(path);
     assert(N::tunnel_map_match(m, portal.lat, portal.lon, 0.0, 50.0, 0.5, &mt));

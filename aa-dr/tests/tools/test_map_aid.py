@@ -279,8 +279,8 @@ class BinImageTest(unittest.TestCase):
             dict(id=1, pts=[[370100000, 1270100000], [370110000, 1270150000],
                             [370200000, 1270200000]], len_m=1350.0, oneway=False,
                  end="portal"),
-            dict(id=2, pts=[[370300000, 1270300000], [370340000, 1270300000]],
-                 len_m=400.0, oneway=False, end="fork"),
+            dict(id=2, pts=[[370300000, 1270300000], [370322500, 1270300000]],
+                 len_m=250.0, oneway=False, end="fork"),
             dict(id=3, pts=[[372000000, 1270300000]], len_m=0.0, oneway=False),
         ]}
 
@@ -352,8 +352,8 @@ class BinImageTest(unittest.TestCase):
         self.assertEqual((lat_min, lat_max, lon_min, lon_max), (min(lats), max(lats), min(lons), max(lons)))
 
     def test_min_length_filter(self):
-        # --min-length-m (default 500 m, tunnel_map.h TUNNEL_MAP_MIN_LENGTH_M):
-        # the 400 m fork chain is left out; the points are renumbered.
+        # --min-length-m (default 300 m, tunnel_map.h TUNNEL_MAP_MIN_LENGTH_M):
+        # the 250 m fork chain is left out; the points are renumbered.
         db = self._synthetic_db()
         img = T.bin_image(db, T.BIN_MIN_LENGTH_M)
         self.assertEqual(struct.unpack_from("<IIII", img, 8), (T.BIN_VERSION, 2, 5, 0))
@@ -362,6 +362,15 @@ class BinImageTest(unittest.TestCase):
         self.assertEqual([(r[0], r[1]) for r in lengths], [(0, 2), (2, 3)])
         self.assertEqual([round(r[3]) for r in lengths], [800, 1350])
         self.assertEqual(T.bin_image(db, 0.0), T.bin_image(db))
+        # A chain of exactly the cut is kept (the device takes length >= the cut).
+        db["chains"].append(dict(id=4, pts=[[370400000, 1270400000], [370427000, 1270400000]],
+                                 len_m=300.0, oneway=False, end="portal"))
+        img = T.bin_image(db, T.BIN_MIN_LENGTH_M)
+        self.assertEqual(struct.unpack_from("<IIII", img, 8), (T.BIN_VERSION, 3, 7, 0))
+        # The shipped file and the device matcher use one cut.
+        header = (ROOT / "src" / "navigation" / "tunnel_map.h").read_text()
+        cut = header.split("TUNNEL_MAP_MIN_LENGTH_M=", 1)[1].split(";", 1)[0]
+        self.assertEqual(float(cut), T.BIN_MIN_LENGTH_M)
 
     def test_cli_from_db(self):
         chains = [dict(c, start="portal", end=c.get("end", "portal")) for c in self._synthetic_db()["chains"]]
@@ -373,7 +382,7 @@ class BinImageTest(unittest.TestCase):
                 self.assertIn("Open Database License", json.load(f)["attribution"])
             self.assertEqual(T.main(["--from-db", src]), 0)
             with open(os.path.join(tmp, "tunnels-v1.bin"), "rb") as f:
-                self.assertEqual(f.read(), T.bin_image(T.load_db(src), 500.0))
+                self.assertEqual(f.read(), T.bin_image(T.load_db(src), 300.0))
             out = os.path.join(tmp, "all.bin")
             self.assertEqual(T.main(["--from-db", src, "--bin", out, "--min-length-m", "0"]), 0)
             with open(out, "rb") as f:
@@ -381,6 +390,16 @@ class BinImageTest(unittest.TestCase):
 
 
 class EvaluatorTest(unittest.TestCase):
+    def test_yaw_release_returns_to_the_sensor_heading(self):
+        # Like the product (pipeline.cpp tunnel_steer, TUNNEL_FREE): after the
+        # 20 deg release the heading is the sensor-only heading itself, not
+        # the window-start tangent plus the sensor turn since then.
+        ch = M.Chain(dict(pts=[[370000000, 1270000000], [370100000, 1270000000]]), (37.0, 127.0))
+        sensor = M.Heading([(0.0, 10.0), (2.9, 10.0), (3.0, 40.0), (30.0, 40.0)])
+        _, h, _, info = M.run_guarded(ch, 0.0, 0.0, [1.0] * 200, sensor, 20.0)
+        self.assertEqual(info["released_s"], 3.0)
+        self.assertAlmostEqual(h, 40.0, places=6)
+
     def test_straight_tunnel_offset_kept(self):
         net = Net()
         net.way(1, line(0, 0, 0, 800), oneway="yes")

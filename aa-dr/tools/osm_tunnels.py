@@ -362,8 +362,13 @@ BIN_MAGIC = b"MX5TUN02"
 BIN_VERSION = 2
 BIN_CHAIN = 32
 # The device matcher ignores chains shorter than this (tunnel_map.h
-# TUNNEL_MAP_MIN_LENGTH_M), so the shipped file leaves them out.
-BIN_MIN_LENGTH_M = 500.0
+# TUNNEL_MAP_MIN_LENGTH_M), so the shipped file leaves them out. When the
+# deployed .bin (the one beside the database) is written, the manifest records
+# its cut (params.bin_min_length_m) and its md5 (bin.md5); a .bin written
+# elsewhere leaves both out (record_bin). refresh_tunnel_db.sh rebuilds and
+# release.sh refuses a .bin that is not the recorded one or was cut at another
+# length.
+BIN_MIN_LENGTH_M = 300.0
 
 
 def bin_image(db, min_length_m=0.0):
@@ -411,6 +416,20 @@ def write_bin(db, out_path, min_length_m=0.0):
     return out_path
 
 
+def record_bin(manifest_file, bin_file, min_length_m):
+    """Record the deployed .bin in its manifest: params.bin_min_length_m and
+    bin (file, bytes, md5). Called only for the .bin beside the database."""
+    with open(manifest_file, encoding="utf-8") as f:
+        manifest = json.load(f)
+    manifest.setdefault("params", {})["bin_min_length_m"] = min_length_m
+    manifest["bin"] = dict(file=os.path.basename(bin_file), bytes=os.path.getsize(bin_file), md5=md5_file(bin_file))
+    tmp = manifest_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, manifest_file)
+
+
 def load_db(path):
     with gzip.open(path, "rt", encoding="utf-8") as f:
         db = json.load(f)
@@ -437,13 +456,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     classes = tuple(c for c in args.classes.split(",") if c)
     log = lambda msg: print(msg, file=sys.stderr, flush=True)
+    same = lambda a, b: os.path.abspath(a) == os.path.abspath(b)
     if args.from_db:
         out = args.bin or bin_path(args.from_db)
         write_bin(load_db(args.from_db), out, args.min_length_m)
+        if same(out, bin_path(args.from_db)) and os.path.exists(manifest_path(args.from_db)):
+            record_bin(manifest_path(args.from_db), out, args.min_length_m)
         log("wrote %s from %s (chains >= %.0f m)" % (out, args.from_db, args.min_length_m))
         return 0
     if not args.extract:
         parser.error("an OSM extract (or --from-db) is required")
+    bin_out = None if args.no_bin else (args.bin or bin_path(args.out))
+    deployed = bin_out is not None and same(bin_out, bin_path(args.out))
+    if not deployed and os.path.exists(bin_path(args.out)):
+        # the database and manifest beside a deployed .bin this run does not write would no
+        # longer describe it (the manifest would lose its floor and bin.md5)
+        parser.error("%s sits beside the deployed %s, which this run does not write: give --out a path of "
+                     "its own for an experimental --bin or --no-bin" % (args.out, bin_path(args.out)))
     ways, coords, header = read_osm(args.extract, classes, log)
     chains = build(ways, coords, args.simplify_m)
     stat = os.stat(args.extract)
@@ -451,12 +480,13 @@ def main(argv=None):
                   file_mtime_utc=datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc)
                   .strftime("%Y-%m-%dT%H:%M:%SZ"), osm_timestamp=header, tunnel_ways=len(ways))
     params = dict(classes=list(classes), simplify_m=args.simplify_m, max_chain_m=MAX_CHAIN_M,
-                  built_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                  bin_min_length_m=args.min_length_m if deployed else None, built_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     db = make_db(chains, source, params)
     path = write_db(db, args.out)
-    bin_out = None if args.no_bin else (args.bin or bin_path(args.out))
     if bin_out:
         write_bin(db, bin_out, args.min_length_m)
+        if deployed:
+            record_bin(path, bin_out, args.min_length_m)
     log("wrote %s (%d chains, %.1f km), %s%s" % (
         args.out, db["counts"]["chains"], db["counts"]["km"], path,
         " and %s (chains >= %.0f m)" % (bin_out, args.min_length_m) if bin_out else ""))

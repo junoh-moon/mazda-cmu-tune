@@ -412,8 +412,13 @@ aa_on_stick() { [ -f "$USB/third_party/oem-aa-mod/libpatch-blmjciaapa.so" ]; }
 dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
 # 12 + 1 + 15 + 1 + a word of up to 7 letters = 36 (the screen's width): every text a row can carry
 # is at most 15 characters with versions of up to 6 (1.0.14), and every action word at most 7
-# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
-row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
+# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37). A row that
+# would still be longer, "<old> > <new>" with a test build such as 1.2.16.1 (README.md "시험판"),
+# shows only the new number.
+row() {
+    rt=$2; [ $((14 + ${#rt} + ${#3})) -le 36 ] || rt=${rt##* > }
+    printf '%-12s %-15s %s\n' "$1" "$rt" "$3"
+}
 
 # A mixed phase 1 that a newer stick can simply update (review 2026-12-09 F1, round 2 F2): the
 # installed release's own manifest says every phase-1 file row it wrote is applied and recorded

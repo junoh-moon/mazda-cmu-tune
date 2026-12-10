@@ -141,6 +141,16 @@ class PositionShiftReplay(unittest.TestCase):
             outage, = (o for o in self.runs[run]["report"]["real_outage_list"] if o["jump_m"] is not None)
             # An unmoved fix is measured at its decoded position: the sent bytes within their 1e-7 deg step.
             self.assertAlmostEqual(outage["jump_m"], apart(*ends[run]), delta=0.002 if run == "on" else 0.02, msg=run)
+            # The summary of the returns is over the same pairs of sends (one
+            # here). The distance from the last replaced send to the recorded
+            # GPS track at the time of the next send (it moves with the track's
+            # timing, not with what was sent) has its own name; return_jump_m
+            # is that number under its old name.
+            real = self.runs[run]["report"]["real_outages"]
+            self.assertEqual(real["return_sent_jump_m"],
+                             {"n": 1, "median": outage["jump_m"], "p90": outage["jump_m"], "max": outage["jump_m"]}, run)
+            self.assertIsNotNone(real["return_track_error_m"], run)
+            self.assertEqual(real["return_track_error_m"], real["return_jump_m"], run)
             if run == "off":
                 self.assertNotIn("stock_jump_m", outage)
                 continue

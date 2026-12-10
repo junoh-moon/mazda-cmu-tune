@@ -424,6 +424,7 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertNotIn(("ENGAGED", "WITHDRAWN"), transitions)
         self.assertIn(("ENGAGED", "ARMED"), transitions)
         self.assertIsNotNone(real["return_jump_m"])
+        self.assertEqual(real["return_sent_jump_m"]["n"], 1)
 
     def test_no_replacement_reports_no_return_jump(self):
         # NO_FIX overlays then FIX, no mode 0: a speed-only send before the
@@ -441,6 +442,8 @@ class ReplayBetaSynthetic(unittest.TestCase):
         self.assertGreater(r["recorded_classes"]["NO_FIX"]["speed_only"], 0)
         self.assertEqual(r["real_outages"]["replaced"], 0)
         self.assertIsNone(r["real_outages"]["return_jump_m"])
+        self.assertIsNone(r["real_outages"]["return_sent_jump_m"])
+        self.assertIsNone(r["real_outages"]["return_track_error_m"])
 
     def test_check_fails_on_low_coverage(self):
         # GPS shifted by 3 s (about 30 m at 40 km/h) cannot be covered.

@@ -2128,13 +2128,20 @@ int main(int argc, char** argv) {
         if (baseline[i].mode == 0) { ++real_mode0; if (baseline[i].replaced) ++real_replaced; }
     // Only a DR replacement carries a position; a speed-only overlay keeps the
     // original coordinates (its lat/lon fields are not set), so it has no
-    // return jump. No replacement at all: the statistic is null.
-    std::vector<double> return_jumps;
+    // return jump. No replacement at all: the statistics are null.
+    // return_track: the last replaced send against the recorded GPS track at
+    // the time of the send after it. It moves with the track's timing and
+    // needs fixes after that send; it says nothing about what was sent next.
+    // Reported as return_track_error_m and, with the same numbers, under its
+    // old name return_jump_m (G11 compares the report with the previous
+    // release key by key). return_sent: between the coordinates of the two
+    // sends, as the phone sees it (jump_m of real_outage_list below).
+    std::vector<double> return_track, return_sent;
     for (size_t i = 0; i + 1 < baseline.size(); ++i)
         if (baseline[i].change == CHANGE_REPLACED && baseline[i + 1].mode != 0) {
             double lat, lon, kmh, course; bool hc;
             if (truth_at(uint64_t(llround(baseline[i + 1].t_s * 1e9)), &lat, &lon, &kmh, &course, &hc))
-                return_jumps.push_back(dist_m(lat, lon, baseline[i].lat, baseline[i].lon));
+                return_track.push_back(dist_m(lat, lon, baseline[i].lat, baseline[i].lon));
         }
 
     // Per recorded outage (a run of mode-0 sends): the jump from the last
@@ -2164,6 +2171,7 @@ int main(int argc, char** argv) {
             const double fix_lon = moved ? int32_t(get32(fx.outgoing + 12)) / 1e7 : fx.lon;
             const R::DriveRecordLog::Jump jp = R::DriveRecordLog::jump(lat, lon, fix_lat, fix_lon, has_brg, brg, fx.heading,
                                                                        acc, mps > 0 ? mps : 0, fix_mps, dt_ms);
+            if (baseline[k - 1].change == CHANGE_REPLACED) return_sent.push_back(jp.jump_m);
             const N::WheelEpisode& w = fx.episode;
             const bool locked = w.start_ns && w.start_ns >= lost.t && w.start_ns <= fx.t && w.map;
             static const char* const rel[] = {"none", "yaw", "end", "rev"};
@@ -2293,10 +2301,12 @@ int main(int argc, char** argv) {
              ",\"seeded_s\":" + num(seed_exposure.seeded_ticks * TICK_NS / 1e9) +
              ",\"moving_seeded_s\":" + num(seed_exposure.moving_seeded_ticks * TICK_NS / 1e9) +
              ",\"reverse_assumptions\":" + std::to_string(nav.reverse_assumptions()) + "}";
+    const std::string track_error = return_track.empty() ? std::string("null") : stat_json(stat(return_track));
     j += ",\"real_outages\":{\"runs\":" + std::to_string(real_runs) + ",\"mode0_sends\":" +
          std::to_string(real_mode0) + ",\"replaced\":" + std::to_string(real_replaced) +
-         ",\"longest_engaged_s\":" + num(baseline_longest) + ",\"return_jump_m\":" +
-         (return_jumps.empty() ? std::string("null") : stat_json(stat(return_jumps))) + "},";
+         ",\"longest_engaged_s\":" + num(baseline_longest) + ",\"return_jump_m\":" + track_error +
+         ",\"return_track_error_m\":" + track_error + ",\"return_sent_jump_m\":" +
+         (return_sent.empty() ? std::string("null") : stat_json(stat(return_sent))) + "},";
     j += "\"real_outage_list\":[" + outage_list + "],";
     j += "\"worst_margin\":[";
     for (size_t i = 0; i < worst.size() && i < 5; ++i)

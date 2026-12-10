@@ -138,11 +138,9 @@ COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
 MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
 # the optional wireless payload's inputs, checked when the bundle carries waa/: aa-dr/tools/build_arm.py
 # WIRELESS_INPUTS as git pathspecs (glob: * stays in one directory), so waa/ docs and tests are no drift
-WAA_SHIPPED = tuple(':(glob)waa/' + p for p in (
-    'Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
-    'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c',
-    'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac', 'wpp/*.c', 'wpp/*.h',
-    'ap/ap.sh', 'ap/lib.sh'))
+sys.path.append(os.path.join(REPO, 'aa-dr/tools'))
+from build_arm import WIRELESS_INPUTS  # noqa: E402
+WAA_SHIPPED = tuple(':(glob)waa/' + p for p in WIRELESS_INPUTS)
 
 
 def git(*args):

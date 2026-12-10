@@ -26,10 +26,12 @@ WIRELESS_PAYLOAD = ('aac-selftest.sh', 'aac-selftest.aac')
 RECORD = 'arm-build.json'
 
 
-# waa/ files the wireless build reads; tools/make_release_zip.py WAA_SHIPPED checks the same files
+# waa/ files the wireless build reads (the Makefiles' inputs of the three car binaries and the copied
+# files; not the desk tool wpp/wpp_demo.c); tools/make_release_zip.py WAA_SHIPPED imports this list
 WIRELESS_INPUTS = ('Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
-                   'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c',
-                   'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac', 'wpp/*.c', 'wpp/*.h',
+                   'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c', 'aacfix/*.h',
+                   'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac',
+                   'wpp/wpp_proto.c', 'wpp/wpp_hu.c', 'wpp/wpp_pty.c', 'wpp/*.h',
                    'ap/ap.sh', 'ap/lib.sh')
 
 

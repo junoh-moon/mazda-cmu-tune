@@ -92,12 +92,14 @@ dbus_env() {  # HOST_DBUS_FLAGS/LIBS as release.conf sets them, else pkg-config 
     HOST_DBUS_LIBS="-L$DBUS_LIB_DIR -ldbus-1"
 }
 
-# facts BUNDLE [X.Y.Z]: name=value lines computed by the release tools' own code
+# facts BUNDLE [X.Y.Z [COMMIT]]: name=value lines computed by the release tools' own code
 # (tools/release_build.py and tools/make_release_zip.py), so check applies their rules exactly.
+# COMMIT: the CMU TUNE number that pairs with BUNDLE is the one in that commit (aadr: the commit it
+# builds; pin: the commit the gates built), not the working file's.
 facts() {
-    python3 -I -B - "$ROOT" "$OUT" "$1" "${2:-}" "$PREVIOUS_ZIP" <<'EOF'
+    python3 -I -B - "$ROOT" "$OUT" "$1" "${2:-}" "$PREVIOUS_ZIP" "${3:-}" <<'EOF'
 import json, os, sys, zipfile
-root, out, bundle, version, prev_zip = sys.argv[1:6]
+root, out, bundle, version, prev_zip, pair_commit = sys.argv[1:7]
 sys.path.insert(0, os.path.join(root, 'tools'))
 def say(k, v): print(f'{k}={v}')
 try:
@@ -124,7 +126,7 @@ try:
     changed = rb.changed_since(newest) if newest != 'v' else None
     aadr_prev = rb.file_at(newest, 'aa-dr/packaging/bundle-version')
     say('aadr_rule', rb.component_rule('AA DR', bundle, aadr_prev, changed and changed['AA DR'])
-        or rb.test_pair_rule(bp.VERSION, bundle) or 'ok')
+        or rb.test_pair_rule((rb.cmutune_version_at(pair_commit) or '') if pair_commit else bp.VERSION, bundle) or 'ok')
     if version:
         say('cmutune_version', bp.VERSION)
         say('version_rule', rb.version_rule(version, newest[1:], bp.VERSION, rb.file_at(newest, 'tools/build_package.py')
@@ -361,7 +363,7 @@ cmd_aadr() {
     done
     case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
     # a wrong AA DR number stops here, before any download or gate (a dry run too)
-    FACTS=$(facts "$(git show HEAD:aa-dr/packaging/bundle-version)")
+    FACTS=$(facts "$(git show HEAD:aa-dr/packaging/bundle-version)" '' HEAD)
     [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)$(fact error)"
     # The owner's rule: every release carries the OSM that is the latest at that time. The refresh
     # (after preflight, so a release that fails there spends no download) comes before anything reads
@@ -489,7 +491,7 @@ cmd_pin() {
     [ -f "$zip" ] && [ -f "$zip.sha256" ] || die "$zip or its .sha256 missing"
     s=$(sha "$zip")
     [ "$s" = "$(cut -c1-64 "$zip.sha256")" ] || die "$zip does not match its .sha256"
-    FACTS=$(facts "$v")
+    FACTS=$(facts "$v" '' "$COMMIT")
     [ -z "$(fact error)" ] || die "release tools: $(fact error)"
     [ -z "$(fact pin_sha)" ] || die "AA DR $v is already in AA_DR_PUBLISHED"
     [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)"

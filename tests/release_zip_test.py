@@ -165,6 +165,19 @@ with tempfile.TemporaryDirectory() as t:
     check('wireless daemon change: drift for a bundle with the wireless payload only',
           m.mx5dr_drift(c1, wireless=True) == ['waa/daemon/main.c'] and m.mx5dr_drift(c1) == [])
     write('waa/daemon/main.c', 'int d;\n')
+    # review 2026-12-10: only what build_arm.py hashes as the wireless inputs ships; the rest of waa/ap does not
+    write('waa/ap/README.md', 'doc\n')
+    write('waa/ap/tests/ap_test.sh', 'test\n')
+    write('waa/daemon/tests/main_test.c', 'test\n')
+    check('wireless access point docs and tests: not drift', m.mx5dr_drift(c1, wireless=True) == [])
+    write('waa/ap/ap.sh', 'ap\n')
+    check('wireless access point script: drift', m.mx5dr_drift(c1, wireless=True) == ['waa/ap/ap.sh'])
+    for f in ('waa/ap/README.md', 'waa/ap/tests/ap_test.sh', 'waa/daemon/tests/main_test.c', 'waa/ap/ap.sh'):
+        os.remove(os.path.join(t, f))
+    sys.path.insert(0, os.path.join(REPO, 'aa-dr/tools'))
+    import build_arm
+    check('WAA_SHIPPED is build_arm.py WIRELESS_INPUTS as git pathspecs',
+          m.WAA_SHIPPED == tuple(':(glob)waa/' + p for p in getattr(build_arm, 'WIRELESS_INPUTS', ())))
 
     write('aa-dr/tools/make_usb_zip.py', 'tool v2\n')
     write('car/touch.sh', 'cmu-tune v2\n')

@@ -140,6 +140,17 @@ with tempfile.TemporaryDirectory() as t:
     write('car/touch.sh', 'v1\n')
     g('commit', '-qam', 'cmu change')
     check('changed since v1.1.0: CMU TUNE', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': False})
+    for f in ('waa/ap/README.md', 'waa/ap/tests/ap_test.sh'):  # not shipped (aa-dr/tools/build_arm.py)
+        write(f, 'doc\n')
+        g('add', f)
+    g('commit', '-qm', 'wireless access point docs and tests')
+    check('changed since v1.1.0: waa/ap docs and tests are no AA DR change',
+          since('v1.1.0') == {'CMU TUNE': True, 'AA DR': False})
+    write('waa/ap/ap.sh', 'ap\n')
+    g('add', 'waa/ap/ap.sh')
+    g('commit', '-qm', 'wireless access point script')
+    check('changed since v1.1.0: the shipped waa/ap/ap.sh is an AA DR change',
+          since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
     write('aa-dr/src/core.c', 'int z;\n')
     g('commit', '-qam', 'aa-dr change')
     check('changed since v1.1.0: both', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
@@ -186,6 +197,13 @@ check('official release: a minor bump keeps no patch number: refused', vr('1.7.1
 check('test build numbered .0: refused', '1.6.14.0' in vr('1.6.14.0', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
 check('test build with a CMU TUNE .0: refused', 'CMU TUNE 1.2.16.0' in vr('1.6.14.1', '1.6.14', '1.2.16.0', '1.2.16', '1.0.25', '1.0.25'))
 check('test build with an AA DR .0: refused', 'AA DR 1.0.25.0' in vr('1.6.14.1', '1.6.14', '1.2.16', '1.2.16', '1.0.25.0', '1.0.25'))
+# review 2026-12-10: .01 is not .1 to release.sh but is to the car (car/touch.sh compares integers)
+check('test build with a leading zero: refused', vr('1.6.14.01', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25') != ''
+      and vr('1.6.14.007', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != '')
+check('test build with a CMU TUNE leading zero: refused',
+      'CMU TUNE 1.2.16.01' in vr('1.6.14.1', '1.6.14', '1.2.16.01', '1.2.16', '1.0.25', '1.0.25'))
+check('test build with an AA DR leading zero: refused',
+      'AA DR 1.0.25.007' in vr('1.6.14.7', '1.6.14', '1.2.16', '1.2.16', '1.0.25.007', '1.0.25'))
 check('neither X.Y.Z nor X.Y.Z.N: refused', vr('1.6', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != ''
       and vr('1.6.15.1.1', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != '')
 
@@ -208,7 +226,7 @@ check('official AA DR: a test pin is never the newest pin of the next official n
 check('test AA DR: every pin counts', safe(lambda: rb.aadr_pins('1.0.25.2', pub)) == ['1.0.24', '1.0.25', '1.0.25.1'])
 for v, good in (('1.0.25', True), ('1.0.26', True), ('1.1.0', True), ('2.0.0', True), ('1.0.25.1', True),
                 ('1.0.25.10', True), ('1.0.27', False), ('1.0.24', False), ('1.0.26.1', False),
-                ('1.0.25.0', False), ('1.0', False)):
+                ('1.0.25.0', False), ('1.0.25.01', False), ('1.0.25.007', False), ('1.0', False)):
     r = safe(lambda: rb.component_rule('AA DR', v, '1.0.25'))
     check('AA DR %s after v1.6.14 (1.0.25): %s' % (v, 'ok' if good else 'refused'),
           r == '' if good else (r.startswith('AA DR %s ' % v) and not r.startswith('error')))

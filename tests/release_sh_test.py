@@ -200,12 +200,15 @@ def check_aadr_numbers():
         rc, out = rs('check')
         check('AA DR needs gating: bundle-version 1.0.26 is newer than the newest pin 1.0.25' in out,
               'official AA DR 1.0.26 with only a 1.0.26.1 test pin: still needs its own gates and pin')
-        for bundle, good in (('1.0.25.1', True), ('1.0.26', True), ('1.0.26.1', False), ('1.0.27', False)):
-            case(bundle)
+        # review 2026-12-10: two test numbers with different N fit no test build X.Y.Z.N
+        for bundle, cmu, good in (('1.0.25.1', '1.2.16', True), ('1.0.26', '1.2.16', True),
+                                  ('1.0.26.1', '1.2.16', False), ('1.0.27', '1.2.16', False),
+                                  ('1.0.25.1', '1.2.16.1', True), ('1.0.25.2', '1.2.16.1', False)):
+            case(bundle, cmu=cmu)
             rc, out = rs('check')
             bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
             check(not bad if good else bool(bad) and bundle in bad[0],
-                  'check: AA DR %s after v1.6.14 %s' % (bundle, 'keeps the number rule' if good else 'is a problem'))
+                  'check: AA DR %s, CMU TUNE %s after v1.6.14 %s' % (bundle, cmu, 'keeps the number rule' if good else 'is a problem'))
             rc, out = rs('aadr', '--stages', 'zip')
             check((rc == 0 and '== AA DR %s gates on' % bundle in out) if good else
                   (rc != 0 and 'AA DR number' in out and 'gates on' not in out and 'refresh_tunnel_db' not in out),

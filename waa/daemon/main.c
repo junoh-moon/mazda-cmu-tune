@@ -1514,10 +1514,13 @@ static void observe_idle_shim(int worker)
     }
     if (!d.wired && s.wired) {
         strcpy(d.wired_gen, s.gen);
+        /* the session's counts start at detection, before its active row: that row's write can stall on flash,
+         * and a rescue the adapter counts after the row is this session's (E2-aac-wired: rescued=0 resc_ok=71) */
+        int aac_poll = stream_offer_start(); /* a wired session in a wireless-enabled aac start is judged too */
         resource_sample("wired", SAMPLE_ACTIVE);
         d.next_wired = wpp_now_ms() + SAMPLE_MS;
         d.next_early = wpp_now_ms() + 20000; /* H2: wired detection is the early sample's edge */
-        if (stream_offer_start()) /* a wired session in a wireless-enabled aac start is judged too */
+        if (aac_poll)
             d.next_aac = wpp_now_ms() + 1000;
         if (s.activated > 0)
             stream_setup_joined(); /* G1: found already projecting (this daemon started mid-session) */

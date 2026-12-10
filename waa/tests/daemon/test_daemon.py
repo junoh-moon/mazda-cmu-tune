@@ -1060,7 +1060,6 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
-        time.sleep(0.2)  # let the daemon settle on this wired generation before the state changes
         state.write_text("gen=4242 sess=1 advert=aac path=pcm rescued=300 resc_ok=300 verdict=- verdict_ms=0\n")
         self.shim.busy = 0
         self.shim.save()

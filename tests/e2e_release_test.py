@@ -19,10 +19,11 @@ of earlier releases is kept by hand. What the release has to update on that car 
 two ZIPs (the CMU TUNE, AA DR and AA TOUCH versions each carries), not from the screen: every newer
 part must be an UPDATE row, INSTALL must be there, and after it the car has exactly the release's
 versions. In every case, after INSTALL and after the restart, each file the release installs is on
-the car with the release's bytes (PLACES below: AA DR, wireless AA, CMU TUNE, AA TOUCH), and those
-folders hold nothing else but what is made on the car (MADE_ON_CAR). Only when the release carries
-nothing newer than the previous one (only the packaging changed) may the first screen offer no
-INSTALL: then nothing on the car may change and nothing restarts.
+the car with the release's bytes (PLACES below: AA DR, wireless AA, CMU TUNE, AA TOUCH); and every
+file of the release ZIP must be either one of those or listed as used from the stick only
+(USB_ONLY), so a file a later release starts to install is compared too. Only when the release
+carries nothing newer than the previous one (only the packaging changed) may the first screen offer
+no INSTALL: then nothing on the car may change and nothing restarts.
 
 The partial car is the owner's car as it was before the first unified release: AA TOUCH installed
 (the three lines of the car's own sm files), and of touch while driving only the LVDS speed lock
@@ -314,10 +315,12 @@ def installed():
 def dr_car():   # AA DR's version on the car: the version= line of its install record (car/touch.sh car_version)
     return (re.findall(r'^version=(.*)$', installed(), re.M) or [''])[0]
 
-# Every file INSTALL copies onto the car as it is: release ZIP member (pattern) -> its place under
-# the car root. AA DR and its wireless parts (aa-dr/packaging/install.sh; common.sh WAA_FILES,
-# publish_waa), CMU TUNE (car/menu install_runtime and installed-version, car/lib.sh radio_on) and
-# AA TOUCH (car/aatouch.sh).
+# Every file of the release ZIP is one of two kinds. PLACES: INSTALL copies it onto the car as it is
+# (member pattern -> its place under the car root): AA DR and its wireless parts
+# (aa-dr/packaging/install.sh; common.sh WAA_FILES, publish_waa), CMU TUNE (car/menu install_runtime
+# and installed-version, car/lib.sh radio_on) and AA TOUCH (car/aatouch.sh). USB_ONLY: it is used
+# from the stick and is never a file of the car's install (pattern, why). A member that is neither
+# fails the test with its name, so a file the release starts to install cannot go uncompared.
 DR, CT, AT = 'data_persist/mx5-aa-dr/', 'data_persist/cmu-tune/', 'data_persist/oem-aa-mod/'
 PLACES = (
     (r'(libmx5dr(-vimtap|-ldstap)?\.so|mx5dr-collector|tunnels-v1\.(bin|manifest\.json)|MAP_DATA_NOTICE\.md)', DR + r'\1'),
@@ -333,29 +336,36 @@ PLACES = (
     (r'third_party/oem-aa-mod/(libpatch-[^/]+\.so)', AT + r'\1'),
     (r'third_party/oem-aa-mod/resources/(aap_system_attributes[^/]*\.xml)', r'etc/\1'),
 )
-# What else those three folders hold: written on the car, never the release's bytes (pattern, why)
-MADE_ON_CAR = (
-    (DR + r'installed\.txt', 'the install record (its version= line has its own check)'),
-    (DR + r'mx5dr\.conf', 'the settings INSTALL writes for the mode'),
-    (DR + r'(guard|backups|logs)/.+', "the guard's records and its start files made from the car's own sm.conf, what was there before, logs"),
-    (DR + r'waa/(BdsConfiguration\.xml(\.sha256)?|aac-selftest|stream-mode|video-window)', "wireless AA's settings, made from the car's own Bluetooth file and its self-test"),
-    (CT + r'(state|probation)', 'which phase is on'),
-    (CT + r'(backup|applied|aatouch-backup|logs)/.+', 'the originals of the car files CMU TUNE and AA TOUCH edit, the edit records, logs'),
-    (CT + r'meters/\.complete', 'the mark that the Meters copy finished'),
-    (CT + r'radio/(state|wl12xx-diag\.ko)', 'the Wi-Fi admission record and the module made from the stock one (its own check)'),
-    (AT + r'libpatch\.conf', "AA TOUCH's settings, kept over an update (its own check)"),
+USB_ONLY = (
+    (r'[^/]+\.up|(third_party/touchtune/)?jci-autoupdate|js/run\.js|mp3/[a-d]\.mp3|(CMUTUNE|MX5DR-TOUCH)\.ID',
+     'how the car starts the stick (the update-file name, the music-player entry) and the marks that name the stick'),
+    (r'install\.sh|touch\.sh|trial|(purge|prune_logs|reboot_cmu|waa_save_snapshots|waa_space)\.sh|analyze_logs\.py'
+     r'|cmutune/(menu|touch\.sh|aatouch\.sh|drivetouch\.sh|smedit\.awk|textedit\.awk)',
+     'the installers, screens and tools that run from the stick (analyze_logs.py: on a PC)'),
+    (r'cmutune/recipes/[^/]+|cmutune/radio-native\.md5',
+     "what CMU TUNE edits the car's own files with, what the diagnostic module is made from, the md5 the selector's stock path is held to"),
+    (r'SHA256SUMS|(libmx5dr(-vimtap|-ldstap)?\.so|mx5dr-(collector|guard|sha256)|tunnels-v1\.bin|waa-recovery)\.sha256',
+     'checksums INSTALL checks the stick with'),
+    (r'(INSTALL_KO|SHELL_INSTALL_KO|USB_ENTRY_NOTICE)\.md|LICENSE\.txt|build-info\.json|bundle-(version|default-mode)'
+     r'|cmutune/(build-info|release)\.txt|third_party/oem-aa-mod/(LICENSE|SOURCE\.txt)|third_party/touchtune/BUNDLED\.txt',
+     'guides, licences and the labels INSTALL reads (the versions it leaves on the car have their own checks)'),
+    (r'mx5dr\.conf|third_party/oem-aa-mod/resources/libpatch\.conf',
+     "settings as shipped: INSTALL writes AA DR's anew for the mode, and AA TOUCH's stay the car's own over an update (its own check)"),
+    (r'third_party/touchtune/(LAUNCHER\.(NAME|bin)|LICENSE|NOTICE|PAYLOAD\.SHA256|SOURCE\.txt|TOUCHTUNE\.ID|VERSION|install-patches\.sh|lib/.+|patches/.+)',
+     "touch while driving: runs from a copy in the car's RAM (/tmp) and leaves only edits of the car's own files"),
 )
+def unlisted():   # the release ZIP's files that are in neither list
+    with zipfile.ZipFile(REL_ZIP) as z:
+        return [n for n in z.namelist() if n[-1] != '/' and not any(re.fullmatch(pat, n) for pat, _ in PLACES + USB_ONLY)]
+
 def release_files(when):
     """One check for all of them: each file the release installs is on the car with the release's
-    bytes, and its folders hold nothing else but what is made on the car."""
+    bytes. What the car writes into those folders itself is not this check's business."""
     with zipfile.ZipFile(REL_ZIP) as z:
         want = {m.expand(to): z.read(n) for n in z.namelist() for pat, to in PLACES for m in [re.fullmatch(pat, n)] if m and n[-1] != '/'}
     stale = sorted(t for t, b in want.items() if not (F / t).is_file() or (F / t).read_bytes() != b)
-    there = [str(q.relative_to(F)) for top in (DR, CT, AT) for q in sorted((F / top).rglob('*')) if q.is_file() and not q.is_symlink()]
-    unknown = [t for t in there if t not in want and not any(re.fullmatch(pat, t) for pat, why in MADE_ON_CAR)]
-    check(f"{when}: all {len(want)} files the release installs are the release's on the car (AA DR, wireless AA, CMU TUNE, AA TOUCH; "
-          'nothing else in their folders but what is made on the car)', not stale and not unknown,
-          f"not the release's: {stale}; neither the release's nor known as made on the car: {unknown}")
+    check(f"{when}: all {len(want)} files the release installs are the release's on the car (AA DR, wireless AA, CMU TUNE, AA TOUCH)",
+          not stale, f"not the release's: {stale}")
 
 def ct_version():
     p = F / 'data_persist/cmu-tune/installed-version'
@@ -483,6 +493,8 @@ def update_row(name, old, new):
     return f'{name:<12} {text:<15} UPDATE'
 
 
+check(f'v{NEW} ZIP: each of its files is either compared with the car after INSTALL (PLACES) or known as used from the stick only (USB_ONLY)',
+      not unlisted(), f'in neither list: {unlisted()}')
 put_usb(REL_ZIP)
 CAR_OLD = car_files()
 r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')

@@ -1,11 +1,13 @@
 #!/bin/sh
 # release.sh: the release procedure as one script (README.md "릴리즈 절차", aa-dr/tests/gates/README_KO.md).
 #
-#   ./release.sh check [X.Y.Z]   cheap preflight: inputs, tools, versions, pins; runs nothing heavy
+#   ./release.sh check [X.Y.Z | X.Y.Z.N]
+#                                cheap preflight: inputs, tools, versions, pins; runs nothing heavy
 #   ./release.sh aadr [--stages "STAGE..."] [--g9-stride N]
 #                                AA DR gates on HEAD in a fresh clone under out/aadr-gates/
 #   ./release.sh pin             put the gated AA DR ZIP into out/ and AA_DR_PUBLISHED, commit that
 #   ./release.sh unified X.Y.Z   package, release ZIP, ZIP checks and every release test
+#   ./release.sh test X.Y.Z.N    the same for a test build (README.md "시험판"): its ZIP only, never a tag or release
 #   ./release.sh draft X.Y.Z --notes FILE [--accept-summary]
 #                                push master, GitHub DRAFT release, ntfy. Never publishes.
 #
@@ -24,7 +26,7 @@ DRY=${RELEASE_DRY_RUN:-0}
 AADR_STAGES='build zip host pack arm stock soak replay'   # dependency order; build and zip always run
 TC_PREFIX=bin/arm-cortexa9_neon-linux-gnueabi-
 
-usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 die() { echo "release.sh: $*" >&2; exit 1; }
 
 # q ARG...: the arguments as one shell-quoted line (for printing commands)
@@ -48,6 +50,10 @@ x() {
 xyz() {  # xyz V: V must be a release version X.Y.Z
     case $1 in *[!0-9.]* | *..* | .* | *.) usage ;; esac
     case $1 in *.*.*.*) usage ;; *.*.*) ;; *) usage ;; esac
+}
+xyzn() {  # xyzn V: V must be a test build X.Y.Z.N (README.md "시험판")
+    case $1 in *[!0-9.]* | *..* | .* | *.) usage ;; esac
+    case $1 in *.*.*.*.*) usage ;; *.*.*.*) ;; *) usage ;; esac
 }
 
 dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }
@@ -83,12 +89,14 @@ dbus_env() {  # HOST_DBUS_FLAGS/LIBS as release.conf sets them, else pkg-config 
     HOST_DBUS_LIBS="-L$DBUS_LIB_DIR -ldbus-1"
 }
 
-# facts BUNDLE [X.Y.Z]: name=value lines computed by the release tools' own code
+# facts BUNDLE [X.Y.Z [COMMIT]]: name=value lines computed by the release tools' own code
 # (tools/release_build.py and tools/make_release_zip.py), so check applies their rules exactly.
+# COMMIT: the CMU TUNE number that pairs with BUNDLE is the one in that commit (aadr: the commit it
+# builds; pin: the commit the gates built), not the working file's.
 facts() {
-    python3 -I -B - "$ROOT" "$OUT" "$1" "${2:-}" "$PREVIOUS_ZIP" <<'EOF'
+    python3 -I -B - "$ROOT" "$OUT" "$1" "${2:-}" "$PREVIOUS_ZIP" "${3:-}" <<'EOF'
 import json, os, sys, zipfile
-root, out, bundle, version, prev_zip = sys.argv[1:6]
+root, out, bundle, version, prev_zip, pair_commit = sys.argv[1:7]
 sys.path.insert(0, os.path.join(root, 'tools'))
 def say(k, v): print(f'{k}={v}')
 try:
@@ -97,7 +105,7 @@ try:
     def commit_of(z):  # the bundle's source commit as a commit of this repository
         with zipfile.ZipFile(z) as f:
             return mrz.mx5dr_commit_here(json.loads(f.read('build-info.json')).get('source_commit'))
-    pins = sorted(rb.AA_DR_PUBLISHED, key=key)
+    pins = rb.aadr_pins(bundle)
     lower = [p for p in pins if key(p) < key(bundle)]
     say('newest_pin', pins[-1])
     say('bundle_vs_pin', 'newer' if key(bundle) > key(pins[-1]) else 'same' if bundle == pins[-1] else 'older')
@@ -111,8 +119,17 @@ try:
         say('drift', f'unknown ({e})')
     if os.path.exists(prev_zip):
         say('prev_commit', commit_of(prev_zip))
+    newest = rb.newest_tag() or 'v'
+    changed = rb.changed_since(newest) if newest != 'v' else None
+    aadr_prev = rb.file_at(newest, 'aa-dr/packaging/bundle-version')
+    pair_cmu = rb.cmutune_version_at(pair_commit) if pair_commit else bp.VERSION
+    say('aadr_rule', rb.component_rule('AA DR', bundle, aadr_prev, changed and changed['AA DR'])
+        or (rb.test_pair_rule(pair_cmu, bundle) if pair_cmu else
+            f'cannot read the CMU TUNE VERSION of commit {pair_commit} (tools/build_package.py)') or 'ok')
     if version:
         say('cmutune_version', bp.VERSION)
+        say('version_rule', rb.version_rule(version, newest[1:], bp.VERSION, rb.file_at(newest, 'tools/build_package.py')
+            and rb.cmutune_version_at(newest), bundle, aadr_prev, changed) or 'ok')
         prev = rb.previous_tag(version)
         say('prev_release', prev or '')
         if prev:
@@ -200,7 +217,7 @@ cmd_check() {
     fi
 
     echo "== AA DR"
-    FACTS=$(facts "$BUNDLE_VERSION" "$v")
+    FACTS=$(facts "$BUNDLE_VERSION" "$v" "${PAIR_COMMIT:-}")
     e=$(fact error); [ -z "$e" ] || bad "release tools: $e"
     newest=$(fact newest_pin); drift=$(fact drift)
     case $(fact bundle_vs_pin) in
@@ -215,6 +232,8 @@ cmd_check() {
             if [ -n "$v" ]; then bad "AA DR $BUNDLE_VERSION is not pinned yet: unified needs a pinned AA DR"; fi ;;
         *) bad "bundle-version $BUNDLE_VERSION is older than the newest pin $newest" ;;
     esac
+    if [ "$(fact aadr_rule)" = ok ]; then ok "AA DR number $BUNDLE_VERSION follows the newest release"
+    else bad "AA DR number: $(fact aadr_rule)"; fi
     prev=$(fact prev_pin)
     if [ "$REL_PREVIOUS_TAG" = "v$prev" ]; then ok "REL_PREVIOUS_TAG $REL_PREVIOUS_TAG (newest pin below $BUNDLE_VERSION)"
     else bad "REL_PREVIOUS_TAG is $REL_PREVIOUS_TAG; the newest pin below $BUNDLE_VERSION is v$prev"; fi
@@ -235,6 +254,7 @@ cmd_check() {
             bad "CMU TUNE inputs changed since $(fact prev_release) but tools/build_package.py VERSION is still $(fact cmutune_version)"
         fi
         [ -n "$(fact prev_release)" ] || bad "no release tag below v$v"
+        [ "$(fact version_rule)" = ok ] || bad "version numbers: $(fact version_rule)"
         if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then bad "tag v$v exists"; fi
         [ ! -e "$OUT/release-v$v" ] || bad "out/release-v$v exists"
         [ ! -e "$OUT/release-v$v.ci" ] || bad "out/release-v$v.ci exists (logs of an earlier failed run)"
@@ -340,6 +360,11 @@ cmd_aadr() {
         esac
     done
     case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
+    # a wrong AA DR number stops here, before any download or gate (a dry run too)
+    # the numbers of the commit aadr builds, here and in preflight's check (not the working files)
+    BUNDLE_VERSION=$(git show HEAD:aa-dr/packaging/bundle-version) PAIR_COMMIT=HEAD
+    FACTS=$(facts "$BUNDLE_VERSION" '' HEAD)
+    [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)$(fact error)"
     # The owner's rule: every release carries the OSM that is the latest at that time. The refresh
     # (after preflight, so a release that fails there spends no download) comes before anything reads
     # TUNNEL_DB_DIR; a failed download, checksum or build stops the release, and
@@ -466,9 +491,10 @@ cmd_pin() {
     [ -f "$zip" ] && [ -f "$zip.sha256" ] || die "$zip or its .sha256 missing"
     s=$(sha "$zip")
     [ "$s" = "$(cut -c1-64 "$zip.sha256")" ] || die "$zip does not match its .sha256"
-    FACTS=$(facts "$v")
+    FACTS=$(facts "$v" '' "$COMMIT")
     [ -z "$(fact error)" ] || die "release tools: $(fact error)"
     [ -z "$(fact pin_sha)" ] || die "AA DR $v is already in AA_DR_PUBLISHED"
+    [ "$(fact aadr_rule)" = ok ] || die "AA DR number: $(fact aadr_rule)"
     [ ! -e "$OUT/$NAME.zip" ] || die "out/$NAME.zip exists"
     git diff --quiet -- tools/release_build.py && git diff --cached --quiet ||
         die 'tools/release_build.py has edits or the index has staged changes'
@@ -528,9 +554,9 @@ t() {
 # zcheck NAME OK NOTE: one ZIP check line
 zcheck() { if [ "$2" = 1 ]; then record PASS "$1" 0 "$3"; else record FAILED "$1" 0 "$3"; fi; }
 
-cmd_unified() {
+cmd_unified() {  # the version is checked by the caller: X.Y.Z (unified) or X.Y.Z.N (test)
     [ $# = 1 ] || usage
-    v=$1; xyz "$v"
+    v=$1
     preflight "$v"
     commit=$(git rev-parse HEAD) || die 'git rev-parse failed'
     R=$OUT/release-v$v
@@ -711,10 +737,12 @@ cmd_draft() {
 [ $# -ge 1 ] || usage
 c=$1; shift
 case $c in
-    check) [ $# -le 1 ] || usage; [ $# = 0 ] || xyz "$1"; load_conf; cmd_check "$@" ;;
+    check) [ $# -le 1 ] || usage; [ $# = 0 ] || case $1 in *.*.*.*) xyzn "$1" ;; *) xyz "$1" ;; esac
+        load_conf; cmd_check "$@" ;;
     aadr) load_conf; cmd_aadr "$@" ;;
     pin) load_conf; cmd_pin "$@" ;;
-    unified) load_conf; cmd_unified "$@" ;;
+    unified) [ $# = 1 ] || usage; xyz "$1"; load_conf; cmd_unified "$@" ;;
+    test) [ $# = 1 ] || usage; xyzn "$1"; load_conf; cmd_unified "$@" ;;
     draft) load_conf; cmd_draft "$@" ;;
     -h | --help | help) usage 0 ;;
     *) usage ;;

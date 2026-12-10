@@ -190,12 +190,13 @@ mx5dr_installed() { [ -f "$MX5/installed.txt" ]; }
 mx5dr_pending() { [ -e "$MX5/pending" ] || [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; }
 car_version() { sed -n 's/^version=//p' "$MX5/installed.txt" 2>/dev/null | head -n 1; }
 usb_version() { mx5dr_present && head -n 1 "$USB/bundle-version" 2>/dev/null; }
-# ver_lt A B: A is older than B. X.Y.Z, and X.Y.Z-tag.N is older than X.Y.Z; exit 2 on a non-version.
+# ver_lt A B: A is older than B. X.Y.Z, a test build X.Y.Z.N after it and before the next release
+# (README.md "시험판"), and X.Y.Z[.N]-tag.M older than X.Y.Z[.N]; exit 2 on a non-version.
 ver_lt() {
-    awk -v a="$1" -v b="$2" 'function k(v,  p, n) {
-            if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z]+\.[0-9]+)?$/) return ""
-            n = split(v, p, /[.-]/)
-            return sprintf("%09d%09d%09d", p[1], p[2], p[3]) (n > 3 ? sprintf("0%09d", p[5]) : "1000000000")
+    awk -v a="$1" -v b="$2" 'function k(v,  p, n, t) {
+            if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z]+\.[0-9]+)?$/) return ""
+            t = (v ~ /-/); n = split(v, p, /[.-]/)
+            return sprintf("%09d%09d%09d%09d", p[1], p[2], p[3], n - 2 * t > 3 ? p[4] : 0) (t ? sprintf("0%09d", p[n]) : "1000000000")
         }
         BEGIN { x = k(a); y = k(b); if (x == "" || y == "") exit 2; exit !(x "" < y "") }'
 }
@@ -411,8 +412,13 @@ aa_on_stick() { [ -f "$USB/third_party/oem-aa-mod/libpatch-blmjciaapa.so" ]; }
 dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
 # 12 + 1 + 15 + 1 + a word of up to 7 letters = 36 (the screen's width): every text a row can carry
 # is at most 15 characters with versions of up to 6 (1.0.14), and every action word at most 7
-# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
-row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
+# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37). A row that
+# would still be longer, "<old> > <new>" with a test build such as 1.2.16.1 (README.md "시험판"),
+# shows only the new number.
+row() {
+    rt=$2; [ $((14 + ${#rt} + ${#3})) -le 36 ] || rt=${rt##* > }
+    printf '%-12s %-15s %s\n' "$1" "$rt" "$3"
+}
 
 # A mixed phase 1 that a newer stick can simply update (review 2026-12-09 F1, round 2 F2): the
 # installed release's own manifest says every phase-1 file row it wrote is applied and recorded
@@ -466,8 +472,9 @@ plan() {
             if aa_on_stick; then AT_DO=update; av=$(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null); at="${s#old } > $av"
             else AT_DO=none; at=installed; fi;;
         off) if ! aa_on_stick; then AT_DO=none; at='not on this USB'
-             elif [ "$p1" = on ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
-                 # adding it turns CMU TUNE off and on again from this stick: never an older one
+             elif [ "$p1" != off ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
+                 # adding it turns CMU TUNE off and on again from this stick (do_all: on and mixed
+                 # alike): never an older one
                  AT_DO=check; at='needs newer USB'
              elif sh "$HERE/aatouch.sh" check > "$OUT" 2>&1 && grep -q '^AA touch can be added' "$OUT"; then
                  AT_DO=add; at='not installed'

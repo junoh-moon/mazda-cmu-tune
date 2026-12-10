@@ -45,9 +45,9 @@ guard는 설치할 때 두 파일의 원본 해시(`guard/normal.source.sha256`,
 
 ## 2. 버전 표시
 
-- USB 묶음: 루트의 `bundle-version` 한 줄(`X.Y.Z` 또는 `X.Y.Z-tag.N`, `v` 없음)과 `build-info.json`의 최상위 `"version"`(같은 값). 차 안의 셸에서는 `bundle-version`을 읽으십시오.
+- USB 묶음: 루트의 `bundle-version` 한 줄(`X.Y.Z`, 시험판 `X.Y.Z.N` 또는 `X.Y.Z-tag.N`, `v` 없음)과 `build-info.json`의 최상위 `"version"`(같은 값). 차 안의 셸에서는 `bundle-version`을 읽으십시오.
 - 차: `/data_persist/mx5-aa-dr/installed.txt`의 `version=` 줄. 줄 위치는 고정하지 않으니 `^version=`로 찾으십시오.
-- 비교: 점으로 나눈 숫자 세 개를 비교하고, `-tag.N`이 붙은 판은 같은 숫자의 정식판보다 낮습니다.
+- 비교: 점으로 나눈 숫자 세 개를 비교하고, `-tag.N`이 붙은 판은 같은 숫자의 정식판보다 낮습니다. 시험판 `X.Y.Z.N`은 `X.Y.Z`보다 높고 다음 정식판보다 낮습니다(루트 README.md "시험판").
 - 표시가 없을 때: 차 쪽에 `version=`이 없으면 v1.0.3 이하 설치본입니다. USB에 `bundle-version`이 없으면 rebaseline 이전 묶음이거나 개발용 묶음입니다.
 - 릴리즈 ZIP 이름은 `mazda-aa-dr-v<버전>.zip` 형식을 유지합니다.
 

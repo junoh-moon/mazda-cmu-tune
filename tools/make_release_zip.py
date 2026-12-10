@@ -42,16 +42,17 @@ def put(z, arc, data, mode=0o644):
     z.writestr(info, data)
 
 
-VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$')
+VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:\.(\d+)|-rc\.(\d+))?$')
 
 
 def version_key(v):
-    """'1.0.4' > '1.0.4-rc.2' > '1.0.4-rc.1' > '1.0.3' (mazda-aa-dr's version rule)."""
+    """'1.0.5' > '1.0.4.2' > '1.0.4.1' > '1.0.4' > '1.0.4-rc.2' > '1.0.4-rc.1' > '1.0.3' (mazda-aa-dr's
+    version rule; X.Y.Z.N is a test build, README.md "시험판")."""
     m = VERSION.match(v)
     if not m:
         raise SystemExit(f'not a mazda-aa-dr version: {v!r}')
-    a, b, c, rc = m.groups()
-    return (int(a), int(b), int(c), int(rc) if rc is not None else float('inf'))
+    a, b, c, n, rc = m.groups()
+    return (int(a), int(b), int(c), int(n or 0), int(rc) if rc is not None else float('inf'))
 
 
 CONTRACT = 'contract=1'   # mazda-aa-dr docs/INTEROP_KO.md; car/touch.sh speaks this one
@@ -135,9 +136,11 @@ COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
 # aa-dr inputs that end up in its bundle (compiled or copied as is). Build tooling such as
 # make_usb_zip.py or build_arm.py is not shipped, so a change there does not stale a bundle.
 MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
-# the optional wireless payload's inputs (aa-dr/tools/build_arm.py wireless_inputs), checked when the
-# bundle carries waa/
-WAA_SHIPPED = ('waa/Makefile', 'waa/daemon', 'waa/shim', 'waa/aacfix', 'waa/wpp', 'waa/ap')
+# the optional wireless payload's inputs, checked when the bundle carries waa/: aa-dr/tools/build_arm.py
+# WIRELESS_INPUTS as git pathspecs (glob: * stays in one directory), so waa/ docs and tests are no drift
+sys.path.append(os.path.join(REPO, 'aa-dr/tools'))
+from build_arm import WIRELESS_INPUTS  # noqa: E402
+WAA_SHIPPED = tuple(':(glob)waa/' + p for p in WIRELESS_INPUTS)
 
 
 def git(*args):

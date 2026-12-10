@@ -227,7 +227,7 @@ class ArmReleaseTests(unittest.TestCase):
         paths: a wireless build must stage both files and record them as wireless inputs."""
         waa = self.root / 'waa'  # build_arm.wireless_inputs() reads repo.parent / 'waa'
         for name in ('Makefile', 'shim/Makefile', 'aacfix/Makefile', 'ap/ap.sh', 'ap/lib.sh',
-                     'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac'):
+                     'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac', 'aacfix/gaps.h', 'wpp/wpp_demo.c'):
             path = waa / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture ' + name + '\n')
@@ -266,6 +266,13 @@ class ArmReleaseTests(unittest.TestCase):
         record = json.loads((output / build_arm.RECORD).read_text())
         self.assertTrue(record.get('wireless_sources'))
         self.assertEqual(build_arm.verify_build(self.repo, output)['wireless_sources'], record['wireless_sources'])
+        # review 2026-12-10: the desk demo is not shipped, so it never stales the build; an aacfix
+        # header is a libwaa-aacfix.so input, so a header-only change refuses the old build
+        (waa / 'wpp/wpp_demo.c').write_text('changed demo\n')
+        build_arm.verify_build(self.repo, output)
+        (waa / 'aacfix/gaps.h').write_text('changed header\n')
+        with self.assertRaisesRegex(ValueError, 'Wireless inputs differ'):
+            build_arm.verify_build(self.repo, output)
 
     def test_zip_verifies_the_selftest_payload_hashes(self):
         """make_usb_zip recomputes the inner waa/payload.sha256; it must expect both self-test files

@@ -72,9 +72,15 @@ class RebaselineTests(unittest.TestCase):
     def test_installed_version_line_and_tools_copy(self):
         self.install_beta()
         version = (self.usb / 'bundle-version').read_text().strip()
-        self.assertRegex(version, r'^\d+\.\d+\.\d+$')
+        self.assertRegex(version, r'^\d+\.\d+\.\d+(\.\d+)?$')
         self.assertIn('version=%s\n' % version, (self.base / 'installed.txt').read_text())
         self.assertEqual((self.base / 'tools/rebaseline.sh').read_bytes(), (self.usb / 'rebaseline.sh').read_bytes())
+
+    def test_test_build_version_is_recorded(self):
+        # a test build is <last official>.<n> (root README.md "시험판"); the first screen compares it
+        (self.usb / 'bundle-version').write_text('1.0.25.1\n')
+        self.install_beta()
+        self.assertIn('version=1.0.25.1\n', (self.base / 'installed.txt').read_text())
 
     def test_invalid_bundle_version_is_rejected_before_changes(self):
         (self.usb / 'bundle-version').write_text('1.0.4; reboot\n')

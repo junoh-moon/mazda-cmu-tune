@@ -10,7 +10,7 @@ SHA256SUMS verifies and lists every other file; self-contained entry files
 default_mode == --mode, install_policy == persistent, source_modified false,
 source_commit 40 hex (== --commit when given), artifacts hashes == the files;
 bundle-default-mode == --mode; rebaseline.sh present; bundle-version one
-X.Y.Z[-tag.N] line == build-info version (== --version when given); the outer .sha256 sidecar (next to the ZIP or
+X.Y.Z[.N|-tag.N] line == build-info version (== --version when given); the outer .sha256 sidecar (next to the ZIP or
 --sha256) matches; INSTALL_KO.md present.
 G5 (ELF) for libmx5dr.so, libmx5dr-vimtap.so, libmx5dr-ldstap.so,
 mx5dr-collector, mx5dr-guard, mx5dr-sha256: ELF32 ARM EABI5, softfp (no
@@ -118,7 +118,7 @@ def main():
         check('rebaseline.sh present', (u / 'rebaseline.sh').is_file())
         check('prune_logs.sh present', (u / 'prune_logs.sh').is_file())
         bv = (u / 'bundle-version').read_text() if (u / 'bundle-version').is_file() else ''
-        check('bundle-version is one X.Y.Z[-tag.N] line', re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?\n', bv) is not None, repr(bv[:40]))
+        check('bundle-version is one X.Y.Z[.N|-tag.N] line', re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+|-[a-z]+\.[0-9]+)?\n', bv) is not None, repr(bv[:40]))
         check('build-info version == bundle-version', info.get('version') == bv.strip(), f"{info.get('version')} vs {bv.strip()}")
         if a.version:
             check('bundle-version == release version', bv.strip() == a.version, f'{bv.strip()} vs {a.version}')

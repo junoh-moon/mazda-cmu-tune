@@ -11,11 +11,15 @@ record instead of running anything heavy), against the values release.conf and
 release.local.conf set in this tree.
 """
 import hashlib
+import io
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 fails = 0
@@ -107,8 +111,152 @@ def check_tracked_g11():
     tracked = subprocess.run(['sh', '-c', '. ./release.conf; printf "%s|%s|%s" "${G11_BASE_ARGS:-}" '
                               '"${G11_CAND_ARGS:-}" "$REL_PREVIOUS_TAG"'],
                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    check(tracked == '--g3-garage on|--g3-garage on|v1.0.24',
-          'release.conf sets the candidate G11 arguments against v1.0.24 (%r)' % tracked)
+    # the previous ZIP is the newest pin below the candidate (release.sh check), so a test AA DR's
+    # committed release.conf (README.md "시험판") passes as well as the release's
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import release_build as rb
+    bundle = (ROOT / 'aa-dr/packaging/bundle-version').read_text().strip()
+    lower = [p for p in rb.aadr_pins(bundle)
+             if rb.mrz.version_key(p) < rb.mrz.version_key(bundle)]
+    prev = 'v' + lower[-1] if lower else '(none)'
+    check(tracked == '--g3-garage on|--g3-garage on|' + prev,
+          'release.conf sets the candidate G11 arguments against %s, the newest pin below %s (%r)'
+          % (prev, bundle, tracked))
+
+
+def check_aadr_numbers():
+    # review 2026-12-10: a kept AA DR test pin must not block the next official release with an
+    # unchanged AA DR, a test pin never stands for an official number, and a wrong AA DR test number
+    # (1.0.26.1 after v1.6.14's 1.0.25) is refused by check, at the start of aadr and before pin writes it.
+    # A test build's changed component is <its v1.6.14 number>.N with the test build's own N.
+    # Each case runs release.sh in a clone of this tree with the release files as they are here, on a
+    # fixed state of its own (whatever tags, pins and settings this tree has: a test build's, the next
+    # release's): a v1.6.14 tag carrying CMU TUNE 1.2.16 and AA DR 1.0.25, the pins 1.0.24 and 1.0.25,
+    # and release.conf naming the previous ZIP v1.0.24, present in out/ with its build commit.
+    rel = ('release.sh', 'release.conf', 'tools/release_build.py', 'tools/make_release_zip.py',
+           'tools/build_package.py')
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp, 'r')
+
+        def g(*args):
+            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                  cwd=work, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(['git', 'clone', '-q', '--shared', str(ROOT), str(work)], check=True)
+        for f in rel:
+            (work / f).write_bytes((ROOT / f).read_bytes())
+        for t in g('tag', '--list', 'v*').split():
+            g('tag', '-d', t)  # in the throwaway clone only
+        prev_commit = g('rev-parse', 'HEAD')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr(zipfile.ZipInfo('build-info.json', (2026, 1, 1, 0, 0, 0)),
+                       json.dumps({'source_commit': prev_commit}))
+        prev_zip = buf.getvalue()
+        prev_sha = hashlib.sha256(prev_zip).hexdigest()
+        text = (work / 'tools/release_build.py').read_text()
+        i = text.index('\nAA_DR_PUBLISHED = {\n')
+        j = text.index('\n}\n', i)
+        published = (text[:i] + "\nAA_DR_PUBLISHED = {\n    '1.0.24': '%s',\n    '1.0.25': '%s',\n" %
+                     (prev_sha, hashlib.sha256(b'1.0.25').hexdigest()) + text[j + 1:])
+        build_package = (work / 'tools/build_package.py').read_text()
+        conf_text = (work / 'release.conf').read_text()
+        for k, v in (('REL_PREVIOUS_TAG', 'v1.0.24'), ('REL_PREVIOUS_SHA256', prev_sha), ('G11_BASE_COMMIT', prev_commit)):
+            conf_text = re.sub(r'(?m)^%s=\S*' % k, '%s=%s' % (k, v), conf_text)
+        (work / 'release.conf').write_text(conf_text)
+        env = dict(os.environ, RELEASE_DRY_RUN='1', REL_TUNNEL_REFRESH='keep')
+
+        def case(bundle, pins=(), cmu='1.2.16', touch=()):  # a commit on top: these numbers and pins
+            (work / 'aa-dr/packaging/bundle-version').write_text(bundle + '\n')
+            (work / 'tools/release_build.py').write_text(published.replace('\nAA_DR_PUBLISHED = {\n', '\nAA_DR_PUBLISHED = {\n' + ''.join(
+                    "    '%s': '%s',\n" % (v, hashlib.sha256(v.encode()).hexdigest()) for v in pins), 1))
+            (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = .*$", "VERSION = %s" % (cmu if cmu[0] in '"\'' else "'%s'" % cmu),
+                                                                 build_package, 1))
+            for f in touch:  # a shipped input changed since the tag
+                (work / f).write_text('changed\n')
+                g('add', f)
+            g('commit', '-qam', 'case AA DR %s CMU TUNE %s' % (bundle, cmu), '--allow-empty')
+            (work / 'out').mkdir(exist_ok=True)
+            (work / 'out/mazda-aa-dr-v1.0.24.zip').write_bytes(prev_zip)
+
+        case('1.0.25')
+        g('tag', 'v1.6.14')
+
+        def rs(*args):
+            r = subprocess.run(['./release.sh', *args], cwd=work, env=env, capture_output=True, text=True, timeout=300)
+            return r.returncode, r.stdout + r.stderr
+
+        rc, out = rs('check')
+        check('ok: previous ZIP ' in out and "ok: G11_BASE_COMMIT is the previous ZIP's commit" in out
+              and 'ok: REL_PREVIOUS_SHA256 matches' in out,
+              'the fixture: v1.6.14 with AA DR 1.0.25, previous ZIP v1.0.24 and its commit')
+        case('1.0.25', ['1.0.25.1'])
+        rc, out = rs('check')
+        check('is older than the newest pin' not in out and ('ok: bundle-version 1.0.25 is pinned' in out
+                                                             or 'cannot tell whether AA DR changed since 1.0.25:' in out),
+              'official AA DR 1.0.25 after a kept 1.0.25.1 test pin: not older than a pin')
+        check('ok: REL_PREVIOUS_TAG v1.0.24 ' in out,
+              'official AA DR 1.0.25 after a kept 1.0.25.1 test pin: the previous ZIP is still v1.0.24')
+        case('1.0.26', ['1.0.26.1'])
+        rc, out = rs('check')
+        check('AA DR needs gating: bundle-version 1.0.26 is newer than the newest pin 1.0.25' in out,
+              'official AA DR 1.0.26 with only a 1.0.26.1 test pin: still needs its own gates and pin')
+        # review 2026-12-10: two test numbers with different N fit no test build X.Y.Z.N; aadr and pin
+        # pair the numbers of the commit they build or pinned, not uncommitted edits of the version
+        # files (edit: CMU TUNE and AA DR numbers written after the commit, None keeps the committed one)
+        for bundle, cmu, good, edit in (('1.0.25.1', '1.2.16', True, None), ('1.0.26', '1.2.16', True, None),
+                                        ('1.0.26.1', '1.2.16', False, None), ('1.0.27', '1.2.16', False, None),
+                                        ('1.0.25.1', '1.2.16.1', True, None), ('1.0.25.2', '1.2.16.1', False, None),
+                                        ('1.0.25.1', '1.2.16.1', True, ('1.2.16.2', '1.0.25.2')),
+                                        ('1.0.25.2', '1.2.16.1', False, ('1.2.16.2', None)),
+                                        # review 2026-12-10: aadr's own preflight check pairs the build
+                                        # commit's numbers too; a double-quoted committed number is read;
+                                        # an unreadable one stops aadr and pin (edit None: no edit)
+                                        ('1.0.25.1', '1.2.16.1', True, ('1.2.16.2', None)),
+                                        ('1.0.25.2', '"1.2.16.1"', False, ('1.2.16.2', None)),
+                                        ('1.0.25.1', "'1.2.16' + '.1'", False, (None, None))):
+            case(bundle, cmu=cmu)
+            what = 'AA DR %s, CMU TUNE %s%s' % (bundle, cmu, ' with uncommitted CMU TUNE %s, AA DR %s' % (edit[0] or cmu, edit[1] or bundle) if edit and edit[0] else '')
+            if edit and edit[0]:  # check reads the working files: its own rows above cover that
+                (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = .*$", "VERSION = '%s'" % edit[0],
+                                                                     (work / 'tools/build_package.py').read_text(), 1))
+                if edit[1]:
+                    (work / 'aa-dr/packaging/bundle-version').write_text(edit[1] + '\n')
+            elif not edit:
+                rc, out = rs('check')
+                bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
+                check(not bad if good else bool(bad) and bundle in bad[0],
+                      'check: %s after v1.6.14 %s' % (what, 'keeps the number rule' if good else 'is a problem'))
+            rc, out = rs('aadr', '--stages', 'zip')
+            check((rc == 0 and '== AA DR %s gates on' % bundle in out and 'PROBLEM: AA DR number' not in out) if good else
+                  (rc != 0 and 'AA DR number' in out and 'gates on' not in out and 'refresh_tunnel_db' not in out),
+                  'aadr: %s %s' % (what, 'starts' if good else 'stops before any gate'))
+            # pin: a finished gate run of HEAD that built this number
+            short = g('rev-parse', '--short', 'HEAD')
+            w = work / 'out/aadr-gates' / ('%s-1' % short)
+            (w / 'dist').mkdir(parents=True)
+            (w / 'SUMMARY.txt').write_text('PASS  build 1\nPASS  zip 1\nresult: passed\n')
+            (w / 'release.env').write_text("TAG='v%s'\nCOMMIT='%s'\nNAME='mazda-aa-dr-v%s'\n" % (bundle, g('rev-parse', 'HEAD'), bundle))
+            z = w / 'dist' / ('mazda-aa-dr-v%s.zip' % bundle)
+            z.write_bytes(b'fixture')
+            Path(str(z) + '.sha256').write_text(hashlib.sha256(b'fixture').hexdigest() + '  ' + z.name + '\n')
+            rc, out = rs('pin')
+            check((rc == 0 and "    '%s': " % bundle in out) if good else
+                  (rc != 0 and 'AA DR number' in out and "    '%s': " % bundle not in out),
+                  'pin: %s %s' % (what, 'is written' if good else 'is refused before the pin is written'))
+            subprocess.run(['rm', '-rf', str(work / 'out')], check=True)
+        # a test build X.Y.Z.N: a component changed since the tag is <its number>.N, an unchanged one keeps it
+        meters = 'meters/fixture-change.txt'
+        for cmu, bundle, good in (('1.2.16.1', '1.0.25', False), ('1.2.16.2', '1.0.25', True),
+                                  ('1.2.16', '1.0.25.1', False), ('1.2.16', '1.0.25.2', True)):
+            case(bundle, pins=[bundle] if bundle != '1.0.25' else (), cmu=cmu, touch=[meters] if cmu != '1.2.16' else ())
+            rc, out = rs('check', '1.6.14.2')
+            bad = [l for l in out.splitlines() if l.startswith('PROBLEM: version numbers')]
+            wrong = 'CMU TUNE %s' % cmu if cmu != '1.2.16' else 'AA DR %s' % bundle
+            check(not bad if good else bool(bad) and wrong in bad[0],
+                  'check 1.6.14.2 with CMU TUNE %s, AA DR %s: %s' % (cmu, bundle, 'ok' if good else wrong + ' refused'))
+            if (work / meters).exists():
+                g('rm', '-q', meters)
+                g('commit', '-qm', 'undo the change')
 
 
 def with_tunnel_db(fn, names=('tunnels-v1.bin', 'tunnels-v1.manifest.json')):
@@ -197,6 +345,34 @@ def check_osmium_not_a_problem():
               'dry run of %s has no pyosmium problem' % ' '.join(args))
 
 
+def check_test_builds():
+    # README.md "시험판": a test build is X.Y.Z.N, built by `test` only, never tagged or released;
+    # the official commands keep three numbers
+    env = dict(os.environ, RELEASE_DRY_RUN='1')
+
+    def rs(*args):
+        return subprocess.run(['./release.sh', *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    r = rs('test', '1.6.15.1')
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and any('tools/release_build.py --version 1.6.15.1 ' in l for l in out.splitlines()),
+          'test 1.6.15.1: the dry run builds the test ZIP (rc %d)' % r.returncode)
+    check(any('python3 tests/e2e_release_test.py' in l and 'mazda-cmu-tune-v1.6.15.1.zip' in l for l in out.splitlines()),
+          'test 1.6.15.1: the dry run runs the upgrade test on the test ZIP')
+    check(not any(w in out for w in ('gh release', 'git tag', 'git push', 'ntfy')),
+          'test 1.6.15.1: no tag, GitHub release, push or notification')
+    for args in (('test', '1.6.15'), ('test', '1.6.15.1.1'), ('unified', '1.6.15.1'),
+                 ('draft', '1.6.15.1', '--notes', 'README.md')):
+        r = rs(*args)
+        check(r.returncode == 2, '%s: refused with the usage (rc %d)' % (' '.join(args), r.returncode))
+    r = rs('check', '1.6.15.1')
+    check(r.returncode != 2 and '== unified v1.6.15.1' in r.stdout,
+          'check 1.6.15.1: a test build number is checked (rc %d)' % r.returncode)
+    # official numbers never skip (tools/release_build.py version_rule): 9.0.1 follows no release
+    r = rs('check', '9.0.1')
+    check(any(l.startswith('PROBLEM: version numbers: official release 9.0.1 ') for l in r.stdout.splitlines()),
+          'check 9.0.1: a skipped official number is a problem')
+
+
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
@@ -225,6 +401,8 @@ def main():
     check_stock_skip()
     check_tunnel_refresh()
     check_osmium_not_a_problem()
+    check_test_builds()
+    check_aadr_numbers()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]

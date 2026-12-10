@@ -106,6 +106,14 @@ with tempfile.TemporaryDirectory() as t:
 
     k = m.version_key
     check('version order', k('1.0.3') < k('1.0.4-rc.1') < k('1.0.4-rc.2') < k('1.0.4') < k('1.0.10'))
+    # test builds (README.md "시험판"): <last official>.<n>, above that release and below the next
+    check('test build order', k('1.0.25') < k('1.0.25.1') < k('1.0.25.2') < k('1.0.25.10') < k('1.0.26'))
+    for v in ('1.0.25.1.1', '1.0.25.1-rc.1', '1.0'):
+        try:
+            k(v)
+            check(f'{v} is not a version', False)
+        except SystemExit:
+            check(f'{v} is not a version', True)
     try:
         k('v1.0.4')
         check('tag with v is not a version', False)
@@ -157,6 +165,22 @@ with tempfile.TemporaryDirectory() as t:
     check('wireless daemon change: drift for a bundle with the wireless payload only',
           m.mx5dr_drift(c1, wireless=True) == ['waa/daemon/main.c'] and m.mx5dr_drift(c1) == [])
     write('waa/daemon/main.c', 'int d;\n')
+    # review 2026-12-10: only what build_arm.py hashes as the wireless inputs ships; the rest of waa/ap does not
+    write('waa/ap/README.md', 'doc\n')
+    write('waa/ap/tests/ap_test.sh', 'test\n')
+    write('waa/daemon/tests/main_test.c', 'test\n')
+    check('wireless access point docs and tests: not drift', m.mx5dr_drift(c1, wireless=True) == [])
+    write('waa/ap/ap.sh', 'ap\n')
+    check('wireless access point script: drift', m.mx5dr_drift(c1, wireless=True) == ['waa/ap/ap.sh'])
+    for f in ('waa/ap/README.md', 'waa/ap/tests/ap_test.sh', 'waa/daemon/tests/main_test.c', 'waa/ap/ap.sh'):
+        os.remove(os.path.join(t, f))
+    # review 2026-12-10: the aacfix headers build libwaa-aacfix.so; wpp_demo.c is a desk tool, not shipped
+    write('waa/wpp/wpp_demo.c', 'demo\n')
+    check('wireless demo source: not drift', m.mx5dr_drift(c1, wireless=True) == [])
+    write('waa/aacfix/playmeter.h', 'meter\n')
+    check('aacfix header: drift', m.mx5dr_drift(c1, wireless=True) == ['waa/aacfix/playmeter.h'])
+    for f in ('waa/wpp/wpp_demo.c', 'waa/aacfix/playmeter.h'):
+        os.remove(os.path.join(t, f))
 
     write('aa-dr/tools/make_usb_zip.py', 'tool v2\n')
     write('car/touch.sh', 'cmu-tune v2\n')

@@ -27,7 +27,7 @@ WHOLE = {'1', 'msg', 'W_TEXT', 'BLOCK', 'what', 'w_text', 'l5', 'why', 'n'}
 LONGEST = {
     'STEP_N': ['5'], 'STEP_M': ['5'],                      # five steps at most (do_all STEPS)
     '$(lbl "$1")': ['DRIVE TOUCH'],                        # the longest step name
-    '$(car_version)': ['1.0.14'], 'u': ['1.0.14'],         # versions as long as 1.0.14 (first-screen row test)
+    '$(car_version)': ['1.2.16.10'], 'u': ['1.2.16.10'],   # versions as long as test build 1.2.16.10 (first-screen row test)
     '$(basename "$dir")': ['logs-b0000-01234567-99'],      # logs_dir: b<boot>-<boot id>[-n]
     'ct': ['partial', 'skipped', 'failed', 'saved', 'saving'], 'dr': ['skipped', 'failed', 'saved', 'unchecked'],
     'left': ['402'],                                       # the SAVE LOGS wait: 400 s + one step

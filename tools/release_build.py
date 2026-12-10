@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(REPO, 'tools'))
 import make_release_zip as mrz  # noqa: E402
 
 RELEASE_VERSION = re.compile(r'^\d+\.\d+\.\d+$')
+TEST_VERSION = re.compile(r'^\d+\.\d+\.\d+\.[1-9]\d*$')   # a test build: never tagged (README.md "시험판")
 ZIP_NAME = 'mazda-cmu-tune-v{}.zip'
 RELEASES_URL = 'https://github.com/junoh-moon/mazda-cmu-tune/releases/download'   # release.conf GITHUB_REPO
 RELEASES_API = 'https://api.github.com/repos/junoh-moon/mazda-cmu-tune/releases'   # its list of releases
@@ -152,11 +153,14 @@ def git(*args):
     return r.stdout
 
 
+def release_tags():
+    return [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
+
+
 def previous_tag(version):
     """Latest release tag vX.Y.Z (cmu-tune's own tags; not aa-dr/...) lower than this version."""
     key = mrz.version_key
-    tags = [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
-    lower = [t for t in tags if key(t) < key(version)]
+    lower = [t for t in release_tags() if key(t) < key(version)]
     return 'v' + max(lower, key=key) if lower else None
 
 
@@ -216,6 +220,102 @@ def previous_release_zip(version, cache):
     return path
 
 
+def newest_tag():
+    tags = release_tags()
+    return 'v' + max(tags, key=mrz.version_key) if tags else None
+
+
+def next_versions(version):
+    """The official numbers that may follow X.Y.Z: the next patch, minor or major number."""
+    a, b, c = (int(x) for x in version.split('.'))
+    return (f'{a}.{b}.{c + 1}', f'{a}.{b + 1}.0', f'{a + 1}.0.0')
+
+
+def aadr_pins(bundle, published=None):
+    """The pins an AA DR bundle-version is compared with, oldest first. An official number is compared
+    with official pins only: a kept test pin (1.0.25.1) never stands for an official number, so it neither
+    makes 1.0.25 older nor pins 1.0.26. A test number is compared with every pin."""
+    published = AA_DR_PUBLISHED if published is None else published
+    return sorted((p for p in published if TEST_VERSION.match(bundle) or RELEASE_VERSION.match(p)),
+                  key=mrz.version_key)
+
+
+def changed_since(tag):
+    """Whether each component's shipped inputs differ between tag and HEAD: CMU TUNE's as for its
+    version bump, AA DR's with the wireless payload's (the release bundle carries waa/)."""
+    def differs(*paths):
+        return bool(git('diff', '--name-only', tag, 'HEAD', '--', *paths).strip())
+    return {'CMU TUNE': differs(*CMUTUNE_SHIPPED, *CMUTUNE_NOT_SHIPPED),
+            'AA DR': differs(*mrz.MX5DR_SHIPPED, *mrz.WAA_SHIPPED)}
+
+
+def component_rule(name, v, prev, changed=None):
+    """The numbering rule (version_rule) for one component on its own, '' when kept: v is prev (its
+    version in the newest release; None: unknown), the next official number, or a test of prev
+    (<prev>.<n>, n 1 or more) when its shipped inputs changed since then (changed: None unknown).
+    release.sh applies it to AA DR before the gates and the pin."""
+    if v == prev:
+        return ''
+    if RELEASE_VERSION.match(v):
+        if not prev or not RELEASE_VERSION.match(prev) or v in next_versions(prev):
+            return ''
+        return f'{name} {v} does not follow {prev}: {prev}, {" or ".join(next_versions(prev))}, or a test {prev}.<n>'
+    if changed is False:
+        return f'{name} {v} is refused: its shipped inputs are unchanged since the newest release, so it keeps {prev}'
+    if TEST_VERSION.match(v) and (prev is None or v.rsplit('.', 1)[0] == prev):
+        return ''
+    return f'{name} {v} is outside the rule: keep {prev}, use the next number, or test it as {prev}.<n> with n 1 or more, no leading zero'
+
+
+def test_pair_rule(cmutune, aadr):
+    """'' unless both version files hold test numbers with different N: no test build X.Y.Z.N carries
+    both (version_rule), so release.sh refuses the pair before the AA DR gates and the pin."""
+    if TEST_VERSION.match(cmutune) and TEST_VERSION.match(aadr) and cmutune.rsplit('.', 1)[1] != aadr.rsplit('.', 1)[1]:
+        return (f'AA DR {aadr} and CMU TUNE {cmutune} are tests with different numbers; '
+                f'a test build X.Y.Z.N gives both the same .N')
+    return ''
+
+
+def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev, changed=None):
+    """The numbering rule (README.md "시험판"), '' when kept. An official release X.Y.Z is the next
+    number after the newest release and carries official component versions, each the version in
+    the newest release (unchanged) or the next one: no number is skipped. A test build is
+    <newest release>.<n>, and each of its components keeps the newest release's version or is a test
+    of it (<that version>.<n>), so no official number is used up; every <n> is 1 or more (X.Y.Z.0
+    sorts with X.Y.Z on the car). cmutune_prev and aadr_prev are the newest release's (None: unknown)."""
+    parts = (('CMU TUNE', cmutune, cmutune_prev), ('AA DR', aadr, aadr_prev))
+    if RELEASE_VERSION.match(version):
+        bad = [f'{n} {v}' for n, v, _ in parts if not RELEASE_VERSION.match(v)]
+        if bad:
+            return f'official release {version} carries test versions: {", ".join(bad)}'
+        if RELEASE_VERSION.match(newest or '') and version not in next_versions(newest):
+            return f'official release {version} must follow v{newest}: {" or ".join(next_versions(newest))}'
+        bad = [f'{n} {v} (after {prev}: {prev} or {" or ".join(next_versions(prev))})' for n, v, prev in parts
+               if prev and RELEASE_VERSION.match(prev) and v != prev and v not in next_versions(prev)]
+        return f'official release {version} skips component numbers: {", ".join(bad)}' if bad else ''
+    if not TEST_VERSION.match(version):
+        return f'release version must be X.Y.Z or a test build X.Y.Z.N (N 1 or more, no leading zero): {version!r}'
+    if version.rsplit('.', 1)[0] != newest:
+        return f'test build {version} must be v{newest}.<n> (the newest release)'
+    # a component changed since the newest release is <its version there>.N with the test build's own N,
+    # so a later test build never repeats a number the car already holds (car/touch.sh skips the same
+    # number); an unchanged one keeps its version (changed: {name: bool}, None or a missing name unknown)
+    n = version.rsplit('.', 1)[1]
+
+    def allowed(name, prev):
+        c = (changed or {}).get(name)
+        return {prev} if c is False else {f'{prev}.{n}'} if c else {prev, f'{prev}.{n}'}
+    bad = [f'{name} {v}' for name, v, prev in parts
+           if (v not in allowed(name, prev) if prev else not (TEST_VERSION.match(v) and v.rsplit('.', 1)[1] == n))]
+    return (f'test build {version} has component numbers outside the rule: {", ".join(bad)} (a component '
+            f'changed since v{newest} is <its v{newest} version>.{n}, an unchanged one keeps that version)') if bad else ''
+
+
+def file_at(rev, path):
+    r = subprocess.run(['git', 'show', f'{rev}:{path}'], cwd=REPO, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def aadr_changes(base, head='HEAD'):
     """aa-dr part of the notes, judged by the shipped inputs, not by the commit list: a range
     can hold commits that a later revert cancelled (the unreleased candidates before v1.1.0)."""
@@ -254,8 +354,9 @@ CMUTUNE_NOT_SHIPPED = tuple(':(exclude)' + p for p in ('car/README.md', 'car/rad
 
 
 def cmutune_version_at(rev):
-    m = re.search(r"^VERSION = '([^']+)'", git('show', f'{rev}:tools/build_package.py'), re.M)
-    return m.group(1) if m else None
+    """tools/build_package.py VERSION at rev, a plain string in either quote style; None otherwise."""
+    m = re.search(r"""^VERSION = (['"])([^'"]+)\1[ \t]*(#.*)?$""", git('show', f'{rev}:tools/build_package.py'), re.M)
+    return m.group(2) if m else None
 
 
 def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_items, zip_name, zip_sha, commit, dirty):
@@ -311,8 +412,8 @@ def main():
     if os.sep in a.arm_cc:
         a.arm_cc = os.path.abspath(a.arm_cc)
 
-    if not RELEASE_VERSION.match(a.version):
-        raise SystemExit(f'release version must be X.Y.Z: {a.version!r}')
+    if not (RELEASE_VERSION.match(a.version) or TEST_VERSION.match(a.version)):
+        raise SystemExit(f'release version must be X.Y.Z or a test build X.Y.Z.N: {a.version!r}')
     if os.path.exists(a.out):
         raise SystemExit(f'{a.out} exists: use a new output directory')
     dirty = tree_state()
@@ -327,6 +428,16 @@ def main():
             cmutune_version == cmutune_version_at(prev):
         raise SystemExit(f'CMU TUNE inputs changed since {prev} but tools/build_package.py VERSION is still '
                          f'{cmutune_version}: cars on that version would keep the old code')
+    # the bundled AA DR's version is in its name (make_release_zip.py checks it against the bundle)
+    named = re.match(r'^mazda-aa-dr-v(.+)\.zip$', os.path.basename(a.mx5dr_zip))
+    if not named:
+        raise SystemExit(f'--mx5dr-zip is not named mazda-aa-dr-v<version>.zip: {a.mx5dr_zip}')
+    newest = newest_tag() or 'v'
+    problem = version_rule(a.version, newest[1:], cmutune_version, cmutune_version_at(newest),
+                           named.group(1), file_at(newest, 'aa-dr/packaging/bundle-version'),
+                           changed_since(newest) if newest != 'v' else None)
+    if problem:
+        raise SystemExit(problem)
     commit = git('rev-parse', 'HEAD').strip()
     # what the car will record: a dirty build gets a version below the release that still grows
     # with every build (ver_lt compares the number after -dev.)

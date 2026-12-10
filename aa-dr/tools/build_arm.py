@@ -26,14 +26,19 @@ WIRELESS_PAYLOAD = ('aac-selftest.sh', 'aac-selftest.aac')
 RECORD = 'arm-build.json'
 
 
+# waa/ files the wireless build reads (the Makefiles' inputs of the three car binaries and the copied
+# files; not the desk tool wpp/wpp_demo.c); tools/make_release_zip.py WAA_SHIPPED imports this list
+WIRELESS_INPUTS = ('Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
+                   'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c', 'aacfix/*.h',
+                   'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac',
+                   'wpp/wpp_proto.c', 'wpp/wpp_hu.c', 'wpp/wpp_pty.c', 'wpp/*.h',
+                   'ap/ap.sh', 'ap/lib.sh')
+
+
 def wireless_inputs(repo):
     root = repo.parent / 'waa'
-    patterns = ('Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
-                'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c',
-                'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac', 'wpp/*.c', 'wpp/*.h',
-                'ap/ap.sh', 'ap/lib.sh')
     return {p.relative_to(root).as_posix(): digest(p)
-            for pattern in patterns for p in sorted(root.glob(pattern))}
+            for pattern in WIRELESS_INPUTS for p in sorted(root.glob(pattern))}
 
 # Regression guard for the LDS DSO's own static TLS, including worst-case
 # alignment padding. The published 7,288-byte image repeatedly crashed in a

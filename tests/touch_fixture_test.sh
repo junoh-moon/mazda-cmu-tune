@@ -292,6 +292,23 @@ for stage in cleanup enable; do
         'echo "$msg" | grep -q "first screen" && ! echo "$msg" | grep -Ei "stays off|REINSTALL"'
 done
 
+# version order (README.md "시험판"): a test build is <last official>.<n>, between that release and
+# the next; X.Y.Z-tag.N stays below X.Y.Z; anything else is no version (exit 2)
+{ tfn ver_lt; cat <<'VL'
+for p in 1.2.16-rc.1:1.2.16 1.2.16:1.2.16.1 1.2.16.1:1.2.16.2 1.2.16.2:1.2.17 1.2.16.9:1.2.16.10 \
+         1.2.16.1-dev.5:1.2.16.1 1.2.16-dev.9:1.2.16.1 1.0.25:1.0.25.1 1.2.9.3:1.2.10; do
+    a=${p%:*}; b=${p#*:}; ver_lt "$a" "$b"; r1=$?; ver_lt "$b" "$a"; r2=$?
+    echo "lt $a $b $r1 $r2"
+done
+for p in 1.2.16.1:1.2.16.1 1.2.16:1.2.16; do ver_lt "${p%:*}" "${p#*:}"; echo "eq $p $?"; done
+for v in 1.2 1.2.16.1.1 v1.2.16 1.2.16. 1.2.16.x; do ver_lt "$v" 1.2.16; echo "bad $v $?"; done
+VL
+} > "$F/verlt.sh"
+VL_OUT=$($SHELL_BIN "$F/verlt.sh" 2>&1)
+checkv 'version order: X.Y.Z-tag.N < X.Y.Z < X.Y.Z.1 < X.Y.Z.2 < X.Y.(Z+1); equal is not older; others exit 2' \
+    '[ "$(echo "$VL_OUT" | grep -c "^lt .* 0 1$")" = 9 ] && [ "$(echo "$VL_OUT" | grep -c "^eq .* 1$")" = 2 ] && [ "$(echo "$VL_OUT" | grep -c "^bad .* 2$")" = 5 ]' \
+    'echo "$VL_OUT"'
+
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 # The wireless-only stock fixture takes the setup above without the radio-trial cases.
 if [ ! -s "$PKG/recipes/wl12xx-diag.grow" ] || [ ! -s "$PKG/recipes/wl12xx-diag.ours" ]; then
@@ -387,11 +404,13 @@ checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit
 check 'touch log: launcher reports environment presence only' 'grep -q "^touch: env .*XDG_RUNTIME_DIR=set" "$LOG_U" && ! grep -q "s183-private-display" "$LOG_U"'
 # every first-screen row fits the screen's 36 columns (adv14 D1: CHECK took a row to 37, UPDATE
 # and REPAIR to 38): every text plan() and waa_plan() can put in a row (versions as long as
-# 1.0.14), with every name and every action word, INSTALL included, through the real row()
+# 1.0.14; "<old> > <new>" also with the test build 1.2.16.10), with every name and every action
+# word, INSTALL included, through the real row()
 rw_texts() { awk '/^plan\(\) \{/ {p = 1} /^# AA DR.s state, classified/ {p = 0} !p {next}
     { l = $0; while (match(l, /(ct|dr|at|dt|wt)=("[^"]*"|\047[^\047]*\047)/)) {
         t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH); sub(/^[a-z]+=/, "", t); t = substr(t, 2, length(t) - 2)
-        gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.0.14", t); print t } }' "$U/cmutune/touch.sh" | sort -u; }
+        u = t; gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.0.14", t); print t
+        gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.2.16.10", u); if (u ~ / > /) print u } }' "$U/cmutune/touch.sh" | sort -u; }
 rw_names() { awk '{ l = $0; while (match(l, /"[A-Z][A-Z ]*\|\$|row "[A-Z][A-Z ]*"/)) { t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
     gsub(/^row "|"$|^"|\|\$$/, "", t); print t } }' "$U/cmutune/touch.sh" | sort -u; }
 rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep -o 'w=[A-Z][A-Z]*;' "$U/cmutune/touch.sh" | tr -d 'w=;'; echo INSTALL; } | sort -u; }
@@ -399,6 +418,13 @@ rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep
     printf 'row "%s" "%s" "%s"\n' "$n" "$t" "$w"; done; done; done; } > "$F/rows.sh"
 $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
+# a test build (README.md "시험판") makes "<old> > <new>" too long for the row: only the new
+# number is shown; a row that fits keeps the old number
+{ tfn row; for n in "CMU TUNE" "AA DR"; do printf 'row "%s" "%s" UPDATE\n' "$n" "1.2.16 > 1.2.16.1" "$n" "1.2.16.1 > 1.2.16.2" "$n" "1.2.15 > 1.2.16"; done
+  # the other texts with a long version, each with the word plan() gives it
+  printf 'row "%s" "%s" %s\n' "CMU TUNE" "1.2.16.10 (newer)" OK "AA DR" "1.2.16.10 (newer)" OK "AA DR" "1.2.16.10, no copy" OK "AA DR" "1.2.16.10 stopped" CHECK; } > "$F/rowt.sh"
+$SHELL_BIN "$F/rowt.sh" > "$F/rowt.out" 2>&1
+checkv 'first screen: a test build row fits 36 columns and shows the new number' 'awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rowt.out" && [ "$(grep -c "^CMU TUNE     1\.2\.16\.1  *UPDATE$" "$F/rowt.out")" = 1 ] && [ "$(grep -c "^AA DR        1\.2\.16\.2  *UPDATE$" "$F/rowt.out")" = 1 ] && grep -q "^AA DR        1\.2\.15 > 1\.2\.16 UPDATE$" "$F/rowt.out" && grep -q "^AA DR        1\.2\.16\.10 stopped CHECK$" "$F/rowt.out" && [ "$(wc -l < "$F/rowt.out")" = 10 ]' 'cat "$F/rowt.out"'
 # every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
 # the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
 # compare_to_start with all five parts changed (its longest value)
@@ -573,7 +599,15 @@ reset
 # every target applied and recorded, the car's manifest and installed-version the stick's own.
 CTB=$F/data_persist/cmu-tune
 UV=$(head -n 1 "$U/cmutune/version.txt")
-upd="CMU TUNE +1\\.2\\.15 > $UV +UPDATE"
+# upd_re NAME OLD NEW: the first-screen UPDATE row as an ERE. The row is 36 columns at most
+# (car/touch.sh row()): "OLD > NEW" when it fits, only NEW when a test build makes it longer
+# (README.md "시험판"); name, number and UPDATE always on one line (the first row follows the
+# dialog's "--confirm|").
+upd_re() {
+    t="$2 > $3"; [ $((14 + ${#t} + 6)) -le 36 ] || t=$3
+    printf '(^|[|])%s +%s +UPDATE' "$1" "$(printf '%s' "$t" | sed 's/[.]/\\./g')"
+}
+upd=$(upd_re 'CMU TUNE' 1.2.15 "$UV")
 ct_healthy() {   # profiler and phase1 on again over whatever the previous test left; use after
                  # restoring the files a test changed
     printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
@@ -677,6 +711,15 @@ cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" 
 cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; rm -rf "$CTB/aatouch-backup"
 cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"
 printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; repin
+# 5h0. the same car, but running a later CMU TUNE than this stick (a test build of it, README.md
+# "시험판") under a wrap-less manifest, so phase1 reads mixed: adding AA TOUCH would turn CMU TUNE
+# off and on again from this older stick, so it needs a newer USB, as with phase1 on (17d)
+case "$UV" in *.*.*.*) CARV=${UV%.*}.$((${UV##*.} + 1));; *) CARV=$UV.1;; esac
+ct_oldrelease; echo "$CARV" > "$CTB/installed-version"
+touch_run 0 0
+checkv 'mixed car with a newer CMU TUNE test build, AA TOUCH missing: needs a newer USB, nothing planned' \
+    "grep -qE \"(^|[|])AA TOUCH +needs newer USB +CHECK\" \"\$DLOG\" && grep -qE \"CMU TUNE +$CARV \\(newer\\) +OK\" \"\$DLOG\" && grep -q '^phase1    : mixed' \"\$LOG_U\" && grep -q '^plan: CT=none DR=none AT=check ' \"\$LOG_U\"" \
+    'cat "$DLOG"; grep "^plan" "$LOG_U"'
 ct_oldrelease
 touch_run 0 0
 check 'old release plus an AA TOUCH add: the first screen offers both' \
@@ -1001,6 +1044,13 @@ reset
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
 touch_run 0 2 1 1
 check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -qE "CMU TUNE +9\.9\.9 \(newer\) +OK" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
+cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
+# 16i2. test builds on the car (README.md "시험판"): the stick's later release updates a test build
+# of an earlier one, and a test build above the stick's version is newer than the stick
+echo 1.2.15.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
+check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep -qE "$(upd_re "CMU TUNE" 1.2.15.1 "$UV")" "$DLOG"'
+reset; echo 9.9.9.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
+check 'test build 9.9.9.1 on the car: the first screen keeps it (newer)' 'grep -qE "CMU TUNE +9\.9\.9\.1 \(newer\) +OK" "$DLOG"'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 # 16j. a stick without the third-party packages never plans to add them
 mv "$U/third_party" "$F/tp.away"; dt_off

@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import errno
 import functools
 import hashlib
 import operator
@@ -1051,18 +1052,34 @@ class Trial(unittest.TestCase):
 
     def test_aac_wired_session_is_judged(self):
         """A wired Android Auto session in a wireless-enabled aac start gets the same judgement and its own
-        row label (SPEC.md "The design" 5)."""
+        row label (SPEC.md "The design" 5). The session counts from its detection: the adapter's counts are read
+        before the wired `sample=active` row, so a rescue counted after that row is this session's however long
+        the row's own sampling takes (gate k-tbn-merge-a4facc9a-1210-174901 E2-aac-wired: rescued=0 resc_ok=71).
+        A FIFO in place of net/snmp holds the daemon in the active row's network sample until the test has
+        counted the rescues."""
         mode, state = self.aac_state()
         self.start()
+        snmp = self.proc.parent / "net/snmp"
+        snmp.parent.mkdir(exist_ok=True)
+        os.mkfifo(snmp)
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
-        time.sleep(0.2)  # let the daemon settle on this wired generation before the state changes
         state.write_text("gen=4242 sess=1 advert=aac path=pcm rescued=300 resc_ok=300 verdict=- verdict_ms=0\n")
+        end = time.monotonic() + 10
+        while True:  # the daemon opens the FIFO for its tcp row right after the active row; release it
+            try:
+                os.close(os.open(snmp, os.O_WRONLY | os.O_NONBLOCK))
+                break
+            except OSError as e:  # ENXIO: no reader yet
+                if e.errno != errno.ENXIO or time.monotonic() > end:
+                    raise
+                time.sleep(0.01)
+        snmp.unlink()
+        self.logged("transport=wired in_segs=-1")  # the held tcp row, written after the release
         self.shim.busy = 0
         self.shim.save()
-        self.logged("transport=wired sample=end")
-        time.sleep(1.2)
+        self.logged("sample=end session=wired")  # the session end's stream-aac3 row: mode and stream-aac are written
         self.assertEqual(mode.read_text(), "aac\n", "a wired PCM session counted as phone-pcm")
         self.assertIn("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
                       "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "

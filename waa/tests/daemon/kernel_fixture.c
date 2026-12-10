@@ -314,7 +314,9 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     return rc;
 }
 /* WAA_TEST_OPENS: every path the coordinator opens, one a line (the sampler's
-   reads per second are counted from it). */
+   reads per second are counted from it). One write per line: the receiver lookup
+   thread opens beside the main loop, and a path and its newline written apart
+   joined two paths in one line (gate k-upg-merge-22c4caee-1210-193427). */
 static void note_open(const char *path)
 {
     static int (*real_open)(const char *, int, ...);
@@ -323,9 +325,13 @@ static void note_open(const char *path)
         return;
     if (!real_open)
         real_open = dlsym(RTLD_NEXT, "open");
+    char line[PATH_MAX + 1];
+    int n = snprintf(line, sizeof line, "%s\n", path);
+    if (n < 0 || n >= (int)sizeof line)
+        return;
     int fd = real_open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        if (write(fd, path, strlen(path)) < 0 || write(fd, "\n", 1) < 0) {}
+        if (write(fd, line, (size_t)n) < 0) {}
         close(fd);
     }
 }

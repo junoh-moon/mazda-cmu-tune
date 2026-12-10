@@ -182,22 +182,34 @@ def aadr_pins(bundle, published=None):
                   key=mrz.version_key)
 
 
-def component_rule(name, v, prev):
+def changed_since(tag):
+    """Whether each component's shipped inputs differ between tag and HEAD: CMU TUNE's as for its
+    version bump, AA DR's with the wireless payload's (the release bundle carries waa/)."""
+    def differs(*paths):
+        return bool(git('diff', '--name-only', tag, 'HEAD', '--', *paths).strip())
+    return {'CMU TUNE': differs(*CMUTUNE_SHIPPED, *CMUTUNE_NOT_SHIPPED),
+            'AA DR': differs(*mrz.MX5DR_SHIPPED, *mrz.WAA_SHIPPED)}
+
+
+def component_rule(name, v, prev, changed=None):
     """The numbering rule (version_rule) for one component on its own, '' when kept: v is prev (its
     version in the newest release; None: unknown), the next official number, or a test of prev
-    (<prev>.<n>, n 1 or more). release.sh applies it to AA DR before the gates and the pin."""
+    (<prev>.<n>, n 1 or more) when its shipped inputs changed since then (changed: None unknown).
+    release.sh applies it to AA DR before the gates and the pin."""
     if v == prev:
         return ''
     if RELEASE_VERSION.match(v):
         if not prev or not RELEASE_VERSION.match(prev) or v in next_versions(prev):
             return ''
         return f'{name} {v} does not follow {prev}: {prev}, {" or ".join(next_versions(prev))}, or a test {prev}.<n>'
+    if changed is False:
+        return f'{name} {v} is refused: its shipped inputs are unchanged since the newest release, so it keeps {prev}'
     if TEST_VERSION.match(v) and int(v.rsplit('.', 1)[1]) >= 1 and (prev is None or v.rsplit('.', 1)[0] == prev):
         return ''
     return f'{name} {v} is outside the rule: keep {prev}, use the next number, or test it as {prev}.<n> with n 1 or more'
 
 
-def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev):
+def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev, changed=None):
     """The numbering rule (README.md "시험판"), '' when kept. An official release X.Y.Z is the next
     number after the newest release and carries official component versions, each the version in
     the newest release (unchanged) or the next one: no number is skipped. A test build is
@@ -220,11 +232,18 @@ def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev):
         return f'test build {version} must be v{newest}.<n> (the newest release)'
     if int(version.rsplit('.', 1)[1]) < 1:
         return f'test build {version}: the test number must be 1 or more'
-    bad = [f'{n} {v}' for n, v, prev in parts
-           if v != prev and not (TEST_VERSION.match(v) and int(v.rsplit('.', 1)[1]) >= 1
-                                 and (prev is None or v.rsplit('.', 1)[0] == prev))]
-    return (f'test build {version} has component numbers outside the rule: {", ".join(bad)} (keep the '
-            f'v{newest} version, or test it as <that version>.<n> with n 1 or more)') if bad else ''
+    # a component changed since the newest release is <its version there>.N with the test build's own N,
+    # so a later test build never repeats a number the car already holds (car/touch.sh skips the same
+    # number); an unchanged one keeps its version (changed: {name: bool}, None or a missing name unknown)
+    n = version.rsplit('.', 1)[1]
+
+    def allowed(name, prev):
+        c = (changed or {}).get(name)
+        return {prev} if c is False else {f'{prev}.{n}'} if c else {prev, f'{prev}.{n}'}
+    bad = [f'{name} {v}' for name, v, prev in parts
+           if (v not in allowed(name, prev) if prev else not (TEST_VERSION.match(v) and v.rsplit('.', 1)[1] == n))]
+    return (f'test build {version} has component numbers outside the rule: {", ".join(bad)} (a component '
+            f'changed since v{newest} is <its v{newest} version>.{n}, an unchanged one keeps that version)') if bad else ''
 
 
 def file_at(rev, path):
@@ -349,7 +368,8 @@ def main():
         raise SystemExit(f'--mx5dr-zip is not named mazda-aa-dr-v<version>.zip: {a.mx5dr_zip}')
     newest = newest_tag() or 'v'
     problem = version_rule(a.version, newest[1:], cmutune_version, cmutune_version_at(newest),
-                           named.group(1), file_at(newest, 'aa-dr/packaging/bundle-version'))
+                           named.group(1), file_at(newest, 'aa-dr/packaging/bundle-version'),
+                           changed_since(newest) if newest != 'v' else None)
     if problem:
         raise SystemExit(problem)
     commit = git('rev-parse', 'HEAD').strip()

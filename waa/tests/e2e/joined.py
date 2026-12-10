@@ -906,7 +906,7 @@ def exercise(r, args, product, scenario):
         r.peer("usb-aa-detach")
         r.wait_state(lambda s: s.get("wired_busy") == "0", "wired session ended", 10)
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
-        r.logged("sample=end session=wired")  # the session end's last row: its mode write and rows are done
+        r.logged("sample=end session=wired")  # the session end's stream-aac3 row: the mode and stream-aac are written
         # SPEC2: one wired session is neither a wireless connection miss nor a phone-pcm vote.
         require(mode.read_text() == "aac\n", "a wired session lowered the mode: " + mode.read_text())
         require("stream-aac gen=30 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "

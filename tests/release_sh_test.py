@@ -116,7 +116,7 @@ def check_tracked_g11():
     sys.path.insert(0, str(ROOT / 'tools'))
     import release_build as rb
     bundle = (ROOT / 'aa-dr/packaging/bundle-version').read_text().strip()
-    lower = [p for p in getattr(rb, 'aadr_pins', lambda b: sorted(rb.AA_DR_PUBLISHED, key=rb.mrz.version_key))(bundle)
+    lower = [p for p in rb.aadr_pins(bundle)
              if rb.mrz.version_key(p) < rb.mrz.version_key(bundle)]
     prev = 'v' + lower[-1] if lower else '(none)'
     check(tracked == '--g3-garage on|--g3-garage on|' + prev,
@@ -200,32 +200,43 @@ def check_aadr_numbers():
         rc, out = rs('check')
         check('AA DR needs gating: bundle-version 1.0.26 is newer than the newest pin 1.0.25' in out,
               'official AA DR 1.0.26 with only a 1.0.26.1 test pin: still needs its own gates and pin')
-        # review 2026-12-10: two test numbers with different N fit no test build X.Y.Z.N
-        for bundle, cmu, good in (('1.0.25.1', '1.2.16', True), ('1.0.26', '1.2.16', True),
-                                  ('1.0.26.1', '1.2.16', False), ('1.0.27', '1.2.16', False),
-                                  ('1.0.25.1', '1.2.16.1', True), ('1.0.25.2', '1.2.16.1', False)):
+        # review 2026-12-10: two test numbers with different N fit no test build X.Y.Z.N; aadr and pin
+        # pair the numbers of the commit they build or pinned, not uncommitted edits of the version
+        # files (edit: CMU TUNE and AA DR numbers written after the commit, None keeps the committed one)
+        for bundle, cmu, good, edit in (('1.0.25.1', '1.2.16', True, None), ('1.0.26', '1.2.16', True, None),
+                                        ('1.0.26.1', '1.2.16', False, None), ('1.0.27', '1.2.16', False, None),
+                                        ('1.0.25.1', '1.2.16.1', True, None), ('1.0.25.2', '1.2.16.1', False, None),
+                                        ('1.0.25.1', '1.2.16.1', True, ('1.2.16.2', '1.0.25.2')),
+                                        ('1.0.25.2', '1.2.16.1', False, ('1.2.16.2', None))):
             case(bundle, cmu=cmu)
-            rc, out = rs('check')
-            bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
-            check(not bad if good else bool(bad) and bundle in bad[0],
-                  'check: AA DR %s, CMU TUNE %s after v1.6.14 %s' % (bundle, cmu, 'keeps the number rule' if good else 'is a problem'))
+            what = 'AA DR %s, CMU TUNE %s%s' % (bundle, cmu, ' with uncommitted CMU TUNE %s, AA DR %s' % (edit[0], edit[1] or bundle) if edit else '')
+            if edit:  # check reads the working files: its own rows above cover that
+                (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = '[^']*'", "VERSION = '%s'" % edit[0],
+                                                                     (work / 'tools/build_package.py').read_text(), 1))
+                if edit[1]:
+                    (work / 'aa-dr/packaging/bundle-version').write_text(edit[1] + '\n')
+            else:
+                rc, out = rs('check')
+                bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
+                check(not bad if good else bool(bad) and bundle in bad[0],
+                      'check: %s after v1.6.14 %s' % (what, 'keeps the number rule' if good else 'is a problem'))
             rc, out = rs('aadr', '--stages', 'zip')
             check((rc == 0 and '== AA DR %s gates on' % bundle in out) if good else
                   (rc != 0 and 'AA DR number' in out and 'gates on' not in out and 'refresh_tunnel_db' not in out),
-                  'aadr: AA DR %s %s' % (bundle, 'starts' if good else 'stops before any gate'))
+                  'aadr: %s %s' % (what, 'starts' if good else 'stops before any gate'))
             # pin: a finished gate run of HEAD that built this number
             short = g('rev-parse', '--short', 'HEAD')
             w = work / 'out/aadr-gates' / ('%s-1' % short)
             (w / 'dist').mkdir(parents=True)
             (w / 'SUMMARY.txt').write_text('PASS  build 1\nPASS  zip 1\nresult: passed\n')
-            (w / 'release.env').write_text("TAG='v%s'\nCOMMIT='%s'\nNAME='mazda-aa-dr-v%s'\n" % (bundle, prev_commit, bundle))
+            (w / 'release.env').write_text("TAG='v%s'\nCOMMIT='%s'\nNAME='mazda-aa-dr-v%s'\n" % (bundle, g('rev-parse', 'HEAD'), bundle))
             z = w / 'dist' / ('mazda-aa-dr-v%s.zip' % bundle)
             z.write_bytes(b'fixture')
             Path(str(z) + '.sha256').write_text(hashlib.sha256(b'fixture').hexdigest() + '  ' + z.name + '\n')
             rc, out = rs('pin')
             check((rc == 0 and "    '%s': " % bundle in out) if good else
                   (rc != 0 and 'AA DR number' in out and "    '%s': " % bundle not in out),
-                  'pin: AA DR %s %s' % (bundle, 'is written' if good else 'is refused before the pin is written'))
+                  'pin: %s %s' % (what, 'is written' if good else 'is refused before the pin is written'))
             subprocess.run(['rm', '-rf', str(work / 'out')], check=True)
         # a test build X.Y.Z.N: a component changed since the tag is <its number>.N, an unchanged one keeps it
         meters = 'meters/fixture-change.txt'

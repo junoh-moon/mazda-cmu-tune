@@ -131,11 +131,7 @@ with tempfile.TemporaryDirectory() as t:
     write('car/touch.sh', 'edited\n')
     check('tree state: an edit is dirty', 'car/touch.sh' in rb.tree_state())
     g('checkout', '--', 'car/touch.sh')
-    def since(tag):
-        try:
-            return rb.changed_since(tag)
-        except Exception as e:
-            return 'error: %r' % e
+    since = rb.changed_since
     check('changed since v1.1.0: nothing', since('v1.1.0') == {'CMU TUNE': False, 'AA DR': False})
     write('car/touch.sh', 'v1\n')
     g('commit', '-qam', 'cmu change')
@@ -151,8 +147,20 @@ with tempfile.TemporaryDirectory() as t:
     g('commit', '-qm', 'wireless access point script')
     check('changed since v1.1.0: the shipped waa/ap/ap.sh is an AA DR change',
           since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
+    # review 2026-12-10: the aacfix headers are libwaa-aacfix.so inputs; the demo is not shipped
+    write('waa/aacfix/gaps.h', 'gap\n')
+    g('add', 'waa/aacfix/gaps.h')
+    g('commit', '-qm', 'aacfix header')
+    check('changed since the commit before: an aacfix header alone is an AA DR change',
+          since('HEAD^') == {'CMU TUNE': False, 'AA DR': True})
+    write('waa/wpp/wpp_demo.c', 'demo\n')
+    g('add', 'waa/wpp/wpp_demo.c')
+    g('commit', '-qm', 'wireless demo')
+    check('changed since the commit before: the wireless demo is no AA DR change',
+          since('HEAD^') == {'CMU TUNE': False, 'AA DR': False})
     write('aa-dr/src/core.c', 'int z;\n')
     g('commit', '-qam', 'aa-dr change')
+    check('changed since the commit before: the AA DR core file alone', since('HEAD^') == {'CMU TUNE': False, 'AA DR': True})
     check('changed since v1.1.0: both', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
 
 # the numbering rule (README.md "시험판"): official releases X.Y.Z carry official component
@@ -211,23 +219,16 @@ check('neither X.Y.Z nor X.Y.Z.N: refused', vr('1.6', '1.6.15', '1.2.16', '1.2.1
 # official number, and the AA DR number keeps the rule before any gate runs or pin is written
 
 
-def safe(f):
-    try:
-        return f()
-    except Exception as e:
-        return 'error: %r' % e
-
-
 pub = {'1.0.24': 'a', '1.0.25': 'b', '1.0.25.1': 'c'}
 check('official AA DR: only official pins count (1.0.25 after a 1.0.25.1 test pin)',
-      safe(lambda: rb.aadr_pins('1.0.25', pub)) == ['1.0.24', '1.0.25'])
+      rb.aadr_pins('1.0.25', pub) == ['1.0.24', '1.0.25'])
 check('official AA DR: a test pin is never the newest pin of the next official number',
-      safe(lambda: rb.aadr_pins('1.0.26', {'1.0.25': 'b', '1.0.26.1': 'c'})) == ['1.0.25'])
-check('test AA DR: every pin counts', safe(lambda: rb.aadr_pins('1.0.25.2', pub)) == ['1.0.24', '1.0.25', '1.0.25.1'])
+      rb.aadr_pins('1.0.26', {'1.0.25': 'b', '1.0.26.1': 'c'}) == ['1.0.25'])
+check('test AA DR: every pin counts', rb.aadr_pins('1.0.25.2', pub) == ['1.0.24', '1.0.25', '1.0.25.1'])
 for v, good in (('1.0.25', True), ('1.0.26', True), ('1.1.0', True), ('2.0.0', True), ('1.0.25.1', True),
                 ('1.0.25.10', True), ('1.0.27', False), ('1.0.24', False), ('1.0.26.1', False),
                 ('1.0.25.0', False), ('1.0.25.01', False), ('1.0.25.007', False), ('1.0', False)):
-    r = safe(lambda: rb.component_rule('AA DR', v, '1.0.25'))
+    r = rb.component_rule('AA DR', v, '1.0.25')
     check('AA DR %s after v1.6.14 (1.0.25): %s' % (v, 'ok' if good else 'refused'),
           r == '' if good else (r.startswith('AA DR %s ' % v) and not r.startswith('error')))
 
@@ -235,20 +236,20 @@ for v, good in (('1.0.25', True), ('1.0.26', True), ('1.1.0', True), ('2.0.0', T
 # tag <its number there>.N with the same N, so a second test build never repeats a component number
 # the car already holds; an unchanged component keeps its number
 check('test build 1.6.14.2 repeating CMU TUNE 1.2.16.1: refused',
-      'CMU TUNE 1.2.16.1' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25')))
+      'CMU TUNE 1.2.16.1' in vr('1.6.14.2', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
 check('test build 1.6.14.2 repeating AA DR 1.0.25.1: refused',
-      'AA DR 1.0.25.1' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.1', '1.0.25')))
+      'AA DR 1.0.25.1' in vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.1', '1.0.25'))
 both = {'CMU TUNE': True, 'AA DR': False}
 check('test build 1.6.14.2, CMU TUNE changed as 1.2.16.2, AA DR unchanged as 1.0.25: ok',
-      safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25', '1.0.25', changed=both)) == '')
+      vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25', '1.0.25', changed=both) == '')
 check('test build with a changed CMU TUNE kept at 1.2.16: refused',
-      'CMU TUNE 1.2.16 ' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25', changed=both)))
+      'CMU TUNE 1.2.16 ' in vr('1.6.14.2', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25', changed=both))
 check('test build with an unchanged AA DR numbered 1.0.25.2: refused',
-      'AA DR 1.0.25.2' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.2', '1.0.25', changed=both)))
+      'AA DR 1.0.25.2' in vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.2', '1.0.25', changed=both))
 check('AA DR test number on an unchanged AA DR: refused',
-      safe(lambda: rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=False)).startswith('AA DR 1.0.25.1 '))
+      rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=False).startswith('AA DR 1.0.25.1 '))
 check('AA DR test number on a changed AA DR: ok',
-      safe(lambda: rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=True)) == '')
+      rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=True) == '')
 
 print(f'{ok}/{ok + bad} passed')
 sys.exit(1 if bad else 0)

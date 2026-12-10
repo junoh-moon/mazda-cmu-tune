@@ -174,10 +174,13 @@ with tempfile.TemporaryDirectory() as t:
     check('wireless access point script: drift', m.mx5dr_drift(c1, wireless=True) == ['waa/ap/ap.sh'])
     for f in ('waa/ap/README.md', 'waa/ap/tests/ap_test.sh', 'waa/daemon/tests/main_test.c', 'waa/ap/ap.sh'):
         os.remove(os.path.join(t, f))
-    sys.path.insert(0, os.path.join(REPO, 'aa-dr/tools'))
-    import build_arm
-    check('WAA_SHIPPED is build_arm.py WIRELESS_INPUTS as git pathspecs',
-          m.WAA_SHIPPED == tuple(':(glob)waa/' + p for p in getattr(build_arm, 'WIRELESS_INPUTS', ())))
+    # review 2026-12-10: the aacfix headers build libwaa-aacfix.so; wpp_demo.c is a desk tool, not shipped
+    write('waa/wpp/wpp_demo.c', 'demo\n')
+    check('wireless demo source: not drift', m.mx5dr_drift(c1, wireless=True) == [])
+    write('waa/aacfix/playmeter.h', 'meter\n')
+    check('aacfix header: drift', m.mx5dr_drift(c1, wireless=True) == ['waa/aacfix/playmeter.h'])
+    for f in ('waa/wpp/wpp_demo.c', 'waa/aacfix/playmeter.h'):
+        os.remove(os.path.join(t, f))
 
     write('aa-dr/tools/make_usb_zip.py', 'tool v2\n')
     write('car/touch.sh', 'cmu-tune v2\n')

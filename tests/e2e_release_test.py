@@ -18,9 +18,11 @@ build X.Y.Z.N is never one), and its ZIP is the one GitHub published, stating th
 of earlier releases is kept by hand. What the release has to update on that car is read from the
 two ZIPs (the CMU TUNE, AA DR and AA TOUCH versions each carries), not from the screen: every newer
 part must be an UPDATE row, INSTALL must be there, and after it the car has exactly the release's
-versions and AA DR's collector is the release's file. Only when the release carries nothing newer
-than the previous one (only the packaging changed) may the first screen offer no INSTALL: then
-nothing on the car may change and nothing restarts.
+versions. In every case, after INSTALL and after the restart, each file the release installs is on
+the car with the release's bytes (PLACES below: AA DR, wireless AA, CMU TUNE, AA TOUCH), and those
+folders hold nothing else but what is made on the car (MADE_ON_CAR). Only when the release carries
+nothing newer than the previous one (only the packaging changed) may the first screen offer no
+INSTALL: then nothing on the car may change and nothing restarts.
 
 The partial car is the owner's car as it was before the first unified release: AA TOUCH installed
 (the three lines of the car's own sm files), and of touch while driving only the LVDS speed lock
@@ -312,11 +314,48 @@ def installed():
 def dr_car():   # AA DR's version on the car: the version= line of its install record (car/touch.sh car_version)
     return (re.findall(r'^version=(.*)$', installed(), re.M) or [''])[0]
 
-def collector_new():   # the collector on the car is the one the release carries (the ZIP's own mx5dr-collector.sha256)
+# Every file INSTALL copies onto the car as it is: release ZIP member (pattern) -> its place under
+# the car root. AA DR and its wireless parts (aa-dr/packaging/install.sh; common.sh WAA_FILES,
+# publish_waa), CMU TUNE (car/menu install_runtime and installed-version, car/lib.sh radio_on) and
+# AA TOUCH (car/aatouch.sh).
+DR, CT, AT = 'data_persist/mx5-aa-dr/', 'data_persist/cmu-tune/', 'data_persist/oem-aa-mod/'
+PLACES = (
+    (r'(libmx5dr(-vimtap|-ldstap)?\.so|mx5dr-collector|tunnels-v1\.(bin|manifest\.json)|MAP_DATA_NOTICE\.md)', DR + r'\1'),
+    (r'(mx5dr-guard)', DR + r'guard/\1'),
+    (r'((common|arm|rebaseline|uninstall|export_logs|start_collector|stop_collector|finish_capture|trial_status|startup_diagnostics'
+     r'|waa_arm|start_waa|stop_waa|waa_export)\.sh|(edit_service|edit_autostart|edit_bds|trial_status)\.awk|(bt|firmware)\.sha256'
+     r'|mx5dr-sha256)', DR + r'tools/\1'),
+    (r'(waa/.+)', DR + r'\1'),
+    (r'cmutune/(legacy\.txt|lib\.sh|manifest\.txt|profiler\.sh|boot\.sh|stock-md5\.txt|meters/.+)', CT + r'\1'),
+    (r'cmutune/version\.txt', CT + 'installed-version'),
+    (r'cmutune/radio-pick', CT + 'radio/pick'),
+    (r'cmutune/radio-native', CT + 'radio/pick-native'),
+    (r'third_party/oem-aa-mod/(libpatch-[^/]+\.so)', AT + r'\1'),
+    (r'third_party/oem-aa-mod/resources/(aap_system_attributes[^/]*\.xml)', r'etc/\1'),
+)
+# What else those three folders hold: written on the car, never the release's bytes (pattern, why)
+MADE_ON_CAR = (
+    (DR + r'installed\.txt', 'the install record (its version= line has its own check)'),
+    (DR + r'mx5dr\.conf', 'the settings INSTALL writes for the mode'),
+    (DR + r'(guard|backups|logs)/.+', "the guard's records and its start files made from the car's own sm.conf, what was there before, logs"),
+    (DR + r'waa/(BdsConfiguration\.xml(\.sha256)?|aac-selftest|stream-mode|video-window)', "wireless AA's settings, made from the car's own Bluetooth file and its self-test"),
+    (CT + r'(state|probation)', 'which phase is on'),
+    (CT + r'(backup|applied|aatouch-backup|logs)/.+', 'the originals of the car files CMU TUNE and AA TOUCH edit, the edit records, logs'),
+    (CT + r'meters/\.complete', 'the mark that the Meters copy finished'),
+    (CT + r'radio/(state|wl12xx-diag\.ko)', 'the Wi-Fi admission record and the module made from the stock one (its own check)'),
+    (AT + r'libpatch\.conf', "AA TOUCH's settings, kept over an update (its own check)"),
+)
+def release_files(when):
+    """One check for all of them: each file the release installs is on the car with the release's
+    bytes, and its folders hold nothing else but what is made on the car."""
     with zipfile.ZipFile(REL_ZIP) as z:
-        want = z.read('mx5dr-collector.sha256').decode().split()[0]
-    c = F / 'data_persist/mx5-aa-dr/mx5dr-collector'
-    return c.is_file() and hashlib.sha256(c.read_bytes()).hexdigest() == want
+        want = {m.expand(to): z.read(n) for n in z.namelist() for pat, to in PLACES for m in [re.fullmatch(pat, n)] if m and n[-1] != '/'}
+    stale = sorted(t for t, b in want.items() if not (F / t).is_file() or (F / t).read_bytes() != b)
+    there = [str(q.relative_to(F)) for top in (DR, CT, AT) for q in sorted((F / top).rglob('*')) if q.is_file() and not q.is_symlink()]
+    unknown = [t for t in there if t not in want and not any(re.fullmatch(pat, t) for pat, why in MADE_ON_CAR)]
+    check(f"{when}: all {len(want)} files the release installs are the release's on the car (AA DR, wireless AA, CMU TUNE, AA TOUCH; "
+          'nothing else in their folders but what is made on the car)', not stale and not unknown,
+          f"not the release's: {stale}; neither the release's nor known as made on the car: {unknown}")
 
 def ct_version():
     p = F / 'data_persist/cmu-tune/installed-version'
@@ -498,7 +537,7 @@ check(f'{STEP}: the Wi-Fi start asks the radio selector; the diagnostic module m
       md5(RD / 'wl12xx-diag.ko') == [l.split()[2] for l in (USB / 'cmutune/recipes/wl12xx-diag.grow').read_text().splitlines() if l.startswith('md5 ')][0] and
       (RD / 'state').read_text().splitlines()[2:4] == ['out=0', 'retired=-'], sorted(x.name for x in RD.glob('*')))
 check(f'{STEP}: AA DR {DR_NEW}', dr_car() == DR_NEW, installed())
-check(f"{STEP}: the AA DR collector on the car is the release's (mx5dr-collector.sha256)", collector_new())
+release_files(STEP)
 rc, res = rebaseline_check()
 check(f'{STEP}: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check(f'{STEP}: the three AA TOUCH lines in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
@@ -522,9 +561,9 @@ if OFFERED:
     boot(enable=False)
     rc, res = rebaseline_check()
     check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
-    check(f"after the restart: the car has exactly the release's CMU TUNE {NEW}, AA DR {DR_NEW} with its collector, and AA TOUCH {AT_NEW}",
-          ct_version() == NEW and dr_car() == DR_NEW and collector_new() and at_new(),
-          f'{ct_version()!r} {dr_car()!r} collector {collector_new()} AA TOUCH {at_new()}')
+    check(f"after the restart: the car has exactly the release's CMU TUNE {NEW}, AA DR {DR_NEW} and AA TOUCH {AT_NEW}",
+          ct_version() == NEW and dr_car() == DR_NEW and at_new(), f'{ct_version()!r} {dr_car()!r}')
+    release_files('after the restart')
 
 # The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and turns them on,
 # and the start after it is wireless (owner 2026-11-22). Then the owner's real presses: TURN OFF

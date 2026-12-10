@@ -144,6 +144,36 @@ check('test build with test or unchanged components: ok',
 check('test build not on the newest release: refused', 'v1.6.15' in vr('1.6.14.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
 check('test build taking an official CMU TUNE number: refused', 'CMU TUNE 1.2.17' in vr('1.6.15.1', '1.6.15', '1.2.17', '1.2.16', '1.0.25', '1.0.25'))
 check('test build taking an official AA DR number: refused', 'AA DR 1.0.26' in vr('1.6.15.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.26', '1.0.25'))
+# review 2026-12-10: a test number is a test of the component's own number in the newest release
+# (v1.6.14: CMU TUNE 1.2.16, AA DR 1.0.25), not of the next one
+check('test build with CMU TUNE testing the next official number: refused',
+      'CMU TUNE 1.2.17.1' in vr('1.6.14.1', '1.6.14', '1.2.17.1', '1.2.16', '1.0.25', '1.0.25'))
+check('test build with AA DR testing the next official number: refused',
+      'AA DR 1.0.26.1' in vr('1.6.14.1', '1.6.14', '1.2.16', '1.2.16', '1.0.26.1', '1.0.25'))
+check('test build with both components on their v1.6.14 numbers: ok',
+      vr('1.6.14.1', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25.1', '1.0.25') == ''
+      and vr('1.6.14.2', '1.6.14', '1.2.16.10', '1.2.16', '1.0.25', '1.0.25') == '')
+# official numbers never skip: the unified number follows the newest tag, each changed component
+# follows its number there, an unchanged one keeps it; next = patch + 1, or a minor or major bump
+# with the lower parts 0
+check('official release skipping a unified number: refused', '1.6.16' in vr('1.6.16', '1.6.14', '1.2.17', '1.2.16', '1.0.26', '1.0.25'))
+check('official release with a unified number not above the newest: refused',
+      vr('1.6.14', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != ''
+      and vr('1.6.13', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != '')
+check('official release skipping a CMU TUNE number: refused', 'CMU TUNE 1.2.18' in vr('1.6.15', '1.6.14', '1.2.18', '1.2.16', '1.0.25', '1.0.25'))
+check('official release skipping an AA DR number: refused', 'AA DR 1.0.27' in vr('1.6.15', '1.6.14', '1.2.17', '1.2.16', '1.0.27', '1.0.25'))
+check('official release with a component number below the newest: refused',
+      'CMU TUNE 1.2.15' in vr('1.6.15', '1.6.14', '1.2.15', '1.2.16', '1.0.25', '1.0.25'))
+check('official release: the next patch, minor or major number, components next or unchanged: ok',
+      all(vr(v, '1.6.14', c, '1.2.16', d, '1.0.25') == '' for v, c, d in (
+          ('1.6.15', '1.2.17', '1.0.26'), ('1.7.0', '1.3.0', '1.0.25'), ('2.0.0', '2.0.0', '1.1.0'),
+          ('1.6.15', '1.2.16', '1.0.26'), ('1.6.15', '1.2.17', '1.0.25'))))
+check('official release: a minor bump keeps no patch number: refused', vr('1.7.1', '1.6.14', '1.2.17', '1.2.16', '1.0.25', '1.0.25') != ''
+      and 'CMU TUNE 1.3.1' in vr('1.6.15', '1.6.14', '1.3.1', '1.2.16', '1.0.25', '1.0.25'))
+# a test build's 4th number is 1 or more (X.Y.Z.0 sorts equal to X.Y.Z on the car)
+check('test build numbered .0: refused', '1.6.14.0' in vr('1.6.14.0', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
+check('test build with a CMU TUNE .0: refused', 'CMU TUNE 1.2.16.0' in vr('1.6.14.1', '1.6.14', '1.2.16.0', '1.2.16', '1.0.25', '1.0.25'))
+check('test build with an AA DR .0: refused', 'AA DR 1.0.25.0' in vr('1.6.14.1', '1.6.14', '1.2.16', '1.2.16', '1.0.25.0', '1.0.25'))
 check('neither X.Y.Z nor X.Y.Z.N: refused', vr('1.6', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != ''
       and vr('1.6.15.1.1', '1.6.15', '1.2.16', '1.2.16', '1.0.25', '1.0.25') != '')
 

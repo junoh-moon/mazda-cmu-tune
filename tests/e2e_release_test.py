@@ -310,11 +310,20 @@ DT_BEFORE = 'MZD_TOUCH_WHILE_DRIVING' in cj.read_text()   # a unified release al
 check(f'v{OLD}: DRIVE TOUCH ' + ('on (TouchTune ran)' if OLD_UNIFIED else 'LVDS only'), DT_BEFORE == OLD_UNIFIED)
 
 # ---------------------------------------------------------------- the new release
+def update_row(name, old, new):
+    """The first-screen UPDATE row as car/touch.sh row() prints it: at most 36 columns, so
+    "<old> > <new>" when that fits and only <new> when a test build makes it longer (README.md "시험판")."""
+    text = f'{old} > {new}'
+    if 14 + len(text) + len('UPDATE') > 36:
+        text = new
+    return f'{name:<12} {text:<15} UPDATE'
+
+
 put_usb(REL_ZIP)
 r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')
-check(f'v{NEW} first screen: CMU TUNE {OLD} > {NEW} UPDATE', f'CMU TUNE     {OLD} > {NEW}' in d and 'UPDATE' in d, d)
+check(f'v{NEW} first screen: CMU TUNE {OLD} > {NEW} UPDATE', update_row('CMU TUNE', OLD, NEW) in d, d)
 if DR_NEW != DR_OLD:
-    check(f'v{NEW} first screen: AA DR {DR_OLD} > {DR_NEW} UPDATE', f'AA DR        {DR_OLD} > {DR_NEW}' in d, d)
+    check(f'v{NEW} first screen: AA DR {DR_OLD} > {DR_NEW} UPDATE', update_row('AA DR', DR_OLD, DR_NEW) in d, d)
 else:
     check(f'v{NEW} first screen: AA DR {DR_NEW} OK', f'AA DR        {DR_NEW}' in d, d)
 dt = 'DRIVE TOUCH  set' if DT_BEFORE else 'DRIVE TOUCH  not set'

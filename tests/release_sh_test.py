@@ -219,6 +219,10 @@ def check_test_builds():
     r = rs('check', '1.6.15.1')
     check(r.returncode != 2 and '== unified v1.6.15.1' in r.stdout,
           'check 1.6.15.1: a test build number is checked (rc %d)' % r.returncode)
+    # official numbers never skip (tools/release_build.py version_rule): 9.0.1 follows no release
+    r = rs('check', '9.0.1')
+    check(any(l.startswith('PROBLEM: version numbers: official release 9.0.1 ') for l in r.stdout.splitlines()),
+          'check 9.0.1: a skipped official number is a problem')
 
 
 def main():

@@ -599,7 +599,15 @@ reset
 # every target applied and recorded, the car's manifest and installed-version the stick's own.
 CTB=$F/data_persist/cmu-tune
 UV=$(head -n 1 "$U/cmutune/version.txt")
-upd="CMU TUNE +1\\.2\\.15 > $UV +UPDATE"
+# upd_re NAME OLD NEW: the first-screen UPDATE row as an ERE. The row is 36 columns at most
+# (car/touch.sh row()): "OLD > NEW" when it fits, only NEW when a test build makes it longer
+# (README.md "시험판"); name, number and UPDATE always on one line (the first row follows the
+# dialog's "--confirm|").
+upd_re() {
+    t="$2 > $3"; [ $((14 + ${#t} + 6)) -le 36 ] || t=$3
+    printf '(^|[|])%s +%s +UPDATE' "$1" "$(printf '%s' "$t" | sed 's/[.]/\\./g')"
+}
+upd=$(upd_re 'CMU TUNE' 1.2.15 "$UV")
 ct_healthy() {   # profiler and phase1 on again over whatever the previous test left; use after
                  # restoring the files a test changed
     printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
@@ -703,6 +711,15 @@ cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" 
 cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; rm -rf "$CTB/aatouch-backup"
 cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"
 printf '1\n3\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; repin
+# 5h0. the same car, but running a later CMU TUNE than this stick (a test build of it, README.md
+# "시험판") under a wrap-less manifest, so phase1 reads mixed: adding AA TOUCH would turn CMU TUNE
+# off and on again from this older stick, so it needs a newer USB, as with phase1 on (17d)
+case "$UV" in *.*.*.*) CARV=${UV%.*}.$((${UV##*.} + 1));; *) CARV=$UV.1;; esac
+ct_oldrelease; echo "$CARV" > "$CTB/installed-version"
+touch_run 0 0
+checkv 'mixed car with a newer CMU TUNE test build, AA TOUCH missing: needs a newer USB, nothing planned' \
+    "grep -qE \"(^|[|])AA TOUCH +needs newer USB +CHECK\" \"\$DLOG\" && grep -qE \"CMU TUNE +$CARV \\(newer\\) +OK\" \"\$DLOG\" && grep -q '^phase1    : mixed' \"\$LOG_U\" && grep -q '^plan: CT=none DR=none AT=check ' \"\$LOG_U\"" \
+    'cat "$DLOG"; grep "^plan" "$LOG_U"'
 ct_oldrelease
 touch_run 0 0
 check 'old release plus an AA TOUCH add: the first screen offers both' \
@@ -1031,8 +1048,7 @@ cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; res
 # 16i2. test builds on the car (README.md "시험판"): the stick's later release updates a test build
 # of an earlier one, and a test build above the stick's version is newer than the stick
 echo 1.2.15.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
-# (the row shows "1.2.15.1 > $UV", or only $UV when that is longer than the row allows)
-check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep "CMU TUNE     " "$DLOG" | grep -F "$UV" | grep -q " UPDATE$"'
+check 'test build 1.2.15.1 on the car: the first screen updates it to the stick'"'"'s CMU TUNE' 'grep -qE "$(upd_re "CMU TUNE" 1.2.15.1 "$UV")" "$DLOG"'
 reset; echo 9.9.9.1 > "$F/data_persist/cmu-tune/installed-version"; touch_run 0 0
 check 'test build 9.9.9.1 on the car: the first screen keeps it (newer)' 'grep -qE "CMU TUNE +9\.9\.9\.1 \(newer\) +OK" "$DLOG"'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset

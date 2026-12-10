@@ -198,8 +198,14 @@ LOCATION whose POSITION is a GPS fix leaves with only latitude and longitude
 (`gps_fix_age_ns` before its POSITION hook) to where the car is at the send.
 The way comes from the motion table of the speed_check snapshot
 (`DrSnapshot::motion_*`, at most `MOTION_TABLE_MAX_AGE_NS` old), else from the
-fix's GPS speed and course, else the last shift is kept; `gps_lag_ramp` scales
-it by the fix's GPS speed and `GPS_LAG_MAX_SHIFT_M` bounds it. A send that
+fix's GPS speed and course (either only for a fix at most
+`GPS_LAG_SPEED_AGE_MAX_NS` old), else the last shift is kept. The course is
+`gps_fix_course_deg` (0 is north only when the LDS marks the field present);
+without one the shift goes along the bearing the send carries (choice 6) or
+is kept. `gps_lag_ramp` scales it by the larger of the fix's GPS speed and the
+live table's wheel speed and `GPS_LAG_MAX_SHIFT_M` bounds it.
+`forget_position_shift()` (session storage change, worker withdrawal) drops
+the remembered fixes, the table and the last shift. A send that
 nothing else changed is choice `BETA_POSITION_SHIFT` (9); the speed and bearing
 overlays (4, 6, 7, 8) keep their choice and take the same shift; a replacement
 (3) is advanced by its payload speed over its own age. The hold, provenance

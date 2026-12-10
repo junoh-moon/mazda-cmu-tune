@@ -465,6 +465,12 @@ public:
     // with the measured fix and adds the move to the along-chain position.
     void set_position_shift(bool on) { position_shift_on_=on; }
     bool position_shift() const { return position_shift_on_; }
+    // Every SEND observation, in arrival order (before the drain that
+    // processes its POSITION): a BETA anchor starts exactly where the send
+    // hook sent its fix, moved or not. Without the send of a fix (not seen
+    // yet, or older than the SHIFT_NOTES newest) the pipeline works the move
+    // out itself.
+    void note_send(const adapter::Observation&);
     // The motion table of adapter::DrSnapshot at now: slot k (1..slots) is the
     // way over the last k * adapter::MOTION_STEP_NS (wheel band mean, scaled
     // to GPS units, turned by the yaw since each piece) in the frame of the
@@ -639,6 +645,10 @@ private:
     bool position_shift_on_;
     uint64_t shift_anchor_id_;
     double shift_raw_lat_,shift_raw_lon_,shift_along_m_;
+    enum { SHIFT_NOTES=8 };
+    struct ShiftNote { bool have; uint32_t call; double north_m,east_m; };
+    ShiftNote shift_notes_[SHIFT_NOTES];
+    unsigned shift_note_next_;
     mx5_dr_core sensor_core_;   // sensor-only shadow of a locked outage (record only)
     void tunnel_lock(const adapter::Observation&);
     double tunnel_steer(const mx5_dr_interval&,double sensor_rate);

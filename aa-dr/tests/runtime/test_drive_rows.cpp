@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -85,7 +86,8 @@ struct Drive {
     DriveRecordLog log;uint64_t t,utc;uint32_t call;double lat,lon,heading,kmh,yaw_mean;double honest;bool yaw_on;
     int fd,rd;   // v1.0.7: half the front (slot 0 - 1) and rear (slot 2 - 3) differences, raw counts
     Drive():t(100*SEC),utc(1000),call(0),lat(37.5),lon(127.0),heading(90.0),kmh(36.0),yaw_mean(2048.0),honest(-1),
-            yaw_on(true),fd(0),rd(0),check(0),check_lo(0),check_hi(0),check_wheel(0) {
+            yaw_on(true),fd(0),rd(0),check(0),check_lo(0),check_hi(0),check_wheel(0),ps_source(-1),ps_why(0),ps_age(0),
+            ps_dlat(0),ps_dlon(0) {
         log.set_model(model());log.set_zero_in_use(2048.0);
     }
     void motion(double seconds) {   // 10 Hz wheels and yaw windows of 5 samples
@@ -111,6 +113,10 @@ struct Drive {
     // A stock call: POSITION then its ORIGINAL LOCATION send (accuracy in mm).
     // Stale speed check of the next fix's LOCATION (SpeedCheck, mm/s); 0: none.
     uint8_t check;int32_t check_lo,check_hi,check_wheel;
+    // GPS lag shift of the next fix's LOCATION (adapter Observation: source,
+    // why, age ms) and how far its sent coordinates are from the stock ones
+    // (1e-7 deg); ps_source -1: the shift did not look at the send.
+    int ps_source;unsigned ps_why,ps_age;int32_t ps_dlat,ps_dlon;
     void fix(uint32_t accuracy_mm=4000,bool send=true) {
         A::Observation p=position(1,A::POSITION_FIX,++utc);
         log.observation(p,honest,t,sink,0);
@@ -120,6 +126,12 @@ struct Drive {
         put32(s.original+8,uint32_t(int32_t(lround(lat*1e7))));put32(s.original+12,uint32_t(int32_t(lround(lon*1e7))));
         s.original[16]=1;put32(s.original+20,accuracy_mm);memcpy(s.outgoing,s.original,48);
         s.speed_check=check;s.band_lo_e3=check_lo;s.band_hi_e3=check_hi;s.wheel_e3=check_wheel;
+        if(ps_source>=0) {
+            s.shift_ran=true;s.shift_source=uint8_t(ps_source);s.shift_why=uint8_t(ps_why);s.shift_age_ms=ps_age;
+            put32(s.outgoing+8,uint32_t(int32_t(lround(lat*1e7))+ps_dlat));
+            put32(s.outgoing+12,uint32_t(int32_t(lround(lon*1e7))+ps_dlon));
+            if(ps_dlat || ps_dlon)s.choice=A::BETA_POSITION_SHIFT;
+        }
         log.observation(s,honest,t+2*MS,sink,0);
     }
     // A GPS-lost call whose stock LOCATION goes out unchanged (BETA withdrawn):
@@ -217,6 +229,51 @@ static void exit_jump_row() {
         if(c==2) assert(has(x[0],"\"wheel_brg\":92.0,\"gyro_brg\":null,\"wheel_dbrg\":3.0,\"gyro_dbrg\":null,\"wheel_steps\":55,"));
     }
     puts("drive rows: exit_jump at the first stock fix after a replacement episode, paired and unpaired, passed");
+}
+
+// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): the fix that ends
+// the episode is sent moved to where the car is. The row measures from the
+// last LOCATION sent to the LOCATION sent next (what the phone sees); the
+// distance to the stock coordinates is kept beside it.
+static void exit_jump_to_the_sent_fix() {
+    out.clear();gate_open=true;
+    Drive d;
+    for(unsigned k=0;k<5;++k) { d.fix();d.motion(1.0);d.east(10); }
+    // Tunnel: 4 replaced sends at the car (10 m/s east).
+    d.honest=20;
+    for(unsigned k=0;k<4;++k) { d.lost(d.lat,d.lon,90.0,10.0,25000);d.motion(1.0);d.east(10); }
+    // The last replacement is 10 m behind the car. The returning fix says
+    // where the car was 25 m ago and goes out 25 m further east: at the car.
+    const double m_per_e7=M_PER_DEG*cos(d.lat*PI/180.0)/1e7;
+    d.east(-25);d.ps_source=1;d.ps_age=2500;d.ps_dlon=int32_t(lround(25.0/m_per_e7));d.fix(6000);
+    std::vector<std::string> e=rows("exit_jump");
+    assert(e.size()==1);
+    fprintf(stderr,"exit_jump to a moved fix: %s\n",e[0].c_str());
+    assert(fabs(field(e[0],"jump_m")-10.0)<0.2 && fabs(field(e[0],"along_m")-10.0)<0.2 && fabs(field(e[0],"cross_m"))<0.2);
+    assert(has(e[0],"\"stock_jump_m\":15.0}"));
+    // The same return with the fix sent as it is: the stock distance alone, no extra key.
+    out.clear();
+    Drive u;
+    for(unsigned k=0;k<5;++k) { u.fix();u.motion(1.0);u.east(10); }
+    u.honest=20;
+    for(unsigned k=0;k<4;++k) { u.lost(u.lat,u.lon,90.0,10.0,25000);u.motion(1.0);u.east(10); }
+    u.east(-25);u.ps_source=0;u.ps_why=7;u.fix(6000);
+    e=rows("exit_jump");
+    assert(e.size()==1 && fabs(field(e[0],"jump_m")-15.0)<0.2 && !has(e[0],"stock_jump_m"));
+    // After a withdrawal (stock tail): the "dr" offset of the last replacement ends at the sent fix too.
+    out.clear();
+    Drive w;
+    for(unsigned k=0;k<5;++k) { w.fix();w.motion(1.0);w.east(10); }
+    w.honest=20;
+    const double rep_lat=w.lat,rep_lon=w.lon;
+    w.lost(rep_lat,rep_lon,90.0,10.0,25000);w.motion(1.0);w.east(10);
+    w.lost_stock(rep_lat,rep_lon);w.motion(1.0);w.east(10);
+    w.east(-25);w.ps_source=1;w.ps_age=2500;w.ps_dlon=int32_t(lround(25.0/m_per_e7));w.fix(6000);
+    e=rows("exit_jump");
+    assert(e.size()==1);
+    fprintf(stderr,"exit_jump to a moved fix after a stock tail: %s\n",e[0].c_str());
+    assert(has(e[0],"\"dr\":[1998,20,20,0]") && fabs(field(e[0],"jump_m")-20.0)<0.2 && has(e[0],"\"stock_jump_m\":5.0}"));
+    puts("drive rows: exit_jump measured to the fix as it was sent, the stock distance kept, passed");
 }
 
 // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
@@ -353,6 +410,19 @@ static void fix1_rows() {
     d.check=2;d.check_lo=0;d.check_hi=400000;d.check_wheel=-1;d.motion(1.0);d.fix(1000);
     assert(has(rows("fix1").back(),",0,0,0,9999,-1]}"));
     d.check=0;
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): when the shift
+    // looked at the fix's LOCATION, five more values: the send row's "ps"
+    // (what moved it, the age of the fix in ms (at most 99999), why not the
+    // table) and how far the sent coordinates are from the stock ones
+    // (1e-7 deg, at most +-999999). The stock coordinates stay in their places.
+    d.ps_source=1;d.ps_why=0;d.ps_age=1250;d.ps_dlat=-12;d.ps_dlon=1415;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",1,375123456,1270654321,") && has(rows("fix1").back(),",0,0,-1,-1,-1,1,1250,0,-12,1415]}"));
+    d.ps_source=0;d.ps_why=7;d.ps_age=4000000000U;d.ps_dlat=0;d.ps_dlon=0;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",0,0,-1,-1,-1,0,99999,7,0,0]}"));
+    d.ps_source=3;d.ps_why=9;d.ps_age=3600;d.ps_dlat=2000000;d.ps_dlon=-2000000;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",0,0,-1,-1,-1,3,3600,9,999999,-999999]}"));
+    d.ps_source=-1;d.motion(1.0);d.fix(1000);
+    assert(has(rows("fix1").back(),",0,0,-1,-1,-1]}"));
     // A bearing that rounds to 360 deg is 0 (as the adapter encodes it).
     d.motion(1.0);d.heading=359.9999996;d.fix();
     assert(has(rows("fix1").back(),",11111,0,4000,") || has(rows("fix1").back(),",10000,0,4000,"));
@@ -548,6 +618,9 @@ static void sizes() {
     // Extreme values still give complete rows.
     Drive d;d.t=9999999*SEC;d.lat=-89.9999999;d.lon=-179.9999999;d.heading=359.999999;d.kmh=399.0;d.honest=99999.0;
     d.yaw_mean=0.2;d.fd=15000;d.rd=-15000;    // v1.0.7: large difference sums (raw stays in u16)
+    // The GPS lag shift's five values at their widest, on both fixes: they
+    // are written only where the row keeps its length limit.
+    d.ps_source=3;d.ps_why=10;d.ps_age=4000000000U;d.ps_dlat=2000000;d.ps_dlon=-2000000;
     d.motion(30.0);d.fix();   // 116 days of uptime, a yaw rail and a 30 s window
     N::WheelEpisode w;memset(&w,0,sizeof w);w.start_ns=d.t;w.shadow_ok=true;w.wheel_heading_rad=-1e-9;
     w.gyro_heading_rad=6.2831;w.wheel_steps=w.gyro_steps=4294967295U;
@@ -562,7 +635,14 @@ static void sizes() {
     const std::vector<std::string> e=rows("exit_jump"),f=rows("fix1");
     assert(e.size()==1 && f.size()==2 && e[0][e[0].size()-1]=='}' && f[0][f[0].size()-1]=='}' &&
            has(e[0],"\"map\":1,") && has(e[0],"\"sens_cross_m\":") && has(e[0],"\"dr\":[") && has(e[0],"\"wd\":["));
-    for(size_t i=0;i<f.size();++i)assert(f[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::FIX1));
+    unsigned with_shift=0;
+    for(size_t i=0;i<f.size();++i) {
+        assert(f[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::FIX1));
+        const long values=std::count(f[i].begin(),f[i].end(),',');   // one comma after "kind", the rest in "d"
+        assert(values==18 || values==23);
+        if(values==23) { ++with_shift;assert(has(f[i],",3,99999,10,999999,-999999]}")); }
+    }
+    assert(with_shift>=1);   // the second fix's row (a 2 s window) has the room
     for(size_t i=0;i<out.size();++i)
         if(starts(out[i],"{\"kind\":\"yaw_learn\""))assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::LEARN));
     printf("drive rows: longest synthetic exit_jump %zu B, fix1 %zu B (buffer %zu); sizeof(DriveRecordLog) %zu B\n",
@@ -613,6 +693,7 @@ static void flapping_budget() {
 int main() {
     jump_rules();
     exit_jump_row();
+    exit_jump_to_the_sent_fix();
     exit_jump_map_keys();
     exit_after_withdrawal();
     fix1_rows();

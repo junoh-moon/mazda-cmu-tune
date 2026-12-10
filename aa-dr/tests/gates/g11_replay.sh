@@ -18,7 +18,13 @@
 # G11_CAND_ARGS        experimental-off flags for the candidate (default: --g3-garage off)
 # G11_CAND_SRC         candidate source tree (default: this checkout)
 # G11_MAX_LOAD         wait while the 1-min load is above this (default 4)
-# Per boot: report .json, .csv, BETA .jsonl, .g3.jsonl, .sends.jsonl, .stdout,
+# G11_COMPARE_ONLY     1: build and replay nothing, compare the outputs already
+#                      in WORK/base and WORK/cand (the failing control of
+#                      tests/release_daily.sh changes one byte in between)
+# Per boot: report .json, .csv, BETA .jsonl, .g3.jsonl, .sends.jsonl, .payload
+# (--payload-out: the 48 bytes of every LOCATION as it was sent; the other
+# files do not hold every sent byte; the baseline must know the option:
+# every release from v1.5.0, 2026-11-15), .stdout,
 # .stderr (a boot without position rows writes only stdout/stderr). The G3
 # store thread timing fields (lat_ms, start_ns, end_ns) are normalised in every
 # file (as in the beta.17 110/110 comparison); nothing else. In a report .json
@@ -63,6 +69,7 @@ wait_load() {
 
 say "G11 replay identity: baseline $base_commit vs candidate $(git -C "$cand_src" rev-parse HEAD 2>/dev/null || echo "$cand_src")"
 say "boots: $(wc -l < "$chain"); common: $common; base: $base_args; candidate: $cand_args"
+if [ "${G11_COMPARE_ONLY:-}" != 1 ]; then
 # Build the baseline replay_beta from the release commit (git archive, scratch only).
 # A cached build is reused only when it was built from this same commit.
 if [ ! -x "$work/base-build/replay_beta" ] || [ "$(cat "$work/base-build/.commit" 2>/dev/null)" != "$base_commit" ]; then
@@ -90,7 +97,7 @@ run_chain() {  # BIN OUTDIR EXTRA_ARGS
         # shellcheck disable=SC2086
         (cd "$out" && nice -n 19 "$bin" --trip "$dir" --boot-id "$boot" $common --g3-store store \
             --report "$n.json" --csv "$n.csv" --journal "$n.jsonl" --g3-out "$n.g3.jsonl" \
-            --g3-send-out "$n.sends.jsonl" $extra > "$n.stdout" 2> "$n.stderr")
+            --g3-send-out "$n.sends.jsonl" --payload-out "$n.payload" $extra > "$n.stdout" 2> "$n.stderr")
         echo "$n exit $?" >> "$out/exits.txt"
     done < "$chain"
 }
@@ -98,6 +105,8 @@ say "replaying with the baseline ($(date +%H:%M:%S))"
 run_chain "$work/base-build/replay_beta" "$work/base" "$base_args"
 say "replaying with the candidate ($(date +%H:%M:%S))"
 run_chain "$work/cand-build/replay_beta" "$work/cand" "$cand_args"
+else say 'comparing the outputs already there (G11_COMPARE_ONLY=1)'
+fi
 python3 - "$work/base" "$work/cand" > "$work/compare.txt" <<'EOF'
 import json, os, re, sys
 a, b = sys.argv[1], sys.argv[2]
@@ -139,10 +148,10 @@ def constant(name):
     raise ValueError(name)
 strict = lambda text: json.loads(text, parse_constant=constant)   # no NaN or Infinity
 
-# A replayed boot wrote all five outputs and its report is whole JSON.
+# A replayed boot wrote all six outputs and its report is whole JSON.
 for name in sorted(n for n in ea if ea[n] == '0' and eb.get(n) == '0'):
     for side in (a, b):
-        missing = [x for x in ('.json', '.csv', '.jsonl', '.g3.jsonl', '.sends.jsonl')
+        missing = [x for x in ('.json', '.csv', '.jsonl', '.g3.jsonl', '.sends.jsonl', '.payload')
                    if not os.path.isfile(os.path.join(side, name + x))]
         try:
             strict(open(os.path.join(side, name + '.json'), errors='replace').read())

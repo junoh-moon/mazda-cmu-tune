@@ -17,6 +17,16 @@
 //   * loss: the frozen fix of the first mode-0 sends keeps moving with the
 //     car; a full replacement is advanced by its own age;
 //   * anchor: the BETA anchor starts at the moved fix;
+//   * gap: a short wheel gap just before a loss: the anchor takes the move
+//     its fix was sent with, so the first replaced position does not step back;
+//   * session, withdrawn: another session storage, or a loss the worker has
+//     withdrawn from, stops the shift at once (nothing remembered crosses);
+//   * course: an empty course (the number 0 with the LDS lineage saying
+//     empty, or without lineage) moves nothing north; a present 0 is north;
+//   * bearing: with the garage bearing overlay (choice 6) the coordinates
+//     move along the bearing that is sent;
+//   * repeat: a fix polled again with its LDS write time takes that time;
+//   * cap: a fix older than 3.5 s keeps its last shift;
 //   * off: with the switch off every send is the stock's, byte for byte, and
 //     the journal says nothing about the shift.
 #include "runtime/beta_controller.h"
@@ -51,12 +61,18 @@ struct Journal {
 uint64_t g_now;
 std::vector<A::Observation> pending;
 R::BetaShared shared;
-int manager_object, storage_object;
+int manager_object, storage_object, storage_other;
+void* storage = &storage_object;   // the session storage of the next sends
 uint8_t sent[48];
 int32_t next_result;
 uint64_t utc = 1700000000;
 // The LDS latitude write time of the next POSITION (0: no association).
 uint64_t write_ns;
+// What the next POSITIONs say about the course: the number (NO_NUMBER: the
+// car's true course) and, with an association, the lineage's presence flag.
+const double NO_NUMBER = -2.0;
+double course_number = NO_NUMBER;
+mx5::sensors::nmea_course_token::Presence course_presence = mx5::sensors::nmea_course_token::UNKNOWN;
 uint64_t clock_fn(void*) { return g_now; }
 void sink_fn(const A::Observation* o, void*) { pending.push_back(*o); }
 bool provenance_fn(void*, const A::PositionContext&, A::Provenance* out, void*) {
@@ -86,6 +102,9 @@ bool association_fn(const A::PositionContext& c, L::Owned* out, void*) {
     a.locked_observed_ns = g_now; a.request_id = 7; a.request_epoch = 1; a.worker_id = 9; a.worker_epoch = 1;
     a.fields[mx5::sensors::lds_lineage::LATITUDE].write_sequence = 1;
     a.fields[mx5::sensors::lds_lineage::LATITUDE].observed_ns = write_ns;
+    a.heading_presence = course_presence;
+    if (course_presence != mx5::sensors::nmea_course_token::UNKNOWN)
+        a.fields[mx5::sensors::lds_lineage::HEADING].write_sequence = 1;
     *out = a;
     return true;
 }
@@ -110,10 +129,11 @@ struct Car {
     uint64_t seq, last_motion, next_tick;
     double kmh, yaw_dps;          // wheel speed (all four) and heading rate, clockwise positive
     bool wheels_on;
+    bool notes;                   // the worker is told what each send did (Pipeline::note_send)
     std::vector<Truth> path;      // the true path at every 50 ms tick
     Truth now;
     Car(bool hook_on, bool worker_on) : beta(shared), seq(0), last_motion(0), next_tick(0), kmh(0), yaw_dps(0),
-                                        wheels_on(true) {
+                                        wheels_on(true), notes(true) {
         const mx5_dr_context x = {1, 1, 1};
         assert(nav.init_model(N::research_model_profile(), mx5_dr_default_config(), x, true, true, true));
         assert(nav.enable_beta(R::beta_profile_tunnel()));
@@ -121,6 +141,7 @@ struct Car {
         assert(beta.set_position_shift(hook_on));
         A::set_position_shift(hook_on);
         g_now = S; write_ns = 0; next_result = 0;
+        pending.clear();          // the last sends of the scenario before belong to its worker
         assert(beta.enable(j, g_now, 0) && A::mode() == A::BETA);
         next_tick = g_now;
         now.t = g_now; now.north = now.east = 0; now.heading = PI / 2;
@@ -150,7 +171,7 @@ struct Car {
         g_now = t;
         for (size_t i = 0; i < pending.size(); ++i) {
             const A::Observation& o = pending[i];
-            if (o.kind == A::Observation::SEND) beta.send(o);
+            if (o.kind == A::Observation::SEND) { beta.send(o); if (notes) nav.note_send(o); }
             else { nav.enqueue_position(o); beta.position(j, o, t); }
         }
         pending.clear();
@@ -184,7 +205,7 @@ struct Car {
         const Truth m = frozen ? *frozen : at(t - age_ms * MS);
         if (mode) ++utc;
         const double lat = LAT0 + m.north / 111320.0, lon = LON0 + m.east / (111320.0 * cos(LAT0 * PI / 180));
-        const double course_deg = fmod(m.heading * 180 / PI + 720, 360);
+        const double course_deg = course_number != NO_NUMBER ? course_number : fmod(m.heading * 180 / PI + 720, 360);
         uint8_t position[72]; memset(position, 0, sizeof position);
         put32(position, uint32_t(mode)); put64(position + 8, utc);
         putd(position + 16, lat); putd(position + 24, lon); putd(position + 40, course ? course_deg : -1.0);
@@ -201,7 +222,7 @@ struct Car {
         const size_t before = pending.size();
         write_ns = wait_ms >= 0 ? t - uint64_t(wait_ms) * MS : 0;
         A::position_enter(&manager_object, position);
-        assert(A::send_vehicle_data(&storage_object, &data) == next_result);
+        assert(A::send_vehicle_data(storage, &data) == next_result);
         A::position_leave();
         write_ns = 0;
         assert(!memcmp(payload, r.original, 48));               // OEM memory untouched
@@ -304,16 +325,17 @@ void ramp() {
     t += S; c.run(t); s = c.fix(1, 1250, -1, 0.0);
     CHECK(s.choice == A::ORIGINAL && !memcmp(s.bytes, s.original, 48));
     // A receiver that stops moving its position while the car drives on: each
-    // later second reports the same place with 0 km/h. That is a fix of its
-    // own (new GPS second), judged by its own speed: its place stays, it is
-    // not moved on with the age of the first one. (Its speed is the stale
-    // speed check's business.)
+    // later second reports the same place with 0 km/h. The wheels say the car
+    // moves, so the move already sent is not taken back: the held place goes
+    // out one lag ahead of where it was measured, like the fix before it.
+    // (Its speed is the stale speed check's business.)
     t = settle(c, t, 5, 72.0);
-    t += S; c.run(t); const Truth stuck = c.at(t - 1250 * MS); s = c.fix(1, 1250, -1, 72.0);
-    CHECK(s.choice == A::BETA_POSITION_SHIFT);
+    t += S; c.run(t); const Truth stuck = c.at(t - 1250 * MS); const Sent first = c.fix(1, 1250, -1, 72.0);
+    CHECK(first.choice == A::BETA_POSITION_SHIFT);
     for (unsigned k = 0; k < 3; ++k) {
         t += S; c.run(t); s = c.fix(1, 0, -1, 0.0, true, &stuck);
-        CHECK(s.ran && s.choice != A::BETA_POSITION_SHIFT && !memcmp(s.bytes + 8, s.original + 8, 8));
+        if (fabs(c.moved(s) - 25.0) >= 0.3) show(c, s, "held place");
+        CHECK(s.ran && fabs(c.moved(s) - 25.0) < 0.3 && s.east > first.east - 0.05);
     }
     RESULT("ramp\n");
 }
@@ -413,11 +435,14 @@ void loss() {
 }
 
 void anchor() {
-    // The worker alone: the BETA estimate right after a fix is where the car
-    // is, not where the receiver measured it 1.25 s before.
-    double err[2];
-    for (int pass = 0; pass < 2; ++pass) {
-        Car c(false, pass == 1);
+    // The BETA estimate right after a fix is where the car is, not where the
+    // receiver measured it 1.25 s before: by the worker's own table for a fix
+    // whose send it did not see (pass 1), else as that send went out: unmoved
+    // (pass 2, the hook off) or moved (pass 3).
+    double err[4];
+    for (int pass = 0; pass < 4; ++pass) {
+        Car c(pass == 3, pass > 0);
+        c.notes = pass != 1;
         uint64_t t = settle(c, S, 12, 72.0);
         c.run(t + 300 * MS);
         const mx5_dr_snapshot& e = c.nav.beta_estimate();
@@ -427,7 +452,192 @@ void anchor() {
     }
     CHECK(fabs(err[0] - 25.0) < 2.0);   // unmoved: one lag behind
     CHECK(err[1] < 2.0);
-    RESULT("anchor (off %.2f m, on %.2f m)\n", err[0], err[1]);
+    CHECK(fabs(err[2] - 25.0) < 2.0);
+    CHECK(err[3] < 2.0);
+    RESULT("anchor (off %.2f m, on %.2f m, after an unmoved send %.2f m, after a moved send %.2f m)\n", err[0], err[1],
+           err[2], err[3]);
+}
+
+void gap() {
+    // The wheel stream misses 0.6 s just before a tunnel. The hook still moves
+    // the last fix (its table covers the gap with the wheel speed); the worker
+    // cannot add up the way across the gap itself. The estimate has to start
+    // where that fix was sent, or the first replaced position steps back.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 10, 72.0);
+    c.wheels_on = false; c.run(t + 600 * MS); c.wheels_on = true;
+    t += S; c.run(t);
+    const Truth frozen = c.at(t - 1250 * MS);
+    Sent s = c.fix(1, 0, -1, 72.0, true, &frozen);
+    if (c.error(s) >= 0.5) show(c, s, "gap fix");
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && c.error(s) < 0.5);
+    double east = s.east; unsigned replaced = 0;
+    for (unsigned k = 0; k < 4; ++k) {
+        t += S; c.run(t); s = c.fix(0, 0, -1, 72.0, true, &frozen);
+        if (s.east < east || c.error(s) >= 3.0) show(c, s, "gap loss");
+        CHECK(s.east >= east && c.error(s) < 3.0);
+        east = s.east; replaced += s.choice == A::BETA_REPLACEMENT;
+    }
+    CHECK(replaced >= 2);
+    RESULT("gap\n");
+}
+
+void session() {
+    // Android Auto reconnects with another session storage while the car
+    // drives on. The send that sees the new storage is the stock's, and
+    // nothing remembered before it crosses over: not the last move (a fix
+    // without a course), not the motion table (no new one: the wheels stopped).
+    Car c(true, true);
+    uint64_t t = settle(c, S, 6, 72.0);
+    c.wheels_on = false;
+    storage = storage == &storage_object ? static_cast<void*>(&storage_other) : static_cast<void*>(&storage_object);
+    t += S; c.run(t); Sent s = c.fix(1, 1250, -1, 72.0);
+    if (s.choice != A::ORIGINAL) show(c, s, "new session");
+    CHECK(s.choice == A::ORIGINAL && !memcmp(s.bytes, s.original, 48));
+    t += S; c.run(t); s = c.fix(1, 1250, -1, 72.0, false);
+    if (s.choice != A::ORIGINAL) show(c, s, "new session, no course");
+    CHECK(s.choice == A::ORIGINAL && !memcmp(s.bytes, s.original, 48));
+    t += 500 * MS; c.run(t); s = c.fix(1, 1250, -1, 72.0);
+    if (s.source != A::SHIFT_GPS_SPEED) show(c, s, "new session, next fix");
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && s.source == A::SHIFT_GPS_SPEED && fabs(c.moved(s) - 25.0) < 0.05);
+    RESULT("session\n");
+}
+
+void withdrawn() {
+    // A replaced send fails in the tunnel: the worker withdraws for the rest
+    // of this loss. The stock's own next send clears the adapter's hold, but
+    // the frozen fix is not moved again until a fix returns.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 10, 72.0);
+    t += S; c.run(t);
+    const Truth frozen = c.at(t - 1250 * MS);
+    c.fix(1, 0, -1, 72.0, true, &frozen);
+    Sent s = Sent(); unsigned replaced = 0;
+    for (unsigned k = 0; k < 5 && replaced < 2; ++k) {
+        t += S; c.run(t); s = c.fix(0, 0, -1, 72.0, true, &frozen); replaced += s.choice == A::BETA_REPLACEMENT;
+    }
+    CHECK(replaced == 2);
+    next_result = -3; t += S; c.run(t); s = c.fix(0, 0, -1, 72.0, true, &frozen); next_result = 0;
+    CHECK(s.choice == A::BETA_REPLACEMENT && A::beta_held());
+    t += S; c.run(t); s = c.fix(0, 0, -1, 72.0, true, &frozen);
+    CHECK(s.choice == A::ORIGINAL && !A::beta_held());
+    for (unsigned k = 0; k < 3; ++k) {
+        t += S; c.run(t); s = c.fix(0, 0, -1, 72.0, true, &frozen);
+        if (s.choice != A::ORIGINAL) show(c, s, "withdrawn");
+        CHECK(c.beta.state() == R::BETA_WITHDRAWN && s.choice == A::ORIGINAL && !memcmp(s.bytes, s.original, 48));
+    }
+    // The fix returns: where the car is, again.
+    t += S; c.run(t); s = c.fix(1, 1250, -1, 72.0);
+    if (c.error(s) >= 1.0) show(c, s, "fix after the withdrawal");
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && c.error(s) < 1.0);
+    RESULT("withdrawn\n");
+}
+
+void course() {
+    namespace T = mx5::sensors::nmea_course_token;
+    // An empty RMC course reaches the POSITION as the number 0, like true
+    // north (validation/LDS_COURSE_PRODUCT_2026-10-02.md); the LDS lineage of
+    // the fix says which. The car drives east.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 6, 72.0);
+    t += S; c.run(t); Sent s = c.fix(1, 1000, 400, 72.0);
+    CHECK(s.source == A::SHIFT_TABLE && c.error(s) < 0.3);
+    // Empty: no course. The move of the send before it, nothing to the north.
+    course_number = 0; course_presence = T::EMPTY;
+    t += S; c.run(t); s = c.fix(1, 1000, 400, 72.0);
+    if (s.source != A::SHIFT_HELD) show(c, s, "empty course");
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && s.source == A::SHIFT_HELD && s.why == A::SHIFT_WHY_NO_COURSE);
+    CHECK(fabs(s.north - north_of(s.original)) < 0.05 && c.error(s) < 0.5);
+    // Without the lineage an exact 0 is no course either.
+    course_presence = T::UNKNOWN;
+    t += S; c.run(t); s = c.fix(1, 1000, -1, 72.0);
+    if (s.source != A::SHIFT_HELD) show(c, s, "0 without lineage");
+    CHECK(s.source == A::SHIFT_HELD && s.why == A::SHIFT_WHY_NO_COURSE && fabs(s.north - north_of(s.original)) < 0.05);
+    course_number = NO_NUMBER;
+    // The held receiver of the ramp scenario with an empty course: the move
+    // of the send before it stays.
+    t += S; c.run(t); const Truth stuck = c.at(t - 1000 * MS); const Sent first = c.fix(1, 1000, 400, 72.0);
+    course_number = 0; course_presence = T::EMPTY;
+    t += S; c.run(t); s = c.fix(1, 0, 400, 0.0, true, &stuck);
+    if (s.source != A::SHIFT_HELD) show(c, s, "held place, empty course");
+    CHECK(s.source == A::SHIFT_HELD && fabs(c.moved(s) - c.moved(first)) < 0.05 && fabs(s.north - north_of(s.original)) < 0.05);
+    course_number = NO_NUMBER; course_presence = T::UNKNOWN;
+    // True north, said to be present: moved north. Turn left to north first.
+    c.yaw_dps = -30.0; t = settle(c, t, 3, 72.0);
+    c.yaw_dps = 0; t = settle(c, t, 5, 72.0);
+    course_number = 0; course_presence = T::PRESENT;
+    t += S; c.run(t); s = c.fix(1, 1000, 400, 72.0);
+    if (c.error(s) >= 0.5) show(c, s, "present north");
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && s.source == A::SHIFT_TABLE && s.why == A::SHIFT_OK);
+    CHECK(fabs(s.north - north_of(s.original) - 20.0) < 0.3 && c.error(s) < 0.5);
+    course_number = NO_NUMBER; course_presence = T::UNKNOWN;
+    RESULT("course\n");
+}
+
+void bearing() {
+    // The garage bearing overlay (choice 6, validation/G3_SEND_2026-10-13.md)
+    // replaces a stock course of 0 with the carried heading (east here). The
+    // coordinates of the same send move along the bearing that is sent.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 6, 72.0);
+    A::set_bearing_overlay(true);
+    course_number = 0;
+    for (unsigned k = 0; k < 3; ++k) {
+        t += S; c.run(t);
+        A::Provenance p;
+        CHECK(R::beta_provenance(shared, &p));
+        A::DrSnapshot b = A::DrSnapshot();
+        b.prediction_generation = A::generation(); b.source_epoch = p.source_epoch; b.session_epoch = p.session_epoch;
+        b.frontier_mono_ns = t; b.valid_until_mono_ns = t + S; b.travel_bearing_deg = 90.0;
+        b.ready = b.beta = b.bearing_only = true;
+        CHECK(A::publish_snapshot(b));
+        const Sent s = c.fix(1, 1250, -1, 72.0);
+        if (c.error(s) >= 0.5) show(c, s, "bearing overlay");
+        CHECK(s.choice == A::BETA_BEARING_OVERLAY && s.ran && get32(s.bytes + 44) == 90000000U);
+        CHECK(fabs(s.north - north_of(s.original)) < 0.05 && fabs(s.east - east_of(s.original) - 25.0) < 0.5 && c.error(s) < 0.5);
+    }
+    A::set_bearing_overlay(false); course_number = NO_NUMBER;
+    RESULT("bearing\n");
+}
+
+void repeat() {
+    // A fix measured 0.8 s ago (receiver 0.6 s, 0.2 s in the LDS cache). Its
+    // first poll comes without the LDS write time: 1.25 s is assumed.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 6, 72.0);
+    t += S; c.run(t); const Truth frozen = c.at(t - 800 * MS);
+    Sent s = c.fix(1, 0, -1, 72.0, true, &frozen);
+    CHECK(s.choice == A::BETA_POSITION_SHIFT && s.age_ms == 1250);
+    // Polled again a second later, now with its write time (1.2 s ago): the
+    // measured time wins over the assumed one, 1.8 s, not 2.25 s.
+    t += S; c.run(t); --utc; s = c.fix(1, 0, 1200, 72.0, true, &frozen);
+    if (s.age_ms != 1800) show(c, s, "same fix, with its write time");
+    CHECK(s.age_ms == 1800 && c.error(s) < 0.3);
+    // And once more without it: the measured time stays.
+    t += 500 * MS; c.run(t); --utc; s = c.fix(1, 0, -1, 72.0, true, &frozen);
+    if (s.age_ms != 2300) show(c, s, "same fix, without it again");
+    CHECK(s.age_ms == 2300 && c.error(s) < 0.3);
+    RESULT("repeat\n");
+}
+
+void cap() {
+    // The same fix polled on while the wheel stream is gone: its table moves
+    // it on with the last wheel speed, but only until the fix is 3.5 s old;
+    // then the last shift is kept.
+    Car c(true, true);
+    uint64_t t = settle(c, S, 6, 72.0);
+    t += S; c.run(t); const Truth frozen = c.at(t - 1250 * MS);
+    Sent s = c.fix(1, 0, -1, 72.0, true, &frozen);
+    c.wheels_on = false;
+    t += 2 * S; c.run(t); --utc; s = c.fix(1, 0, -1, 72.0, true, &frozen);
+    CHECK(s.source == A::SHIFT_TABLE && s.age_ms == 3250 && fabs(c.moved(s) - 65.0) < 0.5);
+    const Sent last = s;
+    for (unsigned k = 0; k < 2; ++k) {
+        t += 500 * MS; c.run(t); --utc; s = c.fix(1, 0, -1, 72.0, true, &frozen);
+        if (memcmp(s.bytes + 8, last.bytes + 8, 8)) show(c, s, "older than 3.5 s");
+        CHECK(s.choice == A::BETA_POSITION_SHIFT && s.source == A::SHIFT_HELD && !memcmp(s.bytes + 8, last.bytes + 8, 8));
+    }
+    RESULT("cap\n");
 }
 
 void off() {
@@ -455,7 +665,8 @@ int main(int argc, char** argv) {
     // No argument: every scenario; otherwise the named ones, in the given order.
     static const struct { const char* name; void (*run)(); } all[] = {
         {"math", shift_math}, {"ramp", ramp}, {"hold", hold}, {"stale", stale}, {"loss", loss}, {"anchor", anchor},
-        {"off", off}};
+        {"gap", gap}, {"session", session}, {"withdrawn", withdrawn}, {"course", course}, {"bearing", bearing},
+        {"repeat", repeat}, {"cap", cap}, {"off", off}};
     for (int a = 1; a < argc || a == 1; ++a)
         for (size_t k = 0; k < sizeof all / sizeof all[0]; ++k)
             if (argc == 1 || !strcmp(argv[a], all[k].name)) all[k].run();

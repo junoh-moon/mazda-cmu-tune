@@ -1,6 +1,7 @@
 #include "adapter.h"
 #include "bus_hooks.h"
 #include "runtime/lds_association_protocol.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -120,13 +121,16 @@ static std::atomic<unsigned> diag_on(0);
 // G3 bearing overlay (validation/G3_SEND_2026-10-13.md). Written by the worker
 // only; 0 keeps every FIX LOCATION on the beta.14 path.
 static std::atomic<unsigned> bearing_on(0);
-// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md). shift_on and
-// shift_epoch are written by the worker only. The remembered fixes and the
-// last motion table are read and written inside OEM calls only, under the
-// one-shot try flag shift_busy: a concurrent call does not shift, never waits.
+// GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md). shift_on is
+// written by the worker only; shift_epoch counts up where everything
+// remembered must be forgotten (set_position_shift, forget_position_shift).
+// The remembered fixes and the last motion table are read and written inside
+// OEM calls only, under the one-shot try flag shift_busy: a concurrent call
+// does not shift, never waits.
 static std::atomic<unsigned> shift_on(0), shift_epoch(0), shift_busy(0);
 struct ShiftFix {
     bool valid, have_last;
+    bool from_write;                // measured_ns comes from the LDS write time (gps_fix_age_ns)
     int32_t latitude_e7, longitude_e7;
     double course_deg, speed_mps;   // the fix's own GPS course (-1: none) and speed
     uint64_t measured_ns;           // when the receiver measured it (hook - gps_fix_age_ns)
@@ -561,6 +565,7 @@ void set_position_shift(bool on) {
     shift_on.store(on ? 1u : 0u, std::memory_order_release);
 }
 bool position_shift() { return shift_on.load(std::memory_order_acquire) != 0; }
+void forget_position_shift() { shift_epoch.fetch_add(1, std::memory_order_acq_rel); }
 bool bearing_overlay() { return bearing_on.load(std::memory_order_acquire) != 0; }
 const char* diag_arm_name(DiagArm a) {
     // A20 and S5: beta.12 values, retired (never assigned).
@@ -739,18 +744,20 @@ static void shift_keep_table(const DrSnapshot& s, uint32_t generation) {
 // Under the guard, POSITION hook: remember a fix and when it was measured.
 static void shift_remember(const Context& ctx, const Observation& event) {
     if (ctx.position_class != POSITION_FIX || !ctx.decoded || !ctx.coordinates_e7) return;
-    const uint64_t age = gps_fix_age_ns(event.mono_ns, ctx.lds_association);
+    ShiftFix f = ShiftFix();
+    const uint64_t age = gps_fix_age_ns(event.mono_ns, ctx.lds_association, &f.from_write);
     if (event.mono_ns <= age) return;
     const PositionInput& p = event.position;
-    ShiftFix f = ShiftFix();
     f.valid = true; f.latitude_e7 = ctx.latitude_e7; f.longitude_e7 = ctx.longitude_e7;
-    f.course_deg = (std::isfinite(p.heading_deg) && p.heading_deg >= 0 && p.heading_deg < 360) ? p.heading_deg : -1;
+    f.course_deg = gps_fix_course_deg(p.heading_deg, ctx.lds_association);
     f.speed_mps = (std::isfinite(p.velocity_kmh) && p.velocity_kmh > 0) ? p.velocity_kmh / 3.6 : 0;
     f.measured_ns = event.mono_ns - age; f.utc_seconds = p.utc_seconds;
     if (shift_fix[0].valid && shift_fix[0].latitude_e7 == f.latitude_e7 && shift_fix[0].longitude_e7 == f.longitude_e7) {
         if (shift_fix[0].utc_seconds == f.utc_seconds) {
-            // The same fix polled again: it was measured when it was first seen.
-            if (shift_fix[0].measured_ns <= f.measured_ns) return;
+            // The same fix polled again: it was measured when it was first
+            // seen, and a time from its LDS write stands over the stand-in.
+            if (shift_fix[0].from_write != f.from_write ? shift_fix[0].from_write
+                                                        : shift_fix[0].measured_ns <= f.measured_ns) return;
             f.have_last = shift_fix[0].have_last;
             f.last_north_m = shift_fix[0].last_north_m; f.last_east_m = shift_fix[0].last_east_m;
         }
@@ -768,7 +775,10 @@ static void shift_put(uint8_t bytes[48], double north_m, double east_m) {
 }
 // Under the guard, send hook: move the coordinates in bytes (a remembered fix)
 // by the way the car went since that fix was measured. Returns the source.
-static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], uint32_t* age_ms, uint8_t* why) {
+// heading_deg: the bearing this send carries in place of the stock one
+// (BETA_BEARING_OVERLAY), or -1; the direction of a fix without a GPS course.
+static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], double heading_deg, uint32_t* age_ms,
+                                  uint8_t* why) {
     static const double RAD = 3.14159265358979323846 / 180;
     const int32_t la = int32_t(get32(bytes + 8)), lo = int32_t(get32(bytes + 12));
     ShiftFix* f = 0;
@@ -788,11 +798,17 @@ static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], uint32_t* ag
     }
     double north = 0, east = 0;
     ShiftSource source = SHIFT_NONE;
-    if (f->course_deg < 0) *why = SHIFT_WHY_NO_COURSE;
+    const DrSnapshot& t = shift_table;
+    const bool table = shift_table_ok && time >= t.motion_ns && time - t.motion_ns <= MOTION_TABLE_MAX_AGE_NS;
+    // A receiver that holds its position reports the speed 0 while the wheels turn.
+    const double wheel_kmh = table && std::isfinite(t.band_now_mps) ? t.band_now_mps * 3.6 : 0.0;
+    const double ramp = gps_lag_ramp(std::max(f->speed_mps * 3.6, wheel_kmh));
+    const bool sent_heading = f->course_deg < 0 && heading_deg >= 0;
+    if (f->course_deg < 0 && !sent_heading) *why = SHIFT_WHY_NO_COURSE;
+    else if (age_ns > GPS_LAG_SPEED_AGE_MAX_NS) *why = SHIFT_WHY_TABLE_SHORT;
     else {
-        const double c = f->course_deg * RAD;
-        const DrSnapshot& t = shift_table;
-        if (shift_table_ok && time >= t.motion_ns && time - t.motion_ns <= MOTION_TABLE_MAX_AGE_NS) {
+        const double c = (sent_heading ? heading_deg : f->course_deg) * RAD;
+        if (table) {
             // The table ends at motion_ns: read it at the part of the age
             // before that, and cover the time since with the wheel speed.
             const double since = double(time - t.motion_ns) / 1e9;
@@ -803,19 +819,20 @@ static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], uint32_t* ag
                 const int j = i < top ? i + 1 : i;
                 double along = t.motion_along_m[i] + (t.motion_along_m[j] - t.motion_along_m[i]) * w;
                 const double cross = t.motion_cross_m[i] + (t.motion_cross_m[j] - t.motion_cross_m[i]) * w;
-                const double h = c + t.motion_turn_rad[i] + (t.motion_turn_rad[j] - t.motion_turn_rad[i]) * w;
+                // The fix's course is the direction at its measurement; a sent bearing is the one now.
+                const double h = sent_heading ? c
+                    : c + t.motion_turn_rad[i] + (t.motion_turn_rad[j] - t.motion_turn_rad[i]) * w;
                 if (std::isfinite(t.band_now_mps) && t.band_now_mps > 0) along += t.band_now_mps * (age > since ? since : age);
                 north = along * std::cos(h) - cross * std::sin(h); east = along * std::sin(h) + cross * std::cos(h);
                 source = SHIFT_TABLE;
             } else *why = SHIFT_WHY_TABLE_SHORT;
         } else *why = SHIFT_WHY_NO_TABLE;
-        if (source == SHIFT_NONE && age_ns <= GPS_LAG_SPEED_AGE_MAX_NS) {
+        if (source == SHIFT_NONE) {
             const double d = f->speed_mps * age;
             north = d * std::cos(c); east = d * std::sin(c); source = SHIFT_GPS_SPEED;
         }
     }
     if (source != SHIFT_NONE) {
-        const double ramp = gps_lag_ramp(f->speed_mps * 3.6);
         north *= ramp; east *= ramp;
         if (!std::isfinite(north) || !std::isfinite(east) || std::fabs(north) > GPS_LAG_MAX_SHIFT_M ||
             std::fabs(east) > GPS_LAG_MAX_SHIFT_M) { source = SHIFT_NONE; *why = SHIFT_WHY_RANGE; }
@@ -827,7 +844,6 @@ static ShiftSource shift_location(uint64_t time, uint8_t bytes[48], uint32_t* ag
     if (source == SHIFT_NONE && f->have_last) { north = f->last_north_m; east = f->last_east_m; source = SHIFT_HELD; }
     else if (source == SHIFT_NONE && shift_last_ns && time >= shift_last_ns &&
              time - shift_last_ns <= MOTION_TABLE_MAX_AGE_NS) {
-        const double ramp = gps_lag_ramp(f->speed_mps * 3.6);
         north = shift_last_north_m * ramp; east = shift_last_east_m * ramp; source = SHIFT_HELD;
         f->have_last = true; f->last_north_m = north; f->last_east_m = east;
     }
@@ -1133,8 +1149,10 @@ int32_t send_vehicle_data(void* session_storage, VehicleData* data) {
                     else {
                         uint8_t moved[48];
                         std::memcpy(moved, event.choice == ORIGINAL ? event.original : replacement, 48);
-                        event.shift_source = uint8_t(shift_location(event.mono_ns, moved, &event.shift_age_ms,
-                                                                    &event.shift_why));
+                        const double sent_heading = event.choice == BETA_BEARING_OVERLAY && moved[40]
+                            ? get32(moved + 44) / 1e6 : -1.0;
+                        event.shift_source = uint8_t(shift_location(event.mono_ns, moved, sent_heading,
+                                                                    &event.shift_age_ms, &event.shift_why));
                         // Below the ramp the bytes stay the stock's: an ORIGINAL send.
                         if (event.shift_source != SHIFT_NONE &&
                             (event.choice != ORIGINAL || std::memcmp(moved, event.original, 48))) {

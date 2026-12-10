@@ -40,7 +40,8 @@ static_assert(ATOMIC_INT_LOCK_FREE==2 && (sizeof(uintptr_t)==sizeof(unsigned) ||
 // the counter and then revokes the adapter generation, so the very send that
 // observed the change, and every candidate published before it, passes the
 // original. The counter saturates instead of wrapping (wrap could revive an
-// old epoch); the worker treats saturation as a FAULT.
+// old epoch); the worker treats saturation as a FAULT. The GPS lag shift
+// forgets its fixes too: that send and the ones up to the next fix are stock.
 inline void beta_observe_storage(BetaShared& s,const void* storage) {
     const uintptr_t p=reinterpret_cast<uintptr_t>(storage);
     if(s.storage.load(std::memory_order_acquire)==p)return;
@@ -50,6 +51,7 @@ inline void beta_observe_storage(BetaShared& s,const void* storage) {
         s.storage_epoch.compare_exchange_strong(c,c+1,std::memory_order_acq_rel,
                                                 std::memory_order_acquire);
     adapter::invalidate();
+    adapter::forget_position_shift();
 }
 // OEM SEND thread (Options.beta_event). Counts for the worker journal. A
 // hold_set also revokes the generation (count first, then revoke), so the
@@ -676,6 +678,8 @@ private:
     template<class J> void withdraw_episode(J& j,uint64_t now,const char* reason) {
         const bool speed=state_==BETA_SPEED_ENGAGED;
         withdraw();
+        // WITHDRAWN sends are stock: the GPS lag shift keeps no fix or move across it.
+        adapter::forget_position_shift();
         rearm_pending_=false;
         if(speed && !strcmp(reason,"send_result_hold")) {
             rearm_pending_=true;rearm_needs_hold_clear_=true;rearm_not_before_=0;

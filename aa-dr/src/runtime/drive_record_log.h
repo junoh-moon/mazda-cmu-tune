@@ -86,6 +86,10 @@ public:
     // Stale speed check (validation/STALE_SPEED_2026-11-25.md): fix1 172 ->
     // 187 (three values of at most 4 digits).
     // Last replacement diagnostics raise the exit ceiling by 80 bytes.
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): the five fix1
+    // values and the exit_jump key it adds are written only where the row
+    // stays within these lengths (every row of a real drive: a fix1 row with
+    // them is about 130 bytes), so the worst case is the same.
     static size_t max_row_bytes(unsigned r) { return r==FIX1?187:r==EXIT?930:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
@@ -291,7 +295,12 @@ private:
         double lat,lon,heading,kmh,acc_m; Acc acc; Episode ep; Sent anchor;
         // Stale speed check of this fix's LOCATION (km/h x 10, -1 none).
         long long band_lo,band_hi,wheel_now;
+        // GPS lag shift of this fix's LOCATION: ps when the shift looked at
+        // it (the send row's "ps" values and the move of the coordinates in
+        // 1e-7 deg), moved when it left at other coordinates (sent_*).
+        bool ps,moved; unsigned ps_source,ps_age,ps_why; long long ps_dlat,ps_dlon; double sent_lat,sent_lon;
     };
+    static long long limited(long long v,long long limit) { return v>limit?limit:v<-limit?-limit:v; }
     static double deg360(double rad) {
         double d=fmod(rad*180.0/3.14159265358979323846,360.0);if(d<0)d+=360.0;
         return d;
@@ -324,6 +333,17 @@ private:
             if(o.speed_check) {
                 pending_.band_lo=kmh_e1(o.band_lo_e3);pending_.band_hi=kmh_e1(o.band_hi_e3);
                 pending_.wheel_now=kmh_e1(o.wheel_e3);
+            }
+            const long long dlat=(long long)int32_t(get32(o.outgoing+8))-int32_t(get32(o.original+8));
+            const long long dlon=(long long)int32_t(get32(o.outgoing+12))-int32_t(get32(o.original+12));
+            if(o.shift_ran) {
+                pending_.ps=true;pending_.ps_source=o.shift_source;pending_.ps_why=o.shift_why;
+                pending_.ps_age=o.shift_age_ms>99999U?99999U:o.shift_age_ms;
+                pending_.ps_dlat=limited(dlat,999999);pending_.ps_dlon=limited(dlon,999999);
+            }
+            if(dlat || dlon) {
+                pending_.moved=true;
+                pending_.sent_lat=int32_t(get32(o.outgoing+8))/1e7;pending_.sent_lon=int32_t(get32(o.outgoing+12))/1e7;
             }
         }
         // What left: the replacement or the original bytes.
@@ -465,7 +485,12 @@ private:
     // check (validation/STALE_SPEED_2026-11-25.md) band_lo, band_hi (wheel
     // mean over the receiver's lag window, scaled, km/h x 10) and wheel_now
     // (wheel speed of the check, km/h x 10), each -1 when the fix's LOCATION
-    // read no speed_check candidate].
+    // read no speed_check candidate]. GPS lag shift: when the shift looked at
+    // the fix's LOCATION, five more values: the send row's "ps" (what moved
+    // the coordinates, the age of the fix in ms (at most 99999), why not the
+    // table) and the sent coordinates minus the stock ones (lat, lon in
+    // 1e-7 deg, each at most +-999999). In the persistent profile this is the
+    // record of a moved fix (log_profile.h).
     void write_fix1(const Pending& p,Sink sink,void* context) {
         const int sat=p.sat>=0 && p.sat<=255?int(p.sat):-1;
         const double wheel=p.acc.wn?p.acc.wsum/double(p.acc.wn):-1;
@@ -475,14 +500,23 @@ private:
         if(brg_e6>=360000000LL)brg_e6-=360000000LL;   // 359.9999996 rounds to 360: 0 (as the adapter)
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
-            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld,%lld,%lld,%lld]}",
+            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld,%lld,%lld,%lld",
             (unsigned long long)(p.t/MS),int(p.mode),scaled(p.lat,1e7),scaled(p.lon,1e7),
             is_finite(p.kmh) && p.kmh>=0?scaled(p.kmh/3.6,1000.0):-1LL,brg_e6,
             p.paired && p.acc_m>=0?scaled(p.acc_m,1000.0):-1LL,sat,
             (unsigned long long)(p.acc.since && p.t>p.acc.since?(p.t-p.acc.since)/MS:0),
             (long long)p.acc.ysum,(unsigned long long)p.acc.yn,wheel>=0?scaled(wheel,10.0):-1LL,
             (unsigned long long)p.acc.wn,(long long)p.acc.fdiff,(long long)p.acc.rdiff,p.band_lo,p.band_hi,p.wheel_now);
-        if(n>0 && size_t(n)<sizeof row)emit(FIX1,row,sink,context);
+        if(n<=0 || size_t(n)+3>sizeof row)return;
+        size_t used=size_t(n);
+        if(p.ps) {
+            // With the closing "]}" and the journal newline.
+            const int m=snprintf(row+used,sizeof row-used,",%u,%u,%u,%lld,%lld",p.ps_source,p.ps_age,p.ps_why,
+                                 p.ps_dlat,p.ps_dlon);
+            if(m>0 && used+size_t(m)+3<=max_row_bytes(FIX1))used+=size_t(m);
+        }
+        row[used++]=']';row[used++]='}';row[used]=0;
+        emit(FIX1,row,sink,context);
     }
     // used excludes the closing brace. Reserve it and the journal newline.
     static size_t keep_exit_field(size_t used,int added) {
@@ -495,7 +529,11 @@ private:
         const Episode& q=p.ep;const Sent& a=p.anchor;
         const double dt_ms=p.t>a.t?double((p.t-a.t)/MS):0;
         const double fix_mps=is_finite(p.kmh) && p.kmh>0?p.kmh/3.6:0;
-        const Jump j=jump(a.lat,a.lon,p.lat,p.lon,a.has_brg,a.brg,p.heading,a.acc_m,a.mps>0?a.mps:0,fix_mps,dt_ms);
+        // GPS lag shift: the phone sees the fix where it was sent. Every
+        // distance of the row ends there; the one to the stock coordinates
+        // is kept as stock_jump_m (only when the two differ).
+        const double fix_lat=p.moved?p.sent_lat:p.lat,fix_lon=p.moved?p.sent_lon:p.lon;
+        const Jump j=jump(a.lat,a.lon,fix_lat,fix_lon,a.has_brg,a.brg,p.heading,a.acc_m,a.mps>0?a.mps:0,fix_mps,dt_ms);
         char along[24],cross[24],dbrg[24],sb[24],fixb[24],fixk[24],sk[24],fixa[24],sa[24],hon[24],imp[24],fs[24];
         num(along,j.along_m,j.has_brg);num(cross,j.cross_m,j.has_brg);num(dbrg,j.dbrg_deg,j.has_brg);
         num(sb,a.brg,a.has_brg);num(fixb,p.heading,is_finite(p.heading));num(fixk,p.kmh,is_finite(p.kmh));
@@ -518,7 +556,7 @@ private:
         if(have_w && w.map) {
             static const char* const rel[]={"none","yaw","end","rev"};
             bool sens=false;
-            const Jump js=sensor_jump(w,a.lat,a.lon,a.has_brg,a.brg,p.lat,p.lon,p.heading,a.acc_m,a.mps>0?a.mps:0,
+            const Jump js=sensor_jump(w,a.lat,a.lon,a.has_brg,a.brg,fix_lat,fix_lon,p.heading,a.acc_m,a.mps>0?a.mps:0,
                                       fix_mps,dt_ms,&sens);
             char ml[24],ms[24],md[24],sj[24],sc[24];
             num(ml,w.map_len_m,true,"%.0f");num(ms,w.map_s_m,true);num(md,w.map_dev_deg,true);
@@ -554,7 +592,7 @@ private:
             // fix. Do not project a stale replacement through the stock tail.
             const Sent& r=q.last_rep;
             const uint64_t age=(p.t-r.t)/MS;
-            const Jump d=jump(r.lat,r.lon,p.lat,p.lon,r.has_brg,r.brg,p.heading,r.acc_m,r.mps,fix_mps,double(age));
+            const Jump d=jump(r.lat,r.lon,fix_lat,fix_lon,r.has_brg,r.brg,p.heading,r.acc_m,r.mps,fix_mps,double(age));
             char dm[24],da[24],dc[24];
             num(dm,d.jump_m,true,"%.0f");
             num(da,d.along_m,d.has_brg,"%.0f");num(dc,d.cross_m,d.has_brg,"%.0f");
@@ -566,6 +604,10 @@ private:
         if(q.withdraw_ns && q.withdraw_ns>=q.lost_ns && q.withdraw_ns<=p.t) {
             used=keep_exit_field(used,snprintf(row+used,sizeof row-used,",\"wd\":[%llu,\"%s\"]",
                 (unsigned long long)((q.withdraw_ns-q.lost_ns)/MS),q.withdraw_reason));
+        }
+        if(p.moved) {
+            const Jump stock=jump(a.lat,a.lon,p.lat,p.lon,false,0,p.heading,a.acc_m,a.mps>0?a.mps:0,fix_mps,dt_ms);
+            used=keep_exit_field(used,snprintf(row+used,sizeof row-used,",\"stock_jump_m\":%.1f",stock.jump_m));
         }
         row[used++]='}';row[used]=0;
         emit(EXIT,row,sink,context);

@@ -1078,7 +1078,7 @@ void worker_turn(uint64_t now) {
             if (o.kind == A::Observation::POSITION) record.set_withdrawal(beta->withdrawn_at(), beta->reason());
             record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
         }
-        if (o.kind == A::Observation::SEND) beta->send(o);
+        if (o.kind == A::Observation::SEND) { beta->send(o); nav.note_send(o); }
         if (o.kind == A::Observation::SEND && g3.active()) g3.location(g3_journal,o,g3send.pending_or_active());
         if (o.kind == A::Observation::SEND && g3send.active()) g3send.send(g3_journal, o, now);
         if (o.kind == A::Observation::POSITION) {
@@ -2157,7 +2157,12 @@ int main(int argc, char** argv) {
             const double brg = get32(b + 44) / 1e6;
             const double dt_ms = fx.t > last.t ? double((fx.t - last.t) / 1000000ULL) : 0;
             const double fix_mps = std::isfinite(fx.kmh) && fx.kmh > 0 ? fx.kmh / 3.6 : 0;
-            const R::DriveRecordLog::Jump jp = R::DriveRecordLog::jump(lat, lon, fx.lat, fx.lon, has_brg, brg, fx.heading,
+            // GPS lag shift: the fix where it was sent (drive_record_log.h
+            // write_exit); the distance to its stock coordinates beside it.
+            const bool moved = memcmp(fx.outgoing + 8, fx.original + 8, 8) != 0;
+            const double fix_lat = moved ? int32_t(get32(fx.outgoing + 8)) / 1e7 : fx.lat;
+            const double fix_lon = moved ? int32_t(get32(fx.outgoing + 12)) / 1e7 : fx.lon;
+            const R::DriveRecordLog::Jump jp = R::DriveRecordLog::jump(lat, lon, fix_lat, fix_lon, has_brg, brg, fx.heading,
                                                                        acc, mps > 0 ? mps : 0, fix_mps, dt_ms);
             const N::WheelEpisode& w = fx.episode;
             const bool locked = w.start_ns && w.start_ns >= lost.t && w.start_ns <= fx.t && w.map;
@@ -2172,13 +2177,16 @@ int main(int argc, char** argv) {
             if (locked) {
                 bool ok = false;
                 const R::DriveRecordLog::Jump js = R::DriveRecordLog::sensor_jump(
-                    w, lat, lon, has_brg, brg, fx.lat, fx.lon, fx.heading, acc, mps > 0 ? mps : 0, fix_mps, dt_ms, &ok);
+                    w, lat, lon, has_brg, brg, fix_lat, fix_lon, fx.heading, acc, mps > 0 ? mps : 0, fix_mps, dt_ms, &ok);
                 e += ",\"release\":\"" + std::string(rel[w.map_rel < 4 ? w.map_rel : 0]) + "\",\"release_s\":" +
                      (w.map_rel_ns > lost.t ? num((w.map_rel_ns - lost.t) / 1e9) : std::string("null")) +
                      ",\"map_len_m\":" + num(w.map_len_m) + ",\"map_dev_deg\":" + num(w.map_dev_deg) +
                      ",\"sens_jump_m\":" + (ok ? num(js.jump_m) : std::string("null")) +
                      ",\"sens_cross_m\":" + (ok && js.has_brg ? num(js.cross_m) : std::string("null"));
             }
+            if (moved)
+                e += ",\"stock_jump_m\":" + num(R::DriveRecordLog::jump(lat, lon, fx.lat, fx.lon, false, 0, fx.heading, acc,
+                                                                        mps > 0 ? mps : 0, fix_mps, dt_ms).jump_m);
         } else e += ",\"duration_s\":null,\"jump_m\":null,\"cross_m\":null,\"map\":0";
         outage_list += std::string(outage_list.empty() ? "" : ",") + e + "}";
         i = k;

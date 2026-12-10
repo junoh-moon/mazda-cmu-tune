@@ -122,6 +122,30 @@ print(sys.argv[1], BOOT)' "$work/trip") > "$work/chain"
                     tail -n 25 "$work/replay/g11.log" >&2
                     exit 1
                 }
+                # Failing control (review 2026-12-11): one changed byte of one sent LOCATION (the latitude's
+                # lowest byte of a replaced position in the middle of the tunnel) must fail the comparison,
+                # and the sent-bytes dump must be the only file that differs.
+                payload=$(ls "$work/replay/cand/"*.payload)
+                python3 -I -c '
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+replaced = [i for i, line in enumerate(lines) if line.split()[2] == "3"]
+assert len(replaced) > 10, len(replaced)
+at = replaced[len(replaced) // 2]
+t, mode, choice, data = lines[at].split()
+lines[at] = " ".join((t, mode, choice, data[:16] + "%02x" % (int(data[16:18], 16) ^ 1) + data[18:]))
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")' "$payload"
+                if G11_COMPARE_ONLY=1 G11_CAND_SRC="$PWD/aa-dr" MX5DR_REPLAY_CHAIN="$work/chain" \
+                        sh aa-dr/tests/gates/g11_replay.sh "$work/replay" > "$work/control.log"; then
+                    echo 'G11 control: a changed sent byte passed the comparison' >&2
+                    exit 1
+                fi
+                [[ "$(grep -c '^DIFF' "$work/control.log")" == 1 ]] && grep -qx "DIFF ${payload##*/}" "$work/control.log" || {
+                    echo 'G11 control: the sent-bytes dump must be the one file that differs' >&2
+                    cat "$work/control.log" >&2
+                    exit 1
+                }
+                echo "G11 control: one changed sent byte fails the comparison (DIFF ${payload##*/})"
             )
             # G11 allows private boots with no position rows. This fixture has positions.
             for csv in "$work/replay/cand/"*.csv; do test -s "$csv"; done

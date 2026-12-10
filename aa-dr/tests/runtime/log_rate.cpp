@@ -232,6 +232,9 @@ int main(int argc,char** argv) {
     // the product, its raw thread's work inline on the simulated clock.
     // Default off: the byte-rate measurements of the RAW window stay as they were.
     bool raw_stream=false;
+    // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): on as in the
+    // product without the owner marker gpslag-off; off: that marker.
+    bool position_shift=true;
     for(int i=1;i+1<argc;i+=2) {
         const std::string k=argv[i],v=argv[i+1];
         if(k=="--profile")profile=v;else if(k=="--seconds")seconds=unsigned(atoi(v.c_str()));
@@ -246,6 +249,7 @@ int main(int argc,char** argv) {
         else if(k=="--chan" && (v=="on" || v=="off"))chan=v=="on";
         else if(k=="--record-rows" && (v=="on" || v=="off"))record_rows=v=="on";
         else if(k=="--raw-stream" && (v=="on" || v=="off"))raw_stream=v=="on";
+        else if(k=="--position-shift" && (v=="on" || v=="off"))position_shift=v=="on";
         else if(k=="--yaw-count" && atoi(v.c_str())>=1 && atoi(v.c_str())<=15)yaw_count=unsigned(atoi(v.c_str()));
         else if(k=="--yaw-noise")yaw_noise=atoi(v.c_str())!=0;
         else if(k=="--g3" && (v=="on" || v=="off"))g3_on=v=="on";
@@ -260,7 +264,7 @@ int main(int argc,char** argv) {
         fprintf(stderr,"usage: log_rate --profile full|persistent --out DIR [--seconds N] "
                        "[--event-every S] [--nofix S] [--outage S] [--motion-ms 20k] [--turn-ms 10k] [--drive normal|stopgo] "
                        "[--yaw-rows on|off] [--yaw-count 1-15] [--yaw-noise 0|1] [--chan on|off] "
-                       "[--record-rows on|off] [--raw-stream on|off] [--g3 on|off] [--g3-send on|off] [--g3-heading DEG] [--g3-garage on|off]\n");return 64;
+                       "[--record-rows on|off] [--raw-stream on|off] [--position-shift on|off] [--g3 on|off] [--g3-send on|off] [--g3-heading DEG] [--g3-garage on|off]\n");return 64;
     }
     const std::string logs=out+"/logs";
     if(mkdir(out.c_str(),0700) && errno!=EEXIST)return 73;
@@ -326,6 +330,10 @@ int main(int argc,char** argv) {
        !navigation.enable_beta(mx5::runtime::beta_profile_tunnel()))return 70;
     mx5::runtime::BetaController beta(beta_shared);
     mx5::runtime::ModelSession model_session;mx5::runtime::ModelBus model_bus;
+    // runtime.cpp: the worker's three switches of the GPS lag shift.
+    navigation.set_position_shift(position_shift);
+    if(!beta.set_position_shift(position_shift))return 70;
+    A::set_position_shift(position_shift);
     if(!beta.enable(j,clock_ns(0),0) || A::mode()!=A::BETA)return 70;
     // --g3 on: runtime.cpp's tracker/send wiring (worker start, then every turn).
     const uint64_t g3_rt=1760000000ULL;
@@ -421,7 +429,7 @@ int main(int argc,char** argv) {
             if(!format_observation(line,sizeof line,o)) { j.fail();continue; }
             if(j.filter)j.filter->set_beta_honest(beta.last_honest_accuracy());
             j.observation_line(line,o);
-            if(o.kind==A::Observation::SEND)beta.send(o);
+            if(o.kind==A::Observation::SEND) { beta.send(o);navigation.note_send(o); }
             if(o.kind==A::Observation::SEND && g3.active())g3.send(o);
             if(o.kind==A::Observation::SEND && g3_send.active())g3_send.send(j,o,now);
             if(o.kind==A::Observation::POSITION) {

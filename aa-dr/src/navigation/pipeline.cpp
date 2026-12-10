@@ -54,7 +54,8 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     keep_latch_on_reset_(false), last_latch_clear_(LATCH_CLEAR_RESET), beta_reverse_fast_since_(0),
     beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0), tunnel_map_(0),
     tunnel_fix_ns_(0), tunnel_fix_utc_(0), low_gyro_on_(true), position_shift_on_(false),
-    shift_anchor_id_(0), shift_raw_lat_(0), shift_raw_lon_(0), shift_along_m_(0) {
+    shift_anchor_id_(0), shift_raw_lat_(0), shift_raw_lon_(0), shift_along_m_(0), shift_note_next_(0) {
+    std::memset(shift_notes_,0,sizeof shift_notes_);
     std::memset(beta_records_,0,sizeof beta_records_);
     std::memset(&tunnel_,0,sizeof tunnel_); std::memset(&sensor_core_,0,sizeof sensor_core_);
     std::memset(&g3_,0,sizeof g3_); g3_.first_move_reverse=-1;
@@ -1786,11 +1787,17 @@ void Pipeline::beta_position(const adapter::Observation& o) {
     // carried heading, only with a forward reverse record. The same share by
     // GPS speed as the send hook (adapter::gps_lag_ramp).
     double shift_north=0,shift_east=0; bool shifted=false;
-    if (position_shift_on_&&valid) {
+    const ShiftNote* sent=0;
+    for (unsigned k=0;k<SHIFT_NOTES&&position_shift_on_&&valid;++k)
+        if (shift_notes_[k].have&&shift_notes_[k].call==o.call_sequence) sent=&shift_notes_[k];
+    if (sent) {
+        // What the send hook did with this fix (note_send).
+        shift_north=sent->north_m; shift_east=sent->east_m; shifted=shift_north!=0||shift_east!=0;
+    } else if (position_shift_on_&&valid) {
         const uint64_t age=adapter::gps_fix_age_ns(o.mono_ns,o.lds_association);
         const double ramp=adapter::gps_lag_ramp(o.position.velocity_kmh);
         double h=0; bool have=false;
-        if (finite(o.position.heading_deg)&&o.position.heading_deg>=0&&o.position.heading_deg<360&&
+        if (adapter::gps_fix_course_deg(o.position.heading_deg,o.lds_association)>=0&&
             o.position.velocity_kmh>=10.0) {
             h=o.position.heading_deg*PI/180+(o.mono_ns>age?motion_turn(o.mono_ns-age,o.mono_ns):0.0); have=true;
         } else if (have_heading) {
@@ -2297,6 +2304,21 @@ int Pipeline::motion_table(uint64_t now,float* along_m,float* cross_m,float* tur
         }
     }
     return k-1;
+}
+void Pipeline::note_send(const adapter::Observation& o) {
+    if (!position_shift_on_||o.kind!=adapter::Observation::SEND||o.type!=1||!o.has_payload) return;
+    ShiftNote& n=shift_notes_[shift_note_next_++%SHIFT_NOTES];
+    n.have=true; n.call=o.call_sequence; n.north_m=n.east_m=0;
+    if (o.shift_source!=adapter::SHIFT_TABLE&&o.shift_source!=adapter::SHIFT_GPS_SPEED&&
+        o.shift_source!=adapter::SHIFT_HELD) return;
+    // adapter.cpp shift_put(), backwards.
+    int32_t e7[4];
+    for (int k=0;k<4;++k) {
+        const uint8_t* b=(k<2?o.original:o.outgoing)+8+4*(k%2);
+        e7[k]=int32_t(uint32_t(b[0])|(uint32_t(b[1])<<8)|(uint32_t(b[2])<<16)|(uint32_t(b[3])<<24));
+    }
+    n.north_m=(double(e7[2])-e7[0])/1e7*111320.0;
+    n.east_m=(double(e7[3])-e7[1])/1e7*111320.0*std::cos(e7[2]/1e7*PI/180);
 }
 bool Pipeline::motion_since(uint64_t now,uint64_t age,double heading,double* north,double* east) const {
     *north=*east=0;

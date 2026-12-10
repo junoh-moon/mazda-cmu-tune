@@ -128,6 +128,28 @@ class DriveRows(unittest.TestCase):
         for row in (dict(f, d=f["d"][:16]), dict(f, d=f["d"][:15] + [-2, 0, 0]), dict(f, d=f["d"][:15] + [0, 0, 10000])):
             self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
 
+    def test_position_shift_values(self):
+        # GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): fix1 adds
+        # the send's "ps" (source, age ms, why) and the move of the sent
+        # coordinates (1e-7 deg); exit_jump measures to the fix as it was sent
+        # and adds the distance to its stock coordinates when they differ.
+        stale = fix1(100000)["d"] + [60, -40, 350, 370, 360]
+        f = dict(fix1(100000), d=stale + [1, 1250, 0, -12, 1415])
+        g = dict(fix1(101000), d=stale + [0, 99999, 7, 0, 0])
+        h = dict(fix1(102000), d=stale + [3, 3600, 10, 999999, -999999])
+        e = dict(exit_jump(1, 165000), stock_jump_m=15.0)
+        report = consume([boot(), f, g, h, e])
+        self.assertNotIn("malformed_drive_row", codes(report))
+        self.assertEqual(report["drive_data"]["exits"][0]["stock_jump_m"], 15.0)
+        self.assertNotIn("stock_jump_m", consume([boot(), exit_jump(1, 165000)])["drive_data"]["exits"][0])
+        for row in (dict(f, d=stale + [1, 1250, 0, -12]), dict(f, d=stale + [5, 1250, 0, 0, 0]),
+                    dict(f, d=stale + [4, 1250, 0, 0, 0]),             # 4 is a replacement's source, never a fix's
+                    dict(f, d=stale + [1, 100000, 0, 0, 0]), dict(f, d=stale + [1, -1, 0, 0, 0]),
+                    dict(f, d=stale + [1, 1250, 11, 0, 0]), dict(f, d=stale + [1, 1250, 0, 1000000, 0]),
+                    dict(f, d=stale + [1, 1250, 0, 0, -1000000]), dict(f, d=stale + [0, 1250, 7, 0, 5]),
+                    dict(e, stock_jump_m=-1), dict(e, stock_jump_m=None), dict(e, stock_jump_m="x")):
+            self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
+
     def test_exit_withdrawal_groups(self):
         dr = [5998, 260, 225, 130]
         wd = [3000, "cadence_gap"]

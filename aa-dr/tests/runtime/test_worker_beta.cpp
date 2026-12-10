@@ -618,8 +618,12 @@ int main(int argc,char** argv) {
     // journal rows and the counters are checked on top. Every other scenario
     // runs with the owner marker gpslag-off and must see no moved send, so
     // the marker gives the sends of the time before the shift.
+    // This fixture has no LDS, so nothing marks its course as present, and a
+    // course of exactly 0 is then no course to the shift (an empty course
+    // reads 0): the drive of gps_lag reports a course a hair off north.
     const bool lag_on=std::string(argv[1])=="gps_lag";
     lag_shift_on=lag_on;
+    if(lag_on)fix_course=0.01;
     const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):std::string(argv[1]);
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||

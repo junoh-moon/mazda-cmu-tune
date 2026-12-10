@@ -51,16 +51,28 @@ static const uint64_t GPS_LAG_RECEIVER_NS = 600000000ULL;
 static const uint64_t GPS_LAG_DEFAULT_NS = 1250000000ULL;
 static const uint64_t GPS_LAG_WAIT_MAX_NS = 2000000000ULL;
 // Age of a fix at its POSITION hook (hook_ns: that observation's mono_ns).
-inline uint64_t gps_fix_age_ns(uint64_t hook_ns, const runtime::lds_association::Owned& a) {
+// *from_write: the age comes from the LDS write time, not from the stand-in.
+// A fix polled again keeps the age from its write time once one was seen.
+inline uint64_t gps_fix_age_ns(uint64_t hook_ns, const runtime::lds_association::Owned& a, bool* from_write = 0) {
     const uint64_t written = a.fields[sensors::lds_lineage::LATITUDE].observed_ns;
-    if (written && written <= hook_ns && hook_ns - written <= GPS_LAG_WAIT_MAX_NS)
-        return GPS_LAG_RECEIVER_NS + (hook_ns - written);
-    return GPS_LAG_DEFAULT_NS;
+    const bool known = written && written <= hook_ns && hook_ns - written <= GPS_LAG_WAIT_MAX_NS;
+    if (from_write) *from_write = known;
+    return known ? GPS_LAG_RECEIVER_NS + (hook_ns - written) : GPS_LAG_DEFAULT_NS;
 }
-// Share of the shift by the fix's own GPS speed: none at a standstill or a
-// crawl (GPS course and speed are noise there), all of it from 10 km/h.
-inline double gps_lag_ramp(double gps_kmh) {
-    return !(gps_kmh > 5.0) ? 0.0 : gps_kmh >= 10.0 ? 1.0 : (gps_kmh - 5.0) / 5.0;
+// The GPS course of a fix as a direction of travel (deg), or -1: none. A
+// receiver without a course (an empty RMC field) reports the number 0, so 0
+// is north only when the LDS says the field was there (heading_presence).
+inline double gps_fix_course_deg(double heading_deg, const runtime::lds_association::Owned& a) {
+    using sensors::nmea_course_token::Presence;
+    if (!(heading_deg >= 0 && heading_deg < 360) || a.heading_presence == Presence::EMPTY) return -1;
+    return heading_deg == 0 && a.heading_presence != Presence::PRESENT ? -1 : heading_deg;
+}
+// Share of the shift by speed: none at a standstill or a crawl (GPS course
+// and speed are noise there), all of it from 10 km/h. The send hook takes the
+// larger of the fix's GPS speed and the wheel speed of a live motion table: a
+// receiver that holds its position reports the speed 0 while the car drives.
+inline double gps_lag_ramp(double kmh) {
+    return !(kmh > 5.0) ? 0.0 : kmh >= 10.0 ? 1.0 : (kmh - 5.0) / 5.0;
 }
 // The motion table of a speed_check candidate: slot k (1..MOTION_SLOTS) is the
 // way the car went over the last k * MOTION_STEP_NS before motion_ns, in the
@@ -71,9 +83,10 @@ enum { MOTION_SLOTS = 14 };
 static const uint64_t MOTION_STEP_NS = 250000000ULL;
 // The send hook uses a table for at most this long after motion_ns (the time
 // since then is covered by the wheel speed at motion_ns); older: the fix's own
-// GPS speed times its age, for a fix at most GPS_LAG_SPEED_AGE_MAX_NS old;
-// else the last shift of that fix is kept. A shift is never larger than
-// GPS_LAG_MAX_SHIFT_M per axis.
+// GPS speed times its age. Either way only for a fix at most
+// GPS_LAG_SPEED_AGE_MAX_NS old (the frozen fix of an outage is not carried
+// further than that); else the last shift of that fix is kept. A shift is
+// never larger than GPS_LAG_MAX_SHIFT_M per axis.
 static const uint64_t MOTION_TABLE_MAX_AGE_NS = 3000000000ULL;
 static const uint64_t GPS_LAG_SPEED_AGE_MAX_NS = 3500000000ULL;
 static const double GPS_LAG_MAX_SHIFT_M = 250.0;
@@ -340,6 +353,14 @@ bool bearing_overlay();
 // Turning it on forgets the remembered fixes and the motion table.
 void set_position_shift(bool on);
 bool position_shift();
+// The remembered fixes, the motion table and the last shift end here: the
+// next sends carry the stock coordinates until a new fix is reported. Called
+// where a BETA episode ends for good: the session storage changed
+// (beta_observe_storage, inside the send hook, before that send is chosen)
+// and the worker withdrew the episode (BetaController::withdraw_episode).
+// Not at an ordinary revocation (invalidate): every FIX <-> LOST transition
+// revokes, and the fix sent across it must stay where the car is.
+void forget_position_shift();
 Mode mode();
 uint32_t invalidate(); // Bounded atomic revocation; no waits.
 // Retire one owned generation only if it is still current. A newer adapter

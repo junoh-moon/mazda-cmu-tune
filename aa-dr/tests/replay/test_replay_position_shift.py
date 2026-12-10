@@ -49,7 +49,9 @@ class PositionShiftReplay(unittest.TestCase):
             shifts = [tuple(int(x) for x in line.split()) for line in f]
         with open(prefix + ".jsonl") as f:
             journal = f.read()
-        return dict(sends=sends, shifts=shifts, journal=journal)
+        with open(prefix + ".json") as f:
+            report = json.load(f)
+        return dict(sends=sends, shifts=shifts, journal=journal, report=report)
 
     def error_m(self, send):
         """Distance of the sent place from the car at the send, and how far
@@ -122,6 +124,36 @@ class PositionShiftReplay(unittest.TestCase):
         self.assertEqual((first["on"][2], first["off"][2]), (8, 8))
         self.assertLess(self.error_m(first["on"])[0], 1.5)
         self.assertAlmostEqual(self.error_m(first["off"])[1], -LAG_M - 40.0 / 3.6, delta=1.0)
+
+    def test_the_outage_jump_is_between_sent_places(self):
+        # real_outage_list: the jump from the last LOCATION sent in the outage
+        # to the fix sent next, as the phone sees it; the distance to that
+        # fix's stock coordinates is kept beside it when the fix was moved.
+        def apart(a, b):   # drive_record_log.h jump()
+            (lat0, lon0), (lat1, lon1) = (tuple(v / 1e7 for v in struct.unpack_from("<ii", s[3], 8)) for s in (a, b))
+            m = 6371008.8 * math.pi / 180.0
+            return math.hypot((lat1 - lat0) * m, (lon1 - lon0) * m * math.cos(math.radians(0.5 * (lat0 + lat1))))
+        ends = {}
+        for run in ("on", "off"):
+            sends = self.runs[run]["sends"]
+            last = max(i for i, s in enumerate(sends) if s[1] == 0)
+            ends[run] = sends[last], sends[last + 1]
+            outage, = (o for o in self.runs[run]["report"]["real_outage_list"] if o["jump_m"] is not None)
+            # An unmoved fix is measured at its decoded position: the sent bytes within their 1e-7 deg step.
+            self.assertAlmostEqual(outage["jump_m"], apart(*ends[run]), delta=0.002 if run == "on" else 0.02, msg=run)
+            if run == "off":
+                self.assertNotIn("stock_jump_m", outage)
+                continue
+            # The returning fix (25 km/h) left moved, 8.7 m ahead of its stock
+            # place: the two sent places are the car's way between the sends apart.
+            self.assertEqual(ends["on"][1][2], 9)
+            way = 25.0 / 3.6 * (ends["on"][1][0] - ends["on"][0][0]) / 1e9
+            self.assertAlmostEqual(outage["jump_m"], way, delta=3.0)
+        stock = self.runs["off"]["sends"][self.runs["on"]["sends"].index(ends["on"][1])]
+        self.assertEqual(stock[:2], ends["on"][1][:2])
+        outage, = (o for o in self.runs["on"]["report"]["real_outage_list"] if o["jump_m"] is not None)
+        self.assertAlmostEqual(outage["stock_jump_m"], apart(ends["on"][0], stock), delta=0.002)
+        self.assertGreater(abs(outage["stock_jump_m"] - outage["jump_m"]), 3.0)
 
     def test_what_moved_each_send(self):
         # --shift-out: t, mode, class, choice, source (-1: not considered),

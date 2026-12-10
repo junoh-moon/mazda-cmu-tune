@@ -51,13 +51,16 @@ def kind(line):
 
 
 def is_raw(line):
-    """A raw-context row: motion batch, ORIGINAL LOCATION send, FIX POSITION."""
+    """A raw-context row: motion batch, FIX POSITION, an ORIGINAL LOCATION
+    send or (build/log_rate runs the default: the GPS lag shift is on) the
+    LOCATION of a fix that left with only its coordinates moved."""
     k = kind(line)
     if k == 'motion_batch':
         return True
     row = json.loads(line)
     if k == 'send':
-        return row.get('type') == 1 and row.get('choice') == 0
+        return row.get('type') == 1 and (row.get('choice') == 0 or
+                                         (row.get('choice'), row.get('class'), row.get('result')) == (9, 2, 0))
     if k == 'position':
         return row.get('class') == 2   # POSITION_FIX
     return False

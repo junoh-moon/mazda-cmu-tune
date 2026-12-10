@@ -11,6 +11,7 @@
 Synthetic receipt-time data only: not vehicle, phone or DHU evidence.
 """
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -96,10 +97,21 @@ class DriveRowsReplay(unittest.TestCase):
         self.assertFalse([x for x in t if base.TUNNEL[0] <= x < base.TUNNEL[1]])
         self.assertEqual(len(fix1), int(base.END) - 30 - int(base.TUNNEL[1] - base.TUNNEL[0]))
         states = base.truth()
+        shifted = 0
         for r in fix1:
             # The stale speed check (validation/STALE_SPEED_2026-11-25.md) appends the wheel band over
             # the receiver's lag window and the wheel speed of the check, km/h x 10 (-1: no check).
-            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn, fdiff, rdiff, lo, hi, wnow = r["d"]
+            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn, fdiff, rdiff, lo, hi, wnow = r["d"][:18]
+            # The GPS lag shift (on by default; validation/GPS_LAG_SHIFT_2026-12-11.md) appends what it
+            # did with the fix's LOCATION: source, age (ms), why, sent minus stock coordinates (1e-7 deg).
+            # lat and lon stay the stock ones (checked below).
+            self.assertIn(len(r["d"]), (18, 23), r)
+            if len(r["d"]) == 23:
+                source, age, why, dlat, dlon = r["d"][18:]
+                shifted += 1
+                if source == 1 and mm_s >= 10000 / 3.6:   # motion table, past the 5-10 km/h ramp
+                    moved = math.hypot(dlat / 1e7 * 111320.0, dlon / 1e7 * 111320.0 * math.cos(math.radians(lat / 1e7)))
+                    self.assertLess(abs(moved - mm_s / 1000.0 * age / 1000.0), 3.0, r)
             s = states[int(round(tm / 1000.0 / 0.01))]
             if lo != -1:
                 self.assertTrue(0 <= lo <= hi and wnow >= 0, r)
@@ -120,6 +132,7 @@ class DriveRowsReplay(unittest.TestCase):
                 # v1.0.7: straight at 40 km/h under the eps fallback: slot 0 - 1 is
                 # round(-0.055 % x 4000) = -2 counts per event; the rears are equal.
                 self.assertEqual((fdiff, rdiff), (-2 * wn, 0), r)
+        self.assertGreater(shifted, 0.9 * len(fix1))
         # exit_jump: the first fix after the tunnel, the last replaced send 1 s before.
         (e,) = kinds["exit_jump"]
         self.assertEqual((e["ep"], e["mode"], e["dt_ms"]), (1, 1, 1000))

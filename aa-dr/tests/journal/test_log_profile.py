@@ -28,6 +28,14 @@ EVIDENCE_KINDS = ('beta_state', 'beta_anchor', 'beta_hold', 'beta_session_storag
 # Record-only drive data rows (validation/RELEASE_V100_BETA14_CANDIDATE_2026-10-13.md).
 DRIVE_KINDS = ('fix1', 'exit_jump', 'yaw_learn', 'rec_drop')
 DRIVE_BUDGET_B_S = 600000 / 3600.0
+# The quiet profile without the drive rows: 2048 B/s, of which the tests keep a
+# share free. That share was 3 % (1986.6 B/s; the profile stood at 1985.2)
+# until the GPS lag shift (default on, validation/GPS_LAG_SHIFT_2026-12-11.md
+# section 9): its "ps" on the LOCATION rows of the RAW context (3.5 B/s) and
+# its beta_summary counters (5.1 B/s) put the profile at 1993.9, so the share
+# kept free is 2.5 % (1996.8 B/s). PersistentProfile.test_position_shift_cost
+# bounds what the shift may add.
+QUIET_LIMIT_B_S = 2048 * 0.975
 # The yaw and chan row classes below measure the profile before the drive rows.
 NO_DRIVE_ROWS = ('--record-rows', 'off')
 
@@ -66,9 +74,18 @@ def analyze(directory):
     return report, codes
 
 
+def moved_fix(r):
+    """A fix whose LOCATION left moved by the GPS lag shift and nothing else
+    (validation/GPS_LAG_SHIFT_2026-12-11.md: choice 9, class FIX, sent). That
+    is most sends of a drive, so the persistent profile treats it as the
+    stock LOCATION it replaces (RAW context only) and keeps its "ps" values
+    and its move in the fix1 row (PersistentProfile.test_moved_fixes_...)."""
+    return r['kind'] == 'send' and r['choice'] == 9 and r.get('class') == 2 and r['result'] == 0
+
+
 def evidence(rows):
     return [json.dumps(r, sort_keys=True) for r in rows
-            if r['kind'] in EVIDENCE_KINDS or (r['kind'] == 'send' and r['choice'] != 0)]
+            if r['kind'] in EVIDENCE_KINDS or (r['kind'] == 'send' and r['choice'] != 0 and not moved_fix(r))]
 
 
 @unittest.skipUnless(TOOL.exists(), 'build/log_rate not built')
@@ -90,17 +107,35 @@ class PersistentProfile(unittest.TestCase):
         # the quiet one stays under about 2 KB/s with one GPS outage per 10 min.
         # The record-only drive data rows (2026-10-13, DriveRows below) have
         # their own budget on top: at most 600 KB per hour.
+        # build/log_rate runs the product default: the GPS lag shift is on
+        # and moves nearly every fix of the drive (review 2026-12-11: with
+        # every moved fix kept as its own row the profile wrote 3333 B/s).
+        self.assertGreater(sum(1 for r in self.full_rows if moved_fix(r)), 2500)
         self.assertGreater(self.full['bytes_per_s'], 20000)
         drive = sum(self.quiet['kinds'].get(k, [0, 0])[1] for k in DRIVE_KINDS) / float(self.quiet['seconds'])
         self.assertGreater(drive, 0)
         self.assertLess(drive, DRIVE_BUDGET_B_S)
         self.assertLess(self.quiet['bytes_per_s'] - drive, 2048)
-        # At least 3 % margin below the budget with the yaw data rows
+        # The share kept free below the budget (QUIET_LIMIT_B_S), with the yaw data rows
         # (validation/YAW_DATA_COLLECTION_2026-10-09.md; 1942.0 B/s before).
-        self.assertLess(self.quiet['bytes_per_s'] - drive, 2048 * 0.97)
+        self.assertLess(self.quiet['bytes_per_s'] - drive, QUIET_LIMIT_B_S)
         self.assertLess(self.quiet['bytes_per_s'], 2048 + DRIVE_BUDGET_B_S)
         self.assertEqual(self.full['outages'], self.quiet['outages'])
         self.assertGreaterEqual(self.quiet['outages'], 1)
+
+    def test_position_shift_cost(self):
+        # The same drive with the GPS lag shift off (the profile as it was
+        # before the shift): on, the rows other than the drive rows grow by
+        # less than 10 B/s and the fix1 rows (five more values on a moved
+        # fix) by less than 20 B/s.
+        off, _ = run('persistent', os.path.join(self.tmp.name, 'shift-off'), extra=('--position-shift', 'off'))
+        drive = lambda r: sum(r['kinds'].get(k, [0, 0])[1] for k in DRIVE_KINDS) / float(r['seconds'])
+        other = (self.quiet['bytes_per_s'] - drive(self.quiet)) - (off['bytes_per_s'] - drive(off))
+        rows = drive(self.quiet) - drive(off)
+        print('gps lag shift log rate: other rows %+.1f B/s, drive rows %+.1f B/s' % (other, rows))
+        self.assertTrue(0 < other < 10, other)
+        self.assertTrue(0 < rows < 20, rows)
+        self.assertEqual(off['outages'], self.quiet['outages'])
 
     def test_every_beta_evidence_row_is_kept_unchanged(self):
         full, quiet = evidence(self.full_rows), evidence(self.quiet_rows)
@@ -118,6 +153,32 @@ class PersistentProfile(unittest.TestCase):
         loss = lambda rows: [r for r in rows if r['kind'] == 'beta_loss']
         self.assertEqual(len(loss(self.full_rows)), self.full['outages'])
         self.assertEqual(loss(self.full_rows), loss(self.quiet_rows))
+
+    def test_moved_fixes_are_kept_as_fix1_values(self):
+        # GPS lag shift: a moved fix is no row of its own in the persistent
+        # profile. Its fix1 row (one per fix, at most one per second, while
+        # moving) carries the send's "ps" values and the move of the sent
+        # coordinates, from which the sent bytes follow exactly.
+        call_at = {r['mono_ns'] // 1000000: r['call'] for r in self.full_rows if r['kind'] == 'position'}
+        sends = {r['call']: r for r in self.full_rows if r['kind'] == 'send' and r['type'] == 1}
+        place = lambda hexed: [int.from_bytes(bytes.fromhex(hexed)[i:i + 4], 'little', signed=True) for i in (8, 12)]
+        told = set()
+        for d in (r['d'] for r in self.quiet_rows if r['kind'] == 'fix1'):
+            send = sends[call_at[d[0]]]
+            if 'ps' not in send:
+                self.assertEqual(len(d), 18, d)
+                continue
+            self.assertEqual(len(d), 23, d)
+            self.assertEqual(d[18:21], send['ps'], d)
+            self.assertEqual(d[2:4], place(send['original_hex']), d)
+            self.assertEqual([d[2] + d[21], d[3] + d[22]], place(send['outgoing_hex']), d)
+            told.add(send['call'])
+        moved = [r['call'] for r in self.full_rows if moved_fix(r)]
+        # Not told: a fix polled a second time and what the 1 Hz limit left out.
+        self.assertGreater(len(told.intersection(moved)), 0.95 * len(moved), (len(told), len(moved)))
+        # Outside the RAW windows no moved fix is a row.
+        quiet = sum(1 for r in self.quiet_rows if moved_fix(r))
+        self.assertLess(quiet, 0.35 * len(moved), (quiet, len(moved)))
 
     def test_raw_rows_are_replaced_by_digests_and_windows(self):
         kinds = collections.Counter(r['kind'] for r in self.quiet_rows)
@@ -230,8 +291,8 @@ class YawDataRows(unittest.TestCase):
             self.assertGreater(added, 10, name)       # the rows are really written
             self.assertLess(added, 60, name)          # hard cap of the design
         print('yaw rows log rate (before, after, added B/s): %s' % rates)
-        self.assertLess(rates['drive'][1], 2048 * 0.97)
-        self.assertLess(rates['long'][1], 2048 * 0.97)
+        self.assertLess(rates['drive'][1], QUIET_LIMIT_B_S)
+        self.assertLess(rates['long'][1], QUIET_LIMIT_B_S)
         self.assertLess(rates['stopgo'][1], 2048)
         self.assertLess(rates['drive'][2], 35)
 
@@ -248,7 +309,7 @@ class YawDataRows(unittest.TestCase):
                 steady = (b['total_bytes'] - a['total_bytes']) / float(b['seconds'] - a['seconds'])
                 burst = a['total_bytes'] - steady * a['seconds']
                 found[(short, state)] = (round(steady, 1), round(burst))
-            self.assertLess(found[(short, 'on')][0], 2048 * 0.97, short)
+            self.assertLess(found[(short, 'on')][0], QUIET_LIMIT_B_S, short)
             self.assertLess(found[(short, 'on')][0] - found[(short, 'off')][0], 60, short)
             self.assertLess(abs(found[(short, 'on')][1] - found[(short, 'off')][1]), 5000, short)
         print('yaw rows steady B/s and fixed burst B: %s' % found)
@@ -332,8 +393,8 @@ class ChanRows(unittest.TestCase):
             self.assertGreater(rates[name][2], 5, name)    # the rows are really written
             self.assertLess(rates[name][2], 15, name)      # design: ~10 B/s (20 s cadence)
         print('chan rows log rate (before, after, added B/s): %s' % rates)
-        self.assertLess(rates['drive'][1], 2048 * 0.97)
-        self.assertLess(rates['long'][1], 2048 * 0.97)
+        self.assertLess(rates['drive'][1], QUIET_LIMIT_B_S)
+        self.assertLess(rates['long'][1], QUIET_LIMIT_B_S)
         self.assertLess(rates['stopgo'][1], 2048)
         found = {}
         for state in ('on', 'off'):
@@ -341,7 +402,7 @@ class ChanRows(unittest.TestCase):
             steady = (b['total_bytes'] - a['total_bytes']) / float(b['seconds'] - a['seconds'])
             found[state] = (round(steady, 1), round(a['total_bytes'] - steady * a['seconds']))
         print('chan rows steady B/s and fixed burst B: %s' % found)
-        self.assertLess(found['on'][0], 2048 * 0.97)
+        self.assertLess(found['on'][0], QUIET_LIMIT_B_S)
         self.assertLess(abs(found['on'][1] - found['off'][1]), 5000)
 
     def test_rows(self):
@@ -505,20 +566,22 @@ def without_g3_send(lines, overlaid=None, windows=(), suspended=None):
 class G3SendRows(unittest.TestCase):
     """The product journal path with the G3 tracker restored CARRIED: the
     bearing send on and off (the beta.14 behaviour) on the same synthetic
-    drive (parked at the start, then away; GPS outages every 10 minutes)."""
+    drive (parked at the start, then away; GPS outages every 10 minutes).
+    The GPS lag shift is off here: the comparison turns an overlaid send back
+    into the stock send, and with the shift the same send would be a moved fix
+    (a row of another class). The two together: test_position_shift bearing."""
 
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='mx5dr-g3-send-')
         cls.runs = {}
+        common = ('--nofix', '0', '--g3', 'on', '--position-shift', 'off', '--g3-send')
         for profile in ('full', 'persistent'):
             for state in ('on', 'off'):
                 directory = os.path.join(cls.tmp.name, '%s-%s' % (profile, state))
-                cls.runs[(profile, state)] = run(profile, directory, 1300,
-                                                 extra=('--nofix', '0', '--g3', 'on', '--g3-send', state)) + (directory,)
+                cls.runs[(profile, state)] = run(profile, directory, 1300, extra=common + (state,)) + (directory,)
         directory = os.path.join(cls.tmp.name, 'conflict')
-        cls.runs['conflict'] = run('full', directory, 120, extra=('--nofix', '0', '--g3', 'on', '--g3-send', 'on',
-                                                                  '--g3-heading', '180')) + (directory,)
+        cls.runs['conflict'] = run('full', directory, 120, extra=common + ('on', '--g3-heading', '180')) + (directory,)
 
     @classmethod
     def tearDownClass(cls):
@@ -654,7 +717,8 @@ class DriveRows(unittest.TestCase):
         fix1 = [r['d'] for r in on if r['kind'] == 'fix1']
         self.assertTrue(all(audit.drive_row_valid(r) for r in on if r['kind'] in DRIVE_KINDS))
         self.assertTrue(all(d[4] > 5 / 3.6 * 1000 or d[11] > 50 for d in fix1))
-        self.assertTrue(all(len(json.dumps(dict(kind='fix1', d=d), separators=(',', ':'))) < 120 for d in fix1))
+        # 120 before the GPS lag shift; its five values (here at most 18 characters) on top.
+        self.assertTrue(all(len(json.dumps(dict(kind='fix1', d=d), separators=(',', ':'))) < 140 for d in fix1))
         # One exit_jump per GPS outage of the synthetic drive, each after a replacement.
         outages = self.runs[('drive', 'on')][0]['outages']
         exits = [r for r in on if r['kind'] == 'exit_jump']

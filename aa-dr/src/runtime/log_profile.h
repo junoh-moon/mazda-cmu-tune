@@ -7,7 +7,10 @@
 //  * always written: boot/shadow_boot/lifecycle rows, every beta_state,
 //    beta_anchor, beta_reverse_latch, beta_hold and beta_session_storage row,
 //    every SEND with choice != ORIGINAL and the first LOCATION of each loss
-//    (loss_first), POSITION rows of the BETA candidate
+//    (loss_first), except a fix that the GPS lag shift moved and nothing else
+//    changed (choice 9, class FIX, sent: nearly every send of a drive; it is
+//    RAW context like the stock LOCATION it replaces, counted in the digest's
+//    send_changed, and its move is in the fix1 row), POSITION rows of the BETA candidate
 //    classes (LOST, NO_FIX) and every POSITION whose class changed. Other
 //    POSITION rows (FIX) are RAW context (window/raw period below); while
 //    BETA is live (last beta_state not DISABLED/FAULT) and the journal lag
@@ -271,7 +274,14 @@ public:
         if(o.kind==adapter::Observation::SEND) {
             ++sends_;if(o.result)++send_nonzero_;
             ++send_types_[o.type<TYPE_SLOTS-1?o.type:TYPE_SLOTS-1];
-            if(o.choice!=adapter::ORIGINAL) { ++send_changed_;keep(s,emit,context);return; }
+            if(o.choice!=adapter::ORIGINAL) {
+                ++send_changed_;
+                // GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): see the list above.
+                if(o.choice==adapter::BETA_POSITION_SHIFT && o.position_class==adapter::POSITION_FIX && !o.result)
+                    raw(s,now,emit,context);
+                else keep(s,emit,context);
+                return;
+            }
             // The first LOCATION of a loss is kept even when it left as stock
             // (validation/STALE_SPEED_2026-11-25.md: once per loss).
             if(o.loss_first) { keep(s,emit,context);return; }

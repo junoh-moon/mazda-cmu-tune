@@ -2076,7 +2076,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         j.filter->set_wheel_episode(navigation.wheel_episode());
       }
       j.observation_line(line,o);
-      if(o.kind==A::Observation::SEND)beta.send(o);
+      if(o.kind==A::Observation::SEND) { beta.send(o);navigation.note_send(o); }
       if(o.kind==A::Observation::SEND && g3.active())g3.location(j,o,g3_send.pending_or_active());
       if(o.kind==A::Observation::SEND && g3_send.active())g3_send.send(j,o,clock_ns(0));
       if(o.kind==A::Observation::POSITION && o.reason==A::CONTEXT_UNAVAILABLE) {

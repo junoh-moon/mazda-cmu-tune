@@ -5150,6 +5150,10 @@ FIX1_FIELDS_V107 = FIX1_FIELDS + ("front_diff", "rear_diff")
 # The stale speed check (validation/STALE_SPEED_2026-11-25.md) appends the
 # band and the wheel speed of the fix's check (km/h x 10, -1 none).
 FIX1_FIELDS_STALE = FIX1_FIELDS_V107 + ("band_lo_kmh_e1", "band_hi_kmh_e1", "wheel_now_kmh_e1")
+# The GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md) appends, when it
+# looked at the fix's LOCATION, the send row's "ps" (source 0..3, age ms, why)
+# and the sent coordinates minus the stock ones (1e-7 deg).
+FIX1_FIELDS_SHIFT = FIX1_FIELDS_STALE + ("shift_source", "shift_age_ms", "shift_why", "shift_dlat_e7", "shift_dlon_e7")
 EXIT_V107_NUMBERS = ("wheel_brg", "gyro_brg", "wheel_dbrg", "gyro_dbrg")
 EXIT_NUMBERS = ("along_m", "cross_m", "sent_brg", "fix_brg", "dbrg", "sent_kmh", "fix_kmh", "sent_acc", "fix_acc",
                 "honest", "r2_kmh")
@@ -5171,12 +5175,18 @@ def drive_row_valid(row):
     if kind == "fix1":
         d = row.get("d")
         if (not isinstance(d, list) or len(d) not in (len(FIX1_FIELDS), len(FIX1_FIELDS_V107),
-                                                      len(FIX1_FIELDS_STALE)) or
+                                                      len(FIX1_FIELDS_STALE), len(FIX1_FIELDS_SHIFT)) or
                 not all(integer(v) for v in d)):
             return False
-        f = dict(zip(FIX1_FIELDS_STALE, d))
-        if len(d) == len(FIX1_FIELDS_STALE) and not all(-1 <= f[k] <= 9999 for k in FIX1_FIELDS_STALE[-3:]):
+        f = dict(zip(FIX1_FIELDS_SHIFT, d))
+        if len(d) >= len(FIX1_FIELDS_STALE) and not all(-1 <= f[k] <= 9999 for k in FIX1_FIELDS_STALE[-3:]):
             return False
+        if len(d) == len(FIX1_FIELDS_SHIFT):
+            moved = f["shift_dlat_e7"] != 0 or f["shift_dlon_e7"] != 0
+            if not (f["shift_source"] in (0, 1, 2, 3) and 0 <= f["shift_age_ms"] <= 99999 and
+                    0 <= f["shift_why"] <= POSITION_SHIFT_WHY_MAX and abs(f["shift_dlat_e7"]) <= 999999 and
+                    abs(f["shift_dlon_e7"]) <= 999999 and not (moved and f["shift_source"] == 0)):
+                return False
         return (0 <= f["t_ms"] < 2**63 and f["mode"] in (1, 2, 3) and abs(f["lat_e7"]) <= 900000000 and
                 abs(f["lon_e7"]) <= 1800000000 and -1 <= f["bearing_e6"] < 360000000 and
                 f["speed_mm_s"] >= -1 and f["accuracy_mm"] >= -1 and -1 <= f["satellites"] <= 255 and
@@ -5201,6 +5211,9 @@ def drive_row_valid(row):
             wd = row["wd"]
             if not (isinstance(wd, list) and len(wd) == 2 and integer(wd[0]) and wd[1] in EXIT_WITHDRAW_REASONS):
                 return False
+        # GPS lag shift: jump_m ends at the fix as it was sent; this is the distance to its stock coordinates.
+        if "stock_jump_m" in row and not bounded_number(row["stock_jump_m"], 0, 1e9):
+            return False
         if "map" in row and not (row["map"] == 1 and type(row["map"]) is int and
                                  row.get("map_rel") in EXIT_MAP_RELEASES and
                                  bounded_int(row.get("map_rel_ms"), 0, 2**63-1) and
@@ -5266,7 +5279,7 @@ def drive_report(rows):
                           dbrg=r["dbrg"], reported_acc=r["sent_acc"], fix_acc=r["fix_acc"], honest=r["honest"],
                           r1=r["r1"], r1_parts=[r["r1_acc"], r["r1_dt"], r["r1_dist"], r["r1_speed"]],
                           r2=r["r2"], r2_kmh=r["r2_kmh"],
-                          **{k: r[k] for k in ("dr", "wd") if k in r},
+                          **{k: r[k] for k in ("dr", "wd", "stock_jump_m") if k in r},
                           **({k: r[k] for k in EXIT_V107_NUMBERS + ("wheel_steps", "gyro_steps")}
                              if r["schema"] == 2 else {}),
                           **({k: r[k] for k in ("map", "map_rel", "map_rel_ms") + EXIT_MAP_NUMBERS}

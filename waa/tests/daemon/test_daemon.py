@@ -1516,7 +1516,15 @@ class Trial(unittest.TestCase):
             # thread had exited (resources.c receiver_lookup_poll: pthread_tryjoin_np busy, the queued lookup
             # waits for the next pass). Take that pass while the reader is still held, on every run.
             self.advance(.1)
-        wait_for(lambda: opens.read_text().splitlines().count(str(table)) == 2)
+
+        def queued_lookup_started():
+            # the daemon joins the old reader and starts the queued one at a loop pass after the reader exited:
+            # wake it (no clock step) until it has
+            if opens.read_text().splitlines().count(str(table)) == 2:
+                return True
+            self.request_advance(0)
+            return False
+        wait_for(queued_lookup_started)
         self.advance(1)
         self.advance(60)
         self.logged("resources sample=minute")

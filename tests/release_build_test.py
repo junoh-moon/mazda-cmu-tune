@@ -131,6 +131,18 @@ with tempfile.TemporaryDirectory() as t:
     write('car/touch.sh', 'edited\n')
     check('tree state: an edit is dirty', 'car/touch.sh' in rb.tree_state())
     g('checkout', '--', 'car/touch.sh')
+    def since(tag):
+        try:
+            return rb.changed_since(tag)
+        except Exception as e:
+            return 'error: %r' % e
+    check('changed since v1.1.0: nothing', since('v1.1.0') == {'CMU TUNE': False, 'AA DR': False})
+    write('car/touch.sh', 'v1\n')
+    g('commit', '-qam', 'cmu change')
+    check('changed since v1.1.0: CMU TUNE', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': False})
+    write('aa-dr/src/core.c', 'int z;\n')
+    g('commit', '-qam', 'aa-dr change')
+    check('changed since v1.1.0: both', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
 
 # the numbering rule (README.md "시험판"): official releases X.Y.Z carry official component
 # versions; a test build is <newest release>.<n> and its components are test numbers or unchanged
@@ -140,7 +152,7 @@ check('official release with a test CMU TUNE: refused', 'CMU TUNE 1.2.16.1' in v
 check('official release with a test AA DR: refused', 'AA DR 1.0.25.1' in vr('1.6.16', '1.6.15', '1.2.17', '1.2.16', '1.0.25.1', '1.0.25'))
 check('test build with test or unchanged components: ok',
       vr('1.6.15.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25') == ''
-      and vr('1.6.15.2', '1.6.15', '1.2.16', '1.2.16', '1.0.25.1', '1.0.25') == '')
+      and vr('1.6.15.2', '1.6.15', '1.2.16', '1.2.16', '1.0.25.2', '1.0.25') == '')
 check('test build not on the newest release: refused', 'v1.6.15' in vr('1.6.14.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25'))
 check('test build taking an official CMU TUNE number: refused', 'CMU TUNE 1.2.17' in vr('1.6.15.1', '1.6.15', '1.2.17', '1.2.16', '1.0.25', '1.0.25'))
 check('test build taking an official AA DR number: refused', 'AA DR 1.0.26' in vr('1.6.15.1', '1.6.15', '1.2.16.1', '1.2.16', '1.0.26', '1.0.25'))
@@ -152,7 +164,7 @@ check('test build with AA DR testing the next official number: refused',
       'AA DR 1.0.26.1' in vr('1.6.14.1', '1.6.14', '1.2.16', '1.2.16', '1.0.26.1', '1.0.25'))
 check('test build with both components on their v1.6.14 numbers: ok',
       vr('1.6.14.1', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25.1', '1.0.25') == ''
-      and vr('1.6.14.2', '1.6.14', '1.2.16.10', '1.2.16', '1.0.25', '1.0.25') == '')
+      and vr('1.6.14.10', '1.6.14', '1.2.16.10', '1.2.16', '1.0.25', '1.0.25') == '')
 # official numbers never skip: the unified number follows the newest tag, each changed component
 # follows its number there, an unchanged one keeps it; next = patch + 1, or a minor or major bump
 # with the lower parts 0
@@ -200,6 +212,25 @@ for v, good in (('1.0.25', True), ('1.0.26', True), ('1.1.0', True), ('2.0.0', T
     r = safe(lambda: rb.component_rule('AA DR', v, '1.0.25'))
     check('AA DR %s after v1.6.14 (1.0.25): %s' % (v, 'ok' if good else 'refused'),
           r == '' if good else (r.startswith('AA DR %s ' % v) and not r.startswith('error')))
+
+# review 2026-12-10 (third round): a test build X.Y.Z.N numbers each component changed since the newest
+# tag <its number there>.N with the same N, so a second test build never repeats a component number
+# the car already holds; an unchanged component keeps its number
+check('test build 1.6.14.2 repeating CMU TUNE 1.2.16.1: refused',
+      'CMU TUNE 1.2.16.1' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.1', '1.2.16', '1.0.25', '1.0.25')))
+check('test build 1.6.14.2 repeating AA DR 1.0.25.1: refused',
+      'AA DR 1.0.25.1' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.1', '1.0.25')))
+both = {'CMU TUNE': True, 'AA DR': False}
+check('test build 1.6.14.2, CMU TUNE changed as 1.2.16.2, AA DR unchanged as 1.0.25: ok',
+      safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25', '1.0.25', changed=both)) == '')
+check('test build with a changed CMU TUNE kept at 1.2.16: refused',
+      'CMU TUNE 1.2.16 ' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16', '1.2.16', '1.0.25', '1.0.25', changed=both)))
+check('test build with an unchanged AA DR numbered 1.0.25.2: refused',
+      'AA DR 1.0.25.2' in safe(lambda: vr('1.6.14.2', '1.6.14', '1.2.16.2', '1.2.16', '1.0.25.2', '1.0.25', changed=both)))
+check('AA DR test number on an unchanged AA DR: refused',
+      safe(lambda: rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=False)).startswith('AA DR 1.0.25.1 '))
+check('AA DR test number on a changed AA DR: ok',
+      safe(lambda: rb.component_rule('AA DR', '1.0.25.1', '1.0.25', changed=True)) == '')
 
 print(f'{ok}/{ok + bad} passed')
 sys.exit(1 if bad else 0)

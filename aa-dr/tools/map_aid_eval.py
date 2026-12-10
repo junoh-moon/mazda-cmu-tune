@@ -538,7 +538,9 @@ class Heading:
 
 def run_guarded(ch, s0, t0, steps, sensor, limit, trace=None):
     """TAN with the yaw-mismatch release and the sensor heading past the
-    chain end. steps: metres per STEP_S from t0. Returns the end (x, y), the
+    chain end, as the product (pipeline.cpp tunnel_steer): after a release
+    the sensor-only heading itself, past the end the last tangent turned by
+    the sensor. steps: metres per STEP_S from t0. Returns the end (x, y), the
     end heading, the end s and what the rule did. trace collects (t, x, y)."""
     x = y = 0.0
     s, t = s0, t0
@@ -566,7 +568,7 @@ def run_guarded(ch, s0, t0, steps, sensor, limit, trace=None):
             dev = (sensor.at(t) - sensor.at(tw)) - ang(ch.tangent(s) - ch.tangent(sw))
             info["max_dev"] = max(info["max_dev"], abs(dev))
             if abs(dev) > limit:
-                anchor = (ch.tangent(sw) + sensor.at(t) - sensor.at(tw), sensor.at(t))
+                anchor = (sensor.at(t), sensor.at(t))
                 info["released_s"] = round(t - t0, 1)
                 info["release_dev"] = round(dev, 1)
     return (x, y), h % 360.0, s, info

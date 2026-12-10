@@ -390,6 +390,16 @@ class BinImageTest(unittest.TestCase):
 
 
 class EvaluatorTest(unittest.TestCase):
+    def test_yaw_release_returns_to_the_sensor_heading(self):
+        # Like the product (pipeline.cpp tunnel_steer, TUNNEL_FREE): after the
+        # 20 deg release the heading is the sensor-only heading itself, not
+        # the window-start tangent plus the sensor turn since then.
+        ch = M.Chain(dict(pts=[[370000000, 1270000000], [370100000, 1270000000]]), (37.0, 127.0))
+        sensor = M.Heading([(0.0, 10.0), (2.9, 10.0), (3.0, 40.0), (30.0, 40.0)])
+        _, h, _, info = M.run_guarded(ch, 0.0, 0.0, [1.0] * 200, sensor, 20.0)
+        self.assertEqual(info["released_s"], 3.0)
+        self.assertAlmostEqual(h, 40.0, places=6)
+
     def test_straight_tunnel_offset_kept(self):
         net = Net()
         net.way(1, line(0, 0, 0, 800), oneway="yes")

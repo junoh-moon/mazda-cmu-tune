@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
-"""End-to-end emulation of a car for a unified release ZIP: the two upgrade cases of a release.
+"""End-to-end emulation of a car for a unified release ZIP: the two upgrade cases of a release, and
+one short case for a start neither of them has.
 
   stock     a clean stock car -> the release
   previous  a clean stock car -> the previous official release -> the release
+  partial   a stock car with AA TOUCH already there and touch while driving half set -> the
+            release's INSTALL only (the real TouchTune must finish it)
 
 The clean stock car is a full copy of the stock NA 74.00.324A rootfs with nothing on the persistent
 partitions and the factory NVRAM: no trace of AA DR, CMU TUNE, AA TOUCH or TouchTune. It is the
 owner's car with those traces removed: the car's own export of 2026-10-25 (sm files with the AA
 TOUCH lines, autostart with AA DR's two blocks) without them is the stock root's files byte for
-byte, which the start checks. The previous official release is the newest release tag vX.Y.Z
-below the release's own number (a test build X.Y.Z.N is never one), and its ZIP is the one GitHub
-published (tools/release_build.py previous_release_zip: kept in out/previous-release once
-fetched). No list of earlier releases is kept by hand.
+byte, which the start checks. The previous official release is the highest vX.Y.Z below the
+release's own number among the releases GitHub lists as published (no draft, no prerelease; a test
+build X.Y.Z.N is never one), and its ZIP is the one GitHub published, stating that number itself
+(tools/release_build.py previous_release_zip: kept in out/previous-release once fetched). No list
+of earlier releases is kept by hand. When the release carries nothing newer than the previous one
+(only the packaging changed), the first screen offers no INSTALL: then nothing on the car may
+change and nothing restarts.
+
+The partial car is the owner's car as it was before the first unified release: AA TOUCH installed
+(the three lines of the car's own sm files), and of touch while driving only the LVDS speed lock
+turned off in the stock diagnostic menu, with Common.js stock and the BCM key never created (the
+car's own touch log of 2026-11-06: "DRIVE_TOUCH|off Common.js=stock bus=enable lvds=disable").
 
 Car side runs exactly as shipped: the release ZIP's files, the CMU's own BusyBox 1.19 (ash, awk,
 sed, md5sum ... every applet) and openssl under qemu-arm, the real mazda-aa-dr scripts (trial,
@@ -21,9 +32,15 @@ the release's own installer.
 Stand-ins (things a PC cannot run as on the car), each said in the report:
   - jci-dialog: answers from a script, logs every screen
   - dbus-send (SafeReboot): logs the request
-  - mx5dr-guard: the same source built with MX5DR_GUARD_TESTING (the production build refuses a
-    non-root user); the boot is emulated as autostart does it: enable after menu 1, then
+  - mx5dr-guard at a start: the same source built with MX5DR_GUARD_TESTING (the production build
+    refuses a non-root user); the boot is emulated as autostart does it: enable after menu 1, then
     select on the next boot
+  - mx5dr-guard as touch.sh reads it (the wireless state): the installed file itself, the release's
+    production ARM build, never replaced. This emulation's shell starts host programs only, so the
+    stick's touch.sh gets one word in front of that one call (put_usb), a launcher that runs the
+    installed file as on the car: as root with the car root as / (PRoot, qemu-arm). The two boot
+    records it reads name the trial under the fixture root, because the testing build wrote them;
+    the launcher shows it copies that name the trial as on the car (/tmp/mx5dr-trial-...)
   - sha256: the CMU has no sha256sum, so AA DR uses its ARM helper; here a sha256sum is on PATH
   - TouchTune runs for real with its own root prefix (MZD_ROOT); its NVRAM setters are the stock
     /jci/scripts ones with the /sys path moved under the car root; `mount -o rw|ro,remount /` edits
@@ -36,14 +53,15 @@ Pre-release check (run by release.sh unified, once per case; README.md "릴리�
 private inputs under private/ and aa-dr/private-data/ (not in Git); without them it says SKIP and
 exits 0. On the clean car INSTALL adds all four parts and TouchTune runs; after the previous
 release they are there already, and the release updates what it carries newer.
-Usage: python3 tests/e2e_release_test.py <release ZIP> stock|previous [work dir]
+Usage: python3 tests/e2e_release_test.py <release ZIP> stock|previous|partial [work dir]
 """
-import contextlib, hashlib, os, shutil, subprocess, sys, tempfile, time, zipfile
+import hashlib, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-if len(sys.argv) not in (3, 4) or sys.argv[2] not in ('stock', 'previous'):
+if len(sys.argv) not in (3, 4) or sys.argv[2] not in ('stock', 'previous', 'partial'):
     sys.exit(__doc__.strip().splitlines()[-1])
+CASE = sys.argv[2]
 REL_ZIP = Path(sys.argv[1]).resolve()          # e.g. out/release-v1.1.1/mazda-cmu-tune-v1.1.1.zip
 def zip_version(z):   # the CMU TUNE in a release ZIP
     with zipfile.ZipFile(z) as f:
@@ -58,19 +76,19 @@ def at_version(z):   # the oem-aa-mod package in a release ZIP ('' when it has n
         return f.read('third_party/oem-aa-mod/SOURCE.txt').decode().split()[1]
 NEW, DR_NEW, AT_NEW = zip_version(REL_ZIP), dr_version(REL_ZIP), at_version(REL_ZIP)
 WORK = Path(sys.argv[3] if len(sys.argv) == 4 else tempfile.mkdtemp(prefix='cmutune-e2e-')).resolve()
-# E2E_ROOTFS, E2E_EXPORT, E2E_QEMU: the private inputs when they are elsewhere (release.sh sets them)
+# E2E_ROOTFS, E2E_EXPORT, E2E_QEMU, E2E_PROOT: the private inputs when they are elsewhere (release.sh sets them)
 ROOTFS = Path(os.path.abspath(os.environ.get('E2E_ROOTFS') or REPO / 'private/firmware/na-74.00.324A/rootfs'))
 EXPORT = Path(os.path.abspath(os.environ.get('E2E_EXPORT') or REPO / 'aa-dr/private-data/vehicle-logs/cmu-20261025/logs'))
 QEMU = Path(os.path.abspath(os.environ.get('E2E_QEMU') or REPO / 'private/tools/qemu/bin/qemu-arm'))
-missing = [str(p) for p in (ROOTFS / 'bin/busybox', EXPORT / 'jci/sm/sm.conf', QEMU) if not p.exists()]
+PROOT = Path(os.path.abspath(os.environ.get('E2E_PROOT') or REPO / 'private/tools/qemu/root/usr/bin/proot'))
+missing = [str(p) for p in (ROOTFS / 'bin/busybox', EXPORT / 'jci/sm/sm.conf', QEMU, PROOT) if not p.exists()]
 if missing:
     print('SKIP: private inputs missing: ' + ', '.join(missing)); sys.exit(0)
 PREV_ZIP = None   # the previous official release, found from the release's own number
-if sys.argv[2] == 'previous':
+if CASE == 'previous':
     sys.path.insert(0, str(REPO / 'tools'))
     import release_build
-    with zipfile.ZipFile(REL_ZIP) as f:
-        number = dict(l.split('=', 1) for l in f.read('cmutune/build-info.txt').decode().splitlines())['release']
+    number = release_build.zip_release(REL_ZIP)
     PREV_ZIP = Path(release_build.previous_release_zip(number, REPO / 'out/previous-release'))
     OLD, DR_OLD, AT_OLD = zip_version(PREV_ZIP), dr_version(PREV_ZIP), at_version(PREV_ZIP)
     print(f'previous official release of {number}: {PREV_ZIP.name} (CMU TUNE {OLD}, AA DR {DR_OLD}, oem-aa-mod {AT_OLD})', flush=True)
@@ -85,6 +103,11 @@ def sh(cmd, **kw):
 
 def md5(p):
     return hashlib.md5(Path(p).read_bytes()).hexdigest()
+
+def finish():
+    bad = [n for okk, n in results if not okk]
+    print(f'\n{len(results) - len(bad)}/{len(results)} passed')
+    sys.exit(1 if bad else 0)
 
 # ---------------------------------------------------------------- tools
 if WORK.exists():
@@ -220,6 +243,10 @@ def put_usb(zip_path):
     new = hashlib.sha256(ins.read_bytes()).hexdigest()
     sums.write_text(''.join((new + '  install.sh\n') if l.split()[1:] == ['install.sh'] else l + '\n'
                             for l in sums.read_text().splitlines()))
+    # touch.sh starts the installed guard through the launcher (GUARD_RUN): the one edited word
+    tch = USB / 'cmutune/touch.sh'
+    t = tch.read_text(); assert t.count(GUARD_CALL) == 1
+    tch.write_text(t.replace(GUARD_CALL, GUARD_CALL.replace('"$g"', f'"{GUARD_RUN}" "$g"')))
 
 def run_touch(*answers, label):
     DLOG.write_text(''); ANS.write_text(''.join(f'{a}\n' for a in answers))
@@ -295,6 +322,24 @@ check('start: clean stock car (nothing on the persistent partitions but the stoc
       not any((F / 'data_persist').iterdir()) and [str(q.relative_to(F / 'data')) for q in (F / 'data').rglob('*')] == ['log', 'log/syslog-ng.conf']
       and all('/data_persist/' not in (F / n).read_text() for n in SM_FILES) and 'MX5DR' not in (F / 'usr/bin/autostart').read_text()
       and 'MZD_TOUCH_WHILE_DRIVING' not in cj.read_text() and not any((nv / 'keys').iterdir()))
+if CASE == 'partial':
+    # AA TOUCH as on the owner's car: its lines in the car's own sm files, its files as the release has them
+    for n in SM_FILES:
+        shutil.copy(EXPORT / n, F / n)
+    oa.mkdir()
+    with zipfile.ZipFile(REL_ZIP) as z:
+        for m in z.namelist():
+            if m.startswith('third_party/oem-aa-mod/') and m.endswith('.so'):
+                (oa / Path(m).name).write_bytes(z.read(m))
+            if m == 'third_party/oem-aa-mod/resources/libpatch.conf':
+                (oa / 'libpatch.conf').write_bytes(z.read(m))
+            if m.startswith('third_party/oem-aa-mod/resources/aap_system_attributes'):
+                (F / 'etc' / Path(m).name).write_bytes(z.read(m))
+    # touch while driving half set: only the diagnostic menu's LVDS key; Common.js stock, no BCM key
+    (nv / 'keys/lvds_speed_restriction').write_text('disable\n')
+    check('start (partial): AA TOUCH there (three lines in sm.conf), Common.js stock, LVDS key disable, BCM key not created',
+          (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3 and md5(cj) == STOCK_COMMON
+          and [q.name for q in (nv / 'keys').iterdir()] == ['lvds_speed_restriction'])
 # what REMOVE leaves (AA TOUCH stays): the stock sm.conf with the AA TOUCH lines, as on the owner's car
 SM_CAR = md5(EXPORT / 'jci/sm/sm.conf')
 VP = F / 'jci/vui/plugins'   # the satellite radio's two voice plugins (CMU TUNE item xmvoice renames them)
@@ -309,20 +354,40 @@ RADIO0 = [md5(p) for p in RADIO_SCRIPTS]
 WG = F / 'data_persist/mx5-aa-dr/guard'
 
 
-@contextlib.contextmanager
-def readable_guard():
-    """touch.sh reads the wireless state from the installed guard. That is the production ARM build:
-    it refuses a non-root user, and this emulation's shell cannot start an ARM program anyway, so a
-    run without this reads "unusable". For the runs that read it, the installed file is a wrapper
-    around GUARD (the same guard.cpp, the testing build every boot() here uses); the installed bytes
-    are put back right after (unless the run installed its own, as REINSTALL does)."""
-    g = WG / 'mx5dr-guard'; keep = g.read_bytes(); mode = g.stat().st_mode
-    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
-    try:
-        yield
-    finally:
-        if g.exists() and g.read_text(errors='replace').startswith('#!/bin/sh\nexec '):
-            g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
+def car_files():
+    """What an INSTALL leaves on the car for good, as md5 per file: the OEM files the parts edit, each
+    part's version record, the installed guard, AA TOUCH's files and the speed-restriction keys."""
+    files = [F / n for n in (*SM_FILES, 'usr/bin/autostart')] + [
+        cj, *BINS.values(), *RADIO_SCRIPTS, *sorted(VP.glob('*')), F / 'data_persist/cmu-tune/installed-version',
+        F / 'data_persist/mx5-aa-dr/installed.txt', WG / 'mx5dr-guard', *sorted(oa.glob('*')), *sorted((nv / 'keys').iterdir())]
+    return {str(q.relative_to(F)): md5(q) for q in files if q.is_file()}
+
+
+# touch.sh reads the wireless state from the installed guard (car/touch.sh waa_read). That file stays
+# as the release installed it; GUARD_RUN, put in front of that call on the stick (put_usb), runs it
+# as on the car: as root, the car root as /. Its two boot records come from the testing build that
+# emulates the start here and name the trial under the fixture root, which the production build
+# calls invalid (run of 2026-12-10 on v1.6.14's guard: verify=state_invalid; with the path as on
+# the car every status line equals the testing build's), so it reads copies with the car's path.
+GUARD_RUN = WORK / 'guard-run'
+GUARD_RUN.write_text(f'''#!/bin/sh
+PATH=/usr/bin:/bin; g=$1; shift
+v={WORK}/guard-records; rm -rf "$v"; mkdir "$v"; b=
+for n in persist-state waa-last; do
+    [ -f "{WG}/$n" ] || continue
+    sed 's|={F}/tmp/mx5dr-trial-|=/tmp/mx5dr-trial-|' "{WG}/$n" > "$v/$n"
+    b="$b -b $v/$n:/data_persist/mx5-aa-dr/guard/$n"
+done
+PROOT_NO_SECCOMP=1 exec {PROOT} -0 -q {QEMU} -b /dev/null -w / -r {F} $b "${{g#{F}}}" "$@"
+''')
+GUARD_RUN.chmod(0o755)
+GUARD_CALL = 'W_STATUS=$(MX5DR_GUARD_ROOT=$ROOT "$g" status 2>/dev/null)'
+
+
+def guard_as_shipped(zip_path):
+    """The installed guard is that release's own file, byte for byte, and executable."""
+    with zipfile.ZipFile(zip_path) as z:
+        return (WG / 'mx5dr-guard').read_bytes() == z.read('mx5dr-guard') and os.access(WG / 'mx5dr-guard', os.X_OK)
 
 
 def wireless_start():
@@ -352,9 +417,12 @@ WAS_WIRELESS = (WG / 'waa-on').exists()
 
 # ---------------------------------------------------------------- the new release
 put_usb(REL_ZIP)
-with readable_guard() if WAS_WIRELESS else contextlib.nullcontext():
-    r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')
-if not PREV_ZIP:
+CAR_OLD = car_files()
+r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')
+if CASE == 'partial':
+    check(f'v{NEW} first screen: AA TOUCH installed OK, DRIVE TOUCH not set ADD (the LVDS key alone is not "set")',
+          all('%-12s %-15s %s' % row in d for row in (('AA TOUCH', 'installed', 'OK'), ('DRIVE TOUCH', 'not set', 'ADD'))), d)
+elif not PREV_ZIP:
     check(f'v{NEW} first screen on the clean car: CMU TUNE, AA DR and AA TOUCH not installed, DRIVE TOUCH not set, each ADD',
           all('%-12s %-15s ADD' % row in d for row in (('CMU TUNE', 'not installed'), ('AA DR', 'not installed'),
                                                       ('AA TOUCH', 'not installed'), ('DRIVE TOUCH', 'not set'))), d)
@@ -373,44 +441,63 @@ else:
     else:
         check(f'v{NEW} first screen: AA TOUCH installed OK, DRIVE TOUCH set', 'AA TOUCH     installed' in d and 'DRIVE TOUCH  set' in d, d)
 # AA TOUCH's settings file: kept as it is over an update, the stick's own when INSTALL adds AA TOUCH
-AT_CONF = md5(oa / 'libpatch.conf' if PREV_ZIP else USB / 'third_party/oem-aa-mod/resources/libpatch.conf')
+AT_KEPT = (oa / 'libpatch.conf').exists()
+AT_CONF = md5(oa / 'libpatch.conf' if AT_KEPT else USB / 'third_party/oem-aa-mod/resources/libpatch.conf')
 check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_OLD and not rb.strip())
 if WAS_WIRELESS:
     check(f'v{NEW} first screen: WIRELESS AA on, as v{OLD} left it (a real reading)', 'WIRELESS AA  on' in d and "can't tell" not in d, d)
+    check(f"that reading ran the guard v{OLD} installed: still that release's file byte for byte, and executable", guard_as_shipped(PREV_ZIP))
+# INSTALL is on the first screen when a row ends in ADD, UPDATE or REPAIR (car/touch.sh plan). Only
+# after the previous release can every row be current; a car without it always has something to add.
+OFFERED = not PREV_ZIP or bool(re.search(r'(?:^|\|)(?:CMU TUNE|AA DR|AA TOUCH|DRIVE TOUCH|WIRELESS AA) .* (?:ADD|UPDATE|REPAIR)$',
+                                         d.replace('\\n', '\n'), re.M))
 
-with readable_guard() if WAS_WIRELESS else contextlib.nullcontext():
+if OFFERED:
     r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install')
-check('INSTALL: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
-check(f'INSTALL: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
-check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+    STEP = 'INSTALL'
+    check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+else:
+    # Nothing on the stick is newer than what the car has (a release that changed only its
+    # packaging): no INSTALL on the first screen. ?@INSTALL would press it if it were there.
+    r, d, rb = run_touch('?@INSTALL', '@MORE', '@CLOSE', label=f'v{NEW}-nothing-to-install')
+    STEP = 'no INSTALL'
+    now = car_files()
+    check(f'nothing newer on the stick: no INSTALL offered; the car keeps CMU TUNE {OLD}, AA DR {DR_OLD} and every file, no restart',
+          'NO_ANSWER' not in d and 'NO_LABEL' not in d and now == CAR_OLD and ct_version() == OLD and f'version={DR_OLD}' in installed() and not rb.strip(),
+          f'{sorted(n for n in set(now) | set(CAR_OLD) if now.get(n) != CAR_OLD.get(n))} {rb!r}')
+check(f'{STEP}: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
+check(f'{STEP}: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
 pins = {r: [l.split()[1:] for l in (USB / 'cmutune/recipes' / r).read_text().splitlines() if l.startswith('md5 ')][0] for r in BINS}
-check('INSTALL: the MMUI, CarPlay and USB manager libraries carry their byte edits (each recipe\'s pinned result; each was the pinned stock file)',
+check(f'{STEP}: the MMUI, CarPlay and USB manager libraries carry their byte edits (each recipe\'s pinned result; each was the pinned stock file)',
       all(BIN0[r] == pins[r][0] and md5(p) == pins[r][1] for r, p in BINS.items()), {r: md5(p) for r, p in BINS.items()})
-check('INSTALL: the two XM voice plugins are renamed (same bytes, no .so name left for the voice service)',
+check(f'{STEP}: the two XM voice plugins are renamed (same bytes, no .so name left for the voice service)',
       all(not (VP / f'{n}.so').exists() and md5(VP / f'{n}.cmutune-off') == h for n, h in XM0.items()), sorted(x.name for x in VP.glob('*radio*')))
 RD = F / 'data_persist/cmu-tune/radio'
-check('INSTALL: the Wi-Fi start asks the radio selector; the diagnostic module made from the stock one (pinned md5), the record armed',
+check(f'{STEP}: the Wi-Fi start asks the radio selector; the diagnostic module made from the stock one (pinned md5), the record armed',
       all(md5(p) != m for p, m in zip(RADIO_SCRIPTS, RADIO0)) and (RD / 'pick').exists() and
       md5(RD / 'wl12xx-diag.ko') == [l.split()[2] for l in (USB / 'cmutune/recipes/wl12xx-diag.grow').read_text().splitlines() if l.startswith('md5 ')][0] and
       (RD / 'state').read_text().splitlines()[2:4] == ['out=0', 'retired=-'], sorted(x.name for x in RD.glob('*')))
 rc, res = rebaseline_check()
-check('INSTALL: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
-check('INSTALL: the three AA TOUCH lines in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
+check(f'{STEP}: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+check(f'{STEP}: the three AA TOUCH lines in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
 with zipfile.ZipFile(REL_ZIP) as z:
     new_so = {Path(m).name: hashlib.md5(z.read(m)).hexdigest() for m in z.namelist()
               if m.startswith('third_party/oem-aa-mod/') and m.endswith('.so')}
-check(f'INSTALL: AA TOUCH libraries are {AT_NEW}', len(new_so) == 3 and all(md5(oa / n) == h for n, h in new_so.items()))
-check('INSTALL: AA TOUCH libpatch.conf ' + ('untouched' if PREV_ZIP else "is the stick's"), md5(oa / 'libpatch.conf') == AT_CONF)
-check('INSTALL: TouchTune ' + ('not run (already on)' if DT_BEFORE else 'ran (its own log on the stick)'),
+check(f'{STEP}: AA TOUCH libraries are {AT_NEW}', len(new_so) == 3 and all(md5(oa / n) == h for n, h in new_so.items()))
+check(f'{STEP}: AA TOUCH libpatch.conf ' + ('untouched' if AT_KEPT else "is the stick's"), md5(oa / 'libpatch.conf') == AT_CONF)
+check(f'{STEP}: TouchTune ' + ('not run (already on)' if DT_BEFORE else 'ran (its own log on the stick)'),
       (USB / 'third_party/touchtune/touchtune.log').exists() != DT_BEFORE)
-check('INSTALL: DRIVE TOUCH on (Common.js patched, BCM and LVDS keys disable)',
+check(f'{STEP}: DRIVE TOUCH on (Common.js patched, BCM and LVDS keys disable)',
       'MZD_TOUCH_WHILE_DRIVING' in cj.read_text() and (nv / 'keys/bus_bcm_speed_restriction').read_text().strip() == 'disable'
       and (nv / 'keys/lvds_speed_restriction').read_text().strip() == 'disable', cj.read_text().count('MZD_TOUCH'))
 check('TouchTune kept its backup on the persistent partition', any((F / 'data/touchtune/backups').glob('**/Common.js')))
-check('INSTALL: root read-only again', ' / ext3 ro' in (proc / 'self/mounts').read_text(), (proc / 'self/mounts').read_text())
-boot(enable=False)
-rc, res = rebaseline_check()
-check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+check(f'{STEP}: root read-only again', ' / ext3 ro' in (proc / 'self/mounts').read_text(), (proc / 'self/mounts').read_text())
+if CASE == 'partial':   # the short case ends here: what follows an INSTALL is the two full cases' part
+    finish()
+if OFFERED:
+    boot(enable=False)
+    rc, res = rebaseline_check()
+    check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
 # The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and turns them on,
 # and the start after it is wireless (owner 2026-11-22). Then the owner's real presses: TURN OFF
@@ -424,8 +511,7 @@ if WIRELESS:
           (WG / 'waa-on').exists() and not (WG / 'waa-owner-off').exists())
     check('the start right after INSTALL is wireless, with no further press', wireless_start())
     SM_W, AUTO_W = md5(F / 'jci/sm/sm.conf'), md5(F / 'usr/bin/autostart')
-    with readable_guard():
-        r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
+    r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
     # the screen after the first screen (CMU TUNE 1.2.10 shows a progress line before the first screen)
     dl = [x.lstrip('-') for x in d.split('\n--')]
     fi = next((k for k, x in enumerate(dl) if x.startswith('3-button-dialog|CMU TUNE')), len(dl))
@@ -438,15 +524,15 @@ if WIRELESS:
     check("wireless stick: the status screen is a real reading of a wireless start (not the unsure one)",
           "Can't tell if wireless Android Auto is on" not in sf
           and ('Wireless Android Auto is on' in sf or "Can't tell if wireless Android Auto started" in sf), st)
+    check("the status screen read the guard this release installed: still its file byte for byte, and executable", guard_as_shipped(REL_ZIP))
     check('wireless status run changed nothing: on, sm.conf and autostart as before',
           (WG / 'waa-on').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
           and not rb.strip())
     rc, res = rebaseline_check()
     check('wireless status run: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
     # TURN OFF once (no question), in a start that runs wireless: off at once, RESTART offered
-    with readable_guard():
-        r, d, rb = run_touch('@WIRELESS AA', '@TURN OFF', '@LATER', '@BACK', '@MORE', '@CLOSE',
-                             label=f'v{NEW}-wireless-turn-off')
+    r, d, rb = run_touch('@WIRELESS AA', '@TURN OFF', '@LATER', '@BACK', '@MORE', '@CLOSE',
+                         label=f'v{NEW}-wireless-turn-off')
     flat = d.replace('\\n', ' ')
     check('TURN OFF: one press, off, the owner choice recorded, "Restart now for wired Android Auto?" (LATER)',
           not (WG / 'waa-on').exists() and (WG / 'waa-owner-off').exists() and 'Turn wireless Android Auto off?' not in flat
@@ -457,13 +543,11 @@ else:
     print('     (no wireless parts on this stick: the wireless checks do not apply)', flush=True)
 
 collector_ack()
+r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
 if WIRELESS:
-    with readable_guard():
-        r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
     check('second run: WIRELESS AA off (the owner turned it off), nothing to install', 'WIRELESS AA  off ' in d
           and 'WIRELESS AA  off >' not in d, d)
 else:
-    r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
     check('second run: Everything is up to date', 'Everything is up to date' in d, d)
 logs = sorted(USB.glob('logs-*'))
 check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
@@ -480,11 +564,7 @@ if logs:
 boot(enable=False)
 
 # REINSTALL (an update of what is installed): on a wireless stick it keeps the owner's TURN OFF.
-if WIRELESS:
-    with readable_guard():
-        r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
-else:
-    r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
+r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
 check("REINSTALL: not held for an unreadable guard", "Can't tell" not in d, d)
 check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
 check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
@@ -495,8 +575,7 @@ if WIRELESS:
     check('REINSTALL kept the owner\'s TURN OFF: still off, the start after it not wireless',
           not (WG / 'waa-on').exists() and (WG / 'waa-owner-off').exists() and not wireless_start())
     # TURN ON once (no question): on, RESTART offered in every state; RESTART restarts
-    with readable_guard():
-        r, d, rb = run_touch('@WIRELESS AA', '@TURN ON', '@RESTART', label=f'v{NEW}-wireless-turn-on')
+    r, d, rb = run_touch('@WIRELESS AA', '@TURN ON', '@RESTART', label=f'v{NEW}-wireless-turn-on')
     flat = d.replace('\\n', ' ')
     check('TURN ON: one press, on, the owner record gone, "Restart now to use it?", RESTART restarts',
           (WG / 'waa-on').exists() and not (WG / 'waa-owner-off').exists() and 'Turn wireless Android Auto on?' not in flat
@@ -570,6 +649,4 @@ if WIRELESS:
 rc, res = rebaseline_check()
 check('INSTALL after REMOVE: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
-bad = [n for okk, n in results if not okk]
-print(f'\n{len(results) - len(bad)}/{len(results)} passed')
-sys.exit(1 if bad else 0)
+finish()

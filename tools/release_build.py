@@ -12,7 +12,7 @@ aa-dr: only the "unchanged" path exists. The bundled aa-dr ZIP must be the verif
 of exactly the aa-dr in this tree (make_release_zip.py refuses any drift). Building and gating a
 changed aa-dr in this flow is not implemented yet; until then release aa-dr first.
 """
-import argparse, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, io, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -21,6 +21,7 @@ import make_release_zip as mrz  # noqa: E402
 RELEASE_VERSION = re.compile(r'^\d+\.\d+\.\d+$')
 ZIP_NAME = 'mazda-cmu-tune-v{}.zip'
 RELEASES_URL = 'https://github.com/junoh-moon/mazda-cmu-tune/releases/download'   # release.conf GITHUB_REPO
+RELEASES_API = 'https://api.github.com/repos/junoh-moon/mazda-cmu-tune/releases'   # its list of releases
 
 # Third-party payloads, fetched at build time and pinned by sha256. Nothing of them is kept in Git.
 THIRD_PARTY = [
@@ -159,13 +160,41 @@ def previous_tag(version):
     return 'v' + max(lower, key=key) if lower else None
 
 
+def previous_release(version):
+    """The previous official release, as its tag: the highest vX.Y.Z below this version among the
+    releases GitHub lists as published (not a draft, not a prerelease). Local tags are not asked:
+    a worker can lack the newest one, and a tag exists before its release is published."""
+    key, found, page = mrz.version_key, [], 1
+    while True:
+        url = f'{RELEASES_API}?per_page=100&page={page}'
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                rows = json.load(r)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f'cannot list the published releases: {url}: {e}')
+        found += [r['tag_name'] for r in rows if not r['draft'] and not r['prerelease']
+                  and r['tag_name'][:1] == 'v' and RELEASE_VERSION.match(r['tag_name'][1:])]
+        if len(rows) < 100:
+            break
+        page += 1
+    lower = [t for t in found if key(t[1:]) < key(version)]
+    if not lower:
+        raise SystemExit(f'no published release below {version}')
+    return max(lower, key=lambda t: key(t[1:]))
+
+
+def zip_release(path):
+    """The release number a release ZIP states for itself (cmutune/build-info.txt)."""
+    with zipfile.ZipFile(path) as z:
+        info = z.read('cmutune/build-info.txt').decode().splitlines()
+    return dict(l.split('=', 1) for l in info if '=' in l).get('release')
+
+
 def previous_release_zip(version, cache):
-    """Path of the ZIP the release before this version published (previous_tag's GitHub release
-    asset), for the upgrade test (tests/e2e_release_test.py). Fetched once into the cache
-    directory with the asset's own .sha256; a ZIP that does not match it is refused."""
-    tag = previous_tag(version)
-    if tag is None:
-        raise SystemExit(f'no release tag below {version}')
+    """Path of the ZIP that previous_release(version) published, for the upgrade test
+    (tests/e2e_release_test.py). Fetched once into the cache directory with the asset's own
+    .sha256; a ZIP that does not match it, or that states another release number, is refused."""
+    tag = previous_release(version)
     path = os.path.join(cache, ZIP_NAME.format(tag[1:]))
     for p in (path, path + '.sha256'):
         if os.path.exists(p):
@@ -182,6 +211,8 @@ def previous_release_zip(version, cache):
         os.replace(p + '.partial', p)
     if sha256(open(path, 'rb').read()) != open(path + '.sha256').read().split()[0]:
         raise SystemExit(f'{path} does not match its .sha256')
+    if zip_release(path) != tag[1:]:
+        raise SystemExit(f'{path} states release={zip_release(path)}, not {tag[1:]}')
     return path
 
 

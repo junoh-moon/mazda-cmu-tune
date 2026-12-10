@@ -631,12 +631,14 @@ cmd_unified() {
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-car env "TEST_SHELL=$L/bin/carsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     # the two upgrade cases: a clean stock car, and one that went through the previous official
-    # release first (the test finds it itself: the newest release tag below this version, the ZIP
-    # GitHub published). The work folders hold a copy of the stock root each: one at a time
-    E2E_ROOTFS=$RF E2E_EXPORT=$MX5DR_VEHICLE_EXPORT E2E_QEMU=$QEMU_ARM
-    export E2E_ROOTFS E2E_EXPORT E2E_QEMU
+    # release first (the test finds it itself: the highest published release below this version,
+    # the ZIP GitHub published); then the short case of a car with AA TOUCH and only the LVDS speed
+    # lock off (INSTALL only). The work folders hold a copy of the stock root each: one at a time
+    E2E_ROOTFS=$RF E2E_EXPORT=$MX5DR_VEHICLE_EXPORT E2E_QEMU=$QEMU_ARM E2E_PROOT=$MX5DR_PROOT
+    export E2E_ROOTFS E2E_EXPORT E2E_QEMU E2E_PROOT
     t e2e-stock python3 tests/e2e_release_test.py "$ZIP" stock "$L/e2e-stock"
     t e2e-previous python3 tests/e2e_release_test.py "$ZIP" previous "$L/e2e-previous"
+    t e2e-partial python3 tests/e2e_release_test.py "$ZIP" partial "$L/e2e-partial"
     if [ "$DRY" = 1 ]; then echo "would check: the working tree is still clean and HEAD is still $commit"; return 0; fi
     st=$(git status --porcelain --untracked-files=normal | tr '\n' ';' | cut -c1-100)
     zcheck tree-after "$([ -z "$st" ] && echo 1)" "${st:-clean}"

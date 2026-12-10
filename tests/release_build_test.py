@@ -162,6 +162,13 @@ with tempfile.TemporaryDirectory() as t:
     g('commit', '-qam', 'aa-dr change')
     check('changed since the commit before: the AA DR core file alone', since('HEAD^') == {'CMU TUNE': False, 'AA DR': True})
     check('changed since v1.1.0: both', since('v1.1.0') == {'CMU TUNE': True, 'AA DR': True})
+    # review 2026-12-10: the committed CMU TUNE number in either quote style; anything else is unreadable
+    for line, want in (("VERSION = '1.2.16.1'", '1.2.16.1'), ('VERSION = "1.2.16.1"', '1.2.16.1'),
+                       ("VERSION = '1.2' + '.16.1'", None)):
+        write('tools/build_package.py', line + '\n')
+        g('add', 'tools/build_package.py')
+        g('commit', '-qm', line)
+        check('CMU TUNE number at a commit: %s -> %s' % (line, want), rb.cmutune_version_at('HEAD') == want)
 
 # the numbering rule (README.md "시험판"): official releases X.Y.Z carry official component
 # versions; a test build is <newest release>.<n> and its components are test numbers or unchanged

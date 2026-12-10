@@ -169,7 +169,7 @@ def check_aadr_numbers():
             (work / 'aa-dr/packaging/bundle-version').write_text(bundle + '\n')
             (work / 'tools/release_build.py').write_text(published.replace('\nAA_DR_PUBLISHED = {\n', '\nAA_DR_PUBLISHED = {\n' + ''.join(
                     "    '%s': '%s',\n" % (v, hashlib.sha256(v.encode()).hexdigest()) for v in pins), 1))
-            (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = '[^']*'", "VERSION = '%s'" % cmu,
+            (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = .*$", "VERSION = %s" % (cmu if cmu[0] in '"\'' else "'%s'" % cmu),
                                                                  build_package, 1))
             for f in touch:  # a shipped input changed since the tag
                 (work / f).write_text('changed\n')
@@ -207,21 +207,27 @@ def check_aadr_numbers():
                                         ('1.0.26.1', '1.2.16', False, None), ('1.0.27', '1.2.16', False, None),
                                         ('1.0.25.1', '1.2.16.1', True, None), ('1.0.25.2', '1.2.16.1', False, None),
                                         ('1.0.25.1', '1.2.16.1', True, ('1.2.16.2', '1.0.25.2')),
-                                        ('1.0.25.2', '1.2.16.1', False, ('1.2.16.2', None))):
+                                        ('1.0.25.2', '1.2.16.1', False, ('1.2.16.2', None)),
+                                        # review 2026-12-10: aadr's own preflight check pairs the build
+                                        # commit's numbers too; a double-quoted committed number is read;
+                                        # an unreadable one stops aadr and pin (edit None: no edit)
+                                        ('1.0.25.1', '1.2.16.1', True, ('1.2.16.2', None)),
+                                        ('1.0.25.2', '"1.2.16.1"', False, ('1.2.16.2', None)),
+                                        ('1.0.25.1', "'1.2.16' + '.1'", False, (None, None))):
             case(bundle, cmu=cmu)
-            what = 'AA DR %s, CMU TUNE %s%s' % (bundle, cmu, ' with uncommitted CMU TUNE %s, AA DR %s' % (edit[0], edit[1] or bundle) if edit else '')
-            if edit:  # check reads the working files: its own rows above cover that
-                (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = '[^']*'", "VERSION = '%s'" % edit[0],
+            what = 'AA DR %s, CMU TUNE %s%s' % (bundle, cmu, ' with uncommitted CMU TUNE %s, AA DR %s' % (edit[0] or cmu, edit[1] or bundle) if edit and edit[0] else '')
+            if edit and edit[0]:  # check reads the working files: its own rows above cover that
+                (work / 'tools/build_package.py').write_text(re.sub(r"(?m)^VERSION = .*$", "VERSION = '%s'" % edit[0],
                                                                      (work / 'tools/build_package.py').read_text(), 1))
                 if edit[1]:
                     (work / 'aa-dr/packaging/bundle-version').write_text(edit[1] + '\n')
-            else:
+            elif not edit:
                 rc, out = rs('check')
                 bad = [l for l in out.splitlines() if l.startswith('PROBLEM: AA DR number')]
                 check(not bad if good else bool(bad) and bundle in bad[0],
                       'check: %s after v1.6.14 %s' % (what, 'keeps the number rule' if good else 'is a problem'))
             rc, out = rs('aadr', '--stages', 'zip')
-            check((rc == 0 and '== AA DR %s gates on' % bundle in out) if good else
+            check((rc == 0 and '== AA DR %s gates on' % bundle in out and 'PROBLEM: AA DR number' not in out) if good else
                   (rc != 0 and 'AA DR number' in out and 'gates on' not in out and 'refresh_tunnel_db' not in out),
                   'aadr: %s %s' % (what, 'starts' if good else 'stops before any gate'))
             # pin: a finished gate run of HEAD that built this number

@@ -18,9 +18,9 @@ build X.Y.Z.N is never one), and its ZIP is the one GitHub published, stating th
 of earlier releases is kept by hand. What the release has to update on that car is read from the
 two ZIPs (the CMU TUNE, AA DR and AA TOUCH versions each carries), not from the screen: every newer
 part must be an UPDATE row, INSTALL must be there, and after it the car has exactly the release's
-versions. Only when the release carries nothing newer than the previous one (only the packaging
-changed) may the first screen offer no INSTALL: then nothing on the car may change and nothing
-restarts.
+versions and AA DR's collector is the release's file. Only when the release carries nothing newer
+than the previous one (only the packaging changed) may the first screen offer no INSTALL: then
+nothing on the car may change and nothing restarts.
 
 The partial car is the owner's car as it was before the first unified release: AA TOUCH installed
 (the three lines of the car's own sm files), and of touch while driving only the LVDS speed lock
@@ -312,6 +312,12 @@ def installed():
 def dr_car():   # AA DR's version on the car: the version= line of its install record (car/touch.sh car_version)
     return (re.findall(r'^version=(.*)$', installed(), re.M) or [''])[0]
 
+def collector_new():   # the collector on the car is the one the release carries (the ZIP's own mx5dr-collector.sha256)
+    with zipfile.ZipFile(REL_ZIP) as z:
+        want = z.read('mx5dr-collector.sha256').decode().split()[0]
+    c = F / 'data_persist/mx5-aa-dr/mx5dr-collector'
+    return c.is_file() and hashlib.sha256(c.read_bytes()).hexdigest() == want
+
 def ct_version():
     p = F / 'data_persist/cmu-tune/installed-version'
     return p.read_text().strip() if p.exists() else ''
@@ -429,6 +435,15 @@ if PREV_ZIP:
 WAS_WIRELESS = (WG / 'waa-on').exists()
 
 # ---------------------------------------------------------------- the new release
+def update_row(name, old, new):
+    """The first-screen UPDATE row as car/touch.sh row() prints it: at most 36 columns, so
+    "<old> > <new>" when that fits and only <new> when a test build makes it longer (README.md "시험판")."""
+    text = f'{old} > {new}'
+    if 14 + len(text) + len('UPDATE') > 36:
+        text = new
+    return f'{name:<12} {text:<15} UPDATE'
+
+
 put_usb(REL_ZIP)
 CAR_OLD = car_files()
 r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')
@@ -442,8 +457,11 @@ elif not PREV_ZIP:
 else:
     # the whole row, action word included: a part the release carries newer is an UPDATE, the rest is current
     for name, old, new in (('CMU TUNE', OLD, NEW), ('AA DR', DR_OLD, DR_NEW), ('AA TOUCH', AT_OLD, AT_NEW)):
-        row = (name, f'{old} > {new}', 'UPDATE') if name in MUST else (name, 'installed' if name == 'AA TOUCH' else new, 'OK')
-        check(f'v{NEW} first screen: {" ".join(row)}', '%-12s %-15s %s' % row in d, d)
+        if name in MUST:
+            check(f'v{NEW} first screen: {name} {old} > {new} UPDATE', update_row(name, old, new) in d, d)
+        else:
+            row = (name, 'installed' if name == 'AA TOUCH' else new, 'OK')
+            check(f'v{NEW} first screen: {" ".join(row)}', '%-12s %-15s %s' % row in d, d)
     check(f'v{NEW} first screen: DRIVE TOUCH set OK', '%-12s %-15s %s' % ('DRIVE TOUCH', 'set', 'OK') in d, d)
 # AA TOUCH's settings file: kept as it is over an update, the stick's own when INSTALL adds AA TOUCH
 AT_KEPT = (oa / 'libpatch.conf').exists()
@@ -480,6 +498,7 @@ check(f'{STEP}: the Wi-Fi start asks the radio selector; the diagnostic module m
       md5(RD / 'wl12xx-diag.ko') == [l.split()[2] for l in (USB / 'cmutune/recipes/wl12xx-diag.grow').read_text().splitlines() if l.startswith('md5 ')][0] and
       (RD / 'state').read_text().splitlines()[2:4] == ['out=0', 'retired=-'], sorted(x.name for x in RD.glob('*')))
 check(f'{STEP}: AA DR {DR_NEW}', dr_car() == DR_NEW, installed())
+check(f"{STEP}: the AA DR collector on the car is the release's (mx5dr-collector.sha256)", collector_new())
 rc, res = rebaseline_check()
 check(f'{STEP}: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check(f'{STEP}: the three AA TOUCH lines in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
@@ -503,8 +522,9 @@ if OFFERED:
     boot(enable=False)
     rc, res = rebaseline_check()
     check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
-    check(f"after the restart: the car has exactly the release's CMU TUNE {NEW}, AA DR {DR_NEW} and AA TOUCH {AT_NEW}",
-          ct_version() == NEW and dr_car() == DR_NEW and at_new(), f'{ct_version()!r} {dr_car()!r}')
+    check(f"after the restart: the car has exactly the release's CMU TUNE {NEW}, AA DR {DR_NEW} with its collector, and AA TOUCH {AT_NEW}",
+          ct_version() == NEW and dr_car() == DR_NEW and collector_new() and at_new(),
+          f'{ct_version()!r} {dr_car()!r} collector {collector_new()} AA TOUCH {at_new()}')
 
 # The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and turns them on,
 # and the start after it is wireless (owner 2026-11-22). Then the owner's real presses: TURN OFF

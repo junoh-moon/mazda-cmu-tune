@@ -66,9 +66,6 @@ load_conf() {
     done
     case $ROOT in *[[:space:]]*) ws="${ws:-} (repository root)" ;; esac
     [ -z "${ws:-}" ] || die "paths with spaces or tabs are not supported:$ws"
-    hist=
-    for z in $E2E_HISTORY; do hist="$hist${hist:+ }$(abs "$z")"; done
-    E2E_HISTORY=$hist
     CAR_SM=$MX5DR_VEHICLE_EXPORT/jci/sm
     ARM_CC=$MX5_TOOLCHAIN/${TC_PREFIX}gcc
     PREVIOUS_ZIP=$OUT/mazda-aa-dr-$REL_PREVIOUS_TAG.zip
@@ -246,7 +243,6 @@ cmd_check() {
         elif [ "$(sha "$az")" != "$(cut -c1-64 "$az.sha256")" ]; then bad "$az does not match its .sha256"
         elif [ "$(sha "$az")" != "$(fact pin_sha)" ]; then bad "$az is not the pinned AA DR $BUNDLE_VERSION"
         else ok "AA DR ZIP $az (pinned)"; fi
-        for z in $E2E_HISTORY; do need -f 'e2e history' "$z"; done
         tree=$(fact tree)
         if [ -z "$tree" ]; then ok 'working tree clean'; else bad "working tree is not clean: $tree"; fi
     fi
@@ -634,13 +630,13 @@ cmd_unified() {
     t aatouch-sh sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-car env "TEST_SHELL=$L/bin/carsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
-    # the e2e work folders hold a copy of the stock root each: one at a time
+    # the two upgrade cases: a clean stock car, and one that went through the previous official
+    # release first (the test finds it itself: the newest release tag below this version, the ZIP
+    # GitHub published). The work folders hold a copy of the stock root each: one at a time
     E2E_ROOTFS=$RF E2E_EXPORT=$MX5DR_VEHICLE_EXPORT E2E_QEMU=$QEMU_ARM
     export E2E_ROOTFS E2E_EXPORT E2E_QEMU
-    t e2e-chain python3 tests/e2e_release_test.py "$ZIP" "$(printf '%s' "$E2E_HISTORY" | tr ' ' ',')" "$L/e2e"
-    # shellcheck disable=SC2086 # the first entry of the list
-    set -- $E2E_HISTORY
-    t e2e-from-first python3 tests/e2e_release_test.py "$ZIP" "$1" "$L/e2e077"
+    t e2e-stock python3 tests/e2e_release_test.py "$ZIP" stock "$L/e2e-stock"
+    t e2e-previous python3 tests/e2e_release_test.py "$ZIP" previous "$L/e2e-previous"
     if [ "$DRY" = 1 ]; then echo "would check: the working tree is still clean and HEAD is still $commit"; return 0; fi
     st=$(git status --porcelain --untracked-files=normal | tr '\n' ';' | cut -c1-100)
     zcheck tree-after "$([ -z "$st" ] && echo 1)" "${st:-clean}"

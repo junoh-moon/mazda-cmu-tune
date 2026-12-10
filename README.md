@@ -157,7 +157,7 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 빌드 없는 `pack`에서는 실제 ARM 해시 도구가 필요한 대용량 USB 사례만 건너뛸 수 있습니다.
 빌드가 있는 묶음에서는 그 사례도 실행하며 건너뛴 시험이 있으면 실패합니다. G10 장시간
 실행, 전체 ARM 시험과 전원 차단 지점, 실제 이전 버전과의 주행 재생, 완성된 ZIP의 검증과
-업그레이드 이력은 릴리즈 단계에서 확인합니다.
+업그레이드 시험(순정 차, 직전 릴리즈를 거친 차)은 릴리즈 단계에서 확인합니다.
 
 ## 릴리즈 절차
 
@@ -183,7 +183,7 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 - `aadr`는 다른 단계보다 먼저 터널 DB를 그때의 최신 OSM으로 다시 만듭니다(`aa-dr/tools/refresh_tunnel_db.sh`, 설명은 [aa-dr/tools/README_MAP_AID.md](aa-dr/tools/README_MAP_AID.md)). AA DR 게이트 단계와 판정 규칙은 [aa-dr/tests/gates/README_KO.md](aa-dr/tests/gates/README_KO.md)에 있습니다. AA DR·무선 AA 구성요소의 호스트·ARM 시험(`make test` 등)은 `aadr`의 단계에서만 돕니다.
 - `aadr`는 `REL_WIRELESS=1 ./release.sh aadr`로 돌립니다. 그 값이 없으면 AA DR 묶음에 무선 AA가 빠지고, `pack` 단계의 무선 시험이 SKIP되어 게이트가 실패합니다(`REL_ALLOW_PACK_SKIP=1`이 아니면). 무선 AA가 든 묶음이면 `waa/`의 제품 입력이 바뀐 것도 AA DR을 다시 게이트할 이유가 됩니다(`unified`가 검사).
 - `unified`는 항목 `radio`의 선택기를 `tests/radio_pick_test.sh`로 차의 BusyBox와 호스트 셸(`TEST_SHELL=sh`)에서 시험합니다. 차량 셸에서 기록 쓰기와 fsync, 해시, 모듈 삽입, 결과 보고 경계마다 장애를 주입합니다. 진단 초기화가 진행 중이지 않으면 순정 경로 결정이 18초 안에 끝나는지 확인합니다. 원래 셸의 시계를 앞뒤로 바꾸고, 1초부터 37초까지 매초 초기화가 완료되거나 실패하는 경우를 검사합니다. 연속한 두 관측 사이에 이름이 나타나거나 사라지는 순서도 검사합니다. 35초까지 회복하면 순정 설정이 한 번 실행되고, 그때까지 초기화 중이면 준비 표시가 생기지 않아야 합니다. 진단 삽입이 거절된 직후 선택기를 종료하거나 삽입 시점의 기록만 남긴 뒤 네 번의 모의 부팅에서 시도 한도를 확인합니다. 터치 설치 시험에서는 중단한 INSTALL을 재개하거나 REINSTALL이 실패해도 Wi-Fi 중단 기록이 유지되는지 검사합니다. 시스템 VM에서는 영구 저장소를 가린 상태에서 순정 도우미가 받은 바이트를 검사합니다. 이전 결함은 동일한 차량 셸 명령 앞에 `RADIO_HISTORY=<커밋>`을 붙여 재현합니다. 지원하는 커밋은 `c13c37bb`, `60c075c5`, `35710ceb`, `36cd2a12`입니다. `unified`는 Unicorn 시험 `tests/wl12xx_diag_test.py`·`tests/wl128x_fw_test.py`와 시스템 VM 시험 `tests/radio_vm_test.py`(순정 3.0.35 커널의 진단 사본 적재와 순정 대조 부팅, Docker 이미지 `cmutune-qemu:7.2.22`와 순정 커널 필요)도 이 서버에서 돌립니다.
-- `unified`의 실차 재현 시험: `python3 tests/e2e_release_test.py <릴리즈 ZIP> <v0.7.7 ZIP>[,<그 뒤 릴리즈 ZIP>...]`(약 15분, 한 번에 하나씩: 메모리). 직전 릴리즈들은 차가 거친 순서대로 쉼표로 잇습니다(첫 번째는 v0.7.7: export의 AA DR이 1.0.4 이전이라 통합 릴리즈는 거절함). v0.7.7만 주면 TouchTune 경로, v0.7.7,v1.1.0이면 주인 차와 같은 경로입니다. 순정 rootfs 사본에 차의 export를 얹고, 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 직전 릴리즈 설치 → INSTALL → SAVE LOGS → REINSTALL → REMOVE → (재시작 뒤) 남은 파일 삭제 → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. `unified`는 `release.conf`의 `E2E_HISTORY` 전체 경로와 그 첫 ZIP 하나만 거친 경로를 둘 다 돌립니다. 대역(화면, SafeReboot, 테스트용 guard, sha256 등)은 스크립트 머리말에 있습니다. TouchTune은 첫 ZIP만 거친 경로에서 진짜 설치기를 돌립니다.
+- `unified`의 업그레이드 시험: `python3 tests/e2e_release_test.py <릴리즈 ZIP> stock|previous`(MacBook pod에서 각 6분쯤, 한 번에 하나씩: 메모리). `unified`는 두 경우를 모두 돌립니다. `stock`은 깨끗한 순정 차 → 새 릴리즈, `previous`는 깨끗한 순정 차 → 직전 공식 릴리즈 → 새 릴리즈입니다. 직전 공식 릴리즈는 시험이 스스로 찾습니다: 새 릴리즈 번호(ZIP의 `build-info.txt`)보다 낮은 가장 새 태그 `vX.Y.Z`의, GitHub에 올라간 ZIP입니다(네 자리 시험 빌드 번호는 릴리즈가 아님. 받은 ZIP은 `.sha256`과 대조해 `out/previous-release`에 둠). 손으로 관리하는 이전 릴리즈 목록은 없습니다. 깨끗한 순정 차는 순정 rootfs 사본 그대로입니다(영구 파티션 비어 있음, NVRAM 공장값: AA DR·CMU TUNE·AA TOUCH·TouchTune 흔적 없음). 주인 차의 export에서 AA TOUCH의 sm 줄과 AA DR의 autostart 블록을 빼면 순정 rootfs의 파일과 같다는 것을 시험이 시작할 때 확인합니다. 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 (직전 릴리즈 설치 →) INSTALL → SAVE LOGS → REINSTALL → REMOVE → (재시작 뒤) 남은 파일 삭제 → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 순정 차에서는 AA TOUCH 추가와 TouchTune의 진짜 설치기가 새 릴리즈에서 돌고, `previous`에서는 직전 릴리즈에서 돕니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. 대역(화면, SafeReboot, 테스트용 guard, sha256 등)은 스크립트 머리말에 있습니다.
 
 ### 버전
 

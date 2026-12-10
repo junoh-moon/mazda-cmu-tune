@@ -20,6 +20,7 @@ import make_release_zip as mrz  # noqa: E402
 
 RELEASE_VERSION = re.compile(r'^\d+\.\d+\.\d+$')
 ZIP_NAME = 'mazda-cmu-tune-v{}.zip'
+RELEASES_URL = 'https://github.com/junoh-moon/mazda-cmu-tune/releases/download'   # release.conf GITHUB_REPO
 
 # Third-party payloads, fetched at build time and pinned by sha256. Nothing of them is kept in Git.
 THIRD_PARTY = [
@@ -156,6 +157,32 @@ def previous_tag(version):
     tags = [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
     lower = [t for t in tags if key(t) < key(version)]
     return 'v' + max(lower, key=key) if lower else None
+
+
+def previous_release_zip(version, cache):
+    """Path of the ZIP the release before this version published (previous_tag's GitHub release
+    asset), for the upgrade test (tests/e2e_release_test.py). Fetched once into the cache
+    directory with the asset's own .sha256; a ZIP that does not match it is refused."""
+    tag = previous_tag(version)
+    if tag is None:
+        raise SystemExit(f'no release tag below {version}')
+    path = os.path.join(cache, ZIP_NAME.format(tag[1:]))
+    for p in (path, path + '.sha256'):
+        if os.path.exists(p):
+            continue
+        url = f'{RELEASES_URL}/{tag}/{os.path.basename(p)}'
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                data = r.read()
+        except OSError as e:
+            raise SystemExit(f'cannot fetch the previous release {tag}: {url}: {e}')
+        os.makedirs(cache, exist_ok=True)
+        with open(p + '.partial', 'wb') as f:
+            f.write(data)
+        os.replace(p + '.partial', p)
+    if sha256(open(path, 'rb').read()) != open(path + '.sha256').read().split()[0]:
+        raise SystemExit(f'{path} does not match its .sha256')
+    return path
 
 
 def aadr_changes(base, head='HEAD'):

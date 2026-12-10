@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Host checks for tools/release_build.py: pinned third-party payloads, the third_party/ layout,
-previous-tag choice and the aa-dr part of the notes (synthetic archives and Git, no network).
+the previous tag (notes) and the previous published release (upgrade test), and the aa-dr part of
+the notes (synthetic archives, Git and a stand-in for the network).
 Usage: python3 -I tests/release_build_test.py"""
-import hashlib, io, os, subprocess, sys, tempfile, zipfile
+import hashlib, io, json, os, subprocess, sys, tempfile, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -115,6 +116,68 @@ with tempfile.TemporaryDirectory() as t:
 
     check('previous tag: highest vX.Y.Z below the release, aa-dr/ tags ignored',
           rb.previous_tag('1.1.0') == 'v0.7.7' and rb.previous_tag('0.7.7') is None)
+    g('tag', 'v0.7.7.1')   # a test build number is never a release
+    check('previous tag: a four-part tag is not a release', rb.previous_tag('1.1.0') == 'v0.7.7')
+    g('tag', '-d', 'v0.7.7.1')
+    # The upgrade test's previous release is what GitHub lists as published, never a local tag (a
+    # worker may lack the newest tag, and a tag exists before its release is published); its ZIP is
+    # fetched once, checked against its .sha256 and against the release number it states itself.
+    g('tag', 'v1.0.5')   # a local tag with no published release
+
+    def listed(tag, draft=False, prerelease=False):
+        return {'tag_name': tag, 'draft': draft, 'prerelease': prerelease}
+    page = rb.RELEASES_API + '?per_page=100&page='
+    releases = [listed('v1.2.0'), listed('v1.1.0'), listed('v1.0.9', draft=True), listed('v1.0.8', prerelease=True),
+                listed('v1.0.7.1'), listed('v0.7.7'), listed('v0.7.6'), listed('aa-dr/v1.0.6')]
+    asset = rb.RELEASES_URL + '/v0.7.7/mazda-cmu-tune-v0.7.7.zip'
+
+    def published(release):   # a release ZIP as far as this choice reads it, and its .sha256
+        z = zbytes({'cmutune/build-info.txt': f'release={release}\ncommit=0\n'})
+        return {asset: z, asset + '.sha256': (hashlib.sha256(z).hexdigest() + '  x.zip\n').encode()}
+    served = {page + '1': json.dumps(releases).encode(), **published('0.7.7')}
+    asked = []
+
+    def urlopen(url, timeout=None):
+        asked.append(url)
+        if url not in served:
+            raise OSError('HTTP Error 404')
+        return io.BytesIO(served[url])
+    real_urlopen, rb.urllib.request.urlopen = rb.urllib.request.urlopen, urlopen
+    check('previous release: the highest published vX.Y.Z below the release (not a draft, a prerelease, a four-part number '
+          'or a local tag without a release)', rb.previous_release('1.1.0') == 'v0.7.7' and asked == [page + '1'])
+    check('previous release: none below the first one', raises(lambda: rb.previous_release('0.7.6'), 'no published release below'))
+    check('previous release of a test build X.Y.Z.N: its own release vX.Y.Z, never another test build',
+          rb.previous_release('1.0.7.2') == 'v0.7.7' and rb.previous_release('0.7.7.1') == 'v0.7.7')
+    served[page + '1'] = json.dumps([listed(f'v2.0.{n}', prerelease=True) for n in range(100)]).encode()
+    served[page + '2'] = json.dumps(releases).encode()
+    del asked[:]
+    check('previous release: a full page of the list is followed by the next one',
+          rb.previous_release('1.1.0') == 'v0.7.7' and asked == [page + '1', page + '2'])
+    del served[page + '2']
+    check('previous release: a list that cannot be read is refused, naming the address',
+          raises(lambda: rb.previous_release('1.1.0'), page + '2'))
+    served[page + '1'] = json.dumps(releases).encode()
+    with tempfile.TemporaryDirectory() as cache:
+        del asked[:]
+        z = rb.previous_release_zip('1.1.0', cache)
+        check('previous release ZIP: the asset of the previous release, with its .sha256, in the cache',
+              z == os.path.join(cache, 'mazda-cmu-tune-v0.7.7.zip') and open(z, 'rb').read() == served[asset]
+              and asked == [page + '1', asset, asset + '.sha256'])
+        check('previous release ZIP: the second call fetches no file again',
+              rb.previous_release_zip('1.1.0', cache) == z and asked[3:] == [page + '1'])
+        open(z, 'wb').write(b'cut short')
+        check('previous release ZIP: a cached ZIP that is not its .sha256 is refused',
+              raises(lambda: rb.previous_release_zip('1.1.0', cache), 'does not match'))
+    with tempfile.TemporaryDirectory() as cache:
+        served.update(published('0.7.6'))
+        check('previous release ZIP: a ZIP whose build-info names another release is refused',
+              raises(lambda: rb.previous_release_zip('1.1.0', cache), 'release=0.7.6'))
+    with tempfile.TemporaryDirectory() as cache:
+        del served[asset]
+        check('previous release ZIP: a release without a published ZIP is refused, naming the address',
+              raises(lambda: rb.previous_release_zip('1.1.0', cache), asset) and os.listdir(cache) == [])
+    g('tag', '-d', 'v1.0.5')
+    rb.urllib.request.urlopen = real_urlopen
     check('previous tag of a test build X.Y.Z.N: its release vX.Y.Z', rb.previous_tag('0.7.7.1') == 'v0.7.7')
     check('newest release tag: v0.7.7', rb.newest_tag() == 'v0.7.7')
     check('aa-dr notes base: bundled aa-dr tag when the previous release had no aa-dr/',

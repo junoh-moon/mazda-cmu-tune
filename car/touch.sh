@@ -190,12 +190,13 @@ mx5dr_installed() { [ -f "$MX5/installed.txt" ]; }
 mx5dr_pending() { [ -e "$MX5/pending" ] || [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; }
 car_version() { sed -n 's/^version=//p' "$MX5/installed.txt" 2>/dev/null | head -n 1; }
 usb_version() { mx5dr_present && head -n 1 "$USB/bundle-version" 2>/dev/null; }
-# ver_lt A B: A is older than B. X.Y.Z, and X.Y.Z-tag.N is older than X.Y.Z; exit 2 on a non-version.
+# ver_lt A B: A is older than B. X.Y.Z, a test build X.Y.Z.N after it and before the next release
+# (README.md "시험판"), and X.Y.Z[.N]-tag.M older than X.Y.Z[.N]; exit 2 on a non-version.
 ver_lt() {
-    awk -v a="$1" -v b="$2" 'function k(v,  p, n) {
-            if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z]+\.[0-9]+)?$/) return ""
-            n = split(v, p, /[.-]/)
-            return sprintf("%09d%09d%09d", p[1], p[2], p[3]) (n > 3 ? sprintf("0%09d", p[5]) : "1000000000")
+    awk -v a="$1" -v b="$2" 'function k(v,  p, n, t) {
+            if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z]+\.[0-9]+)?$/) return ""
+            t = (v ~ /-/); n = split(v, p, /[.-]/)
+            return sprintf("%09d%09d%09d%09d", p[1], p[2], p[3], n - 2 * t > 3 ? p[4] : 0) (t ? sprintf("0%09d", p[n]) : "1000000000")
         }
         BEGIN { x = k(a); y = k(b); if (x == "" || y == "") exit 2; exit !(x "" < y "") }'
 }

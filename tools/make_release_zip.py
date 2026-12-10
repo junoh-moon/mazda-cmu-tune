@@ -42,16 +42,17 @@ def put(z, arc, data, mode=0o644):
     z.writestr(info, data)
 
 
-VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$')
+VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:\.(\d+)|-rc\.(\d+))?$')
 
 
 def version_key(v):
-    """'1.0.4' > '1.0.4-rc.2' > '1.0.4-rc.1' > '1.0.3' (mazda-aa-dr's version rule)."""
+    """'1.0.5' > '1.0.4.2' > '1.0.4.1' > '1.0.4' > '1.0.4-rc.2' > '1.0.4-rc.1' > '1.0.3' (mazda-aa-dr's
+    version rule; X.Y.Z.N is a test build, README.md "시험판")."""
     m = VERSION.match(v)
     if not m:
         raise SystemExit(f'not a mazda-aa-dr version: {v!r}')
-    a, b, c, rc = m.groups()
-    return (int(a), int(b), int(c), int(rc) if rc is not None else float('inf'))
+    a, b, c, n, rc = m.groups()
+    return (int(a), int(b), int(c), int(n or 0), int(rc) if rc is not None else float('inf'))
 
 
 CONTRACT = 'contract=1'   # mazda-aa-dr docs/INTEROP_KO.md; car/touch.sh speaks this one

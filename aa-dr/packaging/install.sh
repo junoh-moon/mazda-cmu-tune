@@ -75,12 +75,12 @@ if [ "$MODE" != OFF ]; then prepare_arm_boot; fi
 if [ -e "$HERE/SHA256SUMS" ] || [ -L "$HERE/SHA256SUMS" ]; then
     verify_bundle_manifest
 fi
-# Release identity (one line, X.Y.Z or X.Y.Z-tag.N); optional for developer bundles.
+# Release identity (one line, X.Y.Z, a test build X.Y.Z.N or X.Y.Z-tag.N); optional for developer bundles.
 VERSION=''
 if [ -e "$HERE/bundle-version" ] || [ -L "$HERE/bundle-version" ]; then
     regular "$HERE/bundle-version"
     [ "$(wc -c < "$HERE/bundle-version")" -le 32 ] || fail 'Invalid bundle version'
-    VERSION=$(awk 'NR==1 && /^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$/ {v=$0} END {if(NR!=1 || v=="") exit 1; print v}' "$HERE/bundle-version") ||
+    VERSION=$(awk 'NR==1 && /^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+|-[a-z]+\.[0-9]+)?$/ {v=$0} END {if(NR!=1 || v=="") exit 1; print v}' "$HERE/bundle-version") ||
         fail 'Invalid bundle version'
 fi
 regular "$HERE/mx5dr-sha256"

@@ -1,11 +1,13 @@
 #!/bin/sh
 # release.sh: the release procedure as one script (README.md "릴리즈 절차", aa-dr/tests/gates/README_KO.md).
 #
-#   ./release.sh check [X.Y.Z]   cheap preflight: inputs, tools, versions, pins; runs nothing heavy
+#   ./release.sh check [X.Y.Z | X.Y.Z.N]
+#                                cheap preflight: inputs, tools, versions, pins; runs nothing heavy
 #   ./release.sh aadr [--stages "STAGE..."] [--g9-stride N]
 #                                AA DR gates on HEAD in a fresh clone under out/aadr-gates/
 #   ./release.sh pin             put the gated AA DR ZIP into out/ and AA_DR_PUBLISHED, commit that
 #   ./release.sh unified X.Y.Z   package, release ZIP, ZIP checks and every release test
+#   ./release.sh test X.Y.Z.N    the same for a test build (README.md "시험판"): its ZIP only, never a tag or release
 #   ./release.sh draft X.Y.Z --notes FILE [--accept-summary]
 #                                push master, GitHub DRAFT release, ntfy. Never publishes.
 #
@@ -24,7 +26,7 @@ DRY=${RELEASE_DRY_RUN:-0}
 AADR_STAGES='build zip host pack arm stock soak replay'   # dependency order; build and zip always run
 TC_PREFIX=bin/arm-cortexa9_neon-linux-gnueabi-
 
-usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 die() { echo "release.sh: $*" >&2; exit 1; }
 
 # q ARG...: the arguments as one shell-quoted line (for printing commands)
@@ -48,6 +50,10 @@ x() {
 xyz() {  # xyz V: V must be a release version X.Y.Z
     case $1 in *[!0-9.]* | *..* | .* | *.) usage ;; esac
     case $1 in *.*.*.*) usage ;; *.*.*) ;; *) usage ;; esac
+}
+xyzn() {  # xyzn V: V must be a test build X.Y.Z.N (README.md "시험판")
+    case $1 in *[!0-9.]* | *..* | .* | *.) usage ;; esac
+    case $1 in *.*.*.*.*) usage ;; *.*.*.*) ;; *) usage ;; esac
 }
 
 dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }
@@ -116,6 +122,9 @@ try:
         say('prev_commit', commit_of(prev_zip))
     if version:
         say('cmutune_version', bp.VERSION)
+        newest = rb.newest_tag() or 'v'
+        say('version_rule', rb.version_rule(version, newest[1:], bp.VERSION, rb.file_at(newest, 'tools/build_package.py')
+            and rb.cmutune_version_at(newest), bundle, rb.file_at(newest, 'aa-dr/packaging/bundle-version')) or 'ok')
         prev = rb.previous_tag(version)
         say('prev_release', prev or '')
         if prev:
@@ -238,6 +247,7 @@ cmd_check() {
             bad "CMU TUNE inputs changed since $(fact prev_release) but tools/build_package.py VERSION is still $(fact cmutune_version)"
         fi
         [ -n "$(fact prev_release)" ] || bad "no release tag below v$v"
+        [ "$(fact version_rule)" = ok ] || bad "version numbers: $(fact version_rule)"
         if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then bad "tag v$v exists"; fi
         [ ! -e "$OUT/release-v$v" ] || bad "out/release-v$v exists"
         [ ! -e "$OUT/release-v$v.ci" ] || bad "out/release-v$v.ci exists (logs of an earlier failed run)"
@@ -532,9 +542,9 @@ t() {
 # zcheck NAME OK NOTE: one ZIP check line
 zcheck() { if [ "$2" = 1 ]; then record PASS "$1" 0 "$3"; else record FAILED "$1" 0 "$3"; fi; }
 
-cmd_unified() {
+cmd_unified() {  # the version is checked by the caller: X.Y.Z (unified) or X.Y.Z.N (test)
     [ $# = 1 ] || usage
-    v=$1; xyz "$v"
+    v=$1
     preflight "$v"
     commit=$(git rev-parse HEAD) || die 'git rev-parse failed'
     R=$OUT/release-v$v
@@ -713,10 +723,12 @@ cmd_draft() {
 [ $# -ge 1 ] || usage
 c=$1; shift
 case $c in
-    check) [ $# -le 1 ] || usage; [ $# = 0 ] || xyz "$1"; load_conf; cmd_check "$@" ;;
+    check) [ $# -le 1 ] || usage; [ $# = 0 ] || case $1 in *.*.*.*) xyzn "$1" ;; *) xyz "$1" ;; esac
+        load_conf; cmd_check "$@" ;;
     aadr) load_conf; cmd_aadr "$@" ;;
     pin) load_conf; cmd_pin "$@" ;;
-    unified) load_conf; cmd_unified "$@" ;;
+    unified) [ $# = 1 ] || usage; xyz "$1"; load_conf; cmd_unified "$@" ;;
+    test) [ $# = 1 ] || usage; xyzn "$1"; load_conf; cmd_unified "$@" ;;
     draft) load_conf; cmd_draft "$@" ;;
     -h | --help | help) usage 0 ;;
     *) usage ;;

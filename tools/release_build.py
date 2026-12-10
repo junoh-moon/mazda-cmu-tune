@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(REPO, 'tools'))
 import make_release_zip as mrz  # noqa: E402
 
 RELEASE_VERSION = re.compile(r'^\d+\.\d+\.\d+$')
+TEST_VERSION = re.compile(r'^\d+\.\d+\.\d+\.\d+$')   # a test build: never tagged (README.md "시험판")
 ZIP_NAME = 'mazda-cmu-tune-v{}.zip'
 
 # Third-party payloads, fetched at build time and pinned by sha256. Nothing of them is kept in Git.
@@ -150,12 +151,42 @@ def git(*args):
     return r.stdout
 
 
+def release_tags():
+    return [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
+
+
 def previous_tag(version):
     """Latest release tag vX.Y.Z (cmu-tune's own tags; not aa-dr/...) lower than this version."""
     key = mrz.version_key
-    tags = [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
-    lower = [t for t in tags if key(t) < key(version)]
+    lower = [t for t in release_tags() if key(t) < key(version)]
     return 'v' + max(lower, key=key) if lower else None
+
+
+def newest_tag():
+    tags = release_tags()
+    return 'v' + max(tags, key=mrz.version_key) if tags else None
+
+
+def version_rule(version, newest, cmutune, cmutune_prev, aadr, aadr_prev):
+    """The numbering rule (README.md "시험판"), '' when kept: an official release X.Y.Z carries
+    official component versions; a test build is <newest release>.<n>, and each of its components
+    keeps the newest release's version or has a test number, so no official number is used up."""
+    parts = (('CMU TUNE', cmutune, cmutune_prev), ('AA DR', aadr, aadr_prev))
+    if RELEASE_VERSION.match(version):
+        bad = [f'{n} {v}' for n, v, _ in parts if not RELEASE_VERSION.match(v)]
+        return f'official release {version} carries test versions: {", ".join(bad)}' if bad else ''
+    if not TEST_VERSION.match(version):
+        return f'release version must be X.Y.Z or a test build X.Y.Z.N: {version!r}'
+    if version.rsplit('.', 1)[0] != newest:
+        return f'test build {version} must be v{newest}.<n> (the newest release)'
+    bad = [f'{n} {v}' for n, v, prev in parts if v != prev and not TEST_VERSION.match(v)]
+    return (f'test build {version} takes official numbers: {", ".join(bad)} (use X.Y.Z.N, or keep '
+            f'the v{newest} version)') if bad else ''
+
+
+def file_at(rev, path):
+    r = subprocess.run(['git', 'show', f'{rev}:{path}'], cwd=REPO, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def aadr_changes(base, head='HEAD'):
@@ -253,8 +284,8 @@ def main():
     if os.sep in a.arm_cc:
         a.arm_cc = os.path.abspath(a.arm_cc)
 
-    if not RELEASE_VERSION.match(a.version):
-        raise SystemExit(f'release version must be X.Y.Z: {a.version!r}')
+    if not (RELEASE_VERSION.match(a.version) or TEST_VERSION.match(a.version)):
+        raise SystemExit(f'release version must be X.Y.Z or a test build X.Y.Z.N: {a.version!r}')
     if os.path.exists(a.out):
         raise SystemExit(f'{a.out} exists: use a new output directory')
     dirty = tree_state()
@@ -269,6 +300,15 @@ def main():
             cmutune_version == cmutune_version_at(prev):
         raise SystemExit(f'CMU TUNE inputs changed since {prev} but tools/build_package.py VERSION is still '
                          f'{cmutune_version}: cars on that version would keep the old code')
+    # the bundled AA DR's version is in its name (make_release_zip.py checks it against the bundle)
+    named = re.match(r'^mazda-aa-dr-v(.+)\.zip$', os.path.basename(a.mx5dr_zip))
+    if not named:
+        raise SystemExit(f'--mx5dr-zip is not named mazda-aa-dr-v<version>.zip: {a.mx5dr_zip}')
+    newest = newest_tag() or 'v'
+    problem = version_rule(a.version, newest[1:], cmutune_version, cmutune_version_at(newest),
+                           named.group(1), file_at(newest, 'aa-dr/packaging/bundle-version'))
+    if problem:
+        raise SystemExit(problem)
     commit = git('rev-parse', 'HEAD').strip()
     # what the car will record: a dirty build gets a version below the release that still grows
     # with every build (ver_lt compares the number after -dev.)

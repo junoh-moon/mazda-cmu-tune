@@ -170,6 +170,7 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 ./release.sh aadr                           # AA DR이 바뀌었을 때: HEAD의 AA DR 게이트
 ./release.sh pin                            # 게이트를 돌린 AA DR ZIP을 out/과 AA_DR_PUBLISHED에 넣고 커밋
 ./release.sh unified X.Y.Z                  # out/cmutune 재빌드, 릴리즈 ZIP, ZIP 검사, 통합 릴리즈 시험
+./release.sh test X.Y.Z.N                   # 시험판: unified와 같은 빌드와 시험, 태그·릴리즈 없음(아래 "시험판")
 ./release.sh draft X.Y.Z --notes <노트 파일>  # master push, GitHub 초안 릴리즈, ntfy 알림(게시는 하지 않음)
 ```
 
@@ -189,11 +190,31 @@ PRoot, 호스트 zlib 개발 헤더, 순정 파일, 차량 SM 내보내기, OEM 
 
 릴리즈 노트는 GitHub 릴리즈 본문에만 씁니다. 저장소 문서에는 노트를 쌓지 않습니다.
 
-- 릴리즈 버전은 저장소 태그 `vX.Y.Z` 하나입니다.
+- 릴리즈 버전은 저장소 태그 `vX.Y.Z` 하나입니다. 시험판 번호는 아래 "시험판"을 따릅니다.
 - 구성요소 버전은 따로 갑니다. 차는 구성요소 버전을 보고 설치할지 건너뛸지 정합니다.
   - CMU TUNE: `tools/build_package.py`의 `VERSION`
   - AA DR: `aa-dr/packaging/bundle-version`. 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`, 무선 AA가 든 묶음이면 `waa/`의 제품 입력도)이 바뀐 릴리즈에서만 올립니다. 같은 판은 다시 고정할 수 없습니다. 새 판을 고정하기 전에는 `check`를 버전 없이 돌립니다(버전을 주면 새 고정값까지 확인합니다).
 - 외부 패키지 판과 sha256은 `tools/release_build.py`의 `THIRD_PARTY`에 고정돼 있습니다.
+
+### 시험판
+
+정식 릴리즈 전에 차에서 확인할 빌드입니다(2026-12-09 결정).
+
+- **번호**: 시험판은 `<마지막 정식 번호>.<n>`입니다. CMU TUNE 1.2.16 뒤의 시험판은 1.2.16.1, 1.2.16.2이고, 차는 1.2.16 < 1.2.16.1 < 1.2.16.2 < 1.2.17 순서로 봅니다. 통합 릴리즈 번호와 AA DR도 같습니다.
+- **정식 번호를 쓰지 않습니다**: 정식 릴리즈는 숫자 세 개를 유지하고 다음 번호를 씁니다. 시험판은 정식 번호를 차지하지 않습니다. 시험판에서 바뀌지 않은 구성요소는 마지막 정식 번호 그대로 둡니다.
+- **ZIP만 냅니다**: 시험판은 GitHub 릴리즈나 태그를 만들지 않고 ZIP을 링크로만 전달합니다.
+
+`release.sh`가 이 규칙을 검사합니다. `test`는 숫자 네 개만 받고 태그·릴리즈·push를 하지 않으며, `unified`와 `draft`는 숫자 네 개를 거절합니다. `check`는 정식 릴리즈에 시험판 구성요소 번호가 들어 있거나, 시험판이 최신 정식 태그의 `.<n>`이 아니거나, 시험판이 정식 구성요소 번호를 새로 쓰면 문제로 적습니다.
+
+1. **작업 트리**: master에서 시험판 브랜치와 작업 트리를 만듭니다. 예: `git worktree add .worktrees/test-1.6.14.1 -b test-1.6.14.1 master`
+2. **번호**: 바뀐 구성요소에만 시험판 번호를 씁니다. CMU TUNE은 `tools/build_package.py`의 `VERSION`(예: `1.2.16.1`), AA DR은 `aa-dr/packaging/bundle-version`(예: `1.0.25.1`)입니다. 커밋합니다. AA DR이 바뀌었으면 `REL_WIRELESS=1 ./release.sh aadr` 다음 `./release.sh pin`을 돌립니다.
+3. **빌드와 시험**: `./release.sh test X.Y.Z.N`(예: `./release.sh test 1.6.14.1`). `unified`와 같은 시험을 모두 돌리고, ZIP은 `out/release-vX.Y.Z.N/mazda-cmu-tune-vX.Y.Z.N.zip`, 결과는 `out/release-vX.Y.Z.N/CI_SUMMARY.txt`에 남습니다. 차가 거친 순서대로 올리는 시험은 `RELEASE_DRY_RUN=1 ./release.sh test X.Y.Z.N`이 출력하는 그대로 다음과 같습니다(저장소 루트 기준).
+   ```sh
+   python3 tests/e2e_release_test.py out/release-v1.6.14.1/mazda-cmu-tune-v1.6.14.1.zip private/research/releases/v0.7.7/cmutune-v0.7.7.zip,out/release-v1.1.0/mazda-cmu-tune-v1.1.0.zip,out/release-v1.1.1/mazda-cmu-tune-v1.1.1.zip,out/release-v1.2.0/mazda-cmu-tune-v1.2.0.zip,out/release-v1.3.0/mazda-cmu-tune-v1.3.0.zip,out/release-v1.4.0/mazda-cmu-tune-v1.4.0.zip,out/release-v1.4.1/mazda-cmu-tune-v1.4.1.zip out/release-v1.6.14.1/ci/e2e
+   python3 tests/e2e_release_test.py out/release-v1.6.14.1/mazda-cmu-tune-v1.6.14.1.zip private/research/releases/v0.7.7/cmutune-v0.7.7.zip out/release-v1.6.14.1/ci/e2e077
+   ```
+   (1.6.14.1 자리에 시험판 번호를 넣습니다. 앞의 줄은 `release.conf`의 `E2E_HISTORY` 전체, 뒤의 줄은 그 첫 ZIP만 거친 경로입니다.)
+4. **전달**: ZIP과 `.sha256`을 링크로 전달합니다. 태그, GitHub 릴리즈, ntfy 알림은 만들지 않습니다.
 
 ### 사람이 하는 단계
 

@@ -230,6 +230,16 @@ def main():
     meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]
     check(r.returncode == 0 and len(meters) == 1,
           f'the unified release schedules the Meters daemon test once ({len(meters)} attempts)')
+    # the upgrade test: exactly two cases, and the previous release is found, never listed by hand
+    e2e = [line.split(' > ')[0].split()[-3:-1] for line in r.stdout.splitlines() if 'python3 tests/e2e_release_test.py' in line]
+    check([c[1:] for c in e2e] == [['stock'], ['previous']] and all(c[0].endswith('/mazda-cmu-tune-v1.6.6.zip') for c in e2e),
+          f'the unified release runs the upgrade test twice on its ZIP: stock, previous ({e2e})')
+    check(not any('E2E_HISTORY' in (ROOT / f).read_text() for f in ('release.sh', 'release.conf')),
+          'no hand-kept list of earlier releases in release.sh or release.conf')
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import release_build
+    check(release_build.RELEASES_URL == 'https://github.com/%s/releases/download' % conf('GITHUB_REPO'),
+          'the previous release ZIP comes from the GitHub repository release.conf names')
     print('%d failed' % fails)
     return 1 if fails else 0
 

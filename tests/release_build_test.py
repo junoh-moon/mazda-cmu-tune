@@ -115,6 +115,35 @@ with tempfile.TemporaryDirectory() as t:
 
     check('previous tag: highest vX.Y.Z below the release, aa-dr/ tags ignored',
           rb.previous_tag('1.1.0') == 'v0.7.7' and rb.previous_tag('0.7.7') is None)
+    # the upgrade test's previous release: that tag's published ZIP, fetched once, checked against its .sha256
+    g('tag', 'v0.7.7.1')   # a test build number is never a release
+    check('previous tag: a four-part tag is not a release', rb.previous_tag('1.1.0') == 'v0.7.7')
+    g('tag', '-d', 'v0.7.7.1')
+    asset = rb.RELEASES_URL + '/v0.7.7/mazda-cmu-tune-v0.7.7.zip'
+    served = {asset: b'the published zip', asset + '.sha256': (hashlib.sha256(b'the published zip').hexdigest() + '  x.zip\n').encode()}
+    asked = []
+
+    def urlopen(url, timeout=None):
+        asked.append(url)
+        if url not in served:
+            raise OSError('HTTP Error 404')
+        return io.BytesIO(served[url])
+    real_urlopen, rb.urllib.request.urlopen = rb.urllib.request.urlopen, urlopen
+    with tempfile.TemporaryDirectory() as cache:
+        z = rb.previous_release_zip('1.1.0', cache)
+        check('previous release ZIP: the asset of the previous tag, with its .sha256, in the cache',
+              z == os.path.join(cache, 'mazda-cmu-tune-v0.7.7.zip') and open(z, 'rb').read() == b'the published zip'
+              and asked == [asset, asset + '.sha256'])
+        check('previous release ZIP: the second call reads the cache', rb.previous_release_zip('1.1.0', cache) == z and len(asked) == 2)
+        open(z, 'wb').write(b'cut short')
+        check('previous release ZIP: a cached ZIP that is not its .sha256 is refused',
+              raises(lambda: rb.previous_release_zip('1.1.0', cache), 'does not match'))
+    with tempfile.TemporaryDirectory() as cache:
+        del served[asset]
+        check('previous release ZIP: a tag without a published ZIP is refused, naming the address',
+              raises(lambda: rb.previous_release_zip('1.1.0', cache), asset) and os.listdir(cache) == [])
+        check('previous release ZIP: no release below the first one', raises(lambda: rb.previous_release_zip('0.7.7', cache), 'no release tag below'))
+    rb.urllib.request.urlopen = real_urlopen
     check('aa-dr notes base: bundled aa-dr tag when the previous release had no aa-dr/',
           rb.aadr_base('v0.7.7', '1.0.6') == 'aa-dr/v1.0.6')
     check('aa-dr unchanged: notes say so and count repository-only commits',

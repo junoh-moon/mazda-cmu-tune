@@ -15,9 +15,12 @@ byte, which the start checks. The previous official release is the highest vX.Y.
 release's own number among the releases GitHub lists as published (no draft, no prerelease; a test
 build X.Y.Z.N is never one), and its ZIP is the one GitHub published, stating that number itself
 (tools/release_build.py previous_release_zip: kept in out/previous-release once fetched). No list
-of earlier releases is kept by hand. When the release carries nothing newer than the previous one
-(only the packaging changed), the first screen offers no INSTALL: then nothing on the car may
-change and nothing restarts.
+of earlier releases is kept by hand. What the release has to update on that car is read from the
+two ZIPs (the CMU TUNE, AA DR and AA TOUCH versions each carries), not from the screen: every newer
+part must be an UPDATE row, INSTALL must be there, and after it the car has exactly the release's
+versions. Only when the release carries nothing newer than the previous one (only the packaging
+changed) may the first screen offer no INSTALL: then nothing on the car may change and nothing
+restarts.
 
 The partial car is the owner's car as it was before the first unified release: AA TOUCH installed
 (the three lines of the car's own sm files), and of touch while driving only the LVDS speed lock
@@ -75,6 +78,8 @@ def at_version(z):   # the oem-aa-mod package in a release ZIP ('' when it has n
             return ''
         return f.read('third_party/oem-aa-mod/SOURCE.txt').decode().split()[1]
 NEW, DR_NEW, AT_NEW = zip_version(REL_ZIP), dr_version(REL_ZIP), at_version(REL_ZIP)
+def newer(old, new):   # version order by the numbers alone: 1.0.9 < 1.0.10
+    return [int(n) for n in re.findall(r'\d+', old)] < [int(n) for n in re.findall(r'\d+', new)]
 WORK = Path(sys.argv[3] if len(sys.argv) == 4 else tempfile.mkdtemp(prefix='cmutune-e2e-')).resolve()
 # E2E_ROOTFS, E2E_EXPORT, E2E_QEMU, E2E_PROOT: the private inputs when they are elsewhere (release.sh sets them)
 ROOTFS = Path(os.path.abspath(os.environ.get('E2E_ROOTFS') or REPO / 'private/firmware/na-74.00.324A/rootfs'))
@@ -92,6 +97,11 @@ if CASE == 'previous':
     PREV_ZIP = Path(release_build.previous_release_zip(number, REPO / 'out/previous-release'))
     OLD, DR_OLD, AT_OLD = zip_version(PREV_ZIP), dr_version(PREV_ZIP), at_version(PREV_ZIP)
     print(f'previous official release of {number}: {PREV_ZIP.name} (CMU TUNE {OLD}, AA DR {DR_OLD}, oem-aa-mod {AT_OLD})', flush=True)
+    # What the release must update on that car is read from the two ZIPs, never from the screen under test
+    MUST = [n for n, old, new in (('CMU TUNE', OLD, NEW), ('AA DR', DR_OLD, DR_NEW), ('AA TOUCH', AT_OLD, AT_NEW)) if newer(old, new)]
+# INSTALL has to be offered unless the car is the previous release's and this one carries nothing newer
+# (only its packaging changed); a car without the previous release always has something to add
+OFFERED = not PREV_ZIP or bool(MUST)
 
 results = []
 def check(name, cond, detail=''):
@@ -299,6 +309,9 @@ def installed():
     p = F / 'data_persist/mx5-aa-dr/installed.txt'
     return p.read_text() if p.exists() else ''
 
+def dr_car():   # AA DR's version on the car: the version= line of its install record (car/touch.sh car_version)
+    return (re.findall(r'^version=(.*)$', installed(), re.M) or [''])[0]
+
 def ct_version():
     p = F / 'data_persist/cmu-tune/installed-version'
     return p.read_text().strip() if p.exists() else ''
@@ -405,7 +418,7 @@ if PREV_ZIP:
     print(f'     reboots: {rb.strip()!r}; CMU TUNE {ct_version()!r}; AA DR {installed().splitlines()[-1:]}', flush=True)
     boot(enable=False)
     check(f'v{OLD} put CMU TUNE {OLD} on the car', ct_version() == OLD, ct_version())
-    check(f'v{OLD} put AA DR {DR_OLD} on the car', f'version={DR_OLD}' in installed(), installed())
+    check(f'v{OLD} put AA DR {DR_OLD} on the car', dr_car() == DR_OLD, installed())
     rc, res = rebaseline_check()
     check(f'after v{OLD} and a restart: AA DR follows the files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 SM_OLD = md5(F / 'jci/sm/sm.conf')
@@ -427,19 +440,11 @@ elif not PREV_ZIP:
           all('%-12s %-15s ADD' % row in d for row in (('CMU TUNE', 'not installed'), ('AA DR', 'not installed'),
                                                       ('AA TOUCH', 'not installed'), ('DRIVE TOUCH', 'not set'))), d)
 else:
-    if NEW != OLD:
-        check(f'v{NEW} first screen: CMU TUNE {OLD} > {NEW} UPDATE', f'CMU TUNE     {OLD} > {NEW}' in d and 'UPDATE' in d, d)
-    else:
-        check(f'v{NEW} first screen: CMU TUNE {NEW} OK', f'CMU TUNE     {NEW}' in d, d)
-    if DR_NEW != DR_OLD:
-        check(f'v{NEW} first screen: AA DR {DR_OLD} > {DR_NEW} UPDATE', f'AA DR        {DR_OLD} > {DR_NEW}' in d, d)
-    else:
-        check(f'v{NEW} first screen: AA DR {DR_NEW} OK', f'AA DR        {DR_NEW}' in d, d)
-    if AT_OLD != AT_NEW:
-        check(f'v{NEW} first screen: AA TOUCH {AT_OLD} > {AT_NEW} UPDATE, DRIVE TOUCH set',
-              f'AA TOUCH     {AT_OLD} > {AT_NEW}' in d and 'DRIVE TOUCH  set' in d, d)
-    else:
-        check(f'v{NEW} first screen: AA TOUCH installed OK, DRIVE TOUCH set', 'AA TOUCH     installed' in d and 'DRIVE TOUCH  set' in d, d)
+    # the whole row, action word included: a part the release carries newer is an UPDATE, the rest is current
+    for name, old, new in (('CMU TUNE', OLD, NEW), ('AA DR', DR_OLD, DR_NEW), ('AA TOUCH', AT_OLD, AT_NEW)):
+        row = (name, f'{old} > {new}', 'UPDATE') if name in MUST else (name, 'installed' if name == 'AA TOUCH' else new, 'OK')
+        check(f'v{NEW} first screen: {" ".join(row)}', '%-12s %-15s %s' % row in d, d)
+    check(f'v{NEW} first screen: DRIVE TOUCH set OK', '%-12s %-15s %s' % ('DRIVE TOUCH', 'set', 'OK') in d, d)
 # AA TOUCH's settings file: kept as it is over an update, the stick's own when INSTALL adds AA TOUCH
 AT_KEPT = (oa / 'libpatch.conf').exists()
 AT_CONF = md5(oa / 'libpatch.conf' if AT_KEPT else USB / 'third_party/oem-aa-mod/resources/libpatch.conf')
@@ -447,14 +452,11 @@ check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_OLD and not
 if WAS_WIRELESS:
     check(f'v{NEW} first screen: WIRELESS AA on, as v{OLD} left it (a real reading)', 'WIRELESS AA  on' in d and "can't tell" not in d, d)
     check(f"that reading ran the guard v{OLD} installed: still that release's file byte for byte, and executable", guard_as_shipped(PREV_ZIP))
-# INSTALL is on the first screen when a row ends in ADD, UPDATE or REPAIR (car/touch.sh plan). Only
-# after the previous release can every row be current; a car without it always has something to add.
-OFFERED = not PREV_ZIP or bool(re.search(r'(?:^|\|)(?:CMU TUNE|AA DR|AA TOUCH|DRIVE TOUCH|WIRELESS AA) .* (?:ADD|UPDATE|REPAIR)$',
-                                         d.replace('\\n', '\n'), re.M))
 
 if OFFERED:
     r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install')
     STEP = 'INSTALL'
+    check(f'v{NEW} first screen has the INSTALL button', 'NO_LABEL' not in d, d)
     check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 else:
     # Nothing on the stick is newer than what the car has (a release that changed only its
@@ -463,7 +465,7 @@ else:
     STEP = 'no INSTALL'
     now = car_files()
     check(f'nothing newer on the stick: no INSTALL offered; the car keeps CMU TUNE {OLD}, AA DR {DR_OLD} and every file, no restart',
-          'NO_ANSWER' not in d and 'NO_LABEL' not in d and now == CAR_OLD and ct_version() == OLD and f'version={DR_OLD}' in installed() and not rb.strip(),
+          'NO_ANSWER' not in d and 'NO_LABEL' not in d and now == CAR_OLD and ct_version() == OLD and dr_car() == DR_OLD and not rb.strip(),
           f'{sorted(n for n in set(now) | set(CAR_OLD) if now.get(n) != CAR_OLD.get(n))} {rb!r}')
 check(f'{STEP}: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
 check(f'{STEP}: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
@@ -477,13 +479,16 @@ check(f'{STEP}: the Wi-Fi start asks the radio selector; the diagnostic module m
       all(md5(p) != m for p, m in zip(RADIO_SCRIPTS, RADIO0)) and (RD / 'pick').exists() and
       md5(RD / 'wl12xx-diag.ko') == [l.split()[2] for l in (USB / 'cmutune/recipes/wl12xx-diag.grow').read_text().splitlines() if l.startswith('md5 ')][0] and
       (RD / 'state').read_text().splitlines()[2:4] == ['out=0', 'retired=-'], sorted(x.name for x in RD.glob('*')))
+check(f'{STEP}: AA DR {DR_NEW}', dr_car() == DR_NEW, installed())
 rc, res = rebaseline_check()
 check(f'{STEP}: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check(f'{STEP}: the three AA TOUCH lines in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
 with zipfile.ZipFile(REL_ZIP) as z:
     new_so = {Path(m).name: hashlib.md5(z.read(m)).hexdigest() for m in z.namelist()
               if m.startswith('third_party/oem-aa-mod/') and m.endswith('.so')}
-check(f'{STEP}: AA TOUCH libraries are {AT_NEW}', len(new_so) == 3 and all(md5(oa / n) == h for n, h in new_so.items()))
+def at_new():
+    return len(new_so) == 3 and all(md5(oa / n) == h for n, h in new_so.items())
+check(f'{STEP}: AA TOUCH libraries are {AT_NEW}', at_new())
 check(f'{STEP}: AA TOUCH libpatch.conf ' + ('untouched' if AT_KEPT else "is the stick's"), md5(oa / 'libpatch.conf') == AT_CONF)
 check(f'{STEP}: TouchTune ' + ('not run (already on)' if DT_BEFORE else 'ran (its own log on the stick)'),
       (USB / 'third_party/touchtune/touchtune.log').exists() != DT_BEFORE)
@@ -498,6 +503,8 @@ if OFFERED:
     boot(enable=False)
     rc, res = rebaseline_check()
     check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+    check(f"after the restart: the car has exactly the release's CMU TUNE {NEW}, AA DR {DR_NEW} and AA TOUCH {AT_NEW}",
+          ct_version() == NEW and dr_car() == DR_NEW and at_new(), f'{ct_version()!r} {dr_car()!r}')
 
 # The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and turns them on,
 # and the start after it is wireless (owner 2026-11-22). Then the owner's real presses: TURN OFF
@@ -639,7 +646,7 @@ check('clean car: both shown as not installed, and the screen leaves no file on 
 
 r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install-after-remove')
 check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
-check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR {DR_NEW}', ct_version() == NEW and f'version={DR_NEW}' in installed())
+check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR {DR_NEW}', ct_version() == NEW and dr_car() == DR_NEW, installed())
 if WIRELESS:
     check('INSTALL after REMOVE: the first screen showed WIRELESS AA off > on ADD', 'WIRELESS AA  off > on' in d, d)
 boot(enable=False)

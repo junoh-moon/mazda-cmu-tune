@@ -624,7 +624,16 @@ int main(int argc,char** argv) {
     const bool lag_on=std::string(argv[1])=="gps_lag";
     lag_shift_on=lag_on;
     if(lag_on)fix_course=0.01;
-    const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):std::string(argv[1]);
+    // g3_after_save (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): the
+    // g3_garage drive, whose capture stop comes 5 s after the car drove off
+    // its parked record (departure mark on disk, this boot's token: the next
+    // boot would refuse the record as moving_at_end). Every check of
+    // g3_garage up to the stop holds. After the stop the car drives on for
+    // 2.5 s through a turn and then stands: the worker follows the heading
+    // in the raw yaw stream and stores it once the car stood for 5 s.
+    const bool after_save=std::string(argv[1])=="g3_after_save";
+    const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):
+        after_save?std::string("g3_garage"):std::string(argv[1]);
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||
            scenario=="nofix_rearm"||scenario=="cadence_gap"||scenario=="cadence_gap_speed"||
@@ -659,8 +668,9 @@ int main(int argc,char** argv) {
     if(hold_fsync)g3_fsync_hook=hold_g3_fsync;
     else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
-    g3_after_stop_limit_ns=2500000000ULL;
-    alarm(measure_stop?300:scenario=="budget"?80:(scenario=="main"||reset_scenario)?80:
+    // (g3_after_save: after the standstill record is due.)
+    g3_after_stop_limit_ns=after_save?14000000000ULL:2500000000ULL;
+    alarm(after_save?200:measure_stop?300:scenario=="budget"?80:(scenario=="main"||reset_scenario)?80:
           g3_scenario(scenario)?150:60);
     if(scenario=="budget")kmh=59;
     char root[]="/tmp/mx5dr-worker-beta-XXXXXX";assert(mkdtemp(root));
@@ -1470,6 +1480,34 @@ int main(int argc,char** argv) {
         stop_started=stop_clock.start(false);
     }
     assert(!mkdir((logs+"/capture.stop").c_str(),0700));
+    // g3_after_save: the motion stream goes on while the worker finishes and
+    // then watches it. The car drives straight on until capture.done shows
+    // that the capture is finished (the heading was handed over before
+    // that), then 2.4 s through a turn (yaw 100 counts off its zero), then
+    // it stands. Authored stamps as for g3_park: a late feeder wake is no yaw
+    // hole. The feed ends when the worker closed its channel.
+    const unsigned after_turn_ms=2400;
+    if(after_save) {
+        const std::string saved=logs+"/capture.done";
+        bool turning=false;unsigned turn_at=0;
+        for(unsigned ms=0;ms<=40000;ms+=20) {
+            const uint64_t due=stop_begin+uint64_t(ms)*1000000ULL;
+            until(due);
+            if(!turning && ms%BETA_MOTION_YAW_PERIOD_MS==0 && access(saved.c_str(),F_OK)==0) { turning=true;turn_at=ms; }
+            const bool moving=!turning || ms<=turn_at+after_turn_ms;
+            const bool turn=turning && ms>turn_at && ms<=turn_at+after_turn_ms;   // 24 yaw windows
+            bool open=true;
+            for(unsigned kind=1;kind<=2 && open;++kind) {
+                if(kind==N::YAW && ms%BETA_MOTION_YAW_PERIOD_MS)continue;
+                N::RawEvent r=N::RawEvent();r.kind=static_cast<N::SensorKind>(kind);
+                r.epoch=1;r.receive_seq=++sequence;r.received_ns=due;r.count=1;r.reverse=0;
+                for(unsigned i=0;i<4;++i)r.raw[i]=kind==N::WHEELS?uint16_t(moving?lround(kmh*100+10000):10000):
+                                                  uint16_t(turn?2148:2048);
+                open=send_fixture_motion(sender,r);
+            }
+            if(!open) { assert(errno==ECONNREFUSED);break; }
+        }
+    }
     if(measure_stop) {
         stepped_set(stop_begin+1000000000ULL);
         timespec exit_watchdog;
@@ -2321,8 +2359,40 @@ int main(int argc,char** argv) {
             assert(has_text(garage_rows[1],"\"st\":\"S\"") && has_text(garage_rows[1],"\"sync\":1") &&
                    has_text(garage_rows[1],"|ARMED"));
             assert(has_text(garage_rows[2],"\"st\":\"M\",\"hv\":0") && has_text(garage_rows[2],"\"sync\":0"));
-            assert(load==mx5::runtime::G3_LOAD_OK && stored.state=='M' && stored.flags==mx5::runtime::G3_FLAG_DEPART &&
-                   stored.seq==3);
+            if(!after_save) {
+                assert(load==mx5::runtime::G3_LOAD_OK && stored.state=='M' && stored.flags==mx5::runtime::G3_FLAG_DEPART &&
+                       stored.seq==3);
+            } else {
+                // The stop handed the heading over ("head":[deg,unc,yaw end ms])
+                // and the watch stored it at the standstill: an S record of
+                // this boot with the heading turned by the yaw stream after
+                // the stop (-0.000658615 rad/s per count, 100 counts, 2.4 s).
+                std::string end_row;
+                { std::ifstream tf((logs+"/trace.0.jsonl").c_str());std::string l;
+                  while(std::getline(tf,l))if(l.find("\"event\":\"observation_end\"")!=std::string::npos)end_row=l; }
+                char own[37],prev[37];mx5::runtime::read_boot_id(own);
+                mx5::runtime::g3_last_start_read(logs.c_str(),prev);
+                printf("g3_after_save: %s\ng3_after_save: stored st=%c flags=%u seq=%u h=%d unc=%d pos_err_dm=%u prev=%.8s\n",
+                       end_row.c_str(),stored.state,unsigned(stored.flags),unsigned(stored.seq),int(stored.heading_cdeg),
+                       int(stored.unc_cdeg),unsigned(stored.pos_err_dm),prev);
+                const unsigned heading_flags=mx5::runtime::G3_FLAG_HEADING|mx5::runtime::G3_FLAG_DEPART;
+                assert(load==mx5::runtime::G3_LOAD_OK && stored.state=='S' && (stored.flags&heading_flags)==heading_flags &&
+                       stored.seq==4);
+                // The next boot's view: this boot is the previous product
+                // boot and its record is a parked one with a heading.
+                assert(strlen(own)!=36 || (!strcmp(stored.boot_id,own) && !strcmp(prev,own)));
+                const size_t at=end_row.find("\"head\":[");
+                assert(has_text(end_row,"\"reason\":\"capture_stop\",\"result\":\"watch_wheels\"") && at!=std::string::npos);
+                double head_deg=0,head_unc=0;
+                assert(sscanf(end_row.c_str()+at+8,"%lf,%lf,",&head_deg,&head_unc)==2);
+                const double turned=-0.000658615*100*180/mx5::runtime::G3_PI*after_turn_ms/1000;
+                double miss=fmod(stored.heading_cdeg/100.0-head_deg-turned,360.0);
+                if(miss>180)miss-=360;
+                if(miss<-180)miss+=360;
+                printf("g3_after_save: turn after the stop %.2f deg, stored-expected %.2f deg\n",turned,miss);
+                assert(fabs(miss)<=0.3);
+                assert(stored.unc_cdeg>=int(head_unc*100)-5 && stored.unc_cdeg<=int(head_unc*100)+100);
+            }
             // Review P1: the token read at start is the earlier boot's, the
             // token left on disk is this boot's.
             char boot[37];mx5::runtime::read_boot_id(boot);

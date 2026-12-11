@@ -221,7 +221,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta g3_stop
 	$(MAKE) test-stepped-beta test-stepped-g3-send
 	@set -e; for case in g3_park g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir g3_stop_moved; do $(BUILD)/test_worker_beta $$case; done
-	@set -e; for case in g3_garage g3_cancel g3_move; do sh tests/runtime/run_worker_beta_timing.sh $(BUILD)/test_worker_beta $$case; done
+	@set -e; for case in g3_garage g3_after_save g3_cancel g3_move; do sh tests/runtime/run_worker_beta_timing.sh $(BUILD)/test_worker_beta $$case; done
 
 # Shared runtime tests and the native physical lane use the same drive lists.
 .PHONY: test-stepped-beta test-stepped-g3-send test-stepped-shadow

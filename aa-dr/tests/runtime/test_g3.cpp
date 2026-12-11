@@ -3099,6 +3099,256 @@ static void stop_review_fixes() {
       w.wheel(4500000000ULL,raw);
       const char* why=w.check(4500000000ULL);CHECK(why && !strcmp(why,"stop_blind_gap")); }
 }
+// Heading continuation after a capture stop
+// (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): SAVE LOGS while the car still
+// moves no longer costs the next start its heading.
+static const double STOP_SCALE=0.1*G3_PI/180.0;   // one yaw count = 0.1 deg/s, zero 2048
+// One raw event: WHEELS at kmh, or a YAW window of four samples at deg/s.
+static navigation::RawEvent stop_event(navigation::SensorKind kind,uint64_t t,uint64_t seq,double value) {
+    navigation::RawEvent e=navigation::RawEvent();
+    e.kind=kind;e.epoch=7;e.receive_seq=seq;e.received_ns=t;
+    if(kind==navigation::WHEELS)raw_wheels(value,e.raw);
+    else { e.count=4;e.raw[0]=uint16_t(4*(2048+lround(value*10))); }
+    return e;
+}
+// The tracker's sample at the stop: boot b's last step with BETA valid and
+// the yaw integrated up to now.
+static G3Sample stop_sample(const ChainBoot& b) {
+    G3Sample s;memset(&s,0,sizeof s);
+    s.now=b.now;s.rt_s=100+b.now/S;s.heading_valid=b.gps;s.heading_deg=b.heading;s.unc_deg=5;
+    s.position_valid=b.gps;s.lat=35.5;s.lon=139.5;s.pos_err_m=12;
+    s.motion.distance_m=b.dist;s.motion.last_speed_ns=b.now;s.motion.last_moving_ns=b.last_moving;
+    s.motion.zero_since_ns=b.zero_since;s.motion.first_move_ns=b.last_moving?1:0;s.motion.yaw_end_ns=b.now;
+    s.wheels_fresh=true;s.wheels_moving=b.last_moving==b.now;s.yaw_error_rad_s=0.002;s.rotation_per_rad=0.10;
+    return s;
+}
+// The worker after the capture stop of boot b at b.now (g3_after_stop): the
+// boot's raw watch kept a wheel event (kmh) and the yaw event the handover
+// ends at; then 100 ms steps of one wheel and one yaw event, each followed by
+// the worker's write turn.
+struct StopRun {
+    std::string dir;const char* id;G3Tracker* t;G3TokenWatch boot;G3AfterStop w;Rows j;
+    uint64_t now,seq;bool wheels,yaw;
+    StopRun(ChainBoot& b,const G3StopHeading& h,double kmh):dir(b.dir),id(b.id),t(&b.t),now(b.now),seq(0),wheels(true),yaw(true) {
+        boot.start(0,0.01,-100.0);
+        boot.raw(j,stop_event(navigation::WHEELS,now,++seq,kmh),2048,STOP_SCALE,false);
+        boot.raw(j,stop_event(navigation::YAW,now,++seq,0),2048,STOP_SCALE,false);
+        w.start(now,0.01,-100.0,&boot,now);w.follow(h,boot);
+    }
+    bool turn() { return g3_after_stop_io(dir.c_str(),id,t,&w,now,100+now/S); }
+    // True: the observation ended (the end token was written).
+    bool run(double kmh,double deg_s,double seconds) {
+        for(unsigned k=0;k<unsigned(seconds*10+0.5);++k) {
+            now+=100000000ULL;
+            if(wheels) { const navigation::RawEvent e=stop_event(navigation::WHEELS,now,++seq,kmh);w.wheel(now,e.raw);w.turn(e); }
+            if(yaw)w.turn(stop_event(navigation::YAW,now,++seq,deg_s));
+            if(turn())return true;
+        }
+        return false;
+    }
+};
+static G3Record disk(const std::string& d) { G3Record r=g3_record();CHECK(g3_load(d.c_str(),&r)==G3_LOAD_OK);return r; }
+// Boot B on A's parked record: drives 20 s with GPS, still moving at the
+// stop. Its departure mark and its token are on disk (the boot 114 state).
+static void stop_moving_b(ChainBoot& b) {
+    b.gps=true;b.run(0,5);b.run(20,20);
+    CHECK(landed(b)=="MT" && disk(b.dir).state=='M' && token_of(b.dir)==token_line(BOOT_B));
+    CHECK(!b.t.stop_needs_end(motion_of(b),0));
+}
+static void after_save_logs() {
+    // 1. The boot 114 case. Before: 2 m after the stop ended the observation
+    //    and the next start had no heading. Now the watch follows the heading
+    //    through a 90 degree turn and stores it once the car stood for 5 s.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      const uint32_t seq=disk(d).seq;
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.deg==200 && h.unc==5 && h.yaw_end_ns==b.now && !h.parked && h.token && h.position);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10));                              // 20 m, 90 degrees to the right
+      CHECK(disk(d).state=='M' && token_of(d)==token_line(BOOT_B));
+      chain_expect(d,"moving_at_end","bbbbbbbb");           // power off while moving: refused as before
+      CHECK(!r.run(0,0,4.9) && disk(d).state=='M');         // not yet 5 s of standstill
+      CHECK(!r.run(0,0,0.3));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.flags==7 && !strcmp(rec.boot_id,BOOT_B) && rec.seq==seq+1);
+      CHECK(rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
+      // 5 + (0.0023 rad/s * 10.1 s + 0.02 * pi/2) = 8.13 degrees.
+      CHECK(rec.unc_cdeg>=808 && rec.unc_cdeg<=818);
+      CHECK(rec.pos_err_dm>=310 && rec.pos_err_dm<=335);    // 12 m at the stop + about 20 m driven after it
+      CHECK(token_of(d)==token_line(BOOT_B));
+      CHECK(!r.run(0,0,60) && disk(d).seq==rec.seq);        // parked: no further write
+      ChainBoot c(d,BOOT_C);
+      CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
+      CHECK(has(c.j.last("\"event\":\"loaded\""),"\"st\":\"S\",\"hv\":1,\"h\":2900,")); }
+    // 2. Without a handover the watch is the wheel watch it was.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      StopRun r(b,G3StopHeading(),20);
+      CHECK(!r.w.h.on && r.run(7.2,9,2) && token_of(d)==end_line(BOOT_B,"stop_moved")); }
+    // 3. Parked with its S on disk at the stop, then the car leaves: the
+    //    departure mark at 0.5 m (power off now: refused), the heading again
+    //    at the next standstill.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS" && !b.t.stop_needs_end(motion_of(b),0));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && h.token);
+      StopRun r(b,h,0);
+      const uint32_t seq=disk(d).seq;
+      CHECK(!r.run(0,0,20) && disk(d).seq==seq);            // stays parked: nothing is written
+      CHECK(!r.run(3.6,0,0.4) && disk(d).state=='S');       // 0.4 m
+      CHECK(!r.run(3.6,0,0.2) && disk(d).state=='M');       // 0.6 m: the mark
+      chain_expect(d,"moving_at_end","bbbbbbbb");
+      CHECK(!r.run(7.2,-9,5) && !r.run(0,0,5.2));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=15495 && rec.heading_cdeg<=15505);
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    // 4. The stop itself ended the observation (A rolled 1 m off its S with
+    //    the mark held): the end token stays while the car moves; the
+    //    standstill stores the heading first, then the start token.
+    { const std::string d=temp_dir();
+      ChainBoot a(d,BOOT_A);a.gps=true;a.run(20,30);a.run(0,10);a.block="journal_draining";a.run(1.8,2);
+      CHECK(a.t.stop_needs_end(motion_of(a),0));
+      G3StopHeading h;a.t.stop_heading(stop_sample(a),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked);h.parked=h.token=false;h.ended=true;   // the worker's else branch
+      G3IoResult mark;
+      const G3IoResult e=g3_observation_end_io(d.c_str(),BOOT_A,"capture_stop",&a.t,a.now,200,&mark);
+      a.t.observation_end(a.j,a.now,"capture_stop",e,&mark,0,&h);
+      CHECK(has(a.j.last("\"event\":\"observation_end\""),"\"result\":\"written\"") &&
+            has(a.j.last("\"event\":\"observation_end\""),"\"mark_errno\":-1,\"head\":[200.0,5.0,"));
+      StopRun r(a,h,1.8);
+      CHECK(!r.run(7.2,0,3) && token_of(d)==end_line(BOOT_A,"capture_stop") && disk(d).state=='S');
+      chain_expect(d,"observation_ended","ended");
+      CHECK(!r.run(0,0,5.2) && token_of(d)==token_line(BOOT_A));
+      const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg==20000 && rec.mono_ms==r.now/1000000ULL-100);
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    // 5. What the pipeline counts as a yaw chain break ends the observation,
+    //    and so do the wheel watch's blind triggers and the 60 degree limit.
+    struct Case { const char* why;int kind; } cases[]={
+        {"stop_yaw_break",0},{"stop_blind_gap",1},{"stop_blind_silent",2},{"stop_unc",3},{"stop_wheel_bad",4},
+        {"stop_yaw_break",5},{"stop_yaw_break",6},{"stop_yaw_break",7},{"stop_yaw_break",8}};
+    for(unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
+        const std::string d=temp_dir();chain_boot_a(d);
+        ChainBoot b(d,BOOT_B);stop_moving_b(b);
+        G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on);
+        if(cases[i].kind==3)h.unc=59.9;
+        StopRun r(b,h,20);
+        bool ended=false;
+        if(cases[i].kind!=3)CHECK(!r.run(7.2,0,3));          // 6 m: "moved" alone ends nothing
+        switch(cases[i].kind) {
+        case 0:   // a 0.6 s hole in the yaw stream while moving
+            r.yaw=false;CHECK(!r.run(7.2,0,0.5));r.yaw=true;ended=r.run(7.2,0,0.1);break;
+        case 1:   // a wheel gap above 2 s (the yaw stream goes on)
+            r.wheels=false;CHECK(!r.run(7.2,0,2.1));r.wheels=true;ended=r.run(7.2,0,0.1);break;
+        case 2:   // nothing for 30 s
+            r.wheels=r.yaw=false;CHECK(!r.run(0,0,29.9));ended=r.run(0,0,0.3);break;
+        case 3:   // 59.9 degrees at the stop: 60 is passed within a second of movement
+            ended=r.run(7.2,0,1.5);break;
+        case 4: { navigation::RawEvent e=stop_event(navigation::WHEELS,r.now+=100000000ULL,++r.seq,7.2);
+            e.raw[2]=50000;r.w.wheel(r.now,e.raw);r.w.turn(e);ended=r.turn();break; }
+        case 5: { navigation::RawEvent e=stop_event(navigation::YAW,r.now+=100000000ULL,++r.seq,0);   // the yaw rail while moving
+            e.raw[0]=4*4095;r.w.turn(e);ended=r.turn();break; }
+        case 6: { navigation::RawEvent e=stop_event(navigation::YAW,r.now+=100000000ULL,++r.seq,0);   // a new source epoch
+            e.epoch=8;r.w.turn(e);ended=r.turn();break; }
+        case 7:   // a rejected message
+            r.w.fault();ended=r.turn();break;
+        case 8: { navigation::RawEvent e=stop_event(navigation::YAW,r.now-50000000ULL,++r.seq,0);     // time runs backwards
+            r.w.turn(e);ended=r.turn();break; }
+        }
+        CHECK(ended && token_of(d)==end_line(BOOT_B,cases[i].why) && disk(d).state=='M');
+        CHECK(!r.w.park_due(r.now+10*S));
+        chain_expect(d,"moving_at_end","ended");
+    }
+    //    Standing through a yaw hole or a rail value breaks nothing (the
+    //    wheels stood at exactly zero without a gap), and yaw noise there
+    //    turns nothing.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0,2) && !r.run(0,0,1));
+      r.yaw=false;CHECK(!r.run(0,0,2));r.yaw=true;
+      navigation::RawEvent e=stop_event(navigation::YAW,r.now+50000000ULL,++r.seq,0);e.raw[0]=0;r.w.turn(e);
+      CHECK(!r.run(0,30,2.5));
+      const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000 && token_of(d)==token_line(BOOT_B)); }
+    // 6. The seam: events the pipeline had not integrated at the stop are in
+    //    the boot watch's ring and are integrated first.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on);
+      Rows j;G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint64_t seq=0;const uint64_t T=b.now,ms=1000000ULL;
+      for(int k=-3;k<=3;++k) {    // the handover ends at T; three windows of 10 deg/s follow
+          boot.raw(j,stop_event(navigation::WHEELS,T+k*100*ms,++seq,7.2),2048,STOP_SCALE,false);
+          boot.raw(j,stop_event(navigation::YAW,T+k*100*ms,++seq,k>0?10:50),2048,STOP_SCALE,false);
+      }
+      G3AfterStop w;w.start(T+300*ms,0.01,-100.0,&boot,T);w.follow(h,boot);
+      CHECK(w.h.on && fabs(w.h.deg-203.0)<1e-6 && w.yaw_ns==T+300*ms);
+      // No yaw event at the handover time: nothing is followed.
+      G3StopHeading off=h;off.yaw_end_ns=T+50*ms;
+      G3AfterStop x;x.start(T+300*ms,0.01,-100.0,&boot,T);x.follow(off,boot);CHECK(!x.h.on);
+      // More events since the handover than the ring keeps.
+      for(unsigned k=0;k<G3TokenWatch::RECENT;++k)
+          boot.raw(j,stop_event(navigation::WHEELS,T+(400+k)*ms,++seq,7.2),2048,STOP_SCALE,false);
+      G3AfterStop y;y.start(T+500*ms,0.01,-100.0,&boot,T);y.follow(h,boot);CHECK(!y.h.on);
+      // A rejected message empties the ring.
+      G3TokenWatch cut;cut.start(0,0.01,-100.0);
+      cut.raw(j,stop_event(navigation::YAW,T,++seq,0),2048,STOP_SCALE,false);cut.fault();
+      cut.raw(j,stop_event(navigation::YAW,T+100*ms,++seq,0),2048,STOP_SCALE,false);
+      G3AfterStop z;z.start(T+100*ms,0.01,-100.0,&cut,T);z.follow(h,cut);CHECK(!z.h.on); }
+    // 7. A failed write ends the observation. The record cannot be written:
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);CHECK(!r.run(7.2,0,2) && !r.run(0,0,4.9));
+      CHECK(!unlink((d+"/"+G3_STORE_NAME).c_str()) && !mkdir((d+"/"+G3_STORE_NAME).c_str(),0700));
+      CHECK(r.run(0,0,0.3) && token_of(d)==end_line(BOOT_B,"stop_write"));
+      CHECK(!rmdir((d+"/"+G3_STORE_NAME).c_str())); }
+    //    The start token cannot be written after the record: the departure
+    //    mark replaces the record (the observation-end fallback).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);h.token=false;
+      CHECK(!unlink((d+"/"+G3_LAST_START_NAME).c_str()) && !mkdir((d+"/"+G3_LAST_START_NAME).c_str(),0700));
+      StopRun r(b,h,20);CHECK(!r.run(7.2,0,2) && !r.run(0,0,4.9) && r.run(0,0,0.3));
+      CHECK(disk(d).state=='M');
+      CHECK(!rmdir((d+"/"+G3_LAST_START_NAME).c_str())); }
+    // 8. No handover: BETA never had a heading, the heading is above the
+    //    garage limit, the pipeline integrated no yaw window, the observation
+    //    already ended, the garage carry is off, or the heading is the
+    //    reverse-park body reference.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.run(0,5);b.run(20,20);        // no GPS: no heading
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(!h.on); }
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);G3StopHeading h;
+      G3Sample s=stop_sample(b);s.motion.yaw_end_ns=0;b.t.stop_heading(s,2048,STOP_SCALE,&h);CHECK(!h.on);
+      b.t.stop_heading(stop_sample(b),2048,0.0/0.0,&h);CHECK(!h.on);
+      b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on);
+      const G3IoResult none={G3_IO_OK,0,0,G3_STEP_NONE,0,0};
+      b.t.observation_end(b.j,b.now,"journal_failed",none,0);
+      b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(!h.on); }
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.heading=10;stop_moving_b(b);G3StopHeading h;
+      // The uncertainty grew past 60 degrees since BETA's last heading.
+      G3Sample s=stop_sample(b);s.heading_valid=false;s.motion.moving_s=600;
+      b.t.stop_heading(s,2048,STOP_SCALE,&h);CHECK(!h.on); }
+    { const std::string d=temp_dir();
+      ChainBoot b(d,BOOT_B,false);b.gps=true;b.run(20,20);G3StopHeading h;
+      b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(!h.on); }
+    { G3Sample s=park(8*S,60,2*S);
+      s.heading_valid=s.position_valid=false;s.gear_generation=1;
+      s.motion.breaks=s.motion.reverse_discards=1;s.motion.abs_turn_rad=3.0;s.motion.yaw_end_ns=8*S;
+      s.body={{S,1,2,3},S,1.0,0.1,0,0,0,0,0,0,0,false};
+      G3Tracker t;Rows j;
+      t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),true);
+      t.tick(j,s,0,0);
+      char line[G3_RECORD_MAX];size_t n;uint32_t seq;
+      CHECK(t.take_request(line,sizeof line,&n,&seq));     // the body reference gives this stop its heading
+      G3Record parked;CHECK(g3_decode(line,n,&parked)==G3_LOAD_OK && parked.flags==5);
+      G3StopHeading h;t.stop_heading(s,2048,STOP_SCALE,&h);CHECK(!h.on); }
+}
 // The wheel-stream freshness rule uses the newest drained wheel, so its
 // 250 ms limit plus the 100 ms reorder allowance is 350 ms in product time.
 // Test both sides deliberately instead of relying on a host scheduler to
@@ -3170,6 +3420,7 @@ int main(int argc,char** argv) {
     token_fifth();
     observation_end();
     stop_review_fixes();
+    after_save_logs();
     g3_send_adapter();   // configures the process-global adapter: last
     garage_exit_time();
     std::printf("test_g3: %u checks passed\n",checks);

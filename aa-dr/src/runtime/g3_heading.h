@@ -749,8 +749,16 @@ struct G3TokenWatch {
     void reset() {
         start_ns=last_ns=0;kmh_per_count=zero_kmh=speed_mps=distance_m=0;active=have=false;why=0;
         first_wheel=first_yaw=false;yaw_ns=yaw_epoch=0;pre_turn=0;pre_gaps=0;
-        ref_m=0;ref_blind=false;pre_m=0;pre_why=0;admitted=false;
+        ref_m=0;ref_blind=false;pre_m=0;pre_why=0;admitted=false;recent_n=0;
     }
+    // The newest raw WHEELS and YAW events in receipt order (recent_n: how
+    // many were ever kept). The heading continuation after a capture stop
+    // (G3AfterStop::follow) replays those the pipeline had not integrated
+    // yet. A rejected message (fault()) empties it: the events around it are
+    // not a gap-free stream.
+    enum { RECENT=64 };
+    navigation::RawEvent recent[RECENT];unsigned recent_n;
+    void fault() { recent_n=0; }
     // Before the session (G3_PRE_SESSION_*): the raw distance and the first
     // blind reason ("blind_gap", "wheel_bad") up to and including the first
     // wheel event the MODEL admitted (admit(), called by the worker after it
@@ -802,6 +810,7 @@ struct G3TokenWatch {
     template<class J> void raw(J& j,const navigation::RawEvent& e,double zero,double scale,bool log) {
         if(!active)return;
         if(e.kind==navigation::WHEELS)wheel(e.received_ns,e.raw);
+        if(e.kind==navigation::WHEELS || e.kind==navigation::YAW)recent[recent_n++%RECENT]=e;
         if(!log)return;
         char line[180];
         if(e.kind==navigation::WHEELS && !first_wheel) {
@@ -1018,6 +1027,21 @@ inline G3Sample g3_sample(const navigation::Pipeline& nav,uint64_t now,uint64_t 
     }
     return s;
 }
+// Heading continuation after a capture stop
+// (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): what the tracker hands to
+// the post-stop watch (G3Tracker::stop_heading), and the watch's running
+// state afterwards (G3AfterStop).
+struct G3StopHeading {
+    bool on;                 // a heading is followed (false: the plain wheel watch)
+    double deg, unc;         // body heading and its uncertainty (deg)
+    uint64_t yaw_end_ns;     // at the handover: the newest yaw window the pipeline integrated
+    double zero, scale;      // yaw zero (counts) and rad per count
+    double time_rad_s;       // uncertainty growth per second of movement (rad/s)
+    bool position;double lat, lon, pos_err_m;   // the position at the stop
+    bool parked;             // the record on disk is an S with heading that describes where the car stands
+    bool token;              // g3-last-start names this boot
+    bool ended;              // the stop itself ended the observation (the end token is written)
+};
 // The raw wheel watch's view before the session (worker and replay alike).
 inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
     s.pre_turn=w.pre_turn;s.pre_gaps=w.pre_gaps;s.pre_admitted=w.admitted;
@@ -1488,17 +1512,21 @@ public:
     // worker (g3_observation_end_io) and, when it failed, the departure-mark
     // fallback; journaled as event "observation_end". No later token or
     // record request of this tracker is made. mark: 0 when not attempted.
+    // head: the heading handed to the post-stop watch (stop_heading), 0: none.
     template<class J> void observation_end(J& j,uint64_t now,const char* why,const G3IoResult& token,
-                                           const G3IoResult* mark,const char* result=0) {
+                                           const G3IoResult* mark,const char* result=0,const G3StopHeading* head=0) {
         if(obs_end_)return;
         obs_end_=true;token_closed_=true;store_on_=false;
         if(pending_ && !in_flight_) { pending_=false;pending_token_=false; }
         const char* r=result?result:token.stage==G3_IO_OK?"written":mark && mark->stage==G3_IO_OK?"mark_written":"failed";
         char p[9];copy(p,sizeof p,prev_boot_);
+        char h[64]="";
+        if(head && head->on)snprintf(h,sizeof h,",\"head\":[%.1f,%.1f,%llu]",head->deg,head->unc,
+                                     (unsigned long long)(head->yaw_end_ns/1000000ULL));
         row(j,",\"mono_ns\":%llu,\"event\":\"observation_end\",\"reason\":\"%s\",\"result\":\"%s\",\"g3\":\"%s\","
-              "\"prev\":\"%s\",\"token_errno\":%d,\"mark_errno\":%d}",
+              "\"prev\":\"%s\",\"token_errno\":%d,\"mark_errno\":%d%s}",
             "g3_store",(unsigned long long)now,why?why:"unknown",r,g3_state_name(state_),p,
-            result?0:token.error,mark?mark->error:-1);
+            result?0:token.error,mark?mark->error:-1,h);
     }
     bool observation_ended() const { return obs_end_; }
     unsigned s_heading_writes() const { return s_heading_writes_; }
@@ -1524,6 +1552,47 @@ public:
             if(moved || turned)return true;
         }
         return false;
+    }
+    // Capture stop (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): the heading
+    // this tracker holds for sample s, for the post-stop watch to continue
+    // (G3AfterStop::follow). It is valid at s.motion.yaw_end_ns, the newest
+    // yaw window the pipeline integrated. Not handed over: no valid heading,
+    // one above the garage limit, or the reverse-park body reference (its
+    // proof needs the gear state, which nothing reads after the stop).
+    // zero, scale: the yaw zero (counts) and rad per count the pipeline uses.
+    void stop_heading(const G3Sample& s,double zero,double scale,G3StopHeading* out) {
+        *out=G3StopHeading();
+        if(!garage_ || obs_end_)return;
+        reference(s);
+        if(!head_valid_ || body_used_ || !(head_unc_<=G3_GARAGE_UNC_MAX_DEG) || !s.motion.yaw_end_ns ||
+           !std::isfinite(zero) || !std::isfinite(scale))return;
+        out->on=true;out->deg=head_deg_;out->unc=head_unc_;out->yaw_end_ns=s.motion.yaw_end_ns;
+        out->zero=zero;out->scale=scale;out->time_rad_s=time_coef(s,true);
+        out->position=s.position_valid;out->lat=s.lat;out->lon=s.lon;out->pos_err_m=s.pos_err_m;
+        out->parked=disk_=='S' && (disk_flags_&G3_FLAG_HEADING);out->token=token_done_;
+    }
+    // The parked record ('S' with heading) the post-stop watch stores once
+    // the car stands (g3_after_stop_io). moved_m: the wheel distance since
+    // the stop; the position is the one at the stop, so its error grows by it
+    // (the next boot's first-fix distance check keeps working).
+    size_t stop_park_line(char* out,size_t cap,uint64_t now,uint64_t rt_s,const G3StopHeading& h,double moved_m) {
+        if(!garage_ || !h.on)return 0;
+        G3Record r=g3_record();
+        r.seq=next_seq_++;if(!next_seq_)next_seq_=1;
+        copy(r.boot_id,sizeof r.boot_id,boot_id_);r.state='S';r.flags=G3_FLAG_DEPART|G3_FLAG_HEADING;
+        r.heading_cdeg=int32_t(lround(g3_wrap360(h.deg)*100))%36000;
+        const double unc=h.unc*100;
+        r.unc_cdeg=unc>18000?18000:int32_t(lround(unc));
+        if(h.position) {
+            r.flags|=G3_FLAG_POSITION;
+            r.lat_e7=int32_t(lround(h.lat*1e7));r.lon_e7=int32_t(lround(h.lon*1e7));
+            const double e=(h.pos_err_m+(moved_m>0?moved_m:0))*10;
+            r.pos_err_dm=e>4294967295.0?4294967295u:uint32_t(lround(e));
+        }
+        if(have_utc_ && now>=last_utc_mono_)r.utc_s=last_utc_s_+(now-last_utc_mono_)/1000000000ULL;
+        r.rt_s=rt_s;r.mono_ms=now/1000000ULL;
+        copy(r.chain,sizeof r.chain,chain_now_);
+        return g3_encode(r,out,cap);
     }
     // The departure-mark record ('M', no heading) of this boot: the
     // observation-end fallback when the token line could not be written.
@@ -2198,6 +2267,9 @@ inline G3IoResult g3_observation_end_io(const char* dir,const char* boot_id,cons
 // event came for G3_TOKEN_SILENT_NS, or a wheel value was invalid (the lazy
 // token's own triggers). Otherwise the parked record stays carryable for the
 // next start. why(): "stop_<trigger>" once triggered, else 0.
+// With a heading handed over at the stop (follow) movement ends nothing: the
+// watch carries the heading on and the worker stores it at the next
+// standstill (g3_after_stop_io).
 struct G3AfterStop {
     G3TokenWatch watch;
     char why[32];
@@ -2230,12 +2302,128 @@ struct G3AfterStop {
     bool first;uint64_t seed_ns;double seed_mps;
     const char* check(uint64_t now) {
         if(why[0])return why;
-        const char* w=watch.check(now);
+        // While a heading is followed, movement alone ends nothing.
+        if(h.on && watch.why && !strcmp(watch.why,"moved"))watch.why=0;
+        const char* w=broke?broke:watch.check(now);
         if(!w)return 0;
         snprintf(why,sizeof why,"stop_%s",w);
         return why;
     }
+    // ---- heading continuation (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md) ----
+    // The capture stop closes the pipeline, so the heading it held is carried
+    // on here from the raw yaw stream with the pipeline's own rules: a yaw
+    // window turns the heading unless all four wheels stood exactly at zero
+    // through it, and the uncertainty grows with the garage chain terms.
+    // Anything the pipeline would count as a yaw chain break ends it (broke).
+    G3StopHeading h;
+    const char* broke;          // "yaw_break", "unc", "write", "blind_gap", "wheel_bad": the observation ends (check)
+    uint64_t yaw_ns, epoch;     // newest yaw event (event time) and its source epoch
+    uint64_t wheel_ns, zero_ns; // newest wheel event; first of the gap-free all-zero run (0: a wheel moves)
+    double park_m, park_deg;    // watch distance and heading at the S record on disk
+    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
+    // After start(). from: the tracker's handover; boot: the worker's raw
+    // watch, whose kept events newer than the handover are integrated first.
+    // Without the yaw event the handover ends at (rejected message, more
+    // than RECENT events since) no heading is followed.
+    void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
+        h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=watch.distance_m;park_deg=h.deg;
+        if(!h.on)return;
+        const unsigned n=boot.recent_n<unsigned(G3TokenWatch::RECENT)?boot.recent_n:unsigned(G3TokenWatch::RECENT);
+        bool found=false;
+        for(unsigned i=boot.recent_n-n;i!=boot.recent_n;++i) {
+            const navigation::RawEvent& e=boot.recent[i%G3TokenWatch::RECENT];
+            if(!found && e.kind==navigation::YAW && event_time(e)==h.yaw_end_ns) {
+                found=true;yaw_ns=h.yaw_end_ns;epoch=e.epoch;
+            } else if(found || e.kind==navigation::WHEELS)turn(e);
+        }
+        if(!found || broke) { h.on=false;broke=0; }
+    }
+    // The pipeline's event time: the transport time when the message has one.
+    static uint64_t event_time(const navigation::RawEvent& e) {
+        if(e.source_mono_ms<0 || uint64_t(e.source_mono_ms)>UINT64_MAX/1000000ULL)return 0;
+        const uint64_t t=e.source_mono_ms?uint64_t(e.source_mono_ms)*1000000ULL:e.received_ns;
+        return t>e.received_ns?0:t;
+    }
+    void fault() { if(h.on && !broke)broke="yaw_break"; }
+    // Every raw WHEELS and YAW event after the handover, in receipt order.
+    void turn(const navigation::RawEvent& e) {
+        if(!h.on || broke || (e.kind!=navigation::WHEELS && e.kind!=navigation::YAW))return;
+        const uint64_t t=event_time(e);
+        if(!t || (epoch && e.epoch!=epoch)) { fault();return; }
+        if(e.kind==navigation::WHEELS) {
+            if(t<wheel_ns) { fault();return; }
+            // The raw watch's own blind triggers, kept apart from its sticky
+            // first reason ("moved" must not hide them here).
+            if(wheel_ns && t-wheel_ns>navigation::G3_BOOT_GAP_MAX_NS) { broke="blind_gap";return; }
+            bool zero=true;
+            for(unsigned i=0;i<4;++i) {
+                const double w=e.raw[i]*watch.kmh_per_count+watch.zero_kmh;
+                if(fabs(w)<1e-9*watch.kmh_per_count)continue;
+                if(e.raw[i]>40000 || !(w>0)) { broke="wheel_bad";return; }
+                zero=false;
+            }
+            if(!zero)zero_ns=0;
+            else if(!zero_ns || t-wheel_ns>navigation::G3_WHEEL_GAP_NS)zero_ns=t;
+            wheel_ns=t;
+            return;
+        }
+        if(t<yaw_ns) { fault();return; }
+        if(t==yaw_ns)return;
+        // Standing through the window: an exact-zero run that began before it
+        // and is still fresh at its end. Nothing turns, nothing can break.
+        const bool standing=zero_ns && zero_ns<=yaw_ns &&
+            (t>wheel_ns?t-wheel_ns:wheel_ns-t)<=navigation::G3_WHEEL_GAP_NS;
+        if(!standing) {
+            const unsigned mean=e.count?unsigned(e.raw[0])/e.count:0;
+            if(!e.count || e.count>255 || uint32_t(e.raw[0])+65536U<=uint32_t(e.count)*4095U ||
+               mean>=4094 || mean==0 || t-yaw_ns>navigation::G3_YAW_HOLE_NS) { fault();return; }
+            const double rate=(double(e.raw[0])/double(e.count)-h.zero)*h.scale,dt=double(t-yaw_ns)/1e9;
+            h.deg=g3_wrap360(h.deg+rate*dt*180.0/G3_PI);
+            h.unc+=(h.time_rad_s+G3_GARAGE_ROTATION_PER_RAD*fabs(rate))*dt*180.0/G3_PI;
+            if(!std::isfinite(h.deg) || !(h.unc<=G3_GARAGE_UNC_MAX_DEG)) { broke="unc";return; }
+        }
+        yaw_ns=t;
+    }
+    // The garage carry's parked rule: G3_GARAGE_PARKED_NS of exact standstill
+    // and a fresh wheel stream.
+    bool park_due(uint64_t now) const {
+        // yaw_ns>=zero_ns: the yaw stream covered the movement up to this stop.
+        return h.on && !broke && !h.parked && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
+            yaw_ns>=zero_ns && now>=watch.last_ns && now-watch.last_ns<=navigation::G3_WHEEL_GAP_NS;
+    }
+    // The garage carry's departure rule, counted from the S record on disk.
+    bool departed() const {
+        return h.on && h.parked && (watch.distance_m-park_m>=G3_GARAGE_DEPART_M ||
+            fabs(g3_wrap180(h.deg-park_deg))>=G3_GARAGE_DEPART_DEG);
+    }
 };
+// One turn of the post-stop watch after its events were fed: the write that
+// is due, on the worker (the store thread stopped with the capture; temporary
+// file and rename, no fsync, like the observation-end token). True: the
+// observation ended (the end token was written; the caller stops watching).
+// While a heading is followed: the departure mark once the car leaves the S
+// record on disk, and at the next standstill the S record with the heading
+// carried to there, then the start token if g3-last-start does not name this
+// boot (record first: an older S with this boot's token would be carried).
+// A failed write ends the observation like any other trigger.
+inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3AfterStop* a,uint64_t now,uint64_t rt_s) {
+    char line[G3_RECORD_MAX];
+    if(!a->check(now) && a->h.on && (a->departed() || a->park_due(now))) {
+        const bool park=!a->h.parked;
+        const size_t n=park?t->stop_park_line(line,sizeof line,now,rt_s,a->h,a->watch.distance_m):
+            t->end_mark_line(line,sizeof line,now,rt_s);
+        if(!n || g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false).stage!=G3_IO_OK ||
+           (park && !a->h.token && g3_last_start_write_io(dir,boot_id,G3_LAST_START_SYNC_TEMP).stage!=G3_IO_OK))
+            a->broke="write";
+        else if(park) { a->h.parked=a->h.token=true;a->park_m=a->watch.distance_m;a->park_deg=a->h.deg; }
+        else a->h.parked=false;
+    }
+    const char* why=a->check(now);
+    if(!why)return false;
+    G3IoResult mark;
+    g3_observation_end_io(dir,boot_id,why,t,now,rt_s,&mark);
+    return true;
+}
 inline const char* g3_cancel_reason(const char* io_cancel,const G3Sample& s,const G3Tracker& g3) {
     if(io_cancel)return io_cancel;
     if(s.wheels_moving && !g3.in_flight_static())return "wheels_moving";

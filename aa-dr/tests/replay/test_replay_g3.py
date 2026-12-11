@@ -28,11 +28,12 @@ def speed_with_park(t):
     return base.speed_kmh(t)
 
 
-def replay(trip, out, g3, store=None):
+def replay(trip, out, g3, store=None, extra=()):
     args = [base.TOOL, "--trip", trip, "--report", out + ".json", "--csv", out + ".csv",
             "--journal", out + ".jsonl", "--g3", g3, "--g3-out", out + ".g3.jsonl"]
     if store:
         args += ["--g3-store", store]
+    args += list(extra)
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                             timeout=600)
     return result
@@ -236,6 +237,51 @@ class G3IgnitionOffReplay(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = g3_rows(os.path.join(out, "on.g3.jsonl"))
             self.assertEqual([r for r in rows if r["kind"] == "g3_store" and r["event"] == "written"], [])
+
+
+@unittest.skipUnless(os.path.exists(base.TOOL), "build/replay_beta missing")
+class G3CaptureStopReplay(unittest.TestCase):
+    """Heading continuation after a capture stop
+    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md) next to the real pipeline:
+    --g3-stop-at hands the tracker's heading to the post-stop watch, and the
+    replay's pipeline and tracker run on as the reference."""
+
+    def stop_rows(self, at_s, yaw_end=None):
+        with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
+                tempfile.TemporaryDirectory() as store:
+            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end)
+            result = replay(trip, os.path.join(out, "on"), "on", store,
+                            ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [r for r in g3_rows(os.path.join(out, "on.g3.jsonl")) if r["kind"] == "g3_stop_replay"]
+
+    def test_follows_the_curve_and_stores_at_the_standstill(self):
+        # The stop at 95 s, 40 km/h heading east; the 90 degree right curve
+        # at 100-110 s; the car stands from 190 s.
+        handover, parked, end = self.stop_rows(95.0)
+        self.assertEqual((end["event"], end["after"]), ("data_end", parked["after"]), end)
+        self.assertEqual((handover["event"], handover["after"][0]), ("handover", 1), handover)
+        self.assertLess(abs(handover["after"][1] - 90.0), 3.0, handover)
+        self.assertEqual((parked["event"], parked["after"][0], parked["tracker"][0]), ("parked", 1, 1), parked)
+        # 5 s of standstill, not earlier and at once.
+        self.assertGreaterEqual(parked["mono_ns"], int((STOP_AT + 5.0) * 1e9))
+        self.assertLess(parked["mono_ns"], int((STOP_AT + 5.5) * 1e9))
+        self.assertLess(abs(parked["after"][1] - 180.0), 3.0, parked)
+        # The watch turned as the pipeline's own yaw integral did (no chain
+        # break), and the unchanged tracker holds the same heading there.
+        self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
+        self.assertLess(abs(parked["diff_deg"]), 1.0, parked)
+        self.assertGreater(parked["after"][2], handover["after"][2])
+        self.assertLess(parked["after"][2], 60.0, parked)
+        print("G3 capture stop replay: handover %s -> parked %s" % (handover["after"], parked))
+
+    def test_nothing_is_stored_when_the_yaw_stream_ends_while_moving(self):
+        rows = self.stop_rows(95.0, yaw_end=185.0)
+        self.assertEqual([r["event"] for r in rows], ["handover", "data_end"], rows)
+
+    def test_no_handover_before_the_first_heading(self):
+        rows = self.stop_rows(12.0)
+        self.assertEqual([(r["event"], r["after"][0]) for r in rows], [("refused", 0)], rows)
 
 
 TRIPS = [d for d in os.environ.get("MX5DR_G3_TRIPS", "").split(":") if d]

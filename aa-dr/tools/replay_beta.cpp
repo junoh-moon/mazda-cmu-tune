@@ -709,6 +709,20 @@ struct Options {
     // --g3-rt S: the CLOCK_REALTIME seconds the tracker sees at worker start
     // (the product reads it; default 0 = unknown, the record-only replays).
     uint64_t g3_rt;
+    // --g3-stop-at NS (with --g3-garage on): the runtime's capture stop at
+    // that time on recorded data (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md).
+    // The tracker's heading is handed to the post-stop watch, which follows
+    // it in the recorded raw events while the replay's pipeline and tracker
+    // run on unchanged. g3_stop_replay rows in --g3-out: the handover
+    // (or "refused"), then "parked" at every standstill (the watch would
+    // store), "left" at every departure from it (the mark), and "broke" or
+    // "data_end", each with the tracker's own heading at that time (which GPS
+    // may have corrected since) and pipe: the watch's turn since the handover
+    // minus the pipeline's own yaw integral over the same time (0 when both
+    // integrate alike; the pipeline lags by its reorder wait while the car
+    // turns) and the pipeline's chain breaks since. Nothing is written to the
+    // store; every other output is unchanged.
+    uint64_t g3_stop_at;
     std::vector<double> t0s, durations;
     double sweep_from, sweep_to, sweep_step;
     bool sweep, check, real_only;
@@ -972,6 +986,46 @@ struct G3Job { bool active, sync; unsigned target; uint32_t seq; uint64_t due; c
 // (fed with every recorded wheel event; persistent recordings keep raw rows
 // only inside trigger windows, so the first window gap ends as blind_gap).
 R::G3TokenWatch g3_watch;
+// --g3-stop-at: 0 before the stop, 1 while the watch follows, 2 ended.
+R::G3AfterStop g3_after;
+int g3_after_state;
+std::string g3_after_end;   // the "data_end" row of the newest turn
+N::G3Motion g3_after_from;  // the pipeline's motion at the handover
+double g3_after_deg;        // the heading handed over
+std::string g3_stop_row(const char* event, uint64_t now, const R::G3StopHeading& t, const N::G3Motion& m) {
+    const R::G3StopHeading& a = g3_after.h;
+    char line[400];
+    snprintf(line, sizeof line,
+        "{\"kind\":\"g3_stop_replay\",\"mono_ns\":%llu,\"event\":\"%s\",\"why\":\"%s\","
+        "\"after\":[%d,%.2f,%.2f],\"tracker\":[%d,%.2f,%.2f],\"diff_deg\":%.2f,\"pipe\":[%.2f,%u],\"m\":%.1f}",
+        (unsigned long long)now, event, g3_after.why, int(a.on), a.deg, a.unc, int(t.on), t.deg, t.unc,
+        a.on && t.on ? R::g3_wrap180(a.deg - t.deg) : 0.0,
+        a.on ? R::g3_wrap180(a.deg - g3_after_deg - (m.turn_rad - g3_after_from.turn_rad) * 180.0 / R::G3_PI) : 0.0,
+        m.breaks - g3_after_from.breaks, g3_after.watch.distance_m);
+    return line;
+}
+void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
+    R::G3StopHeading t;
+    g3.stop_heading(sample, nav.beta_profile_in_use().yaw_zero, nav.yaw_rad_per_count(), &t);
+    const char* event = 0;
+    if (!g3_after_state) {
+        // runtime.cpp g3_after_stop; parked=false: the row of the first
+        // standstill after the stop is wanted whatever the store holds.
+        t.parked = false;
+        g3_after.start(now, g3_watch.kmh_per_count, g3_watch.zero_kmh, &g3_watch, now);
+        g3_after.follow(t, g3_watch);
+        g3_after_state = g3_after.h.on ? 1 : 2;
+        g3_after_from = sample.motion; g3_after_deg = t.deg;
+        event = g3_after.h.on ? "handover" : "refused";
+    } else if (g3_after.check(now)) { event = "broke"; g3_after_state = 2; }
+    else if (g3_after.departed()) { event = "left"; g3_after.h.parked = false; }   // g3_after_stop_io
+    else if (g3_after.park_due(now)) {
+        event = "parked";
+        g3_after.h.parked = true; g3_after.park_m = g3_after.watch.distance_m; g3_after.park_deg = g3_after.h.deg;
+    }
+    if (event) g3_journal.line(g3_stop_row(event, now, t, sample.motion).c_str());
+    g3_after_end = g3_after_state == 1 ? g3_stop_row("data_end", now, t, sample.motion) : "";
+}
 // --g3-send on: the bearing send window (rows into g3_journal).
 R::G3Send g3send;
 std::vector<std::string> g3_send_lines;   // --g3-send-out
@@ -1062,6 +1116,7 @@ void g3_turn(uint64_t now) {
         v.cadence_fences = beta->cadence_fences();
         g3send.tick(g3_journal, g3, sample, v);
     }
+    if (opt.g3_stop_at && g3_after_state < 2 && now >= opt.g3_stop_at) g3_stop_replay(now, sample);
 }
 // One worker turn at the tick grid, in runtime order: pop observations,
 // receive motion, drain on the MODEL tick, then the BETA tick.
@@ -1118,6 +1173,9 @@ void worker_turn(uint64_t now) {
             if (motion_gap.reject(r.rejected_decoded, r.rejected_reason, r.rejected, &missing, &span))
                 nav.reset_keep_reverse(c);
             else nav.reset(c);
+            // runtime.cpp drain_motion: a rejected message.
+            g3_watch.fault();
+            if (g3_after_state == 1) g3_after.fault();
         } else {
             uint64_t missing = 0, span = 0;
             if (motion_gap.accept(r.event, &missing, &span) == R::MotionGapTracker::TOO_LARGE)
@@ -1126,6 +1184,10 @@ void worker_turn(uint64_t now) {
             if (g3_watch.active)
                 g3_watch.raw(g3_journal,r.event,nav.beta_profile_in_use().yaw_zero,
                              nav.yaw_rad_per_count(),opt.park_heading);
+            if (g3_after_state == 1) {   // runtime.cpp g3_after_stop
+                if (r.event.kind == N::WHEELS) g3_after.wheel(r.event.received_ns, r.event.raw);
+                g3_after.turn(r.event);
+            }
             const bool reverse = r.event.kind == N::REVERSE;
             if (reverse ? opt.reverse_fence : opt.motion_fence) {
                 const uint64_t since = fence.bus_since > fence.session_since ? fence.bus_since : fence.session_since;
@@ -1745,6 +1807,7 @@ void usage() {
         "                   [--journal FILE] [--self-test-corrupt payload|accuracy|mode]\n"
         "                   [--g3 off|on|slow] [--g3-store DIR] [--g3-out FILE]\n"
         "                   [--g3-send off|on] [--g3-send-out FILE] [--g3-rt S] [--g3-garage off|on]\n"
+        "                   [--g3-stop-at NS]\n"
         "                   [--writer-lag-ms N]\n"
         "                   [--stopped-accuracy-m A] [--stopped-honest-max-m H] [--crawl-speed-mps V]\n"
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
@@ -1770,7 +1833,7 @@ int main(int argc, char** argv) {
     opt.truth_gap_ns = 3000000000ULL; opt.course_min_kmh = 15; opt.coverage_min = 0.95;
     opt.poll_hdop = 1.0; opt.position_source = "auto";
     opt.engagement = "continuous";
-    opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
+    opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_stop_at = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
     opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false; opt.motion_fence = false;
     opt.acc_cap_off = false;
     opt.low_gyro = true;
@@ -1847,6 +1910,7 @@ int main(int argc, char** argv) {
             opt.g3_garage = v == "on";
         }
         else if (a == "--g3-rt" && more) opt.g3_rt = strtoull(argv[++i], 0, 10);
+        else if (a == "--g3-stop-at" && more) opt.g3_stop_at = strtoull(argv[++i], 0, 10);
         else if (a == "--writer-lag-ms" && more) {
             const double v = atof(argv[++i]);
             if (!(v >= 0 && v <= 60000)) { usage(); return 2; }
@@ -2351,6 +2415,7 @@ int main(int argc, char** argv) {
         FILE* f = fopen(opt.g3_out.c_str(), "w");
         if (!f) { perror(opt.g3_out.c_str()); return 2; }
         for (size_t i = 0; i < g3_journal.lines.size(); ++i) fprintf(f, "%s\n", g3_journal.lines[i].c_str());
+        if (!g3_after_end.empty()) fprintf(f, "%s\n", g3_after_end.c_str());
         if (fclose(f)) { perror(opt.g3_out.c_str()); return 2; }
     }
     if (!opt.g3_send_out.empty()) {

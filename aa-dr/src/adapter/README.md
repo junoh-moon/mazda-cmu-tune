@@ -259,8 +259,9 @@ the owner marker `fmhold-off` exists;
 transaction that is decided and applied apart from the hooks
 (`cold_patch.h` `apply_words`). All stock words are compared first, both pages
 (`0xA7000`, `0xAB000`) become RW, the words are written and flushed, and RX
-returns; a failed step restores every stock word. `RESTORE_FAILED_FATAL` is
-returned when a page stays without execute permission, and also when, after
+returns; a failed step restores the stock words when it can get the pages
+back. `RESTORE_FAILED_FATAL` is returned (words already written may then stay
+changed until the service exits) when a page stays without execute permission, and also when, after
 one page's change back to RX failed, the other page could not be reopened RW
 to restore the stock words (the rollback in `apply_words`; both cases are in
 `tests/adapter/cold_patch_test.cpp` `word_transaction`). The words keep Android

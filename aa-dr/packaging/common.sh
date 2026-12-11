@@ -425,8 +425,9 @@ prune_backup_sets() {
 # validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way,
 # and so does gpslag-off (GPS lag shift: positions moved to where the car is
 # now, default ON, validation/GPS_LAG_SHIFT_2026-12-11.md), and wheelscale-off
-# (self-learning wheel distance scale for outage distance, default ON; the
-# learned store logs/wheel-scale.v1 stays).
+# (self-learning wheel distance scale for outage distance, default ON,
+# validation/WHEEL_SCALE_2026-12-11.md; the learned store logs/wheel-scale.v1
+# stays).
 OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off gpslag-off wheelscale-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;

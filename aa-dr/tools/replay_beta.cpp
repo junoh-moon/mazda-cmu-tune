@@ -42,6 +42,7 @@
 #include "runtime/g3_send.h"
 #include "runtime/motion_gap.h"
 #include "runtime/tunnel_map_switch.h"
+#include "runtime/wheel_scale_store.h"
 #include "runtime/worker_tick.h"
 #include <algorithm>
 #include <cerrno>
@@ -263,6 +264,9 @@ long rotation_index(const std::string& path) {
 // --journal-gz off: read only plain .jsonl rotations, as releases before
 // 1.0.22 did (G11 compares a candidate with such a baseline on the same input).
 bool g_journal_gz = true;
+// --wheel-factor K: a synthetic wheel scale error, every WHEELS raw (0.01 km/h
+// + 10000) read as (raw - 10000) * K + 10000; NAN: as recorded.
+double g_wheel_factor = NAN;
 std::vector<std::string> journal_files(const std::string& dir, const char* prefix) {
     DIR* d = opendir(dir.c_str());
     if (!d) return {};
@@ -544,6 +548,11 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
                 r.event.received_ns = uint64_t(v[2]);
                 r.event.source_mono_ms = v[3];
                 for (unsigned j = 0; j < 4; ++j) r.event.raw[j] = uint16_t(v[4 + j]);
+                if (r.event.kind == N::WHEELS && !std::isnan(g_wheel_factor))
+                    for (unsigned j = 0; j < 4; ++j)
+                        if (r.event.raw[j] >= 10000)
+                            r.event.raw[j] = uint16_t(std::min(65535LL,
+                                llround((r.event.raw[j] - 10000) * g_wheel_factor + 10000)));
                 r.event.count = uint16_t(v[8]);
                 r.event.reverse = int(v[9]);
                 r.t = r.event.received_ns;
@@ -761,6 +770,14 @@ struct Options {
     // (adapter::ShiftSource), the age in ms, adapter::ShiftWhy (private output).
     bool position_shift;
     std::string shift_out;
+    // --wheel-scale off: the owner marker wheelscale-off
+    // (validation/WHEEL_SCALE_2026-12-11.md). On (default, like the product):
+    // the learner runs (wheel_scale journal rows) and the outage dead
+    // reckoning uses its k. --wheel-scale-store DIR: wheel-scale.v1 in DIR is
+    // read at the start and written at stops (parent run only, as the G3
+    // store). --wheel-factor K: see g_wheel_factor.
+    bool wheel_scale;
+    std::string wheel_scale_store;
     // G11 against 1.0.16: wheel-confirmed GPS evidence and garage bearing on NO_FIX sends.
     bool wheel_evidence, nofix_bearing, garage_exit_budget, garage_exit_hold;
     // --summary-names old: the beta_summary/beta_state field names before
@@ -1001,6 +1018,31 @@ unsigned record_sink(void*, const char* row) { record_lines.push_back(row); retu
 bool g3_replacing(R::BetaState s) {
     return s == R::BETA_GPS_LOST || s == R::BETA_ENGAGED || s == R::BETA_NO_FIX || s == R::BETA_SPEED_ENGAGED;
 }
+// --wheel-scale on: the worker's keeper (journal rows, when to write) after the
+// G3 tick, with the store write done at once (the G3 mailbox idle, as the G3
+// job). Only the parent run writes DIR/wheel-scale.v1; the others succeed.
+R::WheelScaleKeeper ws_keeper;
+uint32_t ws_counted, ws_loaded_writes;
+unsigned ws_blocks[5];  // closed blocks by WheelScaleResult (report)
+void wheel_scale_turn(uint64_t now) {
+    const N::WheelScale& ws = nav.wheel_scale();
+    ws_keeper.block_rows(journal, ws);
+    for (N::WheelScaleReport r; ws_counted < ws.report_seq();)
+        if (ws.report(++ws_counted, &r)) ++ws_blocks[r.result];
+    char line[R::WHEEL_SCALE_LINE_MAX];
+    size_t n = 0;
+    uint32_t seq = 0, g3_seq = 0;
+    bool sync = false;
+    if (!ws_keeper.take_request(now, ws, !g3_job.active, g3.in_flight(&g3_seq),
+                                R::g3_io_block_reason(true, g3_replacing(beta->state()), true, false, opt.writer_lag_ns),
+                                line, sizeof line, &n, &seq, &sync))
+        return;
+    R::G3IoResult r = {R::G3_IO_OK, 0, 0, R::G3_STEP_NONE, now, now};
+    if (count_latch && !opt.wheel_scale_store.empty())
+        r = R::wheel_scale_write_io(opt.wheel_scale_store.c_str(), line, n, sync);
+    uint32_t stored = 0;
+    if (ws_keeper.result(journal, now, seq, r, &stored)) nav.wheel_scale_stored(stored);
+}
 void g3_turn(uint64_t now) {
     R::G3Course course;
     const bool found = g3.wants_course() && R::g3_find_course(nav, &g3_anchor_seen, &course);
@@ -1155,6 +1197,7 @@ void worker_turn(uint64_t now) {
         if (beta->take_cadence_reset(now)) nav.fence_beta();
         beta->tick(journal, now, nav, true, nav.status().last_received_ns, 1, fault);
         if (g3.active()) g3_turn(now);
+        if (opt.wheel_scale && !journal.failed) wheel_scale_turn(now);
         if (!opt.trace_out.empty()) heading_trace(now);
         if (record_on) record.poll(now, record_sink, 0);
         double w;
@@ -1202,7 +1245,7 @@ bool start_product(uint64_t t) {
     // The vehicle case: libpatch owns the session slots and install_v74
     // declined session observation, so every send session is UNOBSERVED.
     o.sessions_declined = true;
-    if (opt.position_shift) { o.request_reader = request_fn; o.association_reader = association_fn; }
+    if (opt.position_shift || opt.wheel_scale) { o.request_reader = request_fn; o.association_reader = association_fn; }
     if (!A::configure(fake_send, o) || !A::set_mode(A::OBSERVE)) return false;
     A::set_position_shift(opt.position_shift);
     const mx5_dr_context x = {1, 1, 1};
@@ -1754,6 +1797,7 @@ void usage() {
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--position-shift on|off] [--shift-out FILE]\n"
+        "                   [--wheel-scale on|off] [--wheel-scale-store DIR] [--wheel-factor K]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
         "                   [--garage-reference on|off] [--journal-gz on|off] [--map tunnels-v1.bin]\n"
@@ -1784,6 +1828,7 @@ int main(int argc, char** argv) {
     opt.garage_reference = true;
     opt.old_names = false;
     opt.t30_pre = true;
+    opt.wheel_scale = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1903,6 +1948,17 @@ int main(int argc, char** argv) {
             opt.position_shift = v == "on";
         }
         else if (a == "--shift-out" && more) opt.shift_out = argv[++i];
+        else if (a == "--wheel-scale" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.wheel_scale = v == "on";
+        }
+        else if (a == "--wheel-scale-store" && more) opt.wheel_scale_store = argv[++i];
+        else if (a == "--wheel-factor" && more) {
+            char* end = 0;
+            g_wheel_factor = strtod(argv[++i], &end);
+            if (end == argv[i] || *end || !(g_wheel_factor >= 0.9 && g_wheel_factor <= 1.1)) { usage(); return 2; }
+        }
         else if (a == "--wheel-evidence" && more) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") usage();
@@ -1990,6 +2046,14 @@ int main(int argc, char** argv) {
     }
     nav.set_low_speed_gyro(opt.low_gyro);
     nav.set_position_shift(opt.position_shift);
+    // runtime.cpp: the wheel scale store is read once at the worker start,
+    // before the first enqueue; no store: a car without one.
+    N::WheelScaleState ws_state = N::wheel_scale_initial();
+    R::WheelScaleLoad ws_load = R::WS_LOAD_MISSING;
+    if (opt.wheel_scale && !opt.wheel_scale_store.empty())
+        ws_load = R::wheel_scale_load_at(opt.wheel_scale_store.c_str(), &ws_state, &ws_loaded_writes);
+    nav.wheel_scale_begin(opt.wheel_scale, ws_state);
+    ws_keeper.begin(journal, opt.wheel_scale, ws_load, ws_state, ws_loaded_writes);
     if (!opt.record_out.empty()) {
         record_on = true;
         record.set_model(N::research_model_profile());
@@ -2308,6 +2372,23 @@ int main(int argc, char** argv) {
          ",\"return_track_error_m\":" + track_error + ",\"return_sent_jump_m\":" +
          (return_sent.empty() ? std::string("null") : stat_json(stat(return_sent))) + "},";
     j += "\"real_outage_list\":[" + outage_list + "],";
+    if (opt.wheel_scale) {
+        const N::WheelScaleCounts& c = nav.wheel_scale().counts();
+        char text[512];
+        snprintf(text, sizeof text, "\"wheel_scale\":{\"load\":\"%s\",\"k_start\":%.6f,\"k_end\":%.6f,"
+                 "\"accepted_m\":%.1f,\"pairs\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu],"
+                 "\"blocks\":{\"merged\":%u,\"held\":%u,\"dropped_range\":%u,\"dropped_screen\":%u,"
+                 "\"fired\":%u},\"writes\":%lu,\"store_failed\":%u},",
+                 R::wheel_scale_load_name(ws_load), ws_state.k, nav.wheel_scale().k(), c.accepted_w_m,
+                 (unsigned long)c.accepted, (unsigned long)c.untimed, (unsigned long)c.gate[0],
+                 (unsigned long)c.gate[1], (unsigned long)c.gate[2], (unsigned long)c.gate[3],
+                 (unsigned long)c.gate[4], (unsigned long)c.gate[5], (unsigned long)c.gate[6],
+                 (unsigned long)c.gate[7], (unsigned long)c.gate[8], (unsigned long)c.gate[9],
+                 ws_blocks[N::WS_MERGED], ws_blocks[N::WS_HELD], ws_blocks[N::WS_DROPPED_RANGE],
+                 ws_blocks[N::WS_DROPPED_SCREEN], ws_blocks[N::WS_FIRED],
+                 (unsigned long)(ws_keeper.writes() - ws_loaded_writes), ws_keeper.failures());
+        j += text;
+    }
     j += "\"worst_margin\":[";
     for (size_t i = 0; i < worst.size() && i < 5; ++i)
         j += std::string(i ? "," : "") + "{\"t0_s\":" + num(worst[i].t0) + ",\"d_s\":" + num(worst[i].d) +

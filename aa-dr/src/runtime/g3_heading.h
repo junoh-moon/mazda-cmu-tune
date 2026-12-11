@@ -193,6 +193,10 @@ static const char G3_GARAGE_OFF_NAME[]="g3-garage-off";
 static const uint64_t G3_GARAGE_PARKED_NS=5000000000ULL;
 static const double G3_GARAGE_DEPART_M=0.5;
 static const double G3_GARAGE_DEPART_DEG=2.0;
+// The post-stop watch's standstill yaw zero (G3AfterStop::stand_zero).
+static const unsigned G3_STOP_ZERO_MIN_SAMPLES=100;   // about 2 s of the 5 s standstill
+static const double G3_STOP_ZERO_MAX_COUNTS=16;       // measured: at most 9.6 in 109 standstills
+static const double G3_STOP_ZERO_MAX_S=120;           // the spans the rule was scored on: 20, 60, 120 s
 
 // The propagated value is an uncertainty BUDGET, not a guaranteed envelope
 // of the real error: in 3 of 9 private chains with a bound <= 60 deg the
@@ -2320,13 +2324,16 @@ struct G3AfterStop {
     uint64_t yaw_ns, epoch;     // newest yaw event (event time) and its source epoch
     uint64_t wheel_ns, zero_ns; // newest wheel event; first of the gap-free all-zero run (0: a wheel moves)
     double park_m, park_deg;    // watch distance and heading at the S record on disk
-    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
+    double turned_s;            // seconds integrated since the handover or the last S record
+    double still_sum;unsigned still_n;   // yaw samples of the current standstill (stand_zero)
+    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;turned_s=still_sum=0;still_n=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
     // After start(). from: the tracker's handover; boot: the worker's raw
     // watch, whose kept events newer than the handover are integrated first.
     // Without the yaw event the handover ends at (rejected message, more
     // than RECENT events since) no heading is followed.
     void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
         h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=watch.distance_m;park_deg=h.deg;
+        turned_s=still_sum=0;still_n=0;
         if(!h.on)return;
         const unsigned n=boot.recent_n<unsigned(G3TokenWatch::RECENT)?boot.recent_n:unsigned(G3TokenWatch::RECENT);
         bool found=false;
@@ -2373,16 +2380,36 @@ struct G3AfterStop {
         // and is still fresh at its end. Nothing turns, nothing can break.
         const bool standing=zero_ns && zero_ns<=yaw_ns &&
             (t>wheel_ns?t-wheel_ns:wheel_ns-t)<=navigation::G3_WHEEL_GAP_NS;
+        const unsigned mean=e.count?unsigned(e.raw[0])/e.count:0;
+        const bool good=e.count && e.count<=255 && uint32_t(e.raw[0])+65536U>uint32_t(e.count)*4095U &&
+            mean<4094 && mean!=0;
         if(!standing) {
-            const unsigned mean=e.count?unsigned(e.raw[0])/e.count:0;
-            if(!e.count || e.count>255 || uint32_t(e.raw[0])+65536U<=uint32_t(e.count)*4095U ||
-               mean>=4094 || mean==0 || t-yaw_ns>navigation::G3_YAW_HOLE_NS) { fault();return; }
+            if(!good || t-yaw_ns>navigation::G3_YAW_HOLE_NS) { fault();return; }
             const double rate=(double(e.raw[0])/double(e.count)-h.zero)*h.scale,dt=double(t-yaw_ns)/1e9;
             h.deg=g3_wrap360(h.deg+rate*dt*180.0/G3_PI);
             h.unc+=(h.time_rad_s+G3_GARAGE_ROTATION_PER_RAD*fabs(rate))*dt*180.0/G3_PI;
             if(!std::isfinite(h.deg) || !(h.unc<=G3_GARAGE_UNC_MAX_DEG)) { broke="unc";return; }
-        }
+            turned_s+=dt;still_sum=0;still_n=0;
+        } else if(good) { still_sum+=e.raw[0];still_n+=e.count; }
         yaw_ns=t;
+    }
+    // The yaw zero wanders while the car drives, and the standstill the
+    // heading is stored at shows where it is: the heading integrated since
+    // the handover (or the last S record) is corrected by the standstill's
+    // mean reading, for at most G3_STOP_ZERO_MAX_S of that movement
+    // (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). Called once
+    // per S record, before it is encoded. Too few samples or a reading that
+    // is no zero: stored as integrated. The uncertainty is not reduced.
+    // Returns the correction (deg).
+    double stand_zero() {
+        const double s=turned_s<G3_STOP_ZERO_MAX_S?turned_s:G3_STOP_ZERO_MAX_S;
+        turned_s=0;
+        if(still_n<G3_STOP_ZERO_MIN_SAMPLES)return 0;
+        const double off=still_sum/double(still_n)-h.zero;
+        if(!(fabs(off)<=G3_STOP_ZERO_MAX_COUNTS))return 0;
+        const double fix=-off*h.scale*s*180.0/G3_PI;
+        h.deg=g3_wrap360(h.deg+fix);
+        return fix;
     }
     // The garage carry's parked rule: G3_GARAGE_PARKED_NS of exact standstill
     // and a fresh wheel stream.
@@ -2410,6 +2437,7 @@ inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3
     char line[G3_RECORD_MAX];
     if(!a->check(now) && a->h.on && (a->departed() || a->park_due(now))) {
         const bool park=!a->h.parked;
+        if(park)a->stand_zero();
         const size_t n=park?t->stop_park_line(line,sizeof line,now,rt_s,a->h,a->watch.distance_m):
             t->end_mark_line(line,sizeof line,now,rt_s);
         if(!n || g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false).stage!=G3_IO_OK ||

@@ -246,10 +246,11 @@ class G3CaptureStopReplay(unittest.TestCase):
     --g3-stop-at hands the tracker's heading to the post-stop watch, and the
     replay's pipeline and tracker run on as the reference."""
 
-    def stop_rows(self, at_s, yaw_end=None):
+    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0):
         with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as store:
-            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end)
+            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end,
+                               yaw_offset=yaw_offset)
             result = replay(trip, os.path.join(out, "on"), "on", store,
                             ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -271,9 +272,24 @@ class G3CaptureStopReplay(unittest.TestCase):
         # break), and the unchanged tracker holds the same heading there.
         self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
         self.assertLess(abs(parked["diff_deg"]), 1.0, parked)
+        self.assertLess(abs(parked["zero"][0]) + abs(parked["zero"][1]), 0.05, parked)
         self.assertGreater(parked["after"][2], handover["after"][2])
         self.assertLess(parked["after"][2], 60.0, parked)
         print("G3 capture stop replay: handover %s -> parked %s" % (handover["after"], parked))
+
+    def test_a_yaw_zero_offset_is_taken_out_at_the_standstill(self):
+        # The yaw stream reads 4 counts (0.15 deg/s) above the fixed zero all
+        # the time; the stop at 95 s leaves 95 s of movement on the yaw
+        # integral alone: 14 degrees. The tracker beside it keeps its GPS
+        # heading. The standstill shows the offset and the stored heading is
+        # corrected for those 95 s (section 8 of the validation doc).
+        handover, parked, end = self.stop_rows(95.0, yaw_offset=4.0)
+        self.assertEqual((handover["event"], parked["event"], end["event"]), ("handover", "parked", "data_end"))
+        self.assertLess(abs(parked["zero"][0] - 4.0), 0.05, parked)
+        self.assertLess(abs(abs(parked["zero"][1]) - 14.3), 0.5, parked)
+        self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
+        self.assertLess(abs(parked["diff_deg"]), 2.0, parked)
+        print("G3 capture stop replay, yaw zero offset: parked %s" % parked)
 
     def test_nothing_is_stored_when_the_yaw_stream_ends_while_moving(self):
         rows = self.stop_rows(95.0, yaw_end=185.0)

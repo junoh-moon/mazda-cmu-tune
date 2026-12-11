@@ -717,7 +717,10 @@ struct Options {
     // (or "refused"), then "parked" at every standstill (the watch would
     // store), "left" at every departure from it (the mark), and "broke" or
     // "data_end", each with the tracker's own heading at that time (which GPS
-    // may have corrected since) and pipe: the watch's turn since the handover
+    // may have corrected since), zero: the newest stored standstill's yaw
+    // reading minus the zero in counts and the standstill corrections so far
+    // in degrees (G3AfterStop::stand_zero), and pipe: the watch's turn since
+    // the handover (without those corrections)
     // minus the pipeline's own yaw integral over the same time (0 when both
     // integrate alike; the pipeline lags by its reorder wait while the car
     // turns) and the pipeline's chain breaks since. Nothing is written to the
@@ -992,16 +995,18 @@ int g3_after_state;
 std::string g3_after_end;   // the "data_end" row of the newest turn
 N::G3Motion g3_after_from;  // the pipeline's motion at the handover
 double g3_after_deg;        // the heading handed over
+double g3_after_zero, g3_after_fix;   // stand_zero(): the newest standstill's reading minus the zero (counts), the corrections so far (deg)
 std::string g3_stop_row(const char* event, uint64_t now, const R::G3StopHeading& t, const N::G3Motion& m) {
     const R::G3StopHeading& a = g3_after.h;
     char line[400];
     snprintf(line, sizeof line,
         "{\"kind\":\"g3_stop_replay\",\"mono_ns\":%llu,\"event\":\"%s\",\"why\":\"%s\","
-        "\"after\":[%d,%.2f,%.2f],\"tracker\":[%d,%.2f,%.2f],\"diff_deg\":%.2f,\"pipe\":[%.2f,%u],\"m\":%.1f}",
+        "\"after\":[%d,%.2f,%.2f],\"tracker\":[%d,%.2f,%.2f],\"diff_deg\":%.2f,\"pipe\":[%.2f,%u],\"m\":%.1f,"
+        "\"zero\":[%.2f,%.2f]}",
         (unsigned long long)now, event, g3_after.why, int(a.on), a.deg, a.unc, int(t.on), t.deg, t.unc,
         a.on && t.on ? R::g3_wrap180(a.deg - t.deg) : 0.0,
-        a.on ? R::g3_wrap180(a.deg - g3_after_deg - (m.turn_rad - g3_after_from.turn_rad) * 180.0 / R::G3_PI) : 0.0,
-        m.breaks - g3_after_from.breaks, g3_after.watch.distance_m);
+        a.on ? R::g3_wrap180(a.deg - g3_after_fix - g3_after_deg - (m.turn_rad - g3_after_from.turn_rad) * 180.0 / R::G3_PI) : 0.0,
+        m.breaks - g3_after_from.breaks, g3_after.watch.distance_m, g3_after_zero, g3_after_fix);
     return line;
 }
 void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
@@ -1021,6 +1026,8 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
     else if (g3_after.departed()) { event = "left"; g3_after.h.parked = false; }   // g3_after_stop_io
     else if (g3_after.park_due(now)) {
         event = "parked";
+        g3_after_zero = g3_after.still_n ? g3_after.still_sum / g3_after.still_n - g3_after.h.zero : 0.0;
+        g3_after_fix += g3_after.stand_zero();
         g3_after.h.parked = true; g3_after.park_m = g3_after.watch.distance_m; g3_after.park_deg = g3_after.h.deg;
     }
     if (event) g3_journal.line(g3_stop_row(event, now, t, sample.motion).c_str());

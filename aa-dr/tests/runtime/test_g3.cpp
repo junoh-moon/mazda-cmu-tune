@@ -3272,6 +3272,51 @@ static void after_save_logs() {
       navigation::RawEvent e=stop_event(navigation::YAW,r.now+50000000ULL,++r.seq,0);e.raw[0]=0;r.w.turn(e);
       CHECK(!r.run(0,30,2.5));
       const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000 && token_of(d)==token_line(BOOT_B)); }
+    // 9. The yaw zero of the standstill the heading is stored at
+    //    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). The yaw
+    //    stream reads 0.5 deg/s (5 counts) above the zero, driving and
+    //    standing alike. Before: 60 s of straight driving stored the heading
+    //    30 degrees off.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0.5,60) && !r.run(0,0.5,5.2));
+      G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=19990 && rec.heading_cdeg<=20010);
+      // The uncertainty is the integrated one: 5 + (0.0023 + 0.02 * 0.0087) rad/s * 60 s = 13.5 degrees.
+      CHECK(rec.unc_cdeg>=1340 && rec.unc_cdeg<=1360);
+      //    The next leg has its own standstill: 30 s of a turn read as 3.5
+      //    deg/s, then a standstill that reads 0.2 deg/s below the zero (the
+      //    turn was 3.7 deg/s).
+      CHECK(!r.run(7.2,3.5,30) && !r.run(0,-0.2,5.2));
+      rec=disk(d);
+      // 200 + 105 as integrated, + 0.2 deg/s * 30 s.
+      CHECK(rec.state=='S' && rec.heading_cdeg>=31090 && rec.heading_cdeg<=31110);
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    //    At most G3_STOP_ZERO_MAX_S of movement are corrected: 200 s at 0.5
+    //    deg/s leave 100 - 60 degrees.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0.5,200) && !r.run(0,0.5,5.2));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=23990 && rec.heading_cdeg<=24010); }
+    //    A standstill reading beyond G3_STOP_ZERO_MAX_COUNTS is not a zero
+    //    (2 deg/s = 20 counts), and neither is one of under
+    //    G3_STOP_ZERO_MIN_SAMPLES samples (the yaw stream silent through most
+    //    of the standstill): the heading is stored as integrated.
+    for(int kind=0;kind<2;++kind) {
+      const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      if(kind==0)CHECK(!r.run(7.2,2,10) && !r.run(0,2,5.2));
+      else { CHECK(!r.run(7.2,2,10) && !r.run(0,0.5,1));r.yaw=false;CHECK(!r.run(0,0,3));r.yaw=true;CHECK(!r.run(0,0.5,1.2)); }
+      // 20 degrees, and the first standstill window (0.1 s) still turns.
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=21990 && rec.heading_cdeg<=22030); }
     // 6. The seam: events the pipeline had not integrated at the stop are in
     //    the boot watch's ring and are integrated first.
     { const std::string d=temp_dir();chain_boot_a(d);

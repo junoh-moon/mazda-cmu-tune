@@ -88,11 +88,14 @@ def truth(speed=speed_kmh, end=END):
 GPS_LAG_S = 1.25
 
 
-def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0):
+def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0,
+                  yaw_offset=0.0):
     """yaw_end: the yaw stream stops after this time (ignition off) while the
     wheel stream goes on to `end`. gps_lag_s: every poll reports where the car
     was that long ago, as the real receiver does (0: a receiver without lag,
-    the fixture the pins of the other features were measured on)."""
+    the fixture the pins of the other features were measured on). yaw_offset:
+    the yaw stream reads that many counts above the fixed zero, moving and
+    standing alike."""
     states = truth(speed, end)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -117,7 +120,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
             seq += 1
             # The yaw callback at t closes the mean window that began 100 ms earlier.
             # Straight is the fixed BETA yaw zero 2048 (BETA_DECISIONS 3.5).
-            mean = 2048 + yaw_rate(t - 0.05) / YAW_RAD_PER_COUNT
+            mean = 2048 + yaw_offset + yaw_rate(t - 0.05) / YAW_RAD_PER_COUNT
             events.append([2, seq, ns(t + 0.001), 0, int(round(5 * mean)), 0, 0, 0, 5, 0])
         for i in range(0, len(events), 20):
             f.write(json.dumps({"kind": "motion_batch", "schema": 1, "epoch": 77,

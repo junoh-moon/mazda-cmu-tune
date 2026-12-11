@@ -115,7 +115,16 @@
 
 ### 6.3 묶음 결과
 
-묶음 실행(AA DR 호스트 묶음, ARM 묶음, 전체 게이트)은 이 변경의 커밋으로 돌린 뒤 다음 커밋에서 이 절에 적습니다.
+두 커밋 각각으로 세 묶음을 MacBook 파드에서 돌렸습니다(EXCLUSIVE·QCPU·QMAX 없음, 다른 세션과 함께 쓰는 워커). 실패한 작업은 없습니다. 기록은 비공개 `mba-runs/` 아래의 이름입니다.
+
+| 묶음 | `004f04f5`(방위를 넘겨 이어 가기) | `b77cdbb0`(요 영점 보정, 8절) |
+|---|---|---|
+| AA DR 호스트 13개 작업 (`jobs-aadr2.txt`의 `aadr-runtime` … `aadr-loader`, 3줄 동시) | `k-g3save1h-1211-162927`: `jobs=13 failed=0`, `test_g3: 2895 checks passed` | `k-g3save2h-1211-173534`: `jobs=13 failed=0`, `test_g3: 2963 checks passed` |
+| ARM + 패키징 (`aadr-arm`, `aadr-packaging`) | `k-g3save1a-1211-162927`: `jobs=2 failed=0`, `ARM_TIMING_FAILED=0` | `k-g3save2a-1211-173534`: `jobs=2 failed=0`, `ARM_TIMING_FAILED=0` |
+| 전체 게이트 (`k3s-job.sh <sha> <label> gate 8`, 4줄로 실행됨) | `k-g3save1-1211-162927`: `jobs=59 failed=0` (2980 s) | `k-g3save2-1211-173534`: `jobs=59 failed=0` (3000 s) |
+
+- ARM 시간 시험 31개는 두 번 모두 첫 시도에 통과했습니다. `worker-beta-test g3_after_save`(ARM, qemu)의 결과는 `stored st=S flags=7 seq=4 h=35094`, 멈춘 뒤 회전 −9.06°, 저장값 − 기대값 −0.00°입니다.
+- 이 절만 고친 문서 커밋으로는 묶음을 다시 돌리지 않았습니다.
 
 ### 6.4 부팅 114 기록으로 재생한 것 (비공개 입력, MacBook 파드)
 

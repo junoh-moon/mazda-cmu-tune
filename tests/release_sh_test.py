@@ -429,6 +429,39 @@ def check_test_builds():
           'check 9.0.1: a skipped official number is a problem')
 
 
+def check_host_arm_build(host=ROOT / 'aa-dr/tools/release/host.sh'):
+    # The host stage's packaging tests (big-stick SAVE, hand-off) run the candidate ARM build;
+    # without it they skip, and this stage only counts AA DR skips. Only make and the AP suite are
+    # fixtures: the real host.sh decides what make gets.
+    for with_build in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src = work / 'mono/aa-dr'
+            (src / 'tools').mkdir(parents=True)
+            (work / 'source').symlink_to(src)
+            (work / 'release.env').write_text('TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
+            (work / 'mono/waa/ap/tests').mkdir(parents=True)
+            (work / 'mono/waa/ap/tests/run.sh').write_text('exit 0\n')
+            if with_build:
+                (work / 'arm/waa').mkdir(parents=True)
+            log = work / 'make.log'
+            (work / 'bin').mkdir()
+            (work / 'bin/make').write_text('#!/bin/sh\necho "$* | ${MX5DR_ARM_BUILD-unset}" >> %s\n' % log)
+            (work / 'bin/make').chmod(0o755)
+            env = dict(os.environ, PATH='%s:%s' % (work / 'bin', os.environ['PATH']), REL_MAX_LOAD='1000',
+                       MX5DR_ARM_BUILD='/caller-build', MX5DR_STOCK_ROOT=tmp, QEMU_ARM=tmp, MX5DR_PROOT=tmp,
+                       MX5DR_VEHICLE_EXPORT=tmp + '/a/b', HOST_DBUS_FLAGS='-I/x', HOST_DBUS_LIBS='-lx')
+            if not with_build:
+                del env['MX5DR_ARM_BUILD']
+            run = subprocess.run(['sh', str(host), tmp], env=env, capture_output=True, text=True, timeout=30)
+            calls = log.read_text().splitlines() if log.exists() else []
+            aadr = [c.split(' | ')[1] for c in calls if ' -C ' not in ' ' + c.split(' | ')[0]]  # not the waa suites
+            want = str(work / 'arm') if with_build else 'unset'
+            check(run.returncode == 0 and aadr == [want],
+                  'the host stage gives make test the candidate ARM build %s (rc %d, got %s)'
+                  % ('of this run' if with_build else 'only when the build stage made one', run.returncode, aadr))
+
+
 def main():
     env = dict(os.environ, RELEASE_DRY_RUN='1', G11_BASE_ARGS='--from-the-caller')
     base, cand = conf('G11_BASE_ARGS'), conf('G11_CAND_ARGS')
@@ -455,6 +488,7 @@ def main():
           'check prints both G11 argument sets')
     check_stock_inputs(env)
     check_stock_skip()
+    check_host_arm_build()
     check_tunnel_refresh()
     check_tunnel_db_matches_the_build()
     check_osmium_not_a_problem()

@@ -170,7 +170,10 @@ public:
     }
     // yaw_deg(begin_ns, end_ns, &deg): the gyro turn over the window, false if unknown.
     template<class Yaw> void fix(const WheelScaleFix& f,const Yaw& yaw_deg) {
-        if (f.utc_s<=last_utc_) return;          // an old or repeated UTC second: nothing
+        if (!f.utc_s || f.utc_s==last_utc_) return;   // no UTC or a repeated UTC second: nothing
+        // Ruling T3-d: a step back becomes last_utc and breaks the chain, as the
+        // study's references() did, so one far-future UTC cannot stop pairing.
+        if (f.utc_s<last_utc_) { last_utc_=f.utc_s; have_prev_=false; return; }
         last_utc_=f.utc_s;
         if (!good(f)) { have_prev_=false; return; }
         if (have_prev_) judge_pair(prev_,f,yaw_deg);

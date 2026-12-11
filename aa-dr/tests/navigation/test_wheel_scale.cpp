@@ -128,9 +128,10 @@ static double prime_m(double lat) {
     const double a=6378137.0,f=1/298.257223563,e2=f*(2-f),s=std::sin(lat*PI/180);
     return a/std::sqrt(1-e2*s*s);
 }
+// Ruling T3-e: the stub records the window it was asked about.
 struct Yaw {
-    double deg; bool ok;
-    bool operator()(uint64_t,uint64_t,double* out) const { *out=deg; return ok; }
+    double deg; bool ok; mutable uint64_t begin,end;
+    bool operator()(uint64_t b,uint64_t e,double* out) const { begin=b; end=e; *out=deg; return ok; }
 };
 // A straight, level synthetic road: wheel samples at 10 Hz, timed fixes at 1 Hz
 // (utc +1), course 90 deg, hd 0.8, each fix moved by the position speed x 1 s.
@@ -143,7 +144,7 @@ struct Road {
     bool timed,rmc_ok;
     explicit Road(double kmh=72,double wheel_kmh=72) : wt(100*SEC),ft(100*SEC),utc(1765400000),lag(0),
         epoch(7),lat(37.5),lon(127.0),course(90),hd(0.8),gps_kmh(kmh),pos_kmh(kmh),
-        wheel_mps(wheel_kmh/3.6),spread(0),timed(true),rmc_ok(true) { yaw.deg=0; yaw.ok=true; }
+        wheel_mps(wheel_kmh/3.6),spread(0),timed(true),rmc_ok(true) { yaw.deg=0; yaw.ok=true; yaw.begin=yaw.end=0; }
     void wheels_to(uint64_t end) {
         for (;wt<=end;wt+=100*MSEC) ws.wheel(wt,wheel_mps,wheel_mps+spread/2,wheel_mps-spread/2,epoch);
     }
@@ -216,6 +217,7 @@ static void gate_each() {
     Road plain; plain.post(); plain.step();
     CHECK(counts_are(plain.ws.counts(),1,0,NONE));
     CHECK(near(plain.ws.counts().accepted_w_m,20,1e-9));
+    CHECK(plain.yaw.begin==100*SEC&&plain.yaw.end==101*SEC);   // the gyro window is (T_a, T_b)
     // 1 time: utc +2; dt 2.0 s with utc +1.
     CHECK(counts_are(pair_with([](Road& r){ r.move(); ++r.utc; r.post(); }),0,0,WS_GATE_TIME));
     CHECK(counts_are(pair_with([](Road& r){ r.move(); r.ft+=SEC; r.post(); }),0,0,WS_GATE_TIME));
@@ -314,14 +316,34 @@ static void silent_skips() {
     CHECK(counts_are(pair_with([](Road& r){ r.move(); r.wheels_to(r.ft-600*MSEC); r.wt=r.ft+200*MSEC;
         r.lag=300*MSEC; r.post(); }),0,0,WS_GATE_SPEED));
 }
+// An equal UTC (even on a bad fix) and a UTC of 0 change nothing. Ruling T3-d: an
+// older UTC becomes last_utc and breaks the chain, as the study's references() did;
+// that fix is not good there, so it starts no chain either.
 static void repeat_utc_ignored() {
     Road r; r.post();
-    WheelScaleFix again=r.fix(); again.t_ns+=500*MSEC; r.post(again);
+    WheelScaleFix again=r.fix(); again.t_ns+=500*MSEC; again.hd=9; r.post(again);
     CHECK(counts_are(r.ws.counts(),0,0,NONE));
-    WheelScaleFix older=r.fix(); older.t_ns+=600*MSEC; older.utc_s-=1; older.hd=9; r.post(older);
+    WheelScaleFix none=r.fix(); none.t_ns+=600*MSEC; none.utc_s=0; none.hd=9; r.post(none);
     CHECK(counts_are(r.ws.counts(),0,0,NONE));
     r.step();                                  // pairs with the first fix: dt 1.0 s
     CHECK(counts_are(r.ws.counts(),1,0,NONE));
+    WheelScaleFix older=r.fix(); older.t_ns+=600*MSEC; older.utc_s-=1; r.post(older);
+    CHECK(counts_are(r.ws.counts(),1,0,NONE));
+    r.step();                                  // utc +1 on the step back: starts the chain
+    CHECK(counts_are(r.ws.counts(),1,0,NONE));
+    r.step(); CHECK(counts_are(r.ws.counts(),2,0,NONE));
+}
+// Ruling T3-d: one far-future UTC must not stop pairing for the life of the worker.
+static void future_utc_recovers() {
+    Road r; r.post(); r.step();
+    CHECK(counts_are(r.ws.counts(),1,0,NONE));
+    r.move(); r.utc+=1000; r.post(); r.utc-=1000;   // 1000 s ahead: the time gate
+    CHECK(counts_are(r.ws.counts(),1,0,WS_GATE_TIME));
+    r.step(); CHECK(counts_are(r.ws.counts(),1,0,WS_GATE_TIME));   // back at the real time: the step back
+    r.step(); CHECK(counts_are(r.ws.counts(),1,0,WS_GATE_TIME));   // starts the chain
+    r.step(); CHECK(counts_are(r.ws.counts(),2,0,WS_GATE_TIME));   // pairs again
+    for (int i=0;i<3;++i) r.step();
+    CHECK(counts_are(r.ws.counts(),5,0,WS_GATE_TIME));
 }
 // Ruling T1-a: rmc_ok false makes a fix not good; it ends the chain.
 static void rmc_not_good() {
@@ -437,7 +459,7 @@ int main() {
     fresh_never_fires(); fire_out_of_range_keeps_k(); held_out_of_range(); state_ok();
     result_names();
     learns_ratio(); gate_each(); reverse_ring_unknown(); arc_distance(); untimed_counted();
-    silent_skips(); repeat_utc_ignored(); rmc_not_good(); good_fix_rule(); open_block_survives_break();
+    silent_skips(); repeat_utc_ignored(); future_utc_recovers(); rmc_not_good(); good_fix_rule(); open_block_survives_break();
     break_ends_wheel_continuity(); still_rule(); stored_clears_dirty(); gate_names();
     std::printf("MODEL wheel scale learner and evidence: %u checks (synthetic)\n",checks);
 }

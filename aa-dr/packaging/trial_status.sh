@@ -293,6 +293,12 @@ echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$t
 gps_lag_marker=absent
 if [ -e "$BASE/gpslag-off" ] || [ -L "$BASE/gpslag-off" ]; then gps_lag_marker=present; fi
 echo "gps_lag_marker=$gps_lag_marker (read at CMU start; present = positions not moved to the present)"
+# FM hold (validation/FM_HOLD_2026-12-12.md): ON by default; a marker of any
+# type leaves the stock AA service's code as loaded. The boot row's fm_hold
+# says what the installer did on that start.
+fm_hold_marker=absent
+if [ -e "$BASE/fmhold-off" ] || [ -L "$BASE/fmhold-off" ]; then fm_hold_marker=present; fi
+echo "fm_hold_marker=$fm_hold_marker (read at CMU start; present = FM after a paused guidance voice, as stock)"
 # Owner switch of the G3 garage heading carry (menu 12; default ON: menu 1
 # clears the marker, validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md); read once
 # at start. Any marker type counts as present (beta.16 G3 rules).

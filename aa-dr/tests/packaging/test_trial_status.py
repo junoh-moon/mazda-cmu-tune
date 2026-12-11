@@ -385,6 +385,19 @@ exec "$MX5DR_REAL_OD" "$@"
         marker.rmdir()
         self.assertIn('acc_cap_marker=absent', self.run_status().stdout)
 
+    def test_fm_hold_marker(self):
+        # FM hold (validation/FM_HOLD_2026-12-12.md): no menu; any marker type
+        # is present (the stock AA service's code is left as loaded).
+        self.assertIn('fm_hold_marker=absent', self.run_status().stdout)
+        marker = self.base / 'fmhold-off'
+        marker.write_text('')
+        self.assertIn('fm_hold_marker=present', self.run_status().stdout)
+        marker.unlink()
+        marker.mkdir()
+        self.assertIn('fm_hold_marker=present', self.run_status().stdout)
+        marker.rmdir()
+        self.assertIn('fm_hold_marker=absent', self.run_status().stdout)
+
     def test_gps_lag_marker(self):
         # GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): no menu; any
         # marker type is present (off).

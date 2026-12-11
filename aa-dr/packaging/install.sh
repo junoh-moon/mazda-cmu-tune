@@ -349,10 +349,10 @@ clear_capture_markers
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
 # marker diag cleared too) and the garage heading carry ON (g3-garage-off
 # cleared, below), whatever an earlier menu 7-12 set. tunnelmap-off (map-aided
-# tunnel heading), low-gyro-off (low-speed gyro in GPS outages) and gpslag-off
-# (GPS lag shift) are cleared too, and bt-off, the switch of the phone channel
-# removed on 2026-12-06.
-for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off low-gyro-off gpslag-off bt-off; do
+# tunnel heading), low-gyro-off (low-speed gyro in GPS outages), gpslag-off
+# (GPS lag shift) and fmhold-off (FM hold) are cleared too, and bt-off, the
+# switch of the phone channel removed on 2026-12-06.
+for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off low-gyro-off gpslag-off fmhold-off bt-off; do
     if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
         if [ -d "$BASE/$name" ] && [ ! -L "$BASE/$name" ]; then fail "Cannot clear $name: it is a directory"; fi
         rm -f "$BASE/$name" || fail "Cannot clear the $name marker"

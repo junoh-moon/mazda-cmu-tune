@@ -467,9 +467,10 @@ class TrialMenuTests(unittest.TestCase):
     def test_low_gyro_marker_is_cleared_by_install_and_uninstall(self):
         # Low-speed gyro off switch (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
         # no menu, like tunnelmap-off; menu 1 clears it (default on), menu 4 removes it.
-        # gpslag-off (GPS lag shift, validation/GPS_LAG_SHIFT_2026-12-11.md) works the same way.
+        # gpslag-off (GPS lag shift, validation/GPS_LAG_SHIFT_2026-12-11.md) and fmhold-off
+        # (FM hold, validation/FM_HOLD_2026-12-12.md) work the same way.
         self.fixture.run_script('install.sh')
-        names = ('low-gyro-off', 'tunnelmap-off', 'gpslag-off')
+        names = ('low-gyro-off', 'tunnelmap-off', 'gpslag-off', 'fmhold-off')
         for name in names:
             (self.base / name).write_text('off\n')
         result = self.menu('1\n0\n')

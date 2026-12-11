@@ -2319,6 +2319,11 @@ struct G3AfterStop {
         if(why[0])return why;
         // While a heading is followed, movement alone ends nothing.
         if(h.on && watch.why && !strcmp(watch.why,"moved"))watch.why=0;
+        // The yaw stream stopped: turn() sees a hole only when the next yaw
+        // event comes. Unless the wheels stood at exactly zero since the last
+        // yaw event (ignition off after the stop), the turn is unknown.
+        if(h.on && !broke && wheel_ns>yaw_ns && wheel_ns-yaw_ns>navigation::G3_YAW_HOLE_NS &&
+           !(zero_ns && zero_ns<=yaw_ns))broke="yaw_break";
         const char* w=broke?broke:watch.check(now);
         if(!w)return 0;
         snprintf(why,sizeof why,"stop_%s",w);

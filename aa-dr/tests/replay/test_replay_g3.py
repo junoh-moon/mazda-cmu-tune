@@ -292,8 +292,11 @@ class G3CaptureStopReplay(unittest.TestCase):
         print("G3 capture stop replay, yaw zero offset: parked %s" % parked)
 
     def test_nothing_is_stored_when_the_yaw_stream_ends_while_moving(self):
+        # The car stands from 190 s. Review P2: the watch does not wait for a
+        # yaw event that never comes; 250 ms of wheel movement without one end it.
         rows = self.stop_rows(95.0, yaw_end=185.0)
-        self.assertEqual([r["event"] for r in rows], ["handover", "data_end"], rows)
+        self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("broke", "stop_yaw_break")], rows)
+        self.assertLess(rows[1]["mono_ns"], int(185.6e9), rows)
 
     def test_no_handover_before_the_first_heading(self):
         rows = self.stop_rows(12.0)

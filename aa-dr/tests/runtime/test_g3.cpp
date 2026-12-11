@@ -3288,8 +3288,8 @@ static void after_save_logs() {
         bool ended=false;
         if(cases[i].kind!=3)CHECK(!r.run(7.2,0,3));          // 6 m: "moved" alone ends nothing
         switch(cases[i].kind) {
-        case 0:   // a 0.6 s hole in the yaw stream while moving
-            r.yaw=false;CHECK(!r.run(7.2,0,0.5));r.yaw=true;ended=r.run(7.2,0,0.1);break;
+        case 0:   // the yaw stream stops for good while moving (review P2): over 250 ms without it ends
+            r.yaw=false;CHECK(!r.run(7.2,0,0.2));ended=r.run(7.2,0,0.1);break;
         case 1:   // a wheel gap above 2 s (the yaw stream goes on)
             r.wheels=false;CHECK(!r.run(7.2,0,2.1));r.wheels=true;ended=r.run(7.2,0,0.1);break;
         case 2:   // nothing for 30 s
@@ -3323,6 +3323,34 @@ static void after_save_logs() {
       navigation::RawEvent e=stop_event(navigation::YAW,r.now+50000000ULL,++r.seq,0);e.raw[0]=0;r.w.turn(e);
       CHECK(!r.run(0,30,2.5));
       const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000 && token_of(d)==token_line(BOOT_B)); }
+    //    Review P2 (yaw loss): parked with its S on disk, the yaw stream
+    //    stops and never comes back, then the car creeps 0.4 m (under the
+    //    departure rule's 0.5 m). Before: the S stayed and the next start
+    //    carried it, whatever the car turned. Now the observation ends.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS");
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked);
+      StopRun r(b,h,0);
+      r.yaw=false;CHECK(!r.run(0,0,2));                     // standing: the wheels prove it
+      CHECK(r.run(3.6,0,0.1));                              // the first moving wheel event, 2.1 s after the last yaw
+      CHECK(disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+      chain_expect(d,"observation_ended","ended"); }
+    //    Ignition off after the stop: the watch stored the standstill, then
+    //    the yaw stream stops while the wheels still report exact zero. The
+    //    wheels prove the standstill: nothing ends, and C carries the heading.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,5.2) && disk(d).state=='S');
+      const uint32_t seq=disk(d).seq;
+      r.yaw=false;CHECK(!r.run(0,0,20));
+      CHECK(disk(d).state=='S' && disk(d).seq==seq && token_of(d)==token_line(BOOT_B));
+      ChainBoot c(d,BOOT_C);
+      CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
+      CHECK(has(c.j.last("\"event\":\"loaded\""),"\"st\":\"S\",\"hv\":1,\"h\":2900,")); }
     // 9. The yaw zero of the standstill the heading is stored at
     //    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). The yaw
     //    stream reads 0.5 deg/s (5 counts) above the zero, driving and

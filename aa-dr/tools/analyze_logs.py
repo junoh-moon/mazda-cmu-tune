@@ -1240,6 +1240,9 @@ class Auditor:
         self.position_shift_sends = 0
         self.position_shift_nonzero = 0
         self.position_shift_sources = Counter()
+        # Wheel-scale learner rows (kind wheel_scale) and the shadow_boot wheel_scale_learn key.
+        self.wheel_scale = None
+        self.wheel_scale_learn = None
         self.beta_speed_overlay_nonzero = 0
         self.beta_speed_overlay_mps = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlay_wheel = Counter()  # checked / unverified (no wheel row in the lease)
@@ -1721,6 +1724,8 @@ class Auditor:
             # Tunnel reporting ceiling of this boot (absent before 2026-10-12; 0: acc-cap-off).
             if kind == "shadow_boot" and bounded_number(row.get("acc_cap_m"), 0, 40):
                 self.session["beta"]["report_cap_m"] = row["acc_cap_m"]
+            if kind == "shadow_boot" and isinstance(row.get("wheel_scale_learn"), bool):
+                self.wheel_scale_learn = row["wheel_scale_learn"]
             self.shadow(row, source)
         elif kind == "beta_reverse_latch":
             self.reverse_latch(row, source)
@@ -1732,8 +1737,39 @@ class Auditor:
             self.calibration(row, source)
         elif kind == "shadow_holdout":
             self.holdout(row, source)
+        elif kind == "wheel_scale":
+            self.wheel_scale_row(row, source)
         else:
             self.issue("unknown_record_kind", source, kind)
+
+    def wheel_scale_row(self, row, source):
+        ws = self.wheel_scale
+        if ws is None:
+            ws = self.wheel_scale = dict(load=None, k_start=None, k_last=None, blocks=Counter(), fires=0,
+                                         writes=0, store_failed=0, store_off=False)
+        event = row.get("event")
+        fields = {"start": ("load", "k"), "block": ("result", "k"), "store": ("result", "stage", "k"),
+                  "store_off": ("failures",)}.get(event)
+        if fields is None or any(row.get(f) is None for f in fields) or \
+                ("k" in fields and not bounded_number(row["k"], 0.97, 1.03)):
+            self.issue("wheel_scale_bad_row", source, str(event), True)
+            return
+        if event == "start":
+            ws["load"], ws["k_start"], ws["k_last"] = row["load"], row["k"], row["k"]
+        elif event == "block":
+            ws["k_last"] = row["k"]
+            ws["blocks"][row["result"]] += 1
+            ws["fires"] += row["result"] == "fired"
+        elif event == "store":
+            if row["result"] == "written":
+                ws["writes"] += 1
+            # "failed" is also printed for cancelled, stale and stopped writes (g3_io_stage_name):
+            # only an I/O stage that failed is a store failure.
+            elif row["stage"] not in ("cancelled", "stale", "stopped"):
+                ws["store_failed"] += 1
+                self.issue("wheel_scale_store_failed", source, "%s errno %s" % (row["stage"], row.get("errno")))
+        else:
+            ws["store_off"] = True
 
     def capture_end(self, row, source):
         if row.get("domain") != "model" or row.get("assist_ready") is not False:
@@ -4178,6 +4214,11 @@ class Auditor:
                               position_shift_sources=dict(self.position_shift_sources))
         if any(position_shift.values()):
             report["beta"].update(position_shift)
+        # The wheel-scale learner: likewise only when a log has wheel_scale rows.
+        if self.wheel_scale is not None:
+            report["beta"]["wheel_scale"] = dict(self.wheel_scale, blocks=dict(self.wheel_scale["blocks"]),
+                                                 **({"learn": self.wheel_scale_learn}
+                                                    if self.wheel_scale_learn is not None else {}))
         # Only with drive data rows: reports of earlier logs stay byte-identical.
         if self.drive_rows:
             report["drive_data"] = drive_report(self.drive_rows)

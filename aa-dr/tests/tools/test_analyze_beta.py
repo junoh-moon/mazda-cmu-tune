@@ -735,6 +735,51 @@ class BetaAnalyzeTests(unittest.TestCase):
         # Old journals: no position shift keys in the report.
         self.assertNotIn("position_shift_sends", self.audit(drive())["beta"])
 
+    def test_wheel_scale_rows_are_summarised(self):
+        def ws(**fields):
+            return dict(kind="wheel_scale", **fields)
+
+        def block(seq, result, k):
+            return ws(event="block", seq=seq, t_ns=1_500_000_000 + seq, result=result, r=1.00512, g_m=1005.1,
+                      w_m=1000.0, k=k, sg_m=11045.1, sw_m=11000.0, boot_m=[1005.1, 1000.0],
+                      pairs=[40, 1, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0], acc_m=950.0, lost=0)
+
+        def scale_drive(k_block=1.00412, store_stage="ok"):
+            rows = self.shift_drive()
+            rows[1:1] = [dict(kind="shadow_boot", mono_ns=12, domain="model", source="test", active=True,
+                              assist_ready=False, acc_cap_m=40, gps_lag_shift=True, wheel_scale_model=True,
+                              wheel_scale_learn=True),
+                         ws(event="start", on=True, load="ok", k=1.004, sg_m=10040.0, sw_m=10000.0, writes=3),
+                         block(1, "merged", k_block), block(2, "fired", 1.00412),
+                         ws(event="store", t_ns=1_900_000_000, result="written", stage="ok", step="none", errno=0,
+                            sync=0, k=1.00412, sw_m=11000.0, writes=4),
+                         # A cancelled write prints "failed" but is not a store failure.
+                         ws(event="store", t_ns=1_950_000_000, result="failed", stage=store_stage, step="open",
+                            errno=0, sync=0, k=1.00412, sw_m=11000.0, writes=4)]
+            return rows
+
+        report = self.audit(scale_drive(store_stage="cancelled"))
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        self.assertEqual(report["beta"]["wheel_scale"],
+                         {"load": "ok", "k_start": 1.004, "k_last": 1.00412, "blocks": {"merged": 1, "fired": 1},
+                          "fires": 1, "writes": 1, "store_failed": 0, "store_off": False, "learn": True})
+        # A real failure (open) counts and is reported, not fatal.
+        report = self.audit(scale_drive(store_stage="open"))
+        self.assertEqual(report["beta"]["wheel_scale"]["store_failed"], 1)
+        self.assertIn("wheel_scale_store_failed", self.codes(report, "inconclusive"))
+        self.assertNotIn("wheel_scale_store_failed", self.codes(report, "violation"))
+        # k outside [0.97, 1.03] or a missing field: a bad row.
+        self.assertIn("wheel_scale_bad_row", self.codes(self.audit(scale_drive(k_block=1.04))))
+        rows = scale_drive(store_stage="cancelled")
+        del rows[3]["result"]
+        self.assertIn("wheel_scale_bad_row", self.codes(self.audit(rows)))
+        # Without the Task 8 boot key: no "learn", no crash.
+        rows = scale_drive(store_stage="cancelled")
+        del rows[1]["wheel_scale_learn"]
+        self.assertNotIn("learn", self.audit(rows)["beta"]["wheel_scale"])
+        # Old journals: no wheel_scale key.
+        self.assertNotIn("wheel_scale", self.audit(self.shift_drive())["beta"])
+
     def test_position_shift_send_violations(self):
         def violations(rows):
             return self.codes(self.audit(rows), "violation")

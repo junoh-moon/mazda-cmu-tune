@@ -778,6 +778,12 @@ class BetaAnalyzeTests(unittest.TestCase):
         rows = scale_drive(store_stage="cancelled")
         del rows[1]["wheel_scale_learn"]
         self.assertEqual(self.audit(rows)["beta"]["wheel_scale"], report_clean)
+        # Two boots in one log: load and k_start from the first start row, k_last from the last row.
+        rows = scale_drive(store_stage="cancelled")
+        rows.insert(-1, ws(event="start", on=True, load="missing", k=1.0, sg_m=0.0, sw_m=0.0, writes=0))
+        rows.insert(-1, block(3, "held", 1.0005))
+        summary = self.audit(rows)["beta"]["wheel_scale"]
+        self.assertEqual((summary["load"], summary["k_start"], summary["k_last"]), ("ok", 1.004, 1.0005))
         # Old journals: no wheel_scale key.
         self.assertNotIn("wheel_scale", self.audit(self.shift_drive())["beta"])
 

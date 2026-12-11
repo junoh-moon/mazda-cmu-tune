@@ -1752,7 +1752,10 @@ class Auditor:
             self.issue("wheel_scale_bad_row", source, str(event), True)
             return
         if event == "start":
-            ws["load"], ws["k_start"], ws["k_last"] = row["load"], row["k"], row["k"]
+            # A log holds many boots: load and k_start come from the first boot.
+            if ws["k_start"] is None:
+                ws["load"], ws["k_start"] = row["load"], row["k"]
+            ws["k_last"] = row["k"]
         elif event == "block":
             ws["k_last"] = row["k"]
             ws["blocks"][row["result"]] += 1

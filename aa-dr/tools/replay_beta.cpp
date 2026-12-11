@@ -1974,18 +1974,19 @@ struct Row { double T, t, lat, lon, h, v; bool qa; };
 std::vector<Row> track(const Input& in, const Dist& wd) {
     struct Item { double t, h, v, hd, lat, lon; uint64_t wr; bool valid, qa; };
     std::vector<Item> items;
+    // ex2 main skips a boot without POSITION rows; here its outages still count in n_all and r5_n.
     if (in.position_source != "adapter_position") return std::vector<Row>();
     bool seen = false;
     uint64_t last_utc = 0;
     for (size_t i = 0; i < in.calls.size(); ++i) {
         const Fix& f = in.calls[i];
-        // A row without a recorded class: FIX is mode 1/2 with utc > 0.
-        const int cl = f.position_class >= 0 ? f.position_class : classify(f.mode, f.utc) == CLASS_FIX ? 2 : -1;
+        // A row without a recorded class (-1) holds no valid fix, as in the study.
+        const bool fix_class = f.position_class == A::POSITION_FIX;
         const uint64_t u = f.utc;
-        if (cl == 2 && u && seen && u == last_utc) continue;
+        if (fix_class && u && seen && u == last_utc) continue;
         const bool is_new = u && (!seen || u > last_utc);
         if (u) { seen = true; last_utc = u; }
-        const bool good = is_new && cl == 2 && (f.mode == 1 || f.mode == 2) && f.heading >= 0 && f.heading < 360 &&
+        const bool good = is_new && fix_class && (f.mode == 1 || f.mode == 2) && f.heading >= 0 && f.heading < 360 &&
                           std::isfinite(f.kmh) && f.horizontal > 0 && f.horizontal <= 3 && f.course_flags_ok;
         const Item it = {f.t * 1e-9, f.heading, f.kmh, f.horizontal, f.lat, f.lon,
                          f.association.fields[mx5::sensors::lds_lineage::LATITUDE].observed_ns, good, false};
@@ -2105,7 +2106,10 @@ Entry decompose(const std::vector<Send>& s, size_t i, size_t j, int nrep, const 
     e.e_cr = med(crb);
     e.spread = *std::max_element(alb.begin(), alb.end()) - *std::min_element(alb.begin(), alb.end());
     const V qm = {med(qx), med(qy)}, um = us[us.size() / 2];
-    if (p) e.b = comp(sub(fr.xy(plat, plon), qm), um).x;  // R_first - R_back (+ = first fixes ahead)
+    // b_m: the geometric Bexit of ex2.py:429, R_first - R_back (+ = first fixes
+    // ahead). Not the "B" of opus2/REPORT.md, which is an2.py:47's
+    // e_back_al - r4_al; do not compare the two.
+    if (p) e.b = comp(sub(fr.xy(plat, plon), qm), um).x;
     return e;
 }
 std::string text(size_t n) { return std::to_string(n); }

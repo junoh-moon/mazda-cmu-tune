@@ -3,8 +3,9 @@ build/replay_beta report: real_outage_back and real_outage_back_summary, on
 SYNTHETIC drives written by test_replay_beta.py. The drive: 40 km/h from
 15 s on, the shared fixture route (one 90 degree curve at 100-110 s, then
 straight south), every fix with its LDS write time (lds_wait_s 0.65 s, so
-each fix shows where the car was 1.25 s before its POSITION). Synthetic data
-only: not vehicle, phone or DHU evidence.
+each fix shows where the car was 1.25 s before its POSITION) and its
+send-time class FIX as the row's last key, as runtime.cpp writes it.
+Synthetic data only: not vehicle, phone or DHU evidence.
 """
 import json
 import math
@@ -69,6 +70,22 @@ def state_at(states, t):
     return a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2]), a[3]
 
 
+def mark_fix_class(directory):
+    """Append "class": 2 (adapter POSITION_FIX) to every FIX POSITION row of
+    the trace, the last key as in runtime.cpp format_observation; the shared
+    fixture writes no class."""
+    path = os.path.join(directory, "trace.0.jsonl")
+    with open(path) as f:
+        lines = f.read().splitlines(True)
+    for i, line in enumerate(lines):
+        row = json.loads(line)
+        if row.get("kind") == "position" and row["mode"] == 1 and row["utc_s"]:
+            row["class"] = 2
+            lines[i] = json.dumps(row, separators=(",", ":")) + "\n"
+    with open(path, "w") as f:
+        f.writelines(lines)
+
+
 def median(xs):
     xs = sorted(xs)
     n = len(xs)
@@ -87,10 +104,12 @@ class OutageBackReplay(unittest.TestCase):
         cls.tmp.cleanup()
 
     @classmethod
-    def run_drive(cls, name, window, edit=None):
+    def run_drive(cls, name, window, edit=None, fix_class=True):
         d = os.path.join(cls.tmp.name, name)
         os.mkdir(d)
         base.write_fixture(d, speed=speed40, window=window, end=END, lds_wait_s=LDS_WAIT_S)
+        if fix_class:
+            mark_fix_class(d)
         if edit:
             edit(d)
         report, payload = os.path.join(d, "report.json"), os.path.join(d, "payload.txt")
@@ -159,6 +178,17 @@ class OutageBackReplay(unittest.TestCase):
         self.assertEqual(s["rback_n_long"], 1)
         self.assertEqual(r["real_outage_back"][0]["long"], 1)
         self.assertIsNotNone(s["rback_median_abs_al_m_long"])
+
+    def test_rows_without_class_give_no_reference(self):
+        """POSITION rows without the recorded class (journals from before the
+        key) hold no valid fix, as in the study scorer: the outage is still
+        listed and R5 still measured, but there is no reference."""
+        r, _ = self.run_drive("noclass", SHORT, fix_class=False)
+        e = r["real_outage_back"][0]
+        self.assertEqual([e[k] for k in ("e_back_al_m", "src_n", "r4_al_m", "b_m")], [None] * 4)
+        self.assertIsNotNone(e["r5_al_m"])
+        s = r["real_outage_back_summary"]
+        self.assertEqual((s["n_all"], s["rback_n_all"], s["r5_n"]), (1, 0, 1))
 
     def test_r5_backward(self):
         """The first fix after the return 6 m back along the road: the screen

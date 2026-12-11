@@ -26,7 +26,14 @@ spec.loader.exec_module(audit)
 
 EVIDENCE_KINDS = ('beta_state', 'beta_anchor', 'beta_hold', 'beta_session_storage', 'beta_reverse_latch')
 # Record-only drive data rows (validation/RELEASE_V100_BETA14_CANDIDATE_2026-10-13.md).
-DRIVE_KINDS = ('fix1', 'exit_jump', 'yaw_learn', 'rec_drop')
+# wheel_scale (validation/WHEEL_SCALE_2026-12-11.md, on by default): one start
+# row per boot (112-115 B in test_worker_beta), at most two store rows per
+# stop (about 165 B each) and one block row per 1000 m of accepted wheel
+# distance. A block row with the values of a long drive is 263 B, so the rows
+# add at most 5.3 B/s at 72 km/h and 8.8 B/s at 120 km/h, inside the drive
+# row budget below. build/log_rate does not run the learner (its worker
+# mirror has no store keeper), so its runs here hold no wheel_scale row.
+DRIVE_KINDS = ('fix1', 'exit_jump', 'yaw_learn', 'rec_drop', 'wheel_scale')
 DRIVE_BUDGET_B_S = 600000 / 3600.0
 # The quiet profile without the drive rows: 2048 B/s, of which the tests keep a
 # share free. That share was 3 % (1986.6 B/s; the profile stood at 1985.2)

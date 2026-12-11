@@ -26,6 +26,7 @@
 #include "beta_controller.h"
 #include "g3_heading.h"
 #include "g3_send.h"
+#include "wheel_scale_store.h"
 #include "park_gear_channel.h"
 #include "acc_cap.h"
 #include "tunnel_map_switch.h"
@@ -1041,8 +1042,10 @@ void raw_drain(Journal& j,uint64_t now) {
 // Worker, after each G3 tick: cancel an in-flight write whose conditions no
 // longer hold (cancel: the idle rule failed, a wheel moved or the wheel
 // stream is stale), collect a finished write, or hand the tracker's request
-// to the store thread. Never blocks, never does file I/O.
-void g3_pump(Journal& j,mx5::runtime::G3Tracker& g3,uint32_t epoch,const char* cancel) {
+// to the store thread. Never blocks, never does file I/O. hold: a wheel
+// scale write owns the one mailbox slot until the worker collected its
+// result (no new G3 request then).
+void g3_pump(Journal& j,mx5::runtime::G3Tracker& g3,uint32_t epoch,const char* cancel,bool hold) {
   uint32_t seq=0;
   if(g3.in_flight(&seq)) {
     if(cancel) { g3.note_cancel(cancel);g3_mailbox.cancel_gen.fetch_add(1,std::memory_order_acq_rel); }
@@ -1051,7 +1054,7 @@ void g3_pump(Journal& j,mx5::runtime::G3Tracker& g3,uint32_t epoch,const char* c
     return;
   }
   char line[mx5::runtime::G3_RECORD_MAX];size_t n=0;bool sync=false;unsigned target=mx5::runtime::G3_TARGET_STORE;
-  if(!mx5::runtime::g3_mailbox_idle(g3_mailbox) || !g3.take_request(line,sizeof line,&n,&seq,&sync,&target))return;
+  if(hold || !mx5::runtime::g3_mailbox_idle(g3_mailbox) || !g3.take_request(line,sizeof line,&n,&seq,&sync,&target))return;
   if(!mx5::runtime::g3_mailbox_post(g3_mailbox,line,n,seq,epoch,clock_ns(0),sync,target))g3.post_failed();
 }
 // Lazy previous-product-boot token (g3_heading.h G3_TOKEN_*): the boot stops
@@ -1872,6 +1875,27 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   navigation.set_position_shift(position_shift);
   beta.set_position_shift(position_shift);
   A::set_position_shift(position_shift);
+  // Wheel distance scale learner (validation/WHEEL_SCALE_2026-12-11.md): on
+  // with the BETA core unless the owner marker wheelscale-off exists (or its
+  // state is unreadable), read once. The learner begins here, once per
+  // worker and before the first enqueue, from <root>/logs/wheel-scale.v1
+  // (anything but a valid store: k 1, nothing learned). Off: factor 1, no
+  // wheel_scale row, no store write.
+  const bool wheel_scale=beta_core && !mx5::runtime::owner_off_marker(root,mx5::runtime::WHEEL_SCALE_OFF_NAME);
+  N::WheelScaleState ws_carried=N::wheel_scale_initial();
+  uint32_t ws_writes=0;
+  const mx5::runtime::WheelScaleLoad ws_load=
+      wheel_scale?mx5::runtime::wheel_scale_load(root,&ws_carried,&ws_writes):mx5::runtime::WS_LOAD_MISSING;
+  navigation.wheel_scale_begin(wheel_scale,ws_carried);
+#ifdef MX5DR_TEST_STEP_CLOCK
+  // Test seam: a learned state that is not stored yet ("<sg_m> <sw_m> <k>").
+  if(const char* dirty=wheel_scale?getenv("MX5DR_TEST_WHEEL_SCALE_DIRTY"):0) {
+    N::WheelScaleState s;
+    if(sscanf(dirty,"%lf %lf %lf",&s.sg_m,&s.sw_m,&s.k)==3 && N::wheel_scale_state_ok(s))
+      navigation.wheel_scale_adopt(s);
+  }
+#endif
+  mx5::runtime::WheelScaleKeeper ws_keeper;
   // Tunnel reporting ceiling off switch (owner menu 10, runtime/acc_cap.h):
   // read once; present = the beta.12 numbers (40 m ceiling, stopped rule).
   const bool acc_cap_off=beta_requested && mx5::runtime::acc_cap_off_marker(root);
@@ -1956,11 +1980,12 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         "\"source\":\"existing_vbs_vim_callback\",\"assist_ready\":false,"
         "\"motion_log_format\":\"motion_batch_v1\",\"motion_sampling\":false,"
         "\"stationary_bias_model\":true,\"gps_holdout_model\":true,"
-        "\"gps_anchor_gate_model\":true,\"wheel_scale_model\":true,"
+        "\"gps_anchor_gate_model\":true,\"wheel_scale_model\":true,\"wheel_scale_learn\":%s,"
         "\"yaw_zero\":%.9g,\"yaw_rad_per_count\":%.9g,"
         "\"wheel_kmh_per_count\":%.9g,\"wheel_zero_kmh\":%.9g,"
         "\"reverse_forward\":%d,\"reverse_reverse\":%d,\"reorder_ns\":%llu%s,\"vim_side_channel\":\"%s\"}",
-        shadow?"true":"false",capture?"true":"false",model.yaw_zero,model.yaw_rad_per_count,
+        shadow?"true":"false",capture?"true":"false",wheel_scale?"true":"false",
+        model.yaw_zero,model.yaw_rad_per_count,
         model.wheel_kmh_per_count,model.wheel_zero_kmh,
         model.reverse_forward_value,model.reverse_reverse_value,
         (unsigned long long)model.reorder_ns,g3_fields,side_state);
@@ -1968,11 +1993,15 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   }
   if(beta_requested) {
     g3.journal_start(j,clock_ns(0));
-    if(g3.active() && !g3_store_thread(root)) {
+    // The wheel scale store writes through the same store thread. Without
+    // it, g3_io_block keeps every wheel scale request back.
+    const bool store=(g3.active() || wheel_scale) && g3_store_thread(root);
+    if(g3.active() && !store) {
       g3.store_unavailable(j,clock_ns(0),"no_store_thread");
       g3_observation_end(j,g3,root,boot_id,"no_store_thread");
     }
   }
+  ws_keeper.begin(j,wheel_scale,ws_load,ws_carried,ws_writes);
   if (hook_installed && (config.mode == 2 || beta_requested) && !boot_durable && !j.failed) {
     // The boot row did not reach the file within the bound: SCRUB/BETA stay
     // off for this worker, with this reason (not a journal failure).
@@ -2221,6 +2250,19 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       beta.tick(j,now,navigation,model_session.available() && model_bus.available(),
                 navigation.status().last_received_ns,model_bus.epoch(),fault);
     }
+    // Wheel scale store, ruling T4-b: one mailbox slot for two owners and no
+    // timeout on either. A finished wheel scale write is collected here,
+    // before G3 may post in this tick; G3 posts nothing while a wheel scale
+    // write is in flight (g3_pump hold), and the wheel scale keeper posts
+    // nothing while a G3 request is in flight (take_request below).
+    const bool ws_turn=wheel_scale && shadow && model_ticked && !j.failed;
+    uint32_t ws_seq=0;
+    if(ws_turn && ws_keeper.in_flight(&ws_seq)) {
+      mx5::runtime::G3IoResult r;uint32_t stored_seq=0;
+      if(mx5::runtime::g3_mailbox_result(g3_mailbox,ws_seq,g3_worker_epoch,&r) &&
+         ws_keeper.result(j,clock_ns(0),ws_seq,r,&stored_seq))
+        navigation.wheel_scale_stored(stored_seq);
+    }
     // G3 record-only: never changes a send; diagnostic rows, and a parked
     // store request for the store thread only under the idle rule.
     if(g3.active() && shadow && model_ticked && !j.failed) {
@@ -2251,7 +2293,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       // Cancel rule (g3_cancel_reason; garage carry exemptions there).
       const char* g3_cancel=mx5::runtime::g3_cancel_reason(
           g3_io_block(j,beta.state(),g3_now,false,mx5::runtime::g3_cancel_ignores_replacing(g3)),g3_sample_now,g3);
-      g3_pump(j,g3,g3_worker_epoch,g3_cancel);
+      g3_pump(j,g3,g3_worker_epoch,g3_cancel,ws_keeper.in_flight(&ws_seq));
       if(g3.s_heading_writes()!=g3_ref_writes) { g3_ref_writes=g3.s_heading_writes();g3_watch.mark_ref(); }
       // Review P3: the token is due but the store thread cannot write it
       // (its own failure limit, or the store went off for record failures):
@@ -2266,6 +2308,20 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       view.session_epoch=beta_shared.storage_epoch.load(std::memory_order_acquire);
       view.cadence_fences=beta.cadence_fences();
       g3_send.tick(j,g3,g3_sample_now,view);
+    }
+    // Wheel scale rows (one per closed 1000 m block) and its store request:
+    // the same idle rule as the G3 parked write (never while BETA replaces).
+    if(ws_turn) {
+      ws_keeper.block_rows(j,navigation.wheel_scale());
+      const uint64_t ws_now=clock_ns(0);
+      uint32_t g3_seq=0;
+      char ws_line[mx5::runtime::WHEEL_SCALE_LINE_MAX];size_t ws_n=0;bool ws_sync=false;
+      if(ws_keeper.take_request(ws_now,navigation.wheel_scale(),mx5::runtime::g3_mailbox_idle(g3_mailbox),
+                                g3.in_flight(&g3_seq),g3_io_block(j,beta.state(),ws_now,true,false),
+                                ws_line,sizeof ws_line,&ws_n,&ws_seq,&ws_sync) &&
+         !mx5::runtime::g3_mailbox_post(g3_mailbox,ws_line,ws_n,ws_seq,g3_worker_epoch,ws_now,ws_sync,
+                                        mx5::runtime::G3_TARGET_WHEEL_SCALE))
+        ws_keeper.post_failed();
     }
     // The MODEL tick above no longer runs: the bearing overlay ends at once.
     if(g3_send.active() && (j.failed || !shadow || __sync_fetch_and_add(&audit_fault,0)))

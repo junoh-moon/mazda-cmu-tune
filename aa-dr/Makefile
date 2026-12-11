@@ -235,7 +235,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 # Shared runtime tests and the native physical lane use the same drive lists.
 .PHONY: test-stepped-beta test-stepped-g3-send test-stepped-shadow
 test-stepped-beta: $(BUILD)/test_worker_beta
-	@set -e; for case in main main_no_reverse gps_lag contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
+	@set -e; for case in main main_no_reverse gps_lag contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault wheel_scale ws_park ws_g3; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
 
 test-stepped-g3-send: $(BUILD)/test_worker_beta
 	@set -e; for case in g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done

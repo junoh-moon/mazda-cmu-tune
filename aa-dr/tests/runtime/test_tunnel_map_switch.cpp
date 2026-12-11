@@ -67,6 +67,23 @@ int main(void) {
     assert(R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME));
     rmdir((root + "/gpslag-off").c_str());
     assert(R::owner_off_marker(0, R::GPS_LAG_OFF_NAME));
+    // The wheel scale marker (validation/WHEEL_SCALE_2026-12-11.md): the same
+    // reader under its own name; anything but a definitely absent marker
+    // keeps the learner off (factor 1, no store write).
+    assert(!strcmp(R::WHEEL_SCALE_OFF_NAME, "wheelscale-off"));
+    assert(!R::owner_off_marker(root.c_str(), R::WHEEL_SCALE_OFF_NAME));
+    write_file(root + "/wheelscale-off", "", 0);
+    assert(R::owner_off_marker(root.c_str(), R::WHEEL_SCALE_OFF_NAME) && !R::tunnel_map_off_marker(root.c_str()) &&
+           !R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME) &&
+           !R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME));
+    unlink((root + "/wheelscale-off").c_str());
+    assert(mkdir((root + "/wheelscale-off").c_str(), 0700) == 0);
+    assert(R::owner_off_marker(root.c_str(), R::WHEEL_SCALE_OFF_NAME));
+    rmdir((root + "/wheelscale-off").c_str());
+    assert(!R::owner_off_marker(root.c_str(), R::WHEEL_SCALE_OFF_NAME));
+    // Unreadable marker state: a root that is not a directory, or none.
+    assert(R::owner_off_marker((root + "/file").c_str(), R::WHEEL_SCALE_OFF_NAME));
+    assert(R::owner_off_marker(0, R::WHEEL_SCALE_OFF_NAME));
     // Cleanup.
     unlink((root + "/file").c_str());
     rmdir(root.c_str());

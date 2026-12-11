@@ -20,6 +20,10 @@ static const char LOW_GYRO_OFF_NAME[]="low-gyro-off";
 // (validation/GPS_LAG_SHIFT_2026-12-11.md): present = every position leaves
 // as before the shift (the stock coordinates, the BETA estimate unadvanced).
 static const char GPS_LAG_OFF_NAME[]="gpslag-off";
+// The same convention for the FM hold (validation/FM_HOLD_2026-12-12.md), read
+// once before the cold installation: present = the stock AA service's code is
+// left as loaded (after a paused guidance voice the car switches to FM again).
+static const char FM_HOLD_OFF_NAME[]="fmhold-off";
 
 // Fail closed towards the earlier behaviour: anything except a definitely
 // absent marker is present.

@@ -1786,13 +1786,21 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   const bool beta_declined=beta_requested && hook_installed && install_report.sessions_declined;
   const char* beta_boot_reason=!beta_requested?"not_requested":
       !hook_installed?"hook_not_installed":"adapter_opt_in";
+  // FM hold (validation/FM_HOLD_2026-12-12.md): applied, off (owner marker) or
+  // declined:<why>; not_attempted = the installer never reached its decision.
+  char fm_hold[80];
+  snprintf(fm_hold, sizeof fm_hold, "%s%s",
+           install_report.fm_hold==A::FM_HOLD_APPLIED ? "applied" :
+           install_report.fm_hold==A::FM_HOLD_OFF ? "off" : "declined:",
+           install_report.fm_hold==A::FM_HOLD_DECLINED ? A::install_result_name(install_report.fm_hold_reason) :
+           install_report.fm_hold==A::FM_HOLD_NOT_ATTEMPTED ? "not_attempted" : "");
   snprintf(line, sizeof line,
            "{\"kind\":\"boot\",\"schema\":1,\"pid\":%ld,\"mono_ns\":%llu,"
            "\"boot_id\":\"%s\","
            "\"mode\":%u,\"install\":\"%s\",\"assist_ready\":false,\"assist_"
            "block\":\"sensor_timing_quality_calibration_unverified\",\"wire_"
            "timestamp_modified\":false,"
-           "\"session_hooks\":\"%s\",\"journal_writer\":\"%s\",\"log_profile\":\"%s\",\"raw_window\":\"%s\","
+           "\"session_hooks\":\"%s\",\"fm_hold\":\"%s\",\"journal_writer\":\"%s\",\"log_profile\":\"%s\",\"raw_window\":\"%s\","
            "\"beta\":{\"mode\":\"%s\",\"enabled\":%s,\"reason\":\"%s\",\"session_fence\":\"%s\"},"
            "\"install_diag\":{\"stage\":%u,\"slot_offset\":%llu,\"expected_offset\":%llu,"
            "\"observed_offset\":%llu,\"owner\":\"%s\",\"symbol\":\"%s\"}}",
@@ -1800,6 +1808,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
            boot_result,
            !hook_installed ? "none"
                : install_report.sessions_declined ? "declined_third_party_interposer" : "observing",
+           fm_hold,
            journal_thread ? "thread" : "inline",
            quiet_profile ? "persistent" : "full",
            !quiet_profile ? "none" : quiet.raw_mode(),
@@ -2406,6 +2415,7 @@ void bootstrap(void *h) {
     io.runtime = product_options();
     io.observe_requests = true;
     io.blm_handle = h;
+    io.fm_hold = !mx5::runtime::owner_off_marker(ROOT, mx5::runtime::FM_HOLD_OFF_NAME);
     io.report = &install_report;
     A::InstallResult result = A::install_v74(io);
     boot_result = A::install_result_name(result);

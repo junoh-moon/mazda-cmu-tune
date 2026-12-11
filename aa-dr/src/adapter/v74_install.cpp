@@ -1,5 +1,6 @@
 #include "adapter.h"
 #include "cold_patch.h"
+#include "fm_hold.h"
 #include "request_hooks.h"
 #include "session_hooks.h"
 #include "bus_hooks.h"
@@ -22,6 +23,7 @@ __attribute__((visibility("hidden"))) void* mx5_position_trampoline = 0;
 namespace {
 namespace A=mx5::adapter;
 namespace C=A::cold_patch;
+namespace F=A::fm_hold;
 void copy_safe(char* out,size_t capacity,const char* in) {
     size_t n=0;
     for(;in&&in[n]&&n+1<capacity;++n) {
@@ -332,6 +334,62 @@ A::InstallResult session_plan(const A::InstallOptions& in,C::Plan& plan,A::Sessi
     return A::INSTALL_OK;
 }
 struct Setup { const A::InstallOptions* options; uintptr_t send; A::RequestBindings bindings; A::SessionBindings session; A::BusBindings bus; bool sessions_enabled; };
+// Every check of the position/send hook and its observers, as before the FM hold: no write.
+A::InstallResult hook_plan(const A::InstallOptions& in,C::Plan& plan,Setup& setup) {
+    using namespace A;
+    if (!target_elf(in.interface_path) || !in.verify_file_hash(in.interface_path, kInterfaceHash))
+        return FILE_IDENTITY_MISMATCH;
+    const uintptr_t entry = in.blm_load_bias + kRequest;
+    const uintptr_t slot_address = in.blm_load_bias + kSendSlot;
+    const uintptr_t expected_next = in.interface_load_bias + kSendExport;
+    if (!matches_module(entry, in.blm_load_bias, in.blm_path) ||
+        !matches_module(expected_next, in.interface_load_bias, in.interface_path) ||
+        !segment(in.blm_load_bias, entry, sizeof kPrologue, PROT_READ|PROT_EXEC) ||
+        !segment(in.blm_load_bias, slot_address, 4, PROT_READ|PROT_WRITE) ||
+        !segment(in.interface_load_bias, expected_next, 16, PROT_READ|PROT_EXEC))
+        return MODULE_MISMATCH;
+    if (std::memcmp(reinterpret_cast<void*>(entry), kPrologue, sizeof kPrologue) ||
+        std::memcmp(reinterpret_cast<void*>(expected_next), kExportPrologue, sizeof kExportPrologue))
+        return ORIGINAL_BYTES_MISMATCH;
+    uintptr_t* slot = reinterpret_cast<uintptr_t*>(slot_address);
+    // Binding must already be eager (RTLD_NOW or process LD_BIND_NOW=1).
+    // A lazy PLT resolver or another shim is intentionally not skipped.
+    if (*slot != expected_next) return mismatch(in,1,slot_address,expected_next);
+    const C::Entry position={entry,kPrologue,reinterpret_cast<uintptr_t>(&mx5_position_veneer)};
+    const C::Slot send={slot_address,expected_next,reinterpret_cast<uintptr_t>(&mx5_send_vehicle_data)};
+    plan.entries[0]=position;plan.entry_count=1;plan.slots[0]=send;plan.slot_count=1;
+    setup.send=expected_next;
+    if(in.observe_requests) {
+        if(!A::install_readers_supported(in.runtime))return INVALID_INSTALL_ARGUMENT;
+        const InstallResult check=request_plan(in,plan,setup.bindings,setup.bus);
+        if(check!=INSTALL_OK)return check;
+        const unsigned slots_before=plan.slot_count;
+        const InstallResult sessions=session_plan(in,plan,setup.session);
+        if(sessions==NEXT_CHAIN_MISMATCH && in.report && in.report->declined_stage==3 &&
+           A::known_session_shim(in.report->owner)) {
+            // The user's oem-aa-mod patch interposes aap_create/destroy_session. Observing sessions
+            // would call the original entry points directly and bypass that shim, so skip only the
+            // session observation; the position/send hook below does not involve those slots.
+            plan.slot_count=slots_before;
+            setup.session=A::SessionBindings();
+            setup.sessions_enabled=false;
+            in.report->sessions_declined=true;
+        } else if(sessions!=INSTALL_OK)return sessions;
+    }
+    return INSTALL_OK;
+}
+// The FM hold words (fm_hold.h) at their addresses in the loaded BLM: no write.
+A::InstallResult fm_plan(const A::InstallOptions& in,C::Word* words) {
+    const uintptr_t blm=in.blm_load_bias;
+    for(unsigned i=0;i<F::WORD_COUNT;++i) {
+        const F::Word& w=F::kWords[i];const uintptr_t address=blm+w.offset;
+        if(!matches_module(address,blm,in.blm_path) ||
+           !segment(blm,address,4,PROT_READ|PROT_EXEC))return A::MODULE_MISMATCH;
+        if(*reinterpret_cast<uint32_t*>(address)!=w.stock)return A::ORIGINAL_BYTES_MISMATCH;
+        const C::Word word={address,w.stock,w.patched};words[i]=word;
+    }
+    return A::INSTALL_OK;
+}
 int protect(void* p,size_t n,int flags,void*) { return mprotect(p,n,flags); }
 void* allocate(size_t n,void*) {
     void* p=mmap(0,n,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -374,51 +432,34 @@ InstallResult install_v74(const InstallOptions& in) {
         !in.interface_path || !in.blm_load_bias || !in.interface_load_bias ||
         ((in.begin_patch == 0) != (in.end_patch == 0)))
         return INVALID_INSTALL_ARGUMENT;
-    if (!target_elf(in.blm_path) || !target_elf(in.interface_path) ||
-        !in.verify_file_hash(in.blm_path, kBlmHash) ||
-        !in.verify_file_hash(in.interface_path, kInterfaceHash))
-        return FILE_IDENTITY_MISMATCH;
-    const uintptr_t entry = in.blm_load_bias + kRequest;
-    const uintptr_t slot_address = in.blm_load_bias + kSendSlot;
-    const uintptr_t expected_next = in.interface_load_bias + kSendExport;
-    if (!matches_module(entry, in.blm_load_bias, in.blm_path) ||
-        !matches_module(expected_next, in.interface_load_bias, in.interface_path) ||
-        !segment(in.blm_load_bias, entry, sizeof kPrologue, PROT_READ|PROT_EXEC) ||
-        !segment(in.blm_load_bias, slot_address, 4, PROT_READ|PROT_WRITE) ||
-        !segment(in.interface_load_bias, expected_next, 16, PROT_READ|PROT_EXEC))
-        return MODULE_MISMATCH;
-    if (std::memcmp(reinterpret_cast<void*>(entry), kPrologue, sizeof kPrologue) ||
-        std::memcmp(reinterpret_cast<void*>(expected_next), kExportPrologue, sizeof kExportPrologue))
-        return ORIGINAL_BYTES_MISMATCH;
-    uintptr_t* slot = reinterpret_cast<uintptr_t*>(slot_address);
-    // Binding must already be eager (RTLD_NOW or process LD_BIND_NOW=1).
-    // A lazy PLT resolver or another shim is intentionally not skipped.
-    if (*slot != expected_next) return mismatch(in,1,slot_address,expected_next);
+    // The hooks and the FM hold words are decided separately and written as two transactions
+    // under the one lease: either may be refused without stopping the other. Both need the
+    // pinned BLM file (hashed once).
+    const bool blm_file = target_elf(in.blm_path) && in.verify_file_hash(in.blm_path, kBlmHash);
+    struct FmNote { // records the FM hold outcome on every return below
+        InstallReport* report; bool requested, applied; InstallResult reason;
+        ~FmNote() {
+            if (!report) return;
+            report->fm_hold = !requested ? FM_HOLD_OFF : applied ? FM_HOLD_APPLIED : FM_HOLD_DECLINED;
+            report->fm_hold_reason = reason;
+        }
+    } fm = {in.report, in.fm_hold, false, INSTALL_OK};
+    C::Word fm_words[F::WORD_COUNT];
+    if (fm.requested) fm.reason = blm_file ? fm_plan(in, fm_words) : FILE_IDENTITY_MISMATCH;
+    const bool fm_ready = fm.requested && fm.reason == INSTALL_OK;
     C::Plan plan=C::Plan();
-    const C::Entry position={entry,kPrologue,reinterpret_cast<uintptr_t>(&mx5_position_veneer)};
-    const C::Slot send={slot_address,expected_next,reinterpret_cast<uintptr_t>(&mx5_send_vehicle_data)};
-    plan.entries[0]=position;plan.entry_count=1;plan.slots[0]=send;plan.slot_count=1;
-    Setup setup={&in,expected_next,A::RequestBindings(),A::SessionBindings(),A::BusBindings(),true};
-    if(in.observe_requests) {
-        if(!A::install_readers_supported(in.runtime))return INVALID_INSTALL_ARGUMENT;
-        const InstallResult check=request_plan(in,plan,setup.bindings,setup.bus);
-        if(check!=INSTALL_OK)return check;
-        const unsigned slots_before=plan.slot_count;
-        const InstallResult sessions=session_plan(in,plan,setup.session);
-        if(sessions==NEXT_CHAIN_MISMATCH && in.report && in.report->declined_stage==3 &&
-           A::known_session_shim(in.report->owner)) {
-            // The user's oem-aa-mod patch interposes aap_create/destroy_session. Observing sessions
-            // would call the original entry points directly and bypass that shim, so skip only the
-            // session observation; the position/send hook below does not involve those slots.
-            plan.slot_count=slots_before;
-            setup.session=A::SessionBindings();
-            setup.sessions_enabled=false;
-            in.report->sessions_declined=true;
-        } else if(sessions!=INSTALL_OK)return sessions;
-    }
+    Setup setup={&in,0,A::RequestBindings(),A::SessionBindings(),A::BusBindings(),true};
+    const InstallResult hooks = blm_file ? hook_plan(in, plan, setup) : FILE_IDENTITY_MISMATCH;
+    if (hooks != INSTALL_OK && !fm_ready) return hooks;
     const long page_size=sysconf(_SC_PAGESIZE);
-    if(page_size<=0 || (page_size&(page_size-1)))return MEMORY_PROTECTION_FAILED;
-    if (in.begin_patch && !in.begin_patch()) return COLD_START_LOST;
+    if(page_size<=0 || (page_size&(page_size-1))) {
+        if (fm_ready) fm.reason = MEMORY_PROTECTION_FAILED;
+        return hooks != INSTALL_OK ? hooks : MEMORY_PROTECTION_FAILED;
+    }
+    if (in.begin_patch && !in.begin_patch()) {
+        if (fm_ready) fm.reason = COLD_START_LOST;
+        return hooks != INSTALL_OK ? hooks : COLD_START_LOST;
+    }
     struct PatchLease {
         void (*release)(bool);
         bool safe;
@@ -426,6 +467,13 @@ InstallResult install_v74(const InstallOptions& in) {
     } lease = {in.end_patch, true};
     // All loader/hash/file queries finished before the single cold lease.
     const C::Ops ops={&setup,protect,allocate,release,flush,prepare};
+    if (fm_ready) {
+        fm.reason = C::apply_words(fm_words, F::WORD_COUNT, size_t(page_size), ops);
+        fm.applied = fm.reason == INSTALL_OK;
+        // A BLM page without its execute permission: the caller stops the service, hooks or not.
+        if (fm.reason == RESTORE_FAILED_FATAL) { lease.safe = false; return RESTORE_FAILED_FATAL; }
+    }
+    if (hooks != INSTALL_OK) return hooks;
     const InstallResult result=C::apply(plan,size_t(page_size),ops);
     lease.safe=result!=RESTORE_FAILED_FATAL;
     if(result!=INSTALL_OK)return result;

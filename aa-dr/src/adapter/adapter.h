@@ -408,6 +408,11 @@ enum InstallResult {
     TRAMPOLINE_ALLOCATION_FAILED, CONFIGURATION_FAILED, RESTORE_FAILED_FATAL, COLD_START_LOST
 };
 typedef bool (*VerifyFileHash)(const char* path, const char* expected_sha256);
+// FM hold (fm_hold.h, validation/FM_HOLD_2026-12-12.md): install_v74 also writes the stock AA
+// service's own code words that keep Android Auto selected when a guidance voice ends after the
+// driver paused the music. A transaction of its own under the same lease: a refusal there never
+// stops the hooks, and refused hooks never stop it.
+enum FmHold { FM_HOLD_NOT_ATTEMPTED = 0, FM_HOLD_APPLIED, FM_HOLD_OFF, FM_HOLD_DECLINED };
 // Diagnostic output of install_v74; never influences the decision. Records the
 // first slot comparison that failed and which loaded module owns the value found
 // there (the BLM's own PLT stub = lazy binding, a preload = interposition),
@@ -420,6 +425,8 @@ struct InstallReport {
     char owner[96];                // dladdr path of the owner of the value found (sanitized)
     char symbol[48];               // dladdr symbol name, if any (sanitized)
     bool sessions_declined;        // session observation skipped: third-party shim owns the session slots
+    FmHold fm_hold;                // the FM hold words: applied, off (not requested) or declined
+    InstallResult fm_hold_reason;  // why declined; INSTALL_OK otherwise
 };
 struct InstallOptions {
     uintptr_t blm_load_bias, interface_load_bias;
@@ -439,6 +446,8 @@ struct InstallOptions {
     // The existing BLM handle supplies its dependency scope during preflight.
     bool observe_requests;
     void* blm_handle;
+    // Write the FM hold words. False = the owner's fmhold-off marker (or its state unreadable).
+    bool fm_hold;
     InstallReport* report; // optional, may be null
 };
 // The observe_requests installation accepts only the product request/session

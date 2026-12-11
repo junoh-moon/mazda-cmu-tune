@@ -735,6 +735,14 @@ inline G3WorkerStart g3_worker_boot_mark(const char* dir,const char* boot_id) {
     return g3_write_atomic_at(dir,G3_WORKER_BOOT_NAME,G3_WORKER_BOOT_TEMP,line,size_t(m),0,0,0,false).stage==G3_IO_OK?
         G3_WORKER_FIRST:G3_WORKER_UNMARKED;
 }
+// False once menu 4 removed the worker-boot file (uninstall.sh,
+// G3_TOKEN_FILES) under a worker that still runs.
+inline bool g3_worker_boot_present(const char* dir) {
+    char path[512];
+    const int n=dir?snprintf(path,sizeof path,"%s/%s",dir,G3_WORKER_BOOT_NAME):-1;
+    struct stat st;
+    return n>0 && size_t(n)<sizeof path && !lstat(path,&st);
+}
 // Lazy-token swap triggers from the raw wheel stream (see G3_TOKEN_*). Fed
 // by the worker with every received WHEELS event (admitted to the MODEL or
 // excluded before the session/bus admission), polled on the G3 tick. why():
@@ -2467,7 +2475,8 @@ struct G3AfterStop {
 // One turn of the post-stop watch after its events were fed: the write that
 // is due, on the worker (the store thread stopped with the capture; temporary
 // file and rename, no fsync, like the observation-end token). True: the
-// observation ended (the end token was written; the caller stops watching).
+// observation ended (the end token was written, or the product was removed;
+// the caller stops watching).
 // While a heading is followed: the departure mark once the car leaves the S
 // record on disk, and at the next standstill the S record with the heading
 // carried to there, then the start token if g3-last-start does not name this
@@ -2482,6 +2491,10 @@ inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3
                              const G3Mailbox* store=0) {
     char line[G3_RECORD_MAX];
     if(!a->check(now) && a->h.on && (a->departed() || a->park_due(now))) {
+        // The product was removed while this worker still runs (menu 4
+        // deleted both token files): the watch stops here and writes
+        // nothing, so it cannot put a start token back.
+        if(!g3_worker_boot_present(dir))return true;
         const bool park=!a->h.parked,busy=store && !g3_mailbox_quiet(*store);
         if(busy && park)return false;
         if(busy)a->broke="store_busy";

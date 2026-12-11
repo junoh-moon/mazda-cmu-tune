@@ -3389,6 +3389,25 @@ static void after_save_logs() {
       StopRun r(b,h,0);r.store=&box;
       CHECK(r.run(3.6,0,0.6) && disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_store_busy"));
       chain_expect(d,"observation_ended","ended"); }
+    //    Review P2 (uninstall): boot B stands on A's record and has not
+    //    written its own token yet when menu 4 stops the capture and removes
+    //    both token files (uninstall.sh). The worker still runs: the car
+    //    drives off and parks. Before: the watch wrote the departure mark,
+    //    then B's S record and a new start token, and a start after a
+    //    reinstall carried that heading. Now the watch stops at its first
+    //    due write and nothing is written.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && !h.token && token_of(d)==token_line(BOOT_A));
+      const uint32_t seq=disk(d).seq;
+      StopRun r(b,h,0);
+      CHECK(!unlink((d+"/"+G3_LAST_START_NAME).c_str()) && !unlink((d+"/"+G3_WORKER_BOOT_NAME).c_str()));
+      CHECK(r.run(7.2,9,10));                               // the watch stops (0.5 m: the departure mark was due)
+      CHECK(!r.w.check(r.now) && disk(d).seq==seq && access((d+"/"+G3_LAST_START_NAME).c_str(),F_OK)!=0);
+      for(int k=0;k<60;++k)r.run(0,0,0.1);                  // (the worker has returned; further turns write nothing either)
+      CHECK(disk(d).seq==seq && access((d+"/"+G3_LAST_START_NAME).c_str(),F_OK)!=0);
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()!=G3_CARRIED); }
     // 9. The yaw zero of the standstill the heading is stored at
     //    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). The yaw
     //    stream reads 0.5 deg/s (5 counts) above the zero, driving and

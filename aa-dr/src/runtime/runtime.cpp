@@ -1095,10 +1095,15 @@ void g3_observation_end(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,
 // stop; while it can be followed in the raw yaw stream, movement does not end
 // the observation and the heading is stored once the car stands
 // (g3_after_stop_io).
+// journal_failed, or an audit fault at any time: the permanent faults end
+// the observation here as on any other turn (the stop spent
+// g3_observation_end's once-only guard, and the journal may fail only while
+// the capture closes). The end token, or the departure mark when it cannot
+// be written, and nothing is stored after it.
 template<class Receiver>
 void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root,const char* boot_id,
                    const N::ModelProfile& model,const mx5::runtime::G3TokenWatch& boot_watch,uint64_t cutoff,
-                   const mx5::runtime::G3StopHeading& head) {
+                   const mx5::runtime::G3StopHeading& head,bool journal_failed) {
   char dir[512];
   const int n=snprintf(dir,sizeof dir,"%s/logs",root);
   if(n<=0 || size_t(n)>=sizeof dir)return;
@@ -1112,6 +1117,12 @@ void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root
     if(g3_after_stop_limit_ns && now-begin>=g3_after_stop_limit_ns)return;
     struct stat st;
     if(lstat(dir,&st) || !S_ISDIR(st.st_mode))return;
+    const char* fault=journal_failed?"journal_failed":__sync_fetch_and_add(&audit_fault,0)?"audit_fault":0;
+    if(fault) {
+      mx5::runtime::G3IoResult mark;
+      mx5::runtime::g3_observation_end_io(dir,boot_id,fault,&g3,now,mx5::runtime::g3_realtime_s(),&mark);
+      return;
+    }
     for(unsigned i=0;i<256;++i) {
       N::RawEvent e=N::RawEvent();N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
       const N::ReceiveResult r=motion.receive(&e,&d);
@@ -2193,7 +2204,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         if(assist)journal_assist(j,assist->status(),clock_ns(0));
         finish_capture(j,boot_id,cutoff,clock_ns(0),&source);
       }
-      if(post_stop_watch)g3_after_stop(motion,g3,root,boot_id,model,g3_watch,cutoff,stop_head);
+      if(post_stop_watch)g3_after_stop(motion,g3,root,boot_id,model,g3_watch,cutoff,stop_head,j.failed);
       return 0; // Even failed finalization cannot reopen this capture.
     }
     now=clock_ns(0);

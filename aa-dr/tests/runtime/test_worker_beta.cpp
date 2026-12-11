@@ -264,7 +264,11 @@ static pthread_cond_t fsync_released=PTHREAD_COND_INITIALIZER;
 static bool release_fsync;
 static std::atomic<unsigned> completed_store_fsyncs(0);
 extern "C" int __real_fsync(int);
+// g3_after_save_fault: every fsync fails once the capture stop closed the
+// observation queue, so the journal cannot be closed durably.
+static std::atomic<int> fail_closed_fsync(0);
 extern "C" int __wrap_fsync(int fd) {
+    if(fail_closed_fsync.load() && queue.closed()) { errno=EIO;return -1; }
     const int result=__real_fsync(fd);
     if(expect_store_fsync) {
         expect_store_fsync=false;
@@ -631,7 +635,13 @@ int main(int argc,char** argv) {
     // g3_garage up to the stop holds. After the stop the car drives on for
     // 2.5 s through a turn and then stands: the worker follows the heading
     // in the raw yaw stream and stores it once the car stood for 5 s.
-    const bool after_save=std::string(argv[1])=="g3_after_save";
+    // g3_after_save_fault (review P1): the same drive, but the journal fails
+    // while the capture closes (no capture.done). The observation must end
+    // with the end token and the watch must store nothing afterwards, though
+    // the car turns and parks exactly as in g3_after_save.
+    const bool after_save_fault=std::string(argv[1])=="g3_after_save_fault";
+    const bool after_save=std::string(argv[1])=="g3_after_save" || after_save_fault;
+    if(after_save_fault)fail_closed_fsync.store(1);
     const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):
         after_save?std::string("g3_garage"):std::string(argv[1]);
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
@@ -1493,7 +1503,9 @@ int main(int argc,char** argv) {
         for(unsigned ms=0;ms<=40000;ms+=20) {
             const uint64_t due=stop_begin+uint64_t(ms)*1000000ULL;
             until(due);
-            if(!turning && ms%BETA_MOTION_YAW_PERIOD_MS==0 && access(saved.c_str(),F_OK)==0) { turning=true;turn_at=ms; }
+            // g3_after_save_fault: capture.done never comes; the turn begins 3 s after the stop.
+            if(!turning && ms%BETA_MOTION_YAW_PERIOD_MS==0 &&
+               (after_save_fault?ms>=3000:access(saved.c_str(),F_OK)==0)) { turning=true;turn_at=ms; }
             const bool moving=!turning || ms<=turn_at+after_turn_ms;
             const bool turn=turning && ms>turn_at && ms<=turn_at+after_turn_ms;   // 24 yaw windows
             bool open=true;
@@ -2359,9 +2371,28 @@ int main(int argc,char** argv) {
             assert(has_text(garage_rows[1],"\"st\":\"S\"") && has_text(garage_rows[1],"\"sync\":1") &&
                    has_text(garage_rows[1],"|ARMED"));
             assert(has_text(garage_rows[2],"\"st\":\"M\",\"hv\":0") && has_text(garage_rows[2],"\"sync\":0"));
-            if(!after_save) {
+            // What the next boot makes of the three files this worker left.
+            mx5::runtime::G3Tracker next;
+            { char prev[37]="unread",chain[9]="unread";
+              mx5::runtime::g3_last_start_read(logs.c_str(),prev);
+              mx5::runtime::g3_chain_token(root,chain);
+              next.start(clock_ns(0),true,0,"dddddddd-1111-2222-3333-444444444444",chain,mx5::runtime::g3_realtime_s(),
+                         load,stored,true,prev,"lazy");
+              printf("%s: next boot %s/%s prev=%.8s\n",argv[1],mx5::runtime::g3_state_name(next.state()),next.reason(),prev); }
+            if(after_save_fault) {
+                // The journal could not be closed: no capture.done, the end
+                // token names the fault, and the departure mark of the drive
+                // is still the record (the watch stored no standstill).
+                std::ifstream tf((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str());std::stringstream b;b<<tf.rdbuf();
+                printf("g3_after_save_fault: stored st=%c seq=%u token=%s",stored.state,unsigned(stored.seq),b.str().c_str());
+                assert(access((logs+"/capture.done").c_str(),F_OK)!=0);
+                assert(!real_boot || (next.state()!=mx5::runtime::G3_CARRIED && !strcmp(next.reason(),"moving_at_end")));
+                assert(load==mx5::runtime::G3_LOAD_OK && stored.state=='M' && stored.seq==3);
+                assert(!real_boot || b.str()==std::string("mx5g3end 1 ")+own_boot+" journal_failed\n");
+            } else if(!after_save) {
                 assert(load==mx5::runtime::G3_LOAD_OK && stored.state=='M' && stored.flags==mx5::runtime::G3_FLAG_DEPART &&
                        stored.seq==3);
+                assert(!real_boot || (next.state()!=mx5::runtime::G3_CARRIED && !strcmp(next.reason(),"moving_at_end")));
             } else {
                 // The stop handed the heading over ("head":[deg,unc,yaw end ms])
                 // and the watch stored it at the standstill: an S record of
@@ -2381,6 +2412,7 @@ int main(int argc,char** argv) {
                 // The next boot's view: this boot is the previous product
                 // boot and its record is a parked one with a heading.
                 assert(strlen(own)!=36 || (!strcmp(stored.boot_id,own) && !strcmp(prev,own)));
+                assert(!real_boot || (next.state()==mx5::runtime::G3_CARRIED && !strcmp(next.reason(),"chain_ok")));
                 const size_t at=end_row.find("\"head\":[");
                 assert(has_text(end_row,"\"reason\":\"capture_stop\",\"result\":\"watch_wheels\"") && at!=std::string::npos);
                 double head_deg=0,head_unc=0;
@@ -2398,7 +2430,7 @@ int main(int argc,char** argv) {
             char boot[37];mx5::runtime::read_boot_id(boot);
             std::ifstream tf((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str());std::string token;std::getline(tf,token);
             printf("g3_garage: prev_row=%d token=%s\n",int(prev_row),token.c_str());
-            assert(prev_row && (strlen(boot)!=36 || token==std::string("mx5g3start 1 ")+boot));
+            assert(prev_row && (strlen(boot)!=36 || after_save_fault || token==std::string("mx5g3start 1 ")+boot));
             Journal plain(root);
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_ENGAGED,clock_ns(0),true,true),"no_writer"));
             assert(!strcmp(g3_io_block(plain,mx5::runtime::BETA_SPEED_ENGAGED,clock_ns(0),false,true),"no_writer"));

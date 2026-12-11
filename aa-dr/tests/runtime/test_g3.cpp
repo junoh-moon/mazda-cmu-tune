@@ -3422,13 +3422,18 @@ static void after_save_logs() {
     //    then B's S record and a new start token, and a start after a
     //    reinstall carried that heading. Now the watch stops at its first
     //    due write and nothing is written.
-    { const std::string d=temp_dir();chain_boot_a(d);
+    //    Re-review P2 (dir 1): the same with a directory at the worker-boot
+    //    file's name, which menu 4 leaves in place. Before: it counted as
+    //    the file and the watch wrote as if nothing had been removed.
+    for(int dir=0;dir<2;++dir) {
+      const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);
       G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
       CHECK(h.on && h.parked && !h.token && token_of(d)==token_line(BOOT_A));
       const uint32_t seq=disk(d).seq;
       StopRun r(b,h,0);
       CHECK(!unlink((d+"/"+G3_LAST_START_NAME).c_str()) && !unlink((d+"/"+G3_WORKER_BOOT_NAME).c_str()));
+      if(dir)CHECK(!mkdir((d+"/"+G3_WORKER_BOOT_NAME).c_str(),0700));
       CHECK(r.run(7.2,9,10));                               // the watch stops (0.5 m: the departure mark was due)
       CHECK(!r.w.check(r.now) && disk(d).seq==seq && access((d+"/"+G3_LAST_START_NAME).c_str(),F_OK)!=0);
       for(int k=0;k<60;++k)r.run(0,0,0.1);                  // (the worker has returned; further turns write nothing either)

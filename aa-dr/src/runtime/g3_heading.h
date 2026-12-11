@@ -739,12 +739,13 @@ inline G3WorkerStart g3_worker_boot_mark(const char* dir,const char* boot_id) {
 // G3_TOKEN_FILES) under a worker that still runs. unmarked: this worker
 // could not write that file at its start (G3_WORKER_UNMARKED), so its
 // absence says nothing; it wrote the start token then, which menu 4 removes
-// as well, and that file is looked at instead.
+// as well, and that file is looked at instead. A directory of that name is
+// not the file (menu 4 leaves one in place for menu 6).
 inline bool g3_worker_boot_present(const char* dir,bool unmarked=false) {
     char path[512];
     const int n=dir?snprintf(path,sizeof path,"%s/%s",dir,unmarked?G3_LAST_START_NAME:G3_WORKER_BOOT_NAME):-1;
     struct stat st;
-    return n>0 && size_t(n)<sizeof path && !lstat(path,&st);
+    return n>0 && size_t(n)<sizeof path && !lstat(path,&st) && S_ISREG(st.st_mode);
 }
 // Lazy-token swap triggers from the raw wheel stream (see G3_TOKEN_*). Fed
 // by the worker with every received WHEELS event (admitted to the MODEL or

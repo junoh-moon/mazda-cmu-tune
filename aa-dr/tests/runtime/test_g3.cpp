@@ -3555,11 +3555,41 @@ static void after_save_logs() {
       for(unsigned k=0;k<G3TokenWatch::RECENT;++k)
           boot.raw(j,stop_event(navigation::WHEELS,T+(400+k)*ms,++seq,7.2),2048,STOP_SCALE,false);
       G3AfterStop y;y.start(T+500*ms,0.01,-100.0,&boot,T);y.follow(h,boot);CHECK(!y.h.on);
-      // A rejected message empties the ring.
+      // A rejected message empties the ring. Before the stop decision it is
+      // the pipeline's to count (its reset breaks the tracker's heading).
       G3TokenWatch cut;cut.start(0,0.01,-100.0);
       cut.raw(j,stop_event(navigation::YAW,T,++seq,0),2048,STOP_SCALE,false);cut.fault();
       cut.raw(j,stop_event(navigation::YAW,T+100*ms,++seq,0),2048,STOP_SCALE,false);
-      G3AfterStop z;z.start(T+100*ms,0.01,-100.0,&cut,T);z.follow(h,cut);CHECK(!z.h.on); }
+      G3StopHeading hz=h;hz.watch_faults=cut.faults;
+      G3AfterStop z;z.start(T+100*ms,0.01,-100.0,&cut,T);z.follow(hz,cut);CHECK(!z.h.on && !z.check(T+100*ms)); }
+    //    Re-review P1 (a rejected message while the capture closes): parked
+    //    with its S on disk at the stop decision; during the last drain the
+    //    car creeps 0.8 m in a turn, one message is rejected, then the car
+    //    stands. The pipeline is closed and the ring is empty, so nothing
+    //    else saw the turn. Before: no heading was followed, the wheel
+    //    watch's 2 m were not reached and the next boot carried the S from
+    //    before the turn. Now the rejected message ends the observation.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS" && !b.t.stop_needs_end(motion_of(b),0));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on && h.parked);
+      Rows j;G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint64_t seq=0;const uint64_t T=b.now,ms=1000000ULL;
+      boot.raw(j,stop_event(navigation::WHEELS,T,++seq,0),2048,STOP_SCALE,false);
+      boot.raw(j,stop_event(navigation::YAW,T,++seq,0),2048,STOP_SCALE,false);
+      h.watch_m=boot.distance_m;h.watch_faults=boot.faults;  // the worker's stop decision
+      for(int k=1;k<=10;++k) {                              // its last drain: 0.8 m, 16 degrees, then standing
+          if(k==5)boot.fault();
+          boot.raw(j,stop_event(navigation::WHEELS,T+k*100*ms,++seq,k<=8?3.6:0),2048,STOP_SCALE,false);
+          boot.raw(j,stop_event(navigation::YAW,T+k*100*ms,++seq,k<=8?20:0),2048,STOP_SCALE,false);
+      }
+      G3AfterStop w;w.start(T+1000*ms,0.01,-100.0,&boot,T);w.follow(h,boot);
+      CHECK(w.watch.distance_m>0.79 && w.watch.distance_m<0.81);
+      StopRun r(b,G3StopHeading(),0);r.w=w;r.now=T+1000*ms;r.seq=seq;
+      const bool ended=r.run(0,0,6);
+      CHECK(token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+      CHECK(ended && disk(d).state=='S');
+      chain_expect(d,"observation_ended","ended"); }
     // 7. A failed write ends the observation. The record cannot be written:
     { const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);stop_moving_b(b);

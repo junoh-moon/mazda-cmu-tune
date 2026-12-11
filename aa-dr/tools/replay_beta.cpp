@@ -1030,7 +1030,7 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
         // (forced: a computation experiment, see --g3-stop-at).
         g3_after_forced = t.parked;
         t.parked = false;
-        t.watch_m = g3_watch.distance_m;
+        t.watch_m = g3_watch.distance_m; t.watch_faults = g3_watch.faults;
         g3_after.start(now, g3_watch.kmh_per_count, g3_watch.zero_kmh, &g3_watch, now);
         g3_after.follow(t, g3_watch);
         g3_after_state = g3_after.h.on ? 1 : 2;

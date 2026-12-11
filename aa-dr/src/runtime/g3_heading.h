@@ -761,16 +761,16 @@ struct G3TokenWatch {
     void reset() {
         start_ns=last_ns=0;kmh_per_count=zero_kmh=speed_mps=distance_m=0;active=have=false;why=0;
         first_wheel=first_yaw=false;yaw_ns=yaw_epoch=0;pre_turn=0;pre_gaps=0;
-        ref_m=0;ref_blind=false;pre_m=0;pre_why=0;admitted=false;recent_n=0;
+        ref_m=0;ref_blind=false;pre_m=0;pre_why=0;admitted=false;recent_n=0;faults=0;
     }
     // The newest raw WHEELS and YAW events in receipt order (recent_n: how
     // many were ever kept). The heading continuation after a capture stop
     // (G3AfterStop::follow) replays those the pipeline had not integrated
     // yet. A rejected message (fault()) empties it: the events around it are
-    // not a gap-free stream.
+    // not a gap-free stream. faults: how many there were.
     enum { RECENT=64 };
-    navigation::RawEvent recent[RECENT];unsigned recent_n;
-    void fault() { recent_n=0; }
+    navigation::RawEvent recent[RECENT];unsigned recent_n,faults;
+    void fault() { recent_n=0;++faults; }
     // Before the session (G3_PRE_SESSION_*): the raw distance and the first
     // blind reason ("blind_gap", "wheel_bad") up to and including the first
     // wheel event the MODEL admitted (admit(), called by the worker after it
@@ -1065,8 +1065,11 @@ struct G3StopHeading {
     // tracker's distance and signed turn at the handover (0 without parked),
     // and the worker's raw wheel watch distance when the stop was decided
     // (set by the worker: the wheel events it drains after that are counted
-    // from there, G3AfterStop::follow).
+    // from there, G3AfterStop::follow), and that watch's count of rejected
+    // messages then (one after it is a yaw chain break nothing else counts:
+    // the pipeline is closed).
     double moved_m, turned_deg, watch_m;
+    unsigned watch_faults;
 };
 // The raw wheel watch's view before the session (worker and replay alike).
 inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
@@ -2363,7 +2366,8 @@ struct G3AfterStop {
     // watch, whose kept events newer than the handover are integrated first.
     // Without the yaw event the handover ends at (rejected message, more
     // than RECENT events since) no heading is followed. A break among the
-    // kept events after the handover stays the end reason (check).
+    // kept events after the handover stays the end reason (check), and so
+    // does a message rejected after the stop decision.
     // The car may move between the worker's stop decision and this call
     // (the last drain, the capture's end): the raw watch's distance since
     // then is counted here, once, and the S record on disk keeps the
@@ -2390,6 +2394,10 @@ struct G3AfterStop {
             } else if(found || e.kind==navigation::WHEELS)turn(e);
         }
         if(!found) { h.on=false;broke=0; }
+        // A message rejected after the stop decision, while the capture
+        // closed: the heading that was handed over ends there (check), as it
+        // would have with the pipeline running.
+        if(from.on && boot.faults!=from.watch_faults)broke="yaw_break";
     }
     // The pipeline's event time: the transport time when the message has one.
     static uint64_t event_time(const navigation::RawEvent& e) {

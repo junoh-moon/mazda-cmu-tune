@@ -2070,7 +2070,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
           g3.stop_heading(mx5::runtime::g3_sample(navigation,cutoff,mx5::runtime::g3_realtime_s()),
                           navigation.beta_profile_in_use().yaw_zero,navigation.yaw_rad_per_count(),&stop_head);
         // Wheel events drained after this decision count in the watch (follow).
-        stop_head.watch_m=g3_watch.distance_m;
+        stop_head.watch_m=g3_watch.distance_m;stop_head.watch_faults=g3_watch.faults;
         if(g3.active() && g3.garage() && capture &&
            !g3.stop_needs_end(navigation.g3_motion(),g3.token_wanted()?g3_watch.check(cutoff):0,
                               g3_watch.moved_since_ref(),navigation.gear_generation())) {

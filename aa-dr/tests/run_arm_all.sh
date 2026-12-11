@@ -445,6 +445,10 @@ if arm_case gyro-bias-gps-wheel-and-holdout; then
       qemu-arm -L "$QEMU_SYSROOT" "$build/${fixture}-test"
     done
 fi
+if arm_case wheel-scale-test; then
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/navigation/test_wheel_scale.cpp -lm -o "$build/wheel-scale-test"
+    env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/wheel-scale-test"
+fi
 if arm_case shadow-log-and-calibration-logs; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_shadow_log.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -o "$build/shadow-log-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/shadow-log-test"

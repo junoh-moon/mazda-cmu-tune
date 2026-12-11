@@ -10,7 +10,7 @@ CORE = src/core/dr_core.c
 REQUEST = src/adapter/request_hooks.cpp src/runtime/request_observer.cpp src/runtime/request_trace.cpp
 ADAPTER = src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp $(REQUEST)
 NAVIGATION = src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp
-NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_heading.h src/navigation/holdout.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h
+NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_scale.h src/navigation/wheel_heading.h src/navigation/holdout.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h
 SENSOR_TAP = src/sensors/vim_tap.cpp src/sensors/vim_source.cpp src/navigation/channel.cpp src/runtime/config.cpp src/runtime/sha256.cpp
 SENSOR_OBJECTS = $(patsubst %.cpp,$(BUILD)/arm/%.o,$(SENSOR_TAP))
 RUNTIME_SUPPORT = src/runtime/config.cpp src/runtime/sha256.cpp
@@ -301,11 +301,12 @@ test-recovery:
 	$(PYTHON) tests/recovery/test_guard_persistent.py
 	$(PYTHON) tests/recovery/test_guard_waa.py
 
-test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_beta
+test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_wheel_scale $(BUILD)/test_holdout $(BUILD)/test_beta
 	$(BUILD)/test_navigation
 	$(BUILD)/test_live_pipeline
 	$(BUILD)/test_gyro_bias
 	$(BUILD)/test_gps_wheel
+	$(BUILD)/test_wheel_scale
 	$(BUILD)/test_holdout
 	$(BUILD)/test_beta
 	@$(BUILD)/test_channel; result=$$?; test $$result -eq 0 -o $$result -eq 77
@@ -426,6 +427,8 @@ $(BUILD)/arm/src/navigation/pipeline.o $(BUILD)/arm/src/navigation/holdout.o $(B
 
 $(BUILD)/test_gps_wheel: tests/navigation/test_gps_wheel.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_wheel_scale: tests/navigation/test_wheel_scale.cpp src/navigation/wheel_scale.h | $(BUILD)
+	$(CXX) $(CXX_WARN) -Isrc tests/navigation/test_wheel_scale.cpp -lm -o $@
 
 # Keep compiler-discovered transitive headers, including for guard/hash objects.
 # An old build made before dependency tracking (or with a deleted .d file) must

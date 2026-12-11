@@ -3434,6 +3434,31 @@ static void after_save_logs() {
       for(int k=0;k<60;++k)r.run(0,0,0.1);                  // (the worker has returned; further turns write nothing either)
       CHECK(disk(d).seq==seq && access((d+"/"+G3_LAST_START_NAME).c_str(),F_OK)!=0);
       ChainBoot c(d,BOOT_C);CHECK(c.t.state()!=G3_CARRIED); }
+    //    Re-review P1 (the worker-boot file was never written): a new
+    //    install has no such file, and this worker's write of it fails once
+    //    at its start (it swaps the start token at once instead). The boot
+    //    drives, parks (its S record) and stops the capture; then the car
+    //    moves 0.6 m. Before: the missing file read as "removed by menu 4",
+    //    the watch stopped without the departure mark and the next boot
+    //    carried the S. For this worker the start token is the file menu 4
+    //    would have removed.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      const std::string mark=d+"/"+G3_WORKER_BOOT_NAME,temp=d+"/"+G3_WORKER_BOOT_TEMP,token=d+"/"+G3_LAST_START_NAME;
+      CHECK(!unlink(mark.c_str()) && !mkdir(temp.c_str(),0700));
+      ChainBoot b(d,BOOT_B);
+      CHECK(!rmdir(temp.c_str()) && !strcmp(b.swap,"eager_unmarked") && access(mark.c_str(),F_OK)!=0);
+      CHECK(token_of(d)==token_line(BOOT_B));
+      b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(disk(d).state=='S' && !strcmp(disk(d).boot_id,BOOT_B));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on && h.parked && h.token);
+      StopRun r(b,h,0);
+      CHECK(!r.run(3.6,0,0.6));
+      CHECK(disk(d).state=='M');
+      chain_expect(d,"moving_at_end","bbbbbbbb");
+      // Menu 4 under this worker: the watch stops at its next due write.
+      const uint32_t seq=disk(d).seq;
+      CHECK(!unlink(token.c_str()) && !r.run(7.2,9,2) && r.run(0,0,5.2));
+      CHECK(!r.w.check(r.now) && disk(d).seq==seq && access(token.c_str(),F_OK)!=0); }
     // 9. The yaw zero of the standstill the heading is stored at
     //    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). The yaw
     //    stream reads 0.5 deg/s (5 counts) above the zero, driving and

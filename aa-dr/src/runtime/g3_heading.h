@@ -736,10 +736,13 @@ inline G3WorkerStart g3_worker_boot_mark(const char* dir,const char* boot_id) {
         G3_WORKER_FIRST:G3_WORKER_UNMARKED;
 }
 // False once menu 4 removed the worker-boot file (uninstall.sh,
-// G3_TOKEN_FILES) under a worker that still runs.
-inline bool g3_worker_boot_present(const char* dir) {
+// G3_TOKEN_FILES) under a worker that still runs. unmarked: this worker
+// could not write that file at its start (G3_WORKER_UNMARKED), so its
+// absence says nothing; it wrote the start token then, which menu 4 removes
+// as well, and that file is looked at instead.
+inline bool g3_worker_boot_present(const char* dir,bool unmarked=false) {
     char path[512];
-    const int n=dir?snprintf(path,sizeof path,"%s/%s",dir,G3_WORKER_BOOT_NAME):-1;
+    const int n=dir?snprintf(path,sizeof path,"%s/%s",dir,unmarked?G3_LAST_START_NAME:G3_WORKER_BOOT_NAME):-1;
     struct stat st;
     return n>0 && size_t(n)<sizeof path && !lstat(path,&st);
 }
@@ -1149,6 +1152,8 @@ public:
     // later (lazy), it still has to (wanted: no write landed and no terminal
     // attempt yet), and the first trigger.
     bool token_lazy() const { return token_lazy_; }
+    // The worker-boot file could not be written at this worker's start.
+    bool worker_unmarked() const { return token_mode_ && !strcmp(token_mode_,g3_worker_start_name(G3_WORKER_UNMARKED)); }
     bool token_done() const { return token_done_; }
     bool token_wanted() const { return token_lazy_ && !token_done_ && !token_closed_; }
     const char* token_why() const { return token_why_; }
@@ -2513,7 +2518,7 @@ inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3
         // The product was removed while this worker still runs (menu 4
         // deleted both token files): the watch stops here and writes
         // nothing, so it cannot put a start token back.
-        if(!g3_worker_boot_present(dir))return true;
+        if(!g3_worker_boot_present(dir,t->worker_unmarked()))return true;
         const bool park=!a->h.parked,busy=store && !g3_mailbox_quiet(*store);
         if(busy && park)return false;
         if(busy)a->broke="store_busy";

@@ -29,10 +29,15 @@ EVIDENCE_KINDS = ('beta_state', 'beta_anchor', 'beta_hold', 'beta_session_storag
 # wheel_scale (validation/WHEEL_SCALE_2026-12-11.md, on by default): one start
 # row per boot (112-115 B in test_worker_beta), at most two store rows per
 # stop (about 165 B each) and one block row per 1000 m of accepted wheel
-# distance. A block row with the values of a long drive is 263 B, so the rows
-# add at most 5.3 B/s at 72 km/h and 8.8 B/s at 120 km/h, inside the drive
-# row budget below. build/log_rate does not run the learner (its worker
-# mirror has no store keeper), so its runs here hold no wheel_scale row.
+# distance. The rate is computed from the row format, not replayed: a block
+# row is 263 B with the values of a long drive (5.3 B/s at 72 km/h) and 307 B
+# with the widest plausible values, so the worst case is 10.2 B/s (a 307 B row
+# every 30 s at 120 km/h), inside the drive row budget below. build/log_rate
+# does not run the learner (its worker mirror has no store keeper), so its
+# runs here hold no wheel_scale row and no test here measures that rate. A
+# wheel_scale row in a log_rate run would fail DriveRows: drive_row_valid
+# accepts no wheel_scale row (test_rows), and the rows do not follow
+# --record-rows off (test_logic_and_other_rows_unchanged).
 DRIVE_KINDS = ('fix1', 'exit_jump', 'yaw_learn', 'rec_drop', 'wheel_scale')
 DRIVE_BUDGET_B_S = 600000 / 3600.0
 # The quiet profile without the drive rows: 2048 B/s, of which the tests keep a

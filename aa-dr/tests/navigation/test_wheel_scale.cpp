@@ -292,6 +292,32 @@ static void ratio_follows_k() {
         CHECK(counts_are(ratio_pair(1.0,x,true),gate==NONE?1:0,0,gate));
     }
 }
+// k moves inside one worker (no begin() in between) and the very next pair is
+// gated on the new k, not on the k the worker began with. Wheels 2.5 % slow:
+// from zero k goes 1.0 -> 1.025 at the block where S_W first reaches Dmin;
+// from a carried 1.0 the first four blocks are screened and the fifth fires
+// the detector. The next pair, at g/dw = 1.06, is 6 % off the old k and 3.4 %
+// off the new one: it passes. A later pair at 0.97 (3 % off the old k, 5.4 %
+// off the new) fails.
+static void k_moves_then_gates(bool carried) {
+    const double wheel_kmh=72/1.025;
+    Road r(72,wheel_kmh);
+    if (carried) r.ws.begin(S(100000,100000,1.0));
+    r.post();
+    for (int i=0;i<400&&r.ws.k()==1.0;++i) r.step();
+    WheelScaleReport rep; CHECK(r.ws.report(r.ws.report_seq(),&rep));
+    CHECK(rep.result==(carried?WS_FIRED:WS_MERGED)&&(!carried||r.ws.report_seq()==5));
+    CHECK(near(r.ws.k(),1.025,1e-6)&&rep.state.k==r.ws.k());
+    const WheelScaleCounts was=r.ws.counts();
+    r.pos_kmh=r.gps_kmh=wheel_kmh*1.06; r.step();
+    CHECK(r.ws.counts().accepted==was.accepted+1);
+    CHECK(r.ws.counts().gate[WS_GATE_WHEELRATIO]==was.gate[WS_GATE_WHEELRATIO]);
+    r.pos_kmh=r.gps_kmh=72; r.step();
+    r.pos_kmh=r.gps_kmh=wheel_kmh*0.97; r.step();
+    CHECK(r.ws.counts().accepted==was.accepted+2);
+    CHECK(r.ws.counts().gate[WS_GATE_WHEELRATIO]==was.gate[WS_GATE_WHEELRATIO]+1);
+}
+static void ratio_follows_k_inside_worker() { k_moves_then_gates(false); k_moves_then_gates(true); }
 // The reverse ring keeps 8 events: once one has fallen out, a time before the
 // oldest kept event has an unknown state and counts as reverse.
 static void reverse_ring_unknown() {
@@ -480,7 +506,7 @@ int main() {
     fresh_needs_dmin(); range_drop(); screen_drop_counts_boot(); detector_fires_once();
     fresh_never_fires(); fire_out_of_range_keeps_k(); held_out_of_range(); state_ok();
     result_names();
-    learns_ratio(); gate_each(); ratio_follows_k(); reverse_ring_unknown(); arc_distance(); untimed_counted();
+    learns_ratio(); gate_each(); ratio_follows_k(); ratio_follows_k_inside_worker(); reverse_ring_unknown(); arc_distance(); untimed_counted();
     silent_skips(); repeat_utc_ignored(); future_utc_recovers(); rmc_not_good(); good_fix_rule(); open_block_survives_break();
     break_ends_wheel_continuity(); still_rule(); stored_clears_dirty(); gate_names();
     std::printf("MODEL wheel scale learner and evidence: %u checks (synthetic)\n",checks);

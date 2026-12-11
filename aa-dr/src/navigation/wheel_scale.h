@@ -52,7 +52,7 @@ public:
         const double r=g_m/w_m;
         if (!(r>=WS_BLOCK_RATIO_MIN && r<=WS_BLOCK_RATIO_MAX)) return WS_DROPPED_RANGE;
         boot_g_+=g_m; boot_w_+=w_m;
-        // Detector, once per boot: this boot's evidence replaces the carried sums.
+        // Detector, once per worker: this boot's evidence replaces the carried sums.
         if (carried_ && !fired_ && boot_w_>=WS_DETECT_MIN_M && boot_w_<=WS_DETECT_MAX_M &&
             fabs(boot_g_/boot_w_-state_.k)>WS_DETECT_DELTA) {
             fired_=true;
@@ -289,7 +289,7 @@ private:
                 if (!(fabs(g-dop)<=(tol>WS_DOPPLER_MIN_M?tol:WS_DOPPLER_MIN_M))) fail=WS_GATE_DOPPLER;
                 // Centred on the learner's k (validation doc 2.7): a gate at
                 // 1.0 cut one tail and pulled block ratios toward 1.0.
-                else if (!(dw>0 && fabs(g/(learner_.state().k*dw)-1)<=WS_WHEEL_RATIO_MAX))
+                else if (!(dw>0 && fabs(g/(learner_.k()*dw)-1)<=WS_WHEEL_RATIO_MAX))
                     fail=WS_GATE_WHEELRATIO;
             }
         }

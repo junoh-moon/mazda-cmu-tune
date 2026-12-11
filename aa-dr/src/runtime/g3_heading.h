@@ -2501,7 +2501,7 @@ inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3
         else if(park)a->stand_zero();
         const size_t n=park?t->stop_park_line(line,sizeof line,now,rt_s,a->h,a->watch.distance_m):
             t->end_mark_line(line,sizeof line,now,rt_s);
-        if(a->broke) {}   // stand_zero(): the uncertainty passed the limit, nothing is stored
+        if(a->broke) {}   // store_busy, or stand_zero() passed the uncertainty limit: nothing is stored
         else if(!n || g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false).stage!=G3_IO_OK ||
            (park && !a->h.token && g3_last_start_write_io(dir,boot_id,G3_LAST_START_SYNC_TEMP).stage!=G3_IO_OK))
             a->broke="write";

@@ -1045,6 +1045,12 @@ struct G3StopHeading {
     bool parked;             // the record on disk is an S with heading that describes where the car stands
     bool token;              // g3-last-start names this boot
     bool ended;              // the stop itself ended the observation (the end token is written)
+    // Movement since that S record, for the watch's departure rule: the
+    // tracker's distance and signed turn at the handover (0 without parked),
+    // and the worker's raw wheel watch distance when the stop was decided
+    // (set by the worker: the wheel events it drains after that are counted
+    // from there, G3AfterStop::follow).
+    double moved_m, turned_deg, watch_m;
 };
 // The raw wheel watch's view before the session (worker and replay alike).
 inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
@@ -1574,6 +1580,11 @@ public:
         out->zero=zero;out->scale=scale;out->time_rad_s=time_coef(s,true);
         out->position=s.position_valid;out->lat=s.lat;out->lon=s.lon;out->pos_err_m=s.pos_err_m;
         out->parked=disk_=='S' && (disk_flags_&G3_FLAG_HEADING);out->token=token_done_;
+        if(out->parked) {
+            const navigation::G3Motion& m=s.motion;
+            out->moved_m=std::isfinite(m.distance_m)?m.distance_m-m_ref_:0;
+            out->turned_deg=std::isfinite(m.turn_rad)?(m.turn_rad-turn_ref_)*180.0/G3_PI:0;
+        }
     }
     // The parked record ('S' with heading) the post-stop watch stores once
     // the car stands (g3_after_stop_io). moved_m: the wheel distance since
@@ -2330,20 +2341,28 @@ struct G3AfterStop {
     // After start(). from: the tracker's handover; boot: the worker's raw
     // watch, whose kept events newer than the handover are integrated first.
     // Without the yaw event the handover ends at (rejected message, more
-    // than RECENT events since) no heading is followed.
+    // than RECENT events since) no heading is followed. A break among the
+    // kept events after the handover stays the end reason (check).
+    // The car may move between the worker's stop decision and this call
+    // (the last drain, the capture's end): the raw watch's distance since
+    // then is counted here, once, and the S record on disk keeps the
+    // distance and turn the tracker had measured from it (departed()).
     void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
-        h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=watch.distance_m;park_deg=h.deg;
+        h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;
         turned_s=still_sum=0;still_n=0;
+        park_m=watch.distance_m-(h.parked?h.moved_m:0);park_deg=h.deg-(h.parked?h.turned_deg:0);
+        if(boot.distance_m>from.watch_m)watch.distance_m+=boot.distance_m-from.watch_m;
         if(!h.on)return;
         const unsigned n=boot.recent_n<unsigned(G3TokenWatch::RECENT)?boot.recent_n:unsigned(G3TokenWatch::RECENT);
         bool found=false;
         for(unsigned i=boot.recent_n-n;i!=boot.recent_n;++i) {
             const navigation::RawEvent& e=boot.recent[i%G3TokenWatch::RECENT];
             if(!found && e.kind==navigation::YAW && event_time(e)==h.yaw_end_ns) {
+                if(broke)break;   // the kept wheel events before the handover are no gap-free stream
                 found=true;yaw_ns=h.yaw_end_ns;epoch=e.epoch;
             } else if(found || e.kind==navigation::WHEELS)turn(e);
         }
-        if(!found || broke) { h.on=false;broke=0; }
+        if(!found) { h.on=false;broke=0; }
     }
     // The pipeline's event time: the transport time when the message has one.
     static uint64_t event_time(const navigation::RawEvent& e) {

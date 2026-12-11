@@ -1017,6 +1017,7 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
         // runtime.cpp g3_after_stop; parked=false: the row of the first
         // standstill after the stop is wanted whatever the store holds.
         t.parked = false;
+        t.watch_m = g3_watch.distance_m;
         g3_after.start(now, g3_watch.kmh_per_count, g3_watch.zero_kmh, &g3_watch, now);
         g3_after.follow(t, g3_watch);
         g3_after_state = g3_after.h.on ? 1 : 2;

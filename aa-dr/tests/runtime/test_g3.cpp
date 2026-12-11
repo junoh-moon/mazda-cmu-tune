@@ -3204,6 +3204,57 @@ static void after_save_logs() {
       const G3Record rec=disk(d);
       CHECK(rec.state=='S' && rec.flags==7 && rec.heading_cdeg>=15495 && rec.heading_cdeg<=15505);
       ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    //    Review P1 (the boundary): what the car moved since its S record
+    //    before the stop counts toward the departure. 0.4 m before the stop
+    //    and 0.2 m after it: the mark, and the next boot refuses. Before:
+    //    the watch counted from the stop and the old S was carried.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);b.run(3.6,0.4);
+      CHECK(landed(b)=="MTS" && !b.t.stop_needs_end(motion_of(b),0));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && h.moved_m>0.39 && h.moved_m<0.41 && h.turned_deg==0);
+      StopRun r(b,h,3.6);
+      CHECK(!r.run(3.6,0,0.2) && disk(d).state=='M');
+      chain_expect(d,"moving_at_end","bbbbbbbb"); }
+    //    The same for the turn: 1.5 degrees before the stop; 1 degree back
+    //    after it is no departure, 2.5 degrees on are.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      G3Sample s=stop_sample(b);s.motion.turn_rad=1.5*G3_PI/180.0;
+      CHECK(!b.t.stop_needs_end(s.motion,0));
+      G3StopHeading h;b.t.stop_heading(s,2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && fabs(h.turned_deg-1.5)<1e-9);
+      StopRun r(b,h,0);
+      CHECK(!r.run(0.36,-5,0.2) && disk(d).state=='S');     // 0.5 degrees from the S record
+      CHECK(!r.run(0.36,5,0.5) && disk(d).state=='M');      // 3 degrees (1.5 from the heading at the stop)
+      chain_expect(d,"moving_at_end","bbbbbbbb"); }
+    //    The car moves while the worker closes the capture: the wheel and yaw
+    //    events drained after the stop decision are in the boot watch only.
+    //    kind 0: 0.96 m straight; 1: 5 degrees at a crawl; 2: a 300 ms yaw
+    //    hole among them. Before: the watch started at 0 m, wiped the hole
+    //    and kept the old S, which the next boot carried.
+    for(int kind=0;kind<3;++kind) {
+      const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS" && !b.t.stop_needs_end(motion_of(b),0));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on && h.parked);
+      Rows j;G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint64_t seq=0;const uint64_t T=b.now,ms=1000000ULL;
+      boot.raw(j,stop_event(navigation::WHEELS,T,++seq,0),2048,STOP_SCALE,false);
+      boot.raw(j,stop_event(navigation::YAW,T,++seq,0),2048,STOP_SCALE,false);
+      h.watch_m=boot.distance_m;                            // the worker's stop decision
+      for(int k=1;k<=5;++k) {                               // its last drain
+          boot.raw(j,stop_event(navigation::WHEELS,T+k*100*ms,++seq,kind==1?0.36:8.64),2048,STOP_SCALE,false);
+          if(kind==2 && (k==3 || k==4))continue;
+          boot.raw(j,stop_event(navigation::YAW,T+k*100*ms,++seq,kind==1?10:0),2048,STOP_SCALE,false);
+      }
+      G3AfterStop w;w.start(T+500*ms,0.01,-100.0,&boot,T);w.follow(h,boot);
+      CHECK(w.h.on && (kind==1?w.watch.distance_m<0.05:w.watch.distance_m>0.95));
+      CHECK(kind==2?w.broke && !strcmp(w.broke,"yaw_break"):!w.broke && w.departed());
+      CHECK(kind!=1 || fabs(w.h.deg-205.0)<1e-6);
+      CHECK(g3_after_stop_io(d.c_str(),BOOT_B,&b.t,&w,T+500*ms,100+(T+500*ms)/S)==(kind==2));
+      if(kind==2) { CHECK(token_of(d)==end_line(BOOT_B,"stop_yaw_break"));chain_expect(d,"observation_ended","ended"); }
+      else { CHECK(disk(d).state=='M');chain_expect(d,"moving_at_end","bbbbbbbb"); } }
     // 4. The stop itself ended the observation (A rolled 1 m off its S with
     //    the mark held): the end token stays while the car moves; the
     //    standstill stores the heading first, then the start token.

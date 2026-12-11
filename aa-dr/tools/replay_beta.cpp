@@ -713,7 +713,10 @@ struct Options {
     // that time on recorded data (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md).
     // The tracker's heading is handed to the post-stop watch, which follows
     // it in the recorded raw events while the replay's pipeline and tracker
-    // run on unchanged. g3_stop_replay rows in --g3-out: the handover
+    // run on unchanged. The handover applies the product's own condition
+    // (runtime.cpp: no heading that still rests on the assumed forward
+    // state); the product's stop_needs_end branch (the end token at the
+    // stop) is not replayed. g3_stop_replay rows in --g3-out: the handover
     // (or "refused"), then "parked" at every standstill (the watch would
     // store), "left" at every departure from it (the mark), and "broke" or
     // "data_end", each with the tracker's own heading at that time (which GPS
@@ -723,8 +726,12 @@ struct Options {
     // the handover (without those corrections)
     // minus the pipeline's own yaw integral over the same time (0 when both
     // integrate alike; the pipeline lags by its reorder wait while the car
-    // turns) and the pipeline's chain breaks since. Nothing is written to the
-    // store; every other output is unchanged.
+    // turns) and the pipeline's chain breaks since. forced 1: the tracker's
+    // S record was on disk at the stop, where the product writes nothing
+    // until the car leaves it; the replay still gives the first standstill
+    // its "parked" row, as a computation experiment (what the watch would
+    // hold there), not as a write the product makes. Nothing is written to
+    // the store; every other output is unchanged.
     uint64_t g3_stop_at;
     std::vector<double> t0s, durations;
     double sweep_from, sweep_to, sweep_step;
@@ -996,17 +1003,18 @@ std::string g3_after_end;   // the "data_end" row of the newest turn
 N::G3Motion g3_after_from;  // the pipeline's motion at the handover
 double g3_after_deg;        // the heading handed over
 double g3_after_zero, g3_after_fix;   // stand_zero(): the newest standstill's reading minus the zero (counts), the corrections so far (deg)
+bool g3_after_forced;       // the tracker's S record was on disk at the stop (see --g3-stop-at)
 std::string g3_stop_row(const char* event, uint64_t now, const R::G3StopHeading& t, const N::G3Motion& m) {
     const R::G3StopHeading& a = g3_after.h;
     char line[400];
     snprintf(line, sizeof line,
         "{\"kind\":\"g3_stop_replay\",\"mono_ns\":%llu,\"event\":\"%s\",\"why\":\"%s\","
         "\"after\":[%d,%.2f,%.2f],\"tracker\":[%d,%.2f,%.2f],\"diff_deg\":%.2f,\"pipe\":[%.2f,%u],\"m\":%.1f,"
-        "\"zero\":[%.2f,%.2f]}",
+        "\"zero\":[%.2f,%.2f],\"forced\":%d}",
         (unsigned long long)now, event, g3_after.why, int(a.on), a.deg, a.unc, int(t.on), t.deg, t.unc,
         a.on && t.on ? R::g3_wrap180(a.deg - t.deg) : 0.0,
         a.on ? R::g3_wrap180(a.deg - g3_after_fix - g3_after_deg - (m.turn_rad - g3_after_from.turn_rad) * 180.0 / R::G3_PI) : 0.0,
-        m.breaks - g3_after_from.breaks, g3_after.watch.distance_m, g3_after_zero, g3_after_fix);
+        m.breaks - g3_after_from.breaks, g3_after.watch.distance_m, g3_after_zero, g3_after_fix, int(g3_after_forced));
     return line;
 }
 void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
@@ -1014,8 +1022,13 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
     g3.stop_heading(sample, nav.beta_profile_in_use().yaw_zero, nav.yaw_rad_per_count(), &t);
     const char* event = 0;
     if (!g3_after_state) {
+        // runtime.cpp: not from a BETA heading that still rests on the
+        // assumed forward state.
+        if (nav.seed_from_assumption()) t = R::G3StopHeading();
         // runtime.cpp g3_after_stop; parked=false: the row of the first
-        // standstill after the stop is wanted whatever the store holds.
+        // standstill after the stop is wanted whatever the store holds
+        // (forced: a computation experiment, see --g3-stop-at).
+        g3_after_forced = t.parked;
         t.parked = false;
         t.watch_m = g3_watch.distance_m;
         g3_after.start(now, g3_watch.kmh_per_count, g3_watch.zero_kmh, &g3_watch, now);

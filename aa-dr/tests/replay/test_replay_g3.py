@@ -246,11 +246,11 @@ class G3CaptureStopReplay(unittest.TestCase):
     --g3-stop-at hands the tracker's heading to the post-stop watch, and the
     replay's pipeline and tracker run on as the reference."""
 
-    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0):
+    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True):
         with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
                 tempfile.TemporaryDirectory() as store:
             base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end,
-                               yaw_offset=yaw_offset)
+                               yaw_offset=yaw_offset, gear=gear)
             result = replay(trip, os.path.join(out, "on"), "on", store,
                             ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -261,7 +261,7 @@ class G3CaptureStopReplay(unittest.TestCase):
         # at 100-110 s; the car stands from 190 s.
         handover, parked, end = self.stop_rows(95.0)
         self.assertEqual((end["event"], end["after"]), ("data_end", parked["after"]), end)
-        self.assertEqual((handover["event"], handover["after"][0]), ("handover", 1), handover)
+        self.assertEqual((handover["event"], handover["after"][0], handover["forced"]), ("handover", 1, 0), handover)
         self.assertLess(abs(handover["after"][1] - 90.0), 3.0, handover)
         self.assertEqual((parked["event"], parked["after"][0], parked["tracker"][0]), ("parked", 1, 1), parked)
         # 5 s of standstill, not earlier and at once.
@@ -302,6 +302,20 @@ class G3CaptureStopReplay(unittest.TestCase):
         rows = self.stop_rows(95.0, yaw_end=185.0)
         self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("broke", "stop_yaw_break")], rows)
         self.assertLess(rows[1]["mono_ns"], int(185.6e9), rows)
+
+    def test_no_handover_from_the_assumed_forward_state(self):
+        # Review P2: the same drive without any REVERSE message. BETA's
+        # heading rests on the assumed forward state, and the product does
+        # not hand that over (runtime.cpp). Before: the replay did.
+        rows = self.stop_rows(95.0, gear=False)
+        self.assertEqual([(r["event"], r["after"][0]) for r in rows], [("refused", 0)], rows)
+
+    def test_a_stop_on_the_parked_record_marks_the_standstill_row_as_forced(self):
+        # The stop at 200 s: the car has stood for 10 s and its S record is
+        # stored. The product writes nothing there until the car leaves; the
+        # replay's "parked" row is marked as the computation experiment it is.
+        rows = self.stop_rows(200.0)
+        self.assertEqual([(r["event"], r["forced"]) for r in rows[:2]], [("handover", 1), ("parked", 1)], rows)
 
     def test_no_handover_before_the_first_heading(self):
         rows = self.stop_rows(12.0)

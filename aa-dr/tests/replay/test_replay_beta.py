@@ -89,13 +89,14 @@ GPS_LAG_S = 1.25
 
 
 def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0,
-                  yaw_offset=0.0):
+                  yaw_offset=0.0, gear=True):
     """yaw_end: the yaw stream stops after this time (ignition off) while the
     wheel stream goes on to `end`. gps_lag_s: every poll reports where the car
     was that long ago, as the real receiver does (0: a receiver without lag,
     the fixture the pins of the other features were measured on). yaw_offset:
     the yaw stream reads that many counts above the fixed zero, moving and
-    standing alike."""
+    standing alike. gear=False: no REVERSE message at all, so BETA's heading
+    rests on the assumed forward state for the whole drive."""
     states = truth(speed, end)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -104,7 +105,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
         events, seq = [], 0
         for k in range(100, int(end * 10) + 1):  # 10 Hz from 10.0 s
             t = k / 10.0 + 0.003
-            if k in (120, 121):
+            if gear and k in (120, 121):
                 # Change-only REVERSE messages while the yaw stream runs: reverse
                 # then forward, so the producer has been seen leaving reverse
                 # (BETA_DECISIONS 3.4; a single forward message no longer seeds

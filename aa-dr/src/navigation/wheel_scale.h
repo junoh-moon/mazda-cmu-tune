@@ -287,7 +287,10 @@ private:
                 if (fabs(th)>1e-9) g*=(th/2)/sin(th/2);
                 const double dop=(a.kmh+b.kmh)/2/3.6*dt, tol=WS_DOPPLER_FRACTION*dop;
                 if (!(fabs(g-dop)<=(tol>WS_DOPPLER_MIN_M?tol:WS_DOPPLER_MIN_M))) fail=WS_GATE_DOPPLER;
-                else if (!(dw>0 && fabs(g/dw-1)<=WS_WHEEL_RATIO_MAX)) fail=WS_GATE_WHEELRATIO;
+                // Centred on the learner's k (validation doc 2.7): a gate at
+                // 1.0 cut one tail and pulled block ratios toward 1.0.
+                else if (!(dw>0 && fabs(g/(learner_.state().k*dw)-1)<=WS_WHEEL_RATIO_MAX))
+                    fail=WS_GATE_WHEELRATIO;
             }
         }
         if (fail!=WS_GATE_COUNT) { ++counts_.gate[fail]; return; }

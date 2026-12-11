@@ -270,6 +270,28 @@ static void gate_each() {
     late.wheel_mps=25; late.post();
     CHECK(counts_are(late.ws.counts(),1,0,NONE)&&near(late.ws.counts().accepted_w_m,20,1e-9));
 }
+// The wheelratio gate measures g against k x dw, k the learner's scale at the
+// pair (deliberate change #2, validation doc 2.7): with a carried k = 1.03 a
+// pair at g/dw = 1.075 is 4.4 % off and passes, one at 0.975 is 5.3 % off and
+// fails. At k = 1.0, carried or initial, it is the old |g/dw - 1| <= 5 %.
+static WheelScaleCounts ratio_pair(double k,double ratio,bool carried) {
+    Road r(72,72/ratio);
+    if (carried) { WheelScaleState s={5000*k,5000,k}; r.ws.begin(s); }
+    r.post(); r.step(); return r.ws.counts();
+}
+static void ratio_follows_k() {
+    CHECK(counts_are(ratio_pair(1.03,1.075,true),1,0,NONE));
+    CHECK(counts_are(ratio_pair(1.03,0.975,true),0,0,WS_GATE_WHEELRATIO));
+    CHECK(counts_are(ratio_pair(0.97,0.925,true),1,0,NONE));
+    CHECK(counts_are(ratio_pair(0.97,1.025,true),0,0,WS_GATE_WHEELRATIO));
+    const double ratios[]={0.94,0.945,0.955,0.96,1.0,1.04,1.045,1.055,1.06};
+    for (size_t i=0;i<sizeof ratios/sizeof ratios[0];++i) {
+        const double x=ratios[i];
+        const int gate=std::fabs(x-1)<=WS_WHEEL_RATIO_MAX?NONE:WS_GATE_WHEELRATIO;
+        CHECK(counts_are(ratio_pair(1.0,x,false),gate==NONE?1:0,0,gate));
+        CHECK(counts_are(ratio_pair(1.0,x,true),gate==NONE?1:0,0,gate));
+    }
+}
 // The reverse ring keeps 8 events: once one has fallen out, a time before the
 // oldest kept event has an unknown state and counts as reverse.
 static void reverse_ring_unknown() {
@@ -458,7 +480,7 @@ int main() {
     fresh_needs_dmin(); range_drop(); screen_drop_counts_boot(); detector_fires_once();
     fresh_never_fires(); fire_out_of_range_keeps_k(); held_out_of_range(); state_ok();
     result_names();
-    learns_ratio(); gate_each(); reverse_ring_unknown(); arc_distance(); untimed_counted();
+    learns_ratio(); gate_each(); ratio_follows_k(); reverse_ring_unknown(); arc_distance(); untimed_counted();
     silent_skips(); repeat_utc_ignored(); future_utc_recovers(); rmc_not_good(); good_fix_rule(); open_block_survives_break();
     break_ends_wheel_continuity(); still_rule(); stored_clears_dirty(); gate_names();
     std::printf("MODEL wheel scale learner and evidence: %u checks (synthetic)\n",checks);

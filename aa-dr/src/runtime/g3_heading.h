@@ -2347,8 +2347,14 @@ struct G3AfterStop {
         // The yaw stream stopped: turn() sees a hole only when the next yaw
         // event comes. Unless the wheels stood at exactly zero since the last
         // yaw event (ignition off after the stop), the turn is unknown.
+        // A yaw stream that ended in such a standstill leaves the car where
+        // it stood until the wheels count the departure distance from the
+        // first moving wheel event after it (off_m): this car reports wheels
+        // at up to 0.42 km/h for a second or two some seconds after the
+        // ignition went off (4 of 5 recorded ignition-off parks, under
+        // 0.2 m), which is no departure.
         if(h.on && !broke && wheel_ns>yaw_ns && wheel_ns-yaw_ns>navigation::G3_YAW_HOLE_NS &&
-           !(zero_ns && zero_ns<=yaw_ns))broke="yaw_break";
+           !(zero_ns && zero_ns<=yaw_ns) && !(off_m>=0 && watch.distance_m-off_m<G3_GARAGE_DEPART_M))broke="yaw_break";
         const char* w=broke?broke:watch.check(now);
         if(!w)return 0;
         snprintf(why,sizeof why,"stop_%s",w);
@@ -2365,9 +2371,10 @@ struct G3AfterStop {
     uint64_t yaw_ns, epoch;     // newest yaw event (event time) and its source epoch
     uint64_t wheel_ns, zero_ns; // newest wheel event; first of the gap-free all-zero run (0: a wheel moves)
     double park_m, park_deg;    // watch distance and heading at the S record on disk
+    double off_m;               // watch distance at the first moving wheel event after the yaw stream ended in a standstill (<0: none)
     double turned_s;            // seconds integrated since the handover or the last S record
     double still_sum;unsigned still_n;   // yaw samples of the current standstill (stand_zero)
-    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;turned_s=still_sum=0;still_n=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
+    G3AfterStop() { h=G3StopHeading();broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;park_m=park_deg=0;off_m=-1;turned_s=still_sum=0;still_n=0;first=false;seed_ns=0;seed_mps=0;why[0]=0; }
     // After start(). from: the tracker's handover; boot: the worker's raw
     // watch, whose kept events newer than the handover are integrated first.
     // Without the yaw event the handover ends at (rejected message, more
@@ -2385,7 +2392,7 @@ struct G3AfterStop {
     // the S record, so nothing received before the decision is left out.
     void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
         h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;
-        turned_s=still_sum=0;still_n=0;
+        turned_s=still_sum=0;still_n=0;off_m=-1;
         if(h.parked && from.watch_m-boot.ref_m>h.moved_m)h.moved_m=from.watch_m-boot.ref_m;
         park_m=watch.distance_m-(h.parked?h.moved_m:0);park_deg=h.deg-(h.parked?h.turned_deg:0);
         if(boot.distance_m>from.watch_m)watch.distance_m+=boot.distance_m-from.watch_m;
@@ -2429,8 +2436,10 @@ struct G3AfterStop {
                 if(e.raw[i]>40000 || !(w>0)) { broke="wheel_bad";return; }
                 zero=false;
             }
-            if(!zero)zero_ns=0;
-            else if(!zero_ns || t-wheel_ns>navigation::G3_WHEEL_GAP_NS)zero_ns=t;
+            if(!zero) {
+                if(zero_ns && zero_ns<=yaw_ns && t>yaw_ns && t-yaw_ns>navigation::G3_YAW_HOLE_NS)off_m=watch.distance_m;
+                zero_ns=0;
+            } else if(!zero_ns || t-wheel_ns>navigation::G3_WHEEL_GAP_NS)zero_ns=t;
             wheel_ns=t;
             return;
         }

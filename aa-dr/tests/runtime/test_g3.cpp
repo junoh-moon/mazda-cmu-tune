@@ -3350,9 +3350,11 @@ static void after_save_logs() {
       CHECK(!r.run(0,30,2.5));
       const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000 && token_of(d)==token_line(BOOT_B)); }
     //    Review P2 (yaw loss): parked with its S on disk, the yaw stream
-    //    stops and never comes back, then the car creeps 0.4 m (under the
-    //    departure rule's 0.5 m). Before: the S stayed and the next start
-    //    carried it, whatever the car turned. Now the observation ends.
+    //    stops and never comes back, then the car rolls on. Before: the S
+    //    stayed and the next start carried it, whatever the car turned. Now
+    //    the observation ends once the wheels count the departure distance
+    //    (re-review round: not at the first moving wheel event, see the
+    //    wheel blip below).
     { const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
       CHECK(landed(b)=="MTS");
@@ -3360,7 +3362,8 @@ static void after_save_logs() {
       CHECK(h.on && h.parked);
       StopRun r(b,h,0);
       r.yaw=false;CHECK(!r.run(0,0,2));                     // standing: the wheels prove it
-      CHECK(r.run(3.6,0,0.1));                              // the first moving wheel event, 2.1 s after the last yaw
+      CHECK(!r.run(3.6,0,0.4) && disk(d).state=='S' && token_of(d)==token_line(BOOT_B));   // 0.3 m
+      CHECK(r.run(3.6,0,0.3));                              // 0.5 m without a yaw event
       CHECK(disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
       chain_expect(d,"observation_ended","ended"); }
     //    Ignition off after the stop: the watch stored the standstill, then
@@ -3377,6 +3380,41 @@ static void after_save_logs() {
       ChainBoot c(d,BOOT_C);
       CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
       CHECK(has(c.j.last("\"event\":\"loaded\""),"\"st\":\"S\",\"hv\":1,\"h\":2900,")); }
+    //    The same park as this car ends it (4 of 5 recorded ignition-off
+    //    parks): some 6-10 s after the ignition went off a wheel reports a
+    //    few tenths of a km/h for about a second. Before: that first moving
+    //    wheel event ended the observation, and the next start refused the
+    //    heading the watch had just stored. Now it is no departure, C
+    //    carries the heading; rolling on to the departure distance without
+    //    a yaw event still ends the observation.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,5.2) && disk(d).state=='S');
+      const uint32_t seq=disk(d).seq;
+      r.yaw=false;CHECK(!r.run(0,0,7));
+      const double m=r.w.watch.distance_m;
+      CHECK(!r.run(0.4,0,1));                               // the blip: all four wheels at 0.4 km/h for 1 s, 0.11 m
+      CHECK(!r.run(0,0,60) && r.w.watch.distance_m-m>0.10 && r.w.watch.distance_m-m<0.12);
+      CHECK(disk(d).state=='S' && disk(d).seq==seq && token_of(d)==token_line(BOOT_B));
+      chain_expect(d,"chain_depart","bbbbbbbb");
+      CHECK(!r.run(0.4,0,1) && !r.run(0,0,5));              // a second one counts from the first
+      CHECK(r.run(3.6,0,0.5));                              // 0.22 m + 0.3 m
+      CHECK(disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+      chain_expect(d,"observation_ended","ended"); }
+    //    No such allowance when the yaw stream ends as the car starts to
+    //    move (no standstill after the last yaw event): the observation
+    //    ends once the hole is seen, 0.3 s and 2 cm later.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,5.2) && disk(d).state=='S');
+      const double m=r.w.watch.distance_m;
+      r.yaw=false;CHECK(r.run(0.4,0,0.4) && r.w.watch.distance_m-m<0.03);
+      CHECK(disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+      chain_expect(d,"observation_ended","ended"); }
     //    Review P2 (late rename): the store thread had begun a write when
     //    the capture stopped (its rename gate ran before the stop flag) and
     //    finishes it late. Here: the S record of an earlier standstill of

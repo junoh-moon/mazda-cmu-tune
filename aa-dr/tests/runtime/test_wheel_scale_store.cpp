@@ -5,8 +5,8 @@
 //   test_wheel_scale_store          every scenario
 //   test_wheel_scale_store NAME...  the named scenarios, in the given order
 //   test_wheel_scale_store --dump   each row kind with its largest values on
-//                                   stdout, one JSON object per line (the
-//                                   scenario results go to stderr)
+//                                   stdout, one JSON object per line (a
+//                                   failed scenario is reported on stderr)
 #include "runtime/wheel_scale_store.h"
 #include <dirent.h>
 #include <errno.h>
@@ -30,10 +30,11 @@ const uint64_t MS = 1000000ULL, S = 1000000000ULL;
 const double PI = 3.14159265358979323846;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 int failures, reported;
-bool dump;            // --dump: the largest rows on stdout, results on stderr
+bool dump;            // --dump: the largest rows on stdout, FAIL lines only, on stderr
 FILE* results = stdout;
 // One line per scenario: PASS only when none of its checks failed.
-#define RESULT(...) do { fprintf(results, failures == reported ? "PASS " : "FAIL "); fprintf(results, __VA_ARGS__); reported = failures; } while (0)
+#define RESULT(...) do { if (!dump || failures != reported) { fprintf(results, failures == reported ? "PASS " : "FAIL "); \
+                             fprintf(results, __VA_ARGS__); } reported = failures; } while (0)
 struct Journal {
     std::vector<std::string> lines; bool failed;
     Journal() : failed(false) {}
@@ -196,7 +197,7 @@ void load_cases() {
     CHECK(!symlink((root + "/elsewhere").c_str(), path.c_str()));
     CHECK(load_at(dir, &s, &w) == R::WS_LOAD_UNREADABLE && initial(s) && w == 0);
     CHECK(!unlink(path.c_str()) && !unlink((root + "/elsewhere").c_str()));
-    std::string flipped = good; flipped[12] = '5';                      // k_ppm 1004000 -> 1005000
+    std::string flipped = good; flipped[12] = '5';                      // k_ppm 1004000 -> 1004500
     struct Case { std::string data; R::WheelScaleLoad load; } cases[] = {
         {flipped, R::WS_LOAD_CORRUPT},
         {"MX5WS 1 1031000 100000 100000 0 d46ac2dc\n", R::WS_LOAD_RANGE},   // a valid CRC (python3 zlib.crc32)
@@ -224,7 +225,7 @@ void load_cases() {
     CHECK(!strcmp(R::wheel_scale_load_name(R::WS_LOAD_UNREADABLE), "unreadable"));
     CHECK(!strcmp(R::wheel_scale_load_name(R::WS_LOAD_CORRUPT), "corrupt"));
     CHECK(!strcmp(R::wheel_scale_load_name(R::WS_LOAD_RANGE), "range"));
-    CHECK(!strcmp(R::wheel_scale_load_name(R::WheelScaleLoad(9)), "unknown"));
+    CHECK(!strcmp(R::wheel_scale_load_name(R::WheelScaleLoad(7)), "unknown"));
     remove_dir(root);
     RESULT("load_cases\n");
 }
@@ -301,6 +302,8 @@ struct Bench {
     std::string request() const { return std::string(line, n); }
     // Moving at 20 m/s for d; the requests taken.
     unsigned moving(uint64_t d) { unsigned got = 0; for (uint64_t end = t + d; t < end;) got += tick(20.0); return got; }
+    // Stopped for d more (ticks at t .. t + d - 100 ms); the requests taken.
+    unsigned still_for(uint64_t d) { unsigned got = 0; for (uint64_t end = t + d; t < end;) got += tick(0.0); return got; }
     // Stopped until the next tick would be the one at stop_ns; the requests taken.
     unsigned stopped_until(uint64_t stop_ns) { unsigned got = 0; while (k * 100 * MS < stop_ns) got += tick(0.0); return got; }
     // The store thread's answer to the request in flight (the worker then calls stored()).
@@ -362,17 +365,25 @@ void keeper_policy() {
     CHECK(b.j.count("\"result\":\"written\"") == 4);
     // Three failed writes in this worker, not necessarily in a row: one
     // store_off row, then no request ever again. A stale or cancelled write
-    // is not a failure: the stop asks again.
+    // is not a failure: the stop asks again. After any result that is not a
+    // success the next request waits G3_WRITE_MIN_NS (5 s) from that result.
     b.ws.adopt(D);
     CHECK(b.moving(10 * S) == 0 && b.stopped_until(5 * S) == 0);
     CHECK(b.tick(0) && !b.answer(R::G3_IO_OPEN, EACCES) && b.keeper.failures() == 1);
-    CHECK(b.tick(0) && !b.answer(R::G3_IO_STALE) && b.keeper.failures() == 1);
-    CHECK(b.tick(0) && !b.answer(R::G3_IO_CANCELLED, 0, R::G3_STEP_FSYNC) && b.keeper.failures() == 1);
+    const uint64_t failed_at = b.t;   // answer() reports at b.t
+    CHECK(b.still_for(4900 * MS) == 0 && b.t == failed_at + 4900 * MS);
+    CHECK(!b.tick(0));                                                    // +4.9 s: nothing
+    CHECK(b.t == failed_at + 5 * S && b.ws.dirty() && b.tick(0) && !b.sync && b.request() == encode(D, 5));   // +5.0 s
+    CHECK(!b.answer(R::G3_IO_STALE) && b.keeper.failures() == 1);
+    CHECK(b.still_for(R::G3_WRITE_MIN_NS) == 0 && b.tick(0));
+    CHECK(!b.answer(R::G3_IO_CANCELLED, 0, R::G3_STEP_FSYNC) && b.keeper.failures() == 1);
+    CHECK(b.still_for(R::G3_WRITE_MIN_NS) == 0);
     CHECK(b.tick(0) && b.request() == encode(D, 5) && b.answer(R::G3_IO_OK) && b.keeper.writes() == 5);
     CHECK(b.keeper.failures() == 1);
     b.ws.adopt(A);
     CHECK(b.moving(10 * S) == 0 && b.stopped_until(5 * S) == 0);
     for (unsigned f = 2; f <= R::WHEEL_SCALE_FAILURES_MAX; ++f) {
+        if (f > 2) CHECK(b.still_for(R::G3_WRITE_MIN_NS) == 0);           // 5 s after the last failure
         CHECK(b.tick(0) && !b.sync && b.request() == encode(A, 6));
         CHECK(!b.answer(R::G3_IO_RENAME, EXDEV) && b.keeper.failures() == f && b.keeper.writes() == 5);
         CHECK(b.j.count("\"event\":\"store_off\"") == (f == R::WHEEL_SCALE_FAILURES_MAX ? 1u : 0u));
@@ -512,9 +523,10 @@ void rows() {
         CHECK(b.answer(R::G3_IO_OK, 0, R::G3_STEP_NONE, UINT64_MAX));
         b.ws.adopt(state(262500, 250000, 1.03));
         CHECK(b.moving(S) == 0);
-        for (unsigned f = 0; f < R::WHEEL_SCALE_FAILURES_MAX; ++f) {
-            b.stopped_until(5 * S + f * 100 * MS);
-            CHECK(b.tick(0) && !b.answer(99, INT_MIN, 99, UINT64_MAX));
+        b.stopped_until(5 * S);
+        for (unsigned f = 1; f <= R::WHEEL_SCALE_FAILURES_MAX; ++f) {
+            if (f > 1) CHECK(b.still_for(R::G3_WRITE_MIN_NS) == 0);
+            CHECK(b.tick(0) && !b.answer(99, INT_MIN, 99, f == R::WHEEL_SCALE_FAILURES_MAX ? UINT64_MAX : 0));
         }
         CHECK(b.keeper.dropped_rows() == 0 && b.j.lines.size() == 6);
         b.j.lines.resize(6);   // as in block_rows: the indexing below stays in bounds
@@ -523,6 +535,14 @@ void rows() {
         largest.push_back(b.j.lines[5]);      // store_off
         CHECK(b.j.lines[1].find("\"writes\":4294967295}") != std::string::npos);
         CHECK(b.j.lines[4].find("\"stage\":\"unknown\",\"step\":\"unknown\",\"errno\":-2147483648") != std::string::npos);
+    }
+    // An oversized row (g_m 1e300 prints 301 digits) is dropped and counted;
+    // the journal is not failed.
+    {
+        Journal j; R::WheelScaleKeeper k;
+        N::WheelScaleReport huge = rep; huge.g_m = 1e300;
+        k.block_row(j, huge, 0);
+        CHECK(k.dropped_rows() == 1 && j.lines.empty() && !j.failed);
     }
     CHECK(largest.size() == 5);
     for (size_t i = 0; i < largest.size(); ++i) {

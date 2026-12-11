@@ -134,6 +134,9 @@ inline G3IoResult wheel_scale_write_io(const char* dir,const char* line,size_t n
 // only in a row); after WHEEL_SCALE_FAILURES_MAX the worker writes no more.
 // As in the G3 store, cancelled or stale results are not failures (the stop
 // asks again) and stopped (capture stop or worker exit) ends the writes.
+// After any result that is not a success, the next request waits
+// G3_WRITE_MIN_NS from that result (G3 spaces its requests the same way), so
+// one passing fault cannot spend every failure in three ticks.
 class WheelScaleKeeper {
 public:
     WheelScaleKeeper() { reset(false); }
@@ -181,6 +184,7 @@ public:
         was_still_=still;
         if(!on_ || stopped_ || in_flight_ || !mailbox_idle || g3_in_flight || io_block || !still ||
            failures_>=WHEEL_SCALE_FAILURES_MAX)return false;
+        if(retry_wait_ && now_ns>=retry_from_ns_ && now_ns-retry_from_ns_<G3_WRITE_MIN_NS)return false;
         bool want_sync;
         if(ws.dirty() && written_stop_!=stop_)want_sync=false;
         else if(unsynced_ && written_stop_==stop_ && ws.still(now_ns,G3_FSYNC_MIN_STOP_NS))want_sync=true;
@@ -203,6 +207,7 @@ public:
         if(!in_flight_ || seq!=flight_seq_)return false;
         in_flight_=false;
         const bool written=r.stage==G3_IO_OK;
+        retry_wait_=!written;retry_from_ns_=now_ns;
         if(written) {
             ++writes_;unsynced_=!flight_sync_;written_stop_=flight_stop_;
             *stored_report_seq=flight_report_seq_;
@@ -223,16 +228,17 @@ public:
     unsigned dropped_rows() const { return dropped_; }
 private:
     void reset(bool on) {
-        on_=on;stopped_=in_flight_=flight_sync_=was_still_=unsynced_=off_row_=false;
+        on_=on;stopped_=in_flight_=flight_sync_=was_still_=unsynced_=off_row_=retry_wait_=false;
         writes_=requests_=flight_seq_=flight_report_seq_=rows_seq_=0;
-        failures_=dropped_=0;stop_=written_stop_=flight_stop_=0;
+        failures_=dropped_=0;stop_=written_stop_=flight_stop_=retry_from_ns_=0;
         flight_state_=navigation::wheel_scale_initial();
     }
     template<class J> void row(J& j,const char* fmt,...) __attribute__((format(printf,3,4)));
-    bool on_, stopped_, in_flight_, flight_sync_, was_still_, unsynced_, off_row_;
+    bool on_, stopped_, in_flight_, flight_sync_, was_still_, unsynced_, off_row_, retry_wait_;
     uint32_t writes_, requests_, flight_seq_, flight_report_seq_, rows_seq_;
     unsigned failures_, dropped_;
     uint64_t stop_, written_stop_, flight_stop_;   // stop_: stops seen (still(5 s) turned true)
+    uint64_t retry_from_ns_;                       // the last result's time (retry_wait_: not a success)
     navigation::WheelScaleState flight_state_;
 };
 template<class J> void WheelScaleKeeper::row(J& j,const char* fmt,...) {

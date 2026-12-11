@@ -10,6 +10,9 @@ cd "$SRC" || exit 1
 flags=${HOST_DBUS_FLAGS:-$(pkg-config --cflags dbus-1 2>/dev/null)}
 libs=${HOST_DBUS_LIBS:-$(pkg-config --libs dbus-1 2>/dev/null)}
 out=$WORK/evidence/host-tests.txt
+# The packaging tests run the candidate ARM daemon and checksum helper of the build stage
+# (as pack.sh passes them); without the folder they would skip.
+if [ -d "$WORK/arm/waa" ]; then MX5DR_ARM_BUILD=$WORK/arm; export MX5DR_ARM_BUILD; fi
 wait_load
 MX5DR_STOCK_ROOT=$MX5DR_STOCK_ROOT MX5DR_RELEASE_BUNDLE=$WORK/unpacked \
     nice -n "$REL_NICE" make -k HOST_DBUS_FLAGS="$flags" HOST_DBUS_LIBS="$libs" test > "$out" 2>&1

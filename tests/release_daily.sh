@@ -55,17 +55,12 @@ for group in "${groups[@]}"; do
             test -x "$QEMU_ARM" && test -s "$MX5DR_STOCK_ROOT/bin/busybox" || { echo "Missing stock BusyBox or QEMU" >&2; exit 1; }
             (
                 cd aa-dr/tests/packaging
-                # The release host stage supplies stock binaries but no candidate ARM build.
-                unset MX5DR_ARM_BUILD
+                # The release host stage passes the candidate ARM build, as the pack stage does.
                 python3 -m unittest -v "$big_stick" \
                     "$capture.test_monitor_save_charges_both_members_against_one_space_budget" \
-                    "$capture.test_monitor_save_budget_stops_if_path_does_not_shrink" 2>&1 | tee "$work/no-build.log"
+                    "$capture.test_monitor_save_budget_stops_if_path_does_not_shrink" 2>&1 | tee "$work/host-stage.log"
             )
-            if ! grep -qx OK "$work/no-build.log" &&
-               ! { grep -q '^test_monitor_save_accounts_for_large_stick_in_stock_ash .* \.\.\. skipped ' "$work/no-build.log" &&
-                   grep -qx 'OK (skipped=1)' "$work/no-build.log"; }; then
-                echo "Unexpected no-build packaging skip list" >&2; exit 1
-            fi
+            grep -qx OK "$work/host-stage.log" || { echo "Host-stage packaging slice skipped tests" >&2; exit 1; }
             (
                 cd aa-dr/tests/packaging
                 python3 -m unittest -v "$big_stick" test_capture_finish test_collector_accounts test_collector_no_smdb \

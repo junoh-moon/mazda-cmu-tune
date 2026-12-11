@@ -3216,6 +3216,32 @@ static void after_save_logs() {
       StopRun r(b,h,3.6);
       CHECK(!r.run(3.6,0,0.2) && disk(d).state=='M');
       chain_expect(d,"moving_at_end","bbbbbbbb"); }
+    //    Re-review P1 (received, not yet computed): the pipeline runs behind
+    //    the receipts. At the stop decision the tracker had counted 0.4 m
+    //    since its S record while the raw watch had received 0.6 m, and the
+    //    car stands from then on. Before: the 0.4 m were the base, no mark
+    //    was written and the next boot carried the old S.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS");
+      Rows j;G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint64_t seq=0;const uint64_t T=b.now,ms=1000000ULL;
+      boot.raw(j,stop_event(navigation::WHEELS,T,++seq,0),2048,STOP_SCALE,false);
+      boot.mark_ref();                                      // the S record landed (runtime.cpp)
+      b.run(3.6,0.4);                                       // the pipeline: 0.4 m, up to T + 400 ms
+      for(int k=1;k<=7;++k) {                               // received: 0.6 m, up to T + 700 ms
+          boot.raw(j,stop_event(navigation::WHEELS,T+k*100*ms,++seq,3.6),2048,STOP_SCALE,false);
+          boot.raw(j,stop_event(navigation::YAW,T+k*100*ms,++seq,0),2048,STOP_SCALE,false);
+      }
+      CHECK(!b.t.stop_needs_end(motion_of(b),0,boot.moved_since_ref()));
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      CHECK(h.on && h.parked && h.moved_m>0.39 && h.moved_m<0.41 && h.yaw_end_ns==T+400*ms);
+      h.watch_m=boot.distance_m;CHECK(h.watch_m-boot.ref_m>0.59 && h.watch_m-boot.ref_m<0.61);
+      G3AfterStop w;w.start(T+700*ms,0.01,-100.0,&boot,T+700*ms);w.follow(h,boot);
+      CHECK(w.h.on && !w.broke);
+      CHECK(!g3_after_stop_io(d.c_str(),BOOT_B,&b.t,&w,T+700*ms,100+(T+700*ms)/S));
+      CHECK(disk(d).state=='M');
+      chain_expect(d,"moving_at_end","bbbbbbbb"); }
     //    The same for the turn: 1.5 degrees before the stop; 1 degree back
     //    after it is no departure, 2.5 degrees on are.
     { const std::string d=temp_dir();chain_boot_a(d);

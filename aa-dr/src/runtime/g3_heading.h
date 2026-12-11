@@ -2368,9 +2368,15 @@ struct G3AfterStop {
     // (the last drain, the capture's end): the raw watch's distance since
     // then is counted here, once, and the S record on disk keeps the
     // distance and turn the tracker had measured from it (departed()).
+    // The tracker's distance ends at the newest wheel event the pipeline had
+    // integrated (it runs behind the receipts by its reorder wait); the raw
+    // watch counted every wheel event received up to the stop decision, from
+    // the same S record (ref_m). The larger of the two is the distance from
+    // the S record, so nothing received before the decision is left out.
     void follow(const G3StopHeading& from,const G3TokenWatch& boot) {
         h=from;broke=0;yaw_ns=epoch=wheel_ns=zero_ns=0;
         turned_s=still_sum=0;still_n=0;
+        if(h.parked && from.watch_m-boot.ref_m>h.moved_m)h.moved_m=from.watch_m-boot.ref_m;
         park_m=watch.distance_m-(h.parked?h.moved_m:0);park_deg=h.deg-(h.parked?h.turned_deg:0);
         if(boot.distance_m>from.watch_m)watch.distance_m+=boot.distance_m-from.watch_m;
         if(!h.on)return;

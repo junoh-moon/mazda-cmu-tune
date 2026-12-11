@@ -57,6 +57,9 @@ namespace mx5 { namespace runtime {
 // menu 3 export already archives); the temporary name is dot-prefixed.
 static const char G3_STORE_NAME[]="g3-heading.v1";
 static const char G3_STORE_TEMP[]=".g3-heading.v1.tmp";
+// The wheel scale store (runtime/wheel_scale_store.h), written by the same store thread.
+static const char WHEEL_SCALE_STORE_NAME[]="wheel-scale.v1";
+static const char WHEEL_SCALE_STORE_TEMP[]=".wheel-scale.v1.tmp";
 // Owner off switch: <root>/g3-off (any type). Read once at worker start.
 static const char G3_OFF_NAME[]="g3-off";
 // Guard decline record (read only, for the boot-chain check).
@@ -283,7 +286,7 @@ static const uint32_t G3_TOKEN_SEQ_BASE=0x80000000u;
 // that went off for record failures while the token is due ("store_off").
 static const unsigned G3_TOKEN_FAILURES_MAX=3;
 // Store thread mailbox targets.
-enum G3Target { G3_TARGET_STORE=0, G3_TARGET_TOKEN=1 };
+enum G3Target { G3_TARGET_STORE=0, G3_TARGET_TOKEN=1, G3_TARGET_WHEEL_SCALE=2 };
 
 // ---- CRC32 (IEEE 802.3, reflected 0xEDB88320) --------------------------------
 inline uint32_t g3_crc32(const void* data,size_t n) {
@@ -872,7 +875,8 @@ struct G3Mailbox {
     size_t len;
     uint32_t seq, epoch, gen;
     unsigned sync;           // 1: the fsync step runs (a stop of >= 60 s)
-    unsigned target;         // G3_TARGET_STORE (the record) or G3_TARGET_TOKEN (g3-last-start)
+    unsigned target;         // G3_TARGET_STORE (the record), G3_TARGET_TOKEN (g3-last-start) or
+                             // G3_TARGET_WHEEL_SCALE (wheel-scale.v1)
     uint64_t posted_ns;
     G3FsyncHook fsync_hook;  // tests only
     uint64_t poll_ns, stale_ns;
@@ -892,7 +896,7 @@ inline bool g3_mailbox_post(G3Mailbox& m,const char* s,size_t n,uint32_t seq,uin
     mx5dr_test_store_begin();
 #endif
     if(!g3_mailbox_idle(m) || m.stop.load(std::memory_order_acquire) || !n || n>sizeof m.line || !seq ||
-       (target!=G3_TARGET_STORE && target!=G3_TARGET_TOKEN))return false;
+       (target!=G3_TARGET_STORE && target!=G3_TARGET_TOKEN && target!=G3_TARGET_WHEEL_SCALE))return false;
     memcpy(m.line,s,n);m.len=n;m.seq=seq;m.epoch=epoch;m.posted_ns=now;m.sync=sync?1:0;m.target=target;
     m.gen=m.cancel_gen.load(std::memory_order_acquire);
     m.pending.store(1,std::memory_order_release);
@@ -933,6 +937,9 @@ inline bool g3_mailbox_run_once(G3Mailbox& m,uint64_t now) {
     if(!(now>=m.posted_ns && now-m.posted_ns>m.stale_ns))
         r=m.target==G3_TARGET_TOKEN?
             g3_write_atomic_at(m.dir,G3_LAST_START_NAME,G3_LAST_START_TEMP,m.line,m.len,g3_mailbox_gate,&m,0,false):
+          m.target==G3_TARGET_WHEEL_SCALE?
+            g3_write_atomic_at(m.dir,WHEEL_SCALE_STORE_NAME,WHEEL_SCALE_STORE_TEMP,m.line,m.len,g3_mailbox_gate,&m,
+                               m.fsync_hook,m.sync!=0):
             g3_write_atomic(m.dir,m.line,m.len,g3_mailbox_gate,&m,m.fsync_hook,m.sync!=0);
     m.done_stage.store(r.stage,std::memory_order_relaxed);
     m.done_errno.store(r.error,std::memory_order_relaxed);

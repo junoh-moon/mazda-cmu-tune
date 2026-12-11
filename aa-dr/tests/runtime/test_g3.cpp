@@ -3415,6 +3415,30 @@ static void after_save_logs() {
       r.yaw=false;CHECK(r.run(0.4,0,0.4) && r.w.watch.distance_m-m<0.03);
       CHECK(disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
       chain_expect(d,"observation_ended","ended"); }
+    //    Nor when the wheels fall silent with the yaw stream (re-review 3
+    //    P2): the last yaw event and the last exact zero come together, and
+    //    the first wheel event, 1.2 s later, already moves (3.6 km/h, then
+    //    2.4, 1.2, 0). The watch counts a wheel gap at the speed before it,
+    //    zero here, so nothing proves the standstill through those 1.2 s.
+    //    Before: the yaw stream counted as ended while standing, the 0.2 m
+    //    counted after the gap kept the S, and C carried 290 degrees. Now a
+    //    first moving wheel event more than G3_WHEEL_GAP_NS after the wheel
+    //    event before it ends the observation at once.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,5.2) && disk(d).state=='S');
+      const uint32_t seq=disk(d).seq;
+      const double m=r.w.watch.distance_m;
+      r.yaw=r.wheels=false;CHECK(!r.run(0,0,1.1));r.wheels=true;   // the next event: 1.2 s after the last
+      const bool first=r.run(3.6,0,0.1);
+      CHECK(first || r.run(2.4,0,0.1) || r.run(1.2,0,0.1) || r.run(0,0,6));
+      CHECK(first && r.w.watch.distance_m-m<0.01);          // ended by the first wheel event after the gap
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.seq==seq && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
+      CHECK(token_of(d)==end_line(BOOT_B,"stop_yaw_break"));
+      chain_expect(d,"observation_ended","ended"); }
     //    Review P2 (late rename): the store thread had begun a write when
     //    the capture stopped (its rename gate ran before the stop flag) and
     //    finishes it late. Here: the S record of an earlier standstill of

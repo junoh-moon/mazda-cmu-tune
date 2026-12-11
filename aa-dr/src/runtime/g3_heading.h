@@ -2352,7 +2352,10 @@ struct G3AfterStop {
         // first moving wheel event after it (off_m): this car reports wheels
         // at up to 0.42 km/h for a second or two some seconds after the
         // ignition went off (4 of 5 recorded ignition-off parks, under
-        // 0.2 m), which is no departure.
+        // 0.2 m), which is no departure. Only a first moving event at most
+        // G3_WHEEL_GAP_NS after the wheel event before it: a longer gap is
+        // counted at the speed before it, and the standstill through it is
+        // unproven.
         if(h.on && !broke && wheel_ns>yaw_ns && wheel_ns-yaw_ns>navigation::G3_YAW_HOLE_NS &&
            !(zero_ns && zero_ns<=yaw_ns) && !(off_m>=0 && watch.distance_m-off_m<G3_GARAGE_DEPART_M))broke="yaw_break";
         const char* w=broke?broke:watch.check(now);
@@ -2437,7 +2440,8 @@ struct G3AfterStop {
                 zero=false;
             }
             if(!zero) {
-                if(zero_ns && zero_ns<=yaw_ns && t>yaw_ns && t-yaw_ns>navigation::G3_YAW_HOLE_NS)off_m=watch.distance_m;
+                if(zero_ns && zero_ns<=yaw_ns && t>yaw_ns && t-yaw_ns>navigation::G3_YAW_HOLE_NS &&
+                   t-wheel_ns<=navigation::G3_WHEEL_GAP_NS)off_m=watch.distance_m;
                 zero_ns=0;
             } else if(!zero_ns || t-wheel_ns>navigation::G3_WHEEL_GAP_NS)zero_ns=t;
             wheel_ns=t;

@@ -293,6 +293,11 @@ echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$t
 gps_lag_marker=absent
 if [ -e "$BASE/gpslag-off" ] || [ -L "$BASE/gpslag-off" ]; then gps_lag_marker=present; fi
 echo "gps_lag_marker=$gps_lag_marker (read at CMU start; present = positions not moved to the present)"
+# Wheel distance scale learning: ON by default for BETA; a marker of any type
+# turns it off (the learned store logs/wheel-scale.v1 stays).
+wheel_scale_marker=absent
+if [ -e "$BASE/wheelscale-off" ] || [ -L "$BASE/wheelscale-off" ]; then wheel_scale_marker=present; fi
+echo "wheel_scale_marker=$wheel_scale_marker (read at CMU start; present = no wheel scale learning, unscaled outage distance)"
 # Owner switch of the G3 garage heading carry (menu 12; default ON: menu 1
 # clears the marker, validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md); read once
 # at start. Any marker type counts as present (beta.16 G3 rules).

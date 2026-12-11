@@ -398,6 +398,18 @@ exec "$MX5DR_REAL_OD" "$@"
         marker.rmdir()
         self.assertIn('gps_lag_marker=absent', self.run_status().stdout)
 
+    def test_wheel_scale_marker(self):
+        # Wheel distance scale learning: no menu; any marker type is present (off).
+        self.assertIn('wheel_scale_marker=absent', self.run_status().stdout)
+        marker = self.base / 'wheelscale-off'
+        marker.write_text('')
+        self.assertIn('wheel_scale_marker=present', self.run_status().stdout)
+        marker.unlink()
+        marker.mkdir()
+        self.assertIn('wheel_scale_marker=present', self.run_status().stdout)
+        marker.rmdir()
+        self.assertIn('wheel_scale_marker=absent', self.run_status().stdout)
+
     def test_g3_garage_marker(self):
         # Menu 12 G3 garage heading (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md):
         # any marker type is present (off).

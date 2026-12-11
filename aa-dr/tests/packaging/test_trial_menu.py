@@ -448,6 +448,7 @@ class TrialMenuTests(unittest.TestCase):
         for name in ('g3-last-start', 'g3-worker-boot'):
             (self.logs / name).write_text('x\n')
         (self.logs / 'g3-heading.v1').write_text('kept\n')
+        (self.logs / 'wheel-scale.v1').write_text('kept\n')
         (self.logs / 'trace.0.jsonl').write_text('kept\n')
         result = self.menu('4\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -456,6 +457,7 @@ class TrialMenuTests(unittest.TestCase):
         for name in ('g3-last-start', 'g3-worker-boot'):
             self.assertFalse((self.logs / name).exists(), name)
         self.assertEqual((self.logs / 'g3-heading.v1').read_text(), 'kept\n')
+        self.assertEqual((self.logs / 'wheel-scale.v1').read_text(), 'kept\n')
         self.assertEqual((self.logs / 'trace.0.jsonl').read_text(), 'kept\n')
         self.assertEqual(self.fixture.autostart.read_bytes(), self.fixture.original_autostart)
         (self.base / 'vimchan-off').mkdir()
@@ -467,9 +469,10 @@ class TrialMenuTests(unittest.TestCase):
     def test_low_gyro_marker_is_cleared_by_install_and_uninstall(self):
         # Low-speed gyro off switch (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
         # no menu, like tunnelmap-off; menu 1 clears it (default on), menu 4 removes it.
-        # gpslag-off (GPS lag shift, validation/GPS_LAG_SHIFT_2026-12-11.md) works the same way.
+        # gpslag-off (GPS lag shift, validation/GPS_LAG_SHIFT_2026-12-11.md) and wheelscale-off
+        # (wheel distance scale learning) work the same way.
         self.fixture.run_script('install.sh')
-        names = ('low-gyro-off', 'tunnelmap-off', 'gpslag-off')
+        names = ('low-gyro-off', 'tunnelmap-off', 'gpslag-off', 'wheelscale-off')
         for name in names:
             (self.base / name).write_text('off\n')
         result = self.menu('1\n0\n')
@@ -940,7 +943,7 @@ class TrialMenuTests(unittest.TestCase):
                  'trace.3.jsonl', 'trace.4.jsonl.gz', 'trace.12.jsonl.gz')
         for name in names[1:]:
             (self.logs / name).write_text(name + ' rows\n')
-        kept = {'g3-heading.v1': 'heading\n', 'g3-last-start': 'token\n'}
+        kept = {'g3-heading.v1': 'heading\n', 'g3-last-start': 'token\n', 'wheel-scale.v1': 'scale\n'}
         for name, text in kept.items():
             (self.logs / name).write_text(text)
         return names, kept

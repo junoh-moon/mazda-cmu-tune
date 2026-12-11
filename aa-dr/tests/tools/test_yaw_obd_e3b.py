@@ -1,10 +1,9 @@
 """tools/yaw_obd_e3b.py: E3b reference (OBD 0x079 correction of the 0x078 yaw zero), offline.
 
-Synthetic inputs only; validation/YAW_OBD_BIAS_E3B_2026-10-19.md. The golden vector check replays
-tests/golden/yaw_obd_e3b_vectors.json through the Python reference (the C++ port must reproduce
-the same file byte for byte).
+Synthetic inputs only; validation/YAW_OBD_BIAS_E3B_2026-10-19.md.
+No golden vector file exists: the design failed its pre-registered rule, so neither the vectors
+nor their generator were made, and the golden check that could never run is gone.
 """
-import json
 from pathlib import Path
 import struct
 import sys
@@ -273,20 +272,6 @@ class EndToEnd(unittest.TestCase):
     def test_old_app_never_corrects(self):
         r = z.run_one('F5_old_app', 8)
         self.assertFalse(r['b_nonzero'])
-
-
-GOLDEN = REPO / 'tests' / 'golden' / 'yaw_obd_e3b_vectors.json'
-
-
-@unittest.skipUnless(GOLDEN.exists(), 'golden vectors not generated')
-class Golden(unittest.TestCase):
-    def test_reference_reproduces_golden_vectors(self):
-        import make_yaw_obd_e3b_golden as g
-        doc = json.loads(GOLDEN.read_text())
-        self.assertEqual(doc['format'], 'mx5dr.yaw_obd_e3b.golden.v1')
-        for case in doc['cases']:
-            out = g.replay(case)
-            self.assertEqual(out, case['expect'], case['name'])
 
 
 if __name__ == '__main__':

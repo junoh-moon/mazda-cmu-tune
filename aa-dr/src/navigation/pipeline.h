@@ -6,6 +6,7 @@
 #include "navigation/gps_wheel.h"
 #include "navigation/tunnel_map.h"
 #include "navigation/wheel_heading.h"
+#include "navigation/wheel_scale.h"
 #include "core/dr_core.h"
 #include "runtime/core_bridge.h"
 #include <stddef.h>
@@ -134,7 +135,7 @@ struct ReverseAssumption {
 struct SpeedPublication {
     bool ok;
     bool stopped;
-    double speed_mps;            // unscaled mean wheel speed (BETA uses no learned scale)
+    double speed_mps;            // unscaled mean wheel speed (the wheel scale k never applies here)
     uint64_t measured_ns, received_ns;
 };
 // Stale stock speed check (validation/STALE_SPEED_2026-11-25.md): the drained
@@ -277,7 +278,8 @@ public:
                     bool auto_bias=false, bool gps_wheel=false, bool reverse_latch=false);
     // Adds the separate BETA core after init_model(..., reverse_latch=true).
     // It sees the same sensor intervals as the MODEL core but uses the BETA
-    // configuration, the fixed profile yaw zero, unscaled wheel speed and only
+    // configuration, the fixed profile yaw zero, the wheel speed times the
+    // learned wheel scale (wheel_scale_begin; 1 when off) and only
     // GPS fixes that pass the BETA anchor gate. It never changes the MODEL
     // core, diagnostic() or any qualified state. Cleared by init_*().
     bool enable_beta(const runtime::BetaProfile&);
@@ -447,6 +449,25 @@ public:
     // by the record rows only.
     const WheelEps& wheel_eps() const { return wheel_eps_; }
     const WheelEpisode& wheel_episode() const { return wheel_ep_; }
+    // Self-learning wheel distance scale k (validation/WHEEL_SCALE_2026-12-11.md):
+    // fed from the drained wheel, REVERSE and POSITION events and used only
+    // by beta_step, so only the BETA core's distance and speed (the outage
+    // replacement) follow it. Call wheel_scale_begin once per worker start,
+    // before the first enqueue, with a state that passed
+    // wheel_scale_state_ok. Off (also the default): nothing is fed and the
+    // factor is 1.
+    void wheel_scale_begin(bool on,const WheelScaleState& carried) {
+        ws_on_=on; ws_.begin(carried); ws_applied_=on?ws_.k():1.0;
+    }
+    bool wheel_scale_on() const { return ws_on_; }
+    const WheelScale& wheel_scale() const { return ws_; }
+    // The factor beta_step uses now (1.0 when off). It takes k only at a
+    // drained SPEED event outside a BETA GPS outage.
+    double wheel_scale_applied() const { return ws_applied_; }
+    // The store thread wrote the state of report_seq_at_post (WheelScale::stored).
+    void wheel_scale_stored(uint32_t report_seq_at_post) { ws_.stored(report_seq_at_post); }
+    // Tests and the runtime test seam: replace the learner state (WheelScale::adopt).
+    void wheel_scale_adopt(const WheelScaleState& s) { ws_.adopt(s); }
     // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
     // the read-only tunnel database loaded once at worker start; null (the
     // default) is the ordinary BETA DR exactly. tunnel_mode(): the current
@@ -617,6 +638,11 @@ private:
     // v1.0.7 outage heading: eps learner (process lifetime, never reset),
     // the gyro shadow core of the current outage and its episode record.
     WheelEps wheel_eps_;
+    // The wheel scale learner (worker lifetime, never reset) and the factor
+    // beta_step applies; see wheel_scale_begin.
+    WheelScale ws_;
+    bool ws_on_=false;
+    double ws_applied_=1.0;
     mx5_dr_core shadow_core_;
     WheelEpisode wheel_ep_;
     // Tunnel centreline steering: the lock of the current outage (mode

@@ -178,13 +178,15 @@ $(BUILD)/test_position_shift: tests/runtime/test_position_shift.cpp $(NAVIGATION
 # Wheel scale store file, keeper and rows (validation/WHEEL_SCALE_2026-12-11.md).
 $(BUILD)/test_wheel_scale_store: tests/runtime/test_wheel_scale_store.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_wheel_scale_pipeline: tests/runtime/test_wheel_scale_pipeline.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_tunnel_map_switch: tests/runtime/test_tunnel_map_switch.cpp src/runtime/tunnel_map_switch.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_tunnel_map_switch.cpp -o $@
 $(BUILD)/test_proc_mem: tests/runtime/test_proc_mem.cpp src/runtime/proc_mem.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_proc_mem.cpp -o $@
 $(BUILD)/test_worker_thread: tests/runtime/test_worker_thread.cpp src/runtime/worker_thread.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_worker_thread.cpp -pthread -o $@
-test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed $(BUILD)/test_position_shift $(BUILD)/test_wheel_scale_store test-request-publication test-journal-boundaries
+test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed $(BUILD)/test_position_shift $(BUILD)/test_wheel_scale_store $(BUILD)/test_wheel_scale_pipeline test-request-publication test-journal-boundaries
 	$(BUILD)/test_worker_thread
 	$(BUILD)/test_g3
 	$(BUILD)/test_acc_cap
@@ -194,6 +196,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_beta_cadence
 	$(BUILD)/test_stale_speed
 	$(BUILD)/test_position_shift
+	$(BUILD)/test_wheel_scale_pipeline
 	$(BUILD)/test_wheel_scale_store
 	$(BUILD)/test_wheel_scale_store --dump | $(PYTHON) -I -c 'import json, sys; r = [json.loads(l) for l in sys.stdin]; \
 	  assert [x["event"] for x in r] == ["start", "block", "store", "store", "store_off"], r'

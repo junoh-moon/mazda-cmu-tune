@@ -233,6 +233,14 @@ void Pipeline::reset_state(mx5_dr_context x) {
             drop_latch(epoch?LATCH_CLEAR_SOURCE_EPOCH:LATCH_CLEAR_RESET);
         }
     }
+    if(ws_on_&&beta_enabled_) {
+        // Wheel scale: a REVERSE change discarded with the queue still
+        // reaches the scale (the queue is in time order); then the pairing
+        // and wheel chain end. k and the applied factor stay.
+        for(size_t j=0;j<size_;++j)
+            if(queue_[j].kind==REVERSE_EVENT)ws_.reverse(queue_[j].time,int(queue_[j].value));
+        ws_.break_chain();
+    }
     mx5_dr_reset(&core_,x); gyro_bias_.reset(); gps_wheel_.reset(); size_=0; watermark_=0; raw_epoch_=0;
     // G3: queued/rejected yaw is lost; the boot-lifetime integral stays but
     // its continuity ends here.
@@ -1020,8 +1028,11 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
         }
     } else beta_reverse_fast_since_=0;
     mx5_dr_interval b=base; b.context=beta_core_.estimate.context;
-    // Rule 4 zero and unscaled wheel speed: no learned calibration in BETA.
-    b.speed_mps=speed_.value; b.yaw_rad_s=rate;
+    // Rule 4 zero. The wheel speed times the learned wheel scale
+    // (validation/WHEEL_SCALE_2026-12-11.md): the factor changes only with a
+    // new SPEED sample (the core rejects a new speed under the same producer
+    // sequence) and never during a GPS outage; see the SPEED_EVENT dispatch.
+    b.speed_mps=ws_on_?speed_.value*ws_applied_:speed_.value; b.yaw_rad_s=rate;
     // v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): in a GPS outage
     // the front-wheel differential replaces the gyro rate, except for this
     // interval when the wheel event is stale, conflicting, reversing, a front
@@ -1713,6 +1724,30 @@ void Pipeline::beta_position(const adapter::Observation& o) {
         // tunnel_lock uses only the accepted anchor for map geometry.
         if (valid&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
     }
+    if (ws_on_) {
+        // Wheel scale evidence: the fix at its measurement time. The drain
+        // has already handed over every wheel, REVERSE and yaw event up to
+        // this POSITION's hook time, which is later than the measurement.
+        const adapter::PositionInput& p=o.position;
+        WheelScaleFix f;
+        const uint64_t age=adapter::gps_fix_age_ns(o.mono_ns,o.lds_association,&f.timed);
+        f.timed=f.timed&&o.mono_ns>age; f.t_ns=f.timed?o.mono_ns-age:0;
+        f.utc_s=p.utc_seconds; f.valid=valid; f.fix_class=o.position_class==adapter::POSITION_FIX;
+        f.mode=mode; f.lat_deg=p.latitude_deg; f.lon_deg=p.longitude_deg;
+        f.course_deg=adapter::gps_fix_course_deg(p.heading_deg,o.lds_association);
+        f.kmh=p.velocity_kmh; f.hd=p.horizontal;
+        // Ruling T1-a: the RMC status counts only when the LDS heading field
+        // has an origin (the rule of runtime.cpp's heading_rmc_status).
+        namespace T=sensors::nmea_course_token;
+        const bool origin=o.lds_association.fields[sensors::lds_lineage::HEADING].write_sequence!=0;
+        const T::RmcStatus rmc=o.lds_association.heading_rmc_status;
+        f.rmc_ok=!(origin&&(rmc==T::RMC_V||rmc==T::RMC_OTHER));
+        ws_.fix(f,[this](uint64_t b,uint64_t e,double* deg) {
+            double rad;
+            if (!beta_yaw_turn(b,e,&rad)) return false;
+            *deg=rad*180/PI; return true;
+        });
+    }
     if (mode!=0) { wheel_ep_.active=false; tunnel_.mode=TUNNEL_OFF; }
     if (mode==0||mode==3) {
         park_wheel_reject_ns_=0;
@@ -2050,6 +2085,12 @@ PipelineResult Pipeline::drain(uint64_t watermark) {
             g3_speed(e);
             speed_=e; status_.have_speed=true;
             if(beta_enabled_)wheel_eps_.wheel(e.time,e.front_diff,e.value);
+            if(ws_on_&&beta_enabled_) {
+                ws_.wheel(e.time,e.value,e.front_mean,e.rear_mean,e.evidence.source_epoch);
+                // The only place the factor changes: with this new SPEED
+                // sample, and never during a BETA GPS outage.
+                if(!(wheel_ep_.active&&beta_mode_==0))ws_applied_=ws_.k();
+            }
             if(model_)remember(wheel_history_,e);
             if(beta_enabled_) {
                 BandRecord& b=band_[band_next_];
@@ -2084,6 +2125,7 @@ PipelineResult Pipeline::drain(uint64_t watermark) {
                     discard_assumed_seed(e.received,"reverse_message");
                 }
             }
+            if(ws_on_&&beta_enabled_)ws_.reverse(e.time,int(e.value));
             gps_wheel_.reverse(e.time,e.received,int(e.value)); break;
         case YAW_EVENT:
             yaw_=e; status_.have_yaw=true;

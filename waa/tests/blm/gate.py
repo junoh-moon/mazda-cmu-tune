@@ -401,6 +401,17 @@ def level1(args, work, b, shim, report):
             boot = json.loads(rows.read_text().splitlines()[0])
             key = (boot.get("install"), boot.get("session_hooks"), (boot.get("install_diag") or {}).get("owner"))
             others["aa-dr"] = key
+            # FM hold (aa-dr/validation/FM_HOLD_2026-12-12.md): aa-dr rewrites 20 code words of the
+            # loaded BLM, with and without the shim, whatever libpatch does to the session slots
+            if boot.get("fm_hold") != "applied":
+                raise Fail(f"L1 {case}: aa-dr FM hold expected applied, got {boot.get('fm_hold')}")
+        if has_shim:
+            # the file pins (the IDENTITY rows above) and the recovery's 15 fingerprint words in
+            # memory must hold next to aa-dr's in-memory BLM words
+            state = (rig.tmp / "waa/state").read_text().split()
+            if "pin=ok" not in state or "recover on" not in (rig.tmp / "waa/log").read_text():
+                raise Fail(f"L1 {case}: expected pin=ok and recover on, got {state}\n"
+                           f"{(rig.tmp / 'waa/log').read_text()}")
         flavour = "+".join(n for n in names if n != "waa")
         if flavour in baseline and baseline[flavour] != others:
             raise Fail(f"L1 {case}: non-shim slots / aa-dr install differ from the run without the shim:\n"
@@ -408,7 +419,9 @@ def level1(args, work, b, shim, report):
         baseline.setdefault(flavour, others)
         ok("L1", f"{case}: hooks={'shim' if has_shim else 'stock'} "
            f"create={s['aap_create_session'][0]} send={s['aap_send_vehicle_data'][0]}"
-           + (f" aa-dr install={boot['install']} sessions={boot.get('session_hooks')}" if boot else ""))
+           + (" pin=ok recover=on" if has_shim else "")
+           + (f" aa-dr install={boot['install']} sessions={boot.get('session_hooks')} fm_hold={boot['fm_hold']}"
+              if boot else ""))
     no_blm(args, work, b, shim, report)
     # aa-dr result itself must stay what aa-dr's own probe expects with libpatch
     a = baseline["mx5dr+libpatch"]["aa-dr"]

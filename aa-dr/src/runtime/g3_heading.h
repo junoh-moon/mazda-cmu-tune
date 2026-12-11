@@ -2452,8 +2452,8 @@ struct G3AfterStop {
     // the handover (or the last S record) is corrected by the standstill's
     // mean reading, for at most G3_STOP_ZERO_MAX_S of that movement
     // (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). Called once
-    // per S record, before it is encoded. Too few samples: stored as
-    // integrated. Returns the correction (deg).
+    // per S record, before it is encoded (park_due: after a movement only
+    // with G3_STOP_ZERO_MIN_SAMPLES samples). Returns the correction (deg).
     // The fixed zero and the standstill's reading disagree by that offset,
     // and which of the two held while the car moved is not known. The offset
     // over the whole movement bounds the stored heading's zero error under
@@ -2475,10 +2475,15 @@ struct G3AfterStop {
     }
     // The garage carry's parked rule: G3_GARAGE_PARKED_NS of exact standstill
     // and a fresh wheel stream.
+    // A heading integrated here (turned_s) is stored only with the
+    // standstill's reading of the yaw zero (stand_zero): with fewer samples
+    // nothing says how far the zero was off while the car moved, so the
+    // record waits for them and the departure mark stays until then.
     bool park_due(uint64_t now) const {
         // yaw_ns>=zero_ns: the yaw stream covered the movement up to this stop.
         return h.on && !broke && !h.parked && zero_ns && wheel_ns-zero_ns>=G3_GARAGE_PARKED_NS &&
-            yaw_ns>=zero_ns && now>=watch.last_ns && now-watch.last_ns<=navigation::G3_WHEEL_GAP_NS;
+            yaw_ns>=zero_ns && now>=watch.last_ns && now-watch.last_ns<=navigation::G3_WHEEL_GAP_NS &&
+            (!(turned_s>0) || still_n>=G3_STOP_ZERO_MIN_SAMPLES);
     }
     // The garage carry's departure rule, counted from the S record on disk.
     bool departed() const {

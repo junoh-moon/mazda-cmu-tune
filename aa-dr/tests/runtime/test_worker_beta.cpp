@@ -634,7 +634,9 @@ int main(int argc,char** argv) {
     // boot would refuse the record as moving_at_end). Every check of
     // g3_garage up to the stop holds. After the stop the car drives on for
     // 2.5 s through a turn and then stands: the worker follows the heading
-    // in the raw yaw stream and stores it once the car stood for 5 s.
+    // in the raw yaw stream and stores it once the car stood for 5 s and the
+    // standstill gave G3_STOP_ZERO_MIN_SAMPLES yaw samples (10 s here: this
+    // fixture's yaw stream has 10 samples a second).
     // g3_after_save_fault (review P1): the same drive, but the journal fails
     // while the capture closes (no capture.done). The observation must end
     // with the end token and the watch must store nothing afterwards, though
@@ -679,7 +681,7 @@ int main(int argc,char** argv) {
     else if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
     // The post-stop wheel watch ends with the test (the product: power-off).
     // (g3_after_save: after the standstill record is due.)
-    g3_after_stop_limit_ns=after_save?14000000000ULL:2500000000ULL;
+    g3_after_stop_limit_ns=after_save?20000000000ULL:2500000000ULL;
     alarm(after_save?200:measure_stop?300:scenario=="budget"?80:(scenario=="main"||reset_scenario)?80:
           g3_scenario(scenario)?150:60);
     if(scenario=="budget")kmh=59;

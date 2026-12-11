@@ -3519,22 +3519,66 @@ static void after_save_logs() {
       CHECK(r.run(7.2,0,120) && disk(d).state=='M' && token_of(d)==end_line(BOOT_B,"stop_unc"));
       chain_expect(d,"moving_at_end","ended"); }
     //    A standstill reading beyond G3_STOP_ZERO_MAX_COUNTS is not a zero
-    //    (2 deg/s = 20 counts), and neither is one of under
-    //    G3_STOP_ZERO_MIN_SAMPLES samples (the yaw stream silent through most
-    //    of the standstill): the heading is stored as integrated.
-    for(int kind=0;kind<2;++kind) {
-      const std::string d=temp_dir();chain_boot_a(d);
+    //    (2 deg/s = 20 counts): the heading is stored as integrated.
+    { const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);stop_moving_b(b);
       G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
       StopRun r(b,h,20);
-      if(kind==0)CHECK(!r.run(7.2,2,10) && !r.run(0,2,5.2));
-      else { CHECK(!r.run(7.2,2,10) && !r.run(0,0.5,1));r.yaw=false;CHECK(!r.run(0,0,3));r.yaw=true;CHECK(!r.run(0,0.5,1.2)); }
+      CHECK(!r.run(7.2,2,10) && !r.run(0,2,5.2));
       // 20 degrees, and the first standstill window (0.1 s) still turns.
       const G3Record rec=disk(d);
       CHECK(rec.state=='S' && rec.heading_cdeg>=21990 && rec.heading_cdeg<=22030);
       // The reading that is no zero still counts against the heading (2 deg/s
-      // * 10 s on top of the integrated 6.7 degrees); too few samples say nothing.
-      CHECK(kind==0?rec.unc_cdeg>=2640 && rec.unc_cdeg<=2700:rec.unc_cdeg<800); }
+      // * 10 s on top of the integrated 6.7 degrees).
+      CHECK(rec.unc_cdeg>=2640 && rec.unc_cdeg<=2700); }
+    //    Re-review P1 (too few standstill samples), with the car's yaw scale:
+    //    240 s straight with the yaw stream 8 counts above the zero, driving
+    //    and standing alike; the yaw stream ends after 96 standstill samples
+    //    (ignition off) while the wheels go on reporting zero. Before: under
+    //    G3_STOP_ZERO_MIN_SAMPLES the heading was stored as integrated, 72
+    //    degrees off with 38 degrees of uncertainty, and the next boot
+    //    carried it. Now nothing is stored without the standstill's reading.
+    for(int samples=96;samples<=100;samples+=4) {
+      const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,CAR_SCALE,&h);
+      StopRun r(b,h,20);
+      // The first standstill window still counts as movement: 0.1 s more.
+      CHECK(!r.run(7.2,0.8,240) && !r.run(0,0.8,0.1+samples/40.0));
+      CHECK(r.w.still_n==unsigned(samples));
+      r.yaw=false;
+      const bool ended=r.run(0,0,10);
+      CHECK(disk(d).state=='M');
+      if(samples<100) {   // waits for samples that never come: the mark stays
+          CHECK(!ended && token_of(d)==token_line(BOOT_B));
+          chain_expect(d,"moving_at_end","bbbbbbbb");
+      } else {            // the reading is there: its 72 degrees pass the garage limit
+          CHECK(ended && token_of(d)==end_line(BOOT_B,"stop_unc"));
+          chain_expect(d,"moving_at_end","ended");
+      } }
+    //    The samples may come late (the yaw stream silent through most of the
+    //    standstill): the record waits for them.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0.5,10) && !r.run(0,0.5,1));r.yaw=false;CHECK(!r.run(0,0,3));r.yaw=true;
+      CHECK(!r.run(0,0.5,1.2) && r.w.still_n==84 && disk(d).state=='M');   // 5.2 s of standstill
+      CHECK(!r.run(0,0.5,0.4) && r.w.still_n==100);
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=19990 && rec.heading_cdeg<=20010); }
+    //    Nothing integrated since the handover (the stop came while the car
+    //    stood, under 5 s into the standstill): there is no movement whose
+    //    zero would be in question, and the heading handed over is stored at
+    //    5 s although the yaw stream ended at once (ignition off).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,2);
+      CHECK(disk(d).state=='M');
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,CAR_SCALE,&h);CHECK(h.on && !h.parked);
+      StopRun r(b,h,0);r.yaw=false;
+      CHECK(!r.run(0,0,5.2) && r.w.still_n==0);
+      const G3Record rec=disk(d);CHECK(rec.state=='S' && rec.heading_cdeg==20000);
+      chain_expect(d,"chain_depart","bbbbbbbb"); }
     // 6. The seam: events the pipeline had not integrated at the stop are in
     //    the boot watch's ring and are integrated first.
     { const std::string d=temp_dir();chain_boot_a(d);

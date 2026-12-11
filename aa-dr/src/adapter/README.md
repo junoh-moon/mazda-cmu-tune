@@ -252,6 +252,25 @@ temporarily makes the target page RW/NX under the cold-start precondition. If
 restoring its executable permission fails twice, `RESTORE_FAILED_FATAL` requires
 the bootstrap to stop the service rather than return into an NX OEM page.
 
+FM hold (`fm_hold.h`, `InstallOptions::fm_hold`, default of the product unless
+the owner marker `fmhold-off` exists;
+[record](../../validation/FM_HOLD_2026-12-12.md)): under the same cold lease
+`install_v74` also writes 20 code words of the BLM itself, as a second
+transaction that is decided and applied apart from the hooks
+(`cold_patch.h` `apply_words`). All stock words are compared first, both pages
+(`0xA7000`, `0xAB000`) become RW, the words are written and flushed, and RX
+returns; a failed step restores every stock word, and only a page that stays
+without execute permission is `RESTORE_FAILED_FATAL`. The words keep Android
+Auto selected when a guidance voice ends after the driver paused the music:
+the spare byte AudioManager+0xBD remembers whether AA audio was reported ON for
+a transient request (`0xAB860` sets it, `0xA738C` clears it, the notify at
+`0xA751C` is sent only when it is 1); the added instructions replace the
+level-6 debug log block at `0xA7280..0xA72C0`. A refusal of the words leaves
+the hooks installed and refused hooks leave the words applied
+(`InstallReport::fm_hold`, `fm_hold_reason`; boot row key `fm_hold`). The table
+holds none of the wireless shim's 15 fingerprint words and none of the code
+places above (`tests/adapter/fm_hold_words.py`). QEMU evidence only.
+
 ## Diagnostic BETA exception (v1.0.0-beta.12 candidate)
 
 Superseded (2026-10-12, diagnostic version 2, `validation/TUNNEL_REPORT_CAP_2026-10-12.md`): the S5 arm and its satellite rewrite are removed. Type-21 sends are only observed while the `<root>/diag` marker is on and always leave as the original wrapper and payload, so the non-LOCATION forwarding contract has no exception again. The paragraph below documents the beta.12 behaviour for its logs. The diagnostic BETA build (beta.12) added one explicit exception to the non-LOCATION forwarding contract, enabled only by the validated `<root>/diag` marker read at worker startup: in an S5 episode, the first GPS_SATELLITE attempt after a successful BETA LOCATION replacement in the same non-nested POSITION call may send type 21 (exactly 864 bytes) with `number_in_use` at bytes 0..3 changed from 0 to 5. The send storage and adapter generation must still match, the presence word at bytes 4..7 must be zero, and the bounded static copy must be available; all other bytes and the caller's wrapper/payload remain unchanged. Once an S5 latch reaches the rewrite checks, that attempt consumes it even if a check refuses; every refusal forwards the original. A nonzero result from a rewritten send disables further satellite rewrites for the process. The lower send is still called exactly once, with its return value and errno preserved; there is no dropped or extra send. CONTROL/A20 do not rewrite satellite payloads, and an absent or invalid marker keeps the beta.11 forwarding behavior. This is a diagnostic intervention, not a measured satellite count, qualified ASSIST, phone-acceptance evidence, or a vehicle-validated ABI contract; see `validation/DIAG_BUILD_A20_S5_2026-10-12.md`.

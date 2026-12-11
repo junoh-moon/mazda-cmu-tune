@@ -11,11 +11,14 @@
 //     8 km and the applied factor follows; off, nothing is fed;
 //   * nonreplacement_sends_identical: k = 1.02 against off on the same drive
 //     with a 30 s loss: every send but a replacement (choice 3; loss speed,
-//     choice 8, included) is the same 48 bytes; the replacement runs 2 %
-//     further from the loss point and reports a 2 % higher speed;
+//     choice 8, and the GPS lag shift, choice 9, included) is the same 48
+//     bytes; the replacement runs 2 % further from the loss point and
+//     reports a 2 % higher speed;
 //   * frozen_during_outage: a block that closes at the last good fix before
 //     a loss changes k, but the applied factor keeps its value through the
 //     loss and takes k only after the fix returns;
+//   * rmc_status_fields: a fix whose LDS heading has an origin and the RMC
+//     status V forms no pair; status A, or V without an origin, pairs;
 //   * reset_keeps_k: a pipeline reset keeps k and the factor, the next fix
 //     forms no pair, and a REVERSE change discarded with the queue still
 //     reaches the scale;
@@ -27,6 +30,7 @@
 #include "navigation/pipeline.h"
 #include "navigation/wheel_scale.h"
 #include "runtime/lds_association_protocol.h"
+#include "sensors/nmea_course_token.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -38,6 +42,7 @@ namespace A = mx5::adapter;
 namespace N = mx5::navigation;
 namespace R = mx5::runtime;
 namespace L = mx5::runtime::lds_association;
+namespace T = mx5::sensors::nmea_course_token;
 
 namespace {
 const uint64_t MS = 1000000ULL, S = 1000000000ULL;
@@ -62,6 +67,12 @@ int manager_object, storage_object;
 uint8_t sent[48];
 uint64_t utc = 1700000000;
 bool hooking;   // inside a POSITION hook: the association has an LDS write time
+// rmc_status_fields: the HEADING origin and RMC status the association
+// reports, and whether the POSITION the pipeline receives loses that origin
+// after the adapter's checks. Elsewhere: no origin, status unknown.
+uint64_t heading_origin;
+T::RmcStatus heading_rmc = T::RMC_UNKNOWN;
+bool strip_heading_origin;
 uint64_t clock_fn(void*) { return g_now; }
 void sink_fn(const A::Observation* o, void*) { pending.push_back(*o); }
 bool provenance_fn(void*, const A::PositionContext&, A::Provenance* out, void*) {
@@ -92,6 +103,8 @@ bool association_fn(const A::PositionContext& c, L::Owned* out, void*) {
     a.locked_observed_ns = g_now; a.request_id = 7; a.request_epoch = 1; a.worker_id = 9; a.worker_epoch = 1;
     a.fields[mx5::sensors::lds_lineage::LATITUDE].write_sequence = 1;
     a.fields[mx5::sensors::lds_lineage::LATITUDE].observed_ns = g_now - WAIT_MS * MS;
+    a.fields[mx5::sensors::lds_lineage::HEADING].write_sequence = heading_origin;
+    a.heading_rmc_status = heading_rmc;
     *out = a;
     return true;
 }
@@ -169,7 +182,11 @@ struct Car {
         for (size_t i = 0; i < pending.size(); ++i) {
             const A::Observation& o = pending[i];
             if (o.kind == A::Observation::SEND) { beta.send(o); nav.note_send(o); }
-            else { nav.enqueue_position(o); beta.position(j, o, t); }
+            else {
+                A::Observation p = o;
+                if (strip_heading_origin) p.lds_association.fields[mx5::sensors::lds_lineage::HEADING].write_sequence = 0;
+                nav.enqueue_position(p); beta.position(j, o, t);
+            }
         }
         pending.clear();
         if (t > nav.reorder_ns()) nav.drain(t - nav.reorder_ns());
@@ -308,7 +325,7 @@ Outage outage_drive(bool on) {
 void nonreplacement_sends_identical() {
     const Outage a = outage_drive(true), b = outage_drive(false);
     CHECK(a.sends.size() == b.sends.size());
-    unsigned compared = 0, replaced = 0, loss_speed = 0;
+    unsigned compared = 0, replaced = 0, loss_speed = 0, shifted = 0;
     size_t last = 0;
     for (size_t i = 0; i < a.sends.size() && i < b.sends.size(); ++i) {
         const Sent& x = a.sends[i];
@@ -316,6 +333,7 @@ void nonreplacement_sends_identical() {
         if (x.choice != y.choice) { fprintf(stderr, "  send %zu: choice %d, off %d\n", i, x.choice, y.choice); CHECK(false); }
         if (x.choice == A::BETA_REPLACEMENT) { ++replaced; last = i; continue; }
         if (x.choice == A::BETA_LOSS_SPEED) ++loss_speed;
+        if (x.choice == A::BETA_POSITION_SHIFT) ++shifted;
         ++compared;
         if (memcmp(x.bytes, y.bytes, 48)) {
             for (unsigned k = 0; k < 48; ++k)
@@ -323,7 +341,9 @@ void nonreplacement_sends_identical() {
             CHECK(false);
         }
     }
-    CHECK(replaced >= 1 && compared >= 30);
+    // The lag shift moves a FIX send by the motion table (wheel speed times
+    // active_scale): it must not see k.
+    CHECK(replaced >= 1 && compared >= 30 && shifted >= 1);
     // The loss point: where the last good fix was sent. Driving east, the
     // along-track distance is the east difference.
     const double loss = a.sends[a.last_fix].east;
@@ -332,8 +352,9 @@ void nonreplacement_sends_identical() {
     CHECK(db > 300 && fabs(da / db - 1.02) <= 0.003);
     // The choice-3 speed field comes from the core estimate: it follows k.
     CHECK(sb > 15 && fabs(sa / sb - 1.02) <= 0.003);
-    RESULT("nonreplacement_sends_identical (%u compared, %u of them choice 8, %u replaced; last replacement %.1f m vs"
-           " %.1f m off, ratio %.4f; speed %.3f vs %.3f m/s)\n", compared, loss_speed, replaced, da, db, da / db, sa, sb);
+    RESULT("nonreplacement_sends_identical (%u compared, %u of them choice 8, %u choice 9; %u replaced; last replacement"
+           " %.1f m vs %.1f m off, ratio %.4f; speed %.3f vs %.3f m/s)\n", compared, loss_speed, shifted, replaced,
+           da, db, da / db, sa, sb);
 }
 
 void frozen_during_outage() {
@@ -382,6 +403,40 @@ void frozen_during_outage() {
         RESULT("frozen_during_outage (k 1.0 -> %.6f at the last good fix; factor %.6f through %zu turns of the loss,"
                " k %zu turn(s) after the return)\n", s.k, kept, end - start, changed >= end ? changed - end : 0);
     } else RESULT("frozen_during_outage (no outage)\n");
+}
+
+// 20 s at 72 km/h with the given HEADING lineage: the pair counts.
+N::WheelScaleCounts rmc_drive(uint64_t origin, T::RmcStatus rmc, bool strip) {
+    heading_origin = origin; heading_rmc = rmc; strip_heading_origin = strip;
+    N::WheelScaleCounts n;
+    {
+        Car c(true, N::wheel_scale_initial());
+        c.kmh = 72.0;
+        const uint64_t t = drive(c, S, 20);
+        c.run(t + 500 * MS);
+        n = c.nav.wheel_scale().counts();
+    }
+    heading_origin = 0; heading_rmc = T::RMC_UNKNOWN; strip_heading_origin = false;
+    return n;
+}
+void rmc_status_fields() {
+    // Ruling T1-a: the RMC status counts only when the LDS heading has an
+    // origin. Status V with an origin makes the fix no reference, so no pair
+    // forms at all (WheelScale has no gate count for it: it skips such a fix
+    // like one without a course). Status A with an origin pairs as usual.
+    const N::WheelScaleCounts a = rmc_drive(1, T::RMC_A, false), v = rmc_drive(1, T::RMC_V, false);
+    CHECK(a.accepted >= 15 && a.untimed == 0 && gate_total(a) == 0);
+    CHECK(v.accepted == 0 && v.untimed == 0 && gate_total(v) == 0);
+    // V without an origin never passes the adapter (association_matches
+    // drops the association), so those fixes reach the pipeline untimed.
+    const N::WheelScaleCounts n = rmc_drive(0, T::RMC_V, false);
+    CHECK(n.accepted == 0 && n.untimed >= 15);
+    // The pipeline's own rule past that check: V whose origin is gone counts
+    // as no status, and the fixes pair.
+    const N::WheelScaleCounts s = rmc_drive(1, T::RMC_V, true);
+    CHECK(s.accepted >= 15 && s.untimed == 0 && gate_total(s) == 0);
+    RESULT("rmc_status_fields (accepted: A %u, V %u, V past the adapter without origin %u;"
+           " V without origin through the adapter %u untimed)\n", a.accepted, v.accepted, s.accepted, n.untimed);
 }
 
 void reset_keeps_k() {
@@ -450,7 +505,8 @@ int main(int argc, char** argv) {
     // No argument: every scenario; otherwise the named ones, in the given order.
     static const struct { const char* name; void (*run)(); } all[] = {
         {"learns_in_pipeline", learns_in_pipeline}, {"nonreplacement_sends_identical", nonreplacement_sends_identical},
-        {"frozen_during_outage", frozen_during_outage}, {"reset_keeps_k", reset_keeps_k},
+        {"frozen_during_outage", frozen_during_outage}, {"rmc_status_fields", rmc_status_fields},
+        {"reset_keeps_k", reset_keeps_k},
         {"no_sequence_reject", no_sequence_reject}};
     for (int a = 1; a < argc || a == 1; ++a)
         for (size_t k = 0; k < sizeof all / sizeof all[0]; ++k)

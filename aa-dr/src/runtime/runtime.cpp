@@ -1132,7 +1132,8 @@ void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root
       if(e.kind==N::WHEELS)watch.wheel(e.received_ns,e.raw);
       watch.turn(e);
     }
-    if(mx5::runtime::g3_after_stop_io(dir,boot_id,&g3,&watch,clock_ns(0),mx5::runtime::g3_realtime_s()))return;
+    if(mx5::runtime::g3_after_stop_io(dir,boot_id,&g3,&watch,clock_ns(0),mx5::runtime::g3_realtime_s(),&g3_mailbox))
+      return;
     if(motion.wait_for_input(200)<0) { const struct timespec pause={0,200000000};nanosleep(&pause,0); }
   }
 }

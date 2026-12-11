@@ -3128,14 +3128,14 @@ static G3Sample stop_sample(const ChainBoot& b) {
 // the worker's write turn.
 struct StopRun {
     std::string dir;const char* id;G3Tracker* t;G3TokenWatch boot;G3AfterStop w;Rows j;
-    uint64_t now,seq;bool wheels,yaw;
-    StopRun(ChainBoot& b,const G3StopHeading& h,double kmh):dir(b.dir),id(b.id),t(&b.t),now(b.now),seq(0),wheels(true),yaw(true) {
+    uint64_t now,seq;bool wheels,yaw;const G3Mailbox* store;
+    StopRun(ChainBoot& b,const G3StopHeading& h,double kmh):dir(b.dir),id(b.id),t(&b.t),now(b.now),seq(0),wheels(true),yaw(true),store(0) {
         boot.start(0,0.01,-100.0);
         boot.raw(j,stop_event(navigation::WHEELS,now,++seq,kmh),2048,STOP_SCALE,false);
         boot.raw(j,stop_event(navigation::YAW,now,++seq,0),2048,STOP_SCALE,false);
         w.start(now,0.01,-100.0,&boot,now);w.follow(h,boot);
     }
-    bool turn() { return g3_after_stop_io(dir.c_str(),id,t,&w,now,100+now/S); }
+    bool turn() { return g3_after_stop_io(dir.c_str(),id,t,&w,now,100+now/S,store); }
     // True: the observation ended (the end token was written).
     bool run(double kmh,double deg_s,double seconds) {
         for(unsigned k=0;k<unsigned(seconds*10+0.5);++k) {
@@ -3351,6 +3351,44 @@ static void after_save_logs() {
       ChainBoot c(d,BOOT_C);
       CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart"));
       CHECK(has(c.j.last("\"event\":\"loaded\""),"\"st\":\"S\",\"hv\":1,\"h\":2900,")); }
+    //    Review P2 (late rename): the store thread had begun a write when
+    //    the capture stopped (its rename gate ran before the stop flag) and
+    //    finishes it late. Here: the S record of an earlier standstill of
+    //    this boot (200 degrees), landing after the car turned 90 degrees
+    //    and parked again. Before: the watch stored 290 degrees at 5 s, the
+    //    late rename put 200 back and the next start carried 200. Now the
+    //    watch stores only once that write is over.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      CHECK(landed(b)=="MTS");
+      const std::string old_s=read_file(d+"/"+G3_STORE_NAME);
+      b.run(20,5);CHECK(disk(d).state=='M');
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on && !h.parked);
+      static G3Mailbox box;box.pending.store(1);box.ended.store(0);
+      StopRun r(b,h,20);r.store=&box;
+      CHECK(!r.run(7.2,9,10) && !r.run(0,0,6) && disk(d).state=='M');   // due, not written
+      write_file(d+"/"+G3_STORE_NAME,old_s);box.pending.store(0);        // the late rename lands
+      CHECK(!r.run(0,0,0.1));
+      const G3Record rec=disk(d);
+      CHECK(rec.state=='S' && rec.heading_cdeg>=28995 && rec.heading_cdeg<=29005);
+      ChainBoot c(d,BOOT_C);
+      CHECK(c.t.state()==G3_CARRIED && has(c.j.last("\"event\":\"loaded\""),"\"st\":\"S\",\"hv\":1,\"h\":2900,")); }
+    //    A store thread that left its loop without taking its request is
+    //    quiet too (pending stays set for good).
+    { std::unique_ptr<G3Mailbox> box(new G3Mailbox());box->pending.store(1);
+      CHECK(!g3_mailbox_quiet(*box));
+      box->stop.store(1);pthread_t thread;
+      CHECK(!pthread_create(&thread,0,g3_store_main,box.get()) && !pthread_join(thread,0));
+      CHECK(box->pending.load()==1 && g3_mailbox_quiet(*box)); }
+    //    A departure from the S on disk cannot wait for that write: the
+    //    observation ends, and the end token holds whatever lands later.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,10);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);CHECK(h.on && h.parked);
+      static G3Mailbox box;box.pending.store(1);box.ended.store(0);
+      StopRun r(b,h,0);r.store=&box;
+      CHECK(r.run(3.6,0,0.6) && disk(d).state=='S' && token_of(d)==end_line(BOOT_B,"stop_store_busy"));
+      chain_expect(d,"observation_ended","ended"); }
     // 9. The yaw zero of the standstill the heading is stored at
     //    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). The yaw
     //    stream reads 0.5 deg/s (5 counts) above the zero, driving and

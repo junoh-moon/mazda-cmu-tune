@@ -876,6 +876,7 @@ inline const char* g3_io_block_reason(bool store_ready,bool replacing,bool write
 static const uint64_t G3_STORE_STALE_NS=500000000ULL;
 struct G3Mailbox {
     std::atomic<unsigned> pending, stop, started;
+    std::atomic<unsigned> ended;   // the store thread left its loop (g3_store_main)
     std::atomic<uint32_t> cancel_gen;
     std::atomic<uint32_t> done_seq, done_epoch;
     std::atomic<int> done_stage, done_errno, done_step;
@@ -899,6 +900,12 @@ inline bool g3_mailbox_init(G3Mailbox& m,const char* dir,G3FsyncHook hook) {
     return true;
 }
 inline bool g3_mailbox_idle(const G3Mailbox& m) { return !m.pending.load(std::memory_order_acquire); }
+// After the stop flag: the store thread can no longer rename a record. No
+// request is pending (none is accepted once stop is set), or the thread left
+// its loop without taking the pending one.
+inline bool g3_mailbox_quiet(const G3Mailbox& m) {
+    return g3_mailbox_idle(m) || m.ended.load(std::memory_order_acquire);
+}
 inline bool g3_mailbox_post(G3Mailbox& m,const char* s,size_t n,uint32_t seq,uint32_t epoch,uint64_t now,
                             bool sync=true,unsigned target=G3_TARGET_STORE) {
 #ifdef MX5DR_TEST_STORE_POLL
@@ -967,6 +974,7 @@ inline void* g3_store_main(void* argument) {
         struct timespec t={time_t(p/1000000000ULL),long(p%1000000000ULL)};
         nanosleep(&t,0);
     }
+    m.ended.store(1,std::memory_order_release);
     return 0;
 }
 
@@ -2336,7 +2344,7 @@ struct G3AfterStop {
     // through it, and the uncertainty grows with the garage chain terms.
     // Anything the pipeline would count as a yaw chain break ends it (broke).
     G3StopHeading h;
-    const char* broke;          // "yaw_break", "unc", "write", "blind_gap", "wheel_bad": the observation ends (check)
+    const char* broke;          // "yaw_break", "unc", "write", "store_busy", "blind_gap", "wheel_bad": the observation ends (check)
     uint64_t yaw_ns, epoch;     // newest yaw event (event time) and its source epoch
     uint64_t wheel_ns, zero_ns; // newest wheel event; first of the gap-free all-zero run (0: a wheel moves)
     double park_m, park_deg;    // watch distance and heading at the S record on disk
@@ -2465,11 +2473,19 @@ struct G3AfterStop {
 // carried to there, then the start token if g3-last-start does not name this
 // boot (record first: an older S with this boot's token would be carried).
 // A failed write ends the observation like any other trigger.
-inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3AfterStop* a,uint64_t now,uint64_t rt_s) {
+// store: the stopped store thread's mailbox. A write it had begun before the
+// stop may still rename the record (its gate ran before the stop flag), and
+// that old content must not land on top of a record written here: while it
+// is not quiet the standstill record waits (a later turn), and a departure,
+// which cannot wait, ends the observation (the end token is not the store).
+inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3AfterStop* a,uint64_t now,uint64_t rt_s,
+                             const G3Mailbox* store=0) {
     char line[G3_RECORD_MAX];
     if(!a->check(now) && a->h.on && (a->departed() || a->park_due(now))) {
-        const bool park=!a->h.parked;
-        if(park)a->stand_zero();
+        const bool park=!a->h.parked,busy=store && !g3_mailbox_quiet(*store);
+        if(busy && park)return false;
+        if(busy)a->broke="store_busy";
+        else if(park)a->stand_zero();
         const size_t n=park?t->stop_park_line(line,sizeof line,now,rt_s,a->h,a->watch.distance_m):
             t->end_mark_line(line,sizeof line,now,rt_s);
         if(a->broke) {}   // stand_zero(): the uncertainty passed the limit, nothing is stored

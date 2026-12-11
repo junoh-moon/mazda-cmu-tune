@@ -3363,8 +3363,9 @@ static void after_save_logs() {
       CHECK(!r.run(7.2,0.5,60) && !r.run(0,0.5,5.2));
       G3Record rec=disk(d);
       CHECK(rec.state=='S' && rec.heading_cdeg>=19990 && rec.heading_cdeg<=20010);
-      // The uncertainty is the integrated one: 5 + (0.0023 + 0.02 * 0.0087) rad/s * 60 s = 13.5 degrees.
-      CHECK(rec.unc_cdeg>=1340 && rec.unc_cdeg<=1360);
+      // The uncertainty: the integrated 5 + (0.0023 + 0.02 * 0.0087) rad/s * 60 s = 13.5 degrees,
+      // and the two zeros' disagreement over the movement, 0.5 deg/s * 60 s (review P1).
+      CHECK(rec.unc_cdeg>=4340 && rec.unc_cdeg<=4375);
       //    The next leg has its own standstill: 30 s of a turn read as 3.5
       //    deg/s, then a standstill that reads 0.2 deg/s below the zero (the
       //    turn was 3.7 deg/s).
@@ -3372,16 +3373,68 @@ static void after_save_logs() {
       rec=disk(d);
       // 200 + 105 as integrated, + 0.2 deg/s * 30 s.
       CHECK(rec.state=='S' && rec.heading_cdeg>=31090 && rec.heading_cdeg<=31110);
+      // The first leg's 43.5 degrees stay; + 6.05 integrated + 0.2 deg/s * 30 s.
+      CHECK(rec.unc_cdeg>=5540 && rec.unc_cdeg<=5590);
       ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
-    //    At most G3_STOP_ZERO_MAX_S of movement are corrected: 200 s at 0.5
-    //    deg/s leave 100 - 60 degrees.
+    //    At most G3_STOP_ZERO_MAX_S of movement are corrected: 200 s at 0.1
+    //    deg/s leave 20 - 12 degrees. The uncertainty takes the disagreement
+    //    over all 200 s: 5 + 26.8 integrated + 20.
     { const std::string d=temp_dir();chain_boot_a(d);
       ChainBoot b(d,BOOT_B);stop_moving_b(b);
       G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,STOP_SCALE,&h);
       StopRun r(b,h,20);
-      CHECK(!r.run(7.2,0.5,200) && !r.run(0,0.5,5.2));
+      CHECK(!r.run(7.2,0.1,200) && !r.run(0,0.1,5.2));
       const G3Record rec=disk(d);
-      CHECK(rec.state=='S' && rec.heading_cdeg>=23990 && rec.heading_cdeg<=24010); }
+      CHECK(rec.state=='S' && rec.heading_cdeg>=20790 && rec.heading_cdeg<=20810);
+      CHECK(rec.unc_cdeg>=5160 && rec.unc_cdeg<=5195); }
+    //    Review P1 (the correction's own error), with the car's yaw scale
+    //    (one count = 0.0377 deg/s). Only the standstill reads 16 counts off
+    //    its zero; the car drove 120 s straight with the zero in place.
+    //    Before: the heading was stored 72 degrees off with 20.8 degrees of
+    //    uncertainty and the next start carried it. Now those 72 degrees are
+    //    in the uncertainty, the garage limit is passed, nothing is stored.
+    static const double CAR_SCALE=-0.000658615;
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,CAR_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0,120) && !r.run(0,1.6,4.9) && r.run(0,1.6,0.3));
+      CHECK(disk(d).state=='M' && token_of(d)==end_line(BOOT_B,"stop_unc"));
+      chain_expect(d,"moving_at_end","ended"); }
+    //    Repeated stops, each standstill 8 counts off after 60 s straight:
+    //    every stored uncertainty holds every correction made so far (18.1
+    //    degrees each): 5 + 7.9 + 18.1, then twice that; the third leg
+    //    passes the limit while driving and the next start gets nothing.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,CAR_SCALE,&h);
+      StopRun r(b,h,20);
+      const double fix=8*0.000658615*180/G3_PI*60,grown=0.0023*60*180/G3_PI;
+      for(int leg=1;leg<=2;++leg) {
+          CHECK(!r.run(7.2,0,60) && !r.run(0,0.8,5.2));
+          const G3Record rec=disk(d);
+          CHECK(rec.state=='S' && fabs(g3_wrap180(rec.heading_cdeg/100.0-200-leg*fix))<0.2);
+          CHECK(fabs(rec.unc_cdeg/100.0-(5+leg*(grown+fix)))<0.4 && rec.unc_cdeg/100.0>=leg*fix);
+          chain_expect(d,"chain_depart","bbbbbbbb");
+      }
+      CHECK(r.run(7.2,0,30) && disk(d).state=='M' && token_of(d)==end_line(BOOT_B,"stop_unc"));
+      chain_expect(d,"moving_at_end","ended"); }
+    //    The reviewer's repeated case: two legs of 120 s straight, each
+    //    standstill 8 counts off. Before: both S records were stored, the
+    //    second one 72 degrees off with 36.7 degrees of uncertainty, and the
+    //    next start carried it. Now the first S holds its 36 degrees in the
+    //    uncertainty (57) and the second leg passes the limit while driving.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);stop_moving_b(b);
+      G3StopHeading h;b.t.stop_heading(stop_sample(b),2048,CAR_SCALE,&h);
+      StopRun r(b,h,20);
+      CHECK(!r.run(7.2,0,120) && !r.run(0,0.8,5.2));
+      const G3Record rec=disk(d);
+      const double off=fabs(g3_wrap180(rec.heading_cdeg/100.0-200));
+      CHECK(rec.state=='S' && off>35.5 && off<37 && rec.unc_cdeg/100.0>=off && rec.unc_cdeg<=6000);
+      chain_expect(d,"chain_depart","bbbbbbbb");
+      CHECK(r.run(7.2,0,120) && disk(d).state=='M' && token_of(d)==end_line(BOOT_B,"stop_unc"));
+      chain_expect(d,"moving_at_end","ended"); }
     //    A standstill reading beyond G3_STOP_ZERO_MAX_COUNTS is not a zero
     //    (2 deg/s = 20 counts), and neither is one of under
     //    G3_STOP_ZERO_MIN_SAMPLES samples (the yaw stream silent through most
@@ -3395,7 +3448,10 @@ static void after_save_logs() {
       else { CHECK(!r.run(7.2,2,10) && !r.run(0,0.5,1));r.yaw=false;CHECK(!r.run(0,0,3));r.yaw=true;CHECK(!r.run(0,0.5,1.2)); }
       // 20 degrees, and the first standstill window (0.1 s) still turns.
       const G3Record rec=disk(d);
-      CHECK(rec.state=='S' && rec.heading_cdeg>=21990 && rec.heading_cdeg<=22030); }
+      CHECK(rec.state=='S' && rec.heading_cdeg>=21990 && rec.heading_cdeg<=22030);
+      // The reading that is no zero still counts against the heading (2 deg/s
+      // * 10 s on top of the integrated 6.7 degrees); too few samples say nothing.
+      CHECK(kind==0?rec.unc_cdeg>=2640 && rec.unc_cdeg<=2700:rec.unc_cdeg<800); }
     // 6. The seam: events the pipeline had not integrated at the stop are in
     //    the boot watch's ring and are integrated first.
     { const std::string d=temp_dir();chain_boot_a(d);

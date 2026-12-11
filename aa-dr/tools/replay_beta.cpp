@@ -1026,10 +1026,13 @@ void g3_stop_replay(uint64_t now, const R::G3Sample& sample) {
     } else if (g3_after.check(now)) { event = "broke"; g3_after_state = 2; }
     else if (g3_after.departed()) { event = "left"; g3_after.h.parked = false; }   // g3_after_stop_io
     else if (g3_after.park_due(now)) {
-        event = "parked";
         g3_after_zero = g3_after.still_n ? g3_after.still_sum / g3_after.still_n - g3_after.h.zero : 0.0;
         g3_after_fix += g3_after.stand_zero();
-        g3_after.h.parked = true; g3_after.park_m = g3_after.watch.distance_m; g3_after.park_deg = g3_after.h.deg;
+        if (g3_after.check(now)) { event = "broke"; g3_after_state = 2; }   // the uncertainty limit: nothing stored
+        else {
+            event = "parked";
+            g3_after.h.parked = true; g3_after.park_m = g3_after.watch.distance_m; g3_after.park_deg = g3_after.h.deg;
+        }
     }
     if (event) g3_journal.line(g3_stop_row(event, now, t, sample.motion).c_str());
     g3_after_end = g3_after_state == 1 ? g3_stop_row("data_end", now, t, sample.motion) : "";

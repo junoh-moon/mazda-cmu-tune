@@ -289,6 +289,11 @@ class G3CaptureStopReplay(unittest.TestCase):
         self.assertLess(abs(abs(parked["zero"][1]) - 14.3), 0.5, parked)
         self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
         self.assertLess(abs(parked["diff_deg"]), 2.0, parked)
+        # Review P1: the correction is in the stored uncertainty, on top of
+        # what the same drive stores without the offset.
+        plain = self.stop_rows(95.0)[1]
+        self.assertLess(abs(parked["after"][2] - plain["after"][2] - 14.3), 1.0, (parked, plain))
+        self.assertLess(parked["after"][2], 60.0, parked)
         print("G3 capture stop replay, yaw zero offset: parked %s" % parked)
 
     def test_nothing_is_stored_when_the_yaw_stream_ends_while_moving(self):

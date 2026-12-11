@@ -2422,18 +2422,26 @@ struct G3AfterStop {
     // the handover (or the last S record) is corrected by the standstill's
     // mean reading, for at most G3_STOP_ZERO_MAX_S of that movement
     // (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md section 8). Called once
-    // per S record, before it is encoded. Too few samples or a reading that
-    // is no zero: stored as integrated. The uncertainty is not reduced.
-    // Returns the correction (deg).
+    // per S record, before it is encoded. Too few samples: stored as
+    // integrated. Returns the correction (deg).
+    // The fixed zero and the standstill's reading disagree by that offset,
+    // and which of the two held while the car moved is not known. The offset
+    // over the whole movement bounds the stored heading's zero error under
+    // either (corrected or not), so it is added to the uncertainty and stays
+    // in it for every later S record. Past the garage limit nothing is
+    // stored and the observation ends (broke). A reading beyond
+    // G3_STOP_ZERO_MAX_COUNTS is no zero to correct by: the heading is
+    // stored as integrated, with that uncertainty.
     double stand_zero() {
-        const double s=turned_s<G3_STOP_ZERO_MAX_S?turned_s:G3_STOP_ZERO_MAX_S;
+        const double leg=turned_s,s=leg<G3_STOP_ZERO_MAX_S?leg:G3_STOP_ZERO_MAX_S;
         turned_s=0;
         if(still_n<G3_STOP_ZERO_MIN_SAMPLES)return 0;
-        const double off=still_sum/double(still_n)-h.zero;
+        const double off=still_sum/double(still_n)-h.zero,per_s=off*h.scale*180.0/G3_PI;
+        h.unc+=fabs(per_s)*leg;
+        if(!(h.unc<=G3_GARAGE_UNC_MAX_DEG)) { broke="unc";return 0; }
         if(!(fabs(off)<=G3_STOP_ZERO_MAX_COUNTS))return 0;
-        const double fix=-off*h.scale*s*180.0/G3_PI;
-        h.deg=g3_wrap360(h.deg+fix);
-        return fix;
+        h.deg=g3_wrap360(h.deg-per_s*s);
+        return -per_s*s;
     }
     // The garage carry's parked rule: G3_GARAGE_PARKED_NS of exact standstill
     // and a fresh wheel stream.
@@ -2464,7 +2472,8 @@ inline bool g3_after_stop_io(const char* dir,const char* boot_id,G3Tracker* t,G3
         if(park)a->stand_zero();
         const size_t n=park?t->stop_park_line(line,sizeof line,now,rt_s,a->h,a->watch.distance_m):
             t->end_mark_line(line,sizeof line,now,rt_s);
-        if(!n || g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false).stage!=G3_IO_OK ||
+        if(a->broke) {}   // stand_zero(): the uncertainty passed the limit, nothing is stored
+        else if(!n || g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false).stage!=G3_IO_OK ||
            (park && !a->h.token && g3_last_start_write_io(dir,boot_id,G3_LAST_START_SYNC_TEMP).stage!=G3_IO_OK))
             a->broke="write";
         else if(park) { a->h.parked=a->h.token=true;a->park_m=a->watch.distance_m;a->park_deg=a->h.deg; }

@@ -1,8 +1,8 @@
 """tools/yaw_obd_e3b.py: E3b reference (OBD 0x079 correction of the 0x078 yaw zero), offline.
 
 Synthetic inputs only; validation/YAW_OBD_BIAS_E3B_2026-10-19.md.
-No golden vector file exists: the design failed its pre-registered rule, so neither the vectors
-nor their generator were made, and the golden check that could never run is gone.
+The design failed its pre-registered rule, so neither golden vectors nor their generator are in
+the repository, and the golden check that could never run is gone.
 """
 from pathlib import Path
 import struct

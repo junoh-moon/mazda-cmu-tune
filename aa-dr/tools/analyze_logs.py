@@ -1240,9 +1240,8 @@ class Auditor:
         self.position_shift_sends = 0
         self.position_shift_nonzero = 0
         self.position_shift_sources = Counter()
-        # Wheel-scale learner rows (kind wheel_scale) and the shadow_boot wheel_scale_learn key.
+        # Wheel-scale learner rows (kind wheel_scale).
         self.wheel_scale = None
-        self.wheel_scale_learn = None
         self.beta_speed_overlay_nonzero = 0
         self.beta_speed_overlay_mps = dict(count=0, min=None, max=None, mean=None)
         self.beta_speed_overlay_wheel = Counter()  # checked / unverified (no wheel row in the lease)
@@ -1724,8 +1723,6 @@ class Auditor:
             # Tunnel reporting ceiling of this boot (absent before 2026-10-12; 0: acc-cap-off).
             if kind == "shadow_boot" and bounded_number(row.get("acc_cap_m"), 0, 40):
                 self.session["beta"]["report_cap_m"] = row["acc_cap_m"]
-            if kind == "shadow_boot" and isinstance(row.get("wheel_scale_learn"), bool):
-                self.wheel_scale_learn = row["wheel_scale_learn"]
             self.shadow(row, source)
         elif kind == "beta_reverse_latch":
             self.reverse_latch(row, source)
@@ -4216,9 +4213,7 @@ class Auditor:
             report["beta"].update(position_shift)
         # The wheel-scale learner: likewise only when a log has wheel_scale rows.
         if self.wheel_scale is not None:
-            report["beta"]["wheel_scale"] = dict(self.wheel_scale, blocks=dict(self.wheel_scale["blocks"]),
-                                                 **({"learn": self.wheel_scale_learn}
-                                                    if self.wheel_scale_learn is not None else {}))
+            report["beta"]["wheel_scale"] = dict(self.wheel_scale, blocks=dict(self.wheel_scale["blocks"]))
         # Only with drive data rows: reports of earlier logs stay byte-identical.
         if self.drive_rows:
             report["drive_data"] = drive_report(self.drive_rows)

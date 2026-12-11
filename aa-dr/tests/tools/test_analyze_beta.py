@@ -760,9 +760,10 @@ class BetaAnalyzeTests(unittest.TestCase):
 
         report = self.audit(scale_drive(store_stage="cancelled"))
         self.assertEqual(report["status"], "local_checks_pass", report["issues"])
-        self.assertEqual(report["beta"]["wheel_scale"],
+        report_clean = report["beta"]["wheel_scale"]
+        self.assertEqual(report_clean,
                          {"load": "ok", "k_start": 1.004, "k_last": 1.00412, "blocks": {"merged": 1, "fired": 1},
-                          "fires": 1, "writes": 1, "store_failed": 0, "store_off": False, "learn": True})
+                          "fires": 1, "writes": 1, "store_failed": 0, "store_off": False})
         # A real failure (open) counts and is reported, not fatal.
         report = self.audit(scale_drive(store_stage="open"))
         self.assertEqual(report["beta"]["wheel_scale"]["store_failed"], 1)
@@ -773,10 +774,10 @@ class BetaAnalyzeTests(unittest.TestCase):
         rows = scale_drive(store_stage="cancelled")
         del rows[3]["result"]
         self.assertIn("wheel_scale_bad_row", self.codes(self.audit(rows)))
-        # Without the Task 8 boot key: no "learn", no crash.
+        # Without the Task 8 boot key: the same summary.
         rows = scale_drive(store_stage="cancelled")
         del rows[1]["wheel_scale_learn"]
-        self.assertNotIn("learn", self.audit(rows)["beta"]["wheel_scale"])
+        self.assertEqual(self.audit(rows)["beta"]["wheel_scale"], report_clean)
         # Old journals: no wheel_scale key.
         self.assertNotIn("wheel_scale", self.audit(self.shift_drive())["beta"])
 

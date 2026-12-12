@@ -14,7 +14,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PLAN = ROOT / "validation" / "LIVI_RIG_PLAN_2026-10-12"
 EXP11 = ROOT / "validation" / "DHU_NAVER_EXP11_PLAN_2026-10-11"
-DRIVER = pathlib.Path(os.environ.get("LIVI_RIG_DRIVER", ROOT / "tools" / "livi-patch" / "driver" / "livi-driver.mjs"))
+# resolved: the driver runs main() only when argv[1] is its real path (node resolves the links of the main module)
+DRIVER = pathlib.Path(os.environ.get("LIVI_RIG_DRIVER", ROOT / "tools" / "livi-patch" / "driver" / "livi-driver.mjs")).resolve()
 
 
 def load(name, path):

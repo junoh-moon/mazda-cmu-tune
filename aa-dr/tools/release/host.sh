@@ -1,8 +1,11 @@
 #!/bin/sh
 # Release stage 4 (G2): host `make -k test` with the stock root and the
 # release bundle. Records exit, unittest totals and WORKER_BETA_TIMING_RETRY.
+# The AA DR suite gets the merge gate's private inputs (host-lib.sh); any
+# skip fails the stage (AGENTS.md rule 5) and is named in the evidence.
 #   sh tools/release/host.sh [WORK]
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/common.sh"
+. "$REL_TOOLS/host-lib.sh"
 rel_work "${1:-}"
 stage_begin host
 need MX5DR_STOCK_ROOT
@@ -13,10 +16,13 @@ out=$WORK/evidence/host-tests.txt
 # The packaging tests run the candidate ARM daemon and checksum helper of the build stage
 # (as pack.sh passes them); without the folder they would skip.
 if [ -d "$WORK/arm/waa" ]; then MX5DR_ARM_BUILD=$WORK/arm; export MX5DR_ARM_BUILD; fi
+aadr_test_inputs "$WORK/inputs"
 wait_load
 MX5DR_STOCK_ROOT=$MX5DR_STOCK_ROOT MX5DR_RELEASE_BUNDLE=$WORK/unpacked \
     nice -n "$REL_NICE" make -k HOST_DBUS_FLAGS="$flags" HOST_DBUS_LIBS="$libs" test > "$out" 2>&1
 e=$?; echo "EXIT=$e" >> "$out"
+skipped=$(aadr_skips "$out"); printf '%s\n' "$skipped" | tee -a "$out"
+[ "$skipped" = 'AA DR skips: 0' ] || e=1
 echo "unittest totals: $(grep -E '^Ran [0-9]+ tests' "$out" | awk '{s+=$2} END {print s+0}') tests," \
      "$(grep -Eo 'skipped=[0-9]+' "$out" | cut -d= -f2 | awk '{s+=$1} END {print s+0}') skipped," \
      "FAILED blocks $(grep -c '^FAILED' "$out")"

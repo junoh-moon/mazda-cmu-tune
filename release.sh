@@ -66,7 +66,8 @@ load_conf() {
     if [ -f "$ROOT/release.local.conf" ]; then . "$ROOT/release.local.conf"; fi
     for n in MX5DR_STOCK_ROOT MX5_TOOLCHAIN QEMU_ARM MX5DR_PROOT MX5DR_LIBPATCH MX5DR_LIBPATCH_091 \
              MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN TUNNEL_DB_DIR DBUS_DEV_ROOT \
-             DBUS_LIB_DIR HEAVY_LOCK WAA_CAR_PROFILE WAA_LIBPATCH_CONF; do
+             DBUS_LIB_DIR HEAVY_LOCK WAA_CAR_PROFILE WAA_LIBPATCH_CONF MX5DR_PYOSMIUM MX5DR_MAP_AID_UPLOADS \
+             MX5DR_MAP_AID_DB MX5DR_ND_CAN_CSV LIVI_RIG_DRIVER; do
         eval "$n=\$(abs \"\$$n\")"
         eval "case \$$n in *[[:space:]]*) ws=\"\${ws:-} $n\" ;; esac"
     done
@@ -177,6 +178,15 @@ cmd_check() {
     need -f MX5DR_REPLAY_CHAIN "$MX5DR_REPLAY_CHAIN"
     need -f 'tunnel database' "$TUNNEL_DB_DIR/tunnels-v1.bin"
     need -f 'tunnel manifest' "$TUNNEL_DB_DIR/tunnels-v1.manifest.json"
+    # the AA DR host tests' private inputs (aa-dr/tools/release/host-lib.sh): without one, tests skip and fail the host stage
+    need -f MX5DR_PYOSMIUM "$MX5DR_PYOSMIUM"
+    need -f MX5DR_MAP_AID_UPLOADS "$MX5DR_MAP_AID_UPLOADS"
+    logs=$(dirname "$(dirname "$MX5DR_VEHICLE_EXPORT")")
+    for d in $(sed -e '/^#/d' "$MX5DR_MAP_AID_UPLOADS" 2>/dev/null); do [ -d "$logs/$d" ] || bad "map-aid upload missing: $logs/$d"; done
+    need -f MX5DR_MAP_AID_DB "$MX5DR_MAP_AID_DB"
+    need -f MX5DR_ND_CAN_CSV "$MX5DR_ND_CAN_CSV"
+    need -f LIVI_RIG_DRIVER "$LIVI_RIG_DRIVER"
+    for f in $(python3 -I "$ROOT/aa-dr/tools/release/trips.py" --sources); do need -f 'trip replay input' "$logs/$f"; done
     if [ -d "$(dirname "$HEAVY_LOCK")" ]; then ok "heavy-job lock $HEAVY_LOCK"
     else echo "note: no heavy-job lock (directory of $HEAVY_LOCK missing)"; fi
 
@@ -461,7 +471,8 @@ G11_CAND_ARGS='${G11_CAND_ARGS:-}'"
         MX5DR_LIBPATCH_091 MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN REL_PREVIOUS_TAG
         REL_PREVIOUS_SHA256 G11_BASE_COMMIT G11_BASE_ARGS G11_CAND_ARGS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR QEMU_ARM
         MX5DR_PROOT MX5_TOOLCHAIN REL_SOAK REL_G9_STRIDE REL_GATE_FLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
-        MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS WAA_CAR_PROFILE WAA_LIBPATCH_CONF'
+        MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS WAA_CAR_PROFILE WAA_LIBPATCH_CONF MX5DR_PYOSMIUM MX5DR_MAP_AID_UPLOADS
+        MX5DR_MAP_AID_DB MX5DR_ND_CAN_CSV LIVI_RIG_DRIVER'
     # shellcheck disable=SC2086,SC2163 # export the variables the list names
     export $exports
     PATH=$W/qbin:$PATH; export PATH

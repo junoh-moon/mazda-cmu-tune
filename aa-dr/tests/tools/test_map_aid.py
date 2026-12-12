@@ -4,10 +4,10 @@ validation/MAP_AID_EVALUATOR_2026-10-14.md).
 
 Synthetic fixtures only (coordinates are made up around 37.0 N 127.0 E, not
 a real road). The private regression on the owner's recordings runs only
-when MX5DR_MAP_AID_LOGS (a directory or archive of exported logs) and
-MX5DR_MAP_AID_DB (a database built by tools/osm_tunnels.py from the
-2026-10-13 Geofabrik extract) are set; it reads the archives in memory and
-unpacks nothing to disk.
+when MX5DR_MAP_AID_LOGS (directories or archives of exported logs, separated
+like PATH) and MX5DR_MAP_AID_DB (a database built by tools/osm_tunnels.py
+from the 2026-10-13 Geofabrik extract) are set; it reads the archives in
+memory and unpacks nothing to disk.
 """
 import gzip
 import io
@@ -696,7 +696,7 @@ class PrivateRegressionTest(unittest.TestCase):
     numbers."""
 
     def test_studies_reproduced(self):
-        report, _, _ = M.evaluate([os.environ["MX5DR_MAP_AID_LOGS"]], os.environ["MX5DR_MAP_AID_DB"])
+        report, _, _ = M.evaluate(os.environ["MX5DR_MAP_AID_LOGS"].split(os.pathsep), os.environ["MX5DR_MAP_AID_DB"])
         eps = {r["id"]: r for r in report["episodes"]}
         long111, long60 = eps["5a9f9b2b@758.2"], eps["5a9f9b2b@908.2"]
         for ep in (long111, long60):

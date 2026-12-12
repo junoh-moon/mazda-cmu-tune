@@ -18,10 +18,13 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'aa-dr/tools/release'))
+import trips  # noqa: E402  the trips the host stage unpacks (its fixture makes them)
 fails = 0
 
 
@@ -391,14 +394,37 @@ def check_osmium_not_a_problem():
     have = subprocess.run([sys.executable, '-c', 'import osmium'], capture_output=True).returncode == 0
     print('note: pyosmium is %s on this host' % ('present' if have else 'absent'))
     env = dict(os.environ, RELEASE_DRY_RUN='1')
+    # (the AA DR host tests' wheel, MX5DR_PYOSMIUM, is a named input: check_aadr_test_inputs)
+    def refresh_problem(line):
+        return 'osmium' in line and line.startswith('PROBLEM') and 'MX5DR_PYOSMIUM' not in line
     run = subprocess.run(['./release.sh', 'check'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
-    check(not any('osmium' in l and l.startswith('PROBLEM') for l in run.stdout.splitlines()),
+    check(not any(refresh_problem(l) for l in run.stdout.splitlines()),
           'check does not count a missing pyosmium as a problem')
     for args, extra in ((['unified', '1.6.6'], {}), (['aadr', '--stages', 'zip'], {'REL_TUNNEL_REFRESH': 'keep'})):
         run = subprocess.run(['./release.sh'] + args, cwd=ROOT, env=dict(env, **extra),
                              capture_output=True, text=True, timeout=300)
-        check(not any('osmium' in l and l.startswith('PROBLEM') for l in run.stdout.splitlines()),
+        check(not any(refresh_problem(l) for l in run.stdout.splitlines()),
               'dry run of %s has no pyosmium problem' % ' '.join(args))
+
+
+def check_aadr_test_inputs():
+    # The AA DR host tests' private inputs are named in release.conf: check reports each, and the
+    # stages get them (host-lib.sh unpacks and passes them; without one a test skips and fails the stage)
+    env = dict(os.environ, RELEASE_DRY_RUN='1', REL_TUNNEL_REFRESH='keep')
+    names = ('MX5DR_PYOSMIUM', 'MX5DR_MAP_AID_UPLOADS', 'MX5DR_MAP_AID_DB', 'MX5DR_ND_CAN_CSV', 'LIVI_RIG_DRIVER')
+    run = subprocess.run(['./release.sh', 'check'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    lines = run.stdout.splitlines()
+    for name in names:
+        check(any(l.startswith(('ok: %s ' % name, 'PROBLEM: %s missing' % name)) for l in lines),
+              'check reports the AA DR test input %s' % name)
+    check(any(l.startswith(('ok: trip replay input ', 'PROBLEM: trip replay input missing')) for l in lines),
+          'check reports the trip bundles the host stage unpacks')
+    run = subprocess.run(['./release.sh', 'aadr', '--stages', 'host'], cwd=ROOT, env=env,
+                         capture_output=True, text=True, timeout=300)
+    for name in names:
+        value = conf(name)
+        value = value if Path(value).is_absolute() else str(ROOT / value)
+        check('  export %s=%s' % (name, value) in run.stdout.splitlines(), 'the stages get %s' % name)
 
 
 def check_test_builds():
@@ -429,39 +455,113 @@ def check_test_builds():
           'check 9.0.1: a skipped official number is a problem')
 
 
-def check_host_arm_build(host=ROOT / 'aa-dr/tools/release/host.sh'):
+def host_run(tmp, waa=True, caller=None, says=''):
+    """Run the real host stage (aa-dr/tools/release/host.sh) in a release work folder under TMP. Only make
+    and the AP suite are fixtures: the AA DR `make test` prints SAYS and every make call records its
+    arguments and the test inputs it got; the private inputs are small stand-ins where the settings name them."""
+    work = Path(tmp)
+    src = work / 'mono/aa-dr'
+    (src / 'tools').mkdir(parents=True)
+    (work / 'source').symlink_to(src)
+    (work / 'release.env').write_text('TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
+    (work / 'mono/waa/ap/tests').mkdir(parents=True)
+    (work / 'mono/waa/ap/tests/run.sh').write_text('exit 0\n')
+    (work / 'arm/waa' if waa else work / 'arm').mkdir(parents=True)
+
+    def bundle():  # an exported log bundle with one trace journal
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as t:
+            info = tarfile.TarInfo('tmp/mnt/data_persist/mx5-aa-dr/logs/trace.0.jsonl')
+            info.size = 3
+            t.addfile(info, io.BytesIO(b'{}\n'))
+        return data.getvalue()
+    logs = work / 'vehicle-logs'
+    for rel in trips.TRIPS.values():
+        (logs / rel).parent.mkdir(parents=True, exist_ok=True)
+        (logs / rel).write_bytes(bundle())
+    (logs / trips.TRIP6).parent.mkdir(parents=True)
+    with zipfile.ZipFile(logs / trips.TRIP6, 'w') as z:
+        z.writestr('mx5dr-logs-19700101T000000-1.tar', bundle())
+    with zipfile.ZipFile(work / 'osmium-fixture.whl', 'w') as z:
+        z.writestr('osmium/__init__.py', 'FIXTURE = True\n')
+    (work / 'mapaid.txt').write_text('# the pinned uploads\ntrip2\ntrip3\n')
+    log = work / 'make.log'
+    (work / 'bin').mkdir()
+    (work / 'bin/make').write_text(
+        '#!/bin/sh\nosm=no; python3 -c "import osmium; osmium.FIXTURE" 2>/dev/null && osm=yes\n'
+        'echo "$* | ${MX5DR_ARM_BUILD-unset} | trip=${MX5DR_TRIP_DIR-} g3=${MX5DR_G3_TRIPS-}'
+        ' trip6=${MX5DR_TRIP6_TRACE-} yaw=${MX5DR_YAW_TRIP_DIR-} mapaid=${MX5DR_MAP_AID_LOGS-}'
+        ' db=${MX5DR_MAP_AID_DB-} can=${MX5DR_ND_CAN_CSV-} livi=${LIVI_RIG_DRIVER-} osmium=$osm" >> %s\n'
+        'case " $* " in *" -C "*) ;; *) printf "%%s\\n" "$FIXTURE_SAYS" ;; esac\n' % log)
+    (work / 'bin/make').chmod(0o755)
+    env = dict(os.environ, PATH='%s:%s' % (work / 'bin', os.environ['PATH']), REL_MAX_LOAD='1000',
+               MX5DR_STOCK_ROOT=tmp, QEMU_ARM=tmp, MX5DR_PROOT=tmp,
+               MX5DR_VEHICLE_EXPORT=str(logs / 'cmu-x/logs'), HOST_DBUS_FLAGS='-I/x', HOST_DBUS_LIBS='-lx',
+               MX5DR_PYOSMIUM=str(work / 'osmium-fixture.whl'), MX5DR_MAP_AID_UPLOADS=str(work / 'mapaid.txt'),
+               MX5DR_MAP_AID_DB='/db.json.gz', MX5DR_ND_CAN_CSV='/nd.csv', LIVI_RIG_DRIVER='/driver.mjs',
+               FIXTURE_SAYS=says)
+    for name in ('MX5DR_ARM_BUILD', 'PYTHONPATH', 'MX5DR_TRIP_DIR', 'MX5DR_G3_TRIPS', 'MX5DR_TRIP6_TRACE',
+                 'MX5DR_YAW_TRIP_DIR', 'MX5DR_MAP_AID_LOGS'):
+        env.pop(name, None)
+    if caller:
+        env['MX5DR_ARM_BUILD'] = caller
+    run = subprocess.run(['sh', str(ROOT / 'aa-dr/tools/release/host.sh'), tmp], env=env,
+                         capture_output=True, text=True, timeout=60)
+    calls = [c.split(' | ') for c in (log.read_text().splitlines() if log.exists() else [])]
+    aadr = [c for c in calls if 'test' in c[0].split() and '-C' not in c[0].split()]
+    return run, aadr, work
+
+
+def check_host_arm_build():
     # The host stage's packaging tests (big-stick SAVE, hand-off) run the candidate ARM build;
-    # without it they skip, and this stage only counts AA DR skips. Only make and the AP suite are
-    # fixtures: the real host.sh decides what `make test` gets. The build stage always makes arm/,
-    # and arm/waa/ only for a wireless build.
+    # without it they skip. The build stage always makes arm/, and arm/waa/ only for a wireless build.
     for waa, caller in ((True, '/caller-build'), (True, None), (False, None)):
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            src = work / 'mono/aa-dr'
-            (src / 'tools').mkdir(parents=True)
-            (work / 'source').symlink_to(src)
-            (work / 'release.env').write_text('TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
-            (work / 'mono/waa/ap/tests').mkdir(parents=True)
-            (work / 'mono/waa/ap/tests/run.sh').write_text('exit 0\n')
-            (work / 'arm/waa' if waa else work / 'arm').mkdir(parents=True)
-            log = work / 'make.log'
-            (work / 'bin').mkdir()
-            (work / 'bin/make').write_text('#!/bin/sh\necho "$* | ${MX5DR_ARM_BUILD-unset}" >> %s\n' % log)
-            (work / 'bin/make').chmod(0o755)
-            env = dict(os.environ, PATH='%s:%s' % (work / 'bin', os.environ['PATH']), REL_MAX_LOAD='1000',
-                       MX5DR_STOCK_ROOT=tmp, QEMU_ARM=tmp, MX5DR_PROOT=tmp,
-                       MX5DR_VEHICLE_EXPORT=tmp + '/a/b', HOST_DBUS_FLAGS='-I/x', HOST_DBUS_LIBS='-lx')
-            env.pop('MX5DR_ARM_BUILD', None)
-            if caller:
-                env['MX5DR_ARM_BUILD'] = caller
-            run = subprocess.run(['sh', str(host), tmp], env=env, capture_output=True, text=True, timeout=30)
-            calls = [c.split(' | ') for c in (log.read_text().splitlines() if log.exists() else [])]
-            got = [value for args, value in calls if 'test' in args.split() and '-C' not in args.split()]
+            run, aadr, work = host_run(tmp, waa, caller)
+            got = [c[1] for c in aadr]
             want = str(work / 'arm') if waa else 'unset'
             check(run.returncode == 0 and got == [want],
                   'the host stage gives AA DR `make test` %s (caller value %s; rc %d, got %s)'
                   % ('the wireless ARM build of this run' if waa else 'no ARM build without a wireless one',
                      caller or 'none', run.returncode, got))
+
+
+def check_host_inputs():
+    # AGENTS.md rule 5: the AA DR `make test` gets the merge gate's private inputs, so nothing skips: the
+    # trips trip2/3/4/6 unpacked from the car uploads, pyosmium from the configured wheel, the pinned
+    # map-aid uploads, and the database, ND CAN log and LIVI driver as configured
+    with tempfile.TemporaryDirectory() as tmp:
+        run, aadr, work = host_run(tmp)
+        got = dict(kv.split('=', 1) for kv in aadr[0][2].split()) if len(aadr) == 1 else {}
+        t = work / 'inputs/trips'
+        check(run.returncode == 0 and got.get('trip') == str(t / 'trip2') and got.get('yaw') == str(t / 'trip2')
+              and got.get('g3') == '%s:%s:%s' % (t / 'trip2', t / 'trip3', t / 'trip4')
+              and got.get('trip6') == str(t / 'trip6/trace.0.jsonl')
+              and all((t / n / 'trace.0.jsonl').is_file() for n in ('trip2', 'trip3', 'trip4', 'trip6')),
+              'the host stage unpacks trips 2, 3, 4 and 6 for AA DR `make test` (rc %d, %s)' % (run.returncode, got))
+        logs = work / 'vehicle-logs'
+        check(got.get('osmium') == 'yes' and got.get('mapaid') == '%s:%s' % (logs / 'trip2', logs / 'trip3')
+              and got.get('db') == '/db.json.gz' and got.get('can') == '/nd.csv' and got.get('livi') == '/driver.mjs',
+              'AA DR `make test` gets pyosmium, the pinned map-aid uploads and the other inputs (%s)' % got)
+
+
+def check_host_aadr_skips():
+    # AGENTS.md rule 5: one AA DR skip fails the host stage, in each shape the merge gate counts
+    # (k3s-job.sh skip_summary) and the Makefile's note; the evidence names it
+    cases = (('', 0),
+             ("test_x (test_m.C.test_x) ... skipped 'private input missing'\nOK (skipped=1)", 1),
+             ('SKIP LDS cold installer: set MX5DR_LDS_STOCK', 1),
+             ('replay_beta: MX5DR_TRIP_DIR unset; private trip replay skipped', 1))
+    for says, skips in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            run, aadr, work = host_run(tmp, says=says)
+            evidence = (work / 'evidence/host-tests.txt').read_text()
+            stage = (work / 'jobs/host.log').read_text()
+            named = says.splitlines()[0] if says else ''
+            check(run.returncode == (1 if skips else 0) and 'AA DR skips: %d' % skips in evidence
+                  and (not named or (named in evidence and named in stage)),
+                  'the host stage %s with %s (rc %d)' % ('fails and names the skip' if skips else 'passes',
+                                                         repr(named or 'no AA DR skip'), run.returncode))
 
 
 def main():
@@ -491,9 +591,12 @@ def main():
     check_stock_inputs(env)
     check_stock_skip()
     check_host_arm_build()
+    check_host_inputs()
+    check_host_aadr_skips()
     check_tunnel_refresh()
     check_tunnel_db_matches_the_build()
     check_osmium_not_a_problem()
+    check_aadr_test_inputs()
     check_test_builds()
     check_aadr_numbers()
     r = subprocess.run(['./release.sh', 'unified', '1.6.6'], cwd=ROOT, env=env,

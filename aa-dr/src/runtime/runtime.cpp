@@ -2258,6 +2258,9 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     const bool ws_turn=wheel_scale && shadow && model_ticked && !j.failed;
     uint32_t ws_seq=0;
     if(ws_turn && ws_keeper.in_flight(&ws_seq)) {
+      // The request's own rule again; a failure cancels the write (as g3_pump).
+      const uint64_t ws_at=clock_ns(0);
+      ws_keeper.cancel(ws_at,navigation.wheel_scale(),g3_io_block(j,beta.state(),ws_at,false,false),g3_mailbox);
       mx5::runtime::G3IoResult r;uint32_t stored_seq=0;
       if(mx5::runtime::g3_mailbox_result(g3_mailbox,ws_seq,g3_worker_epoch,&r) &&
          ws_keeper.result(j,clock_ns(0),ws_seq,r,&stored_seq))

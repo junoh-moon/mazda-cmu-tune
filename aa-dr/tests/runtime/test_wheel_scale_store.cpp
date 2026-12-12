@@ -280,6 +280,80 @@ void mailbox_target() {
     RESULT("mailbox_target\n");
 }
 
+// Review round 1 (Task 13): a request in flight is cancelled when its own
+// rule fails before the store thread writes it. The worker calls cancel()
+// every turn a request is in flight; the store thread's gate then refuses
+// the write, and the value stays dirty for the next qualifying stop.
+void cancel_on_move() {
+    const std::string dir = temp_dir(), path = dir + "/" + R::WHEEL_SCALE_STORE_NAME;
+    static R::G3Mailbox m;
+    CHECK(R::g3_mailbox_init(m, dir.c_str(), 0));
+    const N::WheelScaleState A = state(10040, 10000, 1.004), B = state(10050, 10000, 1.005);
+    Journal j; N::WheelScale ws; R::WheelScaleKeeper keeper;
+    ws.begin(A); ws.adopt(B);
+    keeper.begin(j, true, R::WS_LOAD_OK, A, 3);
+    char line[R::WHEEL_SCALE_LINE_MAX]; size_t n = 0; uint32_t seq = 0, stored = 0; bool sync = false;
+    R::G3IoResult r;
+    // Stopped from 1 s; at 6 s (5 s stopped) the request, posted.
+    for (uint64_t t = S; t <= 6 * S; t += 50 * MS) ws.wheel(t, 0, 0, 0, 1);
+    CHECK(keeper.take_request(6 * S, ws, R::g3_mailbox_idle(m), false, 0, line, sizeof line, &n, &seq, &sync) && !sync);
+    CHECK(R::g3_mailbox_post(m, line, n, seq, 1, 6 * S, sync, R::G3_TARGET_WHEEL_SCALE));
+    // Still standing: no cancel.
+    const uint32_t gen = m.cancel_gen.load();
+    CHECK(!keeper.cancel(6 * S, ws, 0, m) && m.cancel_gen.load() == gen);
+    // 1 m/s 50 ms later: cancelled, before the store thread runs 40 ms after that.
+    ws.wheel(6050 * MS, 1, 1, 1, 1);
+    const char* why = keeper.cancel(6050 * MS, ws, 0, m);
+    CHECK(why && !strcmp(why, "not_still") && m.cancel_gen.load() != gen);
+    CHECK(R::g3_mailbox_run_once(m, 6090 * MS) && R::g3_mailbox_result(m, seq, 1, &r));
+    CHECK(r.stage == R::G3_IO_CANCELLED && r.step == R::G3_STEP_OPEN && names(dir).empty());
+    CHECK(!keeper.result(j, 6100 * MS, seq, r, &stored) && ws.dirty() && keeper.failures() == 0 && keeper.writes() == 3);
+    CHECK(j.lines.back().find("\"stage\":\"cancelled\",\"step\":\"open\"") != std::string::npos &&
+          j.lines.back().find("\"why\":\"not_still\"}") != std::string::npos);
+    // Driving: no request.
+    uint64_t t = 6100 * MS;
+    unsigned got = 0;
+    for (; t <= 20 * S; t += 50 * MS) {
+        ws.wheel(t, 10, 10, 10, 1);
+        got += keeper.take_request(t, ws, R::g3_mailbox_idle(m), false, 0, line, sizeof line, &n, &seq, &sync);
+    }
+    CHECK(got == 0);
+    // The next stop: written 5 s after it began, the worker's cancel() at every turn.
+    const uint64_t stop = t;
+    bool posted = false;
+    for (; t <= stop + 10 * S && !posted; t += 50 * MS) {
+        ws.wheel(t, 0, 0, 0, 1);
+        posted = keeper.take_request(t, ws, R::g3_mailbox_idle(m), false, 0, line, sizeof line, &n, &seq, &sync);
+        if (posted) CHECK(R::g3_mailbox_post(m, line, n, seq, 1, t, sync, R::G3_TARGET_WHEEL_SCALE));
+    }
+    t -= 50 * MS;
+    CHECK(posted && !sync && t == stop + 5 * S);
+    CHECK(!keeper.cancel(t, ws, 0, m) && R::g3_mailbox_run_once(m, t) && R::g3_mailbox_result(m, seq, 1, &r));
+    CHECK(r.stage == R::G3_IO_OK && keeper.result(j, t, seq, r, &stored));
+    ws.stored(stored);
+    CHECK(read_file(path) == encode(B, 4) && only_store(dir) && !ws.dirty() && keeper.writes() == 4);
+    // The fsync rewrite at 60 s of the same stop; the G3 I/O block (not
+    // strict, as the G3 cancel) cancels it too, and its reason is the row's.
+    posted = false;
+    for (t += 50 * MS; t <= stop + 70 * S && !posted; t += 50 * MS) {
+        ws.wheel(t, 0, 0, 0, 1);
+        CHECK(!keeper.cancel(t, ws, 0, m));
+        posted = keeper.take_request(t, ws, R::g3_mailbox_idle(m), false, 0, line, sizeof line, &n, &seq, &sync);
+        if (posted) CHECK(R::g3_mailbox_post(m, line, n, seq, 1, t, sync, R::G3_TARGET_WHEEL_SCALE));
+    }
+    t -= 50 * MS;
+    CHECK(posted && sync && t == stop + 60 * S);
+    why = keeper.cancel(t, ws, "journal_draining", m);
+    CHECK(why && !strcmp(why, "journal_draining"));
+    CHECK(R::g3_mailbox_run_once(m, t) && R::g3_mailbox_result(m, seq, 1, &r) && r.stage == R::G3_IO_CANCELLED);
+    CHECK(!keeper.result(j, t, seq, r, &stored) && keeper.failures() == 0);
+    CHECK(read_file(path) == encode(B, 4) && only_store(dir));
+    CHECK(j.lines.back().find("\"why\":\"journal_draining\"}") != std::string::npos);
+    CHECK(keeper.dropped_rows() == 0);
+    remove_dir(dir);
+    RESULT("cancel_on_move\n");
+}
+
 // A scripted WheelScale and the worker's keeper calls: one 10 Hz wheel
 // sample per tick, then take_request at the same time.
 struct Bench {
@@ -501,7 +575,7 @@ void rows() {
         CHECK(!b.answer(R::G3_IO_CANCELLED, 0, R::G3_STEP_RENAME));
         CHECK(b.j.lines.back() == "{\"kind\":\"wheel_scale\",\"event\":\"store\",\"t_ns\":" + ns_text(b.t) +
                                   ",\"result\":\"failed\",\"stage\":\"cancelled\",\"step\":\"rename\",\"errno\":0,\"sync\":1,"
-                                  "\"k\":1.005000,\"sw_m\":10000.0,\"writes\":4}");
+                                  "\"k\":1.005000,\"sw_m\":10000.0,\"writes\":4,\"why\":\"unknown\"}");
     }
     // The largest values: every row fits its 512-byte buffer (none dropped).
     std::vector<std::string> largest;
@@ -557,7 +631,8 @@ void rows() {
 int main(int argc, char** argv) {
     static const struct { const char* name; void (*run)(); } all[] = {
         {"encode_decode_roundtrip", encode_decode_roundtrip}, {"load_cases", load_cases},
-        {"atomic_write", atomic_write}, {"mailbox_target", mailbox_target}, {"keeper_policy", keeper_policy},
+        {"atomic_write", atomic_write}, {"mailbox_target", mailbox_target}, {"cancel_on_move", cancel_on_move},
+        {"keeper_policy", keeper_policy},
         {"block_rows", block_rows}, {"rows", rows}};
     if (argc == 2 && !strcmp(argv[1], "--dump")) {
         dump = true; results = stderr;

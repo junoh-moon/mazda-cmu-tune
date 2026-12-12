@@ -122,9 +122,10 @@ inline G3IoResult wheel_scale_write_io(const char* dir,const char* line,size_t n
 }
 
 // Worker side. Call take_request on every worker tick (it notices the stops),
-// post the line to the G3 mailbox with target G3_TARGET_WHEEL_SCALE, and
-// hand the mailbox result to result(); on success the worker passes
-// *stored_report_seq to WheelScale::stored().
+// post the line to the G3 mailbox with target G3_TARGET_WHEEL_SCALE, call
+// cancel() on every tick the request is in flight, and hand the mailbox
+// result to result(); on success the worker passes *stored_report_seq to
+// WheelScale::stored().
 //   first write: dirty, wheels exactly 0 for 5 s, no successful write in
 //     this stop yet; no fsync.
 //   fsync rewrite: the last successful write was this stop's and had no
@@ -194,9 +195,25 @@ public:
         if(!got)return false;
         if(++requests_>uint32_t(~WHEEL_SCALE_SEQ_BIT))requests_=1;
         in_flight_=true;flight_seq_=WHEEL_SCALE_SEQ_BIT|requests_;flight_sync_=want_sync;flight_state_=s;
-        flight_report_seq_=ws.report_seq();flight_stop_=stop_;
+        flight_report_seq_=ws.report_seq();flight_stop_=stop_;cancel_why_=0;
         *n=got;*seq=flight_seq_;*sync=want_sync;
         return true;
+    }
+    // While a request is in flight, every worker turn before its result is
+    // collected: the request's own rule again, as the G3 cancel does
+    // (io_block: g3_io_block not strict; the stop the request needed, 5 s or
+    // 60 s for the fsync rewrite). When it fails, cancel_gen moves, so the
+    // store thread drops the write at its next gated step (open, fsync,
+    // rename) and the value stays dirty for the next qualifying stop. The
+    // first reason goes in the store row ("why"). Returns the reason, or 0.
+    const char* cancel(uint64_t now_ns,const navigation::WheelScale& ws,const char* io_block,G3Mailbox& m) {
+        if(!in_flight_)return 0;
+        const char* why=io_block;
+        if(!why && !ws.still(now_ns,flight_sync_?G3_FSYNC_MIN_STOP_NS:WHEEL_SCALE_STILL_NS))why="not_still";
+        if(!why)return 0;
+        if(!cancel_why_)cancel_why_=why;
+        m.cancel_gen.fetch_add(1,std::memory_order_acq_rel);
+        return why;
     }
     // The mailbox refused the request: nothing in flight, asked again next turn.
     void post_failed() { in_flight_=false; }
@@ -213,10 +230,12 @@ public:
             *stored_report_seq=flight_report_seq_;
         } else if(r.stage==G3_IO_STOPPED) stopped_=true;
         else if(r.stage!=G3_IO_CANCELLED && r.stage!=G3_IO_STALE) ++failures_;
+        char why[48]="";
+        if(r.stage==G3_IO_CANCELLED)snprintf(why,sizeof why,",\"why\":\"%s\"",cancel_why_?cancel_why_:"unknown");
         row(j,",\"event\":\"store\",\"t_ns\":%llu,\"result\":\"%s\",\"stage\":\"%s\",\"step\":\"%s\",\"errno\":%d,"
-              "\"sync\":%d,\"k\":%.6f,\"sw_m\":%.1f,\"writes\":%lu}",
+              "\"sync\":%d,\"k\":%.6f,\"sw_m\":%.1f,\"writes\":%lu%s}",
             (unsigned long long)now_ns,written?"written":"failed",g3_io_stage_name(r.stage),g3_step_name(r.step),
-            r.error,flight_sync_?1:0,flight_state_.k,flight_state_.sw_m,(unsigned long)writes_);
+            r.error,flight_sync_?1:0,flight_state_.k,flight_state_.sw_m,(unsigned long)writes_,why);
         if(failures_>=WHEEL_SCALE_FAILURES_MAX && !off_row_) {
             off_row_=true;
             row(j,",\"event\":\"store_off\",\"failures\":%u}",failures_);
@@ -231,7 +250,7 @@ private:
         on_=on;stopped_=in_flight_=flight_sync_=was_still_=unsynced_=off_row_=retry_wait_=false;
         writes_=requests_=flight_seq_=flight_report_seq_=rows_seq_=0;
         failures_=dropped_=0;stop_=written_stop_=flight_stop_=retry_from_ns_=0;
-        flight_state_=navigation::wheel_scale_initial();
+        flight_state_=navigation::wheel_scale_initial();cancel_why_=0;
     }
     template<class J> void row(J& j,const char* fmt,...) __attribute__((format(printf,3,4)));
     bool on_, stopped_, in_flight_, flight_sync_, was_still_, unsynced_, off_row_, retry_wait_;
@@ -240,6 +259,7 @@ private:
     uint64_t stop_, written_stop_, flight_stop_;   // stop_: stops seen (still(5 s) turned true)
     uint64_t retry_from_ns_;                       // the last result's time (retry_wait_: not a success)
     navigation::WheelScaleState flight_state_;
+    const char* cancel_why_;                       // cancel(): the first reason for the request in flight
 };
 template<class J> void WheelScaleKeeper::row(J& j,const char* fmt,...) {
     char line[WHEEL_SCALE_ROW_MAX];

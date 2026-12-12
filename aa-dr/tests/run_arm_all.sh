@@ -445,6 +445,10 @@ if arm_case gyro-bias-gps-wheel-and-holdout; then
       qemu-arm -L "$QEMU_SYSROOT" "$build/${fixture}-test"
     done
 fi
+if arm_case wheel-scale-test; then
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/navigation/test_wheel_scale.cpp -lm -o "$build/wheel-scale-test"
+    env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/wheel-scale-test"
+fi
 if arm_case shadow-log-and-calibration-logs; then
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_shadow_log.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -o "$build/shadow-log-test"
     qemu-arm -L "$QEMU_SYSROOT" "$build/shadow-log-test"
@@ -471,7 +475,7 @@ if arm_case proc-mem-test; then
     env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/proc-mem-test"
 fi
 if arm_case beta-and-beta-cadence; then
-    for name in navigation/test_beta runtime/test_beta_cadence runtime/test_position_shift; do
+    for name in navigation/test_beta runtime/test_beta_cadence runtime/test_position_shift runtime/test_wheel_scale_store runtime/test_wheel_scale_pipeline; do
         out=$build/$(basename "$name" | tr _ -)
         "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"
         env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$out"
@@ -483,7 +487,7 @@ build_worker_beta() {
     "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc -DMX5DR_TEST_STEP_CLOCK src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp tests/runtime/stepped_clock_fixture.cpp -Wl,--wrap=fsync -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
     worker_beta_built=1
 }
-for scenario in motion_backpressure g3_park g3_garage g3_after_save g3_after_save_fault g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do
+for scenario in motion_backpressure g3_park ws_park g3_garage g3_after_save g3_after_save_fault g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do
     run_worker_case "worker-beta-test $scenario" build_worker_beta qemu-arm -L "$QEMU_SYSROOT" "$build/worker-beta-test" "$scenario"
 done
 # The runtime-assist cases drive the real worker thread and poll its output

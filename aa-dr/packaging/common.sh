@@ -424,10 +424,13 @@ prune_backup_sets() {
 # (low-speed gyro in GPS outages, default ON,
 # validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way,
 # and so does gpslag-off (GPS lag shift: positions moved to where the car is
-# now, default ON, validation/GPS_LAG_SHIFT_2026-12-11.md) and fmhold-off (FM
-# hold: Android Auto stays selected when a guidance voice ends after the music
-# was paused, default ON, validation/FM_HOLD_2026-12-12.md).
-OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off gpslag-off fmhold-off'
+# now, default ON, validation/GPS_LAG_SHIFT_2026-12-11.md), wheelscale-off
+# (self-learning wheel distance scale for outage distance, default ON,
+# validation/WHEEL_SCALE_2026-12-11.md; the learned store logs/wheel-scale.v1
+# stays) and fmhold-off (FM hold: Android Auto stays selected when a guidance
+# voice ends after the music was paused, default ON,
+# validation/FM_HOLD_2026-12-12.md).
+OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off gpslag-off wheelscale-off fmhold-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).

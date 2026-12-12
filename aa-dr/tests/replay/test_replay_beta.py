@@ -88,15 +88,60 @@ def truth(speed=speed_kmh, end=END):
 GPS_LAG_S = 1.25
 
 
+def original_hex(poll, t):
+    """The OEM LOCATION bytes of a poll (replay_beta synth_original)."""
+    b = bytearray(b"\xa5" * 48)
+    ms = int(round(t * 1e9)) // 1000000
+    struct.pack_into("<Q", b, 0, poll["utc_s"] * 1000 + ms % 1000 if poll["utc_s"] else ms)
+    struct.pack_into("<ii", b, 8, int(round(poll["lat"] * 1e7)), int(round(poll["lon"] * 1e7)))
+    b[16] = 1 if poll["mode"] else 0
+    struct.pack_into("<I", b, 20, 5000 if poll["mode"] else 0)
+    b[24], b[32], b[40] = 1, 1, 1
+    struct.pack_into("<i", b, 28, 0)
+    struct.pack_into("<I", b, 36, int(round(max(0.0, poll["kmh"] / 3.6) * 1000)))
+    struct.pack_into("<I", b, 44, int(round(poll["heading"] % 360 * 1e6)))
+    return b.hex()
+
+
+def adapter_rows(call, t, poll, lds_wait_s):
+    """The adapter POSITION and LOCATION send rows of a poll (runtime.cpp
+    format_observation). A FIX carries the LDS association whose fields were
+    written lds_wait_s before the POSITION hook."""
+    ns = lambda s: int(round(s * 1e9))
+    fix = poll["mode"] == 1 and poll["utc_s"] != 0
+    accuracy = 1.0 if poll["mode"] else 99.0
+    row = {"kind": "position", "call": call, "generation": 1, "mono_ns": ns(t), "mode": poll["mode"],
+           "utc_s": poll["utc_s"], "lat": poll["lat"], "lon": poll["lon"], "heading": poll["heading"],
+           "kmh": poll["kmh"], "altitude_m": 0, "horizontal": accuracy, "vertical": accuracy, "reason": 0,
+           "request": {"result": "ok" if fix else "not_found"}}
+    if fix:
+        written = ns(t - lds_wait_s)
+        row["lds_association"] = {
+            "result": "matched_locked_for_send", "stage": "locked_for_send", "call": call, "generation": 1,
+            "revision": 1, "layout": 3, "source_instance": 1, "record_sequence": call,
+            "locked_observed_ns": ns(t) - 10000000, "map_loss_epoch": 0, "cache_lifetime": 1,
+            "write_sequence": call, "request": [call, 1], "worker": [1, 1], "fields": [[call, written]] * 9,
+            "heading_presence": "present", "heading_rmc_status": "a"}
+    send = {"kind": "send", "call": call, "mono_ns": ns(t) + 1000000, "type": 1, "length": 48,
+            "original_hex": original_hex(poll, t)}
+    return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in (row, send))
+
+
 def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0,
-                  yaw_offset=0.0, gear=True):
+                  lds_wait_s=None, wheel_gain=1.0, yaw_offset=0.0, gear=True):
     """yaw_end: the yaw stream stops after this time (ignition off) while the
     wheel stream goes on to `end`. gps_lag_s: every poll reports where the car
     was that long ago, as the real receiver does (0: a receiver without lag,
-    the fixture the pins of the other features were measured on). yaw_offset:
-    the yaw stream reads that many counts above the fixed zero, moving and
-    standing alike. gear=False: no REVERSE message at all, so BETA's heading
-    rests on the assumed forward state for the whole drive."""
+    the fixture the pins of the other features were measured on).
+    lds_wait_s: the trace also has the adapter POSITION and send rows of every
+    poll, each FIX with an LDS latitude write lds_wait_s before the POSITION,
+    and the fix lags by the receiver's 0.60 s plus that wait (gps_lag_s then
+    does not apply). wheel_gain: the wheels report the speed times this.
+    yaw_offset: the yaw stream reads that many counts above the fixed zero,
+    moving and standing alike. gear=False: no REVERSE message at all, so BETA's
+    heading rests on the assumed forward state for the whole drive."""
+    if lds_wait_s is not None:
+        gps_lag_s = 0.60 + lds_wait_s
     states = truth(speed, end)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -115,7 +160,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
                 events.append([3, seq, ns(t - 0.05), 0, 0, 0, 0, 0, 0, 1 if k == 120 else 0])
             kmh = speed(t)
             seq += 1
-            events.append([1, seq, ns(t), 0] + wheel_raws(kmh, yaw_rate(t)) + [0, 0])
+            events.append([1, seq, ns(t), 0] + wheel_raws(kmh * wheel_gain, yaw_rate(t)) + [0, 0])
             if yaw_end is not None and t > yaw_end:
                 continue
             seq += 1
@@ -130,7 +175,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
     with open(os.path.join(directory, "collector.0.jsonl"), "w") as f:
         f.write(json.dumps({"stream": "collector", "kind": "collector_boot", "schema": 1, "boot_id": BOOT},
                            separators=(",", ":")) + "\n")
-        frozen = None
+        frozen, polls = None, []
         for k in range(2, int(end)):
             t = k + 0.37
             s = states[max(0, int(round((t - gps_lag_s) / 0.01)))]
@@ -146,6 +191,11 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
             else:
                 frozen = row
             f.write(json.dumps(row, separators=(",", ":")) + "\n")
+            polls.append((t, row))
+    if lds_wait_s is not None:
+        with open(os.path.join(directory, "trace.0.jsonl"), "a") as f:
+            for call, (t, row) in enumerate(polls, 1):
+                f.write(adapter_rows(call, t, row, lds_wait_s))
 
 
 @unittest.skipUnless(os.access(TOOL, os.X_OK), "build/replay_beta not built (make test-replay-beta)")

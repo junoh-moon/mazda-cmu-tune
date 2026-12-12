@@ -10,7 +10,7 @@ CORE = src/core/dr_core.c
 REQUEST = src/adapter/request_hooks.cpp src/runtime/request_observer.cpp src/runtime/request_trace.cpp
 ADAPTER = src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp $(REQUEST)
 NAVIGATION = src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp
-NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_heading.h src/navigation/holdout.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h
+NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_scale.h src/navigation/wheel_heading.h src/navigation/holdout.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h src/runtime/wheel_scale_store.h
 SENSOR_TAP = src/sensors/vim_tap.cpp src/sensors/vim_source.cpp src/navigation/channel.cpp src/runtime/config.cpp src/runtime/sha256.cpp
 SENSOR_OBJECTS = $(patsubst %.cpp,$(BUILD)/arm/%.o,$(SENSOR_TAP))
 RUNTIME_SUPPORT = src/runtime/config.cpp src/runtime/sha256.cpp
@@ -176,13 +176,18 @@ $(BUILD)/test_stale_speed: tests/runtime/test_stale_speed.cpp $(NAVIGATION) $(NA
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_position_shift: tests/runtime/test_position_shift.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+# Wheel scale store file, keeper and rows (validation/WHEEL_SCALE_2026-12-11.md).
+$(BUILD)/test_wheel_scale_store: tests/runtime/test_wheel_scale_store.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_wheel_scale_pipeline: tests/runtime/test_wheel_scale_pipeline.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
+	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_tunnel_map_switch: tests/runtime/test_tunnel_map_switch.cpp src/runtime/tunnel_map_switch.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_tunnel_map_switch.cpp -o $@
 $(BUILD)/test_proc_mem: tests/runtime/test_proc_mem.cpp src/runtime/proc_mem.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_proc_mem.cpp -o $@
 $(BUILD)/test_worker_thread: tests/runtime/test_worker_thread.cpp src/runtime/worker_thread.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_worker_thread.cpp -pthread -o $@
-test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed $(BUILD)/test_position_shift test-request-publication test-journal-boundaries
+test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_proc_mem $(BUILD)/test_beta_cadence $(BUILD)/test_stale_speed $(BUILD)/test_position_shift $(BUILD)/test_wheel_scale_store $(BUILD)/test_wheel_scale_pipeline test-request-publication test-journal-boundaries
 	$(BUILD)/test_worker_thread
 	$(BUILD)/test_g3
 	$(BUILD)/test_acc_cap
@@ -192,6 +197,10 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_beta_cadence
 	$(BUILD)/test_stale_speed
 	$(BUILD)/test_position_shift
+	$(BUILD)/test_wheel_scale_pipeline
+	$(BUILD)/test_wheel_scale_store
+	$(BUILD)/test_wheel_scale_store --dump | $(PYTHON) -I -c 'import json, sys; r = [json.loads(l) for l in sys.stdin]; \
+	  assert [x["event"] for x in r] == ["start", "block", "store", "store", "store_off"], r'
 	@set -e; for scenario in adopted freeze audit journal_failure pre_stopped fork journal bounds drain_bus drain_session; do $(BUILD)/test_runtime_lds_association $$scenario; done
 	$(BUILD)/test_assist_worker
 	@set -e; for scenario in publication source_fault unqualified recovery audit journal_failure pre_stopped unhooked shadow; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_runtime_assist $$scenario; done
@@ -227,7 +236,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 # Shared runtime tests and the native physical lane use the same drive lists.
 .PHONY: test-stepped-beta test-stepped-g3-send test-stepped-shadow
 test-stepped-beta: $(BUILD)/test_worker_beta
-	@set -e; for case in main main_no_reverse gps_lag contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
+	@set -e; for case in main main_no_reverse gps_lag contradict silence disable budget budget_cap_off budget_stale_diag fault no_anchor nofix withdrawn_class nofix_rearm cadence_gap cadence_gap_resume cadence_gap_resume_storage cadence_gap_speed reverse_reset reverse_reset_nogap g3_fault wheel_scale ws_park ws_g3; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
 
 test-stepped-g3-send: $(BUILD)/test_worker_beta
 	@set -e; for case in g3_send_conflict g3_send_abort g3_send_nofix g3_send_nofix_abort g3_send_nofix_late g3_send_nofix_stale g3_send_fence g3_send_premove g3_send_prestill; do sh tests/runtime/run_fixture_case.sh $(BUILD)/test_worker_beta $$case; done
@@ -302,11 +311,12 @@ test-recovery:
 	$(PYTHON) tests/recovery/test_guard_persistent.py
 	$(PYTHON) tests/recovery/test_guard_waa.py
 
-test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_beta
+test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_wheel_scale $(BUILD)/test_holdout $(BUILD)/test_beta
 	$(BUILD)/test_navigation
 	$(BUILD)/test_live_pipeline
 	$(BUILD)/test_gyro_bias
 	$(BUILD)/test_gps_wheel
+	$(BUILD)/test_wheel_scale
 	$(BUILD)/test_holdout
 	$(BUILD)/test_beta
 	@$(BUILD)/test_channel; result=$$?; test $$result -eq 0 -o $$result -eq 77
@@ -427,6 +437,8 @@ $(BUILD)/arm/src/navigation/pipeline.o $(BUILD)/arm/src/navigation/holdout.o $(B
 
 $(BUILD)/test_gps_wheel: tests/navigation/test_gps_wheel.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
+$(BUILD)/test_wheel_scale: tests/navigation/test_wheel_scale.cpp src/navigation/wheel_scale.h | $(BUILD)
+	$(CXX) $(CXX_WARN) -Isrc tests/navigation/test_wheel_scale.cpp -lm -o $@
 
 # Keep compiler-discovered transitive headers, including for guard/hash objects.
 # An old build made before dependency tracking (or with a deleted .d file) must

@@ -293,6 +293,12 @@ echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$t
 gps_lag_marker=absent
 if [ -e "$BASE/gpslag-off" ] || [ -L "$BASE/gpslag-off" ]; then gps_lag_marker=present; fi
 echo "gps_lag_marker=$gps_lag_marker (read at CMU start; present = positions not moved to the present)"
+# Wheel distance scale learning (validation/WHEEL_SCALE_2026-12-11.md): ON by
+# default for BETA; a marker of any type turns it off (the learned store
+# logs/wheel-scale.v1 stays).
+wheel_scale_marker=absent
+if [ -e "$BASE/wheelscale-off" ] || [ -L "$BASE/wheelscale-off" ]; then wheel_scale_marker=present; fi
+echo "wheel_scale_marker=$wheel_scale_marker (read at CMU start; present = no wheel scale learning, unscaled outage distance)"
 # FM hold (validation/FM_HOLD_2026-12-12.md): ON by default; a marker of any
 # type leaves the stock AA service's code as loaded. The boot row's fm_hold
 # says what the installer did on that start.

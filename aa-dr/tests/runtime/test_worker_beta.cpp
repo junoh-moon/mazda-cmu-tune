@@ -10,6 +10,7 @@
 // only: this is not vehicle, phone or DHU evidence.
 #define MX5DR_TEST_G3_HELD_FSYNC
 #include "../../src/runtime/runtime.cpp"
+#include "runtime/wheel_scale_store.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fstream>
@@ -546,6 +547,16 @@ static bool park_rewrite_written(const std::string& logs,uint64_t parked_at) {
     }
     return false;
 }
+// A wheel scale store line (validation/WHEEL_SCALE_2026-12-11.md 2.3),
+// built here without the product encoder: the body, then its g3_crc32 in hex8.
+static std::string ws_store_line(const char* body) {
+    char crc[16];
+    snprintf(crc,sizeof crc," %08lx\n",(unsigned long)mx5::runtime::g3_crc32(body,strlen(body)));
+    return std::string(body)+crc;
+}
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path.c_str(),std::ios::binary);std::stringstream s;s<<f.rdbuf();return s.str();
+}
 static bool has(const Rows& r,const char* t) {
     for(size_t i=0;i<r.transitions.size();++i)if(r.transitions[i]==t)return true;
     return false;
@@ -628,6 +639,22 @@ int main(int argc,char** argv) {
     const bool lag_on=std::string(argv[1])=="gps_lag";
     lag_shift_on=lag_on;
     if(lag_on)fix_course=0.01;
+    // wheel_scale (validation/WHEEL_SCALE_2026-12-11.md): the main drive with
+    // the wheel scale learner on (the product default) and the store of an
+    // earlier boot (k 1.004, 3 writes). The drive closes no block and never
+    // stops: every BETA speed is the wheel speed times 1.004 and the store
+    // stays as it was. ws_park: the g3_park drive with the owner marker g3-off
+    // (only the wheel scale store writes) and a learned state not stored yet
+    // (test seam MX5DR_TEST_WHEEL_SCALE_DIRTY): the first write once the
+    // wheels are 0 for 5 s and BETA no longer replaces, without fsync, and
+    // the fsync rewrite when the stop reaches 60 s. ws_g3 (ruling T4-b): the
+    // same with G3 on, so both stores want writes in the same windows of the
+    // one-slot mailbox; every write ends with its own owner's result row.
+    // Every other scenario except gps_lag (the product default) runs with the
+    // owner marker wheelscale-off: factor 1, no wheel_scale row.
+    const bool ws_drive=std::string(argv[1])=="wheel_scale";
+    const bool ws_park=std::string(argv[1])=="ws_park",ws_g3=std::string(argv[1])=="ws_g3";
+    const bool ws_on=ws_drive || ws_park || ws_g3 || lag_on;
     // g3_after_save (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): the
     // g3_garage drive, whose capture stop comes 5 s after the car drove off
     // its parked record (departure mark on disk, this boot's token: the next
@@ -644,8 +671,10 @@ int main(int argc,char** argv) {
     const bool after_save_fault=std::string(argv[1])=="g3_after_save_fault";
     const bool after_save=std::string(argv[1])=="g3_after_save" || after_save_fault;
     if(after_save_fault)fail_closed_fsync.store(1);
-    const std::string scenario=(no_reverse||lag_on)?std::string("main"):(cap_off||stale_diag)?std::string("budget"):
-        after_save?std::string("g3_garage"):std::string(argv[1]);
+    const std::string scenario=(no_reverse||lag_on||ws_drive)?std::string("main"):
+                               (ws_park||ws_g3)?std::string("g3_park"):
+                               (cap_off||stale_diag)?std::string("budget"):
+                               after_save?std::string("g3_garage"):std::string(argv[1]);
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||
            scenario=="nofix_rearm"||scenario=="cadence_gap"||scenario=="cadence_gap_speed"||
@@ -691,6 +720,20 @@ int main(int argc,char** argv) {
     if(cap_off) { const int fd=open((std::string(root)+"/acc-cap-off").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
     const std::string lag_marker=std::string(root)+"/"+mx5::runtime::GPS_LAG_OFF_NAME;
     if(!lag_on) { const int fd=open(lag_marker.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
+    const std::string ws_marker=std::string(root)+"/"+mx5::runtime::WHEEL_SCALE_OFF_NAME;
+    if(!ws_on) { const int fd=open(ws_marker.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);assert(fd>=0);close(fd); }
+    const std::string ws_store=logs+"/"+mx5::runtime::WHEEL_SCALE_STORE_NAME;
+    // k 1.004, S_G 10040.0 m, S_W 10000.0 m, 3 writes.
+    const std::string ws_seed=ws_store_line("MX5WS 1 1004000 100400 100000 3");
+    if(ws_drive) {
+        const int fd=open(ws_store.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        assert(fd>=0 && write(fd,ws_seed.data(),ws_seed.size())==ssize_t(ws_seed.size()));close(fd);
+    }
+    if(ws_park || ws_g3)assert(!setenv("MX5DR_TEST_WHEEL_SCALE_DIRTY","10050 10000 1.005",1));
+    if(ws_park) {
+        const int fd=open((std::string(root)+"/"+mx5::runtime::G3_OFF_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        assert(fd>=0);close(fd);
+    }
     if(stale_diag) {
         const int fd=open((std::string(root)+"/diag").c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
         assert(fd>=0 && write(fd,"on\n",3)==3);close(fd);
@@ -912,7 +955,7 @@ int main(int argc,char** argv) {
         unlink((logs+"/"+mx5::runtime::G3_STORE_NAME).c_str());
         if(scenario=="g3_token_dir")rmdir(token_file.c_str());else unlink(token_file.c_str());
         unlink((logs+"/"+mx5::runtime::G3_WORKER_BOOT_NAME).c_str());
-        unlink(lag_marker.c_str());
+        unlink(lag_marker.c_str());unlink(ws_marker.c_str());
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
         puts("BETA runtime wiring checks passed");
         return 0;
@@ -1271,10 +1314,12 @@ int main(int argc,char** argv) {
                 const bool stored=t>=2000 && t<19000;
                 const bool replaced=oem_call(ms,1,stored);
                 if(!stored)assert(!replaced);
-                if(g3_park && g3_mailbox.done_seq.load()>=2 &&
+                // ws_park/ws_g3 run the whole park (90 s): every write a
+                // stop that long asks for, and no other, is then on record.
+                if(g3_park && !ws_park && !ws_g3 && g3_mailbox.done_seq.load()>=2 &&
                    park_rewrite_written(logs,start+uint64_t(PRELUDE+park_at_ms)*1000000ULL))break;
             }
-            if(g3_park && ms==end_ms) {
+            if(g3_park && !ws_park && !ws_g3 && ms==end_ms) {
                 fprintf(stderr,"g3_park: missing written seq=2 sync=1 at %u ms; pending=%u done_seq=%u fsyncs=%u\n",
                         ms,g3_mailbox.pending.load(),g3_mailbox.done_seq.load(),completed_store_fsyncs.load());
                 assert(!"G3 parked rewrite was not journaled before the watchdog");
@@ -1784,7 +1829,7 @@ int main(int argc,char** argv) {
             if(rmdir(path.c_str()))unlink(path.c_str());
         }
         closedir(d);
-        unlink(lag_marker.c_str());
+        unlink(lag_marker.c_str());unlink(ws_marker.c_str());
         assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);
         if(stepped_motion_result(sequence))return 77;
         puts("G3 bearing send runtime checks passed");
@@ -1880,6 +1925,110 @@ int main(int argc,char** argv) {
         } else {
             assert(boot_off==1 && !boot_on);
             assert(!moved_calls && !rows9 && !rows_ps && !summary_rows);
+        }
+    }
+    {
+        // Wheel scale (validation/WHEEL_SCALE_2026-12-11.md). The boot row says
+        // whether the learner runs; on, one start row with the carried state;
+        // a store row for every write of logs/wheel-scale.v1. No drive here
+        // closes a 1000 m block (no block row).
+        unsigned learn_on=0,learn_off=0,starts=0,blocks=0,other=0,ws_bytes=0,g3_written=0;
+        std::string start_row,g3_sync_row;std::vector<std::string> stores;
+        uint64_t armed_ns=0;
+        for(size_t i=0;i<rows.lines.size();++i) {
+            const std::string& l=rows.lines[i];
+            if(has_text(l,"\"kind\":\"shadow_boot\"")) {
+                if(has_text(l,",\"wheel_scale_learn\":true,"))++learn_on;
+                if(has_text(l,",\"wheel_scale_learn\":false,"))++learn_off;
+            }
+            if(!armed_ns && l.find("{\"kind\":\"beta_state\"")==0 && field(l,"to")=="ARMED" &&
+               (field(l,"from")=="SPEED_ENGAGED" || field(l,"from")=="NO_FIX"))
+                armed_ns=strtoull(l.c_str()+l.find("\"mono_ns\":")+10,0,10);
+            if(l.find("{\"kind\":\"g3_store\"")==0 && has_text(l,"\"event\":\"written\"")) {
+                ++g3_written;
+                if(has_text(l,"\"sync\":1,"))g3_sync_row=l;
+            }
+            if(l.find("{\"kind\":\"wheel_scale\",")!=0)continue;
+            ws_bytes+=unsigned(l.size()+1);
+            if(has_text(l,"\"event\":\"start\"")) { ++starts;start_row=l; }
+            else if(has_text(l,"\"event\":\"block\""))++blocks;
+            else if(has_text(l,"\"event\":\"store\""))stores.push_back(l);
+            else ++other;
+        }
+        // The first DR replacement (choice 3): its speed (bytes 36..39, mm/s)
+        // is the wheel speed times the k in use.
+        uint32_t first_speed=0;
+        for(size_t i=0;i<calls.size() && !first_speed;++i)if(calls[i].replaced)first_speed=calls[i].speed_e3;
+        const double drive_s=end_ms/1000.0;
+        printf("%s: wheel scale %s: boot learn on=%u off=%u start=%u block=%u store=%zu other=%u "
+               "first replaced speed_e3=%u; wheel_scale rows %u B in %.1f s (%.2f B/s)\n",
+               argv[1],ws_on?"on":"off (marker)",learn_on,learn_off,starts,blocks,stores.size(),other,first_speed,
+               ws_bytes,drive_s,ws_bytes/drive_s);
+        if(!start_row.empty())puts(start_row.c_str());
+        if(ws_on)assert(learn_on==1 && !learn_off && starts==1 && !blocks && !other);
+        else assert(learn_off==1 && !learn_on && !starts && !blocks && stores.empty() && !other);
+        if(scenario=="main") {
+            // Unscaled with the marker and with no store (k 1.000); k 1.004
+            // from the carried store, within one count.
+            const long expect=lround(kmh/3.6*1000.0*(ws_drive?1.004:1.0));
+            assert(first_speed && labs(long(first_speed)-expect)<=1);
+        }
+        if(ws_drive) {
+            assert(has_text(start_row,"\"event\":\"start\",\"on\":true,\"load\":\"ok\",\"k\":1.004000,"
+                                      "\"sg_m\":10040.0,\"sw_m\":10000.0,\"writes\":3}"));
+            // No stop and nothing learned: no write, the store as it was.
+            assert(stores.empty() && read_file(ws_store)==ws_seed);
+        }
+        if(lag_on)assert(stores.empty() && has_text(start_row,"\"on\":true,\"load\":\"missing\",\"k\":1.000000,"
+                                                               "\"sg_m\":0.0,\"sw_m\":0.0,\"writes\":0}"));
+        if(ws_park || ws_g3) {
+            assert(has_text(start_row,"\"load\":\"missing\",\"k\":1.000000,\"sg_m\":0.0,\"sw_m\":0.0,\"writes\":0}"));
+            // The wheels are 0 from t=2000 to the end of the drive; BETA
+            // overlays NO_FIX until 19 s (ARMED). A 90 s park asks for the
+            // first write and the 60 s fsync rewrite, nothing else.
+            const uint64_t parked_ns=start+uint64_t(PRELUDE+park_at_ms)*1000000ULL;
+            const unsigned park_ms=end_ms-(PRELUDE+park_at_ms);
+            assert(park_ms>=fsync_watch_ms+20000);
+            const size_t expect=2;
+            for(size_t i=0;i<stores.size();++i) {
+                const std::string& l=stores[i];
+                puts(l.c_str());
+                assert(has_text(l,"\"result\":\"written\",\"stage\":\"ok\",\"step\":\"none\",\"errno\":0,"));
+                assert(has_text(l,i==0?"\"sync\":0,\"k\":1.005000,\"sw_m\":10000.0,\"writes\":1}":
+                                       "\"sync\":1,\"k\":1.005000,\"sw_m\":10000.0,\"writes\":2}"));
+                const uint64_t t=strtoull(l.c_str()+l.find("\"t_ns\":")+7,0,10);
+                assert(t>=parked_ns+5000000000ULL && armed_ns && t>=armed_ns);
+                if(i)assert(t>=parked_ns+uint64_t(fsync_watch_ms)*1000000ULL);
+            }
+            assert(stores.size()==expect);
+            mx5::navigation::WheelScaleState s;uint32_t writes=0;
+            const std::string line=read_file(ws_store);
+            assert(mx5::runtime::wheel_scale_decode(line.data(),line.size(),&s,&writes)==mx5::runtime::WS_LOAD_OK);
+            assert(llround(s.k*1e6)==1005000 && llround(s.sg_m*10)==100500 && llround(s.sw_m*10)==100000 &&
+                   writes==expect);
+            assert(access((logs+"/"+mx5::runtime::WHEEL_SCALE_STORE_TEMP).c_str(),F_OK)!=0);
+            // Ruling T4-b: the one-slot mailbox ran exactly the writes whose
+            // results their own owners journaled. A result lost to the other
+            // owner would leave its owner in flight for the rest of the drive
+            // (a missing row and a missing later write).
+            printf("%s: mailbox runs=%llu g3 written=%u wheel scale written=%zu\n",argv[1],
+                   (unsigned long long)g3_mailbox.runs.load(),g3_written,stores.size());
+            assert(g3_written==(ws_g3?2u:0u) && g3_mailbox.runs.load()==g3_written+stores.size());
+            if(ws_g3) {
+                // Both 60 s fsync rewrites (3 s each in this drive) fall due
+                // in the same seconds: one waits for the other's result and
+                // the two never overlap. Lower bounds only (no wall-clock
+                // limit); the printed times show the wait.
+                assert(!g3_sync_row.empty());
+                const uint64_t ws_t=strtoull(stores[1].c_str()+stores[1].find("\"t_ns\":")+7,0,10);
+                const uint64_t g3_start=strtoull(g3_sync_row.c_str()+g3_sync_row.find("\"start_ns\":")+11,0,10);
+                const uint64_t g3_end=strtoull(g3_sync_row.c_str()+g3_sync_row.find("\"end_ns\":")+9,0,10);
+                const bool ws_first=ws_t<=g3_start;
+                printf("ws_g3: fsync rewrites: %s first; wheel scale result %.3f s, G3 write %.3f..%.3f s after the park\n",
+                       ws_first?"wheel scale":"G3",(ws_t-parked_ns)/1e9,(g3_start-parked_ns)/1e9,(g3_end-parked_ns)/1e9);
+                assert(g3_end>g3_start);
+                if(!ws_first)assert(ws_t>=g3_end+2900000000ULL);
+            }
         }
     }
     assert(rows.replaced_rows==replaced_total+double_send_replaced && !rows.replaced_bad_mode);
@@ -2196,7 +2345,8 @@ int main(int argc,char** argv) {
         std::string state="DISABLED";
         while(std::getline(f,line)) {
             if(line.find("\"kind\":\"shadow_boot\"")!=std::string::npos &&
-               line.find(garage_off?",\"g3\":{\"state\":\"UNKNOWN\",\"reason\":\"missing\"}":
+               line.find(ws_park?",\"g3\":{\"state\":\"OFF\",\"reason\":\"marker\"}":
+                         garage_off?",\"g3\":{\"state\":\"UNKNOWN\",\"reason\":\"missing\"}":
                                     ",\"g3\":{\"state\":\"UNKNOWN\",\"reason\":\"missing\",\"garage\":1}")!=std::string::npos)
                 boot_field=true;
             if(line.find("{\"kind\":\"beta_state\"")==0) {
@@ -2226,6 +2376,8 @@ int main(int argc,char** argv) {
             if(line.find("\"event\":\"missing\"")!=std::string::npos &&
                line.find(garage_off?"\"seq\":0}":"\"seq\":0,\"prev\":\"cccccccc\",\"swap\":\"lazy\"}")!=std::string::npos)prev_row=true;
             if(line.find("\"event\":\"missing\"")!=std::string::npos)missing=true;
+            // ws_park: the owner marker g3-off (no G3 store at all).
+            if(ws_park && line.find("\"event\":\"off\",\"reason\":\"marker\"")!=std::string::npos)missing=true;
             if(line.find("\"event\":\"token\"")!=std::string::npos) {
                 if(scenario=="g3_garage")garage_rows.push_back(line+"|"+state);
                 continue;
@@ -2447,9 +2599,13 @@ int main(int argc,char** argv) {
             { char boot[37];mx5::runtime::read_boot_id(boot);
               std::ifstream tf((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str());std::string token;std::getline(tf,token);
               assert(garage_off && (strlen(boot)!=36 || token==std::string("mx5g3start 1 ")+boot)); }
-            // The 15 s write ran no fsync (no hook call), the 60 s write did.
-            assert(completed_store_fsyncs.load()==1 && "G3 parked rewrite must complete its real fsync");
-            assert(written==2 && written_sync==1 && hook_calls.load()==1 && latency_ms>=2900 &&
+            // The 15 s write ran no fsync (no hook call), the 60 s write did;
+            // ws_park/ws_g3: the wheel scale 60 s rewrite too (the same hook).
+            const unsigned fsyncs=(ws_park?0u:1u)+(ws_park || ws_g3?1u:0u);
+            assert(completed_store_fsyncs.load()==fsyncs && hook_calls.load()==int(fsyncs) &&
+                   "every parked rewrite must complete its real fsync");
+            if(ws_park)assert(!written && !written_sync && load==mx5::runtime::G3_LOAD_MISSING);
+            else assert(written==2 && written_sync==1 && latency_ms>=2900 &&
                    load==mx5::runtime::G3_LOAD_OK && stored.state=='S' &&
                    stored.seq==2 && stored.flags==(mx5::runtime::G3_FLAG_HEADING|mx5::runtime::G3_FLAG_POSITION));
             assert(max_summary_gap<1600000000ULL);
@@ -2520,8 +2676,10 @@ int main(int argc,char** argv) {
     unlink((logs+"/"+mx5::runtime::G3_LAST_START_TEMP).c_str());
     // Lazy token (garage carry on): every garage-on worker start marks its boot.
     unlink((logs+"/"+mx5::runtime::G3_WORKER_BOOT_NAME).c_str());
+    unlink(ws_store.c_str());
+    if(ws_park)unlink((std::string(root)+"/"+mx5::runtime::G3_OFF_NAME).c_str());
     if(cap_off)unlink((std::string(root)+"/acc-cap-off").c_str());
-    unlink(lag_marker.c_str());
+    unlink(lag_marker.c_str());unlink(ws_marker.c_str());
     if(stale_diag)unlink((std::string(root)+"/diag").c_str());
     if(garage_off)unlink((std::string(root)+"/"+mx5::runtime::G3_GARAGE_OFF_NAME).c_str());
     assert(!rmdir(logs.c_str())&&!rmdir(root));alarm(0);

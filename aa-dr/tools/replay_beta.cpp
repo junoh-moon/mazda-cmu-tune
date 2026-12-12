@@ -42,6 +42,7 @@
 #include "runtime/g3_send.h"
 #include "runtime/motion_gap.h"
 #include "runtime/tunnel_map_switch.h"
+#include "runtime/wheel_scale_store.h"
 #include "runtime/worker_tick.h"
 #include <algorithm>
 #include <cerrno>
@@ -90,8 +91,18 @@ struct Fix {
     // The recorded LDS association of this POSITION (result UNAVAILABLE: the
     // row had none); call and generation are those of the recorded run.
     R::lds_association::Owned association;
+    // For the outage scorer (real_outage_back) only: the recorded send-time
+    // position class (-1: the row has none) and whether heading_presence is
+    // none of empty/absent/invalid and heading_rmc_status none of
+    // v/other/missing (motion.py references; a missing key reads "unknown").
+    int32_t position_class;
+    bool course_flags_ok;
 };
 struct Wheel { uint64_t t; double mps; };
+// A WHEELS event as recorded, before --wheel-factor: the outage scorer's
+// wheel distance (real_outage_back). v4: the four-wheel mean, m/s (0 when not
+// ok); ok: all four raws within 10000..40000.
+struct WheelRaw { uint64_t t, epoch; double v4; bool ok; };
 
 // A recorded MODEL session/bus boundary row (runtime.cpp sync_model_session /
 // sync_model_bus): the worker time, whether it is the bus fence, whether
@@ -104,6 +115,7 @@ struct Input {
     std::vector<Fix> calls;   // OEM POSITION callbacks in time order
     std::vector<Fix> truth;   // recorded valid GPS (mode 1/2, utc, finite)
     std::vector<Wheel> wheels;
+    std::vector<WheelRaw> wheel_raw;
     // shadow_session/shadow_bus rows for --reverse-fence runtime, sorted by
     // time across files (trace.1 then trace.0 are read in file order).
     std::vector<Boundary> boundaries;
@@ -263,6 +275,9 @@ long rotation_index(const std::string& path) {
 // --journal-gz off: read only plain .jsonl rotations, as releases before
 // 1.0.22 did (G11 compares a candidate with such a baseline on the same input).
 bool g_journal_gz = true;
+// --wheel-factor K: a synthetic wheel scale error, every WHEELS raw (0.01 km/h
+// + 10000) read as (raw - 10000) * K + 10000; NAN: as recorded.
+double g_wheel_factor = NAN;
 std::vector<std::string> journal_files(const std::string& dir, const char* prefix) {
     DIR* d = opendir(dir.c_str());
     if (!d) return {};
@@ -544,6 +559,11 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
                 r.event.received_ns = uint64_t(v[2]);
                 r.event.source_mono_ms = v[3];
                 for (unsigned j = 0; j < 4; ++j) r.event.raw[j] = uint16_t(v[4 + j]);
+                if (r.event.kind == N::WHEELS && !std::isnan(g_wheel_factor))
+                    for (unsigned j = 0; j < 4; ++j)
+                        if (r.event.raw[j] >= 10000)
+                            r.event.raw[j] = uint16_t(std::min(65535LL,
+                                llround((r.event.raw[j] - 10000) * g_wheel_factor + 10000)));
                 r.event.count = uint16_t(v[8]);
                 r.event.reverse = int(v[9]);
                 r.t = r.event.received_ns;
@@ -554,6 +574,11 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
                     for (unsigned j = 0; j < 4; ++j) kmh += (r.event.raw[j] * 0.01 - 100.0) * 0.25;
                     Wheel w = {r.t, kmh / 3.6};
                     in->wheels.push_back(w);
+                    const long long lo = std::min(std::min(v[4], v[5]), std::min(v[6], v[7]));
+                    const long long hi = std::max(std::max(v[4], v[5]), std::max(v[6], v[7]));
+                    const bool ok = 10000 <= lo && hi <= 40000;
+                    const WheelRaw raw = {r.t, epoch, ok ? (v[4] + v[5] + v[6] + v[7] - 40000) / 1440.0 : 0.0, ok};
+                    in->wheel_raw.push_back(raw);
                 }
                 const size_t close = l.find(']', p);
                 if (close == std::string::npos) break;
@@ -611,6 +636,15 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
             i64_field(l, "altitude_m", &alt, limit);
             f.mode = int32_t(mode); f.utc = utc; f.altitude = int32_t(alt);
             parse_association(l, &f.association);
+            // "class" is the row's last key (runtime.cpp format_observation).
+            f.position_class = -1;
+            const size_t cls = l.rfind("\"class\":");
+            if (cls != std::string::npos) f.position_class = int32_t(strtol(l.c_str() + cls + 8, 0, 10));
+            std::string presence = "unknown", rmc = "unknown";
+            str_field(l, "heading_presence", &presence);
+            str_field(l, "heading_rmc_status", &rmc);
+            f.course_flags_ok = presence != "empty" && presence != "absent" && presence != "invalid" &&
+                                rmc != "v" && rmc != "other" && rmc != "missing";
             positions[call] = f;
         } else if (k == "send") {
             const size_t limit = l.find("\"request\":");
@@ -670,6 +704,8 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
                      [](const Fix& a, const Fix& b) { return a.t < b.t; });
     std::stable_sort(in->wheels.begin(), in->wheels.end(),
                      [](const Wheel& a, const Wheel& b) { return a.t < b.t; });
+    std::stable_sort(in->wheel_raw.begin(), in->wheel_raw.end(),
+                     [](const WheelRaw& a, const WheelRaw& b) { return a.t < b.t; });
     for (size_t i = 0; i < in->calls.size(); ++i)
         if (valid_truth(in->calls[i])) in->truth.push_back(in->calls[i]);
     if (in->raws.empty()) { *error = "no motion_batch events"; return false; }
@@ -785,6 +821,14 @@ struct Options {
     // (adapter::ShiftSource), the age in ms, adapter::ShiftWhy (private output).
     bool position_shift;
     std::string shift_out;
+    // --wheel-scale off: the owner marker wheelscale-off
+    // (validation/WHEEL_SCALE_2026-12-11.md). On (default, like the product):
+    // the learner runs (wheel_scale journal rows) and the outage dead
+    // reckoning uses its k. --wheel-scale-store DIR: wheel-scale.v1 in DIR is
+    // read at the start and written at stops (parent run only, as the G3
+    // store). --wheel-factor K: see g_wheel_factor.
+    bool wheel_scale;
+    std::string wheel_scale_store;
     // G11 against 1.0.16: wheel-confirmed GPS evidence and garage bearing on NO_FIX sends.
     bool wheel_evidence, nofix_bearing, garage_exit_budget, garage_exit_hold;
     // --summary-names old: the beta_summary/beta_state field names before
@@ -1079,6 +1123,31 @@ unsigned record_sink(void*, const char* row) { record_lines.push_back(row); retu
 bool g3_replacing(R::BetaState s) {
     return s == R::BETA_GPS_LOST || s == R::BETA_ENGAGED || s == R::BETA_NO_FIX || s == R::BETA_SPEED_ENGAGED;
 }
+// --wheel-scale on: the worker's keeper (journal rows, when to write) after the
+// G3 tick, with the store write done at once (the G3 mailbox idle, as the G3
+// job). Only the parent run writes DIR/wheel-scale.v1; the others succeed.
+R::WheelScaleKeeper ws_keeper;
+uint32_t ws_counted, ws_loaded_writes;
+unsigned ws_blocks[5];  // closed blocks by WheelScaleResult (report)
+void wheel_scale_turn(uint64_t now) {
+    const N::WheelScale& ws = nav.wheel_scale();
+    ws_keeper.block_rows(journal, ws);
+    for (N::WheelScaleReport r; ws_counted < ws.report_seq();)
+        if (ws.report(++ws_counted, &r)) ++ws_blocks[r.result];
+    char line[R::WHEEL_SCALE_LINE_MAX];
+    size_t n = 0;
+    uint32_t seq = 0, g3_seq = 0;
+    bool sync = false;
+    if (!ws_keeper.take_request(now, ws, !g3_job.active, g3.in_flight(&g3_seq),
+                                R::g3_io_block_reason(true, g3_replacing(beta->state()), true, false, opt.writer_lag_ns),
+                                line, sizeof line, &n, &seq, &sync))
+        return;
+    R::G3IoResult r = {R::G3_IO_OK, 0, 0, R::G3_STEP_NONE, now, now};
+    if (count_latch && !opt.wheel_scale_store.empty())
+        r = R::wheel_scale_write_io(opt.wheel_scale_store.c_str(), line, n, sync);
+    uint32_t stored = 0;
+    if (ws_keeper.result(journal, now, seq, r, &stored)) nav.wheel_scale_stored(stored);
+}
 void g3_turn(uint64_t now) {
     R::G3Course course;
     const bool found = g3.wants_course() && R::g3_find_course(nav, &g3_anchor_seen, &course);
@@ -1241,6 +1310,7 @@ void worker_turn(uint64_t now) {
         if (beta->take_cadence_reset(now)) nav.fence_beta();
         beta->tick(journal, now, nav, true, nav.status().last_received_ns, 1, fault);
         if (g3.active()) g3_turn(now);
+        if (opt.wheel_scale && !journal.failed) wheel_scale_turn(now);
         if (!opt.trace_out.empty()) heading_trace(now);
         if (record_on) record.poll(now, record_sink, 0);
         double w;
@@ -1288,7 +1358,7 @@ bool start_product(uint64_t t) {
     // The vehicle case: libpatch owns the session slots and install_v74
     // declined session observation, so every send session is UNOBSERVED.
     o.sessions_declined = true;
-    if (opt.position_shift) { o.request_reader = request_fn; o.association_reader = association_fn; }
+    if (opt.position_shift || opt.wheel_scale) { o.request_reader = request_fn; o.association_reader = association_fn; }
     if (!A::configure(fake_send, o) || !A::set_mode(A::OBSERVE)) return false;
     A::set_position_shift(opt.position_shift);
     const mx5_dr_context x = {1, 1, 1};
@@ -1841,6 +1911,7 @@ void usage() {
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--stale-speed on|off] [--speed-out FILE] [--summary-names old|new]\n"
         "                   [--position-shift on|off] [--shift-out FILE]\n"
+        "                   [--wheel-scale on|off] [--wheel-scale-store DIR] [--wheel-factor K]\n"
         "                   [--t30-pre on|off] [--wheel-evidence on|off] [--nofix-bearing on|off]\n"
         "                   [--park-heading on|off] [--garage-exit-budget on|off] [--garage-exit-hold on|off]\n"
         "                   [--garage-reference on|off] [--journal-gz on|off] [--map tunnels-v1.bin]\n"
@@ -1849,6 +1920,370 @@ void usage() {
     exit(2);
 }
 uint64_t ns(double s) { return uint64_t(llround(s * 1e9)); }
+
+// ------------------------------------------ later GPS reference per outage ----
+// real_outage_back (wheel-scale SPEC A3): per recorded outage, the along-track
+// error of the last DR send against R_back, the median of the quality fixes
+// 5-20 s after the first fix after the return, each carried back along the
+// post-return GPS track by the wheel distance times kv(v); beside it the
+// error against the first fixes (R4) and the screen return jump (R5). A
+// line-for-line port of the study scorer (private/research/
+// wheel-scale-20261211/impl/study-ws: ex2.py kv, med, Frame, sub/unit/comp,
+// walk, Dist, track, outages, runs, decompose; scoreP.py Truth.at, vec;
+// motion.py references). Report only: it reads the sends and the recording.
+namespace outage_back {
+// The scorer's own reference scale (ex2.py K0 and the speed-band deviations
+// DEV): fixed numbers of the study, not the product's learned wheel scale k.
+const double K0 = 1.005;
+const double DEV[][2] = {{40, -0.094}, {50, -0.044}, {60, -0.063}, {70, 0.025}, {80, 0.012},
+                         {90, 0.072}, {100, 0.172}, {110, 0.152}, {130, 0.207}, {1e9, 0.239}};
+const double PI = 3.141592653589793238462643383279502884, RAD = PI / 180, DEG = 180 / PI;
+double kv(double v) {
+    const double kmh = v * 3.6 * K0;
+    for (unsigned i = 0; i < sizeof DEV / sizeof DEV[0]; ++i)
+        if (kmh < DEV[i][0]) return K0 + DEV[i][1] / 100.0;
+    return K0;
+}
+// Python's a % b (the sign of b).
+double pmod(double a, double b) {
+    const double r = std::fmod(a, b);
+    return r != 0 && (r < 0) != (b < 0) ? r + b : r;
+}
+double wrap(double h) { return pmod(h + 180, 360) - 180; }
+// The median of the numbers (NAN: none); an even count averages the two middle ones.
+double med(std::vector<double> xs) {
+    xs.erase(std::remove_if(xs.begin(), xs.end(), [](double x) { return std::isnan(x); }), xs.end());
+    if (xs.empty()) return NAN;
+    std::sort(xs.begin(), xs.end());
+    const size_t n = xs.size();
+    return n % 2 ? xs[n / 2] : 0.5 * (xs[n / 2 - 1] + xs[n / 2]);
+}
+struct V { double x, y; };
+// Local east/north metres with WGS84 radii at the origin.
+struct Frame {
+    double ky, kx, lat0, lon0;
+    Frame(double lat, double lon) : lat0(lat), lon0(lon) {
+        const double A_WGS = 6378137.0, E2 = 6.69437999014e-3;
+        const double s = std::sin(lat * RAD), w = 1 - E2 * s * s;
+        ky = RAD * A_WGS * (1 - E2) / std::pow(w, 1.5);
+        kx = RAD * A_WGS / std::sqrt(w) * std::cos(lat * RAD);
+    }
+    V xy(double lat, double lon) const { return {(pmod(lon - lon0 + 180, 360) - 180) * kx, (lat - lat0) * ky}; }
+};
+V sub(V a, V b) { return {a.x - b.x, a.y - b.y}; }
+bool unit(V v, V* u) {
+    const double L = std::hypot(v.x, v.y);
+    if (L <= 1e-9) return false;
+    *u = {v.x / L, v.y / L};
+    return true;
+}
+// (along, cross) of v in the frame of unit travel direction u (cross positive to the right).
+V comp(V v, V u) { return {v.x * u.x + v.y * u.y, v.x * u.y - v.y * u.x}; }
+// The point at path distance D from pts[j] along the polyline (towards index 0
+// when back), straight along unit ext beyond the end; *fwd: the travel
+// direction there.
+V walk(const std::vector<V>& pts, long j, double D, V ext, bool back, V* fwd) {
+    double x = pts[j].x, y = pts[j].y, rem = D;
+    const long step = back ? -1 : 1;
+    long k = j;
+    bool has_last = false;
+    V last = {0, 0}, p, d;
+    for (;;) {
+        const long k2 = k + step;
+        if (k2 < 0 || k2 >= long(pts.size())) {
+            p = {x + ext.x * rem, y + ext.y * rem};
+            d = ext;
+            break;
+        }
+        const double dx = pts[k2].x - x, dy = pts[k2].y - y, L = std::hypot(dx, dy);
+        if (L >= rem) {
+            const double f = L > 1e-9 ? rem / L : 0.0;
+            p = {x + dx * f, y + dy * f};
+            d = L > 1e-9 ? V{dx / L, dy / L} : has_last ? last : ext;
+            break;
+        }
+        rem -= L;
+        x = pts[k2].x; y = pts[k2].y;
+        k = k2;
+        if (L > 1e-9) { last = {dx / L, dy / L}; has_last = true; }
+    }
+    *fwd = back ? V{-d.x, -d.y} : d;
+    return p;
+}
+// Unscaled and kv-weighted wheel distance with hold-forward (ex2.py Dist), and
+// the seconds without counted wheel distance (drf.py Sig.wint "bad"): a step
+// counts when it is at most 0.5 s, in the same epoch and from an ok sample.
+struct Dist {
+    std::vector<double> wt, v, c0, ck, bad;
+    std::vector<char> ok;
+    explicit Dist(const std::vector<WheelRaw>& w) {
+        std::vector<uint64_t> ep;
+        for (size_t i = 0; i < w.size(); ++i) {
+            // One sample per receipt time, the later one (the study keys them by time).
+            if (!wt.empty() && w[i].t == w[i - 1].t) { v.back() = w[i].v4; ok.back() = w[i].ok; ep.back() = w[i].epoch; continue; }
+            wt.push_back(w[i].t * 1e-9); v.push_back(w[i].v4); ok.push_back(w[i].ok); ep.push_back(w[i].epoch);
+        }
+        double a = 0, b = 0, z = 0;
+        for (size_t i = 0; i < wt.size(); ++i) {
+            if (i) {
+                const double dt = wt[i] - wt[i - 1];
+                if (dt <= 0.5 && ep[i] == ep[i - 1] && ok[i - 1]) {
+                    a += v[i - 1] * dt;
+                    b += v[i - 1] * dt * kv(v[i - 1]);
+                } else z += dt;
+            }
+            c0.push_back(a); ck.push_back(b); bad.push_back(z);
+        }
+    }
+    long index(double t) const { return long(std::upper_bound(wt.begin(), wt.end(), t) - wt.begin()) - 1; }
+    double at(double t, bool k) const {
+        const long i = index(t);
+        if (i < 0 || t > wt.back() + 0.5) return NAN;
+        const double part = ok[i] ? std::min(t - wt[i], 0.5) : 0.0;
+        return k ? ck[i] + v[i] * part * kv(v[i]) : c0[i] + v[i] * part;
+    }
+    double bad_at(double t) const {
+        const long i = index(t);
+        return i < 0 || t > wt.back() + 0.5 ? NAN : bad[i];
+    }
+    double speed(double t) const {
+        const long i = index(t);
+        return i >= 0 && ok[i] && t - wt[i] <= 0.5 ? v[i] : NAN;
+    }
+    double d(double t1, double t2, bool k) const { return at(t2, k) - at(t1, k); }
+    // The wheel distance from t1 to t2 is not fully counted: a step left out
+    // between them (over 0.5 s, an epoch change, from a sample out of range;
+    // the R5 test), t2 past its sample's hold or on a sample out of range,
+    // or no record at either end.
+    bool lost(double t1, double t2) const {
+        const double a = bad_at(t1), b = bad_at(t2);
+        return std::isnan(a) || std::isnan(b) || b - a > 1e-9 || std::isnan(speed(t2));
+    }
+};
+// A valid fix of the GPS track: fix time T, record time t, km/h v, heading h.
+struct Row { double T, t, lat, lon, h, v; bool qa; };
+// The valid fixes with their quality flag (motion.py references) and fix times
+// (ex2.py track): the LDS latitude write time - 0.60 s when the POSITION came
+// 0..2 s after it (adapter.h gps_fix_age_ns), else the record time - 1.25 s;
+// a fix time that does not increase is dropped. Adapter POSITION rows only.
+std::vector<Row> track(const Input& in, const Dist& wd) {
+    struct Item { double t, h, v, hd, lat, lon; uint64_t wr; bool valid, qa; };
+    std::vector<Item> items;
+    // ex2 main skips a boot without POSITION rows; here its outages still count in n_all and r5_n.
+    if (in.position_source != "adapter_position") return std::vector<Row>();
+    bool seen = false;
+    uint64_t last_utc = 0;
+    for (size_t i = 0; i < in.calls.size(); ++i) {
+        const Fix& f = in.calls[i];
+        // A row without a recorded class (-1) holds no valid fix, as in the study.
+        const bool fix_class = f.position_class == A::POSITION_FIX;
+        const uint64_t u = f.utc;
+        if (fix_class && u && seen && u == last_utc) continue;
+        const bool is_new = u && (!seen || u > last_utc);
+        if (u) { seen = true; last_utc = u; }
+        const bool good = is_new && fix_class && (f.mode == 1 || f.mode == 2) && f.heading >= 0 && f.heading < 360 &&
+                          std::isfinite(f.kmh) && f.horizontal > 0 && f.horizontal <= 3 && f.course_flags_ok;
+        const Item it = {f.t * 1e-9, f.heading, f.kmh, f.horizontal, f.lat, f.lon,
+                         f.association.fields[mx5::sensors::lds_lineage::LATITUDE].observed_ns, good, false};
+        items.push_back(it);
+    }
+    struct Placed { bool operator()(const Item& x) const { return x.valid && std::isfinite(x.lat) && std::isfinite(x.lon); } } placed;
+    for (size_t i = 1; i + 1 < items.size(); ++i) {
+        const Item &a = items[i - 1], &c = items[i + 1];
+        Item& b = items[i];
+        if (!placed(a) || !placed(b) || !placed(c)) continue;
+        if (!(0.25 < b.t - a.t && b.t - a.t <= 2.5 && 0.25 < c.t - b.t && c.t - b.t <= 2.5)) continue;
+        const double east = wrap(c.lon - a.lon) * std::cos(b.lat * RAD), north = c.lat - a.lat;
+        const double meters = 111195 * std::hypot(north, east);
+        const double target = (c.t - a.t) * (a.v + 2 * b.v + c.v) / 4 / 3.6;
+        if (target < 5 || std::fabs(meters / target - 1) > 0.3) continue;
+        const double chord = std::atan2(east, north) * DEG;
+        const double w = wd.speed(b.t - 1.2) * 3.6;
+        b.qa = !std::isnan(w) && std::fabs(b.v - w) <= std::max(3.0, 0.10 * w) && std::fabs(wrap(chord - b.h)) <= 12;
+    }
+    std::vector<Row> rows;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Item& f = items[i];
+        if (!std::isfinite(f.lat) || !f.valid) continue;
+        const double T = f.wr && 0 <= f.t - f.wr * 1e-9 && f.t - f.wr * 1e-9 <= 2.0 ? f.wr * 1e-9 - 0.60 : f.t - 1.25;
+        if (!rows.empty() && T <= rows.back().T) continue;
+        const Row r = {T, f.t, f.lat, f.lon, f.h, f.v, f.qa};
+        rows.push_back(r);
+    }
+    return rows;
+}
+// scoreP.py Truth.at over the track: (lat, lon, course) by linear
+// interpolation, at most extra s of extrapolation beyond a pair.
+bool reference_at(const std::vector<Row>& r, double t, double extra, double* lat, double* lon, double* h) {
+    long i = long(std::upper_bound(r.begin(), r.end(), t, [](double x, const Row& a) { return x < a.T; }) - r.begin()) - 1;
+    if (i < 0) {
+        if (!extra || r.size() < 2 || r[0].T - t > extra) return false;
+        i = 0;
+    }
+    const long n = long(r.size());
+    if (i + 1 >= n) return false;
+    if (r[i + 1].T - r[i].T > 1.5) {
+        if (!extra) return false;
+        // The first pair after an outage, for a short backward extrapolation.
+        if (i + 2 < n && r[i + 2].T - r[i + 1].T <= 1.5 && r[i + 1].T - t <= extra) ++i;
+        else return false;
+    }
+    const double f = (t - r[i].T) / (r[i + 1].T - r[i].T);
+    const double dlon = pmod(r[i + 1].lon - r[i].lon + 180, 360) - 180;
+    *lat = r[i].lat + f * (r[i + 1].lat - r[i].lat);
+    *lon = r[i].lon + f * dlon;
+    *h = r[f < 0.5 ? i : i + 1].h;
+    return true;
+}
+// (along, cross) metres of point 1 from point 0 in the frame of course (deg).
+V vec(double lat0, double lon0, double lat1, double lon1, double course) {
+    const double no = (lat1 - lat0) * 111195.0;
+    const double ea = (pmod(lon1 - lon0 + 180, 360) - 180) * 111195.0 * std::cos((lat0 + lat1) / 2 * RAD);
+    const double c = course * RAD;
+    return {no * std::cos(c) + ea * std::sin(c), -no * std::sin(c) + ea * std::cos(c)};
+}
+struct Send { double t; int mode, choice; double lat, lon, brg; };
+struct Entry {
+    double loss, dur, dloss, e_al, e_cr, spread, r5, r4, b;
+    int nrep, src_n, src_gap;  // src_gap: source fixes dropped by Dist::lost (-1: not reached)
+    bool long_, gap_unscored;  // gap_unscored: fewer than 3 left after that drop
+};
+Entry decompose(const std::vector<Send>& s, size_t i, size_t j, int nrep, const std::vector<Row>& rows, const Dist& wd) {
+    size_t k3 = i;
+    while (s[k3].choice != 3) ++k3;
+    const double t_loss = s[i].t, t_last = s[j].t, t_ret = s[j + 1].t;
+    Entry e = {t_loss, t_last - t_loss, wd.d(t_loss, t_last, false), NAN, NAN, NAN, NAN, NAN, NAN, nrep, -1, -1, false,
+               false};
+    e.long_ = (!std::isnan(e.dloss) && e.dloss >= 500) || e.dur >= 40;
+    const Frame fr(s[k3].lat, s[k3].lon);
+    const bool has_dr = s[j].choice == 3;
+    const V dr_last = fr.xy(s[j].lat, s[j].lon);
+    // runs(): the contiguous (gaps <= 2.5 s) fixes recorded after t_last, within 35 s.
+    std::vector<Row> post;
+    const size_t ib = size_t(std::upper_bound(rows.begin(), rows.end(), t_last,
+                                              [](double x, const Row& a) { return x < a.t; }) - rows.begin());
+    for (size_t k = ib; k < rows.size() && (post.empty() || rows[k].T - post.back().T <= 2.5) &&
+                        rows[k].T - rows[ib].T <= 35; ++k)
+        post.push_back(rows[k]);
+    // R4: the first fixes (the scorer's reference, <= 1.5 s extrapolation).
+    double plat = 0, plon = 0, ph = 0;
+    const bool p = reference_at(rows, t_last, 1.5, &plat, &plon, &ph);
+    if (p && has_dr) e.r4 = vec(plat, plon, s[j].lat, s[j].lon, ph).x;
+    // R5: the screen jump to the first send after the return minus the
+    // unscaled wheel distance, with every wheel step between counted.
+    const double wa = wd.bad_at(t_last), wb = wd.bad_at(t_ret);
+    if (!std::isnan(wa) && !std::isnan(wb) && wb - wa <= 1e-9 && has_dr) {
+        const double course = !std::isnan(s[j].brg) ? s[j].brg : s[j + 1].brg;
+        if (!std::isnan(course))
+            e.r5 = vec(s[j].lat, s[j].lon, s[j + 1].lat, s[j + 1].lon, course).x - wd.d(t_last, t_ret, false);
+    }
+    if (post.empty() || !has_dr) return e;
+    // R_back at t_last.
+    std::vector<V> P;
+    for (size_t k = 0; k < post.size(); ++k) P.push_back(fr.xy(post[k].lat, post[k].lon));
+    const double T1 = post[0].T;
+    size_t m3 = 0;
+    while (m3 < post.size() && post[m3].T < T1 + 3) ++m3;
+    V ext = {0, 0};
+    const bool has_ext = m3 && m3 < post.size() && unit(sub(P[0], P[m3]), &ext);  // backward beyond the first fix
+    std::vector<size_t> src;
+    for (size_t k = 0; k < post.size(); ++k)
+        if (post[k].qa && T1 + 5 <= post[k].T && post[k].T <= T1 + 20) src.push_back(k);
+    e.src_n = int(src.size());
+    // Review round 1 (Task 13): a source fix whose wheel distance from t_last
+    // is not fully counted (Dist::lost) would walk back too short or too far;
+    // it is dropped. With fewer than 3 left the outage is not scored.
+    size_t kept = 0;
+    for (size_t n = 0; n < src.size(); ++n)
+        if (!wd.lost(t_last, post[src[n]].T)) src[kept++] = src[n];
+    e.src_gap = int(src.size() - kept);
+    e.gap_unscored = has_ext && src.size() >= 3 && kept < 3;
+    src.resize(kept);
+    if (!has_ext || src.size() < 3) return e;
+    std::vector<double> alb, crb, qx, qy;
+    std::vector<V> us;
+    for (size_t n = 0; n < src.size(); ++n) {
+        const double D = wd.d(t_last, post[src[n]].T, true);
+        if (std::isnan(D)) continue;
+        V u;
+        const V q = walk(P, long(src[n]), D, ext, true, &u);
+        const V c = comp(sub(dr_last, q), u);
+        alb.push_back(c.x); crb.push_back(c.y); qx.push_back(q.x); qy.push_back(q.y); us.push_back(u);
+    }
+    if (alb.empty()) return e;
+    e.e_al = med(alb);
+    e.e_cr = med(crb);
+    e.spread = *std::max_element(alb.begin(), alb.end()) - *std::min_element(alb.begin(), alb.end());
+    const V qm = {med(qx), med(qy)}, um = us[us.size() / 2];
+    // b_m: the geometric Bexit of ex2.py:429, R_first - R_back (+ = first fixes
+    // ahead). Not the "B" of opus2/REPORT.md, which is an2.py:47's
+    // e_back_al - r4_al; do not compare the two.
+    if (p) e.b = comp(sub(fr.xy(plat, plon), qm), um).x;
+    return e;
+}
+std::string text(size_t n) { return std::to_string(n); }
+// The report keys "real_outage_back" and "real_outage_back_summary", each
+// followed by a comma. Outages (ex2.py outages): a run of mode-0 sends with
+// gaps < 2.5 s, at least 3 replaced (choice 3), between mode-1/2 sends at
+// most 2.5 s away.
+std::string report(const Input& in, const std::vector<SendRecord>& records) {
+    std::vector<Send> s;
+    for (size_t i = 0; i < records.size(); ++i) {
+        const uint8_t* b = records[i].outgoing;
+        const Send x = {records[i].t * 1e-9, records[i].mode, records[i].choice, int32_t(get32(b + 8)) / 1e7,
+                        int32_t(get32(b + 12)) / 1e7, b[40] ? int32_t(get32(b + 44)) / 1e6 : NAN};
+        s.push_back(x);
+    }
+    const Dist wd(in.wheel_raw);
+    const std::vector<Row> rows = track(in, wd);
+    std::vector<Entry> es;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i].mode != 0) { ++i; continue; }
+        size_t j = i;
+        while (j + 1 < s.size() && s[j + 1].mode == 0 && s[j + 1].t - s[j].t < 2.5) ++j;
+        int nrep = 0;
+        for (size_t k = i; k <= j; ++k) nrep += s[k].choice == 3;
+        if (nrep >= 3 && i > 0 && j + 1 < s.size() && (s[i - 1].mode == 1 || s[i - 1].mode == 2) &&
+            (s[j + 1].mode == 1 || s[j + 1].mode == 2) && s[i].t - s[i - 1].t < 2.5 && s[j + 1].t - s[j].t < 2.5)
+            es.push_back(decompose(s, i, j, nrep, rows, wd));
+        i = j + 1;
+    }
+    std::string list;
+    size_t n[2] = {0, 0}, rback[2] = {0, 0}, ahead[2] = {0, 0}, back5[2] = {0, 0}, r5_n = 0;
+    size_t gap_src[2] = {0, 0}, gap_unscored[2] = {0, 0};
+    std::vector<double> abs_al[2], abs_r4[2];
+    for (size_t i = 0; i < es.size(); ++i) {
+        const Entry& e = es[i];
+        list += std::string(i ? "," : "") + "{\"loss_s\":" + num(e.loss) + ",\"dur_s\":" + num(e.dur) +
+                ",\"nrep\":" + text(e.nrep) + ",\"long\":" + (e.long_ ? "1" : "0") + ",\"dloss_m\":" + num(e.dloss) +
+                ",\"e_back_al_m\":" + num(e.e_al) + ",\"e_back_cr_m\":" + num(e.e_cr) +
+                ",\"e_back_spread_m\":" + num(e.spread) + ",\"src_n\":" +
+                (e.src_n >= 0 ? text(e.src_n) : std::string("null")) + ",\"r5_al_m\":" + num(e.r5) +
+                ",\"r4_al_m\":" + num(e.r4) + ",\"b_m\":" + num(e.b) +
+                ",\"src_gap_n\":" + (e.src_gap >= 0 ? text(e.src_gap) : std::string("null")) + "}";
+        for (int g = 0; g < 2; ++g) {
+            if (g && !e.long_) continue;
+            ++n[g];
+            if (!std::isnan(e.e_al)) { ++rback[g]; abs_al[g].push_back(std::fabs(e.e_al)); ahead[g] += e.e_al >= 5; }
+            if (!std::isnan(e.r5)) back5[g] += e.r5 <= -5;
+            if (!std::isnan(e.r4)) abs_r4[g].push_back(std::fabs(e.r4));
+            if (e.src_gap > 0) gap_src[g] += size_t(e.src_gap);
+            gap_unscored[g] += e.gap_unscored;
+        }
+        r5_n += !std::isnan(e.r5);
+    }
+    return "\"real_outage_back\":[" + list + "],\"real_outage_back_summary\":{\"n_all\":" + text(n[0]) +
+           ",\"n_long\":" + text(n[1]) + ",\"rback_n_all\":" + text(rback[0]) + ",\"rback_n_long\":" +
+           text(rback[1]) + ",\"rback_median_abs_al_m_all\":" + num(med(abs_al[0])) +
+           ",\"rback_median_abs_al_m_long\":" + num(med(abs_al[1])) + ",\"ahead5_all\":" + text(ahead[0]) +
+           ",\"ahead5_long\":" + text(ahead[1]) + ",\"r5_n\":" + text(r5_n) + ",\"r5_backward5_all\":" +
+           text(back5[0]) + ",\"r5_backward5_long\":" + text(back5[1]) + ",\"first_fix_median_abs_al_m_all\":" +
+           num(med(abs_r4[0])) + ",\"first_fix_median_abs_al_m_long\":" + num(med(abs_r4[1])) +
+           ",\"src_gap_n_all\":" + text(gap_src[0]) + ",\"src_gap_n_long\":" + text(gap_src[1]) +
+           ",\"rback_gap_unscored_all\":" + text(gap_unscored[0]) + ",\"rback_gap_unscored_long\":" +
+           text(gap_unscored[1]) + "},";
+}
+} // namespace outage_back
 
 } // namespace
 
@@ -1871,6 +2306,7 @@ int main(int argc, char** argv) {
     opt.garage_reference = true;
     opt.old_names = false;
     opt.t30_pre = true;
+    opt.wheel_scale = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1991,6 +2427,17 @@ int main(int argc, char** argv) {
             opt.position_shift = v == "on";
         }
         else if (a == "--shift-out" && more) opt.shift_out = argv[++i];
+        else if (a == "--wheel-scale" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.wheel_scale = v == "on";
+        }
+        else if (a == "--wheel-scale-store" && more) opt.wheel_scale_store = argv[++i];
+        else if (a == "--wheel-factor" && more) {
+            char* end = 0;
+            g_wheel_factor = strtod(argv[++i], &end);
+            if (end == argv[i] || *end || !(g_wheel_factor >= 0.9 && g_wheel_factor <= 1.1)) { usage(); return 2; }
+        }
         else if (a == "--wheel-evidence" && more) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") usage();
@@ -2078,6 +2525,14 @@ int main(int argc, char** argv) {
     }
     nav.set_low_speed_gyro(opt.low_gyro);
     nav.set_position_shift(opt.position_shift);
+    // runtime.cpp: the wheel scale store is read once at the worker start,
+    // before the first enqueue; no store: a car without one.
+    N::WheelScaleState ws_state = N::wheel_scale_initial();
+    R::WheelScaleLoad ws_load = R::WS_LOAD_MISSING;
+    if (opt.wheel_scale && !opt.wheel_scale_store.empty())
+        ws_load = R::wheel_scale_load_at(opt.wheel_scale_store.c_str(), &ws_state, &ws_loaded_writes);
+    nav.wheel_scale_begin(opt.wheel_scale, ws_state);
+    ws_keeper.begin(journal, opt.wheel_scale, ws_load, ws_state, ws_loaded_writes);
     if (!opt.record_out.empty()) {
         record_on = true;
         record.set_model(N::research_model_profile());
@@ -2396,6 +2851,24 @@ int main(int argc, char** argv) {
          ",\"return_track_error_m\":" + track_error + ",\"return_sent_jump_m\":" +
          (return_sent.empty() ? std::string("null") : stat_json(stat(return_sent))) + "},";
     j += "\"real_outage_list\":[" + outage_list + "],";
+    j += outage_back::report(in, sends);
+    if (opt.wheel_scale) {
+        const N::WheelScaleCounts& c = nav.wheel_scale().counts();
+        char text[512];
+        snprintf(text, sizeof text, "\"wheel_scale\":{\"load\":\"%s\",\"k_start\":%.6f,\"k_end\":%.6f,"
+                 "\"accepted_m\":%.1f,\"pairs\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu],"
+                 "\"blocks\":{\"merged\":%u,\"held\":%u,\"dropped_range\":%u,\"dropped_screen\":%u,"
+                 "\"fired\":%u},\"writes\":%lu,\"store_failed\":%u},",
+                 R::wheel_scale_load_name(ws_load), ws_state.k, nav.wheel_scale().k(), c.accepted_w_m,
+                 (unsigned long)c.accepted, (unsigned long)c.untimed, (unsigned long)c.gate[0],
+                 (unsigned long)c.gate[1], (unsigned long)c.gate[2], (unsigned long)c.gate[3],
+                 (unsigned long)c.gate[4], (unsigned long)c.gate[5], (unsigned long)c.gate[6],
+                 (unsigned long)c.gate[7], (unsigned long)c.gate[8], (unsigned long)c.gate[9],
+                 ws_blocks[N::WS_MERGED], ws_blocks[N::WS_HELD], ws_blocks[N::WS_DROPPED_RANGE],
+                 ws_blocks[N::WS_DROPPED_SCREEN], ws_blocks[N::WS_FIRED],
+                 (unsigned long)(ws_keeper.writes() - ws_loaded_writes), ws_keeper.failures());
+        j += text;
+    }
     j += "\"worst_margin\":[";
     for (size_t i = 0; i < worst.size() && i < 5; ++i)
         j += std::string(i ? "," : "") + "{\"t0_s\":" + num(worst[i].t0) + ",\"d_s\":" + num(worst[i].d) +

@@ -21,6 +21,9 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 BOOT = '01234567-1234-1234-1234-0123456789ab\n'
 TOUCH = '/data_persist/oem-aa-mod/libpatch-blmjciaapa.so'
+# The collector journal's owner after the privilege drop (uid 1001). tests/gates/g7_cmu_emulation.py
+# sets this False: under PRoot it cannot be observed (D5 there).
+CHECK_COLLECTOR_OWNER = True
 
 MOUNT = '''#!/bin/sh
 [ "$1" = -o ] || exit 91
@@ -878,7 +881,9 @@ def main():
         # vehicle DBus/SMDB is expected here; it must still start/stop its journal.
         run('/data_persist/mx5-aa-dr/mx5dr-collector --session-seconds 1')
         journal = base / 'logs/collector.0.jsonl'
-        require(journal.is_file() and journal.stat().st_uid == 1001, 'Collector failed service ownership')
+        require(journal.is_file(), 'Collector journal missing')
+        if CHECK_COLLECTOR_OWNER:
+            require(journal.stat().st_uid == 1001, 'Collector failed service ownership')
         require('collector_boot' in journal.read_text(), 'Collector boot evidence missing')
         require('collector_stop' in journal.read_text(), 'Collector stop evidence missing')
         require(not usb.exists(), 'USB reappeared before persistent execution ended')

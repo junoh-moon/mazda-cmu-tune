@@ -140,7 +140,7 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 - 증명하지 않는 것: 바이너리 동작, 차량 로더 호환(G3/G4가 봄), 진입 파일의 출처·라이선스.
 
 ### G7 — 순정 BusyBox 하네스
-- `g7_cmu_emulation.py`: 추적된 `tests/packaging/cmu_emulation.py`의 주 흐름을 UID 0 컨테이너 없이 PRoot로 실행합니다. 바꾸는 것은 게스트 실행 방법뿐입니다(D1 chroot→PRoot, 시간 제한 900 s; D2 `/dev/null` 자리 파일; D3 PRoot 가짜 루트; D4 아카이브 소유자 비교에서 호스트 사용자를 0으로). 계정·소유권 회귀 모드는 실제 소유자 변경이 필요해 실행하지 않습니다. 약 10~20분.
+- `g7_cmu_emulation.py`: 추적된 `tests/packaging/cmu_emulation.py`의 주 흐름을 UID 0 컨테이너 없이 PRoot로 실행합니다. 바꾸는 것은 게스트 실행 방법뿐입니다(D1 chroot→PRoot, 시간 제한 900 s; D2 `/dev/null` 자리 파일; D3 PRoot 가짜 루트; D4 아카이브 소유자 비교에서 호스트 사용자를 0으로; D5 collector 기록 파일은 있어야 하지만 권한을 내린 뒤의 소유자(uid 1001)는 확인하지 않음). PRoot는 setuid를 흉내만 내므로 게스트가 만든 파일은 모두 호스트 사용자 소유이고, 그 소유자 확인은 이 환경에서 관찰할 수 없어 뺐습니다. collector는 계정 조회나 setgroups·setgid·setuid가 실패하면 기록 파일을 열기 전에 77로 끝나므로, 기록 파일과 그 시작·정지 기록이 권한을 내리는 경로가 실행되었음을 보입니다. 소유자 자체는 실제 root(UID 0 컨테이너)에서 `cmu_emulation.py`로만 확인되며, 이를 돌리는 자동 게이트는 없습니다. 계정·소유권 회귀 모드는 실제 소유자 변경이 필요해 실행하지 않습니다. 약 10~20분.
 - `g7_multiboot.py`: beta.17 릴리즈의 다중 부팅 시험(persist_sim)을 옮긴 것입니다. 설치·첫 부팅 차단, 확인된 제품 부팅, 같은 부팅 재선택 거부, 연속 SM 리셋 2회 차단, 메뉴 3 내보내기·메뉴 1 재활성화와 증거 보존, 수습 차단, 확인 없는 짧은 부팅 3회 차단, 다른 도구의 sm.conf 편집 표시와 순정 전환, 멈춘 가드의 15 s 상한, 메뉴 4의 바이트 단위 복원. 약 10분.
 - `g7_menus.py`: 메뉴 7~12 토글(목록은 `--toggles`/`MX5DR_GATE_TOGGLES`, 기본은 beta.17 목록). 미설치 시 변화 없음, 다른 숫자 입력은 취소, 같은 숫자 두 번이면 표식이 뒤집히고 임시 파일이 남지 않음, 다시 하면 원래대로, 디렉터리 표식은 보고하고 그대로 둠. 표식의 뜻(어느 상태가 켬인지)은 여기서 보지 않습니다(G8이 설치기 규칙을 봄). 약 5분.
 - `g7_touch.py --scenario A|B`: 터치 모드(libpatch) 호환 시험을 옮긴 것입니다. 차량의 sm.conf·sm_WCP.conf·autostart·version.ini와 oem-aa-mod로 복제를 만들고 서비스별 preload 사슬, 우리 토큰 3개를 빼면 차량 파일과 바이트 동일, 일반·WCP 분기, 터치 모드 편집 뒤 순정 전환과 메뉴 1 재채택, 차단, 메뉴 4 복원을 봅니다. `MX5DR_VEHICLE_EXPORT`와 `MX5DR_LIBPATCH_DIR`가 없으면 SKIP. 각 약 5분.
@@ -149,7 +149,7 @@ G13(열린 CONFIRMED 결함 0), G14(독립 검토 2라운드), G15(문서)는 �
 
 ### G8 — `g8_upgrade.py` (직전 공개 ZIP → 후보)
 - 증명: 직전 ZIP(기본 beta.17, sha256 확인)으로 메뉴 1·5·제품 부팅·메뉴 2, 직전 ZIP 자신의 메뉴로 표식 설정, 작성한 직전 부팅 토큰·워커 부팅 파일·40 MiB 시절의 옛 trace(17 MiB × 3과 trace.3) 위에 후보 ZIP 메뉴 1 → 메뉴 5 → 제품 부팅(일반·WCP) → 메뉴 2. 설치 rc 0, pending 없음, 설치 파일이 후보, `--cleared` 표식 해제, 토큰 제거(`--token-cleared`), trace 정리(`--trace-cleanup`), 순정 파일 바이트 동일(autostart는 소유 블록 제거 후), 수습 상태, 세 preload를 가진 trial, 확인, NO 줄 없음.
-- 직전 ZIP의 메뉴가 만든 표식은 `--cleared`로 확인합니다. 메뉴 11이 있던 판에서 업그레이드할 때는 `bt-off`도 확인합니다. 릴리스 설정 `--trace-cleanup no`는 예전 trace의 보존을 확인합니다. `--token-cleared`의 기본값은 `yes`이며, 토큰을 보존하던 beta.17을 후보로 시험할 때는 `no`를 지정하십시오.
+- 직전 ZIP의 메뉴가 만든 표식은 `--cleared`로 확인합니다. 메뉴 11이 있던 판에서 업그레이드할 때는 `bt-off`도 확인합니다. 직전 ZIP에 메뉴가 없는 표식은 그 업그레이드에서 생길 수 없으므로 확인 목록에서 빠지며 SKIP으로 남지 않습니다(1.0.25에는 메뉴 11이 없습니다. 메뉴 1이 옛 `bt-off`를 지우는 것은 `tests/packaging/test_phone_imu_install.py`가 봅니다). 릴리스 설정 `--trace-cleanup no`는 예전 trace의 보존을 확인합니다. `--token-cleared`의 기본값은 `yes`이며, 토큰을 보존하던 beta.17을 후보로 시험할 때는 `no`를 지정하십시오.
 - 실행: `make gate-g8 GATE_CANDIDATE=후보.zip GATE_G8_FLAGS='...'`. 약 5~8분.
 - 증명하지 않는 것: 직전 버전이 실제 차량에서 남긴 상태 전부(실제 trace 내용, collector 상태), 런타임의 첫 부팅 동작.
 

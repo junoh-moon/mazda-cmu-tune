@@ -15,7 +15,10 @@ Phases (stock-BusyBox replica, see emu.py):
  3. USB swapped to the candidate: menu 1, then the checks below, menu 5,
     product boot (normal and WCP branch), menu 2 GO.
 Checks: install rc 0 and persistent; no pending transaction; owner switches
-listed in --cleared are gone; previous-product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
+listed in --cleared are gone (only those the previous ZIP has a menu for: a
+switch it cannot set cannot exist on that upgrade path, so it is not in the
+check list; e.g. 1.0.25 has no menu 11, and test_phone_imu_install.py covers
+menu 1 removing an old bt-off); previous-product-boot token removed (--token-cleared; beta.17's installer keeps it); trace cleanup (--trace-cleanup, default skip);
 every stock file byte-identical (autostart: after removing the owned blocks);
 state fenced to the installing boot; product boot with all three
 preloads; GO.
@@ -45,6 +48,10 @@ def main():
     ap.add_argument('--trace-cleanup', default=os.environ.get('MX5DR_GATE_TRACE_CLEANUP', 'skip'),
                     choices=('skip', 'yes', 'no'))
     a = ap.parse_args()
+    cleared = [x for x in a.cleared.split(',') if x]
+    unknown = sorted(set(cleared) - set(TOGGLES.values()))
+    if unknown:
+        ap.error('--cleared names no owner switch: ' + ','.join(unknown))
     if not a.previous or not a.candidate:
         emu.skip('--previous and --candidate (or MX5DR_GATE_PREVIOUS/MX5DR_GATE_CANDIDATE) are required')
     stock, proot, qemu, work = emu.environment()
@@ -72,10 +79,12 @@ def main():
 
     r.emit('\n#### 2. Owner switches with the previous menus, tokens, old trace files')
     prev_menu = (prev / 'trial').read_text()
+    settable = set()
     for digit, name in TOGGLES.items():
         if f'{digit}) if ! ' not in prev_menu:
-            r.emit(f'(previous ZIP has no menu {digit}; {name} not set)')
+            r.emit(f'(previous ZIP has no menu {digit}: {name} cannot exist on this upgrade, not in the check list)')
             continue
+        settable.add(name)
         marker = r.base / name
         if marker.exists():
             continue
@@ -101,11 +110,9 @@ def main():
     r.check('no pending transaction left', not (r.base / 'pending').exists())
     r.check('installed bundle is the candidate',
             (r.base / 'libmx5dr.so').read_bytes() == (cand / 'libmx5dr.so').read_bytes())
-    for name in [x for x in a.cleared.split(',') if x]:
-        if before_markers.get(name):
-            r.check(f'owner switch {name} cleared by menu 1', not (r.base / name).exists())
-        else:
-            r.skipped(f'owner switch {name} cleared by menu 1', 'the previous ZIP could not set it')
+    for name in cleared:
+        if name in settable:
+            r.check(f'owner switch {name} cleared by menu 1', before_markers[name] and not (r.base / name).exists())
     if a.token_cleared == 'skip':
         r.skipped('previous-product-boot token removed', '--token-cleared skip')
     else:

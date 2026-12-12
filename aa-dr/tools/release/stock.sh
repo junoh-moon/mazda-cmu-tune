@@ -8,7 +8,9 @@
 # decoder's display drop), the shim in the real BLM (blm), the joined daemon + BLM + receiver
 # chain (e2e) and the ARM daemon under qemu-user (daemon-arm). Each gate writes
 # WORK/evidence/stock-NAME.txt; WORK/evidence/stock-summary.txt lists every
-# gate with its exit code. A skipped gate (exit 77) fails the stage.
+# gate with its exit code and skip count. A skipped gate (exit 77) fails the
+# stage, and so does a skipped check inside a gate that exits 0 (host-lib.sh:
+# G7's SKIP-CHECK, emu.py's CHECK SKIP; AGENTS.md rule 5).
 #   sh tools/release/stock.sh [WORK]
 # Inputs: MX5DR_STOCK_ROOT, MX5DR_PROOT, QEMU_ARM, MX5DR_LIBPATCH_DIR
 # (oem-aa-mod 0.9.1 folder), MX5DR_VEHICLE_EXPORT (private, touch/menu-6 gates),
@@ -21,6 +23,7 @@
 # WAA_CAR_PROFILE supplies the car profile to BLM and e2e, and WAA_LIBPATCH_CONF
 # supplies the car's libpatch configuration to BLM's recovery cases.
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/common.sh"
+. "$REL_TOOLS/host-lib.sh"
 rel_work "${1:-}"
 stage_begin stock
 need MX5DR_STOCK_ROOT; need REL_PREVIOUS_TAG; need REL_PREVIOUS_SHA256; need MX5DR_LIBPATCH
@@ -45,11 +48,14 @@ gate() {  # gate NAME CMD...
     name=$1; shift
     wait_load
     echo "== $name start $(date -u +%H:%M:%SZ)"
-    MX5DR_GATE_WORK=$WORK/gates/$name "$@" > "$WORK/evidence/stock-$name.txt" 2>&1
+    f=$WORK/evidence/stock-$name.txt
+    MX5DR_GATE_WORK=$WORK/gates/$name "$@" > "$f" 2>&1
     e=$?
-    echo "$name exit=$e $(grep -E '^SUMMARY|^G[0-9]+:|PASS|^SKIP' "$WORK/evidence/stock-$name.txt" | tail -1)" | tee -a "$summary"
+    last=$(grep -E '^SUMMARY|^G[0-9]+:|PASS|^SKIP' "$f" | tail -1)
+    sk=$(aadr_skips "$f" "$name"); printf '%s\n' "$sk" >> "$f"
+    echo "$name exit=$e skips=$(printf '%s\n' "$sk" | sed -n '1s/.* skips: //p') $last" | tee -a "$summary"
     evidence "stock-$name.txt"
-    [ "$e" = 0 ] || rc=1
+    [ "$e" = 0 ] && [ "$sk" = "$name skips: 0" ] || rc=1
 }
 gate g7-cmu-emulation python3 "$GATES"/g7_cmu_emulation.py --bundle "$cand"
 gate g7-multiboot python3 "$GATES"/g7_multiboot.py --bundle "$cand"

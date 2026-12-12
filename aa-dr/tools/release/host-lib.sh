@@ -1,7 +1,7 @@
 # shellcheck shell=sh
-# Sourced by host.sh (and the MacBook mirror of the release host stage): the private inputs that let
-# the AA DR `make test` run without a skip, and the skip count that fails the stage
-# (AGENTS.md "Tests come first", rule 5: a skipped test is a failed test).
+# Sourced by host.sh (and the MacBook mirror of the release host stage) for the private inputs that let
+# the AA DR `make test` run without a skip, and by host.sh, arm.sh and stock.sh for the one skip count
+# that fails each stage (AGENTS.md "Tests come first", rule 5: a skipped test is a failed test).
 
 # aadr_test_inputs DIR: export the inputs the merge gate gives the AA DR suites, unpacked under DIR:
 # pyosmium from the MX5DR_PYOSMIUM wheel; trips 2, 3, 4 and 6 from the car uploads beside
@@ -29,15 +29,17 @@ aadr_test_inputs() {
     fi
 }
 
-# aadr_skips FILE: the AA DR skips in a `make test` log, in the shapes the merge gate counts
-# (k3s-job.sh skip_summary: unittest "OK (skipped=N)" / "FAILED (..., skipped=N)", lines starting
-# "skip ", "skip:", "SKIP", "CHECK SKIP:") and the Makefile's "...: ... skipped" notes. Prints
-# "AA DR skips: N", then each skip as a "FAIL skip: " line (the release summary collects those).
+# aadr_skips FILE [NAME]: the skips in a test log, in the shapes the merge gate counts (k3s-job.sh
+# skip_summary: unittest "OK (skipped=N)" / "FAILED (..., skipped=N)", lines starting "skip ", "skip:",
+# "SKIP", "CHECK SKIP:"), the Makefile's "...: ... skipped" notes, the "; SKIP ..." of a test that
+# passed its other parts and exits 77 (tests/navigation/test_channel.cpp, which the Makefile and the
+# ARM suite accept) and G7's "SKIP-CHECK". Prints "NAME skips: N" (NAME defaults to AA DR), then each
+# skip as a "FAIL skip: " line (the release summary collects those).
 aadr_skips() {
+    skip_re='^(skip[ :]|SKIP[ :]|CHECK SKIP:|SKIP-CHECK)|; SKIP[ :]|^[A-Za-z0-9_.-]+: .* skipped$'
     n=$(grep -aE '^(OK|FAILED) \([^)]*skipped=[0-9]+[^)]*\)$' "$1" | grep -oE 'skipped=[0-9]+' |
         awk -F= '{s+=$2} END {print s+0}')
-    m=$(grep -aE '^(skip[ :]|SKIP[ :]|CHECK SKIP:)|^[A-Za-z0-9_.-]+: .* skipped$' "$1" | grep -vc ' \.\.\. ok$')
-    echo "AA DR skips: $((n + m))"
-    grep -aE " \.\.\. skipped '|^(skip[ :]|SKIP[ :]|CHECK SKIP:)|^[A-Za-z0-9_.-]+: .* skipped$" "$1" |
-        grep -v ' \.\.\. ok$' | sed 's/^/FAIL skip: /'
+    m=$(grep -aE "$skip_re" "$1" | grep -vc ' \.\.\. ok$')
+    echo "${2:-AA DR} skips: $((n + m))"
+    grep -aE " \.\.\. skipped '|$skip_re" "$1" | grep -v ' \.\.\. ok$' | sed 's/^/FAIL skip: /'
 }

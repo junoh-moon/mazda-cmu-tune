@@ -63,43 +63,52 @@ def check_stock_inputs(env):
               f'check reports the wireless input {name}')
 
 
+def stock_run(tmp, says=None):
+    """Run the real stock stage (aa-dr/tools/release/stock.sh) in a release work folder under TMP. Only the
+    gate programs are fixtures: each exits 0, unless SAYS maps its gate script name to (exit code, lines)."""
+    work = Path(tmp)
+    src = work / 'mono/aa-dr'
+    says = says or {}
+
+    def fixture(root, name, contents, executable=False):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+        if executable:
+            path.chmod(0o755)
+
+    def gate(name):
+        code, lines = says.get(name, (0, ''))
+        return 'print(%r)\nraise SystemExit(%d)\n' % (lines, code)
+
+    (work / 'source').symlink_to(src)
+    fixture(work, 'release.env', 'TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
+    fixture(work, 'previous/mazda-aa-dr-v1.zip', 'fixture')
+    for name in ('g7_cmu_emulation', 'g7_multiboot', 'g7_menus', 'g7_touch',
+                 'g8_upgrade', 'g16_rollback', 'g9_powerloss'):
+        fixture(src, f'tests/gates/{name}.py', gate(name))
+    for name in ('aacfix/run.sh', 'receiver/run.sh', 'vwin/run.sh', 'ping/run.sh',
+                 'vpudec/run.sh', 'blm/run.sh', 'e2e/run.sh', 'daemon/run_arm.sh'):
+        fixture(src.parent, f'waa/tests/{name}', 'exit 0\n')
+    fixture(src, 'tests/packaging/replica_clean_uninstall.py', gate('replica_clean_uninstall'))
+    fixture(src.parent, 'waa/tests/e2e/boot_powercut.py', gate('boot_powercut'))
+    fixture(src, 'tools/build_arm.py', 'raise SystemExit(0)\n')
+    fixture(src, 'tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc', 'exit 0\n', True)
+    fixture(work, 'qemu-arm', '#!/bin/sh\nexit 0\n', True)
+    env = dict(os.environ, QEMU_ARM=str(work / 'qemu-arm'), REL_MAX_LOAD='1000',
+               REL_ALLOW_SKIP='g7-cmu-emulation', MX5DR_STOCK_ROOT=tmp, MX5DR_PROOT=tmp,
+               MX5DR_VEHICLE_EXPORT=tmp, MX5DR_LIBPATCH=tmp, MX5DR_LIBPATCH_DIR=tmp,
+               WAA_CAR_PROFILE=tmp, WAA_LIBPATCH_CONF=tmp,
+               REL_PREVIOUS_TAG='v1', REL_PREVIOUS_SHA256=hashlib.sha256(b'fixture').hexdigest())
+    run = subprocess.run(['sh', str(ROOT / 'aa-dr/tools/release/stock.sh'), tmp],
+                         env=env, capture_output=True, text=True, timeout=30)
+    summary = (work / 'evidence/stock-summary.txt').read_text().splitlines()
+    return run, summary, work
+
+
 def check_stock_skip():
-    # Only the gate programs are fixtures. Exercise the real stock stage's
-    # exit status with an otherwise successful stock run.
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        src = work / 'mono/aa-dr'
-
-        def fixture(root, name, contents, executable=False):
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(contents)
-            if executable:
-                path.chmod(0o755)
-
-        (work / 'source').symlink_to(src)
-        fixture(work, 'release.env', 'TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
-        fixture(work, 'previous/mazda-aa-dr-v1.zip', 'fixture')
-        for name in ('g7_cmu_emulation', 'g7_multiboot', 'g7_menus', 'g7_touch',
-                     'g8_upgrade', 'g16_rollback', 'g9_powerloss'):
-            code = 77 if name == 'g7_cmu_emulation' else 0
-            fixture(src, f'tests/gates/{name}.py', f'raise SystemExit({code})\n')
-        for name in ('aacfix/run.sh', 'receiver/run.sh', 'vwin/run.sh', 'ping/run.sh',
-                     'vpudec/run.sh', 'blm/run.sh', 'e2e/run.sh', 'daemon/run_arm.sh'):
-            fixture(src.parent, f'waa/tests/{name}', 'exit 0\n')
-        fixture(src, 'tests/packaging/replica_clean_uninstall.py', 'raise SystemExit(0)\n')
-        fixture(src.parent, 'waa/tests/e2e/boot_powercut.py', 'raise SystemExit(0)\n')
-        fixture(src, 'tools/build_arm.py', 'raise SystemExit(0)\n')
-        fixture(src, 'tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc', 'exit 0\n', True)
-        fixture(work, 'qemu-arm', '#!/bin/sh\nexit 0\n', True)
-        env = dict(os.environ, QEMU_ARM=str(work / 'qemu-arm'), REL_MAX_LOAD='1000',
-                   REL_ALLOW_SKIP='g7-cmu-emulation', MX5DR_STOCK_ROOT=tmp, MX5DR_PROOT=tmp,
-                   MX5DR_VEHICLE_EXPORT=tmp, MX5DR_LIBPATCH=tmp, MX5DR_LIBPATCH_DIR=tmp,
-                   WAA_CAR_PROFILE=tmp, WAA_LIBPATCH_CONF=tmp,
-                   REL_PREVIOUS_TAG='v1', REL_PREVIOUS_SHA256=hashlib.sha256(b'fixture').hexdigest())
-        run = subprocess.run(['sh', str(ROOT / 'aa-dr/tools/release/stock.sh'), tmp],
-                             env=env, capture_output=True, text=True, timeout=30)
-        summary = (work / 'evidence/stock-summary.txt').read_text().splitlines()
+        run, summary, work = stock_run(tmp, {'g7_cmu_emulation': (77, 'SKIP: fixture')})
         skipped = [line for line in summary if 'exit=77' in line]
         check(any(line.startswith('waa-boot-powercut exit=0 ') for line in summary),
               'stock runs the wireless ACC-cut gate')
@@ -107,6 +116,25 @@ def check_stock_skip():
               and skipped[0].startswith('g7-cmu-emulation exit=77')
               and sum(line.split()[1] == 'exit=0' for line in summary) == 17,
               f'a stock gate skip fails the stage even with REL_ALLOW_SKIP (rc {run.returncode})')
+    # AGENTS.md rule 5: a gate that exits 0 with a skipped check inside fails the stage too, in the
+    # shapes the gates print (G7's SKIP-CHECK, emu.py's CHECK SKIP); a gate's other lines are no skip
+    clean = {'g7_cmu_emulation': (0, 'prune=skipped (capture finish or export incomplete; logs kept on the CMU)\n'
+                                     'G7 cmu_emulation: PASS (main flow under PRoot, deviations D1-D5)'),
+             'g8_upgrade': (0, 'SUMMARY G8: 31/31 checks passed, 0 skipped')}
+    inside = {'g7_cmu_emulation': (0, 'SKIP-CHECK (not observable under PRoot): Collector failed service ownership\n'
+                                      'G7 cmu_emulation: PASS (main flow under PRoot, deviations D1-D4)'),
+              'g8_upgrade': (0, 'CHECK SKIP: owner switch bt-off cleared by menu 1 -- the previous ZIP could not set it\n'
+                                'SUMMARY G8: 30/30 checks passed, 1 skipped')}
+    for says, bad in ((clean, ()), (inside, ('g7-cmu-emulation', 'g8-upgrade'))):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, summary, work = stock_run(tmp, says)
+            flagged = [line.split()[0] for line in summary if 'skips=0' not in line.split()]
+            named = not bad or all('FAIL skip: ' + says[g][1].splitlines()[0] in (work / f'evidence/stock-{n}.txt').read_text()
+                                   for g, n in (('g7_cmu_emulation', 'g7-cmu-emulation'), ('g8_upgrade', 'g8-upgrade')))
+            check(run.returncode == (1 if bad else 0) and len(summary) == 18 and flagged == list(bad) and named,
+                  'the stock stage %s (rc %d, flagged %s)' % (
+                      'fails on a skipped check inside a gate that exits 0, and names it' if bad
+                      else 'passes gates whose lines only mention a skip', run.returncode, flagged))
 
 
 def check_tracked_g11():
@@ -551,17 +579,65 @@ def check_host_aadr_skips():
     cases = (('', 0),
              ("test_x (test_m.C.test_x) ... skipped 'private input missing'\nOK (skipped=1)", 1),
              ('SKIP LDS cold installer: set MX5DR_LDS_STOCK', 1),
-             ('replay_beta: MX5DR_TRIP_DIR unset; private trip replay skipped', 1))
+             ('replay_beta: MX5DR_TRIP_DIR unset; private trip replay skipped', 1),
+             # tests/navigation/test_channel.cpp: exit 77, which the Makefile accepts
+             ('motion codec/cursor passed; SKIP kernel socket integration: socket permission denied', 1),
+             ('side channel socket: event, empty, fault, credentials, no receiver, full queue passed', 0))
     for says, skips in cases:
         with tempfile.TemporaryDirectory() as tmp:
             run, aadr, work = host_run(tmp, says=says)
             evidence = (work / 'evidence/host-tests.txt').read_text()
             stage = (work / 'jobs/host.log').read_text()
-            named = says.splitlines()[0] if says else ''
+            named = says.splitlines()[0] if skips else ''
             check(run.returncode == (1 if skips else 0) and 'AA DR skips: %d' % skips in evidence
                   and (not named or (named in evidence and named in stage)),
                   'the host stage %s with %s (rc %d)' % ('fails and names the skip' if skips else 'passes',
-                                                         repr(named or 'no AA DR skip'), run.returncode))
+                                                         repr(says.splitlines()[0] if says else 'no AA DR skip'), run.returncode))
+
+
+def arm_run(tmp, says):
+    """Run the real ARM stage (aa-dr/tools/release/arm.sh) in a release work folder under TMP. Only the
+    ARM suite (tests/run_arm_all.sh, which prints SAYS and a clean timing line) and the AA install probe
+    are fixtures."""
+    work = Path(tmp)
+    src = work / 'mono/aa-dr'
+    for name, text in (('tests/run_arm_all.sh', 'printf "%s\\n" "$FIXTURE_SAYS"\n'
+                        'echo ARM_TIMING_RETRIES=0\necho ARM_TIMING_FAILED=0\n'),
+                       ('tests/adapter/run_aa_install_probe.sh', 'echo "AA install probe: PASS"\n'),
+                       ('tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-g++', 'exit 0\n')):
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text(text)
+        (src / name).chmod(0o755)
+    (work / 'source').symlink_to(src)
+    (work / 'release.env').write_text('TAG=v1\nCOMMIT=fixture\nREPO=fixture\n')
+    (work / 'qemu-arm').write_text('#!/bin/sh\nexit 0\n')
+    (work / 'qemu-arm').chmod(0o755)
+    env = dict(os.environ, QEMU_ARM=str(work / 'qemu-arm'), REL_MAX_LOAD='1000', MX5DR_STOCK_ROOT=tmp,
+               MX5DR_PROOT=tmp, MX5DR_LIBPATCH=tmp, MX5DR_LIBPATCH_091=tmp, FIXTURE_SAYS=says)
+    env.pop('MX5DR_ARM_SHARD', None)
+    run = subprocess.run(['sh', str(ROOT / 'aa-dr/tools/release/arm.sh'), tmp], env=env,
+                         capture_output=True, text=True, timeout=60)
+    return run, work
+
+
+def check_arm_skips():
+    # AGENTS.md rule 5: the ARM stage counts skips as the host stage does (one rule, host-lib.sh), so
+    # the ARM suite's own SKIP lines (tests/run_arm_all.sh) and the channel test's exit-77 line fail it
+    cases = (('', 0),
+             ('SKIP: AA install probe prerequisites are incomplete (see message above)', 1),
+             ('SKIP: AA install probe needs private MX5DR_AA_STOCK and MX5DR_LIBPATCH', 1),
+             ('motion codec/cursor passed; SKIP kernel socket integration: socket permission denied', 1),
+             ('raw parser -> motion codec -> navigation -> preview/adapter: 819 checks, 7 exactly-once sends', 0))
+    for says, skips in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            run, work = arm_run(tmp, says)
+            evidence = (work / 'evidence/arm-tests.txt').read_text()
+            stage = (work / 'jobs/arm.log').read_text()
+            named = 'FAIL skip: ' + says if skips else ''
+            check(run.returncode == (1 if skips else 0) and 'AA DR skips: %d' % skips in evidence
+                  and (not named or (named in evidence and named in stage)),
+                  'the ARM stage %s with %s (rc %d)' % ('fails and names the skip' if skips else 'passes',
+                                                       repr(says or 'no skip'), run.returncode))
 
 
 def main():
@@ -593,6 +669,7 @@ def main():
     check_host_arm_build()
     check_host_inputs()
     check_host_aadr_skips()
+    check_arm_skips()
     check_tunnel_refresh()
     check_tunnel_db_matches_the_build()
     check_osmium_not_a_problem()

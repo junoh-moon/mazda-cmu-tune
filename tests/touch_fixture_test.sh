@@ -2332,7 +2332,9 @@ printf '#!/bin/sh\necho "SYNC $(wc -l < "%s")" >> "%s"\n' "$LOG_U" "$DLOG" > "$F
 # the end of a run sums sm.conf (seconds on the car) before its last sync: a marker shows that order
 printf '#!/bin/sh\necho MD5 >> "%s"\nexec "%s" "$@"\n' "$DLOG" "$(command -v md5sum)" > "$F.ss/md5sum"; chmod +x "$F.ss/md5sum"
 if [ "$(PATH=$F.ss:$PATH "$SHELL_BIN" -c 'command -v sync')" != "$F.ss/sync" ]; then
-    echo "skip save sync: $SHELL_BIN runs sync internally"
+    # The host BusyBox runs sync inside the shell, where no PATH stub can see it; this order is
+    # checked by the sh and car runs of this file (release.sh runs all three).
+    echo "note save sync order: checked in the sh and car runs; $SHELL_BIN runs sync inside the shell"
 else
     PATH=$F.ss:$PATH touch_run 2 1 0
     ss_at=$(grep -n '^save: wireless=complete$' "$LOG_U" | cut -d: -f1)

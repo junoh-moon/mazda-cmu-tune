@@ -124,5 +124,64 @@ inline InstallResult apply(const Plan& plan, size_t page_size, const Ops& ops) {
     }
     return INSTALL_OK;
 }
+
+// Code words of the cold BLM itself (the FM hold, validation/FM_HOLD_2026-12-12.md).
+// A transaction of its own under the same lease, independent of apply() above:
+// every original word is compared before any page is touched (all or nothing),
+// then the pages become RW, the words are written and flushed, and RX returns.
+// A failure before RX is back restores every original word. Uses ops.protect and
+// ops.flush only.
+struct Word { uintptr_t address; uint32_t expected, replacement; };
+enum { WORD_CAPACITY=32 };
+inline InstallResult apply_words(const Word* words, unsigned count, size_t page_size, const Ops& ops) {
+    if(!words || !count || count>WORD_CAPACITY || page_size<64 || (page_size&(page_size-1)))
+        return INVALID_INSTALL_ARGUMENT;
+    uintptr_t pages[WORD_CAPACITY]; unsigned page_count=0, writable=0;
+    for(unsigned i=0;i<count;++i) {
+        if(!words[i].address || (words[i].address&3))return INVALID_INSTALL_ARGUMENT;
+        const uintptr_t page=words[i].address&~(uintptr_t(page_size)-1);
+        bool seen=false;
+        for(unsigned j=0;j<page_count;++j)if(pages[j]==page)seen=true;
+        if(!seen)pages[page_count++]=page;
+    }
+    for(unsigned i=0;i<count;++i)
+        if(*reinterpret_cast<volatile uint32_t*>(words[i].address)!=words[i].expected)
+            return ORIGINAL_BYTES_MISMATCH;
+    InstallResult result=INSTALL_OK;
+    for(;writable<page_count;++writable)
+        if(ops.protect(reinterpret_cast<void*>(pages[writable]),page_size,PROT_READ|PROT_WRITE,ops.user)) {
+            result=MEMORY_PROTECTION_FAILED;break;
+        }
+    const bool patched=result==INSTALL_OK;
+    if(patched)for(unsigned i=0;i<count;++i) {
+        *reinterpret_cast<volatile uint32_t*>(words[i].address)=words[i].replacement;
+        ops.flush(words[i].address,4,ops.user);
+    }
+    // Keep track of which pages are still writable, so rollback never writes RX.
+    bool rw[WORD_CAPACITY], safe=true;
+    for(unsigned i=0;i<page_count;++i)rw[i]=i<writable;
+    for(unsigned i=0;i<writable;++i) {
+        if(ops.protect(reinterpret_cast<void*>(pages[i]),page_size,PROT_READ|PROT_EXEC,ops.user)) {
+            result=MEMORY_PROTECTION_FAILED;
+        } else rw[i]=false;
+    }
+    if(result==INSTALL_OK)return INSTALL_OK;
+    if(patched) {
+        for(unsigned i=0;i<page_count;++i) {
+            if(!rw[i] && ops.protect(reinterpret_cast<void*>(pages[i]),page_size,PROT_READ|PROT_WRITE,ops.user)) {
+                safe=false;continue;
+            }
+            rw[i]=true;
+            for(unsigned j=0;j<count;++j) {
+                if((words[j].address&~(uintptr_t(page_size)-1))!=pages[i])continue;
+                *reinterpret_cast<volatile uint32_t*>(words[j].address)=words[j].expected;
+                ops.flush(words[j].address,4,ops.user);
+            }
+        }
+    }
+    for(unsigned i=0;i<page_count;++i)
+        if(rw[i] && ops.protect(reinterpret_cast<void*>(pages[i]),page_size,PROT_READ|PROT_EXEC,ops.user))safe=false;
+    return safe?result:RESTORE_FAILED_FATAL;
+}
 } } }
 #endif

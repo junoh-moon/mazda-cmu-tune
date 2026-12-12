@@ -355,7 +355,10 @@ class G3Rows(unittest.TestCase):
                        g3="CARRIED", prev="cccccccc", token_errno=0, mark_errno=-1)
             row.update(extra)
             return row
-        for row in (end(), end("written", "journal_failed"), end("mark_written", "audit_fault", token_errno=21, mark_errno=0)):
+        # validation/G3_AFTER_SAVE_LOGS_2026-12-11.md: "head" (heading, uncertainty,
+        # yaw end ms) is on the row when the heading was handed to the post-stop watch.
+        for row in (end(), end("written", "journal_failed"), end("mark_written", "audit_fault", token_errno=21, mark_errno=0),
+                    end(head=[200.0, 5.0, 3966160])):
             _, report = consume([boot(BOOT_A), row])
             self.assertNotIn("malformed_g3_row", codes(report), row)
         for row in (end("exploded"), dict(end(), token_errno=None), dict(end(), reason=None)):

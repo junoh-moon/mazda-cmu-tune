@@ -505,7 +505,9 @@ exit 0
 CS
 chmod +x "$F.cs/sync"; cp -p "$F/jci/sm/sm_WCP.conf" "$F.wcp"
 if [ "$(PATH=$F.cs:$PATH "$SHELL_BIN" -c 'command -v sync')" != "$F.cs/sync" ]; then
-    echo "skip concurrent edit: $SHELL_BIN runs sync internally"
+    # The host BusyBox runs sync inside the shell, where no PATH stub can see it; this case is
+    # checked by the sh and car runs of this file (release.sh runs all three).
+    echo "note concurrent edit: checked in the sh and car runs; $SHELL_BIN runs sync inside the shell"
 else
 o=$(PATH=$F.cs:$PATH menu 3)
 check 'concurrent edit: kept, ours put back, not called original' 'echo "$o" | grep -q "concurrent edit: /jci/sm/sm_WCP.conf" && echo "$o" | grep -q "could not put every file back (state foreign)" && grep -q "^# other tool" "$F/jci/sm/sm_WCP.conf" && same jci/sm/sm.conf && same jci/gui/framework/js/Websockets.js && [ -f "$PROB" ]'
@@ -1054,7 +1056,8 @@ if [ "$(PATH=$STUB:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$STUB/sleep" ];
     check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ ! -s "$STUB/ps.calls" ] && grep -q "^snapshot_uptime=180.00" "$log"'
     check 'no probation: per-core CPU at start, middle and snapshot' 'grep -qx "cpu_stat start 120.00 cpu0 60 0 30 400 3 0 1 0 0 0" "$log" && grep -q "^cpu_stat mid 150.00 cpu1 " "$log" && grep -q "^cpu_stat snapshot 180.00 cpu0 " "$log"'
 else
-    echo "skip profiler sleep check: $SHELL_BIN runs sleep internally"
+    # As the concurrent edit above: the sh and car runs check the sleep steps.
+    echo "note profiler sleep steps: checked in the sh and car runs; $SHELL_BIN runs sleep inside the shell"
 fi
 rm -f "$STUB/sleep" "$F/sleep.calls"
 

@@ -1078,7 +1078,7 @@ void g3_token_terminal(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,c
 // carries a heading recorded before the unobserved rest of this boot.
 // Without the garage carry, the earlier lazy-token terminal write.
 void g3_observation_end(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,const char* boot_id,
-                        const char* why) {
+                        const char* why,const mx5::runtime::G3StopHeading* head=0) {
   if(!g3.active() || !g3.garage()) { g3_token_terminal(j,g3,root,boot_id,why);return; }
   if(g3.observation_ended())return;   // once per worker (the fault path runs every turn)
   char dir[512];
@@ -1087,38 +1087,56 @@ void g3_observation_end(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,
   mx5::runtime::G3IoResult mark;
   const mx5::runtime::G3IoResult r=mx5::runtime::g3_observation_end_io(dir,boot_id,why,&g3,clock_ns(0),
                                                                         mx5::runtime::g3_realtime_s(),&mark);
-  g3.observation_end(j,clock_ns(0),why,r,&mark);
+  g3.observation_end(j,clock_ns(0),why,r,&mark,0,head);
 }
 // After a capture stop (SAVE LOGS, menus 4/6): the journal is closed; keep
 // reading the wheel stream and write the observation-end token only when the
 // car moves, the stream had a gap or went silent (G3AfterStop). Returns at
 // that write, when logs/ is gone (removal) or, in tests, after
 // g3_after_stop_limit_ns. No journal row: the token line names the reason.
+// head (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md): the heading at the
+// stop; while it can be followed in the raw yaw stream, movement does not end
+// the observation and the heading is stored once the car stands
+// (g3_after_stop_io).
+// journal_failed, or an audit fault at any time: the permanent faults end
+// the observation here as on any other turn (the stop spent
+// g3_observation_end's once-only guard, and the journal may fail only while
+// the capture closes). The end token, or the departure mark when it cannot
+// be written, and nothing is stored after it.
 template<class Receiver>
 void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root,const char* boot_id,
-                   const N::ModelProfile& model,const mx5::runtime::G3TokenWatch& boot_watch,uint64_t cutoff) {
+                   const N::ModelProfile& model,const mx5::runtime::G3TokenWatch& boot_watch,uint64_t cutoff,
+                   const mx5::runtime::G3StopHeading& head,bool journal_failed) {
   char dir[512];
   const int n=snprintf(dir,sizeof dir,"%s/logs",root);
   if(n<=0 || size_t(n)>=sizeof dir)return;
   mx5::runtime::G3AfterStop watch;
   const uint64_t begin=clock_ns(0);
   watch.start(begin,model.wheel_kmh_per_count,model.wheel_zero_kmh,&boot_watch,cutoff);
+  watch.follow(head,boot_watch);
+  if(head.ended && !watch.h.on)return;   // nothing left to watch for
   for(;;) {
     const uint64_t now=clock_ns(0);
     if(g3_after_stop_limit_ns && now-begin>=g3_after_stop_limit_ns)return;
     struct stat st;
     if(lstat(dir,&st) || !S_ISDIR(st.st_mode))return;
+    const char* fault=journal_failed?"journal_failed":__sync_fetch_and_add(&audit_fault,0)?"audit_fault":0;
+    if(fault) {
+      mx5::runtime::G3IoResult mark;
+      mx5::runtime::g3_observation_end_io(dir,boot_id,fault,&g3,now,mx5::runtime::g3_realtime_s(),&mark);
+      return;
+    }
     for(unsigned i=0;i<256;++i) {
       N::RawEvent e=N::RawEvent();N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
       const N::ReceiveResult r=motion.receive(&e,&d);
       if(r==N::CHANNEL_EMPTY)break;
-      if(r==N::CHANNEL_EVENT && e.kind==N::WHEELS)watch.wheel(e.received_ns,e.raw);
+      if(r==N::CHANNEL_FAULT)watch.fault();
+      if(r!=N::CHANNEL_EVENT)continue;
+      if(e.kind==N::WHEELS)watch.wheel(e.received_ns,e.raw);
+      watch.turn(e);
     }
-    if(const char* why=watch.check(clock_ns(0))) {
-      mx5::runtime::G3IoResult mark;
-      mx5::runtime::g3_observation_end_io(dir,boot_id,why,&g3,clock_ns(0),mx5::runtime::g3_realtime_s(),&mark);
+    if(mx5::runtime::g3_after_stop_io(dir,boot_id,&g3,&watch,clock_ns(0),mx5::runtime::g3_realtime_s(),&g3_mailbox))
       return;
-    }
     if(motion.wait_for_input(200)<0) { const struct timespec pause={0,200000000};nanosleep(&pause,0); }
   }
 }
@@ -1327,6 +1345,7 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
     }
     if(received==N::CHANNEL_FAULT) {
       flush_motion(j,batch);
+      if(watch)watch->fault();
       char line[1200];
       if(d.authenticated_decoded) {
         if(format_motion_rejected(line,sizeof line,d))j.line(line);
@@ -1770,13 +1789,21 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   const bool beta_declined=beta_requested && hook_installed && install_report.sessions_declined;
   const char* beta_boot_reason=!beta_requested?"not_requested":
       !hook_installed?"hook_not_installed":"adapter_opt_in";
+  // FM hold (validation/FM_HOLD_2026-12-12.md): applied, off (owner marker) or
+  // declined:<why>; not_attempted = the installer never reached its decision.
+  char fm_hold[80];
+  snprintf(fm_hold, sizeof fm_hold, "%s%s",
+           install_report.fm_hold==A::FM_HOLD_APPLIED ? "applied" :
+           install_report.fm_hold==A::FM_HOLD_OFF ? "off" : "declined:",
+           install_report.fm_hold==A::FM_HOLD_DECLINED ? A::install_result_name(install_report.fm_hold_reason) :
+           install_report.fm_hold==A::FM_HOLD_NOT_ATTEMPTED ? "not_attempted" : "");
   snprintf(line, sizeof line,
            "{\"kind\":\"boot\",\"schema\":1,\"pid\":%ld,\"mono_ns\":%llu,"
            "\"boot_id\":\"%s\","
            "\"mode\":%u,\"install\":\"%s\",\"assist_ready\":false,\"assist_"
            "block\":\"sensor_timing_quality_calibration_unverified\",\"wire_"
            "timestamp_modified\":false,"
-           "\"session_hooks\":\"%s\",\"journal_writer\":\"%s\",\"log_profile\":\"%s\",\"raw_window\":\"%s\","
+           "\"session_hooks\":\"%s\",\"fm_hold\":\"%s\",\"journal_writer\":\"%s\",\"log_profile\":\"%s\",\"raw_window\":\"%s\","
            "\"beta\":{\"mode\":\"%s\",\"enabled\":%s,\"reason\":\"%s\",\"session_fence\":\"%s\"},"
            "\"install_diag\":{\"stage\":%u,\"slot_offset\":%llu,\"expected_offset\":%llu,"
            "\"observed_offset\":%llu,\"owner\":\"%s\",\"symbol\":\"%s\"}}",
@@ -1784,6 +1811,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
            boot_result,
            !hook_installed ? "none"
                : install_report.sessions_declined ? "declined_third_party_interposer" : "observing",
+           fm_hold,
            journal_thread ? "thread" : "inline",
            quiet_profile ? "persistent" : "full",
            !quiet_profile ? "none" : quiet.raw_mode(),
@@ -2035,6 +2063,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   bool source_disabled=false;
   bool adapter_fault_reported=false;
   bool post_stop_watch=false;
+  mx5::runtime::G3StopHeading stop_head=mx5::runtime::G3StopHeading();
   unsigned g3_ref_writes=0;   // the raw watch's reference follows the S records
   mx5::runtime::WorkerTick model_tick;
   for (;;) {
@@ -2070,13 +2099,29 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         // stop (g3_after_stop); otherwise the observation ends here.
         // Not when this boot already moved away from the stored state or the
         // stop drops a store/token write (stop_needs_end): then it ends now.
+        // The heading at the stop, for the watch to carry on until the car
+        // stands (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md). Not from a
+        // BETA heading that still rests on the assumed forward state: a
+        // later reverse message would discard it, and nothing reads the
+        // reverse state after the stop.
+        if(g3.active() && g3.garage() && capture && shadow && !navigation.seed_from_assumption())
+          g3.stop_heading(mx5::runtime::g3_sample(navigation,cutoff,mx5::runtime::g3_realtime_s()),
+                          navigation.beta_profile_in_use().yaw_zero,navigation.yaw_rad_per_count(),&stop_head);
+        // Wheel events drained after this decision count in the watch (follow).
+        stop_head.watch_m=g3_watch.distance_m;stop_head.watch_faults=g3_watch.faults;
         if(g3.active() && g3.garage() && capture &&
            !g3.stop_needs_end(navigation.g3_motion(),g3.token_wanted()?g3_watch.check(cutoff):0,
                               g3_watch.moved_since_ref(),navigation.gear_generation())) {
           post_stop_watch=true;
           const mx5::runtime::G3IoResult none={mx5::runtime::G3_IO_OK,0,0,mx5::runtime::G3_STEP_NONE,0,0};
-          g3.observation_end(j,cutoff,"capture_stop",none,0,"watch_wheels");
-        } else g3_observation_end(j,g3,root,boot_id,"capture_stop");
+          g3.observation_end(j,cutoff,"capture_stop",none,0,"watch_wheels",&stop_head);
+        } else {
+          // The store no longer says where the car stands: the observation
+          // ends now, and a followed heading reopens it at the next standstill.
+          stop_head.parked=stop_head.token=false;stop_head.ended=true;
+          g3_observation_end(j,g3,root,boot_id,"capture_stop",&stop_head);
+          post_stop_watch=stop_head.on;
+        }
         // capture.stop takes precedence: OBSERVE is already set; drop any
         // stored BETA candidate and record why.
         beta.disable(j,cutoff,"capture_stop");
@@ -2198,7 +2243,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         if(assist)journal_assist(j,assist->status(),clock_ns(0));
         finish_capture(j,boot_id,cutoff,clock_ns(0),&source);
       }
-      if(post_stop_watch)g3_after_stop(motion,g3,root,boot_id,model,g3_watch,cutoff);
+      if(post_stop_watch)g3_after_stop(motion,g3,root,boot_id,model,g3_watch,cutoff,stop_head,j.failed);
       return 0; // Even failed finalization cannot reopen this capture.
     }
     now=clock_ns(0);
@@ -2429,6 +2474,7 @@ void bootstrap(void *h) {
     io.runtime = product_options();
     io.observe_requests = true;
     io.blm_handle = h;
+    io.fm_hold = !mx5::runtime::owner_off_marker(ROOT, mx5::runtime::FM_HOLD_OFF_NAME);
     io.report = &install_report;
     A::InstallResult result = A::install_v74(io);
     boot_result = A::install_result_name(result);

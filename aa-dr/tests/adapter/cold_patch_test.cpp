@@ -95,6 +95,70 @@ struct Fixture {
             (success?plan.slots[i].replacement:plan.slots[i].expected));
     }
 };
+// Code words of the cold module itself (the FM hold, validation/FM_HOLD_2026-12-12.md): a
+// transaction of its own. Six words on two pages, like the product table's two pages.
+struct WordFixture {
+    enum { PAGE=4096, RX=PROT_READ|PROT_EXEC, RW=PROT_READ|PROT_WRITE, COUNT=6 };
+    unsigned calls,fail1,fail2,flushed;
+    unsigned char* code;
+    int permissions[2];
+    C::Word words[COUNT];
+    WordFixture():calls(0),fail1(0),fail2(0),flushed(0) {
+        void* p;assert(!posix_memalign(&p,PAGE,2*PAGE));code=static_cast<unsigned char*>(p);
+        memset(code,0,2*PAGE);permissions[0]=permissions[1]=RX;
+        const unsigned offsets[COUNT]={0x280,0x284,0x288,0x38c,0x51c,PAGE+0x860};
+        for(unsigned i=0;i<COUNT;++i) {
+            uint32_t* at=reinterpret_cast<uint32_t*>(code+offsets[i]);*at=0xe1a00000+i;
+            const C::Word w={reinterpret_cast<uintptr_t>(at),*at,0xea000000+i};words[i]=w;
+        }
+    }
+    ~WordFixture() { free(code); }
+    unsigned page(uintptr_t address) const {
+        const uintptr_t offset=address-reinterpret_cast<uintptr_t>(code);
+        assert(offset<2*PAGE);return unsigned(offset/PAGE);
+    }
+    static int protect(void* p,size_t n,int flags,void* u) {
+        WordFixture& f=*static_cast<WordFixture*>(u);assert(n==PAGE && (flags==RX || flags==RW));++f.calls;
+        if(f.calls==f.fail1 || f.calls==f.fail2)return -1;
+        const uintptr_t address=reinterpret_cast<uintptr_t>(p);
+        assert(!(address&(PAGE-1)));f.permissions[f.page(address)]=flags;
+        return 0;
+    }
+    static void flush(uintptr_t address,size_t n,void* u) {
+        WordFixture& f=*static_cast<WordFixture*>(u);
+        assert(n==4 && f.permissions[f.page(address)]==RW);++f.flushed;
+    }
+    A::InstallResult run(unsigned count=COUNT) {
+        const C::Ops ops={this,protect,0,0,flush,0};
+        return C::apply_words(words,count,PAGE,ops);
+    }
+    uint32_t& at(unsigned i) { return *reinterpret_cast<uint32_t*>(words[i].address); }
+    void restored(bool patched=false) {
+        assert(permissions[0]==RX && permissions[1]==RX);
+        for(unsigned i=0;i<COUNT;++i)assert(at(i)==(patched?words[i].replacement:words[i].expected));
+    }
+};
+void word_transaction() {
+    { WordFixture f;assert(f.run()==A::INSTALL_OK);f.restored(true);assert(f.calls==4 && f.flushed==WordFixture::COUNT); }
+    // Every original word is checked first: one changed word and no page is touched.
+    for(unsigned i=0;i<WordFixture::COUNT;++i) {
+        WordFixture f;f.at(i)^=1;assert(f.run()==A::ORIGINAL_BYTES_MISMATCH);
+        assert(!f.calls && !f.flushed);f.at(i)^=1;f.restored();
+    }
+    // Each of the four permission changes fails once: the stock words remain, executable.
+    for(unsigned i=1;i<=4;++i) {
+        WordFixture f;f.fail1=i;assert(f.run()==A::MEMORY_PROTECTION_FAILED);f.restored();
+    }
+    // The execute permission (or the rollback's write permission) cannot be restored.
+    for(unsigned first=3;first<=4;++first)for(unsigned second=5;second<=7;++second) {
+        WordFixture f;f.fail1=first;f.fail2=second;assert(f.run()==A::RESTORE_FAILED_FATAL);
+    }
+    { WordFixture f;assert(f.run(0)==A::INVALID_INSTALL_ARGUMENT && !f.calls); }
+    { WordFixture f;assert(f.run(C::WORD_CAPACITY+1)==A::INVALID_INSTALL_ARGUMENT && !f.calls); }
+    { WordFixture f;f.words[2].address+=2;assert(f.run()==A::INVALID_INSTALL_ARGUMENT && !f.calls);
+      f.words[2].address-=2;f.restored(); }
+    printf("PASS code-word transaction: original words first, 4 protection failures rolled back, fatal restore\n");
+}
 const uint8_t Fixture::bytes[16]={0x10,0x48,0x2d,0xe9,8,0xb0,0x8d,0xe2,1,2,3,4,5,6,7,8};
 int main() {
     // AA now needs registration support before its existing connect/submit
@@ -126,4 +190,5 @@ int main() {
       memcpy(reinterpret_cast<void*>(f.plan.entries[3].address),Fixture::bytes,16);
       assert(f.run()==A::INSTALL_OK);assert(f.calls==C::Plan::SLOT_CAPACITY+7);f.restored(true); }
     printf("PASS cold transaction: %u protection failures, rechecks, preparation/allocation and fatal rollback\n",calls);
+    word_transaction();
 }

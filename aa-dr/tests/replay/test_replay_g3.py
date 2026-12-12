@@ -28,11 +28,12 @@ def speed_with_park(t):
     return base.speed_kmh(t)
 
 
-def replay(trip, out, g3, store=None):
+def replay(trip, out, g3, store=None, extra=()):
     args = [base.TOOL, "--trip", trip, "--report", out + ".json", "--csv", out + ".csv",
             "--journal", out + ".jsonl", "--g3", g3, "--g3-out", out + ".g3.jsonl"]
     if store:
         args += ["--g3-store", store]
+    args += list(extra)
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                             timeout=600)
     return result
@@ -236,6 +237,89 @@ class G3IgnitionOffReplay(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = g3_rows(os.path.join(out, "on.g3.jsonl"))
             self.assertEqual([r for r in rows if r["kind"] == "g3_store" and r["event"] == "written"], [])
+
+
+@unittest.skipUnless(os.path.exists(base.TOOL), "build/replay_beta missing")
+class G3CaptureStopReplay(unittest.TestCase):
+    """Heading continuation after a capture stop
+    (validation/G3_AFTER_SAVE_LOGS_2026-12-11.md) next to the real pipeline:
+    --g3-stop-at hands the tracker's heading to the post-stop watch, and the
+    replay's pipeline and tracker run on as the reference."""
+
+    def stop_rows(self, at_s, yaw_end=None, yaw_offset=0.0, gear=True):
+        with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
+                tempfile.TemporaryDirectory() as store:
+            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=yaw_end,
+                               yaw_offset=yaw_offset, gear=gear)
+            result = replay(trip, os.path.join(out, "on"), "on", store,
+                            ["--g3-garage", "on", "--g3-stop-at", str(int(at_s * 1e9))])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [r for r in g3_rows(os.path.join(out, "on.g3.jsonl")) if r["kind"] == "g3_stop_replay"]
+
+    def test_follows_the_curve_and_stores_at_the_standstill(self):
+        # The stop at 95 s, 40 km/h heading east; the 90 degree right curve
+        # at 100-110 s; the car stands from 190 s.
+        handover, parked, end = self.stop_rows(95.0)
+        self.assertEqual((end["event"], end["after"]), ("data_end", parked["after"]), end)
+        self.assertEqual((handover["event"], handover["after"][0], handover["forced"]), ("handover", 1, 0), handover)
+        self.assertLess(abs(handover["after"][1] - 90.0), 3.0, handover)
+        self.assertEqual((parked["event"], parked["after"][0], parked["tracker"][0]), ("parked", 1, 1), parked)
+        # 5 s of standstill, not earlier and at once.
+        self.assertGreaterEqual(parked["mono_ns"], int((STOP_AT + 5.0) * 1e9))
+        self.assertLess(parked["mono_ns"], int((STOP_AT + 5.5) * 1e9))
+        self.assertLess(abs(parked["after"][1] - 180.0), 3.0, parked)
+        # The watch turned as the pipeline's own yaw integral did (no chain
+        # break), and the unchanged tracker holds the same heading there.
+        self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
+        self.assertLess(abs(parked["diff_deg"]), 1.0, parked)
+        self.assertLess(abs(parked["zero"][0]) + abs(parked["zero"][1]), 0.05, parked)
+        self.assertGreater(parked["after"][2], handover["after"][2])
+        self.assertLess(parked["after"][2], 60.0, parked)
+        print("G3 capture stop replay: handover %s -> parked %s" % (handover["after"], parked))
+
+    def test_a_yaw_zero_offset_is_taken_out_at_the_standstill(self):
+        # The yaw stream reads 4 counts (0.15 deg/s) above the fixed zero all
+        # the time; the stop at 95 s leaves 95 s of movement on the yaw
+        # integral alone: 14 degrees. The tracker beside it keeps its GPS
+        # heading. The standstill shows the offset and the stored heading is
+        # corrected for those 95 s (section 8 of the validation doc).
+        handover, parked, end = self.stop_rows(95.0, yaw_offset=4.0)
+        self.assertEqual((handover["event"], parked["event"], end["event"]), ("handover", "parked", "data_end"))
+        self.assertLess(abs(parked["zero"][0] - 4.0), 0.05, parked)
+        self.assertLess(abs(abs(parked["zero"][1]) - 14.3), 0.5, parked)
+        self.assertEqual((abs(parked["pipe"][0]) < 0.01, parked["pipe"][1]), (True, 0), parked)
+        self.assertLess(abs(parked["diff_deg"]), 2.0, parked)
+        # Review P1: the correction is in the stored uncertainty, on top of
+        # what the same drive stores without the offset.
+        plain = self.stop_rows(95.0)[1]
+        self.assertLess(abs(parked["after"][2] - plain["after"][2] - 14.3), 1.0, (parked, plain))
+        self.assertLess(parked["after"][2], 60.0, parked)
+        print("G3 capture stop replay, yaw zero offset: parked %s" % parked)
+
+    def test_nothing_is_stored_when_the_yaw_stream_ends_while_moving(self):
+        # The car stands from 190 s. Review P2: the watch does not wait for a
+        # yaw event that never comes; 250 ms of wheel movement without one end it.
+        rows = self.stop_rows(95.0, yaw_end=185.0)
+        self.assertEqual([(r["event"], r["why"]) for r in rows], [("handover", ""), ("broke", "stop_yaw_break")], rows)
+        self.assertLess(rows[1]["mono_ns"], int(185.6e9), rows)
+
+    def test_no_handover_from_the_assumed_forward_state(self):
+        # Review P2: the same drive without any REVERSE message. BETA's
+        # heading rests on the assumed forward state, and the product does
+        # not hand that over (runtime.cpp). Before: the replay did.
+        rows = self.stop_rows(95.0, gear=False)
+        self.assertEqual([(r["event"], r["after"][0]) for r in rows], [("refused", 0)], rows)
+
+    def test_a_stop_on_the_parked_record_marks_the_standstill_row_as_forced(self):
+        # The stop at 200 s: the car has stood for 10 s and its S record is
+        # stored. The product writes nothing there until the car leaves; the
+        # replay's "parked" row is marked as the computation experiment it is.
+        rows = self.stop_rows(200.0)
+        self.assertEqual([(r["event"], r["forced"]) for r in rows[:2]], [("handover", 1), ("parked", 1)], rows)
+
+    def test_no_handover_before_the_first_heading(self):
+        rows = self.stop_rows(12.0)
+        self.assertEqual([(r["event"], r["after"][0]) for r in rows], [("refused", 0)], rows)
 
 
 TRIPS = [d for d in os.environ.get("MX5DR_G3_TRIPS", "").split(":") if d]

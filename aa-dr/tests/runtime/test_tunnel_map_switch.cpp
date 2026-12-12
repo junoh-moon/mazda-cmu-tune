@@ -84,6 +84,18 @@ int main(void) {
     // Unreadable marker state: a root that is not a directory, or none.
     assert(R::owner_off_marker((root + "/file").c_str(), R::WHEEL_SCALE_OFF_NAME));
     assert(R::owner_off_marker(0, R::WHEEL_SCALE_OFF_NAME));
+    // The FM hold marker (validation/FM_HOLD_2026-12-12.md): the same reader under
+    // its own name; anything but a definitely absent marker leaves the stock AA
+    // service's code as it was loaded.
+    assert(!strcmp(R::FM_HOLD_OFF_NAME, "fmhold-off"));
+    assert(!R::owner_off_marker(root.c_str(), R::FM_HOLD_OFF_NAME));
+    write_file(root + "/fmhold-off", "", 0);
+    assert(R::owner_off_marker(root.c_str(), R::FM_HOLD_OFF_NAME) && !R::owner_off_marker(root.c_str(), R::GPS_LAG_OFF_NAME));
+    unlink((root + "/fmhold-off").c_str());
+    assert(symlink((root + "/missing").c_str(), (root + "/fmhold-off").c_str()) == 0);
+    assert(R::owner_off_marker(root.c_str(), R::FM_HOLD_OFF_NAME));
+    unlink((root + "/fmhold-off").c_str());
+    assert(R::owner_off_marker(0, R::FM_HOLD_OFF_NAME) && R::owner_off_marker((root + "/file").c_str(), R::FM_HOLD_OFF_NAME));
     // Cleanup.
     unlink((root + "/file").c_str());
     rmdir(root.c_str());

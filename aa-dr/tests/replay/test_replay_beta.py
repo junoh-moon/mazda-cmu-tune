@@ -128,7 +128,7 @@ def adapter_rows(call, t, poll, lds_wait_s):
 
 
 def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None, gps_lag_s=0.0,
-                  lds_wait_s=None, wheel_gain=1.0):
+                  lds_wait_s=None, wheel_gain=1.0, yaw_offset=0.0, gear=True):
     """yaw_end: the yaw stream stops after this time (ignition off) while the
     wheel stream goes on to `end`. gps_lag_s: every poll reports where the car
     was that long ago, as the real receiver does (0: a receiver without lag,
@@ -136,7 +136,10 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
     lds_wait_s: the trace also has the adapter POSITION and send rows of every
     poll, each FIX with an LDS latitude write lds_wait_s before the POSITION,
     and the fix lags by the receiver's 0.60 s plus that wait (gps_lag_s then
-    does not apply). wheel_gain: the wheels report the speed times this."""
+    does not apply). wheel_gain: the wheels report the speed times this.
+    yaw_offset: the yaw stream reads that many counts above the fixed zero,
+    moving and standing alike. gear=False: no REVERSE message at all, so BETA's
+    heading rests on the assumed forward state for the whole drive."""
     if lds_wait_s is not None:
         gps_lag_s = 0.60 + lds_wait_s
     states = truth(speed, end)
@@ -147,7 +150,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
         events, seq = [], 0
         for k in range(100, int(end * 10) + 1):  # 10 Hz from 10.0 s
             t = k / 10.0 + 0.003
-            if k in (120, 121):
+            if gear and k in (120, 121):
                 # Change-only REVERSE messages while the yaw stream runs: reverse
                 # then forward, so the producer has been seen leaving reverse
                 # (BETA_DECISIONS 3.4; a single forward message no longer seeds
@@ -163,7 +166,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
             seq += 1
             # The yaw callback at t closes the mean window that began 100 ms earlier.
             # Straight is the fixed BETA yaw zero 2048 (BETA_DECISIONS 3.5).
-            mean = 2048 + yaw_rate(t - 0.05) / YAW_RAD_PER_COUNT
+            mean = 2048 + yaw_offset + yaw_rate(t - 0.05) / YAW_RAD_PER_COUNT
             events.append([2, seq, ns(t + 0.001), 0, int(round(5 * mean)), 0, 0, 0, 5, 0])
         for i in range(0, len(events), 20):
             f.write(json.dumps({"kind": "motion_batch", "schema": 1, "epoch": 77,

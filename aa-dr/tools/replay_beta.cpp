@@ -1964,6 +1964,14 @@ struct Dist {
         return i >= 0 && ok[i] && t - wt[i] <= 0.5 ? v[i] : NAN;
     }
     double d(double t1, double t2, bool k) const { return at(t2, k) - at(t1, k); }
+    // The wheel distance from t1 to t2 is not fully counted: a step left out
+    // between them (over 0.5 s, an epoch change, from a sample out of range;
+    // the R5 test), t2 past its sample's hold or on a sample out of range,
+    // or no record at either end.
+    bool lost(double t1, double t2) const {
+        const double a = bad_at(t1), b = bad_at(t2);
+        return std::isnan(a) || std::isnan(b) || b - a > 1e-9 || std::isnan(speed(t2));
+    }
 };
 // A valid fix of the GPS track: fix time T, record time t, km/h v, heading h.
 struct Row { double T, t, lat, lon, h, v; bool qa; };
@@ -2048,12 +2056,17 @@ V vec(double lat0, double lon0, double lat1, double lon1, double course) {
     return {no * std::cos(c) + ea * std::sin(c), -no * std::sin(c) + ea * std::cos(c)};
 }
 struct Send { double t; int mode, choice; double lat, lon, brg; };
-struct Entry { double loss, dur, dloss, e_al, e_cr, spread, r5, r4, b; int nrep, src_n; bool long_; };
+struct Entry {
+    double loss, dur, dloss, e_al, e_cr, spread, r5, r4, b;
+    int nrep, src_n, src_gap;  // src_gap: source fixes dropped by Dist::lost (-1: not reached)
+    bool long_, gap_unscored;  // gap_unscored: fewer than 3 left after that drop
+};
 Entry decompose(const std::vector<Send>& s, size_t i, size_t j, int nrep, const std::vector<Row>& rows, const Dist& wd) {
     size_t k3 = i;
     while (s[k3].choice != 3) ++k3;
     const double t_loss = s[i].t, t_last = s[j].t, t_ret = s[j + 1].t;
-    Entry e = {t_loss, t_last - t_loss, wd.d(t_loss, t_last, false), NAN, NAN, NAN, NAN, NAN, NAN, nrep, -1, false};
+    Entry e = {t_loss, t_last - t_loss, wd.d(t_loss, t_last, false), NAN, NAN, NAN, NAN, NAN, NAN, nrep, -1, -1, false,
+               false};
     e.long_ = (!std::isnan(e.dloss) && e.dloss >= 500) || e.dur >= 40;
     const Frame fr(s[k3].lat, s[k3].lon);
     const bool has_dr = s[j].choice == 3;
@@ -2090,6 +2103,15 @@ Entry decompose(const std::vector<Send>& s, size_t i, size_t j, int nrep, const 
     for (size_t k = 0; k < post.size(); ++k)
         if (post[k].qa && T1 + 5 <= post[k].T && post[k].T <= T1 + 20) src.push_back(k);
     e.src_n = int(src.size());
+    // Review round 1 (Task 13): a source fix whose wheel distance from t_last
+    // is not fully counted (Dist::lost) would walk back too short or too far;
+    // it is dropped. With fewer than 3 left the outage is not scored.
+    size_t kept = 0;
+    for (size_t n = 0; n < src.size(); ++n)
+        if (!wd.lost(t_last, post[src[n]].T)) src[kept++] = src[n];
+    e.src_gap = int(src.size() - kept);
+    e.gap_unscored = has_ext && src.size() >= 3 && kept < 3;
+    src.resize(kept);
     if (!has_ext || src.size() < 3) return e;
     std::vector<double> alb, crb, qx, qy;
     std::vector<V> us;
@@ -2141,6 +2163,7 @@ std::string report(const Input& in, const std::vector<SendRecord>& records) {
     }
     std::string list;
     size_t n[2] = {0, 0}, rback[2] = {0, 0}, ahead[2] = {0, 0}, back5[2] = {0, 0}, r5_n = 0;
+    size_t gap_src[2] = {0, 0}, gap_unscored[2] = {0, 0};
     std::vector<double> abs_al[2], abs_r4[2];
     for (size_t i = 0; i < es.size(); ++i) {
         const Entry& e = es[i];
@@ -2149,13 +2172,16 @@ std::string report(const Input& in, const std::vector<SendRecord>& records) {
                 ",\"e_back_al_m\":" + num(e.e_al) + ",\"e_back_cr_m\":" + num(e.e_cr) +
                 ",\"e_back_spread_m\":" + num(e.spread) + ",\"src_n\":" +
                 (e.src_n >= 0 ? text(e.src_n) : std::string("null")) + ",\"r5_al_m\":" + num(e.r5) +
-                ",\"r4_al_m\":" + num(e.r4) + ",\"b_m\":" + num(e.b) + "}";
+                ",\"r4_al_m\":" + num(e.r4) + ",\"b_m\":" + num(e.b) +
+                ",\"src_gap_n\":" + (e.src_gap >= 0 ? text(e.src_gap) : std::string("null")) + "}";
         for (int g = 0; g < 2; ++g) {
             if (g && !e.long_) continue;
             ++n[g];
             if (!std::isnan(e.e_al)) { ++rback[g]; abs_al[g].push_back(std::fabs(e.e_al)); ahead[g] += e.e_al >= 5; }
             if (!std::isnan(e.r5)) back5[g] += e.r5 <= -5;
             if (!std::isnan(e.r4)) abs_r4[g].push_back(std::fabs(e.r4));
+            if (e.src_gap > 0) gap_src[g] += size_t(e.src_gap);
+            gap_unscored[g] += e.gap_unscored;
         }
         r5_n += !std::isnan(e.r5);
     }
@@ -2165,7 +2191,10 @@ std::string report(const Input& in, const std::vector<SendRecord>& records) {
            ",\"rback_median_abs_al_m_long\":" + num(med(abs_al[1])) + ",\"ahead5_all\":" + text(ahead[0]) +
            ",\"ahead5_long\":" + text(ahead[1]) + ",\"r5_n\":" + text(r5_n) + ",\"r5_backward5_all\":" +
            text(back5[0]) + ",\"r5_backward5_long\":" + text(back5[1]) + ",\"first_fix_median_abs_al_m_all\":" +
-           num(med(abs_r4[0])) + ",\"first_fix_median_abs_al_m_long\":" + num(med(abs_r4[1])) + "},";
+           num(med(abs_r4[0])) + ",\"first_fix_median_abs_al_m_long\":" + num(med(abs_r4[1])) +
+           ",\"src_gap_n_all\":" + text(gap_src[0]) + ",\"src_gap_n_long\":" + text(gap_src[1]) +
+           ",\"rback_gap_unscored_all\":" + text(gap_unscored[0]) + ",\"rback_gap_unscored_long\":" +
+           text(gap_unscored[1]) + "},";
 }
 } // namespace outage_back
 

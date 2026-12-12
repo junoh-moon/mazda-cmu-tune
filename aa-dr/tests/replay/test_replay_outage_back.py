@@ -37,10 +37,11 @@ OLD_KEYS = [
 OLD_OUTAGE_KEYS = ["loss_s", "duration_s", "jump_m", "cross_m", "map", "wheel_steps", "gyro_steps", "tight_steps",
                    "stock_jump_m"]
 ENTRY_KEYS = ["loss_s", "dur_s", "nrep", "long", "dloss_m", "e_back_al_m", "e_back_cr_m", "e_back_spread_m",
-              "src_n", "r5_al_m", "r4_al_m", "b_m"]
+              "src_n", "r5_al_m", "r4_al_m", "b_m", "src_gap_n"]
 SUMMARY_KEYS = ["n_all", "n_long", "rback_n_all", "rback_n_long", "rback_median_abs_al_m_all",
                 "rback_median_abs_al_m_long", "ahead5_all", "ahead5_long", "r5_n", "r5_backward5_all",
-                "r5_backward5_long", "first_fix_median_abs_al_m_all", "first_fix_median_abs_al_m_long"]
+                "r5_backward5_long", "first_fix_median_abs_al_m_all", "first_fix_median_abs_al_m_long",
+                "src_gap_n_all", "src_gap_n_long", "rback_gap_unscored_all", "rback_gap_unscored_long"]
 
 
 def speed40(t):
@@ -84,6 +85,41 @@ def mark_fix_class(directory):
             lines[i] = json.dumps(row, separators=(",", ":")) + "\n"
     with open(path, "w") as f:
         f.writelines(lines)
+
+
+def drop_wheels(start, end):
+    """A drive edit: the wheel samples recorded in [start, end) s removed, so
+    the wheel record has one gap of end - start + 0.1 s (10 Hz)."""
+    def edit(directory):
+        path = os.path.join(directory, "trace.0.jsonl")
+        with open(path) as f:
+            rows = [json.loads(line) for line in f]
+        for row in rows:
+            if row.get("kind") == "motion_batch":
+                row["events"] = [e for e in row["events"] if not (e[0] == 1 and ns(start) <= e[2] < ns(end))]
+        with open(path, "w") as f:
+            for row in rows:
+                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+    return edit
+
+
+def last_send_along(sends):
+    """t_last and the along-track error (m) of the outage's last replaced send
+    against the fixture truth then."""
+    j = [i for i, x in enumerate(sends) if x[1] == 0][-1]
+    t_last, lat, lon = sends[j][0], sends[j][3], sends[j][4]
+    tlat, tlon, heading = state_at(base.truth(speed40, END), t_last)
+    m, p = base.meters_per_degree(base.LAT0)
+    h = math.radians(heading)
+    return t_last, (lat - tlat) * m * math.cos(h) + (lon - tlon) * p * math.sin(h)
+
+
+def source_fix_times(window):
+    """The scorer's source fixes: every quality fix 5-20 s after the first
+    fix after the return (that first fix has no quality triplet)."""
+    hooks = [k + 0.37 for k in range(2, int(END)) if k + 0.37 >= window[1]]
+    T1 = fix_T(hooks[0])
+    return [fix_T(t) for t in hooks[1:-1] if T1 + 5 <= fix_T(t) <= T1 + 20]
 
 
 def median(xs):
@@ -227,6 +263,46 @@ class OutageBackReplay(unittest.TestCase):
         self.assertEqual((s["r5_n"], s["r5_backward5_all"], s["r5_backward5_long"]), (1, 1, 0))
         self.assertAlmostEqual(r["real_outage_back"][0]["r5_al_m"] - b["real_outage_back"][0]["r5_al_m"], -6.0,
                                delta=0.2)
+
+    def test_wheel_gap_before_every_reference(self):
+        """Review round 1 (Task 13): the wheel record lost from 226 s to just
+        before 227 s, after the return. Every source fix lies past the gap, so
+        no walk back has its full wheel distance from the last send: the
+        outage is reported unscored. Before the fix it scored E_back_al
+        -11.7 m (1.1 s at 40 km/h missing from every walk), against +0.58 m
+        without the gap."""
+        r, sends = self.run_drive("gap_all", SHORT, drop_wheels(226.0, 227.0))
+        e, s = r["real_outage_back"][0], r["real_outage_back_summary"]
+        b, base_sends = self.short[0]["real_outage_back"][0], self.short[1]
+        self.assertIsNone(e["e_back_al_m"])
+        self.assertEqual([x for x in sends if x[1] == 0][-1], [x for x in base_sends if x[1] == 0][-1])
+        self.assertEqual((b["src_gap_n"], self.short[0]["real_outage_back_summary"]["rback_gap_unscored_all"]), (0, 0))
+        self.assertEqual(e["src_n"], b["src_n"])
+        self.assertEqual(e["src_gap_n"], e["src_n"])
+        self.assertEqual([e[k] for k in ("e_back_cr_m", "e_back_spread_m", "b_m")], [None] * 3)
+        self.assertEqual((e["r5_al_m"], e["r4_al_m"]), (b["r5_al_m"], b["r4_al_m"]))  # the return is before the gap
+        self.assertEqual((s["n_all"], s["rback_n_all"], s["rback_gap_unscored_all"], s["rback_gap_unscored_long"],
+                          s["src_gap_n_all"], s["src_gap_n_long"]), (1, 0, 1, 0, e["src_n"], 0))
+        self.assertIsNone(s["rback_median_abs_al_m_all"])
+
+    def test_wheel_gap_inside_reference_window(self):
+        """A gap from 238 s to just before 239 s: the source fixes before it
+        keep their full wheel distance and score the outage; the later ones
+        are dropped and counted."""
+        r, sends = self.run_drive("gap_late", SHORT, drop_wheels(238.0, 239.0))
+        e, s = r["real_outage_back"][0], r["real_outage_back_summary"]
+        src = source_fix_times(SHORT)
+        # The wheel samples on either side of the gap are at 237.903 s and
+        # 239.003 s: a fix time up to 238.403 s keeps its wheel distance
+        # (within the 0.5 s hold), none falls in [238.403, 239.003).
+        kept = [T for T in src if T < 238.403]
+        self.assertEqual((e["src_n"], e["src_gap_n"], len(kept)), (len(src), len(src) - len(kept), 10))
+        t_last, along = last_send_along(sends)
+        v = 40 / 3.6
+        closed = median([along - v * (1 - KV_40) * (T - t_last) for T in kept])
+        self.assertAlmostEqual(e["e_back_al_m"], closed, delta=0.05)
+        self.assertEqual((s["rback_n_all"], s["rback_gap_unscored_all"], s["src_gap_n_all"]),
+                         (1, 0, len(src) - len(kept)))
 
 
 if __name__ == "__main__":

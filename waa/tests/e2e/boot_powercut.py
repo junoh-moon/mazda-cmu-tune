@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 
@@ -159,11 +160,15 @@ def radio_cut(r, point, args, artifacts):
         rc, out = r.sh(boot(r) + 'wait', 'installed launcher handoff for ' + point)
     assert rc == 0 and selected(r), out
     assert (r.base / 'guard/waa-startup').read_text() == f'boot={kernel_boot.strip()} launching\n'
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lease:
+    # The rig's radio holds the AP's control socket, and a socket path has at most 107 bytes: under
+    # the release stage's work directory (out/aadr-gates/<commit>-<n>/gates/...) it is longer and
+    # the radio's hostapd exits at bind. The rig gets a short temporary directory, as joined.py's.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lease, \
+            tempfile.TemporaryDirectory(prefix='waa-acc-') as short:
         lease.bind(('127.0.0.1', 0))
         port = lease.getsockname()[1]
         args.ap_ip = f'127.{port >> 8}.{port & 255}.1'
-        rig = joined.Trial(args, r.work, build, shim, r.out, joined.blm['Rig'],
+        rig = joined.Trial(args, Path(short), build, shim, r.out, joined.blm['Rig'],
                            joined.blm['preload'], joined.product_env, joined.blm['Fail'], point)
         rig.fault = rig.hf_plan = None
         with rig.stack:

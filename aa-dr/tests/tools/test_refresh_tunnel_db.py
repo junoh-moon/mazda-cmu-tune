@@ -211,16 +211,24 @@ class RefreshTunnelDbTest(unittest.TestCase):
         self.assertEqual((self.out / 'tunnels-v1.bin').read_bytes(), ('stub bin ' + NEW_TS + '\n').encode())
 
     def no_osmium(self):
-        probe = subprocess.run([sys.executable, '-c', 'import osmium'], capture_output=True)
-        if probe.returncode == 0:
-            self.skipTest('pyosmium is importable on this host; the real-builder cases need it absent')
+        """The environment of a host without pyosmium, whether this one has it or not: an `osmium`
+        package whose import fails comes first on the script's PYTHONPATH (the script probes with
+        `python3 -c 'import osmium'`). A release host has pyosmium for tests/tools/test_map_aid.py."""
+        hide = Path(self.tmp.name) / 'no-osmium'
+        (hide / 'osmium').mkdir(parents=True, exist_ok=True)
+        (hide / 'osmium' / '__init__.py').write_text('raise ImportError("pyosmium hidden by the test")\n')
+        path = os.environ.get('PYTHONPATH')
+        env = {'PYTHONPATH': str(hide) + (os.pathsep + path if path else '')}
+        probe = subprocess.run(['python3', '-c', 'import osmium'], capture_output=True, env=dict(os.environ, **env))
+        self.assertNotEqual(probe.returncode, 0, 'pyosmium is still importable for the script')
+        return env
 
     def test_a_current_database_needs_no_pyosmium(self):
-        self.no_osmium()
+        hidden = self.no_osmium()
         self.serve()
         self.stub_builder()
         self.assertEqual(self.run_script().returncode, 0)
-        r = self.run_script(REFRESH_TUNNEL_BUILDER=None)  # the real builder is selected
+        r = self.run_script(REFRESH_TUNNEL_BUILDER=None, **hidden)  # the real builder is selected
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('already current', r.stdout)
         self.assertNotIn('pyosmium', r.stderr)
@@ -239,10 +247,10 @@ class RefreshTunnelDbTest(unittest.TestCase):
         self.assertEqual(self.builder_runs(), 1)
 
     def test_a_stale_database_without_pyosmium_stops_before_any_download(self):
-        self.no_osmium()
+        hidden = self.no_osmium()
         self.previous_db()
         self.serve()
-        r = self.run_script(REFRESH_TUNNEL_BUILDER=None)
+        r = self.run_script(REFRESH_TUNNEL_BUILDER=None, **hidden)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('pyosmium is not installed', r.stderr)
         self.assertFalse((self.cache / PBF_NAME).exists(), 'nothing was downloaded')

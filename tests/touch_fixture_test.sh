@@ -609,6 +609,15 @@ ct_wrap_stock
 touch_run 0 0
 check 'healthy same-version install with a wrap-less manifest: no FIX' \
     "grep -qE \"CMU TUNE +$UV +OK\" \"\$DLOG\" && ! grep -q 'did not' \"\$DLOG\""
+# 5f2. the same car (the test build v1.6.15 of 2026-12-09 had the next release's numbers without the
+# wrap rows): TOOLS, REINSTALL is its way to this stick's files; it patched nothing and showed nothing
+# before, as phase1 reads mixed
+reset
+touch_run 0 2 1 1
+checkv 'same-version car with a wrap-less manifest: TOOLS REINSTALL patches and records the wrap targets, restarted' \
+    'left && ct_on && [ "$(m5 "$F/jci/gui/common/controls/List2/js/List2Ctrl.js")" = "$(want /jci/gui/common/controls/List2/js/List2Ctrl.js)" ] && [ "$(m5 "$F/jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js")" = "$(want /jci/gui/apps/system/controls/MainMenu/js/MainMenuCtrl.js)" ] && [ -f "$CTB/applied/jci__gui__common__controls__List2__js__List2Ctrl.js.rec" ] && [ -f "$CTB/applied/jci__gui__apps__system__controls__MainMenu__js__MainMenuCtrl.js.rec" ] && [ "$(cat "$CTB/installed-version")" = "$UV" ] && [ "$(kinds)" = "1 0 |" ] && restarted' \
+    'tails "$DLOG" "$LOG_U"; echo "answers left: $(tr "\n" " " < "$ANS")"; echo "trial: $(calls)"'
+reset
 ct_healthy
 
 # 5g. an AA DR-only failure after a successful update must leave CMU TUNE as it was (running),
@@ -1430,13 +1439,26 @@ rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"; : > "$F/trial.savefail"
 touch_run 0
 # (a full USB: no restart helps, the mark on this USB stays and its next entry finishes: Codex
 # survey 2026-11-22 item 7; the mark was dropped and REMOVE had to be found again)
-check 'after the restart, logs not saved: nothing is deleted, said so, no restart asked, mark kept' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "It finishes when this USB is in" "$DLOG" && ! grep -qi "restart" "$DLOG" && ! restarted && [ -f "$MARK" ]'
+check 'after the restart, logs not saved: nothing is deleted, said so, no restart asked, mark kept' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "It finishes when this USB is in" "$DLOG" && ! { grep -i "restart" "$DLOG" | grep -qv "INSTALL: marked items, one restart."; } && ! restarted && [ -f "$MARK" ]'
 check 'after the restart, logs not saved: the log says why' 'grep -q "CMU TUNE logs not saved to the USB" "$LOG_U" && grep -q "AA DR logs not saved to the USB" "$LOG_U"'
 rm -f "$U/cmutune-logs" "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 touch_run 0
 check 'the next entry with the USB writable: finishes by itself (logs saved, files deleted, mark gone)' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && grep -q "Removal finished" "$DLOG" && [ ! -f "$MARK" ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
+# 29f2. owner car 2026-12-13: the finish after the restart failed at every entry and the session
+#       ended there, so INSTALL was out of reach. The first screen now follows the failure note.
+touch_run 0 2 2 1; reset
+echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
+: > "$F/trial.savefail"
+touch_run 0 1
+checkv 'finish fails after the restart: the first screen follows the note, INSTALL installs both' \
+    'grep -q "Saving the logs failed" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG" && ct_on && [ -f "$MX/installed.txt" ] && restarted && left' 'cat "$DLOG"; tails "$LOG_U"'
+rm -f "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+touch_run 0 0
+checkv 'installed again over the kept files: the next entry drops the mark, usual screen' \
+    '[ ! -f "$MARK" ] && grep -q "Everything is up to date" "$DLOG"' 'cat "$DLOG"'
+echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"; reset
 # 29g. REMOVE with neither installed: CMU TUNE's logs cannot be written to the USB, AA DR's files
 #      are in use (kept): the USB is named, no restart is recommended for it (adv14 D1)
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin

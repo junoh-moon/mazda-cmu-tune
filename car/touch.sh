@@ -1268,8 +1268,12 @@ do_tools() {   # return 1 = BACK to More
     ask_three 'Tools\n\nREINSTALL installs CMU TUNE and\nAA DR again (never older than the\ncar), and adds what is missing.' BACK REINSTALL REMOVE || :
     case "$answer" in
         0) return 1;;
-        1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
-           p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
+        1) # the car as it is at this press (the first screen's reading can be older: adv14 D1).
+           # A mixed phase 1 that the first screen updates (mixed_updatable) is reinstalled too: a
+           # car with this stick's number under a wrap-less manifest (the test build v1.6.15 of
+           # 2026-12-09) reads "up to date" and has no other way to this stick's files.
+           p1=$(state 'phase1    :')
+           [ "$p1" = on ] || [ "$p1" = off ] || { [ "$p1" = mixed ] && mixed_updatable; } || return 0
            answer=0
            ask_two 'Reinstall CMU TUNE and AA DR?\nAA DR options go back to defaults.\nThe unit restarts once.\nWireless AA may be unavailable\nfor up to two starts.' CANCEL REINSTALL stop || answer=$?
            [ "$answer" = 1 ] || return 0
@@ -2081,7 +2085,11 @@ log_line "touch: env XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR+set} WAYLAND_DISPLAY=${WA
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore
-elif finish_pending_remove; then :
+elif finish_pending_remove; then
+    # a removal this USB could not finish keeps its mark and is tried again at every entry; the first
+    # screen follows its note, so INSTALL is never out of reach (owner car 2026-12-13: every entry
+    # repeated the failed finish and ended)
+    [ ! -f "$REMOVE_MARK" ] || main_menu
 else main_menu; fi
 [ "$RESTARTED" = 1 ] || ensure_registered   # do_restart already ran it
 ro_report

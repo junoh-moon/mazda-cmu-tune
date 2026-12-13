@@ -311,7 +311,7 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
   - 브레이크 페달 `BrakePedalDepressedStatus`: 1/2(2 = 밟음으로 보임). 브레이크 압력이 있어 쓰지 않음.
   - 미끄럼 제어 경고등 `com.jci.vbs.vwm.DrvSlipCtlLamp_D_Rq`: 한 번 3이 되었다가 0.22초 만에 0. 이 주행은 TC를 꺼서 개입 표시인지 판단 못 함. ABS·브레이크 경고등은 내내 0(고장 경고용이라 제외).
   - ABS/TCS 작동 비트(CAN 0x211)는 VDT 안 기록에만 쓰이고 SMDB·D-Bus로 나오지 않음. 클러치 페달 위치(CAN 0x130 → VIM 0x15A)는 CMU가 버림(독립 검토).
-- 미끄러짐 기록(0.7.3~v1.6.13, 화면 표시 없음)은 v1.6.14에서 없앴습니다(2026-12-06, 주인 승인). 바퀴 속도로 헛돎·LSD·잠김을 가를 수 있는지 보던 실험 기록이었고 화면 기능으로 이어지지 않았습니다. 데몬은 바퀴 속도(`WheelSpeedNotification`, 약 10 Hz)와 미끄럼 제어 경고등(`DrvSlipCtlLamp_D_Rq`) 신호를 더는 구독하지 않고 `meters.txt.slip`과 `slip …` 줄도 쓰지 않습니다. 화면에 보이는 것은 바뀌지 않습니다. 단수 신호(`GearPosNotification`, `GetGearPos`)는 그대로 듣습니다. 이전 버전이 남긴 `meters.txt.slip`과 닫힌 `.slip` 조각은 SAVE LOGS가 지금처럼 복사하고, 닫힌 조각은 검증 뒤 지웁니다.
+- 미끄러짐 기록(0.7.3~v1.6.13, 화면 표시 없음)은 v1.6.14에서 없앴습니다(2026-12-06, 주인 승인). 바퀴 속도로 헛돎·LSD·잠김을 가를 수 있는지 보던 실험 기록이었고 화면 기능으로 이어지지 않았습니다. 데몬은 바퀴 속도(`WheelSpeedNotification`, 약 10 Hz)와 미끄럼 제어 경고등(`DrvSlipCtlLamp_D_Rq`) 신호를 더는 구독하지 않고 `meters.txt.slip`과 `slip …` 줄도 쓰지 않습니다. 화면에 보이는 것은 바뀌지 않습니다. 단수 신호(`GearPosNotification`, `GetGearPos`)는 그대로 듣습니다. 이전 버전이 남긴 `meters.txt.slip`, `.slip.1`과 `.slip` 조각은 데몬이 시작할 때 한 번 지웁니다. 그 전에 SAVE LOGS를 하면 한 번 복사하고 검증 뒤 지웁니다.
 - 화면 `meters/gui/_cmumeters`
   - `cmumetersHook.js`: Applications 항목을 더하고, 순정 Drive Record(`vdt`) 이벤트로 MMUI 화면 전환을 받아 우리 앱으로 돌립니다(MZD-AIO와 같은 방식, 독립 구현).
     - 진단 기록(CMU TUNE 1.2.2, 실차 미확인): 2026-11-12 주행에서 항목을 누르면 터치음은 나는데 화면이 한 시동 내내 열리지 않았고(재부팅 뒤 열림), 어느 단계에서 막혔는지 기록이 없었습니다. 그래서 항목을 누를 때마다 데몬의 `/hook` 경로로 짧은 WebSocket을 열어 `meters.txt`에 `hook …` 줄을 남깁니다. 화면을 여는 동작은 바꾸지 않았습니다. 줄 형식은 아래 "meters.txt 기록 줄".

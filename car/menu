@@ -206,7 +206,7 @@ ui_confirm() {
 # SAVE LOGS (also touch.sh): every log goes to a new folder cmutune-logs/save-NNN on the USB, so an
 # earlier save is never overwritten. After a sync each copy is read back and compared (.gz also
 # tested); only when every copy matches are the closed files deleted from the CMU: the closed
-# meters segments (meters.txt.NNNNNN[.gz], .slip.*, .ds.*) and the boot records
+# meters segments (meters.txt.NNNNNN[.gz], .ds.*) and the boot records
 # of earlier boots. The live meters logs, 0.7.6 .1 files, this boot's record, rollback records and ui-confirm.txt
 # stay. A failed copy (a full USB) or a mismatch deletes nothing.
 # While it runs, logs/.saving keeps the meters daemon and the profiler from rotating, gzipping and
@@ -331,7 +331,7 @@ export_copy() {
         # live: still written (or kept on the CMU); closed: deleted once verified. The .1 files of a
         # 0.7.6 daemon that may still run (it knows no mark) stay; 0.7.7 takes them over at start.
         case "$b" in
-            meters.txt|meters.txt.slip|meters.txt.ds|meters.txt.1|meters.txt.slip.1|meters.txt.ds.1) echo "live $b";;
+            meters.txt|meters.txt.ds|meters.txt.1|meters.txt.ds.1) echo "live $b";;
             seen/*) echo "closed $b";;
             rollback-*|ui-confirm.txt|boot-*-$cur.txt) echo "live $b";;
             *) echo "closed $b";;

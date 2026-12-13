@@ -308,6 +308,32 @@ static void log_init(const char *log)
     for (k = 0; k < LG_N; k++) snprintf(g_lg[k].path, sizeof g_lg[k].path, "%s%s", log, ext[k]);
 }
 
+/* the slip study log (v1.6.13 and older, removed in v1.6.14): <log>.slip, .slip.1 and its
+ * .slip.NNNNNN[.gz] segments are deleted once at start (not while SAVE LOGS copies them) */
+static void slip_cleanup(void)
+{
+    const char *base = base_name(g_lg[LG_MAIN].path);
+    size_t bl = strlen(base);
+    DIR *d;
+    struct dirent *e;
+    int i;
+    if (log_saving() || !(d = opendir(g_log_dir))) return;
+    while ((e = readdir(d))) {
+        const char *q = e->d_name;
+        char full[1300];
+        if (strncmp(q, base, bl) || strncmp(q + bl, ".slip", 5)) continue;
+        q += bl + 5;
+        if (*q && strcmp(q, ".1")) {
+            if (*q++ != '.') continue;
+            for (i = 0; i < 6 && q[i] >= '0' && q[i] <= '9'; i++) ;
+            if (i < 6 || (q[6] && strcmp(q + 6, ".gz"))) continue;
+        }
+        snprintf(full, sizeof full, "%s/%s", g_log_dir, e->d_name);
+        unlink(full);
+    }
+    closedir(d);
+}
+
 /* once the pid file is ours: the old single previous file (<log>.1, up to 0.7.6) becomes a closed
  * segment; temp files of a stopped gzip go; then the folder is looked at */
 static void log_start(void)
@@ -327,6 +353,7 @@ static void log_start(void)
         }
         free(s);
     }
+    slip_cleanup();
     g_maint_now = 1;
 }
 

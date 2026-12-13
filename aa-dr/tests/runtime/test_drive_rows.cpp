@@ -316,6 +316,142 @@ static void exit_jump_map_keys() {
     puts("drive rows: exit_jump optional map keys and the sensor-only jump passed");
 }
 
+// tunnel_map (2026-12-13): what the entry check of an outage saw, copied from
+// the pipeline's episode; at most two rows per outage (the check, the first
+// release); nothing when no check ran.
+static N::WheelEpisode checked(uint64_t start,uint32_t outage,unsigned why) {
+    N::WheelEpisode w;memset(&w,0,sizeof w);
+    w.start_ns=start;w.active=true;w.shadow_ok=true;w.outage=outage;w.chk_why=uint8_t(why);
+    return w;
+}
+static std::string after_mono(const std::string& row) {
+    const size_t at=row.find(",\"ev\":");assert(at!=std::string::npos);
+    return row.substr(at);
+}
+static void tunnel_map_rows() {
+    out.clear();gate_open=true;
+    Drive e;
+    for(unsigned k=0;k<3;++k) { e.fix();e.motion(1.0); }
+    // No check ran (no map loaded, or not the steering profile): no row.
+    N::WheelEpisode w=checked(e.t,1,N::TUNNEL_WHY_UNCHECKED);
+    for(unsigned k=0;k<3;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0); }
+    e.fix();e.motion(1.0);
+    assert(rows("tunnel_map").empty() && rows("exit_jump").size()==1);
+    // A check that did not lock: one row for the whole outage, with the
+    // nearest candidate's values and its first failing gate.
+    w=checked(e.t,2,N::TUNNEL_WHY_SIDE);
+    w.chk_near=true;w.chk_cand=2;w.chk_kmh=71.26f;w.chk_age_s=1.004f;w.chk_side_m=18.44f;w.chk_s_m=-12.31f;
+    w.chk_dh_deg=-3.26f;w.chk_len_m=412.4f;
+    const uint64_t start2=e.t;
+    for(unsigned k=0;k<40;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0); }
+    std::vector<std::string> m=rows("tunnel_map");
+    assert(m.size()==1);
+    char want[256];
+    snprintf(want,sizeof want,",\"ev\":\"skip\",\"out\":2,\"at_ms\":%llu,\"cand\":2,\"why\":\"side\",\"len\":412,"
+             "\"side_m\":18.4,\"s_m\":-12.3,\"dh\":-3.3,\"kmh\":71.3,\"age_ms\":1004}",(unsigned long long)(start2/MS));
+    assert(after_mono(m[0])==want && has(m[0],"{\"kind\":\"tunnel_map\",\"schema\":1,\"mono_ns\":"));
+    e.fix();e.motion(1.0);
+    // A lock, its first release, and nothing more however long it lasts.
+    w=checked(e.t,3,N::TUNNEL_WHY_MATCH);
+    w.map=true;w.chk_near=true;w.chk_cand=1;w.chk_kmh=80.0f;w.chk_age_s=0.5f;w.chk_side_m=2.04f;w.chk_s_m=31.0f;
+    w.chk_dh_deg=1.5f;w.chk_len_m=1500.0f;
+    const uint64_t start3=e.t;
+    for(unsigned k=0;k<5;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0); }
+    m=rows("tunnel_map");
+    snprintf(want,sizeof want,",\"ev\":\"lock\",\"out\":3,\"at_ms\":%llu,\"cand\":1,\"why\":\"match\",\"len\":1500,"
+             "\"side_m\":2.0,\"s_m\":31.0,\"dh\":1.5,\"kmh\":80.0,\"age_ms\":500}",(unsigned long long)(start3/MS));
+    assert(m.size()==2 && after_mono(m[1])==want);
+    w.map_rel=N::TUNNEL_REL_YAW;w.map_rel_ns=start3+12300*MS;
+    for(unsigned k=0;k<5;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0); }
+    w.map_rel=N::TUNNEL_REL_END;   // the pipeline keeps the first release; a change adds nothing either
+    for(unsigned k=0;k<600;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0); }
+    m=rows("tunnel_map");
+    snprintf(want,sizeof want,",\"ev\":\"release\",\"out\":3,\"at_ms\":%llu,\"why\":\"yaw\",\"rel_ms\":12300}",
+             (unsigned long long)(start3/MS));
+    assert(m.size()==3 && after_mono(m[2])==want);
+    e.fix();e.motion(1.0);
+    // Values the check never computed are null: no accepted fix, and a fix
+    // without a time (age -1).
+    static const char* const names[]={"end","rev"};
+    for(unsigned c=0;c<2;++c) {
+        out.clear();
+        w=checked(e.t,4+c,c?N::TUNNEL_WHY_AGE:N::TUNNEL_WHY_NO_FIX);
+        if(c) { w.chk_kmh=44.0f;w.chk_age_s=-1.0f; }
+        e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0);
+        m=rows("tunnel_map");
+        assert(m.size()==1 && has(m[0],c?"\"cand\":0,\"why\":\"age\",\"len\":null,\"side_m\":null,\"s_m\":null,\"dh\":null,"
+                                         "\"kmh\":44.0,\"age_ms\":null}"
+                                        :"\"cand\":0,\"why\":\"no_fix\",\"len\":null,\"side_m\":null,\"s_m\":null,"
+                                         "\"dh\":null,\"kmh\":null,\"age_ms\":null}"));
+        // The other two release reasons, at capture stop (flush) without a
+        // further observation.
+        out.clear();
+        w=checked(e.t,6+c,N::TUNNEL_WHY_MATCH);w.map=true;w.chk_near=true;w.chk_cand=1;
+        w.map_rel=uint8_t(c?N::TUNNEL_REL_REV:N::TUNNEL_REL_END);w.map_rel_ns=e.t+700*MS;
+        e.log.set_wheel_episode(w);e.log.flush(e.t+SEC,sink,0);
+        m=rows("tunnel_map");
+        assert(m.size()==2 && has(m[0],"\"ev\":\"lock\"") &&
+               has(m[1],(std::string("\"ev\":\"release\",\"out\":")+(c?"7":"6")).c_str()) &&
+               has(m[1],(std::string("\"why\":\"")+names[c]+"\",\"rel_ms\":700}").c_str()));
+        e.motion(1.0);
+    }
+    // The length is cut to whole metres, never rounded up: a 499.9 m tunnel
+    // stays in the 300-499 m class of the analyzer, a 500.0 m one is outside.
+    for(unsigned k=0;k<90;++k)e.motion(1.0);   // the row limit refills (one row per 30 s)
+    for(unsigned c=0;c<2;++c) {
+        out.clear();
+        w=checked(e.t,8+c,N::TUNNEL_WHY_MATCH);w.map=true;w.chk_near=true;w.chk_cand=1;w.chk_len_m=c?500.0f:499.9f;
+        e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,90.0,10.0,20000);e.motion(1.0);
+        m=rows("tunnel_map");
+        assert(m.size()==1 && has(m[0],c?"\"why\":\"match\",\"len\":500,":"\"why\":\"match\",\"len\":499,"));
+        e.fix();e.motion(1.0);
+    }
+    // Every other row of the same drive is the same with and without a check.
+    std::vector<std::string> plain,with;
+    for(unsigned c=0;c<2;++c) {
+        out.clear();
+        Drive d;
+        for(unsigned k=0;k<3;++k) { d.fix();d.motion(1.0); }
+        N::WheelEpisode v=checked(d.t,1,c?N::TUNNEL_WHY_PORTAL:N::TUNNEL_WHY_UNCHECKED);
+        v.chk_near=true;v.chk_cand=1;
+        for(unsigned k=0;k<3;++k) { d.log.set_wheel_episode(v);d.lost(d.lat,d.lon,90.0,10.0,20000);d.motion(1.0); }
+        d.fix();d.motion(2.0);d.log.flush(d.t,sink,0);
+        for(size_t i=0;i<out.size();++i)if(out[i].find("{\"kind\":\"tunnel_map\"")!=0)(c?with:plain).push_back(out[i]);
+        assert(rows("tunnel_map").size()==c);
+    }
+    assert(plain==with && !plain.empty());
+    puts("drive rows: tunnel_map check and release rows, two per outage at most, passed");
+}
+// A refused tunnel_map row and a rate-limited one are counted in rec_drop;
+// a rec_drop row without such a count keeps its old keys.
+static void tunnel_map_drops() {
+    out.clear();gate_open=true;
+    Drive d;
+    d.motion(1.0);d.fix();
+    gate_open=false;
+    N::WheelEpisode w=checked(d.t,1,N::TUNNEL_WHY_HEADING);
+    d.log.set_wheel_episode(w);d.lost(d.lat,d.lon,90.0,10.0,20000);
+    assert(d.log.dropped(DriveRecordLog::MAP)==1 && rows("tunnel_map").empty());
+    gate_open=true;d.motion(1.1);
+    std::vector<std::string> r=rows("rec_drop");
+    assert(r.size()==1 && has(r[0],"\"lost_rate\":0,\"tunnel_map\":1,\"map_rate\":0,\"why\":{") &&
+           d.log.dropped(DriveRecordLog::MAP)==0);
+    assert(r[0].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::DROP));
+    // 20 outages within 20 s: the burst of 8 is written, 12 are counted.
+    d.motion(300.0);out.clear();
+    for(unsigned k=0;k<20;++k) {
+        w=checked(d.t,2+k,N::TUNNEL_WHY_NO_CHAIN);
+        d.log.set_wheel_episode(w);d.lost(d.lat,d.lon,90.0,10.0,20000);d.motion(1.0);
+    }
+    assert(rows("tunnel_map").size()==8);
+    d.motion(61.0);
+    r=rows("rec_drop");
+    uint64_t limited=0;
+    for(size_t i=0;i<r.size();++i)if(has(r[i],"\"map_rate\":"))limited+=uint64_t(field(r[i],"map_rate"));
+    assert(!r.empty() && limited==12 && d.log.rate_limited(DriveRecordLog::L_MAP)==0);
+    puts("drive rows: refused and rate-limited tunnel_map rows are counted in rec_drop passed");
+}
+
 // The 111 s tunnel case: BETA withdrew after 3 replacements, the stock
 // LOCATION kept going out with the frozen entry coordinates; the phone last
 // received one of those, so the jump and dt are measured from it.
@@ -570,6 +706,10 @@ struct Feed {
     void drive() {
         uint64_t utc=1000;
         for(unsigned k=0;k<70;++k)step(40,1,++utc,false);
+        // The pipeline's outage with a tunnel map check (a tunnel_map row).
+        N::WheelEpisode w;memset(&w,0,sizeof w);
+        w.start_ns=t;w.active=true;w.outage=1;w.chk_why=uint8_t(N::TUNNEL_WHY_NO_CHAIN);
+        log.set_wheel_episode(w);
         for(unsigned k=0;k<10;++k)step(40,0,utc,true);
         for(unsigned k=0;k<20;++k)step(40,1,++utc,false);
         log.row("{\"kind\":\"capture_end\"}",t,emit,0);
@@ -578,7 +718,8 @@ struct Feed {
 static bool starts(const std::string& r,const char* prefix) { return !r.compare(0,strlen(prefix),prefix); }
 static bool drive_kind(const std::string& r) {
     return starts(r,"{\"kind\":\"fix1\"") || starts(r,"{\"kind\":\"exit_jump\"") ||
-           starts(r,"{\"kind\":\"yaw_learn\"") || starts(r,"{\"kind\":\"rec_drop\"");
+           starts(r,"{\"kind\":\"yaw_learn\"") || starts(r,"{\"kind\":\"rec_drop\"") ||
+           starts(r,"{\"kind\":\"tunnel_map\"");
 }
 static unsigned closed(void*) { return DriveRecordLog::GATE_LAG; }
 static void profile_independence() {
@@ -600,7 +741,8 @@ static void profile_independence() {
             fprintf(stderr,"first diff %zu\n on %u %.300s\n off %u %.300s\n",i,kept_classes[i],kept[i].c_str(),base_classes[i],base[i].c_str());break; }
     }
     assert(kept==base && kept_classes==base_classes);
-    assert(rows("fix1").size()>=85 && rows("exit_jump").size()==1 && rows("yaw_learn").size()>=2);
+    assert(rows("fix1").size()>=85 && rows("exit_jump").size()==1 && rows("yaw_learn").size()>=2 &&
+           rows("tunnel_map").size()==1);
     // The drive rows follow the rows of their own observation: exit_jump is
     // written at the fix's LOCATION send (in the raw period after the class
     // change), right after that send's own row, which follows the fix row.
@@ -617,8 +759,9 @@ static void profile_independence() {
     assert(out==base && classes==base_classes);
     // Drive kinds are never journal evidence.
     const char* kinds[]={"{\"kind\":\"fix1\",\"d\":[]}","{\"kind\":\"exit_jump\",\"schema\":1}",
-                         "{\"kind\":\"yaw_learn\",\"schema\":1}","{\"kind\":\"rec_drop\",\"schema\":1}"};
-    for(unsigned i=0;i<4;++i)assert(!mx5::runtime::journal_evidence_row(kinds[i],strlen(kinds[i])));
+                         "{\"kind\":\"yaw_learn\",\"schema\":1}","{\"kind\":\"rec_drop\",\"schema\":1}",
+                         "{\"kind\":\"tunnel_map\",\"schema\":1}"};
+    for(unsigned i=0;i<5;++i)assert(!mx5::runtime::journal_evidence_row(kinds[i],strlen(kinds[i])));
     printf("drive rows in the persistent profile: %u rows, every other row byte-identical (on, off, gate closed)\n",drive);
 }
 
@@ -654,8 +797,19 @@ static void sizes() {
     assert(with_shift>=1);   // the second fix's row (a 2 s window) has the room
     for(size_t i=0;i<out.size();++i)
         if(starts(out[i],"{\"kind\":\"yaw_learn\""))assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::LEARN));
-    printf("drive rows: longest synthetic exit_jump %zu B, fix1 %zu B (buffer %zu); sizeof(DriveRecordLog) %zu B\n",
-           e[0].size(),f[0].size(),DriveRecordLog::ROW_CAPACITY,sizeof(DriveRecordLog));
+    // tunnel_map at its widest: every value at its limit, the longest names.
+    out.clear();
+    N::WheelEpisode x=checked(d.t,4294967295U,N::TUNNEL_WHY_AMBIGUOUS);
+    x.map=true;x.chk_near=true;x.chk_cand=65535;x.chk_kmh=-1e30f;x.chk_age_s=1e30f;x.chk_side_m=-1e30f;x.chk_s_m=-1e30f;
+    x.chk_dh_deg=-1e30f;x.chk_len_m=-1e30f;x.map_rel=N::TUNNEL_REL_YAW;x.map_rel_ns=UINT64_MAX;
+    d.log.set_wheel_episode(x);d.log.flush(d.t,sink,0);
+    const std::vector<std::string> tm=rows("tunnel_map");
+    assert(tm.size()==2 && has(tm[0],"\"cand\":65535,\"why\":\"ambiguous\",\"len\":-999999,\"side_m\":-99999.9,"
+                                     "\"s_m\":-99999.9,\"dh\":-180.0,\"kmh\":-9999.9,\"age_ms\":9999000}"));
+    for(size_t i=0;i<tm.size();++i)assert(tm[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::MAP));
+    printf("drive rows: longest synthetic exit_jump %zu B, fix1 %zu B, tunnel_map %zu B (buffer %zu); "
+           "sizeof(DriveRecordLog) %zu B\n",
+           e[0].size(),f[0].size(),tm[0].size(),DriveRecordLog::ROW_CAPACITY,sizeof(DriveRecordLog));
     assert(e[0].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::EXIT) && e[0].size()<DriveRecordLog::ROW_CAPACITY &&
            sizeof(DriveRecordLog)<=32768);
 }
@@ -668,35 +822,50 @@ static void flapping_budget() {
     for(unsigned k=0;k<45;++k) { d.motion(1.0);d.fix();d.east(16.7); }   // a learned zero exists
     out.clear();
     for(unsigned k=0;k<3600;++k) {
-        if(k%2)d.lost(d.lat,d.lon,90.0,16.7,25000);else d.fix();
+        if(k%2) {
+            // Every loss is a new outage with a tunnel map check that locks
+            // and releases at once (two tunnel_map rows each).
+            N::WheelEpisode w=checked(d.t,k/2+1,N::TUNNEL_WHY_MATCH);
+            w.map=true;w.chk_near=true;w.chk_cand=1;w.map_rel=N::TUNNEL_REL_YAW;w.map_rel_ns=d.t+1;
+            d.log.set_wheel_episode(w);
+            d.lost(d.lat,d.lon,90.0,16.7,25000);
+        } else d.fix();
         d.motion(1.0);d.east(16.7);
     }
     d.log.flush(d.t,sink,0);
-    size_t bytes=0;unsigned n[DriveRecordLog::ROWS]={0,0,0,0};
-    const char* kinds[]={"{\"kind\":\"fix1\"","{\"kind\":\"exit_jump\"","{\"kind\":\"yaw_learn\"","{\"kind\":\"rec_drop\""};
+    size_t bytes=0;unsigned n[DriveRecordLog::ROWS]={0,0,0,0,0};
+    const char* kinds[]={"{\"kind\":\"fix1\"","{\"kind\":\"exit_jump\"","{\"kind\":\"yaw_learn\"","{\"kind\":\"rec_drop\"",
+                         "{\"kind\":\"tunnel_map\""};
     for(size_t i=0;i<out.size();++i) {
         bytes+=out[i].size()+1;
         for(unsigned r=0;r<DriveRecordLog::ROWS;++r)
             if(starts(out[i],kinds[r])) { ++n[r];assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(r)); }
     }
     const double worst=DriveRecordLog::worst_case_bytes_per_hour();
-    printf("drive rows, 1 h of 1 s GPS flapping: %zu B (fix1 %u, exit_jump %u, yaw_learn %u, rec_drop %u); "
-           "worst case from the limits %.0f B/h\n",bytes,n[0],n[1],n[2],n[3],worst);
+    printf("drive rows, 1 h of 1 s GPS flapping: %zu B (fix1 %u, exit_jump %u, yaw_learn %u, rec_drop %u, "
+           "tunnel_map %u); worst case from the limits %.0f B/h\n",bytes,n[0],n[1],n[2],n[3],n[4],worst);
     // The limited rows are counted (rec_drop exit_rate/lost_rate, reset at each written row);
     // 1799 episodes end (the first call is a fix, the last one is lost).
     uint64_t exit_rate=d.log.rate_limited(DriveRecordLog::L_EXIT),lost_rate=d.log.rate_limited(DriveRecordLog::L_LOST);
+    uint64_t map_rate=d.log.rate_limited(DriveRecordLog::L_MAP);
     for(size_t i=0;i<out.size();++i)
-        if(starts(out[i],kinds[3])) { exit_rate+=uint64_t(field(out[i],"exit_rate"));lost_rate+=uint64_t(field(out[i],"lost_rate")); }
+        if(starts(out[i],kinds[3])) {
+            exit_rate+=uint64_t(field(out[i],"exit_rate"));lost_rate+=uint64_t(field(out[i],"lost_rate"));
+            if(has(out[i],"\"map_rate\":"))map_rate+=uint64_t(field(out[i],"map_rate"));
+        }
     printf("drive rows, flapping: exit_jump limited %llu, yaw_learn at loss limited %llu\n",
            (unsigned long long)exit_rate,(unsigned long long)lost_rate);
     fflush(stdout);
     assert(n[1]<=63 && n[2]<=63+61 && n[1]+exit_rate==1799 && lost_rate>=1700);
+    // tunnel_map: 1800 outages of two rows each; at most 128 rows are written.
+    assert(n[4]<=128 && n[4]>=100 && n[4]+map_rate==3600);
     // v1.0.7: the wider fix1 (172 B) and exit_jump (660 B) rows raise the
     // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md);
     // the tunnel steering keys (exit_jump 850 B) to 741 KB/h; the stale
     // speed check's three fix1 values (fix1 187 B, validation/STALE_SPEED_2026-11-25.md)
     // to 795 KB/h. The 930-byte exit ceiling keeps the same 800 KB/h budget.
-    assert(bytes<=worst && worst<800000.0);
+    // tunnel_map (2026-12-13): 128 rows of 240 B raise the bound to 831 KB/h.
+    assert(bytes<=worst && worst<832000.0);
 }
 
 int main() {
@@ -704,6 +873,8 @@ int main() {
     exit_jump_row();
     exit_jump_to_the_sent_fix();
     exit_jump_map_keys();
+    tunnel_map_rows();
+    tunnel_map_drops();
     exit_after_withdrawal();
     fix1_rows();
     yaw_learn_rows();

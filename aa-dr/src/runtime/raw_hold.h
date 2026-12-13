@@ -237,6 +237,21 @@ public:
         return n>0 && size_t(n)<cap?size_t(n):0;
     }
     static size_t digest_extra(void* self,char* out,size_t cap) { return static_cast<RawHold*>(self)->digest_fields(out,cap); }
+    // save_summary "raw" object (worker, at the capture stop after drain()):
+    // the block sequence numbers this worker used (1..last; null without a
+    // block) and what became of the blocks. Counters only; no file is read.
+    // Returns the length (0: no raw stream or it does not fit).
+    size_t summary_fields(char* out,size_t cap) const {
+        if(!ready_)return 0;
+        char last[24]="null";
+        if(seq_)snprintf(last,sizeof last,"%llu",(unsigned long long)seq_);
+        const int n=snprintf(out,cap,"{\"first\":%s,\"last\":%s,\"written\":%llu,\"dropped\":%llu,\"left\":%llu,"
+            "\"rows\":%llu,\"dropped_rows\":%llu,\"pool_dropped\":%llu,\"io\":%d}",seq_?"1":"null",last,
+            (unsigned long long)written_blocks_.load(),(unsigned long long)dropped_blocks_.load(),
+            (unsigned long long)ring_blocks_atomic_.load(),(unsigned long long)rows_.load(),
+            (unsigned long long)dropped_rows_.load(),(unsigned long long)pool_dropped_rows_.load(),io_state_.load());
+        return n>0 && size_t(n)<cap?size_t(n):0;
+    }
     uint64_t dropped_blocks() const { return dropped_blocks_.load(); }
     uint64_t written_blocks() const { return written_blocks_.load(); }
     uint64_t ram_blocks() const { return ring_blocks_atomic_.load(); }

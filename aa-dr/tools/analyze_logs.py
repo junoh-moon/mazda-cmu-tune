@@ -95,6 +95,7 @@ LOWER_BOUNDS = {
 G3_STATES = ("OFF", "UNKNOWN", "CARRIED", "CARRIED_UNVERIFIED", "CONFIRMED", "REJECTED")
 G3_STORE_EVENTS = ("off", "missing", "rejected", "loaded", "checked", "written", "failed", "unavailable",
                    "cancelled", "token", "observation_end")
+G3_STOP_WATCH = ("depart", "stand", "move", "none")
 # "observation_end" (validation/G3_OBSERVATION_END_2026-11-15.md): the boot
 # stopped observing before ignition-off; its result says what was written
 # (the end token, the departure-mark fallback, nothing, or the post-stop
@@ -305,6 +306,12 @@ def trace_group(name):
     # trace.N.jsonl.gz: closed trace files archived by start_collector.sh
     # (validation/LOG_RETENTION_10H_2026-11-13.md), older than the plain ring.
     return (str(p.parent), "trace" if re.fullmatch(r"trace\.\d+\.jsonl(?:\.gz)?", p.name) else p.name)
+
+
+def save_key(group):
+    """The save a trace or RAW file belongs to: its archive or its log
+    directory (a read group without the file family); () when unknown."""
+    return tuple(group[:-1]) if group else ()
 
 
 def strict_object(pairs):
@@ -1190,7 +1197,14 @@ class Auditor:
         self.wheel_start = {}
         self.wheel_start_always = False
         self.raw_checks_always = False
-        self.drive_rows = []    # (session index, fix1/exit_jump/yaw_learn/rec_drop row)
+        self.drive_rows = []    # (session index, fix1/exit_jump/yaw_learn/rec_drop/tunnel_map row)
+        self.tunnel_boots = []  # shadow_boot "tunnel_map": dict(session, state, tunnels, shortest_m)
+        self.save_rows = []     # save_summary rows: dict(session, row, capture_end, save)
+        # RAW blocks per save: a save is one archive or one log directory
+        # (save_key). A copy of the same boot in another save proves nothing
+        # about this one, so the blocks are never merged across saves.
+        self.raw_block_seqs = {}   # (save, boot id) -> raw_block sequence numbers found in that save's RAW files
+        self.raw_saves = set()     # saves that hold at least one RAW file
         self.g3_events = []     # (session index, mono_ns, beta_journal_lag | GPS_LOST | ENGAGED)
         # RAW stream: rows per boot id waiting to be merged into their boot's
         # trace in time order (as raw-window context rows), and per-session
@@ -1667,6 +1681,12 @@ class Auditor:
             self.validate(row, source, strings=("reason",))
         elif kind == "capture_end":
             self.capture_end(row, source)
+        elif kind == "save_summary":
+            if save_summary_valid(row):
+                self.save_rows.append(dict(session=len(self.sessions), row=row, capture_end=False,
+                                           save=save_key(group)))
+            else:
+                self.issue("malformed_save_summary", source, "Invalid save_summary row")
         elif kind == "motion_rejected":
             self.rejected_motion(row, source)
         elif kind == "motion_late_accepted":
@@ -1723,6 +1743,17 @@ class Auditor:
             # Tunnel reporting ceiling of this boot (absent before 2026-10-12; 0: acc-cap-off).
             if kind == "shadow_boot" and bounded_number(row.get("acc_cap_m"), 0, 40):
                 self.session["beta"]["report_cap_m"] = row["acc_cap_m"]
+            # Tunnel map file of this boot (absent before the 2026-12-13 rows).
+            if kind == "shadow_boot" and "tunnel_map" in row:
+                loaded = row["tunnel_map"] == "loaded"
+                if (row["tunnel_map"] not in TUNNEL_MAP_STATES or
+                        (loaded and not (bounded_int(row.get("tunnel_chains"), 1, 2**32-1) and
+                                         bounded_int(row.get("tunnel_min_m"), 0, 2**32-1))) or
+                        (not loaded and ("tunnel_chains" in row or "tunnel_min_m" in row))):
+                    self.issue("malformed_tunnel_map_boot", source, "Invalid tunnel map state on the shadow_boot row")
+                else:
+                    self.tunnel_boots.append(dict(session=len(self.sessions), state=row["tunnel_map"],
+                                                  tunnels=row.get("tunnel_chains"), shortest_m=row.get("tunnel_min_m")))
             self.shadow(row, source)
         elif kind == "beta_reverse_latch":
             self.reverse_latch(row, source)
@@ -1796,6 +1827,9 @@ class Auditor:
         s["capture_end_ns"] = row["mono_ns"]
         s["last_diagnostic_ns"] = max(s["last_diagnostic_ns"], row["mono_ns"])
         self.capture_ends += 1
+        for entry in self.save_rows:
+            if entry["session"] == len(self.sessions):
+                entry["capture_end"] = True
 
     def rejected_motion(self, row, source):
         # Preserve diagnostics without healing accepted sequence gaps or feeding
@@ -3759,14 +3793,16 @@ class Auditor:
             return False
         return isinstance(row, dict) and row.get("kind") == "boot"
 
-    def raw_load(self, data, name):
+    def raw_load(self, data, name, save=()):
         """A RAW stream file: its rows wait per boot until the boot's trace
-        reaches their time (raw_flush)."""
+        reaches their time (raw_flush). save: the archive or log directory it
+        belongs to (save_key), for the save summary's block check."""
         if len(data) > MAX_FILE_BYTES:
             self.issue("input_limit", name, "File/total byte budget exceeded")
             return
         self.files.append(name)
         self.raw_stats["files"] += 1
+        self.raw_saves.add(save)
         texts, cut = raw_members(data)
         if cut:
             self.raw_stats["truncated_members"] += 1
@@ -3787,6 +3823,8 @@ class Auditor:
                     continue
                 if row.get("kind") == "raw_block":
                     boot = row.get("boot_id") if isinstance(row.get("boot_id"), str) else None
+                    if boot is not None and bounded_int(row.get("seq"), 1, 2**63-1):
+                        self.raw_block_seqs.setdefault((save, boot), set()).add(row["seq"])
                     for key in ("dropped_blocks_total", "dropped_rows_total", "pool_dropped_rows_total"):
                         if integer(row.get(key)):
                             self.raw_stats["max_" + key] = max(self.raw_stats["max_" + key], row[key])
@@ -3944,7 +3982,8 @@ class Auditor:
                         self.issue("unsafe_input", str(file), "Symlink inputs are refused")
                     else:
                         with file.open("rb") as stream:
-                            self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(file))
+                            self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(file),
+                                          save_key(("file", *trace_group(str(file.resolve())))))
                 files.sort(key=lambda p: rotation_key(str(p)))
                 if not files:
                     self.issue("no_jsonl_files", str(path), "No JSONL files found")
@@ -3958,7 +3997,8 @@ class Auditor:
                 self.read_tar(path)
             elif path.is_file() and RAW_FILE.fullmatch(path.name):
                 with path.open("rb") as stream:
-                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path))
+                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path),
+                                  save_key(("file", *trace_group(str(path.resolve())))))
             elif path.is_file() and path.name.endswith(".jsonl.gz"):
                 with path.open("rb") as raw:
                     self.read_gzip_member(raw, str(path), ("file", *trace_group(str(path.resolve()))))
@@ -4024,7 +4064,8 @@ class Auditor:
                     self.ignored.append(name)
             for member in sorted(raw_members_list, key=lambda m: int(RAW_FILE.fullmatch(PurePosixPath(m.name).name)[1])):
                 with archive.extractfile(member) as stream:
-                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path) + "!" + member.name)
+                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path) + "!" + member.name,
+                                  save_key(("tar", str(path.resolve()), *trace_group(member.name))))
             for member in sorted(members, key=lambda m: rotation_key(m.name)):
                 with archive.extractfile(member) as stream:
                     group = ("tar", str(path.resolve()), *trace_group(member.name))
@@ -4222,6 +4263,12 @@ class Auditor:
         # Only with drive data rows: reports of earlier logs stay byte-identical.
         if self.drive_rows:
             report["drive_data"] = drive_report(self.drive_rows)
+        # The 2026-12-13 record rows, each only when a log has it: the tunnel
+        # map file and its check at every GPS loss, and the save summary.
+        if self.tunnel_boots or any(r["kind"] == "tunnel_map" for _, r in self.drive_rows):
+            report["tunnel_map"] = tunnel_map_report(self.tunnel_boots, self.drive_rows)
+        if self.save_rows:
+            report["save"] = save_report(self.save_rows, self.raw_block_seqs, self.raw_saves, self.drive_rows)
         # Likewise the phone IMU section (logs/pimu.N.jsonl).
         if self.pimu_rows or self.pimu_bad:
             report["phone_imu"] = phone_imu_report(self.pimu_rows, self.pimu_bad)
@@ -4540,6 +4587,11 @@ def g3_row_valid(row):
         if event == "token":
             return isinstance(row.get("reason"), str) and row.get("result") in G3_TOKEN_RESULTS
         if event == "observation_end":
+            # "watch" (capture stop, 2026-12-13): [what the post-stop watch waits for, m, deg since the S record].
+            watch = row.get("watch")
+            if "watch" in row and not (isinstance(watch, list) and len(watch) == 3 and watch[0] in G3_STOP_WATCH and
+                                       all(_num_or_none(v) for v in watch[1:])):
+                return False
             return (isinstance(row.get("reason"), str) and row.get("result") in G3_OBSERVATION_END_RESULTS and
                     all(type(row.get(k)) is int for k in ("token_errno", "mark_errno")))
         return isinstance(row.get("reason"), str)
@@ -4866,6 +4918,12 @@ def g3_report(rows, boots, events=(), overlays=0, states=()):
                 # Lazy token (fourth fix): only boots with token rows get the key.
                 b.setdefault("token", []).append(dict(result=row.get("result"), reason=row.get("reason"),
                                                       prev=row.get("prev")))
+            elif event == "observation_end" and "watch" in row:
+                # Capture stop with the hand-over field: only such boots get the key.
+                head = row.get("head") if isinstance(row.get("head"), list) and len(row["head"]) == 3 else None
+                b["stop_watch"] = dict(result=row.get("result"), handed=row["watch"][0] != "none",
+                                       waits=row["watch"][0], moved_m=row["watch"][1], turned_deg=row["watch"][2],
+                                       heading_deg=head[0] if head else None, unc_deg=head[1] if head else None)
         else:
             if row["rev"][0] == 1:
                 b["reverse_start"] = True
@@ -4975,6 +5033,30 @@ def print_g3_data(g3):
     if tokens:   # lazy previous-product-boot token (fourth fix); absent in earlier logs
         print("G3 previous-product-boot token writes: %s" % ", ".join(
             "%s %s/%s (prev %s)" % (bid or "?", t["result"], t["reason"], t["prev"]) for bid, t in tokens))
+    for n, b in enumerate(g3["boots"]):
+        w = b.get("stop_watch")
+        if not w:   # absent in logs before the 2026-12-13 rows and without a garage capture stop
+            continue
+        since = "%s m, %s deg" % (f(w["moved_m"], "%.2f"), f(w["turned_deg"]))
+        head = "%s +- %s deg" % (f(w["heading_deg"]), f(w["unc_deg"]))
+        if w["waits"] == "depart":
+            what = ("yes, with the heading %s: a parked record stands and the watch waits for the car to leave it "
+                    "(%s since that record)" % (head, since))
+        elif w["waits"] == "stand":
+            what = ("yes, with the heading %s: no parked record, the watch stores the heading at the next "
+                    "standstill (%s)" % (head, since))
+        elif w["waits"] == "move":
+            what = "yes, without a heading: the watch only ends the observation when a wheel moves"
+        else:
+            what = ("NO: the observation ended at the stop (%s) and no heading could be followed (%s)" %
+                    (w["result"], since))
+        if w["handed"]:
+            # The first later boot with a restore row; boots between them may be missing from the input.
+            later = [x for x in g3["boots"][n + 1:] if x["restore"]]
+            what += ("; first later restore record (boot %s): %s/%s" %
+                     (later[0]["boot_id"] or "?", later[0]["restore"]["event"], later[0]["restore"]["reason"])
+                     if later else "; no later restore record in these rows")
+        print("G3 watch handed over after SAVE LOGS? boot %s: %s" % (b["boot_id"] or "?", what))
     send = g3.get("send")
     if send:
         print("G3 bearing send: %d windows, ends %s, overlaid sends %d" %
@@ -5182,7 +5264,28 @@ def chan_report(rows, speeds, stops, side_states=(), spans=None):
 
 # Drive data rows (v1.0.0-beta.14 candidate, src/runtime/drive_record_log.h,
 # validation/RELEASE_V100_BETA14_CANDIDATE_2026-10-13.md). Record only.
-DRIVE_KINDS = ("fix1", "exit_jump", "yaw_learn", "rec_drop")
+DRIVE_KINDS = ("fix1", "exit_jump", "yaw_learn", "rec_drop", "tunnel_map")
+# Tunnel map record rows (2026-12-13; drive_record_log.h "tunnel_map",
+# navigation/tunnel_map.h TunnelMapWhy): the entry check of a GPS loss
+# ("lock" when it engaged, else "skip" with the reason of the nearest
+# candidate) and the first release of an engaged one. shadow_boot carries the
+# state of the map file. Record only.
+TUNNEL_MAP_STATES = ("loaded", "off", "missing", "invalid", "no_beta")
+TUNNEL_MAP_STATE_TEXT = dict(off="no: switched off by the tunnelmap-off marker",
+                             missing="no: the map file could not be opened", invalid="no: the map file is unusable",
+                             no_beta="no: BETA positions are not running")
+TUNNEL_MAP_WHYS = dict(match="engaged", no_fix="no seeded position or fix time at the loss",
+                       input="position, heading, speed or fix age unusable", speed="speed below 5 km/h",
+                       age="last fix older than 2 s or its age unknown", no_chain="no tunnel of the map near the position",
+                       side="side distance above 15 m", portal="outside -60..150 m of the portal",
+                       heading="heading more than 20 deg off the tunnel", ambiguous="two tunnels fit (not unique)",
+                       frame="the tunnel could not be placed in the position frame")
+TUNNEL_MAP_RELEASES = dict(yaw="heading mismatch", end="tunnel end", rev="reverse")
+TUNNEL_MAP_NUMBERS = ("len", "side_m", "s_m", "dh", "kmh")
+DROP_COUNTS_MAP = ("tunnel_map", "map_rate")
+# rec_drop counts of rows held back by the per-kind row limit (the others:
+# rows refused by the write gate).
+DROP_RATE_COUNTS = ("fix1_rate", "exit_rate", "lost_rate", "map_rate")
 FIX1_FIELDS = ("t_ms", "mode", "lat_e7", "lon_e7", "speed_mm_s", "bearing_e6", "accuracy_mm", "satellites",
                "window_ms", "yaw_sum", "yaw_n", "wheel_kmh_e1", "wheel_n")
 # v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md) appends the front and
@@ -5272,8 +5375,24 @@ def drive_row_valid(row):
                 bounded_int(row.get("used"), -2**31, 2**31-1) and all(_num_or_none(row.get(k)) for k in ("dc", "dev")) and
                 bounded_int(row.get("fixes"), 0, 2**32-1) and bounded_int(row.get("n"), 0, 2**63-1) and
                 (row["z"] is None) == (row["mean"] is None))
+    if kind == "tunnel_map":
+        if not (bounded_int(row.get("out"), 1, 2**32-1) and bounded_int(row.get("at_ms"), 0, 2**63-1)):
+            return False
+        if row.get("ev") == "release":
+            return row.get("why") in TUNNEL_MAP_RELEASES and bounded_int(row.get("rel_ms"), 0, 2**63-1)
+        # Every value key must be on the row (null where the check never
+        # computed it): the report reads them without a default.
+        return (row.get("ev") in ("lock", "skip") and row.get("why") in TUNNEL_MAP_WHYS and
+                (row["ev"] == "lock") == (row["why"] == "match") and bounded_int(row.get("cand"), 0, 65535) and
+                all(k in row for k in TUNNEL_MAP_NUMBERS + ("age_ms",)) and
+                all(_num_or_none(row[k]) for k in TUNNEL_MAP_NUMBERS) and
+                _int_or_none(row["age_ms"], 0, 2**63-1))
     if kind == "rec_drop":
         why = row.get("why")
+        # The tunnel_map counts are on the row only when one is not zero, both together.
+        if any(k in row for k in DROP_COUNTS_MAP) and not all(bounded_int(row.get(k), 0, 2**63-1)
+                                                             for k in DROP_COUNTS_MAP):
+            return False
         return (all(bounded_int(row.get(k), 0, 2**63-1) for k in DROP_COUNTS) and isinstance(why, dict) and
                 sorted(why) == sorted(DROP_REASONS) and all(bounded_int(why[k], 0, 2**63-1) for k in DROP_REASONS))
     return False
@@ -5340,6 +5459,9 @@ def drive_report(rows):
         if r["kind"] == "rec_drop":
             for k in DROP_COUNTS:
                 drops[k] += r[k]
+            for k in DROP_COUNTS_MAP:
+                if k in r:
+                    drops[k] += r[k]
             for k in DROP_REASONS:
                 drops["why_" + k] += r["why"][k]
     lost = [entry for entry in learn if entry["ev"] == "lost"]
@@ -5534,6 +5656,201 @@ def print_phone_imu(imu):
               "mixed-source bins %d, frame_reset bins %d, bins to exclude from integral evaluation %d (usable %d)"
               % (o["bins"], o["frames"], o["frames_per_s"], o["coverage"], o["gap_bins"], o["mixed_bins"],
                  o["reset_bins"], o["eval_excluded_bins"], o["eval_bins"]))
+
+
+def tunnel_map_report(boots, rows):
+    """"Map loaded?" per boot (shadow_boot) and "why not engaged?" per GPS
+    loss: the entry check the product made (its own values, no second match)
+    and the first release of an engaged outage. A check is recorded only for
+    a loss that BETA took over, and the steering also ends without a release
+    row when the GPS returns: no check row is not "no GPS loss", and no
+    release row is not "still engaged"."""
+    outages, index = [], {}
+    refused = 0
+    for session, r in rows:
+        if r["kind"] == "rec_drop":
+            refused += sum(r.get(k, 0) for k in DROP_COUNTS_MAP)
+        if r["kind"] != "tunnel_map":
+            continue
+        key = (session, r["out"])
+        o = index.get(key)
+        if o is None:
+            # A release row alone (its check row was refused): engaged, reason unknown.
+            o = index[key] = dict(session=session, outage=r["out"], at_s=r["at_ms"] / 1000.0, engaged=True, why=None,
+                                  candidates=None, length_m=None, short=None, side_m=None, portal_m=None,
+                                  heading_deg=None, kmh=None, fix_age_s=None, release=None)
+            outages.append(o)
+        if r["ev"] == "release":
+            o["release"] = dict(why=r["why"], after_s=r["rel_ms"] / 1000.0)
+        else:
+            o.update(engaged=r["ev"] == "lock", why=r["why"], candidates=r["cand"], length_m=r["len"],
+                     short=None if r["len"] is None else 300 <= r["len"] < 500, side_m=r["side_m"],
+                     portal_m=r["s_m"], heading_deg=r["dh"], kmh=r["kmh"],
+                     fix_age_s=None if r["age_ms"] is None else r["age_ms"] / 1000.0)
+    engaged = [o for o in outages if o["engaged"]]
+    summary = dict(checked=len(outages), engaged=len(engaged),
+                   engaged_300_499_m=sum(1 for o in engaged if o["short"]),
+                   not_engaged=dict(Counter(o["why"] for o in outages if not o["engaged"])),
+                   releases=dict(Counter(o["release"]["why"] for o in outages if o["release"])),
+                   rows_refused=refused)
+    return dict(boots=boots, outages=outages, summary=summary, scope="record_only_the_products_own_check_values")
+
+
+def print_tunnel_map(tm, limit=40):
+    """Text section: the tunnel map file and its check at each GPS loss; None: no such rows."""
+    if tm is None:
+        return
+    f = lambda v, fmt="%.1f": "-" if v is None else fmt % v
+    for b in tm["boots"]:
+        print("Tunnel map loaded? boot %d: %s" % (b["session"], "yes, %d tunnels, shortest %d m" %
+              (b["tunnels"], b["shortest_m"]) if b["state"] == "loaded" else TUNNEL_MAP_STATE_TEXT[b["state"]]))
+    s = tm["summary"]
+    if not s["checked"]:
+        if tm["boots"] and not any(b["state"] == "loaded" for b in tm["boots"]):
+            print("Tunnel map at GPS loss: no check (the map is not loaded)")
+        else:
+            print("Tunnel map at GPS loss: no check row in these rows (this does not show that the GPS was never "
+                  "lost: only a loss that BETA took over is checked)%s" %
+                  ("; rows refused or limited %d" % s["rows_refused"] if s["rows_refused"] else ""))
+        return
+    print("Tunnel map at GPS loss: %d checked, %d engaged (%d in a 300-499 m tunnel), %d not engaged%s; releases %s; "
+          "rows refused or limited %d" %
+          (s["checked"], s["engaged"], s["engaged_300_499_m"], s["checked"] - s["engaged"],
+           " (%s)" % ", ".join("%s %d" % kv for kv in sorted(s["not_engaged"].items())) if s["not_engaged"] else "",
+           ", ".join("%s %d" % kv for kv in sorted(s["releases"].items())) or "none", s["rows_refused"]))
+    for o in tm["outages"][:limit]:
+        chain = None
+        if o["length_m"] is not None:
+            chain = "%d m tunnel%s, side %s m, portal %s m, heading %s deg" % (
+                o["length_m"], " (300-499 m)" if o["short"] else "", f(o["side_m"]), f(o["portal_m"]),
+                f(o["heading_deg"]))
+        fix = "" if o["kmh"] is None else "; speed %s km/h, fix age %s s" % (f(o["kmh"]), f(o["fix_age_s"]))
+        if o["why"] is None:
+            text = "engaged (its check row is missing)"
+        elif o["engaged"]:
+            text = "engaged: %s%s" % (chain or "-", fix)
+        else:
+            text = "NOT engaged: %s%s%s" % (
+                TUNNEL_MAP_WHYS[o["why"]],
+                "; nearest of %d candidates: %s" % (o["candidates"], chain) if chain else "", fix)
+        if o["release"]:
+            text += "; released after %.1f s: %s" % (o["release"]["after_s"], TUNNEL_MAP_RELEASES[o["release"]["why"]])
+        elif o["engaged"]:
+            text += "; no separate release row (the steering also ends without one when the GPS returns)"
+        print("   boot %d outage %d at %.1f s: %s" % (o["session"], o["outage"], o["at_s"], text))
+
+
+SAVE_TRACE_KEYS = ("first", "last", "queued", "dropped")
+SAVE_RAW_COUNTS = ("written", "dropped", "left", "rows", "dropped_rows", "pool_dropped")
+
+
+def save_summary_valid(row):
+    """save_summary (2026-12-13, runtime.cpp journal_save_summary): one row
+    per capture stop, before capture_end, with the worker's own counts."""
+    trace, raw = row.get("trace"), row.get("raw")
+    if not (bounded_int(row.get("schema"), 1, 1) and bounded_int(row.get("mono_ns"), 0, 2**64-1) and
+            isinstance(row.get("boot_id"), str) and "trace" in row and "raw" in row):
+        return False
+    if trace is not None and not (isinstance(trace, dict) and sorted(trace) == sorted(SAVE_TRACE_KEYS) and
+                                  all(bounded_int(trace[k], 0, 2**64-1) for k in SAVE_TRACE_KEYS) and
+                                  trace["first"] == 0):
+        return False
+    if raw is not None:
+        if not (isinstance(raw, dict) and sorted(raw) == sorted(("first", "last", "io") + SAVE_RAW_COUNTS) and
+                all(bounded_int(raw[k], 0, 2**64-1) for k in SAVE_RAW_COUNTS) and
+                bounded_int(raw["io"], -2**31, 2**31-1)):
+            return False
+        if not ((raw["first"] is None and raw["last"] is None) or
+                (raw["first"] == 1 and bounded_int(raw["last"], 1, 2**64-1))):
+            return False
+    return True
+
+
+def save_label(key):
+    """How a save is named in the text: the archive's file name, or the log directory."""
+    if key and key[0] == "tar":
+        return PurePosixPath(key[1]).name
+    return key[1] if len(key) > 1 else "-"
+
+
+def save_report(entries, raw_seqs, raw_saves, drive_rows):
+    """"Anything missing in this save?" per capture stop: what the worker
+    queued against what it wrote, and the RAW blocks against the RAW files of
+    the same save (the archive or log directory the summary row came from;
+    raw_seqs: (save, boot id) -> block numbers, raw_saves: saves with a RAW
+    file). A save without a RAW file could not be checked, which is not a
+    gap. Drive record rows held back by their row limit or refused by the
+    write gate (rec_drop) are observations the worker chose not to write:
+    they are reported beside the verdict, never as a save loss. The collector
+    stream has no sequence numbers; its own collector_stop row carries its
+    sample count."""
+    saves = []
+    for e in entries:
+        row = e["row"]
+        trace, raw = row["trace"], row["raw"]
+        missing = []
+        if trace is not None and trace["dropped"]:
+            missing.append("trace: %d rows dropped by a full writer queue" % trace["dropped"])
+        if not e["capture_end"]:
+            missing.append("trace: no capture_end after the summary (the queued rows may not have reached the file)")
+        present = absent = None
+        if raw is not None:
+            if raw["dropped"] or raw["dropped_rows"]:
+                missing.append("RAW: %d blocks (%d rows) dropped in memory" % (raw["dropped"], raw["dropped_rows"]))
+            if raw["pool_dropped"]:
+                missing.append("RAW: %d rows refused (no free block)" % raw["pool_dropped"])
+            if raw["left"]:
+                missing.append("RAW: %d blocks still in memory at the stop" % raw["left"])
+            if raw["io"]:
+                missing.append("RAW: file writing stopped (io %d)" % raw["io"])
+            if e["save"] in raw_saves:
+                have = raw_seqs.get((e["save"], row["boot_id"]), set())
+                last = raw["last"] or 0
+                present = sum(1 for seq in have if seq <= last)
+                absent = last - present
+                if absent:
+                    missing.append("RAW: %d of blocks 1..%d are not in this save (dropped in memory, rotated out "
+                                   "or lost)" % (absent, last))
+        drops = [r for s, r in drive_rows if s == e["session"] and r["kind"] == "rec_drop"]
+        limited = sum(r.get(k, 0) for r in drops for k in DROP_RATE_COUNTS)
+        refused = sum(r.get(k, 0) for r in drops for k in DROP_COUNTS + DROP_COUNTS_MAP
+                      if k not in DROP_RATE_COUNTS)
+        saves.append(dict(session=e["session"], boot_id=row["boot_id"][:8], save=save_label(e["save"]), trace=trace,
+                          raw=raw, capture_end=e["capture_end"], raw_blocks_in_input=present,
+                          raw_blocks_missing=absent, record_rows_limited=limited, record_rows_refused=refused,
+                          missing=missing))
+    return dict(saves=saves, scope="the worker's own counters at the capture stop; rows lost before the worker "
+                                   "queued them, and the collector stream, are not counted here")
+
+
+def print_save_summary(save):
+    """Text section: one verdict per capture stop (SAVE LOGS); None: no such row."""
+    if save is None:
+        return
+    several = len(save["saves"]) > 1
+    for s in save["saves"]:
+        t, r = s["trace"], s["raw"]
+        parts = ["trace: no writer queue (rows written inline)" if t is None else
+                 "trace rows %d..%d queued, %d dropped, capture_end %s" %
+                 (t["first"], t["last"], t["dropped"], "written" if s["capture_end"] else "MISSING")]
+        if r is None:
+            parts.append("no RAW stream")
+        elif r["last"] is None:
+            parts.append("RAW stream without a block")
+        else:
+            parts.append("RAW blocks 1..%d, %d written, %d dropped, %d left in memory, %s" %
+                         (r["last"], r["written"], r["dropped"], r["left"],
+                          "no RAW file in this save (blocks could not be checked)"
+                          if s["raw_blocks_in_input"] is None else
+                          "%d of %d in this save" % (s["raw_blocks_in_input"], r["last"])))
+        if s["record_rows_limited"] or s["record_rows_refused"]:
+            parts.append("drive record rows not written by design, not a save loss: %d held back by the row limit, "
+                         "%d refused by the write gate (rec_drop)" %
+                         (s["record_rows_limited"], s["record_rows_refused"]))
+        print("Anything missing in this save? boot %s%s: %s: %s" %
+              (s["boot_id"], " in %s" % s["save"] if several else "",
+               "YES: " + "; ".join(s["missing"]) if s["missing"] else "nothing missing by the worker's counts",
+               "; ".join(parts)))
 
 
 def print_drive_data(drive, limit=40):
@@ -5742,8 +6059,10 @@ def main(argv=None):
         print_g3_data(report["g3"])
         if report.get("raw_stream"):
             print_raw_stream(report["raw_stream"])
+        print_save_summary(report.get("save"))
         print_wheel_start(report.get("wheel_start"))
         print_drive_data(report.get("drive_data"))
+        print_tunnel_map(report.get("tunnel_map"))
         print_phone_imu(report.get("phone_imu"))
         print_diag_data(report.get("diagnostic"))
         for issue in report["issues"][:10]:

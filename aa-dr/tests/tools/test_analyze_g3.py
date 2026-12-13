@@ -365,6 +365,55 @@ class G3Rows(unittest.TestCase):
             _, report = consume([boot(BOOT_A), row])
             self.assertIn("malformed_g3_row", codes(report), row)
 
+    def test_watch_hand_over_after_save_logs(self):
+        # "Watch handed over?": the capture stop's observation_end row says
+        # what the post-stop watch took over ("watch":[waits for, m, deg]);
+        # the first later restore record in the input shows what it left
+        # (boots between the two may be missing from the input).
+        def end(watch, result="watch_wheels", **extra):
+            row = dict(kind="g3_store", mono_ns=9 * S, event="observation_end", reason="capture_stop", result=result,
+                       g3="CARRIED", prev="cccccccc", token_errno=0, mark_errno=-1, watch=watch)
+            row.update(extra)
+            return row
+        def text_of(report):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.print_g3_data(report["g3"])
+            return out.getvalue()
+        loaded = dict(kind="g3_store", mono_ns=2 * S, event="loaded", reason="chain_ok", g3="CARRIED", h=1973, unc=45,
+                      st="S", hv=1, seq=4)
+        _, report = consume([boot(BOOT_A), end(["depart", 0.25, -1.5], head=[200.0, 5.0, 3966160]),
+                             boot(BOOT_B), loaded])
+        self.assertNotIn("malformed_g3_row", codes(report))
+        self.assertEqual(report["g3"]["boots"][0]["stop_watch"],
+                         dict(result="watch_wheels", handed=True, waits="depart", moved_m=0.25, turned_deg=-1.5,
+                              heading_deg=200.0, unc_deg=5.0))
+        self.assertIn("G3 watch handed over after SAVE LOGS? boot aaaaaaaa: yes, with the heading 200.0 +- 5.0 deg: "
+                      "a parked record stands and the watch waits for the car to leave it (0.25 m, -1.5 deg since "
+                      "that record); first later restore record (boot bbbbbbbb): loaded/chain_ok", text_of(report))
+        self.assertNotIn("next boot", text_of(report))
+        for watch, extra, want in (
+                (["stand", 0.0, 0.0], dict(head=[10.0, 2.0, 5]),
+                 "yes, with the heading 10.0 +- 2.0 deg: no parked record, the watch stores the heading at the next "
+                 "standstill (0.00 m, 0.0 deg); no later restore record in these rows"),
+                (["move", None, None], {},
+                 "yes, without a heading: the watch only ends the observation when a wheel moves; no later restore "
+                 "record in these rows"),
+                (["none", 3.5, 12.0], dict(result="written"),
+                 "NO: the observation ended at the stop (written) and no heading could be followed (3.50 m, 12.0 deg)")):
+            _, report = consume([boot(BOOT_A), end(watch, **extra)])
+            self.assertNotIn("malformed_g3_row", codes(report), watch)
+            self.assertIn("G3 watch handed over after SAVE LOGS? boot aaaaaaaa: " + want, text_of(report))
+        for watch in (["other", 0.0, 0.0], ["depart", 0.0], "depart", ["depart", "x", 0.0], [1, 0.0, 0.0]):
+            _, report = consume([boot(BOOT_A), end(watch)])
+            self.assertIn("malformed_g3_row", codes(report), watch)
+        # A capture stop of an earlier build (no "watch"): no line, no key.
+        row = end(None)
+        del row["watch"]
+        _, report = consume([boot(BOOT_A), row])
+        self.assertNotIn("stop_watch", report["g3"]["boots"][0])
+        self.assertNotIn("G3 watch handed over", text_of(report))
+
     def test_garage_counters_robust_to_rows_without_st_hv(self):
         # Review leftover: the garage counters read st/hv with .get, so a row
         # without them (passed directly, not through validation) is no KeyError.

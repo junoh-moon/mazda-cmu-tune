@@ -102,7 +102,21 @@ class TunnelMapReplay(unittest.TestCase):
             out = os.path.join(self.tmp.name, "with-" + name)
             result = run(self.trip, out, "--map", os.path.join(self.tmp.name, name, "tunnels-v1.bin"))
             self.assertIn(b"replay_beta: map none" if name != "nomatch" else b"replay_beta: map loaded", result.stderr)
-            self.assertEqual(self.outputs(out, result), baseline, name)
+            got = self.outputs(out, result)
+            # Positions, report, CSV and journal are the baseline's bytes. The
+            # record rows are too, but a loaded map adds its one check row for
+            # the outage (record only: why it did not engage).
+            self.assertEqual(got[:4], baseline[:4], name)
+            checks = [line for line in got[4].splitlines(True) if b'"kind":"tunnel_map"' in line]
+            self.assertEqual(b"".join(line for line in got[4].splitlines(True) if line not in checks), baseline[4], name)
+            self.assertNotIn(b'"kind":"tunnel_map"', baseline[4])
+            if name != "nomatch":
+                self.assertEqual(checks, [], name)
+                continue
+            self.assertEqual(len(checks), 1)
+            check = json.loads(checks[0])
+            self.assertEqual((check["ev"], check["out"]), ("skip", 1))
+            self.assertIn(check["why"], ("side", "no_chain"))
 
     def test_matching_chain_locks(self):
         out = os.path.join(self.tmp.name, "matched")
@@ -120,6 +134,15 @@ class TunnelMapReplay(unittest.TestCase):
         self.assertEqual(len(exits), 1)
         self.assertEqual((exits[0]["map"], exits[0]["map_len"], exits[0]["map_rel"]), (1, 600, "none"))
         self.assertAlmostEqual(exits[0]["sens_jump_m"], outage["sens_jump_m"], delta=0.11)
+        # The check row of the same outage says why it engaged, with the
+        # values of that one check (the chain is 600 m, the fix on its line).
+        with open(out + ".rec.jsonl") as f:
+            checks = [json.loads(line) for line in f if '"kind":"tunnel_map"' in line]
+        self.assertEqual([(c["ev"], c["why"], c["out"], c["cand"], c["len"]) for c in checks],
+                         [("lock", "match", 1, 1, 600)])
+        self.assertLess(abs(checks[0]["side_m"]), 15.0)
+        self.assertTrue(-60.0 <= checks[0]["s_m"] <= 150.0)
+        self.assertLess(abs(checks[0]["dh"]), 20.0)
 
     def test_chain_distance_starts_at_the_moved_fix(self):
         # GPS lag shift (validation/GPS_LAG_SHIFT_2026-12-11.md): the outage

@@ -2822,6 +2822,15 @@ static void tunnel_map_straight_offset_and_records() {
     CHECK(w[1].core_lat==a.latitude_deg && w[1].core_lon==a.longitude_deg && w[1].core_heading_rad==a.body_heading_rad);
     CHECK(m.off(0,w[1].sens_lat,w[1].sens_lon)>60.0);
     CHECK(std::fabs(w[1].map_len_m-800.0)<0.5 && w[1].map_s_m>540 && w[1].map_s_m<570 && w[1].map_dev_deg<0.5);
+    // Record (tunnel_map row): what the entry check used. Without a map no
+    // check runs; both count the outage.
+    CHECK(w[0].outage==1 && w[0].chk_why==TUNNEL_WHY_UNCHECKED && !w[0].chk_near && w[0].chk_cand==0);
+    CHECK(w[1].outage==1 && w[1].chk_why==TUNNEL_WHY_MATCH && w[1].chk_near && w[1].chk_cand==1);
+    std::printf("tunnel map check: side %.2f m, s %.2f m, dh %.2f deg, %.1f km/h, age %.2f s\n",w[1].chk_side_m,
+                w[1].chk_s_m,w[1].chk_dh_deg,w[1].chk_kmh,w[1].chk_age_s);
+    CHECK(std::fabs(w[1].chk_side_m-6.0)<0.5 && std::fabs(w[1].chk_s_m-50.0)<1.0 && std::fabs(w[1].chk_dh_deg+10.0)<0.5 &&
+          std::fabs(w[1].chk_len_m-800.0f)<0.5f && std::fabs(w[1].chk_kmh-36.0)<0.5 && w[1].chk_age_s>=0 &&
+          w[1].chk_age_s<=2.0f);
 }
 static void tunnel_map_curve_with_sensor_bias(double chord) {
     // North 50 m to the anchor, then a right arc of radius 1000 m (700 m in
@@ -2938,7 +2947,7 @@ static void tunnel_map_reverse_and_stop() {
     }
 }
 // No lock: identical outputs to no map at every step.
-static void tunnel_map_no_lock_is_identical(const SynthMap& m,const char* what) {
+static void tunnel_map_no_lock_is_identical(const SynthMap& m,const char* what,unsigned why,unsigned cand) {
     const BetaProfile profile=runtime::beta_profile_tunnel();
     std::vector<BetaModelInput> in[2]; WheelEpisode w[2];
     for(unsigned k=0;k<2;++k) {
@@ -2957,20 +2966,33 @@ static void tunnel_map_no_lock_is_identical(const SynthMap& m,const char* what) 
               a.rotation_rad==b.rotation_rad && a.rotation_budget_m==b.rotation_budget_m &&
               a.heading_budget_rad==b.heading_budget_rad && a.query_mono_ns==b.query_mono_ns);
     }
-    CHECK(!std::memcmp(&w[0],&w[1],sizeof w[0]) && !w[1].map);
+    // The episode differs only in what the check recorded (tunnel_map row).
+    CHECK(w[0].chk_why==TUNNEL_WHY_UNCHECKED && w[1].chk_why==why && w[1].chk_cand==cand && w[1].chk_near==(cand>0) &&
+          std::fabs(w[1].chk_kmh-36.0)<0.5 && w[1].chk_age_s>=0 && w[1].chk_age_s<=2.0f);
+    WheelEpisode plain=w[1];
+    plain.chk_why=0; plain.chk_near=false; plain.chk_cand=0;
+    plain.chk_kmh=plain.chk_age_s=plain.chk_side_m=plain.chk_s_m=plain.chk_dh_deg=plain.chk_len_m=0;
+    CHECK(!std::memcmp(&w[0],&plain,sizeof w[0]) && !w[1].map);
     std::printf("tunnel map: %s, no lock, %zu publications identical\n",what,in[0].size());
 }
 static void tunnel_map_no_match_cases() {
     {   // 299 m: shorter than TUNNEL_MAP_MIN_LENGTH_M.
-        SynthMap m; m.straight(0.0,50.0,0.0,299.0); tunnel_map_no_lock_is_identical(m,"299 m chain");
+        SynthMap m; m.straight(0.0,50.0,0.0,299.0); tunnel_map_no_lock_is_identical(m,"299 m chain",TUNNEL_WHY_NO_CHAIN,0);
     }
     {   // Two parallel same-direction chains 8 m apart: ambiguous.
         SynthMap m; m.straight(0.0,50.0,-4.0,800.0); m.straight(0.0,50.0,4.0,800.0);
-        tunnel_map_no_lock_is_identical(m,"two parallel chains");
+        tunnel_map_no_lock_is_identical(m,"two parallel chains",TUNNEL_WHY_AMBIGUOUS,2);
     }
     {   // Opposite direction, too far sideways, too far along.
         SynthMap m; m.straight(180.0,500.0,0.0,800.0); m.straight(0.0,50.0,16.0,800.0); m.straight(0.0,160.0,0.0,800.0);
-        tunnel_map_no_lock_is_identical(m,"gates");
+        // The nearest candidates (on the anchor) fail the along-position gate.
+        tunnel_map_no_lock_is_identical(m,"gates",TUNNEL_WHY_PORTAL,3);
+    }
+    {   // Each gate alone, with the value it compared.
+        SynthMap side; side.straight(0.0,50.0,16.0,800.0);
+        tunnel_map_no_lock_is_identical(side,"16 m beside",TUNNEL_WHY_SIDE,1);
+        SynthMap turned; turned.straight(25.0,50.0,0.0,800.0);
+        tunnel_map_no_lock_is_identical(turned,"25 deg off",TUNNEL_WHY_HEADING,1);
     }
     {   // A matching chain is only accepted with an entry fix >= 5 km/h (the
         // slow plans' anchor is about 50 m along the chain).
@@ -2981,6 +3003,7 @@ static void tunnel_map_no_match_cases() {
         plan.wheel=[](unsigned){return 4.5;};
         run(p,plan);
         CHECK(p.beta_seeded() && p.tunnel_mode()==Pipeline::TUNNEL_OFF);
+        CHECK(p.wheel_episode().chk_why==TUNNEL_WHY_SPEED && p.wheel_episode().chk_kmh<5.0f && !p.wheel_episode().chk_near);
         Pipeline q; init(q,true,false); CHECK(q.enable_beta(runtime::beta_profile_tunnel())); q.set_tunnel_map(&m.map);
         Plan slow=straight(LOST_MS+1000,5.5);
         slow.wheel=[](unsigned){return 5.5;};
@@ -3004,6 +3027,7 @@ static void tunnel_map_episodes() {
         };
         run(p,plan);
         CHECK(first && between && p.tunnel_mode()==Pipeline::TUNNEL_MAP && p.wheel_episode().start_ns==T(15620));
+        CHECK(p.wheel_episode().outage==2 && p.wheel_episode().chk_why==TUNNEL_WHY_MATCH);
     }
     {
         // Mode 3 inside the outage clears the lock; the later loss does not
@@ -3069,6 +3093,7 @@ static void tunnel_map_fix_age_from_the_last_valid_fix() {
         CHECK(seeded && anchor_age>1.95 && anchor_age<2.1);
         CHECK((p.tunnel_mode()==Pipeline::TUNNEL_MAP)==cases[c].lock);
         if(cases[c].lock) CHECK(p.wheel_episode().map && std::fabs(p.wheel_episode().map_len_m-800.0)<0.5);
+        else CHECK(p.wheel_episode().chk_why==TUNNEL_WHY_AGE && p.wheel_episode().chk_age_s>2.0f && !p.wheel_episode().chk_near);
     }
 }
 // ---- Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md)

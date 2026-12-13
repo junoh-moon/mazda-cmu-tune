@@ -1554,7 +1554,17 @@ public:
     // worker (g3_observation_end_io) and, when it failed, the departure-mark
     // fallback; journaled as event "observation_end". No later token or
     // record request of this tracker is made. mark: 0 when not attempted.
-    // head: the heading handed to the post-stop watch (stop_heading), 0: none.
+    // head: the capture stop's hand-over to the post-stop watch (stop_heading
+    // and the worker's stop decision), 0: no capture stop. With it the row
+    // ends with what the watch took over, because the journal is closed
+    // while it runs: "head" (the followed heading) and
+    // "watch":[what it waits for, distance m, turn deg since the S record on
+    // disk] with "depart" (a parked record stands: 0.5 m or 2 deg ends it),
+    // "stand" (a heading without parked record: stored at the next
+    // standstill), "move" (no heading: a wheel movement ends the
+    // observation) or "none" (the observation ended, nothing is watched).
+    // The watch may still drop the heading at its start (G3AfterStop::follow)
+    // or later; the next boot's restore row shows what it stored.
     template<class J> void observation_end(J& j,uint64_t now,const char* why,const G3IoResult& token,
                                            const G3IoResult* mark,const char* result=0,const G3StopHeading* head=0) {
         if(obs_end_)return;
@@ -1565,10 +1575,20 @@ public:
         char h[64]="";
         if(head && head->on)snprintf(h,sizeof h,",\"head\":[%.1f,%.1f,%llu]",head->deg,head->unc,
                                      (unsigned long long)(head->yaw_end_ns/1000000ULL));
+        char w[64]="";
+        if(head) {
+            char m[16]="null",t[16]="null";
+            if(std::isfinite(head->moved_m))
+                snprintf(m,sizeof m,"%.2f",head->moved_m>99999.99?99999.99:head->moved_m<-99999.99?-99999.99:head->moved_m);
+            if(std::isfinite(head->turned_deg))
+                snprintf(t,sizeof t,"%.1f",head->turned_deg>9999.9?9999.9:head->turned_deg<-9999.9?-9999.9:head->turned_deg);
+            snprintf(w,sizeof w,",\"watch\":[\"%s\",%s,%s]",
+                     head->on?head->parked?"depart":"stand":head->ended?"none":"move",m,t);
+        }
         row(j,",\"mono_ns\":%llu,\"event\":\"observation_end\",\"reason\":\"%s\",\"result\":\"%s\",\"g3\":\"%s\","
-              "\"prev\":\"%s\",\"token_errno\":%d,\"mark_errno\":%d%s}",
+              "\"prev\":\"%s\",\"token_errno\":%d,\"mark_errno\":%d%s%s}",
             "g3_store",(unsigned long long)now,why?why:"unknown",r,g3_state_name(state_),p,
-            result?0:token.error,mark?mark->error:-1,h);
+            result?0:token.error,mark?mark->error:-1,h,w);
     }
     bool observation_ended() const { return obs_end_; }
     unsigned s_heading_writes() const { return s_heading_writes_; }

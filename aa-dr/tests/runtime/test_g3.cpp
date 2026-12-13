@@ -3294,6 +3294,9 @@ static void after_save_logs() {
       a.t.observation_end(a.j,a.now,"capture_stop",e,&mark,0,&h);
       CHECK(has(a.j.last("\"event\":\"observation_end\""),"\"result\":\"written\"") &&
             has(a.j.last("\"event\":\"observation_end\""),"\"mark_errno\":-1,\"head\":[200.0,5.0,"));
+      // The row's last field says what the post-stop watch took over: here a
+      // followed heading with no parked record, so it waits for a standstill.
+      CHECK(has(a.j.last("\"event\":\"observation_end\""),"],\"watch\":[\"stand\","));
       StopRun r(a,h,1.8);
       CHECK(!r.run(7.2,0,3) && token_of(d)==end_line(BOOT_A,"capture_stop") && disk(d).state=='S');
       chain_expect(d,"observation_ended","ended");
@@ -3743,6 +3746,37 @@ static void after_save_logs() {
       StopRun r(b,h,20);CHECK(!r.run(7.2,0,2) && !r.run(0,0,4.9) && r.run(0,0,0.3));
       CHECK(disk(d).state=='M');
       CHECK(!rmdir((d+"/"+G3_LAST_START_NAME).c_str())); }
+    // 4b. What the capture stop's last trace row says about the post-stop
+    //     watch ("watch":[waits for, m, deg]; the journal is closed after it,
+    //     so the row is the only trace of the hand-over). The distance and
+    //     the turn are the tracker's, from the S record on disk.
+    { struct Case { bool on, parked, ended;double m, deg;const char* text; };
+      const Case cases[]={
+          {true,true,false,0.25,-1.5,",\"head\":[200.0,5.0,7],\"watch\":[\"depart\",0.25,-1.5]}"},   // parked S: waits for the departure
+          {true,false,false,0,0,",\"head\":[200.0,5.0,7],\"watch\":[\"stand\",0.00,0.0]}"},         // heading only: waits for a standstill
+          {false,false,false,0,0,",\"mark_errno\":-1,\"watch\":[\"move\",0.00,0.0]}"},               // plain wheel watch: waits for a movement
+          {false,false,true,3.5,12,",\"mark_errno\":-1,\"watch\":[\"none\",3.50,12.0]}"},            // ended, no heading: no watch
+          {true,false,true,1e9,-1e9,",\"head\":[200.0,5.0,7],\"watch\":[\"stand\",99999.99,-9999.9]}"},
+          {true,true,false,0.0/0.0,0.0/0.0,",\"head\":[200.0,5.0,7],\"watch\":[\"depart\",null,null]}"}};
+      for(size_t i=0;i<sizeof cases/sizeof cases[0];++i) {
+          const std::string d=temp_dir();chain_boot_a(d);
+          ChainBoot b(d,BOOT_B);
+          G3StopHeading h=G3StopHeading();
+          h.on=cases[i].on;h.parked=cases[i].parked;h.ended=cases[i].ended;h.deg=200;h.unc=5;h.yaw_end_ns=7000000;
+          h.moved_m=cases[i].m;h.turned_deg=cases[i].deg;
+          const G3IoResult none={G3_IO_OK,0,0,G3_STEP_NONE,0,0};
+          b.t.observation_end(b.j,b.now,"capture_stop",none,0,"watch_wheels",&h);
+          const std::string row=b.j.last("\"event\":\"observation_end\"");
+          CHECK(row.size()>=strlen(cases[i].text) &&
+                !row.compare(row.size()-strlen(cases[i].text),std::string::npos,cases[i].text));
+          // The field's size bound (about 48 bytes in the brief).
+          const size_t at=row.find(",\"watch\":[");CHECK(at!=std::string::npos && row.size()-at<=48); }
+      // Not a capture stop (no hand-over struct): the row is as it was.
+      { const std::string d=temp_dir();chain_boot_a(d);
+        ChainBoot b(d,BOOT_B);G3IoResult mark;
+        const G3IoResult r=g3_observation_end_io(d.c_str(),BOOT_B,"journal_failed",&b.t,b.now,200,&mark);
+        b.t.observation_end(b.j,b.now,"journal_failed",r,&mark);
+        CHECK(!has(b.j.last("\"event\":\"observation_end\""),"\"watch\"")); } }
     // 8. No handover: BETA never had a heading, the heading is above the
     //    garage limit, the pipeline integrated no yaw window, the observation
     //    already ended, the garage carry is off, or the heading is the

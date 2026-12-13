@@ -1572,8 +1572,12 @@ void Pipeline::beta_assume_forward(const adapter::Observation& o) {
 // entry gates (tunnel_map.h). No match leaves the ordinary BETA DR untouched.
 void Pipeline::tunnel_lock(const adapter::Observation& o) {
     tunnel_.mode=TUNNEL_OFF;
-    if (!tunnel_map_||!beta_core_.seeded||!beta_fix_ns_) return;
+    if (!tunnel_map_) return;
+    // wheel_ep_.chk_*: what this check saw, for the tunnel_map row only.
+    wheel_ep_.chk_why=TUNNEL_WHY_NO_FIX;
+    if (!beta_core_.seeded||!beta_fix_ns_) return;
     const mx5_dr_anchor& a=beta_core_.anchor;
+    wheel_ep_.chk_why=TUNNEL_WHY_INPUT;
     if (!finite(a.latitude_deg)||!finite(a.longitude_deg)||!finite(a.body_heading_rad)) return;
     // Entry speed provenance: the evaluator uses the pre-loss fix speed. Use
     // the last observation's GPS speed only when it is the accepted fix that
@@ -1589,18 +1593,26 @@ void Pipeline::tunnel_lock(const adapter::Observation& o) {
     // anchor's.
     const double age_s=tunnel_fix_ns_&&o.mono_ns>=tunnel_fix_ns_?double(o.mono_ns-tunnel_fix_ns_)/1e9:-1.0;
     TunnelMatch m;
+    TunnelMatchInfo info;
     // GPS lag shift: the map is matched where the receiver measured the fix
     // (a moved anchor can lie past the portal, or beside a curved chain), and
     // the move is added to the along-chain position below.
     const bool moved=shift_anchor_id_&&a.anchor_id==shift_anchor_id_;
-    if (!tunnel_map_match(tunnel_map_,moved?shift_raw_lat_:a.latitude_deg,moved?shift_raw_lon_:a.longitude_deg,
-                          a.body_heading_rad*180.0/PI,speed_kmh,age_s,&m)) return;
+    const bool matched=tunnel_map_match(tunnel_map_,moved?shift_raw_lat_:a.latitude_deg,
+                                        moved?shift_raw_lon_:a.longitude_deg,a.body_heading_rad*180.0/PI,speed_kmh,
+                                        age_s,&m,&info);
+    wheel_ep_.chk_why=uint8_t(info.why); wheel_ep_.chk_near=info.near;
+    wheel_ep_.chk_cand=uint16_t(info.candidates<65535u?info.candidates:65535u);
+    wheel_ep_.chk_kmh=float(speed_kmh); wheel_ep_.chk_age_s=float(age_s);
+    wheel_ep_.chk_side_m=float(info.lateral_m); wheel_ep_.chk_s_m=float(info.s_m);
+    wheel_ep_.chk_dh_deg=float(info.dh_deg); wheel_ep_.chk_len_m=float(info.length_m);
+    if (!matched) return;
     // The core's distance counts from the anchor (mx5_dr_seed zeroes it), so
     // s = s_anchor + distance also catches up the wheel distance travelled
     // between the anchor fix and the loss transition.
     const double d0=beta_core_.estimate.distance_m;
     const double mlat=tunnel_map_m_per_deg_lat(a.latitude_deg),mlon=tunnel_map_m_per_deg_lon(a.latitude_deg);
-    if (!finite(d0)||d0<0||!(mlat>1.0)||!(mlon>1.0)) return;
+    if (!finite(d0)||d0<0||!(mlat>1.0)||!(mlon>1.0)) { wheel_ep_.chk_why=TUNNEL_WHY_FRAME; return; }
     // The baseline of every later s (s_anchor + distance), not only of the
     // first sample: the moved anchor lies shift_along_m_ past the match.
     tunnel_.mode=TUNNEL_MAP; tunnel_.chain=m.chain_index; tunnel_.s_anchor=m.s_m+(moved?shift_along_m_:0.0);
@@ -1777,6 +1789,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
                 // the BETA core that keeps the shipped gyro rule.
                 shadow_core_=beta_core_;
                 std::memset(&wheel_ep_,0,sizeof wheel_ep_);
+                wheel_ep_.outage=++outages_;
                 wheel_ep_.start_ns=o.mono_ns; wheel_ep_.end_ns=beta_core_.estimate.frontier_ns;
                 wheel_ep_.active=true; wheel_ep_.shadow_ok=true;
                 wheel_ep_.wheel_heading_rad=wheel_ep_.gyro_heading_rad=beta_core_.estimate.body_heading_rad;

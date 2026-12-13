@@ -134,6 +134,17 @@ struct WheelEpisode {
     double map_len_m, map_s_m, map_dev_deg;
     double core_lat, core_lon, core_heading_rad;
     double sens_lat, sens_lon;
+    // The entry check of this outage as Pipeline::tunnel_lock ran it (record
+    // only: the tunnel_map row). outage counts the outages of this worker from
+    // 1. chk_why is a TunnelMapWhy (0: no check ran); the chk_* values are the
+    // ones the check used: its speed and fix age, and the side distance,
+    // along-position, course difference and length of the matched chain or of
+    // the nearest candidate (chk_near: there was one).
+    uint32_t outage;
+    uint8_t chk_why;
+    bool chk_near;
+    uint16_t chk_cand;
+    float chk_kmh, chk_age_s, chk_side_m, chk_s_m, chk_dh_deg, chk_len_m;
 };
 enum TunnelRelease { TUNNEL_REL_NONE=0, TUNNEL_REL_YAW=1, TUNNEL_REL_END=2, TUNNEL_REL_REV=3 };
 

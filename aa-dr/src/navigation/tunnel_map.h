@@ -55,12 +55,39 @@ struct TunnelMap {
     TunnelMapPoint* points;
     uint32_t nchains, npoints;
     void* allocation;    // one block owned by the map
+    float shortest_m;    // the shortest stored chain (record only: the boot row)
 };
 struct TunnelMatch {
     uint32_t chain_index;
     double s_m;          // along-position of the entry projection (m)
     double lateral_m;    // distance from the centreline at entry (m)
     double dh_deg;       // entry course minus chain tangent (deg, [-180,180))
+};
+// Why the entry check ended as it did (record only: the tunnel_map row).
+// NO_FIX and FRAME are set by the caller (Pipeline::tunnel_lock).
+enum TunnelMapWhy {
+    TUNNEL_WHY_UNCHECKED=0,   // no check ran (no map loaded, or not the steering profile)
+    TUNNEL_WHY_MATCH=1,       // exactly one chain passed every gate
+    TUNNEL_WHY_NO_FIX=2,      // no accepted fix to match
+    TUNNEL_WHY_INPUT=3,       // the fix or its course is not a number
+    TUNNEL_WHY_SPEED=4,       // slower than TUNNEL_MAP_MIN_KMH
+    TUNNEL_WHY_AGE=5,         // fix older than TUNNEL_MAP_MAX_AGE_S (or no fix time)
+    TUNNEL_WHY_NO_CHAIN=6,    // no chain of at least TUNNEL_MAP_MIN_LENGTH_M near the fix
+    TUNNEL_WHY_SIDE=7,        // nearest chain: more than TUNNEL_MAP_LATERAL_M beside it
+    TUNNEL_WHY_PORTAL=8,      // nearest chain: outside the along-position window
+    TUNNEL_WHY_HEADING=9,     // nearest chain: course more than TUNNEL_MAP_HEADING_DEG off
+    TUNNEL_WHY_AMBIGUOUS=10,  // two chains passed the gates
+    TUNNEL_WHY_FRAME=11,      // matched, but the core distance or metric frame is unusable
+    TUNNEL_WHYS=12
+};
+// What the entry check saw (record only). The values are those of the matched
+// chain, else of the nearest candidate (smallest side distance) among the
+// chains the loop projected; near is false when there was none.
+struct TunnelMatchInfo {
+    unsigned why;        // TunnelMapWhy
+    unsigned candidates; // chains of the minimum length whose padded bounds hold the fix
+    bool near;
+    double lateral_m, s_m, dh_deg, length_m;
 };
 
 // Entry gates: the evaluator's values (tools/map_aid_eval.py GATE_LATERAL_M,
@@ -145,13 +172,28 @@ inline bool tunnel_map_project(const TunnelMap* m,const TunnelMapChain& c,
     return true;
 }
 
+// The gate that rejects a projected candidate, in the order the match loop
+// applies them (TUNNEL_WHY_MATCH: none).
+inline unsigned tunnel_map_gate(double dist,double s,double dh,double length_m) {
+    const double sMax=length_m-TUNNEL_MAP_END_MARGIN_M;
+    const double sHi=TUNNEL_MAP_S_MAX_M<sMax?TUNNEL_MAP_S_MAX_M:sMax;
+    if (!(dist<=TUNNEL_MAP_LATERAL_M)) return TUNNEL_WHY_SIDE;
+    if (!(s>=TUNNEL_MAP_S_MIN_M&&s<=sHi)) return TUNNEL_WHY_PORTAL;
+    if (fabs(dh)>TUNNEL_MAP_HEADING_DEG) return TUNNEL_WHY_HEADING;
+    return TUNNEL_WHY_MATCH;
+}
 // A unique entry match, or false (no/ambiguous match; callers keep the DR).
+// info (optional, record only) receives what this one search saw; it changes
+// no result.
 inline bool tunnel_map_match(const TunnelMap* m,double lat,double lon,double course_deg,
-                             double speed_kmh,double age_s,TunnelMatch* out) {
+                             double speed_kmh,double age_s,TunnelMatch* out,TunnelMatchInfo* info=0) {
+    if (info) { *info=TunnelMatchInfo(); info->why=TUNNEL_WHY_INPUT; }
     if (!m||!m->chains||!m->points||m->nchains==0) return false;
     if (!std::isfinite(lat)||!std::isfinite(lon)||!std::isfinite(course_deg)) return false;
-    if (!(speed_kmh>=TUNNEL_MAP_MIN_KMH)||!std::isfinite(age_s)||age_s<0.0||age_s>TUNNEL_MAP_MAX_AGE_S)
+    if (!(speed_kmh>=TUNNEL_MAP_MIN_KMH)||!std::isfinite(age_s)||age_s<0.0||age_s>TUNNEL_MAP_MAX_AGE_S) {
+        if (info) info->why=!(speed_kmh>=TUNNEL_MAP_MIN_KMH)?TUNNEL_WHY_SPEED:TUNNEL_WHY_AGE;
         return false;
+    }
     const double mLat=tunnel_map_m_per_deg_lat(lat), mLon=tunnel_map_m_per_deg_lon(lat);
     if (!(mLon>1.0)) return false;
     // The gates pad the bounding box by the lateral gate and by the 60 m
@@ -169,14 +211,28 @@ inline bool tunnel_map_match(const TunnelMap* m,double lat,double lon,double cou
         double s,dist,tan;
         if (!tunnel_map_project(m,c,lat,lon,mLat,mLon,&s,&dist,&tan)) continue;
         const double dh=tunnel_map_ang_deg(course_deg-tan);
-        const double sMax=c.length_m-TUNNEL_MAP_END_MARGIN_M;
-        const double sHi=TUNNEL_MAP_S_MAX_M<sMax?TUNNEL_MAP_S_MAX_M:sMax;
-        if (!(dist<=TUNNEL_MAP_LATERAL_M)) continue;
-        if (!(s>=TUNNEL_MAP_S_MIN_M&&s<=sHi)) continue;
-        if (fabs(dh)>TUNNEL_MAP_HEADING_DEG) continue;
-        if (found) return false;   // ambiguous: two chains pass the gates
+        if (info) {
+            ++info->candidates;
+            if (!info->near||dist<info->lateral_m) {
+                info->near=true; info->lateral_m=dist; info->s_m=s; info->dh_deg=dh; info->length_m=c.length_m;
+            }
+        }
+        if (tunnel_map_gate(dist,s,dh,c.length_m)!=TUNNEL_WHY_MATCH) continue;
+        if (found) {   // ambiguous: two chains pass the gates
+            if (info) info->why=TUNNEL_WHY_AMBIGUOUS;
+            return false;
+        }
         found=true;
         best.chain_index=i; best.s_m=s; best.lateral_m=dist; best.dh_deg=dh;
+    }
+    if (info) {
+        if (found) {
+            info->why=TUNNEL_WHY_MATCH; info->lateral_m=best.lateral_m; info->s_m=best.s_m; info->dh_deg=best.dh_deg;
+            info->length_m=m->chains[best.chain_index].length_m;
+        } else {
+            info->why=info->near?tunnel_map_gate(info->lateral_m,info->s_m,info->dh_deg,info->length_m)
+                                :unsigned(TUNNEL_WHY_NO_CHAIN);
+        }
     }
     if (!found) return false;
     if (out) *out=best;
@@ -237,10 +293,15 @@ inline void tunnel_map_free(TunnelMap* m) {
 }
 
 // Load the on-device database. Returns 0 on any error (callers keep the DR).
-inline TunnelMap* tunnel_map_load(const char* path) {
+// why (optional, record only): no file to open, or a file that is not a
+// usable database.
+enum TunnelMapLoad { TUNNEL_MAP_LOADED=0, TUNNEL_MAP_MISSING=1, TUNNEL_MAP_INVALID=2 };
+inline TunnelMap* tunnel_map_load(const char* path,int* why=0) {
+    if (why) *why=TUNNEL_MAP_MISSING;
     if (!path) return 0;
     FILE* f=fopen(path,"rb");
     if (!f) return 0;
+    if (why) *why=TUNNEL_MAP_INVALID;
     unsigned char head[24];
     if (fread(head,1,sizeof head,f)!=sizeof head) { fclose(f); return 0; }
     if (memcmp(head,TUNNEL_MAP_MAGIC,8)!=0) { fclose(f); return 0; }
@@ -289,6 +350,7 @@ inline TunnelMap* tunnel_map_load(const char* path) {
         if (c.count>TUNNEL_MAP_MAX_POINTS||!std::isfinite(c.length_m)||!(c.length_m>0.0f)) {
             tunnel_map_free(m); return 0;
         }
+        if (i==0||c.length_m<m->shortest_m) m->shortest_m=c.length_m;
         const TunnelMapPoint& p0=m->points[c.first];
         const double mLat=tunnel_map_m_per_deg_lat(p0.lat()),mLon=tunnel_map_m_per_deg_lon(p0.lat());
         double sum=0.0;
@@ -300,6 +362,7 @@ inline TunnelMap* tunnel_map_load(const char* path) {
         }
         if (!(fabs(double(c.length_m)-sum)<=0.05*sum+5.0)) { tunnel_map_free(m); return 0; }
     }
+    if (why) *why=TUNNEL_MAP_LOADED;
     return m;
 }
 

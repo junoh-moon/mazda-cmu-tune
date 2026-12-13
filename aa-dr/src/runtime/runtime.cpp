@@ -373,7 +373,8 @@ JournalWriter* start_journal_writer(const char* root,size_t diagnostic_bytes,siz
                                     size_t bulk_bytes);
 bool journal_writer_bulk_ready(JournalWriter*);
 unsigned journal_writer_record_gate(JournalWriter*,uint64_t now);
-struct JournalLag { bool thread; uint64_t unwritten_rows,oldest_ns,dropped_rows; size_t high_water; };
+struct JournalLag { bool thread; uint64_t unwritten_rows,oldest_ns,dropped_rows; size_t high_water;
+                    uint64_t next_seq; };   // next_seq: rows queued so far (sequence numbers 0..next_seq-1)
 JournalLag journal_writer_lag(JournalWriter*,uint64_t now);
 
 // The worker's journal. By default (and in unit tests) rows are written
@@ -921,7 +922,7 @@ JournalLag journal_writer_lag(JournalWriter* w,uint64_t now) {
   const mx5::runtime::JournalRing::Stats stats=w->ring.stats();
   const uint64_t written=w->written.load(std::memory_order_acquire);
   lag.unwritten_rows=stats.next_seq>written?stats.next_seq-written:0;
-  lag.dropped_rows=stats.dropped_rows;lag.high_water=stats.high_water;
+  lag.dropped_rows=stats.dropped_rows;lag.high_water=stats.high_water;lag.next_seq=stats.next_seq;
   uint64_t oldest=0;
   const uint64_t times[4]={stats.oldest_push_ns,stats.held_push_ns,stats.unflushed_push_ns,
                            w->busy_since.load(std::memory_order_acquire)};
@@ -1502,6 +1503,29 @@ bool drain_capture_tail(Journal& j) {
   j.fail();j.flush();
   return false;
 }
+// One row per capture stop (SAVE LOGS), before capture_end: what this worker
+// queued for the trace and for the RAW stream and what became of it, so the
+// export can be checked for missing parts. Counters the worker already holds,
+// read once; no file is read. "trace": the writer queue's sequence numbers
+// (0..last), rows still queued (they are written before the close below; the
+// capture_end row after this one proves it) and rows dropped by a full
+// queue; null without a writer thread. "raw": RawHold::summary_fields; null
+// without a RAW stream. A row that does not fit is left out (never a fault).
+void journal_save_summary(Journal& j,const char* boot_id,uint64_t now) {
+  char line[480],trace[112]="null",raw[240]="null";
+  if(j.writer) {
+    const JournalLag lag=journal_writer_lag(j.writer,now);
+    if(lag.next_seq)
+      snprintf(trace,sizeof trace,"{\"first\":0,\"last\":%llu,\"queued\":%llu,\"dropped\":%llu}",
+               (unsigned long long)(lag.next_seq-1),(unsigned long long)lag.unwritten_rows,
+               (unsigned long long)lag.dropped_rows);
+  }
+  if(j.raw && !j.raw->summary_fields(raw,sizeof raw))strcpy(raw,"null");
+  const int n=snprintf(line,sizeof line,
+      "{\"kind\":\"save_summary\",\"schema\":1,\"mono_ns\":%llu,\"boot_id\":\"%s\",\"trace\":%s,\"raw\":%s}",
+      (unsigned long long)now,boot_id,trace,raw);
+  if(n>0 && size_t(n)<sizeof line)j.line(line);
+}
 // Only after input is frozen and the bounded final drain has completed.
 // No acknowledgement can precede durable terminal records.
 bool finish_capture(Journal& j,const char* boot_id,uint64_t cutoff,uint64_t now,
@@ -1525,6 +1549,7 @@ bool finish_capture(Journal& j,const char* boot_id,uint64_t cutoff,uint64_t now,
       (unsigned long long)now,boot_id,(unsigned long long)cutoff);
   // Every held raw row reaches its file before capture_end (input is frozen).
   raw_drain(j,now);
+  journal_save_summary(j,boot_id,now);
   j.line(line);
   journal_health(j,now,false,false,source);
   if(!j.close_durable())return false;

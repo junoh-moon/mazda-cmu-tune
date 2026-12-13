@@ -483,6 +483,27 @@ else
     printf 'installation=missing\n' >> "$report"
     diagnostic_partial=1
 fi
+# Save summary: the trace, RAW and collector stream files as this save
+# archives them, with their sizes, so a missing or cut stream file shows
+# without unpacking the archive. One listing of logs/, at most 64 files; the
+# worker's own counts are in the trace (save_summary row).
+if [ "$persist_ok" = 1 ] && [ -d "$BASE/logs" ] && [ ! -L "$BASE/logs" ]; then
+    stream_files=0
+    for stream_file in "$BASE"/logs/trace.*.jsonl "$BASE"/logs/raw.*.jsonl.gz \
+                       "$BASE"/logs/collector.*.jsonl "$BASE"/logs/collector.*.jsonl.gz; do
+        [ -f "$stream_file" ] && [ ! -L "$stream_file" ] || continue
+        if [ "$stream_files" -ge 64 ]; then
+            printf 'save_summary=truncated file_limit=64\n' >> "$report"
+            break
+        fi
+        stream_files=$((stream_files + 1))
+        printf 'save_summary.%s=bytes=%s\n' "${stream_file##*/}" \
+            "$(stat -c %s "$stream_file" 2>/dev/null || echo unknown)" >> "$report"
+    done
+    printf 'save_summary.files=%s\n' "$stream_files" >> "$report"
+else
+    printf 'save_summary=logs_unavailable\n' >> "$report"
+fi
 for source in usr/bin/autostart jci/sm/sm.conf jci/sm/sm_WCP.conf jci/version.ini; do
     source_path=$ROOT/$source
     case "$source" in

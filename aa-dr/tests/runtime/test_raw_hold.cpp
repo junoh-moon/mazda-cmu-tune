@@ -58,12 +58,26 @@ static void drive(RawHold& h,unsigned* seq,unsigned seconds,bool live,bool lag_o
 
 static void hold_release_abort_resume() {
     const std::string root=make_root();sim_ns=S;
-    RawHold h;assert(h.init(root.c_str(),BOOT,sim_clock,false));
+    RawHold h;
+    // The save summary's "raw" object: nothing before init, no sequence
+    // number before the first block, then 1..last with the block counters.
+    char summary[240];
+    assert(!h.summary_fields(summary,sizeof summary));
+    assert(h.init(root.c_str(),BOOT,sim_clock,false));
+    assert(h.summary_fields(summary,sizeof summary) && std::string(summary)==
+           "{\"first\":null,\"last\":null,\"written\":0,\"dropped\":0,\"left\":0,\"rows\":0,\"dropped_rows\":0,\"pool_dropped\":0,\"io\":0}");
     unsigned seq=0;
     // Normal driving: a block is released when full or after 60 s.
     drive(h,&seq,70,false);
     const uint64_t before=h.written_blocks();
     assert(before>=1);
+    { unsigned long long last=0,written=0,dropped=9,left=9,rows=0;
+      assert(h.summary_fields(summary,sizeof summary) &&
+             sscanf(summary,"{\"first\":1,\"last\":%llu,\"written\":%llu,\"dropped\":%llu,\"left\":%llu,\"rows\":%llu,",
+                    &last,&written,&dropped,&left,&rows)==5);
+      // One block may still be open; the others are written.
+      assert(written==before && (last==before || last==before+1) && !dropped && left==h.ram_blocks() && rows>0);
+      assert(!h.summary_fields(summary,8)); }
     // GPS lost: 300 s live (longer than the 60 s window; nothing expires).
     drive(h,&seq,300,true);
     assert(h.written_blocks()==before);          // nothing written while live

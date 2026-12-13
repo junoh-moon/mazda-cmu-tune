@@ -921,8 +921,14 @@ static void writer_shutdown(const char* root,const std::string& logs) {
     assert(finish_capture(j,boot,10,11) && !j.writer);
   }
   rows=trace_rows(logs);
-  assert(rows.size()==3 && rows[0].find("fixture")!=std::string::npos &&
-         rows[1].find("capture_end")!=std::string::npos && rows[2].find("\"kind\":\"health\"")!=std::string::npos);
+  assert(rows.size()==4 && rows[0].find("fixture")!=std::string::npos &&
+         rows[2].find("capture_end")!=std::string::npos && rows[3].find("\"kind\":\"health\"")!=std::string::npos);
+  // The save summary comes before capture_end: the writer queue held one row
+  // (sequence number 0) when it was taken, nothing was dropped, no RAW stream.
+  assert(rows[1]=="{\"kind\":\"save_summary\",\"schema\":1,\"mono_ns\":11,\"boot_id\":\"12345678-1234-1234-1234-123456789abc\","
+                  "\"trace\":{\"first\":0,\"last\":0,\"queued\":1,\"dropped\":0},\"raw\":null}" ||
+         rows[1]=="{\"kind\":\"save_summary\",\"schema\":1,\"mono_ns\":11,\"boot_id\":\"12345678-1234-1234-1234-123456789abc\","
+                  "\"trace\":{\"first\":0,\"last\":0,\"queued\":0,\"dropped\":0},\"raw\":null}");
   std::ifstream a((logs+"/capture.done").c_str());std::string value;std::getline(a,value);assert(value==boot);
   unlink((logs+"/capture.done").c_str());clear_traces(logs);
   puts("Writer shutdown: exit drains every queued row; capture stop fsyncs and closes before its acknowledgement");
@@ -1005,6 +1011,9 @@ static void stop_tests(const char* root,const std::string& logs) {
     std::ifstream a(ack.c_str());std::string value;std::getline(a,value);assert(value==boot);
     std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
     assert(std::getline(f,line) && line.find("fixture")!=std::string::npos);
+    // No writer thread: the summary has no queue to describe.
+    assert(std::getline(f,line) && line.find("{\"kind\":\"save_summary\",\"schema\":1,\"mono_ns\":11,")==0 &&
+           line.find(",\"trace\":null,\"raw\":null}")!=std::string::npos);
     assert(std::getline(f,line) && line.find("capture_end")!=std::string::npos);
     assert(std::getline(f,line) && line.find("health")!=std::string::npos);
     assert(line.find("\"capture_active\":false")!=std::string::npos);
@@ -1451,8 +1460,9 @@ static void persistent_worker(const char* root,const std::string& logs) {
   assert(!pthread_join(thread,0) && queue.drained() && !audit_fault);
   config.log_profile=mx5::runtime::LOG_PROFILE_FULL;
   const std::vector<std::string> rows=trace_rows(logs);
-  size_t boot=rows.size(),marker=rows.size(),position=rows.size(),digest=rows.size(),end=rows.size();
+  size_t boot=rows.size(),marker=rows.size(),position=rows.size(),digest=rows.size(),end=rows.size(),summary=rows.size();
   for(size_t i=0;i<rows.size();++i) {
+    if(rows[i].find("{\"kind\":\"save_summary\"")==0) { assert(summary==rows.size());summary=i; }
     if(rows[i].find("{\"kind\":\"boot\"")==0)boot=i;
     if(rows[i].find("{\"kind\":\"raw_window\"")==0 && marker==rows.size())marker=i;
     if(rows[i]==expected)position=i;
@@ -1463,6 +1473,27 @@ static void persistent_worker(const char* root,const std::string& logs) {
   assert(boot<rows.size() && rows[boot].find("\"log_profile\":\"persistent\",\"raw_window\":\"stream\"")!=std::string::npos);
   assert(rows[boot].find("\"journal_writer\":\"thread\"")!=std::string::npos);
   assert(boot<marker && marker<position && position<digest && digest<end && end<rows.size());
+  // One save summary, before capture_end, after the RAW stream's drain: every
+  // row this worker queued has a sequence number up to "last" (the rows of
+  // the trace file up to this one), none dropped; every RAW block written.
+  assert(summary<end && rows[summary].size()<=480);
+  { const std::string& r=rows[summary];
+    unsigned long long last=0,queued=0,dropped=9,raw_last=0,written=0,raw_dropped=9,left=9;
+    const size_t t=r.find("\"trace\":{\"first\":0,\"last\":"),w=r.find("\"raw\":{\"first\":1,\"last\":");
+    assert(t!=std::string::npos);
+    assert(sscanf(r.c_str()+t,"\"trace\":{\"first\":0,\"last\":%llu,\"queued\":%llu,\"dropped\":%llu}",&last,&queued,&dropped)==3);
+    printf("save_summary: %s\n",r.c_str());
+    assert(last+1>=summary && queued<=last+1 && !dropped);
+    // The RAW stream is on (boot row): its blocks, when this short run made
+    // one, are all written and none is left in memory.
+    if(w==std::string::npos)
+      assert(r.find("\"raw\":{\"first\":null,\"last\":null,\"written\":0,\"dropped\":0,\"left\":0,")!=std::string::npos);
+    else {
+      assert(sscanf(r.c_str()+w,"\"raw\":{\"first\":1,\"last\":%llu,\"written\":%llu,\"dropped\":%llu,\"left\":%llu,",
+                    &raw_last,&written,&raw_dropped,&left)==4);
+      assert(raw_last>=1 && written==raw_last && !raw_dropped && !left);
+    }
+    assert(r.find(",\"io\":0}}")!=std::string::npos); }
   assert(rows[marker].find("\"trigger\":\"position_class\"")!=std::string::npos);
   assert(rows[digest].find("\"sends\":1,")!=std::string::npos &&
          rows[digest].find("\"send_original\":1")!=std::string::npos);

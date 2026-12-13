@@ -76,8 +76,14 @@ class DebugExportTests(unittest.TestCase):
         # One summary per save in collection.txt: every trace, RAW and
         # collector stream file with its size; other files of logs/ are not
         # listed, a symlink is not read, and more than 64 files are cut.
+        # The closed traces that start_collector.sh compresses
+        # (trace.4.jsonl.gz and up) are stream files too. The collector files
+        # come before the compressed traces and the RAW files, the two
+        # families that can be many.
         logs = self.base / 'logs'
         (logs / 'trace.1.jsonl').write_bytes(b'x' * 300)
+        (logs / 'trace.4.jsonl.gz').write_bytes(b'g' * 77)
+        (logs / 'trace.5.jsonl.gz').write_bytes(b'h' * 1234)
         (logs / 'raw.7.jsonl.gz').write_bytes(b'y' * 41)
         (logs / 'collector.0.jsonl').write_bytes(b'z' * 5)
         (logs / 'collector.2.jsonl.gz').write_bytes(b'')
@@ -87,8 +93,9 @@ class DebugExportTests(unittest.TestCase):
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
         lines = [line for line in report.splitlines() if line.startswith('save_summary')]
         self.assertEqual(lines, ['save_summary.trace.0.jsonl=bytes=10', 'save_summary.trace.1.jsonl=bytes=300',
-                                 'save_summary.raw.7.jsonl.gz=bytes=41', 'save_summary.collector.0.jsonl=bytes=5',
-                                 'save_summary.collector.2.jsonl.gz=bytes=0', 'save_summary.files=5'])
+                                 'save_summary.collector.0.jsonl=bytes=5', 'save_summary.collector.2.jsonl.gz=bytes=0',
+                                 'save_summary.trace.4.jsonl.gz=bytes=77', 'save_summary.trace.5.jsonl.gz=bytes=1234',
+                                 'save_summary.raw.7.jsonl.gz=bytes=41', 'save_summary.files=7'])
         self.assertLessEqual(sum(len(line) + 1 for line in lines), 320)
 
     def test_save_summary_is_bounded_and_says_when_logs_are_missing(self):
@@ -96,11 +103,17 @@ class DebugExportTests(unittest.TestCase):
         logs = self.base / 'logs'
         for n in range(70):
             (logs / ('raw.%d.jsonl.gz' % n)).write_bytes(b'r')
+        (logs / 'collector.0.jsonl').write_bytes(b'cc')
+        (logs / 'trace.4.jsonl.gz').write_bytes(b'ggg')
         with self.archive(self.run_export()) as tar:
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
         lines = [line for line in report.splitlines() if line.startswith('save_summary')]
         self.assertEqual(len(lines), 66)
         self.assertEqual(lines[-2:], ['save_summary=truncated file_limit=64', 'save_summary.files=64'])
+        # The cut takes RAW files only: the collector file and the compressed trace are listed.
+        self.assertEqual(lines[:3], ['save_summary.trace.0.jsonl=bytes=10', 'save_summary.collector.0.jsonl=bytes=2',
+                                     'save_summary.trace.4.jsonl.gz=bytes=3'])
+        self.assertEqual(len([line for line in lines if line.startswith('save_summary.raw.')]), 61)
         for archive in self.dest.glob('mx5dr-logs-*'):
             archive.unlink()
         shutil.rmtree(logs)

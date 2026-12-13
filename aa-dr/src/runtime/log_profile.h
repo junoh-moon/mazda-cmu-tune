@@ -114,7 +114,7 @@ public:
     // of an earlier pump, still wait in the journal.
     typedef bool (*Ready)(void* context);
     static const uint64_t DIGEST_NS=10000000000ULL;
-    static const uint64_t PERIODIC_NS=10000000000ULL;   // health, shadow, calibration
+    static const uint64_t PERIODIC_NS=10000000000ULL;   // health
     static const uint64_t SUMMARY_LIVE_NS=1000000000ULL;
     static const uint64_t SUMMARY_IDLE_NS=10000000000ULL;
     static const uint64_t FAULT_WINDOW_NS=10000000000ULL;

@@ -1391,6 +1391,10 @@ def log_files_test(exe, tmp):
     open(log + '.ds.000005', 'w').write('5 closed ds\n' * 50)
     open(log + '.ds.000002', 'w').write('2 closed ds\n')
     open(log + '.ds.000002.gz', 'wb').write(gzip.compress(b'2 closed ds\n'))
+    # left by v1.6.13 and older (the slip study, removed in v1.6.14): deleted once at start
+    slip = ['.slip', '.slip.1', '.slip.000004', '.slip.000005.gz']
+    for x in slip:
+        open(log + x, 'w').write('old slip\n')
     d = start('--log-segment', '2000', '--log-budget', '2500')
     try:
         ok = wait(lambda: any(n >= 'meters.txt.000006' for n in segs('meters.txt')) and not any(n.endswith(('.ds.000005', '.000001')) or '.tmp.' in n or '.busy.' in n
@@ -1400,6 +1404,8 @@ def log_files_test(exe, tmp):
         nm = names()
         check(not any(n.endswith('.1') for n in nm) and not any(n.endswith(('.tmp.99', '.busy.77', '.busy.55')) for n in nm),
               'logs: old .1 files taken over, stray gzip and pruning temp files removed')
+        check(not any('.slip' in n for n in nm) and os.path.exists(log + '.ds.000001.gz'),
+              f'logs: the removed slip log and its segments are deleted, the other logs stay ({nm})')
         check(gzip.decompress(open(log + '.ds.000005.gz', 'rb').read()) == b'5 closed ds\n' * 50 and
               not os.path.exists(log + '.ds.000005'), 'logs: a plain closed segment is gzipped (same bytes), then removed')
         check(gzip.decompress(open(log + '.ds.000002.gz', 'rb').read()) == b'2 closed ds\n' and

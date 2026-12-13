@@ -9,8 +9,8 @@ CXX_WARN = -std=c++11 -O2 -Wall -Wextra -Werror -Isrc
 CORE = src/core/dr_core.c
 REQUEST = src/adapter/request_hooks.cpp src/runtime/request_observer.cpp src/runtime/request_trace.cpp
 ADAPTER = src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp $(REQUEST)
-NAVIGATION = src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp
-NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_scale.h src/navigation/wheel_heading.h src/navigation/holdout.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h src/runtime/wheel_scale_store.h
+NAVIGATION = src/navigation/pipeline.cpp src/navigation/channel.cpp
+NAV_HEADERS = src/navigation/park_gear.h src/runtime/park_gear_channel.h src/navigation/channel.h src/navigation/pipeline.h src/navigation/gyro_bias.h src/navigation/gps_wheel.h src/navigation/wheel_scale.h src/navigation/wheel_heading.h src/navigation/tunnel_map.h src/runtime/beta_profile.h src/runtime/core_bridge.h src/runtime/beta_controller.h src/runtime/motion_gap.h src/runtime/g3_heading.h src/runtime/g3_send.h src/runtime/wheel_scale_store.h
 SENSOR_TAP = src/sensors/vim_tap.cpp src/sensors/vim_source.cpp src/navigation/channel.cpp src/runtime/config.cpp src/runtime/sha256.cpp
 SENSOR_OBJECTS = $(patsubst %.cpp,$(BUILD)/arm/%.o,$(SENSOR_TAP))
 RUNTIME_SUPPORT = src/runtime/config.cpp src/runtime/sha256.cpp
@@ -311,13 +311,12 @@ test-recovery:
 	$(PYTHON) tests/recovery/test_guard_persistent.py
 	$(PYTHON) tests/recovery/test_guard_waa.py
 
-test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_wheel_scale $(BUILD)/test_holdout $(BUILD)/test_beta
+test-navigation: $(BUILD)/test_navigation $(BUILD)/test_channel $(BUILD)/test_chan_channel $(BUILD)/test_live_pipeline $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_wheel_scale $(BUILD)/test_beta
 	$(BUILD)/test_navigation
 	$(BUILD)/test_live_pipeline
 	$(BUILD)/test_gyro_bias
 	$(BUILD)/test_gps_wheel
 	$(BUILD)/test_wheel_scale
-	$(BUILD)/test_holdout
 	$(BUILD)/test_beta
 	@$(BUILD)/test_channel; result=$$?; test $$result -eq 0 -o $$result -eq 77
 	$(BUILD)/test_chan_channel
@@ -350,10 +349,9 @@ test: test-build-deps test-motion-journal test-sensors test-navigation test-reco
 
 $(BUILD)/test_motion_batch: tests/runtime/test_motion_batch.cpp src/runtime/motion_batch.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $< -o $@
-test-motion-journal: $(BUILD)/test_motion_batch $(BUILD)/test_shadow_log $(BUILD)/test_journal $(BUILD)/test_lds_sideband $(BUILD)/test_lds_hooks $(BUILD)/log_rate
+test-motion-journal: $(BUILD)/test_motion_batch $(BUILD)/test_journal $(BUILD)/test_lds_sideband $(BUILD)/test_lds_hooks $(BUILD)/log_rate
 	$(BUILD)/test_motion_batch
-	$(BUILD)/test_shadow_log
-	MX5DR_MOTION_FIXTURE=$(abspath $(BUILD)/test_motion_batch) MX5DR_SHADOW_FIXTURE=$(abspath $(BUILD)/test_shadow_log) MX5DR_JOURNAL_FIXTURE=$(abspath $(BUILD)/test_journal) MX5DR_LDS_FIXTURE=$(abspath $(BUILD)/test_lds_sideband) MX5DR_LDS_HOOK_FIXTURE=$(abspath $(BUILD)/test_lds_hooks) MX5DR_LOG_RATE=$(abspath $(BUILD)/log_rate) $(PYTHON) -m unittest discover -s tests/journal -v
+	MX5DR_MOTION_FIXTURE=$(abspath $(BUILD)/test_motion_batch) MX5DR_JOURNAL_FIXTURE=$(abspath $(BUILD)/test_journal) MX5DR_LDS_FIXTURE=$(abspath $(BUILD)/test_lds_sideband) MX5DR_LDS_HOOK_FIXTURE=$(abspath $(BUILD)/test_lds_hooks) MX5DR_LOG_RATE=$(abspath $(BUILD)/log_rate) $(PYTHON) -m unittest discover -s tests/journal -v
 
 $(BUILD)/arm/src/runtime/runtime.o: src/runtime/motion_batch.h
 
@@ -414,26 +412,20 @@ $(BUILD)/test_live_pipeline: tests/navigation/test_live_pipeline.cpp src/sensors
 
 $(BUILD)/test_gyro_bias: tests/navigation/test_gyro_bias.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
-$(BUILD)/test_holdout: tests/navigation/test_holdout.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_beta: tests/navigation/test_beta.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
-$(BUILD)/test_shadow_log: tests/runtime/test_shadow_log.cpp src/runtime/shadow_log.h $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
-	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 
-$(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_beta $(BUILD)/test_shadow_log: $(NAV_HEADERS)
-$(BUILD)/test_journal $(BUILD)/arm/src/runtime/runtime.o: src/runtime/shadow_log.h
-$(BUILD)/test_holdout $(BUILD)/test_worker_session: src/runtime/shadow_log.h
+$(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_beta: $(NAV_HEADERS)
 $(BUILD)/test_journal $(BUILD)/test_collector_journal: tests/runtime/storage_fixture.h
 $(BUILD)/test_journal $(BUILD)/test_worker_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_collector $(BUILD)/test_collector_journal $(BUILD)/mx5dr-collector-host: $(STORAGE_HEADERS)
 $(BUILD)/test_journal: src/runtime/request_log.h src/adapter/request_hooks.h
 $(BUILD)/test_journal: src/runtime/worker_tick.h src/runtime/journal_queue.h tests/runtime/raw_reader.h
 $(BUILD)/test_journal $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_runtime_assist $(BUILD)/test_worker_lds $(BUILD)/test_worker_lds_source $(BUILD)/test_runtime_lds_association: src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/raw_hold.h src/runtime/zlib_dyn.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h
-$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/cold_patch.h src/adapter/fm_hold.h src/adapter/request_hooks.h src/runtime/request_observer.h
-$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/adapter.h src/runtime/request_trace.h
-$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/session_hooks.h src/runtime/session_trace.h
+$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel: src/adapter/cold_patch.h src/adapter/fm_hold.h src/adapter/request_hooks.h src/runtime/request_observer.h
+$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel: src/adapter/adapter.h src/runtime/request_trace.h
+$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel: src/adapter/session_hooks.h src/runtime/session_trace.h
 $(BUILD)/test_request_trace $(BUILD)/test_request_status $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_journal_queue: src/runtime/session_trace.h
-$(BUILD)/arm/src/navigation/pipeline.o $(BUILD)/arm/src/navigation/holdout.o $(BUILD)/arm/src/runtime/runtime.o: $(NAV_HEADERS)
+$(BUILD)/arm/src/navigation/pipeline.o $(BUILD)/arm/src/runtime/runtime.o: $(NAV_HEADERS)
 
 $(BUILD)/test_gps_wheel: tests/navigation/test_gps_wheel.cpp $(NAVIGATION) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
@@ -453,7 +445,7 @@ endif
 
 # Bus snapshots are carried by every request and observation value.
 $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input: src/adapter/bus_hooks.h src/runtime/bus_trace.h
-$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log $(BUILD)/test_worker_session $(BUILD)/test_request_trace $(BUILD)/test_request_status $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_journal_queue $(BUILD)/test_model_session $(BUILD)/test_session_hooks $(BUILD)/test_session_early_init $(BUILD)/test_session_request: src/adapter/bus_hooks.h src/runtime/bus_trace.h
+$(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_worker_session $(BUILD)/test_request_trace $(BUILD)/test_request_status $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_journal_queue $(BUILD)/test_model_session $(BUILD)/test_session_hooks $(BUILD)/test_session_early_init $(BUILD)/test_session_request: src/adapter/bus_hooks.h src/runtime/bus_trace.h
 
 $(BUILD)/test_worker_session $(BUILD)/test_model_session_reset: tests/runtime/model_bus_fixture.h src/runtime/model_bus.h
 $(BUILD)/test_journal $(BUILD)/test_model_session_input: src/runtime/model_bus.h
@@ -524,7 +516,7 @@ HOST_ADAPTER_TESTS = \
     test_session_request test_bus_endpoint test_bus_hooks \
     test_bus_early_init test_assist_publication test_pipeline \
     test_navigation test_live_pipeline test_gyro_bias \
-    test_holdout test_beta test_shadow_log test_gps_wheel \
+    test_beta test_gps_wheel \
     test_assist_worker test_runtime_assist test_worker_lds \
     test_worker_lds_source test_association_context test_context_pool_association \
     test_context_pool_atfork_failure test_runtime_lds_association replay_beta

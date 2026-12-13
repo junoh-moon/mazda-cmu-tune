@@ -21,11 +21,10 @@ static N::RawEvent wheel(unsigned received_ms,int64_t source_ms,uint64_t sequenc
     return r;
 }
 static void check(Journal& journal,const char* label,EventReceiver receiver,uint64_t events,uint64_t resets,bool bus=false) {
-    N::Pipeline nav;N::GpsHoldout hold;const mx5_dr_context c={1,1,1};
+    N::Pipeline nav;const mx5_dr_context c={1,1,1};
     assert(nav.init_model(N::research_model_profile(),mx5_dr_default_config(),c,true,true));
-    assert(hold.init_model(N::research_model_profile(),mx5_dr_default_config(),c));
     mx5::runtime::MotionBatch batch;
-    drain_motion(journal,batch,receiver,nav,hold,true,T(1000),bus);
+    drain_motion(journal,batch,receiver,nav,true,T(1000),bus);
     printf("%s: events=%llu resets=%llu rejected=%llu result=%s\n",label,
            (unsigned long long)nav.status().events,(unsigned long long)nav.status().resets,
            (unsigned long long)nav.status().rejected,N::pipeline_result_name(nav.status().result));fflush(stdout);
@@ -127,13 +126,12 @@ int main() {
             const Case cases[]={{"excluded_reverse",900,1,true,1},{"excluded_forward",900,0,true,0},
                                 {"model_off_reverse",1100,1,false,1},{"admitted_reverse",1100,1,true,0}};
             for(size_t i=0;i<sizeof cases/sizeof cases[0];++i) {
-                N::Pipeline nav;N::GpsHoldout hold;const mx5_dr_context c={1,1,1};
+                N::Pipeline nav;const mx5_dr_context c={1,1,1};
                 assert(nav.init_model(N::research_model_profile(),mx5_dr_default_config(),c,true,true,true));
-                assert(hold.init_model(N::research_model_profile(),mx5_dr_default_config(),c));
                 EventReceiver receiver;N::RawEvent r=wheel(cases[i].receipt,0);r.kind=N::REVERSE;r.reverse=cases[i].value;
                 receiver.rows.push_back(r);
                 mx5::runtime::MotionBatch batch;
-                drain_motion(journal,batch,receiver,nav,hold,cases[i].enabled,T(1000),false);
+                drain_motion(journal,batch,receiver,nav,cases[i].enabled,T(1000),false);
                 printf("%s: reverse_unsure=%u\n",cases[i].label,(unsigned)nav.g3_motion().reverse_unsure);
                 assert(nav.g3_motion().reverse_unsure==cases[i].unsure);
             }

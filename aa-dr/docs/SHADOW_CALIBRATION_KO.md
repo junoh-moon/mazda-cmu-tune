@@ -2,6 +2,8 @@
 
 대상은 NA 74.00.324A의 MODEL SHADOW 경로다. 고정 영점 때문에 생기는 회전 오차를 줄이는 계산, GPS가 보이는 구간에서 센서 DR을 따로 비교하는 기능, GPS 기준점 검사와 휠 거리 보정, 센서 원본 기록 형식을 정한다. 실제 차량의 보정·정확도를 확인한 결과가 아니다.
 
+> **2026-12-13 제거:** GPS 비교 SHADOW(`GpsHoldout`)와 `shadow`·`shadow_calibration`·`shadow_holdout` 로그 행은 제거했습니다. 차량 122회 부팅에서 기준점 검사가 한 번도 seed를 만들지 못했기 때문입니다(shadow 행 전부 E_NO_SEED, holdout 행 전부 ABORT). worker는 이제 주 SHADOW 파이프라인 하나만 돌리고 이 세 행을 쓰지 않습니다. 아래의 GPS 비교 구간과 세 행에 대한 설명은 그 이전 로그를 읽기 위한 기록이며, `tools/analyze_logs.py`는 이전 로그의 세 행을 계속 검사합니다. `trial_status.sh`의 MODEL 진단 줄(`model_solution`, `model_diagnostic_recent`, `calculation_attempt_recent`, `retained_model_diagnostic_records`)도 함께 없앴습니다.
+
 ## 실행 구성
 
 아래 "GPS 기준점 검사와 휠 거리 보정"은 두 MODEL 파이프라인의 기준점 검사를 보강하고, GPS-visible cooldown에서 휠 보정을 학습한다. RUNNING 중 GPS 제외 계약은 같다. 정상 비교 종료에는 적용 자이로 영점과 휠 scale을 함께 유지하며, 이후의 세부 조건은 해당 문서를 따른다.

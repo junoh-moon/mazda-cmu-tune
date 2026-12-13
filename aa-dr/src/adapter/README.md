@@ -69,7 +69,7 @@ Preexisting objects stay unobserved. Issue and reply snapshots are copied
 separately into the request trace and journal, and changed/unavailable lifetimes
 make the offline audit inconclusive. These IDs are neither bus daemon GUIDs nor
 provider identity. Bus boundaries revoke adapter candidates before/after the
-original; MODEL/holdout bus reset and provider qualification remain TODO.
+original; MODEL bus reset and provider qualification remain TODO.
 
 Session observation wraps the exact create/destroy APIs and the status callback
 in the original 76-byte table. It preserves the other 18 entries, userdata,
@@ -101,7 +101,7 @@ storage is constant-initialized even on GCC 4.9; an early preload call must not
 be erased by later global constructors. See
 [independent session product record](https://github.com/junoh-moon/mazda-aa-dr/blob/56af56109f3828e56e175dfaef24881902cefcb1/validation/SESSION_PRODUCT_2026-09-30.md).
 
-The MODEL worker resets both prediction and holdout state, learned/applied
+The MODEL worker resets its prediction state, learned/applied
 calibration and pending inputs at observed session boundaries. It rejects old
 request revisions and waits for new sensor inputs and GPS anchors. Sensor receipt
 time and the existing MODEL transport-time interpretation must both be at or

@@ -115,7 +115,8 @@ class PersistentProfile(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_rate_budget(self):
-        # The full profile reproduces the measured vehicle rate (27.7-35.8 KB/s);
+        # The full profile reproduced the measured vehicle rate (27.7-35.8 KB/s;
+        # 24.8 KB/s since the MODEL diagnostic rows went, 2026-12-13);
         # the quiet one stays under about 2 KB/s with one GPS outage per 10 min.
         # The record-only drive data rows (2026-10-13, DriveRows below) have
         # their own budget on top: at most 600 KB per hour.
@@ -218,6 +219,10 @@ class PersistentProfile(unittest.TestCase):
     def test_analyzer_accepts_the_quiet_profile(self):
         full_report, full_codes = analyze(self.full_dir)
         quiet_report, quiet_codes = analyze(self.quiet_dir)
+        # The MODEL diagnostic, calibration and GPS holdout rows are gone
+        # (2026-12-13); a log without them still analyses cleanly.
+        for rows in (self.full_rows, self.quiet_rows):
+            self.assertFalse({'shadow', 'shadow_calibration', 'shadow_holdout'} & {r['kind'] for r in rows})
         self.assertEqual(quiet_report['issue_counts'].get('violation', 0), 0)
         self.assertFalse([c for (v, c) in quiet_codes if v])
         # No finding that the full profile of the same drive does not have.

@@ -4,10 +4,7 @@ import importlib.util
 import io
 import json
 import math
-import os
 from pathlib import Path
-import shlex
-import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -16,7 +13,22 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('analyze_logs', ROOT / 'tools/analyze_logs.py')
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
-FIXTURE = shlex.split(os.environ.get('MX5DR_SHADOW_FIXTURE', str(ROOT / 'build/test_shadow_log')))
+# The last rows the production formatters wrote (master 6168a6cf,
+# build/test_shadow_log --emit, --emit-skipped, --emit-overflow-reference)
+# before the worker stopped writing shadow_calibration and shadow_holdout
+# rows (2026-12-13). Old car logs still hold them; analyze_logs must read them.
+OLD_FORMATTER_EMIT = (
+    '{"kind":"shadow_calibration","mono_ns":6000000000,"domain":"model","assist_ready":false,"enabled":true,"state":"APPLIED","candidate_ready":false,"active_zero":2050,"candidate_zero":2050,"variance_counts2":0,"samples":40,"evidence_start_ns":1000000000,"evidence_end_ns":5000000000,"calibration_version":1,"wheel_enabled":true,"wheel_candidate_ready":false,"wheel_scale":1.02,"wheel_candidate_scale":1.02,"wheel_scale_version":1,"wheel_segments":0,"wheel_gps_distance_m":0,"wheel_distance_m":0,"wheel_evidence_end_ns":0,"gps_anchor_gate":"ACCEPTED"}\n'
+    '{"kind":"shadow_holdout","mono_ns":6000000000,"domain":"model","assist_ready":false,"time_basis":"receipt_model","event":"BEGIN","reason":"none","window_id":1,"anchor_ns":6000000000,"reference_ns":6000000000,"frontier_ns":6000000000,"reference_call":101,"reference_generation":7,"model_valid":false,"lat":null,"lon":null,"ref_lat":null,"ref_lon":null,"position_error_m":null,"heading_error_rad":null,"yaw_zero":2050,"calibration_version":1,"wheel_scale":1.02,"wheel_scale_version":1}\n'
+    '{"kind":"shadow_holdout","mono_ns":7100000000,"domain":"model","assist_ready":false,"time_basis":"receipt_model","event":"COMPARED","reason":"none","window_id":1,"anchor_ns":6000000000,"reference_ns":7000000000,"frontier_ns":7000000000,"reference_call":202,"reference_generation":8,"model_valid":true,"lat":35.000010000000003,"lon":135.00002000000001,"ref_lat":35,"ref_lon":135,"position_error_m":3,"heading_error_rad":-0.02,"yaw_zero":2050,"calibration_version":1,"wheel_scale":1.02,"wheel_scale_version":1}\n'
+    '{"kind":"shadow_holdout","mono_ns":16000000000,"domain":"model","assist_ready":false,"time_basis":"receipt_model","event":"END","reason":"complete","window_id":1,"anchor_ns":6000000000,"reference_ns":0,"frontier_ns":16000000000,"reference_call":null,"reference_generation":null,"model_valid":false,"lat":null,"lon":null,"ref_lat":null,"ref_lon":null,"position_error_m":null,"heading_error_rad":null,"yaw_zero":2050,"calibration_version":1,"wheel_scale":1.02,"wheel_scale_version":1}\n'
+)
+OLD_FORMATTER_SKIPPED = (
+    '{"kind":"shadow_holdout","mono_ns":16000000000,"domain":"model","assist_ready":false,"time_basis":"receipt_model","event":"SKIPPED","reason":"stale_reference","window_id":0,"anchor_ns":0,"reference_ns":1000000000,"frontier_ns":0,"reference_call":0,"reference_generation":4294967295,"model_valid":false,"lat":null,"lon":null,"ref_lat":null,"ref_lon":null,"position_error_m":null,"heading_error_rad":null,"yaw_zero":2050,"calibration_version":0,"wheel_scale":1.02,"wheel_scale_version":0}\n'
+)
+OLD_FORMATTER_OVERFLOW = (
+    '{"kind":"shadow_holdout","mono_ns":1100000000,"domain":"model","assist_ready":false,"time_basis":"receipt_model","event":"ABORT","reason":"output_overflow","window_id":0,"anchor_ns":0,"reference_ns":1000000000,"frontier_ns":0,"reference_call":0,"reference_generation":4294967295,"model_valid":false,"lat":null,"lon":null,"ref_lat":null,"ref_lon":null,"position_error_m":null,"heading_error_rad":null,"yaw_zero":2050,"calibration_version":0,"wheel_scale":1.02,"wheel_scale_version":0}\n'
+)
 
 
 def boot():
@@ -367,8 +379,8 @@ class HoldoutReferences(unittest.TestCase):
 
 
 class CalibrationLogs(unittest.TestCase):
-    def test_cpp_overflow_reference_legacy_remains_an_inconclusive_abort(self):
-        row = json.loads(subprocess.check_output(FIXTURE + ['--emit-overflow-reference'], text=True))
+    def test_old_overflow_reference_legacy_remains_an_inconclusive_abort(self):
+        row = json.loads(OLD_FORMATTER_OVERFLOW)
         # Before nullable identity was added, this exact formatter event already
         # existed. Remove only the two added keys to preserve the legacy shape.
         del row['reference_call']; del row['reference_generation']
@@ -384,8 +396,8 @@ class CalibrationLogs(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertIn('invalid_holdout_time', codes(consume([dict(row, **fields)])))
 
-    def test_cpp_overflow_reference_is_an_abort_with_real_identity(self):
-        row = json.loads(subprocess.check_output(FIXTURE + ['--emit-overflow-reference'], text=True))
+    def test_old_overflow_reference_is_an_abort_with_real_identity(self):
+        row = json.loads(OLD_FORMATTER_OVERFLOW)
         self.assertEqual((row['event'], row['reason']), ('ABORT', 'output_overflow'))
         self.assertEqual((row['window_id'], row['anchor_ns'], row['frontier_ns']), (0, 0, 0))
         self.assertEqual((row['reference_call'], row['reference_generation']), (0, 2**32-1))
@@ -403,8 +415,8 @@ class CalibrationLogs(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertIn('invalid_holdout_time', codes(consume([dict(row, **fields)])))
 
-    def test_cpp_production_formatter_roundtrip(self):
-        emitted = subprocess.check_output(FIXTURE + ['--emit'], text=True)
+    def test_old_production_formatter_rows_still_analyse(self):
+        emitted = OLD_FORMATTER_EMIT
         rows = [json.loads(line) for line in emitted.splitlines()]
         self.assertTrue(any(row['kind'] == 'shadow_calibration' for row in rows))
         self.assertEqual([r['event'] for r in rows if r['kind'] == 'shadow_holdout'],
@@ -718,7 +730,7 @@ class CalibrationLogs(unittest.TestCase):
             holdout('ABORT', window_id=0, anchor_ns=0, frontier_ns=1)])))
 
     def test_stale_reference_skip_is_visible_without_ending_a_window(self):
-        emitted = json.loads(subprocess.check_output(FIXTURE + ['--emit-skipped'], text=True))
+        emitted = json.loads(OLD_FORMATTER_SKIPPED)
         self.assertEqual(emitted['event'], 'SKIPPED')
         self.assertEqual(emitted['reason'], 'stale_reference')
         self.assertEqual((emitted.get('reference_call'), emitted.get('reference_generation')), (0, 2**32-1))

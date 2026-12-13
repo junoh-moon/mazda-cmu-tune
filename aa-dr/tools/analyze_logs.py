@@ -1761,6 +1761,8 @@ class Auditor:
             self.model_bus(row, source)
         elif kind in ("shadow_session", "shadow_position_rejected", "shadow_motion_excluded"):
             self.model_session(row, source)
+        # shadow, shadow_calibration and shadow_holdout rows: workers before
+        # 2026-12-13 only (the MODEL diagnostic and GPS holdout were removed).
         elif kind == "shadow_calibration":
             self.calibration(row, source)
         elif kind == "shadow_holdout":

@@ -116,10 +116,10 @@ at integration time so queued windows do not retain the previous zero. Resets
 clear the anchor and applied calibration together; qualified ingestion is
 unchanged. Default MODEL callers retain the fixed-profile baseline.
 
-`GpsHoldout` owns another MODEL pipeline. After a moving GPS warmup it withholds
-GPS updates from DR for a bounded 10-second window, compares only exactly
-receipt-aligned frontiers, and requires a new warmup after completion or abort.
-References can invalidate a comparison but never correct its prediction.
-The primary SHADOW and OEM sends are independent. See
-[`docs/SHADOW_CALIBRATION_KO.md`](../../docs/SHADOW_CALIBRATION_KO.md) for thresholds,
-logs, limitations and reset semantics.
+`GpsHoldout`, a second MODEL pipeline that withheld GPS for 10-second
+comparison windows, was removed on 2026-12-13 together with the `shadow`,
+`shadow_calibration` and `shadow_holdout` log rows: on the car its anchor gate
+never seeded (122 boots, every shadow row E_NO_SEED, every holdout ABORT).
+`tools/analyze_logs.py` still reads those rows in older logs. See
+[`docs/SHADOW_CALIBRATION_KO.md`](../../docs/SHADOW_CALIBRATION_KO.md) for the
+thresholds and reset semantics of the remaining MODEL pipeline.

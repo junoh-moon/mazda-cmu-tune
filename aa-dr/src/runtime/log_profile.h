@@ -17,7 +17,7 @@
 //    guard is not engaged they are queued in the journal ring's evidence
 //    class so a write backlog cannot drop them;
 //  * rate-limited: beta_summary (1/s while BETA is in a live state, else 1 per
-//    10 s), health/shadow/shadow_calibration (1 per 10 s), faults and
+//    10 s), health (1 per 10 s), faults and
 //    rejections (5 per kind per 10 s, the rest counted);
 //  * instead of raw motion batches and ORIGINAL sends: one log_digest row per
 //    10 s (speed/yaw statistics, event counts, sequence gaps, send/position
@@ -114,7 +114,7 @@ public:
     // of an earlier pump, still wait in the journal.
     typedef bool (*Ready)(void* context);
     static const uint64_t DIGEST_NS=10000000000ULL;
-    static const uint64_t PERIODIC_NS=10000000000ULL;   // health, shadow, calibration
+    static const uint64_t PERIODIC_NS=10000000000ULL;   // health
     static const uint64_t SUMMARY_LIVE_NS=1000000000ULL;
     static const uint64_t SUMMARY_IDLE_NS=10000000000ULL;
     static const uint64_t FAULT_WINDOW_NS=10000000000ULL;
@@ -210,18 +210,6 @@ public:
             // The terminal health row of a capture stop is always kept.
             if(strstr(s,"\"capture_active\":false") || periodic(&last_health_,now))keep(s,emit,context);
             else ++suppressed_[S_HEALTH];
-            return;
-        case K_SHADOW:
-            if(periodic(&last_shadow_,now))keep(s,emit,context);else ++suppressed_[S_SHADOW];
-            return;
-        case K_SHADOW_CALIBRATION:
-            if(periodic(&last_calibration_,now))keep(s,emit,context);else ++suppressed_[S_CALIBRATION];
-            return;
-        case K_SHADOW_HOLDOUT:
-            // Window boundaries are kept; per-reference comparisons are counted.
-            if(strstr(s,"\"event\":\"BEGIN\"") || strstr(s,"\"event\":\"END\"") ||
-               strstr(s,"\"event\":\"ABORT\""))keep(s,emit,context);
-            else ++suppressed_[S_HOLDOUT];
             return;
         case K_LDS_SIDEBAND: ++suppressed_[S_LDS];return;
         case K_LDS_STATUS:
@@ -355,10 +343,10 @@ public:
     }
 
 private:
-    enum Kind { K_OTHER=0, K_MOTION_BATCH, K_HEALTH, K_SHADOW, K_SHADOW_CALIBRATION, K_SHADOW_HOLDOUT,
+    enum Kind { K_OTHER=0, K_MOTION_BATCH, K_HEALTH,
                 K_LDS_SIDEBAND, K_LDS_STATUS, K_MOTION_REJECTED, K_INPUT_RESET, K_PIPELINE_RESET,
                 K_POSITION_REJECTED, K_MOTION_EXCLUDED, K_BETA_SUMMARY, K_TRIGGER, K_CAPTURE_END };
-    enum Suppressed { S_HEALTH=0, S_SHADOW, S_CALIBRATION, S_HOLDOUT, S_LDS, S_LDS_STATUS,
+    enum Suppressed { S_HEALTH=0, S_LDS, S_LDS_STATUS,
                       S_MOTION_REJECTED, S_INPUT_RESET, S_PIPELINE_RESET, S_POSITION_REJECTED,
                       S_MOTION_EXCLUDED, S_SUMMARY, S_SEND, S_RAW_DROPPED, S_COUNT };
     static const unsigned TYPE_SLOTS=16, CLASS_SLOTS=6;
@@ -369,7 +357,7 @@ private:
         s->sum+=v;++s->n;
     }
     static const char* suppressed_name(unsigned i) {
-        static const char* const names[]={"health","shadow","shadow_calibration","shadow_holdout",
+        static const char* const names[]={"health",
             "lds_sideband","lds_sideband_status","motion_rejected","shadow_input_reset",
             "shadow_pipeline_reset","shadow_position_rejected","shadow_motion_excluded",
             "beta_summary","send_original","raw_window_dropped"};
@@ -381,8 +369,7 @@ private:
         const char* k=s+sizeof prefix-1;
         struct Entry { const char* name;Kind kind; };
         static const Entry table[]={
-            {"motion_batch\"",K_MOTION_BATCH},{"health\"",K_HEALTH},{"shadow\"",K_SHADOW},
-            {"shadow_calibration\"",K_SHADOW_CALIBRATION},{"shadow_holdout\"",K_SHADOW_HOLDOUT},
+            {"motion_batch\"",K_MOTION_BATCH},{"health\"",K_HEALTH},
             {"lds_sideband\"",K_LDS_SIDEBAND},{"lds_sideband_status\"",K_LDS_STATUS},
             {"motion_rejected\"",K_MOTION_REJECTED},{"shadow_input_reset\"",K_INPUT_RESET},
             {"shadow_pipeline_reset\"",K_PIPELINE_RESET},{"shadow_position_rejected\"",K_POSITION_REJECTED},
@@ -650,7 +637,7 @@ private:
     void reset_all() {
         head_=used_=0;rows_=overwritten_=flushes_=0;raw_until_=0;
         draining_=false;drain_last_ns_=drain_tokens_=0;drains_done_=window_written_=0;
-        last_health_=last_shadow_=last_calibration_=last_summary_=0;
+        last_health_=last_summary_=0;
         for(unsigned i=0;i<S_COUNT;++i) { fault_since_[i]=0;fault_rows_[i]=0; }
         have_class_=false;last_class_=0;beta_live_=false;have_motion_=false;epoch_=last_seq_=last_motion_ns_=0;total_events_=0;
         for(unsigned i=0;i<3;++i)last_received_[i]=0;
@@ -700,7 +687,7 @@ private:
     navigation::ModelProfile model_;
     size_t head_,used_;
     uint64_t rows_,overwritten_,flushes_,raw_until_,raw_direct_,raw_streamed_;
-    uint64_t last_health_,last_shadow_,last_calibration_,last_summary_;
+    uint64_t last_health_,last_summary_;
     uint64_t fault_since_[S_COUNT];unsigned fault_rows_[S_COUNT];
     uint64_t suppressed_[S_COUNT];
     bool have_class_;unsigned last_class_;bool beta_live_;

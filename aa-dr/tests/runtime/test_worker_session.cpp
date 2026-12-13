@@ -71,20 +71,6 @@ static uint64_t number(const std::string& line,const char* name) {
 }
 // The ARM retry wrapper retains stderr for every attempt. Copy the authored
 // trace prefix there before asserting, up to the end of the reset-search window.
-static void log_pre_boundary_trace(const std::string& logs,uint64_t start,uint64_t reset) {
-    const uint64_t cutoff=start+2200000000ULL;
-    fprintf(stderr,"worker_session_pre_boundary_begin start_ns=%llu cutoff_ns=%llu reset_ns=%llu\n",
-            (unsigned long long)start,(unsigned long long)cutoff,(unsigned long long)reset);
-    std::ifstream trace((logs+"/trace.0.jsonl").c_str());
-    std::string row;unsigned rows=0;
-    while(std::getline(trace,row)) {
-        if(row.find("\"mono_ns\":")!=std::string::npos&&number(row,"mono_ns")>=cutoff)break;
-        fprintf(stderr,"%s\n",row.c_str());
-        ++rows;
-    }
-    fprintf(stderr,"worker_session_pre_boundary_end rows=%u\n",rows);
-    fflush(stderr);
-}
 static void* bus_inflight(void*) { mx5_bus_disconnect(&bus_fixture::handles[0]);return 0; }
 static void* bus_free_inflight(void*) { mx5_bus_free(&bus_fixture::handles[0]);return 0; }
 int main(int argc,char** argv) {
@@ -239,14 +225,17 @@ int main(int argc,char** argv) {
         assert(fresh_anchor_ns>=start+5200000000ULL);
     }
     std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
-    unsigned positions=0,begins=0,reset_aborts=0,invalid=0,recovered=0,stale_valid=0;
-    unsigned pre_ready=0,pre_begin=0,pre_valid=0,bus_boundary=0;size_t raw_rows=0;
+    unsigned positions=0,bus_boundary=0;size_t raw_rows=0;
     unsigned excluded_receipt=0,excluded_transport=0,late_request_rejected=0;
-    uint64_t reset_since=0,last_drain_calls=0;
+    uint64_t reset_since=0;
     typedef std::pair<uint64_t,uint64_t> PositionKey;
     std::map<PositionKey,uint64_t> recorded_positions;
-    unsigned linked_holdout_references=0;
     while(std::getline(f,line)) {
+        // The MODEL diagnostic rows and the GPS holdout were removed
+        // (2026-12-13): the worker writes none of their rows.
+        assert(line.find("\"kind\":\"shadow\"")==std::string::npos);
+        assert(line.find("\"kind\":\"shadow_calibration\"")==std::string::npos);
+        assert(line.find("\"kind\":\"shadow_holdout\"")==std::string::npos);
         if(line.find("\"kind\":\"shadow_motion_excluded\"")!=std::string::npos) {
             const uint64_t seq=number(line,"receive_seq");
             if(seq==old_receipt_seq&&line.find("receipt_before_bus")!=std::string::npos)++excluded_receipt;
@@ -282,53 +271,16 @@ int main(int argc,char** argv) {
             const PositionKey key(number(line,"call"),number(line,"generation"));
             assert(recorded_positions.insert(std::make_pair(key,number(line,"mono_ns"))).second);
         }
-        if(line.find("\"kind\":\"shadow_holdout\"")!=std::string::npos) {
-            const bool has_reference=line.find("\"event\":\"BEGIN\"")!=std::string::npos||
-                line.find("\"event\":\"COMPARED\"")!=std::string::npos||
-                line.find("\"event\":\"SKIPPED\"")!=std::string::npos;
-            if(has_reference) {
-                assert(line.find("\"reference_call\":null")==std::string::npos);
-                assert(line.find("\"reference_generation\":null")==std::string::npos);
-                const PositionKey key(number(line,"reference_call"),number(line,"reference_generation"));
-                const std::map<PositionKey,uint64_t>::const_iterator p=recorded_positions.find(key);
-                assert(p!=recorded_positions.end()&&p->second==number(line,"reference_ns"));
-                ++linked_holdout_references;
-            } else {
-                // This authored worker run exercises ordinary reset/capture
-                // aborts, which have no single reference Observation.
-                assert(line.find("\"reference_call\":null")!=std::string::npos);
-                assert(line.find("\"reference_generation\":null")!=std::string::npos);
-            }
-            if(line.find("\"event\":\"BEGIN\"")!=std::string::npos) {
-                ++begins;if(number(line,"mono_ns")<start+2000000000ULL)++pre_begin;
-            }
-            if(line.find(bus_case?"\"reason\":\"bus_reset\"":"\"reason\":\"session_reset\"")!=std::string::npos)++reset_aborts;
-        }
-        if(line.find("\"kind\":\"shadow\"")==std::string::npos)continue;
-        const uint64_t drain_calls=number(line,"drain_calls_total");
-        assert(drain_calls>last_drain_calls);last_drain_calls=drain_calls;
-        const uint64_t t=number(line,"mono_ns")-start;
-        const bool valid=line.find("\"model_valid\":true")!=std::string::npos;
-        if(t<2000000000ULL&&number(line,"state")==MX5_DR_READY&&number(line,"frontier_ns"))++pre_ready;
-        if(t<2000000000ULL&&valid)++pre_valid;
-        // Use the recorded fresh GPS time, not its scheduled 5200 ms deadline.
-        // Include the immediate reset and the 5000 ms lifecycle recovery itself.
-        if(reset_since&&number(line,"mono_ns")>=reset_since&&number(line,"mono_ns")<fresh_anchor_ns) { if(valid)++stale_valid;else ++invalid; }
-        if(t>=6700000000ULL&&t<7500000000ULL&&valid)++recovered;
     }
-    printf("%s: raw_positions=%u holdout_begin=%u session_abort=%u invalid=%u stale_valid=%u recovered=%u log=%s\n",
-           argv[1],positions,begins,reset_aborts,invalid,stale_valid,recovered,logs.c_str());fflush(stdout);
-    printf("pre_boundary_ready=%u pre_boundary_begin=%u raw_rows=%zu accepted=%zu\n",pre_ready,pre_begin,raw_rows,raw_expected.size());fflush(stdout);
-    if(pre_ready<2||pre_begin<1)log_pre_boundary_trace(logs,start,reset_since);
-    assert(positions==(pre_gap?10u:9u) && begins>=1 && recovered>=2); // Positive controls, including GAP continuation.
-    assert(pre_ready>=2&&pre_begin>=1);
-    assert(linked_holdout_references>=begins);
+    printf("%s: raw_positions=%u raw_rows=%zu accepted=%zu log=%s\n",
+           argv[1],positions,raw_rows,raw_expected.size(),logs.c_str());fflush(stdout);
+    assert(positions==(pre_gap?10u:9u)); // Positive control, including GAP continuation.
     assert(raw_rows==raw_expected.size()&&raw_rows==sequence);
-    assert(reset_since && reset_since<fresh_anchor_ns && !stale_valid && invalid>=10 && (pre_gap||reset_aborts>=1));
-    printf("boundary checks: receipt_excluded=%u transport_excluded=%u late_request_rejected=%u pre_valid=%u bus_boundary=%u\n",excluded_receipt,excluded_transport,late_request_rejected,pre_valid,bus_boundary);fflush(stdout);
+    assert(reset_since && reset_since<fresh_anchor_ns);
+    printf("boundary checks: receipt_excluded=%u transport_excluded=%u late_request_rejected=%u bus_boundary=%u\n",excluded_receipt,excluded_transport,late_request_rejected,bus_boundary);fflush(stdout);
     if(stale_raw_case)assert(excluded_receipt==1&&excluded_transport==1);
     if(scenario=="bus_late_same")assert(late_request_rejected==3);
-    if(pre_gap)assert(pre_valid>=2&&bus_boundary>=1);
+    if(pre_gap)assert(bus_boundary>=1);
     if(const char* results=getenv("MX5DR_SESSION_RESULTS")) {
         std::ifstream input((logs+"/trace.0.jsonl").c_str(),std::ios::binary);
         std::ofstream output((std::string(results)+"/"+scenario+(pre_gap?"-pregap":"")+(stale_raw_case?"-stale-raw":"")+".jsonl").c_str(),std::ios::binary);

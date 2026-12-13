@@ -901,12 +901,8 @@ def main():
                  dict(kind='health', mono_ns=99000000000, hook_installed=True,
                       audit_fault=0, dropped=0, capture_active=True, computation_active=True),
                  dict(kind='position', mono_ns=99000000000, mode=1),
-                 dict(kind='shadow', mono_ns=99000000000, domain='model', assist_ready=False,
-                      model_valid=False, events=4, result='E_NO_SEED', pipeline='WAITING'),
                  dict(kind='motion_batch', schema=1, epoch=1, events=[
                      [sensor, sensor, 99000000000, 90000, 0, 0, 0, 0, 1, 0] for sensor in (1, 2, 3)]),
-                 dict(kind='shadow', mono_ns=99000000000, domain='model', assist_ready=False,
-                      model_valid=True, events=4, result='OK', pipeline='OK', drain_calls_total=40),
                  dict(kind='shadow_session', mono_ns=99500000000, reset=True)]
         (base / 'logs/trace.0.jsonl').write_text(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in trace))
         collector = [dict(kind='collector_boot', boot_id=current_boot, schema=1),
@@ -918,9 +914,10 @@ def main():
         require('startup_state=guard_committed_after_new_boot' in status.stdout and
                 'linux_reboot_after_arm=observed' in status.stdout,
                 'Status did not prove a distinct authored Linux boot after arming')
-        require('model_solution=not_observed' in status.stdout and
-                'retained_model_diagnostic_records=2 model_valid_records=1 drain_attempt_records=1' in status.stdout,
-                'AA reset lost retained MODEL rows or promoted them to current readiness')
+        require('retained_runtime_last_boot=current_boot' in status.stdout and
+                'position_records=1 motion_batches=1 capture_end_record=not_observed counts=so_far '
+                'count_scope=plain_trace' in status.stdout and 'model_solution=' not in status.stdout,
+                'AA reset lost retained rows or did not label the counts of a running capture')
         (base / 'logs/capture.done').write_text(current_boot + '\n')
         journal.write_bytes(original_collector)
         command_baselines = export_command_baselines(root)
@@ -970,8 +967,8 @@ def main():
                              'finish_exit=0', 'export_exit=0', 'nothing deleted', 'prune_exit=1',
                              'runtime_current_boot=unavailable',
                              'retained_runtime_last_boot=previous_boot boot_id=' + current_boot,
-                             'position_records=1 motion_batches=1',
-                             'retained_model_diagnostic_records=2 model_valid_records=1 drain_attempt_records=1'):
+                             'position_records=1 motion_batches=1 capture_end_record=not_observed '
+                             'counts=journal_end count_scope=plain_trace'):
                 require(expected in report, 'Rebooted USB report missing: ' + expected)
             exports = set(usb.glob('mx5dr-logs-*.tar')) - before
             require(len(exports) == 1, 'Rebooted USB return did not create one archive')

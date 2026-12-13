@@ -564,12 +564,6 @@ def run(args, work, output):
                 capture = work / "capture.raw"
                 raw = capture.read_bytes() if capture.exists() else None
                 cap = bands(raw) if raw is not None else {}
-                if send == "silence9":
-                    # The content check is functional; the captured length is a
-                    # physical floor (it shrinks when the machine starves the
-                    # chain inside the capture window).
-                    assert raw and not any(raw), "encoded silence at routed device"
-                    floors = floors + [("silence captured frames", len(raw) // 4, 4800, operator.ge)]
                 sec, hz = tone(out)
                 keys = ("offer", "offer_why", "advert", "path", "own_units", "own_pcm", "own_first_ms", "own_err",
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
@@ -577,6 +571,19 @@ def run(args, work, output):
                         "own_drop", "own_cpu_ms", "first_write_ms", "own_aff", "own_rebuild", "own_nz", "dev_nz",
                         "own_q_max", "stop_ms_max", "own_sched", "own_skip")
                 summary = " ".join(f"{k}={st.get(k)}" for k in keys if k in st)
+                if send == "silence9":
+                    # The content check is functional; the captured length is a
+                    # physical floor (it shrinks when the machine starves the
+                    # chain inside the capture window). The message says which
+                    # half failed: no capture, or non-zero bytes in it.
+                    data = raw or b""
+                    nonzero = len(data) - data.count(0)
+                    first = len(data) - len(data.lstrip(b"\0")) if nonzero else -1
+                    assert raw and not nonzero, (
+                        f"{label}/{n}: encoded silence at routed device: capture "
+                        f"{'file missing' if raw is None else f'{len(data)} bytes'}, {nonzero} non-zero bytes, "
+                        f"the first at byte {first}; {summary}")
+                    floors = floors + [("silence captured frames", len(raw) // 4, 4800, operator.ge)]
                 if drive and attempt:
                     drive.physical_result(label, attempt, watch, raw or b"", bands)
                 if not check(sec, hz, st, sw, cap):

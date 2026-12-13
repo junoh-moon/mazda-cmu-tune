@@ -194,7 +194,8 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
   - 두 번에 나눠 합니다. 쓰이고 있는 파일은 확실히 지울 수 없기 때문입니다.
     1. `REMOVE`를 누른 부팅: 원래 파일을 되돌리고 제거할 수 있는 aa-dr을 제거하고(`trial` 4), USB에 표식(`cmutune-remove-pending.txt`, 그 부팅의 boot id)을 남긴 뒤 재시작합니다. 무선 AA를 쓴 흔적이 있으면 `LATER | RESTART`로 묻습니다. 이미 제거되고 파일만 남았으면 재시작 없이 바로 2단계로 마무리합니다.
     2. 재시작 뒤(USB가 꽂혀 있어 화면이 다시 뜸): 표식이 다른 부팅의 것이면 남은 것을 지웁니다. 지우기 직전에 그 도구의 기록을 USB의 `logs-*` 폴더에 저장하고(cmu-tune 메뉴 5, aa-dr `trial` 3), 저장이 안 된 쪽은 아무것도 지우지 않습니다. 이때는 기록을 쓰는 프로그램이 없어 마지막 기록까지 담깁니다. 삭제는 cmu-tune 메뉴 8(`/data_persist/cmu-tune` 전체), aa-dr `trial` 6(자기 `purge.sh`, 확인으로 6을 한 번 더)입니다. 재시작은 하지 않고 결과를 한 번 보여 줍니다.
-  - 둘 다 자기 것이 설치돼 있거나, 쓰이고 있거나, 아직 돌고 있으면 거절하고 아무것도 지우지 않습니다. 그때는 화면이 "지우지 못했다"고 알리고, 재시작 뒤 `TOOLS` → `REMOVE`를 다시 누르면(설치된 것이 없으면 재시작 없이) 기록을 저장하고 남은 것을 지웁니다. v1.4.0까지의 `REMOVE`가 남긴 파일도 이 경로로 지웁니다.
+  - 각 도구는 자기 것이 설치돼 있거나 사용 중이면 그쪽 파일을 지우지 않습니다. `MORE` → `TOOLS` → `REMOVE`로 남은 파일 정리를 다시 시도할 수 있습니다. 설치된 것이 없으면 재시작 없이 기록 저장부터 시도합니다. v1.4.0까지의 `REMOVE`가 남긴 파일도 이 경로로 지웁니다.
+  - 자동 마무리 뒤 USB에 표식이 남으면 결과 창을 닫을 때 첫 화면으로 이어집니다. 다시 설치한 뒤에도 무선 폴더(`/data_persist/waa`)가 있으면 표식이 남을 수 있습니다. 표식만으로 삭제 실패를 판단하지 마십시오.
   - 리뷰(2026-11-14, Codex와 별도 에이전트 공통 지적): 처음 구현은 누른 부팅에서만 기록을 저장해, 이미 제거된 뒤 남은 파일만 지우는 경로에서는 저장 없이 지웠습니다. 그래서 저장을 삭제 직전으로 옮겼습니다. 2차 리뷰(Codex) 지적 두 건도 반영했습니다: 화면에 한 번 보여 준 뒤 `logs/seen`으로 옮겨 둔 자동 복구 기록도 저장 폴더(`cmu-tune/seen`)에 복사하고, cmu-tune의 그 부팅 프로세스(boot.sh, 기록기, Meters 데몬)가 아직 돌면 저장도 삭제도 하지 않고 재시작 뒤로 미룹니다(`ours_running`, `car/lib.sh`). 3차 리뷰는 지적 0건입니다.
   - 그 사이 다시 설치된 쪽의 파일은 지우지 않습니다. AA DR이 차에 남는 경우(USB의 AA DR이 차보다 오래됨 등)에는 cmu-tune 쪽만 지웁니다.
   - AA 터치는 남으므로, 통합 설치기가 만든 AA 터치 백업(`/data_persist/cmu-tune/aatouch-backup`)은 지우기 전에 USB의 `aatouch-backup-N`으로 복사합니다.
@@ -222,7 +223,7 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
 
 - INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.
 - aa-dr 자체 메뉴(CHECK, 고급 스위치)로 가는 버튼은 두지 않습니다. 상태는 첫 화면이, 로그는 SAVE LOGS가 맡습니다.
-- REINSTALL은 같은 판이어도 cmu-tune과 aa-dr을 다시 설치합니다.
+- REINSTALL은 같은 판이어도 CMU TUNE과 AA DR을 다시 설치합니다. 1단계가 `mixed`(일부만 적용)여도 기존 설치 목록의 항목이 모두 적용·기록돼 있고 빠진 대상은 건드린 적 없는 순정 파일이면 허용합니다(`mixed_updatable`). 예를 들어 노브 순환 항목 두 개가 설치 목록에 없던 시험판이 해당합니다.
 
 ### SAVE LOGS
 
@@ -254,14 +255,16 @@ Opera 21.1 s, `ffxread01`(커널 스레드, 플래시 읽기로 추정) 11.5 s, 
 - `CLOSE`: 아무것도 하지 않고 창을 닫습니다.
 - `SAVE LOGS`: 아래 SAVE LOGS와 같습니다. 설치할 것이 남아 있을 때도 여기서 기록을 저장할 수 있습니다.
 - `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
-  - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
+  - `REINSTALL`: 차와 USB의 버전이 같아 `INSTALL`이 건너뛴 구성요소도 다시 설치합니다. 시험판과 정식판의 번호가 같고 파일이 다르면 `REMOVE` 대신 이 메뉴를 쓰십시오. 확인 창에서 `REINSTALL`을 한 번 더 누릅니다. 차보다 오래된 판으로 내리지 않으며, 다시 설치한 AA DR의 옵션은 기본값으로 돌아갑니다.
   - `REMOVE`: CMU TUNE을 원래대로 되돌리고 AA DR을 제거한 뒤, 둘이 차에 남긴 파일(기록, 설정 등)을 기록을 USB에 저장한 다음 지웁니다. 차의 AA DR이 이 USB보다 새 판이거나 이 USB에 AA DR이 없으면 AA DR은 그대로 둡니다(`AA DR stays`). AA TOUCH와 DRIVE TOUCH도 그대로 둡니다.
     - 확인 창에서 다시 `REMOVE`를 누르십시오. 무선 AA를 쓴 흔적이 있으면 제거 뒤 `LATER | RESTART`를 묻습니다. `RESTART`를 누르십시오(`LATER`이면 남은 파일 정리가 다음 재시작 뒤로 미뤄집니다). 그 밖에는 바로 재시작합니다. 재시작할 때까지 USB를 꽂아 두십시오.
     - **USB를 꽂아 둔 채로 두십시오.** 재시작 뒤 화면이 다시 떠서 기록을 USB에 저장하고, 남은 파일을 지우고, `Removal finished.`를 보여 줍니다. 그 창을 닫으면 끝입니다. 기록 저장이 안 된 쪽은 지우지 않습니다.
-    - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 이어서 지웁니다.
-    - `files NOT deleted`가 나오면 재시작한 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오.
-    - `kept, logs not saved`와 `... once the USB can be written` 또는 `It finishes when this USB is in again and can be written.`이 나오면 USB에 기록을 쓸 수 없었던 것입니다(가득 참). 다른 부분이 `files NOT deleted`여도 이때는 재시작을 권하지 않습니다. `It finishes when this USB is in again`이면 USB에 자리를 만든 뒤 다시 꽂으면 이어서 끝납니다. `... once the USB can be written`(`TOOLS, REMOVE again`)이면 자리를 만든 뒤 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오.
-    - `kept, logs not saved`와 `Saving the logs failed`가 나오면 USB가 아니라 차 쪽에서 기록을 꺼내지 못한 것입니다. `it tries again when this USB is in again`이면 다음에 USB를 꽂을 때 다시 시도하고, `TOOLS, REMOVE again tries again`이면 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오. 되풀이되면 `cmutune-touch-log.txt`를 보내 주십시오.
+    - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 정리를 이어서 시도합니다.
+    - **다시 설치하려면** 자동 정리 실패 창에서 `CLOSE`나 `OK`를 누르십시오. 표식이 남아 있으면 첫 화면이 이어집니다. `INSTALL`을 누르십시오. `Removal finished.`로 끝나면 USB를 뽑았다가 다시 꽂으십시오. 실패 창만 반복되는 구판 USB라면 [최신 정식 릴리즈](https://github.com/junoh-moon/mazda-cmu-tune/releases/latest)의 설치기를 사용하십시오.
+    - `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.`가 함께 나오면 재시작한 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오. USB 쓰기 오류 안내가 나오면 재시작보다 아래 USB 확인이 먼저입니다.
+    - `kept, logs not saved`와 `... once the USB can be written` 또는 `It finishes when this USB is in again and can be written.`이 나오면 USB 여유 공간과 쓰기 가능 여부를 확인하십시오. `It finishes when this USB is in again`이면 같은 USB를 다시 꽂고, `TOOLS, REMOVE again`이면 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오.
+    - `kept, logs not saved`와 `Saving the logs failed`만으로는 실패 원인을 알 수 없습니다. `it tries again when this USB is in again`이면 같은 USB를 다시 꽂고, `TOOLS, REMOVE again tries again`이면 `MORE` → `TOOLS` → `REMOVE`를 다시 누르십시오. 제거된 AA DR의 남은 기록은 일반 `SAVE LOGS`로는 회수되지 않습니다.
+    - 실패가 반복되면 USB 최상위의 `cmutune-touch-log.txt`와, 있으면 `purge-result.txt`를 보관하십시오. `remove: finished` 줄에 두 도구의 결과가 따로 남습니다. `unsaved`는 기록 저장 실패, `kept`는 파일 보류, `unconfirmed`는 AA DR 파일 삭제 후 최종 보고 미확인입니다. `save: aa-dr`와 `mx5dr trial 6 6`의 출력으로 저장 단계와 삭제 단계를 구분할 수 있습니다.
 
 - 다른 도구(옛 터치 모드 설치기, km/L 패치 등)를 따로 쓰시려면 먼저 `REMOVE`를 하십시오.
 

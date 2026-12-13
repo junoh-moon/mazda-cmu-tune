@@ -2,12 +2,12 @@
 
 Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍게 다듬는 도구입니다. 쓰지 않는 서비스를 끄고, 알려진 버그를 고치고, 부팅과 메모리를 측정합니다.
 
-이 저장소에는 세 부분이 함께 있습니다. 릴리즈 USB 하나(cmu suite)에 모두 같이 담기 때문입니다. 최신 릴리즈는 [v1.6.14](https://github.com/junoh-moon/mazda-cmu-tune/releases/tag/v1.6.14)(CMU TUNE 1.2.16, AA DR 1.0.25)입니다.
+세 부분을 하나의 설치 USB(cmu suite)로 배포합니다. **[최신 정식 릴리즈](https://github.com/junoh-moon/mazda-cmu-tune/releases/latest)**에서 설치 ZIP, 포함된 구성요소 버전과 해당 판의 설치 안내를 확인하십시오. 소스의 버전은 [버전](#버전)에서 확인할 수 있습니다.
 
 | 폴더 | 내용 |
 |---|---|
 | 루트 (`car/`, `tools/`, `meters/` 등) | CMU TUNE |
-| [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법. 2026-11-05에 별도 저장소의 히스토리를 그대로 옮겨 왔습니다. 문서에 적힌 예전 커밋 해시는 [`aa-dr/docs/MONOREPO_COMMIT_MAP.txt`](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 새 해시를 찾을 수 있습니다. 태그는 `aa-dr/vX.Y.Z`입니다. 현재 상태는 [`aa-dr/docs/STATUS_KO.md`](aa-dr/docs/STATUS_KO.md). |
+| [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법과 지하 출구 방위 보정. [기능별 검증 상태](aa-dr/docs/STATUS_KO.md). 2026-11-05에 옮겨 온 별도 저장소 시절의 태그는 `aa-dr/vX.Y.Z`이며, [커밋 대응표](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 예전 해시로 새 해시를 찾을 수 있습니다. |
 | [`waa/`](waa/) | 무선 Android Auto: 폰과 CMU를 Wi-Fi로 직접 잇는 구성요소(AP, 데몬, shim, 오디오 수정). 개요는 [`waa/README.md`](waa/README.md). |
 
 - 대상: 2019 MX-5 ND2, Mazda Connect **NA 74.00.324A**. 다른 펌웨어에서는 설치기가 스스로 거부합니다.
@@ -26,6 +26,7 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 |---|---|
 | 서비스 비활성화 | TV/DVD, CD, DAB, SiriusXM, Pandora, Stitcher, Aha 관련 서비스와 벤치마크 수집기 `kapture`까지 14개 서비스를 끕니다. 의존 관계는 검증된 방식으로 정리합니다(`profiles/phase1.json`, `tools/sm_optimize.py`). |
 | Websockets.js 수정 | `_isStack`/`_delStack` 호출이 매번 TypeError를 내는 두 줄 버그를 고칩니다(`patches/`). |
+| 커맨더 노브 | 홈 메뉴와 공용 목록에서 끝을 지나 한 칸 더 돌리면 반대쪽 끝으로 이동합니다. 누른 채로 자동 스크롤할 때는 끝에서 멈춥니다([적용 범위](patches/README.md)). |
 | 시리얼 콘솔 로그 | syslog-ng의 시리얼 출력 대상을 `/dev/null`로 돌립니다. |
 | 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
 | 화면 전환 기록 (`uiprobe`) | 순정 화면이 바뀔 때 준비 시간과 애니메이션 콜백 간격을 한 줄로 기록합니다. |
@@ -193,8 +194,8 @@ REL_WIRELESS=1 ./release.sh aadr            # AA DR이 바뀌었을 때: HEAD의
 
 - 릴리즈 버전은 저장소 태그 `vX.Y.Z` 하나입니다. 시험판 번호는 아래 "시험판"을 따릅니다.
 - 구성요소 버전은 따로 갑니다. 차는 구성요소 버전을 보고 설치할지 건너뛸지 정합니다.
-  - CMU TUNE: `tools/build_package.py`의 `VERSION`
-  - AA DR: `aa-dr/packaging/bundle-version`. 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`, 무선 AA가 든 묶음이면 `waa/`의 제품 입력도)이 바뀐 릴리즈에서만 올립니다. 같은 판은 다시 고정할 수 없습니다. 새 판을 고정하기 전에는 `check`를 버전 없이 돌립니다(버전을 주면 새 고정값까지 확인합니다).
+  - CMU TUNE: [`tools/build_package.py`](tools/build_package.py)의 `VERSION`
+  - AA DR: [`aa-dr/packaging/bundle-version`](aa-dr/packaging/bundle-version). 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`, 무선 AA가 든 묶음이면 `waa/`의 제품 입력도)이 바뀐 릴리즈에서만 올립니다. 같은 판은 다시 고정할 수 없습니다. 새 판을 고정하기 전에는 `check`를 버전 없이 돌립니다(버전을 주면 새 고정값까지 확인합니다).
 - 외부 패키지 판과 sha256은 `tools/release_build.py`의 `THIRD_PARTY`에 고정돼 있습니다.
 
 ### 시험판
@@ -214,6 +215,10 @@ REL_WIRELESS=1 ./release.sh aadr            # AA DR이 바뀌었을 때: HEAD의
 4. **전달**: ZIP과 `.sha256`을 링크로 전달합니다. 태그, GitHub 릴리즈, ntfy 알림은 만들지 않습니다.
 
 ### 사람이 하는 단계
+
+**게시 요청 전에 검증을 마칩니다.** 버전 변경까지 포함한 후보로 전체 시험을 돌립니다. `stock`·`previous`·`partial`이 차주의 현재 설치 상태를 포함하지 않으면 그 상태에서 시작하는 경로도 따로 확인합니다. 특히 시험판과 정식판의 번호가 같아도 파일은 다를 수 있습니다. 실제로 누를 수 있는 버튼부터 재시작 뒤 설치된 파일까지 대조하십시오.
+
+게시 요청을 받으면 검증한 후보와 게시할 커밋의 트리가 같은지 `git diff --exit-code <검증한 커밋> <게시할 커밋>`으로 확인합니다. 같은 소스와 입력으로 끝낸 장시간 시험은 반복하지 않습니다. 최종 ZIP의 커밋과 해시, `draft`가 요구하는 검증 결과는 실제 게시할 파일과 일치해야 합니다.
 
 1. **리뷰**: 직전 릴리즈 태그부터 `codex review --base <태그>`로 전체를 다시 보고, 독립 리뷰도 받습니다. 지적이 없을 때까지 고칩니다.
 2. **버전 올리기**: 바뀐 구성요소의 버전을 올리고 커밋한 뒤 push합니다.

@@ -2,7 +2,7 @@
 
 동글 없이 CMU 자신이 무선 Android Auto 헤드유닛 역할을 하게 합니다. 폰은 블루투스로 Wi-Fi 정보를 받아 CMU의 AP에 붙고, TCP로 순정 수신기(`aap_service`)에 연결합니다. 순정 jciAAPA는 유선 세션과 같은 상태 기계로 그 연결을 처리합니다. 대상은 NA 74.00.324A이며, AA DR 묶음의 무선 후보 설정(`aa-dr/packaging/common.sh`)으로 설치되고 통합 USB의 `WIRELESS AA` 항목에서 켜고 끕니다.
 
-현재 릴리즈는 [v1.6.14](https://github.com/junoh-moon/mazda-cmu-tune/releases/tag/v1.6.14)입니다. 무선 AA는 켜 두면 매 시동 시작하며, 매 무선 시동에서 60 fps 사본(`aac60`)을 먼저 쓰고, 안 되면 30 fps 사본(`aac`), 둘 다 안 되면 순정 설정으로 시작합니다([CONTROL.md](shim/CONTROL.md)). 판마다 실차에서 확인한 것과 남은 것은 GitHub 릴리즈 노트에 적습니다.
+무선 AA를 켜 두면 매 시동에 60 fps 사본(`aac60`)을 먼저 쓰고, 안 되면 30 fps 사본(`aac`), 둘 다 안 되면 순정 설정으로 시작합니다([CONTROL.md](shim/CONTROL.md)). 설치 ZIP과 실차 확인 범위는 [최신 정식 릴리즈](https://github.com/junoh-moon/mazda-cmu-tune/releases/latest)에서 확인하십시오.
 
 ## 구성요소
 

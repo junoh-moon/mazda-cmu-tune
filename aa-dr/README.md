@@ -1,24 +1,26 @@
 # mazda-aa-dr
 
 > Android Auto dead reckoning for first-generation Mazda Connect (NA 74.00.324A, 2019 MX-5 ND2): while the stock GPS is lost in tunnels or garages, it sends position, speed and heading estimates from the car's wheel and yaw sensors to Android Auto when its replacement conditions are met; the effect on the phone's map is not yet proven on the road.
-> It ships inside the cmu suite release of [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) (AA DR 1.0.25 in v1.6.14); start with [docs/STATUS_KO.md](docs/STATUS_KO.md).
+> AA DR ships in the [cmu suite release](https://github.com/junoh-moon/mazda-cmu-tune/releases/latest). See [feature verification](docs/STATUS_KO.md).
 > The documentation is in Korean. License: MIT, with the exceptions in the root [README](../README.md#라이선스).
 
 **AA = Android Auto, DR = Dead Reckoning(추측항법).** 2019 MX-5 ND2의 1세대 Mazda Connect **NA 74.00.324A**에서 순정이 GPS를 잃은 동안(터널·지하) 차량 센서로 계산한 위치·속도를 Android Auto에 보냅니다.
 
-2026-11-05부터 이 프로젝트는 [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) 저장소의 `aa-dr/` 폴더에 히스토리째 들어 있습니다. 문서에 적힌 커밋 해시는 별도 저장소 시절의 것이며, 새 해시는 [docs/MONOREPO_COMMIT_MAP.txt](docs/MONOREPO_COMMIT_MAP.txt)에서 찾습니다. 릴리즈 태그는 `aa-dr/vX.Y.Z`입니다.
+2026-11-05부터 이 프로젝트는 [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) 저장소의 `aa-dr/` 폴더에 히스토리째 들어 있습니다. 별도 저장소 시절의 태그는 `aa-dr/vX.Y.Z`이며 예전 커밋의 새 해시는 [커밋 대응표](docs/MONOREPO_COMMIT_MAP.txt)에서 찾습니다.
 
 ## 지금의 제품
 
-**cmu suite v1.6.14에는 AA DR 1.0.25가 들어 있습니다(`packaging/bundle-version`). 터널 길안내와 지하주차장 출구 방위 문제가 해결됐다는 증거는 아직 없습니다.**
+배포된 AA DR 버전은 [통합 릴리즈 노트](https://github.com/junoh-moon/mazda-cmu-tune/releases/latest), 이 소스의 버전은 [`packaging/bundle-version`](packaging/bundle-version)에 있습니다. **터널 길안내와 지하주차장 출구 방위 문제가 해결됐다는 증거는 아직 없습니다.**
 
-- BETA는 순정이 GPS를 잃은 동안 위치·속도를 차량 센서로 계산한 값으로 바꿔 보냅니다. GPS가 정상일 때도 낡은 속도를 바퀴 속도로 고치거나 조건에 맞는 방위(첫 연결·지하 출구)를 보낼 수 있고, 그 밖에는 순정 그대로 전달합니다.
+- BETA는 순정이 GPS를 잃은 동안 조건이 맞으면 차량 센서로 계산한 위치·속도·방위를 보냅니다. GPS가 정상일 때도 수신 지연 동안 이동한 거리를 반영해 좌표를 보정하거나, 낡은 속도를 바퀴 속도로 바꾸거나, 첫 연결·지하 출구에서 방위를 바꿔 보낼 수 있습니다.
+- GPS가 좋은 구간에서 바퀴로 잰 거리의 보정 배율을 학습해 GPS 단절 중 추정에 씁니다. AA 음악을 일시정지한 뒤 길안내 음성이 끝나면 FM으로 넘어가는 현상도 보정합니다. 두 기능의 실차 효과는 아직 확인하지 못했습니다.
 - 터널의 25 m는 앱 수용을 위한 보고 상한이며 위치 정확도 주장이 아닙니다. 지하 출구 방위 이월(메뉴 12)은 기본 켜짐입니다. 폰 블루투스 채널(이전 메뉴 11)은 1.0.25에서 제거되었고, OBD 요 영점 보정은 포함하지 않습니다.
 - 기능별 검증 상태(실차 확인 / 오프라인 검증 / 미검증)와 끄는 방법은 [현재 상태](docs/STATUS_KO.md)에 있습니다.
 
 ## 쓰는 법
 
 - 차주의 길: 통합 USB의 터치 화면([설치기 설명](../car/README.md)).
+- 단독 USB 안내의 기능 설명 중 정정할 부분: 폰 센서 수신기는 제거됐으며, GPS가 정상일 때도 위치를 보정할 수 있습니다. 지하 출구 방위 이월은 기본으로 켜지며 차량 송신까지 확인했습니다. 휴대폰 화면 효과는 미확인입니다.
 - 단독 AA DR USB: [터치 안내](packaging/TOUCH_START_KO.md). `CHECK`는 첫 기록을 기다리는 중에도 판정을 표시합니다. `WAIT`이면 60초 뒤 다시 점검하고, `No verdict.`이면 USB의 `touch-log.txt`를 확인하십시오.
 - 터치 대화창이 뜨지 않을 때의 셸 숫자 메뉴: [USB 셸 설치 안내](packaging/USB_START_KO.md)(ZIP 안의 `SHELL_INSTALL_KO.md`), 메뉴별 결과와 문제 해결은 [셸 숫자 메뉴 참고](docs/SHELL_MENU_KO.md). `packaging/SHELL_START_KO.md`는 셸 전용 SHADOW 묶음(`--shell-only`)의 안내입니다.
 - 되돌리기: 주차 중 메뉴 `4` → `5` → `2`에서 `STOCK`.
@@ -69,7 +71,7 @@ SAVE LOGS는 `stock-resume.txt`를 쓰고, INSTALL도 같은 요약을 출력합
 
 - 프로세스 진단은 SM과 BDS 실행을 알려진 인자 목록으로 구분합니다. 선택한 프로세스 기록과 무선 `.argv` 항목에는 `sm=trial`, `bds=wireless`, `bds=imu`, `bds=unknown` 같은 분류만 저장하고, 다른 프로세스는 이름과 자원 정보만 남기고 명령줄은 남기지 않습니다.
 - 무선 SAVE LOGS는 개행을 포함해 8191바이트까지의 완전한 영상 감시 게시본을 담고, 더 크면 없음으로 표시합니다.
-- 무선 SAVE LOGS에서 전체 USB는 자체 내보내기 도구를 씁니다. 기본만 든 USB는 설치된 도구의 해시를 그 USB의 복구 목록과 맞춰 본 뒤 씁니다. v1.6.10 도구와 지금 도구의 해시는 다르므로, 섞인 기본 USB는 로그를 CMU에 남기고 맞는 무선 USB를 요청합니다.
+- 무선 SAVE LOGS에서 전체 USB는 자체 내보내기 도구를 씁니다. 기본만 든 USB는 설치된 도구의 해시를 그 USB의 복구 목록과 맞춰 본 뒤 씁니다. 해시가 맞지 않으면 로그를 CMU에 남기고 맞는 무선 USB를 요청합니다.
 
 ## 문서 지도
 
